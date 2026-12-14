@@ -6,14 +6,12 @@ use std::sync::{Arc, OnceLock};
 use redb::{ReadTransaction, ReadableTable, ReadableTableMetadata as _, TableDefinition};
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_core::H256;
-use sp_core::traits::CallContext;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::well_known_keys::{CODE, HEAP_PAGES};
 
 use crate::code::Source;
 use crate::file::{self, Kind, Storage};
 use crate::runtime::{Cache, Code};
-use crate::verify::Proven;
 use crate::{Store, StoreError, availability, code};
 use shukuzo_core::memory::{Budget, Charge};
 
@@ -59,7 +57,7 @@ impl Family for HeapPages {
     type Identity = u64;
     type Stored = u64;
     const KEY: &'static [u8] = HEAP_PAGES;
-    const TABLE: TableDefinition<'static, u32, Option<u64>> = TableDefinition::new("heappages/1");
+    const TABLE: TableDefinition<'static, u32, Option<u64>> = TableDefinition::new("heappages");
 
     fn identity(bytes: &[u8]) -> Option<u64> {
         code::heap_pages(Some(bytes))
@@ -69,7 +67,7 @@ impl Family for HeapPages {
 /// The blob identity of each authenticated `:code` write by its block, `None` where the write
 /// deleted `:code`: the code history, derived from the kept `:code` sources.
 pub(crate) const IDENTITIES: TableDefinition<'_, u32, Option<[u8; HASH_LEN]>> =
-    TableDefinition::new("code/1");
+    TableDefinition::new("code");
 
 pub(crate) type Table<'transaction, F> =
     redb::Table<'transaction, u32, Option<<F as Family>::Stored>>;
@@ -217,11 +215,10 @@ pub(crate) fn prune<'removed, F: Family>(
     Ok(table.len()? < before)
 }
 
-/// States resolving to one runtime: the runtime and what answered its identity.
+/// States resolving to one runtime identity.
 struct Resolved {
     range: RangeInclusive<u32>,
-    release: Option<Release>,
-    answer: Answer,
+    hash: Option<H256>,
 }
 
 /// Appends `item`, the slots `items` grows by admitted to `charge` first.
@@ -239,12 +236,58 @@ pub(crate) const fn arc_bytes<T>() -> usize {
     2 * size_of::<usize>() + size_of::<T>()
 }
 
-/// Resolves authenticated identities and the locations of their bytes within one publication.
+/// The intervals of `states` where `:code` is kept in `current`.
+pub(crate) fn kept(
+    chain: &crate::chain::Chain,
+    current: &crate::store::Committed,
+    states: &RangeInclusive<u32>,
+    charge: &mut Charge,
+) -> Result<Vec<RangeInclusive<u32>>, StoreError> {
+    let metadata = current.read.open_table(crate::store::METADATA)?;
+    let start = crate::close::start_at(
+        &current.read,
+        current.published.committed.as_ref(),
+        &metadata,
+        chain.blocks_per_file(),
+    )?
+    .map(crate::close::HistoryStart::flat);
+    let head = current.published.committed.map(|head| head.number());
+    if let Some((from, to)) = start.zip(head)
+        && from <= *states.start()
+        && *states.end() <= to
+    {
+        charge.grow(size_of::<RangeInclusive<u32>>())?;
+        return Ok(vec![states.clone()]);
+    }
+    let mut held = availability::code(chain, current, states)?;
+    if let Some((from, to)) = start.zip(head) {
+        let lo = from.max(*states.start());
+        let hi = to.min(*states.end());
+        if lo <= hi {
+            held.push(lo..=hi);
+            held.sort_unstable_by_key(|range| *range.start());
+            let mut merged: Vec<RangeInclusive<u32>> = Vec::with_capacity(held.len());
+            for range in held {
+                if let Some(last) = merged.last_mut()
+                    && *range.start() <= last.end().saturating_add(1)
+                {
+                    *last = *last.start()..=(*last.end()).max(*range.end());
+                } else {
+                    merged.push(range);
+                }
+            }
+            held = merged;
+        }
+    }
+    charge.grow(held.len() * size_of::<RangeInclusive<u32>>())?;
+    Ok(held)
+}
+
+/// Resolves authenticated identities within one publication.
 fn resolve_in(
     store: &Store,
     current: &Arc<crate::store::Committed>,
     states: RangeInclusive<u32>,
-    proven: Option<&Proven>,
     budget: Option<&Arc<Budget>>,
 ) -> Result<(Vec<Resolved>, Charge), StoreError> {
     let mut charge = crate::import::charge(budget, 0)?;
@@ -278,12 +321,7 @@ fn resolve_in(
             [Some(*held.start()), held.end().checked_add(1)].into_iter().flatten()
         }));
     let bounds = recorded.chain(start).chain(head.and_then(|number| number.checked_add(1)));
-    let substituted = bounds.chain(store.chain().substitutes().values().map(|(number, _)| *number));
-    let numbers = substituted.chain(
-        proven
-            .into_iter()
-            .flat_map(|proven| proven.blocks().iter().map(|block| block.header().number)),
-    );
+    let numbers = bounds.chain(store.chain().substitutes().values().map(|(number, _)| *number));
     for number in numbers {
         if states.contains(&number) {
             working.grow(availability::tree_bytes::<u32>(1)?)?;
@@ -300,95 +338,37 @@ fn resolve_in(
         // reason: both are options; a pair exists only once the store has a start and a head.
         let held = start.zip(head).is_some_and(|(start, head)| start <= number && number <= head)
             || available.iter().any(|held| held.contains(&number));
-        let holding = if held { Holding::Held } else { Holding::Absent };
-        let (hash, answered) = identity_at(&identities, proven, number, holding)?;
-        let value = hash.as_ref().map(|hash| release_at(store, &result, hash, number, holding));
-        extend(store, &mut result, &mut charge, number..=end, value, answered)?;
+        let hash = if held {
+            let Some(latest) = identities.iter().take_while(|(at, _)| *at <= number).last() else {
+                return Err(StoreError::MissingRecord);
+            };
+            latest.1
+        } else {
+            None
+        };
+        extend(store, &mut result, &mut charge, number..=end, hash.as_ref())?;
     }
     Ok((result, charge))
 }
 
-/// Joins `span`, resolved to `value` and answered as `answered` says, onto the last interval when
-/// it resolves alike, else appends it.
+/// Joins `span`, resolved to `hash`, onto the last interval when it resolves alike, else appends
+/// it.
 fn extend(
     store: &Store,
     result: &mut Vec<Resolved>,
     charge: &mut Charge,
     span: RangeInclusive<u32>,
-    value: Option<Release>,
-    answered: Answer,
+    hash: Option<&H256>,
 ) -> Result<(), StoreError> {
-    if let Some(Resolved { range, release: previous, answer }) = result.last_mut()
-        && *answer == answered
-        && previous.as_ref().map(|before| before.hash) == value.as_ref().map(|next| next.hash)
+    if let Some(Resolved { range, hash: previous }) = result.last_mut()
+        && previous.as_ref() == hash
         && !store.chain().substitutes().values().any(|(at, _)| at == span.start())
     {
         *range = *range.start()..=*span.end();
         Ok(())
     } else {
-        push(result, Resolved { range: span, release: value, answer: answered }, charge)
+        push(result, Resolved { range: span, hash: hash.copied() }, charge)
     }
-}
-
-/// What answered the code identity of a state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Answer {
-    /// The store's code history.
-    History,
-    /// The proof the caller supplied.
-    Proof,
-}
-
-/// Whether the store holds a state.
-#[derive(Clone, Copy)]
-enum Holding {
-    Held,
-    Absent,
-}
-
-/// The identity of the code at state `number`, and what answered it: history where the store
-/// holds the state, otherwise `proven`.
-fn identity_at(
-    identities: &[(u32, Option<H256>)],
-    proven: Option<&Proven>,
-    number: u32,
-    holding: Holding,
-) -> Result<(Option<H256>, Answer), StoreError> {
-    if matches!(holding, Holding::Held) {
-        let Some(latest) = identities.iter().take_while(|(at, _)| *at <= number).last() else {
-            return Err(StoreError::MissingRecord);
-        };
-        Ok((latest.1, Answer::History))
-    } else {
-        let proof = proven.filter(|proven| {
-            proven.blocks().first().is_some_and(|first| first.header().number <= number)
-                && proven.blocks().last().is_some_and(|last| number <= last.header().number)
-        });
-        let answer = if proof.is_some() { Answer::Proof } else { Answer::History };
-        Ok((proof.map(|proof| proof.code_hash(number)).transpose()?.flatten(), answer))
-    }
-}
-
-/// Records where to read an authenticated identity, from the sources of one code identity in
-/// order: the kept state at its block, else a resolved interval's location of the same hash, else
-/// the runtime cache. The last two serve a proof where the store holds no state at its block.
-fn release_at(
-    store: &Store,
-    resolved: &[Resolved],
-    hash: &H256,
-    number: u32,
-    holding: Holding,
-) -> Release {
-    let origin = match holding {
-        Holding::Held => Some(Origin::Kept(number)),
-        Holding::Absent => resolved
-            .iter()
-            .filter_map(|interval| interval.release.as_ref())
-            .filter(|previous| previous.hash == *hash)
-            .find_map(|previous| previous.origin.clone())
-            .or_else(|| store.runtimes().cached(&hash.0).map(Origin::Cached)),
-    };
-    Release { hash: *hash, origin }
 }
 
 /// The authenticated source locations under the lease their reader keeps across physical closes.
@@ -402,7 +382,7 @@ pub(crate) fn leased_sources(
     lease: crate::store::Lease,
     headers: code::Headers,
 ) -> Result<(Vec<(RangeInclusive<u32>, Option<Source>)>, Charge, Arc<code::Reader>), StoreError> {
-    let (resolved, _resolved) = resolve_in(store, current, states, None, budget)?;
+    let (resolved, _resolved) = resolve_in(store, current, states, budget)?;
     let mut charge = crate::import::charge(budget, 0)?;
     let reader = Arc::new(code::Reader {
         core: Arc::clone(store.core()),
@@ -411,8 +391,8 @@ pub(crate) fn leased_sources(
         _lease: lease,
     });
     let mut sources = Vec::new();
-    for Resolved { range, release: value, answer: _ } in resolved {
-        let Some(value) = value else {
+    for Resolved { range, hash } in resolved {
+        let Some(hash) = hash else {
             push(&mut sources, (range, None), &mut charge)?;
             continue;
         };
@@ -424,7 +404,7 @@ pub(crate) fn leased_sources(
         } else {
             Some(OnceLock::default())
         };
-        let source = Source { state, header, value, reader: Arc::clone(&reader) };
+        let source = Source { state, header, hash, reader: Arc::clone(&reader) };
         push(&mut sources, (range, Some(source)), &mut charge)?;
     }
     Ok((sources, charge, reader))
@@ -458,13 +438,15 @@ fn blob(
     budget: Option<&Arc<Budget>>,
 ) -> Result<Option<Content>, StoreError> {
     let current = store.core().published.load_full();
-    let release = {
-        let (mut resolved, _resolved) = resolve_in(store, &current, point..=point, None, budget)?;
-        resolved.pop().and_then(|run| run.release)
+    let resolved = {
+        let (mut resolved, _resolved) = resolve_in(store, &current, point..=point, budget)?;
+        resolved.pop().and_then(|run| run.hash)
     };
-    let Some(release) = release.filter(|value| value.hash == *hash) else { return Ok(None) };
+    if resolved.as_ref() != Some(hash) {
+        return Ok(None);
+    }
     let publication = crate::state::kept::Publication::new(store.core(), current).charged(budget);
-    release.read(&publication, store.runtimes(), budget)
+    read(&publication, store.runtimes(), point, hash, budget)
 }
 
 /// A runtime named by authenticated code history or the chain input, without hashing bytes.
@@ -507,26 +489,6 @@ pub(crate) fn runtime(
     }
 }
 
-/// The metadata identities typing post-states `blocks` (see `code::typing`), reading code only
-/// where `runtimes/3` lacks its metadata; `None` where this store keeps no code.
-#[expect(
-    clippy::type_complexity,
-    reason = "each typed interval carries its metadata identity and execution context"
-)]
-pub(crate) fn typed(
-    store: &Store,
-    blocks: RangeInclusive<u32>,
-    proven: Option<&Proven>,
-    budget: Option<&Arc<Budget>>,
-) -> Result<
-    (Vec<(RangeInclusive<u32>, Option<[u8; crate::runtime::DIGEST_BYTES]>, CallContext)>, Charge),
-    StoreError,
-> {
-    let _lease_guard = store.core().lease(*code::parents(&blocks).start());
-    let current = store.core().published.load_full();
-    typed_in(store, &current, blocks, proven, budget)
-}
-
 /// Whether the authenticated runtime of every producing predecessor lacked the Ethereum API.
 pub(crate) fn before_ethereum(
     store: &Store,
@@ -537,14 +499,15 @@ pub(crate) fn before_ethereum(
     if published.published.complete.is_none_or(|first| *parents.start() < first) {
         return Ok(false);
     }
-    let (resolved, _charge_guard) = resolve_in(store, published, parents, None, None)?;
+    let (resolved, _charge_guard) = resolve_in(store, published, parents, None)?;
     let publication = crate::state::kept::Publication::new(store.core(), Arc::clone(published));
-    for Resolved { range, release, answer: _ } in resolved {
-        let Some(release) = release else { return Ok(false) };
-        let Some(content) = release.read(&publication, store.runtimes(), None)? else {
+    for Resolved { range, hash } in resolved {
+        let Some(hash) = hash else { return Ok(false) };
+        let Some(content) = read(&publication, store.runtimes(), *range.start(), &hash, None)?
+        else {
             return Ok(false);
         };
-        let runtime = match content.code(&release.hash, store.runtimes()) {
+        let runtime = match content.code(&hash, store.runtimes()) {
             Ok(runtime) => runtime,
             Err(
                 StoreError::CreateRuntime(_)
@@ -560,81 +523,6 @@ pub(crate) fn before_ethereum(
         }
     }
     Ok(true)
-}
-
-/// Types blocks using code from the caller's captured publication for what they declare, none
-/// where their code has no Metadata API.
-#[expect(
-    clippy::type_complexity,
-    reason = "each typed interval carries its metadata identity and execution context"
-)]
-pub(crate) fn typed_in(
-    store: &Store,
-    current: &Arc<crate::store::Committed>,
-    blocks: RangeInclusive<u32>,
-    proven: Option<&Proven>,
-    budget: Option<&Arc<Budget>>,
-) -> Result<
-    (Vec<(RangeInclusive<u32>, Option<[u8; crate::runtime::DIGEST_BYTES]>, CallContext)>, Charge),
-    StoreError,
-> {
-    let (resolved, mut charge) =
-        resolve_in(store, current, code::parents(&blocks), proven, budget)?;
-    let publication =
-        crate::state::kept::Publication::new(store.core(), Arc::clone(current)).charged(budget);
-    let mut runs: Vec<(RangeInclusive<u32>, Option<[u8; crate::runtime::DIGEST_BYTES]>)> =
-        Vec::new();
-    for Resolved { range, release: value, answer: _ } in resolved {
-        let identity = match value {
-            Some(value) if value.held() => code::selected_declaration(
-                store.chain(),
-                store.runtimes(),
-                *range.start(),
-                &value.hash,
-                || value.read(&publication, store.runtimes(), budget),
-            )?
-            .map(|(identity, _)| identity),
-            Some(_) | None => None,
-        };
-        match runs.last_mut() {
-            Some((previous, last)) if *last == identity => {
-                *previous = *previous.start()..=*range.end();
-            }
-            Some(_) | None => push(&mut runs, (range, identity), &mut charge)?,
-        }
-    }
-    let mut output = crate::import::charge(budget, 0)?;
-    let mut typed = Vec::new();
-    for code::Typed { blocks: interval, value, context } in code::typing(runs, &blocks) {
-        push(&mut typed, (interval, value, context), &mut output)?;
-    }
-    Ok((typed, output))
-}
-
-/// [`typed_in`], refusing post-states whose code the capture does not keep, with the charge its
-/// slots follow.
-#[expect(
-    clippy::type_complexity,
-    reason = "each typed interval carries its metadata identity and execution context"
-)]
-pub(crate) fn metadata(
-    store: &Store,
-    current: &Arc<crate::store::Committed>,
-    blocks: RangeInclusive<u32>,
-    budget: Option<&Arc<Budget>>,
-) -> Result<
-    (Vec<(RangeInclusive<u32>, [u8; crate::runtime::DIGEST_BYTES], CallContext)>, Charge),
-    StoreError,
-> {
-    let (typed, _typed) = typed_in(store, current, blocks, None, budget)?;
-    let mut charge = crate::import::charge(budget, 0)?;
-    let mut metadata = Vec::new();
-    for (interval, selected, context) in typed {
-        let state = *code::parents(&interval).start();
-        let Some(selected) = selected else { return Err(StoreError::MissingCode { block: state }) };
-        push(&mut metadata, (interval, selected, context), &mut charge)?;
-    }
-    Ok((metadata, charge))
 }
 
 /// Kept `:code` bytes with the charge their allocation follows for as long as they live.
@@ -690,64 +578,35 @@ pub(crate) fn header(
     Ok(row.map(|crate::finality::Row { encoded, header: _, proof: _ }| BlakeTwo256::hash(&encoded)))
 }
 
-/// Where a captured authenticated identity's bytes can be read.
-#[derive(Clone)]
-enum Origin {
-    Kept(u32),
-    Cached(Arc<Code>),
-}
-
-/// A code identity and the location of its bytes, where this reader can obtain them.
-#[derive(Clone)]
-pub(crate) struct Release {
-    hash: H256,
-    origin: Option<Origin>,
-}
-
-impl Release {
-    pub(crate) const fn hash(&self) -> H256 {
-        self.hash
+/// Reads the authenticated code at kept state `number` under the caller's budget, from the
+/// runtime cache or from its kept bytes.
+pub(crate) fn read(
+    publication: &crate::state::kept::Publication,
+    runtimes: &Cache,
+    number: u32,
+    hash: &H256,
+    budget: Option<&Arc<Budget>>,
+) -> Result<Option<Content>, StoreError> {
+    if let Some(code) = runtimes.cached(&hash.0) {
+        return Ok(Some(Content::Code(code)));
     }
-
-    /// Whether this reader can obtain the identity's bytes.
-    pub(crate) const fn held(&self) -> bool {
-        self.origin.is_some()
-    }
-
-    /// Reads only this identity's bytes under the caller's budget.
-    pub(crate) fn read(
-        &self,
-        publication: &crate::state::kept::Publication,
-        runtimes: &Cache,
-        budget: Option<&Arc<Budget>>,
-    ) -> Result<Option<Content>, StoreError> {
-        let number = match &self.origin {
-            Some(Origin::Kept(number)) => *number,
-            Some(Origin::Cached(code)) => return Ok(Some(Content::Code(Arc::clone(code)))),
-            None => return Ok(None),
-        };
-        if let Some(code) = runtimes.cached(&self.hash.0) {
-            return Ok(Some(Content::Code(code)));
-        }
-        let mut workspace = crate::import::charge(budget, 0)?;
-        let blob = crate::state::kept::value(
-            publication,
-            &publication.core().chain.genesis_hash(),
-            number,
-            None,
-            &crate::state::kept::Target { child: None, key: CODE },
-            &mut workspace,
-            &mut |value| {
-                let Some(value) = value else { return Ok(None) };
-                let blob = match value.bytes {
-                    Cow::Borrowed(bytes) => Blob::new(bytes, budget)?,
-                    Cow::Owned(bytes) => Blob::owned(bytes, budget)?,
-                };
-                Ok(Some(blob.shared()?))
-            },
-        )?;
-        Ok(blob.map(Content::Blob))
-    }
+    let mut workspace = crate::import::charge(budget, 0)?;
+    let blob = crate::state::kept::value(
+        publication,
+        &publication.core().chain.genesis_hash(),
+        number,
+        &crate::state::kept::Target { child: None, key: CODE },
+        &mut workspace,
+        &mut |value| {
+            let Some(value) = value else { return Ok(None) };
+            let blob = match value.bytes {
+                Cow::Borrowed(bytes) => Blob::new(bytes, budget)?,
+                Cow::Owned(bytes) => Blob::owned(bytes, budget)?,
+            };
+            Ok(Some(blob.shared()?))
+        },
+    )?;
+    Ok(blob.map(Content::Blob))
 }
 
 /// A runtime's code: derived where the runtime cache holds it, otherwise its kept bytes.
@@ -829,19 +688,6 @@ pub(crate) mod tests {
         let read = redb::ReadableDatabase::begin_read(store.core().db.as_ref()).unwrap();
         let table = read.open_table(super::IDENTITIES).unwrap();
         super::identities(&table, states, |_| Ok(())).unwrap()
-    }
-
-    /// The identity resolved from the held state and a caller's proof.
-    pub(crate) fn resolved_hash(
-        store: &crate::Store,
-        state: u32,
-        proof: &crate::verify::Proven,
-    ) -> sp_core::H256 {
-        let current = store.core().published.load_full();
-        let (resolved, _charge) =
-            crate::code::history::resolve_in(store, &current, state..=state, Some(proof), None)
-                .unwrap();
-        resolved[0].release.as_ref().unwrap().hash()
     }
 
     impl Blob {

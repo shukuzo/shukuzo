@@ -245,29 +245,26 @@ impl FlatStorage {
         receive: &mut Receive,
     ) -> Result<T, StoreError> {
         self.overlay().reach(crate::probe::Site::Overlay(OverlayEvent::Classified));
-        self.layered(self.layers(self.branch()), self.held_merkle(), child, key, receive)
+        self.layered(self.layers(self.branch()), child, key, receive)
     }
 
-    /// `key`'s value in the state of `layers`, or absence where there are none; `merkle`, when
-    /// given, answers absence.
+    /// `key`'s value in the state of `layers`, or absence where there are none.
     pub(crate) fn layered<
         T,
         Receive: FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
     >(
         &self,
-        layers: Option<super::kept::Layers<'_>>,
-        merkle: Option<&shukuzo_core::merkle::MerkleValues>,
+        layers: Option<crate::state::kept::Layers<'_>>,
         child: Option<&ChildInfo>,
         key: &[u8],
         receive: &mut Receive,
     ) -> Result<T, StoreError> {
         let Some(layers) = layers else { return receive(None) };
-        super::kept::value_of(
+        crate::state::kept::value_of(
             &self.publication,
             &self.chain.genesis_hash(),
             layers,
-            merkle,
-            &super::kept::Target { child, key },
+            &crate::state::kept::Target { child, key },
             &mut shukuzo_core::memory::Charge::default(),
             receive,
         )

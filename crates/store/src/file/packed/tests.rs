@@ -187,7 +187,7 @@ fn physical_declarations_bind_kind_range_chain_and_n() {
         ));
     }
     let mut index = Binding { chain, kind: Kind::Index, range: Range::Changes(32..=63) }.bytes(32);
-    index[33] = crate::file::INDEX_VERSION + 1;
+    index[33] = 2;
     assert!(matches!(Binding::read(&index, &chain, 32).unwrap_err(), StoreError::BindingMismatch));
     assert_eq!(
         crate::file::Kind::decode(&mut [4_u8].as_slice()).unwrap_err().to_string(),

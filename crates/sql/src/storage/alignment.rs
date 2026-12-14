@@ -1,26 +1,26 @@
 use crate::arguments::Columns;
 use crate::error::external;
-use crate::tables::Statement;
-use arrow::array::{
-    Array as _, ArrayRef, AsArray as _, RecordBatch, RecordBatchOptions, StructArray,
-};
-use arrow::datatypes::{DataType, FieldRef, Fields, Schema, SchemaRef};
+use crate::storage::Declaration as StorageDeclaration;
+use crate::tables::{IDENTITY_LEN, Statement};
+use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use core::ops::RangeInclusive;
 use datafusion::common::{DataFusionError, Result, TableReference};
+use frame_metadata::v14::StorageEntryModifier;
 use shukuzo_core::memory::Charge;
+use shukuzo_core::schema::ACCOUNT;
 use shukuzo_core::schema::alignment::{AlignmentError, Declaration, Domain};
-use shukuzo_store::{StoreError, schema::Storage};
-use std::collections::{BTreeMap, BTreeSet};
+use shukuzo_core::schema::declaration::Tree;
+use shukuzo_store::ReadView;
+use shukuzo_store::code::declared::{Definition, Held, Kind, Resolved};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-
-type ExtensionDomains = BTreeMap<String, BTreeMap<String, Domain>>;
 
 #[derive(Debug)]
 pub(crate) struct Aligned {
     fields: SchemaRef,
     domains: BTreeMap<String, Domain>,
-    body: bool,
-    extensions: ExtensionDomains,
+    compatible_from: u32,
+    incompatibility: Option<Arc<DataFusionError>>,
 }
 
 impl Aligned {
@@ -28,244 +28,337 @@ impl Aligned {
         Arc::clone(&self.fields)
     }
 
+    pub(crate) fn domain(&self, name: &str) -> Option<&Domain> {
+        self.domains.get(name)
+    }
+
+    pub(crate) const fn compatible_from(&self) -> u32 {
+        self.compatible_from
+    }
+
+    pub(crate) fn incompatibility(&self) -> Option<DataFusionError> {
+        self.incompatibility.as_ref().map(|error| DataFusionError::Shared(Arc::clone(error)))
+    }
+
     /// These columns for a read at one block, as [`crate::table::unwritten`] has them.
     pub(crate) fn at_one_block(mut self) -> Self {
         self.fields = crate::table::unwritten(&self.fields);
         self
     }
-
-    pub(crate) fn project(
-        &self,
-        batch: RecordBatch,
-        output: &SchemaRef,
-        charge: &mut Charge,
-    ) -> Result<RecordBatch> {
-        let (original, mut arrays, count) = batch.into_parts();
-        // reason: scan projection selects native columns in the result's order.
-        for ((native, array), field) in
-            original.fields().iter().zip(&mut arrays).zip(output.fields())
-        {
-            if native.name() != field.name() {
-                return Err(DataFusionError::Internal(format!(
-                    "decoded column {} occurs in place of {}",
-                    native.name(),
-                    field.name()
-                )));
-            }
-            if self.body && native.name() == "value" {
-                *array = body_value(array, field, &self.domains, &self.extensions, charge)?;
-            } else if let Some(domain) = self.domains.get(native.name()) {
-                *array = domain.project_as(array, field).map_err(external("storage value"))?;
-            }
-            if array.data_type() != field.data_type() {
-                let views = shukuzo_store::schema::view_bytes(array.as_ref())
-                    .map_err(external("storage value"))?;
-                charge.grow(views).map_err(StoreError::from).map_err(external("storage value"))?;
-                *array = arrow::compute::cast(array, field.data_type())?;
-            }
-        }
-        let setup = RecordBatchOptions::new().with_row_count(Some(count));
-        Ok(RecordBatch::try_new_with_options(Arc::clone(output), arrays, &setup)?)
-    }
 }
 
-/// The shape of the chain's last declaration, each used column typed by every declaration of
-/// `chain` with the key parts of the range, or by the range's own, for its `keys` and for its
-/// `values`, where those disagree.
+/// Folds declarations of `name` backwards from `from_block` over the used columns, stopping at
+/// the first incompatible declaration. If `check_blocks` is given and reaches before the maximal
+/// compatible run, refuses with the exact disagreement.
 pub(crate) fn columns(
     statement: Option<&Statement>,
     name: &TableReference,
-    blocks: &RangeInclusive<u32>,
-    chain: &[(u32, u32, Arc<Storage>)],
-    keys: &[(u32, u32, Arc<Storage>)],
-    values: &[(u32, u32, Arc<Storage>)],
+    from_block: u32,
+    check_blocks: Option<&RangeInclusive<u32>>,
+    message_blocks: &RangeInclusive<u32>,
+    chain: &[Arc<StorageDeclaration>],
     columns: &Columns,
 ) -> Result<Aligned> {
-    let parts = keys.last().or_else(|| chain.last()).map(|(_, _, storage)| storage.hashers().len());
-    let chain: Vec<_> = chain
-        .iter()
-        .filter(|(_, _, storage)| Some(storage.hashers().len()) == parts)
-        .cloned()
-        .collect();
-    let Some((_, _, latest)) = chain.last() else {
+    let eligible: Vec<&Arc<StorageDeclaration>> =
+        chain.iter().filter(|declared| declared.first <= from_block).collect();
+    if eligible.is_empty() {
         return Err(DataFusionError::Plan(format!("no storage declaration for {name}")));
-    };
-    check_key_arity(name, blocks, keys, latest, columns)?;
+    }
     let mut charge = column_charge(statement)?;
-    let whole = Participants::new(&chain, &chain);
-    let range = if keys.is_empty() { None } else { Some(Participants::new(keys, values)) };
-    let rows = range.as_ref().unwrap_or(&whole);
-    let schema = latest.fields();
-    let mut output = Vec::with_capacity(schema.fields().len());
-    let mut domains = BTreeMap::new();
-    for (position, last) in schema.fields().iter().enumerate() {
-        let path = last.name();
-        if !columns.uses(path) {
-            output.push(Arc::clone(last));
-            continue;
-        }
-        let used = columns.paths(path);
-        let column = Column { name, blocks, latest, path, position, used: &used };
-        let unioned = whole.domain(&column, &mut charge)?;
-        let (aligned, participants) = match (unioned, &range) {
-            (Err(_), Some(own)) => (own.domain(&column, &mut charge)?, own),
-            (aligned, _) => (aligned, &whole),
+    let last_index = eligible.len() - 1;
+    let mut best =
+        match try_align_window(&eligible[last_index..], check_blocks, columns, &mut charge)? {
+            Ok(window) => window,
+            Err(failure) => {
+                return Err(format_failure(
+                    name,
+                    message_blocks,
+                    &eligible[last_index..],
+                    failure,
+                    &mut charge,
+                )?);
+            }
         };
-        let domain = match aligned {
-            Ok(domain) => domain,
-            Err(unaligned) => return Err(participants.refusal(&column, unaligned, &mut charge)?),
-        };
-        let Some(domain) = domain else {
-            output.push(Arc::clone(last));
-            continue;
-        };
-        check_members(&column, domain.field())?;
-        if let Some(statement) = statement {
-            let (_, owner) = domain.field_with_owner();
-            statement.retain_field(owner);
-        }
-        let mut field = last.as_ref().clone().with_data_type(domain.field().data_type().clone());
-        field.metadata_mut().retain(|key, value| participants.shared(path, key, value));
-        // reason: the modifier and the default are those of the rows' own declarations, where
-        // every other annotation describes the type.
-        for annotation in ["modifier", "default"] {
-            let _ = match rows.annotation(path, annotation) {
-                Some(stated) => field.metadata_mut().insert(String::from(annotation), stated),
-                None => field.metadata_mut().remove(annotation),
-            };
-        }
-        output.push(Arc::new(field));
-        let _ = domains.insert(path.clone(), domain);
-    }
-    Ok(Aligned {
-        fields: Arc::new(Schema::new(output)),
-        domains,
-        body: false,
-        extensions: BTreeMap::new(),
-    })
-}
-
-/// One column of a relation and the member paths the statement reads below it.
-struct Column<'statement> {
-    name: &'statement TableReference,
-    blocks: &'statement RangeInclusive<u32>,
-    latest: &'statement Storage,
-    path: &'statement str,
-    position: usize,
-    used: &'statement [Vec<String>],
-}
-
-/// Why declarations give a column no one domain.
-enum Unaligned {
-    /// The column has no root in them, with the refusal that says so.
-    Root(DataFusionError),
-    /// Their types of the column disagree.
-    Types(Vec<Declaration>),
-}
-
-/// The declarations a column is typed by: `keys` type its key parts and `values` its value.
-struct Participants<'declarations> {
-    keys: &'declarations [(u32, u32, Arc<Storage>)],
-    values: &'declarations [(u32, u32, Arc<Storage>)],
-    key_metadata: FieldMetadata,
-    value_metadata: Option<FieldMetadata>,
-}
-
-impl<'declarations> Participants<'declarations> {
-    fn new(
-        keys: &'declarations [(u32, u32, Arc<Storage>)],
-        values: &'declarations [(u32, u32, Arc<Storage>)],
-    ) -> Self {
-        let value_metadata =
-            if core::ptr::eq(keys, values) { None } else { Some(FieldMetadata::new(values)) };
-        Self { keys, values, key_metadata: FieldMetadata::new(keys), value_metadata }
-    }
-
-    /// The domain of `column` over these declarations, none for a column that stays native; the
-    /// inner error is why they give it none.
-    fn domain(
-        &self,
-        column: &Column<'_>,
-        charge: &mut Charge,
-    ) -> Result<core::result::Result<Option<Domain>, Unaligned>> {
-        let Column { name, blocks, latest, path, position, used } = *column;
-        let root = match column_root(name, blocks, self.keys, latest, path, position) {
-            Ok(Some(root)) => root,
-            Ok(None) => return Ok(Ok(None)),
-            Err(refusal) => return Ok(Err(Unaligned::Root(refusal))),
-        };
-        let types = self
-            .typing(path)
-            .iter()
-            .map(|(_, _, storage)| {
-                Declaration::new_charged(
-                    storage.types(),
-                    if path == "value" { storage.hashers().len() } else { root },
-                    charge,
-                )
-            })
-            .collect::<core::result::Result<Vec<_>, _>>()
-            .map_err(external("storage declaration"))?;
-        match Domain::new_projected_charged(&types, used, charge) {
-            Ok(domain) => Ok(Ok(Some(domain))),
-            Err(error) if error.is_incompatible() => Ok(Err(Unaligned::Types(types))),
-            Err(error) => Err(external("storage alignment")(error)),
-        }
-    }
-
-    /// The refusal of `column`, which these declarations leave `unaligned`.
-    fn refusal(
-        &self,
-        column: &Column<'_>,
-        unaligned: Unaligned,
-        charge: &mut Charge,
-    ) -> Result<DataFusionError> {
-        let Column { name, blocks, latest: _, path, position: _, used } = *column;
-        match unaligned {
-            Unaligned::Root(refusal) => Ok(refusal),
-            Unaligned::Types(types) => {
-                storage_disagreement(name, path, used, &types, blocks, self.typing(path), charge)
+    let mut start = last_index;
+    let mut first_failure: Option<(usize, WindowFailure)> = None;
+    for index in (0..last_index).rev() {
+        match try_align_window(&eligible[index..], check_blocks, columns, &mut charge)? {
+            Ok(window) => {
+                best = window;
+                start = index;
+            }
+            Err(failure) => {
+                first_failure = Some((index, failure));
+                break;
             }
         }
     }
+    for (col_name, domain) in &best.domains {
+        if columns.uses(col_name) {
+            let paths = columns.paths(col_name);
+            check_members(name, col_name, &paths, domain.field())?;
+        }
+    }
+    let compatible_from = if start == 0 { 0 } else { eligible[start].first };
+    let incompatibility = match first_failure {
+        Some((bad_index, failure)) => Some(format_failure(
+            name,
+            message_blocks,
+            &eligible[bad_index..],
+            failure,
+            &mut charge,
+        )?),
+        None => None,
+    };
+    if let Some(requested) = check_blocks
+        && !requested.is_empty()
+        && *requested.start() < compatible_from
+        && let Some(error) = incompatibility
+    {
+        return Err(error);
+    }
+    if let Some(statement) = statement {
+        for domain in best.domains.values() {
+            statement.retain_field(domain.field_with_owner().1);
+        }
+    }
+    Ok(Aligned {
+        fields: best.fields,
+        domains: best.domains,
+        compatible_from,
+        incompatibility: incompatibility.map(Arc::new),
+    })
+}
 
-    /// The declarations that type the column `path`.
-    fn typing(&self, path: &str) -> &'declarations [(u32, u32, Arc<Storage>)] {
-        if path == "value" { self.values } else { self.keys }
+struct Window {
+    fields: SchemaRef,
+    domains: BTreeMap<String, Domain>,
+}
+
+enum WindowFailure {
+    KeyArity(String),
+    Hasher { column: String, position: usize },
+    Types { column: String, types: Vec<Declaration>, used: Vec<Vec<String>> },
+}
+
+fn try_align_window(
+    window: &[&Arc<StorageDeclaration>],
+    check_blocks: Option<&RangeInclusive<u32>>,
+    columns: &Columns,
+    charge: &mut Charge,
+) -> Result<core::result::Result<Window, WindowFailure>> {
+    let latest = window.last().expect("a window has at least one declaration");
+    let latest_hashers = latest.hashers();
+    let latest_keys = latest_hashers.len();
+    let max_keys = window.iter().map(|d| d.hasher_count()).max().unwrap_or(0);
+    if window.iter().any(|d| d.hasher_count() != latest_keys)
+        && let Some(column) =
+            (0..max_keys).map(|index| format!("key_{index}")).find(|column| columns.uses(column))
+    {
+        return Ok(Err(WindowFailure::KeyArity(column)));
     }
 
-    fn shared(&self, path: &str, key: &str, value: &str) -> bool {
-        self.metadata(path).shared(path, key, value)
+    let mut output: Vec<FieldRef> = Vec::with_capacity(latest_keys + 3);
+    let mut domains = BTreeMap::new();
+
+    for (position, &hasher) in latest_hashers.iter().enumerate() {
+        let col_name = format!("key_{position}");
+        let used = columns.uses(&col_name);
+        if used && window.iter().any(|d| d.hashers().get(position) != Some(&hasher)) {
+            return Ok(Err(WindowFailure::Hasher { column: col_name, position }));
+        }
+        let participants: &[&Arc<StorageDeclaration>] =
+            if used { window } else { core::slice::from_ref(latest) };
+        let any_opaque = participants
+            .iter()
+            .any(|d| d.hashers().get(position).is_some_and(|candidate| !candidate.ends_with_key()));
+        if any_opaque {
+            let length = i32::try_from(hasher.len_excluding_key())
+                .expect("a hasher's digest length fits in i32");
+            let field = Field::new(&col_name, DataType::FixedSizeBinary(length), false)
+                .with_metadata(HashMap::from([(String::from("hasher"), format!("{hasher:?}"))]));
+            output.push(Arc::new(field));
+            continue;
+        }
+        let paths = if used { columns.paths(&col_name) } else { Vec::new() };
+        let mut types = Vec::with_capacity(participants.len());
+        for declared in participants {
+            let Some(key_tree) = declared.storage().keys.get(position) else {
+                return Ok(Err(WindowFailure::KeyArity(col_name)));
+            };
+            let binding = declared.binding(key_tree)?;
+            types.push(
+                Declaration::bound(&col_name, binding, charge)
+                    .map_err(external("storage declaration"))?,
+            );
+        }
+        let domain = match Domain::new_projected_charged(&types, &paths, charge) {
+            Ok(domain) => domain,
+            Err(error) if error.is_incompatible() => {
+                return Ok(Err(WindowFailure::Types { column: col_name, types, used: paths }));
+            }
+            Err(error) => return Err(external("storage alignment")(error)),
+        };
+        let mut field = domain.field().as_ref().clone();
+        retain_shared_account(&mut field, participants, |d| d.storage().keys.get(position));
+        output.push(Arc::new(field));
+        let _ = domains.insert(col_name, domain);
     }
 
-    /// What every declaration states under `key` of the column `path`, none where they differ.
-    fn annotation(&self, path: &str, key: &str) -> Option<String> {
-        let metadata = self.metadata(path);
-        let stated = metadata.schemas.first()?.field_with_name(path).ok()?.metadata().get(key)?;
-        if metadata.shared(path, key, stated) { Some(stated.clone()) } else { None }
-    }
+    output.push(Arc::new(Field::new("block", DataType::UInt32, false)));
+    output.push(Arc::new(Field::new("hashed", DataType::Boolean, true)));
 
-    fn metadata(&self, path: &str) -> &FieldMetadata {
-        match &self.value_metadata {
-            Some(metadata) if path == "value" => metadata,
-            Some(_) | None => &self.key_metadata,
+    let value_used = columns.uses("value");
+    let value_paths = if value_used { columns.paths("value") } else { Vec::new() };
+    let participants: &[&Arc<StorageDeclaration>] =
+        if value_used { window } else { core::slice::from_ref(latest) };
+    let mut value_types = Vec::with_capacity(participants.len());
+    for declared in participants {
+        let binding = declared.binding(&declared.storage().value)?;
+        value_types.push(
+            Declaration::bound("value", binding, charge)
+                .map_err(external("storage declaration"))?,
+        );
+    }
+    let value_domain = match Domain::new_projected_charged(&value_types, &value_paths, charge) {
+        Ok(domain) => domain,
+        Err(error) if error.is_incompatible() => {
+            return Ok(Err(WindowFailure::Types {
+                column: String::from("value"),
+                types: value_types,
+                used: value_paths,
+            }));
+        }
+        Err(error) => return Err(external("storage alignment")(error)),
+    };
+    let mut value_field = value_domain.field().as_ref().clone().with_nullable(true);
+    retain_shared_account(&mut value_field, participants, |d| Some(&d.storage().value));
+    attach_storage_annotations(&mut value_field, participants, check_blocks);
+    output.push(Arc::new(value_field));
+    let _ = domains.insert(String::from("value"), value_domain);
+
+    Ok(Ok(Window { fields: Arc::new(Schema::new(output)), domains }))
+}
+
+fn retain_shared_account(
+    field: &mut Field,
+    participants: &[&Arc<StorageDeclaration>],
+    tree_of: impl Fn(&StorageDeclaration) -> Option<&Tree>,
+) {
+    if field.metadata().contains_key(ACCOUNT)
+        && !participants.iter().all(|d| tree_of(d).is_some_and(is_account_tree))
+    {
+        let _ = field.metadata_mut().remove(ACCOUNT);
+    }
+}
+
+fn is_account_tree(tree: &Tree) -> bool {
+    match tree {
+        Tree::Account => true,
+        Tree::Named { inner, .. } | Tree::Wrapper { inner, .. } | Tree::Compact(inner) => {
+            is_account_tree(inner)
+        }
+        _ => false,
+    }
+}
+
+fn attach_storage_annotations(
+    field: &mut Field,
+    participants: &[&Arc<StorageDeclaration>],
+    check_blocks: Option<&RangeInclusive<u32>>,
+) {
+    let active = match check_blocks {
+        Some(range) if !range.is_empty() => {
+            let start =
+                participants.partition_point(|d| d.first <= *range.start()).saturating_sub(1);
+            let end = participants.partition_point(|d| d.first <= *range.end());
+            let Some(slice) = participants.get(start..end) else { return };
+            slice
+        }
+        _ => {
+            let Some(last) = participants.last() else { return };
+            core::slice::from_ref(last)
+        }
+    };
+    let Some(first) = active.first() else { return };
+    let modifier = &first.storage().modifier;
+    if active.iter().all(|declared| declared.storage().modifier == *modifier) {
+        let label = match modifier {
+            StorageEntryModifier::Optional => "Optional",
+            StorageEntryModifier::Default => "Default",
+        };
+        let _ = field.metadata_mut().insert(String::from("modifier"), String::from(label));
+    }
+    let default = &first.storage().default;
+    if active.iter().all(|declared| declared.storage().default == *default) {
+        let _ = field
+            .metadata_mut()
+            .insert(String::from("default"), format!("0x{}", hex::encode(default)));
+    }
+}
+
+fn format_failure(
+    name: &TableReference,
+    blocks: &RangeInclusive<u32>,
+    window: &[&Arc<StorageDeclaration>],
+    failure: WindowFailure,
+    charge: &mut Charge,
+) -> Result<DataFusionError> {
+    match failure {
+        WindowFailure::KeyArity(column) => {
+            Ok(refuse(name, &column, blocks, window, |d| format!("{:?}", d.hashers())))
+        }
+        WindowFailure::Hasher { column, position } => {
+            Ok(refuse(name, &column, blocks, window, |d| {
+                format!("{:?}", d.hashers().get(position))
+            }))
+        }
+        WindowFailure::Types { column, types, used } => {
+            let Some(Disagreement { before, after, member: path }) =
+                disagreement(&types, &used, charge)?
+            else {
+                return Ok(DataFusionError::Plan(format!(
+                    "the declarations of {name}.{column} do not align"
+                )));
+            };
+            let earlier = window.get(before).expect("the index names a declaration");
+            let later = window.get(after).expect("the index names a declaration");
+            let (before_name, after_name) = Declaration::describe_pair(
+                types.get(before).expect("the index names a declaration"),
+                types.get(after).expect("the index names a declaration"),
+                &path,
+                charge,
+            )
+            .map_err(external("storage alignment"))?;
+            Ok(changed(
+                &format!("{name}.{column}"),
+                &path,
+                Some(blocks),
+                later.first,
+                (earlier.spec, before_name),
+                (later.spec, after_name),
+            ))
         }
     }
 }
 
 /// Refuses a path the statement reads below `column` that names a member no declaration has.
-fn check_members(column: &Column<'_>, field: &arrow::datatypes::Field) -> Result<()> {
-    for path in column.used {
+fn check_members(
+    name: &TableReference,
+    column: &str,
+    used: &[Vec<String>],
+    field: &Field,
+) -> Result<()> {
+    for path in used {
         let mut declared = field.data_type();
-        let mut member = String::from(column.path);
+        let mut member = String::from(column);
         for part in path {
             let DataType::Struct(fields) = declared else { break };
             member.push('.');
             member.push_str(part);
             let Some((_, found)) = fields.find(part) else {
                 return Err(DataFusionError::Plan(format!(
-                    "{} declares no member {member} in any runtime",
-                    column.name
+                    "{name} declares no member {member} in any runtime"
                 )));
             };
             declared = found.data_type();
@@ -282,404 +375,215 @@ fn column_charge(statement: Option<&Statement>) -> Result<Charge> {
     crate::table::charge(Arc::new(allocation))
 }
 
-struct FieldMetadata {
-    shared_registry: bool,
-    schemas: Vec<SchemaRef>,
-}
-
-impl FieldMetadata {
-    fn new(declarations: &[(u32, u32, Arc<Storage>)]) -> Self {
-        let shared_registry = match declarations.first() {
-            Some((_, _, first)) => {
-                let identity = first.types().identity();
-                declarations.iter().all(|(_, _, storage)| storage.types().identity() == identity)
-            }
-            None => true,
-        };
-        Self {
-            shared_registry,
-            schemas: declarations.iter().map(|(_, _, storage)| storage.fields()).collect(),
-        }
-    }
-
-    fn shared(&self, path: &str, key: &str, value: &str) -> bool {
-        if key == "scale_type" && !self.shared_registry {
-            return false;
-        }
-        self.schemas.iter().all(|native| {
-            native.field_with_name(path).is_ok_and(|declared| {
-                declared.metadata().get(key).is_some_and(|found| found == value)
-            })
-        })
-    }
-}
-
-fn check_key_arity(
-    name: &TableReference,
-    blocks: &RangeInclusive<u32>,
-    declarations: &[(u32, u32, Arc<Storage>)],
-    latest: &Storage,
-    columns: &Columns,
-) -> Result<()> {
-    let keys = latest.hashers().len();
-    let Some(longest) = declarations.iter().map(|(_, _, storage)| storage.hashers().len()).max()
-    else {
-        return Ok(());
-    };
-    if declarations.iter().all(|(_, _, storage)| storage.hashers().len() == keys) {
-        return Ok(());
-    }
-    if let Some(column) =
-        (0..longest).map(|index| format!("key_{index}")).find(|column| columns.uses(column))
-    {
-        return Err(refuse(name, &column, blocks, declarations, |storage| {
-            format!("{:?}", storage.hashers())
-        }));
-    }
-    Ok(())
-}
-
-fn column_root(
-    name: &TableReference,
-    blocks: &RangeInclusive<u32>,
-    declarations: &[(u32, u32, Arc<Storage>)],
-    latest: &Storage,
-    column: &str,
-    position: usize,
-) -> Result<Option<usize>> {
-    let keys = latest.hashers().len();
-    match column {
-        "block" | "hashed" => return Ok(None),
-        "value" => return Ok(Some(keys)),
-        _ => {}
-    }
-    let hasher = latest.hashers().get(position);
-    let opaque = declarations.iter().any(|(_, _, storage)| digest_at(storage, position));
-    if opaque
-        && declarations.iter().any(|(_, _, storage)| storage.hashers().get(position) != hasher)
-    {
-        return Err(refuse(name, column, blocks, declarations, |storage| {
-            format!("{:?}", storage.hashers().get(position))
-        }));
-    }
-    Ok(if opaque { None } else { Some(position) })
-}
-
-fn digest_at(storage: &Storage, position: usize) -> bool {
-    storage.hashers().get(position).is_some_and(|hasher| !hasher.ends_with_key())
-}
-
 pub(crate) struct BodyDeclaration {
     pub first: u32,
     pub spec: u32,
-    pub table: Arc<shukuzo_core::extrinsic::table::Table>,
+    pub identity: [u8; IDENTITY_LEN],
+    pub resolved: Arc<Resolved>,
+    pub has_signer: bool,
+}
+
+impl BodyDeclaration {
+    pub(crate) fn envelope(
+        &self,
+    ) -> &shukuzo_core::schema::declaration::Wire<shukuzo_core::extrinsic::Envelope> {
+        let Definition::Extension(envelope) = self.resolved.definition.as_ref() else {
+            unreachable!("body declaration holds an extension envelope")
+        };
+        envelope
+    }
+}
+
+/// The catalogue `extrinsics` fields at `head`, built lazily from `declarations/1` with fallback
+/// to fixed `Binary` only when `head` has no readable `Kind::Extension` declaration.
+pub(crate) fn body_fields(view: &ReadView, head: u32, charge: &mut Charge) -> Result<SchemaRef> {
+    let fallback =
+        || shukuzo_store::schema::extrinsics(&Field::new("value", DataType::Binary, true));
+    let (state, _) = shukuzo_store::code::state(head.max(1));
+    let mut rows = view
+        .declarations(Kind::Extension, "", "", state, charge)
+        .map_err(external("tables"))?;
+    let Some((_, Held::Typed { declared: Some((resolved, code)), retained: _ })) = rows.pop()
+    else {
+        return Ok(fallback());
+    };
+    let (identity, spec) = view.store().declaring(&code).map_err(external("tables"))?;
+    let has_signer = view
+        .runtime_runs(&(head..=head), charge)
+        .map_err(external("tables"))?
+        .pop()
+        .is_some_and(|run| run.resolution.is_ok_and(|outcomes| outcomes.signer().is_some()));
+    let declaration =
+        BodyDeclaration { first: head, spec, identity, resolved: Arc::new(resolved), has_signer };
+    let aligned = bodies(None, &(head..=head), &[declaration], &Columns::default())?;
+    Ok(aligned.fields())
 }
 
 pub(crate) fn bodies(
-    statement: &Statement,
+    statement: Option<&Statement>,
     blocks: &RangeInclusive<u32>,
     declarations: &[BodyDeclaration],
     columns: &Columns,
 ) -> Result<Aligned> {
-    let Some(last) = declarations.last() else {
+    if declarations.is_empty() {
         return Err(DataFusionError::Plan(String::from(
             "no extrinsic declaration for these blocks",
         )));
+    }
+    let mut charge = match statement {
+        Some(statement) => {
+            let memory =
+                datafusion::execution::memory_pool::MemoryConsumer::new("aligned extrinsic fields")
+                    .register(&statement.pool);
+            crate::table::charge(Arc::new(memory))?
+        }
+        None => Charge::default(),
     };
-    let DataType::Struct(components) = last.table.field().data_type() else {
-        unreachable!("extrinsics have an envelope struct")
-    };
-    let memory =
-        datafusion::execution::memory_pool::MemoryConsumer::new("aligned extrinsic fields")
-            .register(&statement.pool);
-    let mut charge = crate::table::charge(Arc::new(memory))?;
-    let mut output = Vec::new();
+    let mut output: Vec<FieldRef> = Vec::with_capacity(6);
     let mut domains = BTreeMap::new();
-    let mut extensions = BTreeMap::new();
-    for component in components {
-        if !columns.uses(component.name()) {
-            // reason: a component the statement cannot read has no type its runtimes share.
-            output.push(arrow::datatypes::Field::new(component.name(), DataType::Null, true));
+
+    output.push(Arc::new(Field::new("preamble", DataType::UInt8, true)));
+
+    for (index, name) in [(0, "address"), (1, "signature")] {
+        if !columns.uses(name) {
+            output.push(Arc::new(Field::new(name, DataType::Null, true)));
             continue;
         }
-        let mut field = component.as_ref().clone();
-        if component.name() == "extensions" {
-            let paths = columns.paths("extensions");
-            let aligned = extension_domains(statement, blocks, declarations, &paths, &mut charge)?;
-            field = field.with_data_type(extension_shape(declarations, &aligned));
-            extensions = aligned;
-        } else if let Some(root) = last
-            .table
-            .types()
-            .columns()
-            .iter()
-            .position(|(_, candidate)| candidate.name() == component.name())
-        {
-            let mut types = BodyTypes::default();
-            for declaration in declarations {
-                types.push(declaration, root, &mut charge)?;
-            }
-            let paths = columns.paths(component.name());
-            let domain = types.align(component.name(), blocks, &paths, &mut charge)?;
-            let (aligned, owner) = domain.field_with_owner();
-            statement.retain_field(owner);
-            field = field.with_data_type(aligned.data_type().clone());
-            let _ = domains.insert(component.name().clone(), domain);
+        let mut types = BodyTypes::default();
+        for declaration in declarations {
+            types.push(
+                declaration,
+                name,
+                &declaration.envelope().root.components[index],
+                &mut charge,
+            )?;
         }
-        output.push(field);
+        let paths = columns.paths(name);
+        let domain = types.align(name, blocks, &paths, &mut charge)?;
+        let (aligned, owner) = domain.field_with_owner();
+        if let Some(statement) = statement {
+            statement.retain_field(owner);
+        }
+        output.push(Arc::new(aligned.as_ref().clone().with_nullable(true)));
+        let _ = domains.insert(String::from(name), domain);
     }
-    let field =
-        last.table.field().as_ref().clone().with_data_type(DataType::Struct(Fields::from(output)));
+
+    if !columns.uses("call") {
+        output.push(Arc::new(Field::new("call", DataType::Null, true)));
+    } else {
+        let mut call_charge = charge.split(0);
+        call_charge.grow(4 * size_of::<FieldRef>() + 64).map_err(external("extrinsics"))?;
+        if let Some(statement) = statement {
+            statement.retain_field(Arc::new(call_charge));
+        }
+        let call_members = vec![
+            Arc::new(Field::new("pallet", DataType::Utf8View, true)),
+            Arc::new(Field::new("name", DataType::Utf8View, true)),
+            Arc::new(Field::new("encoded", DataType::BinaryView, true)),
+            Arc::new(Field::new(
+                "metadata_identity",
+                DataType::FixedSizeBinary(i32::try_from(IDENTITY_LEN).expect("32 fits i32")),
+                true,
+            )),
+        ];
+        output.push(Arc::new(Field::new(
+            "call",
+            DataType::Struct(Fields::from(call_members)),
+            true,
+        )));
+    }
+
+    if !columns.uses("extensions") {
+        output.push(Arc::new(Field::new("extensions", DataType::Null, true)));
+    } else {
+        let paths = columns.paths("extensions");
+        let ext_field = align_extensions(statement, blocks, declarations, &paths, &mut charge)?;
+        output.push(ext_field);
+    }
+
+    if declarations.iter().any(|d| d.has_signer) {
+        if !columns.uses("signed_account") {
+            output.push(Arc::new(Field::new("signed_account", DataType::Null, true)));
+        } else {
+            let mut signer_field = Field::new(
+                "signed_account",
+                DataType::FixedSizeBinary(i32::try_from(IDENTITY_LEN).expect("32 fits i32")),
+                true,
+            );
+            let _ =
+                signer_field.metadata_mut().insert(String::from(ACCOUNT), String::from("true"));
+            output.push(Arc::new(signer_field));
+        }
+    }
+
+    let value_field = Field::new("value", DataType::Struct(Fields::from(output)), true);
     Ok(Aligned {
-        fields: shukuzo_store::schema::extrinsics(&field),
+        fields: shukuzo_store::schema::extrinsics(&value_field),
         domains,
-        body: true,
-        extensions,
+        compatible_from: 0,
+        incompatibility: None,
     })
 }
 
-fn extension_domains(
-    statement: &Statement,
+fn align_extensions(
+    statement: Option<&Statement>,
     blocks: &RangeInclusive<u32>,
     declarations: &[BodyDeclaration],
     paths: &[Vec<String>],
     charge: &mut Charge,
-) -> Result<ExtensionDomains> {
-    let mut members = BTreeMap::<(&str, &str), BodyTypes>::new();
+) -> Result<FieldRef> {
+    let mut by_version: BTreeMap<u8, Vec<(&BodyDeclaration, Tree)>> = BTreeMap::new();
     for declaration in declarations {
-        for (position, (_, field)) in declaration.table.types().columns().iter().enumerate() {
-            let Some((version, name)) = field.name().split_once("::") else { continue };
-            if paths.is_empty()
-                || paths.iter().any(|path| extension_path(path, version, name).is_some())
-            {
-                members.entry((version, name)).or_insert(BodyTypes::default()).push(
-                    declaration,
-                    position,
-                    charge,
-                )?;
-            }
+        for (version, declared) in &declaration.envelope().root.versions {
+            let record = Tree::Record(
+                declared.iter().map(|(name, ty)| (Some(name.clone()), ty.clone())).collect(),
+            );
+            by_version.entry(*version).or_default().push((declaration, record));
         }
     }
-    let mut output = BTreeMap::<String, BTreeMap<String, Domain>>::new();
-    for ((version, name), selected_types) in members {
-        let selected: Vec<_> = paths
-            .iter()
-            .filter_map(|path| extension_path(path, version, name))
-            .map(Vec::from)
-            .collect();
-        let field = format!("extensions.variants.{version}.{name}");
-        let domain = selected_types.align(&field, blocks, &selected, charge)?;
-        statement.retain_field(domain.field_with_owner().1);
-        let _ = output
-            .entry(String::from(version))
-            .or_insert(BTreeMap::new())
-            .insert(String::from(name), domain);
+    if by_version.is_empty() {
+        return Ok(Arc::new(Field::new("extensions", DataType::Null, true)));
     }
-    Ok(output)
+    let mut fields: Vec<FieldRef> = Vec::with_capacity(by_version.len() + 1);
+    fields.push(Arc::new(Field::new("tag", DataType::Utf8View, true)));
+    for (version, entries) in by_version {
+        let label = version.to_string();
+        let selected: Vec<Vec<String>> =
+            paths.iter().filter_map(|path| extension_path(path, &label)).map(Vec::from).collect();
+        let align_this = paths.is_empty() || !selected.is_empty();
+        if !align_this {
+            let (declaration, last_tree) =
+                entries.last().expect("version has at least one declaration");
+            let binding = declaration
+                .resolved
+                .bind(last_tree, &declaration.envelope().definitions)
+                .map_err(external("extrinsics declaration"))?;
+            let decl = Declaration::bound(&label, binding, charge)
+                .map_err(external("extrinsics declaration"))?;
+            let domain = Domain::new_charged(&[decl], charge).map_err(external("extrinsics"))?;
+            fields.push(Arc::new(domain.field().as_ref().clone().with_nullable(true)));
+            continue;
+        }
+        let mut types = BodyTypes::default();
+        for (declaration, tree) in &entries {
+            types.push(declaration, &label, tree, charge)?;
+        }
+        let domain = types.align(&format!("extensions.{label}"), blocks, &selected, charge)?;
+        let (aligned, owner) = domain.field_with_owner();
+        if let Some(statement) = statement {
+            statement.retain_field(owner);
+        }
+        fields.push(Arc::new(aligned.as_ref().clone().with_nullable(true)));
+    }
+    Ok(Arc::new(Field::new("extensions", DataType::Struct(Fields::from(fields)), true)))
 }
 
-fn extension_path<'path>(
-    path: &'path [String],
-    version: &str,
-    name: &str,
-) -> Option<&'path [String]> {
+fn extension_path<'path>(path: &'path [String], version: &str) -> Option<&'path [String]> {
     match path {
         [] => Some(&[]),
-        [root] if root == "variants" => Some(&[]),
-        [root, arm] if root == "variants" && arm == version => Some(&[]),
-        [root, arm, member, rest @ ..]
-            if root == "variants" && arm == version && member == name =>
-        {
-            Some(rest)
-        }
+        [arm, rest @ ..] if arm == version => Some(rest),
         _ => None,
     }
-}
-
-fn extension_shape(declarations: &[BodyDeclaration], domains: &ExtensionDomains) -> DataType {
-    let mut versions: BTreeMap<&str, Vec<FieldRef>> = BTreeMap::new();
-    let mut seen = BTreeSet::new();
-    for declaration in declarations.last().into_iter().chain(declarations) {
-        for (_, field) in declaration.table.types().columns() {
-            let Some((version, name)) = field.name().split_once("::") else { continue };
-            if seen.insert((version, name)) {
-                let datatype = match domains.get(version).and_then(|fields| fields.get(name)) {
-                    Some(domain) => domain.field().data_type().clone(),
-                    None => field.data_type().clone(),
-                };
-                let field = field.as_ref().clone().with_name(name).with_nullable(true);
-                versions
-                    .entry(version)
-                    .or_insert(Vec::new())
-                    .push(Arc::new(field.with_data_type(datatype)));
-            }
-        }
-    }
-    if versions.is_empty() {
-        let latest =
-            declarations.last().and_then(|declaration| body_component(declaration, "extensions"));
-        return match latest {
-            Some(field) => field.data_type().clone(),
-            None => DataType::Null,
-        };
-    }
-    let variants: Fields = versions.into_iter().map(extension_version).collect();
-    DataType::Struct(Fields::from(vec![
-        arrow::datatypes::Field::new("tag", DataType::Utf8, true),
-        arrow::datatypes::Field::new("variants", DataType::Struct(variants), true),
-    ]))
-}
-
-fn extension_version(version: (&str, Vec<FieldRef>)) -> arrow::datatypes::Field {
-    let (version, fields) = version;
-    let mut field =
-        arrow::datatypes::Field::new(version, DataType::Struct(Fields::from(fields)), true);
-    let _ = field.metadata_mut().insert(String::from("scale_variant_index"), String::from(version));
-    field
-}
-
-fn extension_values(
-    native: &ArrayRef,
-    target: &FieldRef,
-    domains: &ExtensionDomains,
-    charge: &mut Charge,
-) -> Result<ArrayRef> {
-    if native.data_type() == target.data_type() {
-        return Ok(Arc::clone(native));
-    }
-    let (Some(input), DataType::Struct(fields)) = (native.as_struct_opt(), target.data_type())
-    else {
-        return nulls(target, native.len(), charge);
-    };
-    aligned_struct(input, fields, charge, |field, charge| {
-        let Some(value) = input.column_by_name(field.name()) else {
-            return nulls(field, input.len(), charge);
-        };
-        if field.name() == "tag" {
-            // The native u8 version needs at most three decimal digits in the view.
-            const TAG_ROW_BYTES: usize = size_of::<u128>() + 3 + 1;
-            charge
-                .grow(512 + 3 * TAG_ROW_BYTES * input.len())
-                .map_err(StoreError::from)
-                .map_err(external("extrinsics alignment"))?;
-            Ok(arrow::compute::cast(value, field.data_type())?)
-        } else {
-            extension_arms(value.as_struct(), field, domains, charge)
-        }
-    })
-}
-
-fn extension_arms(
-    source: &StructArray,
-    variants: &FieldRef,
-    domains: &ExtensionDomains,
-    charge: &mut Charge,
-) -> Result<ArrayRef> {
-    let DataType::Struct(arms) = variants.data_type() else {
-        unreachable!("an extension envelope has named version arms");
-    };
-    aligned_struct(source, arms, charge, |arm, charge| {
-        let Some(native) = source.column_by_name(arm.name()) else {
-            return nulls(arm, source.len(), charge);
-        };
-        extension_arm(native, arm, domains.get(arm.name()), charge)
-    })
-}
-
-fn extension_arm(
-    native: &ArrayRef,
-    arm: &FieldRef,
-    domains: Option<&BTreeMap<String, Domain>>,
-    charge: &mut Charge,
-) -> Result<ArrayRef> {
-    let DataType::Struct(fields) = arm.data_type() else { return Ok(Arc::clone(native)) };
-    aligned_struct(native.as_ref(), fields, charge, |field, charge| {
-        let column = native.as_struct_opt().and_then(|source| source.column_by_name(field.name()));
-        match (column, domains.and_then(|members| members.get(field.name()))) {
-            (Some(column), Some(domain)) => domain
-                .project_as_charged(column, field, charge)
-                .map_err(external("extrinsic extension")),
-            (Some(column), None) if column.data_type() == field.data_type() => {
-                Ok(Arc::clone(column))
-            }
-            _ => nulls(field, native.len(), charge),
-        }
-    })
-}
-
-fn body_value(
-    array: &ArrayRef,
-    field: &FieldRef,
-    domains: &BTreeMap<String, Domain>,
-    extensions: &ExtensionDomains,
-    charge: &mut Charge,
-) -> Result<ArrayRef> {
-    if array.data_type() == field.data_type() {
-        return Ok(Arc::clone(array));
-    }
-    let DataType::Struct(target) = field.data_type() else {
-        unreachable!("an extrinsic is a struct")
-    };
-    let source = array.as_struct();
-    aligned_struct(source, target, charge, |member, charge| {
-        if member.data_type() == &DataType::Null {
-            return nulls(member, source.len(), charge);
-        }
-        match (source.column_by_name(member.name()), domains.get(member.name())) {
-            (Some(value), _) if member.name() == "extensions" => {
-                extension_values(value, member, extensions, charge)
-            }
-            (Some(value), Some(domain)) => domain
-                .project_as_charged(value, member, charge)
-                .map_err(external("extrinsics value")),
-            (Some(value), None) => {
-                if value.data_type() == member.data_type() {
-                    Ok(Arc::clone(value))
-                } else {
-                    let views = shukuzo_store::schema::view_bytes(value.as_ref())
-                        .map_err(external("extrinsics value"))?;
-                    charge
-                        .grow(views + value.get_array_memory_size())
-                        .map_err(StoreError::from)
-                        .map_err(external("extrinsics value"))?;
-                    Ok(arrow::compute::cast(value, member.data_type())?)
-                }
-            }
-            (None, _) => nulls(member, source.len(), charge),
-        }
-    })
-}
-
-fn aligned_struct(
-    source: &dyn arrow::array::Array,
-    fields: &Fields,
-    charge: &mut Charge,
-    mut member: impl FnMut(&FieldRef, &mut Charge) -> Result<ArrayRef>,
-) -> Result<ArrayRef> {
-    charge
-        .grow(
-            size_of::<StructArray>()
-                + 2 * size_of::<usize>()
-                + fields.len() * size_of::<ArrayRef>(),
-        )
-        .map_err(StoreError::from)
-        .map_err(external("extrinsics alignment"))?;
-    let mut columns = Vec::with_capacity(fields.len());
-    for field in fields {
-        columns.push(member(field, charge)?);
-    }
-    Ok(Arc::new(StructArray::try_new_with_length(
-        fields.clone(),
-        columns,
-        source.logical_nulls(),
-        source.len(),
-    )?))
-}
-
-fn nulls(field: &FieldRef, rows: usize, charge: &mut Charge) -> Result<ArrayRef> {
-    shukuzo_core::decode::null_column(field.data_type(), rows, charge)
-        .map_err(StoreError::from)
-        .map_err(external("extrinsics alignment"))
 }
 
 #[derive(Default)]
@@ -689,8 +593,18 @@ struct BodyTypes {
 }
 
 impl BodyTypes {
-    fn push(&mut self, run: &BodyDeclaration, root: usize, charge: &mut Charge) -> Result<()> {
-        let domain = Declaration::new_charged(run.table.types(), root, charge)
+    fn push(
+        &mut self,
+        run: &BodyDeclaration,
+        name: &str,
+        tree: &Tree,
+        charge: &mut Charge,
+    ) -> Result<()> {
+        let binding = run
+            .resolved
+            .bind(tree, &run.envelope().definitions)
+            .map_err(external("extrinsics declaration"))?;
+        let domain = Declaration::bound(name, binding, charge)
             .map_err(external("extrinsics declaration"))?;
         self.types.push(domain);
         self.locations.push((run.first, run.spec));
@@ -729,8 +643,13 @@ impl BodyTypes {
         };
         let (_, old) = self.locations.get(before).expect("the earlier declaration has a location");
         let (at, new) = self.locations.get(after).expect("the later declaration has a location");
-        let earlier = describe(&self.types, before, &member, charge)?;
-        let later = describe(&self.types, after, &member, charge)?;
+        let (earlier, later) = Declaration::describe_pair(
+            self.types.get(before).expect("the index names a declaration"),
+            self.types.get(after).expect("the index names a declaration"),
+            &member,
+            charge,
+        )
+        .map_err(external("extrinsic alignment"))?;
         Ok(changed(
             &format!("extrinsics.{name}"),
             &member,
@@ -740,16 +659,6 @@ impl BodyTypes {
             (*new, later),
         ))
     }
-}
-
-fn body_component<'owner>(
-    declaration: &'owner BodyDeclaration,
-    name: &str,
-) -> Option<&'owner FieldRef> {
-    let DataType::Struct(fields) = declaration.table.field().data_type() else {
-        unreachable!("an extrinsic is a struct")
-    };
-    fields.find(name).map(|(_, field)| field)
 }
 
 pub(crate) struct Disagreement {
@@ -804,28 +713,6 @@ fn member_path(error: AlignmentError, paths: &[Vec<String>]) -> Vec<String> {
     }
 }
 
-fn storage_disagreement(
-    name: &TableReference,
-    root: &str,
-    paths: &[Vec<String>],
-    types: &[Declaration],
-    blocks: &RangeInclusive<u32>,
-    declarations: &[(u32, u32, Arc<Storage>)],
-    charge: &mut Charge,
-) -> Result<DataFusionError> {
-    let Some(Disagreement { before, after, member: path }) = disagreement(types, paths, charge)?
-    else {
-        return Ok(DataFusionError::Plan(format!(
-            "the declarations of {name}.{root} do not align"
-        )));
-    };
-    let (_, old, before) = declarations.get(before).expect("the index names a declaration");
-    let (at, new, after) = declarations.get(after).expect("the index names a declaration");
-    let before = describe_storage(before, root, &path);
-    let after = describe_storage(after, root, &path);
-    Ok(changed(&format!("{name}.{root}"), &path, Some(blocks), *at, (*old, before), (*new, after)))
-}
-
 /// The refusal of `name`, or of its `member`, whose declaration changes at block `at`. `earlier`
 /// and `later` each pair a spec version with the declaration it describes.
 pub(crate) fn changed(
@@ -848,57 +735,29 @@ pub(crate) fn changed(
     ))
 }
 
-/// The declaration at `index` of `types`, as its `member` reads.
-pub(crate) fn describe(
-    types: &[Declaration],
-    index: usize,
-    member: &[String],
-    charge: &mut Charge,
-) -> Result<String> {
-    let declaration = types.get(index).expect("the index names a declaration");
-    let domain = Domain::new_charged(core::slice::from_ref(declaration), charge)
-        .map_err(external("declarations"))?;
-    Ok(describe_field(domain.field(), member))
-}
-
-fn describe_storage(storage: &Storage, name: &str, path: &[String]) -> String {
-    let fields = storage.fields();
-    let Some((_, field)) = fields.fields().find(name) else { return String::from("absent") };
-    describe_field(field, path)
-}
-
-pub(crate) fn describe_field(mut field: &FieldRef, path: &[String]) -> String {
-    for segment in path {
-        let DataType::Struct(children) = field.data_type() else { break };
-        let Some((_, member)) = children.find(segment) else { return String::from("absent") };
-        field = member;
-    }
-    match field.metadata().get("scale_path") {
-        Some(declaration) if !declaration.is_empty() => {
-            format!("{declaration} {}", field.data_type())
-        }
-        _ => format!("{}", field.data_type()),
-    }
-}
-
 fn refuse(
     name: &TableReference,
     path: &str,
     blocks: &RangeInclusive<u32>,
-    declarations: &[(u32, u32, Arc<Storage>)],
-    describe: impl Fn(&Storage) -> String,
+    declarations: &[&Arc<StorageDeclaration>],
+    describe: impl Fn(&StorageDeclaration) -> String,
 ) -> DataFusionError {
     // reason: each run is paired with its next declaration.
-    for ((_, old, before), (block, new, after)) in
-        declarations.iter().zip(declarations.iter().skip(1))
-    {
-        let before = describe(before);
-        let after = describe(after);
-        if before == after {
+    for (before, after) in declarations.iter().zip(declarations.iter().skip(1)) {
+        let before_desc = describe(before);
+        let after_desc = describe(after);
+        if before_desc == after_desc {
             continue;
         }
         let name = format!("{name}.{path}");
-        return changed(&name, &[], Some(blocks), *block, (*old, before), (*new, after));
+        return changed(
+            &name,
+            &[],
+            Some(blocks),
+            after.first,
+            (before.spec, before_desc),
+            (after.spec, after_desc),
+        );
     }
     DataFusionError::Plan(format!("the declarations of {name}.{path} do not align"))
 }

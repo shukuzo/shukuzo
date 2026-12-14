@@ -1,12 +1,7 @@
 //! Execute the selected Finney runtime on a request-local overlay. Pending estimation checks
 //! the initialized state and tests each gas allowance independently at the captured best block.
-use super::pending;
-use super::read::block;
-use super::wire::{BlockNumberOrHash, TransactionRequest};
-use crate::pool::Ready;
-use crate::rpc::concurrency::{Connection, Permits};
-use crate::rpc::{RpcError, RuntimeCalls, parameters};
-use crate::service::TransactionPool;
+use std::sync::Arc;
+
 use evm_core::{ExitError, ExitReason};
 use jsonrpsee::core::RegisterMethodError;
 use jsonrpsee::types::ErrorObjectOwned;
@@ -14,17 +9,23 @@ use jsonrpsee::{Extensions, RpcModule};
 use parity_scale_codec::{Decode as _, Encode as _};
 use serde::Deserialize;
 use serde_json::value::RawValue;
-use shukuzo_core::block::ethereum::CURRENT_BLOCK;
 use shukuzo_core::memory::Budget;
 use sp_blockchain::HeaderBackend as _;
 use sp_core::{Bytes, U256};
 use sp_state_machine::{Backend as _, OverlayedChanges};
-use std::sync::Arc;
+
+use crate::pool::Ready;
+use crate::rpc::concurrency::{Connection, Permits};
+use crate::rpc::eth::pending;
+use crate::rpc::eth::read::block;
+use crate::rpc::eth::runtime::{self, Execution};
+use crate::rpc::eth::wire::{BlockNumberOrHash, TransactionRequest};
+use crate::rpc::{RpcError, RuntimeCalls};
+use crate::service::TransactionPool;
 
 mod abi;
 mod overrides;
 
-use super::runtime::{Execution, error};
 use abi::{Fees, Invocation, Mode};
 
 const ACCESS_LIST: u32 = 4;
@@ -61,7 +62,7 @@ impl Simulation {
     pub(crate) fn module(self: &Arc<Self>) -> Result<RpcModule<()>, RegisterMethodError> {
         let mut module = RpcModule::from_arc(Arc::clone(self));
         let _ = module.register_async_method("eth_call", async |params, context, ext| {
-            let named: Call<'_> = parameters(&params, |seq| {
+            let named: Call<'_> = crate::rpc::parameters(&params, |seq| {
                 Ok(Call {
                     request: seq.next().map_err(Box::new)?,
                     number_or_hash: seq.optional_next().map_err(Box::new)?,
@@ -78,7 +79,8 @@ impl Simulation {
                 .with_state(&ext, named.number_or_hash.as_ref(), move |state| {
                     let invocation =
                         Invocation { request: &named.request, version: version(state)?, fees };
-                    let limit = gas_limit(state.storage(&CURRENT_BLOCK)?)?;
+                    let limit =
+                        gas_limit(state.storage(&shukuzo_core::block::ethereum::CURRENT_BLOCK)?)?;
                     let (high, _) = gas_allowances(state, &named.request, &limit)?;
                     if is_pending && invocation.version >= ACCESS_LIST && named.request.to.is_some()
                     {
@@ -92,7 +94,7 @@ impl Simulation {
                 .await
         })?;
         let _ = module.register_async_method("eth_estimateGas", async |params, context, ext| {
-            let named: Estimate = parameters(&params, |seq| {
+            let named: Estimate = crate::rpc::parameters(&params, |seq| {
                 Ok(Estimate {
                     request: seq.next().map_err(Box::new)?,
                     number_or_hash: seq.optional_next().map_err(Box::new)?,
@@ -120,11 +122,14 @@ impl Simulation {
         })
     }
 
-    pub(crate) async fn with_state<T: Send + 'static>(
+    pub(crate) async fn with_state<
+        T: Send + 'static,
+        F: FnOnce(&mut Execution<'_>) -> Result<T, RpcError> + Send + 'static,
+    >(
         self: &Arc<Self>,
         ext: &Extensions,
         selector: Option<&BlockNumberOrHash>,
-        action: impl FnOnce(&mut Execution<'_>) -> Result<T, RpcError> + Send + 'static,
+        action: F,
     ) -> Result<T, RpcError> {
         let permits = self.permits(ext).await?;
         let is_pending = matches!(selector, Some(BlockNumberOrHash::Pending));
@@ -134,13 +139,16 @@ impl Simulation {
             self.calls
                 .client
                 .block_hash_from_id(&block(&self.calls, selector)?)
-                .map_err(error)?
-                .ok_or(super::EthError::MissingHeader)?
+                .map_err(runtime::error)?
+                .ok_or(crate::rpc::eth::EthError::MissingHeader)?
         };
-        let captured = super::read::capture(&self.calls, &hash, "fetch simulation state failed")?;
+        let captured =
+            crate::rpc::eth::read::capture(&self.calls, &hash, "fetch simulation state failed")?;
         let ready = if is_pending {
             let Some(ready) = self.pool.ready_for_block(&hash).await else {
-                return Err(error(format!("pending transaction view unavailable at {hash:#x}")));
+                return Err(runtime::error(format!(
+                    "pending transaction view unavailable at {hash:#x}"
+                )));
             };
             Some((Arc::clone(&self.pool), ready, (self.timestamp)()))
         } else {
@@ -149,7 +157,7 @@ impl Simulation {
         let calls = self.calls.clone();
         tokio::task::spawn_blocking(move || {
             let _permits_guard = permits;
-            let mut state = Execution::new(&calls, captured)?;
+            let mut state = Execution::try_new(&calls, captured)?;
             if let Some((pool, ready, timestamp)) = ready {
                 prepare_pending(&mut state, &calls, &pool, &ready, timestamp)?;
             }
@@ -170,11 +178,11 @@ fn prepare_pending(
     let parent_header = calls
         .client
         .header(state.captured().block)
-        .map_err(|source| super::EthError::Read {
+        .map_err(|source| crate::rpc::eth::EthError::Read {
             message: "Fetch pending parent header failed",
             source: Box::new(source),
         })?
-        .ok_or(super::EthError::MissingHeader)?;
+        .ok_or(crate::rpc::eth::EthError::MissingHeader)?;
     let timing = pending::timing(state, &parent_header, timestamp)?;
     let parent = state.captured().block;
     let revision =
@@ -202,10 +210,10 @@ fn build_pending(
 
 fn version(state: &Execution<'_>) -> Result<u32, RpcError> {
     let Some(version) = state.api(b"EthereumRuntimeRPCApi") else {
-        return Err(error("failed to retrieve Runtime Api version"));
+        return Err(runtime::error("failed to retrieve Runtime Api version"));
     };
     if !(1..=6).contains(&version) {
-        return Err(RpcError::from(super::EthError::UnavailableApi { version }));
+        return Err(RpcError::from(crate::rpc::eth::EthError::UnavailableApi { version }));
     }
     Ok(version)
 }
@@ -214,24 +222,24 @@ fn version(state: &Execution<'_>) -> Result<u32, RpcError> {
 /// answers it.
 fn gas_limit(block: Option<Vec<u8>>) -> Result<U256, RpcError> {
     let Some(block) = block else {
-        return Err(error("block unavailable, cannot query gas limit"));
+        return Err(runtime::error("block unavailable, cannot query gas limit"));
     };
-    Ok(ethereum::Header::decode(&mut block.as_slice()).map_err(error)?.gas_limit)
+    Ok(ethereum::Header::decode(&mut block.as_slice()).map_err(runtime::error)?.gas_limit)
 }
 
+const MULTIPLIER: u64 = 10;
 /// The initial allowance and the block maximum, both bounded by any requested gas.
 fn gas_allowances(
     state: &mut Execution<'_>,
     request: &TransactionRequest,
     limit: &U256,
 ) -> Result<(U256, U256), RpcError> {
-    const MULTIPLIER: u64 = 10;
     let Some(maximum) = limit.checked_mul(U256::from(MULTIPLIER)) else {
-        return Err(error("block gas limit overflows"));
+        return Err(runtime::error("block gas limit overflows"));
     };
     if let Some(gas) = request.gas {
         if gas > maximum {
-            return Err(error(
+            return Err(runtime::error(
                 "provided gas limit is too high (can be up to 10x the block gas limit)",
             ));
         }
@@ -242,10 +250,16 @@ fn gas_allowances(
     Ok((allowance, maximum))
 }
 
+const MAX_REFINEMENTS: usize = 6;
 fn estimate(state: &mut Execution<'_>, request: &TransactionRequest) -> Result<U256, RpcError> {
-    const MAX_REFINEMENTS: usize = 6;
     let version = version(state)?;
-    let limit = gas_limit(state.captured().state.storage(&CURRENT_BLOCK).map_err(error)?)?;
+    let limit = gas_limit(
+        state
+            .captured()
+            .state
+            .storage(&shukuzo_core::block::ethereum::CURRENT_BLOCK)
+            .map_err(runtime::error)?,
+    )?;
     let (mut high, maximum) = gas_allowances(state, request, &limit)?;
     let fees = Fees::new(request)?;
     let cap = fees.cap();
@@ -256,7 +270,7 @@ fn estimate(state: &mut Execution<'_>, request: &TransactionRequest) -> Result<U
             state.execute("EthereumRuntimeRPCApi_account_basic", &sender.encode())?;
         let zero = U256::zero();
         let Some(available) = balance.checked_sub(request.value.unwrap_or(zero)) else {
-            return Err(error("insufficient funds for transfer"));
+            return Err(runtime::error("insufficient funds for transfer"));
         };
         high = high.min(available / cap);
     }
@@ -264,13 +278,13 @@ fn estimate(state: &mut Execution<'_>, request: &TransactionRequest) -> Result<U
     let invocation = Invocation { request, version, fees };
     let first = invocation.probe(state, &high)?;
     if matches!(first.reason, ExitReason::Error(ExitError::OutOfGas)) {
-        return Err(error(format!("gas required exceeds allowance {high}")));
+        return Err(runtime::error(format!("gas required exceeds allowance {high}")));
     }
     if matches!(first.reason, ExitReason::Revert(_)) {
         let supplied_allowance = request.gas.is_some() || request.gas_price.is_some();
         if supplied_allowance && high < maximum {
             let _ = invocation.probe(state, &maximum)?.success()?;
-            return Err(error(format!("gas required exceeds allowance {high}")));
+            return Err(runtime::error(format!("gas required exceeds allowance {high}")));
         }
     }
     let gas = first.gas.min(high);

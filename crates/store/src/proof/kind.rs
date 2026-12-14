@@ -6,13 +6,15 @@
     reason = "the `parity_scale_codec::Encode` derive writes the variant index as a cast and a conversion this code cannot name"
 )]
 
-use crate::file::File;
 use core::ops::RangeInclusive;
+use std::collections::BTreeSet;
+
 use parity_scale_codec::{Decode, Encode};
 use shukuzo_core::merkle::Entry;
 use sp_storage::ChildInfo;
 use sp_trie::StorageProof;
-use std::collections::BTreeSet;
+
+use crate::file::File;
 
 /// The storage a proof covers.
 #[derive(Debug, Clone, Decode, Encode)]

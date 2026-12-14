@@ -64,7 +64,7 @@ impl Observed {
                 "database"
             } else if path.file_name() == Some(crate::store::view::FILE.as_ref()) {
                 "state"
-            } else if path.file_name() == Some("block-times".as_ref()) {
+            } else if path.file_name() == Some(crate::store::block_times::FILE.as_ref()) {
                 "block-times"
             } else {
                 "history"

@@ -1,10 +1,10 @@
-use crate::file::{Kind, Storage};
-use crate::{ErrorKind, Store, StoreError};
 use std::sync::Arc;
 
 use parity_scale_codec::Encode as _;
 use shukuzo_core::memory::Budget;
-use shukuzo_core::scale::decode_all_with;
+
+use crate::file::{Kind, Storage};
+use crate::{ErrorKind, Store, StoreError};
 
 pub(crate) mod kept;
 mod native_batches;
@@ -63,7 +63,7 @@ fn scale_decoding_preserves_refusal_and_codec_causes() {
     let bytes = vec![7_u8; 32].encode();
     let small = Arc::new(Budget::new(1).unwrap());
     let mut charge = small.charge(0).unwrap();
-    let refused = decode_all_with::<Vec<u8>, _, _, _>(
+    let refused = shukuzo_core::scale::decode_all_with::<Vec<u8>, _, _, _>(
         &bytes,
         |bytes| charge.grow(bytes).map_err(StoreError::from),
         crate::error::scale,
@@ -73,7 +73,7 @@ fn scale_decoding_preserves_refusal_and_codec_causes() {
     assert!(matches!(refused, StoreError::InsufficientMemory));
     let budget = Arc::new(Budget::new(1024).unwrap());
     let mut charge = budget.charge(0).unwrap();
-    let decoded: Vec<u8> = decode_all_with(
+    let decoded: Vec<u8> = shukuzo_core::scale::decode_all_with(
         &bytes,
         |bytes| charge.grow(bytes).map_err(StoreError::from),
         crate::error::scale,
@@ -82,7 +82,7 @@ fn scale_decoding_preserves_refusal_and_codec_causes() {
     assert_eq!(decoded, vec![7; 32]);
     let mut trailing = bytes;
     trailing.push(0);
-    let error = decode_all_with::<Vec<u8>, _, _, _>(
+    let error = shukuzo_core::scale::decode_all_with::<Vec<u8>, _, _, _>(
         &trailing,
         |bytes| charge.grow(bytes).map_err(StoreError::from),
         crate::error::scale,

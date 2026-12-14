@@ -32,10 +32,11 @@ impl Heap {
     }
 
     /// Adds source `index`, which has a head.
-    pub(crate) fn push(&mut self, sources: &[impl Head], index: usize) {
+    pub(crate) fn push<Source: Head>(&mut self, sources: &[Source], index: usize) {
         let heap = &mut self.0;
         heap.push(index);
         let mut at = heap.len() - 1;
+        // Bound: each swap climbs one level until the heap is ordered or the root is reached.
         while at > 0 {
             let parent = (at - 1) / 2;
             let [below, above] = heap
@@ -50,7 +51,7 @@ impl Heap {
     }
 
     /// Removes the first source; no other source's head is compared with its own.
-    pub(crate) fn pop(&mut self, sources: &[impl Head]) {
+    pub(crate) fn pop<Source: Head>(&mut self, sources: &[Source]) {
         let last = self.0.pop().expect("a heap pops only while it holds a source");
         if let Some(first) = self.0.first_mut() {
             *first = last;
@@ -63,7 +64,7 @@ impl Heap {
 
     /// Restores the heap after its first source stepped: it sinks to its next head's place, or
     /// leaves the heap if it has none.
-    pub(crate) fn replace(&mut self, sources: &[impl Head]) {
+    pub(crate) fn replace<Source: Head>(&mut self, sources: &[Source]) {
         let first = self.0.first().expect("a heap is restored only while it holds a source");
         match sources.get(*first).and_then(Head::head) {
             Some((key, block)) => sunk(&mut self.0, sources, key, block),
@@ -78,14 +79,20 @@ pub(crate) fn head<S: Head>(sources: &[S], index: usize) -> (&[u8], u32) {
 }
 
 /// Whether source `first`'s head merges before source `second`'s.
-fn before(sources: &[impl Head], first: usize, second: usize) -> bool {
+fn before<Source: Head>(sources: &[Source], first: usize, second: usize) -> bool {
     let (key, block) = head(sources, second);
     precedes(sources, first, key, block, second)
 }
 
 /// Whether source `first`'s head merges before the head `key` at `block` of source `second`, as
 /// [`before`].
-fn precedes(sources: &[impl Head], first: usize, key: &[u8], block: u32, second: usize) -> bool {
+fn precedes<Source: Head>(
+    sources: &[Source],
+    first: usize,
+    key: &[u8],
+    block: u32,
+    second: usize,
+) -> bool {
     let left = head(sources, first);
     // reason: a fenced source opens before any version of its first key is handed, so its own
     // versions of that key merge with theirs; a version's block alone cannot order it first,
@@ -99,15 +106,16 @@ fn precedes(sources: &[impl Head], first: usize, key: &[u8], block: u32, second:
     }
 }
 
-fn fenced(sources: &[impl Head], index: usize) -> bool {
+fn fenced<Source: Head>(sources: &[Source], index: usize) -> bool {
     sources.get(index).is_some_and(Head::fenced)
 }
 
 /// Sinks the heap's first source, whose head is `key` at `block`, below every source that merges
 /// before it.
-fn sunk(heap: &mut [usize], sources: &[impl Head], key: &[u8], block: u32) {
+fn sunk<Source: Head>(heap: &mut [usize], sources: &[Source], key: &[u8], block: u32) {
     let &sinking = heap.first().expect("a heap sinks only while it holds a source");
     let mut at = 0;
+    // Bound: each swap descends to the lesser child, stopping at heap order or a leaf.
     loop {
         let (left, right) = (2 * at + 1, 2 * at + 2);
         let Some(&left_source) = heap.get(left) else { return };

@@ -65,49 +65,47 @@ impl Read<'_> {
 
 /// Rebuilds the root, keeping the requested node and any enabled shared cache entries. Input
 /// rows are consumed as the SDK's visitor advances.
-pub(crate) fn rebuild(
+pub(crate) fn rebuild<Rows: Iterator<Item = Result<StoredRow, StoreError>>>(
     output: &H256,
     depth: usize,
-    rows: impl Iterator<Item = Result<StoredRow, StoreError>>,
+    mut rows: Rows,
     cache: Option<&crate::nodes::SharedCache>,
 ) -> Result<(H256, Option<Vec<u8>>), StoreError> {
-    let mut rows = rows.fuse();
-    let first = rows.next().transpose()?;
-    let second = match first {
-        Some(_) => rows.next(),
-        // reason: the visitor's empty input emits the empty root.
-        None => None,
-    };
     let mut read = Read {
         output: *output,
         cache: cache.filter(|shared| shared.enabled()),
         depth,
         found: None,
     };
-    let input = match (first, second) {
-        (Some(StoredRow { key, value: StorageBytes { hashed, bytes } }), None) => {
-            // reason: one row's trie is one leaf, which the SDK's visitor encodes by itself
-            // (iter_build.rs:307-325); encoding it at its depth needs neither the visitor's
-            // depth stack nor a re-encoding of its partial.
-            if depth > NibbleSlice::new(&key).len() {
-                return Err(StoreError::from(shukuzo_core::merkle::MerkleError::DepthTooLarge));
-            }
-            let partial = NibbleSlice::new_offset(&key, depth);
-            let hash;
-            let value = if hashed {
-                hash = read.keep(bytes);
-                Value::Node(hash.as_bytes())
-            } else {
-                Value::Inline(&bytes)
-            };
-            let encoded = Codec::leaf_node(partial.right_iter(), partial.len(), value);
-            let root = read.keep(encoded);
-            return Ok((root, read.found));
-        }
-        (first, second) => {
-            first.map(Ok).into_iter().chain(second.into_iter().chain(rows)).map(tagged)
-        }
+    let Some(first) = rows.next().transpose()? else {
+        // reason: the visitor's empty input emits the empty root.
+        let root = stored::visit(
+            core::iter::empty::<Result<(&[u8], &[u8]), StoreError>>(),
+            |_, visited, position| read.node(visited, position),
+        )?;
+        return Ok((root, read.found));
     };
+    let Some(second) = rows.next() else {
+        // reason: one row's trie is one leaf, which the SDK's visitor encodes by itself
+        // (iter_build.rs:307-325); encoding it at its depth needs neither the visitor's
+        // depth stack nor a re-encoding of its partial.
+        let StoredRow { key, value: StorageBytes { hashed, bytes } } = first;
+        if depth > NibbleSlice::new(&key).len() {
+            return Err(StoreError::from(shukuzo_core::merkle::MerkleError::DepthTooLarge));
+        }
+        let partial = NibbleSlice::new_offset(&key, depth);
+        let hash;
+        let value = if hashed {
+            hash = read.keep(bytes);
+            Value::Node(hash.as_bytes())
+        } else {
+            Value::Inline(&bytes)
+        };
+        let encoded = Codec::leaf_node(partial.right_iter(), partial.len(), value);
+        let root = read.keep(encoded);
+        return Ok((root, read.found));
+    };
+    let input = [Ok(first), second].into_iter().chain(rows).map(tagged);
     let root = stored::visit(input, |_, visited, position| read.node(visited, position))?;
     Ok((root, read.found))
 }

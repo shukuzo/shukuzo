@@ -470,7 +470,7 @@ fn range_enum_admits_more_names_than_a_wire_tag_and_preserves_key_equality() {
 }
 
 #[test]
-fn range_registry_local_metadata_requires_a_common_identity() {
+fn range_fields_have_no_registry_numbers_or_paths() {
     let first = shape::<First>(1, false);
     let mut registry = Registry::new();
     let id = registry.register_type(&scale_info::meta_type::<First>()).id;
@@ -488,18 +488,21 @@ fn range_registry_local_metadata_requires_a_common_identity() {
         Domain::try_new(&[declare::<First>(1, false), declare::<First>(1, false)]).unwrap(),
         Domain::try_new(&declarations).unwrap(),
     ];
-    for (index, domain) in domains.iter().enumerate() {
+    for domain in &domains {
         let root = domain.field();
         let DataType::Struct(fields) = root.data_type() else { panic!("record shape") };
-        assert_eq!(root.metadata().contains_key("scale_type"), index < 2);
-        assert_eq!(fields[0].metadata().contains_key("scale_type"), index < 2);
-        assert!(fields[0].metadata().contains_key("scale_path"));
+        assert_eq!(fields[0].name(), "amount");
+        assert_eq!(fields[0].data_type(), &DataType::UInt16);
+        for field in [root, &fields[0]] {
+            assert!(!field.metadata().contains_key("scale_type"));
+            assert!(!field.metadata().contains_key("scale_path"));
+        }
         assert!(domain.same_encoding(&domains[0]));
     }
 }
 
 #[test]
-fn range_wide_values_drop_registry_local_metadata_without_copying_values() {
+fn range_wide_values_share_their_bytes_without_registry_numbers() {
     let declarations = [declare::<sp_core::U256>(1, false), declare::<sp_core::U256>(2, true)];
     let mut charge = Charge::default();
     let aligned = Domain::new_projected_charged(&declarations, &[], &mut charge).unwrap();
@@ -509,7 +512,7 @@ fn range_wide_values_drop_registry_local_metadata_without_copying_values() {
     assert_eq!(rest, Vec::<u8>::new());
     let native = decoder.finish(&mut charge).unwrap();
 
-    assert!(declarations[0].root.field.metadata().contains_key("scale_type"));
+    assert!(!declarations[0].root.field.metadata().contains_key("scale_type"));
     assert!(!aligned.field().metadata().contains_key("scale_type"));
     assert_eq!(aligned.field().data_type(), &DataType::FixedSizeBinary(32));
 
@@ -519,4 +522,112 @@ fn range_wide_values_drop_registry_local_metadata_without_copying_values() {
     let mut expected = wire;
     expected.reverse();
     assert_eq!(value.value(0), expected);
+}
+
+#[test]
+fn missing_option_member_encodes_from_bound_domain_literal() {
+    let s1 = crate::schema::declaration::Wire {
+        root: crate::schema::declaration::Tree::Record(vec![(
+            Some(String::from("b")),
+            crate::schema::declaration::Tree::Primitive(scale_info::TypeDefPrimitive::U32),
+        )]),
+        definitions: Vec::new(),
+    };
+    let s2 = crate::schema::declaration::Wire {
+        root: crate::schema::declaration::Tree::Record(vec![
+            (
+                Some(String::from("a")),
+                crate::schema::declaration::Tree::Option(Box::new(
+                    crate::schema::declaration::Tree::Primitive(scale_info::TypeDefPrimitive::U32),
+                )),
+            ),
+            (
+                Some(String::from("b")),
+                crate::schema::declaration::Tree::Primitive(scale_info::TypeDefPrimitive::U32),
+            ),
+        ]),
+        definitions: Vec::new(),
+    };
+    let mut charge = Charge::default();
+    let d1 = Declaration::bound("value", (&s1).into(), &mut charge).unwrap();
+    let d2 = Declaration::bound("value", (&s2).into(), &mut charge).unwrap();
+    let domain = Domain::new_charged(&[d1, d2], &mut charge).unwrap();
+    let DataType::Struct(fields) = domain.field().data_type() else { panic!("record") };
+    let DataType::Struct(option_fields) = fields[0].data_type() else {
+        panic!("missing option member uses flat option struct")
+    };
+    let tag_col: ArrayRef =
+        Arc::new(arrow::array::StringViewArray::from(vec![Some("Some"), Some("None"), None]));
+    let some_col: ArrayRef = Arc::new(UInt32Array::from(vec![Some(7), None, None]));
+    let option_col: ArrayRef = Arc::new(
+        StructArray::try_new(
+            option_fields.clone(),
+            vec![tag_col, some_col],
+            Some(arrow::buffer::NullBuffer::from(vec![true, true, false])),
+        )
+        .unwrap(),
+    );
+    let b_col: ArrayRef = Arc::new(UInt32Array::from(vec![1, 1, 1]));
+    let literal = StructArray::try_new(fields.clone(), vec![option_col, b_col], None).unwrap();
+    assert_eq!(
+        domain.literal(&literal, 0, &mut charge).unwrap(),
+        Some(vec![1, 1, 7, 0, 0, 0, 1, 0, 0, 0])
+    );
+    assert_eq!(domain.literal(&literal, 1, &mut charge).unwrap(), Some(vec![1, 0, 1, 0, 0, 0]));
+    assert_eq!(domain.literal(&literal, 2, &mut charge).unwrap(), Some(vec![0, 1, 0, 0, 0]));
+}
+
+#[test]
+fn describe_pair_does_not_print_null_for_an_overflowed_bound_node() {
+    use super::{BoundLeaf, Kind, Leaf, Node};
+    use crate::scale::MAX_DEPTH;
+    use crate::schema::Place;
+    use arrow::datatypes::Field;
+
+    let mut deep = Node {
+        field: Arc::new(Field::new("value", DataType::Null, false)),
+        owned_field: false,
+        flat: true,
+        wrappers: Vec::new(),
+        kind: Kind::Leaf(Leaf::Bound(BoundLeaf::Primitive(scale_info::TypeDefPrimitive::U32))),
+        compact: false,
+        place: Place::Root,
+        identity: None,
+    };
+    for _ in 0..=MAX_DEPTH + 16 {
+        deep = Node {
+            field: Arc::new(Field::new("value", DataType::Null, false)),
+            owned_field: false,
+            flat: true,
+            wrappers: Vec::new(),
+            kind: Kind::List { item: Box::new(deep), length: None },
+            compact: false,
+            place: Place::Root,
+            identity: None,
+        };
+    }
+    let wire = crate::schema::declaration::Wire {
+        root: crate::schema::declaration::Tree::Primitive(scale_info::TypeDefPrimitive::U32),
+        definitions: Vec::new(),
+    };
+    let mut charge = Charge::default();
+    let plain = Declaration::bound("value", (&wire).into(), &mut charge).unwrap();
+    let mut overflowed = Declaration::bound("value", (&wire).into(), &mut charge).unwrap();
+    overflowed.root = deep;
+    let error = Declaration::describe_pair(&overflowed, &plain, &[], &mut charge).unwrap_err();
+    assert!(matches!(error, AlignmentError::Nesting), "{error:?}");
+    let tiny = Arc::new(Budget::new(1).unwrap());
+    let mut tight = tiny.charge(0).unwrap();
+    let list_wire = crate::schema::declaration::Wire {
+        root: crate::schema::declaration::Tree::List {
+            length: None,
+            element: Box::new(crate::schema::declaration::Tree::Primitive(
+                scale_info::TypeDefPrimitive::U32,
+            )),
+        },
+        definitions: Vec::new(),
+    };
+    let listed = Declaration::bound("value", (&list_wire).into(), &mut charge).unwrap();
+    let mem_error = Declaration::describe_pair(&listed, &plain, &[], &mut tight).unwrap_err();
+    assert!(matches!(mem_error, AlignmentError::Memory(_)), "{mem_error:?}");
 }

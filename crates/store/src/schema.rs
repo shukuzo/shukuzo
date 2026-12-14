@@ -593,11 +593,6 @@ impl Storage {
         &self.types
     }
 
-    /// The declaration the schema was built from, as frame-decode reads keys with it.
-    pub(crate) fn info(&self) -> &StorageInfo<'static, u32> {
-        &self.info
-    }
-
     /// The programs of the key parts, in key order.
     pub fn keys(&self) -> &[Program] {
         self.programs

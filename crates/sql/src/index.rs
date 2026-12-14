@@ -1,7 +1,7 @@
 use crate::error::external;
 use crate::lookup::{self, Prepared};
 use crate::status;
-use crate::tables::{IDENTITY_LEN, Statement};
+use crate::tables::Statement;
 use arrow::array::{
     ArrayBuilder as _, BinaryViewBuilder, BooleanBuilder, RecordBatch, StringViewBuilder,
     UInt32Builder,
@@ -18,10 +18,8 @@ use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::streaming::PartitionStream;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
-use shukuzo_store::import::{LookupMetadata, Occurrence};
-use shukuzo_store::runtime::Facts;
-use shukuzo_store::schema::Pallet;
-use shukuzo_store::{Store, StoreError};
+use shukuzo_store::StoreError;
+use shukuzo_store::import::Occurrence;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
@@ -44,12 +42,7 @@ pub(crate) fn table(
     } else {
         let prepared =
             Prepared::new(statement, entry.clone(), Occurrence::Keys, value, blocks.clone())?;
-        Relation {
-            schema: Arc::clone(&schema),
-            prepared: Arc::new(prepared),
-            store: Arc::clone(&statement.tables.store),
-            names: Arc::new(Names::new(statement, &blocks)?),
-        }
+        Relation { schema: Arc::clone(&schema), prepared: Arc::new(prepared) }
     };
     let table = StreamingTable::try_new(schema, vec![Arc::new(operator)])?;
     let plan =
@@ -60,8 +53,6 @@ pub(crate) fn table(
 struct Relation {
     schema: SchemaRef,
     prepared: Arc<Prepared>,
-    store: Arc<Store>,
-    names: Arc<Names>,
 }
 
 impl fmt::Debug for Relation {
@@ -78,12 +69,9 @@ impl PartitionStream for Relation {
     fn execute(&self, ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
         let schema = Arc::clone(&self.schema);
         let prepared = Arc::clone(&self.prepared);
-        let store = Arc::clone(&self.store);
-        let names = Arc::clone(&self.names);
         let batch_rows = ctx.session_config().batch_size().max(1);
         lookup::stream("indexed storage keys", Arc::clone(&schema), &ctx, move |active, emit| {
             let mut rows = Rows::default();
-            let mut retained = None;
             let complete = prepared.visit(active, |row, prefix, admit| {
                 let (source, suffix) = lookup::source(&row, prefix)?;
                 let Entry::Main(key) = &source else {
@@ -93,18 +81,9 @@ impl PartitionStream for Relation {
                     .map_err(external("index posting"))?
                     .is_some();
                 let state = row.block.saturating_sub(u32::from(!present));
-                let Some(identity) = names.at(state) else {
-                    return Err(external("index key name")(StoreError::MissingMetadata {
-                        block: row.block,
-                    }));
-                };
-                if retained.as_ref().is_none_or(|(held, _)| *held != identity) {
-                    let facts =
-                        store.recorded_facts(&identity).map_err(external("index key name"))?;
-                    retained = Some((identity, Sorted::try_new(facts, admit.split(0))?));
-                }
-                let (_, sorted) = retained.as_ref().expect("the candidate has a declaration");
-                let Some((pallet, name)) = sorted.name(&source) else {
+                let Some((pallet, name)) =
+                    prepared.source_name(state, key.bytes()).map_err(external("index key name"))?
+                else {
                     return Err(DataFusionError::Execution(format!(
                         "index source {source:?} has no storage name at block {}",
                         row.block
@@ -134,70 +113,6 @@ impl PartitionStream for Relation {
             }
             Ok(())
         })
-    }
-}
-
-/// One runtime's storage entries as pallet and entry ordinals, sorted by the entry they name.
-struct Sorted {
-    facts: Arc<Facts>,
-    order: Vec<(usize, usize)>,
-    _charge: Charge,
-}
-
-impl Sorted {
-    fn try_new(facts: Arc<Facts>, mut charge: Charge) -> Result<Self> {
-        let pallets = facts.pallets();
-        let count = pallets.iter().map(|pallet| pallet.entries().count()).sum();
-        let mut order = Vec::new();
-        charge.reserve(&mut order, count).map_err(lookup::memory)?;
-        order.extend(pallets.iter().enumerate().flat_map(|(at, pallet)| {
-            pallet.entries().enumerate().map(move |(entry, _)| (at, entry))
-        }));
-        order.sort_unstable_by(|&left, &right| {
-            declared(pallets, left).2.cmp(declared(pallets, right).2)
-        });
-        Ok(Self { facts, order, _charge: charge })
-    }
-
-    /// The pallet and entry names of `source`, if this runtime declares it.
-    fn name(&self, source: &Entry) -> Option<(&str, &str)> {
-        let pallets = self.facts.pallets();
-        let found =
-            self.order.binary_search_by(|&ordinal| declared(pallets, ordinal).2.cmp(source));
-        let Ok(at) = found else { return None };
-        let ordinal = self.order.get(at).copied().expect("a found position lies in the order");
-        let (pallet, name, _) = declared(pallets, ordinal);
-        Some((pallet, name))
-    }
-}
-
-/// The pallet name, entry name and entry at ordinals [`Sorted`] took from `pallets`.
-fn declared(pallets: &[Arc<Pallet>], ordinal: (usize, usize)) -> (&str, &str, &Entry) {
-    let (at, index) = ordinal;
-    let pallet = pallets.get(at).expect("an ordinal comes from these pallets");
-    let (name, entry) = pallet.entry(index).expect("an ordinal comes from these pallets");
-    (pallet.name(), name, entry)
-}
-
-struct Names {
-    runs: Vec<LookupMetadata>,
-    _charge: Charge,
-}
-
-impl Names {
-    fn new(statement: &Statement, blocks: &RangeInclusive<u32>) -> Result<Self> {
-        let history = statement.captured();
-        let from = blocks.start().saturating_sub(1);
-        let (runs, charge) = history
-            .lookup_metadata(&statement.tables.store, from..=*blocks.end())
-            .map_err(external("index key names"))?;
-        Ok(Self { runs, _charge: charge })
-    }
-
-    fn at(&self, block: u32) -> Option<[u8; IDENTITY_LEN]> {
-        let at = self.runs.partition_point(|run| *run.blocks.end() < block);
-        let run = self.runs.get(at).filter(|run| run.blocks.contains(&block))?;
-        run.identity
     }
 }
 

@@ -1,13 +1,15 @@
 //! One request for the running node's published status.
 
-use crate::informant::rpc::Response;
-use bytes::Bytes;
 use core::{error, fmt};
+
+use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use jsonrpsee::core::ClientError;
 use jsonrpsee::types::{Id, ResponsePayload};
+
+use crate::informant::rpc::Response;
 
 /// The largest JSON-RPC status response body the CLI client accepts.
 pub(crate) const REPLY_BYTES: usize = 64 * 1024;

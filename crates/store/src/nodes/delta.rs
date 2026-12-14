@@ -1,6 +1,5 @@
 use hash_db::{AsHashDB, HashDB, Prefix};
 use parking_lot::Mutex;
-use shukuzo_core::merkle::EMPTY_TRIE_ROOT;
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_trie::NodeCodec;
@@ -39,25 +38,13 @@ impl<
 where
     K::Key: Send + Sync,
 {
-    fn new(read: F, hasher: S) -> Self {
-        Self {
-            read,
-            working: Mutex::new(Working { refused: None, unwound: false }),
-            nodes: sp_trie::GenericMemoryDB::with_hasher(hasher),
-        }
-    }
-
-    pub(crate) fn into_table(self) -> sp_trie::GenericMemoryDB<BlakeTwo256, K, S> {
-        self.nodes
-    }
-
     pub(crate) fn apply_child<L: sp_trie::TrieConfiguration<Hash = BlakeTwo256, Codec = Codec>>(
         &mut self,
         child: &[u8],
         root: &H256,
         changes: &[(&[u8], Option<&[u8]>)],
     ) -> Result<H256, StoreError> {
-        self.apply::<L>(child, root, changes, |_| {})
+        self.apply::<L, _>(child, root, changes, |_| {})
     }
 
     /// Old values come from the same SDK insert/remove that writes the native transaction.
@@ -70,7 +57,7 @@ where
         changes: &[(&[u8], Option<&[u8]>)],
     ) -> Result<(H256, Values), StoreError> {
         let mut old = Vec::with_capacity(changes.len());
-        let root = self.apply::<L>(namespace, root, changes, |value| old.push(value))?;
+        let root = self.apply::<L, _>(namespace, root, changes, |value| old.push(value))?;
         Ok((root, old))
     }
 
@@ -91,13 +78,25 @@ where
         }
     }
 
+    pub(crate) fn into_table(self) -> sp_trie::GenericMemoryDB<BlakeTwo256, K, S> {
+        self.nodes
+    }
+
+    fn new(read: F, hasher: S) -> Self {
+        Self {
+            read,
+            working: Mutex::new(Working { refused: None, unwound: false }),
+            nodes: sp_trie::GenericMemoryDB::with_hasher(hasher),
+        }
+    }
+
     /// Runs the store's code that the trie calls back. A panic that begins in it is the store's,
     /// so `apply` resumes it.
     #[expect(
         clippy::disallowed_methods,
         reason = "the panic passes through to the trie's caller after it is marked as the store's"
     )]
-    fn own<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
+    fn own<R, B: FnOnce(&mut Self) -> R>(&mut self, body: B) -> R {
         match std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| body(self))) {
             Ok(value) => value,
             Err(payload) => {
@@ -112,7 +111,7 @@ where
         clippy::disallowed_methods,
         reason = "the panic passes through to the trie's caller after it is marked as the store's"
     )]
-    fn own_shared<R>(&self, body: impl FnOnce() -> R) -> R {
+    fn own_shared<R, B: FnOnce() -> R>(&self, body: B) -> R {
         match std::panic::catch_unwind(core::panic::AssertUnwindSafe(body)) {
             Ok(value) => value,
             Err(payload) => {
@@ -127,12 +126,15 @@ where
         clippy::disallowed_methods,
         reason = "the trie panic refuses its update and the store's own panics resume"
     )]
-    fn apply<L: sp_trie::TrieConfiguration<Hash = BlakeTwo256, Codec = Codec>>(
+    fn apply<
+        L: sp_trie::TrieConfiguration<Hash = BlakeTwo256, Codec = Codec>,
+        G: FnMut(Option<trie_db::triedbmut::Value<sp_trie::LayoutV1<BlakeTwo256>>>),
+    >(
         &mut self,
         namespace: &[u8],
         root: &H256,
         changes: &[(&[u8], Option<&[u8]>)],
-        receive: impl FnMut(Option<trie_db::triedbmut::Value<sp_trie::LayoutV1<BlakeTwo256>>>),
+        receive: G,
     ) -> Result<H256, StoreError> {
         // reason: trie-db 0.30 panics on an absent key removed at the slot of a branch with a
         // non-empty partial, a value and one child (`fix`, triedbmut.rs:1629). The SDK's trie
@@ -231,7 +233,7 @@ where
     fn insert(&mut self, prefix: Prefix<'_>, value: &[u8]) -> H256 {
         self.own(|this| {
             if value == Codec::empty_node() {
-                return EMPTY_TRIE_ROOT;
+                return shukuzo_core::merkle::EMPTY_TRIE_ROOT;
             }
             let hash = BlakeTwo256::hash(value);
             if this.working.get_mut().refused.is_none() {

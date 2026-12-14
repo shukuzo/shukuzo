@@ -94,8 +94,12 @@ fn store() -> (Scratch, Arc<Store>, Vec<u8>) {
         bytes.extend(Call::Ledger(Ledger::Empty).encode());
         OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&bytes)).unwrap()
     };
-    let (directory, store, _, document) =
-        closed(vec![before, middle, after], [Vec::new(), vec![body(3)], vec![body(5)]], None, &[]);
+    let (directory, store, _, document) = closed(
+        vec![before, middle, after],
+        [Vec::new(), vec![body(3)], vec![body(5)]],
+        Some(42),
+        &[],
+    );
     (directory, store, document)
 }
 
@@ -103,7 +107,8 @@ fn store() -> (Scratch, Arc<Store>, Vec<u8>) {
 async fn arguments_use_indexed_key_domains() {
     let (_directory, store, _document) = store();
     let mut session = tests::session(&store, 64 << 20).await;
-    let address = AccountId32::new([3; 32]).to_ss58check();
+    let account = AccountId32::new([3; 32]);
+    let address = account.to_ss58check_with_version(42_u16.into());
     let sql = "SELECT * FROM index('sp_core::crypto::AccountId32', X'0303030303030303030303030303030303030303030303030303030303030303', 4094, 4095) ORDER BY block, entry, key";
     let found = tests::rows(&mut session, sql).await;
     let text = sql.replace(
@@ -111,6 +116,13 @@ async fn arguments_use_indexed_key_domains() {
         &format!("'{address}'"),
     );
     assert_eq!(tests::rows(&mut session, &text).await, found);
+    let foreign = account.to_ss58check_with_version(105_u16.into());
+    let error = session
+        .prepare(&text.replace(&address, &foreign), ParamValues::List(Vec::new()), false)
+        .await
+        .err()
+        .unwrap();
+    assert!(shukuzo_core::error::report(&error).contains(&foreign), "{error}");
     assert_eq!(found.num_rows(), 2);
     assert_eq!(
         found.column(3).as_string_view().iter().collect::<Vec<_>>(),
@@ -447,11 +459,22 @@ fn records_runtime<R: TypeInfo + 'static, E: TypeInfo + 'static, T: TypeInfo + '
     )
 }
 
+fn paid() -> accounts::Outer {
+    accounts::Outer::Balances(accounts::Transfer::Paid(AccountId32::new([3; 32])))
+}
+
+fn empty() -> accounts::Outer {
+    accounts::Outer::Balances(accounts::Transfer::Empty)
+}
+
 #[tokio::test]
-async fn the_event_before_the_phase_is_not_an_event_record_layout() {
-    let record = (accounts::Outer::Balances(accounts::Transfer::Empty), false);
+async fn a_tuple_keeps_its_declared_order() {
+    let record = (empty(), false);
     assert_eq!(record.encode(), [0, 0, 0]);
-    refused_layout(record).await;
+    let rows = layout([record, (paid(), true)], "_0").await;
+    assert_eq!(rows.schema().field(3).name(), "_0");
+    assert_eq!(rows.schema().field(4).name(), "_1");
+    assert_eq!(rows.column(4).as_boolean().iter().collect::<Vec<_>>(), [Some(false), Some(true)]);
 }
 
 #[derive(Encode, TypeInfo)]
@@ -463,37 +486,60 @@ struct Moved {
 
 #[tokio::test]
 async fn an_event_in_the_phase_cannot_supply_the_index() {
-    let paid = accounts::Transfer::Paid(AccountId32::new([3; 32]));
-    refused_layout(Moved {
-        phase: accounts::Nested::B(accounts::Outer::Balances(paid)),
-        other: 0,
-        event: accounts::Outer::Balances(accounts::Transfer::Empty),
-    })
+    let rows = layout(
+        [
+            Moved { phase: accounts::Nested::Contains(paid()), other: 73, event: empty() },
+            Moved { phase: accounts::Nested::Contains(empty()), other: 29, event: paid() },
+        ],
+        "event",
+    )
     .await;
+    let phase = rows.column_by_name("phase").unwrap().as_struct();
+    assert_eq!(
+        phase.column_by_name("tag").unwrap().as_string_view().iter().collect::<Vec<_>>(),
+        [Some("Contains"), Some("Contains")]
+    );
+    assert_eq!(
+        rows.column_by_name("other")
+            .unwrap()
+            .as_primitive::<arrow::datatypes::UInt8Type>()
+            .values(),
+        &[73, 29]
+    );
 }
 
-async fn refused_layout<R: TypeInfo + Encode + 'static>(record: R) {
+async fn layout<R: TypeInfo + Encode + 'static>(
+    records: [R; 2],
+    column: &str,
+) -> arrow::array::RecordBatch {
     let code =
         records_runtime::<R, accounts::Outer, accounts::Transfer>(1, "Events", Some(vec![0]), 0);
     let key = frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();
     let before = BTreeMap::from([(CODE.to_vec(), code)]);
     let mut after = before.clone();
-    let _ = after.insert(key, vec![record].encode());
+    let _ = after.insert(key, records.as_slice().encode());
     let (_directory, store, _, _) =
         tests::imported(vec![before, after.clone(), after], Default::default(), None, &[], false);
-    let session = tests::session(&store, 64 << 20).await;
-    let facts = &session.tables().code.as_ref().unwrap().facts;
-    assert!(facts.outcomes().event().is_some());
-    let refusal = session
-        .prepare("SELECT * FROM events WHERE block = 4094", ParamValues::List(Vec::new()), false)
-        .await
-        .map(|(plan, _)| plan)
-        .unwrap_err();
-    let text = shukuzo_core::error::report(&refusal);
-    assert!(
-        text.contains("4094")
-            && text.contains(&shukuzo_store::StoreError::UnsupportedEventShape.to_string()),
-        "{text}"
+    let mut session = tests::session(&store, 64 << 20).await;
+    let rows =
+        tests::rows(&mut session, "SELECT * FROM events WHERE block = 4094 ORDER BY index").await;
+    assert_eq!(rows.num_rows(), 2);
+    assert_eq!(
+        rows.column_by_name("index").unwrap().as_primitive::<UInt32Type>().values(),
+        &[0, 1]
+    );
+    let event = rows.column_by_name(column).unwrap().as_struct();
+    assert_eq!(
+        event.column_by_name("pallet").unwrap().as_string_view().iter().collect::<Vec<_>>(),
+        [Some("Balances"), Some("Balances")]
+    );
+    assert_eq!(
+        event.column_by_name("name").unwrap().as_string_view().iter().collect::<Vec<_>>(),
+        [Some("Empty"), Some("Paid")]
+    );
+    assert_eq!(
+        event.column_by_name("encoded").unwrap().as_binary_view().iter().collect::<Vec<_>>(),
+        [Some(empty().encode().as_slice()), Some(paid().encode().as_slice())]
     );
 
     let entry = Entry::Index(path(AccountId32::type_info()));
@@ -504,7 +550,7 @@ async fn refused_layout<R: TypeInfo + Encode + 'static>(record: R) {
         blocks: 4094..=4094,
     };
     let history = store.history(&head, &[request], Some(&budget)).unwrap();
-    let error = store
+    let prepared = store
         .prepare_lookup(
             Arc::new(history),
             entry,
@@ -514,12 +560,21 @@ async fn refused_layout<R: TypeInfo + Encode + 'static>(record: R) {
             &budget,
             &|| true,
         )
-        .unwrap_err();
-    assert!(
-        matches!(&error, shukuzo_store::StoreError::InvalidIndexInput { block: 4094, cause, .. }
-        if matches!(cause.as_ref(), shukuzo_store::StoreError::UnsupportedEventShape)),
-        "{error}"
+        .unwrap();
+    let mut charge = shukuzo_core::memory::Charge::default();
+    let posted: Vec<_> = prepared
+        .rows(&[], usize::MAX, &mut charge, &|| true)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let source = Entry::Main(
+        Entry::of(&frame_decode::storage::encode_storage_key_prefix("System", "Events"))
+            .into_owned(),
     );
+    let expected = (vec![3_u8; 32], source, [0_u8, 1, 4].as_slice()).encode();
+    assert_eq!(posted.len(), 1, "only event 1 carries the account inside its arm: {posted:?}");
+    assert_eq!(posted[0].key(), expected.as_slice());
+    rows
 }
 
 #[tokio::test]
@@ -695,18 +750,24 @@ async fn an_answer_passes_once_over_a_block_and_reads_the_events_the_walk_reads(
     let mut charge = budget.charge(0).unwrap();
     for (block, records) in (4093..).zip(&values) {
         let mut walk = Vec::new();
-        reader.visit(block, None, &mut charge, read(&mut walk)).unwrap();
+        reader
+            .records(block, None, &mut charge, |records, _| records.walk(read(&mut walk)))
+            .unwrap();
         assert_eq!(walk.len(), records.len());
         let witness = |index: u32| {
             let walked = &walk[usize::try_from(index).unwrap()];
-            (block, crate::events::Witness { index, tags: [walked.5[0], walked.5[1]] })
+            (block, crate::events::Witness { index, tags: [walked.2[0], walked.2[1]] })
         };
         let last = u32::try_from(records.len()).unwrap() - 1;
         let all: Vec<_> = (0..=last).map(witness).collect();
         for witnesses in [vec![witness(0)], vec![witness(last / 2)], vec![witness(last)], all] {
             let watch = crate::probe::tests::Watch::new(records.encode());
             let mut at = Vec::new();
-            reader.visit(block, Some(&witnesses), &mut charge, read(&mut at)).unwrap();
+            reader
+                .records(block, Some(&witnesses), &mut charge, |records, _| {
+                    records.walk(read(&mut at))
+                })
+                .unwrap();
             let wanted: Vec<_> = witnesses
                 .iter()
                 .map(|(_, witness)| walk[usize::try_from(witness.index).unwrap()].clone())
@@ -718,12 +779,16 @@ async fn an_answer_passes_once_over_a_block_and_reads_the_events_the_walk_reads(
         let other = crate::events::Witness { tags: [middle.tags[0], middle.tags[1] ^ 1], ..middle };
         for witness in [past, other] {
             let refused =
-                reader.visit(block, Some(&[(block, witness)]), &mut charge, |_, _| Ok(()));
+                reader.records(block, Some(&[(block, witness)]), &mut charge, |records, _| {
+                    records.walk(|_| Ok(()))
+                });
             damaged(refused, &format!("event {} at block {block}", witness.index));
         }
     }
     let witness = crate::events::Witness { index: 0, tags: [9, 4] };
-    let refused = reader.visit(4095, Some(&[(4095, witness)]), &mut charge, |_, _| Ok(()));
+    let refused = reader.records(4095, Some(&[(4095, witness)]), &mut charge, |records, _| {
+        records.walk(|_| Ok(()))
+    });
     damaged(refused, "event 0 at block 4095");
 }
 
@@ -755,13 +820,17 @@ async fn a_posted_event_needs_a_stored_value() {
         let reader = crate::events::Reader::new(&statement, 4093..=4095, "events").unwrap();
         let mut charge = Arc::new(Budget::new(64 << 20).unwrap()).charge(0).unwrap();
         let mut walk = Vec::new();
-        reader.visit(4094, None, &mut charge, read(&mut walk)).unwrap();
-        let witness = crate::events::Witness { index: 0, tags: [walk[0].5[0], walk[0].5[1]] };
+        reader
+            .records(4094, None, &mut charge, |records, _| records.walk(read(&mut walk)))
+            .unwrap();
+        let witness = crate::events::Witness { index: 0, tags: [walk[0].2[0], walk[0].2[1]] };
         let decoded = crate::probe::tests::Watch::new(stored.clone());
         for block in [4093, 4095] {
             let mut delivered = Vec::new();
             let refused =
-                reader.visit(block, Some(&[(block, witness)]), &mut charge, read(&mut delivered));
+                reader.records(block, Some(&[(block, witness)]), &mut charge, |records, _| {
+                    records.walk(read(&mut delivered))
+                });
             damaged(refused, &format!("event 0 at block {block}"));
             assert!(delivered.is_empty(), "{default:?} at {block}");
         }
@@ -792,38 +861,27 @@ async fn a_last_posted_event_checks_the_end_of_its_value() {
     let reader = crate::events::Reader::new(&statement, 4093..=4094, "events").unwrap();
     let mut charge = Arc::new(Budget::new(64 << 20).unwrap()).charge(0).unwrap();
     let mut walk = Vec::new();
-    reader.visit(4093, None, &mut charge, read(&mut walk)).unwrap();
-    let witness = crate::events::Witness { index: 0, tags: [walk[0].5[0], walk[0].5[1]] };
-    let walked = reader.visit(4094, None, &mut charge, |_, _| Ok(())).unwrap_err();
-    let posted =
-        reader.visit(4094, Some(&[(4094, witness)]), &mut charge, |_, _| Ok(())).unwrap_err();
+    reader.records(4093, None, &mut charge, |records, _| records.walk(read(&mut walk))).unwrap();
+    let witness = crate::events::Witness { index: 0, tags: [walk[0].2[0], walk[0].2[1]] };
+    let walked =
+        reader.records(4094, None, &mut charge, |records, _| records.walk(|_| Ok(()))).unwrap_err();
+    let posted = reader
+        .records(4094, Some(&[(4094, witness)]), &mut charge, |records, _| records.walk(|_| Ok(())))
+        .unwrap_err();
     let report = shukuzo_core::error::report(&walked);
     assert!(report.contains("block 4094"), "{report}");
     assert_eq!(shukuzo_core::error::report(&posted), report);
 }
 
 /// The fields of one event read, owned.
-type Read = (u32, Option<u32>, u8, String, String, Vec<u8>, Vec<u8>, Vec<u8>);
+type Read = (u32, Vec<u8>, Vec<u8>);
 
 /// Collects each event read into `records`.
 fn read(
     records: &mut Vec<Read>,
-) -> impl FnMut(
-    crate::events::Record<'_>,
-    &mut shukuzo_core::memory::Charge,
-) -> datafusion::common::Result<()>
-+ '_ {
-    |record, _| {
-        records.push((
-            record.index,
-            record.extrinsic_index,
-            record.phase,
-            record.pallet.to_owned(),
-            record.name.to_owned(),
-            record.encoded.to_vec(),
-            record.payload.to_vec(),
-            record.topics.to_vec(),
-        ));
+) -> impl FnMut(crate::events::Record<'_>) -> datafusion::common::Result<()> + '_ {
+    |record| {
+        records.push((record.index, record.bytes.to_vec(), record.event.to_vec()));
         Ok(())
     }
 }
@@ -1090,7 +1148,8 @@ async fn public_lookups_agree_with_events_and_report_whole_keys() {
     store.close_all().unwrap();
 
     let mut session = tests::session(&store, 64 << 20).await;
-    let account = account(3).to_ss58check();
+    let foreign = account(3).to_ss58check_with_version(105_u16.into());
+    let account = account(3).to_ss58check_with_version(42_u16.into());
     let path = "sp_core::crypto::AccountId32";
     let indexed = tests::rows(
         &mut session,
@@ -1104,6 +1163,9 @@ async fn public_lookups_agree_with_events_and_report_whole_keys() {
     ).await;
     assert_eq!(indexed, ordinary);
     assert_eq!(indexed.column(2).as_primitive::<UInt32Type>().values(), &[0, 2, 0]);
+    let sql = format!("SELECT * FROM events('{path}', '{foreign}', 0, 3)");
+    let error = session.prepare(&sql, ParamValues::List(Vec::new()), false).await.err().unwrap();
+    assert!(shukuzo_core::error::report(&error).contains(&foreign), "{error}");
     let empty =
         tests::rows(&mut session, &format!("SELECT * FROM events('{path}', '{account}', 3, 3)"))
             .await;
@@ -1486,17 +1548,38 @@ async fn a_signer_reads_its_runtimes_in_one_scan_of_the_read_components() {
         session.prepare(&calls, ParamValues::List(Vec::new()), false).await.unwrap();
     let physical = session.state().create_physical_plan(&plan).await.unwrap();
     let mut components = Vec::new();
+    let mut seen = Vec::new();
     let _ = datafusion::common::tree_node::TreeNode::apply(&physical, |plan| {
         if let Some(scan) = plan.downcast_ref::<crate::history::Scan>() {
-            for (_, selected) in
-                scan.source.selection.iter().flat_map(|selection| selection.programs.iter())
-            {
-                let arrow::datatypes::DataType::Struct(members) = selected.field().data_type()
-                else {
-                    panic!("an extrinsic decodes to a struct")
+            for input in &scan.source.inputs {
+                let Some(typed) = &input.typed else {
+                    continue;
                 };
-                components
-                    .push(members.iter().map(|member| member.name().clone()).collect::<Vec<_>>());
+                let pointer = Arc::as_ptr(typed);
+                if seen.contains(&pointer) {
+                    continue;
+                }
+                seen.push(pointer);
+                let declared: Vec<_> = if typed.runs.is_empty() {
+                    vec![&typed.declared]
+                } else {
+                    typed.runs.iter().map(|run| &run.declared).collect()
+                };
+                for declared in declared {
+                    let crate::history::decode::Recipe::Body(projection) =
+                        declared.projection.as_ref().unwrap()
+                    else {
+                        panic!("an extrinsic scan compiles body projections");
+                    };
+                    let body = projection.body.as_ref().expect("an extrinsic decodes to a struct");
+                    let arrow::datatypes::DataType::Struct(members) = body.field().data_type()
+                    else {
+                        panic!("an extrinsic decodes to a struct")
+                    };
+                    components.push(
+                        members.iter().map(|member| member.name().clone()).collect::<Vec<_>>(),
+                    );
+                }
             }
         }
         Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)

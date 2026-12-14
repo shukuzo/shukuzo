@@ -10,7 +10,7 @@ fn queued_request_boundary_uses_the_body_framing_without_changing_bytes() {
         b"GET / HTTP/1.1\r\nConnection: upgrade\r\n\r\n",
     ] {
         for step in 1..=request.len() {
-            let mut queued = super::Queued::default();
+            let mut queued = crate::rpc::server::framing::Queued::default();
             let mut received = Vec::new();
             for piece in request.chunks(step) {
                 received.extend_from_slice(piece);

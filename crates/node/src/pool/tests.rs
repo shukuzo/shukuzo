@@ -1,33 +1,36 @@
 pub(crate) mod sdk;
 
-use crate::pool::{Limits, TRANSACTION_BYTES, Transaction};
 use core::time::Duration;
+use std::sync::Arc;
+
 use parity_scale_codec::Encode as _;
 use sc_transaction_pool_api::error::Error;
 use shukuzo_core::memory::Budget;
 use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use std::sync::Arc;
+
+use crate::pool::{Limits, Transaction};
 
 pub(crate) fn transaction(data: OpaqueExtrinsic) -> Arc<Transaction> {
-    let budget = Arc::new(Budget::new(2 * data.encoded_size() + TRANSACTION_BYTES).unwrap());
-    Transaction::new(data, &budget, &budget).unwrap()
+    let budget =
+        Arc::new(Budget::new(2 * data.encoded_size() + crate::pool::TRANSACTION_BYTES).unwrap());
+    Transaction::try_new(data, &budget, &budget).unwrap()
 }
 
 #[test]
 fn canonical_hash_matches_sdk_and_hashing_uses_its_admitted_exact_buffer() {
     for length in [0, 1, 63, 64, 16383, 16384] {
-        let data = OpaqueExtrinsic::from_bytes(&vec![37u8; length].encode()).unwrap();
+        let data = OpaqueExtrinsic::from_bytes(&vec![37_u8; length].encode()).unwrap();
         let size = data.encoded_size();
         let expected = BlakeTwo256::hash_of(&data);
         let bytes = Arc::new(Budget::new(2 * size).unwrap());
-        let metadata = Arc::new(Budget::new(TRANSACTION_BYTES).unwrap());
+        let metadata = Arc::new(Budget::new(crate::pool::TRANSACTION_BYTES).unwrap());
         let before = shukuzo_test_utils::allocations::thread().unwrap();
-        let transaction = Transaction::new(data, &bytes, &metadata).unwrap();
+        let transaction = Transaction::try_new(data, &bytes, &metadata).unwrap();
         let allocated = shukuzo_test_utils::allocations::thread().unwrap().since(before);
         assert_eq!(transaction.hash, expected);
         assert_eq!(allocated.allocations, 3);
-        assert_eq!(allocated.bytes, u64::try_from(size + TRANSACTION_BYTES).unwrap());
+        assert_eq!(allocated.bytes, u64::try_from(size + crate::pool::TRANSACTION_BYTES).unwrap());
         assert_eq!(bytes.remaining(), size);
         assert_eq!(metadata.remaining(), 0);
         drop(transaction);
@@ -39,11 +42,11 @@ fn canonical_hash_matches_sdk_and_hashing_uses_its_admitted_exact_buffer() {
 #[test]
 fn hash_workspace_refusal_allocates_no_buffer_sized_by_the_extrinsic() {
     for length in [1024, 1 << 20, 10 << 20] {
-        let data = OpaqueExtrinsic::from_bytes(&vec![37u8; length].encode()).unwrap();
+        let data = OpaqueExtrinsic::from_bytes(&vec![37_u8; length].encode()).unwrap();
         let bytes = Arc::new(Budget::new(data.encoded_size()).unwrap());
-        let metadata = Arc::new(Budget::new(TRANSACTION_BYTES).unwrap());
+        let metadata = Arc::new(Budget::new(crate::pool::TRANSACTION_BYTES).unwrap());
         let before = shukuzo_test_utils::allocations::thread().unwrap();
-        let result = Transaction::new(data, &bytes, &metadata);
+        let result = Transaction::try_new(data, &bytes, &metadata);
         let allocated = shukuzo_test_utils::allocations::thread().unwrap().since(before);
         assert!(matches!(result, Err(Error::ImmediatelyDropped)));
         assert!(allocated.bytes < 512, "refused hash workspace allocated {allocated:?}");

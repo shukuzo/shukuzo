@@ -955,11 +955,11 @@ impl Store {
         }
         let lease = self.core.lease(head);
         let published = self.core.published.load_full();
-        let (number, merkle) = match head_number(&published, hash) {
-            Some(number) => (number, Some(&published.published.merkle)),
-            None => (self.kept_number(&published, hash, Some(head))?, None),
+        let number = match head_number(&published, hash) {
+            Some(number) => number,
+            None => self.kept_number(&published, hash, Some(head))?,
         };
-        self.read_flat_value(hash, key, &published, number, merkle, lease)
+        self.read_flat_value(hash, key, &published, number, lease)
     }
 
     fn kept_number(
@@ -983,15 +983,10 @@ impl Store {
         lease: Lease,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        let (number, merkle, reads) = match head_number(published, hash) {
-            Some(head) => (
-                head,
-                Some(&published.published.merkle),
-                self.metrics.as_ref().map(|metrics| &metrics.head),
-            ),
+        let (number, reads) = match head_number(published, hash) {
+            Some(head) => (head, self.metrics.as_ref().map(|metrics| &metrics.head)),
             None => (
                 self.kept_number(published, hash, number)?,
-                None,
                 self.metrics.as_ref().map(|metrics| &metrics.historical),
             ),
         };
@@ -1000,7 +995,7 @@ impl Store {
         if let Some(outcome) = values.get(&hash.0, None, key) {
             return Ok(outcome.map(|value| value.bytes));
         }
-        self.read_flat_value(hash, key, published, number, merkle, lease)
+        self.read_flat_value(hash, key, published, number, lease)
     }
 
     fn read_flat_value(
@@ -1009,7 +1004,6 @@ impl Store {
         key: &[u8],
         published: &Arc<Committed>,
         number: u32,
-        merkle: Option<&shukuzo_core::merkle::MerkleValues>,
         lease: Lease,
     ) -> Result<Option<Vec<u8>>, StoreError> {
         let publication = crate::state::kept::Publication::held(
@@ -1022,7 +1016,6 @@ impl Store {
             &publication,
             &self.chain.genesis_hash(),
             number,
-            merkle,
             &crate::state::kept::Target { child: None, key },
             &mut shukuzo_core::memory::Charge::default(),
             &mut |outcome| {
@@ -2183,7 +2176,7 @@ pub(crate) mod tests {
     // claim(imports): the file's own import of this module does not carry the name, which only the tests use.
     use sc_client_api::backend::Backend;
     use sc_consensus_grandpa::AuthoritySetHardFork;
-    use shukuzo_core::merkle;
+    use shukuzo_core::merkle::Entry;
     use shukuzo_test_support::justification::justification;
     // claim(imports): the file's own import of this module does not carry the trait, which only the tests use.
     use sp_core::Pair as _;
@@ -3816,7 +3809,7 @@ pub(crate) mod tests {
                 StateVersion,
                 StorageCollection,
                 ChildStorageCollection,
-                Vec<(merkle::Key<Box<[u8]>>, Option<(bool, Vec<u8>)>)>,
+                Vec<(shukuzo_core::merkle::Key<Box<[u8]>>, Option<(bool, Vec<u8>)>)>,
             );
             let read = store.core.db.begin_read().unwrap();
             let table = read.open_table(crate::changes::CHANGES).unwrap();
@@ -4529,10 +4522,7 @@ pub(crate) mod tests {
                     recorded.version(),
                     main,
                     children,
-                    vec![(
-                        merkle::Entry::of(b"altered").into_owned(),
-                        Some(StorageBytes::inline(vec![1])),
-                    )],
+                    vec![(Entry::of(b"altered").into_owned(), Some(StorageBytes::inline(vec![1])))],
                 )
                 .unwrap();
                 let row = crate::changes::tests::earlier_row(version, &altered);
@@ -4749,8 +4739,8 @@ pub(crate) mod tests {
         let mut input = crate::import::cursor::Rows::new(
             store.core.clone(),
             &store.chain().genesis_hash(),
-            crate::file::Kind::Storage(crate::file::Storage::Changes(merkle::Entry::Main(
-                merkle::Entry::of(&key).into_owned(),
+            crate::file::Kind::Storage(crate::file::Storage::Changes(Entry::Main(
+                Entry::of(&key).into_owned(),
             ))),
             32..=34,
             crate::store::Hold::Work(store.core.lease(*(32..=34).start())),
@@ -4774,7 +4764,7 @@ pub(crate) mod tests {
 
         // reason: the bootstrap state holds only `:code`, so the entry's first snapshot is the
         // first history point's, and its changes file starts there, after the bootstrap state.
-        let entry = merkle::Entry::Main(merkle::Entry::of(&key).into_owned());
+        let entry = Entry::Main(Entry::of(&key).into_owned());
         let mut closed = Vec::new();
         for (file, from) in [
             (crate::file::Storage::Snapshot(entry.clone()), 30),
@@ -5060,9 +5050,7 @@ pub(crate) mod tests {
                     store.history(
                         &head,
                         &[crate::import::Requested {
-                            entries: BTreeSet::from([merkle::Entry::Main(
-                                merkle::Entry::of(b"a").into_owned(),
-                            )]),
+                            entries: BTreeSet::from([Entry::Main(Entry::of(b"a").into_owned())]),
                             blocks: 32..=header.number,
                         }],
                         None,
@@ -5522,8 +5510,7 @@ pub(crate) mod tests {
             .unwrap();
         store.commit_operation(operation).unwrap();
         assert_eq!(store.body(first.hash()).unwrap(), Some(body.clone()));
-        let kind =
-            crate::file::Kind::Storage(crate::file::Storage::Changes(merkle::Entry::Extrinsics));
+        let kind = crate::file::Kind::Storage(crate::file::Storage::Changes(Entry::Extrinsics));
         let before = store
             .core
             .published
@@ -5595,8 +5582,7 @@ pub(crate) mod tests {
             // Bytes after the last extrinsic.
             [encoded.as_slice(), &[0]].concat(),
         ];
-        let kind =
-            crate::file::Kind::Storage(crate::file::Storage::Changes(merkle::Entry::Extrinsics));
+        let kind = crate::file::Kind::Storage(crate::file::Storage::Changes(Entry::Extrinsics));
         for bytes in malformed {
             let directory = shukuzo_test_utils::directory::scratch();
             let store = chain.open(directory.path(), None);
@@ -5811,9 +5797,9 @@ pub(crate) mod tests {
         assert_eq!(store.body(kept.hash()).unwrap(), Some(body.clone()));
         assert!(store.justifications(kept.hash()).unwrap().is_some());
         let head = store.finalized(None).unwrap().unwrap();
-        let bodies = BTreeSet::from([merkle::Entry::Extrinsics]);
-        let entry = merkle::Entry::Main(merkle::Entry::of(b"a").into_owned());
-        let requested = BTreeSet::from([merkle::Entry::Extrinsics, entry.clone()]);
+        let bodies = BTreeSet::from([Entry::Extrinsics]);
+        let entry = Entry::Main(Entry::of(b"a").into_owned());
+        let requested = BTreeSet::from([Entry::Extrinsics, entry.clone()]);
         let history = store
             .history(
                 &head,
@@ -5829,24 +5815,20 @@ pub(crate) mod tests {
             .unwrap()
             .into_iter()
             .map(|crate::availability::Row { at, available, .. }| {
-                (*at, available.contains(&merkle::Entry::Extrinsics))
+                (*at, available.contains(&Entry::Extrinsics))
             })
             .collect();
         assert_eq!(rows, [(pruned.number, false), (kept.number - 1, true)]);
         assert!(matches!(
             history.scan(
-                &crate::file::Kind::Storage(crate::file::Storage::Changes(
-                    merkle::Entry::Extrinsics
-                )),
+                &crate::file::Kind::Storage(crate::file::Storage::Changes(Entry::Extrinsics)),
                 pruned.number..=pruned.number
             ),
             Err(StoreError::MissingHistory { block: 34 })
         ));
         let _ = history
             .scan(
-                &crate::file::Kind::Storage(crate::file::Storage::Changes(
-                    merkle::Entry::Extrinsics,
-                )),
+                &crate::file::Kind::Storage(crate::file::Storage::Changes(Entry::Extrinsics)),
                 kept.number - 1..=kept.number,
             )
             .unwrap();
@@ -6241,8 +6223,8 @@ pub(crate) mod tests {
         let signed = Signed::new();
         let directory = shukuzo_test_utils::directory::scratch();
         let store = signed.open(directory.path(), Some(1));
-        let kind = crate::file::Kind::Storage(crate::file::Storage::Changes(merkle::Entry::Main(
-            merkle::Entry::of(b"a").into_owned(),
+        let kind = crate::file::Kind::Storage(crate::file::Storage::Changes(Entry::Main(
+            Entry::of(b"a").into_owned(),
         )));
         let key = (kind, 1);
         let obsolete = crate::prune::tests::file(&store, &key.0, key.1..=key.1);

@@ -12,6 +12,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub(crate) mod compile;
+mod definition;
+pub(crate) mod reader;
+
+pub(crate) use reader::read;
+pub use reader::{Resolved, Retained};
+
+pub use definition::{Arm, Constant, Definition, Domain, Method, Storage};
+pub use shukuzo_core::extrinsic::Envelope;
 
 use parity_scale_codec::{Decode, Encode};
 use redb::{ReadableTable as _, TableDefinition, WriteTransaction};
@@ -20,7 +28,6 @@ use shukuzo_core::schema::declaration::{Address, Outer};
 use sp_core::H256;
 
 use crate::code::history::{self, CodeHash};
-use crate::runtime::Previous;
 use crate::{Store, StoreError, code};
 
 /// The consensus slot duration the selected code declares, or why it has none.
@@ -39,10 +46,10 @@ pub(crate) enum Duration {
 /// and their own name. The extrinsic envelope has the one empty
 /// name of its kind. The rows of the empty storage name hold the code selected from each state
 /// where it changes, or that its runtime has no metadata this node reads; before the first of
-/// them none has. A function of `code/1` and the chain's substitutes, written in the transaction
-/// of every `code/1` write; its last row, under [`REVISION`], counts the transactions that changed
+/// them none has. A function of `code` and the chain's substitutes, written in the transaction
+/// of every `code` write; its last row, under [`REVISION`], counts the transactions that changed
 /// the others.
-pub(crate) const DECLARATIONS: Declarations = TableDefinition::new("declarations/1");
+pub(crate) const DECLARATIONS: Declarations = TableDefinition::new("declarations");
 
 /// The key of the row that counts the changes of the others, after every name's.
 const REVISION: ((u8, &str), (&str, u32)) = ((u8::MAX, ""), ("", 0));
@@ -58,7 +65,7 @@ pub(crate) fn revision(
     }
 }
 
-type Declarations =
+pub(crate) type Declarations =
     TableDefinition<'static, ((u8, &'static str), (&'static str, u32)), &'static [u8]>;
 
 type Table<'transaction> =
@@ -84,6 +91,12 @@ pub enum Kind {
     Api,
     /// A pallet view function.
     View,
+    /// The actual outer call, independent of any pallet's declared calls.
+    OuterCall,
+    /// The actual outer event.
+    OuterEvent,
+    /// The reversible storage key sources and all declarations at one path.
+    Index,
 }
 
 impl Kind {
@@ -97,6 +110,9 @@ impl Kind {
             Self::Constant => 5,
             Self::Api => 6,
             Self::View => 7,
+            Self::OuterCall => 8,
+            Self::OuterEvent => 9,
+            Self::Index => 10,
         }
     }
 
@@ -110,6 +126,9 @@ impl Kind {
             5 => Ok(Self::Constant),
             6 => Ok(Self::Api),
             7 => Ok(Self::View),
+            8 => Ok(Self::OuterCall),
+            9 => Ok(Self::OuterEvent),
+            10 => Ok(Self::Index),
             _ => Err(StoreError::RecordMismatch),
         }
     }
@@ -120,14 +139,14 @@ impl Kind {
 pub enum Held {
     /// The runtimes from this state on answer for their metadata.
     Typed {
-        /// The name's storage prefix, if any, and the code whose facts type this row.
-        declared: Option<(Option<[u8; code::HASH_BYTES]>, [u8; code::HASH_BYTES])>,
+        /// The complete declaration and the code whose facts type this row.
+        declared: Option<(Resolved, [u8; code::HASH_BYTES])>,
         /// The earlier prefixes of the name that no runtime has declared since, ascending:
         /// their rows read as removed.
-        retained: Vec<[u8; code::HASH_BYTES]>,
+        retained: Vec<Retained>,
     },
     /// The name is declared, but its own type could not be read.
-    Unread(Unread),
+    Unread(Arc<Unread>),
     /// The runtime selected from this state has no metadata this node reads.
     Untyped(Option<[u8; code::HASH_BYTES]>),
 }
@@ -181,9 +200,9 @@ pub(crate) struct Declaration {
 
 type Step = Option<Arc<Declaration>>;
 
-/// A plain storage entry whose records contain the outer event.
+/// A declared storage entry with its physical key prefix.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
-pub struct Event {
+pub struct StorageName {
     /// The declaring pallet.
     pub pallet: String,
     /// The declared entry name.
@@ -193,8 +212,8 @@ pub struct Event {
 }
 
 const _: () = assert!(
-    size_of::<Event>() <= 2 * size_of::<String>() + code::HASH_BYTES,
-    "an event source keeps the two names and one prefix"
+    size_of::<StorageName>() <= 2 * size_of::<String>() + code::HASH_BYTES,
+    "a storage name keeps the two names and one prefix"
 );
 
 /// The matches of the structural rules. Registry positions belong only to this runtime.
@@ -205,7 +224,7 @@ pub struct Outcomes {
     /// The outer call and event matches.
     pub outer: Outer,
     /// All event-record entries.
-    pub events: Result<Vec<Event>, Unread>,
+    pub events: Result<Vec<StorageName>, Unread>,
     /// All SDK account types.
     pub accounts: Vec<u32>,
     /// Paths of the address's accounts, or why its envelope cannot be read.
@@ -217,6 +236,12 @@ impl Outcomes {
     pub fn event(&self) -> Option<Entry> {
         let [event] = self.events.as_deref().ok()? else { return None };
         Some(Entry::Main(Key::Prefix(event.prefix)))
+    }
+
+    /// The unique event-record entry name and prefix, when there is one.
+    pub fn event_source(&self) -> Option<&StorageName> {
+        let [event] = self.events.as_deref().ok()? else { return None };
+        Some(event)
     }
 
     /// The registry position of the single account node in this address.
@@ -442,7 +467,10 @@ impl History {
                 | Kind::Error
                 | Kind::Constant
                 | Kind::Api
-                | Kind::View => Vec::new(),
+                | Kind::View
+                | Kind::OuterCall
+                | Kind::OuterEvent
+                | Kind::Index => Vec::new(),
             };
             let changes: BTreeSet<u32> = steps
                 .keys()
@@ -506,13 +534,12 @@ fn boundaries<B: AsRef<[u8]>, F: FnOnce() -> Result<Option<B>, StoreError>>(
     store: &Store,
     recorded: &(u32, Option<H256>),
     until: Option<u32>,
-    mut previous: Option<&mut Previous<'_>>,
     blob: F,
 ) -> Result<Vec<(u32, Admission)>, StoreError> {
     let (block, identity) = *recorded;
     let runtimes = store.runtimes();
     let Some(hash) = identity else { return Ok(vec![(block, Admission::missing())]) };
-    let Some(admitted) = runtimes.admitted(write, &hash.0, previous.as_deref_mut(), blob)? else {
+    let Some(admitted) = runtimes.admitted(write, &hash.0, blob)? else {
         return Ok(vec![(block, Admission::missing())]);
     };
     let replacement = code::replaced(store.chain(), u32::MAX, admitted.version().spec_version)
@@ -524,7 +551,7 @@ fn boundaries<B: AsRef<[u8]>, F: FnOnce() -> Result<Option<B>, StoreError>>(
     if let Some((from, code)) = replacement {
         let replacement_hash = code.hash();
         let substitute = runtimes
-            .admitted(write, &replacement_hash, previous, || Ok(Some(code.blob())))?
+            .admitted(write, &replacement_hash, || Ok(Some(code.blob())))?
             .ok_or(StoreError::MissingRecord)?;
         selected.push((
             block.max(from),
@@ -556,7 +583,7 @@ pub(crate) fn admit<B: AsRef<[u8]>>(
     let mut table = write.open_table(DECLARATIONS)?;
     let mut history = History::load(&table)?;
     let after = history.replace(block, next);
-    for (at, admission) in boundaries(write, store, &(block, identity), next, None, blob)? {
+    for (at, admission) in boundaries(write, store, &(block, identity), next, blob)? {
         history.select(at, admission, after);
     }
     history.write(&mut table)
@@ -565,11 +592,7 @@ pub(crate) fn admit<B: AsRef<[u8]>>(
 /// Derives the whole declaration history from the codes `write` records, as [`admit`] decides
 /// each: for a store that held none, and for one that forgot a code, where no row may name it.
 /// A code whose facts `runtimes/3` lacks is read from the state that holds it.
-pub(crate) fn fold(
-    write: &WriteTransaction,
-    store: &Store,
-    mut previous: Option<&mut Previous<'_>>,
-) -> Result<(), StoreError> {
+pub(crate) fn fold(write: &WriteTransaction, store: &Store) -> Result<(), StoreError> {
     let mut codes = Vec::new();
     for row in write.open_table(history::IDENTITIES)?.iter()? {
         let (block, identity) = row?;
@@ -579,7 +602,7 @@ pub(crate) fn fold(
     let mut later = codes.iter().skip(1);
     for recorded in &codes {
         let until = later.next().map(|(block, _)| *block);
-        let selected = boundaries(write, store, recorded, until, previous.as_deref_mut(), || {
+        let selected = boundaries(write, store, recorded, until, || {
             let code = recorded.1.map(|hash| history::runtime(store, &hash.0, None)).transpose()?;
             Ok(code.map(|code| Vec::from(code.blob())))
         })?;
@@ -588,6 +611,58 @@ pub(crate) fn fold(
         }
     }
     history.write(&mut write.open_table(DECLARATIONS)?)
+}
+
+/// Refolds `declarations` from surviving `codes` and already-prepared `prepared` rows during the
+/// one-time version-11 conversion when retired pending-only code identities were removed.
+pub(crate) fn fold_prepared(
+    write: &WriteTransaction,
+    codes: &[(u32, Option<H256>)],
+    prepared_table: TableDefinition<'_, [u8; code::HASH_BYTES], &[u8]>,
+    declarations_table: Declarations,
+    substitutes: &[(u32, u32, [u8; code::HASH_BYTES])],
+) -> Result<(), StoreError> {
+    let prepared = write.open_table(prepared_table)?;
+    let mut history = History::default();
+    let mut later = codes.iter().skip(1);
+    for &(block, identity) in codes {
+        let until = later.next().map(|(next, _)| *next);
+        let Some(hash) = identity else {
+            history.select(block, Admission::missing(), None);
+            continue;
+        };
+        let (spec, admission) = admit_prepared(&prepared, &hash.0)?;
+        let replacement = substitutes
+            .iter()
+            .find(|&&(version, from, _)| version == spec && until.is_none_or(|until| from < until))
+            .copied();
+        if replacement.is_none_or(|(_, from, _)| from > block) {
+            history.select(block, admission, None);
+        }
+        if let Some((_, from, replacement_hash)) = replacement {
+            let (_, substituted) = admit_prepared(&prepared, &replacement_hash)?;
+            history.select(block.max(from), substituted, None);
+        }
+    }
+    drop(prepared);
+    history.write(&mut write.open_table(declarations_table)?)
+}
+
+fn admit_prepared(
+    prepared: &redb::Table<'_, [u8; code::HASH_BYTES], &[u8]>,
+    hash: &[u8; code::HASH_BYTES],
+) -> Result<(u32, Admission), StoreError> {
+    let Some(row) = prepared.get(*hash)? else { return Err(StoreError::MissingRecord) };
+    let (version, selected) = crate::runtime::head::<(Resolution, Vec<u8>), _>(&mut row.value())?;
+    let Some(selected) = selected else { return Err(StoreError::MissingRecord) };
+    let mut names = compile::Names::new();
+    if let Ok((resolution, bytes)) = selected
+        && resolution.is_ok()
+    {
+        let _ =
+            crate::runtime::Metadata::decode(&bytes, Some(Arc::new(resolution)), Some(&mut names))?;
+    }
+    Ok((version.spec_version, Admission::new(hash, names)))
 }
 
 /// Every name of `kind` in `table` that a runtime selected at or below state `through`
@@ -609,87 +684,6 @@ pub(crate) fn names(
     Ok(names)
 }
 
-/// Only self-contained declarations can share a decoder across runtimes.
-enum Binding {
-    Shared(Held),
-    Selected { prefix: Option<[u8; code::HASH_BYTES]>, retained: Vec<[u8; code::HASH_BYTES]> },
-}
-
-/// The rows of `pallet`.`member` in `table`, ascending by the state each holds from, with the
-/// states whose runtime has no metadata as [`Held::Untyped`]; the states before the first row
-/// have none.
-pub(crate) fn read(
-    table: &impl redb::ReadableTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>,
-    kind: Kind,
-    pallet: &str,
-    member: &str,
-) -> Result<Vec<(u32, Held)>, StoreError> {
-    let mut names = BTreeMap::new();
-    let known: BTreeMap<_, _> = selections(table)?.collect::<Result<_, _>>()?;
-    let name = (kind.tag(), pallet);
-    // The empty arm records why the runtime could not list this family's members.
-    let mut family = BTreeMap::new();
-    if matches!(kind, Kind::Call | Kind::Event | Kind::Error) {
-        for row in table.range((name, ("", 0))..=(name, ("", u32::MAX)))? {
-            let (key, value) = row?;
-            let (step, _): (Option<Declaration>, Vec<[u8; code::HASH_BYTES]>) =
-                shukuzo_core::scale::decode_all(value.value())?;
-            let _ = family.insert(key.value().1.1, step.and_then(|row| row.data.err()));
-        }
-    }
-    for row in table.range((name, (member, 0))..=(name, (member, u32::MAX)))? {
-        let (key, value) = row?;
-        let at = key.value().1.1;
-        let (step, retained): (Option<Declaration>, Vec<[u8; code::HASH_BYTES]>) =
-            shukuzo_core::scale::decode_all(value.value())?;
-        let binding = match step {
-            Some(Declaration { prefix: _, data: Err(reason) }) => {
-                Binding::Shared(Held::Unread(reason))
-            }
-            Some(Declaration { prefix, data: Ok(data) }) if compile::references(kind, &data)? => {
-                Binding::Selected { prefix, retained }
-            }
-            Some(Declaration { prefix, data: Ok(_) }) => {
-                let code = in_force(&known, at)
-                    .and_then(Runtime::code)
-                    .ok_or(StoreError::MissingRecord)?;
-                Binding::Shared(Held::Typed { declared: Some((prefix, code)), retained })
-            }
-            None => Binding::Shared(Held::Typed { declared: None, retained }),
-        };
-        let _ = names.insert(at, binding);
-    }
-    let changes: BTreeSet<u32> = names.keys().chain(known.keys()).copied().collect();
-    let mut rows: Vec<(u32, Held)> = Vec::new();
-    for at in changes {
-        let held = match in_force(&known, at) {
-            Some(Runtime::Read(code)) => {
-                if let Some(Some(reason)) = in_force(&family, at) {
-                    Held::Unread(reason.clone())
-                } else {
-                    match in_force(&names, at) {
-                        Some(Binding::Shared(held)) => held.clone(),
-                        Some(Binding::Selected { prefix, retained }) => Held::Typed {
-                            declared: Some((*prefix, *code)),
-                            retained: retained.clone(),
-                        },
-                        None => Held::UNDECLARED,
-                    }
-                }
-            }
-            Some(Runtime::Unread(code)) => Held::Untyped(Some(*code)),
-            Some(Runtime::Missing) | None => Held::Untyped(None),
-        };
-        // An identical failure at the next runtime needs that runtime's own interval.
-        if matches!(held, Held::Unread(_) | Held::Untyped(Some(_)))
-            || rows.last().map(|(_, last)| last).unwrap_or(&Held::Untyped(None)) != &held
-        {
-            rows.push((at, held));
-        }
-    }
-    Ok(rows)
-}
-
 type SelectionRow<'row> = Result<
     (
         redb::AccessGuard<'row, ((u8, &'static str), (&'static str, u32))>,
@@ -708,7 +702,8 @@ pub(crate) fn selections<
     R: redb::ReadableTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>,
 >(
     table: &R,
-) -> Result<impl Iterator<Item = Result<(u32, Runtime), StoreError>>, StoreError> {
+    through: u32,
+) -> Result<impl DoubleEndedIterator<Item = Result<(u32, Runtime), StoreError>>, StoreError> {
     let runtime = (Kind::Storage.tag(), "");
-    Ok(table.range((runtime, ("", 0))..=(runtime, ("", u32::MAX)))?.map(selection))
+    Ok(table.range((runtime, ("", 0))..=(runtime, ("", through)))?.map(selection))
 }

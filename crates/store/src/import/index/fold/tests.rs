@@ -8,15 +8,15 @@ use shukuzo_core::memory::{Budget, MemoryError};
 use shukuzo_core::merkle::Entry;
 use sp_core::crypto::AccountId32;
 
+use crate::code::declared::Resolved;
 use crate::file::Row;
-use crate::import::index::domain::TypeDomain;
 use crate::import::index::fold::{Batch, Fold};
 use crate::import::index::identity::Occurrence;
 use crate::import::index::tests::{
     Alias, RuntimeEvent, UnkeyedRuntimeEvent, admission, entry, evented, metadata, path, row,
     schema,
 };
-use crate::import::index::{Folded, METADATA_HASH_LEN, Wanted, extract};
+use crate::import::index::{Folded, Source, Wanted, extract};
 use crate::{ErrorKind, IndexInput, StoreError};
 
 /// The per-plan fold state outlives each source entry, so its capacity stays charged to the
@@ -26,7 +26,7 @@ fn folded_capacity_stays_charged_across_sources() {
     let sources = [entry("First"), entry("Second")];
     let index = Entry::Index(path(AccountId32::type_info()));
     let mut selected = schema(&metadata(false), &index).unwrap().unwrap();
-    selected.retain(|entry, _| sources.contains(entry));
+    selected.sources.retain(|entry, _| sources.contains(entry));
     let schemas = [(0..=6, Some(selected))];
     let wanted = [Wanted::new(&index, &schemas[..], 1..=6, Occurrence::Keys)];
     let budget = Arc::new(Budget::new(16 << 20).unwrap());
@@ -67,7 +67,7 @@ fn collecting<'sink>(
 struct Evented {
     index: Entry,
     source: Entry,
-    declarations: [(core::ops::RangeInclusive<u32>, Option<crate::import::index::Sources>); 1],
+    declarations: [(core::ops::RangeInclusive<u32>, Option<crate::import::index::IndexRun>); 1],
 }
 
 impl Evented {
@@ -90,7 +90,7 @@ fn event_variant_wrapping_no_single_variant_type_refuses_its_region() {
     let metadata = evented::<UnkeyedRuntimeEvent>(false, true, false);
     let source = metadata.resolution().as_ref().unwrap().event().unwrap();
     let declaration = schema(&metadata, &index).unwrap();
-    assert!(declaration.as_ref().unwrap().contains_key(&source));
+    assert!(declaration.as_ref().unwrap().sources.contains_key(&source));
     let declarations = [(10..=12, declaration)];
     let wanted = [Wanted::new(&index, &declarations, 10..=12, Occurrence::Events)];
     let mut fold = row_by_row(&wanted);
@@ -141,23 +141,20 @@ fn event_scanner_compilation_refuses_refunds_and_retains_only_its_program() {
     let region = Evented::new();
     let wanted = region.wanted();
     let source = &region.source;
-    let Entry::Index(indexed) = &region.index else { unreachable!("an index entry") };
-    let (storage, _) = region
+    let run = region
         .declarations
         .iter()
-        .find_map(|(_, sources)| sources.as_ref()?.get(source))
+        .find_map(|(_, run)| run.as_ref())
         .expect("the event source is declared");
+    let Some(Source::Events { storage }) = run.sources.get(source) else {
+        panic!("the event source is declared");
+    };
+    let domain = run.domain().unwrap();
     let alone = Arc::new(Budget::new(32 << 20).unwrap());
     let mut charge = alone.charge(0).unwrap();
-    let mut domains = Vec::new();
-    charge.reserve(&mut domains, wanted.len()).unwrap();
-    let domain = TypeDomain::new(storage.types(), indexed, &mut charge).unwrap();
-    domains.push((0, domain));
-    let scanner = extract::Events::new(storage, domains, &mut charge).unwrap();
+    let scanner = extract::Events::new(storage, &[(0, run.index.domain(), domain)], &mut charge).unwrap();
     let program = alone.limit() - alone.remaining();
     drop((scanner, charge));
-    let node =
-        crate::availability::tree_bytes::<([u8; METADATA_HASH_LEN], extract::Events)>(1).unwrap();
 
     let value = [Compact(1_u32).encode(), vec![1, 0, 0], vec![7; 32], vec![0]].concat();
     let expected = [row(&[7; 32], "Events", &[0, 0, 0], 10, true)];
@@ -181,7 +178,7 @@ fn event_scanner_compilation_refuses_refunds_and_retains_only_its_program() {
     });
     assert!(compiled.unwrap());
     let retained = before - budget.remaining();
-    assert_eq!(retained, program + node);
+    assert_eq!(retained, program);
     let peak = *peak.lock();
     assert!(retained > 0);
     assert!(peak > retained, "compilation workspace precedes the finished program");
@@ -194,7 +191,7 @@ fn event_scanner_compilation_refuses_refunds_and_retains_only_its_program() {
         assert_eq!(rows, expected);
         assert!(refusals.is_empty());
     }
-    assert_eq!(fold.event_scanners.len(), 1);
+    assert!(fold.event_scanner.is_some());
     assert_eq!(budget.remaining(), before - retained);
     drop(fold);
     assert_eq!(budget.remaining(), before);
@@ -209,9 +206,8 @@ fn event_scanner_compilation_refuses_refunds_and_retains_only_its_program() {
         drop(emit);
         assert_eq!(error.kind(), ErrorKind::Exhausted);
         assert_eq!(rows, []);
-        assert!(fold.event_scanners.is_empty());
-        // A refused compilation keeps at most its map node until its charge goes.
-        assert!(limit - refused.remaining() <= node);
+        assert!(fold.event_scanner.is_none());
+        assert_eq!(refused.remaining(), limit);
         fold.compilation = crate::import::charge(Some(&budget), 0).unwrap();
         assert_eq!(refused.remaining(), limit);
         let mut emit = collecting(&mut rows, &mut refusals);
@@ -241,7 +237,7 @@ fn event_scanner_checks_its_budget_before_allocating() {
     assert!(matches!(result, Err(StoreError::InsufficientMemory)));
     assert_eq!(peak, 0);
     assert_eq!(crate::tests::calls(), 0);
-    assert!(fold.event_scanners.is_empty());
+    assert!(fold.event_scanner.is_none());
     assert_eq!(budget.remaining(), 1);
 }
 
@@ -387,7 +383,7 @@ enum PairedRuntimeEvent {
 struct Paired {
     indices: [Entry; 2],
     source: Entry,
-    declarations: [[(core::ops::RangeInclusive<u32>, Option<crate::import::index::Sources>); 1]; 2],
+    declarations: [[(core::ops::RangeInclusive<u32>, Option<crate::import::index::IndexRun>); 1]; 2],
 }
 
 impl Paired {
@@ -451,7 +447,7 @@ impl Paired {
             Ok(true)
         });
         assert!(walked.unwrap());
-        (rows, refusals, fold.event_scanners.len())
+        (rows, refusals, usize::from(fold.event_scanner.is_some()))
     }
 }
 
@@ -499,4 +495,155 @@ fn event_walk_failure_refuses_each_reader_and_a_refused_index_no_other() {
     let (alone, _, _) = paired.walk(wanted.get(1..).unwrap(), &value, |_| {});
     assert!(refusals.is_empty());
     assert_eq!(rows, [Vec::new(), alone.concat()]);
+}
+
+fn synthetic_events_storage(payload: shukuzo_core::schema::declaration::Tree) -> (Entry, Resolved) {
+    use frame_metadata::v14::StorageEntryModifier;
+    use shukuzo_core::schema::declaration::{Arm, Tree, Wire};
+
+    let prefix = frame_decode::storage::encode_storage_key_prefix("System", "Events");
+    let source = Entry::Main(shukuzo_core::merkle::Key::Prefix(prefix));
+    let inner = Tree::Enum(vec![Arm {
+        index: 0,
+        name: String::from("Happened"),
+        fields: vec![(None, payload)],
+    }]);
+    let outer = Arc::new(Wire {
+        root: Tree::Enum(vec![Arm {
+            index: 0,
+            name: String::from("Pallet"),
+            fields: vec![(None, inner)],
+        }]),
+        definitions: Vec::new(),
+    });
+    let storage = crate::code::declared::Storage {
+        hashers: Vec::new(),
+        modifier: StorageEntryModifier::Optional,
+        default: Vec::new(),
+        keys: Vec::new(),
+        value: Tree::List {
+            length: None,
+            element: Box::new(Tree::Record(vec![(Some(String::from("event")), Tree::OuterEvent)])),
+        },
+        docs: Vec::new(),
+    };
+    let resolved = Resolved {
+        definition: Arc::new(crate::code::declared::Definition::Storage {
+            prefix,
+            entry: Wire { root: storage, definitions: Vec::new() },
+        }),
+        outer: [None, Some(Ok(outer))],
+    };
+    (source, resolved)
+}
+
+fn synthetic_run(
+    source: &Entry,
+    storage: &Resolved,
+    candidates: Vec<shukuzo_core::schema::declaration::Wire<shukuzo_core::schema::declaration::Tree>>,
+) -> crate::import::index::IndexRun {
+    let index = Resolved {
+        definition: Arc::new(crate::code::declared::Definition::Index(
+            crate::code::declared::Domain { sources: Vec::new(), candidates },
+        )),
+        outer: [None, None],
+    };
+    let domain = Ok(crate::import::index::domain::TypeDomain::new(
+        &index,
+        &mut shukuzo_core::memory::Charge::default(),
+    )
+    .unwrap());
+    crate::import::index::IndexRun {
+        index,
+        domain,
+        sources: std::collections::BTreeMap::from([(
+            source.clone(),
+            Source::Events { storage: storage.clone() },
+        )]),
+    }
+}
+
+#[test]
+fn event_scanner_follows_an_upgraded_domain_under_equal_event_storage() {
+    use scale_info::TypeDefPrimitive;
+    use shukuzo_core::schema::declaration::{Tree, Wire};
+
+    let foo = shukuzo_core::identifier::type_path("demo::Foo").unwrap();
+    let u8_tree = Tree::Wrapper { path: foo.clone(), inner: Box::new(Tree::Primitive(TypeDefPrimitive::U8)) };
+    let u16_tree = Tree::Wrapper { path: foo.clone(), inner: Box::new(Tree::Primitive(TypeDefPrimitive::U16)) };
+    let (source, storage) = synthetic_events_storage(u8_tree.clone());
+    let run_one = synthetic_run(
+        &source,
+        &storage,
+        vec![Wire { root: u8_tree.clone(), definitions: Vec::new() }],
+    );
+    let run_two = synthetic_run(
+        &source,
+        &storage,
+        vec![
+            Wire { root: u8_tree, definitions: Vec::new() },
+            Wire { root: u16_tree, definitions: Vec::new() },
+        ],
+    );
+    let index = Entry::Index(foo);
+    let declarations = [(10..=10, Some(run_one)), (11..=11, Some(run_two))];
+    let wanted = [Wanted::new(&index, &declarations, 10..=11, Occurrence::Events)];
+    let mut fold = row_by_row(&wanted);
+    let value = [Compact(1_u32).encode(), vec![0, 0, 7]].concat();
+    let (mut rows, mut refusals) = (Vec::new(), Vec::new());
+    for block in 10..=11 {
+        let mut emit = collecting(&mut rows, &mut refusals);
+        assert!(fold.strict_events(&source, block, Some(value.as_slice()), &mut emit).unwrap());
+    }
+    assert!(refusals.is_empty(), "{refusals:?}");
+    let expected = |term: &[u8], block: u32| {
+        crate::import::index::indexed(
+            &(term, &source, [0_u8, 0, 0].as_slice()),
+            block,
+            crate::file::raw::Presence::Present,
+        )
+    };
+    assert_eq!(rows, [expected(&[7], 10), expected(&[7, 0], 11)]);
+}
+
+#[test]
+fn overlapping_non_equal_event_domains_both_post() {
+    use scale_info::TypeDefPrimitive;
+    use shukuzo_core::schema::declaration::{Tree, Wire};
+
+    let u8_wire = Wire { root: Tree::Primitive(TypeDefPrimitive::U8), definitions: Vec::new() };
+    let u16_wire = Wire { root: Tree::Primitive(TypeDefPrimitive::U16), definitions: Vec::new() };
+    let (source, storage) = synthetic_events_storage(Tree::Primitive(TypeDefPrimitive::U8));
+    let run_a = synthetic_run(&source, &storage, vec![u8_wire.clone(), u16_wire]);
+    let run_b = synthetic_run(&source, &storage, vec![u8_wire]);
+    let index_a = Entry::Index(shukuzo_core::identifier::type_path("demo::Wide").unwrap());
+    let index_b = Entry::Index(shukuzo_core::identifier::type_path("demo::Narrow").unwrap());
+    let decl_a = [(10..=10, Some(run_a))];
+    let decl_b = [(10..=10, Some(run_b))];
+    let wanted = [
+        Wanted::new(&index_a, &decl_a, 10..=10, Occurrence::Events),
+        Wanted::new(&index_b, &decl_b, 10..=10, Occurrence::Events),
+    ];
+    let mut fold = row_by_row(&wanted);
+    let value = [Compact(1_u32).encode(), vec![0, 0, 7]].concat();
+    let mut rows = [Vec::new(), Vec::new()];
+    let mut refusals = Vec::new();
+    let walked = fold.strict_events(&source, 10, Some(value.as_slice()), &mut |at, batch| {
+        match batch {
+            Batch::Rows { rows: emitted, charge: _ } => rows[at].extend(emitted),
+            Batch::Refused(error) => refusals.push((at, error)),
+        }
+        Ok(true)
+    });
+    assert!(walked.unwrap());
+    assert!(refusals.is_empty(), "{refusals:?}");
+    let expected = |term: &[u8]| {
+        crate::import::index::indexed(
+            &(term, &source, [0_u8, 0, 0].as_slice()),
+            10,
+            crate::file::raw::Presence::Present,
+        )
+    };
+    assert_eq!(rows[0], [expected(&[7, 0])]);
+    assert_eq!(rows[1], [expected(&[7])]);
 }

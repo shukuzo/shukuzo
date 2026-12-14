@@ -1,9 +1,12 @@
-use bytes::Bytes;
 use core::net::SocketAddr;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::{Context, Poll};
 use core::time::Duration;
+use std::io;
+use std::sync::Arc;
+
+use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt as _, StreamExt as _};
@@ -11,25 +14,18 @@ use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use jsonrpsee::core::BoxError;
-use std::io;
-use std::sync::Arc;
 use substrate_prometheus_endpoint::prometheus::{Encoder as _, TextEncoder};
 use substrate_prometheus_endpoint::{Error, Registry};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
-use crate::rpc::concurrency::owned_permit;
+use crate::rpc::concurrency;
 
 /// Scrapers hold their places between requests; excess sockets close before HTTP parsing.
 const MAX_CONNECTIONS: usize = 64;
 /// HTTP/2 requests per admitted socket, including requests waiting to scrape.
 const STREAMS: u16 = 64;
-#[expect(
-    clippy::as_conversions,
-    reason = "const fn: `From` is not callable in a constant, and usize is at least 16 bits wide"
-)]
-const TASKS: usize = MAX_CONNECTIONS * STREAMS as usize;
 
 #[cfg(test)]
 mod tests;
@@ -54,21 +50,23 @@ impl Scrape {
 
     async fn bytes(&self, route: Route) -> Result<(Bytes, Option<OwnedSemaphorePermit>), Error> {
         let Route::Metrics = route else {
-            let _serving_guard = owned_permit(&self.serving).await;
+            let _serving_guard = concurrency::owned_permit(&self.serving).await;
             return Ok((Bytes::from_static(b"Not found."), None));
         };
-        let collecting = owned_permit(&self.collecting).await;
-        let serving = owned_permit(&self.serving).await;
+        let collecting = concurrency::owned_permit(&self.collecting).await;
+        let serving = concurrency::owned_permit(&self.serving).await;
         let registry = self.registry.clone();
         crate::blocking::run(move || {
             // reason: a collector panic must unwind into the join and the listener's supervisor.
             let _unwind_guard = sp_panic_handler::AbortGuard::force_unwind();
             let _serving_guard = serving;
             let mut bytes = Vec::new();
+            // plainstyle-allow(io-error-constructor): the endpoint has only its I/O variant for encoding errors.
             TextEncoder::new().encode(&registry.gather(), &mut bytes).map_err(io::Error::other)?;
             Ok((Bytes::from(bytes), Some(collecting)))
         })
         .await
+        // plainstyle-allow(io-error-constructor): the endpoint has only its I/O variant for join errors.
         .map_err(io::Error::other)?
     }
 }
@@ -107,12 +105,13 @@ where
 }
 
 /// Runs one connection until it ends or one of its outputs misses its deadline.
-async fn drive(
-    connection: impl Future<Output = Result<(), BoxError>>,
+async fn drive<Connection: Future<Output = Result<(), BoxError>>>(
+    connection: Connection,
     mut waiting: mpsc::Receiver<tokio::time::Timeout<oneshot::Receiver<()>>>,
 ) {
     tokio::pin!(connection);
     let mut streams = FuturesUnordered::new();
+    // Bound: one output starts or ends a wait until timeout or connection close.
     loop {
         tokio::select! {
             ended = &mut connection => {
@@ -141,7 +140,7 @@ pub(crate) async fn serve(
     let listener = TcpListener::from_std(listener)?;
     let scrape = Arc::new(Scrape::new(registry, serving));
     let sockets = crate::sockets::Sockets::new(MAX_CONNECTIONS, first_request);
-    let (sender, mut receiver) = mpsc::channel(TASKS);
+    let (sender, mut receiver) = mpsc::channel(MAX_CONNECTIONS * usize::from(STREAMS));
     let mut server = hyper_util::server::conn::auto::Builder::new(Executor(sender));
     let _ = server.http1().timer(TokioTimer::new()).header_read_timeout(first_request);
     let _ = server
@@ -153,6 +152,7 @@ pub(crate) async fn serve(
     let mut tasks = FuturesUnordered::new();
     // reason: keep the accept retry delay while the listener services other connections.
     let mut accepted = core::pin::pin!(crate::listener::accept(&listener));
+    // Bound: one socket or task event at a time until the task manager stops the listener.
     loop {
         tokio::select! {
             (io, _) = accepted.as_mut() => {
@@ -196,6 +196,7 @@ async fn answer(
     let head = request.method() == http::Method::HEAD;
     let route = if request.uri().path() == "/metrics" { Route::Metrics } else { Route::Missing };
     drop(request);
+    // plainstyle-allow(io-error-constructor): the endpoint has only its I/O variant for reservation errors.
     let output = outputs.try_reserve().map_err(io::Error::other)?;
     let mut response = http::Response::builder();
     match route {
@@ -218,7 +219,7 @@ async fn answer(
     } else {
         let (held, released) = oneshot::channel();
         output.send(tokio::time::timeout(crate::sockets::KEEPALIVE_TIMEOUT, released));
-        Bytes::from_owner(Output { bytes, _held: held, _collecting: collecting })
+        Bytes::from_owner(Output { bytes, held, collecting })
     };
     Ok(response.body(Full::new(bytes))?)
 }
@@ -226,11 +227,16 @@ async fn answer(
 /// Hyper retains DATA while awaiting stream capacity, so completion follows the last byte owner.
 struct Output {
     bytes: Bytes,
-    _held: oneshot::Sender<()>,
-    _collecting: Option<OwnedSemaphorePermit>,
+    #[expect(dead_code, reason = "the drop signals hyper finished holding the response bytes")]
+    held: oneshot::Sender<()>,
+    #[expect(
+        dead_code,
+        reason = "the drop releases the collection permit after the response bytes"
+    )]
+    collecting: Option<OwnedSemaphorePermit>,
 }
 
-// plainstyle-allow(banned-trait-impl): `Bytes::from_owner` accepts only an `AsRef<[u8]>` owner.
+// plainstyle-allow(banned-trait-impl): `bytes::Bytes::from_owner` takes the output as its owner and requires `AsRef<[u8]>`.
 impl AsRef<[u8]> for Output {
     fn as_ref(&self) -> &[u8] {
         &self.bytes
@@ -295,6 +301,7 @@ impl Socket {
             .writing
             .get_or_insert_with(|| Box::pin(tokio::time::sleep(crate::sockets::KEEPALIVE_TIMEOUT)));
         if deadline.as_mut().poll(cx).is_ready() {
+            // plainstyle-allow(io-error-constructor): moving this into `AsyncWrite` would repeat it in three methods.
             Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, "Prometheus output deadline")))
         } else {
             Poll::Ready(Ok(()))

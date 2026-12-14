@@ -3,8 +3,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
+use futures::FutureExt as _;
 use futures::channel::mpsc::{self, Sender};
-use futures::{FutureExt as _, future::BoxFuture};
+use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use sc_client_api::backend::Backend as _;
 use sc_client_api::{BlockBackend as _, HeaderBackend as _};
@@ -22,7 +23,7 @@ use sp_runtime::transaction_validity::{
 };
 use substrate_prometheus_endpoint::prometheus::HistogramTimer;
 use substrate_prometheus_endpoint::{
-    Counter, Histogram, HistogramOpts, PrometheusError, Registry, U64, linear_buckets, register,
+    Counter, Histogram, HistogramOpts, PrometheusError, Registry, U64,
 };
 use tokio::sync::oneshot;
 
@@ -56,54 +57,54 @@ pub(crate) struct Metrics {
 }
 
 impl Metrics {
-    pub(crate) fn submitted(&self) -> Counter<U64> {
-        self.submitted.clone()
-    }
-
-    pub(crate) fn new(registry: &Registry) -> Result<Self, PrometheusError> {
+    pub(crate) fn try_new(registry: &Registry) -> Result<Self, PrometheusError> {
         Ok(Self {
-            submitted: register(
+            submitted: substrate_prometheus_endpoint::register(
                 Counter::new(
                     "substrate_sub_txpool_submitted_txs_total",
                     "Total number of transactions submitted",
                 )?,
                 registry,
             )?,
-            finalized: register(
+            finalized: substrate_prometheus_endpoint::register(
                 Counter::new(
                     "substrate_sub_txpool_finalized_txs_total",
                     "Total number of finalized transactions.",
                 )?,
                 registry,
             )?,
-            invalid: register(
+            invalid: substrate_prometheus_endpoint::register(
                 Counter::new(
                     "substrate_sub_txpool_removed_invalid_txs_total",
                     "Total number of transactions removed as invalid.",
                 )?,
                 registry,
             )?,
-            maintain: register(
+            maintain: substrate_prometheus_endpoint::register(
                 Histogram::with_opts(
                     HistogramOpts::new(
                         "substrate_sub_txpool_maintain_duration_seconds",
                         "Histogram of maintain durations.",
                     )
-                    .buckets(linear_buckets(0.0, 0.25, 13)?),
+                    .buckets(substrate_prometheus_endpoint::linear_buckets(0.0, 0.25, 13)?),
                 )?,
                 registry,
             )?,
-            revalidation: register(
+            revalidation: substrate_prometheus_endpoint::register(
                 Histogram::with_opts(
                     HistogramOpts::new(
                         "substrate_sub_txpool_view_revalidation_duration_seconds",
                         "Histogram of view revalidation durations.",
                     )
-                    .buckets(linear_buckets(0.0, 0.25, 13)?),
+                    .buckets(substrate_prometheus_endpoint::linear_buckets(0.0, 0.25, 13)?),
                 )?,
                 registry,
             )?,
         })
+    }
+
+    pub(crate) fn submitted(&self) -> Counter<U64> {
+        self.submitted.clone()
     }
 }
 
@@ -175,7 +176,8 @@ impl RouteInputs {
 struct Pruned {
     provided: Vec<Arc<Valid>>,
     restored: Vec<Arc<Valid>>,
-    _charge: Charge,
+    #[expect(dead_code, reason = "keeps the pruned route entries charged for their lifetime")]
+    charge: Charge,
 }
 
 struct Pruning {
@@ -187,7 +189,8 @@ struct Pruning {
 struct CheckedMempool {
     number: u32,
     answers: Vec<(H256, bool)>,
-    _charge: Charge,
+    #[expect(dead_code, reason = "keeps the checked mempool answers charged for their lifetime")]
+    charge: Charge,
 }
 
 struct MempoolRevalidation {
@@ -201,7 +204,7 @@ impl MempoolRevalidation {
 
 impl Chain {
     fn at(&self, hash: &H256) -> Result<Arc<At>, PoolError> {
-        At::new(Arc::clone(&self.client), Arc::clone(&self.store), hash)
+        At::try_new(Arc::clone(&self.client), Arc::clone(&self.store), hash)
     }
 
     /// The forks at the chain's leaves, the best one at the client's best block, which has no
@@ -222,8 +225,8 @@ impl Chain {
 
     fn capture(&self, best: &H256, others: &[Arc<At>]) -> Result<Forks, PoolError> {
         let hasher = *self.store.hasher();
-        let queue = Queue::new(Arc::clone(&self.spawn), self.limits.ready.total_bytes, hasher)?;
-        Forks::new(self.at(best)?, others, &self.limits, queue, self.role, hasher)
+        let queue = Queue::try_new(Arc::clone(&self.spawn), self.limits.ready.total_bytes, hasher)?;
+        Forks::try_new(self.at(best)?, others, &self.limits, queue, self.role, hasher)
     }
 
     fn leaves(&self) -> Vec<H256> {
@@ -275,7 +278,7 @@ impl Chain {
             let Ok(at) = self.at(&parent.hash) else { continue };
             inputs.reserve(body.len())?;
             for extrinsic in body {
-                let transaction = Transaction::new(extrinsic, bytes, forks.budget())
+                let transaction = Transaction::try_new(extrinsic, bytes, forks.budget())
                     .map_err(|source| PoolError::GatherRoute(Box::new(source)))?;
                 inputs.transactions.push(PruningInput {
                     at: Arc::clone(&at),
@@ -329,7 +332,7 @@ impl Chain {
                 let (transaction, source) = match forks.transaction(&hash) {
                     Some(known) => known,
                     None => (
-                        Transaction::new(extrinsic, bytes, forks.budget())
+                        Transaction::try_new(extrinsic, bytes, forks.budget())
                             .map_err(|source| PoolError::GatherRoute(Box::new(source)))?,
                         TransactionSource::External,
                     ),
@@ -366,7 +369,7 @@ async fn validate_route(queue: Arc<Queue>, inputs: RouteInputs) -> Pruned {
             }
         }
     }
-    Pruned { provided, restored, _charge: charge }
+    Pruned { provided, restored, charge }
 }
 
 async fn check_finalized_mempool(
@@ -390,7 +393,7 @@ async fn check_finalized_mempool(
         answers.push((candidate.transaction.hash, !valid));
     }
     answers.sort_unstable_by_key(|(hash, _)| *hash);
-    CheckedMempool { number, answers, _charge: charge }
+    CheckedMempool { number, answers, charge }
 }
 
 fn started<'forks>(
@@ -617,11 +620,7 @@ pub(crate) struct Worker {
 }
 
 impl Worker {
-    pub(crate) fn bytes(&self) -> &Arc<Budget> {
-        &self.bytes
-    }
-
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         chain: Chain,
         commands: tokio::sync::mpsc::Receiver<Command>,
         maintenance: tokio::sync::mpsc::Receiver<Maintenance>,
@@ -651,10 +650,15 @@ impl Worker {
         })
     }
 
+    pub(crate) fn bytes(&self) -> &Arc<Budget> {
+        &self.bytes
+    }
+
     /// Serves commands until every handle of the pool is gone, and between them validates the
     /// transactions the best block left to validate, so that no command waits for more than the
     /// one validation that runs.
     pub(crate) async fn run(mut self) {
+        // Bound: serve one event or background step until a closed channel drains.
         loop {
             let running =
                 self.background.running.as_ref().map(|(_, validation)| Arc::clone(validation));
@@ -737,6 +741,7 @@ impl Worker {
 
     /// Starts the next validation the best block allows and observes when the batch ends.
     fn step(&mut self) {
+        // Bound: pop stale entries until one starts validation or the batch runs out.
         while self.background.running.is_none() {
             let Some(forks) = &self.forks else { return };
             let Some(stale) = &mut self.background.stale else { return };
@@ -1153,12 +1158,11 @@ fn refused(error: forks::SdkError) -> Answered {
 
 /// The ready transactions a fork at `at` would start with, from the nearest fork before it.
 fn ahead(chain: &Chain, forks: &Forks, at: &H256) -> Option<forks::Ready> {
-    let mut nearest = None;
+    let mut nearest: Option<(H256, TreeRoute<Block>)> = None;
     for block in forks.blocks() {
         let Ok(route) = sp_blockchain::tree_route(&*chain.client, block, *at) else { continue };
-        let nearer = nearest.as_ref().is_none_or(|(_, known): &(H256, TreeRoute<Block>)| {
-            route.enacted().len() < known.enacted().len()
-        });
+        let nearer =
+            nearest.as_ref().is_none_or(|(_, known)| route.enacted().len() < known.enacted().len());
         if route.retracted().is_empty() && nearer {
             nearest = Some((block, route));
         }

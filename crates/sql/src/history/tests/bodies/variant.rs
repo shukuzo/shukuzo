@@ -448,5 +448,152 @@ async fn a_cte_referenced_twice_keeps_both_occurrences_ranges() {
     }
 }
 
+#[tokio::test]
+async fn variant_dispatches_storage_outers_and_nested_calls_by_block() {
+    #[expect(trivial_numeric_casts, reason = "the derived encoder casts a discriminant")]
+    mod wire {
+        use parity_scale_codec::Encode;
+        use scale_info::TypeInfo;
+
+        #[derive(Encode, TypeInfo)]
+        pub(super) enum OuterV1 {
+            #[codec(index = 7)]
+            Ledger(InnerV1),
+        }
+
+        #[derive(Encode, TypeInfo)]
+        pub(super) enum InnerV1 {
+            #[codec(index = 0)]
+            Batch(Vec<OuterV1>),
+            #[codec(index = 1)]
+            Store(u64),
+        }
+
+        #[derive(Encode, TypeInfo)]
+        pub(super) enum OuterV2 {
+            #[codec(index = 7)]
+            Ledger(InnerV2),
+        }
+
+        #[derive(Encode, TypeInfo)]
+        pub(super) enum InnerV2 {
+            #[codec(index = 0)]
+            Batch(Vec<OuterV2>),
+            #[codec(index = 1)]
+            Other(u64),
+            #[codec(index = 5)]
+            Store(u64),
+        }
+    }
+
+    let address = || meta_type::<MultiAddress<AccountId32, u32>>();
+    let calls_entry = |ty| {
+        vec![frame_metadata::v15::StorageEntryMetadata {
+            name: "Calls",
+            modifier: frame_metadata::v15::StorageEntryModifier::Optional,
+            ty: frame_metadata::v15::StorageEntryType::Plain(ty),
+            default: Vec::new(),
+            docs: Vec::new(),
+        }]
+    };
+    let v1_code = metadata_code(
+        1,
+        1,
+        bodies::calling::<wire::InnerV1, wire::OuterV1>(
+            address(),
+            calls_entry(meta_type::<wire::OuterV1>()),
+        )
+        .into(),
+    );
+    let v2_code = metadata_code(
+        2,
+        1,
+        bodies::calling::<wire::InnerV2, wire::OuterV2>(
+            address(),
+            calls_entry(meta_type::<wire::OuterV2>()),
+        )
+        .into(),
+    );
+    let key = frame_decode::storage::encode_storage_key_prefix("Storage", "Calls").to_vec();
+    let extrinsic = |call: Vec<u8>| {
+        let mut bytes = Preamble::<MultiAddress<AccountId32, u32>, [u8; 64], ()>::Bare(4).encode();
+        bytes.extend(call);
+        OpaqueExtrinsic::from_bytes(&bytes.encode()).unwrap()
+    };
+    let s1 = wire::OuterV1::Ledger(wire::InnerV1::Store(17));
+    let s2 = wire::OuterV2::Ledger(wire::InnerV2::Store(29));
+    let other2 = wire::OuterV2::Ledger(wire::InnerV2::Other(99));
+    let b1 = wire::OuterV1::Ledger(wire::InnerV1::Batch(vec![wire::OuterV1::Ledger(
+        wire::InnerV1::Store(17),
+    )]));
+    let b2_store = wire::OuterV2::Ledger(wire::InnerV2::Batch(vec![wire::OuterV2::Ledger(
+        wire::InnerV2::Store(29),
+    )]));
+    let b2_other = wire::OuterV2::Ledger(wire::InnerV2::Batch(vec![other2]));
+    let (_directory, store, _, _) = tests::imported(
+        vec![
+            BTreeMap::from([(CODE.to_vec(), v1_code)]),
+            BTreeMap::from([(CODE.to_vec(), v2_code.clone()), (key.clone(), s1.encode())]),
+            BTreeMap::from([(CODE.to_vec(), v2_code), (key, s2.encode())]),
+        ],
+        [
+            Vec::new(),
+            vec![extrinsic(b1.encode())],
+            vec![extrinsic(b2_store.encode()), extrinsic(b2_other.encode())],
+        ],
+        None,
+        &[],
+        false,
+    );
+    let mut session = tests::session(&store, 64 << 20).await;
+
+    let nested = tests::rows(
+        &mut session,
+        "SELECT block, index, variant(variant(call, 'Ledger', 'Batch')['_0'][1], 'Ledger', 'Store')['_0'] AS amount \
+         FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY block, index",
+    )
+    .await;
+    assert_eq!(
+        nested
+            .column(2)
+            .as_primitive::<arrow::datatypes::UInt64Type>()
+            .iter()
+            .collect::<Vec<_>>(),
+        [Some(17), Some(29), None],
+        "nested call variants must dispatch by their row's block"
+    );
+
+    let storage = tests::rows(
+        &mut session,
+        "SELECT block, variant(value, 'Ledger', 'Store')['_0'] AS amount \
+         FROM table_changes('Ledger.Calls', 4094, 4095) ORDER BY block",
+    )
+    .await;
+    assert_eq!(
+        storage
+            .column(1)
+            .as_primitive::<arrow::datatypes::UInt64Type>()
+            .iter()
+            .collect::<Vec<_>>(),
+        [Some(17), Some(29)],
+        "storage outer variants must dispatch by their row's block"
+    );
+
+    let point = tests::rows(
+        &mut session,
+        r#"SELECT variant(value, 'Ledger', 'Store')['_0'] AS amount FROM "Ledger"."Calls" VERSION AS OF 4095"#,
+    )
+    .await;
+    assert_eq!(
+        point
+            .column(0)
+            .as_primitive::<arrow::datatypes::UInt64Type>()
+            .iter()
+            .collect::<Vec<_>>(),
+        [Some(29)],
+        "point storage outer variants must dispatch at the point block"
+    );
+}
+
 #[expect(trivial_numeric_casts, reason = "the derived encoder casts a discriminant")]
 mod reindexed;

@@ -25,10 +25,19 @@ use crate::warp::{WarpError, Warping};
 
 /// The bytes of one record.
 const RECORD: u64 = 32;
+/// The byte length of [`TRAILER`].
+const TRAILER_BYTES: usize = 8;
+/// The 8-byte trailer magic written at the end of every complete hash run file.
+const TRAILER: &[u8; TRAILER_BYTES] = b"SZHSH001";
+/// The byte length of [`TRAILER`] as a file offset.
+const TRAILER_LEN: u64 = 8;
+const _: () = assert!(TRAILER.len() == TRAILER_BYTES, "hash file trailer is eight bytes");
 /// The name every hash file starts with.
 const PREFIX: &str = "hashes-";
 /// The name a partial file ends with.
 const PARTIAL: &str = ".partial";
+/// The name a conversion temporary ends with.
+const CONVERTING: &str = ".mig.tmp";
 
 /// The complete hash files, lowest first, each with its first and last block.
 pub(crate) struct Hashes {
@@ -56,10 +65,22 @@ impl Hashes {
             }
             let Ok(top) = top.parse::<u32>() else { return Err(WarpError::Foreign { path }) };
             let file = fs::File::open(&path)?;
-            let Ok(records) = u32::try_from(file.metadata()?.len() / RECORD) else {
+            let len = file.metadata()?.len();
+            let Some(payload) = len.checked_sub(TRAILER_LEN) else {
                 return Err(WarpError::Foreign { path });
             };
-            let Some(first) = (top + 1).checked_sub(records) else {
+            if payload == 0 || !payload.is_multiple_of(RECORD) {
+                return Err(WarpError::Foreign { path });
+            }
+            let mut magic = [0_u8; TRAILER_BYTES];
+            file.read_exact_at(&mut magic, payload)?;
+            if &magic != TRAILER {
+                return Err(WarpError::Foreign { path });
+            }
+            let Some(first) = (u64::from(top) + 1)
+                .checked_sub(payload / RECORD)
+                .and_then(|first| u32::try_from(first).ok())
+            else {
                 return Err(WarpError::Foreign { path });
             };
             files.push((first, top, file));
@@ -106,12 +127,127 @@ impl Hashes {
         if below.is_some_and(|below| *below != lowest.parent_hash) {
             return Err(WarpError::Records { number: first - 1 });
         }
+        let records_count = u64::from(top.number - first) + 1;
+        records.file.write_all_at(TRAILER, records_count * RECORD)?;
         sync::file(sync::issue, &records.file, &partial);
         fs::rename(&partial, &path)?;
         sync::directory(sync::issue, &self.directory);
         self.files.push((first, top.number, records.file));
         Ok(())
     }
+}
+
+/// Converts completed untrailed `hashes-<top>` files in `directory` (`32*N` bytes) to trailed
+/// files (`32*N + 8` bytes ending in [`TRAILER`]) via fresh inodes and atomic same-directory
+/// replace, leaving `received/` and `.partial` files untouched and preserving already-converted
+/// files on retry. Refuses any other size or magic.
+pub(crate) fn convert(
+    directory: &Path,
+    effects: sync::Effects,
+) -> Result<(), shukuzo_store::StoreError> {
+    match fs::symlink_metadata(directory) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(shukuzo_store::StoreError::MistypedEntry {
+                name: format!("{}", directory.display()),
+            });
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(path_error(directory, error)),
+    }
+    let mut runs = Vec::new();
+    for entry in fs::read_dir(directory).map_err(|source| path_error(directory, source))? {
+        let entry = entry.map_err(|source| path_error(directory, source))?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let Some(text) = name.to_str() else {
+            return Err(shukuzo_store::StoreError::UnexpectedEntry {
+                name: format!("{}", path.display()),
+            });
+        };
+        if text == crate::history::RECEIVED {
+            continue;
+        }
+        let Some(rest) = text.strip_prefix(PREFIX) else {
+            return Err(shukuzo_store::StoreError::UnexpectedEntry {
+                name: format!("{}", path.display()),
+            });
+        };
+        if rest.ends_with(CONVERTING) {
+            fs::remove_file(&path).map_err(|source| path_error(&path, source))?;
+            continue;
+        }
+        if rest.ends_with(PARTIAL) {
+            continue;
+        }
+        let Ok(top) = rest.parse::<u32>() else {
+            return Err(shukuzo_store::StoreError::UnexpectedEntry {
+                name: format!("{}", path.display()),
+            });
+        };
+        runs.push((top, path));
+    }
+    for (top, path) in runs {
+        convert_run(directory, top, &path, effects)?;
+    }
+    sync::directory(effects, directory);
+    Ok(())
+}
+
+fn convert_run(
+    directory: &Path,
+    top: u32,
+    path: &Path,
+    effects: sync::Effects,
+) -> Result<(), shukuzo_store::StoreError> {
+    let meta = fs::symlink_metadata(path).map_err(|source| path_error(path, source))?;
+    if !meta.is_file() {
+        return Err(shukuzo_store::StoreError::MistypedEntry {
+            name: format!("{}", path.display()),
+        });
+    }
+    let max_records = u64::from(top) + 1;
+    let len = meta.len();
+    if len >= TRAILER_LEN && (len - TRAILER_LEN).is_multiple_of(RECORD) {
+        let payload = len - TRAILER_LEN;
+        let count = payload / RECORD;
+        if count == 0 || count > max_records {
+            return Err(shukuzo_store::StoreError::RecordMismatch);
+        }
+        let file = fs::File::open(path).map_err(|source| path_error(path, source))?;
+        let mut magic = [0_u8; TRAILER_BYTES];
+        file.read_exact_at(&mut magic, payload).map_err(|source| path_error(path, source))?;
+        if &magic != TRAILER {
+            return Err(shukuzo_store::StoreError::RecordMismatch);
+        }
+        return Ok(());
+    }
+    if len == 0 || !len.is_multiple_of(RECORD) || len / RECORD > max_records {
+        return Err(shukuzo_store::StoreError::RecordMismatch);
+    }
+    let staged = directory.join(format!("{PREFIX}{top}{CONVERTING}"));
+    let mut source = fs::File::open(path).map_err(|failure| path_error(path, failure))?;
+    let mut destination = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged)
+        .map_err(|failure| path_error(&staged, failure))?;
+    let copied =
+        io::copy(&mut source, &mut destination).map_err(|failure| path_error(&staged, failure))?;
+    if copied != len {
+        return Err(shukuzo_store::StoreError::RecordMismatch);
+    }
+    io::Write::write_all(&mut destination, TRAILER)
+        .map_err(|failure| path_error(&staged, failure))?;
+    sync::file(effects, &destination, &staged);
+    drop(destination);
+    drop(source);
+    fs::rename(&staged, path).map_err(|failure| path_error(path, failure))?;
+    Ok(())
+}
+
+fn path_error(path: &Path, source: io::Error) -> shukuzo_store::StoreError {
+    shukuzo_store::StoreError::AccessPath { path: path.to_path_buf(), source }
 }
 
 /// A partial file's records from block `first`.

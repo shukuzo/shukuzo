@@ -104,7 +104,7 @@ fn proof_commands_verify_raw_scope_without_a_store() {
             ChildInfo::new_default(key)
         });
         let mut proof = Proof {
-            version: 2,
+            version: 1,
             chain: chain.genesis().hash(),
             specification: chain.hash(),
             extension: chain.extension().hash(),
@@ -152,7 +152,7 @@ fn proof_commands_verify_raw_scope_without_a_store() {
     let merkle = MerkleValues::new(Vec::new()).unwrap();
     let (chain, header) = input(merkle.root());
     let proof = Proof {
-        version: 2,
+        version: 1,
         chain: chain.genesis().hash(),
         specification: chain.hash(),
         extension: chain.extension().hash(),

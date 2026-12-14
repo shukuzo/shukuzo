@@ -2,7 +2,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use shukuzo_core::block::Header;
-use sp_core::H256;
 use sp_state_machine::{ChildStorageCollection, StorageCollection};
 use sp_storage::ChildInfo;
 
@@ -47,7 +46,7 @@ fn rows_refuse_every_rewrite() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (parent, store) = opened(directory.path());
     let state = store.state().unwrap();
-    let header = shukuzo_test_support::history::child(&parent, H256::zero());
+    let header = shukuzo_test_support::history::child(&parent, sp_core::H256::zero());
     let inexact = [
         ("a row of the value held", vec![(Vec::from(b"kept"), Some(vec![7; 4]))], Vec::new()),
         (
@@ -105,7 +104,7 @@ fn rows_of_another_value_refuse_the_root() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (parent, store) = opened(directory.path());
     let state = store.state().unwrap();
-    let unrooted = shukuzo_test_support::history::child(&parent, H256::zero());
+    let unrooted = shukuzo_test_support::history::child(&parent, sp_core::H256::zero());
     let Some(StoreError::StateRootMismatch { block: _, found: root }) =
         Materialized::received(&state, unrooted, rows(8), Vec::new()).err()
     else {

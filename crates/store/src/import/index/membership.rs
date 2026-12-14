@@ -1,22 +1,26 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use parity_scale_codec::Encode as _;
+use shukuzo_core::decode::program::Program;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 
 use crate::StoreError;
+use crate::code::declared::Resolved;
+use crate::import::index::Source;
 use crate::import::index::boundary::{Boundary, Member, prefix};
 use crate::import::index::domain::TypeDomain;
 use crate::import::index::extract::{alignment_error, storage_members};
-use crate::schema::Storage;
 
 use crate::file::raw::Presence;
 
 #[derive(Clone, Copy)]
 pub(crate) struct KeyDeclaration<'source> {
-    pub storage: &'source Storage,
-    pub positions: &'source [usize],
+    pub storage: &'source Resolved,
+    pub keys: &'source [Program],
+    pub positions: &'source [(usize, usize)],
     pub domain: &'source TypeDomain,
 }
 
@@ -56,11 +60,11 @@ impl Transition<'_> {
         }
         let mut members = storage_members(
             declared.storage,
+            declared.keys,
             declared.positions,
             self.entry,
             key,
             self.block,
-            declared.domain,
             admit,
         )?;
         if !state.present {
@@ -156,79 +160,48 @@ fn values<'key>(
 
 /// The aligned inputs to one key membership fold.
 pub(crate) struct Domains {
-    runs: Vec<Option<TypeDomain>>,
+    runs: Vec<Option<Arc<TypeDomain>>>,
     boundaries: Vec<Option<Boundary>>,
     _charge: Charge,
 }
 
 impl Domains {
     pub(crate) fn new(
-        entry: &Entry,
         runs: &[crate::import::index::Declaration<'_>],
         admit: &mut Charge,
     ) -> Result<Self, StoreError> {
-        let Entry::Index(index) = entry else { return Err(StoreError::UnsupportedEntry) };
         let mut charge = admit.split(0);
-        let mut current = Vec::new();
+        let mut current: Vec<Option<Arc<TypeDomain>>> = Vec::new();
         let mut boundaries = Vec::new();
         charge.reserve(&mut current, runs.len())?;
         charge.reserve(&mut boundaries, runs.len())?;
-        let mut previous = None;
         for run in runs {
-            let schema = super::domain::key_schema(run.sources);
-            let local = schema
-                .map(|schema| TypeDomain::new(schema, index, &mut charge))
-                .transpose()
-                .map_err(alignment_error)?;
-            let boundary = Self::changed_boundary(
-                previous,
-                schema,
-                current.last(),
-                local.as_ref(),
-                index,
-                &mut charge,
-            )?;
+            let local = run.sources.map(|run| run.domain().map(Arc::clone)).transpose()?;
+            let boundary = match (current.last().and_then(Option::as_ref), local.as_ref()) {
+                (Some(older), Some(newer)) if !older.same_encoding(newer) => {
+                    Some(Boundary::new(older, newer, &mut charge).map_err(alignment_error)?)
+                }
+                _ => None,
+            };
             current.push(local);
             boundaries.push(boundary);
-            previous = schema;
         }
         Ok(Self { runs: current, boundaries, _charge: charge })
-    }
-
-    fn changed_boundary(
-        older_schema: Option<&shukuzo_core::schema::Schema>,
-        newer_schema: Option<&shukuzo_core::schema::Schema>,
-        older: Option<&Option<TypeDomain>>,
-        newer: Option<&TypeDomain>,
-        index: &scale_info::Path<scale_info::form::PortableForm>,
-        charge: &mut Charge,
-    ) -> Result<Option<Boundary>, StoreError> {
-        let (Some(older_schema), Some(newer_schema)) = (older_schema, newer_schema) else {
-            return Ok(None);
-        };
-        let (Some(Some(older)), Some(newer)) = (older, newer) else { return Ok(None) };
-        if older.same_encoding(newer) {
-            return Ok(None);
-        }
-        let (before, _older_guard) = TypeDomain::new(older_schema, index, charge)
-            .map_err(alignment_error)?
-            .into_declarations();
-        let (after, _newer_guard) = TypeDomain::new(newer_schema, index, charge)
-            .map_err(alignment_error)?
-            .into_declarations();
-        Boundary::new(before, after, charge).map(Some).map_err(alignment_error)
     }
 
     pub(crate) fn state<'source>(
         &'source self,
         run: usize,
-        source: Option<&'source (std::sync::Arc<Storage>, Vec<usize>)>,
+        source: Option<&'source Source>,
         presence: Presence,
     ) -> KeyPresence<'source> {
         // reason: this source belongs to the run at the same ordinal.
-        let declaration = source
-            .zip(self.runs.get(run).and_then(Option::as_ref))
-            .map(|((storage, positions), domain)| KeyDeclaration { storage, positions, domain });
+        let declaration = match (source, self.runs.get(run).and_then(Option::as_ref)) {
+            (Some(Source::Keys { storage, positions, keys }), Some(domain)) => {
+                Some(KeyDeclaration { storage, keys, positions, domain })
+            }
+            _ => None,
+        };
         KeyPresence { declaration, present: matches!(presence, Presence::Present) }
     }
 

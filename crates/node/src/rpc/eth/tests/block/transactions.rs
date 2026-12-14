@@ -3,10 +3,9 @@ use ethereum::{BlockV3, Log, PartialHeader, TransactionAction, TransactionV3};
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use sc_client_api::{BlockBackend as _, Finalizer as _, HeaderBackend as _};
 use serde_json::{Value, json};
-use shukuzo_core::block::ethereum::{CURRENT_BLOCK, CURRENT_STATUSES};
 use shukuzo_store::ethereum::{Lookup, Scope, Target, lookup};
 use shukuzo_test_support::runtime;
-use sp_core::{Bytes, H160, H256, Pair as _, U256};
+use sp_core::{Bytes, H160, H256, Pair as _};
 use sp_runtime::DigestItem;
 use sp_state_machine::StorageCollection;
 
@@ -20,7 +19,10 @@ type Status = (H256, u32, H160, Option<H160>, Option<H160>, Vec<Log>, [u8; 256])
 fn code(seed: u8, block: Option<Vec<u8>>, statuses: Option<Vec<u8>>) -> StorageCollection {
     read::committing(
         runtime::checking(&read::exports(seed, 6), &[]),
-        &[(CURRENT_BLOCK, block), (CURRENT_STATUSES, statuses)],
+        &[
+            (shukuzo_core::block::ethereum::CURRENT_BLOCK, block),
+            (shukuzo_core::block::ethereum::CURRENT_STATUSES, statuses),
+        ],
     )
 }
 
@@ -66,9 +68,9 @@ pub(crate) fn expected(block: &BlockV3, statuses: &[Status], index: usize) -> Va
                 "from":status.2, "to":status.3, "value":transaction.value,
                 "gas":transaction.gas_limit, "gasPrice":transaction.gas_price,
                 "input":Bytes(transaction.input.clone()), "creates":status.4,
-                "v":U256::from(transaction.signature.v()),
-                "r":U256::from_big_endian(transaction.signature.r().as_bytes()),
-                "s":U256::from_big_endian(transaction.signature.s().as_bytes())
+                "v":sp_core::U256::from(transaction.signature.v()),
+                "r":sp_core::U256::from_big_endian(transaction.signature.r().as_bytes()),
+                "s":sp_core::U256::from_big_endian(transaction.signature.s().as_bytes())
             });
             if let Some(chain) = transaction.signature.chain_id() {
                 answer["chainId"] = json!(format!("0x{chain:x}"));
@@ -84,10 +86,10 @@ pub(crate) fn expected(block: &BlockV3, statuses: &[Status], index: usize) -> Va
             "accessList":transaction.access_list.iter().map(|item|json!({
                 "address":item.address,"storage_keys":item.storage_keys
             })).collect::<Vec<_>>(),
-            "yParity":U256::from(u8::from(transaction.signature.odd_y_parity())),
-            "v":U256::from(u8::from(transaction.signature.odd_y_parity())),
-            "r":U256::from_big_endian(transaction.signature.r().as_bytes()),
-            "s":U256::from_big_endian(transaction.signature.s().as_bytes())
+            "yParity":sp_core::U256::from(u8::from(transaction.signature.odd_y_parity())),
+            "v":sp_core::U256::from(u8::from(transaction.signature.odd_y_parity())),
+            "r":sp_core::U256::from_big_endian(transaction.signature.r().as_bytes()),
+            "s":sp_core::U256::from_big_endian(transaction.signature.s().as_bytes())
         }),
         TransactionV3::EIP1559(_) | TransactionV3::EIP7702(_) => {
             panic!("the included execution price is unavailable")
@@ -95,13 +97,14 @@ pub(crate) fn expected(block: &BlockV3, statuses: &[Status], index: usize) -> Va
     };
     answer["blockHash"] = json!(block.header.hash());
     answer["blockNumber"] = json!(block.header.number);
-    answer["transactionIndex"] = json!(U256::from(status.1));
+    answer["transactionIndex"] = json!(sp_core::U256::from(status.1));
     answer
 }
 
 pub(crate) fn current(node: &Native, at: H256) -> (BlockV3, Vec<Status>) {
-    let block = read::stored(node, &CURRENT_BLOCK, at).unwrap();
-    let statuses = read::stored(node, &CURRENT_STATUSES, at).unwrap();
+    let block = read::stored(node, &shukuzo_core::block::ethereum::CURRENT_BLOCK, at).unwrap();
+    let statuses =
+        read::stored(node, &shukuzo_core::block::ethereum::CURRENT_STATUSES, at).unwrap();
     (
         BlockV3::decode_all(&mut &block[..]).unwrap(),
         Vec::<Status>::decode_all(&mut &statuses[..]).unwrap(),

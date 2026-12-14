@@ -3,21 +3,61 @@
 use core::ops::{Bound, ControlFlow, RangeInclusive};
 use core::{fmt, slice};
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::Arc;
 
 use parity_scale_codec::Encode as _;
 use parking_lot::RwLock;
-use redb::{ReadOnlyTable, ReadableDatabase as _, ReadableTable as _};
+use redb::{ReadOnlyTable, ReadableDatabase as _, ReadableTable as _, TableHandle as _};
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::Entry;
 use sp_core::traits::CallContext;
 use sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
 
-use crate::file::{Kind, Record};
-use crate::finality::Finalized;
+use crate::code::declared::Resolution;
+use crate::file::{self, Kind, Record};
+use crate::finality::{self, Finalized};
 pub use crate::pin::testing::Reader;
 use crate::store::{Catalogue, Committed, Core, FILES, FIRST_KEPT, METADATA, Published, Store};
-use crate::{StoreError, availability, close, code, file, finality, import, pin, runtime};
+use crate::{StoreError, availability, close, code, import, pin, runtime};
+
+/// Compares every version-10 runtime's recorded event discovery with fresh admission.
+pub fn compare_events(
+    directory: &Path,
+    mut difference: impl FnMut(String),
+) -> Result<usize, StoreError> {
+    let database = redb::ReadOnlyDatabase::open(crate::store::database(directory))?;
+    let read = database.begin_read()?;
+    let found = read
+        .open_table(METADATA)
+        .map_err(|error| crate::store::required(METADATA.name(), error))?
+        .get(0)?
+        .map(|row| row.value());
+    if found != Some(10) {
+        return Err(StoreError::UnsupportedVersion { found, opens: 10 });
+    }
+    let mut compared = 0;
+    for row in read.open_table(runtime::PREPARED)?.iter()? {
+        let (hash, row) = row?;
+        let (version, selected) = runtime::head::<(Resolution, Vec<u8>), _>(&mut row.value())?;
+        let result = match selected {
+            Some(Ok((recorded, bytes))) => {
+                let fresh = runtime::Metadata::try_new(&bytes)?;
+                let held = recorded.as_ref().map(|outcome| &outcome.events);
+                let new = fresh.resolution().as_ref().map(|outcome| &outcome.events);
+                compared += 1;
+                if held == new {
+                    continue;
+                }
+                format!("recorded {held:?}, fresh {new:?}")
+            }
+            Some(Err(reason)) => format!("unread metadata: {reason}"),
+            None => String::from("no selected metadata"),
+        };
+        difference(format!("{} spec {} {result}", hex::encode(hash.value()), version.spec_version));
+    }
+    Ok(compared)
+}
 
 /// A call's capture of the store, as `Store::capture` takes it.
 pub struct Snapshot {
@@ -362,8 +402,7 @@ impl Store {
         while let Some(kind) = next {
             let wanted = match &kind {
                 Kind::Storage(file::Storage::Changes(entry) | file::Storage::Snapshot(entry)) => {
-                    kind.derived().is_none()
-                        && entries.is_none_or(|entries| entries.contains(entry))
+                    !kind.is_derived() && entries.is_none_or(|entries| entries.contains(entry))
                 }
                 Kind::Chain(file::Chain::Merkle) => true,
                 Kind::Chain(file::Chain::Block) => false,
@@ -478,52 +517,4 @@ fn written(
         }
     }
     Ok(())
-}
-
-/// Rewrites the chain row in `write` in the form a binary before chain database version 9 wrote,
-/// whose inputs before version 8 held the index alias `groups` after the timestamp binding.
-pub fn of_earlier_inputs(
-    write: &redb::WriteTransaction,
-    groups: &[BTreeSet<scale_info::Path<scale_info::form::PortableForm>>],
-) {
-    let mut table = write.open_table(crate::store::CHAIN).expect("the chain table opens");
-    let kept = table
-        .get(0)
-        .expect("the chain row reads")
-        .expect("a store keeps its chain row")
-        .value()
-        .to_vec();
-    // reason: the row keeps the blocks of a file and the genesis hash before its inputs.
-    let rest = &mut &kept[4 + 32..];
-    let _ = <Vec<crate::chain::AuthoritySetHardFork> as parity_scale_codec::Decode>::decode(rest)
-        .expect("the chain row holds this version's inputs");
-    let at = kept.len() - rest.len();
-    let mut earlier = kept[..at].to_vec();
-    earlier.push(0);
-    let metadata = write.open_table(METADATA).unwrap();
-    if crate::store::metadata(&metadata, 0).unwrap() < crate::format::INPUTS {
-        groups.encode_to(&mut earlier);
-    }
-    earlier.extend_from_slice(rest);
-    earlier_runtimes(write);
-    assert!(write.delete_table(runtime::DURATIONS).unwrap());
-    let _ = table.insert(0, earlier.as_slice()).expect("the chain row writes");
-}
-
-/// The prepared codes before their structural outcomes were recorded.
-pub(crate) fn earlier_runtimes(write: &redb::WriteTransaction) {
-    {
-        let prepared = write.open_table(runtime::PREPARED).unwrap();
-        let mut previous = write.open_table(runtime::PREVIOUS).unwrap();
-        for row in prepared.iter().unwrap() {
-            let (hash, value) = row.unwrap();
-            let mut bytes = value.value();
-            let (version, choice) =
-                runtime::head::<code::declared::Resolution, _>(&mut bytes).unwrap();
-            let mut encoded = (version, choice.and_then(Result::ok).map(|_| ())).encode();
-            encoded.extend_from_slice(bytes);
-            let _ = previous.insert(hash.value(), encoded.as_slice()).unwrap();
-        }
-    }
-    let _ = write.delete_table(runtime::PREPARED).unwrap();
 }

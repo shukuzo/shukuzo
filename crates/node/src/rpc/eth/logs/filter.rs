@@ -1,12 +1,14 @@
-use crate::rpc::RpcError;
-use crate::rpc::eth::wire::BlockNumberOrHash;
 use core::fmt;
 use core::marker::PhantomData;
+
 use jsonrpsee::types::ErrorObjectOwned;
 use serde::de::{DeserializeOwned, Error as _, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use sp_core::{H160, H256};
+
+use crate::rpc::RpcError;
+use crate::rpc::eth::wire::BlockNumberOrHash;
 
 /// Frontier accepts at most this many entries in each variadic filter argument.
 const MAX_ENTRIES: usize = 1024;
@@ -25,6 +27,18 @@ pub(crate) struct Filter {
 impl Filter {
     pub(crate) const ALL: Self =
         Self { from_block: None, to_block: None, block_hash: None, address: None, topics: None };
+
+    /// Every array element after the first has a comma. A growing vector may hold twice
+    /// its populated slots, or its initial four slots. Count separators in borrowed input
+    /// before allocating; separators in an invalid string can only increase this bound.
+    pub(crate) fn decode_limit(input: &str) -> usize {
+        let slots = input.bytes().fold(0_usize, |slots, byte| match byte {
+            b'[' => slots.saturating_add(6),
+            b',' => slots.saturating_add(2),
+            _ => slots,
+        });
+        slots.saturating_mul(size_of::<Option<List<Option<H256>>>>())
+    }
 
     pub(crate) fn lower_bound(&self) -> Option<&BlockNumberOrHash> {
         self.from_block.as_ref()
@@ -59,18 +73,6 @@ impl Filter {
             .flatten()
             .map(List::allocation)
             .fold(address + topics.allocation(), usize::saturating_add)
-    }
-
-    /// Every array element after the first has a comma. A growing vector may hold twice
-    /// its populated slots, or its initial four slots. Count separators in borrowed input
-    /// before allocating; separators in an invalid string can only increase this bound.
-    pub(crate) fn decode_limit(input: &str) -> usize {
-        let slots = input.bytes().fold(0_usize, |slots, byte| match byte {
-            b'[' => slots.saturating_add(6),
-            b',' => slots.saturating_add(2),
-            _ => slots,
-        });
-        slots.saturating_mul(size_of::<Option<List<Option<H256>>>>())
     }
 
     pub(crate) fn matches(&self, address: &H160, topics: &[H256]) -> bool {
@@ -200,6 +202,7 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for Entries<T> {
 
     fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
         let mut entries = Vec::new();
+        // Bound: Read one entry per pass until the array ends or MAX_ENTRIES is reached.
         while entries.len() < MAX_ENTRIES {
             let Some(entry) = seq.next_element()? else { return Ok(List::Many(entries)) };
             entries.push(entry);

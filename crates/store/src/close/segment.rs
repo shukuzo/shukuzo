@@ -1,5 +1,6 @@
 //! Small closes of drained generations.
 
+use core::cmp::Reverse;
 use std::sync::Arc;
 
 use shukuzo_core::merkle::{Entry, Key, MerkleValues, StorageBytes};
@@ -131,13 +132,18 @@ fn block_runs(changes: &Changes) -> impl Iterator<Item = (Named<'_>, Run<'_>)> {
 
 /// Folds `each` over every entry `blocks` write, in entry order, with that entry's runs in block
 /// order. It holds one cursor per block, so its memory does not grow with the rows.
-pub(crate) fn entries<'blocks, T>(
+pub(crate) fn entries<
+    'blocks,
+    T,
+    F: FnMut(T, &Named<'blocks>, &[Run<'blocks>]) -> Result<T, StoreError>,
+>(
     blocks: &'blocks [Arc<Changes>],
     mut folded: T,
-    mut each: impl FnMut(T, &Named<'blocks>, &[Run<'blocks>]) -> Result<T, StoreError>,
+    mut each: F,
 ) -> Result<T, StoreError> {
     let mut cursors: Vec<_> = blocks.iter().map(|changes| block_runs(changes).peekable()).collect();
     let mut runs = Vec::with_capacity(blocks.len());
+    // Bound: each pass consumes the least entry from every cursor that offers it until all are spent.
     while let Some(next) =
         cursors.iter_mut().filter_map(|cursor| cursor.peek().map(|(entry, _)| entry.clone())).min()
     {
@@ -157,7 +163,6 @@ pub(crate) fn entries<'blocks, T>(
 pub(crate) fn rows<'changes>(
     runs: &[Run<'changes>],
 ) -> impl Iterator<Item = Row<'changes>> + use<'changes> {
-    use core::cmp::Reverse;
     let mut heap = std::collections::BinaryHeap::with_capacity(runs.len());
     let runs = Vec::from(runs);
     for (at, run) in runs.iter().enumerate() {
@@ -222,6 +227,7 @@ fn merkle_region(
 ) -> Result<(), StoreError> {
     let mut changes = merkle_rows(blocks).peekable();
     for element in parent.elements() {
+        // Bound: each pass consumes one earlier change until the parent key or exhaustion.
         while let Some(row) = changes.next_if(|row| row.key < element.key()) {
             emit(sink, &row)?;
         }
@@ -288,7 +294,7 @@ pub(crate) fn write(
         .expect("genesis is never in a segment, so its first block has a parent");
     let range = Range::Changes(first..=last);
     let chain = store.chain().genesis_hash();
-    let writing = super::Writing::new(store)?;
+    let writing = crate::close::Writing::new(store)?;
     let mut encoded = Vec::new();
     let mut logical = Vec::new();
     let changes_output = crate::close::write_kind(
@@ -312,7 +318,7 @@ pub(crate) fn write(
             })
         },
     )?;
-    let mut written = super::finished(changes_output, encoded)?;
+    let mut written = crate::close::finished(changes_output, encoded)?;
     let mut merkle_encoded = Vec::new();
     let merkle_output = crate::close::write_kind(
         &writing,
@@ -335,7 +341,7 @@ pub(crate) fn write(
             Ok(packed)
         },
     )?;
-    let mut segment = super::finished(merkle_output, merkle_encoded)?;
+    let mut segment = crate::close::finished(merkle_output, merkle_encoded)?;
     // reason: the range merge finds the entries its segments hold through their Merkle records.
     let logical = file::LogicalWrites::new(logical)?;
     for merkle in &mut segment {

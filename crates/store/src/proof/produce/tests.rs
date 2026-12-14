@@ -7,11 +7,13 @@ use sc_client_api::backend::{
 };
 use shukuzo_core::merkle::{Entry, Key, MerkleValues, StorageBytes};
 use sp_blockchain::HeaderBackend as _;
+use sp_consensus_grandpa::{AuthorityPair, ConsensusLog, ScheduledChange};
 use sp_core::Pair as _;
+use sp_state_machine::Backend as _;
 
 use crate::file;
 use crate::proof::kind::Kind;
-use crate::pruning::tests::retention::append;
+use crate::pruning::tests::retention;
 use crate::store::backend::tests::Signed;
 use crate::store::drain::tests::History;
 
@@ -19,9 +21,6 @@ type Stored = Vec<(Key<Box<[u8]>>, Option<(bool, Vec<u8>)>)>;
 
 #[test]
 fn interval_proof_workspace_is_independent_of_block_count() {
-    use crate::proof::produce::{commitments, interval};
-    use crate::state::kept::Publication;
-
     let writes = (0..256).map(|index| (key(index), Some(vec![index as u8; 64]))).collect();
     let mut history = History::new(32, vec![(None, writes)]);
     for number in 32..=95 {
@@ -49,9 +48,9 @@ fn interval_proof_workspace_is_independent_of_block_count() {
     let mut measurements = Vec::new();
     for count in [8, 64] {
         let blocks = 32..=31 + count;
-        let publication = Publication::current(history.store.core());
+        let publication = crate::state::kept::Publication::current(history.store.core());
         let produce = || {
-            commitments(
+            crate::proof::produce::commitments(
                 &publication,
                 &history.store.chain().genesis_hash(),
                 blocks.clone(),
@@ -69,8 +68,11 @@ fn interval_proof_workspace_is_independent_of_block_count() {
             "interval blocks={count} peak_bytes={peak} retained_bytes={retained} workspace_bytes={workspace}"
         );
         measurements.push(workspace);
-        let proof = interval(&history.store, blocks.clone(), &entries, None).unwrap();
-        let Kind::Interval { merkle, .. } = &proof.kind else { panic!("interval proof") };
+        let proof = crate::proof::produce::interval(&history.store, blocks.clone(), &entries, None)
+            .unwrap();
+        let Kind::Interval { merkle, blocks: _, entries: _, files: _ } = &proof.kind else {
+            panic!("interval proof")
+        };
         assert_eq!(merkle.blocks(), Some(blocks));
         derives(merkle, &expected[1..=count as usize]);
     }
@@ -111,8 +113,12 @@ fn an_interval_commits_to_exactly_its_blocks() {
     for blocks in [128..=128, 159..=159, 255..=255, 150..=170, 128..=255] {
         let mut carried = Vec::new();
         for (length, history) in &stores {
-            let proof = super::interval(&history.store, blocks.clone(), &entries, None).unwrap();
-            let Kind::Interval { merkle, .. } = &proof.kind else { panic!("interval proof") };
+            let proof =
+                crate::proof::produce::interval(&history.store, blocks.clone(), &entries, None)
+                    .unwrap();
+            let Kind::Interval { merkle, blocks: _, entries: _, files: _ } = &proof.kind else {
+                panic!("interval proof")
+            };
             assert_eq!(
                 merkle.blocks(),
                 Some(blocks.clone()),
@@ -177,8 +183,10 @@ fn proves(
     entries: &BTreeSet<Entry>,
     expected: &[MerkleValues],
 ) {
-    let proof = super::interval(store, blocks.clone(), entries, None).unwrap();
-    let Kind::Interval { merkle, .. } = &proof.kind else { panic!("interval proof") };
+    let proof = crate::proof::produce::interval(store, blocks.clone(), entries, None).unwrap();
+    let Kind::Interval { merkle, blocks: _, entries: _, files: _ } = &proof.kind else {
+        panic!("interval proof")
+    };
     per_block_derives(store, merkle, blocks.clone(), expected);
     let Either::Right(proven) =
         proof.verify(store.chain(), &crate::store::tests::budget()).unwrap()
@@ -227,7 +235,7 @@ fn an_interval_across_the_drained_block_derives_every_block() {
     let publication = crate::state::kept::Publication::current(history.store.core());
     for blocks in [40..=50, 60..=70, 90..=100, 127..=131, 128..=134, 132..=139] {
         let expected = &expected[*blocks.start() as usize - 31..=*blocks.end() as usize - 31];
-        let merkle = super::commitments(
+        let merkle = crate::proof::produce::commitments(
             &publication,
             &history.store.chain().genesis_hash(),
             blocks.clone(),
@@ -252,8 +260,7 @@ fn an_interval_across_a_snapshot_merkle_file_derives_every_block() {
     let _ = storage.top.insert(key.to_vec(), later.to_vec());
     let root = <sp_trie::LayoutV1<sp_runtime::traits::BlakeTwo256> as sp_trie::TrieConfiguration>::trie_root(storage.top);
     let header = shukuzo_test_support::history::child(&headers[4], root);
-    let signer =
-        sp_consensus_grandpa::AuthorityPair::from_seed(&shukuzo_test_support::generated::SEED);
+    let signer = AuthorityPair::from_seed(&shukuzo_test_support::generated::SEED);
     let proof = shukuzo_test_support::justification::justification(&header, &[signer], 1, 0);
     crate::store::tests::history::replay(
         &store,
@@ -310,13 +317,11 @@ fn derives(merkle: &crate::proof::kind::Merkle, expected: &[MerkleValues]) {
 
 #[test]
 fn point_proof_finality_reads_closed_blocks_on_a_partly_settled_backfill() {
-    use sp_storage::well_known_keys::CODE;
-
     let (_directory, store, headers, justification) =
         crate::close::gap::tests::warped_later_proof();
     let published = store.core().published.load_full();
     let read = &published.read;
-    let result = super::path(
+    let result = crate::proof::produce::path(
         &store,
         read,
         crate::finality::HeaderTables {
@@ -325,7 +330,7 @@ fn point_proof_finality_reads_closed_blocks_on_a_partly_settled_backfill() {
         },
         headers[1].number..=headers[1].number,
         crate::store::resume(read).unwrap().committed.map(|head| head.number()),
-        &mut super::allowance().unwrap(),
+        &mut crate::proof::produce::allowance().unwrap(),
     );
     assert!(
         result.is_ok(),
@@ -335,7 +340,7 @@ fn point_proof_finality_reads_closed_blocks_on_a_partly_settled_backfill() {
     assert!(verifier_finalizes(&store, &rows), "the verifier's fold finalizes the path");
     // reason: a path jumps over the justified header below the block it names, so the path
     // that names that header shows the justification the store read for it.
-    let settled = super::path(
+    let settled = crate::proof::produce::path(
         &store,
         read,
         crate::finality::HeaderTables {
@@ -344,7 +349,7 @@ fn point_proof_finality_reads_closed_blocks_on_a_partly_settled_backfill() {
         },
         headers[0].number..=headers[0].number,
         crate::store::resume(read).unwrap().committed.map(|head| head.number()),
-        &mut super::allowance().unwrap(),
+        &mut crate::proof::produce::allowance().unwrap(),
     )
     .unwrap();
     assert_eq!(
@@ -364,7 +369,10 @@ fn point_proof_finality_reads_closed_blocks_on_a_partly_settled_backfill() {
     let target = store.authority_set().head().unwrap().header().clone();
     assert_eq!(target.parent_hash, headers[1].hash());
     let expected = BTreeMap::from([
-        (CODE.to_vec(), Some(crate::import::tests::kept::runtime(false))),
+        (
+            sp_storage::well_known_keys::CODE.to_vec(),
+            Some(crate::import::tests::kept::runtime(false)),
+        ),
         (b"absent".to_vec(), None),
     ]);
     let keys: BTreeSet<_> = expected.keys().cloned().collect();
@@ -422,7 +430,7 @@ fn interval_proof_path_holds_every_header_of_its_range_after_one_jump() {
     assert_eq!(lengths, [2, 3, 3], "the path names the hard fork, one jump and the block");
     let published = history.store.core().published.load_full();
     let read = &published.read;
-    let rows = super::path(
+    let rows = crate::proof::produce::path(
         &history.store,
         read,
         crate::finality::HeaderTables {
@@ -431,17 +439,24 @@ fn interval_proof_path_holds_every_header_of_its_range_after_one_jump() {
         },
         70..=80,
         crate::store::resume(read).unwrap().committed.map(|head| head.number()),
-        &mut super::allowance().unwrap(),
+        &mut crate::proof::produce::allowance().unwrap(),
     )
     .unwrap();
     let numbers: Vec<u32> = rows.iter().map(|row| row.header.number).collect();
     assert_eq!(numbers, [31, 69].into_iter().chain(70..=80).collect::<Vec<_>>());
     let entries = BTreeSet::from([Entry::Main(Entry::of(b"key").into_owned())]);
-    let proof = super::interval(&history.store, 70..=80, &entries, None).unwrap();
+    let proof = crate::proof::produce::interval(&history.store, 70..=80, &entries, None).unwrap();
     assert!(
         proof.verify(history.store.chain(), &crate::store::tests::budget()).unwrap().is_right()
     );
 }
+
+const CHECKPOINT: u32 = 41;
+// The hard fork's block, below the first file; a block's offset is its distance from it.
+const FORK: u32 = crate::store::SEGMENT_BLOCKS - 1;
+// reason: forks, set ends, two delayed crossings of a justification period of 8 and a delay
+// of 3, then a period.
+const BOUND: usize = 2 + 5 + 2 * (8 + 3) + 8;
 
 /// A chain from a hard fork at set 0 whose set changes a delay after its signal, twice in a row,
 /// at its signal, and at a declared checkpoint holding the set the fold counts: a proof of every
@@ -450,14 +465,6 @@ fn interval_proof_path_holds_every_header_of_its_range_after_one_jump() {
 /// checkpoint and as it declares one.
 #[test]
 fn proofs_verify_on_every_side_of_each_set_change_and_the_checkpoint() {
-    use sp_consensus_grandpa::{AuthorityPair, ConsensusLog, ScheduledChange};
-
-    // The hard fork's block, below the first file; a block's offset is its distance from it.
-    const FORK: u32 = crate::store::SEGMENT_BLOCKS - 1;
-    const CHECKPOINT: u32 = 41;
-    // reason: forks, set ends, two delayed crossings of a justification period of 8 and a delay
-    // of 3, then a period.
-    const BOUND: usize = 2 + 5 + 2 * (8 + 3) + 8;
     // reason: the hard fork's key signs set 0, and set `n` is the one `keys[n]` signs.
     let keys: Vec<_> = (1..=6).map(|seed| AuthorityPair::from_seed(&[seed; 32])).collect();
     let value = |offset: u32| Some(offset.to_be_bytes().repeat(10));
@@ -522,7 +529,13 @@ fn proofs_verify_on_every_side_of_each_set_change_and_the_checkpoint() {
     for (name, history) in [("no checkpoint", &plain), ("checkpoint", &declared)] {
         let chain = history.store.chain();
         for offset in 1..=64 {
-            let proof = match super::point(&history.store, FORK + offset, None, &wanted, None) {
+            let proof = match crate::proof::produce::point(
+                &history.store,
+                FORK + offset,
+                None,
+                &wanted,
+                None,
+            ) {
                 Ok(proof) => proof,
                 Err(error) => {
                     failures.push(format!("{name}: point {offset} not produced: {error}"));
@@ -542,7 +555,12 @@ fn proofs_verify_on_every_side_of_each_set_change_and_the_checkpoint() {
         for center in [13, 17, 24, 33, CHECKPOINT] {
             for offsets in [center..=center, center - 2..=center + 2] {
                 let blocks = FORK + offsets.start()..=FORK + offsets.end();
-                let proof = match super::interval(&history.store, blocks.clone(), &entries, None) {
+                let proof = match crate::proof::produce::interval(
+                    &history.store,
+                    blocks.clone(),
+                    &entries,
+                    None,
+                ) {
                     Ok(proof) => proof,
                     Err(error) => {
                         failures
@@ -550,7 +568,9 @@ fn proofs_verify_on_every_side_of_each_set_change_and_the_checkpoint() {
                         continue;
                     }
                 };
-                let Kind::Interval { merkle, .. } = &proof.kind else { panic!("interval proof") };
+                let Kind::Interval { merkle, blocks: _, entries: _, files: _ } = &proof.kind else {
+                    panic!("interval proof")
+                };
                 if merkle.blocks().as_ref() != Some(&blocks) {
                     failures.push(format!(
                         "{name}: interval {offsets:?} commits to {:?}",
@@ -574,7 +594,7 @@ fn proofs_verify_on_every_side_of_each_set_change_and_the_checkpoint() {
         let published = history.store.core().published.load_full();
         let read = &published.read;
         let whole = |limit| {
-            super::path(
+            crate::proof::produce::path(
                 &history.store,
                 read,
                 crate::finality::HeaderTables {
@@ -636,18 +656,18 @@ fn a_public_anchor_survives_the_head_becoming_historical() {
     let store = chain.open(directory.path(), Some(1));
     let key = b"old public anchor";
     let entry = Entry::Main(Entry::of(key).into_owned());
-    let mut head = append(
+    let mut head = retention::append(
         &chain,
         &store,
         &chain.headers[0],
         vec![(key.to_vec(), Some(vec![3; 40]))],
         Vec::new(),
     );
-    head = append(&chain, &store, &head, Vec::new(), Vec::new());
+    head = retention::append(&chain, &store, &head, Vec::new(), Vec::new());
     assert_eq!(head.number, 31);
     let snapshot = snapshot_at(&store, &entry, 31, key, Some(&[3; 40]));
     for _ in 32..=63 {
-        head = append(&chain, &store, &head, Vec::new(), Vec::new());
+        head = retention::append(&chain, &store, &head, Vec::new(), Vec::new());
     }
     let floor = head.clone();
     assert_eq!(floor.number, 63);
@@ -667,16 +687,23 @@ fn a_public_anchor_survives_the_head_becoming_historical() {
         history.scan_sources(&entry, 31..=31, |_, _| Ok(())),
         Err(crate::StoreError::MissingHistory { block: 31 })
     ));
-    let proof = super::interval(&store, 63..=63, &BTreeSet::from([entry]), None).unwrap();
-    let Kind::Interval { files, .. } = &proof.kind else {
+    let proof =
+        crate::proof::produce::interval(&store, 63..=63, &BTreeSet::from([entry]), None).unwrap();
+    let Kind::Interval { files, blocks: _, entries: _, merkle: _ } = &proof.kind else {
         panic!("expected interval proof");
     };
     assert!(files.contains(&file));
     assert!(proof.verify(store.chain(), &crate::store::tests::budget()).unwrap().is_right());
 
-    head = append(&chain, &store, &head, vec![(key.to_vec(), Some(vec![4; 40]))], Vec::new());
+    head = retention::append(
+        &chain,
+        &store,
+        &head,
+        vec![(key.to_vec(), Some(vec![4; 40]))],
+        Vec::new(),
+    );
     for _ in 65..=95 {
-        head = append(&chain, &store, &head, Vec::new(), Vec::new());
+        head = retention::append(&chain, &store, &head, Vec::new(), Vec::new());
     }
     assert_eq!(store.core().facts().first_kept, 63);
     assert!(store.core().facts().drained() > floor.number);
@@ -688,26 +715,24 @@ fn a_public_anchor_survives_the_head_becoming_historical() {
 
 #[test]
 fn a_floor_snapshot_keeps_its_predecessor_private() {
-    use sp_state_machine::Backend as _;
-
     let chain = Signed::new();
     let directory = shukuzo_test_utils::directory::scratch();
     let store = chain.open(directory.path(), Some(1));
     let key = b"private before deletion";
     let entry = Entry::Main(Entry::of(key).into_owned());
-    let mut head = append(
+    let mut head = retention::append(
         &chain,
         &store,
         &chain.headers[0],
         vec![(key.to_vec(), Some(vec![3; 40]))],
         Vec::new(),
     );
-    head = append(&chain, &store, &head, Vec::new(), Vec::new());
+    head = retention::append(&chain, &store, &head, Vec::new(), Vec::new());
     let snapshot = snapshot_at(&store, &entry, 31, key, Some(&[3; 40]));
     for _ in 32..=62 {
-        head = append(&chain, &store, &head, Vec::new(), Vec::new());
+        head = retention::append(&chain, &store, &head, Vec::new(), Vec::new());
     }
-    let child = append(&chain, &store, &head, vec![(key.to_vec(), None)], Vec::new());
+    let child = retention::append(&chain, &store, &head, vec![(key.to_vec(), None)], Vec::new());
     let _ = snapshot_at(&store, &entry, 63, key, None);
     let file = store.pin(&snapshot, 31).unwrap().file();
     let replacement = store.pin(&snapshot, 63).unwrap().file();
@@ -726,7 +751,7 @@ fn a_floor_snapshot_keeps_its_predecessor_private() {
     let physical = published.file_catalogue(crate::store::FileAccess::Physical);
     let parent = head.number..=head.number;
     let names_predecessor_snapshot = |catalogue| {
-        super::chosen(catalogue, &published.published, &entry, &parent)
+        crate::proof::produce::chosen(catalogue, &published.published, &entry, &parent)
             .iter()
             .any(|(_, record)| record.file == file)
     };
@@ -749,8 +774,9 @@ fn a_floor_snapshot_keeps_its_predecessor_private() {
         .unwrap();
     assert_eq!(snapshots.as_slice(), core::slice::from_ref(&(63..=63)));
 
-    let proof = super::interval(&store, 63..=63, &BTreeSet::from([entry]), None).unwrap();
-    let Kind::Interval { files, .. } = &proof.kind else {
+    let proof =
+        crate::proof::produce::interval(&store, 63..=63, &BTreeSet::from([entry]), None).unwrap();
+    let Kind::Interval { files, blocks: _, entries: _, merkle: _ } = &proof.kind else {
         panic!("expected interval proof");
     };
     assert!(!files.contains(&file));

@@ -12,7 +12,6 @@ use shukuzo_core::block::Header;
 use shukuzo_core::error::report;
 use shukuzo_core::merkle::StorageBytes;
 use sp_blockchain::HeaderBackend as _;
-use sp_consensus_grandpa::GRANDPA_ENGINE_ID;
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::{Backend as _, InMemoryBackend, IterArgs, StorageIterator as _};
@@ -20,7 +19,7 @@ use sp_storage::{ChildInfo, StateVersion};
 
 use crate::store::backend::tests::{self, Signed};
 use crate::tests::held_oracle::generator::{self, BlockId, History, KeyUniverse, Step};
-use crate::tests::held_oracle::model::{BlockEntries, BlockOp, execute_on_backend};
+use crate::tests::held_oracle::model::{BlockEntries, BlockOp};
 use crate::{BlockTrie, RowSource, Store};
 
 type StorageBatch = Vec<(Option<ChildInfo>, Vec<(Vec<u8>, Option<Vec<u8>>)>)>;
@@ -151,7 +150,11 @@ pub(crate) fn run_history(history: &History, with_sdk: bool) -> Result<(), Strin
                         format!("step {step_index}: open parent {parent:?} failed: {error}")
                     })?;
                 let (store_changes, store_removals) =
-                    execute_on_backend(&store_parent, ops, *version);
+                    crate::tests::held_oracle::model::execute_on_backend(
+                        &store_parent,
+                        ops,
+                        *version,
+                    );
                 drop(store_parent);
 
                 if store_removals != model_removals {
@@ -169,7 +172,10 @@ pub(crate) fn run_history(history: &History, with_sdk: bool) -> Result<(), Strin
                 }
 
                 let next_sdk = if let Some(parent_sdk) = &parent_record.sdk {
-                    let (sdk_changes, sdk_removals) = execute_on_backend(parent_sdk, ops, *version);
+                    let (sdk_changes, sdk_removals) =
+                        crate::tests::held_oracle::model::execute_on_backend(
+                            parent_sdk, ops, *version,
+                        );
                     if store_removals != sdk_removals {
                         return Err(format!(
                             "step {step_index} import {id:?}: removal report vs SDK: store={store_removals:?} sdk={sdk_removals:?}"
@@ -289,7 +295,10 @@ pub(crate) fn run_history(history: &History, with_sdk: bool) -> Result<(), Strin
                         .map_err(|error| format!("step {step_index}: mark_finalized: {error}"))?;
                 }
                 operation
-                    .mark_finalized(last.hash(), Some((GRANDPA_ENGINE_ID, justification)))
+                    .mark_finalized(
+                        last.hash(),
+                        Some((sp_consensus_grandpa::GRANDPA_ENGINE_ID, justification)),
+                    )
                     .map_err(|error| format!("step {step_index}: mark_finalized last: {error}"))?;
                 if !best_survives {
                     operation
@@ -889,8 +898,9 @@ fn compare_block(check: &BlockCheck<'_>) -> Result<(), String> {
     Ok(())
 }
 
+static EMPTY: BTreeSet<Vec<u8>> = BTreeSet::new();
+
 fn empty_set() -> &'static BTreeSet<Vec<u8>> {
-    static EMPTY: BTreeSet<Vec<u8>> = BTreeSet::new();
     &EMPTY
 }
 
@@ -934,9 +944,9 @@ fn decrement_last_byte(key: &[u8]) -> Option<Vec<u8>> {
     if last == 0 {
         return None;
     }
-    let mut out = prefix.to_vec();
-    out.push(last - 1);
-    Some(out)
+    let mut output = prefix.to_vec();
+    output.push(last - 1);
+    Some(output)
 }
 
 fn build_range_bounds(
@@ -1071,15 +1081,15 @@ fn record_touched(
 ) {
     for op in ops {
         match op {
-            BlockOp::SetMain { key, .. } | BlockOp::DeleteMain { key } => {
+            BlockOp::SetMain { key, value: _ } | BlockOp::DeleteMain { key } => {
                 let _ = touched_main.insert(key.clone());
             }
-            BlockOp::SetChild { child, key, .. } | BlockOp::DeleteChild { child, key } => {
+            BlockOp::SetChild { child, key, value: _ } | BlockOp::DeleteChild { child, key } => {
                 let _ = touched_children.entry(child.clone()).or_default().insert(key.clone());
             }
-            BlockOp::ClearMainPrefix { .. }
-            | BlockOp::ClearChildPrefix { .. }
-            | BlockOp::KillChild { .. } => {}
+            BlockOp::ClearMainPrefix { prefix: _, limit: _ }
+            | BlockOp::ClearChildPrefix { child: _, prefix: _, limit: _ }
+            | BlockOp::KillChild { child: _, limit: _ } => {}
         }
     }
 }

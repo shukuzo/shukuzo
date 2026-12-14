@@ -15,6 +15,6 @@ impl fmt::Display for ClosingError {
 impl error::Error for ClosingError {}
 
 // reason: the service's queued guard must not keep its store alive after the task manager drops.
-pub(crate) fn guard(fail: impl FnOnce(ClosingError)) -> sp_core::defer::DeferGuard<impl FnOnce()> {
+pub(crate) fn guard<F: FnOnce(ClosingError)>(fail: F) -> sp_core::defer::DeferGuard<impl FnOnce()> {
     sp_core::defer::DeferGuard::new(move || fail(ClosingError))
 }

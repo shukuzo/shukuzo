@@ -1,22 +1,22 @@
-use crate::cli;
-use crate::cli::output::OutputError;
-use crate::cli::{options, output};
 use core::{error, fmt};
+use std::fs::File;
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use either::Either;
 use parity_scale_codec::Encode as _;
 use shukuzo_core::block::Block;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::chain::Spec;
-use shukuzo_store::proof::{Proof, VERIFY_BYTES, produce};
+use shukuzo_store::proof::{self, Proof, produce};
 use shukuzo_store::{Store, StoreError, verify};
 use sp_runtime::generic::BlockId;
 use sp_storage::{ChildInfo, StorageKey};
-use std::fs::File;
-use std::io;
-use std::io::{BufRead, Write};
-use std::path::PathBuf;
-use std::sync::Arc;
 use tokio::task::JoinError;
+
+use crate::cli::output::{self, OutputError};
+use crate::cli::{self, options};
 
 /// Reasons a proof is not written or not verified.
 #[derive(Debug)]
@@ -236,10 +236,10 @@ impl Prove {
                 let (at, trie) = (*at, trie.clone());
                 let keys = keys.iter().map(|key| key.0.clone()).collect();
                 let store = Arc::clone(&store);
-                crate::blocking::run(move || -> Result<_, ProofError> {
+                crate::blocking::run(move || {
                     let block = number(&store, &at)?;
                     produce::point(&store, block, trie, &keys, None)
-                        .map_err(|error| refused(VERIFY_BYTES, ProofError::from(error)))
+                        .map_err(|error| refused(proof::VERIFY_BYTES, ProofError::from(error)))
                 })
                 .await??
             }
@@ -249,7 +249,7 @@ impl Prove {
                 let store = Arc::clone(&store);
                 crate::blocking::run(move || {
                     produce::interval(&store, from..=to, &entries, None)
-                        .map_err(|error| refused(VERIFY_BYTES, ProofError::from(error)))
+                        .map_err(|error| refused(proof::VERIFY_BYTES, ProofError::from(error)))
                 })
                 .await??
             }
@@ -278,11 +278,11 @@ pub struct Verify {
 }
 
 impl Verify {
-    pub fn run<T: Sized>(&self, chain: &Spec<T>, output: &mut dyn Write) -> Result<(), ProofError> {
+    pub fn run<T>(&self, chain: &Spec<T>, output: &mut dyn Write) -> Result<(), ProofError> {
         let file = File::open(&self.proof)
             .map_err(|source| ProofError::Open { path: self.proof.clone(), source })?;
-        let verified = checked(io::BufReader::new(file), chain, VERIFY_BYTES)
-            .map_err(|error| refused(VERIFY_BYTES, error))?;
+        let verified = checked(io::BufReader::new(file), chain, proof::VERIFY_BYTES)
+            .map_err(|error| refused(proof::VERIFY_BYTES, error))?;
         let report = match verified {
             Either::Left(read) => serde_json::json!({
                 "genesis_hash": chain.genesis().hash(),
@@ -340,8 +340,8 @@ fn number(store: &Arc<Store>, at: &BlockId<Block>) -> Result<u32, ProofError> {
 
 /// The proof `input` holds, read and verified against `chain` within one `budget`-byte
 /// verification budget, as `verify` reads it.
-fn checked<T: Sized>(
-    input: impl BufRead,
+fn checked<T, R: BufRead>(
+    input: R,
     chain: &Spec<T>,
     budget: usize,
 ) -> Result<Either<verify::Read, verify::Proven>, ProofError> {

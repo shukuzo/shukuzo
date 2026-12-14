@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use arrow::array::{Array, AsArray as _, BinaryArray, RecordBatch};
-use arrow::datatypes::{Decimal256Type, Int64Type, UInt8Type, UInt32Type, i256};
+use arrow::datatypes::{Decimal256Type, Int64Type, UInt32Type, i256};
 use datafusion::catalog::view::ViewTable;
 use datafusion::catalog::{
     CatalogProvider as _, CatalogProviderList as _, MemoryCatalogProvider,
@@ -35,6 +35,7 @@ use shukuzo_store::{ErrorKind, Store};
 use shukuzo_test_support::runtime::{executor, metadata_code};
 use shukuzo_test_support::spec;
 use shukuzo_test_utils::directory::Scratch;
+use sp_core::crypto::{AccountId32, Ss58Codec as _};
 use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::generic::UncheckedExtrinsic;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
@@ -84,10 +85,6 @@ fn typed_views_share_payload_buffers() {
             assert_eq!(view.column(column).as_binary_view().value(0), expected);
         }
     }
-}
-
-fn decoded(metadata: RuntimeMetadataPrefixed) -> shukuzo_store::runtime::Metadata {
-    shukuzo_store::runtime::Metadata::try_new(&metadata.encode()).unwrap()
 }
 
 fn constant(value: &ScalarValue) -> String {
@@ -323,30 +320,62 @@ fn fields(
     entry: Entry,
     blocks: core::ops::RangeInclusive<u32>,
 ) -> arrow::datatypes::SchemaRef {
-    let preparation = crate::preparation::Preparation::new(
-        &tables.store,
-        &tables.head,
-        0..=tables.head.header().number,
-        None,
-    )
-    .unwrap();
-    let (state, _) = shukuzo_store::code::state(*blocks.end());
-    let identity = preparation.identity(state).unwrap().unwrap();
+    let view = tables.store.read_view();
+    let (through, _) = shukuzo_store::code::state(*blocks.end());
     match entry {
-        Entry::Main(_) => match tables.store.recorded_storage(&identity, &entry).unwrap() {
-            Some(storage) => storage.fields(),
-            None => shukuzo_store::schema::raw("suffix", "value"),
-        },
-        Entry::Extrinsics => {
-            let table = tables.store.recorded_table(&identity).unwrap();
-            match table {
-                Some(table) => shukuzo_store::schema::extrinsics(table.field().as_ref()),
-                None => shukuzo_store::schema::extrinsics(&arrow::datatypes::Field::new(
-                    "value",
-                    arrow::datatypes::DataType::Binary,
-                    true,
-                )),
+        Entry::Main(shukuzo_core::merkle::Key::Prefix(target_prefix)) => {
+            let mut charge = shukuzo_core::memory::Charge::default();
+            let names =
+                view.declared_names(shukuzo_store::code::declared::Kind::Storage, through).unwrap();
+            for (pallet, members) in names {
+                for member in members {
+                    let rows = view
+                        .declarations(
+                            shukuzo_store::code::declared::Kind::Storage,
+                            &pallet,
+                            &member,
+                            through,
+                            &mut charge,
+                        )
+                        .unwrap();
+                    let matches = rows.iter().any(|(_, held)| {
+                        matches!(
+                            held,
+                            shukuzo_store::code::declared::Held::Typed {
+                                declared: Some((resolved, _)),
+                                ..
+                            } if matches!(
+                                resolved.definition.as_ref(),
+                                shukuzo_store::code::declared::Definition::Storage { prefix, .. }
+                                    if prefix == &target_prefix
+                            )
+                        )
+                    });
+                    if matches {
+                        let name = datafusion::common::TableReference::partial(
+                            pallet.as_str(),
+                            member.as_str(),
+                        );
+                        let declared = crate::storage::Declared::read(
+                            &view,
+                            &name,
+                            *blocks.end(),
+                            shukuzo_core::memory::Charge::default(),
+                        )
+                        .unwrap();
+                        let (chain, _) = declared.chain(&name, &blocks, &mut charge).unwrap();
+                        let aligned =
+                            crate::storage::point_shape(None, &name, &chain, *blocks.end())
+                                .unwrap();
+                        return aligned.fields();
+                    }
+                }
             }
+            shukuzo_store::schema::raw("suffix", "value")
+        }
+        Entry::Main(_) => shukuzo_store::schema::raw("suffix", "value"),
+        Entry::Extrinsics => {
+            crate::storage::body_fields(&view, *blocks.end(), &mut shukuzo_core::memory::Charge::default()).unwrap()
         }
         Entry::Child(_) | Entry::Index(_) => shukuzo_store::schema::raw("key", "value"),
     }
@@ -1063,7 +1092,6 @@ async fn an_entry_before_its_first_file_reads_absent() {
 
 #[tokio::test]
 async fn ss58_display_uses_selected_prefix_and_preserves_account_bytes() {
-    use sp_core::crypto::{AccountId32, Ss58Codec as _};
     for format in [0, 42, 1000, 16383] {
         let (_directory, store, _, _document) = store(2, Some(format));
         let session = session(&store, 64 << 20).await;
@@ -1117,7 +1145,7 @@ async fn ss58_display_uses_selected_prefix_and_preserves_account_bytes() {
                 "{error}"
             );
         }
-        let address = AccountId32::new([255; 32]).to_ss58check_with_version(0_u16.into());
+        assert_eq!(address, account.to_ss58check_with_version(format.into()));
         assert_eq!(
             count(
                 &context,
@@ -1126,28 +1154,54 @@ async fn ss58_display_uses_selected_prefix_and_preserves_account_bytes() {
             .await,
             1
         );
+        let foreign = account.to_ss58check_with_version(105_u16.into());
+        let error = match context.sql(&format!("SELECT from_ss58('{foreign}')")).await {
+            Ok(frame) => frame.collect().await.unwrap_err(),
+            Err(error) => error,
+        };
+        assert!(shukuzo_core::error::report(&error).contains(&foreign), "{error}");
     }
+}
+
+#[tokio::test]
+async fn ss58_requires_a_chain_prefix_only_for_conversion() {
     let (_directory, store, _, _document) = store(2, None);
     let session = session(&store, 64 << 20).await;
     let context = context(&session);
     let address = AccountId32::new([255; 32]).to_ss58check_with_version(0_u16.into());
-    assert_eq!(count(&context, &format!("SELECT count(from_ss58('{address}'))")).await, 1);
-    let error =
-        match context.sql(&format!("SELECT ss58(decode('{}', 'hex'))", "ff".repeat(32))).await {
+    let bytes = format!("decode('{}', 'hex')", "ff".repeat(32));
+    assert_eq!(count(&context, &format!("SELECT count({bytes})")).await, 1);
+    for sql in [format!("SELECT count(from_ss58('{address}'))"), format!("SELECT ss58({bytes})")] {
+        let error = match context.sql(&sql).await {
             Ok(frame) => frame.collect().await.unwrap_err(),
             Err(error) => error,
         };
-    assert!(shukuzo_core::error::report(&error).contains("properties.ss58Format"), "{error}");
-    for invalid in [
-        "not an address".into(),
-        "a".repeat(51),
-        AccountId32::new([255; 32]).to_ss58check_with_version(46_u16.into()),
+        assert_eq!(
+            crate::wording(error.find_root()).to_string(),
+            "ss58 requires properties.ss58Format in the chain specification"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ss58_refuses_invalid_addresses_at_their_batch_row() {
+    let (_directory, store, _, _document) = store(2, Some(42));
+    let session = session(&store, 64 << 20).await;
+    let context = context(&session);
+    let reserved = AccountId32::new([255; 32]).to_ss58check_with_version(46_u16.into());
+    for (invalid, reason) in [
+        ("not an address", "invalid base58 character"),
+        ("1", "invalid length or leading zeroes"),
+        (&reserved, "expected SS58 prefix 42"),
+        ("5CDvHBym6RLoxTdX9MS1acpaDbNxaFagqM5LpBiFGjWT6o1m", "invalid checksum"),
+        (&"a".repeat(51), "exceeds 50 characters at batch row 0"),
     ] {
         let error = match context.sql(&format!("SELECT from_ss58('{invalid}')")).await {
             Ok(frame) => frame.collect().await.unwrap_err(),
             Err(error) => error,
         };
-        assert!(shukuzo_core::error::report(&error).contains("from_ss58"), "{error}");
+        let message = shukuzo_core::error::report(&error);
+        assert!(message.contains("from_ss58") && message.contains(reason), "{error}");
     }
     let valid = AccountId32::new([7; 32]).to_ss58check_with_version(42_u16.into());
     let value: arrow::array::ArrayRef =
@@ -1424,11 +1478,6 @@ async fn typed_points_preserve_values() {
     assert_eq!(values.value_length(0), 2);
     assert_eq!(values.value_length(1), 0);
     assert_eq!(values.null_count(), 0);
-    let identity = shukuzo_store::runtime::Code::new(&code, &executor())
-        .unwrap()
-        .metadata()
-        .unwrap()
-        .identity();
     let (_, plan) = history::read(
         &statement(&session, [Entry::Main(Entry::of(&recursive).into_owned())]),
         &Entry::Main(Entry::of(&recursive).into_owned()),
@@ -1453,7 +1502,7 @@ async fn typed_points_preserve_values() {
             Tree::Leaf(15),
             Tree::Next(Box::new(Tree::Next(Box::new(Tree::Leaf(21))))),
         ]
-        .map(|tree| (tree.encode(), identity))
+        .map(|tree| tree.encode())
     );
     let (_, last) =
         typed_point(&session, Entry::Main(Entry::of(&recursive).into_owned()), 4095).await.unwrap();
@@ -1461,7 +1510,7 @@ async fn typed_points_preserve_values() {
     let rows = collected(&context, "SELECT value FROM recursive_last").await;
     assert_eq!(
         opaque(rows.column(0)),
-        [(Tree::Next(Box::new(Tree::Next(Box::new(Tree::Leaf(21))))).encode(), identity)]
+        [Tree::Next(Box::new(Tree::Next(Box::new(Tree::Leaf(21))))).encode()]
     );
     for (block, rows, empty) in [(4093, 2, 0), (4094, 2, 2), (4095, 1, 0)] {
         let (_, table) =
@@ -1489,11 +1538,7 @@ async fn typed_points_preserve_values() {
     assert_eq!(count(&context, "SELECT count(*) FROM vector_history").await, 6);
     assert_eq!(count(&context, "SELECT count(*) FROM vector_history WHERE hashed IS NULL AND key_0 = 1 AND block = 4095 AND value IS NULL").await, 1);
     assert_eq!(
-        count(
-            &context,
-            "SELECT count(*) FROM vectors WHERE key_0 = 0 AND get_field(get_field(get_field(value[1], 'variants'), 'Some'), '_0') = 9"
-        )
-        .await,
+        count(&context, "SELECT count(*) FROM vectors WHERE key_0 = 0 AND value[1] = 9").await,
         1
     );
     let (_, table) =
@@ -1503,15 +1548,22 @@ async fn typed_points_preserve_values() {
         count(&context, "SELECT count(*) FROM nested WHERE array_length(value[2]) = 0").await,
         1
     );
-    assert_eq!(count(&context, "SELECT count(*) FROM nested WHERE get_field(value[1][1], 'tag') = 0 AND get_field(value[1][2], 'tag') = 1 AND get_field(get_field(get_field(value[1][2], 'variants'), 'Some'), '_0') = 2").await, 1);
+    assert_eq!(
+        count(
+            &context,
+            "SELECT count(*) FROM nested WHERE value[1][1] IS NULL AND value[1][2] = 2"
+        )
+        .await,
+        1
+    );
     let (_, table) =
         typed_point(&session, Entry::Main(Entry::of(&trees).into_owned()), 4095).await.unwrap();
     let _ = context.register_table("trees", Arc::new(table)).unwrap();
     let rows = collected(&context, "SELECT unnest(value) AS value FROM trees").await;
     assert_eq!(
         opaque(rows.column(0)),
-        [Tree::Next(Box::new(Tree::Leaf(2))), Tree::Next(Box::new(Tree::Leaf(12))),]
-            .map(|tree| (tree.encode(), identity))
+        [Tree::Next(Box::new(Tree::Leaf(2))), Tree::Next(Box::new(Tree::Leaf(12)))]
+            .map(|tree| tree.encode())
     );
     for (block, expected) in [(4095, vec![(1, 11)]), (4094, vec![(1, 11), (2, 21)])] {
         let (_, point) =
@@ -1529,8 +1581,8 @@ async fn typed_points_preserve_values() {
             expected
                 .into_iter()
                 .map(|(key, value)| (
-                    (Tree::Next(Box::new(Tree::Leaf(key))).encode(), identity),
-                    (Tree::Next(Box::new(Tree::Leaf(value))).encode(), identity),
+                    Tree::Next(Box::new(Tree::Leaf(key))).encode(),
+                    Tree::Next(Box::new(Tree::Leaf(value))).encode(),
                 ))
                 .collect::<Vec<_>>(),
             "{block}"
@@ -1546,24 +1598,10 @@ async fn collected(context: &SessionContext, sql: &str) -> RecordBatch {
     arrow::compute::concat_batches(&schema, &batches).unwrap()
 }
 
-/// The SCALE bytes and metadata identity of each row of a recursive type's opaque values.
-fn opaque(column: &dyn Array) -> Vec<(Vec<u8>, [u8; 32])> {
-    let value = column.as_struct();
-    assert_eq!(value.num_columns(), 2);
-    let encoded = arrow::compute::cast(
-        value.column_by_name("encoded").unwrap(),
-        &arrow::datatypes::DataType::Binary,
-    )
-    .unwrap();
-    let identities = value.column_by_name("metadata_identity").unwrap().as_fixed_size_binary();
-    (0..value.len())
-        .map(|row| {
-            (
-                encoded.as_binary::<i32>().value(row).to_vec(),
-                identities.value(row).try_into().unwrap(),
-            )
-        })
-        .collect()
+/// The SCALE bytes of each row of a recursive type's values.
+fn opaque(column: &dyn Array) -> Vec<Vec<u8>> {
+    let views = column.as_binary_view();
+    (0..views.len()).map(|row| views.value(row).to_vec()).collect()
 }
 
 #[tokio::test]
@@ -1704,14 +1742,32 @@ async fn typed_extremes_survive_native_sql() {
         let _ = context.register_table("choices", Arc::new(table)).unwrap();
         assert_eq!(count(&context, "SELECT count(*) FROM choices").await, i64::from(variants + 2));
         assert_eq!(count(&context, "SELECT count(*) FROM choices WHERE value IS NULL").await, 1);
-        assert_eq!(count(&context, "SELECT count(*) FROM choices WHERE value.tag = 0").await, 1);
-        let batches = context.sql("SELECT value.variants.\"Some\"._0.tag AS tag FROM choices WHERE value.tag = 1 ORDER BY key_0").await.unwrap().collect().await.unwrap();
+        assert_eq!(
+            count(&context, "SELECT count(*) FROM choices WHERE value.tag = 'None'").await,
+            1
+        );
+        let batches = context
+            .sql("SELECT value.\"Some\".tag AS tag FROM choices WHERE value.tag = 'Some' ORDER BY key_0")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
         let tags: Vec<_> = batches
             .iter()
-            .flat_map(|batch| batch.column(0).as_primitive::<UInt8Type>().values().iter().copied())
+            .flat_map(|batch| {
+                batch.column(0).as_string_view().iter().map(|s| s.unwrap().to_owned())
+            })
             .collect();
-        assert_eq!(tags, (0..variants).map(|tag| tag as u8).collect::<Vec<_>>());
-        assert_eq!(count(&context, "SELECT count(*) FROM choices WHERE value.variants.\"Some\"._0.variants.\"V0\" = true").await, 1);
+        assert_eq!(tags, (0..variants).map(|tag| format!("V{tag}")).collect::<Vec<_>>());
+        assert_eq!(
+            count(&context, "SELECT count(*) FROM choices WHERE value.\"Some\".tag = 'V0'").await,
+            1
+        );
+        assert_eq!(
+            count(&context, "SELECT count(*) FROM choices WHERE value.\"Some\".\"V1\" = 1").await,
+            1
+        );
         let (_, table) = tests::table(
             &statement(&session, [Entry::Main(Entry::of(&choices).into_owned())]),
             Entry::Main(Entry::of(&choices).into_owned()),
@@ -1738,16 +1794,53 @@ async fn typed_point(
     entry: Entry,
     block: u32,
 ) -> datafusion::common::Result<(core::ops::RangeInclusive<u32>, ViewTable)> {
-    let storage = {
-        let source = session
-            .tables()
-            .store
-            .code_at(&session.tables().head, sp_core::traits::CallContext::Offchain)
-            .unwrap();
-        let metadata = source.code().metadata().unwrap();
-        let storage = session.tables().store.storage(&metadata, &entry).unwrap().unwrap();
-        (metadata.identity(), storage)
+    let Entry::Main(shukuzo_core::merkle::Key::Prefix(target_prefix)) = &entry else {
+        panic!("typed point requires a prefixed entry");
     };
+    let view = session.tables().store.read_view();
+    let (through, _) = shukuzo_store::code::state(block);
+    let mut charge = shukuzo_core::memory::Charge::default();
+    let names = view.declared_names(shukuzo_store::code::declared::Kind::Storage, through).unwrap();
+    let mut found = None;
+    'search: for (pallet, members) in names {
+        for member in members {
+            let rows = view
+                .declarations(
+                    shukuzo_store::code::declared::Kind::Storage,
+                    &pallet,
+                    &member,
+                    through,
+                    &mut charge,
+                )
+                .unwrap();
+            if rows.iter().any(|(_, held)| {
+                matches!(
+                    held,
+                    shukuzo_store::code::declared::Held::Typed {
+                        declared: Some((resolved, _)),
+                        ..
+                    } if matches!(
+                        resolved.definition.as_ref(),
+                        shukuzo_store::code::declared::Definition::Storage { prefix, .. }
+                            if prefix == target_prefix
+                    )
+                )
+            }) {
+                let name =
+                    datafusion::common::TableReference::partial(pallet.as_str(), member.as_str());
+                let declared = crate::storage::Declared::read(
+                    &view,
+                    &name,
+                    block,
+                    shukuzo_core::memory::Charge::default(),
+                )?;
+                let (_, own) = declared.point(&name, block, &mut charge)?;
+                found = Some(own);
+                break 'search;
+            }
+        }
+    }
+    let storage = found.expect("declared storage entry");
     let plan = history::point(
         &statement(session, [entry.clone()]),
         entry,
@@ -1867,7 +1960,6 @@ fn slices_of_one_raw_history_batch_keep_one_reservation() {
         None,
         history::decode::Decoding {
             fields: &fields,
-            value_paths: None,
             decoded: crate::table::charge(memory).unwrap(),
             batch_size: core::num::NonZeroUsize::MIN,
             empty: history::decode::Emptiness::Kept,
@@ -1895,32 +1987,26 @@ fn slices_of_one_raw_history_batch_keep_one_reservation() {
 #[tokio::test]
 async fn typed_output_releases_finished_decoder_workspace() {
     const POOL: usize = 4 << 20;
-    let mut registry = scale_info::Registry::new();
-    let value_id = registry.register_type(&meta_type::<Vec<Wide>>()).id;
-    let metadata = shukuzo_test_support::runtime::registry_metadata(registry.into());
-    let metadata = shukuzo_store::runtime::Metadata::try_new(&metadata.encode()).unwrap();
-    let storage = Arc::new(
-        shukuzo_store::schema::Storage::new(
-            (metadata.identity(), Arc::clone(metadata.original())),
-            &frame_decode::storage::StorageInfo {
-                keys: Vec::new().into(),
-                value_id,
-                default_value: None,
-                use_old_v9_storage_hashers: false,
-            },
-        )
-        .unwrap(),
-    );
-    let fields = crate::table::views(&storage.fields());
+    let runtime_code = code(vec![tables::pallet("Ledger", meta_type::<Vec<Wide>>())]);
+    let state = BTreeMap::from([(CODE.to_vec(), runtime_code)]);
+    let (_directory, store, _, _) =
+        closed(vec![state.clone(), state.clone(), state], Default::default(), None, &[]);
+    let name = datafusion::common::TableReference::partial("Ledger", "Value");
+    let mut charge = shukuzo_core::memory::Charge::default();
+    let declared = crate::storage::Declared::read(
+        &store.read_view(),
+        &name,
+        4093,
+        shukuzo_core::memory::Charge::default(),
+    )
+    .unwrap();
+    let (chain, storage) = declared.point(&name, 4093, &mut charge).unwrap();
+    let aligned = crate::storage::point_shape(None, &name, &chain, 4093).unwrap();
+    let fields = crate::table::views(&aligned.fields());
     let typed = Some(history::Typed {
-        declared: history::Declared {
-            identity: metadata.identity(),
-            storage: Some(storage),
-            extrinsics: None,
-            projection: None,
-        },
+        declared: history::Declared { storage: Some(storage), extrinsics: None, projection: None },
         prefix: Vec::new(),
-        aligned: None,
+        aligned: Some(aligned),
         removed: None,
         columns: None,
         runs: Arc::from([]),
@@ -1950,7 +2036,6 @@ async fn typed_output_releases_finished_decoder_workspace() {
                 typed.as_ref(),
                 history::decode::Decoding {
                     fields: &fields,
-                    value_paths: None,
                     decoded: crate::table::charge(Arc::clone(output))?,
                     batch_size: core::num::NonZeroUsize::new(1).unwrap(),
                     empty: history::decode::Emptiness::Kept,
@@ -1967,9 +2052,9 @@ async fn typed_output_releases_finished_decoder_workspace() {
                         .values()
                         .as_struct()
                         .column(0)
-                        .as_primitive::<UInt8Type>()
+                        .as_string_view()
                         .value(0),
-                    7
+                    "Eight"
                 );
                 let bytes = crate::table::tests::batch_bytes(&batch);
                 let live = input.size() + exported + bytes + (64_usize << 10);
@@ -1989,7 +2074,7 @@ async fn typed_output_releases_finished_decoder_workspace() {
     let nested = batches[0].column(2).as_list::<i32>().values().as_struct().column(0).slice(0, 1);
     drop(batches);
     assert!(pool.reserved() > 0);
-    assert_eq!(nested.as_primitive::<UInt8Type>().value(0), 7);
+    assert_eq!(nested.as_string_view().value(0), "Eight");
     drop(nested);
     assert_eq!(pool.reserved(), 0);
 }

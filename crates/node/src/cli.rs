@@ -19,7 +19,11 @@ pub mod stop;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::num::{NonZeroU32, NonZeroUsize};
 use core::{error, fmt};
-use frame_decode::storage::encode_storage_key_prefix;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::io::Read as _;
+use std::path::PathBuf;
+
 use sc_chain_spec::GetExtension;
 use sc_network::config::{
     MultiaddrWithPeerId, NetworkBackendType, NetworkConfiguration, NodeKeyConfig,
@@ -41,10 +45,6 @@ use sp_core::crypto::SecretString;
 use sp_core::storage::Storage;
 use sp_runtime::BuildStorage;
 use sp_runtime::generic::BlockId;
-use std::borrow::Cow;
-use std::collections::BTreeMap;
-use std::io::Read as _;
-use std::path::PathBuf;
 use tracing_subscriber::filter::Directive;
 
 /// Finney's raw chain spec, Subtensor's `chainspecs/raw_spec_finney.json`, zstd-compressed, which
@@ -410,13 +410,13 @@ pub fn version() -> &'static str {
 /// Why a chain or a node's configuration was not made.
 #[derive(Debug)]
 pub enum ConfigurationError {
+    /// The chain spec does not parse.
+    ChainSpec(String),
     /// The chain spec file is longer than `MAX_CHAIN_BYTES`.
     ChainTooLong {
         /// The chain file.
         path: PathBuf,
     },
-    /// The chain spec does not parse.
-    ChainSpec(String),
     /// `--node-key` is not a 32-byte hex ed25519 secret.
     NodeKey(String),
     /// The chain spec file was not read.
@@ -689,6 +689,7 @@ fn read_password(path: &std::path::Path) -> Result<SecretString, ConfigurationEr
     if file.limit() == 0 {
         return Err(ConfigurationError::ReadPassword {
             path: PathBuf::from(path),
+            // plainstyle-allow(io-error-constructor): `ConfigurationError::ReadPassword` requires an `io::Error` and changing it alters the public error enum
             source: std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("password file is longer than {MAX_PASSWORD_BYTES} bytes"),
@@ -869,16 +870,16 @@ impl Format {
 /// A command-line value the node does not read.
 #[derive(Debug)]
 pub enum ArgumentError {
-    /// Bytes lack their `0x` prefix.
-    Prefix,
+    /// A block is neither a number nor a 32-byte hash.
+    Block,
+    /// An entry is neither `Pallet.Entry`, a child key nor a type path.
+    Entry,
     /// Bytes are not hexadecimal.
     Hex(hex::FromHexError),
     /// A `Pallet.Entry` names an empty part or more than two.
     Item,
-    /// An entry is neither `Pallet.Entry`, a child key nor a type path.
-    Entry,
-    /// A block is neither a number nor a 32-byte hash.
-    Block,
+    /// Bytes lack their `0x` prefix.
+    Prefix,
 }
 
 impl fmt::Display for ArgumentError {
@@ -918,7 +919,10 @@ pub(crate) fn entry(input: &str) -> Result<Entry, ArgumentError> {
         }
         // reason: FRAME prefixes an item's keys with `twox128(pallet) ++ twox128(item)`, the
         // pallet's construct_runtime name and the item's storage prefix, in every runtime.
-        return Ok(Entry::Main(Entry::of(&encode_storage_key_prefix(prefix, entry)).into_owned()));
+        return Ok(Entry::Main(
+            Entry::of(&frame_decode::storage::encode_storage_key_prefix(prefix, entry))
+                .into_owned(),
+        ));
     }
     let Some(path) = shukuzo_core::identifier::type_path(input) else {
         return Err(ArgumentError::Entry);

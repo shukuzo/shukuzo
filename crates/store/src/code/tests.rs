@@ -433,9 +433,12 @@ fn declared_sources_load_no_recorded_code() {
     );
     assert_eq!(declared(), selected);
     assert_eq!(crate::code::identities(capture.sources(), &mut charge).unwrap(), identified);
-    let (typed, _charge) =
-        crate::code::history::typed(&store, 1..=head.header().number, None, None).unwrap();
-    let mut identities: Vec<_> = typed.iter().map(|(_, identity, _)| identity.unwrap()).collect();
+    let runs = store
+        .read_view()
+        .runtime_runs(&(1..=head.header().number), &mut shukuzo_core::memory::Charge::default())
+        .unwrap();
+    let mut identities: Vec<_> =
+        runs.iter().map(|run| run.resolution.as_ref().unwrap().identity).collect();
     identities.dedup();
     let mut expected: Vec<_> = selected.iter().map(|(identity, _)| *identity).collect();
     expected.dedup();
@@ -693,20 +696,6 @@ fn code_identity_reads_code_history_only() {
             (4092..=4092, Some(crate::code::history::hash(&codes[1]))),
         ]
     );
-    let (_other_path, other, _) = alternating(&[], 4092);
-    let other_head = other.authority_set().head().unwrap().clone();
-    let other_state = other.state().unwrap();
-    let proof = crate::verify::merkle_values(
-        vec![(other_head.header().clone(), other_state.merkle().unwrap().clone())],
-        &other_head,
-        shukuzo_core::memory::Charge::default(),
-    )
-    .unwrap();
-    assert_eq!(
-        crate::code::history::tests::resolved_hash(&store, 4092, &proof),
-        crate::code::history::hash(&codes[1]),
-        "a caller proof does not replace a held state's code identity"
-    );
 }
 
 /// Merkle files do not supply code identities across three closed ranges and an active tail.
@@ -864,7 +853,6 @@ fn native_code_history_is_kept_code_history() {
         &crate::state::kept::Publication::current(store.core()),
         &store.chain().genesis_hash(),
         open + 200,
-        None,
         &crate::state::kept::Target { child: None, key: CODE },
         &mut shukuzo_core::memory::Charge::default(),
         &mut |value| {
@@ -980,7 +968,7 @@ fn capture_outlives_replaced_sources() {
     assert_eq!(store.core().leased(), Some(4091));
     drop(latest);
     assert_eq!(store.core().leased(), Some(4091));
-    store.runtimes().forget_code(source.value.hash().0);
+    store.runtimes().forget_code(source.hash.0);
     let selected = source.prepare(CallContext::Offchain).unwrap().unwrap();
     assert_eq!(selected.code().blob(), kept::runtime(true));
     drop(source);
@@ -1083,7 +1071,6 @@ fn genesis_code_reads_the_value_path_after_pruning() {
             &crate::state::kept::Publication::current(store.core()),
             &store.chain().genesis_hash(),
             block,
-            None,
             &crate::state::kept::Target { child: None, key: CODE },
             &mut shukuzo_core::memory::Charge::default(),
             &mut |value| {

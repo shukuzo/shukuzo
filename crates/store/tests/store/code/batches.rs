@@ -361,7 +361,9 @@ fn imported_batches_use_checked_fields() {
         } else {
             let field = schema.field_with_name("value").unwrap();
             assert_eq!(field.data_type(), &DataType::UInt32);
-            assert_eq!(field.metadata()["scale_path"], "Option");
+            assert!(!field.metadata().contains_key("scale_path"));
+            assert!(!field.metadata().contains_key("scale_type"));
+            assert!(field.is_nullable());
             let actual = batches
                 .iter()
                 .flat_map(|batch| {

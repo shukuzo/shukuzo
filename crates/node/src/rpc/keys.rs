@@ -7,10 +7,8 @@
 //! (`substrate/client/api/src/backend.rs:369`, `:391-394`), so its handlers answer the keys read
 //! before the failure as the complete list.
 
-use crate::rpc::answer::{Producer, Writer};
-use crate::rpc::server::{Entries, Entry};
-use crate::rpc::{RpcError, state_error};
-use crate::service::Client;
+use std::sync::Arc;
+
 use jsonrpsee::Extensions;
 use jsonrpsee::core::RpcResult;
 use jsonrpsee::types::{ErrorObjectOwned, Params};
@@ -23,7 +21,11 @@ use sp_core::storage::StorageKey;
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::{Backend, IterArgs};
 use sp_storage::{ChildInfo, ChildType, PrefixedStorageKey};
-use std::sync::Arc;
+
+use crate::rpc::RpcError;
+use crate::rpc::answer::{Producer, Writer};
+use crate::rpc::server::{Entries, Entry};
+use crate::service::Client;
 
 /// The SDK's `STORAGE_KEYS_PAGED_MAX_COUNT` (`substrate/client/rpc/src/state/mod.rs:45`).
 const PAGE: u32 = 1000;
@@ -203,7 +205,7 @@ impl TryFrom<(Method, Params<'_>)> for Listing {
 }
 
 fn client_error(error: sp_blockchain::Error) -> RpcError {
-    state_error(Error::Client(Box::new(error)))
+    crate::rpc::state_error(Error::Client(Box::new(error)))
 }
 
 fn backend_error(error: <BlockTrie as Backend<BlakeTwo256>>::Error) -> RpcError {
@@ -220,7 +222,7 @@ fn child(key: &PrefixedStorageKey) -> Result<ChildInfo, RpcError> {
 
 fn paged(count: u32) -> Result<u32, RpcError> {
     if count > PAGE {
-        return Err(state_error(Error::InvalidCount { value: count, max: PAGE }));
+        return Err(crate::rpc::state_error(Error::InvalidCount { value: count, max: PAGE }));
     }
     Ok(count)
 }
@@ -228,34 +230,6 @@ fn paged(count: u32) -> Result<u32, RpcError> {
 impl Keys {
     pub(crate) const fn new(client: Arc<Client>) -> Self {
         Self { client }
-    }
-
-    /// The key methods, each alias under its own name.
-    pub(crate) fn entries(self) -> Entries {
-        let keys = Arc::new(self);
-        let mut entries = Vec::new();
-        for (names, method) in [
-            (&["state_getKeys"][..], Method::Keys),
-            (&["state_getPairs"], Method::Pairs),
-            (&["state_getKeysPaged", "state_getKeysPagedAt"], Method::KeysPaged),
-            (&["childstate_getKeys"], Method::ChildKeys),
-            (&["childstate_getKeysPaged", "childstate_getKeysPagedAt"], Method::ChildKeysPaged),
-        ] {
-            let keys = Arc::clone(&keys);
-            let producer: Arc<Producer> = Arc::new(move |params, extensions, writer| {
-                keys.write(method, params, extensions, writer)
-            });
-            entries.extend(names.iter().map(|name| (*name, Entry::Native(Arc::clone(&producer)))));
-        }
-        entries
-    }
-
-    fn state(&self, hash: Option<&H256>) -> Result<BlockTrie, RpcError> {
-        let block = match hash {
-            Some(hash) => *hash,
-            None => self.client.info().best_hash,
-        };
-        self.client.state_at(block).map_err(client_error)
     }
 
     pub(crate) fn write(
@@ -268,7 +242,7 @@ impl Keys {
         let listing = Listing::try_from((method, params)).map_err(Box::new)?;
         if matches!(method, Method::Pairs) {
             sc_rpc_api::check_if_safe(extensions)
-                .map_err(|error| state_error(Error::from(error)))?;
+                .map_err(|error| crate::rpc::state_error(Error::from(error)))?;
         }
         let state = self.state(listing.hash.as_ref())?;
         let mut args = IterArgs::default();
@@ -307,5 +281,33 @@ impl Keys {
             }
         }
         writer.append(b"]")
+    }
+
+    /// The key methods, each alias under its own name.
+    pub(crate) fn entries(self) -> Entries {
+        let keys = Arc::new(self);
+        let mut entries = Vec::new();
+        for (names, method) in [
+            (&["state_getKeys"][..], Method::Keys),
+            (&["state_getPairs"], Method::Pairs),
+            (&["state_getKeysPaged", "state_getKeysPagedAt"], Method::KeysPaged),
+            (&["childstate_getKeys"], Method::ChildKeys),
+            (&["childstate_getKeysPaged", "childstate_getKeysPagedAt"], Method::ChildKeysPaged),
+        ] {
+            let keys = Arc::clone(&keys);
+            let producer: Arc<Producer> = Arc::new(move |params, extensions, writer| {
+                keys.write(method, params, extensions, writer)
+            });
+            entries.extend(names.iter().map(|name| (*name, Entry::Native(Arc::clone(&producer)))));
+        }
+        entries
+    }
+
+    fn state(&self, hash: Option<&H256>) -> Result<BlockTrie, RpcError> {
+        let block = match hash {
+            Some(hash) => *hash,
+            None => self.client.info().best_hash,
+        };
+        self.client.state_at(block).map_err(client_error)
     }
 }

@@ -17,7 +17,6 @@ use sc_network::{PeerId, ReputationChange};
 use sc_network_common::sync::message::{BlockAttributes, Direction};
 use sc_network_sync::SyncEvent;
 use shukuzo_store::{Ancestry, ErrorKind, Settlement, Store};
-use sp_consensus_grandpa::GRANDPA_ENGINE_ID;
 use sp_core::H256;
 use sp_runtime::Justifications;
 use tokio::sync::watch;
@@ -132,7 +131,9 @@ impl Response {
         for block in &mut blocks {
             let proof = {
                 let proof = legacy(block)?;
-                proof.and_then(|proofs| proofs.into_justification(GRANDPA_ENGINE_ID))
+                proof.and_then(|proofs| {
+                    proofs.into_justification(sp_consensus_grandpa::GRANDPA_ENGINE_ID)
+                })
             };
             if let Some(proof) = proof {
                 let header = header(block)?;
@@ -141,6 +142,7 @@ impl Response {
         }
         let received = justifications.len();
         let mut bytes = justification_bytes(&justifications);
+        // Bound: each pass removes one proof from `justifications` until the held count and bytes fit within their limits.
         while holding + justifications.len() > limit || holding_bytes + bytes > byte_limit {
             let (_, (_, proof, _)) =
                 justifications.pop_first().expect("held proofs fit before this response");
@@ -230,6 +232,7 @@ pub async fn backfill<
     let Watches { waiting, counts } = watches;
     let Limits { blocks_per_request, justifications, timeout } = limits;
     let Handlers { report, disconnect } = handlers;
+    // Bound: waits on store commit notifications until the store records a head block, errors, or the task is cancelled.
     loop {
         let committed = store.changed()?;
         if store.head().is_some() {
@@ -239,6 +242,7 @@ pub async fn backfill<
     }
     let mut peers = subscribe();
     let mut connected = crate::fetch::Latencies::new();
+    // Bound: waits on store commit notifications and peer events until a warp target is recorded, the stream ends, an error occurs, or the task is cancelled.
     loop {
         let committed = store.changed()?;
         let reading = Arc::clone(&store);
@@ -285,9 +289,9 @@ pub async fn backfill<
 }
 
 /// Counts a refusal and reports the peer's reputation change.
-fn refuse(
+fn refuse<F: Fn(PeerId, ReputationChange)>(
     counts: &watch::Sender<Counts>,
-    report: &impl Fn(PeerId, ReputationChange),
+    report: &F,
     peer: &PeerId,
     change: &ReputationChange,
 ) {
@@ -359,7 +363,7 @@ fn settle_held(
     let top = store.justified()?.ok_or(shukuzo_store::StoreError::MissingWarpTarget)?;
     store.settle_justifications(
         top,
-        &[(*hash, Some(Justifications::from((GRANDPA_ENGINE_ID, proof))))],
+        &[(*hash, Some(Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof))))],
     )
 }
 
@@ -433,14 +437,19 @@ impl Backfill {
         handlers: &Reporting<'_>,
     ) -> Result<(), BackfillError> {
         let Handlers { report, disconnect: _ } = *handlers;
+        // Bound: runs until backfill reaches the history start and finishes body repair, the peer event stream closes, an error occurs, or the task is cancelled.
         loop {
             let committed = self.store.changed()?;
             self.prune()?;
             self.authenticate(report).await?;
             if self.fetching.is_some() {
                 let next = self.next_block();
-                let _ = waiting.send_if_modified(|block| {
-                    block.take_if(|block| next.is_none_or(|next| *block > next)).is_some()
+                let _ = waiting.send_if_modified(|block| match *block {
+                    Some(current) if next.is_none_or(|next| current > next) => {
+                        *block = None;
+                        true
+                    }
+                    Some(_) | None => false,
                 });
             }
             if self.job.is_none() && !self.start()? {
@@ -563,11 +572,11 @@ impl Backfill {
     /// Queues the fetched range once complete and fetches the range below it, down to the history
     /// start.
     fn completed(&mut self) -> Result<(), BackfillError> {
-        let Some(fetching) = self.fetching.take_if(|fetching| {
-            fetching.ancestry.next_number().is_none_or(|next| next < fetching.ancestry.floor())
-        }) else {
+        let Some(fetching) = self.fetching.take() else { return Ok(()) };
+        if fetching.ancestry.next_number().is_some_and(|next| next >= fetching.ancestry.floor()) {
+            self.fetching = Some(fetching);
             return Ok(());
-        };
+        }
         let lowest = fetching.ancestry.lowest().number;
         let start = self.store.window().floor();
         if fetching.ancestry.repairs_bodies() {
@@ -610,7 +619,13 @@ impl Backfill {
                     .range(floor..above)
                     .rev()
                     .map(|(_, (hash, proof, _))| {
-                        (*hash, Some(Justifications::from((GRANDPA_ENGINE_ID, proof.clone()))))
+                        (
+                            *hash,
+                            Some(Justifications::from((
+                                sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+                                proof.clone(),
+                            ))),
+                        )
                     })
                     .collect();
                 let settling = Arc::clone(store);
@@ -735,7 +750,12 @@ impl Backfill {
                     let _ = self.held.remove(&number);
                     self.required = None;
                     let _ = waiting.send_if_modified(|block| {
-                        block.take_if(|block| *block == number).is_some()
+                        if *block == Some(number) {
+                            *block = None;
+                            true
+                        } else {
+                            false
+                        }
                     });
                 }
                 Err(change) => {
@@ -994,8 +1014,9 @@ fn verify(
             {
                 return Ok(Err(rep::BAD_MESSAGE));
             }
-            let has_proof =
-                proofs.as_ref().is_some_and(|proofs| proofs.get(GRANDPA_ENGINE_ID).is_some());
+            let has_proof = proofs.as_ref().is_some_and(|proofs| {
+                proofs.get(sp_consensus_grandpa::GRANDPA_ENGINE_ID).is_some()
+            });
             let refused = if has_proof { rep::VERIFICATION_FAIL } else { rep::BAD_RESPONSE };
             let top = store.justified()?.ok_or(shukuzo_store::StoreError::MissingWarpTarget)?;
             // A checkpoint mismatch is a terminal store error, never a peer refusal.
@@ -1094,5 +1115,9 @@ pub(crate) fn legacy(
     } else {
         None
     };
-    Ok(multiple.or_else(|| single.map(|proof| Justifications::from((GRANDPA_ENGINE_ID, proof)))))
+    Ok(match multiple {
+        Some(multiple) => Some(multiple),
+        None => single
+            .map(|proof| Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof))),
+    })
 }

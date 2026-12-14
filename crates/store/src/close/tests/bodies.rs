@@ -5,6 +5,8 @@ use core::ops::RangeInclusive;
 use std::sync::Arc;
 
 use parity_scale_codec::{DecodeAll as _, Encode};
+use redb::ReadableDatabase as _;
+use sc_client_api::backend::NewBlockState;
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_test_utils::directory::Scratch;
@@ -15,12 +17,11 @@ use sp_trie::{LayoutV1, MemoryDB};
 use trie_db::TrieConfiguration as _;
 
 use crate::Store;
-use crate::block::BLOCKS;
 use crate::chain::Spec;
-use crate::close::tests::{native, written};
+use crate::close::tests;
 use crate::file::{self, Kind};
 use crate::pruning::Pruning;
-use crate::store::{DRAINED, RESUME};
+use crate::store::tests::{Signed, finalization};
 
 type Row = (u32, u32, bool, Vec<u8>);
 
@@ -60,7 +61,7 @@ fn stored(rows: &[(Header, Vec<u8>)], chain: crate::chain::Request) -> (Scratch,
     );
     let write = store.core().db.begin_write().unwrap();
     {
-        let mut table = write.open_table(BLOCKS).unwrap();
+        let mut table = write.open_table(crate::block::BLOCKS).unwrap();
         for (header, body) in rows {
             let (version, body): (StateVersion, Vec<OpaqueExtrinsic>) =
                 shukuzo_core::scale::decode_all(body).unwrap();
@@ -77,18 +78,22 @@ fn stored(rows: &[(Header, Vec<u8>)], chain: crate::chain::Request) -> (Scratch,
         }
     }
     let (head, _) = rows.last().unwrap();
-    let _ = write.open_table(RESUME).unwrap().insert(0, (head.number, head.hash().0)).unwrap();
-    let _ = write.open_table(DRAINED).unwrap().insert((), (head.number, 0)).unwrap();
+    let _ = write
+        .open_table(crate::store::RESUME)
+        .unwrap()
+        .insert(0, (head.number, head.hash().0))
+        .unwrap();
+    let _ = write.open_table(crate::store::DRAINED).unwrap().insert((), (head.number, 0)).unwrap();
     store.commit_flushed(write, store.core().facts()).unwrap();
     (directory, store)
 }
 
 fn write(store: &Store, kind: &Kind, range: RangeInclusive<u32>) -> Vec<u8> {
-    written(store, kind, range).unwrap().unwrap()
+    tests::written(store, kind, range).unwrap().unwrap()
 }
 
 fn rows(output: Vec<u8>) -> Vec<Row> {
-    let (kind, range, native) = native(&output);
+    let (kind, range, native) = tests::native(&output);
     assert!(matches!(
         kind,
         Kind::Storage(
@@ -191,7 +196,7 @@ fn empty_bodies_keep_their_markers() {
     let output = write(&store, &Kind::Storage(file::Storage::Changes(Entry::Extrinsics)), 1..=1);
     let snapshot = write(&store, &Kind::Storage(file::Storage::Snapshot(Entry::Extrinsics)), 1..=1);
     for bytes in [output, snapshot] {
-        let (_, _, native) = native(&bytes);
+        let (_, _, native) = tests::native(&bytes);
         assert_eq!(native.len(), 1);
         assert_eq!(native[0].key(), 1_u32.to_be_bytes());
         assert_eq!(native[0].payload(), [1, 0]);
@@ -210,8 +215,11 @@ fn a_closed_body_is_one_run_per_block() {
     ];
     let chain = crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]);
     let (_directory, store) = stored(&encoded(&bodies, &chain), chain);
-    let (_, _, native) =
-        native(&write(&store, &Kind::Storage(file::Storage::Changes(Entry::Extrinsics)), 1..=3));
+    let (_, _, native) = tests::native(&write(
+        &store,
+        &Kind::Storage(file::Storage::Changes(Entry::Extrinsics)),
+        1..=3,
+    ));
     let runs: Vec<_> =
         native.iter().map(|row| (row.key().to_vec(), row.block, row.payload().to_vec())).collect();
     let expected: Vec<_> = bodies
@@ -226,27 +234,24 @@ fn a_closed_body_is_one_run_per_block() {
 
 #[test]
 fn missing_body_rows_refuse_closing_without_recording() {
-    use crate::store::tests::finalization::snapshot;
-    use crate::store::tests::{Signed, finalize, import};
-    use redb::ReadableDatabase as _;
-    use sc_client_api::backend::NewBlockState;
-
     let chain = Signed::new();
     let directory = shukuzo_test_utils::directory::scratch();
     let store = chain.open(directory.path(), None);
     let body = vec![OpaqueExtrinsic::from_bytes(&vec![7_u8].encode()).unwrap()];
     let (first, changes) = chain.child(&store, &chain.headers[0], (b"first", vec![1; 4]), &body);
-    import(&store, &first, changes, body.clone(), NewBlockState::Best).unwrap();
+    crate::store::tests::import(&store, &first, changes, body.clone(), NewBlockState::Best)
+        .unwrap();
     let (last, changes) = chain.child(&store, &first, (b"last", vec![2; 4]), &[]);
-    import(&store, &last, changes, Vec::new(), NewBlockState::Best).unwrap();
-    finalize(&store, &[&first, &last], chain.justify(&last), Vec::new()).unwrap();
+    crate::store::tests::import(&store, &last, changes, Vec::new(), NewBlockState::Best).unwrap();
+    crate::store::tests::finalize(&store, &[&first, &last], chain.justify(&last), Vec::new())
+        .unwrap();
     crate::store::tests::freeze(&store);
     crate::store::drain::tests::drain_frozen(&store);
     let key = crate::block::Key { number: first.number, hash: first.hash().0 };
     let original = body.encode();
     {
         let read = store.core().db.begin_read().unwrap();
-        let blocks = read.open_table(BLOCKS).unwrap();
+        let blocks = read.open_table(crate::block::BLOCKS).unwrap();
         let bodies = read.open_table(crate::block::BODIES).unwrap();
         let row = crate::close::extrinsics::rows(
             &blocks,
@@ -266,7 +271,7 @@ fn missing_body_rows_refuse_closing_without_recording() {
     let _ = write.open_table(crate::block::BODIES).unwrap().remove(key).unwrap();
     write.commit().unwrap();
     store.core().install(store.core().opened(store.core().facts()).unwrap());
-    let before = snapshot(&store);
+    let before = finalization::snapshot(&store);
     let revision = store.revision();
     let published = store.core().published.load_full();
     let files = published
@@ -277,7 +282,7 @@ fn missing_body_rows_refuse_closing_without_recording() {
         .collect::<Vec<_>>();
     {
         let read = store.core().db.begin_read().unwrap();
-        let blocks = read.open_table(BLOCKS).unwrap();
+        let blocks = read.open_table(crate::block::BLOCKS).unwrap();
         let bodies = read.open_table(crate::block::BODIES).unwrap();
         let mut input = crate::close::extrinsics::rows(
             &blocks,
@@ -300,7 +305,7 @@ fn missing_body_rows_refuse_closing_without_recording() {
         crate::availability::tests::same(&error, &crate::StoreError::MissingRecord),
         "{error:?}"
     );
-    assert_eq!(snapshot(&store), before);
+    assert_eq!(finalization::snapshot(&store), before);
     assert_eq!(store.revision(), revision);
     assert!(Arc::ptr_eq(&store.core().published.load_full(), &published));
     assert!(files.iter().all(|file| store.core().directory.join(file.name()).is_file()));

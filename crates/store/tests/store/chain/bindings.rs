@@ -161,7 +161,7 @@ fn event_entry_selected_by_shape() {
 fn a_plain_list_of_records_selects_by_its_outer_event_alone() {
     let original = recorded_metadata();
     let (system, events, sequence, record, phase, event, topics) = event_types(&original);
-    for case in 0..15 {
+    for case in 0..=16 {
         let mut metadata = original.clone();
         match case {
             0 => {
@@ -183,12 +183,18 @@ fn a_plain_list_of_records_selects_by_its_outer_event_alone() {
                 metadata.types.types[record as usize].ty.type_def =
                     TypeDef::Primitive(TypeDefPrimitive::U64)
             }
-            4 => {
+            4 | 15 | 16 => {
                 let TypeDef::Variant(phase) = &mut metadata.types.types[phase as usize].ty.type_def
                 else {
                     unreachable!()
                 };
                 phase.variants[0] = phase.variants[1].clone();
+                if case != 15 {
+                    phase.variants[0].index = 42;
+                }
+                if case == 4 {
+                    phase.variants[0].name = "Other".into();
+                }
             }
             5 => {
                 metadata.types.types[phase as usize].ty.type_def =
@@ -240,6 +246,16 @@ fn a_plain_list_of_records_selects_by_its_outer_event_alone() {
             }
             _ => unreachable!(),
         }
+        if matches!(case, 15 | 16) {
+            let metadata = prepare(RuntimeMetadata::V14(metadata)).unwrap();
+            assert_eq!(
+                metadata.resolution().as_ref().unwrap().events,
+                Err(shukuzo_store::code::declared::Unread::Invalid(
+                    "System.Events: portable schema is invalid".into()
+                ))
+            );
+            continue;
+        }
         let expected = match case {
             0..=3 | 6 => Vec::new(),
             4 | 5 | 7..=13 => vec!["Events"],
@@ -277,7 +293,7 @@ fn a_plain_list_of_records_selects_by_its_outer_event_alone() {
         unreachable!()
     };
     for variant in &mut phase.variants {
-        variant.name = "Renamed".into();
+        variant.name = format!("Renamed{}", variant.index);
     }
     metadata.pallets[system].name = "DifferentPublicPalletName".into();
     let absent = prepare(RuntimeMetadata::V14(metadata.clone())).unwrap();

@@ -7,7 +7,6 @@ use datafusion::common::ParamValues;
 use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
 use datafusion::physical_plan::ExecutionPlan as _;
 use parity_scale_codec::Encode as _;
-use shukuzo_store::schema::Selected;
 use sp_core::crypto::AccountId32;
 use sp_runtime::generic::Preamble;
 use sp_runtime::{MultiAddress, OpaqueExtrinsic};
@@ -104,33 +103,18 @@ async fn generated_extrinsic_selections_build_only_requested_fields() {
                             assert!(scan.source.selection.is_none());
                             continue;
                         };
-                        let table = typed.declared.extrinsics.as_ref().unwrap();
+                        let crate::history::decode::Recipe::Body(projection) =
+                            typed.declared.projection.as_ref().unwrap()
+                        else {
+                            panic!("an extrinsic scan compiles body projections");
+                        };
                         let mut charge = shukuzo_core::memory::Charge::default();
-                        let decoded = if typed
-                            .columns
-                            .as_ref()
-                            .is_some_and(|columns| !columns.contains(&3))
-                        {
-                            table.rows_selection(
-                                &encoded_refs,
-                                &table.selection(&[]).unwrap(),
-                                &mut charge,
-                            )
-                        } else if let Some(selection) = &scan.source.selection {
-                            let held = crate::history::compiled(
-                                &selection.programs,
-                                &typed.declared.identity,
-                            )
-                            .unwrap();
-                            let Selected::Extrinsics { selection } = &*held else {
-                                panic!("an extrinsic scan selects extrinsic programs");
-                            };
-                            table.rows_selection(&encoded_refs, selection, &mut charge)
+                        if let Some(body) = &projection.body {
+                            let decoded = body.decode(&encoded_refs, &mut charge).unwrap();
+                            assert_eq!(names(decoded.data_type()), names(value), "{sql}");
                         } else {
-                            table.rows(&encoded_refs, &mut charge)
+                            assert_eq!(value, &DataType::Null, "{sql}");
                         }
-                        .unwrap();
-                        assert_eq!(names(decoded.data_type()), names(value), "{sql}");
                     }
                     Ok(TreeNodeRecursion::Continue)
                 })

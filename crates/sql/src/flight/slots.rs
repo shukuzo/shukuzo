@@ -1,14 +1,15 @@
 //! The statements the node holds at once, and the order in which they give way to new ones.
 
-use crate::error::Refusal;
-use crate::flight::SLOTS;
-use arrow_flight::FlightData;
 use core::pin::Pin;
 use core::task::{Context, Poll};
+use std::sync::Arc;
+
+use arrow_flight::FlightData;
 use futures::{Stream, StreamExt as _};
 use parking_lot::Mutex;
-use std::sync::Arc;
 use tonic::Status;
+
+use crate::error::Refusal;
 
 /// A result's messages, as Flight sends them.
 pub(crate) type Messages = Pin<Box<dyn Stream<Item = Result<FlightData, Status>> + Send>>;
@@ -20,7 +21,7 @@ pub(crate) struct Slots(Mutex<Registry>);
 
 #[derive(Default)]
 struct Registry {
-    slots: [Slot; SLOTS],
+    slots: [Slot; crate::flight::SLOTS],
     /// Results parked so far; a parked result ranks by the count when it parked.
     parked: u64,
 }
@@ -64,8 +65,8 @@ impl Registry {
 
 impl Slots {
     /// A slot for a new statement whose pool holds `bytes`. Taking a parked slot drops its
-    /// result before the statement plans, so at most `SLOTS` pools are held at once; with every
-    /// slot at work, the statement is refused.
+    /// result before the statement plans, so at most `crate::flight::SLOTS` pools are held at
+    /// once. With every slot at work, the statement is refused.
     pub(crate) fn claim(self: &Arc<Self>, bytes: usize) -> Result<Claim, Status> {
         let mut registry = self.0.lock();
         let taken = registry

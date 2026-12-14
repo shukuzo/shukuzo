@@ -59,10 +59,10 @@ pub(crate) struct Writes {
 
 /// Commits blocks `blocks`, each written by `writes`, draining each generation frozen at a
 /// segment or file boundary and closing each file range at its end, before the next can end.
-pub(crate) fn commit(
+pub(crate) fn commit<F: Fn(u32) -> Writes>(
     history: &mut History,
     blocks: RangeInclusive<u32>,
-    writes: impl Fn(u32) -> Writes,
+    writes: F,
     child: &ChildInfo,
 ) {
     for block in blocks {

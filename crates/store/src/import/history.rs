@@ -43,7 +43,7 @@ pub struct History {
     /// reads those alone.
     inventory: availability::selection::Files,
     indices: close::changes::Indices,
-    declarations: close::changes::Schemas,
+    declarations: Vec<close::changes::BodyRun>,
     below_window: Option<Arc<crate::store::Committed>>,
     _charge: shukuzo_core::memory::Charge,
 }
@@ -70,11 +70,16 @@ pub struct LookupMetadata {
 }
 
 /// The declared ranges of a logical index in a captured publication.
-#[derive(Debug)]
 pub struct LookupRuns<'capture> {
     ranges:
-        core::slice::Iter<'capture, (RangeInclusive<u32>, Option<crate::import::index::Sources>)>,
+        core::slice::Iter<'capture, (RangeInclusive<u32>, Option<crate::import::index::IndexRun>)>,
     blocks: RangeInclusive<u32>,
+}
+
+impl fmt::Debug for LookupRuns<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LookupRuns").field("blocks", &self.blocks).finish_non_exhaustive()
+    }
 }
 
 impl Iterator for LookupRuns<'_> {
@@ -192,7 +197,7 @@ struct Pinned {
     hold: crate::store::Hold,
     origin: Option<close::HistoryStart>,
     indices: close::changes::Indices,
-    declarations: close::changes::Schemas,
+    declarations: Vec<close::changes::BodyRun>,
 }
 
 /// Binds the capture's sources from its first block, including earlier runtime inputs.
@@ -218,7 +223,7 @@ fn pin(
     )?;
     let selected = selected_indices(&selection.entries, working)?;
     let (declarations, indices, schema_charge) =
-        index_schemas(capture, published, &selected, from..=end, working)?;
+        index_schemas(capture, published, &selected, from..=end)?;
     let mut scoped = Vec::new();
     let mut scoped_charge = crate::import::charge(budget, 0)?;
     if !selected.is_empty() {
@@ -282,7 +287,8 @@ fn lookup_inputs(
         let Some(blocks) = within(range.clone(), &(first..=last.min(head.header().number))) else {
             continue;
         };
-        for run in view.runtime_runs(&blocks)? {
+        let mut working = charge.split(0);
+        for run in view.runtime_runs(&blocks, &mut working)? {
             let Ok(outcomes) = run.resolution else { continue };
             let entry = match lookup {
                 LookupSource::Events(_) => outcomes.event(),
@@ -304,23 +310,15 @@ fn index_schemas(
     published: &Arc<crate::store::Committed>,
     selected: &BTreeSet<Entry>,
     blocks: RangeInclusive<u32>,
-    working: &mut shukuzo_core::memory::Charge,
 ) -> Result<
-    (close::changes::Schemas, close::changes::Indices, shukuzo_core::memory::Charge),
+    (Vec<close::changes::BodyRun>, close::changes::Indices, shukuzo_core::memory::Charge),
     StoreError,
 > {
     let Capture { view, head: _, budget, lookups: _ } = *capture;
     if selected.is_empty() {
-        return Ok((BTreeMap::new(), BTreeMap::new(), crate::import::charge(budget, 0)?));
+        return Ok((Vec::new(), BTreeMap::new(), crate::import::charge(budget, 0)?));
     }
-    let bodies = availability::entries([&Entry::Extrinsics], working)?;
-    close::changes::schemas(
-        view.store(),
-        published,
-        close::changes::Typing { entries: &bodies, indices: Some(selected) },
-        blocks,
-        budget,
-    )
+    close::changes::schemas(view.store(), published, Some(selected), blocks, budget)
 }
 
 fn index_inputs(
@@ -330,7 +328,7 @@ fn index_inputs(
 ) -> Result<(), StoreError> {
     keep_input(entries, &Entry::Extrinsics, charge)?;
     for (_, sources) in indices.values().flatten() {
-        for source in sources.iter().flat_map(BTreeMap::keys) {
+        for source in sources.iter().flat_map(|run| run.sources.keys()) {
             keep_input(entries, source, charge)?;
         }
     }
@@ -579,7 +577,7 @@ impl History {
         identity: &[u8; crate::runtime::DIGEST_BYTES],
         blocks: &RangeInclusive<u32>,
     ) -> Result<Option<schema::FileSchema>, StoreError> {
-        cursor::declared(&self.runtimes, entry, identity, blocks)
+        cursor::declared(&self.runtimes, &self.sources.read, entry, identity, blocks)
     }
 
     /// Streams derived native index rows; their charges keep the caller's allocation owner.
@@ -638,17 +636,12 @@ impl History {
         let Some(first) = self.first else {
             return Err(StoreError::MissingHistory { block: *wanted.blocks().start() });
         };
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "an index with no Extrinsics sources has no body declarations"
-        )]
-        let declarations = self.declarations.get(&Entry::Extrinsics).map_or(&[][..], Vec::as_slice);
         crate::import::index::stream::rows(
             &self.core,
             Some(publication),
             &self.chain,
             &[wanted],
-            declarations,
+            &self.declarations,
             first,
             budget,
             batch_rows,
@@ -755,15 +748,40 @@ impl History {
             return Err(StoreError::MissingHistory { block: self.blocks.end().saturating_add(1) });
         }
         let published = self.below_window.as_ref().unwrap_or(&self.sources);
-        let (runs, _temporary) =
-            crate::code::history::typed_in(store, published, blocks, None, self.budget.as_ref())?;
         let mut charge = crate::import::charge(self.budget.as_ref(), 0)?;
+        let runs = crate::code::declared::reader::identities(
+            store.chain(),
+            published,
+            &blocks,
+            &mut charge,
+        )?;
         let mut metadata = Vec::new();
         charge.reserve(&mut metadata, runs.len())?;
         metadata.extend(
-            runs.into_iter().map(|(range, identity, _)| LookupMetadata { blocks: range, identity }),
+            runs.into_iter().map(|(range, identity)| LookupMetadata { blocks: range, identity }),
         );
         Ok((metadata, charge))
+    }
+
+    /// The pallet and entry name of a posting source prefix for `entry` at `block`.
+    pub(crate) fn lookup_source_name(
+        &self,
+        entry: &Entry,
+        block: u32,
+        prefix: &[u8],
+    ) -> Result<Option<(&str, &str)>, StoreError> {
+        let runs = self.indices.get(entry).ok_or(StoreError::MissingMetadata { block })?;
+        let at = runs.partition_point(|(range, _)| *range.end() < block);
+        let Some((_, Some(run))) = runs.get(at).filter(|(range, _)| range.contains(&block)) else {
+            return Err(StoreError::MissingMetadata { block });
+        };
+        Ok(run
+            .index
+            .domain()
+            .sources
+            .iter()
+            .find(|(name, _)| name.prefix.as_slice() == prefix)
+            .map(|(name, _)| (name.pallet.as_str(), name.name.as_str())))
     }
 
     /// A lookup run's range and whether the type is indexed there, in block order.
@@ -784,62 +802,46 @@ impl History {
         block: u32,
         charge: &mut shukuzo_core::memory::Charge,
     ) -> Result<crate::import::index::LookupEncoding, StoreError> {
-        let Entry::Index(path) = entry else { return Err(StoreError::InvalidSource) };
-        let (current, prior) = self.lookup_schemas(entry, occurrence, block)?;
-        crate::import::index::LookupEncoding::new(current, prior, path, charge)
-    }
-
-    /// The current lookup declaration and the preceding key declaration at a boundary.
-    pub(crate) fn lookup_schemas(
-        &self,
-        entry: &Entry,
-        occurrence: Occurrence,
-        block: u32,
-    ) -> Result<(&shukuzo_core::schema::Schema, Option<&shukuzo_core::schema::Schema>), StoreError>
-    {
+        if !matches!(entry, Entry::Index(_)) {
+            return Err(StoreError::InvalidSource);
+        }
         if occurrence == Occurrence::Signers {
-            let table = self
+            let declared = self
                 .declarations
-                .get(&Entry::Extrinsics)
-                .into_iter()
-                .flatten()
-                .find_map(|(range, declaration)| match declaration {
-                    Some(schema::FileSchema::Extrinsics { table, .. })
-                        if range.contains(&block) =>
-                    {
-                        Some(table)
-                    }
-                    _ => None,
-                })
-                .ok_or(StoreError::MissingMetadata { block })?;
-            return Ok((table.types(), None));
+                .iter()
+                .any(|(range, signer)| range.contains(&block) && signer.is_some());
+            if !declared {
+                return Err(StoreError::MissingMetadata { block });
+            }
+            let domain = crate::import::index::domain::TypeDomain::account(charge)?;
+            return crate::import::index::LookupEncoding::new(&domain, None, charge);
         }
         let runs = self.indices.get(entry).ok_or(StoreError::UnknownIndex { block })?;
         let at = runs.partition_point(|(range, _)| *range.end() < block);
-        let Some((range, sources)) = runs.get(at).filter(|(range, _)| range.contains(&block))
+        let Some((range, Some(run))) = runs.get(at).filter(|(range, _)| range.contains(&block))
         else {
             return Err(StoreError::MissingMetadata { block });
         };
         if occurrence == Occurrence::Events {
-            let storage = sources
-                .iter()
-                .flatten()
-                .find(|(_, (_, positions))| positions.is_empty())
-                .map(|(_, (storage, _))| storage.types())
-                .ok_or(StoreError::UnsupportedMetadata)?;
-            return Ok((storage, None));
+            let has_events = run
+                .sources
+                .values()
+                .any(|source| matches!(source, crate::import::index::Source::Events { .. }));
+            if !has_events {
+                return Err(StoreError::UnsupportedMetadata);
+            }
+            return crate::import::index::LookupEncoding::new(run.domain()?, None, charge);
         }
-        let current = crate::import::index::domain::key_schema(sources.as_ref())
-            .ok_or(StoreError::UnknownIndex { block })?;
+        let current = run.domain()?;
         let predecessor = if block == *range.start()
-            && let Some((previous, prior_sources)) = at.checked_sub(1).and_then(|at| runs.get(at))
+            && let Some((previous, Some(prior))) = at.checked_sub(1).and_then(|at| runs.get(at))
             && previous.end().checked_add(1) == Some(block)
         {
-            crate::import::index::domain::key_schema(prior_sources.as_ref())
+            Some(prior.domain()?)
         } else {
             None
         };
-        Ok((current, predecessor))
+        crate::import::index::LookupEncoding::new(current, predecessor, charge)
     }
 
     /// Checks that the lookup's logical type and bounds are in this capture.
@@ -874,11 +876,12 @@ impl History {
         {
             return Err(StoreError::MissingParentState { block: start });
         }
-        let _ = crate::code::history::metadata(
-            store,
+        let mut charge = crate::import::charge(budget, 0)?;
+        crate::code::declared::reader::require(
+            store.chain(),
             self.lookup_publication(start),
-            blocks.clone(),
-            budget,
+            blocks,
+            &mut charge,
         )?;
         let sources = self.indices.get(entry).ok_or(StoreError::UnknownIndex { block: start })?;
         let parent = start.saturating_sub(1);
@@ -912,10 +915,12 @@ impl History {
         let mut working = crate::import::charge(budget, 0)?;
         for (range, declarations) in sources {
             let Some(span) = within(range.clone(), blocks) else { continue };
-            for (source, (_, positions)) in declarations.iter().flatten() {
+            for (source, kind) in declarations.iter().flat_map(|run| run.sources.iter()) {
                 let needs = match occurrence {
-                    Occurrence::Keys => !positions.is_empty(),
-                    Occurrence::Events => positions.is_empty(),
+                    Occurrence::Keys => matches!(kind, crate::import::index::Source::Keys { .. }),
+                    Occurrence::Events => {
+                        matches!(kind, crate::import::index::Source::Events { .. })
+                    }
                     Occurrence::Signers => false,
                 };
                 if !needs
@@ -955,17 +960,13 @@ impl History {
         parent: u32,
         budget: Option<&Arc<shukuzo_core::memory::Budget>>,
     ) -> Result<(), StoreError> {
-        let (typed, _charge) = crate::code::history::typed_in(
-            store,
+        let mut charge = crate::import::charge(budget, 0)?;
+        crate::code::declared::reader::require(
+            store.chain(),
             self.lookup_publication(start),
-            parent..=parent,
-            None,
-            budget,
-        )?;
-        if !typed.iter().any(|(range, identity, _)| range.contains(&parent) && identity.is_some()) {
-            return Err(StoreError::MissingMetadata { block: parent });
-        }
-        Ok(())
+            &(parent..=parent),
+            &mut charge,
+        )
     }
 
     fn emit_files<Emit: FnMut(&Storage, RangeInclusive<u32>) -> Result<(), StoreError>>(
@@ -1071,8 +1072,8 @@ impl History {
             let Some(sources) = sources.as_ref() else {
                 return Err(StoreError::UnknownIndex { block: first });
             };
-            for (source, (_, positions)) in sources {
-                if positions.is_empty() {
+            for (source, kind) in &sources.sources {
+                if !matches!(kind, crate::import::index::Source::Keys { .. }) {
                     continue;
                 }
                 let found =

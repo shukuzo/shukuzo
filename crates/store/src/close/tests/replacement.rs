@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_core::H256;
-use sp_storage::well_known_keys::CODE;
+use sp_storage::well_known_keys;
 
 use crate::Store;
 use crate::file::{File, Kind, Range, Row};
@@ -192,7 +192,7 @@ fn range_replacement_keeps_captured_readers() {
                 (main_key(1), state("k1 at 50")),
                 (main_key(2), state("k2 at 41")),
                 (
-                    CODE.to_vec(),
+                    well_known_keys::CODE.to_vec(),
                     shukuzo_test_support::runtime::metadata_code(
                         1,
                         1,
@@ -215,7 +215,7 @@ fn range_replacement_keeps_captured_readers() {
     write.commit().unwrap();
     let main = Entry::Main(Entry::of(&main_key(0)).into_owned());
     let child = Entry::Child(b"other".as_slice().into());
-    let code = Entry::Main(Entry::of(CODE).into_owned());
+    let code = Entry::Main(Entry::of(well_known_keys::CODE).into_owned());
     let suffixed = [main_key(0), main_key(1), main_key(2)];
     let [k0, k1, k2] = suffixed.each_ref().map(Vec::as_slice);
     let keys = [
@@ -223,7 +223,7 @@ fn range_replacement_keeps_captured_readers() {
         (main.clone(), k1.to_vec()),
         (main.clone(), k2.to_vec()),
         (child.clone(), k0.to_vec()),
-        (code.clone(), CODE.to_vec()),
+        (code.clone(), well_known_keys::CODE.to_vec()),
     ];
     let hash = crate::code::history::hash;
     let (zero, one) = ("code zero", "code one");
@@ -237,12 +237,16 @@ fn range_replacement_keeps_captured_readers() {
             &[(k1, 40, Some("k1 at 40")), (k2, 41, Some("k2 at 41"))],
         ),
         recorded(&store, &mut model, &child, 32..=47, &[(k0, 45, Some("child k0 at 45"))]),
-        recorded(&store, &mut model, &code, 32..=47, &[(CODE, 40, Some(one))]),
+        recorded(&store, &mut model, &code, 32..=47, &[(well_known_keys::CODE, 40, Some(one))]),
     ];
     let merged_main: Source<'_> =
         &[(k2, 3, Some("k2 at 3")), (k0, 10, Some("k0 at 10")), (k2, 12, None)];
-    let merged_code: Source<'_> =
-        &[(CODE, 2, Some(zero)), (CODE, 3, Some(one)), (CODE, 12, Some(zero)), (CODE, 14, None)];
+    let merged_code: Source<'_> = &[
+        (well_known_keys::CODE, 2, Some(zero)),
+        (well_known_keys::CODE, 3, Some(one)),
+        (well_known_keys::CODE, 12, Some(zero)),
+        (well_known_keys::CODE, 14, None),
+    ];
     let segments = [
         recorded(&store, &mut model, &main, 1..=8, &merged_main[..1]),
         recorded(&store, &mut model, &code, 1..=8, &merged_code[..2]),
@@ -293,7 +297,7 @@ fn range_replacement_keeps_captured_readers() {
             &mut model,
             &code,
             32..=63,
-            &[(CODE, 40, Some(one)), (CODE, 60, Some(zero))],
+            &[(well_known_keys::CODE, 40, Some(one)), (well_known_keys::CODE, 60, Some(zero))],
         ),
     ];
     codes.push((60, Some(hash(zero.as_bytes()))));

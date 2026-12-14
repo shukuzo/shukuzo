@@ -10,7 +10,7 @@ use crate::file::raw::Presence;
 use crate::file::{self, Kind, Storage};
 use crate::import::index::fold::{Batch, Begun, Emit, Fold};
 use crate::import::index::{RunBuilder, Wanted};
-use crate::{Store, StoreError, schema};
+use crate::{Store, StoreError, close};
 use shukuzo_core::memory::Budget;
 
 enum ParentRows {
@@ -118,7 +118,7 @@ impl<'wanted> Preparation<'wanted> {
     pub(crate) fn new(
         store: &'wanted Store,
         wanted: &'wanted [Wanted<'wanted>],
-        declarations_for_bodies: &'wanted [(RangeInclusive<u32>, Option<schema::FileSchema>)],
+        declarations_for_bodies: &'wanted [close::changes::BodyRun],
         points: Points,
         published: Arc<crate::store::Committed>,
         budget: Option<&Arc<Budget>>,
@@ -256,12 +256,12 @@ impl<'wanted> Preparation<'wanted> {
         let mut working = crate::import::charge(budget, 0)?;
         let mut pins = Vec::new();
         if let Some(blocks) = &self.blocks {
-            for (_, pin) in crate::close::pins(
+            for (_, pin) in close::pins(
                 &self.store.chain().genesis_hash(),
                 &self.published.published,
                 &kind,
                 blocks,
-                crate::close::Selection::Others,
+                close::Selection::Others,
             ) {
                 working.reserve(&mut pins, 1)?;
                 let own = pin.range();
@@ -270,9 +270,9 @@ impl<'wanted> Preparation<'wanted> {
             }
         }
         let (maximum, input) =
-            crate::close::merge::Merge::bounds(pins.iter().map(|(_, pin)| pin), budget)?;
+            close::merge::Merge::bounds(pins.iter().map(|(_, pin)| pin), budget)?;
         let allowance = maximum.max(input);
-        let owners = crate::close::merge::Merge::allocation_bytes(pins.len())?;
+        let owners = close::merge::Merge::allocation_bytes(pins.len())?;
         let bytes = allowance
             .checked_mul(pins.len())
             .and_then(|bytes| bytes.checked_add(owners))
@@ -362,7 +362,7 @@ impl Closing<'_, '_> {
     pub(crate) fn held_bodies(&mut self) -> Result<(), StoreError> {
         // reason: only the body partition holds bodies and reaches this call.
         let bodies = self.bodies.as_ref().expect("the body partition was prepared");
-        let rows = crate::close::merge::Merge::files(&bodies.pins, bodies.allowance)?;
+        let rows = close::merge::Merge::files(&bodies.pins, bodies.allowance)?;
         let emit = &mut insert(self.builders);
         for row in rows {
             let _ = self.fold.body(&row?, emit)?;
@@ -402,31 +402,23 @@ mod tests {
         let index = Entry::Index(path(sp_core::crypto::AccountId32::type_info()));
         let metadata = metadata(false);
         let schemas = schema(&metadata, &index).unwrap().unwrap();
-        let native = schemas.get(&crate::import::index::tests::entry("First")).unwrap().0.clone();
+        let native =
+            schemas.sources.get(&crate::import::index::tests::entry("First")).unwrap().clone();
         let entries = ["Written", "Second", "Missing"].map(|name| {
             Entry::Main(Entry::of(&encode_storage_key_prefix("Kept", name)).into_owned())
         });
-        let sources = entries
-            .iter()
-            .cloned()
-            .map(|entry| (entry, (native.clone(), vec![0])))
-            .collect::<BTreeMap<_, _>>();
-        let later = sources
-            .iter()
-            .filter(|(entry, _)| **entry != entries[0])
-            .map(|(entry, source)| (entry.clone(), source.clone()))
-            .collect::<BTreeMap<_, _>>();
-        let earlier = sources
-            .iter()
-            .filter(|(entry, _)| **entry != entries[1])
-            .map(|(entry, source)| (entry.clone(), source.clone()))
-            .collect::<BTreeMap<_, _>>();
+        let mut full = schemas;
+        full.sources = entries.iter().cloned().map(|entry| (entry, native.clone())).collect();
+        let mut later = full.clone();
+        let _ = later.sources.remove(&entries[0]);
+        let mut earlier = full.clone();
+        let _ = earlier.sources.remove(&entries[1]);
         let mut reports = Vec::new();
         for transition in [false, true] {
             let declarations = if transition {
                 vec![(4092..=4093, Some(earlier.clone())), (4094..=4095, Some(later.clone()))]
             } else {
-                vec![(4092..=4095, Some(sources.clone()))]
+                vec![(4092..=4095, Some(full.clone()))]
             };
             let wanted = [crate::import::index::Wanted::new(
                 &index,
@@ -461,7 +453,6 @@ mod tests {
                         &crate::state::kept::Publication::current(store.core()),
                         &store.chain().genesis_hash(),
                         Some(4092),
-                        Some(&capture.merkle.0),
                         Some(&budget),
                         None,
                         &key,

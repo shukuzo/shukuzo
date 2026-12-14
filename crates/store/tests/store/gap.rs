@@ -15,9 +15,7 @@ use shukuzo_store::finality::WarpSyncFragment;
 use shukuzo_store::{ChainInput, ErrorKind, Store, StoreError};
 use shukuzo_test_support::generated;
 use sp_blockchain::{Backend as _, HeaderBackend as _};
-use sp_consensus_grandpa::{
-    AuthorityPair, ConsensusLog, GRANDPA_ENGINE_ID, GrandpaJustification, ScheduledChange,
-};
+use sp_consensus_grandpa::{AuthorityPair, ConsensusLog, GrandpaJustification, ScheduledChange};
 use sp_core::{H256, Pair as _};
 use sp_runtime::Justifications;
 use sp_storage::StateVersion;
@@ -30,6 +28,7 @@ const TARGET: u32 = 8;
 /// The chain over `genesis` to `TARGET`, each block's state its parent's and its body empty.
 fn headers(genesis: Header) -> Vec<Header> {
     let mut headers = vec![genesis];
+    // Bound: each pass appends one child through block `TARGET`.
     while headers.len() <= TARGET as usize {
         let parent = &headers[headers.len() - 1];
         headers.push(shukuzo_test_support::history::child(parent, parent.state_root));
@@ -155,7 +154,10 @@ fn finality_raises_justification_floor_with_pruning_window() {
                 next.clone(),
                 Some(Vec::new()),
                 None,
-                Some(Justifications::from((GRANDPA_ENGINE_ID, proof.encode()))),
+                Some(Justifications::from((
+                    sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+                    proof.encode(),
+                ))),
                 NewBlockState::Final,
             )
             .unwrap();
@@ -236,7 +238,7 @@ fn tampered_ancestors_are_refused_before_any_write() {
             let signer = if number == TARGET - 2 { &forger } else { &key };
             let proof = (number != 2).then(|| {
                 Justifications::from((
-                    GRANDPA_ENGINE_ID,
+                    sp_consensus_grandpa::GRANDPA_ENGINE_ID,
                     shukuzo_test_support::justification::justification(
                         header,
                         slice::from_ref(signer),
@@ -331,14 +333,14 @@ fn ancestry_reaching_another_genesis_is_refused() {
     assert_eq!(store.header(headers[1].hash()).unwrap(), None);
 }
 
+const SCHEDULED: usize = 3;
+const FORCED: usize = 7;
+const FORK: usize = 9;
+const LAST: usize = 12;
 /// A forced reset below the first configured hard fork authenticates as ancestry, but supplies
 /// no authority set or verified transition below that trust floor.
 #[test]
 fn forced_reset_below_the_trust_floor_has_no_derived_set() {
-    const SCHEDULED: usize = 3;
-    const FORCED: usize = 7;
-    const FORK: usize = 9;
-    const LAST: usize = 12;
     let key = |seed: u8| AuthorityPair::from_seed(&[seed; 32]);
     let genesis_key = AuthorityPair::from_seed(&generated::SEED);
     let (scheduled, forced, forger) = (key(11), key(12), key(13));
@@ -347,6 +349,7 @@ fn forced_reset_below_the_trust_floor_has_no_derived_set() {
         delay: 0,
     };
     let mut headers = vec![generated::genesis()];
+    // Bound: each pass appends one child through block `LAST`.
     while headers.len() <= LAST {
         let parent = &headers[headers.len() - 1];
         let mut header = shukuzo_test_support::history::child(parent, parent.state_root);
@@ -356,7 +359,10 @@ fn forced_reset_below_the_trust_floor_has_no_derived_set() {
             _ => None,
         };
         if let Some(log) = log {
-            header.digest.push(sp_runtime::DigestItem::Consensus(GRANDPA_ENGINE_ID, log.encode()));
+            header.digest.push(sp_runtime::DigestItem::Consensus(
+                sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+                log.encode(),
+            ));
         }
         headers.push(header);
     }
@@ -434,10 +440,9 @@ fn forced_reset_below_the_trust_floor_has_no_derived_set() {
     let served = (1..LAST)
         .rev()
         .map(|number| {
-            let proof = proofs
-                .iter()
-                .find(|(at, _)| *at == number)
-                .map(|(_, proof)| Justifications::from((GRANDPA_ENGINE_ID, proof.encode())));
+            let proof = proofs.iter().find(|(at, _)| *at == number).map(|(_, proof)| {
+                Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.encode()))
+            });
             (headers[number].hash(), proof)
         })
         .collect::<Vec<_>>();
@@ -528,10 +533,9 @@ fn first_hard_fork_is_the_finality_trust_floor() {
         let served = (1..TARGET)
             .rev()
             .map(|number| {
-                let proof = proofs
-                    .iter()
-                    .find(|(at, _)| *at == number)
-                    .map(|(_, proof)| Justifications::from((GRANDPA_ENGINE_ID, proof.clone())));
+                let proof = proofs.iter().find(|(at, _)| *at == number).map(|(_, proof)| {
+                    Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.clone()))
+                });
                 (headers[number as usize].hash(), proof)
             })
             .collect::<Vec<_>>();
@@ -540,10 +544,10 @@ fn first_hard_fork_is_the_finality_trust_floor() {
             shukuzo_store::Settlement::Settled(1)
         );
         for (number, proof) in proofs {
-            let actual = store
-                .justifications(headers[number as usize].hash())
-                .unwrap()
-                .and_then(|proofs| proofs.into_justification(GRANDPA_ENGINE_ID));
+            let actual =
+                store.justifications(headers[number as usize].hash()).unwrap().and_then(|proofs| {
+                    proofs.into_justification(sp_consensus_grandpa::GRANDPA_ENGINE_ID)
+                });
             let expected = if number >= CHECKPOINT { Some(proof) } else { None };
             assert_eq!(actual, expected, "block {number}, mismatch {mismatch}");
         }
@@ -552,6 +556,9 @@ fn first_hard_fork_is_the_finality_trust_floor() {
     }
 }
 
+const SIGNAL: usize = 3;
+const DELAY: u32 = 3;
+const ENACTED: usize = SIGNAL + DELAY as usize;
 /// Ancestry authentication over a generated chain whose first hard fork is genesis, set 0, and
 /// whose later hard fork names set 1 after a scheduled change signalled with a delay, whose
 /// signalling block carries no justification: a store warp-synced from genesis across the later
@@ -561,20 +568,16 @@ fn first_hard_fork_is_the_finality_trust_floor() {
 /// needed at the signalling block, and only a forged one is reported unavailable.
 #[test]
 fn genesis_first_settles_from_the_later_hard_fork_then_forward_across_a_delayed_change() {
-    const SIGNAL: usize = 3;
-    const DELAY: u32 = 3;
-    const ENACTED: usize = SIGNAL + DELAY as usize;
-    const FORK: usize = 9;
-    const LAST: usize = 12;
     let genesis_key = AuthorityPair::from_seed(&generated::SEED);
     let next = AuthorityPair::from_seed(&[11; 32]);
     let mut headers = vec![generated::genesis()];
+    // Bound: each pass appends one child through block `LAST`.
     while headers.len() <= LAST {
         let parent = &headers[headers.len() - 1];
         let mut header = shukuzo_test_support::history::child(parent, parent.state_root);
         if headers.len() == SIGNAL {
             header.digest.push(sp_runtime::DigestItem::Consensus(
-                GRANDPA_ENGINE_ID,
+                sp_consensus_grandpa::GRANDPA_ENGINE_ID,
                 ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
                     next_authorities: vec![(next.public(), 1)],
                     delay: DELAY,
@@ -651,10 +654,9 @@ fn genesis_first_settles_from_the_later_hard_fork_then_forward_across_a_delayed_
         (bottom..=top)
             .rev()
             .map(|number| {
-                let proof = proofs
-                    .iter()
-                    .find(|(at, _)| *at == number)
-                    .map(|(_, proof)| Justifications::from((GRANDPA_ENGINE_ID, proof.encode())));
+                let proof = proofs.iter().find(|(at, _)| *at == number).map(|(_, proof)| {
+                    Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.encode()))
+                });
                 (headers[number].hash(), proof)
             })
             .collect::<Vec<_>>()
@@ -706,23 +708,25 @@ fn genesis_first_settles_from_the_later_hard_fork_then_forward_across_a_delayed_
     }
 }
 
+const WARP_FORK: usize = 4;
+
 /// A warp proof's fragment at a later configured hard fork, whose header schedules a change, is
 /// verified by the set the fork names, set 5, and kept with it, so the set changes name set 5
 /// ending at the fork's block before backfill, as they do once backfill derives the sets.
 #[test]
 fn warp_change_at_a_later_hard_fork_keeps_the_forks_set() {
-    const FORK: usize = 4;
     let key = |seed: u8| AuthorityPair::from_seed(&[seed; 32]);
     let (genesis_key, forked, next) =
         (AuthorityPair::from_seed(&generated::SEED), key(15), key(16));
     let mut headers = vec![generated::genesis()];
+    // Bound: each pass appends one child through block `TARGET`.
     while headers.len() <= TARGET as usize {
         let parent = &headers[headers.len() - 1];
         let mut header = shukuzo_test_support::history::child(parent, parent.state_root);
-        if headers.len() == FORK {
+        if headers.len() == WARP_FORK {
             let change = ScheduledChange { next_authorities: vec![(next.public(), 1)], delay: 0 };
             header.digest.push(sp_runtime::DigestItem::Consensus(
-                GRANDPA_ENGINE_ID,
+                sp_consensus_grandpa::GRANDPA_ENGINE_ID,
                 ConsensusLog::<u32>::ScheduledChange(change).encode(),
             ));
         }
@@ -739,7 +743,7 @@ fn warp_change_at_a_later_hard_fork_keeps_the_forks_set() {
     let document = serde_json::to_vec(&shukuzo_test_support::spec::document(
         "generated",
         [(sp_storage::well_known_keys::CODE.to_vec(), generated::code())],
-        &[fork(0, &headers[0], &genesis_key), fork(5, &headers[FORK], &forked)],
+        &[fork(0, &headers[0], &genesis_key), fork(5, &headers[WARP_FORK], &forked)],
     ))
     .unwrap();
     let (chain, storage) = Request::new(
@@ -775,7 +779,9 @@ fn warp_change_at_a_later_hard_fork_keeps_the_forks_set() {
     let target = &headers[TARGET as usize];
     {
         let _import = store.import_lock().write();
-        store.warp(&[fragment(&headers[FORK], &forked, 5), fragment(target, &next, 6)]).unwrap();
+        store
+            .warp(&[fragment(&headers[WARP_FORK], &forked, 5), fragment(target, &next, 6)])
+            .unwrap();
         let mut operation = store.begin_operation().unwrap();
         let _ = operation.reset_storage(storage, StateVersion::V1).unwrap();
         operation
@@ -784,11 +790,11 @@ fn warp_change_at_a_later_hard_fork_keeps_the_forks_set() {
         store.commit_operation(operation).unwrap();
     }
     assert_eq!(store.authority_set().set_id(), 6);
-    assert_eq!(store.set_changes().unwrap(), vec![(5, FORK as u32)]);
+    assert_eq!(store.set_changes().unwrap(), vec![(5, WARP_FORK as u32)]);
     let _ =
         shukuzo_store::testing::record_ancestry(&store, response(&headers, TARGET - 1, 1)).unwrap();
     assert_eq!(store.justification_floor().unwrap(), Some(1));
-    assert_eq!(store.set_changes().unwrap(), vec![(5, FORK as u32)]);
+    assert_eq!(store.set_changes().unwrap(), vec![(5, WARP_FORK as u32)]);
 }
 
 /// A generated chain shaped as genesis-first Finney: genesis is the first hard fork at set 0, and
@@ -797,12 +803,11 @@ fn warp_change_at_a_later_hard_fork_keeps_the_forks_set() {
 /// for it is set 5's, before backfill and after the store reopens.
 #[test]
 fn genesis_first_warp_waits_for_checkpoint_ancestry() {
-    const FORK: usize = 9;
-    const LAST: usize = 12;
     let genesis_key = AuthorityPair::from_seed(&generated::SEED);
     let checkpoint_key = AuthorityPair::from_seed(&[11; 32]);
     let next = AuthorityPair::from_seed(&[12; 32]);
     let mut headers = vec![generated::genesis()];
+    // Bound: each pass appends one child through block `LAST`.
     while headers.len() <= LAST {
         let parent = &headers[headers.len() - 1];
         let mut header = shukuzo_test_support::history::child(parent, parent.state_root);
@@ -815,7 +820,7 @@ fn genesis_first_warp_waits_for_checkpoint_ancestry() {
         };
         if let Some(successor) = successor {
             header.digest.push(sp_runtime::DigestItem::Consensus(
-                GRANDPA_ENGINE_ID,
+                sp_consensus_grandpa::GRANDPA_ENGINE_ID,
                 ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
                     next_authorities: vec![(successor, 1)],
                     delay: 0,
@@ -937,7 +942,7 @@ fn genesis_first_warp_waits_for_checkpoint_ancestry() {
         .map(|number| {
             let proof = (2..=6).contains(&number).then(|| {
                 Justifications::from((
-                    GRANDPA_ENGINE_ID,
+                    sp_consensus_grandpa::GRANDPA_ENGINE_ID,
                     justify(
                         number,
                         if number == 2 { &genesis_key } else { &checkpoint_key },
@@ -971,6 +976,7 @@ fn checkpoint_history(tampered: bool) -> (serde_json::Value, Vec<Header>, Vec<Au
         AuthorityPair::from_seed(&[12; 32]),
     ];
     let mut headers = vec![generated::genesis()];
+    // Bound: each pass appends one child through block `TARGET`.
     while headers.len() <= TARGET as usize {
         let parent = &headers[headers.len() - 1];
         let mut header = shukuzo_test_support::history::child(parent, parent.state_root);
@@ -981,7 +987,7 @@ fn checkpoint_history(tampered: bool) -> (serde_json::Value, Vec<Header>, Vec<Au
         };
         if let Some(next) = next {
             header.digest.push(sp_runtime::DigestItem::Consensus(
-                GRANDPA_ENGINE_ID,
+                sp_consensus_grandpa::GRANDPA_ENGINE_ID,
                 ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
                     next_authorities: vec![(next, 1)],
                     delay: 0,
@@ -1090,7 +1096,7 @@ fn tampered_checkpoint_is_refused_when_history_reaches_it() {
             .encode();
             (
                 headers[number as usize].hash(),
-                Some(Justifications::from((GRANDPA_ENGINE_ID, proof))),
+                Some(Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof))),
             )
         })
         .collect::<Vec<_>>();
@@ -1152,7 +1158,7 @@ fn withheld_enactment_justification_holds_validated() {
         (
             headers[number as usize].hash(),
             Some(Justifications::from((
-                GRANDPA_ENGINE_ID,
+                sp_consensus_grandpa::GRANDPA_ENGINE_ID,
                 shukuzo_test_support::justification::justification(
                     &headers[number as usize],
                     slice::from_ref(&keys[key]),
@@ -1218,7 +1224,10 @@ fn warp_bootstrap_starts_at_later_configured_hard_fork() {
     let error = store
         .settle_justifications(
             1,
-            &[(headers[2].hash(), Some(Justifications::from((GRANDPA_ENGINE_ID, proof))))],
+            &[(
+                headers[2].hash(),
+                Some(Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof))),
+            )],
         )
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Source);
@@ -1328,7 +1337,10 @@ fn forked_history_below_first_change_with_tampered_checkpoint_is_refused() {
         store
             .settle_justifications(
                 1,
-                &[(headers[2].hash(), Some(Justifications::from((GRANDPA_ENGINE_ID, invalid))))]
+                &[(
+                    headers[2].hash(),
+                    Some(Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, invalid)))
+                )]
             )
             .unwrap(),
         shukuzo_store::Settlement::JustificationRequired(2)
@@ -1347,7 +1359,7 @@ fn reopening_refuses_a_contradictory_checkpoint_origin() {
     let mut conflicting = headers[6].clone();
     conflicting.state_root = H256::repeat_byte(91);
     conflicting.digest.push(sp_runtime::DigestItem::Consensus(
-        GRANDPA_ENGINE_ID,
+        sp_consensus_grandpa::GRANDPA_ENGINE_ID,
         ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
             next_authorities: vec![(keys[2].public(), 1)],
             delay: 0,
@@ -1406,7 +1418,7 @@ fn reopening_accepts_future_checkpoint_and_checks_its_arrival() {
     let mut conflicting = actual.clone();
     conflicting.state_root = H256::repeat_byte(92);
     conflicting.digest.push(sp_runtime::DigestItem::Consensus(
-        GRANDPA_ENGINE_ID,
+        sp_consensus_grandpa::GRANDPA_ENGINE_ID,
         ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
             next_authorities: vec![(keys[2].public(), 1)],
             delay: 0,

@@ -1,12 +1,13 @@
-use super::{digest_at, format};
-use crate::rpc::eth::read::HashParams;
-use crate::rpc::eth::wire::BlockNumberOrHash;
-use crate::rpc::eth::{EthError, receipt};
-use crate::rpc::{RpcError, RuntimeCalls, parameters};
 use jsonrpsee::RpcModule;
 use jsonrpsee::core::RegisterMethodError;
 use serde::Deserialize;
 use sp_core::H256;
+
+use crate::rpc::eth::block::format;
+use crate::rpc::eth::read::HashParams;
+use crate::rpc::eth::wire::BlockNumberOrHash;
+use crate::rpc::eth::{EthError, receipt};
+use crate::rpc::{RpcError, RuntimeCalls};
 
 #[derive(Deserialize)]
 struct ByHash {
@@ -29,30 +30,43 @@ struct Receipts {
 
 pub(crate) fn register(module: &mut RpcModule<RuntimeCalls>) -> Result<(), RegisterMethodError> {
     let _ = module.register_async_method("eth_getBlockByHash", async |params, calls, ext| {
-        let request = parameters(&params, |sequence| {
+        let request = crate::rpc::parameters(&params, |sequence| {
             Ok(ByHash {
                 hash: sequence.next().map_err(Box::new)?,
                 full: sequence.next().map_err(Box::new)?,
             })
         })?;
-        let Some(native) = super::by_hash(&calls, &request.hash)? else { return Ok(None) };
-        format::included(&calls, &ext, &native, digest_at(&calls, &native)?, request.full).await
+        let Some(native) = crate::rpc::eth::block::by_hash(&calls, &request.hash)? else {
+            return Ok(None);
+        };
+        format::included(
+            &calls,
+            &ext,
+            &native,
+            crate::rpc::eth::block::digest_at(&calls, &native)?,
+            request.full,
+        )
+        .await
     })?;
     let _ = module.register_async_method("eth_getBlockReceipts", async |params, calls, ext| {
-        let request = parameters(&params, |sequence| {
+        let request = crate::rpc::parameters(&params, |sequence| {
             Ok(Receipts { number_or_hash: sequence.next().map_err(Box::new)? })
         })?;
         if matches!(request.number_or_hash, BlockNumberOrHash::Pending) {
             return Ok(None);
         }
-        let Some(native) = super::known(super::optional(&calls, &request.number_or_hash))? else {
+        let Some(native) = crate::rpc::eth::block::known(crate::rpc::eth::block::optional(
+            &calls,
+            &request.number_or_hash,
+        ))?
+        else {
             return Ok(None);
         };
         receipt::format::at(&calls, &ext, &native, None).await
     })?;
     let _ =
         module.register_async_method("eth_getTransactionReceipt", async |params, calls, ext| {
-            let request = parameters(&params, |sequence| {
+            let request = crate::rpc::parameters(&params, |sequence| {
                 Ok(HashParams { hash: sequence.next().map_err(Box::new)? })
             })?;
             let Some((native, index)) =
@@ -75,7 +89,7 @@ pub(crate) fn by_number(
 ) -> Result<(), RegisterMethodError> {
     let _ =
         module.register_async_method("eth_getBlockByNumber", async |params, context, ext| {
-            let request = parameters(&params, |sequence| {
+            let request = crate::rpc::parameters(&params, |sequence| {
                 Ok(ByNumber {
                     number_or_hash: sequence.next().map_err(Box::new)?,
                     full: sequence.next().map_err(Box::new)?,
@@ -85,11 +99,21 @@ pub(crate) fn by_number(
                 return format::speculative(&context, &ext, request.full).await;
             }
             let calls = &context.calls;
-            let Some(native) = super::known(super::optional(calls, &request.number_or_hash))?
+            let Some(native) = crate::rpc::eth::block::known(crate::rpc::eth::block::optional(
+                calls,
+                &request.number_or_hash,
+            ))?
             else {
                 return Ok(None);
             };
-            format::included(calls, &ext, &native, digest_at(calls, &native)?, request.full).await
+            format::included(
+                calls,
+                &ext,
+                &native,
+                crate::rpc::eth::block::digest_at(calls, &native)?,
+                request.full,
+            )
+            .await
         })?;
     Ok(())
 }

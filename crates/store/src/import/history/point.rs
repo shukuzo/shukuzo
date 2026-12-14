@@ -3317,7 +3317,6 @@ pub(crate) mod tests {
                         publication,
                         &store.chain().genesis_hash(),
                         1,
-                        None,
                         &crate::state::kept::Target { child: None, key },
                         &mut shukuzo_core::memory::Charge::default(),
                         &mut |value| {

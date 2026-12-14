@@ -1,0 +1,300 @@
+//! The payload of a name row. Its key supplies the kind and the declared names.
+
+use frame_metadata::v14::{StorageEntryModifier, StorageHasher};
+use parity_scale_codec::{Decode, Encode};
+use shukuzo_core::extrinsic::Envelope;
+use shukuzo_core::memory::Charge;
+use shukuzo_core::scale;
+use shukuzo_core::schema::declaration::{Fields, Tree, Wire};
+use std::sync::Arc;
+
+use super::{Kind, StorageName};
+use crate::{StoreError, code};
+
+/// A storage declaration in hashing order.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub struct Storage {
+    /// One hasher for each key, empty for plain entries.
+    pub hashers: Vec<StorageHasher>,
+    /// How an absent key is read.
+    pub modifier: StorageEntryModifier,
+    /// The exact default bytes in the runtime.
+    pub default: Vec<u8>,
+    /// The individual key components.
+    pub keys: Vec<Tree>,
+    /// The value at a present key.
+    pub value: Tree,
+    /// Documentation in declaration order.
+    pub docs: Vec<String>,
+}
+
+impl Storage {
+    /// The value of a missing key, when the runtime supplies one.
+    pub fn default_value(&self) -> Option<&[u8]> {
+        match self.modifier {
+            StorageEntryModifier::Optional => None,
+            StorageEntryModifier::Default => Some(&self.default),
+        }
+    }
+
+    /// The key codec's hashers in the declaration's order.
+    pub fn hashers(&self) -> impl ExactSizeIterator<Item = frame_decode::storage::StorageHasher> {
+        use frame_decode::storage::StorageHasher as Hasher;
+
+        self.hashers.iter().map(|hasher| match hasher {
+            StorageHasher::Identity => Hasher::Identity,
+            StorageHasher::Twox64Concat => Hasher::Twox64Concat,
+            StorageHasher::Blake2_128Concat => Hasher::Blake2_128Concat,
+            StorageHasher::Blake2_128 => Hasher::Blake2_128,
+            StorageHasher::Blake2_256 => Hasher::Blake2_256,
+            StorageHasher::Twox128 => Hasher::Twox128,
+            StorageHasher::Twox256 => Hasher::Twox256,
+        })
+    }
+}
+
+/// A pallet call, event or error. The names come from the row key.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub struct Arm {
+    /// Pallet and arm indices at this declaration.
+    pub indices: [u8; 2],
+    /// The payload after the indices.
+    pub fields: Fields,
+    /// Documentation in declaration order.
+    pub docs: Vec<String>,
+}
+
+/// A pallet constant.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub struct Constant {
+    /// The type of the constant.
+    pub ty: Tree,
+    /// Its encoded value.
+    pub value: Vec<u8>,
+    /// Documentation in declaration order.
+    pub docs: Vec<String>,
+}
+
+/// A runtime API method or pallet view.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub struct Method {
+    /// Named arguments in wire order.
+    pub inputs: Vec<(String, Tree)>,
+    /// The return type.
+    pub output: Tree,
+    /// Documentation in declaration order.
+    pub docs: Vec<String>,
+}
+
+/// A reversible key path, in the selected runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub struct Domain {
+    /// The owner of each distinct key prefix and the reversible key positions at this path.
+    pub sources: Vec<(StorageName, Vec<u32>)>,
+    /// All declarations at this path, including those outside the key sources.
+    pub candidates: Vec<Wire<Tree>>,
+}
+
+/// A successful declaration in the captured name history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Definition {
+    /// A storage entry, including its physical prefix.
+    Storage {
+        /// The pallet and entry key prefix.
+        prefix: [u8; code::HASH_BYTES],
+        /// Its declaration.
+        entry: Wire<Storage>,
+    },
+    /// A pallet call.
+    Call(Wire<Arm>),
+    /// A pallet event.
+    Event(Wire<Arm>),
+    /// The extrinsic components.
+    Extension(Wire<Envelope>),
+    /// A module error.
+    Error(Wire<Arm>),
+    /// A pallet constant.
+    Constant(Wire<Constant>),
+    /// A runtime API method.
+    Api(Wire<Method>),
+    /// A view and its entry point identifier.
+    View(Wire<(Method, [u8; 32])>),
+    /// The selected runtime's designated outer, including non-wrapping variants.
+    Outer(Arc<Wire<Tree>>),
+    /// The declared sources and members of an index.
+    Index(Domain),
+}
+
+impl Definition {
+    pub(super) fn read(
+        kind: Kind,
+        prefix: Option<[u8; code::HASH_BYTES]>,
+        bytes: &[u8],
+        charge: &mut Charge,
+    ) -> Result<Self, StoreError> {
+        if let Some(prefix) = prefix {
+            let entry = decode::<Wire<Storage>>(bytes, charge)?;
+            if kind != Kind::Storage || entry.root.hashers.len() != entry.root.keys.len() {
+                return Err(StoreError::RecordMismatch);
+            }
+            return Ok(Self::Storage { prefix, entry });
+        }
+        Ok(match kind {
+            Kind::Storage => return Err(StoreError::RecordMismatch),
+            Kind::Call => Self::Call(decode(bytes, charge)?),
+            Kind::Event => Self::Event(decode(bytes, charge)?),
+            Kind::Error => Self::Error(decode(bytes, charge)?),
+            Kind::Constant => Self::Constant(decode(bytes, charge)?),
+            Kind::Api => Self::Api(decode(bytes, charge)?),
+            Kind::View => Self::View(decode(bytes, charge)?),
+            Kind::OuterCall | Kind::OuterEvent => {
+                charge.grow(code::history::arc_bytes::<Wire<Tree>>())?;
+                Self::Outer(Arc::new(decode(bytes, charge)?))
+            }
+            Kind::Index => Self::Index(decode(bytes, charge)?),
+            Kind::Extension => {
+                let wire = decode::<Wire<Envelope>>(bytes, charge)?;
+                if !wire
+                    .root
+                    .versions
+                    .windows(2)
+                    .all(|pair| matches!(pair, [(a, _), (b, _)] if a < b))
+                {
+                    return Err(StoreError::RecordMismatch);
+                }
+                Self::Extension(wire)
+            }
+        })
+    }
+
+    pub(super) fn references(&self) -> References {
+        let mut references = References::default();
+        match self {
+            Self::Storage { entry, prefix: _ } => {
+                references.extend(&entry.root.keys);
+                references.add(&entry.root.value);
+                references.extend(&entry.definitions);
+            }
+            Self::Call(wire) | Self::Event(wire) | Self::Error(wire) => {
+                references.calls = matches!(self, Self::Call(_));
+                references.events = matches!(self, Self::Event(_));
+                references.extend(wire.root.fields.iter().map(|(_, field)| field));
+                references.extend(&wire.definitions);
+            }
+            Self::Constant(wire) => {
+                references.add(&wire.root.ty);
+                references.extend(&wire.definitions);
+            }
+            Self::Api(wire) => references.method(&wire.root, &wire.definitions),
+            Self::View(wire) => references.method(&wire.root.0, &wire.definitions),
+            Self::Outer(wire) => references.wire(wire),
+            Self::Index(domain) => {
+                for candidate in &domain.candidates {
+                    references.wire(candidate);
+                }
+            }
+            Self::Extension(wire) => {
+                references.extend(&wire.root.components);
+                for (_, members) in &wire.root.versions {
+                    references.extend(members.iter().map(|(_, field)| field));
+                }
+                references.extend(&wire.definitions);
+            }
+        }
+        references
+    }
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct References {
+    pub calls: bool,
+    pub events: bool,
+    pub errors: bool,
+}
+
+impl References {
+    pub(super) fn reachable(tree: &Tree, definitions: &[Tree]) -> Self {
+        let mut references = Self::default();
+        let mut visited = vec![false; definitions.len()];
+        references.visit(tree, Some((definitions, &mut visited)));
+        references
+    }
+
+    pub(super) fn wire_of(wire: &Wire<Tree>) -> Self {
+        let mut references = Self::default();
+        references.wire(wire);
+        references
+    }
+
+    fn visit(&mut self, tree: &Tree, mut local: Option<(&[Tree], &mut [bool])>) {
+        match tree {
+            Tree::OuterCall => self.calls = true,
+            Tree::OuterEvent => self.events = true,
+            Tree::ModuleError => self.errors = true,
+            Tree::Recursive(slot) => {
+                if let Some((definitions, visited)) = &mut local
+                    && let Ok(index) = usize::try_from(*slot)
+                    && let Some(seen) = visited.get_mut(index)
+                    && !*seen
+                {
+                    *seen = true;
+                    if let Some(body) = definitions.get(index) {
+                        self.visit(body, Some((definitions, visited)));
+                    }
+                }
+            }
+            Tree::List { element: inner, length: _ }
+            | Tree::Option(inner)
+            | Tree::Compact(inner)
+            | Tree::Wrapper { inner, path: _ }
+            | Tree::Named { inner, path: _ } => self.visit(inner, local),
+            Tree::Record(fields) => {
+                for (_, field) in fields {
+                    let next = local.as_mut().map(|(defs, seen)| (*defs, &mut **seen));
+                    self.visit(field, next);
+                }
+            }
+            Tree::Enum(arms) => {
+                for (_, field) in arms.iter().flat_map(|arm| &arm.fields) {
+                    let next = local.as_mut().map(|(defs, seen)| (*defs, &mut **seen));
+                    self.visit(field, next);
+                }
+            }
+            Tree::Primitive(_) | Tree::Account | Tree::Bytes(_) | Tree::Bits(_) => {}
+        }
+    }
+
+    fn method(&mut self, method: &Method, definitions: &[Tree]) {
+        self.extend(method.inputs.iter().map(|(_, field)| field));
+        self.add(&method.output);
+        self.extend(definitions);
+    }
+
+    fn wire(&mut self, wire: &Wire<Tree>) {
+        self.add(&wire.root);
+        self.extend(&wire.definitions);
+    }
+
+    fn add(&mut self, tree: &Tree) {
+        self.visit(tree, None);
+    }
+}
+
+impl<'tree> Extend<&'tree Tree> for References {
+    fn extend<T: IntoIterator<Item = &'tree Tree>>(&mut self, trees: T) {
+        for tree in trees {
+            self.add(tree);
+        }
+    }
+}
+
+fn decode<T: Decode>(bytes: &[u8], charge: &mut Charge) -> Result<T, StoreError> {
+    // Named enums nest a box, arms and fields, inside the domain and definition directory.
+    const DEPTH: usize = 3 * scale::MAX_DEPTH + 2;
+    scale::decode_all_with_depth(
+        bytes,
+        u32::try_from(DEPTH).expect("the declaration depth fits in u32"),
+        |bytes| Ok(charge.grow(bytes)?),
+        StoreError::from,
+    )
+}

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array as _, ArrayRef, AsArray as _, BooleanArray, FixedSizeBinaryBuilder, ListArray, NullArray,
-    StructArray, UInt8Array,
+    StringViewBuilder, StructArray, UInt8Array,
 };
 use arrow::buffer::NullBuffer;
 use arrow::datatypes::{DataType, Field, FieldRef, Fields};
@@ -19,7 +19,7 @@ use sp_runtime::generic::Preamble;
 
 use crate::decode::program::{Decoder, Program};
 use crate::decode::{Column, Depth, admission};
-use crate::extrinsic::ExtrinsicError;
+use crate::extrinsic::{Envelope, ExtrinsicError};
 use crate::memory::Charge;
 use crate::schema::Schema;
 
@@ -27,8 +27,605 @@ use crate::schema::Schema;
 const COMPONENT_ROOTS: usize = 3;
 const ACCOUNT_BYTES: i32 = 32;
 
-/// Each version with the name and type id of the extensions it declares.
-type Declared<'metadata> = Vec<(u8, Vec<(&'metadata String, u32)>)>;
+/// The selected address and the versions under which its preamble is valid.
+#[derive(Debug)]
+pub struct Signer {
+    address: Option<Program>,
+    general: bool,
+    versions: Vec<u8>,
+}
+
+impl Signer {
+    /// Binds the unique SDK node of the address, if the declaration selects one.
+    pub fn new(
+        envelope: &Envelope,
+        selected: Option<crate::decode::program::Binding<'_>>,
+        charge: &mut Charge,
+    ) -> Result<Self, crate::schema::alignment::AlignmentError> {
+        let mut versions = Vec::new();
+        charge.reserve(&mut versions, envelope.versions.len())?;
+        versions.extend(envelope.versions.iter().map(|(version, _)| *version));
+        let address = selected.map(|source| Program::address(source, charge)).transpose()?;
+        Ok(Self { address, general: envelope.general, versions })
+    }
+
+    /// Whether this address has a single account path.
+    pub const fn unique(&self) -> bool {
+        self.address.is_some()
+    }
+
+    /// Reads only the preamble and, when signed, the address.
+    pub fn signed_account<'input>(
+        &self,
+        encoded: &'input [u8],
+        admit: &mut Charge,
+    ) -> Result<Option<&'input [u8]>, ExtrinsicError> {
+        read_signed_account(
+            self.address.as_ref(),
+            self.general,
+            |version| self.versions.contains(&version),
+            encoded,
+            admit,
+        )
+    }
+
+    /// Retained bytes of this signer program.
+    pub fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.versions.capacity()
+            + self.address.as_ref().map_or(0, Program::retained_bytes)
+    }
+}
+
+/// A compiled decoder of extrinsic bodies from a captured `Envelope` declaration directly into
+/// the aligned target `Struct` fields.
+#[derive(Debug)]
+pub struct DeclaredBody {
+    general: bool,
+    identity: [u8; crate::schema::IDENTITY_BYTES],
+    field: FieldRef,
+    selected: Fields,
+    address: Option<RootProgram>,
+    signature: Option<RootProgram>,
+    extensions: Vec<(u8, Option<RootProgram>)>,
+    call: Option<Program>,
+    signer: Option<Signer>,
+}
+
+#[derive(Debug)]
+struct RootProgram {
+    program: Program,
+    emit: bool,
+}
+
+impl DeclaredBody {
+    /// Compiles only the programs required to produce `selected`, stopping each row after the
+    /// last active selected wire root.
+    pub fn compile(
+        envelope: &crate::schema::declaration::Wire<Envelope>,
+        outer: [Option<&Arc<crate::schema::declaration::Wire<crate::schema::declaration::Tree>>>;
+            2],
+        identity: [u8; crate::schema::IDENTITY_BYTES],
+        selected: Fields,
+        signer: bool,
+        admit: &mut Charge,
+    ) -> Result<Self, crate::schema::alignment::AlignmentError> {
+        use crate::decode::program::{Binding, Selection};
+        use crate::schema::declaration::Tree;
+
+        let definitions = envelope.definitions.as_slice();
+        let selected_field = |name: &str| {
+            selected
+                .iter()
+                .find(|field| field.name() == name && field.data_type() != &DataType::Null)
+        };
+        let address_field = selected_field("address");
+        let signature_field = selected_field("signature");
+        let extensions_field = selected_field("extensions");
+        let call_field = selected_field("call");
+        let want_signer = signer && selected_field("signed_account").is_some();
+
+        let call = match call_field {
+            Some(field) => {
+                let DataType::Struct(members) = field.data_type() else {
+                    return Err(crate::schema::alignment::AlignmentError::Incompatible);
+                };
+                let wire_members: Fields = members
+                    .iter()
+                    .filter(|member| member.name() != "metadata_identity")
+                    .cloned()
+                    .collect();
+                if wire_members.is_empty() {
+                    None
+                } else {
+                    let wire_field =
+                        Arc::new(Field::new(field.name(), DataType::Struct(wire_members), true));
+                    Some(Program::declared(
+                        Binding { tree: &envelope.root.components[2], definitions, outer },
+                        &Selection::new(wire_field),
+                        admit,
+                    )?)
+                }
+            }
+            None => None,
+        };
+        let need_call = call.is_some();
+
+        let mut extensions = Vec::with_capacity(envelope.root.versions.len());
+        let mut need_extensions = need_call;
+        for (version, declared) in &envelope.root.versions {
+            let label = version.to_string();
+            let target = extensions_field.and_then(|field| match field.data_type() {
+                DataType::Struct(fields) => fields.find(&label).map(|(_, member)| member),
+                _ => None,
+            });
+            let record = Tree::Record(
+                declared.iter().map(|(name, ty)| (Some(name.clone()), ty.clone())).collect(),
+            );
+            let root = if let Some(target) = target {
+                need_extensions = true;
+                Some(RootProgram {
+                    program: Program::declared(
+                        Binding { tree: &record, definitions, outer },
+                        &Selection::new(Arc::clone(target)),
+                        admit,
+                    )?,
+                    emit: true,
+                })
+            } else if need_call {
+                Some(RootProgram {
+                    program: Program::skip_declared(
+                        Binding { tree: &record, definitions, outer },
+                        admit,
+                    )?,
+                    emit: false,
+                })
+            } else {
+                None
+            };
+            extensions.push((*version, root));
+        }
+        let need_signature = signature_field.is_some() || need_extensions;
+        let signature = if let Some(target) = signature_field {
+            Some(RootProgram {
+                program: Program::declared(
+                    Binding { tree: &envelope.root.components[1], definitions, outer },
+                    &Selection::new(Arc::clone(target)),
+                    admit,
+                )?,
+                emit: true,
+            })
+        } else if need_extensions {
+            Some(RootProgram {
+                program: Program::skip_declared(
+                    Binding { tree: &envelope.root.components[1], definitions, outer },
+                    admit,
+                )?,
+                emit: false,
+            })
+        } else {
+            None
+        };
+        let address = if let Some(target) = address_field {
+            Some(RootProgram {
+                program: Program::declared(
+                    Binding { tree: &envelope.root.components[0], definitions, outer },
+                    &Selection::new(Arc::clone(target)),
+                    admit,
+                )?,
+                emit: true,
+            })
+        } else if need_signature {
+            Some(RootProgram {
+                program: Program::skip_declared(
+                    Binding { tree: &envelope.root.components[0], definitions, outer },
+                    admit,
+                )?,
+                emit: false,
+            })
+        } else {
+            None
+        };
+        let signer = if want_signer {
+            Some(Signer::new(
+                &envelope.root,
+                Some(Binding { tree: &envelope.root.components[0], definitions, outer }),
+                admit,
+            )?)
+        } else {
+            None
+        };
+        let field = Arc::new(Field::new("value", DataType::Struct(selected.clone()), true));
+        Ok(Self {
+            general: envelope.root.general,
+            identity,
+            field,
+            selected,
+            address,
+            signature,
+            extensions,
+            call,
+            signer,
+        })
+    }
+
+    /// The decoded `value` struct field.
+    pub fn field(&self) -> &FieldRef {
+        &self.field
+    }
+
+    /// Retained bytes held by this compiled body decoder.
+    pub fn retained_bytes(&self) -> usize {
+        let root_bytes = |root: &Option<RootProgram>| {
+            root.as_ref().map_or(0, |root| root.program.retained_bytes())
+        };
+        size_of::<Self>()
+            + root_bytes(&self.address)
+            + root_bytes(&self.signature)
+            + self.extensions.iter().map(|(_, root)| root_bytes(root)).sum::<usize>()
+            + self.call.as_ref().map_or(0, Program::retained_bytes)
+            + self.signer.as_ref().map_or(0, Signer::retained_bytes)
+    }
+
+    /// Decodes `encoded` directly into the aligned target `Struct` array.
+    pub fn decode(
+        &self,
+        encoded: &[Option<&[u8]>],
+        admit: &mut Charge,
+    ) -> Result<ArrayRef, ExtrinsicError> {
+        admission::vector::<(Option<u8>, Option<u8>, bool)>(admit, encoded.len())?;
+        admission::vector::<ArrayRef>(admit, self.selected.len() + 8)?;
+        admission::builder_header(admit)?;
+        admission::rows(admit, self.field.data_type(), encoded.len())?;
+        let bytes = encoded.iter().flatten().map(|bytes| bytes.len()).sum();
+
+        let mut address_dec = self
+            .address
+            .as_ref()
+            .filter(|root| root.emit)
+            .map(|root| root.program.decoder(encoded.len(), bytes, admit))
+            .transpose()?;
+        let mut signature_dec = self
+            .signature
+            .as_ref()
+            .filter(|root| root.emit)
+            .map(|root| root.program.decoder(encoded.len(), bytes, admit))
+            .transpose()?;
+        let mut ext_decs: Vec<(u8, Option<Decoder<'_, '_>>)> =
+            Vec::with_capacity(self.extensions.len());
+        for (version, root) in &self.extensions {
+            let dec = root
+                .as_ref()
+                .filter(|root| root.emit)
+                .map(|root| root.program.decoder(encoded.len(), bytes, admit))
+                .transpose()?;
+            ext_decs.push((*version, dec));
+        }
+        let mut call_dec = self
+            .call
+            .as_ref()
+            .map(|program| program.decoder(encoded.len(), bytes, admit))
+            .transpose()?;
+        let mut signers = self
+            .signer
+            .as_ref()
+            .map(|_| FixedSizeBinaryBuilder::with_capacity(encoded.len(), ACCOUNT_BYTES));
+
+        let mut headers = Vec::with_capacity(encoded.len());
+        let mut versions = Vec::with_capacity(encoded.len());
+
+        for entry in encoded {
+            let Some(extrinsic) = entry else {
+                if let Some(dec) = &mut address_dec {
+                    dec.append_null(admit)?;
+                }
+                if let Some(dec) = &mut signature_dec {
+                    dec.append_null(admit)?;
+                }
+                for (_, dec) in &mut ext_decs {
+                    if let Some(dec) = dec {
+                        dec.append_null(admit)?;
+                    }
+                }
+                if let Some(dec) = &mut call_dec {
+                    dec.append_null(admit)?;
+                }
+                if let Some(builder) = &mut signers {
+                    builder.append_null();
+                }
+                headers.push(None);
+                versions.push(None);
+                continue;
+            };
+
+            let mut input = crate::extrinsic::payload(extrinsic)?;
+            let header = input;
+            let preamble = Preamble::<(), (), ()>::decode(&mut input)?;
+            let signed = matches!(preamble, Preamble::Signed(..));
+            let version = match &preamble {
+                Preamble::Bare(_) => None,
+                Preamble::Signed((), (), ()) => Some(0),
+                Preamble::General(declared, ()) => {
+                    if !self.general {
+                        return Err(ExtrinsicError::UnknownVersion { version: *declared });
+                    }
+                    Some(*declared)
+                }
+            };
+            let ext_pos = version
+                .map(|version| {
+                    self.extensions
+                        .iter()
+                        .position(|(declared, _)| *declared == version)
+                        .ok_or(ExtrinsicError::UnknownVersion { version })
+                })
+                .transpose()?;
+
+            if let (Some(signer), Some(builder)) = (&self.signer, &mut signers) {
+                match signer.signed_account(extrinsic, admit)? {
+                    Some(account) => {
+                        builder.append_value(account).expect("a signed account is 32 bytes")
+                    }
+                    None => builder.append_null(),
+                }
+            }
+
+            let want_ext = ext_pos.is_some_and(|pos| ext_decs[pos].1.is_some());
+            let want_call = call_dec.is_some();
+            let need_after_address = signature_dec.is_some() || want_ext || want_call;
+            let need_after_signature = want_ext || want_call;
+
+            if signed {
+                if let Some(dec) = address_dec.take() {
+                    let (next, rest) = dec.append(input, admit)?;
+                    input = rest;
+                    address_dec = Some(next);
+                } else if need_after_address && let Some(root) = &self.address {
+                    root.program.pass(&mut input, admit)?;
+                }
+                if let Some(dec) = signature_dec.take() {
+                    let (next, rest) = dec.append(input, admit)?;
+                    input = rest;
+                    signature_dec = Some(next);
+                } else if need_after_signature && let Some(root) = &self.signature {
+                    root.program.pass(&mut input, admit)?;
+                }
+            } else {
+                if let Some(dec) = &mut address_dec {
+                    dec.append_null(admit)?;
+                }
+                if let Some(dec) = &mut signature_dec {
+                    dec.append_null(admit)?;
+                }
+            }
+
+            for (pos, (_, dec)) in ext_decs.iter_mut().enumerate() {
+                if ext_pos == Some(pos) {
+                    if let Some(active) = dec.take() {
+                        let (next, rest) = active.append(input, admit)?;
+                        input = rest;
+                        *dec = Some(next);
+                    } else if want_call && let Some(root) = &self.extensions[pos].1 {
+                        root.program.pass(&mut input, admit)?;
+                    }
+                } else if let Some(inactive) = dec {
+                    inactive.append_null(admit)?;
+                }
+            }
+
+            if let Some(dec) = call_dec.take() {
+                call_dec = Some(dec.append_outer(input, admit)?);
+            }
+
+            let first = header.first().expect("the preamble byte was decoded");
+            headers.push(Some(*first));
+            versions.push(version);
+        }
+
+        let address_col = address_dec.map(|dec| dec.finish(admit)).transpose()?;
+        let signature_col = signature_dec.map(|dec| dec.finish(admit)).transpose()?;
+        let mut ext_cols: Vec<(u8, Option<Column<'_>>)> = Vec::with_capacity(ext_decs.len());
+        for (version, dec) in ext_decs {
+            ext_cols.push((version, dec.map(|dec| dec.finish(admit)).transpose()?));
+        }
+        let call_col = call_dec.map(|dec| dec.finish(admit)).transpose()?;
+
+        let present = NullBuffer::from(headers.iter().map(Option::is_some).collect::<Vec<_>>());
+        let mut values: Vec<ArrayRef> = Vec::with_capacity(self.selected.len());
+        for member in &self.selected {
+            if member.data_type() == &DataType::Null {
+                values.push(Arc::new(NullArray::new(encoded.len())));
+                continue;
+            }
+            match member.name().as_str() {
+                "preamble" => {
+                    admission::builder(admit, &DataType::UInt8, Depth::ROOT)?;
+                    admission::rows(admit, &DataType::UInt8, encoded.len())?;
+                    values.push(Arc::new(UInt8Array::from(core::mem::take(&mut headers))));
+                }
+                "address" => {
+                    values.push(Arc::clone(
+                        address_col.as_ref().expect("selected address column").value(),
+                    ));
+                }
+                "signature" => {
+                    values.push(Arc::clone(
+                        signature_col.as_ref().expect("selected signature column").value(),
+                    ));
+                }
+                "signed_account" => match signers.take() {
+                    Some(mut builder) => values.push(Arc::new(builder.finish())),
+                    None => {
+                        admission::builder(admit, member.data_type(), Depth::ROOT)?;
+                        admission::rows(admit, member.data_type(), encoded.len())?;
+                        values.push(arrow::array::new_null_array(member.data_type(), encoded.len()));
+                    }
+                },
+                "call" => {
+                    values.push(self.assemble_call(
+                        member,
+                        call_col.as_ref(),
+                        &present,
+                        encoded.len(),
+                        admit,
+                    )?);
+                }
+                "extensions" => {
+                    values.push(self.assemble_extensions(member, &versions, &ext_cols, admit)?);
+                }
+                _ => unreachable!("declared extrinsic component"),
+            }
+        }
+        Ok(Arc::new(
+            StructArray::try_new_with_length(
+                self.selected.clone(),
+                values,
+                Some(present),
+                encoded.len(),
+            )
+            .expect("a struct is built from columns of its fields"),
+        ))
+    }
+
+    fn assemble_call(
+        &self,
+        member: &Field,
+        decoded: Option<&Column<'_>>,
+        present: &NullBuffer,
+        rows: usize,
+        admit: &mut Charge,
+    ) -> Result<ArrayRef, ExtrinsicError> {
+        let DataType::Struct(fields) = member.data_type() else {
+            unreachable!("call component is a struct");
+        };
+        if fields.find("metadata_identity").is_none() {
+            return Ok(Arc::clone(decoded.expect("wire call column").value()));
+        }
+        admission::builder_header(admit)?;
+        admission::vector::<ArrayRef>(admit, fields.len())?;
+        admission::rows(admit, &DataType::FixedSizeBinary(ACCOUNT_BYTES), rows)?;
+        let wire = decoded.map(|col| col.value().as_struct());
+        let mut parts: Vec<ArrayRef> = Vec::with_capacity(fields.len());
+        for field in fields {
+            if field.name() == "metadata_identity" {
+                let mut builder = FixedSizeBinaryBuilder::with_capacity(rows, ACCOUNT_BYTES);
+                for row in 0..rows {
+                    if present.is_valid(row) {
+                        builder.append_value(self.identity).expect("metadata identity is 32 bytes");
+                    } else {
+                        builder.append_null();
+                    }
+                }
+                parts.push(Arc::new(builder.finish()));
+            } else {
+                let col = wire
+                    .and_then(|source| source.column_by_name(field.name()))
+                    .expect("selected call wire member");
+                parts.push(Arc::clone(col));
+            }
+        }
+        let nulls =
+            wire.and_then(|source| source.nulls().cloned()).or_else(|| Some(present.clone()));
+        Ok(Arc::new(
+            StructArray::try_new_with_length(fields.clone(), parts, nulls, rows)
+                .expect("a struct is built from columns of its fields"),
+        ))
+    }
+
+    fn assemble_extensions(
+        &self,
+        member: &Field,
+        versions: &[Option<u8>],
+        decoded: &[(u8, Option<Column<'_>>)],
+        admit: &mut Charge,
+    ) -> Result<ArrayRef, ExtrinsicError> {
+        let DataType::Struct(fields) = member.data_type() else {
+            return Ok(Arc::new(NullArray::new(versions.len())));
+        };
+        admission::builder_header(admit)?;
+        admission::vector::<ArrayRef>(admit, fields.len())?;
+        let present = NullBuffer::from(versions.iter().map(Option::is_some).collect::<Vec<_>>());
+        let mut parts: Vec<ArrayRef> = Vec::with_capacity(fields.len());
+        for field in fields {
+            if field.name() == "tag" {
+                admission::builder(admit, &DataType::Utf8View, Depth::ROOT)?;
+                admission::rows(admit, &DataType::Utf8View, versions.len())?;
+                let mut builder = StringViewBuilder::with_capacity(versions.len());
+                for version in versions {
+                    match version {
+                        Some(version) => builder.append_value(version.to_string()),
+                        None => builder.append_null(),
+                    }
+                }
+                parts.push(Arc::new(builder.finish()));
+            } else {
+                let version = field.name().parse::<u8>().ok();
+                let found = version.and_then(|v| {
+                    decoded
+                        .iter()
+                        .find(|(declared, _)| *declared == v)
+                        .and_then(|(_, col)| col.as_ref())
+                });
+                match found {
+                    Some(col) => parts.push(Arc::clone(col.value())),
+                    None => {
+                        parts.push(crate::decode::null_column(
+                            field.data_type(),
+                            versions.len(),
+                            admit,
+                        )?);
+                    }
+                }
+            }
+        }
+        Ok(Arc::new(
+            StructArray::try_new_with_length(fields.clone(), parts, Some(present), versions.len())
+                .expect("a struct is built from columns of its fields"),
+        ))
+    }
+}
+
+fn read_signed_account<'input>(
+    address: Option<&Program>,
+    general: bool,
+    declared: impl Fn(u8) -> bool,
+    encoded: &'input [u8],
+    admit: &mut Charge,
+) -> Result<Option<&'input [u8]>, ExtrinsicError> {
+    let mut input = crate::extrinsic::payload(encoded)?;
+    match Preamble::<(), (), ()>::decode(&mut input)? {
+        Preamble::Bare(_) => Ok(None),
+        Preamble::General(version, ()) => {
+            if !general || !declared(version) {
+                return Err(ExtrinsicError::UnknownVersion { version });
+            }
+            Ok(None)
+        }
+        Preamble::Signed(..) => {
+            if !declared(0) {
+                return Err(ExtrinsicError::UnknownVersion { version: 0 });
+            }
+            let Some(program) = address else {
+                return Err(ExtrinsicError::UnsupportedSignedAddress);
+            };
+            let result = program.scan_members(&mut input, 1, admit, |_, value, found| {
+                ControlFlow::Break(match found {
+                    [] => Ok(None),
+                    [member] => Ok(Some(
+                        value
+                            .get(member.range().clone())
+                            .expect("a member is part of the scanned address"),
+                    )),
+                    [_, _, ..] => Err(ExtrinsicError::UnsupportedSignedAddress),
+                })
+            })?;
+            let ControlFlow::Break(account) = result else {
+                unreachable!("one address was scanned")
+            };
+            account
+        }
+    }
+}
 
 /// Prepared portable components and the single Arrow value of an extrinsic.
 #[derive(Debug)]
@@ -101,14 +698,14 @@ impl Table {
             return Ok(None);
         }
         let runtime = Schema::try_new(metadata, identity, &[])?;
-        let (_, [address, _, _], _) = envelope(&runtime)?;
-        let account = runtime.address(address)?.1.signer();
+        let [address, _, _] = envelope(&runtime)?.components;
+        let account = runtime.address(address)?.signer();
         Self::try_from_schema(&runtime, account).map(Some)
     }
 
     /// The table of the extrinsic components that `runtime`'s metadata declares.
     pub fn try_from_schema(runtime: &Schema, account: Option<u32>) -> Result<Self, ExtrinsicError> {
-        let (general, components, versions) = envelope(runtime)?;
+        let Envelope { general, components, versions } = envelope(runtime)?;
         let roots = roots(components, &versions);
         let mut extensions = BTreeMap::new();
         let mut members = BTreeMap::new();
@@ -116,7 +713,7 @@ impl Table {
         for (version, declared) in versions {
             let end = start.saturating_add(declared.len());
             let _ = extensions.insert(version, start..end);
-            let names: Vec<_> = declared.into_iter().map(|(name, _)| name.clone()).collect();
+            let names: Vec<_> = declared.into_iter().map(|(name, _)| name).collect();
             let _ = members.insert(version, names);
             start = end;
         }
@@ -280,40 +877,15 @@ impl Table {
         encoded: &'encoded [u8],
         admit: &mut Charge,
     ) -> Result<Option<&'encoded [u8]>, ExtrinsicError> {
-        let mut input = crate::extrinsic::payload(encoded)?;
-        match Preamble::<(), (), ()>::decode(&mut input)? {
-            Preamble::Bare(_) => Ok(None),
-            Preamble::General(version, ()) => {
-                if !self.general || !self.extensions.contains_key(&version) {
-                    return Err(ExtrinsicError::UnknownVersion { version });
-                }
-                Ok(None)
-            }
-            Preamble::Signed(..) => {
-                if !self.extensions.contains_key(&0) {
-                    return Err(ExtrinsicError::UnknownVersion { version: 0 });
-                }
-                let Some(_) = self.account else {
-                    return Err(ExtrinsicError::UnsupportedSignedAddress);
-                };
-                let program = self.programs.first().expect("the first root is the address");
-                let result = program.scan_members(&mut input, 1, admit, |_, value, found| {
-                    ControlFlow::Break(match found {
-                        [] => Ok(None),
-                        [member] => Ok(Some(
-                            value
-                                .get(member.range().clone())
-                                .expect("a member is part of the scanned address"),
-                        )),
-                        [_, _, ..] => Err(ExtrinsicError::UnsupportedSignedAddress),
-                    })
-                })?;
-                let ControlFlow::Break(account) = result else {
-                    unreachable!("one address was scanned")
-                };
-                account
-            }
-        }
+        let address =
+            self.account.map(|_| self.programs.first().expect("the first root is the address"));
+        read_signed_account(
+            address,
+            self.general,
+            |version| self.extensions.contains_key(&version),
+            encoded,
+            admit,
+        )
     }
 
     #[expect(
@@ -357,22 +929,24 @@ impl Table {
                 .map(|version| self.extensions.get(&version).ok_or(version))
                 .transpose()
                 .map_err(|version| ExtrinsicError::UnknownVersion { version })?;
-            for (root, builder) in &mut builders {
-                let in_extensions = extensions.is_some_and(|range| range.contains(root));
-                let signer = *root < 2 && signed;
-                let call = *root == 2;
-                let present = call || signer || in_extensions;
+            let present = |root: &usize| match *root {
+                0 | 1 => signed,
+                2 => true,
+                _ => extensions.is_some_and(|range| range.contains(root)),
+            };
+            let last =
+                builders.iter().rposition(|(root, builder)| builder.is_some() && present(root));
+            for (place, (root, builder)) in builders.iter_mut().enumerate() {
                 *builder = match builder.take() {
                     // The call is the body's last root and the rest of its bytes, which the
                     // body's length prefix delimits, so it needs no walk.
-                    Some(builder) if call => Some(builder.append_outer(input, admit)?),
-                    None if call => None,
-                    Some(builder) if present => {
+                    Some(builder) if *root == 2 => Some(builder.append_outer(input, admit)?),
+                    Some(builder) if present(root) => {
                         let (builder, rest) = builder.append(input, admit)?;
                         input = rest;
                         Some(builder)
                     }
-                    None if present => {
+                    None if last.is_some_and(|last| place < last) && present(root) => {
                         let program = self.programs.get(*root).expect("every root has a program");
                         program.pass(&mut input, admit)?;
                         None
@@ -589,7 +1163,10 @@ fn decode_order(roots: usize) -> impl Iterator<Item = usize> {
 }
 
 /// The roots of an envelope: its three components, then each version's extensions.
-fn roots(components: [u32; COMPONENT_ROOTS], versions: &Declared<'_>) -> Vec<(String, u32)> {
+fn roots(
+    components: [u32; COMPONENT_ROOTS],
+    versions: &[(u8, Vec<(String, u32)>)],
+) -> Vec<(String, u32)> {
     // reason: `components` is an array of three roots, one for each of the three names.
     let mut roots: Vec<_> = ["address", "signature", "call"]
         .into_iter()
@@ -605,9 +1182,7 @@ fn roots(components: [u32; COMPONENT_ROOTS], versions: &Declared<'_>) -> Vec<(St
 }
 
 /// The general flag, address, signature and call, and each extension version with its members.
-pub fn envelope(
-    runtime: &Schema,
-) -> Result<(bool, [u32; COMPONENT_ROOTS], Declared<'_>), ExtrinsicError> {
+pub fn envelope(runtime: &Schema) -> Result<Envelope<u32>, ExtrinsicError> {
     let metadata = runtime.metadata();
     // The call is the runtime's call enum, which V14 declares as the extrinsic's `Call`
     // parameter and V15 and V16 as both `call_ty` and `call_enum_ty`.
@@ -621,22 +1196,24 @@ pub fn envelope(
                 .extrinsic_signature_info()
                 .map_err(|source| ExtrinsicError::ReadSignature(Box::new(source.into_owned())))?;
             let extensions = extrinsic.signed_extensions.iter();
-            let declared = extensions.map(|extension| (&extension.identifier, extension.ty.id));
-            Ok((
-                false,
-                [signature.address_id, signature.signature_id, call],
-                vec![(0, declared.collect::<Vec<_>>())],
-            ))
+            let declared =
+                extensions.map(|extension| (extension.identifier.clone(), extension.ty.id));
+            Ok(Envelope {
+                general: false,
+                components: [signature.address_id, signature.signature_id, call],
+                versions: vec![(0, declared.collect::<Vec<_>>())],
+            })
         }
         RuntimeMetadata::V15(metadata) => {
             let extrinsic = &metadata.extrinsic;
             let extensions = extrinsic.signed_extensions.iter();
-            let declared = extensions.map(|extension| (&extension.identifier, extension.ty.id));
-            Ok((
-                false,
-                [extrinsic.address_ty.id, extrinsic.signature_ty.id, call],
-                vec![(0, declared.collect::<Vec<_>>())],
-            ))
+            let declared =
+                extensions.map(|extension| (extension.identifier.clone(), extension.ty.id));
+            Ok(Envelope {
+                general: false,
+                components: [extrinsic.address_ty.id, extrinsic.signature_ty.id, call],
+                versions: vec![(0, declared.collect::<Vec<_>>())],
+            })
         }
         RuntimeMetadata::V16(metadata) => {
             let extrinsic = &metadata.extrinsic;
@@ -649,11 +1226,15 @@ pub fn envelope(
                         .and_then(|position| extrinsic.transaction_extensions.get(position))
                         .ok_or(index.0)
                         .map_err(|index| ExtrinsicError::UnknownExtension { version, index })?;
-                    declared.push((&extension.identifier, extension.ty.id));
+                    declared.push((extension.identifier.clone(), extension.ty.id));
                 }
                 versions.push((version, declared));
             }
-            Ok((true, [extrinsic.address_ty.id, extrinsic.signature_ty.id, call], versions))
+            Ok(Envelope {
+                general: true,
+                components: [extrinsic.address_ty.id, extrinsic.signature_ty.id, call],
+                versions,
+            })
         }
         // reason: the schema requires a portable registry, present in V14 to V16.
         _ => unreachable!("Schema metadata version"),

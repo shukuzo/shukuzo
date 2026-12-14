@@ -1243,8 +1243,10 @@ mod tests {
             let (resolution, bytes) = selected.unwrap().unwrap();
             let identity = sp_core::blake2_256(&bytes);
             assert_eq!(resolution.unwrap().identity, identity);
-            let index = read.open_table(crate::runtime::METADATA_IDENTITIES).unwrap();
-            assert!(index.get((identity, hash)).unwrap().is_some());
+            assert!(matches!(
+                read.open_table(crate::runtime::METADATA_IDENTITIES),
+                Err(redb::TableError::TableDoesNotExist(_))
+            ));
         } else {
             assert_eq!(selected, None);
         }

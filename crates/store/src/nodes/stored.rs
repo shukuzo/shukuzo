@@ -8,15 +8,13 @@
 )]
 use core::cell::Cell;
 use core::iter;
-use shukuzo_core::merkle::StorageBytes;
 
 use hash_db::Prefix;
+use shukuzo_core::merkle::StorageBytes;
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
 use trie_db::node::{Node, Value};
-use trie_db::{
-    ChildReference, NibbleSlice, NibbleVec, NodeCodec as _, ProcessEncodedNode, trie_visit,
-};
+use trie_db::{ChildReference, NibbleSlice, NibbleVec, NodeCodec as _, ProcessEncodedNode};
 
 use crate::StoreError;
 
@@ -50,8 +48,11 @@ pub(crate) enum Form<'bytes> {
 
 /// Visits `rows`, which are in key order, and hands every node and hashed value to `sink`, a
 /// `TrieBuilder` to keep them or a `TrieRoot` for the root alone; returns the root.
-pub(crate) fn build<P: ProcessEncodedNode<H256>>(
-    rows: impl Iterator<Item = Result<StoredRow, StoreError>>,
+pub(crate) fn build<
+    P: ProcessEncodedNode<H256>,
+    R: Iterator<Item = Result<StoredRow, StoreError>>,
+>(
+    rows: R,
     sink: &mut P,
 ) -> Result<H256, StoreError> {
     let rows = rows.map(|row| row.map(|row| (row.key, tag(&row.value.as_slice()))));
@@ -76,9 +77,14 @@ pub(crate) fn tag(value: &StorageBytes<&[u8]>) -> Vec<u8> {
 /// Visits `rows`, which are in key order with tagged values (`tag`), through the SDK's V0
 /// visitor and hands each node it emits to `node`; returns the root. The first error, of a row
 /// or of a node, ends the visit.
-pub(crate) fn visit<K: AsRef<[u8]> + Ord, V: AsRef<[u8]>>(
-    mut rows: impl Iterator<Item = Result<(K, V), StoreError>>,
-    node: impl FnMut(Prefix<'_>, Vec<u8>, Position) -> Result<ChildReference<H256>, StoreError>,
+pub(crate) fn visit<
+    K: AsRef<[u8]> + Ord,
+    V: AsRef<[u8]>,
+    R: Iterator<Item = Result<(K, V), StoreError>>,
+    F: FnMut(Prefix<'_>, Vec<u8>, Position) -> Result<ChildReference<H256>, StoreError>,
+>(
+    mut rows: R,
+    node: F,
 ) -> Result<H256, StoreError> {
     #[expect(
         clippy::disallowed_types,
@@ -100,10 +106,11 @@ pub(crate) fn visit<K: AsRef<[u8]> + Ord, V: AsRef<[u8]>>(
         }
     });
     let mut visitor = Visitor { node, failed: &failed, refused: None, root: None };
-    trie_visit::<sp_trie::LayoutV0<BlakeTwo256>, _, _, _, _>(input, &mut visitor);
+    trie_db::trie_visit::<sp_trie::LayoutV0<BlakeTwo256>, _, _, _, _>(input, &mut visitor);
     let Visitor { node: _, failed: _, refused: node_error, root } = visitor;
-    if let Some(error) = row_error.or(node_error) {
-        return Err(error);
+    match (row_error, node_error) {
+        (Some(error), _) | (None, Some(error)) => return Err(error),
+        (None, None) => {}
     }
     // reason: trie_visit always emits a root, including for empty input, and errors returned above.
     Ok(root.expect("SDK emitted the root"))
@@ -161,9 +168,9 @@ impl<F: FnMut(Prefix<'_>, Vec<u8>, Position) -> Result<ChildReference<H256>, Sto
 /// inline, or where its tag says hashed, under the hash `hashed` gives from the node's partial
 /// key and the value. None where the visitor's bytes are already the stored form: the empty node
 /// and a branch without a value.
-pub(crate) fn restore<'visited>(
+pub(crate) fn restore<'visited, F: FnOnce(NibbleSlice<'visited>, &'visited [u8]) -> H256>(
     visited: &'visited [u8],
-    hashed: impl FnOnce(NibbleSlice<'visited>, &'visited [u8]) -> H256,
+    hashed: F,
 ) -> Result<Option<Vec<u8>>, StoreError> {
     let node = Codec::decode(visited).map_err(shukuzo_core::merkle::MerkleError::from)?;
     let (partial, children, tagged) = match node {

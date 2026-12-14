@@ -14,8 +14,6 @@ use sp_core::Pair as _;
 use sp_core::crypto::{ByteArray as _, key_types};
 use sp_keystore::Keystore as _;
 
-use crate::service::engines::tests::constructions;
-use crate::service::tests::justify;
 use crate::service::{Consensus, Service};
 
 pub(crate) fn module(partial: &Service, store: &Arc<Store>) -> RpcModule<()> {
@@ -30,7 +28,7 @@ pub(crate) fn module(partial: &Service, store: &Arc<Store>) -> RpcModule<()> {
 }
 
 pub(crate) async fn unchanged(module: &RpcModule<()>, consensus: &Consensus) -> Value {
-    let before = constructions(&consensus.engines);
+    let before = crate::service::engines::tests::constructions(&consensus.engines);
     let request =
         json!({"jsonrpc":"2.0","id":1,"method":"babe_epochAuthorship","params":[]}).to_string();
     let mut answers = Vec::new();
@@ -42,7 +40,7 @@ pub(crate) async fn unchanged(module: &RpcModule<()>, consensus: &Consensus) -> 
         answers.push(serde_json::from_str::<Value>(&answer).unwrap());
     }
     assert_eq!(
-        constructions(&consensus.engines),
+        crate::service::engines::tests::constructions(&consensus.engines),
         before,
         "RPC requests construct no consensus engine"
     );
@@ -85,7 +83,7 @@ fn code(current: &sp_consensus_babe::Epoch) -> Vec<u8> {
         ("Metadata_metadata", runtime::empty_metadata().encode().encode()),
         ("Core_execute_block", Vec::new()),
         ("BlockBuilder_check_inherents", sp_inherents::CheckInherentsResult::new().encode()),
-        ("AuraApi_slot_duration", 6000u64.encode()),
+        ("AuraApi_slot_duration", 6000_u64.encode()),
         (
             "AuraApi_authorities",
             vec![sp_consensus_aura::sr25519::AuthorityPair::from_seed(&generated::SEED).public()]
@@ -95,11 +93,14 @@ fn code(current: &sp_consensus_babe::Epoch) -> Vec<u8> {
         ("BabeApi_current_epoch_start", current.start_slot.encode()),
         ("BabeApi_current_epoch", current.encode()),
         ("BabeApi_next_epoch", next.encode()),
-        ("GrandpaApi_current_set_id", 0u64.encode()),
+        ("GrandpaApi_current_set_id", 0_u64.encode()),
         (
             "GrandpaApi_grandpa_authorities",
-            vec![(sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED).public(), 1u64)]
-                .encode(),
+            vec![(
+                sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED).public(),
+                1_u64,
+            )]
+            .encode(),
         ),
     ])
 }
@@ -147,7 +148,7 @@ async fn babe_authorship_uses_received_state_without_constructing_consensus() {
     assert!(matches!(selected.as_ref(), crate::service::ConsensusMode::Aura));
     let rpc = module(&partial, &store);
     assert_eq!(unchanged(&rpc, engines).await["error"]["message"], json!("Method not found"));
-    let before = constructions(&engines.engines);
+    let before = crate::service::engines::tests::constructions(&engines.engines);
     let genesis = store.chain().genesis().clone();
     let mut current = generated::epoch(1, 13);
     current.config = BabeEpochConfiguration {
@@ -185,7 +186,7 @@ async fn babe_authorship_uses_received_state_without_constructing_consensus() {
     store
         .warp(&[shukuzo_store::finality::WarpSyncFragment {
             header: target.clone(),
-            justification: justify(&target, 0),
+            justification: crate::service::tests::justify(&target, 0),
         }])
         .unwrap();
     let pool = shukuzo_store::execution::Pool::new(&store, target.clone(), 1 << 20).unwrap();
@@ -238,10 +239,10 @@ async fn babe_authorship_uses_received_state_without_constructing_consensus() {
         .unwrap();
     let imported = unchanged(&rpc, engines).await;
     let claims = imported["result"].as_object().unwrap().values().next().unwrap();
-    assert_eq!(claims["secondary_vrf"], serde_json::json!((13u64..23).collect::<Vec<_>>()));
+    assert_eq!(claims["secondary_vrf"], serde_json::json!((13_u64..23).collect::<Vec<_>>()));
 
     assert!(
-        !before.1 && constructions(&engines.engines).1,
+        !before.1 && crate::service::engines::tests::constructions(&engines.engines).1,
         "the state import constructs its consensus engine"
     );
     drop(rpc);

@@ -1,7 +1,7 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use super::Site;
+use crate::probe::Site;
 
 /// Adds `amount` to the count of `site` on this thread, then runs its hook.
 pub(crate) fn count(site: Site<'_>, amount: usize) {

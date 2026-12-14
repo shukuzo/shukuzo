@@ -1,17 +1,22 @@
 use crate::error::external;
 use crate::tables::Statement;
 use crate::{arguments, history, status};
+use arrow::array::{Array as _, AsArray as _};
+use arrow::datatypes::{DataType, Field};
 use core::ops::RangeInclusive;
 use datafusion::catalog::view::ViewTable;
 use datafusion::common::{DataFusionError, Result, ScalarValue, TableReference};
 use shukuzo_core::merkle::Entry;
-use shukuzo_store::schema::Storage;
+use shukuzo_core::schema::ACCOUNT;
+use shukuzo_core::schema::alignment::{Declaration as AlignmentDeclaration, Domain};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 mod alignment;
 mod declared;
-pub(crate) use alignment::Aligned;
+pub(crate) use alignment::{
+    Aligned, BodyDeclaration, Disagreement, bodies, body_fields, changed, disagreement,
+};
 pub(crate) use declared::{Declaration, Declared, Rows, Run};
 
 #[derive(Clone)]
@@ -36,11 +41,11 @@ pub(crate) enum KeyScope {
 pub(crate) fn lookup(
     statement: &Statement,
     name: &TableReference,
-    storage: &Storage,
+    declared: &Declaration,
     parts: &[(usize, ScalarValue)],
     scope: KeyScope,
 ) -> Result<Lookup> {
-    let hashers = storage.hashers();
+    let hashers = declared.hashers();
     for (root, value) in parts {
         if let Some(hasher) = hashers.get(*root)
             && !hasher.ends_with_key()
@@ -57,7 +62,9 @@ pub(crate) fn lookup(
     if included == 0 || (scope == KeyScope::Exact && included != hashers.len()) {
         return Ok(Lookup::Scan);
     }
-    let fields = storage.fields();
+    let allocation = datafusion::execution::memory_pool::MemoryConsumer::new("storage key literal")
+        .register(&statement.pool);
+    let mut charge = crate::table::charge(Arc::new(allocation))?;
     let mut key = Vec::new();
     for (root, &hasher) in hashers.iter().take(included).enumerate() {
         let (_, value) = parts
@@ -67,111 +74,96 @@ pub(crate) fn lookup(
         if value.is_null() {
             return Ok(Lookup::Missing);
         }
-        let field = fields.field(root);
-        if value.data_type().is_nested() && hasher.ends_with_key() {
-            let Some(encoded) = nested_key(statement, storage, root, value)? else {
+        let col_name = format!("key_{root}");
+        if !hasher.ends_with_key() {
+            let width = i32::try_from(hasher.len_excluding_key())
+                .expect("a hasher's digest length fits in i32");
+            let field = Field::new(&col_name, DataType::FixedSizeBinary(width), false);
+            let array = arguments::key_array(value, &field)?;
+            if array.is_null(0) {
                 return Ok(Lookup::Missing);
-            };
-            shukuzo_core::storage::append_reversible_key(hasher, &encoded, &mut key)
-                .map_err(external("storage"))?;
+            }
+            key.extend_from_slice(array.as_fixed_size_binary().value(0));
             continue;
         }
-        let array = if let Some(Some(text)) = value.try_as_str()
-            && field.metadata().contains_key(shukuzo_core::schema::ACCOUNT)
+        let Some(tree) = declared.storage().keys.get(root) else {
+            return Err(DataFusionError::Internal(format!(
+                "missing storage key declaration {col_name} for {name}"
+            )));
+        };
+        let binding = declared.binding(tree)?;
+        let key_decl = AlignmentDeclaration::bound(&col_name, binding, &mut charge)
+            .map_err(external("storage key declaration"))?;
+        let domain = Domain::new_charged(core::slice::from_ref(&key_decl), &mut charge)
+            .map_err(external("storage key declaration"))?;
+        let field = domain.field();
+        let array = if value.data_type().is_nested() {
+            value.to_array()?
+        } else if let Some(Some(text)) = value.try_as_str()
+            && field.metadata().contains_key(ACCOUNT)
         {
-            let account = crate::ss58::account(text, 0)?;
-            ScalarValue::FixedSizeBinary(32, Some(Vec::from(AsRef::<[u8]>::as_ref(&account))))
-                .to_array()?
+            crate::ss58::literal(text, statement.tables.store.chain().ss58_format())?.to_array()?
         } else {
             arguments::key_array(value, field)?
         };
         if array.is_null(0) {
             return Ok(Lookup::Missing);
         }
-        let bytes = shukuzo_core::storage::key(hasher, storage.types(), root, array.as_ref())
-            .and_then(|encode| encode.row(0))
+        let Some(encoded) = key_decl
+            .native_literal(array.as_ref(), 0, &mut charge)
+            .map_err(external("storage key literal"))?
+        else {
+            return Ok(Lookup::Missing);
+        };
+        shukuzo_core::storage::append_reversible_key(hasher, &encoded, &mut key)
             .map_err(external("storage"))?;
-        key.extend_from_slice(&bytes);
     }
     Ok(Lookup::Key(key))
 }
 
-fn nested_key(
-    statement: &Statement,
-    storage: &Storage,
-    root: usize,
-    value: &ScalarValue,
-) -> Result<Option<Vec<u8>>> {
-    let allocation = datafusion::execution::memory_pool::MemoryConsumer::new("storage key literal")
-        .register(&statement.pool);
-    let mut charge = crate::table::charge(Arc::new(allocation))?;
-    let declaration = shukuzo_core::schema::alignment::Declaration::new_charged(
-        storage.types(),
-        root,
-        &mut charge,
-    )
-    .map_err(external("storage key declaration"))?;
-    let array = value.to_array()?;
-    declaration
-        .native_literal(array.as_ref(), 0, &mut charge)
-        .map_err(external("storage key literal"))
-}
-
-/// The columns of `name` over `blocks`, each typed by every declaration of the chain, or by the
-/// range's own where those disagree.
+/// The columns of `name` over `from_range` (filtered to `blocks`), typed by folding backwards from
+/// `*from_range.end()` and refusing if `blocks` crosses an incompatible change.
 pub(crate) fn align(
     statement: &Statement,
     name: &TableReference,
+    from_range: &RangeInclusive<u32>,
     blocks: &RangeInclusive<u32>,
     chain: &[Arc<Declaration>],
-    runs: &[Run],
     columns: &arguments::Columns,
 ) -> Result<Arc<Aligned>> {
-    let mut ordered: Vec<_> = runs.iter().collect();
-    ordered.sort_unstable_by_key(|run| run.declared.first);
-    let keys: Vec<_> = ordered.iter().map(|run| declaration(&run.declared)).collect();
-    let values: Vec<_> = ordered
-        .iter()
-        .filter(|run| run.removed.is_none())
-        .map(|run| declaration(&run.declared))
-        .collect();
-    let values = if values.is_empty() { &keys } else { &values };
-    let chain: Vec<_> = chain.iter().map(|declared| declaration(declared)).collect();
-    Ok(Arc::new(alignment::columns(Some(statement), name, blocks, &chain, &keys, values, columns)?))
+    Ok(Arc::new(alignment::columns(
+        Some(statement),
+        name,
+        *from_range.end(),
+        Some(blocks),
+        from_range,
+        chain,
+        columns,
+    )?))
 }
 
-fn declaration(declared: &Declaration) -> (u32, u32, Arc<Storage>) {
-    (declared.first, declared.spec, Arc::clone(&declared.storage))
-}
-
-pub(crate) use alignment::{
-    BodyDeclaration, Disagreement, bodies, changed, describe, describe_field, disagreement,
-};
-
-/// The columns of a read of `name` at `block`, where `own` types its rows.
+/// The columns of a read of `name` at `block`, folding backwards through `block`.
 pub(crate) fn point_shape(
     statement: Option<&Statement>,
     name: &TableReference,
     chain: &[Arc<Declaration>],
-    own: &Declaration,
     block: u32,
 ) -> Result<Arc<Aligned>> {
-    let own = [(block, own.spec, Arc::clone(&own.storage))];
-    let chain: Vec<_> = chain.iter().map(|declared| declaration(declared)).collect();
+    let span = block..=block;
     let columns = alignment::columns(
         statement,
         name,
-        &(block..=block),
-        &chain,
-        &own,
-        &own,
+        block,
+        Some(&span),
+        &span,
+        chain,
         &arguments::Columns::default(),
     )?;
     Ok(Arc::new(columns.at_one_block()))
 }
 
-/// The columns of a read of `name` at any one block through `last`, each used column typed by
-/// every declaration of `chain`.
+/// The columns of `table_versions(name)` through `last`, folding backwards from `last`; blocks
+/// before `compatible_from` are refused at the row.
 pub(crate) fn chain_shape(
     statement: &Statement,
     name: &TableReference,
@@ -179,10 +171,8 @@ pub(crate) fn chain_shape(
     chain: &[Arc<Declaration>],
     columns: &arguments::Columns,
 ) -> Result<Arc<Aligned>> {
-    let chain: Vec<_> = chain.iter().map(|declared| declaration(declared)).collect();
     let blocks = 0..=last;
-    let aligned =
-        alignment::columns(Some(statement), name, &blocks, &chain, &chain, &chain, columns)?;
+    let aligned = alignment::columns(Some(statement), name, last, None, &blocks, chain, columns)?;
     Ok(Arc::new(aligned.at_one_block()))
 }
 
@@ -195,7 +185,7 @@ pub(crate) fn table(
     lookup: Lookup,
 ) -> Result<ViewTable> {
     let entry = own.entry.clone();
-    let aligned = point_shape(Some(statement), name, chain, own, block)?;
+    let aligned = point_shape(Some(statement), name, chain, block)?;
     let plan = if matches!(lookup, Lookup::Missing) {
         let _ = statement
             .view
@@ -212,8 +202,14 @@ pub(crate) fn table(
             }
             Lookup::Scan | Lookup::Missing => None,
         };
-        let declared = Some((own.identity(&statement.tables.store)?, Arc::clone(&own.storage)));
-        history::point(statement, entry.clone(), block, declared, Some(aligned), prefix)?
+        history::point(
+            statement,
+            entry.clone(),
+            block,
+            Some(Arc::clone(own)),
+            Some(aligned),
+            prefix,
+        )?
     };
     status::table(statement, plan, Some(BTreeSet::from([entry])), block..=block)
 }

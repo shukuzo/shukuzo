@@ -1,19 +1,16 @@
 use core::assert_matches;
 use std::collections::BTreeMap;
 
-use frame_decode::storage::encode_storage_key_prefix;
 use frame_metadata::{RuntimeMetadataPrefixed, v14, v15};
 use parity_scale_codec::Encode as _;
-use scale_info::meta_type;
 use serde_json::json;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::file::{self, Kind};
 use shukuzo_store::{ErrorKind, verify};
 use sp_runtime::OpaqueExtrinsic;
 use sp_storage::StateVersion;
-use sp_storage::well_known_keys::CODE;
 
-use crate::code::{metadata_code, written};
+use crate::code::written;
 
 fn runtime(typed: bool) -> Vec<u8> {
     let pallets = vec![v14::PalletMetadata {
@@ -23,7 +20,7 @@ fn runtime(typed: bool) -> Vec<u8> {
             entries: vec![v14::StorageEntryMetadata {
                 name: "Rows",
                 modifier: v14::StorageEntryModifier::Optional,
-                ty: v14::StorageEntryType::Plain(meta_type::<Vec<u32>>()),
+                ty: v14::StorageEntryType::Plain(scale_info::meta_type::<Vec<u32>>()),
                 default: Vec::new(),
                 docs: Vec::new(),
             }],
@@ -51,18 +48,18 @@ fn runtime(typed: bool) -> Vec<u8> {
                 .collect(),
             v15::ExtrinsicMetadata {
                 version: 4,
-                address_ty: meta_type::<()>(),
-                call_ty: meta_type::<()>(),
-                signature_ty: meta_type::<()>(),
-                extra_ty: meta_type::<()>(),
+                address_ty: scale_info::meta_type::<()>(),
+                call_ty: scale_info::meta_type::<()>(),
+                signature_ty: scale_info::meta_type::<()>(),
+                extra_ty: scale_info::meta_type::<()>(),
                 signed_extensions: Vec::new(),
             },
-            meta_type::<()>(),
+            scale_info::meta_type::<()>(),
             Vec::new(),
             v15::OuterEnums {
-                call_enum_ty: meta_type::<()>(),
-                event_enum_ty: meta_type::<()>(),
-                error_enum_ty: meta_type::<()>(),
+                call_enum_ty: scale_info::meta_type::<()>(),
+                event_enum_ty: scale_info::meta_type::<()>(),
+                error_enum_ty: scale_info::meta_type::<()>(),
             },
             v15::CustomMetadata { map: BTreeMap::new() },
         )
@@ -70,19 +67,20 @@ fn runtime(typed: bool) -> Vec<u8> {
     } else {
         shukuzo_test_support::runtime::pallets_metadata(pallets)
     };
-    metadata_code(1, 1, metadata)
+    crate::code::metadata_code(1, 1, metadata)
 }
 
 #[test]
 fn snapshot_counts_logical_writes() {
-    let prefix = encode_storage_key_prefix("Physical", "Rows");
+    let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Rows");
     let entry = Entry::Main(Entry::of(&prefix).into_owned());
     let mut unexpected = Vec::new();
     for (typed, snapshot) in [(false, 0), (true, 2)] {
         let code = runtime(typed);
         let states: Vec<_> = (0..69)
             .map(|at| {
-                let mut state = BTreeMap::from([(CODE.to_vec(), code.clone())]);
+                let mut state =
+                    BTreeMap::from([(sp_storage::well_known_keys::CODE.to_vec(), code.clone())]);
                 if at != 3 {
                     let value = if at == 2 { Vec::new() } else { vec![at.min(4) as u32; 5] };
                     let _ = state.insert(prefix.to_vec(), value.encode());

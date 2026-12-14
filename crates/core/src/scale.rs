@@ -67,7 +67,10 @@ impl core::error::Error for ScaleError {
 /// beyond [`MAX_DECODE_BYTES`] and nesting beyond [`MAX_DEPTH`].
 pub fn decode_prefix<T: Decode>(bytes: &mut &[u8]) -> Result<T, ScaleError> {
     // The codec limit is exclusive.
-    Ok(decode(&mut MemTrackingInput::new(bytes, MAX_DECODE_BYTES + 1))?)
+    Ok(T::decode_with_depth_limit(
+        depth(),
+        &mut MemTrackingInput::new(bytes, MAX_DECODE_BYTES + 1),
+    )?)
 }
 
 /// Decodes exactly one `T`, refusing trailing bytes, allocation beyond [`MAX_DECODE_BYTES`]
@@ -84,7 +87,7 @@ pub fn decode_prefix_counted<T: Decode>(
     limit: usize,
 ) -> Result<(T, usize), ScaleError> {
     let mut input = MemTrackingInput::new(bytes, limit);
-    let value = decode(&mut input)?;
+    let value = T::decode_with_depth_limit(depth(), &mut input)?;
     Ok((value, input.used_mem()))
 }
 
@@ -109,11 +112,26 @@ pub fn decode_prefix_with<
     Source: Input,
 >(
     input: &mut Source,
+    admit: Admit,
+    invalid: Invalid,
+) -> Result<T, E> {
+    admitted(input, depth(), admit, invalid)
+}
+
+fn admitted<
+    T: Decode,
+    E,
+    Source: Input,
+    Admit: FnMut(usize) -> Result<(), E>,
+    Invalid: Fn(ScaleError) -> E,
+>(
+    input: &mut Source,
+    limit: u32,
     mut admit: Admit,
     invalid: Invalid,
 ) -> Result<T, E> {
     let mut refused = None;
-    let result = decode(&mut Admitted {
+    let mut admitted = Admitted {
         input,
         admit: |requested| {
             if refused.is_none() {
@@ -124,7 +142,8 @@ pub fn decode_prefix_with<
             }
             Err(parity_scale_codec::Error::from("SCALE allocation admission refused"))
         },
-    });
+    };
+    let result = T::decode_with_depth_limit(limit, &mut admitted);
     match refused {
         Some(refused) => Err(refused),
         None => result.map_err(|source| invalid(ScaleError::Decode(source))),
@@ -139,11 +158,26 @@ pub fn decode_all_with<
     Admit: FnMut(usize) -> Result<(), E>,
     Invalid: Fn(ScaleError) -> E,
 >(
-    mut bytes: &[u8],
+    bytes: &[u8],
     admit: Admit,
     invalid: Invalid,
 ) -> Result<T, E> {
-    let value = decode_prefix_with(&mut bytes, admit, &invalid)?;
+    decode_all_with_depth(bytes, depth(), admit, invalid)
+}
+
+/// As [`decode_all_with`], with the reference depth of the encoded type.
+pub fn decode_all_with_depth<
+    T: Decode,
+    E,
+    Admit: FnMut(usize) -> Result<(), E>,
+    Invalid: Fn(ScaleError) -> E,
+>(
+    mut bytes: &[u8],
+    limit: u32,
+    admit: Admit,
+    invalid: Invalid,
+) -> Result<T, E> {
+    let value = admitted(&mut bytes, limit, admit, &invalid)?;
     complete(value, bytes).map_err(invalid)
 }
 
@@ -155,8 +189,8 @@ fn complete<T>(value: T, bytes: &[u8]) -> Result<T, ScaleError> {
     }
 }
 
-fn decode<T: Decode, I: Input>(input: &mut I) -> Result<T, parity_scale_codec::Error> {
-    T::decode_with_depth_limit(u32::try_from(MAX_DEPTH).expect("MAX_DEPTH fits in u32"), input)
+fn depth() -> u32 {
+    u32::try_from(MAX_DEPTH).expect("MAX_DEPTH fits in u32")
 }
 
 struct Admitted<'call, I, A> {

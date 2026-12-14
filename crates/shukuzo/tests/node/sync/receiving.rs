@@ -519,7 +519,7 @@ fn a_restarted_archive_resumes_from_its_hash_file() {
         assert_eq!(std::fs::metadata(&kept).unwrap().nlink(), 1);
         assert_eq!(std::fs::read(history.join(format!("hashes-{TOP}"))).unwrap(), written_hashes);
         let topped = std::fs::read(history.join(format!("hashes-{}", top.number))).unwrap();
-        assert_eq!(topped.len(), 5 * 32);
+        assert_eq!(topped.len(), 5 * 32 + 8);
         drop(held);
         let _ = archive.lead(&mut node, &top).await;
         complete(&mut archive, &mut node, &headers).await;

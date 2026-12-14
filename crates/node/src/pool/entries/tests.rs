@@ -9,10 +9,9 @@ use shukuzo_core::memory::Budget;
 use shukuzo_test_support::generated::development;
 use sp_runtime::transaction_validity::TransactionSource;
 
-use crate::pool::entries::{ENTRY_BYTES, Entries, Entry};
+use crate::pool::entries::{Entries, Entry};
 use crate::pool::tests::{sdk, transaction};
 use crate::pool::validation::tests::Node;
-use shukuzo_test_utils::wait::{ANSWER, eventually};
 
 impl Entries {
     fn remove(&mut self, hashes: &[sp_core::H256]) -> Result<crate::pool::entries::Removed, Error> {
@@ -30,11 +29,14 @@ fn now() -> Instant {
 
 fn new(count: usize, bytes: usize) -> (Entries, Arc<Budget>) {
     let budget = Arc::new(Budget::new(4 << 20).unwrap());
-    (Entries::new(PoolLimit { count, total_bytes: bytes }, Arc::clone(&budget)).unwrap(), budget)
+    (
+        Entries::try_new(PoolLimit { count, total_bytes: bytes }, Arc::clone(&budget)).unwrap(),
+        budget,
+    )
 }
 
 fn entry(id: u32, priority: Option<u64>, at: Instant, budget: &Arc<Budget>) -> Entry {
-    let mut entry = Entry::new(
+    let mut entry = Entry::try_new(
         transaction(development::extrinsic(id)),
         TransactionSource::External,
         at,
@@ -116,9 +118,9 @@ fn failed_replacement_leaves_every_existing_owner_and_byte_count_intact() {
         drop(entries.insert(entry(id, Some(priority), time, &budget)).unwrap());
     }
     let before: Vec<_> = entries.iter().map(|entry| entry.transaction.hash).collect();
-    let data = sp_runtime::OpaqueExtrinsic::from_bytes(&vec![1u8; 2 * size - 1].encode()).unwrap();
+    let data = sp_runtime::OpaqueExtrinsic::from_bytes(&vec![1_u8; 2 * size - 1].encode()).unwrap();
     assert_eq!(data.encoded_size(), 2 * size);
-    let mut next = Entry::new(
+    let mut next = Entry::try_new(
         transaction(data.clone()),
         TransactionSource::External,
         time + Duration::from_secs(1),
@@ -147,7 +149,7 @@ fn failed_replacement_leaves_every_existing_owner_and_byte_count_intact() {
         drop(entries.insert(entry(id, Some(u64::from(id)), time, &budget)).unwrap());
     }
     let mut next =
-        Entry::new(transaction(data), TransactionSource::Local, time, 0, &budget).unwrap();
+        Entry::try_new(transaction(data), TransactionSource::Local, time, 0, &budget).unwrap();
     next.priority = Some(4);
     let removed = entries.insert(next).unwrap();
     assert_eq!(
@@ -175,12 +177,14 @@ fn entry_growth_is_charged_and_owners_return_after_each_removal() {
             let allocated = shukuzo_test_utils::allocations::thread().unwrap().since(before);
             if old != entries.entries.capacity() {
                 assert!(
-                    allocated.bytes as usize <= remaining - budget.remaining() + old * ENTRY_BYTES
+                    allocated.bytes as usize
+                        <= remaining - budget.remaining() + old * crate::pool::entries::ENTRY_BYTES
                 );
             }
             assert_eq!(
                 entries.charge.bytes(),
-                size_of::<Entries>() + entries.entries.capacity() * ENTRY_BYTES
+                size_of::<Entries>()
+                    + entries.entries.capacity() * crate::pool::entries::ENTRY_BYTES
             );
         }
         let hashes: Vec<_> = entries.iter().map(|entry| entry.transaction.hash).collect();
@@ -213,16 +217,16 @@ async fn retiring_validation_contexts_releases_pins_and_keeps_the_canonical_extr
     let queue = node.queue();
     let budget = Arc::clone(queue.budget());
     let mut entries =
-        Entries::new(PoolLimit { count: 4, total_bytes: 1024 }, Arc::clone(&budget)).unwrap();
+        Entries::try_new(PoolLimit { count: 4, total_bytes: 1024 }, Arc::clone(&budget)).unwrap();
     let transaction = transaction(development::extrinsic(37));
     let hash = transaction.hash;
     let canonical = Arc::downgrade(&transaction);
     let mut next =
-        Entry::new(Arc::clone(&transaction), TransactionSource::External, now(), 0, &budget)
+        Entry::try_new(Arc::clone(&transaction), TransactionSource::External, now(), 0, &budget)
             .unwrap();
     for at in [Arc::clone(&first), Arc::clone(&second)] {
         let completed = tokio::time::timeout(
-            ANSWER,
+            shukuzo_test_utils::wait::ANSWER,
             crate::pool::validation::Validation::wait(
                 queue.validate(&transaction, TransactionSource::External, at).unwrap(),
             ),
@@ -243,9 +247,9 @@ async fn retiring_validation_contexts_releases_pins_and_keeps_the_canonical_extr
     assert!(Arc::ptr_eq(entries.entry_mut(&hash).unwrap().transaction(), &transaction));
     drop((transaction, first, second));
     entries.retire(&[hash_b]);
-    eventually(
+    shukuzo_test_utils::wait::eventually(
         "retired validation pin released",
-        ANSWER,
+        shukuzo_test_utils::wait::ANSWER,
         || format!("{} retired validation references remain", held_a.strong_count()),
         node.died(),
         async || held_a.upgrade().is_none(),
@@ -256,9 +260,9 @@ async fn retiring_validation_contexts_releases_pins_and_keeps_the_canonical_extr
     assert_eq!(entries.entry_mut(&hash).unwrap().validations.len(), 1);
     assert_eq!(queue.calls(), 2);
     entries.retire(&[]);
-    eventually(
+    shukuzo_test_utils::wait::eventually(
         "last validation pin released",
-        ANSWER,
+        shukuzo_test_utils::wait::ANSWER,
         || format!("{} validation references remain", held_b.strong_count()),
         node.died(),
         async || held_b.upgrade().is_none(),
@@ -268,18 +272,18 @@ async fn retiring_validation_contexts_releases_pins_and_keeps_the_canonical_extr
     let removed = entries.remove(&[hash]).unwrap();
     assert!(canonical.upgrade().is_some());
     drop(removed);
-    eventually(
+    shukuzo_test_utils::wait::eventually(
         "canonical extrinsic released",
-        ANSWER,
+        shukuzo_test_utils::wait::ANSWER,
         || format!("{} canonical transaction references remain", canonical.strong_count()),
         node.died(),
         async || canonical.upgrade().is_none(),
     )
     .await;
     drop((entries, queue));
-    eventually(
+    shukuzo_test_utils::wait::eventually(
         "entry metadata released",
-        ANSWER,
+        shukuzo_test_utils::wait::ANSWER,
         || format!("{} of {} metadata bytes available", budget.remaining(), budget.limit()),
         node.died(),
         async || budget.remaining() == budget.limit(),

@@ -353,6 +353,236 @@ async fn variant_refuses_only_the_selected_family() {
 }
 
 #[tokio::test]
+async fn an_outer_keeps_its_declared_tags_without_a_field_marker() {
+    let (_directory, mut session) = open(
+        declaration::<Event>(Some(meta_type::<Payment>()), true),
+        Some(records(vec![passed(0)])),
+        1,
+    )
+    .await;
+    for (table, column, tags) in [("events", "event", [3, 5]), ("extrinsics", "call", [7, 3])] {
+        let sql = format!("SELECT {column} FROM {table} WHERE block = 4094");
+        let rows = tests::rows(&mut session, &sql).await;
+        let value = rows.column(0).as_struct();
+        let index = value.fields().find("encoded").unwrap().0;
+        assert_eq!(value.column(index).as_binary_view().value(0), tags);
+        assert!(!value.fields()[index].metadata().contains_key("scale_outer"));
+    }
+}
+
+#[tokio::test]
+async fn point_schema_and_rows_refuse_the_same_unread_declaration() {
+    let mut native = metadata::<Event>(None, true);
+    let storage = native.pallets[0].storage.as_mut().unwrap();
+    let mut invalid = storage.entries[0].clone();
+    invalid.name = "Invalid".into();
+    invalid.ty = v15::StorageEntryType::Map {
+        hashers: vec![v15::StorageHasher::Identity],
+        key: native.ty,
+        value: native.ty,
+    };
+    storage.entries.push(invalid);
+    let first = metadata_code(7, 1, native.clone().into());
+    let entry = &mut native.pallets[0].storage.as_mut().unwrap().entries[1];
+    let v15::StorageEntryType::Map { key, .. } = &mut entry.ty else { unreachable!() };
+    *key = u32::MAX.into();
+    let last = metadata_code(8, 1, native.into());
+    let states = [first, last.clone(), last].map(|code| BTreeMap::from([(CODE.to_vec(), code)]));
+    let (_directory, store, _, _) =
+        tests::imported(Vec::from(states), Default::default(), None, &[], false);
+    let session = tests::session(&store, 64 << 20).await;
+    let sql = r#"SELECT * FROM "Ledger"."Invalid""#;
+    let rows = session
+        .prepare(sql, ParamValues::List(Vec::new()), false)
+        .await
+        .err()
+        .expect("unread point");
+    let filtered = session
+        .prepare(
+            "SELECT value FROM table_changes('Ledger.Invalid', 4094, 4095) WHERE block = 4095",
+            ParamValues::List(Vec::new()),
+            false,
+        )
+        .await
+        .err()
+        .expect("filtered unread range");
+    let fields = session
+        .schema(sql, ParamValues::List(Vec::new()))
+        .await
+        .err()
+        .expect("unread point schema");
+    let expected = "Ledger.Invalid over blocks 4095 to 4095: the runtime of these blocks (spec 8) declares a storage entry this node does not read (runtime metadata does not describe its storage: Cannot find type ID 4294967295 for Ledger.Invalid).";
+    for error in [rows, fields, filtered] {
+        assert_eq!(crate::error::wording(&error).to_string(), expected);
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_envelope_allows_session_opening_and_positions_and_names_its_cause() {
+    let mut bad = declaration_with::<Event>(None, true, meta_type::<[u8; 20]>(), Vec::new());
+    bad.extrinsic.signature_ty = u32::MAX.into();
+    let bad_code = metadata_code(7, 1, bad.into());
+    let good_code = declaration::<Event>(None, true);
+    let states = [bad_code.clone(), bad_code.clone(), bad_code]
+        .map(|code| BTreeMap::from([(CODE.to_vec(), code)]));
+    let (_directory, store, _, _) = tests::imported(
+        Vec::from(states),
+        [Vec::new(), vec![body()], vec![body()]],
+        None,
+        &[],
+        false,
+    );
+    let mut session = tests::session(&store, 64 << 20).await;
+    assert_eq!(
+        tests::rows(
+            &mut session,
+            "SELECT number FROM blocks WHERE number BETWEEN 4093 AND 4095 ORDER BY number"
+        )
+        .await
+        .num_rows(),
+        3
+    );
+    assert_eq!(
+        tests::rows(
+            &mut session,
+            "SELECT block, index FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY block, index",
+        )
+            .await
+            .num_rows(),
+        2
+    );
+    for sql in [
+        "SELECT address FROM extrinsics WHERE block = 4094",
+        "SELECT signed_account FROM extrinsics WHERE block = 4094",
+    ] {
+        let error = session
+            .prepare(sql, ParamValues::List(Vec::new()), false)
+            .await
+            .err()
+            .expect("unreadable envelope refuses typed reads");
+        let text = crate::error::wording(&error).to_string();
+        assert!(
+            text.contains("4294967295") && !text.contains("holds no sp_core::crypto::AccountId32"),
+            "{sql}: {text}"
+        );
+    }
+    let history_states = [
+        metadata_code(7, 1, {
+            let mut m = declaration_with::<Event>(None, true, meta_type::<[u8; 20]>(), Vec::new());
+            m.extrinsic.signature_ty = u32::MAX.into();
+            m.into()
+        }),
+        good_code.clone(),
+        good_code,
+    ]
+    .map(|code| BTreeMap::from([(CODE.to_vec(), code)]));
+    let (_dir2, store2, _, _) = tests::imported(
+        Vec::from(history_states),
+        [Vec::new(), vec![body()], vec![body()]],
+        None,
+        &[],
+        false,
+    );
+    let session2 = tests::session(&store2, 64 << 20).await;
+    let error = session2
+        .prepare(
+            "SELECT signed_account FROM extrinsics WHERE block BETWEEN 4094 AND 4095",
+            ParamValues::List(Vec::new()),
+            false,
+        )
+        .await
+        .err()
+        .expect("history refuses unreadable envelope before signer");
+    let text = crate::error::wording(&error).to_string();
+    assert!(text.contains("4294967295") && text.contains("Read blocks from 4095 on."), "{text}");
+}
+
+#[tokio::test]
+async fn table_changes_reports_the_unread_declaration_of_the_filtered_block() {
+    let mut native = metadata::<Event>(None, true);
+    let storage = native.pallets[0].storage.as_mut().unwrap();
+    let mut invalid = storage.entries[0].clone();
+    invalid.name = "Invalid".into();
+    invalid.ty = v15::StorageEntryType::Map {
+        hashers: vec![v15::StorageHasher::Identity],
+        key: (u32::MAX - 1).into(),
+        value: native.ty,
+    };
+    storage.entries.push(invalid);
+    let first = metadata_code(7, 1, native.clone().into());
+    let entry = &mut native.pallets[0].storage.as_mut().unwrap().entries[1];
+    let v15::StorageEntryType::Map { key, .. } = &mut entry.ty else { unreachable!() };
+    *key = u32::MAX.into();
+    let last = metadata_code(8, 1, native.into());
+    let states = [first, last.clone(), last].map(|code| BTreeMap::from([(CODE.to_vec(), code)]));
+    let (_directory, store, _, _) =
+        tests::imported(Vec::from(states), Default::default(), None, &[], false);
+    let session = tests::session(&store, 64 << 20).await;
+    let error = session
+        .prepare(
+            "SELECT value FROM table_changes('Ledger.Invalid', 4094, 4095) WHERE block = 4095",
+            ParamValues::List(Vec::new()),
+            false,
+        )
+        .await
+        .err()
+        .expect("filtered unread range");
+    let expected = "Ledger.Invalid over blocks 4095 to 4095: the runtime of these blocks (spec 8) declares a storage entry this node does not read (runtime metadata does not describe its storage: Cannot find type ID 4294967295 for Ledger.Invalid).";
+    assert_eq!(crate::error::wording(&error).to_string(), expected);
+}
+
+#[tokio::test]
+async fn point_schema_charges_only_the_history_through_its_block() {
+    let mut native = metadata::<Event>(None, true);
+    native.pallets[0].name = "Generated".into();
+    native.pallets[0].storage.as_mut().unwrap().entries[0].name = "Records".into();
+    let before = metadata_code(1, 1, native.clone().into());
+    let id = native.outer_enums.event_enum_ty.id;
+    let TypeDef::Variant(events) = &mut native.types.types[id as usize].ty.type_def else {
+        unreachable!()
+    };
+    for index in 10..=200 {
+        let mut added = events.variants[0].clone();
+        added.name = format!("Added{index}");
+        added.index = index;
+        events.variants.push(added);
+    }
+    let after = metadata_code(2, 1, native.into());
+    let states: Vec<_> = (0..=16)
+        .map(|state| {
+            let code = if state < 10 { &before } else { &after };
+            BTreeMap::from([(CODE.to_vec(), code.clone())])
+        })
+        .collect();
+    let (_directory, store, headers, mut authority, _) =
+        tests::runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
+    tests::runtimes::append_remaining(&store, &mut authority, &headers, &states);
+    let limit = 64 << 10;
+    let budget = Arc::new(shukuzo_core::memory::Budget::new(limit).unwrap());
+    let mut charge = budget.charge(0).unwrap();
+    let read = |through, charge: &mut shukuzo_core::memory::Charge| {
+        store.read_view().declarations(
+            shukuzo_store::code::declared::Kind::Storage,
+            "Generated",
+            "Records",
+            through,
+            charge,
+        )
+    };
+    assert_eq!(read(10, &mut charge).unwrap_err().kind(), shukuzo_store::ErrorKind::Exhausted);
+    assert_eq!(read(0, &mut charge).unwrap().len(), 1);
+    let session = tests::session(&store, limit).await;
+    let fields = session
+        .schema(
+            "SELECT value FROM Generated.Records VERSION AS OF 1",
+            ParamValues::List(Vec::new()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fields.fields().field(0).name(), "value");
+}
+
+#[tokio::test]
 async fn an_equal_failure_names_the_runtime_of_the_requested_block() {
     let mut native = metadata::<Event>(None, true);
     let storage = native.pallets[0].storage.as_mut().unwrap();
@@ -451,10 +681,10 @@ async fn application_events_preserve_the_declared_error_and_amounts() {
     let rows = tests::rows(
         &mut session,
         r#"SELECT ordinal, name, failed.dispatch_error.tag AS tag,
-                  failed.dispatch_error.variants."Module"._0.index AS pallet,
-                  failed.dispatch_error.variants."Module"._0.error AS encoded,
+                  failed.dispatch_error."Module".index AS pallet,
+                  failed.dispatch_error."Module".error AS encoded,
                   paid.actual_fee AS amount, paid.tip AS gratuity
-           FROM (SELECT index, extrinsic_index AS ordinal, event.name AS name,
+           FROM (SELECT index, phase."ApplyExtrinsic" AS ordinal, event.name AS name,
                         variant(event, 'System', 'ExtrinsicFailed') AS failed,
                         variant(event, 'TransactionPayment', 'TransactionFeePaid') AS paid
                  FROM events WHERE block = 4094) ORDER BY index"#,
@@ -476,7 +706,7 @@ async fn application_events_preserve_the_declared_error_and_amounts() {
         .map(Some)
     );
     assert_eq!(
-        rows.column(2).as_string::<i32>().iter().collect::<Vec<_>>(),
+        rows.column(2).as_string_view().iter().collect::<Vec<_>>(),
         [Some("BadOrigin"), None, None, None, Some("Module")]
     );
     assert_eq!(
@@ -533,7 +763,7 @@ async fn dispatch_error_uses_the_executing_declaration() {
     let mut session = tests::session(&store, 64 << 20).await;
     let sql = |bounds: &str| {
         format!(
-            "SELECT variant(event, 'System', 'ExtrinsicFailed')['dispatch_error']['variants']['Module']['_0']['error']
+            "SELECT variant(event, 'System', 'ExtrinsicFailed')['dispatch_error']['Module']['error']
              FROM events WHERE block {bounds}"
         )
     };
@@ -573,7 +803,7 @@ async fn repeated_events_keep_each_payload_and_missing_events_leave_bodies_intac
         .await;
         let rows = tests::rows(
             &mut session,
-            "SELECT extrinsic_index, event.name, variant(event, 'TransactionPayment', 'TransactionFeePaid') AS paid
+            "SELECT phase.\"ApplyExtrinsic\", event.name, variant(event, 'TransactionPayment', 'TransactionFeePaid') AS paid
              FROM events WHERE block = 4094 ORDER BY index",
         ).await;
         assert_eq!(
@@ -596,7 +826,7 @@ async fn repeated_events_keep_each_payload_and_missing_events_leave_bodies_intac
         open(declaration::<WithoutFees>(None, true), Some(data), 2).await;
     let events = tests::rows(
         &mut session,
-        "SELECT extrinsic_index, event.name FROM events WHERE block = 4094",
+        "SELECT phase.\"ApplyExtrinsic\", event.name FROM events WHERE block = 4094",
     )
     .await;
     assert_eq!(events.column(0).as_primitive::<UInt32Type>().values(), &[0]);
@@ -995,7 +1225,7 @@ async fn signer_reads_use_indexed_body_positions_and_the_unindexed_run() {
     let (_directory, store, _, _) = tests::imported(
         vec![prior, indexed, plain],
         [Vec::new(), vec![signed_body(4), signed_body(3)], vec![signed_body(3)]],
-        None,
+        Some(42),
         &[],
         false,
     );
@@ -1007,7 +1237,9 @@ async fn signer_reads_use_indexed_body_positions_and_the_unindexed_run() {
         )
     };
     let bytes = signed(&format!("= X'{}'", "03".repeat(32)));
-    let address = signed(&format!("= from_ss58('{}')", AccountId32::new([3; 32]).to_ss58check()));
+    let owner = AccountId32::new([3; 32]);
+    let address =
+        signed(&format!("= from_ss58('{}')", owner.to_ss58check_with_version(42_u16.into())));
     let unbound = signed(&format!("IN (X'{}', X'{}')", "03".repeat(32), "04".repeat(32)));
     let rows = tests::rows(&mut session, &bytes).await;
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4095]);
@@ -1016,10 +1248,30 @@ async fn signer_reads_use_indexed_body_positions_and_the_unindexed_run() {
     let narrowed = tests::point_read::operators(&mut session, &bytes).await;
     assert_eq!(tests::point_read::operators(&mut session, &address).await, narrowed);
     assert_ne!(tests::point_read::operators(&mut session, &unbound).await, narrowed);
+    let foreign = owner.to_ss58check_with_version(105_u16.into());
+    let sql = signed(&format!("= '{foreign}'"));
+    let error = session.prepare(&sql, ParamValues::List(Vec::new()), false).await.err().unwrap();
+    assert!(shukuzo_core::error::report(&error).contains(&foreign), "{error}");
+    let sql = signed("= X'03'");
+    let error = session.prepare(&sql, ParamValues::List(Vec::new()), false).await.err().unwrap();
+    assert!(
+        shukuzo_core::error::report(&error).contains("invalid lookup value at block 4094"),
+        "{error}"
+    );
+    let sql = signed("= 7");
+    let error = session
+        .prepare(&sql, ParamValues::List(Vec::new()), false)
+        .await
+        .err()
+        .expect("covered signed_account = 7 refuses instead of falling back to bodies");
+    assert!(
+        shukuzo_core::error::report(&error).contains("invalid lookup value at block 4094"),
+        "{error}"
+    );
 
     let events = tests::rows(
         &mut session,
-        "SELECT block, extrinsic_index, event.name,
+        "SELECT block, phase.\"ApplyExtrinsic\", event.name,
                 variant(event, 'TransactionPayment', 'TransactionFeePaid')['actual_fee'] AS amount
          FROM events WHERE block BETWEEN 4094 AND 4095 ORDER BY block, index",
     )
@@ -1058,8 +1310,8 @@ async fn signer_and_event_reads_keep_the_statement_publication_during_backfill()
     let sql = "SELECT b.body, e.index, s.event.name,
                variant(f.event, 'TransactionPayment', 'TransactionFeePaid')['actual_fee'] AS amount
         FROM extrinsics e
-        JOIN events s ON s.block = e.block AND s.extrinsic_index = e.index
-        JOIN events f ON f.block = e.block AND f.extrinsic_index = e.index
+        JOIN events s ON s.block = e.block AND s.phase.\"ApplyExtrinsic\" = e.index
+        JOIN events f ON f.block = e.block AND f.phase.\"ApplyExtrinsic\" = e.index
         CROSS JOIN blocks b LEFT JOIN Ledger.First VERSION AS OF 4095 p ON true
         WHERE b.number = 4093 AND e.block = 4094 AND s.block = 4094 AND f.block = 4094
           AND s.event.pallet = 'System' AND f.event.name = 'TransactionFeePaid'
@@ -1129,5 +1381,89 @@ async fn schema_only_body_reads_hold_the_field_reservation_until_export_drops() 
         assert!(pool.reserved() > 0, "schema-only {column} retains its field reservation");
         drop(exported);
         assert_eq!(pool.reserved(), 0);
+    }
+}
+
+#[tokio::test]
+async fn unselected_signed_account_does_not_panic_on_mixed_address_runtimes() {
+    let no_signer = metadata_code(
+        1,
+        1,
+        declaration_with::<Event>(None, true, meta_type::<[u8; 20]>(), Vec::new()).into(),
+    );
+    let with_signer = metadata_code(
+        2,
+        1,
+        declaration_with::<Event>(
+            None,
+            true,
+            meta_type::<MultiAddress<AccountId32, u32>>(),
+            Vec::new(),
+        )
+        .into(),
+    );
+    let states = vec![
+        BTreeMap::from([(CODE.to_vec(), no_signer)]),
+        BTreeMap::from([(CODE.to_vec(), with_signer.clone())]),
+        BTreeMap::from([(CODE.to_vec(), with_signer)]),
+    ];
+    let (_directory, store, _, _) = tests::imported(
+        states,
+        [Vec::new(), vec![body()], vec![body()]],
+        None,
+        &[],
+        false,
+    );
+    let mut session = tests::session(&store, 64 << 20).await;
+    let rows = tests::rows(
+        &mut session,
+        "SELECT block, preamble FROM extrinsics WHERE block BETWEEN 4094 AND 4095 AND preamble = 4 ORDER BY block",
+    )
+    .await;
+    assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4095]);
+    assert_eq!(rows.column(1).as_primitive::<arrow::datatypes::UInt8Type>().values(), &[4, 4]);
+    refusal(
+        &session,
+        "SELECT block, signed_account FROM extrinsics WHERE block BETWEEN 4094 AND 4095",
+        &["holds no sp_core::crypto::AccountId32"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn empty_extrinsics_events_and_point_schema_charge_statement_pool() {
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, PeakRecordingPool};
+
+    let runtime = declaration::<Event>(Some(meta_type::<Payment>()), true);
+    let key = frame_decode::storage::encode_storage_key_prefix("Records", "Journal").to_vec();
+    let parent = BTreeMap::from([(CODE.to_vec(), runtime)]);
+    let mut written = parent.clone();
+    let _ = written.insert(key, records(vec![passed(0)]));
+    let states = vec![parent, written.clone(), written];
+    let (_directory, store, _, _) = tests::imported(
+        states,
+        [Vec::new(), vec![body()], Vec::new()],
+        None,
+        &[],
+        false,
+    );
+
+    for (label, sql, schema_only) in [
+        ("empty extrinsics", "SELECT * FROM extrinsics WHERE block < 0", false),
+        ("empty events", "SELECT * FROM events WHERE block < 0", false),
+        ("point schema", r#"SELECT * FROM "Ledger"."Journal""#, true),
+    ] {
+        let head = Head::new(Arc::clone(&store));
+        let declared = head.declared(None).unwrap().unwrap();
+        let peak = Arc::new(PeakRecordingPool::new(Arc::new(GreedyMemoryPool::new(64 << 20))));
+        let pool: Arc<dyn MemoryPool> = Arc::<PeakRecordingPool>::clone(&peak);
+        let session = head.served(&declared, pool).unwrap();
+        if schema_only {
+            let exported = session.schema(sql, ParamValues::List(Vec::new())).await.unwrap();
+            assert!(!exported.fields().fields().is_empty(), "{label}");
+        } else {
+            let _ = session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
+        }
+        assert!(peak.peak_reserved() > 0, "{label} did not charge the statement pool");
     }
 }

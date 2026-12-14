@@ -1,9 +1,14 @@
 //! Preparation precedes GRANDPA; its checked result stays owned until the Client commits.
-use crate::service::{Client, GrandpaBlockImport};
+use std::sync::Arc;
+use std::time::Instant;
+
 use parity_scale_codec::Encode as _;
-use sc_client_api::{CallExecutor as _, execution_extensions::ExecutionExtensions};
+use sc_client_api::CallExecutor as _;
+use sc_client_api::backend::Backend as _;
+use sc_client_api::execution_extensions::ExecutionExtensions;
 use sc_consensus::{BlockCheckParams, BlockImport, BlockImportParams, ImportResult, StateAction};
-use sc_service::{ClientConfig, client::LocalCallExecutor};
+use sc_service::ClientConfig;
+use sc_service::client::LocalCallExecutor;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_store::{BlockTrie, Materialized, Store, prepare};
 use sp_api::{CallApiAt, CallApiAtParams};
@@ -13,9 +18,9 @@ use sp_core::traits::CallContext;
 use sp_runtime::traits::BlakeTwo256;
 use sp_runtime::{DigestItem, OpaqueExtrinsic, StateVersion};
 use sp_state_machine::OverlayedChanges;
-use std::sync::Arc;
-use std::time::Instant;
 use tokio::sync::watch;
+
+use crate::service::{Client, GrandpaBlockImport};
 
 type Executor = LocalCallExecutor<Block, prepare::Backend, shukuzo_executor::Executor>;
 /// The head block currently executing and when execution started, absent when idle.
@@ -72,7 +77,6 @@ impl CallApiAt<Block> for RuntimeCalls {
         self.executor.runtime_version(at_hash).map_err(sp_api::ApiError::from)
     }
     fn state_at(&self, at: H256) -> Result<Self::StateBackend, sp_api::ApiError> {
-        use sc_client_api::backend::Backend as _;
         self.backend
             .state_at(at, sc_client_api::TrieCacheContext::Untrusted)
             .map_err(sp_api::ApiError::from)
@@ -173,16 +177,20 @@ pub(crate) fn api_error(failure: PrepareError) -> sp_api::ApiError {
 /// `Core_execute_block` at the parent as sp-api calls it, less its version lookup; `collect` reads
 /// the changes over the parent state while `scope` is live, so `scope` keeps the root it requests.
 #[expect(clippy::disallowed_types, reason = "the SDK's `CallApiAtParams` takes `RefCell`s")]
-pub(crate) fn execute<C: CallApiAt<Block>, T>(
-    call: &C,
-    header: &Header,
-    body: &[OpaqueExtrinsic],
-    scope: prepare::Scope<'_>,
-    collect: impl FnOnce(
+pub(crate) fn execute<
+    C: CallApiAt<Block>,
+    T,
+    F: FnOnce(
         &mut OverlayedChanges<BlakeTwo256>,
         &C::StateBackend,
         StateVersion,
     ) -> Result<T, PrepareError>,
+>(
+    call: &C,
+    header: &Header,
+    body: &[OpaqueExtrinsic],
+    scope: prepare::Scope<'_>,
+    collect: F,
 ) -> Result<(T, prepare::Prepared), PrepareError> {
     let parent = header.parent_hash;
     let mut extensions = sp_externalities::Extensions::new();

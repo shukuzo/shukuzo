@@ -244,46 +244,17 @@ const _: () = assert!(
     "an epoch node holds its fields and no more than the padding of its alignment",
 );
 
-/// `sp_consensus_babe::Epoch` as the runtime's epoch API encodes it
-/// (`primitives/consensus/babe/src/lib.rs:363-376`): its index, start slot, duration, sr25519
-/// authorities with their weights, randomness and `BabeEpochConfiguration`.
-#[derive(Decode)]
-struct EpochFields {
-    _index: u64,
-    start_slot: u64,
-    duration: u64,
-    _authorities: Vec<(H256, u64)>,
-    _randomness: H256,
-    _config: ((u64, u64), AllowedSlots),
-}
-
-/// `sp_consensus_babe::AllowedSlots` (`primitives/consensus/babe/src/lib.rs:235-242`), its
-/// `PrimarySlots`, `PrimaryAndSecondaryPlainSlots` and `PrimaryAndSecondaryVRFSlots` in order.
-enum AllowedSlots {
-    Primary,
-    PlainSecondary,
-    VrfSecondary,
-}
-
-impl Decode for AllowedSlots {
-    fn decode<I: Input>(input: &mut I) -> Result<Self, parity_scale_codec::Error> {
-        match u8::decode(input)? {
-            0 => Ok(Self::Primary),
-            1 => Ok(Self::PlainSecondary),
-            2 => Ok(Self::VrfSecondary),
-            _ => Err(parity_scale_codec::Error::from("unknown allowed slots")),
-        }
-    }
-}
-
 /// The slots epoch `bytes` spans: its start slot and the slot after its last, as
-/// `sc_consensus_babe::Epoch::end_slot` computes it, where `bytes` is one whole epoch.
+/// `sc_consensus_babe::Epoch::end_slot` computes it, where `bytes` is one whole
+/// `sp_consensus_babe::Epoch` (`primitives/consensus/babe/src/lib.rs:363-376`: index, start slot,
+/// duration, sr25519 authorities with weights, randomness and `BabeEpochConfiguration`).
 fn slots(bytes: &[u8]) -> Result<EpochHeader, crate::StoreError> {
-    let epoch = EpochFields::decode_all(&mut &*bytes)?;
-    let Some(end_slot) = epoch.start_slot.checked_add(epoch.duration) else {
+    let epoch = sp_consensus_babe::Epoch::decode_all(&mut &*bytes)?;
+    let start_slot = u64::from(epoch.start_slot);
+    let Some(end_slot) = start_slot.checked_add(epoch.duration) else {
         return Err(crate::StoreError::SlotOverflow);
     };
-    Ok(EpochHeader::Regular { start_slot: epoch.start_slot, end_slot })
+    Ok(EpochHeader::Regular { start_slot, end_slot })
 }
 
 /// BABE's epoch changes after its state import's reset at block `number` `hash`, child of
@@ -317,4 +288,25 @@ pub(crate) fn babe_epochs(
     let _ = persisted.insert((*parent, below), PersistedEpoch::Regular(Epoch(current)));
     let _ = persisted.insert((*hash, number), PersistedEpoch::Regular(Epoch(next)));
     Ok((tree, persisted).encode())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slots_reject_unknown_policy_before_overflow() {
+        let mut encoded = sp_consensus_babe::Epoch {
+            epoch_index: 0,
+            start_slot: sp_consensus_slots::Slot::from(u64::MAX),
+            duration: 1,
+            authorities: Vec::new(),
+            randomness: [0; 32],
+            config: sp_consensus_babe::BabeEpochConfiguration::default(),
+        }
+        .encode();
+        assert!(matches!(slots(&encoded).err(), Some(crate::StoreError::SlotOverflow)));
+        *encoded.last_mut().unwrap() = 3;
+        assert!(matches!(slots(&encoded).err(), Some(crate::StoreError::Decode(_))));
+    }
 }

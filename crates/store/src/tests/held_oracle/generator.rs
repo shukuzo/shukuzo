@@ -1166,7 +1166,7 @@ pub(crate) fn assert_history_matches(history: &History, with_sdk: bool) {
         // Bound: one remaining step is checked per pass.
         while step_idx < best.steps.len() && attempts < MAX_MINIMIZE_ATTEMPTS {
             let op_count = match &best.steps[step_idx] {
-                Step::Import { ops, .. } => ops.len(),
+                Step::Import { ops, id: _, parent: _, version: _, is_best: _ } => ops.len(),
                 _ => 0,
             };
             let mut op_idx = op_count;
@@ -1174,7 +1174,9 @@ pub(crate) fn assert_history_matches(history: &History, with_sdk: bool) {
             while op_idx > 0 && attempts < MAX_MINIMIZE_ATTEMPTS {
                 op_idx -= 1;
                 let mut candidate = best.clone();
-                if let Step::Import { ops, .. } = &mut candidate.steps[step_idx] {
+                if let Step::Import { ops, id: _, parent: _, version: _, is_best: _ } =
+                    &mut candidate.steps[step_idx]
+                {
                     let _ = ops.remove(op_idx);
                 }
                 attempts += 1;
@@ -1202,7 +1204,7 @@ fn remove_step_with_dependents(history: &History, drop_index: usize) -> History 
     let mut dropped_blocks = BTreeSet::new();
     let mut drop_pin_for = None;
     match &history.steps[drop_index] {
-        Step::Import { id, .. } => {
+        Step::Import { id, parent: _, ops: _, version: _, is_best: _ } => {
             let _ = dropped_blocks.insert(*id);
         }
         Step::Pin { block } => {
@@ -1215,7 +1217,7 @@ fn remove_step_with_dependents(history: &History, drop_index: usize) -> History 
     loop {
         let before = dropped_blocks.len();
         for step in &history.steps {
-            if let Step::Import { id, parent, .. } = step
+            if let Step::Import { id, parent, ops: _, version: _, is_best: _ } = step
                 && dropped_blocks.contains(parent)
             {
                 let _ = dropped_blocks.insert(*id);
@@ -1240,18 +1242,18 @@ fn remove_step_with_dependents(history: &History, drop_index: usize) -> History 
             continue;
         }
         let references_dropped = match step {
-            Step::Import { id, parent, .. } => {
+            Step::Import { id, parent, ops: _, version: _, is_best: _ } => {
                 dropped_blocks.contains(id) || dropped_blocks.contains(parent)
             }
             Step::Finalize { target } => dropped_blocks.contains(target),
             Step::Pin { block } | Step::Unpin { block } | Step::HoldState { block } => {
                 dropped_blocks.contains(block)
             }
-            Step::Drain { .. }
+            Step::Drain { all: _ }
             | Step::Close
             | Step::ReleaseHeldStates
             | Step::Reopen
-            | Step::Check { .. } => false,
+            | Step::Check { full: _ } => false,
         };
         if !references_dropped {
             steps.push(step.clone());
@@ -1271,7 +1273,7 @@ fn is_valid_history(history: &History) -> bool {
     let mut known = BTreeSet::from([BlockId(0)]);
     for step in &history.steps {
         match step {
-            Step::Import { id, parent, .. } => {
+            Step::Import { id, parent, ops: _, version: _, is_best: _ } => {
                 if known.contains(id) || !tracker.extendible_parents().contains(parent) {
                     return false;
                 }
@@ -1311,7 +1313,7 @@ fn is_valid_history(history: &History) -> bool {
             Step::Reopen => {
                 tracker.apply_reopen();
             }
-            Step::Drain { .. } | Step::Close | Step::Check { .. } => {}
+            Step::Drain { all: _ } | Step::Close | Step::Check { full: _ } => {}
         }
     }
     true
@@ -1319,9 +1321,9 @@ fn is_valid_history(history: &History) -> bool {
 
 /// Formats a [`History`] and its seed for test failure diagnostics.
 fn format_history(history: &History) -> String {
-    let mut out = String::new();
+    let mut output = String::new();
     let _ = writeln!(
-        out,
+        output,
         "seed=0x{:016x} blocks_per_file={} initial_main={} initial_children={} steps={}",
         history.seed,
         history.blocks_per_file,
@@ -1330,7 +1332,7 @@ fn format_history(history: &History) -> String {
         history.steps.len(),
     );
     for (index, step) in history.steps.iter().enumerate() {
-        let _ = writeln!(out, "  [{index}] {step:?}");
+        let _ = writeln!(output, "  [{index}] {step:?}");
     }
-    out
+    output
 }

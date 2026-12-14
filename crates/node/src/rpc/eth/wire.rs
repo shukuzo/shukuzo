@@ -101,6 +101,7 @@ impl<'de> Visitor<'de> for BlockNumberOrHashVisitor {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let (mut number, mut hash, mut canonical) = (None, None, None);
+        // Bound: Consume one selector field per pass until the object ends.
         while let Some(field) = map.next_key::<String>()? {
             match field.as_str() {
                 "blockNumber" => {
@@ -202,12 +203,13 @@ fn chain_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D
     U256::deserialize(StringDeserializer::<D::Error>::new(text)).map(|value| Some(value.as_u64()))
 }
 
+#[derive(Deserialize)]
+struct Payload {
+    input: Option<Bytes>,
+    data: Option<Bytes>,
+}
+
 fn data<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-    #[derive(Deserialize)]
-    struct Payload {
-        input: Option<Bytes>,
-        data: Option<Bytes>,
-    }
     let Payload { input, data } = Payload::deserialize(deserializer)?;
     match (input, data) {
         (Some(input), Some(data)) if input.0 != data.0 => {
@@ -221,9 +223,9 @@ fn data<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error>
 #[derive(Deserialize, parity_scale_codec::Encode)]
 pub(crate) struct AccessListItem {
     #[serde(rename = "address")]
-    _address: H160,
+    address: H160,
     #[serde(rename = "storageKeys")]
-    _storage_keys: Vec<H256>,
+    storage_keys: Vec<H256>,
 }
 
 #[derive(Deserialize, parity_scale_codec::Encode)]

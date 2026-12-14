@@ -1,29 +1,31 @@
 //! Connection limits across HTTP request boundaries.
 
-use super::{answer, endpoint, request, shared};
-use crate::rpc::server::connection::{Chunk, Connection, Filled, Next, Output, WRITE_BYTES};
-use crate::rpc::server::{Accepted, Endpoint, Shared, Thread, accept, framing, input};
-use crate::sockets::{FIRST_REQUEST, Sockets};
 use core::net::{Ipv4Addr, SocketAddr};
 use core::pin::Pin;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
+use std::sync::Arc;
+use std::task::Wake;
+
 use jsonrpsee::RpcModule;
 use jsonrpsee::core::server::{ConnectionId, Methods};
 use parking_lot::Mutex;
 use serde_json::json;
 use shukuzo_test_utils::wait;
-use std::sync::Arc;
-use std::task::Wake;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{mpsc, watch};
+
+use crate::rpc::server::connection::{self, Chunk, Connection, Filled, Next, Output, tests};
+use crate::rpc::server::{Accepted, Endpoint, Shared, Thread, framing, input};
+use crate::sockets::Sockets;
 
 struct Listener {
     address: SocketAddr,
     endpoint: Arc<Endpoint>,
     shared: Arc<Shared>,
-    _methods: Arc<Methods>,
+    #[expect(dead_code, reason = "the listener keeps the methods handle alive while accepting")]
+    methods: Arc<Methods>,
     open: Arc<AtomicUsize>,
     limit: usize,
     stop: watch::Sender<bool>,
@@ -38,7 +40,8 @@ impl Listener {
         socket.bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
         let listener = socket.listen(8).unwrap();
         let address = listener.local_addr().unwrap();
-        let endpoint = endpoint(address.port(), Sockets::new(limit, FIRST_REQUEST));
+        let endpoint =
+            tests::endpoint(address.port(), Sockets::new(limit, crate::sockets::FIRST_REQUEST));
         let mut module = RpcModule::new(());
         let _ = module.register_method("echo", |_, _, _| "ok").unwrap();
         let methods = Arc::new(Methods::from(module));
@@ -46,7 +49,7 @@ impl Listener {
         let (stop, stopping) = watch::channel(false);
         let (sender, receiver) = mpsc::channel(8);
         let worker = Thread { sender, open: Arc::clone(&open) };
-        let accepting = tokio::spawn(accept(
+        let accepting = tokio::spawn(crate::rpc::server::accept(
             listener.into_std().unwrap(),
             Arc::clone(&endpoint),
             Arc::downgrade(&methods),
@@ -57,8 +60,8 @@ impl Listener {
         Self {
             address,
             endpoint,
-            shared: shared(),
-            _methods: methods,
+            shared: tests::shared(),
+            methods,
             open,
             limit,
             stop,
@@ -84,7 +87,7 @@ impl Listener {
         Connection {
             stream: accepted.stream,
             read: input::Buffer::default(),
-            out: Output::default(),
+            output: Output::default(),
             endpoint: accepted.endpoint,
             shared: Arc::clone(&self.shared),
             methods: accepted.methods,
@@ -93,7 +96,7 @@ impl Listener {
             last: framing::Last::default(),
             parking: crate::rpc::server::idle::Parking::default(),
             socket: accepted.socket,
-            _open: accepted.open,
+            open: accepted.open,
         }
     }
 
@@ -127,10 +130,10 @@ impl Listener {
 }
 
 async fn echo(client: &mut TcpStream, mut serving: Pin<&mut impl Future<Output = ()>>, id: u32) {
-    client.write_all(&request(id)).await.unwrap();
+    client.write_all(&tests::request(id)).await.unwrap();
     let mut bytes = Vec::new();
     let value = tokio::select! {
-        value = answer(client, &mut bytes) => value,
+        value = tests::answer(client, &mut bytes) => value,
         () = serving.as_mut() => panic!("the request's connection closed"),
     };
     assert_eq!(value, json!({"jsonrpc":"2.0", "id":id, "result":"ok"}));
@@ -188,7 +191,7 @@ async fn observed_http_input_keeps_its_place_while_waiting_for_credit() {
 
     let input = Arc::clone(&listener.shared.input);
     let held = input.charge(input.limit()).unwrap();
-    active.write_all(&request(3)).await.unwrap();
+    active.write_all(&tests::request(3)).await.unwrap();
     wait::completed(
         "the next request is waiting for input credit",
         core::future::poll_fn(|cx| {
@@ -204,7 +207,7 @@ async fn observed_http_input_keeps_its_place_while_waiting_for_credit() {
     drop(held);
     let mut bytes = Vec::new();
     let reply = tokio::select! {
-        reply = answer(&mut active, &mut bytes) => reply,
+        reply = tests::answer(&mut active, &mut bytes) => reply,
         () = serving_active.as_mut() => panic!("the observed request lost its connection"),
     };
     assert_eq!(reply, json!({"jsonrpc":"2.0", "id":3, "result":"ok"}));
@@ -218,7 +221,7 @@ async fn observed_http_input_keeps_its_place_while_waiting_for_credit() {
 async fn upgrade(ws: &mut TcpStream) {
     ws.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").await.unwrap();
     let mut response = Vec::new();
-    let _ = super::super::super::tests::upgraded(ws, &mut response).await;
+    let _ = crate::rpc::server::tests::upgraded(ws, &mut response).await;
     assert!(response.starts_with(b"HTTP/1.1 101"));
 }
 
@@ -235,9 +238,9 @@ async fn websocket_and_pending_output_remain_connected() {
             let slow = listener.connect().await;
             let mut writing = listener.next().await;
             writing.socket.requested();
-            writing.out.push(Chunk::Bytes(vec![0; 8 * WRITE_BYTES]));
-            writing.out.write(&writing.stream).unwrap();
-            assert!(!writing.out.is_empty());
+            writing.output.push(Chunk::Bytes(vec![0; 8 * connection::WRITE_BYTES]));
+            writing.output.write(&writing.stream).unwrap();
+            assert!(!writing.output.is_empty());
             let mut serving_slow = core::pin::pin!(writing.serve());
             assert!(futures::poll!(serving_slow.as_mut()).is_pending());
 
@@ -361,7 +364,7 @@ async fn input_that_arrives_as_its_connection_is_chosen_gets_no_answer() {
     let mut client = listener.connect().await;
     let mut connection = listener.next().await;
     let maximum = listener.endpoint.input_limit();
-    client.write_all(&request(1)).await.unwrap();
+    client.write_all(&tests::request(1)).await.unwrap();
     let mut pending = loop {
         assert!(matches!(connection.fill(maximum).await, Filled::More));
         if let Some(pending) =
@@ -378,11 +381,11 @@ async fn input_that_arrives_as_its_connection_is_chosen_gets_no_answer() {
     connection.read = input::Buffer::default();
     assert!(futures::poll!(core::pin::pin!(connection.fill(maximum))).is_pending());
     assert_eq!(
-        answer(&mut client, &mut Vec::new()).await,
+        tests::answer(&mut client, &mut Vec::new()).await,
         json!({"jsonrpc":"2.0", "id":1, "result":"ok"})
     );
 
-    client.write_all(&request(2)).await.unwrap();
+    client.write_all(&tests::request(2)).await.unwrap();
     wait::completed("the request is readable", connection.stream.readable()).await.unwrap();
     assert!(matches!(
         input::poll_peek(&connection.stream, &mut Context::from_waker(Waker::noop())),

@@ -23,14 +23,22 @@ pub struct Blocks {
     at: (u32, H256),
     blocks: RangeInclusive<u32>,
     body_floor: u32,
-    _core: Arc<crate::store::Core>,
+    #[expect(
+        dead_code,
+        reason = "keeps the store core and its opened files alive for the lifetime of the capture"
+    )]
+    core: Arc<crate::store::Core>,
     chain: Arc<crate::chain::Chain>,
     budget: Option<Arc<shukuzo_core::memory::Budget>>,
     hold: crate::store::Hold,
     headers: HeaderSources,
     bodies: Option<BodySources>,
     appended: u64,
-    _charge: shukuzo_core::memory::Charge,
+    #[expect(
+        dead_code,
+        reason = "keeps the capture's retained memory charged to the budget until the capture drops"
+    )]
+    charge: shukuzo_core::memory::Charge,
 }
 
 /// Which justification, if any, a header read returns.
@@ -163,17 +171,6 @@ impl Blocks {
         self.blocks.clone()
     }
 
-    /// Binds the body coverage of a charged block capture before output admission.
-    pub(crate) fn prepare_bodies(&mut self) -> Result<(), StoreError> {
-        if let (Some(bodies), Some(budget)) = (&mut self.bodies, &self.budget) {
-            let from = (*self.blocks.start()).max(self.body_floor);
-            let coverage =
-                bodies.availability(self.at.0, from..=*self.blocks.end(), Some(budget))?;
-            *bodies.coverage.get_mut() = Some(coverage);
-        }
-        Ok(())
-    }
-
     /// Refuses a capture whose head's kept header in `published` no longer has the captured
     /// identity, before any read.
     pub(crate) fn head(
@@ -210,6 +207,7 @@ impl Blocks {
         let kind = Kind::Chain(file::Chain::Block);
         let last = u64::from(*blocks.end());
         let mut next = u64::from((*blocks.start()).max(1));
+        // Bound: each header or closed range advances `next` until it exceeds `last`.
         while next <= last {
             // reason: `last` is a u32 block number.
             let number = u32::try_from(next).expect("a requested block fits its number type");
@@ -254,6 +252,101 @@ impl Blocks {
         };
         let walk = self.walk(appended);
         HeaderSteps { captured: self, next, range, direction, reads, walk }
+    }
+
+    /// Emits the captured body changes and any snapshots those changes do not cover.
+    pub(crate) fn files<Emit: FnMut(&Storage, RangeInclusive<u32>) -> Result<(), StoreError>>(
+        &self,
+        blocks: &RangeInclusive<u32>,
+        served: u32,
+        emit: &mut Emit,
+    ) -> Result<(), StoreError> {
+        let Some(bodies) = &self.bodies else { return Ok(()) };
+        let catalogue = &bodies.catalogue;
+        let changes = Kind::Storage(Storage::Changes(Entry::Extrinsics));
+        for ((kind, _), record) in catalogue.overlapping(&changes, &(*blocks.start()..=served)) {
+            let held = *record.record().range.blocks().start()
+                ..=served.min(*record.record().range.blocks().end());
+            let Kind::Storage(kind) = kind else { unreachable!("storage kind range") };
+            emit(kind, held)?;
+        }
+        let snapshot = Kind::Storage(Storage::Snapshot(Entry::Extrinsics));
+        for ((kind, from), record) in catalogue
+            .range(&snapshot, *blocks.start()..=*blocks.end())
+            .take_while(|((_, from), _)| *from <= served)
+        {
+            // A body snapshot supplies only its own block, unless a changes file has it.
+            if catalogue.overlapping(&changes, &(*from..=*from)).next().is_some() {
+                continue;
+            }
+            let Kind::Storage(kind) = kind else { unreachable!("storage kind range") };
+            emit(kind, record.record().range.blocks())?;
+        }
+        Ok(())
+    }
+
+    /// Authenticated bodies in the captured pruning window; empty bodies remain present.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn bodies(
+        &self,
+        blocks: RangeInclusive<u32>,
+        admit: &mut shukuzo_core::memory::Charge,
+    ) -> Result<BTreeMap<u32, Vec<Vec<u8>>>, StoreError> {
+        let mut kept = BTreeMap::new();
+        let mut next = blocks;
+        // Bound: each read passes the covered end until the range runs out or hits `u32::MAX`.
+        while !next.is_empty() {
+            let walk = BodyWalk {
+                blocks: &next,
+                direction: Direction::Forward,
+                max_blocks: usize::MAX,
+                max_bytes: usize::MAX,
+            };
+            let covered = self.fill_bodies(&walk, admit, None, &mut kept)?;
+            let Some(first) = covered.end().checked_add(1) else { break };
+            next = first..=*next.end();
+        }
+        Ok(kept)
+    }
+
+    /// A directional prefix containing complete bodies; the byte target may be crossed by
+    /// its last body, whose successor's payload is not read.
+    #[expect(
+        clippy::type_complexity,
+        reason = "one read must return both traversal progress and its native body map"
+    )]
+    pub fn bodies_batch(
+        &self,
+        blocks: RangeInclusive<u32>,
+        direction: Direction,
+        max_blocks: NonZeroUsize,
+        max_bytes: NonZeroUsize,
+        admit: &mut shukuzo_core::memory::Charge,
+        active: Option<&dyn Fn() -> bool>,
+    ) -> Result<Option<(RangeInclusive<u32>, BTreeMap<u32, Vec<Vec<u8>>>)>, StoreError> {
+        if blocks.is_empty() {
+            return Ok(None);
+        }
+        let mut kept = BTreeMap::new();
+        let walk = BodyWalk {
+            blocks: &blocks,
+            direction,
+            max_blocks: max_blocks.get(),
+            max_bytes: max_bytes.get(),
+        };
+        let covered = self.fill_bodies(&walk, admit, active, &mut kept)?;
+        Ok(Some((covered, kept)))
+    }
+
+    /// Binds the body coverage of a charged block capture before output admission.
+    pub(crate) fn prepare_bodies(&mut self) -> Result<(), StoreError> {
+        if let (Some(bodies), Some(budget)) = (&mut self.bodies, &self.budget) {
+            let from = (*self.blocks.start()).max(self.body_floor);
+            let coverage =
+                bodies.availability(self.at.0, from..=*self.blocks.end(), Some(budget))?;
+            *bodies.coverage.get_mut() = Some(coverage);
+        }
+        Ok(())
     }
 
     /// A walk over this capture's headers whose proofs are those of appended count `appended`.
@@ -354,89 +447,6 @@ impl Blocks {
         Ok(row)
     }
 
-    /// Emits the captured body changes and any snapshots those changes do not cover.
-    pub(crate) fn files<Emit: FnMut(&Storage, RangeInclusive<u32>) -> Result<(), StoreError>>(
-        &self,
-        blocks: &RangeInclusive<u32>,
-        served: u32,
-        emit: &mut Emit,
-    ) -> Result<(), StoreError> {
-        let Some(bodies) = &self.bodies else { return Ok(()) };
-        let catalogue = &bodies.catalogue;
-        let changes = Kind::Storage(Storage::Changes(Entry::Extrinsics));
-        for ((kind, _), record) in catalogue.overlapping(&changes, &(*blocks.start()..=served)) {
-            let held = *record.record().range.blocks().start()
-                ..=served.min(*record.record().range.blocks().end());
-            let Kind::Storage(kind) = kind else { unreachable!("storage kind range") };
-            emit(kind, held)?;
-        }
-        let snapshot = Kind::Storage(Storage::Snapshot(Entry::Extrinsics));
-        for ((kind, from), record) in catalogue
-            .range(&snapshot, *blocks.start()..=*blocks.end())
-            .take_while(|((_, from), _)| *from <= served)
-        {
-            // A body snapshot supplies only its own block, unless a changes file has it.
-            if catalogue.overlapping(&changes, &(*from..=*from)).next().is_some() {
-                continue;
-            }
-            let Kind::Storage(kind) = kind else { unreachable!("storage kind range") };
-            emit(kind, record.record().range.blocks())?;
-        }
-        Ok(())
-    }
-
-    /// Authenticated bodies in the captured pruning window; empty bodies remain present.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn bodies(
-        &self,
-        blocks: RangeInclusive<u32>,
-        admit: &mut shukuzo_core::memory::Charge,
-    ) -> Result<BTreeMap<u32, Vec<Vec<u8>>>, StoreError> {
-        let mut kept = BTreeMap::new();
-        let mut next = blocks;
-        while !next.is_empty() {
-            let walk = BodyWalk {
-                blocks: &next,
-                direction: Direction::Forward,
-                max_blocks: usize::MAX,
-                max_bytes: usize::MAX,
-            };
-            let covered = self.fill_bodies(&walk, admit, None, &mut kept)?;
-            let Some(first) = covered.end().checked_add(1) else { break };
-            next = first..=*next.end();
-        }
-        Ok(kept)
-    }
-
-    /// A directional prefix containing complete bodies; the byte target may be crossed by
-    /// its last body, whose successor's payload is not read.
-    #[expect(
-        clippy::type_complexity,
-        reason = "one read must return both traversal progress and its native body map"
-    )]
-    pub fn bodies_batch(
-        &self,
-        blocks: RangeInclusive<u32>,
-        direction: Direction,
-        max_blocks: NonZeroUsize,
-        max_bytes: NonZeroUsize,
-        admit: &mut shukuzo_core::memory::Charge,
-        active: Option<&dyn Fn() -> bool>,
-    ) -> Result<Option<(RangeInclusive<u32>, BTreeMap<u32, Vec<Vec<u8>>>)>, StoreError> {
-        if blocks.is_empty() {
-            return Ok(None);
-        }
-        let mut kept = BTreeMap::new();
-        let walk = BodyWalk {
-            blocks: &blocks,
-            direction,
-            max_blocks: max_blocks.get(),
-            max_bytes: max_bytes.get(),
-        };
-        let covered = self.fill_bodies(&walk, admit, active, &mut kept)?;
-        Ok(Some((covered, kept)))
-    }
-
     fn fill_bodies(
         &self,
         walk: &BodyWalk<'_>,
@@ -462,7 +472,7 @@ impl Blocks {
         match source {
             crate::import::cursor::Source::File { kind: file, record } => {
                 let pin = record.held(&self.chain.genesis_hash(), &file);
-                bodies_batch(&pin, &part, kept, self.budget.as_ref(), admit, active)
+                bodies_batch(&pin, &part, self.budget.as_ref(), active, admit, kept)
             }
             crate::import::cursor::Source::Bodies => {
                 let last = self.read_body_rows(bodies, &part, kept, admit, active)?;
@@ -539,9 +549,10 @@ impl Blocks {
             crate::block::rows_in(&tables.blocks, selected.clone(), self.at.0)?,
             direction,
         );
-        let mut count = 0_usize;
-        let mut bytes = 0_usize;
+        let mut count: usize = 0;
+        let mut bytes: usize = 0;
         let mut expected = Some(if reverse { *selected.end() } else { *selected.start() });
+        // Bound: each pass takes one ordered row until a target, a refusal or the end of the range.
         loop {
             crate::import::require_active(active)?;
             let row = blocks.next();
@@ -604,14 +615,14 @@ pub(crate) fn capture_view(
         at: (head_number, head.hash()),
         blocks,
         body_floor,
-        _core: Arc::clone(store.core()),
+        core: Arc::clone(store.core()),
         chain: Arc::clone(store.chain()),
         budget: budget.cloned(),
         hold: hold.captured(),
         headers,
         bodies,
         appended: u64::from(published.published.appended),
-        _charge: charge,
+        charge,
     })
 }
 
@@ -697,10 +708,10 @@ fn closed_from(
 fn bodies_batch(
     pin: &Pin<'_>,
     walk: &BodyWalk<'_>,
-    output: &mut BTreeMap<u32, Vec<Vec<u8>>>,
     budget: Option<&Arc<shukuzo_core::memory::Budget>>,
-    admit: &mut shukuzo_core::memory::Charge,
     active: Option<&dyn Fn() -> bool>,
+    admit: &mut shukuzo_core::memory::Charge,
+    output: &mut BTreeMap<u32, Vec<Vec<u8>>>,
 ) -> Result<RangeInclusive<u32>, StoreError> {
     let (region, opening) = pin.region()?;
     let workspace = pin.region_bytes(&region)?;
@@ -714,5 +725,5 @@ fn bodies_batch(
         if single { Some(Vec::from(selected.start().to_be_bytes())) } else { None },
         walk.direction,
     );
-    extrinsics::read_batch(rows, walk, output, budget, admit, active)
+    extrinsics::read_batch(rows, walk, budget, active, admit, output)
 }

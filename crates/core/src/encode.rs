@@ -331,7 +331,7 @@ impl Rows<'_> {
                     return Err(EncodeError::MissingRow { ty: root_ty });
                 }
                 if nulls.is_some_and(|nulls| nulls.is_null(index)) {
-                    return Err(EncodeError::UnexpectedNull { ty: sequence.ty });
+                    return Err(EncodeError::UnexpectedNull { ty: portable(sequence.ty) });
                 }
                 let (values, range) = array.parts(index);
                 list_row(
@@ -371,12 +371,13 @@ fn bind<'root>(program: &'root Program, value: &'root dyn Array) -> Root<'root> 
             // Arrow offsets are monotone, so equal endpoints leave every selected row empty.
             && array.value_offsets().first() == array.value_offsets().last()
         {
-            return Root::Empty { len: array.len(), ty: sequence.ty };
+            return Root::Empty { len: array.len(), ty: portable(sequence.ty) };
         }
         let checked = Validation::from(prevalidated(program, op, Some(&list), value));
         return list_root(program, sequence, list, checked);
     }
     if let Op::Leaf { leaf: Leaf::Bytes(count), ty, node: _ } = op {
+        let ty = ty.as_ref().expect("a registry program has portable types");
         return Root::Bytes { array: Bytes::new(value), count, ty, len: value.len() };
     }
     let mut inner = op;
@@ -418,7 +419,7 @@ fn list_root<'root>(
         && let Some(integer) = Integer::bind(*leaf, array.values())
         && let Ok(count) = usize::try_from(count)
     {
-        Root::Integer { array: integer, count, len: array.len(), ty: sequence.ty }
+        Root::Integer { array: integer, count, len: array.len(), ty: portable(sequence.ty) }
     } else {
         Root::List { program, sequence, array, checked, depths: RefCell::new(program.depths()) }
     }
@@ -567,41 +568,41 @@ fn row(
         }
         Op::Leaf { leaf, ty, node: _ } => {
             if nulls.is_some_and(|nulls| nulls.is_null(index)) {
-                return Err(EncodeError::UnexpectedNull { ty: *ty });
+                return Err(EncodeError::UnexpectedNull { ty: portable(*ty) });
             }
             if let Leaf::Bytes(count) = leaf {
-                return byte_row(bytes(array, index), *count, *ty, prefix);
+                return byte_row(bytes(array, index), *count, portable(*ty), prefix);
             }
             if matches!(leaf, Leaf::Str) {
-                return byte_row(text(array, index).as_bytes(), None, *ty, prefix);
+                return byte_row(text(array, index).as_bytes(), None, portable(*ty), prefix);
             }
             let compact = size_of::<u128>() + 1;
             let width =
                 crate::decode::fixed::leaf_width(*leaf).map(|(width, _)| width).unwrap_or(compact);
             let mut bytes = Vec::with_capacity(prefix + width);
             bytes.resize(prefix, 0);
-            encode_leaf(*leaf, *ty, array, index, &mut bytes)?;
+            encode_leaf(*leaf, portable(*ty), array, index, &mut bytes)?;
             Ok(bytes)
         }
         Op::List(sequence) => {
             if nulls.is_some_and(|nulls| nulls.is_null(index)) {
-                return Err(EncodeError::UnexpectedNull { ty: sequence.ty });
+                return Err(EncodeError::UnexpectedNull { ty: portable(sequence.ty) });
             }
             let (values, range) = list(array, index, sequence.length);
             list_row(program, sequence, values, range, prefix, checked, depths)
         }
         Op::Bits { format, ty, node: _ } => {
             if nulls.is_some_and(|nulls| nulls.is_null(index)) {
-                return Err(EncodeError::UnexpectedNull { ty: *ty });
+                return Err(EncodeError::UnexpectedNull { ty: portable(*ty) });
             }
-            bits_row(cast::<ListArray>(array), index, *ty, *format, prefix)
+            bits_row(cast::<ListArray>(array), index, portable(*ty), *format, prefix)
         }
         Op::Unit { node: _, ty: _ }
-        | Op::Constant { node: _, ty: _ }
         | Op::Struct { node: _, ty: _, members: _ }
         | Op::Variant(_)
+        | Op::Encoded(_)
         | Op::Outer(_)
-        | Op::Null(_) => {
+        | Op::Null { .. } => {
             let records = matches!(op, Op::Struct { node: _, ty: _, members: _ } | Op::Variant(_));
             let capacity = usize::from(records) * VARIABLE_ROW_BYTES;
             let width = program.width().unwrap_or(capacity);
@@ -655,7 +656,7 @@ fn list_row(
         return Ok(bytes);
     }
     if sequence.length == Some(0) {
-        return Err(EncodeError::LengthMismatch { ty: sequence.ty });
+        return Err(EncodeError::LengthMismatch { ty: portable(sequence.ty) });
     }
     let bulk = sequence.fixed.as_deref().filter(|fixed| {
         !fixed.validate()
@@ -724,17 +725,23 @@ fn null(array: &dyn Array, index: usize) -> bool {
     array.data_type() == &DataType::Null || array.is_null(index)
 }
 
-fn id(program: &Program, op: &Op, node: u32) -> u32 {
+fn portable(ty: Option<u32>) -> u32 {
+    ty.expect("a registry program has portable types")
+}
+
+fn id(op: &Op) -> u32 {
     match op {
-        Op::Leaf { ty, node: _, leaf: _ }
+        Op::Null { ty, .. }
+        | Op::Leaf { ty, node: _, leaf: _ }
         | Op::Bits { ty, node: _, format: _ }
         | Op::Unit { ty, node: _ }
-        | Op::Constant { ty, node: _ }
-        | Op::Struct { ty, node: _, members: _ } => *ty,
-        Op::List(sequence) => sequence.ty,
+        | Op::Struct { ty, node: _, members: _ } => portable(*ty),
+        Op::List(sequence) => portable(sequence.ty),
         Op::Outer(outer) => outer.ty(),
         Op::Variant(variant) => variant.ty(),
-        Op::Null(_) | Op::Skip(_) | Op::Option { some: _, scratch: _ } => type_id(program, node),
+        Op::Encoded(_) | Op::Skip(_) | Op::Option { some: _, scratch: _ } => {
+            unreachable!("only a selected registry value can refuse a null")
+        }
     }
 }
 
@@ -765,17 +772,16 @@ fn encode(
         return encode(program, *some, node, array, index, below, depths, output);
     }
     if null(array, index) {
-        return Err(EncodeError::UnexpectedNull { ty: id(program, op, node) });
+        return Err(EncodeError::UnexpectedNull { ty: id(op) });
     }
     match op {
-        Op::Leaf { leaf, ty, node: _ } => encode_leaf(*leaf, *ty, array, index, output),
+        Op::Leaf { leaf, ty, node: _ } => encode_leaf(*leaf, portable(*ty), array, index, output),
         Op::Unit { node: _, ty: _ } => {
             if !cast::<BooleanArray>(array).value(index) {
-                return Err(EncodeError::InvalidUnit { ty: id(program, op, node) });
+                return Err(EncodeError::InvalidUnit { ty: id(op) });
             }
             Ok(())
         }
-        Op::Constant { ty, node: _ } => constant(program, node, array, index, Some(*ty), depth),
         Op::Struct { members, node: _, ty: _ } => {
             let columns = cast::<StructArray>(array).columns();
             // reason: the struct array holds one column for each member of the program.
@@ -795,11 +801,14 @@ fn encode(
         Op::Bits { format, ty, node: _ } => {
             let list = cast::<ListArray>(array);
             let range = offsets(list, index);
-            write_bits(list, range, *ty, *format, output)
+            write_bits(list, range, portable(*ty), *format, output)
         }
         Op::Outer(op) => encode_outer(program, op, array, index, depths, output),
+        Op::Encoded(_) => {
+            unreachable!("the registry encoder has no declared operations")
+        }
         // reason: a whole program has no unselected operations, and null roots returned above.
-        Op::Skip(_) | Op::Null(_) | Op::Option { some: _, scratch: _ } => {
+        Op::Skip(_) | Op::Null { .. } | Op::Option { some: _, scratch: _ } => {
             unreachable!("selected encoding operation")
         }
     }
@@ -813,12 +822,25 @@ fn write_bits(
     format: Format,
     output: &mut Vec<u8>,
 ) -> Result<(), EncodeError> {
+    if append_bits(list, range, format, output) {
+        Ok(())
+    } else {
+        Err(EncodeError::UnexpectedNull { ty })
+    }
+}
+
+pub(crate) fn append_bits(
+    list: &ListArray,
+    range: Range<usize>,
+    format: Format,
+    output: &mut Vec<u8>,
+) -> bool {
     let values = cast::<BooleanArray>(list.values().as_ref());
     if range.clone().any(|bit| values.is_null(bit)) {
-        return Err(EncodeError::UnexpectedNull { ty });
+        return false;
     }
     scale_bits::scale::encode_using_format_to(range.map(|bit| values.value(bit)), format, output);
-    Ok(())
+    true
 }
 
 #[expect(
@@ -838,7 +860,7 @@ fn encode_list(
     let (values, range) = list(array, index, sequence.length);
     match sequence.length {
         Some(0) if !range.is_empty() => {
-            return Err(EncodeError::LengthMismatch { ty: sequence.ty });
+            return Err(EncodeError::LengthMismatch { ty: portable(sequence.ty) });
         }
         Some(_) => {}
         None => compact(range.len()).encode_to(output),
@@ -877,7 +899,7 @@ fn encode_variant(
     let (tag, position) = match numeric {
         Some(numeric) => {
             let tag = numeric.value(index);
-            (tag, position(variant.positions(), tag))
+            (tag, position(program.positions(variant), tag))
         }
         None => named_variant(program, variant, text(tags, index))?,
     };
@@ -934,7 +956,7 @@ fn named_variant(
         let Some(payload) = arm.payload() else { continue };
         let field = program.node(payload).field();
         if field.name() == name {
-            let tag = variant.positions().iter().position(|&at| usize::from(at) == position);
+            let tag = program.positions(variant).iter().position(|&at| usize::from(at) == position);
             if let Some(tag) = tag {
                 let tag = u8::try_from(tag).expect("the variant index table has 256 slots");
                 return Ok((tag, position));
@@ -944,40 +966,6 @@ fn named_variant(
     Err(EncodeError::UnknownVariant { ty: variant.ty() })
 }
 
-fn constant(
-    program: &Program,
-    node: u32,
-    array: &dyn Array,
-    index: usize,
-    ty: Option<u32>,
-    depth: Depth,
-) -> Result<(), EncodeError> {
-    let below = depth.descend().expect("a schema's column nests within the walk budget");
-    if null(array, index) {
-        let id = match ty {
-            Some(id) => id,
-            None => type_id(program, node),
-        };
-        return Err(EncodeError::UnexpectedNull { ty: id });
-    }
-    if array.data_type() == &DataType::Boolean {
-        if !cast::<BooleanArray>(array).value(index) {
-            let id = match ty {
-                Some(id) => id,
-                None => type_id(program, node),
-            };
-            return Err(EncodeError::InvalidUnit { ty: id });
-        }
-    } else {
-        let columns = cast::<StructArray>(array).columns();
-        // reason: the struct array holds one column for each child node of the program.
-        for (&child, column) in program.node(node).children().iter().zip(columns) {
-            constant(program, child, column.as_ref(), index, None, below)?;
-        }
-    }
-    Ok(())
-}
-
 fn encode_leaf(
     leaf: Leaf,
     ty: u32,
@@ -985,6 +973,29 @@ fn encode_leaf(
     index: usize,
     output: &mut Vec<u8>,
 ) -> Result<(), EncodeError> {
+    if write_leaf(leaf, array, index, output) {
+        Ok(())
+    } else {
+        Err(match leaf {
+            Leaf::Char => EncodeError::InvalidChar { ty },
+            Leaf::Bytes(_) => EncodeError::LengthMismatch { ty },
+            Leaf::I128 | Leaf::U128 | Leaf::Compact(Width::U128) => {
+                EncodeError::InvalidInteger { ty }
+            }
+            _ => unreachable!(
+                "only character, array length and 128-bit bounds can refuse a typed scalar"
+            ),
+        })
+    }
+}
+
+/// Writes one non-null scalar of its declared Arrow type when the value fits.
+pub(crate) fn write_leaf(
+    leaf: Leaf,
+    array: &dyn Array,
+    index: usize,
+    output: &mut Vec<u8>,
+) -> bool {
     match leaf {
         Leaf::Bool => cast::<BooleanArray>(array).value(index).encode_to(output),
         Leaf::U8 => cast::<UInt8Array>(array).value(index).encode_to(output),
@@ -998,7 +1009,7 @@ fn encode_leaf(
         Leaf::U128 | Leaf::Compact(Width::U128) => {
             let (value, high) = cast::<Decimal256Array>(array).value(index).to_parts();
             if high != 0 {
-                return Err(EncodeError::InvalidInteger { ty });
+                return false;
             }
             if matches!(leaf, Leaf::Compact(_)) {
                 Compact(value).encode_to(output);
@@ -1008,7 +1019,7 @@ fn encode_leaf(
         }
         Leaf::I128 => {
             let Some(value) = cast::<Decimal256Array>(array).value(index).to_i128() else {
-                return Err(EncodeError::InvalidInteger { ty });
+                return false;
             };
             value.encode_to(output);
         }
@@ -1027,7 +1038,7 @@ fn encode_leaf(
         Leaf::Char => {
             let mut chars = text(array, index).chars();
             let (Some(char), None) = (chars.next(), chars.next()) else {
-                return Err(EncodeError::InvalidChar { ty });
+                return false;
             };
             u32::from(char).encode_to(output);
         }
@@ -1043,14 +1054,14 @@ fn encode_leaf(
         Leaf::Bytes(count) => {
             let value = bytes(array, index);
             match count {
-                Some(0) if !value.is_empty() => return Err(EncodeError::LengthMismatch { ty }),
+                Some(0) if !value.is_empty() => return false,
                 Some(_) => {}
                 None => compact(value.len()).encode_to(output),
             }
             output.extend_from_slice(value);
         }
     }
-    Ok(())
+    true
 }
 
 fn encode_outer(
@@ -1181,13 +1192,13 @@ fn write_fixed(
             // reason: structs become paths, units are validated one value at a time, and the
             // remaining operations have variable-width items.
             Op::Unit { node: _, ty: _ }
-            | Op::Constant { node: _, ty: _ }
             | Op::Skip(_)
-            | Op::Null(_)
+            | Op::Null { .. }
             | Op::Struct { node: _, ty: _, members: _ }
             | Op::Bits { node: _, ty: _, format: _ }
             | Op::Option { some: _, scratch: _ }
             | Op::Variant(_)
+            | Op::Encoded(_)
             | Op::Outer(_) => unreachable!("fixed-width column"),
         }
     }
@@ -1357,13 +1368,6 @@ impl<'array> Bytes<'array> {
     }
 }
 
-fn type_id(program: &Program, node: u32) -> u32 {
-    // reason: the schema annotates every value field with its portable type before compilation.
-    program.node(node).field().metadata()["scale_type"]
-        .parse()
-        .expect("compiled field has portable type")
-}
-
 fn names_of<'outer>(
     op: &'outer Outer,
     encoded: &[u8],
@@ -1420,7 +1424,7 @@ fn position(positions: &[u16; TAG_VALUES], tag: u8) -> usize {
     usize::from(*positions.get(usize::from(tag)).expect("byte tag is below 256 positions"))
 }
 
-fn offsets(array: &ListArray, index: usize) -> Range<usize> {
+pub(crate) fn offsets(array: &ListArray, index: usize) -> Range<usize> {
     let pair = array.value_offsets().get(index..).and_then(<[i32]>::first_chunk::<2>);
     // reason: an Arrow list has one offset at each end of every row.
     let Some(&[from, to]) = pair else { unreachable!("list row has two offsets") };

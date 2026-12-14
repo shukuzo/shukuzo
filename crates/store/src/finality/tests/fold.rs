@@ -2,7 +2,7 @@ use finality_grandpa::{Commit, Message, Precommit, SignedPrecommit};
 use parity_scale_codec::Encode;
 use sc_consensus_grandpa::{AuthoritySetHardFork, GrandpaJustification};
 use shukuzo_core::block::Header;
-use sp_consensus_grandpa::{ConsensusLog, GRANDPA_ENGINE_ID, ScheduledChange};
+use sp_consensus_grandpa::{ConsensusLog, ScheduledChange};
 use sp_core::{H256, Pair as _, ed25519};
 use sp_runtime::{Digest, DigestItem};
 
@@ -28,7 +28,9 @@ fn next(parent: &Header, logs: Vec<ConsensusLog<u32>>) -> Header {
         digest: Digest {
             logs: logs
                 .into_iter()
-                .map(|log| DigestItem::Consensus(GRANDPA_ENGINE_ID, log.encode()))
+                .map(|log| {
+                    DigestItem::Consensus(sp_consensus_grandpa::GRANDPA_ENGINE_ID, log.encode())
+                })
                 .collect(),
         },
     }
@@ -89,7 +91,7 @@ fn established(
     keys: &[sp_consensus_grandpa::AuthorityPair],
     set: u64,
 ) -> AuthoritySet {
-    let mut state = super::authority_set(&[fork(header, keys, set)]).unwrap();
+    let mut state = crate::finality::tests::authority_set(&[fork(header, keys, set)]).unwrap();
     let _ = state.advance(core::slice::from_ref(header), None).unwrap().unwrap();
     state
 }
@@ -116,7 +118,9 @@ fn hard_fork_list_folds() {
         )],
     );
     let h4 = next(&h3, vec![]);
-    let mut state = super::authority_set(&[fork(&root, &first, 0), fork(&h3, &third, 7)]).unwrap();
+    let mut state =
+        crate::finality::tests::authority_set(&[fork(&root, &first, 0), fork(&h3, &third, 7)])
+            .unwrap();
     assert!(state.head().is_none());
     let base = state.advance(core::slice::from_ref(&root), None).unwrap().unwrap();
     assert_eq!(base.header(), &root);
@@ -162,7 +166,8 @@ fn hard_fork_list_folds() {
 
     let mut reset = fork(&h3, &third, 7);
     reset.block.0 = H256::repeat_byte(9);
-    let mut wrong = super::authority_set(&[fork(&root, &first, 0), reset]).unwrap();
+    let mut wrong =
+        crate::finality::tests::authority_set(&[fork(&root, &first, 0), reset]).unwrap();
     let _ = wrong
         .advance(
             &[root.clone(), h1, h2],
@@ -205,7 +210,7 @@ fn hard_forks_adopt_scheduled_changes_without_justifications() {
         })],
     );
     let h7 = next(&h6, vec![]);
-    let mut state = super::authority_set(&[
+    let mut state = crate::finality::tests::authority_set(&[
         fork(&root, &keys[..1], 3),
         fork(&h4, &keys[..1], 6),
         fork(&h6, &keys[2..3], 7),
@@ -237,14 +242,20 @@ fn hard_forks_adopt_scheduled_changes_without_justifications() {
 fn finality_rejects_invalid_configuration() {
     let key = [sp_consensus_grandpa::AuthorityPair::from_seed(&[1; 32])];
     let root = root();
-    assert!(matches!(super::authority_set(&[]), Err(StoreError::InvalidHardForks)));
     assert!(matches!(
-        super::authority_set(&[fork(&root, &key, 0), fork(&root, &key, 0)]),
+        crate::finality::tests::authority_set(&[]),
+        Err(StoreError::InvalidHardForks)
+    ));
+    assert!(matches!(
+        crate::finality::tests::authority_set(&[fork(&root, &key, 0), fork(&root, &key, 0)]),
         Err(StoreError::InvalidHardForks)
     ));
     let mut invalid = fork(&root, &key, 0);
     invalid.last_finalized = Some(0);
-    assert!(matches!(super::authority_set(&[invalid]), Err(StoreError::UnsupportedHardFork)));
+    assert!(matches!(
+        crate::finality::tests::authority_set(&[invalid]),
+        Err(StoreError::UnsupportedHardFork)
+    ));
     for list in [
         vec![],
         vec![(key[0].public(), 0)],
@@ -255,12 +266,15 @@ fn finality_rejects_invalid_configuration() {
     ] {
         let mut invalid = fork(&root, &key, 0);
         invalid.authorities = list;
-        assert!(matches!(super::authority_set(&[invalid]), Err(StoreError::InvalidAuthorities)));
+        assert!(matches!(
+            crate::finality::tests::authority_set(&[invalid]),
+            Err(StoreError::InvalidAuthorities)
+        ));
     }
     // reason: upstream VoterSet accumulates repeated ids as partial weights.
     let mut repeated = fork(&root, &key, 0);
     repeated.authorities = vec![(key[0].public(), 1), (key[0].public(), 1)];
-    let _ = super::authority_set(&[repeated]).unwrap();
+    let _ = crate::finality::tests::authority_set(&[repeated]).unwrap();
 }
 
 #[test]
@@ -268,7 +282,7 @@ fn finality_rejects_invalid_paths_and_transitions() {
     let keys = [sp_consensus_grandpa::AuthorityPair::from_seed(&[1; 32])];
     let root = root();
     let h1 = next(&root, vec![]);
-    let mut state = super::authority_set(&[fork(&root, &keys, 0)]).unwrap();
+    let mut state = crate::finality::tests::authority_set(&[fork(&root, &keys, 0)]).unwrap();
     let justification = Encode::encode(&proof(&root, &keys, 0));
     // reason: an unjustified path awaits its proof; the path is validated when it finalizes.
     assert_eq!(state.advance(core::slice::from_ref(&h1), None).unwrap(), None);
@@ -295,7 +309,10 @@ fn finality_rejects_invalid_paths_and_transitions() {
         Err(StoreError::InvalidHeaderPath)
     ));
     let mut malformed = h1.clone();
-    malformed.digest.logs.push(DigestItem::Consensus(GRANDPA_ENGINE_ID, vec![255]));
+    malformed
+        .digest
+        .logs
+        .push(DigestItem::Consensus(sp_consensus_grandpa::GRANDPA_ENGINE_ID, vec![255]));
     assert!(matches!(
         state.advance(&[malformed], Some(&justification)),
         Err(StoreError::CallClient(_))
@@ -460,9 +477,12 @@ fn hard_fork_last_finalized_refused() {
     for height in [0, 9, 10, 11, u32::MAX] {
         let mut claimed = fork(&header, &keys, 0);
         claimed.last_finalized = Some(height);
-        assert!(matches!(super::authority_set(&[claimed]), Err(StoreError::UnsupportedHardFork)));
+        assert!(matches!(
+            crate::finality::tests::authority_set(&[claimed]),
+            Err(StoreError::UnsupportedHardFork)
+        ));
     }
-    let _ = super::authority_set(&[fork(&header, &keys, 0)]).unwrap();
+    let _ = crate::finality::tests::authority_set(&[fork(&header, &keys, 0)]).unwrap();
 }
 
 /// The store's verification of a justification's bytes gives the SDK's decision and error for
@@ -666,7 +686,7 @@ fn finalizes_as_the_sdk_verifies() {
         )
         .map(drop)
         .map_err(|error| format!("{error:?}"));
-        let state = super::authority_set(&[AuthoritySetHardFork {
+        let state = crate::finality::tests::authority_set(&[AuthoritySetHardFork {
             set_id,
             block: (root.hash(), root.number),
             authorities: authorities.clone(),

@@ -1,9 +1,5 @@
-use crate::rpc::eth::EthError;
-use crate::rpc::eth::block::{raw_header, raw_receipts, transaction_count};
-use crate::rpc::eth::simulation::Simulation;
-use crate::rpc::eth::transaction::by_number;
-use crate::rpc::eth::wire::{BlockNumberOrHash, Index};
-use crate::rpc::{Captured, RpcError, RuntimeCalls, memo, parameters};
+use std::sync::Arc;
+
 use jsonrpsee::core::RegisterMethodError;
 use jsonrpsee::types::{ErrorObjectOwned, Params};
 use jsonrpsee::{Extensions, RpcModule};
@@ -15,7 +11,11 @@ use shukuzo_store::ethereum::{Scope, Target};
 use sp_blockchain::HeaderBackend as _;
 use sp_core::{Bytes, H160, H256, U256};
 use sp_runtime::generic::BlockId;
-use std::sync::Arc;
+
+use crate::rpc::eth::simulation::Simulation;
+use crate::rpc::eth::wire::{BlockNumberOrHash, Index};
+use crate::rpc::eth::{self, EthError, block, transaction};
+use crate::rpc::{self, Captured, RpcError, RuntimeCalls, memo};
 
 #[derive(Deserialize)]
 struct TransactionByNumberParams {
@@ -65,12 +65,12 @@ struct StorageAtParams {
 pub(crate) fn module(context: Arc<Simulation>) -> Result<RpcModule<()>, RegisterMethodError> {
     let mut module = RpcModule::new(context.calls.clone());
     register_blocks(&mut module)?;
-    super::block::methods::register(&mut module)?;
-    super::fee::history::register(&mut module)?;
+    block::methods::register(&mut module)?;
+    eth::fee::history::register(&mut module)?;
     register_chain(&mut module)?;
     let mut selected = RpcModule::from_arc(context);
     register_accounts(&mut selected)?;
-    super::block::methods::by_number(&mut selected)?;
+    block::methods::by_number(&mut selected)?;
     module.merge(selected.remove_context())?;
     Ok(module.remove_context())
 }
@@ -80,56 +80,57 @@ pub(crate) fn stored(
     simulation: Arc<Simulation>,
     clock: fn() -> std::time::Instant,
 ) -> Result<RpcModule<()>, RegisterMethodError> {
-    let logs = crate::rpc::eth::logs::module(simulation.calls.clone(), clock)?;
+    let logs = eth::logs::module(simulation.calls.clone(), clock)?;
     let mut module = RpcModule::from_arc(simulation);
     let _ = module.register_blocking_method(
         "eth_getBlockTransactionCountByHash",
         |params, context, _| {
-            let named =
-                parameters(&params, |seq| Ok(HashParams { hash: seq.next().map_err(Box::new)? }))?;
+            let named = rpc::parameters(&params, |seq| {
+                Ok(HashParams { hash: seq.next().map_err(Box::new)? })
+            })?;
             let calls = &context.calls;
-            let Some(native) = super::block::by_hash(calls, &named.hash)? else { return Ok(None) };
-            super::block::count_at(calls, &native, super::block::digest_at(calls, &native)?)
+            let Some(native) = block::by_hash(calls, &named.hash)? else { return Ok(None) };
+            block::count_at(calls, &native, block::digest_at(calls, &native)?)
         },
     )?;
     let _ = module.register_blocking_method(
         "eth_getBlockTransactionCountByNumber",
         |params, context, _| {
-            let named = parameters(&params, |sequence| {
+            let named = rpc::parameters(&params, |sequence| {
                 Ok(NumberOrHashParams { number_or_hash: sequence.next().map_err(Box::new)? })
             })?;
             if matches!(named.number_or_hash, BlockNumberOrHash::Pending) {
                 return Ok(Some(U256::from(context.pool.status().ready)));
             }
-            transaction_count(&context.calls, &named.number_or_hash)
+            block::transaction_count(&context.calls, &named.number_or_hash)
         },
     )?;
     let _ = module.register_blocking_method("debug_getRawHeader", |params, context, _| {
-        let named = parameters(&params, |sequence| {
+        let named = rpc::parameters(&params, |sequence| {
             Ok(NumberParams { number: sequence.next().map_err(Box::new)? })
         })?;
-        raw_header(&context.calls, &named.number)
+        block::raw_header(&context.calls, &named.number)
     })?;
     let _ = module.register_blocking_method("debug_getRawBlock", |params, context, _| {
-        let named = parameters(&params, |sequence| {
+        let named = rpc::parameters(&params, |sequence| {
             Ok(NumberParams { number: sequence.next().map_err(Box::new)? })
         })?;
-        crate::rpc::eth::block::raw(&context.calls, &named.number)
+        block::raw(&context.calls, &named.number)
     })?;
     let _ = module.register_blocking_method("debug_getRawReceipts", |params, context, _| {
-        let named = parameters(&params, |sequence| {
+        let named = rpc::parameters(&params, |sequence| {
             Ok(NumberParams { number: sequence.next().map_err(Box::new)? })
         })?;
-        raw_receipts(&context.calls, &named.number)
+        block::raw_receipts(&context.calls, &named.number)
     })?;
     let _ = module.register_blocking_method("debug_getRawTransaction", |params, context, _| {
         let named =
-            parameters(&params, |seq| Ok(HashParams { hash: seq.next().map_err(Box::new)? }))?;
-        crate::rpc::eth::transaction::raw(&context.calls, &named.hash)
+            rpc::parameters(&params, |seq| Ok(HashParams { hash: seq.next().map_err(Box::new)? }))?;
+        transaction::raw(&context.calls, &named.hash)
     })?;
     let _ = module.register_blocking_method("eth_coinbase", |_, context, _| {
         let calls = &context.calls;
-        let header = super::stored::header(calls, &calls.client.info().best_hash)?;
+        let header = eth::stored::header(calls, &calls.client.info().best_hash)?;
         let message = "fetching author through override failed";
         let Some(header) = header else { return Err(RpcError::from(EthError::Internal(message))) };
         Ok::<H160, RpcError>(header.beneficiary)
@@ -143,18 +144,18 @@ fn register_blocks(module: &mut RpcModule<RuntimeCalls>) -> Result<(), RegisterM
     let _ = module.register_async_method(
         "eth_getTransactionByBlockHashAndIndex",
         async |params, calls, ext| {
-            let named = parameters(&params, |seq| {
+            let named = rpc::parameters(&params, |seq| {
                 Ok(TransactionByHashParams {
                     hash: seq.next().map_err(Box::new)?,
                     index: seq.next().map_err(Box::new)?,
                 })
             })?;
-            let Some(native) = super::block::by_hash(&calls, &named.hash)? else { return Ok(None) };
-            super::transaction::at(
+            let Some(native) = block::by_hash(&calls, &named.hash)? else { return Ok(None) };
+            transaction::at(
                 &calls,
                 &ext,
                 &native,
-                super::block::digest_at(&calls, &native)?,
+                block::digest_at(&calls, &native)?,
                 named.index.get(),
                 None,
             )
@@ -164,7 +165,7 @@ fn register_blocks(module: &mut RpcModule<RuntimeCalls>) -> Result<(), RegisterM
     let _ = module.register_async_method(
         "eth_getTransactionByBlockNumberAndIndex",
         async |params, calls, ext| {
-            let named = parameters(&params, |sequence| {
+            let named = rpc::parameters(&params, |sequence| {
                 Ok(TransactionByNumberParams {
                     number_or_hash: sequence.next().map_err(Box::new)?,
                     index: sequence.next().map_err(Box::new)?,
@@ -173,11 +174,13 @@ fn register_blocks(module: &mut RpcModule<RuntimeCalls>) -> Result<(), RegisterM
             if matches!(named.number_or_hash, BlockNumberOrHash::Pending) {
                 return Ok(None);
             }
-            by_number(&calls, &ext, &named.number_or_hash, named.index).await
+            transaction::by_number(&calls, &ext, &named.number_or_hash, named.index).await
         },
     )?;
     Ok(())
 }
+
+const CHAIN_ID_FAILED: &str = "fetch runtime chain id failed";
 
 /// The reads of the chain's runtime configuration.
 fn register_chain(module: &mut RpcModule<RuntimeCalls>) -> Result<(), RegisterMethodError> {
@@ -188,18 +191,23 @@ fn register_chain(module: &mut RpcModule<RuntimeCalls>) -> Result<(), RegisterMe
             "EthereumRuntimeRPCApi_chain_id",
             Vec::new(),
             None,
-            "fetch runtime chain id failed",
+            CHAIN_ID_FAILED,
         )
         .await?;
         Ok::<String, RpcError>(format!("0x{id:x}"))
     })?;
     let _ = module.register_async_method("net_version", async |_, calls, ext| {
-        const FAILURE: &str = "fetch runtime chain id failed";
-        let id: u64 =
-            query(&calls, &ext, "EthereumRuntimeRPCApi_chain_id", Vec::new(), None, FAILURE)
-                .await
-                // reason: the stock method uses one internal-error message for runtime failure.
-                .map_err(|fault| network_version_error(fault, FAILURE))?;
+        let id: u64 = query(
+            &calls,
+            &ext,
+            "EthereumRuntimeRPCApi_chain_id",
+            Vec::new(),
+            None,
+            CHAIN_ID_FAILED,
+        )
+        .await
+        // reason: the stock method uses one internal-error message for runtime failure.
+        .map_err(|fault| network_version_error(fault, CHAIN_ID_FAILED))?;
         Ok::<String, RpcError>(format!("{id}"))
     })?;
     let _ = module.register_async_method("eth_gasPrice", async |_, calls, ext| {
@@ -209,7 +217,7 @@ fn register_chain(module: &mut RpcModule<RuntimeCalls>) -> Result<(), RegisterMe
             "EthereumRuntimeRPCApi_gas_price",
             Vec::new(),
             None,
-            "fetch runtime chain id failed",
+            CHAIN_ID_FAILED,
         )
         .await
     })?;
@@ -262,7 +270,7 @@ fn register_accounts(module: &mut RpcModule<Simulation>) -> Result<(), RegisterM
         .map(Bytes)
     })?;
     let _ = module.register_async_method("eth_getStorageAt", async |params, context, ext| {
-        let named = parameters(&params, |sequence| {
+        let named = rpc::parameters(&params, |sequence| {
             Ok(StorageAtParams {
                 address: sequence.next().map_err(Box::new)?,
                 index: sequence.next().map_err(Box::new)?,
@@ -325,7 +333,7 @@ async fn account_query<R: DecodeAll + Send + 'static>(
 
 /// The parameters of the account reads: an address and an optional block.
 fn account(params: &Params<'_>) -> Result<AccountParams, Box<ErrorObjectOwned>> {
-    parameters(params, |sequence| {
+    rpc::parameters(params, |sequence| {
         Ok(AccountParams {
             address: sequence.next().map_err(Box::new)?,
             number_or_hash: sequence.optional_next().map_err(Box::new)?,
@@ -351,7 +359,7 @@ pub(crate) fn block(
         }
         Some(BlockNumberOrHash::Hash { hash, canonical }) => {
             let scope = if *canonical { Scope::Canonical } else { Scope::Retained };
-            crate::rpc::eth::block::occurrence(calls, Target::Block, hash, scope)?
+            block::occurrence(calls, Target::Block, hash, scope)?
                 .map(|(native, _)| BlockId::Hash(native))
                 .ok_or(EthError::MissingHeader)
         }

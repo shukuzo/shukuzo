@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use parity_scale_codec::Encode as _;
 use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
-use sp_core::H256;
 
 use crate::StoreError;
 use crate::execution::requests::{self, RequestKey, Requests};
@@ -13,6 +12,11 @@ type Key = Stored<(&'static [u8], &'static [u8], &'static [u8])>;
 type Count = Stored<(u32, u8)>;
 
 type OwnedKey = (Vec<u8>, Vec<u8>, Vec<u8>);
+
+type RawKey = (&'static [u8], &'static [u8], &'static [u8]);
+
+const COUNTS: redb::TableDefinition<'_, RawKey, (u32, u8)> =
+    redb::TableDefinition::new("state_requests");
 
 /// A cancelled send stays spent after the database closes, while a different cursor proceeds.
 #[test]
@@ -36,10 +40,6 @@ fn restart_never_reserves_a_third_identical_state_request() {
 
 #[test]
 fn existing_state_request_counts_are_preserved() {
-    type Key<'a> = (&'a [u8], &'a [u8], &'a [u8]);
-    const COUNTS: redb::TableDefinition<'_, Key<'static>, (u32, u8)> =
-        redb::TableDefinition::new("state_requests");
-
     let (_directory, store) = crate::store::tests::history::starting();
     let directory = store.core().directory.join("executions");
     std::fs::create_dir_all(&directory).unwrap();
@@ -53,7 +53,7 @@ fn existing_state_request_counts_are_preserved() {
     let _ = write.open_table(version).unwrap().insert((), 1).unwrap();
     {
         let mut rows = write.open_table(COUNTS).unwrap();
-        for (cursor, count) in [(&once, 1u8), (&twice, 2u8)] {
+        for (cursor, count) in [(&once, 1_u8), (&twice, 2_u8)] {
             let cursor = cursor.encode();
             let _ = rows.insert((block.as_slice(), peer, cursor.as_slice()), (0, count)).unwrap();
         }
@@ -75,15 +75,11 @@ fn existing_state_request_counts_are_preserved() {
 
 #[test]
 fn state_progress_keeps_block_and_warp_request_counts() {
-    type Key<'a> = (&'a [u8], &'a [u8], &'a [u8]);
-    const COUNTS: redb::TableDefinition<'_, Key<'static>, (u32, u8)> =
-        redb::TableDefinition::new("state_requests");
-
     let (_directory, store) = crate::store::tests::history::starting();
     let requests = Requests::open(Arc::clone(&store), 1 << 20).unwrap();
     let block = store.chain().genesis_hash();
     assert!(requests.reserve(b"peer", 0, block.as_bytes(), &[]).unwrap());
-    let begin = H256::repeat_byte(7);
+    let begin = sp_core::H256::repeat_byte(7);
     for _ in 0..2 {
         assert!(requests.reserve_block(b"peer", 10, b"block request").unwrap());
         assert!(requests.reserve_warp(b"peer", 10, &begin).unwrap());
@@ -96,7 +92,7 @@ fn state_progress_keeps_block_and_warp_request_counts() {
     let read = requests.db.begin_read().unwrap();
     let rows = read.open_table(COUNTS).unwrap();
     assert_eq!(rows.len().unwrap(), 2);
-    for (protocol, request) in [(0u8, &b"block request"[..]), (1u8, begin.as_bytes())] {
+    for (protocol, request) in [(0_u8, &b"block request"[..]), (1_u8, begin.as_bytes())] {
         assert_eq!(
             rows.get((&[protocol][..], &b"peer"[..], request)).unwrap().unwrap().value(),
             (10, 2)
@@ -124,7 +120,7 @@ const CAPACITY: u64 = 8;
 #[test]
 fn stalled_progress_bounds_new_request_identities() {
     let (_directory, store) = crate::store::tests::history::starting();
-    let protocol = H256::repeat_byte(9);
+    let protocol = sp_core::H256::repeat_byte(9);
     let requests = Requests::open(Arc::clone(&store), 1 << 20).unwrap();
     let reserve = |requests: &Requests, identity: u64, at| {
         let encoded = identity.to_be_bytes();
@@ -153,7 +149,7 @@ fn a_durably_completed_state_retires_every_cursor_and_peer() {
     let (_directory, store) = crate::store::tests::history::starting();
     let block = store.chain().genesis_hash();
     let requests = Requests::open(Arc::clone(&store), 1 << 20).unwrap();
-    for key in 0u32..128 {
+    for key in 0_u32..128 {
         let cursor = [key.to_be_bytes().to_vec()];
         for peer in [b"first".as_slice(), b"second".as_slice()] {
             assert!(requests.reserve(peer, 0, block.as_bytes(), &cursor).unwrap());
@@ -171,7 +167,7 @@ fn a_durably_completed_state_retires_every_cursor_and_peer() {
 #[test]
 fn block_and_warp_reservations_survive_lost_responses_and_restart() {
     let (_directory, store) = crate::store::tests::history::starting();
-    let begin = H256::repeat_byte(7);
+    let begin = sp_core::H256::repeat_byte(7);
     for _ in 0..2 {
         let requests = Requests::open(Arc::clone(&store), 1 << 20).unwrap();
         assert!(requests.reserve_block(b"peer", 10, b"request").unwrap());
@@ -184,21 +180,21 @@ fn block_and_warp_reservations_survive_lost_responses_and_restart() {
     assert!(requests.reserve_block(b"another", 10, b"request").unwrap());
     assert!(requests.reserve_warp(b"another", 10, &begin).unwrap());
     assert!(requests.reserve_block(b"peer", 10, b"next").unwrap());
-    assert!(requests.reserve_warp(b"peer", 10, &H256::repeat_byte(8)).unwrap());
+    assert!(requests.reserve_warp(b"peer", 10, &sp_core::H256::repeat_byte(8)).unwrap());
 }
 
 #[test]
 fn block_retirement_is_one_commit_and_preserves_failed_checks() {
     let (_directory, store) = crate::store::tests::history::starting();
     let requests = Requests::open(Arc::clone(&store), 1 << 20).unwrap();
-    let begin = H256::repeat_byte(7);
+    let begin = sp_core::H256::repeat_byte(7);
     for peer in [b"first".as_slice(), b"second".as_slice()] {
         assert!(requests.reserve(peer, 0, begin.as_bytes(), &[]).unwrap());
         assert!(requests.reserve_warp(peer, 0, &begin).unwrap());
     }
     let io = store.core().writes.database("state_requests");
-    for batch in 0u32..3 {
-        for number in 0u32..128 {
+    for batch in 0_u32..3 {
+        for number in 0_u32..128 {
             let key = (batch, number).encode();
             for peer in [b"first".as_slice(), b"second".as_slice()] {
                 assert!(requests.reserve_block(peer, number, &key).unwrap());
@@ -245,7 +241,7 @@ fn block_retirement_is_one_commit_and_preserves_failed_checks() {
 fn retirement_removes_only_the_unreachable_request_for_every_peer() {
     let (_directory, store) = crate::store::tests::history::starting();
     let requests = Requests::open(Arc::clone(&store), 1 << 20).unwrap();
-    let begin = H256::repeat_byte(7);
+    let begin = sp_core::H256::repeat_byte(7);
     for peer in [b"first".as_slice(), b"second".as_slice()] {
         for _ in 0..2 {
             assert!(requests.reserve_block(peer, 10, b"first").unwrap());
@@ -285,7 +281,7 @@ fn all_cursors_survive_restart_until_state_import() {
     let (_directory, store) = crate::store::tests::history::starting();
     let block = store.chain().genesis_hash();
     let requests = Requests::open(Arc::clone(&store), 1 << 20).unwrap();
-    let cursors = (0u32..128).map(|key| vec![key.to_be_bytes().to_vec()]).collect::<Vec<_>>();
+    let cursors = (0_u32..128).map(|key| vec![key.to_be_bytes().to_vec()]).collect::<Vec<_>>();
     for cursor in &cursors {
         assert!(requests.reserve(b"peer", 0, block.as_bytes(), cursor).unwrap());
         assert!(requests.reserve(b"peer", 0, block.as_bytes(), cursor).unwrap());
@@ -315,7 +311,7 @@ fn persisted_request_counts_above_the_sdk_limit_are_refused_without_writes() {
     let store =
         crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
     let peer = b"peer";
-    let block = H256::repeat_byte(7);
+    let block = sp_core::H256::repeat_byte(7);
     let cursor = vec![b"cursor".to_vec()];
     let encoded = cursor.encode();
     let key = RequestKey { protocol: block.as_bytes(), peer: peer.as_slice(), request: &encoded };
@@ -436,8 +432,8 @@ fn recovery_required_future_request_ledger_preserves_reserved_sends_and_database
 fn request_ledger_preserves_version_one_keys_and_reservations() {
     let (_directory, store) = crate::store::tests::history::starting();
     let ledger = Requests::open(store, 1 << 20).unwrap();
-    let block = H256::repeat_byte(9);
-    let begin = H256::repeat_byte(7);
+    let block = sp_core::H256::repeat_byte(9);
+    let begin = sp_core::H256::repeat_byte(7);
     assert!(ledger.reserve(b"p", 7, block.as_bytes(), &[vec![b'c']]).unwrap());
     assert!(ledger.reserve_block(b"p", 8, b"q").unwrap());
     assert!(ledger.reserve_warp(b"p", 9, &begin).unwrap());

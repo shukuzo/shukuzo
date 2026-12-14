@@ -81,8 +81,9 @@ const FORK_GAP: u8 = 4;
 const UNDIGESTED: (u8, [u8; PREFIX]) = (6, [0; PREFIX]);
 const MAX_RUN_END: &[u8] = &[u8::MAX; size_of::<u32>()];
 type Rows<'txn> = Table<'txn, ((u8, [u8; PREFIX]), (u32, &'static [u8])), ()>;
-type OccurrenceTable = TableDefinition<'static, ((u8, [u8; PREFIX]), (u32, &'static [u8])), ()>;
-pub(crate) const OCCURRENCES: OccurrenceTable = TableDefinition::new("ethereum/3");
+pub(crate) type OccurrenceTable =
+    TableDefinition<'static, ((u8, [u8; PREFIX]), (u32, &'static [u8])), ()>;
+pub(crate) const OCCURRENCES: OccurrenceTable = TableDefinition::new("ethereum");
 
 impl Target {
     fn tag(self) -> u8 {
@@ -651,7 +652,7 @@ mod tests {
         let before = names.map(|name| std::fs::read(path.join(name)).unwrap());
         let result = Store::admit_directory(path, 64 << 20).map(drop);
         assert!(
-            matches!(result, Err(crate::StoreError::MissingEntry { name }) if name == "ethereum/3")
+            matches!(result, Err(crate::StoreError::MissingEntry { name }) if name == "ethereum")
         );
         assert_eq!(std::fs::read(sentinel).unwrap(), b"keep");
         assert_eq!(names.map(|name| std::fs::read(path.join(name)).unwrap()), before);

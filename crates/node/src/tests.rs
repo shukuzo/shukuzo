@@ -1,13 +1,16 @@
 //! Fixtures for the node's unit tests.
 
-use shukuzo_store::chain::Request;
+use std::os::unix::fs::PermissionsExt as _;
 use std::sync::Arc;
+
+use shukuzo_store::chain::Request;
+use shukuzo_test_support::{history, spec};
 
 pub(crate) fn chain(
     hard_forks: &[sc_consensus_grandpa::AuthoritySetHardFork<shukuzo_core::block::Block>],
 ) -> Request {
     Request::new(
-        &shukuzo_test_support::spec::small(hard_forks),
+        &spec::small(hard_forks),
         &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(32),
         None,
@@ -39,9 +42,9 @@ pub(crate) fn configured(
 
 /// Runs `fault` once, in place of the next synchronization under `root` while the returned
 /// registration lives: in a store's closing pass, the first file the pass writes.
-pub(crate) fn at_next_sync(
+pub(crate) fn at_next_sync<F: FnOnce() + Send + 'static>(
     root: &std::path::Path,
-    fault: impl FnOnce() + Send + 'static,
+    fault: F,
 ) -> shukuzo_store::sync::testing::Observing {
     let fault = parking_lot::Mutex::new(Some(fault));
     let observer: shukuzo_store::sync::testing::Observer = Arc::new(move |_, _, _| {
@@ -59,7 +62,6 @@ pub(crate) fn closing_store() -> (
     Arc<shukuzo_store::Store>,
     shukuzo_store::finality::Finalized,
 ) {
-    use shukuzo_test_support::{history, spec};
     let initial = chain(&[spec::small_genesis()]);
     let next = history::child(initial.genesis(), initial.genesis().state_root);
     let (chain, storage) = Request::new(
@@ -88,7 +90,6 @@ pub(crate) fn closing_store() -> (
 /// Sets the store directory's mode, so a closing that writes into it fails while the mode refuses
 /// writes.
 pub(crate) fn store_mode(directory: &std::path::Path, mode: u32) {
-    use std::os::unix::fs::PermissionsExt as _;
     std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 

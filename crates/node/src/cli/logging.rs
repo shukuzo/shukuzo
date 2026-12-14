@@ -8,6 +8,7 @@
 use core::{error, fmt};
 use std::ffi::OsStr;
 use std::io::IsTerminal as _;
+
 use tracing_log::AsLog as _;
 use tracing_subscriber::filter::ParseError;
 use tracing_subscriber::layer::SubscriberExt as _;
@@ -132,7 +133,7 @@ pub fn init(
 }
 
 /// `number` with thousands separators, its sign kept.
-pub(crate) fn grouped(number: impl fmt::Display) -> String {
+pub(crate) fn grouped<Number: fmt::Display>(number: Number) -> String {
     let text = format!("{number}");
     let (sign, digits) = match text.strip_prefix('-') {
         Some(digits) => ("-", digits),

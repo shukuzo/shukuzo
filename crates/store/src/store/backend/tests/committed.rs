@@ -6,22 +6,23 @@
 //! alone; reads, proofs, kept bodies and a reopen's inputs and pruning count from the finalized
 //! head; a revert stops at the committed head.
 
-use crate::finality::record::{DelayKind, Node, PendingChange, Record};
-use crate::store::backend::tests::{self, Signed};
-use crate::{BelowCommitted, End, ImportHold, Store, StoreError, unfinalized};
 use core::num::NonZeroU32;
 use core::ops::ControlFlow;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
 use parity_scale_codec::Encode as _;
 use sc_client_api::backend::{AuxStore as _, BlockImportOperation as _, NewBlockState};
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::Entry;
-use sp_consensus_grandpa::{AuthorityList, GRANDPA_ENGINE_ID};
+use sp_consensus_grandpa::AuthorityList;
 use sp_core::H256;
 use sp_runtime::DigestItem;
 use sp_runtime::generic::BlockId;
-use sp_storage::well_known_keys::CODE;
-use std::collections::BTreeSet;
-use std::sync::Arc;
+
+use crate::finality::record::{DelayKind, Node, PendingChange, Record};
+use crate::store::backend::tests::{self, Signed};
+use crate::{BelowCommitted, End, ImportHold, Store, StoreError, unfinalized};
 
 /// `store`, opened over `chain`, and its headers from its first: one block past the held bound
 /// imported over it, none finalized, the first imported carrying `digest`.
@@ -222,7 +223,7 @@ fn an_undeclared_forced_change_ends_the_store_at_finality() {
             delay: 0,
         },
     );
-    let signal = DigestItem::Consensus(GRANDPA_ENGINE_ID, forced.encode());
+    let signal = DigestItem::Consensus(sp_consensus_grandpa::GRANDPA_ENGINE_ID, forced.encode());
     let (store, headers) = past_the_bound(&chain, chain.open(directory.path(), None), &[signal]);
     let heads = (store.head(), store.finalized_head());
     let error = tests::finalize(
@@ -373,7 +374,8 @@ fn a_committed_hard_fork_signal_parents_the_changes_above_it() {
     let scheduled = sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(
         sp_consensus_grandpa::ScheduledChange { next_authorities: authorities.clone(), delay: 16 },
     );
-    let digest = [DigestItem::Consensus(GRANDPA_ENGINE_ID, scheduled.encode())];
+    let digest =
+        [DigestItem::Consensus(sp_consensus_grandpa::GRANDPA_ENGINE_ID, scheduled.encode())];
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, headers) = forked_past_the_bound(&chain, directory.path(), 1, &digest);
     let key = crate::finality::record::GRANDPA_AUTHORITY_SET;
@@ -430,7 +432,12 @@ fn held_branches_past_the_bound_in_count_commit_nothing() {
     for header in route {
         operation.mark_finalized(header.hash(), None).unwrap();
     }
-    operation.mark_finalized(tip.hash(), Some((GRANDPA_ENGINE_ID, chain.justify(tip)))).unwrap();
+    operation
+        .mark_finalized(
+            tip.hash(),
+            Some((sp_consensus_grandpa::GRANDPA_ENGINE_ID, chain.justify(tip))),
+        )
+        .unwrap();
     operation.mark_head(tip.hash()).unwrap();
     sc_client_api::backend::Backend::commit_operation(&*store, operation).unwrap();
     assert_eq!((store.head(), store.finalized_head()), (Some(at(tip)), Some(at(tip))));
@@ -484,8 +491,9 @@ fn a_file_the_bound_commit_closes_serves_reads_through_the_finalized_head() {
     let (finalized, committed) = (headers[1].number, headers[2].number);
     assert_eq!(committed, chain.blocks_per_file - 1);
     assert_eq!(store.head(), Some(at(&headers[2])));
-    let entries = BTreeSet::from([Entry::Main(Entry::of(CODE).into_owned())]);
-    let keys = BTreeSet::from([Vec::from(CODE)]);
+    let entries =
+        BTreeSet::from([Entry::Main(Entry::of(sp_storage::well_known_keys::CODE).into_owned())]);
+    let keys = BTreeSet::from([Vec::from(sp_storage::well_known_keys::CODE)]);
     let view = store.read_view();
     let head = view.finalized(None).unwrap().unwrap();
     assert_eq!(head.header(), &headers[1]);

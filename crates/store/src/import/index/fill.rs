@@ -17,10 +17,10 @@ use shukuzo_core::merkle::Entry;
 
 use crate::file::{self, Kind};
 use crate::import::index::identity::Occurrence;
-use crate::import::index::{RunBuilder, Runs, Sources, Wanted};
+use crate::import::index::{IndexRun, RunBuilder, Runs, Wanted};
 use crate::store::{Committed, ReadView};
-use crate::{Store, StoreError, close, schema};
-use close::changes::Indices;
+use crate::{Store, StoreError, close};
+use close::changes::{BodyRun, Indices};
 
 /// One index file closing wants.
 struct Missing<'index> {
@@ -46,7 +46,7 @@ struct Closed {
     blocks: RangeInclusive<u32>,
     history: u32,
     indices: Indices,
-    bodies: Vec<(RangeInclusive<u32>, Option<schema::FileSchema>)>,
+    bodies: Vec<BodyRun>,
     _charge: Charge,
 }
 
@@ -95,12 +95,9 @@ impl Closed {
         selected: Option<&BTreeSet<Entry>>,
         budget: Option<&Arc<Budget>>,
     ) -> Result<Self, StoreError> {
-        let entries = BTreeSet::from([Entry::Extrinsics]);
-        let selection = close::changes::Typing { entries: &entries, indices: selected };
         let span = typing(history, &blocks);
-        let (mut schemas, indices, charge) =
-            close::changes::schemas(store, published, selection, span, budget)?;
-        let bodies = schemas.remove(&Entry::Extrinsics).unwrap_or(Vec::new());
+        let (bodies, indices, charge) =
+            close::changes::schemas(store, published, selected, span, budget)?;
         Ok(Self { blocks, history, indices, bodies, _charge: charge })
     }
 
@@ -370,7 +367,7 @@ fn from_state(
     store: &Store,
     builder: RunBuilder,
     index: &Entry,
-    declarations: &[(RangeInclusive<u32>, Option<Sources>)],
+    declarations: &[(RangeInclusive<u32>, Option<IndexRun>)],
     lookup: Option<&(&Arc<Budget>, &dyn Fn() -> bool)>,
 ) -> Result<Runs, StoreError> {
     let (budget, active) = lookup.copied().unzip();
@@ -457,7 +454,7 @@ fn derived(
             range: unit,
             starts: &starts,
             indices: &indices,
-            full: &|index: &Entry, declarations: &[(RangeInclusive<u32>, Option<Sources>)], end| {
+            full: &|index: &Entry, declarations: &[(RangeInclusive<u32>, Option<IndexRun>)], end| {
                 let builder = RunBuilder::new(store, end, None, Arc::clone(&lease))?;
                 from_state(store, builder, index, declarations, None)
             },

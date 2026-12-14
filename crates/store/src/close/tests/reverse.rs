@@ -2,18 +2,19 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use redb::ReadableTable as _;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 
 use crate::Store;
-use crate::close::tests::{open, seed};
 use crate::file::{Kind, Storage};
 use crate::import::{Direction, History};
 
 fn setup(complete: u32) -> (shukuzo_test_utils::directory::Scratch, Arc<Store>) {
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
-    seed(&store);
+    let store =
+        crate::close::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    crate::close::tests::seed(&store);
     let write = store.core().db.begin_write().unwrap();
     {
         let mut metadata = write.open_table(crate::store::METADATA).unwrap();
@@ -40,6 +41,7 @@ fn capture(store: &Arc<Store>, entry: &Entry) -> History {
 
 fn collect(rows: &mut crate::import::cursor::Rows) -> Vec<crate::file::Row> {
     let mut found = Vec::new();
+    // Bound: each read consumes one page of the captured range until it ends.
     while let Some(page) = rows.read_with(&mut Charge::default(), &|_| Ok(()), None).unwrap() {
         found.extend(page);
     }
@@ -93,7 +95,6 @@ fn logical_cursor_resolves_open_and_bodies_after_closing() {
 
 #[test]
 fn body_cursor_refuses_a_body_row_short_of_its_count() {
-    use redb::ReadableTable as _;
     let (_directory, store) = setup(29);
     let history = capture(&store, &Entry::Extrinsics);
     let write = store.core().db.begin_write().unwrap();

@@ -1,18 +1,11 @@
-use crate::rpc::answer::Response;
-use crate::rpc::eth::block::{self, VERSION_FAILED};
-use crate::rpc::eth::logs::{self, Filter};
-use crate::rpc::eth::read::capture;
-use crate::rpc::eth::receipt::LogInclusion;
-use crate::rpc::eth::wire::{BlockNumberOrHash, Index};
-use crate::rpc::eth::{EthError, submit};
-use crate::rpc::{RpcError, RuntimeCalls, parameters};
-use crate::service::{TransactionPool, Valid};
+use std::sync::Arc;
+use std::time::Instant;
+
 use jsonrpsee::core::RegisterMethodError;
 use jsonrpsee::core::server::ConnectionId;
 use jsonrpsee::types::{ErrorObjectOwned, Params};
 use jsonrpsee::{Extensions, RpcModule};
 pub(crate) use registry::Owner;
-use registry::{Lease, Registry};
 use route::Head;
 use sc_transaction_pool_api::InPoolTransaction as _;
 use serde::Deserialize;
@@ -21,9 +14,15 @@ use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_store::ethereum::{Scope, Target};
 use sp_blockchain::HeaderBackend as _;
 use sp_core::{H256, U256};
-use std::sync::Arc;
-use std::time::Instant;
 use tokio::sync::broadcast;
+
+use crate::rpc::answer::Response;
+use crate::rpc::eth::logs::{self, Filter};
+use crate::rpc::eth::receipt::LogInclusion;
+use crate::rpc::eth::wire::{BlockNumberOrHash, Index};
+use crate::rpc::eth::{EthError, block, submit};
+use crate::rpc::{RpcError, RuntimeCalls};
+use crate::service::{TransactionPool, Valid};
 
 mod registry;
 pub(crate) mod route;
@@ -53,14 +52,16 @@ struct Predicate {
 }
 
 fn id(params: &Params<'_>) -> Result<usize, RpcError> {
-    let selected = parameters(params, |seq| Ok(Selected { index: seq.next().map_err(Box::new)? }))?;
+    let selected = crate::rpc::parameters(params, |seq| {
+        Ok(Selected { index: seq.next().map_err(Box::new)? })
+    })?;
     Ok(selected.index.get())
 }
 
 struct Filters {
     calls: RuntimeCalls,
     pool: Arc<TransactionPool>,
-    leases: Arc<Registry>,
+    leases: Arc<registry::Registry>,
     local: Owner,
     clock: fn() -> Instant,
 }
@@ -76,14 +77,15 @@ pub(crate) fn module(
     let mut module = RpcModule::new(Filters {
         calls,
         pool,
-        leases: Arc::new(Registry::new(spawner, seed)),
+        leases: Arc::new(registry::Registry::new(spawner, seed)),
         local,
         clock,
     });
     let _ = module.register_method("eth_newFilter", |params, filters, ext| {
         filters.create(ext, params.as_str().unwrap_or(""), |_| {
-            let named =
-                parameters(&params, |seq| Ok(Predicate { filter: seq.next().map_err(Box::new)? }))?;
+            let named = crate::rpc::parameters(&params, |seq| {
+                Ok(Predicate { filter: seq.next().map_err(Box::new)? })
+            })?;
             let filter = named.filter;
             filter.validate_selectors()?;
             Ok((Some(filter), filters.chain()))
@@ -156,14 +158,14 @@ impl Filters {
         }
     }
 
-    fn create(
+    fn create<F: FnOnce(&Arc<Budget>) -> Result<(Option<Filter>, Progress), RpcError>>(
         &self,
         ext: &Extensions,
         input: &str,
-        make: impl FnOnce(&Arc<Budget>) -> Result<(Option<Filter>, Progress), RpcError>,
+        make: F,
     ) -> Result<U256, RpcError> {
         let owner = ext.get::<Owner>().unwrap_or(&self.local);
-        let base = size_of::<Lease>() + 16 * size_of::<usize>();
+        let base = size_of::<registry::Lease>() + 16 * size_of::<usize>();
         let decode = Filter::decode_limit(input);
         let mut charge = owner.budget.charge(base.checked_add(decode).ok_or(RpcError::Busy)?)?;
         let (filter, progress) = make(&owner.budget)?;
@@ -224,7 +226,7 @@ fn push_hash(hashes: &mut Vec<H256>, hash: &H256, maximum: usize) -> Result<(), 
     Ok(())
 }
 
-fn encode(ext: &Extensions, result: &impl serde::Serialize) -> Result<Box<RawValue>, RpcError> {
+fn encode<S: serde::Serialize>(ext: &Extensions, result: &S) -> Result<Box<RawValue>, RpcError> {
     let raw = serde_json::value::to_raw_value(result).map_err(RpcError::Encode)?;
     if let Some(response) = ext.get::<Response>()
         && !response.fits(raw.get().len())
@@ -277,7 +279,7 @@ async fn pending(
     // The filter maps each extrinsic alone, so one call per block keeps the arrival order.
     for group in waiting.chunk_by(|(left, _), (right, _)| left == right) {
         let Some((native, _)) = group.first() else { continue };
-        let at = capture(calls, native, VERSION_FAILED)?;
+        let at = crate::rpc::eth::read::capture(calls, native, block::VERSION_FAILED)?;
         let extrinsics: Vec<_> =
             group.iter().map(|(_, admitted)| admitted.data().as_ref()).collect();
         for transaction in submit::filtered(calls, ext, &at, &extrinsics).await? {

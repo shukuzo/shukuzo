@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-use super::Site;
+use crate::probe::Site;
 
 /// The counts and hooks of one value, shared by its clones: a value hands a clone to the threads
 /// and tasks that count into it.
@@ -59,7 +59,7 @@ impl Table {
     }
 
     /// Runs `hook` at the next reach of `site`.
-    pub(crate) fn once(&self, site: Site, hook: impl FnOnce() + Send + 'static) {
+    pub(crate) fn once<F: FnOnce() + Send + 'static>(&self, site: Site, hook: F) {
         self.0.lock().hooks.push((site, Box::new(hook)));
     }
 }

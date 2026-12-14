@@ -15,7 +15,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::JoinSet;
 
-use crate::rpc::server::prometheus::{Progress, Route, Scrape, Socket, answer};
+use crate::rpc::server::prometheus::{self, Progress, Route, Scrape, Socket};
 
 type Pause = (Arc<Notify>, Mutex<std::sync::mpsc::Receiver<()>>);
 
@@ -78,17 +78,20 @@ async fn admitted_requests_keep_input_wait_disarmed() {
     drop((socket, client));
 }
 
+struct Panics(IntCounter);
+
+impl Collector for Panics {
+    fn desc(&self) -> Vec<&Desc> {
+        self.0.desc()
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        panic!("collector");
+    }
+}
+
 #[tokio::test]
 async fn collection_panics_return_capacity() {
-    struct Panics(IntCounter);
-    impl Collector for Panics {
-        fn desc(&self) -> Vec<&Desc> {
-            self.0.desc()
-        }
-        fn collect(&self) -> Vec<MetricFamily> {
-            panic!("collector");
-        }
-    }
     let registry = Registry::new();
     registry
         .register(Box::new(Panics(IntCounter::new("collections", "Collections").unwrap())))
@@ -130,7 +133,7 @@ async fn gathering_waits_for_the_previous_scrape() {
     let service = {
         let scrape = Arc::clone(&scrape);
         hyper::service::service_fn(move |request| {
-            answer(request, Arc::clone(&scrape), outputs.clone())
+            prometheus::answer(request, Arc::clone(&scrape), outputs.clone())
         })
     };
     let _ = tasks.spawn(async move {

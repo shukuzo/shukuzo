@@ -1,4 +1,4 @@
-use crate::history::{HistoryTable, Selection, Typed};
+use crate::history::{HistoryTable, Selection};
 use crate::session::Depth;
 use crate::{error::external, table};
 use arrow::datatypes::{DataType, SchemaRef};
@@ -164,62 +164,27 @@ fn narrow(
         raw.schema.field(value).data_type(),
     )?;
     let Some(paths) = selection else { return Ok(None) };
-    let Some(first) = raw.inputs.first().and_then(|input| input.typed.as_ref()) else {
-        return Ok(None);
-    };
     let memory = Arc::new(MemoryConsumer::new("history value paths").register(&raw.pool));
     memory.try_grow(
         paths.iter().map(|path| size_of::<Vec<usize>>() + size_of_val(path.as_slice())).sum(),
     )?;
-    let paths: Arc<[Vec<usize>]> = Arc::from(paths);
-    let programs = crate::history::programs(&raw.inputs, &paths, &memory)?;
-    let selected = crate::history::compiled(&programs, &first.declared.identity)?;
-    let fields = schema(first, &selected, &paths, &memory)?;
-    if fields == raw.schema && first.aligned.is_none() {
+    let borrowed: Vec<&[usize]> = paths.iter().map(Vec::as_slice).collect();
+    let mut fields = Vec::from(&**raw.schema.fields());
+    let field = fields.get_mut(value).expect("the index names the value in these fields");
+    *field =
+        shukuzo_core::decode::select(field, &borrowed).map_err(external("history projection"))?;
+    let fields = table::views(&Arc::new(arrow::datatypes::Schema::new(fields)));
+    let Some(bytes) = schema_bytes(&fields)?.checked_mul(4) else { return Err(overflow()) };
+    memory.try_grow(bytes)?;
+    if fields == raw.schema {
         return Ok(None);
     }
     Ok(Some(HistoryTable {
         inputs: raw.inputs.clone(),
         schema: fields,
-        selection: Some(Selection { _memory: memory, programs }),
+        selection: Some(Selection { _memory: memory, paths: Arc::from(paths) }),
         pool: Arc::clone(&raw.pool),
     }))
-}
-
-fn schema(
-    typed: &Typed,
-    selected: &shukuzo_store::schema::Selected,
-    paths: &[Vec<usize>],
-    memory: &Arc<MemoryReservation>,
-) -> Result<SchemaRef> {
-    if let Some(aligned) = &typed.aligned {
-        let schema = aligned.fields();
-        let index = schema.index_of("value")?;
-        let paths: Vec<_> = paths.iter().map(Vec::as_slice).collect();
-        let mut fields = Vec::from(&**schema.fields());
-        let field = fields.get_mut(index).expect("the index names the value in these fields");
-        *field =
-            shukuzo_core::decode::select(field, &paths).map_err(external("history projection"))?;
-        let fields = Arc::new(arrow::datatypes::Schema::new(fields));
-        let Some(bytes) = schema_bytes(&fields)?.checked_mul(4) else { return Err(overflow()) };
-        memory.try_grow(bytes)?;
-        return Ok(table::views(&fields));
-    }
-    let fields = if let Some(storage) = &typed.declared.storage {
-        storage.selected_fields(typed.columns.as_deref(), Some(selected))
-    } else if let Some(table) = &typed.declared.extrinsics {
-        shukuzo_store::schema::extrinsics_selected_fields(
-            table,
-            typed.columns.as_deref(),
-            Some(selected),
-        )
-    } else {
-        return Err(DataFusionError::Internal(String::from("typed history has no decoder")));
-    };
-    let fields = fields.map_err(external("history projection"))?;
-    let Some(bytes) = schema_bytes(&fields)?.checked_mul(4) else { return Err(overflow()) };
-    memory.try_grow(bytes)?;
-    Ok(table::views(&fields))
 }
 
 fn overflow() -> DataFusionError {

@@ -1,27 +1,21 @@
-use crate::rpc::eth::tests::block::number::populated;
-use crate::rpc::eth::tests::block::raw::typed;
-use crate::rpc::eth::tests::read::{exports, import_storage};
-use crate::rpc::eth::tests::{
-    Native, OVERRIDE_REQUEST_MIB, measured_input, native, override_request_at_limit, response,
-    result,
-};
 use core::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
 use ethereum::{BlockV3, PartialHeader, TransactionAction, TransactionV3};
 use evm_core::{ExitReason, ExitSucceed};
 use jsonrpsee::RpcModule;
 use parity_scale_codec::Encode as _;
 use sc_transaction_pool_api::{ChainEvent, MaintainedTransactionPool as _, TransactionPool as _};
 use serde_json::{Value, json};
-use shukuzo_core::block::ethereum::CURRENT_BLOCK;
 use shukuzo_core::memory::Budget;
 use shukuzo_test_support::runtime;
 use sp_blockchain::HeaderBackend as _;
-use sp_core::hashing::{blake2_128, twox_128};
-use sp_core::storage::well_known_keys::CODE;
+use sp_core::storage::well_known_keys;
 use sp_core::{H160, H256, U256};
 use sp_runtime::transaction_validity::{TransactionSource, TransactionValidity, ValidTransaction};
 use sp_runtime::{DispatchError, ExtrinsicInclusionMode};
-use std::sync::Arc;
+
+use crate::rpc::eth::tests::{self, Native, read};
 
 struct MeasuredInput {
     budget: Arc<Budget>,
@@ -29,13 +23,13 @@ struct MeasuredInput {
 }
 
 fn ethereum_call(slots: u8) -> (RpcModule<()>, MeasuredInput, Native) {
-    let (budget, peak) = measured_input(1 << 20);
+    let (budget, peak) = tests::measured_input(1 << 20);
     let (rpc, node) = call_on(slots, Arc::clone(&budget));
     (rpc, MeasuredInput { budget, peak }, node)
 }
 
 fn call_on(slots: u8, input: Arc<Budget>) -> (RpcModule<()>, Native) {
-    let node = native(false);
+    let node = tests::native(false);
     let simulation = crate::rpc::tests::simulation(node.calls(), Arc::clone(&node.pool), input);
     let gas = U256::from(21_000);
     let expected = (
@@ -57,17 +51,20 @@ fn call_on(slots: u8, input: Arc<Budget>) -> (RpcModule<()>, Native) {
         Vec::<ethereum::Log>::new(),
     ));
     let code = runtime::checking(
-        &exports(11, 4),
+        &read::exports(11, 4),
         &[("EthereumRuntimeRPCApi_call", expected.encode(), output.encode())],
     );
     let mut state = vec![
-        (CODE.to_vec(), Some(code)),
-        (CURRENT_BLOCK.to_vec(), Some(populated(11, 0).encode())),
+        (well_known_keys::CODE.to_vec(), Some(code)),
+        (
+            shukuzo_core::block::ethereum::CURRENT_BLOCK.to_vec(),
+            Some(tests::block::number::populated(11, 0).encode()),
+        ),
     ];
     for slot in 0..slots {
         state.push((slot_key(slot), Some(vec![slot; H256::len_bytes()])));
     }
-    let _ = import_storage(&node, state);
+    let _ = read::import_storage(&node, state);
     (simulation.module().unwrap(), node)
 }
 
@@ -75,11 +72,11 @@ fn slot_key(index: u8) -> Vec<u8> {
     let address = H160::repeat_byte(1);
     let slot = H256::repeat_byte(index);
     [
-        twox_128(b"EVM").as_slice(),
-        twox_128(b"AccountStorages").as_slice(),
-        blake2_128(address.as_bytes()).as_slice(),
+        sp_core::hashing::twox_128(b"EVM").as_slice(),
+        sp_core::hashing::twox_128(b"AccountStorages").as_slice(),
+        sp_core::hashing::blake2_128(address.as_bytes()).as_slice(),
         address.as_bytes(),
-        blake2_128(slot.as_bytes()).as_slice(),
+        sp_core::hashing::blake2_128(slot.as_bytes()).as_slice(),
         slot.as_bytes(),
     ]
     .concat()
@@ -92,7 +89,7 @@ fn call(overrides: Value) -> Value {
 #[tokio::test]
 async fn call_admits_a_slot_override_at_the_http_request_limit() {
     let mut configuration = crate::rpc::server::tests::configuration();
-    configuration.max_request_size = OVERRIDE_REQUEST_MIB;
+    configuration.max_request_size = tests::OVERRIDE_REQUEST_MIB;
     let runtime = tokio::runtime::Handle::current();
     let bound = crate::rpc::server::bind(&configuration).unwrap();
     let (rpc, node) = call_on(0, Arc::clone(bound.input()));
@@ -109,7 +106,7 @@ async fn call_admits_a_slot_override_at_the_http_request_limit() {
     )
     .unwrap();
     let address = server.listen_addrs()[0];
-    let (request, _, _) = override_request_at_limit();
+    let (request, _, _) = tests::override_request_at_limit();
     let reply = shukuzo_test_utils::wait::completed(
         "the call at the request limit answers",
         crate::rpc::server::tests::http(
@@ -135,15 +132,15 @@ async fn call_admits_code_and_storage_overrides_at_the_remaining_input_budget() 
         "stateDiff": {(format!("{:#x}", H256::repeat_byte(2))): H256::repeat_byte(3)}
     }}));
 
-    assert_eq!(result(&rpc, "eth_call", params.clone()).await, "0x2a");
+    assert_eq!(tests::result(&rpc, "eth_call", params.clone()).await, "0x2a");
     let required = peak.load(Ordering::Relaxed);
     assert!(required > params.to_string().len());
     assert_eq!(budget.remaining(), budget.limit());
 
     let hold = budget.charge(budget.limit() - required).unwrap();
-    assert_eq!(result(&rpc, "eth_call", params.clone()).await, "0x2a");
+    assert_eq!(tests::result(&rpc, "eth_call", params.clone()).await, "0x2a");
     let byte = budget.charge(1).unwrap();
-    let refused = response(&rpc, "eth_call", params.clone()).await;
+    let refused = tests::response(&rpc, "eth_call", params.clone()).await;
     assert_eq!(refused["error"]["code"], -32603);
     assert_eq!(
         refused["error"]["message"],
@@ -152,7 +149,7 @@ async fn call_admits_code_and_storage_overrides_at_the_remaining_input_budget() 
     assert!(refused.get("result").is_none());
     assert_eq!(budget.remaining(), required - 1);
     drop(byte);
-    assert_eq!(result(&rpc, "eth_call", params).await, "0x2a");
+    assert_eq!(tests::result(&rpc, "eth_call", params).await, "0x2a");
     drop(hold);
     assert_eq!(budget.remaining(), budget.limit());
 }
@@ -163,8 +160,8 @@ async fn a_refused_replacement_releases_every_tombstone_and_retries_identically(
     let (smaller, MeasuredInput { budget: _, peak: smaller_peak }, _smaller_node) =
         ethereum_call(2);
     let (rpc, MeasuredInput { budget, peak }, node) = ethereum_call(3);
-    assert_eq!(result(&smaller, "eth_call", params.clone()).await, "0x2a");
-    assert_eq!(result(&rpc, "eth_call", params.clone()).await, "0x2a");
+    assert_eq!(tests::result(&smaller, "eth_call", params.clone()).await, "0x2a");
+    assert_eq!(tests::result(&rpc, "eth_call", params.clone()).await, "0x2a");
     let two_and_eof = smaller_peak.load(Ordering::Relaxed);
     let three_and_eof = peak.load(Ordering::Relaxed);
     let tombstone = three_and_eof - two_and_eof;
@@ -174,7 +171,7 @@ async fn a_refused_replacement_releases_every_tombstone_and_retries_identically(
     let hold = budget.charge(budget.limit() - available).unwrap();
     let head = node.client.info().best_hash;
     for _ in 0..2 {
-        let refused = response(&rpc, "eth_call", params.clone()).await;
+        let refused = tests::response(&rpc, "eth_call", params.clone()).await;
         assert_eq!(refused["error"]["code"], -32603);
         assert_eq!(
             refused["error"]["message"],
@@ -190,7 +187,7 @@ async fn a_refused_replacement_releases_every_tombstone_and_retries_identically(
     drop(hold);
     assert_eq!(budget.remaining(), budget.limit());
     let hold = budget.charge(budget.limit() - three_and_eof).unwrap();
-    assert_eq!(result(&rpc, "eth_call", params).await, "0x2a");
+    assert_eq!(tests::result(&rpc, "eth_call", params).await, "0x2a");
     assert_eq!(budget.remaining(), three_and_eof);
     drop(hold);
     assert_eq!(budget.remaining(), budget.limit());
@@ -205,13 +202,13 @@ async fn an_unrecognized_block_override_does_not_consume_the_override_budget() {
     let named =
         json!({"request":request, "numberOrHash":"latest", "blockOverrides":{"number":"0x2a"}});
 
-    assert_eq!(result(&rpc, "eth_call", positional).await, "0x2a");
-    assert_eq!(result(&rpc, "eth_call", named).await, "0x2a");
+    assert_eq!(tests::result(&rpc, "eth_call", positional).await, "0x2a");
+    assert_eq!(tests::result(&rpc, "eth_call", named).await, "0x2a");
 }
 
 #[tokio::test]
 async fn a_pending_block_quotes_the_state_after_applying_pool_transactions() {
-    let node = native(false);
+    let node = tests::native(false);
     let simulation = crate::rpc::tests::simulation(
         node.calls(),
         Arc::clone(&node.pool),
@@ -221,7 +218,7 @@ async fn a_pending_block_quotes_the_state_after_applying_pool_transactions() {
     let expected_quote = U256::from(100);
     let applied_quote = U256::from(200);
     let extrinsic = shukuzo_test_support::generated::development::extrinsic(37);
-    let block = (Some(populated(11, 0)), Some(Vec::<()>::new()));
+    let block = (Some(tests::block::number::populated(11, 0)), Some(Vec::<()>::new()));
     let mut data = runtime::Segment::default();
     let key = data.put(b"pending:fee-changed");
     let value = data.put(&[1]);
@@ -273,7 +270,7 @@ async fn a_pending_block_quotes_the_state_after_applying_pool_transactions() {
             i64.const {pending_block})"#
         ),
     );
-    let best = import_storage(&node, vec![(CODE.to_vec(), Some(code))]);
+    let best = read::import_storage(&node, vec![(well_known_keys::CODE.to_vec(), Some(code))]);
     simulation
         .pool
         .maintain(ChainEvent::NewBestBlock { hash: best.hash(), tree_route: None })
@@ -283,11 +280,11 @@ async fn a_pending_block_quotes_the_state_after_applying_pool_transactions() {
         simulation.pool.submit_one(best.hash(), TransactionSource::Local, extrinsic).await.unwrap();
     assert_eq!(admitted, hash);
 
-    let parent_quote = result(&rpc, "eth_gasPrice", json!([])).await;
+    let parent_quote = tests::result(&rpc, "eth_gasPrice", json!([])).await;
     assert_eq!(parent_quote, json!(expected_quote));
-    let pending = result(&rpc, "eth_getBlockByNumber", json!(["pending", false])).await;
+    let pending = tests::result(&rpc, "eth_getBlockByNumber", json!(["pending", false])).await;
     assert_eq!(pending["baseFeePerGas"], json!(applied_quote));
-    assert_eq!(result(&rpc, "eth_gasPrice", json!([])).await, parent_quote);
+    assert_eq!(tests::result(&rpc, "eth_gasPrice", json!([])).await, parent_quote);
 }
 
 #[tokio::test]
@@ -301,7 +298,7 @@ async fn a_pending_block_omits_a_failed_quote_and_prices_type_two_from_zero() {
 }
 
 async fn check_pending_creation(quote: Option<u64>, price: &str) {
-    let node = native(false);
+    let node = tests::native(false);
     let simulation = crate::rpc::tests::simulation(
         node.calls(),
         Arc::clone(&node.pool),
@@ -310,7 +307,7 @@ async fn check_pending_creation(quote: Option<u64>, price: &str) {
     let mut rpc = crate::rpc::eth::read::module(Arc::clone(&simulation)).unwrap();
     rpc.merge(crate::rpc::eth::submit::module(node.calls(), Arc::clone(&simulation.pool)).unwrap())
         .unwrap();
-    let mut fixture = typed(11);
+    let mut fixture = tests::block::raw::typed(11);
     let TransactionV3::EIP1559(mut creation) = fixture.transactions.remove(2) else {
         panic!("the third fixture transaction must be type 2");
     };
@@ -366,7 +363,8 @@ async fn check_pending_creation(quote: Option<u64>, price: &str) {
         exports.push(("EthereumRuntimeRPCApi_gas_price", U256::from(quote).encode()));
     }
     let code = runtime::module(&exports);
-    let best = import_storage(&node, vec![(CODE.to_vec(), Some(code))]).hash();
+    let best =
+        read::import_storage(&node, vec![(well_known_keys::CODE.to_vec(), Some(code))]).hash();
     simulation.pool.maintain(ChainEvent::NewBestBlock { hash: best, tree_route: None }).await;
     let admitted =
         simulation.pool.submit_one(best, TransactionSource::Local, extrinsic).await.unwrap();
@@ -379,7 +377,7 @@ async fn check_pending_creation(quote: Option<u64>, price: &str) {
             .map(|ready| { *sc_transaction_pool_api::InPoolTransaction::hash(&*ready) })
     );
 
-    let pending = result(&rpc, "eth_getBlockByNumber", json!(["pending", true])).await;
+    let pending = tests::result(&rpc, "eth_getBlockByNumber", json!(["pending", true])).await;
     assert_eq!(pending.get("baseFeePerGas").cloned(), quote.map(|fee| json!(U256::from(fee))));
     for field in ["hash", "miner", "nonce", "totalDifficulty"] {
         assert_eq!(pending.get(field), Some(&Value::Null));
@@ -397,10 +395,10 @@ async fn check_pending_creation(quote: Option<u64>, price: &str) {
     assert_eq!(creation["blockNumber"], json!(number));
     assert_eq!(creation["transactionIndex"], "0x0");
     assert_eq!(creation["creates"], json!(address));
-    let hashes = result(&rpc, "eth_getBlockByNumber", json!(["pending", false])).await;
+    let hashes = tests::result(&rpc, "eth_getBlockByNumber", json!(["pending", false])).await;
     assert_eq!(hashes.get("baseFeePerGas"), pending.get("baseFeePerGas"));
     assert_eq!(hashes["transactions"], json!([hash]));
-    let standalone = result(&rpc, "eth_pendingTransactions", json!([])).await;
+    let standalone = tests::result(&rpc, "eth_pendingTransactions", json!([])).await;
     let standalone = standalone.as_array().unwrap();
     assert_eq!(standalone.len(), 1);
     assert_eq!(standalone[0]["hash"], json!(hash));
@@ -412,17 +410,17 @@ async fn check_pending_creation(quote: Option<u64>, price: &str) {
 
 #[tokio::test]
 async fn a_pending_block_requires_serving_capacity_before_running() {
-    let node = native(false);
+    let node = tests::native(false);
     let simulation = crate::rpc::tests::simulation(
         node.calls(),
         Arc::clone(&node.pool),
         Arc::new(Budget::new(1 << 20).unwrap()),
     );
     let rpc = crate::rpc::eth::read::module(Arc::clone(&simulation)).unwrap();
-    let mut exports = exports(11, 6).to_vec();
+    let mut exports = read::exports(11, 6).to_vec();
     let code = runtime::module(&exports);
-    let _ = import_storage(&node, vec![(CODE.to_vec(), Some(code))]);
-    let answer = response(&rpc, "eth_getBlockByNumber", json!(["pending", false])).await;
+    let _ = read::import_storage(&node, vec![(well_known_keys::CODE.to_vec(), Some(code))]);
+    let answer = tests::response(&rpc, "eth_getBlockByNumber", json!(["pending", false])).await;
     assert_eq!(answer["error"]["code"], -32603);
     assert!(
         answer["error"]["message"]
@@ -433,19 +431,19 @@ async fn a_pending_block_requires_serving_capacity_before_running() {
     exports.extend([
         (
             "EthereumRuntimeRPCApi_pending_block",
-            (Some(populated(11, 0)), Some(Vec::<()>::new())).encode(),
+            (Some(tests::block::number::populated(11, 0)), Some(Vec::<()>::new())).encode(),
         ),
         ("EthereumRuntimeRPCApi_gas_price", U256::from(10).encode()),
     ]);
     let code = runtime::module(&exports);
-    let _ = import_storage(&node, vec![(CODE.to_vec(), Some(code))]);
-    let answer = result(&rpc, "eth_getBlockByNumber", json!(["pending", false])).await;
+    let _ = read::import_storage(&node, vec![(well_known_keys::CODE.to_vec(), Some(code))]);
+    let answer = tests::result(&rpc, "eth_getBlockByNumber", json!(["pending", false])).await;
     assert_eq!(answer["number"], "0xb");
     let available = u32::try_from(simulation.serving.available_permits()).unwrap();
     let held = simulation.serving.try_acquire_many(available).unwrap();
-    let answer = response(&rpc, "eth_getBlockByNumber", json!(["pending", false])).await;
+    let answer = tests::response(&rpc, "eth_getBlockByNumber", json!(["pending", false])).await;
     assert_eq!(answer["error"]["message"], jsonrpsee::types::error::SERVER_IS_BUSY_MSG);
     drop(held);
-    let answer = result(&rpc, "eth_getBlockByNumber", json!(["pending", false])).await;
+    let answer = tests::result(&rpc, "eth_getBlockByNumber", json!(["pending", false])).await;
     assert_eq!(answer["number"], "0xb");
 }

@@ -1,22 +1,37 @@
 pub(crate) mod input;
 mod places;
-use crate::rpc::server::connection::{Chunk, Connection, Open, Output, WRITE_BYTES};
-use crate::rpc::server::input::Buffer;
-use crate::rpc::server::{Cors, Endpoint, ID_LENGTH, MEGABYTE, Shared, framing};
-use crate::sockets::{FIRST_REQUEST, KEEPALIVE_TIMEOUT, Sockets};
 use core::net::SocketAddr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
+use std::sync::Arc;
+
 use jsonrpsee::RpcModule;
 use jsonrpsee::core::server::Methods;
 use sc_service::config::RpcBatchRequestConfig;
 use serde_json::{Value, json};
 use shukuzo_core::memory::Budget;
 use shukuzo_test_utils::wait;
-use std::sync::Arc;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{Semaphore, watch};
+
+use crate::rpc::server::connection::{self, Chunk, Connection, Open, Output};
+use crate::rpc::server::input::Buffer;
+use crate::rpc::server::{Cors, Endpoint, Shared, framing};
+use crate::sockets::{self, Sockets};
+
+const ADMISSION_MAXIMUM: usize = 64 << 10;
+
+pub(crate) struct Owner {
+    open: Arc<AtomicUsize>,
+    stop: watch::Sender<bool>,
+}
+
+impl Owner {
+    pub(crate) fn stop(&self) {
+        let _ = self.stop.send_replace(true);
+    }
+}
 
 #[global_allocator]
 static ALLOCATOR: shukuzo_test_utils::allocations::Counting<std::alloc::System> =
@@ -28,8 +43,8 @@ fn endpoint(port: u16, sockets: Sockets) -> Arc<Endpoint> {
         hosts: false,
         cors: Cors::Any,
         deny_unsafe: sc_rpc_api::DenyUnsafe::No,
-        max_body: MEGABYTE as usize,
-        max_response: MEGABYTE as usize,
+        max_body: crate::rpc::server::MEGABYTE as usize,
+        max_response: crate::rpc::server::MEGABYTE as usize,
         batch: RpcBatchRequestConfig::Unlimited,
         max_subscriptions: 1,
         message_buffer: 1,
@@ -48,7 +63,7 @@ fn shared() -> Arc<Shared> {
         answers: crate::rpc::server::answers().unwrap(),
         answer_slots: Arc::new(Semaphore::new(8)),
         memoized: Arc::default(),
-        ids: Arc::new(sc_rpc_server::RandomStringIdProvider::new(ID_LENGTH)),
+        ids: Arc::new(sc_rpc_server::RandomStringIdProvider::new(crate::rpc::server::ID_LENGTH)),
         node: tokio::runtime::Handle::current(),
         connections: AtomicUsize::new(0),
         metrics: None,
@@ -60,15 +75,16 @@ pub(crate) fn connection(
     stream: TcpStream,
     peer: SocketAddr,
     timeout: Duration,
-) -> (Connection, watch::Sender<bool>) {
+) -> (Connection, Owner) {
     let endpoint = endpoint(stream.local_addr().unwrap().port(), Sockets::new(1, timeout));
     let socket = endpoint.sockets.admit().unwrap();
     let (stop, stopping) = watch::channel(false);
+    let open = Arc::new(AtomicUsize::new(1));
     (
         Connection {
             stream,
             read: Buffer::default(),
-            out: Output::default(),
+            output: Output::default(),
             endpoint,
             shared: shared(),
             methods: Arc::new(Methods::from(RpcModule::new(()))),
@@ -77,9 +93,9 @@ pub(crate) fn connection(
             last: framing::Last::default(),
             parking: crate::rpc::server::idle::Parking::default(),
             socket,
-            _open: Open(Arc::new(AtomicUsize::new(1))),
+            open: Open(Arc::clone(&open)),
         },
-        stop,
+        Owner { open, stop },
     )
 }
 
@@ -93,16 +109,16 @@ fn request(id: u32) -> Vec<u8> {
     .into_bytes()
 }
 
-async fn http(timeout: Duration) -> (Connection, TcpStream, watch::Sender<bool>) {
+async fn http(timeout: Duration) -> (Connection, TcpStream, Owner) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     client.write_all(&request(1)).await.unwrap();
     let (stream, peer) = listener.accept().await.unwrap();
-    let (mut connection, stop) = connection(stream, peer, timeout);
+    let (mut connection, owner) = connection(stream, peer, timeout);
     let mut module = RpcModule::new(());
     let _ = module.register_method("echo", |_, _, _| "ok").unwrap();
     connection.methods = Arc::new(Methods::from(module));
-    (connection, client, stop)
+    (connection, client, owner)
 }
 
 async fn answer(client: &mut TcpStream, received: &mut Vec<u8>) -> Value {
@@ -141,9 +157,9 @@ async fn idle(period: Duration) {
 
 #[tokio::test]
 async fn incomplete_http_requests_keep_the_input_deadline() {
-    let (connection, mut client, _stop) = http(Duration::from_millis(500)).await;
+    let (connection, mut client, owner) = http(Duration::from_millis(500)).await;
     let endpoint = Arc::clone(&connection.endpoint);
-    let open = Arc::clone(&connection._open.0);
+    let open = Arc::clone(&owner.open);
     let local = tokio::task::LocalSet::new();
     let served = local.spawn_local(connection.serve());
     local
@@ -170,9 +186,9 @@ async fn incomplete_http_requests_keep_the_input_deadline() {
 
 #[tokio::test]
 async fn idle_http_connections_release_their_places_when_the_client_closes() {
-    let (connection, mut client, _stop) = http(FIRST_REQUEST).await;
+    let (connection, mut client, owner) = http(sockets::FIRST_REQUEST).await;
     let endpoint = Arc::clone(&connection.endpoint);
-    let open = Arc::clone(&connection._open.0);
+    let open = Arc::clone(&owner.open);
     let local = tokio::task::LocalSet::new();
     let served = local.spawn_local(connection.serve());
     local
@@ -194,7 +210,7 @@ async fn idle_http_connections_release_their_places_when_the_client_closes() {
 
 #[tokio::test]
 async fn http_keep_alive_answers_a_second_request_after_sixty_seconds() {
-    let (connection, mut client, _stop) = http(FIRST_REQUEST).await;
+    let (connection, mut client, _owner) = http(sockets::FIRST_REQUEST).await;
     let local = tokio::task::LocalSet::new();
     let served = local.spawn_local(connection.serve());
     local
@@ -218,10 +234,9 @@ async fn http_keep_alive_answers_a_second_request_after_sixty_seconds() {
 
 #[tokio::test]
 async fn http_admission_drains_earlier_output() {
-    use crate::rpc::answer::SMALL_BYTES;
-    const MAXIMUM: usize = 64 << 10;
-    let root = Arc::new(Budget::new(9 * MAXIMUM + 8 * SMALL_BYTES).unwrap());
-    let held = root.charge(7 * MAXIMUM).unwrap();
+    let root =
+        Arc::new(Budget::new(9 * ADMISSION_MAXIMUM + 8 * crate::rpc::answer::SMALL_BYTES).unwrap());
+    let held = root.charge(7 * ADMISSION_MAXIMUM).unwrap();
     let payload = "x".repeat(20 << 10);
     let expected = json!({"jsonrpc":"2.0", "id":1, "result":payload});
     let page =
@@ -231,8 +246,8 @@ async fn http_admission_drains_earlier_output() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     let (stream, peer) = listener.accept().await.unwrap();
-    let (mut connection, _stop) = connection(stream, peer, FIRST_REQUEST);
-    Arc::get_mut(&mut connection.endpoint).unwrap().max_response = MAXIMUM;
+    let (mut connection, _owner) = connection(stream, peer, sockets::FIRST_REQUEST);
+    Arc::get_mut(&mut connection.endpoint).unwrap().max_response = ADMISSION_MAXIMUM;
     let shared = Arc::get_mut(&mut connection.shared).unwrap();
     shared.answers = Arc::clone(&root);
     connection.methods = Arc::new(Methods::from(module));
@@ -280,14 +295,14 @@ async fn pipelined_input_preserves_disconnect_cancellation() {
     let root = crate::rpc::server::input().unwrap();
     let mut queued = Buffer::default();
     let mut output = Output::default();
-    let mut waiting = Box::pin(crate::rpc::server::connection::in_flight(
+    let mut waiting = Box::pin(connection::in_flight(
         &stream,
         &mut stopped,
-        &mut queued,
-        &mut output,
-        MEGABYTE as usize + framing::HEAD_BYTES,
+        crate::rpc::server::MEGABYTE as usize + framing::HEAD_BYTES,
         &root,
         call,
+        &mut queued,
+        &mut output,
     ));
     assert!(futures::poll!(waiting.as_mut()).is_pending());
     client.write_all(&request(2)).await.unwrap();
@@ -321,14 +336,14 @@ async fn pipelined_input_preserves_stop_cancellation() {
     let root = crate::rpc::server::input().unwrap();
     let mut queued = Buffer::default();
     let mut output = Output::default();
-    let mut waiting = Box::pin(crate::rpc::server::connection::in_flight(
+    let mut waiting = Box::pin(connection::in_flight(
         &stream,
         &mut stopped,
-        &mut queued,
-        &mut output,
-        MEGABYTE as usize + framing::HEAD_BYTES,
+        crate::rpc::server::MEGABYTE as usize + framing::HEAD_BYTES,
         &root,
         call,
+        &mut queued,
+        &mut output,
     ));
     assert!(futures::poll!(waiting.as_mut()).is_pending());
     client.write_all(&request(2)).await.unwrap();
@@ -358,14 +373,14 @@ async fn pipelined_input_keeps_the_completed_call_and_bytes() {
     let root = crate::rpc::server::input().unwrap();
     let mut queued = Buffer::default();
     let mut output = Output::default();
-    let mut waiting = Box::pin(crate::rpc::server::connection::in_flight(
+    let mut waiting = Box::pin(connection::in_flight(
         &stream,
         &mut stopped,
-        &mut queued,
-        &mut output,
-        MEGABYTE as usize + framing::HEAD_BYTES,
+        crate::rpc::server::MEGABYTE as usize + framing::HEAD_BYTES,
         &root,
         call,
+        &mut queued,
+        &mut output,
     ));
     assert!(futures::poll!(waiting.as_mut()).is_pending());
     let expected = request(2);
@@ -397,14 +412,14 @@ async fn pipelined_input_overflow_cancels_before_allocating_past_its_limit() {
         let root = crate::rpc::server::input().unwrap();
         let mut queued = Buffer::default();
         let mut output = Output::default();
-        let waiting = crate::rpc::server::connection::in_flight(
+        let waiting = connection::in_flight(
             &stream,
             &mut stopped,
-            &mut queued,
-            &mut output,
             maximum,
             &root,
             call,
+            &mut queued,
+            &mut output,
         );
         let sending = async { client.write_all(&input).await.unwrap() };
         let (_, ended) =
@@ -423,8 +438,9 @@ async fn pipelined_input_overflow_cancels_before_allocating_past_its_limit() {
 fn default_input_completion_fits_the_shared_ceiling() {
     assert_eq!(crate::cli::RPC_MAX_CONNECTIONS, 10_000);
     assert_eq!(crate::cli::RPC_MAX_REQUEST_MEGABYTES, 15);
-    let maximum =
-        crate::cli::RPC_MAX_REQUEST_MEGABYTES as usize * MEGABYTE as usize + framing::HEAD_BYTES;
+    let maximum = crate::cli::RPC_MAX_REQUEST_MEGABYTES as usize
+        * crate::rpc::server::MEGABYTE as usize
+        + framing::HEAD_BYTES;
     assert_eq!(maximum, 16_146_432);
     assert!(crate::rpc::server::input::completion(maximum) <= crate::rpc::server::INPUT_BYTES);
     assert_eq!(crate::rpc::server::INPUT_BYTES, 536_870_912);
@@ -438,7 +454,7 @@ fn pipelined_input_buffers_drop_with_their_connection() {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
             let (stream, peer) = listener.accept().await.unwrap();
-            let (mut connection, _stop) = connection(stream, peer, FIRST_REQUEST);
+            let (mut connection, _owner) = connection(stream, peer, sockets::FIRST_REQUEST);
             let mut module = RpcModule::new(());
             let _ = module
                 .register_async_method("echo", async |_, _, _| {
@@ -495,7 +511,7 @@ async fn pipelined_http_requests_answer_in_order() {
         client.write_all(first.as_bytes()).await.unwrap();
         client.write_all(&request(2)).await.unwrap();
         let (stream, peer) = listener.accept().await.unwrap();
-        let (mut connection, _stop) = connection(stream, peer, FIRST_REQUEST);
+        let (mut connection, _owner) = connection(stream, peer, sockets::FIRST_REQUEST);
         let mut module = RpcModule::new(());
         let _ = module
             .register_async_method("echo", async |_, _, _| {
@@ -529,7 +545,7 @@ async fn pipelined_health_proxy_preserves_disconnect_cancellation() {
     client.write_all(b"GET /health HTTP/1.1\r\nhost: localhost\r\n\r\n").await.unwrap();
     client.write_all(&request(2)).await.unwrap();
     let (stream, peer) = listener.accept().await.unwrap();
-    let (mut connection, _stop) = connection(stream, peer, FIRST_REQUEST);
+    let (mut connection, _owner) = connection(stream, peer, sockets::FIRST_REQUEST);
     let endpoint = Arc::clone(&connection.endpoint);
     let started = Arc::new(tokio::sync::Notify::new());
     let entered = Arc::clone(&started);
@@ -585,21 +601,21 @@ async fn fixed_buffers() -> (TcpStream, TcpStream, SocketAddr, usize) {
 #[tokio::test(start_paused = true)]
 async fn stalled_http_output_releases_its_connection() {
     let (client, stream, peer, _) = fixed_buffers().await;
-    let (mut connection, _stop) = connection(stream, peer, FIRST_REQUEST);
+    let (mut connection, owner) = connection(stream, peer, sockets::FIRST_REQUEST);
     let endpoint = Arc::clone(&connection.endpoint);
-    let open = Arc::clone(&connection._open.0);
+    let open = Arc::clone(&owner.open);
     assert!(endpoint.sockets.admit().is_none());
     connection.socket.requested();
     connection.stream.writable().await.unwrap();
-    let filler = vec![0; WRITE_BYTES];
+    let filler = vec![0; connection::WRITE_BYTES];
     let full = loop {
         if let Err(error) = connection.stream.try_write(&filler) {
             break error;
         }
     };
     assert_eq!(full.kind(), std::io::ErrorKind::WouldBlock);
-    connection.out.push(Chunk::Bytes(filler));
-    let written = tokio::time::timeout(KEEPALIVE_TIMEOUT * 2, connection.flushed())
+    connection.output.push(Chunk::Bytes(filler));
+    let written = tokio::time::timeout(sockets::KEEPALIVE_TIMEOUT * 2, connection.flushed())
         .await
         .expect("a client withholding reads kept the HTTP flush alive");
     assert!(!written);
@@ -619,17 +635,17 @@ async fn stalled_http_output_releases_its_connection() {
 #[tokio::test(start_paused = true)]
 async fn slow_http_output_is_written_whole() {
     let (mut client, stream, peer, held) = fixed_buffers().await;
-    let (mut connection, _stop) = connection(stream, peer, FIRST_REQUEST);
+    let (mut connection, _owner) = connection(stream, peer, sockets::FIRST_REQUEST);
     let total = 6 * held;
-    connection.out.push(Chunk::Bytes(vec![7; total]));
+    connection.output.push(Chunk::Bytes(vec![7; total]));
     connection.socket.requested();
     let started = tokio::time::Instant::now();
     let reading = async {
         let mut received = Vec::new();
         let mut buffer = vec![0; held];
         while received.len() < total {
-            if started.elapsed() <= KEEPALIVE_TIMEOUT {
-                tokio::time::sleep(KEEPALIVE_TIMEOUT / 4).await;
+            if started.elapsed() <= sockets::KEEPALIVE_TIMEOUT {
+                tokio::time::sleep(sockets::KEEPALIVE_TIMEOUT / 4).await;
             }
             let read = client.read(&mut buffer).await.unwrap();
             received.extend_from_slice(buffer.get(..read).unwrap());
@@ -639,7 +655,7 @@ async fn slow_http_output_is_written_whole() {
     let (written, received) = tokio::join!(connection.flushed(), reading);
     assert!(written);
     assert_eq!(received, vec![7; total]);
-    assert!(started.elapsed() > KEEPALIVE_TIMEOUT);
+    assert!(started.elapsed() > sockets::KEEPALIVE_TIMEOUT);
 }
 
 #[tokio::test]
@@ -647,15 +663,15 @@ async fn completed_http_output_keeps_every_response_byte() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     let (stream, peer) = listener.accept().await.unwrap();
-    let (mut connection, _stop) = connection(stream, peer, FIRST_REQUEST);
+    let (mut connection, _owner) = connection(stream, peer, sockets::FIRST_REQUEST);
     let head = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n";
     let body = b"ok";
     let expected = [&head[..], &body[..]].concat();
-    connection.out.bytes().extend_from_slice(head);
-    connection.out.push(Chunk::Bytes(body.to_vec()));
+    connection.output.bytes().extend_from_slice(head);
+    connection.output.push(Chunk::Bytes(body.to_vec()));
     connection.socket.requested();
     assert!(tokio::time::timeout(Duration::from_secs(3), connection.flushed()).await.unwrap());
-    assert!(connection.out.is_empty());
+    assert!(connection.output.is_empty());
     drop(connection);
     let mut received = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut received))
@@ -676,7 +692,7 @@ async fn request_target_length_refuses_only_beyond_the_limit_with_http_414() {
         assert_eq!(pending.head.path, framing::Path::Rpc);
         assert_eq!(buffer, b"");
     }
-    let (mut connection, _client, _stop) = http(FIRST_REQUEST).await;
+    let (mut connection, _client, _owner) = http(sockets::FIRST_REQUEST).await;
     for length in [65_535, 65_536] {
         let target = format!("/{}", "x".repeat(length - 1));
         let mut buffer = format!("GET {target} HTTP/1.1\r\n\r\n").into_bytes();
@@ -685,9 +701,9 @@ async fn request_target_length_refuses_only_beyond_the_limit_with_http_414() {
         assert_eq!(refusal, framing::Refusal::TargetTooLong);
         connection.refuse(refusal);
         assert_eq!(
-            connection.out.bytes().as_slice(),
+            connection.output.bytes().as_slice(),
             b"HTTP/1.1 414 URI Too Long\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
         );
-        connection.out.bytes().clear();
+        connection.output.bytes().clear();
     }
 }

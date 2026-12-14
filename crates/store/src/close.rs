@@ -112,7 +112,7 @@ fn partitions<'entries>(
 pub(crate) fn wanted_ranges<'index>(
     wanted: &mut Vec<index::Wanted<'index>>,
     entry: &'index Entry,
-    sources: &'index [(RangeInclusive<u32>, Option<index::Sources>)],
+    sources: &'index [(RangeInclusive<u32>, Option<index::IndexRun>)],
     applicable: &[RangeInclusive<u32>],
     within: RangeInclusive<u32>,
     occurrence: Occurrence,
@@ -128,14 +128,13 @@ pub(crate) fn wanted_ranges<'index>(
             continue;
         }
         let mut start = first;
-        let mut charge = shukuzo_core::memory::Charge::default();
         for [(older, old), (newer, new)] in sources.array_windows() {
             let boundary = *newer.start();
             let adjacent = older.end().checked_add(1) == Some(boundary);
             if !adjacent || !(start..=last).contains(&boundary) {
                 continue;
             }
-            if !index::domain::cuts(entry, old.as_ref(), new.as_ref(), &mut charge)? {
+            if !index::domain::cuts(old.as_ref(), new.as_ref()) {
                 continue;
             }
             if boundary > start {
@@ -417,22 +416,26 @@ fn write_files(
     let mut entries = merkle_entries(&published, &opened.state, origin, closing)?;
     drop((published, counting));
     settled_entries(&opened.state, origin, closing, &mut entries)?;
-    let (schemas, indices) = typed_schemas(
+    let (bodies, indices) = typed_schemas(
         store,
         &captured,
         state_pending,
         execution_pending,
-        &entries,
         since(closing)..=end,
     )?;
-    entries.extend(schemas.keys().cloned());
+    for run in indices.values().flatten().filter_map(|(_, run)| run.as_ref()) {
+        entries.extend(run.sources.keys().cloned());
+    }
+    if bodies.iter().any(|(_, signer)| signer.is_some()) {
+        let _ = entries.insert(Entry::Extrinsics);
+    }
     let Opened { state, view } = opened;
     let written = written_files(
         store,
         origin,
         closing,
         &view,
-        Typed { state, captured, entries, schemas, indices },
+        Typed { state, captured, entries, bodies, indices },
     )?;
     synced(&store.core().directory, &store.core().writes);
     Ok(Outputs { written, view, revisions })
@@ -610,9 +613,8 @@ fn typed_schemas(
     captured: &crate::store::Committed,
     state_pending: crate::code::Unchecked,
     execution_pending: crate::code::Unchecked,
-    entries: &BTreeSet<Entry>,
     blocks: RangeInclusive<u32>,
-) -> Result<(changes::Schemas, changes::Indices), StoreError> {
+) -> Result<(Vec<changes::BodyRun>, changes::Indices), StoreError> {
     let (state_capture, execution_capture) =
         (state_pending.check(store)?, execution_pending.check(store)?);
     let mut code = state_capture.charge()?;
@@ -629,11 +631,9 @@ fn typed_schemas(
     drop((state_capture, execution_capture));
     // reason: the prepared runtimes serve only the typing, and drop with it.
     changes::prepared(
-        store,
         &state_code,
         &execution_code,
         |block| crate::code::history::heap_pages(&captured.read, block),
-        entries,
         blocks,
     )
 }
@@ -698,8 +698,8 @@ struct Typed {
     captured: Arc<crate::store::Committed>,
     /// The entries the closing writes.
     entries: BTreeSet<Entry>,
-    /// The declarations of each entry, by range.
-    schemas: changes::Schemas,
+    /// The body signer declarations, by range.
+    bodies: Vec<changes::BodyRun>,
     /// The sources of each index entry, by range.
     indices: changes::Indices,
 }
@@ -711,7 +711,7 @@ fn written_files(
     view: &crate::store::view::View,
     typed: Typed,
 ) -> Result<Vec<Written>, StoreError> {
-    let Typed { state, captured, mut entries, schemas: prepared, indices } = typed;
+    let Typed { state, captured, mut entries, bodies, indices } = typed;
     let end = *closing.blocks().end();
     let history = if indices.is_empty() {
         origin.history
@@ -737,7 +737,7 @@ fn written_files(
         store.core().lease(origin.flat)
     });
     let points = index::closing::Points { base: origin.flat, history };
-    let mut index = preparation(store, &wanted, &prepared, points, &captured)?;
+    let mut index = preparation(store, &wanted, &bodies, points, &captured)?;
     if let Some(index) = &mut index {
         sources(&mut entries, Some(index));
     }
@@ -769,19 +769,13 @@ fn written_files(
 fn preparation<'wanted>(
     store: &'wanted Store,
     wanted: &'wanted [index::Wanted<'wanted>],
-    schemas: &'wanted changes::Schemas,
+    declarations: &'wanted [changes::BodyRun],
     points: index::closing::Points,
     published: &Arc<crate::store::Committed>,
 ) -> Result<Option<index::closing::Preparation<'wanted>>, StoreError> {
     if wanted.is_empty() {
         return Ok(None);
     }
-    // reason: runtime metadata may declare no extrinsic table; then no body declaration
-    // contributes to the index inputs.
-    let declarations = match schemas.get(&Entry::Extrinsics) {
-        Some(declarations) => declarations.as_slice(),
-        None => &[],
-    };
     index::closing::Preparation::new(
         store,
         wanted,
@@ -1253,7 +1247,7 @@ impl Closing<'_> {
             starts,
             indices,
             full: &|entry: &Entry,
-                    declarations: &[(RangeInclusive<u32>, Option<index::Sources>)],
+                    declarations: &[(RangeInclusive<u32>, Option<index::IndexRun>)],
                     end: u32| {
                 let builder =
                     index::RunBuilder::new_in(writing.scratch()?, end, None, Arc::clone(lease))?;

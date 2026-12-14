@@ -20,11 +20,10 @@ use shukuzo_store::Store;
 use shukuzo_store::prepare::Target;
 use sp_api::{ApiExt as _, ProvideRuntimeApi as _};
 use sp_consensus_aura::sr25519;
-use sp_consensus_babe::{BABE_ENGINE_ID, BabeApi, BabeConfiguration};
+use sp_consensus_babe::{BabeApi, BabeConfiguration};
 use sp_core::H256;
 use sp_runtime::DigestItem;
 use sp_runtime::traits::Header as _;
-use sp_storage::well_known_keys::CODE;
 
 use crate::service::{Client, ConsensusMode, Import, TransactionPool};
 
@@ -192,42 +191,6 @@ impl Engines {
         }
     }
 
-    /// Adds `amount` to the count of `site`, which the tests read through the consensus.
-    fn count(&self, site: crate::probe::Site, amount: usize) {
-        cfg_select! {
-            test => self.counts.count(site, amount),
-            _ => {
-                let _ = (&self.counts, site, amount);
-            }
-        }
-    }
-
-    fn babe_configuration(&self) -> Result<Option<BabeConfiguration>, EngineError> {
-        let info = self.client.info();
-        if info.finalized_state.is_none() {
-            return Ok(None);
-        }
-        let head = self.client.header(info.best_hash).map_err(Box::new)?;
-        let Some(header) = head else {
-            return Err(EngineError::UnknownHead { hash: info.best_hash });
-        };
-        if !is_babe_digest(&header)
-            || self
-                .client
-                .runtime_api()
-                .api_version::<dyn BabeApi<Block>>(info.best_hash)
-                .map_err(Box::new)?
-                .is_none()
-        {
-            return Ok(None);
-        }
-        let config = sc_consensus_babe::configuration(&*self.client).map_err(Box::new)?;
-        if config.slot_duration == 0 && config.epoch_length == 0 && config.authorities.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(authoring(config)?))
-    }
-
     /// Resets the live chain's BABE engine to the one the best block's verified state selects,
     /// and returns that block's mode. `BabeApi_configuration` runs only here.
     pub(crate) fn restore(&self, store: &Store) -> Result<Arc<ConsensusMode>, EngineError> {
@@ -265,6 +228,42 @@ impl Engines {
             ConsensusMode::Aura => Arc::clone(previous),
             ConsensusMode::Babe(_) => Arc::new(ConsensusMode::Aura),
         })
+    }
+
+    /// Adds `amount` to the count of `site`, which the tests read through the consensus.
+    fn count(&self, site: crate::probe::Site, amount: usize) {
+        cfg_select! {
+            test => self.counts.count(site, amount),
+            _ => {
+                let _ = (&self.counts, site, amount);
+            }
+        }
+    }
+
+    fn babe_configuration(&self) -> Result<Option<BabeConfiguration>, EngineError> {
+        let info = self.client.info();
+        if info.finalized_state.is_none() {
+            return Ok(None);
+        }
+        let head = self.client.header(info.best_hash).map_err(Box::new)?;
+        let Some(header) = head else {
+            return Err(EngineError::UnknownHead { hash: info.best_hash });
+        };
+        if !is_babe_digest(&header)
+            || self
+                .client
+                .runtime_api()
+                .api_version::<dyn BabeApi<Block>>(info.best_hash)
+                .map_err(Box::new)?
+                .is_none()
+        {
+            return Ok(None);
+        }
+        let config = sc_consensus_babe::configuration(&*self.client).map_err(Box::new)?;
+        if config.slot_duration == 0 && config.epoch_length == 0 && config.authorities.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(authoring(config)?))
     }
 
     /// BABE's verifier and block import under the `BabeApi` configuration at the first BABE
@@ -370,7 +369,8 @@ impl Engines {
             None => return Err(EngineError::MissingReceivedState { hash }),
         };
         let Some(code) =
-            sp_state_machine::Backend::storage(state, CODE).map_err(EngineError::ReadCode)?
+            sp_state_machine::Backend::storage(state, sp_storage::well_known_keys::CODE)
+                .map_err(EngineError::ReadCode)?
         else {
             return Err(EngineError::MissingCode);
         };
@@ -420,7 +420,7 @@ pub(crate) fn is_babe_digest(header: &shukuzo_core::block::Header) -> bool {
         .digest()
         .logs()
         .iter()
-        .any(|item| matches!(item, DigestItem::PreRuntime(BABE_ENGINE_ID, _)))
+        .any(|item| matches!(item, DigestItem::PreRuntime(sp_consensus_babe::BABE_ENGINE_ID, _)))
 }
 
 #[jsonrpsee::core::async_trait]

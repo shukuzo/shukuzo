@@ -1,16 +1,18 @@
 //! Input allocations retain their node-wide completion credit until their last owner ends.
 
-use crate::rpc::server::framing::HEAD_BYTES;
 #[expect(
     clippy::disallowed_types,
     reason = "the pause flag is a bool the admission future and the connection task share on one thread"
 )]
 use core::cell::Cell;
 use core::task::{Context, Poll};
+use std::sync::Arc;
+
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_store::StoreError;
-use std::sync::Arc;
 use tokio::net::TcpStream;
+
+use crate::rpc::server::framing;
 
 pub(crate) const READ_BYTES: usize = 8192;
 pub(crate) const OWNED_BYTES: usize = 64;
@@ -20,7 +22,7 @@ pub(crate) const SDK_ID_COPIES: usize = 2;
 /// Raw input and either its replacement allocation or the SDK's owned parameters. The fixed
 /// room covers a retained upgrade head and the bounded read-ahead at its HTTP handoff.
 pub(crate) fn completion(maximum: usize) -> usize {
-    2 * maximum + 2 * HEAD_BYTES + 4 * READ_BYTES
+    2 * maximum + 2 * framing::HEAD_BYTES + 4 * READ_BYTES
 }
 
 /// Receive storage, escaped decoding and the SDK's two owned subscription IDs: four buffers.
@@ -57,6 +59,17 @@ impl Buffer {
         &self.bytes
     }
 
+    pub(crate) fn needs_admission(&self) -> bool {
+        matches!(self.credit, Some(Credit::Tail(_)))
+    }
+
+    pub(crate) fn owner(&self) -> Option<&Arc<Charge>> {
+        match &self.credit {
+            Some(Credit::Complete(owner) | Credit::Tail(owner)) => Some(owner),
+            None => None,
+        }
+    }
+
     /// The bytes the buffer holds, to read into or consume.
     pub(crate) fn bytes_mut(&mut self) -> &mut Vec<u8> {
         &mut self.bytes
@@ -76,19 +89,8 @@ impl Buffer {
         control
     }
 
-    fn take(&mut self, bytes: usize) -> Charge {
-        let Some(Credit::Complete(owner) | Credit::Tail(owner)) = &mut self.credit else {
-            unreachable!("an admitted input allocation")
-        };
-        Arc::get_mut(owner).expect("one receive allocation owner before its handoff").split(bytes)
-    }
-
     pub(crate) fn workspace(&mut self, bytes: usize) -> Arc<Charge> {
         Arc::new(self.take(bytes))
-    }
-
-    pub(crate) fn needs_admission(&self) -> bool {
-        matches!(self.credit, Some(Credit::Tail(_)))
     }
 
     /// Completed input keeps only its allocation and room to compact an unconsumed tail.
@@ -104,13 +106,6 @@ impl Buffer {
             charge.bytes().checked_sub(retained).expect("prepaid allocation and compaction"),
         );
         self.credit = Some(Credit::Tail(owner));
-    }
-
-    pub(crate) fn owner(&self) -> Option<&Arc<Charge>> {
-        match &self.credit {
-            Some(Credit::Complete(owner) | Credit::Tail(owner)) => Some(owner),
-            None => None,
-        }
     }
 
     /// Only a boundary receive can follow a completed HTTP body. Move those bounded bytes
@@ -153,6 +148,7 @@ impl Buffer {
     pub(crate) fn append(&mut self, bytes: &[u8], maximum: usize) -> std::io::Result<()> {
         let length = self.bytes().len() + bytes.len();
         if length > maximum {
+            // plainstyle-allow(io-error-constructor): a new variant would need mapping back to `InvalidData`.
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "RPC input exceeds its byte limit",
@@ -161,6 +157,7 @@ impl Buffer {
         if length > self.bytes().capacity() {
             let capacity = self.bytes().capacity().saturating_mul(2).max(length).min(maximum);
             let mut replacement = Vec::new();
+            // plainstyle-allow(io-error-constructor): another wrapper would change the reservation error source.
             replacement.try_reserve_exact(capacity).map_err(std::io::Error::other)?;
             replacement.extend_from_slice(&self.bytes);
             self.bytes = replacement;
@@ -175,20 +172,21 @@ impl Buffer {
         clippy::disallowed_types,
         reason = "the pause flag is a bool the admission future and the connection task share on one thread"
     )]
-    pub(crate) async fn receive(
+    pub(crate) async fn receive<Peek: FnMut(&mut Context<'_>) -> Poll<std::io::Result<usize>>>(
         &mut self,
         stream: &TcpStream,
         maximum: usize,
         root: &Arc<Budget>,
         allowance: usize,
         paused: &Cell<bool>,
-        peek: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<usize>>,
+        peek: Peek,
     ) -> std::io::Result<usize> {
         if core::future::poll_fn(peek).await? == 0 {
             return Ok(0);
         }
         self.admit(root, allowance, paused).await?;
         paused.set(false);
+        // Bound: wait for readiness after each WouldBlock until data, EOF, error or cancellation.
         loop {
             match self.try_receive(stream, maximum) {
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -266,6 +264,13 @@ impl Buffer {
         self.append(bytes.get(..read).expect("a read fits its buffer"), maximum)?;
         Ok(read)
     }
+
+    fn take(&mut self, bytes: usize) -> Charge {
+        let Some(Credit::Complete(owner) | Credit::Tail(owner)) = &mut self.credit else {
+            unreachable!("an admitted input allocation")
+        };
+        Arc::get_mut(owner).expect("one receive allocation owner before its handoff").split(bytes)
+    }
 }
 
 /// Admission observes allocation ownership, not a peer's write-half-close. Its caller owns
@@ -274,9 +279,9 @@ impl Buffer {
     clippy::disallowed_types,
     reason = "the pause flag is a bool the admission future and the connection task share on one thread"
 )]
-async fn wait_admitted<T>(
+async fn wait_admitted<T, Waiting: Future<Output = Result<T, MemoryError>>>(
     paused: &Cell<bool>,
-    waiting: impl Future<Output = Result<T, MemoryError>>,
+    waiting: Waiting,
 ) -> std::io::Result<T> {
     tokio::pin!(waiting);
     let granted = core::future::poll_fn(|context| {
@@ -290,6 +295,7 @@ async fn wait_admitted<T>(
         }
         result
     });
+    // plainstyle-allow(io-error-constructor): another wrapper would change the admission error source.
     granted.await.map_err(StoreError::from).map_err(std::io::Error::other)
 }
 
@@ -299,6 +305,7 @@ const CLOSE_POLL_INTERVAL: core::time::Duration = core::time::Duration::from_mil
 /// A pending call ends on EOF even with queued unread bytes. Request admission must not
 /// use this observer: a peer may finish writing its request and still await its answer.
 pub(crate) async fn closed(stream: &TcpStream) -> std::io::Result<()> {
+    // Bound: one readiness check per interval until EOF, error or the call ends.
     loop {
         let ready = stream.ready(tokio::io::Interest::READABLE).await?;
         if ready.is_read_closed() {
@@ -318,16 +325,16 @@ mod tests {
         }
     }
 
-    use super::{Buffer, Credit, READ_BYTES, completion, poll_peek};
-    use shukuzo_core::memory::Budget;
-    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use super::*;
 
     #[tokio::test]
     async fn upgrade_read_ahead_obtains_websocket_credit_before_continuing() {
-        assert!(completion(super::HEAD_BYTES) >= 4 * READ_BYTES + super::OWNED_BYTES + 139);
-        let maximum = (15 << 20) + super::HEAD_BYTES;
+        assert!(completion(framing::HEAD_BYTES) >= 4 * READ_BYTES + OWNED_BYTES + 139);
+        let maximum = (15 << 20) + framing::HEAD_BYTES;
         assert_eq!(completion(maximum), 33_161_216);
-        let allowance = super::websocket_completion(maximum);
+        let allowance = websocket_completion(maximum);
         assert_eq!(allowance, 65_454_080);
         let root = Arc::new(Budget::new(allowance + 139).unwrap());
         let mut input = Buffer {
@@ -337,10 +344,10 @@ mod tests {
         input.append(&[0; READ_BYTES], maximum).unwrap();
         let control = input.control(139);
         assert!(input.needs_admission(), "HTTP credit cannot authorize a continued WebSocket body");
-        let paused = core::cell::Cell::new(false);
+        let paused = Cell::new(false);
         input.admit(&root, allowance, &paused).await.unwrap();
         assert_eq!(input.owner().unwrap().bytes(), allowance);
-        let work = input.workspace(super::websocket_workspace(READ_BYTES));
+        let work = input.workspace(websocket_workspace(READ_BYTES));
         input.seal(0);
         assert_eq!(root.remaining(), allowance - READ_BYTES - work.bytes());
         drop(input);
@@ -351,11 +358,8 @@ mod tests {
 
     #[tokio::test]
     async fn stale_readiness_admits_no_credit_for_an_empty_queue() {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut client =
-            tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         let (mut stream, _) = listener.accept().await.unwrap();
         client.write_all(b"x").await.unwrap();
         let _ = stream.read_exact(&mut [0]).await.unwrap();
@@ -363,7 +367,7 @@ mod tests {
         // clears it; that stale event must not admit the next request's completion credit.
         let root = Arc::new(Budget::new(1024).unwrap());
         let mut input = Buffer::default();
-        let paused = core::cell::Cell::new(false);
+        let paused = Cell::new(false);
         {
             let receiving =
                 input.receive(&stream, 32, &root, 1024, &paused, |cx| poll_peek(&stream, cx));
@@ -377,7 +381,7 @@ mod tests {
 
     #[test]
     fn completion_credit_covers_replacement_and_the_sdks_owned_parameters() {
-        let maximum = (15 << 20) + super::HEAD_BYTES;
+        let maximum = (15 << 20) + framing::HEAD_BYTES;
         let allowance = completion(maximum);
         let root = Arc::new(Budget::new(allowance).unwrap());
         let mut input = Buffer {

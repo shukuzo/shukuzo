@@ -79,7 +79,6 @@ pub(crate) mod tests {
                 &flat.publication,
                 &flat.chain.genesis_hash(),
                 flat.position().unwrap().number,
-                None,
                 &crate::state::kept::Target { child: None, key },
                 &mut shukuzo_core::memory::Charge::default(),
                 &mut |found| Ok(found.map(|value| value.bytes.into_owned())),

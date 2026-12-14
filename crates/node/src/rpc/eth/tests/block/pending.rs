@@ -1,19 +1,16 @@
-use crate::rpc::eth::tests::block::number::populated;
-use crate::rpc::eth::tests::block::raw::typed;
-use crate::rpc::eth::tests::read::{committing, import, import_storage};
-use crate::rpc::eth::tests::{Native, native, result};
 use ethereum::{BlockV3, EnvelopedDecodable as _, PartialHeader, TransactionV3};
 use jsonrpsee::RpcModule;
 use parity_scale_codec::Encode as _;
 use sc_transaction_pool_api::{ChainEvent, MaintainedTransactionPool as _, TransactionPool as _};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use shukuzo_core::block::ethereum::CURRENT_BLOCK;
 use shukuzo_test_support::runtime;
 use sp_blockchain::HeaderBackend as _;
 use sp_core::{H160, U256};
 use sp_runtime::transaction_validity::{TransactionSource, TransactionValidity, ValidTransaction};
 use sp_runtime::{ApplyExtrinsicResult, ExtrinsicInclusionMode, OpaqueExtrinsic};
+
+use crate::rpc::eth::tests::{self, Native};
 
 pub(crate) fn recorded() -> Value {
     serde_json::from_str(include_str!(
@@ -44,7 +41,7 @@ async fn transaction_by_index_is_null_even_with_a_ready_ethereum_transaction() {
 }
 
 async fn request(rpc: &RpcModule<()>, call: &Value) -> Value {
-    result(rpc, call["method"].as_str().unwrap(), call["params"].clone()).await
+    tests::result(rpc, call["method"].as_str().unwrap(), call["params"].clone()).await
 }
 
 fn field<T: DeserializeOwned>(block: &Value, key: &str) -> T {
@@ -79,7 +76,7 @@ fn stock_block(vector: &Value) -> BlockV3 {
 }
 
 async fn load(vector: &Value) -> (Native, RpcModule<()>) {
-    let node = native(false);
+    let node = tests::native(false);
     let simulation = node.simulation();
     let extrinsic = shukuzo_test_support::generated::development::extrinsic(37);
     let block = stock_block(vector);
@@ -139,7 +136,13 @@ async fn load(vector: &Value) -> (Native, RpcModule<()>) {
             (Some(block), Some(vec![status])).encode(),
         )],
     );
-    let best = import_storage(&node, committing(code, &[(CURRENT_BLOCK, Some(child.encode()))]));
+    let best = tests::read::import_storage(
+        &node,
+        tests::read::committing(
+            code,
+            &[(shukuzo_core::block::ethereum::CURRENT_BLOCK, Some(child.encode()))],
+        ),
+    );
     let best = best.hash();
     simulation.pool.maintain(ChainEvent::NewBestBlock { hash: best, tree_route: None }).await;
     let hash = simulation.pool.hash_of(&extrinsic);
@@ -154,11 +157,11 @@ async fn load(vector: &Value) -> (Native, RpcModule<()>) {
 
 #[tokio::test]
 async fn block_passes_all_ready_extrinsics_before_the_futures() {
-    let node = native(false);
+    let node = tests::native(false);
     let simulation = node.simulation();
     let native = shukuzo_test_support::generated::development::extrinsic;
     let ethereum = |seed| {
-        let transaction = typed(seed).transactions.remove(2);
+        let transaction = tests::block::raw::typed(seed).transactions.remove(2);
         OpaqueExtrinsic::from_bytes(&transaction.encode().encode()).unwrap()
     };
     let ready = [native(11), ethereum(12), native(13)];
@@ -196,7 +199,7 @@ async fn block_passes_all_ready_extrinsics_before_the_futures() {
             .encode(),
         ));
     }
-    let block = (Some(populated(11, 0)), Some(Vec::<()>::new())).encode();
+    let block = (Some(tests::block::number::populated(11, 0)), Some(Vec::<()>::new())).encode();
     for order in [[&future[0], &future[1]], [&future[1], &future[0]]] {
         calls.push((
             "EthereumRuntimeRPCApi_pending_block",
@@ -206,7 +209,7 @@ async fn block_passes_all_ready_extrinsics_before_the_futures() {
     }
 
     let code = runtime::checking(&exports, &calls);
-    let best = import(&node, code).hash();
+    let best = tests::read::import(&node, code).hash();
     simulation.pool.maintain(ChainEvent::NewBestBlock { hash: best, tree_route: None }).await;
     for extrinsic in future.into_iter().chain(ready) {
         let hash = simulation.pool.hash_of(&extrinsic);
@@ -219,6 +222,6 @@ async fn block_passes_all_ready_extrinsics_before_the_futures() {
     assert_eq!(status.ready, 3);
     assert_eq!(status.future, 2);
     let rpc = crate::rpc::eth::read::module(simulation).unwrap();
-    let pending = result(&rpc, "eth_getBlockByNumber", json!(["pending", false])).await;
+    let pending = tests::result(&rpc, "eth_getBlockByNumber", json!(["pending", false])).await;
     assert_eq!(pending["number"], "0xb");
 }

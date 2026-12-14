@@ -57,26 +57,7 @@ impl Metadata {
         Self::decode(bytes, None, None)
     }
 
-    /// The structural outcome recorded with this metadata.
-    pub fn resolution(&self) -> &Resolution {
-        &self.resolution
-    }
-
-    pub(crate) fn pallets(&self) -> &[Arc<Pallet>] {
-        self.declarations.as_ref().expect("read metadata has a portable registry")
-    }
-
-    /// The metadata the runtime declared.
-    pub fn original(&self) -> &Arc<RuntimeMetadataPrefixed> {
-        &self.original.0
-    }
-
-    /// The identity of the declared metadata.
-    pub fn identity(&self) -> [u8; DIGEST_BYTES] {
-        self.original.1
-    }
-
-    fn decode(
+    pub(crate) fn decode(
         bytes: &[u8],
         known: Option<Arc<Resolution>>,
         names: Option<&mut Names>,
@@ -102,10 +83,45 @@ impl Metadata {
         };
         Ok(Self { original: (metadata, identity), resolution, declarations })
     }
+
+    /// The structural outcome recorded with this metadata.
+    pub fn resolution(&self) -> &Resolution {
+        &self.resolution
+    }
+
+    pub(crate) fn pallets(&self) -> &[Arc<Pallet>] {
+        self.declarations.as_ref().expect("read metadata has a portable registry")
+    }
+
+    /// The metadata the runtime declared.
+    pub fn original(&self) -> &Arc<RuntimeMetadataPrefixed> {
+        &self.original.0
+    }
+
+    /// The identity of the declared metadata.
+    pub fn identity(&self) -> [u8; DIGEST_BYTES] {
+        self.original.1
+    }
+
+    /// Compiles every declaration row through the same admission compiler.
+    pub(crate) fn names(&self) -> Result<Names, StoreError> {
+        let Some(pallets) = self.declarations.as_deref() else {
+            return Err(StoreError::UnsupportedMetadata);
+        };
+        let mut names = Names::new();
+        let _ = compile::resolve(
+            &self.original.0,
+            &self.original.1,
+            pallets,
+            Some(Arc::clone(&self.resolution)),
+            Some(&mut names),
+        )?;
+        Ok(names)
+    }
 }
 
 // blake2_64(b"Metadata"), the SDK runtime API identity.
-const METADATA_API: [u8; 8] = [0x37, 0xE3, 0x97, 0xFC, 0x7C, 0x91, 0xF5, 0xE4];
+pub(crate) const METADATA_API: [u8; 8] = [0x37, 0xE3, 0x97, 0xFC, 0x7C, 0x91, 0xF5, 0xE4];
 
 /// The SDK runtime instance a call selects: its `CallContext` and the `:heappages` its
 /// `RuntimeCode` carries, which together choose the heap strategy (`executor.rs:511-523`).
@@ -207,15 +223,11 @@ impl core::fmt::Debug for Code {
 const RUNTIMES: u32 = 16;
 /// Successful runtime preparations, keyed by the executed code hash. Raw code discovery never
 /// promises a metadata API. Bump the table suffix whenever its row encoding changes.
-pub(crate) const PREPARED: TableDefinition<'_, [u8; 32], &[u8]> =
-    TableDefinition::new("runtimes/3");
-
-pub(crate) const PREVIOUS: TableDefinition<'_, [u8; 32], &[u8]> =
-    TableDefinition::new("runtimes/2");
+pub(crate) const PREPARED: TableDefinition<'_, [u8; 32], &[u8]> = TableDefinition::new("runtimes");
 
 /// Admission records the consensus outcome by executed code hash, even for untyped code.
 pub(crate) const DURATIONS: TableDefinition<'_, [u8; 32], &[u8]> =
-    TableDefinition::new("slot-durations/1");
+    TableDefinition::new("slot-durations");
 
 /// The codes recording each metadata identity, ordered by identity and then code hash. Bump the
 /// suffix when its layout changes.
@@ -414,39 +426,6 @@ pub(crate) fn head<T: Decode, I: parity_scale_codec::Input>(
     // the fields its own `Core` API declares.
     let version = RuntimeVersion::decode_with_version_hint(input, Some(COMPLETE))?;
     Ok((version, Decode::decode(input)?))
-}
-
-pub(crate) type Previous<'write> = redb::Table<'write, [u8; DIGEST_BYTES], &'static [u8]>;
-
-/// The fold consumes the selected rows. Convert the remaining raw responses in place.
-pub(crate) fn upgrade(write: &redb::WriteTransaction, store: &Store) -> Result<(), StoreError> {
-    let mut previous = write.open_table(PREVIOUS)?;
-    crate::code::declared::fold(write, store, Some(&mut previous))?;
-    for row in previous.iter()? {
-        let (hash, value) = row?;
-        let _ = convert(write, &hash.value(), value.value(), None)?;
-    }
-    drop(previous);
-    let _ = write.delete_table(PREVIOUS)?;
-    Ok(())
-}
-
-fn convert(
-    write: &redb::WriteTransaction,
-    hash: &[u8; DIGEST_BYTES],
-    mut bytes: &[u8],
-    names: Option<&mut Names>,
-) -> Result<RuntimeRow, StoreError> {
-    let version = RuntimeVersion::decode_with_version_hint(&mut bytes, Some(COMPLETE))?;
-    let selected = match Option::<Vec<u8>>::decode(&mut bytes)? {
-        Some(raw) => Some(Ok((Metadata::decode(&raw, None, names)?.resolution, raw))),
-        None => None,
-    };
-    let mut encoded = (&version, &selected).encode();
-    encoded.extend_from_slice(bytes);
-    let _ = write.open_table(PREPARED)?.insert(*hash, encoded.as_slice())?;
-    let (calls, aura) = shukuzo_core::scale::decode_all(bytes)?;
-    Ok(RuntimeRow { version, selected, calls, aura })
 }
 
 #[derive(Default)]
@@ -685,6 +664,30 @@ impl Store {
     }
 }
 
+/// The metadata `identity` names among the runtimes `runtimes/3` records in `read`, without
+/// consulting the legacy `runtime-metadata/1` reverse index.
+pub(crate) fn metadata_for_identity(
+    read: &redb::ReadTransaction,
+    identity: &[u8; DIGEST_BYTES],
+) -> Result<Option<Metadata>, StoreError> {
+    let table = read.open_table(PREPARED)?;
+    for row in table.iter()? {
+        let (_, value) = row?;
+        let mut bytes = value.value();
+        let (_, Some(Ok(resolution))) = head::<Arc<Resolution>, _>(&mut bytes)? else {
+            continue;
+        };
+        if resolution.as_ref().as_ref().is_ok_and(|outcomes| outcomes.identity == *identity) {
+            let selected = Vec::<u8>::decode(&mut bytes)?;
+            let metadata = Metadata::decode(&selected, Some(resolution), None)?;
+            if metadata.identity() == *identity {
+                return Ok(Some(metadata));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// The metadata `identity` names among the runtimes `runtimes/3` records; refused where no
 /// recorded code returned it.
 fn recorded(store: &Store, identity: &[u8; DIGEST_BYTES]) -> Result<Metadata, StoreError> {
@@ -768,7 +771,6 @@ pub(crate) fn follow_code(write: &redb::WriteTransaction, store: &Store) -> Resu
     for table in [PREPARED, DURATIONS] {
         write.open_table(table)?.retain(|hash, _| kept.contains(&hash))?;
     }
-    write.open_table(METADATA_IDENTITIES)?.retain(|(_, hash), ()| kept.contains(&hash))?;
     Ok(())
 }
 
@@ -776,12 +778,8 @@ fn write_recording(
     write: &redb::WriteTransaction,
     hash: &[u8; DIGEST_BYTES],
     encoded: &[u8],
-    identity: Option<&[u8; DIGEST_BYTES]>,
 ) -> Result<(), StoreError> {
     let _ = write.open_table(PREPARED)?.insert(*hash, encoded)?;
-    if let Some(identity) = identity {
-        let _ = write.open_table(METADATA_IDENTITIES)?.insert((*identity, *hash), ())?;
-    }
     Ok(())
 }
 
@@ -1159,19 +1157,11 @@ impl Cache {
         &self,
         write: &redb::WriteTransaction,
         hash: &[u8; DIGEST_BYTES],
-        previous: Option<&mut Previous<'_>>,
         blob: impl FnOnce() -> Result<Option<B>, StoreError>,
     ) -> Result<Option<Admitted>, StoreError> {
         let recorded = write.open_table(DURATIONS)?.get(*hash)?.is_some();
-        let mut names = Names::new();
-        let held = if let Some(previous) = previous
-            && let Some(row) = previous.remove(*hash)?
-        {
-            Some(Prepared::restore(convert(write, hash, row.value(), Some(&mut names))?)?)
-        } else {
-            Prepared::current(write, hash)?
-        }
-        .map(Arc::new);
+        let names = Names::new();
+        let held = Prepared::current(write, hash)?.map(Arc::new);
         let settled = held.as_ref().is_some_and(|facts| facts.selected.get().is_some());
         let blob = if recorded && settled { None } else { blob()? };
         let Some(blob) = blob else {
@@ -1211,12 +1201,7 @@ impl Cache {
         }
         let encoded =
             held.encode_responses(&held.responses(), held.selected.get(), held.aura.get());
-        write_recording(
-            write,
-            &code.hash,
-            &encoded,
-            held.typed.get().map(|metadata| &metadata.original.1),
-        )?;
+        write_recording(write, &code.hash, &encoded)?;
         let mut preparations = self.preparations.lock();
         trim(&mut preparations, 0, idle_preparation);
         let _ = preparations.insert(code.hash, Arc::clone(&held));
@@ -1592,18 +1577,10 @@ impl Code {
                 Some(recorded) => Some(recorded),
                 None => preparation.aura.as_ref(),
             };
-            let identity = match selection {
-                Some(Ok((_, bytes))) => Some(match (&typed, facts.typed.get()) {
-                    (Some(metadata), _) | (None, Some(metadata)) => metadata.identity(),
-                    (None, None) => sp_crypto_hashing::blake2_256(bytes),
-                }),
-                Some(Err(_)) | None => None,
-            };
             write_recording(
                 &write,
                 &self.hash,
                 &held.encode_responses(&responses, selection, aura),
-                identity.as_ref(),
             )?;
             store.core().publish(
                 write,

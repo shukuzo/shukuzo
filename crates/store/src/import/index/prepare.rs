@@ -224,6 +224,11 @@ impl Index {
         Ok(Workspace { output, prepared })
     }
 
+    /// The pallet and entry name of a posting source prefix at `block`, when declared.
+    pub fn source_name(&self, block: u32, prefix: &[u8]) -> Result<Option<(&str, &str)>, StoreError> {
+        self.history.lookup_source_name(&self.entry, block, prefix)
+    }
+
     /// Encodes a typed value for the declared domain at `block`.
     ///
     /// A representation change has a removal prefix and an addition prefix. Otherwise the
@@ -631,7 +636,7 @@ fn tail(
     while let Some(from) = next.filter(|from| blocks.contains(from)) {
         require_active(Some(active))?;
         let through = match occurrence {
-            Occurrence::Keys => key_end(history, entry, from, *blocks.end(), budget)?,
+            Occurrence::Keys => key_end(history, entry, from, *blocks.end())?,
             Occurrence::Events | Occurrence::Signers => *blocks.end(),
         };
         let range = from..=through;
@@ -650,11 +655,9 @@ fn key_end(
     entry: &Entry,
     from: u32,
     through: u32,
-    budget: &Arc<Budget>,
 ) -> Result<u32, StoreError> {
     let declarations =
         history.indices().get(entry).ok_or(StoreError::UnknownIndex { block: from })?;
-    let mut charge = budget.charge(0)?;
     let first = declarations.partition_point(|(run, _)| *run.end() < from.saturating_sub(1));
     let last = declarations.partition_point(|(run, _)| *run.start() <= through);
     let Some(relevant) = declarations.get(first..last) else { return Ok(through) };
@@ -663,8 +666,7 @@ fn key_end(
         if !(from..=through).contains(&boundary) || older.end().checked_add(1) != Some(boundary) {
             continue;
         }
-        let framed = super::domain::cuts(entry, old.as_ref(), new.as_ref(), &mut charge)?;
-        if framed {
+        if super::domain::cuts(old.as_ref(), new.as_ref()) {
             return Ok(if boundary == from { from } else { boundary - 1 });
         }
     }

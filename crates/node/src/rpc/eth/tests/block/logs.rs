@@ -1,12 +1,6 @@
-use crate::rpc::concurrency::TARGET;
-use crate::rpc::eth::receipt::data;
-use crate::rpc::eth::tests::block::number::populated;
-use crate::rpc::eth::tests::block::receipts::receipts;
-use crate::rpc::eth::tests::read::{committing, exports, import_storage, import_storage_at};
-use crate::rpc::eth::tests::{Native, native, response, result};
-use crate::rpc::server::tests::{SubscriptionAccounting, SubscriptionProbe};
-use crate::warp::syncing::{Activity, Syncing};
 use core::time::Duration;
+use std::sync::Arc;
+
 use ethereum::{BlockV3, ReceiptV4};
 use futures::StreamExt as _;
 use jsonrpsee::core::client::{ReceivedMessage, TransportReceiverT, TransportSenderT};
@@ -19,14 +13,19 @@ use sc_consensus::{
 };
 use sc_network_sync::service::syncing_service::ToServiceCommand;
 use sc_network_sync::{SyncState, SyncStatus};
+use sc_rpc_api::chain::ChainApiServer as _;
+use sc_rpc_api::state::StateApiServer as _;
 use serde_json::{Value, json};
-use shukuzo_core::block::ethereum::{CURRENT_BLOCK, CURRENT_RECEIPTS};
 use shukuzo_test_support::{history, runtime};
 use sp_blockchain::HeaderBackend as _;
 use sp_consensus::BlockOrigin;
 use sp_state_machine::{Backend as _, StorageCollection};
 use sp_storage::StateVersion;
-use std::sync::Arc;
+
+use crate::rpc::eth::tests::block::receipts::receipts;
+use crate::rpc::eth::tests::{self, Native};
+use crate::rpc::server::tests::{SubscriptionAccounting, SubscriptionProbe};
+use crate::warp::syncing::{Activity, Syncing};
 
 const METHOD: &str = "eth_getLogs";
 
@@ -49,8 +48,11 @@ pub(crate) fn accrued<'log>(logs: impl IntoIterator<Item = &'log ethereum::Log>)
 
 /// A block of four transactions whose header bloom accrues the logs of `receipts`.
 fn ethereum(seed: u8, receipts: Option<&[ReceiptV4]>) -> BlockV3 {
-    let mut block = populated(seed, 4);
-    let logs = receipts.into_iter().flatten().flat_map(|receipt| &data(receipt).logs);
+    let mut block = tests::block::number::populated(seed, 4);
+    let logs = receipts
+        .into_iter()
+        .flatten()
+        .flat_map(|receipt| &crate::rpc::eth::receipt::data(receipt).logs);
     block.header.logs_bloom.0 = accrued(logs);
     block
 }
@@ -62,27 +64,31 @@ fn mined(seed: u8) -> BlockV3 {
 
 fn code(seed: u8, receipts: Option<Vec<ReceiptV4>>) -> StorageCollection {
     let block = ethereum(seed, receipts.as_deref());
-    committing(
-        runtime::checking(&exports(seed, 6), &[]),
+    tests::read::committing(
+        runtime::checking(&tests::read::exports(seed, 6), &[]),
         &[
-            (CURRENT_BLOCK, Some(block.encode())),
-            (CURRENT_RECEIPTS, receipts.map(|stored| stored.encode())),
+            (shukuzo_core::block::ethereum::CURRENT_BLOCK, Some(block.encode())),
+            (
+                shukuzo_core::block::ethereum::CURRENT_RECEIPTS,
+                receipts.map(|stored| stored.encode()),
+            ),
         ],
     )
 }
 
 fn installed(node: &Native, seed: u8, receipts: Option<Vec<ReceiptV4>>) -> u32 {
-    import_storage(node, code(seed, receipts)).number
+    tests::read::import_storage(node, code(seed, receipts)).number
 }
 
 #[tokio::test]
 async fn ordered_logs_keep_their_original_indices_across_blocks_and_filters() {
-    let node = native(false);
+    let node = tests::native(false);
     let first = installed(&node, 11, Some(receipts(11)));
     let second = installed(&node, 12, Some(receipts(12)));
     let lower = format!("{first:#x}");
     let upper = format!("{second:#x}");
-    let all = result(&node.module, METHOD, json!([{"fromBlock":lower,"toBlock":upper}])).await;
+    let all =
+        tests::result(&node.module, METHOD, json!([{"fromBlock":lower,"toBlock":upper}])).await;
     let all = all.as_array().unwrap();
     assert_eq!(all.len(), 8);
     for (position, row) in all.iter().enumerate() {
@@ -93,7 +99,7 @@ async fn ordered_logs_keep_their_original_indices_across_blocks_and_filters() {
         assert_eq!(row["removed"], false);
     }
     let topics = json!([null, [sp_core::H256::repeat_byte(1), sp_core::H256::repeat_byte(3)]]);
-    let selected = result(
+    let selected = tests::result(
         &node.module,
         METHOD,
         json!({"filter":{
@@ -102,7 +108,7 @@ async fn ordered_logs_keep_their_original_indices_across_blocks_and_filters() {
     )
     .await;
     assert_eq!(selected, json!([all[1], all[3], all[5], all[7]]));
-    let selected = result(
+    let selected = tests::result(
         &node.module,
         METHOD,
         json!([{
@@ -112,28 +118,34 @@ async fn ordered_logs_keep_their_original_indices_across_blocks_and_filters() {
     )
     .await;
     assert_eq!(selected, json!([all[1], all[4]]));
-    let empty = result(&node.module, METHOD, json!([{"fromBlock":lower,"address":[]}])).await;
+    let empty =
+        tests::result(&node.module, METHOD, json!([{"fromBlock":lower,"address":[]}])).await;
     assert_eq!(empty, json!([]));
     let future =
-        result(&node.module, METHOD, json!([{"fromBlock":format!("{:#x}",second + 1)}])).await;
+        tests::result(&node.module, METHOD, json!([{"fromBlock":format!("{:#x}",second + 1)}]))
+            .await;
     assert_eq!(future, json!([]));
 
-    let block = crate::rpc::eth::tests::block::raw::typed(1);
+    let block = tests::block::raw::typed(1);
     let mut original = receipts(1);
     let ReceiptV4::Legacy(first) = &mut original[0] else { unreachable!() };
     let extra = first.logs[0].clone();
     first.logs.push(extra);
     let ReceiptV4::EIP2930(second) = &mut original[1] else { unreachable!() };
     second.logs.clear();
-    let _ = import_storage(
+    let _ = tests::read::import_storage(
         &node,
-        committing(
-            runtime::checking(&exports(1, 6), &[]),
-            &[(CURRENT_BLOCK, Some(block.encode())), (CURRENT_RECEIPTS, Some(original.encode()))],
+        tests::read::committing(
+            runtime::checking(&tests::read::exports(1, 6), &[]),
+            &[
+                (shukuzo_core::block::ethereum::CURRENT_BLOCK, Some(block.encode())),
+                (shukuzo_core::block::ethereum::CURRENT_RECEIPTS, Some(original.encode())),
+            ],
         ),
     );
     let values =
-        result(&node.module, METHOD, json!([{"fromBlock":"latest","toBlock":"latest"}])).await;
+        tests::result(&node.module, METHOD, json!([{"fromBlock":"latest","toBlock":"latest"}]))
+            .await;
     let values = values.as_array().unwrap();
     assert_eq!(values.len(), 4);
     for (value, (tx, first, local)) in
@@ -151,18 +163,19 @@ async fn ordered_logs_keep_their_original_indices_across_blocks_and_filters() {
 
 #[tokio::test]
 async fn a_missing_middle_receipt_fails_the_whole_log_range() {
-    let node = native(false);
+    let node = tests::native(false);
     let first = installed(&node, 11, Some(receipts(11)));
     let _ = installed(&node, 12, None);
     let _ = installed(&node, 13, Some(receipts(13)));
-    let reply = response(&node.module, METHOD, json!([{"fromBlock":format!("{first:#x}")}])).await;
+    let reply =
+        tests::response(&node.module, METHOD, json!([{"fromBlock":format!("{first:#x}")}])).await;
     assert!(reply.get("result").is_none());
     assert_eq!(reply["error"]["code"], -32603);
 }
 
 #[tokio::test]
 async fn log_filters_reject_contradictory_selectors_and_overlong_alternatives() {
-    let node = native(false);
+    let node = tests::native(false);
     let too_many = vec![sp_core::H256::zero(); 1025];
     for filter in [
         json!({"blockHash":sp_core::H256::zero(),"fromBlock":"latest"}),
@@ -171,7 +184,7 @@ async fn log_filters_reject_contradictory_selectors_and_overlong_alternatives() 
         json!({"address":vec![sp_core::H160::zero(); 1025]}),
         json!({"unknown":null}),
     ] {
-        let reply = response(&node.module, METHOD, json!([filter])).await;
+        let reply = tests::response(&node.module, METHOD, json!([filter])).await;
         assert_eq!(reply["error"]["code"], -32602, "{reply}");
     }
 }
@@ -194,7 +207,7 @@ fn transaction_pool(
 
 #[tokio::test]
 async fn polling_a_fork_retracts_only_delivered_logs_and_enacts_the_new_branch_in_order() {
-    let mut node = native(false);
+    let mut node = tests::native(false);
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
     let filters = crate::rpc::eth::filters::module(
         node.calls(),
@@ -209,23 +222,30 @@ async fn polling_a_fork_retracts_only_delivered_logs_and_enacts_the_new_branch_i
     )
     .unwrap();
     node.module.merge(filters).unwrap();
-    let common = import_storage(&node, code(11, Some(receipts(11))));
+    let common = tests::read::import_storage(&node, code(11, Some(receipts(11))));
     let _ = installed(&node, 12, Some(receipts(12)));
     let _ = installed(&node, 13, Some(receipts(13)));
-    let blocks = result(&node.module, "eth_newBlockFilter", json!([])).await;
-    let logs =
-        result(&node.module, "eth_newFilter", json!([{"topics":[null,sp_core::H256::zero()]}]))
-            .await;
+    let blocks = tests::result(&node.module, "eth_newBlockFilter", json!([])).await;
+    let logs = tests::result(
+        &node.module,
+        "eth_newFilter",
+        json!([{"topics":[null,sp_core::H256::zero()]}]),
+    )
+    .await;
     let old = mined(13).header.hash();
-    assert_eq!(result(&node.module, "eth_getFilterChanges", json!([blocks])).await, json!([old]));
-    let initial = result(&node.module, "eth_getFilterChanges", json!([logs])).await;
+    assert_eq!(
+        tests::result(&node.module, "eth_getFilterChanges", json!([blocks])).await,
+        json!([old])
+    );
+    let initial = tests::result(&node.module, "eth_getFilterChanges", json!([logs])).await;
     assert_eq!(initial.as_array().unwrap().len(), 1);
     assert_eq!(initial[0]["blockHash"], json!(old));
     assert_eq!(initial[0]["removed"], false);
-    let side = import_storage_at(&node, &common, code(22, Some(receipts(22))), Vec::new());
-    let _ = import_storage_at(&node, &side, code(23, Some(receipts(23))), Vec::new());
+    let side =
+        tests::read::import_storage_at(&node, &common, code(22, Some(receipts(22))), Vec::new());
+    let _ = tests::read::import_storage_at(&node, &side, code(23, Some(receipts(23))), Vec::new());
     let hashes = [mined(22).header.hash(), mined(23).header.hash()];
-    let changed = result(&node.module, "eth_getFilterChanges", json!([logs])).await;
+    let changed = tests::result(&node.module, "eth_getFilterChanges", json!([logs])).await;
     let changed = changed.as_array().unwrap();
     assert_eq!(changed.len(), 3);
     let mut retracted = initial[0].clone();
@@ -235,19 +255,22 @@ async fn polling_a_fork_retracts_only_delivered_logs_and_enacts_the_new_branch_i
         assert_eq!(row["blockHash"], json!(hash));
         assert_eq!(row["removed"], false);
     }
-    assert_eq!(result(&node.module, "eth_getFilterChanges", json!([blocks])).await, json!(hashes));
-    assert_eq!(result(&node.module, "eth_getFilterChanges", json!([logs])).await, json!([]));
-    let current = result(&node.module, "eth_getFilterLogs", json!([logs])).await;
+    assert_eq!(
+        tests::result(&node.module, "eth_getFilterChanges", json!([blocks])).await,
+        json!(hashes)
+    );
+    assert_eq!(tests::result(&node.module, "eth_getFilterChanges", json!([logs])).await, json!([]));
+    let current = tests::result(&node.module, "eth_getFilterLogs", json!([logs])).await;
     assert_eq!(current, json!([changed[2]]));
-    assert_eq!(result(&node.module, "eth_uninstallFilter", json!([logs])).await, true);
-    let missing = response(&node.module, "eth_getFilterChanges", json!([logs])).await;
+    assert_eq!(tests::result(&node.module, "eth_uninstallFilter", json!([logs])).await, true);
+    let missing = tests::response(&node.module, "eth_getFilterChanges", json!([logs])).await;
     assert_eq!(missing["error"]["code"], -32603);
 }
 
 #[tokio::test]
 async fn an_import_sends_the_committed_ethereum_header_and_matching_logs_to_open_subscriptions() {
-    let mut node = native(false);
-    let parent = import_storage(&node, code(11, Some(receipts(11))));
+    let mut node = tests::native(false);
+    let parent = tests::read::import_storage(&node, code(11, Some(receipts(11))));
     assert_eq!(node.client.info().best_hash, parent.hash());
     let _tasks = subscriptions(&mut node);
     let mut heads = node.module.subscribe("eth_subscribe", ["newHeads"], 2).await.unwrap();
@@ -301,9 +324,12 @@ async fn an_import_sends_the_committed_ethereum_header_and_matching_logs_to_open
     assert_eq!(head["hash"], json!(ethereum));
     assert_eq!(head["timestamp"], json!(sp_core::U256::from(header.timestamp / 1000)));
     assert_eq!(head["size"], json!(sp_core::U256::from(rlp::encode(&header).len())));
-    let expected =
-        result(&node.module, METHOD, json!([{"topics":[null,sp_core::H256::repeat_byte(2)]}]))
-            .await;
+    let expected = tests::result(
+        &node.module,
+        METHOD,
+        json!([{"topics":[null,sp_core::H256::repeat_byte(2)]}]),
+    )
+    .await;
     assert_eq!(expected, json!([log]));
     assert_eq!(log["transactionIndex"], "0x2");
     assert_eq!(log["removed"], false);
@@ -348,7 +374,7 @@ fn subscriptions_with(
 
 #[tokio::test(start_paused = true)]
 async fn a_syncing_subscription_admits_the_status_request_and_samples_the_best_block() {
-    let mut node = native(false);
+    let mut node = tests::native(false);
     let height = installed(&node, 11, Some(receipts(11)));
     let transitions = Arc::new(Syncing::new(Activity::Idle));
     let _tasks = subscriptions_with(&mut node, Arc::clone(&transitions), crate::rpc::tests::clock);
@@ -357,8 +383,11 @@ async fn a_syncing_subscription_admits_the_status_request_and_samples_the_best_b
     let (idle, _) = subscription.next::<Value>().await.unwrap().unwrap();
     assert_eq!(idle, false);
     transitions.publish(Activity::Major);
-    let _ =
-        tokio::time::timeout(TARGET, async { drop(node.commands.next().await) }).await.unwrap_err();
+    let _ = tokio::time::timeout(crate::rpc::concurrency::TARGET, async {
+        drop(node.commands.next().await)
+    })
+    .await
+    .unwrap_err();
     drop(held);
 
     let Some(ToServiceCommand::Status(send)) = node.commands.next().await else {
@@ -386,7 +415,7 @@ async fn a_syncing_subscription_admits_the_status_request_and_samples_the_best_b
 
 #[tokio::test]
 async fn non_log_subscriptions_ignore_log_selector_conflicts() {
-    let mut node = native(false);
+    let mut node = tests::native(false);
     let _tasks = subscriptions(&mut node);
     let filter = json!({"blockHash": sp_core::H256::zero(), "fromBlock": "latest"});
     for kind in ["newHeads", "syncing", "newPendingTransactions"] {
@@ -421,7 +450,7 @@ fn gated() -> std::time::Instant {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_waiting_log_query_leaves_its_serving_thread_to_other_connections() {
-    let node = native(false);
+    let node = tests::native(false);
     let number = installed(&node, 11, Some(receipts(11)));
     let pool = Arc::new(tokio::sync::Semaphore::new(2));
     let input = crate::rpc::server::input().unwrap();
@@ -454,16 +483,14 @@ async fn a_waiting_log_query_leaves_its_serving_thread_to_other_connections() {
     let gate = GATE.lock().await;
     let block = format!("{number:#x}");
     let logs = tokio::spawn(post(METHOD, json!([{"fromBlock":block,"toBlock":block}])));
-    tokio::time::timeout(crate::rpc::eth::tests::ANSWER, ENTERED.notified()).await.unwrap();
+    tokio::time::timeout(tests::ANSWER, ENTERED.notified()).await.unwrap();
     assert_eq!(pool.available_permits(), 1);
-    let ping = tokio::time::timeout(crate::rpc::eth::tests::ANSWER, post("ping", json!([])))
-        .await
-        .unwrap();
+    let ping = tokio::time::timeout(tests::ANSWER, post("ping", json!([]))).await.unwrap();
     let ping: Value = serde_json::from_slice(ping.body()).unwrap();
     assert_eq!(ping["result"], true, "{ping}");
     assert!(!logs.is_finished());
     drop(gate);
-    let logs = tokio::time::timeout(crate::rpc::eth::tests::ANSWER, logs).await.unwrap().unwrap();
+    let logs = tokio::time::timeout(tests::ANSWER, logs).await.unwrap().unwrap();
     let logs: Value = serde_json::from_slice(logs.body()).unwrap();
     assert_eq!(logs["result"].as_array().map(Vec::len), Some(4), "{logs}");
 }
@@ -538,7 +565,7 @@ async fn subscribe(
 
 #[tokio::test]
 async fn a_drained_subscription_reply_releases_the_request_answer_account() {
-    let mut node = native(false);
+    let mut node = tests::native(false);
     let _tasks = subscriptions(&mut node);
     let mut connections = observe_connections(&mut node);
     let (server, _methods) = subscription_server(&node, 1);
@@ -560,7 +587,7 @@ async fn a_drained_subscription_reply_releases_the_request_answer_account() {
 
 #[tokio::test(start_paused = true)]
 async fn an_in_process_subscription_waits_while_the_serving_pool_is_busy() {
-    let mut node = native(false);
+    let mut node = tests::native(false);
     let _ = installed(&node, 11, Some(receipts(11)));
     let _tasks = subscriptions(&mut node);
     let rpc = sc_service::RpcHandlers::new(Arc::new(node.module.clone()), Vec::new());
@@ -573,7 +600,8 @@ async fn an_in_process_subscription_waits_while_the_serving_pool_is_busy() {
 
     let held = node.pool.try_acquire().unwrap();
     let _ = installed(&node, 12, Some(receipts(12)));
-    let _ = tokio::time::timeout(2 * TARGET, events.recv()).await.unwrap_err();
+    let _ =
+        tokio::time::timeout(2 * crate::rpc::concurrency::TARGET, events.recv()).await.unwrap_err();
     tokio::time::resume();
     drop(held);
     let event = shukuzo_test_utils::wait::completed("the in-process head arrives", events.recv())
@@ -586,7 +614,7 @@ async fn an_in_process_subscription_waits_while_the_serving_pool_is_busy() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_subscribed_head_waits_for_its_own_connection_slots_only() {
-    let mut node = native(false);
+    let mut node = tests::native(false);
     let _ = installed(&node, 11, Some(receipts(11)));
     let _tasks = subscriptions(&mut node);
     let mut connections = observe_connections(&mut node);
@@ -641,19 +669,21 @@ async fn a_subscribed_head_waits_for_its_own_connection_slots_only() {
     assert_eq!(event["params"]["result"]["hash"], json!(mined(12).header.hash()));
 }
 
+static READINGS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 /// The paused test clock, advanced by one second of work at each reading.
 fn working() -> std::time::Instant {
-    static READINGS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     let readings = READINGS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     crate::rpc::tests::clock() + Duration::from_secs(1) * readings
 }
 
 #[tokio::test(start_paused = true)]
 async fn one_log_update_counts_work_across_its_blocks_but_excludes_admission() {
-    let mut node = native(false);
-    let common = import_storage(&node, code(11, Some(receipts(11))));
-    let old = import_storage(&node, code(12, Some(receipts(12))));
-    let side = import_storage_at(&node, &common, code(22, Some(receipts(22))), Vec::new());
+    let mut node = tests::native(false);
+    let common = tests::read::import_storage(&node, code(11, Some(receipts(11))));
+    let old = tests::read::import_storage(&node, code(12, Some(receipts(12))));
+    let side =
+        tests::read::import_storage_at(&node, &common, code(22, Some(receipts(22))), Vec::new());
     let mut operation = node.store.begin_operation().unwrap();
     operation.mark_head(old.hash()).unwrap();
     node.store.commit_operation(operation).unwrap();
@@ -668,7 +698,7 @@ async fn one_log_update_counts_work_across_its_blocks_but_excludes_admission() {
     assert!(answer.get("result").is_some(), "{answer}");
 
     let held = node.pool.try_acquire().unwrap();
-    let _ = import_storage_at(&node, &side, code(23, Some(receipts(23))), Vec::new());
+    let _ = tests::read::import_storage_at(&node, &side, code(23, Some(receipts(23))), Vec::new());
     let wait = crate::rpc::eth::logs::TIMEOUT + Duration::from_secs(1);
     let _ = tokio::time::timeout(wait, events.recv()).await.unwrap_err();
     drop(held);
@@ -705,7 +735,7 @@ async fn wait_slots(connection: &crate::rpc::concurrency::Connection, free: usiz
 #[tokio::test]
 async fn closing_a_socket_releases_an_accepted_subscription_waiting_to_read() {
     for accepted in [false, true] {
-        let mut node = native(false);
+        let mut node = tests::native(false);
         if accepted {
             let _ = installed(&node, 11, Some(receipts(11)));
         }
@@ -755,8 +785,8 @@ async fn closing_a_socket_releases_an_accepted_subscription_waiting_to_read() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn more_subscriptions_than_call_slots_receive_each_ethereum_head() {
-    for count in [3u32, 4] {
-        let mut node = native(false);
+    for count in [3_u32, 4] {
+        let mut node = tests::native(false);
         let _ = installed(&node, 11, Some(receipts(11)));
         let _tasks = subscriptions(&mut node);
         let (server, _methods) = subscription_server(&node, count as usize);
@@ -788,11 +818,8 @@ async fn more_subscriptions_than_call_slots_receive_each_ethereum_head() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_subscriptions_send_their_current_items_with_two_ethereum_subscriptions_idle() {
-    use sc_rpc_api::chain::ChainApiServer as _;
-    use sc_rpc_api::state::StateApiServer as _;
-
-    let mut node = native(false);
-    let best = import_storage(&node, code(11, Some(receipts(11))));
+    let mut node = tests::native(false);
+    let best = tests::read::import_storage(&node, code(11, Some(receipts(11))));
     let finalized = node.client.header(node.client.info().finalized_hash).unwrap().unwrap();
     let version = node.client.runtime_version_at(best.hash()).unwrap();
     let tasks = subscriptions(&mut node);

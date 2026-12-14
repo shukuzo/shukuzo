@@ -12,7 +12,12 @@ use shukuzo_core::schema::Schema;
 use shukuzo_core::schema::alignment::{AlignmentError, Declaration};
 
 use super::super::boundary::{Boundary, Member};
+use super::super::domain::TypeDomain;
 use super::{admission, prefixed};
+
+fn domain(declaration: Declaration) -> Arc<TypeDomain> {
+    TypeDomain::compile(vec![declaration], admission()).unwrap()
+}
 
 fn declaration<T: TypeInfo + 'static>() -> (Program, Declaration) {
     declaration_with_registry::<T>(false)
@@ -31,7 +36,7 @@ fn members<'key>(key: &'key [u8], parts: &[Program], selected: &[usize]) -> Vec<
     let mut input = Vec::new();
     shukuzo_core::storage::key_parts(
         parts,
-        &vec![StorageHasher::Identity; parts.len()],
+        core::iter::repeat_n(StorageHasher::Identity, parts.len()),
         key,
         &mut admission(),
         |part, bytes| {
@@ -48,7 +53,7 @@ fn members<'key>(key: &'key [u8], parts: &[Program], selected: &[usize]) -> Vec<
 fn a_key_keeps_its_membership_when_the_declared_integer_widens() {
     let (narrow, old) = declaration::<u16>();
     let (wide, new) = declaration::<u32>();
-    let boundary = Boundary::new(vec![old], vec![new], &mut admission()).unwrap();
+    let boundary = Boundary::new(&domain(old), &domain(new), &mut admission()).unwrap();
     let key = [7, 0, 0, 0];
     let old_members = members(&key, &[narrow.clone(), narrow], &[0]);
     let new_members = members(&key, &[wide], &[0]);
@@ -64,7 +69,7 @@ fn a_key_keeps_its_membership_when_the_declared_integer_widens() {
 fn a_refused_second_prefix_refunds_the_first_prefix() {
     let (_, older) = declaration::<u16>();
     let (_, newer) = declaration::<u32>();
-    let boundary = Boundary::new(vec![older], vec![newer], &mut admission()).unwrap();
+    let boundary = Boundary::new(&domain(older), &domain(newer), &mut admission()).unwrap();
     let literal = UInt32Array::from(vec![7]);
     let observe = |refuse_at: Option<usize>| {
         let state = Arc::new(parking_lot::Mutex::new((0_usize, 0_usize)));
@@ -118,7 +123,7 @@ enum New {
 fn an_untouched_key_uses_distinct_prefixes_for_retagged_members() {
     let (old_key, old) = declaration::<Old>();
     let (new_key, new) = declaration::<New>();
-    let boundary = Boundary::new(vec![old], vec![new], &mut admission()).unwrap();
+    let boundary = Boundary::new(&domain(old), &domain(new), &mut admission()).unwrap();
     let mut charge = admission();
     let key = [0];
     let before = members(&key, core::slice::from_ref(&old_key), &[0]);
@@ -173,7 +178,7 @@ fn a_missing_named_field_and_zero_are_different_key_members() {
     let (new_key, new) = declaration::<After>();
     let (pad_byte, _) = declaration::<u8>();
     let (pad_word, _) = declaration::<u16>();
-    let boundary = Boundary::new(vec![old], vec![new], &mut admission()).unwrap();
+    let boundary = Boundary::new(&domain(old), &domain(new), &mut admission()).unwrap();
     let key = [0, 7, 0, 0, 0];
     let before = members(&key, &[pad_byte, old_key, pad_word], &[1]);
     let after = members(&key, &[new_key], &[0]);
@@ -200,7 +205,7 @@ fn a_missing_named_field_and_zero_are_different_key_members() {
 fn equivalent_declarations_share_one_unframed_seek() {
     let (old_key, old) = declaration::<u16>();
     let (_, new) = declaration_with_registry::<u16>(true);
-    let boundary = Boundary::new(vec![old], vec![new], &mut admission()).unwrap();
+    let boundary = Boundary::new(&domain(old), &domain(new), &mut admission()).unwrap();
     let key = [7, 0];
     let before = members(&key, &[old_key], &[0]);
     let mut charge = admission();

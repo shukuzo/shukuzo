@@ -5,10 +5,12 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs;
+use std::io::Write as _;
 use std::os::unix::fs::{DirEntryExt as _, FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use parity_scale_codec::DecodeAll as _;
 use parking_lot::Mutex;
 use redb::{ReadableDatabase as _, ReadableTable as _};
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
@@ -18,13 +20,12 @@ use sp_blockchain::HeaderBackend as _;
 use crate::chain::tests::chain;
 use crate::file::{self, Kind};
 use crate::pruning::Pruning;
-use crate::store::FILES;
-use crate::store::tests::finalization::snapshot;
+use crate::store::tests::finalization;
 use crate::store::tests::recovery::Recovery;
 use crate::sync::testing::{Observer, Observing};
 use crate::{ErrorKind, File, Store, StoreError};
 
-/// SplitMix64, the seeded source of every fault choice.
+/// `SplitMix64`, the seeded source of every fault choice.
 #[derive(Debug, Clone, Copy, Default)]
 struct SplitMix64(u64);
 
@@ -122,6 +123,7 @@ impl Disk {
     fn stable(&self) -> Image {
         let mut image = Image::new();
         let mut directories = vec![(PathBuf::new(), fs::metadata(&self.root).unwrap().ino())];
+        // Bound: each directory in the synchronized tree is visited once, down to the leaves.
         while let Some((relative, inode)) = directories.pop() {
             if let Some(names) = self.directories.get(&inode) {
                 for (name, (inode, directory)) in names {
@@ -235,11 +237,8 @@ impl PowerLoss {
         Self { disk, observer, observing }
     }
 
-    /// Replaces the recorder with a callback owning both pre-sync images and Disk advancement.
-    fn record(&mut self, observer: Observer) {
-        self.observing =
-            crate::sync::testing::observe(&self.disk.lock().root, Arc::clone(&observer));
-        self.observer = observer;
+    pub(crate) fn restore_stable(&self, root: &Path) {
+        restore(root, &self.disk.lock().stable());
     }
 
     /// Calls `capture` at each synchronization under the root before the recorder, so it sees
@@ -266,12 +265,15 @@ impl PowerLoss {
         self.before(capture)
     }
 
-    fn calls(&self) -> u64 {
-        self.disk.lock().calls
+    /// Replaces the recorder with a callback owning both pre-sync images and Disk advancement.
+    fn record(&mut self, observer: Observer) {
+        self.observing =
+            crate::sync::testing::observe(&self.disk.lock().root, Arc::clone(&observer));
+        self.observer = observer;
     }
 
-    pub(crate) fn restore_stable(&self, root: &Path) {
-        restore(root, &self.disk.lock().stable());
+    fn calls(&self) -> u64 {
+        self.disk.lock().calls
     }
 }
 
@@ -319,11 +321,11 @@ fn open(recovery: &Recovery, directory: &Path) -> Result<Arc<Store>, StoreError>
 /// Runs `operation` until the first synchronization of the directory `root` at which `stop`
 /// holds, where it stops as a process does: that synchronization does not happen, and every
 /// write before it stays where the process left it, unsynchronized.
-fn stopped_at(
+fn stopped_at<F: FnOnce()>(
     power: &mut PowerLoss,
     root: &Path,
     stop: fn(&Path) -> bool,
-    operation: impl FnOnce(),
+    operation: F,
 ) {
     let root = root.to_path_buf();
     let observer: Observer = Arc::new(move |_, path, _| {
@@ -598,12 +600,16 @@ fn finalized_change_order_survives_reopen_and_later_import() {
                 );
             }
         }
-        assert_snapshot(&snapshot(&actual), &snapshot(&expected), index as u64);
+        assert_snapshot(
+            &finalization::snapshot(&actual),
+            &finalization::snapshot(&expected),
+            index as u64,
+        );
         if index == 0 {
-            let before = snapshot(&actual);
+            let before = finalization::snapshot(&actual);
             drop(actual);
             actual = open(&recovery, directories[1].path()).unwrap();
-            assert_snapshot(&snapshot(&actual), &before, index as u64);
+            assert_snapshot(&finalization::snapshot(&actual), &before, index as u64);
         }
     }
 }
@@ -655,7 +661,6 @@ fn record(
     files: &[(Kind, u32, Vec<u8>)],
     index: usize,
 ) -> Result<(), StoreError> {
-    use std::io::Write as _;
     let (kind, from, bytes) = &files[index];
     let pending = store.pending()?;
     let mut temporary = tempfile::NamedTempFile::new_in(pending.path())
@@ -668,7 +673,7 @@ fn record(
 
 /// Each file the files table of `store` references holds the bytes of its identity.
 fn intact(store: &Store, seed: u64) {
-    for (_, file::Record { file, .. }) in rows(store) {
+    for (_, file::Record { file, range: _, crc: _, writes: _ }) in rows(store) {
         let bytes = fs::read(store.core.directory.join(file.name()));
         assert!(
             bytes.is_ok_and(
@@ -744,15 +749,15 @@ impl Reference {
             "seed {seed}: recovered {head}, durable {durable}, reached {reached}"
         );
         let lost = head < reached;
-        assert_snapshot(&snapshot(&store), &expected[&head], seed);
+        assert_snapshot(&finalization::snapshot(&store), &expected[&head], seed);
         for index in (head - first) as usize..recovery.changes.len() {
             step(recovery, &store, index).unwrap();
         }
-        assert_snapshot(&snapshot(&store), &expected[&last], seed);
+        assert_snapshot(&finalization::snapshot(&store), &expected[&last], seed);
 
         let files = rows(&store);
         assert!(!files.is_empty(), "native recovery retains immutable files");
-        let ((kind, from), file::Record { file, .. }) =
+        let ((kind, from), file::Record { file, range: _, crc: _, writes: _ }) =
             &files[random.within(0..=files.len() as u64 - 1) as usize];
         let damaged = store.core.directory.join(file.name());
         let length = fs::metadata(&damaged).unwrap().len();
@@ -767,6 +772,7 @@ impl Reference {
                 crate::generation::Direction::Forward,
             )?;
             let workspace = rows.block_scan_bytes()?;
+            // Bound: each read consumes a page until damage is found or the scan ends.
             while let Some(next) = rows.next_bytes(&|| false)? {
                 drop(rows.read(workspace.saturating_add(next))?);
             }
@@ -791,7 +797,7 @@ impl Reference {
         let (written, accepted) = (&self.written, &self.accepted);
         let receiver = open(recovery, path).unwrap();
         intact(&receiver, seed);
-        let recovered = snapshot(&receiver);
+        let recovered = finalization::snapshot(&receiver);
         // reason: a test store's range publication commits its flat rows to the state database
         // first, so a cut before the chain database's commit recovers the next prefix's flat
         // tables, the snapshot's first two, beside this prefix's chain tables.
@@ -811,7 +817,7 @@ impl Reference {
         for index in position..written.len() {
             record(&receiver, written, index).unwrap();
         }
-        assert_eq!(snapshot(&receiver), accepted[written.len()], "seed {seed}");
+        assert_eq!(finalization::snapshot(&receiver), accepted[written.len()], "seed {seed}");
 
         let (kind, from, bytes) = &written[random.within(0..=written.len() as u64 - 1) as usize];
         let file = File::import(&mut bytes.as_slice()).unwrap();
@@ -828,6 +834,7 @@ impl Reference {
                 crate::generation::Direction::Forward,
             )?;
             let workspace = rows.block_scan_bytes()?;
+            // Bound: each read consumes a page until damage is found or the scan ends.
             while let Some(next) = rows.next_bytes(&|| false)? {
                 drop(rows.read(workspace.saturating_add(next))?);
             }
@@ -858,7 +865,7 @@ impl Reference {
 fn closed(store: &Store, directory: &Path) -> Vec<(Kind, u32, Vec<u8>)> {
     let read = store.core.db.begin_read().unwrap();
     let mut files: Vec<_> = read
-        .open_table(FILES)
+        .open_table(crate::store::FILES)
         .unwrap()
         .iter()
         .unwrap()
@@ -927,7 +934,7 @@ fn closing_is_deterministic() {
 
 fn rows(store: &Store) -> Vec<((Kind, u32), file::Record)> {
     let read = store.core.db.begin_read().unwrap();
-    read.open_table(FILES)
+    read.open_table(crate::store::FILES)
         .unwrap()
         .iter()
         .unwrap()
@@ -948,7 +955,7 @@ fn missing_body_file_keeps_headers() {
     recovery.bootstrap(&store).unwrap();
     step(&recovery, &store, 0).unwrap();
     step(&recovery, &store, 1).unwrap();
-    for ((kind, _), file::Record { file, .. }) in rows(&store) {
+    for ((kind, _), file::Record { file, range: _, crc: _, writes: _ }) in rows(&store) {
         if matches!(
             kind,
             Kind::Storage(
@@ -1205,7 +1212,6 @@ fn gap(
     headers: &[shukuzo_core::block::Header],
     response_blocks: usize,
 ) -> Result<(), StoreError> {
-    use parity_scale_codec::DecodeAll as _;
     let target = headers.last().unwrap();
     if store.head().is_none() {
         let fragment = |header: &shukuzo_core::block::Header| crate::finality::WarpSyncFragment {

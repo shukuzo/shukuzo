@@ -249,7 +249,7 @@ fn parse(buffer: &[u8], filter: HostFilter) -> Result<Option<(usize, Pending)>, 
         _ => Path::Rpc,
     };
     head.authority = uri.authority().map(|authority| String::from(authority.as_str()));
-    let length = Length::from_headers(request.headers, head.version())?;
+    let length = Length::parse(request.headers, head.version())?;
     let upgrading = read_headers(request.headers, filter, &mut head)?;
     let upgrade =
         if upgrading { upgrade_request(request.headers, method, uri, &head)? } else { None };
@@ -263,7 +263,7 @@ fn read_headers(
     filter: HostFilter,
     head: &mut Head,
 ) -> Result<bool, Refusal> {
-    let mut host_fields = 0_usize;
+    let mut host_fields: usize = 0;
     let mut content_type = None;
     let mut upgrading = false;
     for header in headers {
@@ -293,7 +293,7 @@ fn read_headers(
         } else if name.eq_ignore_ascii_case("content-type") {
             // reason: `HeaderMap::get`, which jsonrpsee and the SDK read, gives a field's first
             // value; so for each field below.
-            content_type = content_type.or(Some(value));
+            let _ = content_type.get_or_insert(value);
         } else if name.eq_ignore_ascii_case("expect") {
             head.expect_continue = value.eq_ignore_ascii_case(b"100-continue");
         } else if name.eq_ignore_ascii_case("origin") {
@@ -358,19 +358,6 @@ fn upgrade_request(
 }
 
 impl Pending {
-    fn new(head: Head, upgrade: Option<http::Request<()>>, length: Length) -> Self {
-        let continue_owed = head.expect_continue && head.http11 && length != Length::Fixed(0);
-        Self {
-            head,
-            header_bytes: 0,
-            upgrade,
-            length,
-            chunked: Chunked::DEFAULT,
-            continue_owed,
-            input: None,
-        }
-    }
-
     pub(crate) fn read_limit(&self, maximum: usize) -> usize {
         match self.length {
             Length::Fixed(length) => usize::try_from(length).expect("an admitted body length"),
@@ -407,11 +394,24 @@ impl Pending {
             }
         }
     }
+
+    fn new(head: Head, upgrade: Option<http::Request<()>>, length: Length) -> Self {
+        let continue_owed = head.expect_continue && head.http11 && length != Length::Fixed(0);
+        Self {
+            head,
+            header_bytes: 0,
+            upgrade,
+            length,
+            chunked: Chunked::DEFAULT,
+            continue_owed,
+            input: None,
+        }
+    }
 }
 
 /// The same framing rules find a queued request's end without decoding or owning its body.
 impl Length {
-    fn from_headers(headers: &[httparse::Header<'_>], version: Version) -> Result<Self, Refusal> {
+    fn parse(headers: &[httparse::Header<'_>], version: Version) -> Result<Self, Refusal> {
         let mut declared = None;
         let mut chunked = false;
         for header in headers {
@@ -472,7 +472,7 @@ impl Queued {
             match request.parse(buffer) {
                 Ok(httparse::Status::Partial) if buffer.len() <= HEAD_BYTES => return None,
                 Ok(httparse::Status::Complete(head)) if head <= HEAD_BYTES => {
-                    self.0 = match Length::from_headers(
+                    self.0 = match Length::parse(
                         request.headers,
                         Version::from_minor(request.version),
                     ) {
@@ -559,6 +559,7 @@ impl Chunked {
         mut at: usize,
         max_body: usize,
     ) -> Result<(usize, bool), Refusal> {
+        // Bound: consume framing bytes or chunk data until the body or input ends.
         while let Some(byte) = raw.bytes().get(at).copied() {
             self.chunk = match self.chunk {
                 Chunk::Size { size, digits } => match char::from(byte).to_digit(16) {
@@ -648,48 +649,49 @@ fn contains(value: &[u8], token: &[u8]) -> bool {
 
 /// One answer's status line, in the request's version: hyper speaks HTTP/1.0 to an HTTP/1.0
 /// client (`Conn::enforce_version`).
-pub(crate) fn status(out: &mut Vec<u8>, status: http::StatusCode, version: Version) {
-    out.extend_from_slice(match version {
+pub(crate) fn status(buffer: &mut Vec<u8>, status: http::StatusCode, version: Version) {
+    buffer.extend_from_slice(match version {
         Version::Http11 => b"HTTP/1.1 ",
         Version::Http10 => b"HTTP/1.0 ",
     });
-    out.extend_from_slice(status.as_str().as_bytes());
-    out.push(b' ');
+    buffer.extend_from_slice(status.as_str().as_bytes());
+    buffer.push(b' ');
     // reason: every status this server answers has a canonical reason phrase.
-    out.extend_from_slice(
+    buffer.extend_from_slice(
         status.canonical_reason().expect("every served status has a reason phrase").as_bytes(),
     );
-    out.extend_from_slice(b"\r\n");
+    buffer.extend_from_slice(b"\r\n");
 }
 
 /// One header line.
-pub(crate) fn header(out: &mut Vec<u8>, name: &str, value: &[u8]) {
-    out.extend_from_slice(name.as_bytes());
-    out.extend_from_slice(b": ");
-    out.extend_from_slice(value);
-    out.extend_from_slice(b"\r\n");
+pub(crate) fn header(buffer: &mut Vec<u8>, name: &str, value: &[u8]) {
+    buffer.extend_from_slice(name.as_bytes());
+    buffer.extend_from_slice(b": ");
+    buffer.extend_from_slice(value);
+    buffer.extend_from_slice(b"\r\n");
 }
 
 /// The head's end: hyper's `connection` header where it writes one, then `content-length`
 /// unless the answer switches protocols.
-pub(crate) fn end(out: &mut Vec<u8>, connection: Option<&str>, length: Option<usize>) {
+pub(crate) fn end(buffer: &mut Vec<u8>, connection: Option<&str>, length: Option<usize>) {
     if let Some(connection) = connection {
-        header(out, "connection", connection.as_bytes());
+        header(buffer, "connection", connection.as_bytes());
     }
     match length {
         Some(length) => {
-            out.extend_from_slice(b"content-length: ");
-            length_end(out, length);
+            buffer.extend_from_slice(b"content-length: ");
+            length_end(buffer, length);
         }
-        None => out.extend_from_slice(b"\r\n"),
+        None => buffer.extend_from_slice(b"\r\n"),
     }
 }
 
 /// A `content-length` value's digits and the head's end.
-pub(crate) fn length_end(out: &mut Vec<u8>, length: usize) {
+pub(crate) fn length_end(buffer: &mut Vec<u8>, length: usize) {
     let mut digits = [0_u8; MAX_DECIMAL_DIGITS];
     let mut at = digits.len();
     let mut left = length;
+    // Bound: dividing by ten consumes one digit until the quotient is zero.
     loop {
         at -= 1;
         // reason: a decimal digit is below 10.
@@ -700,8 +702,8 @@ pub(crate) fn length_end(out: &mut Vec<u8>, length: usize) {
             break;
         }
     }
-    out.extend_from_slice(digits.get(at..).expect("the digits start within their buffer"));
-    out.extend_from_slice(b"\r\n\r\n");
+    buffer.extend_from_slice(digits.get(at..).expect("the digits start within their buffer"));
+    buffer.extend_from_slice(b"\r\n\r\n");
 }
 
 #[cfg(test)]

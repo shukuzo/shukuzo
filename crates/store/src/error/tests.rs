@@ -104,6 +104,18 @@ fn messages_name_the_payload_and_not_the_cause() {
             crate::format::STORE
         )
     );
+    let older_source = StoreError::UnsupportedSourceVersion { found: 10 };
+    assert_eq!(
+        older_source.to_string(),
+        "store version 10 cannot be converted by this build, which converts version 11 only"
+    );
+    assert_eq!(older_source.kind(), ErrorKind::Request);
+    let newer_source = StoreError::UnsupportedSourceVersion { found: 12 };
+    assert_eq!(
+        newer_source.to_string(),
+        "store version 12 cannot be converted by this build, which converts version 11 only; keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it"
+    );
+    assert_eq!(newer_source.kind(), ErrorKind::Newer);
     assert_eq!(
         StoreError::MissingHardFork { block: 3_606_000 }.to_string(),
         "#3,606,000 forces a GRANDPA authority change, which this Shukuzo lacks; a newer Shukuzo declares it"

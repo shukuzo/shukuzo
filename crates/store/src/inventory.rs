@@ -6,7 +6,7 @@ use core::ops::{Bound, ControlFlow, RangeInclusive};
 use std::collections::BTreeMap;
 
 use shukuzo_core::merkle::{self, Entry, Key, StorageBytes};
-use sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
+use sp_storage::well_known_keys;
 
 use crate::StoreError;
 use crate::file::{self, Chain, Kind, Storage};
@@ -50,7 +50,7 @@ pub(crate) fn excluded_at_start(
         Entry::Main(key) => (Kind::Chain(Chain::Merkle), Vec::from(key.bytes())),
         Entry::Child(child) => (
             Kind::Storage(Storage::Snapshot(Entry::Main(Key::ChildRoots))),
-            [DEFAULT_CHILD_STORAGE_KEY_PREFIX, child.as_ref()].concat(),
+            [well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX, child.as_ref()].concat(),
         ),
         Entry::Extrinsics | Entry::Index(_) => return Ok(false),
     };
@@ -196,6 +196,7 @@ fn read_versions(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<Transitions>, StoreError> {
     let mut changes = Vec::new();
+    // Bound: each pass consumes at least one row from `rows` until EOF, cancellation, or error.
     loop {
         if cancelled() {
             return Ok(None);
@@ -227,12 +228,12 @@ fn normalized_first(
 }
 
 /// The depth of a native boundary node, using the keys present at its source's first block.
-pub(crate) fn base_depth(
+pub(crate) fn base_depth<F: FnMut(usize) -> Result<(), StoreError>>(
     pin: &crate::pin::Pin<'_>,
     workspace: usize,
     first: u32,
     key: &[u8],
-    reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+    reserve: &mut F,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<usize>, StoreError> {
     let mut keys = pin.scan_keys(workspace, first..=first, None)?;
@@ -252,14 +253,15 @@ pub(crate) fn base_depth(
 }
 
 /// Finds a smaller key with the longest shared nibble prefix at the source's base block.
-fn preceding(
+fn preceding<F: FnMut(usize) -> Result<(), StoreError>>(
     keys: &mut file::raw::paged::rows::KeyRows<'_>,
     key: &[u8],
-    reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
+    reserve: &mut F,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ControlFlow<(), Option<Vec<u8>>>, StoreError> {
     let mut before = None;
     let mut possible = 0..key.len() * 2;
+    // Bound: binary search halves `possible` each pass until empty, cancellation, or error.
     while possible.start < possible.end {
         if cancelled() {
             return Ok(ControlFlow::Break(()));
@@ -311,13 +313,13 @@ pub(crate) fn entry_constant<'inputs>(
 }
 
 /// As [`entry_constant`], and calls `examined` for each catalogue row it takes up as a source.
-fn entry_constant_counting<'inputs>(
+fn entry_constant_counting<'inputs, F: Fn() + Copy>(
     chain: &sp_core::H256,
     published: &'inputs Published,
     entry: &Entry,
     blocks: RangeInclusive<u32>,
     cancelled: &'inputs dyn Fn() -> bool,
-    examined: impl Fn() + Copy,
+    examined: F,
 ) -> impl Iterator<Item = Result<ControlFlow<(), RangeInclusive<u32>>, StoreError>> {
     entry_ranges(chain, &published.catalogue, entry, blocks, cancelled, examined, Read::Constant)
 }
@@ -340,39 +342,35 @@ pub(crate) fn regained(
 /// A child's partial changes carry the value known from the latest `ChildRoots` snapshot before
 /// them; changes merge only between consecutive snapshots and a gap holds none, so the walk
 /// starts at that snapshot.
-fn entry_ranges<'inputs>(
+fn entry_ranges<'inputs, F: Fn() + Copy>(
     chain: &sp_core::H256,
     catalogue: &'inputs crate::store::Catalogue,
     entry: &Entry,
     blocks: RangeInclusive<u32>,
     cancelled: &'inputs dyn Fn() -> bool,
-    examined: impl Fn() + Copy,
+    examined: F,
     read: Read,
 ) -> impl Iterator<Item = Result<ControlFlow<(), RangeInclusive<u32>>, StoreError>> {
     let end = *blocks.end();
     let from = blocks.start().saturating_sub(1);
     let roots = Entry::Main(Key::ChildRoots);
-    let low = match entry {
-        Entry::Main(_) => {
-            catalogue.last_block(&Kind::Chain(Chain::Merkle), from).unwrap_or(from).min(from)
-        }
-        Entry::Child(_) => crate::state::kept::holding::latest(catalogue, &roots, from)
-            .map(|snapshot| snapshot.key.1)
-            .unwrap_or(0),
-        Entry::Extrinsics | Entry::Index(_) => from,
-    };
-    let key = match entry {
-        Entry::Main(key) => Vec::from(key.bytes()),
-        Entry::Child(key) => [DEFAULT_CHILD_STORAGE_KEY_PREFIX, key.as_ref()].concat(),
-        Entry::Extrinsics | Entry::Index(_) => Vec::new(),
-    };
-    let kinds = match entry {
-        Entry::Main(_) => [Some(Kind::Chain(Chain::Merkle)), None],
-        Entry::Child(_) => [
-            Some(Kind::Storage(Storage::Snapshot(roots.clone()))),
-            Some(Kind::Storage(Storage::Changes(roots))),
-        ],
-        Entry::Extrinsics | Entry::Index(_) => [None, None],
+    let (low, key, kinds) = match entry {
+        Entry::Main(key) => (
+            catalogue.last_block(&Kind::Chain(Chain::Merkle), from).unwrap_or(from).min(from),
+            Vec::from(key.bytes()),
+            [Some(Kind::Chain(Chain::Merkle)), None],
+        ),
+        Entry::Child(key) => (
+            crate::state::kept::holding::latest(catalogue, &roots, from)
+                .map(|snapshot| snapshot.key.1)
+                .unwrap_or(0),
+            [well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX, key.as_ref()].concat(),
+            [
+                Some(Kind::Storage(Storage::Snapshot(roots.clone()))),
+                Some(Kind::Storage(Storage::Changes(roots))),
+            ],
+        ),
+        Entry::Extrinsics | Entry::Index(_) => (from, Vec::new(), [None, None]),
     };
     #[expect(
         clippy::disallowed_methods,
@@ -465,6 +463,7 @@ impl<'inputs, H: Iterator<Item = (Head, (&'inputs Kind, &'inputs crate::pin::Kep
 {
     /// The next released interval, `Break` once cancelled, or `None` when the sources end.
     fn step(&mut self) -> Result<Option<ControlFlow<(), RangeInclusive<u32>>>, StoreError> {
+        // Bound: each pass emits a pending range or consumes a source head until empty or error.
         loop {
             if (self.cancelled)() {
                 return Ok(Some(ControlFlow::Break(())));
@@ -652,7 +651,7 @@ pub(crate) mod tests {
             entry_fact(&pin, first, block, Coverage::Complete, key, &|| false).unwrap().unwrap();
         match fact.changes.last() {
             Some((_, value)) => value.is_some(),
-            None => matches!(fact.first, Some(Known::Present { .. })),
+            None => matches!(fact.first, Some(Known::Present { hashed: _, bytes: _ })),
         }
     }
 
@@ -774,7 +773,7 @@ pub(crate) mod tests {
         for seeded in [false, true] {
             let mut published = store.core().facts();
             let child = Entry::Child(b"absent".to_vec().into_boxed_slice());
-            let other = [DEFAULT_CHILD_STORAGE_KEY_PREFIX, b"other"].concat();
+            let other = [well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX, b"other"].concat();
             for snapshot in [true, false].into_iter().filter(|snapshot| !*snapshot || seeded) {
                 let kind = Kind::Storage(if snapshot {
                     Storage::Snapshot(Entry::Main(Key::ChildRoots))
@@ -913,7 +912,7 @@ pub(crate) mod tests {
 
     /// For every start S, a walk over S..=E answers each block of S..=E as the walk from genesis
     /// does: Constant membership, and every Regained gap ending at or after S. The main
-    /// entry's Merkle sources leave gaps; the child's ChildRoots changes merge between snapshots.
+    /// entry's Merkle sources leave gaps; the child's `ChildRoots` changes merge between snapshots.
     #[test]
     fn bounded_walks_answer_as_the_walk_from_genesis() {
         let directory = tempfile::tempdir().unwrap();
@@ -948,7 +947,7 @@ pub(crate) mod tests {
         add(main, &merkle, file::Range::Changes(33..=40), &[(32, Some(3))]);
         add(main, &merkle, file::Range::Changes(43..=50), &[(42, Some(3)), (46, Some(3))]);
         // ChildRoots snapshots at 1, 14, 20 and 28, changes between them, a gap at 15..=19.
-        let child = [DEFAULT_CHILD_STORAGE_KEY_PREFIX, b"c"].concat();
+        let child = [well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX, b"c"].concat();
         add(&child, &snapshot, file::Range::Snapshot(1), &[(1, Some(1))]);
         add(
             &child,

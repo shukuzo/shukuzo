@@ -7,7 +7,7 @@ use futures::TryStreamExt as _;
 pub(crate) use projection::ValuePaths;
 
 use crate::error::{SqlError, external};
-use crate::session::{self, Depth};
+use crate::session::Depth;
 use crate::tables::Statement;
 use crate::{status, table};
 use arrow::array::{AsArray as _, BooleanArray};
@@ -66,12 +66,12 @@ pub(crate) fn changes(
     let mut entries = BTreeSet::new();
     let mut reads = Vec::new();
     for crate::storage::Run { span, declared, removed } in runs {
-        let (entry, storage) = (&declared.entry, &declared.storage);
+        let entry = &declared.entry;
         let _ = entries.insert(entry.clone());
         let lookup = crate::storage::lookup(
             statement,
             name,
-            storage,
+            &declared,
             keys,
             crate::storage::KeyScope::Prefix,
         )?;
@@ -88,7 +88,7 @@ pub(crate) fn changes(
             *span.start(),
             relation.input_history(),
         )?;
-        let typed = typed(statement, entry, &span, &relation, Some(declared.as_ref()))?;
+        let typed = typed(statement, entry, &span, &relation, Some(Arc::clone(&declared)))?;
         reads.extend(inputs(&captured, entry, &span, typed.as_ref(), files, open, &allocation));
     }
     // Each run's rows decode under its own declaration; one scan reads them all.
@@ -106,7 +106,10 @@ pub(crate) enum Relation {
     /// The stable block and ordinal fields, which need no typed body declaration.
     BodyPositions,
     /// The envelope members requested by a body statement, aligned across its code runs.
-    AlignedBodies(Arc<crate::storage::Aligned>),
+    AlignedBodies {
+        aligned: Arc<crate::storage::Aligned>,
+        declarations: Vec<Arc<crate::storage::BodyDeclaration>>,
+    },
     /// Committed whole-item writes, optionally for one encoded suffix.
     Changes { aligned: Arc<crate::storage::Aligned>, prefix: Vec<u8>, removed: Option<Arc<str>> },
 }
@@ -121,9 +124,8 @@ impl Relation {
             Self::BodyPositions => table::views(&shukuzo_store::schema::extrinsics(
                 &arrow::datatypes::Field::new("value", DataType::Binary, true),
             )),
-            Self::Changes { aligned, prefix: _, removed: _ } | Self::AlignedBodies(aligned) => {
-                table::views(&aligned.fields())
-            }
+            Self::Changes { aligned, prefix: _, removed: _ }
+            | Self::AlignedBodies { aligned, declarations: _ } => table::views(&aligned.fields()),
         }
     }
 
@@ -132,7 +134,9 @@ impl Relation {
     const fn input_history(&self) -> InputHistory {
         match self {
             Self::Changes { aligned: _, prefix: _, removed: _ } => InputHistory::Writes,
-            Self::BodyPositions | Self::AlignedBodies(_) => InputHistory::All,
+            Self::BodyPositions | Self::AlignedBodies { aligned: _, declarations: _ } => {
+                InputHistory::All
+            }
             #[cfg(test)]
             Self::Typed(_) | Self::Raw => InputHistory::All,
         }
@@ -144,12 +148,12 @@ pub(crate) fn point(
     statement: &Statement,
     entry: Entry,
     block: u32,
-    declared: Option<([u8; crate::tables::IDENTITY_LEN], Arc<shukuzo_store::schema::Storage>)>,
+    declared: Option<Arc<crate::storage::Declaration>>,
     aligned: Option<Arc<crate::storage::Aligned>>,
     prefix: Option<Vec<u8>>,
 ) -> Result<LogicalPlan> {
-    let keyless = declared.as_ref().is_some_and(|(_, storage)| storage.hashers().is_empty());
-    let (schema, typed) = point_schema(declared, aligned);
+    let keyless = declared.as_ref().is_some_and(|declared| declared.hasher_count() == 0);
+    let (schema, typed) = point_schema(statement, block, declared, aligned)?;
     let exact = prefix.is_some() || keyless;
     let key = match prefix {
         Some(prefix) => prefix,
@@ -242,18 +246,14 @@ impl Slots {
     /// columns of `aligned`; its metadata identity is read here, for the blocks a statement reads.
     pub(crate) fn at(
         &self,
-        declared: &crate::storage::Declaration,
+        declared: &Arc<crate::storage::Declaration>,
         key: &[u8],
         aligned: &Arc<crate::storage::Aligned>,
         block: u32,
         projection: Option<&Vec<usize>>,
         context: &TaskContext,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let typed = point_typed(
-            &declared.identity(self.view.store())?,
-            Arc::clone(&declared.storage),
-            Some(Arc::clone(aligned)),
-        );
+        let typed = point_typed(Arc::clone(declared), Some(Arc::clone(aligned)));
         let table = self.table(&declared.entry, key, block, Some(typed))?;
         table.plan(context.memory_pool(), projection, &[], None)
     }
@@ -264,36 +264,37 @@ pub(crate) fn slot(entry: &Entry, suffix: &[u8]) -> Vec<u8> {
     [entry_prefix(entry).as_slice(), suffix].concat()
 }
 
-/// The schema of a point read and the typing of its values: `declared`, a metadata identity and
-/// the storage it declares, decodes them, and the rows are raw without it.
+/// The schema of a point read and the typing of its values: `declared` decodes them, and the
+/// rows are raw without it.
 fn point_schema(
-    declared: Option<([u8; crate::tables::IDENTITY_LEN], Arc<shukuzo_store::schema::Storage>)>,
+    statement: &Statement,
+    block: u32,
+    declared: Option<Arc<crate::storage::Declaration>>,
     aligned: Option<Arc<crate::storage::Aligned>>,
-) -> (SchemaRef, Option<Arc<Typed>>) {
-    let Some((identity, storage)) = declared else {
-        return (shukuzo_store::schema::raw("key", "value"), None);
+) -> Result<(SchemaRef, Option<Arc<Typed>>)> {
+    let Some(declared) = declared else {
+        return Ok((shukuzo_store::schema::raw("key", "value"), None));
     };
-    let fields = match &aligned {
-        Some(aligned) => aligned.fields(),
-        None => table::unwritten(&storage.fields()),
+    let aligned = match aligned {
+        Some(aligned) => aligned,
+        None => crate::storage::point_shape(
+            Some(statement),
+            &datafusion::common::TableReference::bare("point"),
+            core::slice::from_ref(&declared),
+            block,
+        )?,
     };
-    (table::views(&fields), Some(point_typed(&identity, storage, aligned)))
+    let fields = aligned.fields();
+    Ok((table::views(&fields), Some(point_typed(declared, Some(aligned)))))
 }
 
-/// What types the values of a point read: the metadata of `identity` decodes them as its
-/// `storage` declares.
+/// What types the values of a point read.
 fn point_typed(
-    identity: &[u8; crate::tables::IDENTITY_LEN],
-    storage: Arc<shukuzo_store::schema::Storage>,
+    declared: Arc<crate::storage::Declaration>,
     aligned: Option<Arc<crate::storage::Aligned>>,
 ) -> Arc<Typed> {
     Arc::new(Typed {
-        declared: Declared {
-            identity: *identity,
-            storage: Some(storage),
-            extrinsics: None,
-            projection: None,
-        },
+        declared: Declared { storage: Some(declared), extrinsics: None, projection: None },
         prefix: Vec::new(),
         aligned,
         removed: None,
@@ -319,7 +320,7 @@ pub(crate) fn read(
     blocks: RangeInclusive<u32>,
     from: u32,
     relation: &Relation,
-    point: Option<&crate::storage::Declaration>,
+    point: Option<Arc<crate::storage::Declaration>>,
     postings: Vec<(RangeInclusive<u32>, Option<crate::lookup::Prepared>)>,
 ) -> Result<(RangeInclusive<u32>, LogicalPlan)> {
     let captured = statement.captured();
@@ -390,107 +391,214 @@ fn typed(
     entry: &Entry,
     blocks: &RangeInclusive<u32>,
     relation: &Relation,
-    point: Option<&crate::storage::Declaration>,
+    point: Option<Arc<crate::storage::Declaration>>,
 ) -> Result<Option<Arc<Typed>>> {
-    let typed = match relation {
-        Relation::Changes { aligned: _, prefix: _, removed: _ } | Relation::AlignedBodies(_) => {
-            true
+    #[cfg(not(test))]
+    let _ = (statement, entry);
+    match relation {
+        Relation::BodyPositions => return Ok(None),
+        #[cfg(test)]
+        Relation::Raw => return Ok(None),
+        Relation::Changes { aligned, prefix, removed } => {
+            let Some(declared) = point else {
+                return Err(DataFusionError::Internal(String::from(
+                    "storage changes require a declaration",
+                )));
+            };
+            return Ok(Some(Arc::new(Typed {
+                declared: Declared { storage: Some(declared), extrinsics: None, projection: None },
+                prefix: prefix.clone(),
+                aligned: Some(Arc::clone(aligned)),
+                removed: removed.clone(),
+                columns: None,
+                runs: Arc::from([]),
+            })));
         }
-        Relation::BodyPositions => false,
-        #[cfg(test)]
-        Relation::Typed(_) => true,
-        #[cfg(test)]
-        Relation::Raw => false,
-    };
-    if !typed || matches!(entry, Entry::Index(_)) {
-        return Ok(None);
-    }
-    let identity = match point {
-        Some(declaration) => declaration.identity(&statement.tables.store)?,
-        None => statement.identity(shukuzo_store::code::state(*blocks.end()).0)?,
-    };
-    let point = point.map(|declaration| &declaration.storage);
-    let Declaration { storage, extrinsics } = declared(statement, entry, point, &identity)?;
-    // Each row decodes under the metadata of the code that typed its block, one decode per
-    // run of rows under one metadata; a supplied declaration decodes every row of its blocks.
-    let mut runs: Vec<Run> = Vec::new();
-    let preparation = if point.is_none() { Some(statement.preparation()?) } else { None };
-    let typed_runs = preparation
-        .as_ref()
-        .map(|preparation| preparation.entry(entry, blocks.clone()))
-        .transpose()
-        .map_err(external("history"))?;
-    for (run, run_state, _) in typed_runs.into_iter().flatten() {
-        let run_identity = statement.identity(run_state)?;
-        match runs.last_mut() {
-            Some(last) if last.declared.identity == run_identity => {
-                last.blocks = *last.blocks.start()..=*run.end();
-            }
-            Some(_) | None => {
-                let Declaration { storage: run_storage, extrinsics: run_extrinsics } =
-                    declared(statement, entry, point, &run_identity)?;
+        Relation::AlignedBodies { aligned, declarations } => {
+            let Some(last) = declarations.last() else { return Ok(None) };
+            let mut runs: Vec<Run> = Vec::new();
+            for (index, declaration) in declarations.iter().enumerate() {
+                let end = declarations
+                    .get(index + 1)
+                    .map_or(*blocks.end(), |next| next.first.saturating_sub(1).min(*blocks.end()));
+                let span = declaration.first.max(*blocks.start())..=end;
+                if span.is_empty() {
+                    continue;
+                }
                 runs.push(Run {
-                    blocks: run,
+                    blocks: span,
                     declared: Declared {
-                        identity: run_identity,
-                        storage: run_storage,
-                        extrinsics: run_extrinsics,
+                        storage: None,
+                        extrinsics: Some(Arc::clone(declaration)),
                         projection: None,
                     },
                 });
             }
+            if runs.len() == 1 {
+                runs.clear();
+            }
+            return Ok(Some(Arc::new(Typed {
+                declared: Declared {
+                    storage: None,
+                    extrinsics: Some(Arc::clone(last)),
+                    projection: None,
+                },
+                prefix: Vec::new(),
+                aligned: Some(Arc::clone(aligned)),
+                removed: None,
+                columns: None,
+                runs: Arc::from(runs),
+            })));
         }
-    }
-    if runs.len() == 1 {
-        runs.clear();
-    }
-    let (aligned, prefix, removed) = match relation {
-        Relation::Changes { aligned, prefix, removed } => {
-            (Some(Arc::clone(aligned)), prefix.clone(), removed.clone())
-        }
-        Relation::AlignedBodies(aligned) => (Some(Arc::clone(aligned)), Vec::new(), None),
-        Relation::BodyPositions => (None, Vec::new(), None),
         #[cfg(test)]
-        Relation::Raw | Relation::Typed(_) => (None, Vec::new(), None),
-    };
-    Ok(Some(Arc::new(Typed {
-        declared: Declared { identity, storage, extrinsics, projection: None },
-        prefix,
-        aligned,
-        removed,
-        columns: None,
-        runs: Arc::from(runs),
-    })))
+        Relation::Typed(fields) => {
+            if matches!(entry, Entry::Index(_)) {
+                return Ok(None);
+            }
+            return test_typed(statement, entry, blocks, fields, point);
+        }
+    }
 }
 
-/// The storage and the extrinsic table a runtime metadata declares for an entry.
-struct Declaration {
-    storage: Option<Arc<shukuzo_store::schema::Storage>>,
-    extrinsics: Option<Arc<shukuzo_core::extrinsic::table::Table>>,
-}
-
-/// The typed storage and extrinsic table that the metadata of `identity` declares for `entry`;
-/// `point` is the storage a point read supplies in place of the declared one.
-fn declared(
+#[cfg(test)]
+fn test_typed(
     statement: &Statement,
     entry: &Entry,
-    point: Option<&Arc<shukuzo_store::schema::Storage>>,
-    identity: &[u8; crate::tables::IDENTITY_LEN],
-) -> Result<Declaration> {
-    let store = &statement.tables.store;
-    let storage = match entry {
-        Entry::Main(_) => match point {
-            Some(storage) => Some(Arc::clone(storage)),
-            None => store.recorded_storage(identity, entry).map_err(external("history"))?,
-        },
-        Entry::Child(_) | Entry::Extrinsics | Entry::Index(_) => None,
-    };
-    let extrinsics = if matches!(entry, Entry::Extrinsics) {
-        store.recorded_table(identity).map_err(external("history"))?
-    } else {
-        None
-    };
-    Ok(Declaration { storage, extrinsics })
+    blocks: &RangeInclusive<u32>,
+    fields: &SchemaRef,
+    point: Option<Arc<crate::storage::Declaration>>,
+) -> Result<Option<Arc<Typed>>> {
+    if let Some(declared) = point {
+        return Ok(Some(Arc::new(Typed {
+            declared: Declared { storage: Some(declared), extrinsics: None, projection: None },
+            prefix: Vec::new(),
+            aligned: None,
+            removed: None,
+            columns: None,
+            runs: Arc::from([]),
+        })));
+    }
+    match entry {
+        Entry::Main(shukuzo_core::merkle::Key::Prefix(target_prefix)) => {
+            let mut charge = Charge::default();
+            let (through, _) = shukuzo_store::code::state(*blocks.end());
+            let names = statement
+                .view
+                .declared_names(shukuzo_store::code::declared::Kind::Storage, through)
+                .map_err(external("history"))?;
+            for (pallet, members) in names {
+                for member in members {
+                    let rows = statement
+                        .view
+                        .declarations(
+                            shukuzo_store::code::declared::Kind::Storage,
+                            &pallet,
+                            &member,
+                            through,
+                            &mut charge,
+                        )
+                        .map_err(external("history"))?;
+                    let matching = rows.iter().any(|(_, held)| {
+                        matches!(
+                            held,
+                            shukuzo_store::code::declared::Held::Typed {
+                                declared: Some((resolved, _)),
+                                ..
+                            } if matches!(
+                                resolved.definition.as_ref(),
+                                shukuzo_store::code::declared::Definition::Storage { prefix, .. }
+                                    if prefix == target_prefix
+                            )
+                        )
+                    });
+                    if matching {
+                        let name = datafusion::common::TableReference::partial(
+                            pallet.as_str(),
+                            member.as_str(),
+                        );
+                        let declared = crate::storage::Declared::read(
+                            &statement.view,
+                            &name,
+                            *blocks.end(),
+                            Charge::default(),
+                        )?;
+                        let runs_found = declared.runs(&name, blocks, &mut charge)?;
+                        let Some(last) = runs_found.last() else { return Ok(None) };
+                        let mut runs: Vec<Run> = runs_found
+                            .iter()
+                            .map(|run| Run {
+                                blocks: run.span.clone(),
+                                declared: Declared {
+                                    storage: Some(Arc::clone(&run.declared)),
+                                    extrinsics: None,
+                                    projection: None,
+                                },
+                            })
+                            .collect();
+                        if runs.len() == 1 {
+                            runs.clear();
+                        }
+                        return Ok(Some(Arc::new(Typed {
+                            declared: Declared {
+                                storage: Some(Arc::clone(&last.declared)),
+                                extrinsics: None,
+                                projection: None,
+                            },
+                            prefix: Vec::new(),
+                            aligned: None,
+                            removed: None,
+                            columns: None,
+                            runs: Arc::from(runs),
+                        })));
+                    }
+                }
+            }
+            Ok(None)
+        }
+        Entry::Extrinsics => {
+            if !fields
+                .field_with_name("value")
+                .is_ok_and(|field| matches!(field.data_type(), DataType::Struct(_)))
+            {
+                return Ok(None);
+            }
+            let declarations = statement.body_declarations(blocks)?;
+            if declarations.is_empty() {
+                return Ok(None);
+            }
+            let declarations: Vec<_> = declarations.into_iter().map(Arc::new).collect();
+            let last = Arc::clone(declarations.last().unwrap());
+            let mut runs: Vec<Run> = Vec::new();
+            for (index, declaration) in declarations.iter().enumerate() {
+                let end = declarations
+                    .get(index + 1)
+                    .map_or(*blocks.end(), |next| next.first.saturating_sub(1).min(*blocks.end()));
+                let span = declaration.first.max(*blocks.start())..=end;
+                if !span.is_empty() {
+                    runs.push(Run {
+                        blocks: span,
+                        declared: Declared {
+                            storage: None,
+                            extrinsics: Some(Arc::clone(declaration)),
+                            projection: None,
+                        },
+                    });
+                }
+            }
+            if runs.len() == 1 {
+                runs.clear();
+            }
+            Ok(Some(Arc::new(Typed {
+                declared: Declared { storage: None, extrinsics: Some(last), projection: None },
+                prefix: Vec::new(),
+                aligned: None,
+                removed: None,
+                columns: None,
+                runs: Arc::from(runs),
+            })))
+        }
+        Entry::Main(_) | Entry::Child(_) | Entry::Index(_) => Ok(None),
+    }
 }
 
 /// Adds to `inputs` a read of each of `files`, in order, from `from` within `blocks`.
@@ -670,11 +778,11 @@ fn select_sources(
 
 const HISTORY_TABLE_BYTES: usize = size_of::<HistoryTable>() + 2 * size_of::<usize>();
 
-/// The reservation that holds the value paths a statement reads, and the programs that decode them.
+/// The reservation that holds the value paths a statement reads.
 #[derive(Clone)]
 struct Selection {
     _memory: Arc<MemoryReservation>,
-    programs: Programs,
+    paths: Arc<[Vec<usize>]>,
 }
 
 #[derive(Clone)]
@@ -742,17 +850,15 @@ struct Typed {
     runs: Arc<[Run]>,
 }
 
-/// What one metadata declares for the entry, and how its rows decode.
+/// What one declaration carries for the entry, and how its rows decode.
 #[derive(Clone)]
 struct Declared {
-    identity: [u8; crate::tables::IDENTITY_LEN],
-    /// The declared storage of a storage read, which encodes its key prefix.
-    storage: Option<Arc<shukuzo_store::schema::Storage>>,
-    extrinsics: Option<Arc<shukuzo_core::extrinsic::table::Table>>,
+    storage: Option<Arc<crate::storage::Declaration>>,
+    extrinsics: Option<Arc<crate::storage::BodyDeclaration>>,
     projection: Option<decode::Recipe>,
 }
 
-/// One run of blocks typed by one metadata.
+/// One run of blocks typed by one declaration.
 #[derive(Clone)]
 struct Run {
     blocks: RangeInclusive<u32>,
@@ -760,8 +866,8 @@ struct Run {
 }
 
 fn decoder_declaration(
-    storage: Option<&Arc<shukuzo_store::schema::Storage>>,
-    extrinsics: Option<&Arc<shukuzo_core::extrinsic::table::Table>>,
+    storage: Option<&Arc<crate::storage::Declaration>>,
+    extrinsics: Option<&Arc<crate::storage::BodyDeclaration>>,
 ) -> Option<decode::Declaration> {
     match (storage, extrinsics) {
         (Some(storage), _) => Some(decode::Declaration::Storage(Arc::clone(storage))),
@@ -916,18 +1022,15 @@ impl HistoryTable {
         shapes: &mut decode::Shapes,
     ) -> Result<Typed> {
         let mut typed = typed.clone();
-        typed.columns = if let (Some(columns), Some(storage)) =
-            (columns, typed.declared.storage.as_ref())
-            && typed.aligned.is_some()
-        {
-            Some(self.storage_columns(columns, &storage.fields(), memory)?)
-        } else {
-            columns.cloned()
-        };
+        typed.columns = columns.cloned();
         if columns.is_some_and(|columns| columns.is_empty()) {
             return Ok(typed);
         }
-        let programs = self.selection.as_ref().map(|selection| &selection.programs);
+        let target = match columns {
+            Some(columns) => Arc::new(self.schema.project(columns)?),
+            None => Arc::clone(&self.schema),
+        };
+        let value_paths = self.selection.as_ref().map(|selection| selection.paths.as_ref());
         if typed.runs.is_empty() {
             let declared = &mut typed.declared;
             let declaration =
@@ -936,8 +1039,10 @@ impl HistoryTable {
                 declared.projection = Some(shapes.recipe(
                     declaration,
                     typed.columns.as_ref(),
-                    &declared.identity,
-                    programs,
+                    &target,
+                    typed.aligned.as_deref(),
+                    value_paths,
+                    typed.removed.is_some(),
                 )?);
             }
             return Ok(typed);
@@ -950,40 +1055,17 @@ impl HistoryTable {
             else {
                 continue;
             };
-            let chosen = match (&declared.storage, columns) {
-                (Some(storage), Some(columns)) => {
-                    Some(self.storage_columns(columns, &storage.fields(), memory)?)
-                }
-                (None, Some(columns)) => Some(Arc::clone(columns)),
-                (_, None) => None,
-            };
-            declared.projection =
-                Some(shapes.recipe(declaration, chosen.as_ref(), &declared.identity, programs)?);
+            declared.projection = Some(shapes.recipe(
+                declaration,
+                typed.columns.as_ref(),
+                &target,
+                typed.aligned.as_deref(),
+                value_paths,
+                typed.removed.is_some(),
+            )?);
         }
         typed.runs = Arc::from(runs);
         Ok(typed)
-    }
-
-    fn storage_columns(
-        &self,
-        columns: &Arc<[usize]>,
-        native: &SchemaRef,
-        memory: &Arc<MemoryReservation>,
-    ) -> Result<Arc<[usize]>> {
-        if columns.iter().all(|&column| {
-            native
-                .fields()
-                .get(column)
-                .is_some_and(|field| field.name() == self.schema.field(column).name())
-        }) {
-            return Ok(Arc::clone(columns));
-        }
-        memory.try_grow(2 * size_of_val(columns.as_ref()) + 2 * size_of::<usize>())?;
-        let mut native_columns = Vec::with_capacity(columns.len());
-        for &column in columns.iter() {
-            native_columns.push(native.index_of(self.schema.field(column).name())?);
-        }
-        Ok(Arc::from(native_columns))
     }
 
     /// Sets the provenance a point read reports: only a statement reading `block` needs a flat
@@ -1143,115 +1225,6 @@ impl PartitionStream for HistoryTable {
     fn execute(&self, ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
         Arc::new(self.clone()).stream(ctx, None, None)
     }
-}
-
-type Programs = Arc<[([u8; session::METADATA_HASH_LEN], Arc<shukuzo_store::schema::Selected>)]>;
-
-/// The programs decoding `paths` under each metadata identity `inputs` carry: one per identity,
-/// whatever the number of blocks or files the inputs read.
-fn programs(
-    inputs: &[Input],
-    paths: &[Vec<usize>],
-    memory: &Arc<MemoryReservation>,
-) -> Result<Programs> {
-    let mut programs: Vec<(
-        [u8; session::METADATA_HASH_LEN],
-        Arc<shukuzo_store::schema::Selected>,
-    )> = Vec::new();
-    let mut previous: Option<&Arc<Typed>> = None;
-    for input in inputs {
-        let Some(typed) = &input.typed else { continue };
-        if previous.is_some_and(|previous| Arc::ptr_eq(previous, typed)) {
-            continue;
-        }
-        previous = Some(typed);
-        let typed_alignment = typed.aligned.as_deref();
-        // reason: rows of a range holding more than one metadata decode under their run's.
-        let typed = if typed.runs.is_empty() {
-            vec![&typed.declared]
-        } else {
-            typed.runs.iter().map(|run| &run.declared).collect()
-        };
-        for Declared { identity, storage, extrinsics, projection: _ } in typed {
-            if programs.iter().any(|(compiled, _)| compiled == identity) {
-                continue;
-            }
-            let selected = match (storage, extrinsics) {
-                (Some(storage), _) => {
-                    let paths = native_paths(typed_alignment, storage.value().field(), paths)?;
-                    shukuzo_store::schema::Selected::storage(storage, &paths)
-                }
-                (None, Some(table)) => {
-                    let paths = native_paths(typed_alignment, table.field(), paths)?;
-                    shukuzo_store::schema::Selected::extrinsics(table, &paths)
-                }
-                (None, None) => continue,
-            }
-            .map_err(external("history"))?;
-            // reason: the plan holds the programs for as long as the selection's reservation.
-            memory.try_grow(match &selected {
-                shukuzo_store::schema::Selected::Storage { program, .. } => {
-                    program.retained_bytes()
-                }
-                shukuzo_store::schema::Selected::Extrinsics { selection, .. } => {
-                    selection.retained_bytes()
-                }
-            })?;
-            programs.push((*identity, Arc::new(selected)));
-        }
-    }
-    Ok(Arc::from(programs))
-}
-
-fn native_paths<'paths>(
-    aligned: Option<&crate::storage::Aligned>,
-    native: &arrow::datatypes::FieldRef,
-    paths: &'paths [Vec<usize>],
-) -> Result<std::borrow::Cow<'paths, [Vec<usize>]>> {
-    let Some(aligned) = aligned else { return Ok(std::borrow::Cow::Borrowed(paths)) };
-    let fields = aligned.fields();
-    let field = fields.field_with_name("value")?;
-    let native = native.data_type();
-    let result = paths.iter().filter_map(|path| native_path(field.data_type(), native, path));
-    Ok(std::borrow::Cow::Owned(result.collect()))
-}
-
-fn native_path(
-    mut aligned: &DataType,
-    mut native: &DataType,
-    path: &[usize],
-) -> Option<Vec<usize>> {
-    let mut result = Vec::with_capacity(path.len());
-    for &index in path {
-        let (DataType::Struct(names), DataType::Struct(layout)) = (aligned, native) else {
-            return None;
-        };
-        if let Some((_, tag)) = names.find("tag")
-            && tag.data_type().is_string()
-            && layout.find("tag").is_some_and(|(_, field)| field.data_type() == &DataType::UInt8)
-        {
-            return Some(result);
-        }
-        let field = names.get(index)?;
-        let (position, target) = layout.find(field.name())?;
-        result.push(position);
-        aligned = field.data_type();
-        native = target.data_type();
-    }
-    Some(result)
-}
-
-/// The program `programs` holds for the metadata of `identity`.
-fn compiled(
-    programs: &Programs,
-    identity: &[u8; crate::tables::IDENTITY_LEN],
-) -> Result<Arc<shukuzo_store::schema::Selected>> {
-    let Some((_, selected)) = programs.iter().find(|(compiled, _)| compiled == identity) else {
-        return Err(DataFusionError::Internal(String::from(
-            "value paths compiled for no metadata of the scan",
-        )));
-    };
-    Ok(Arc::clone(selected))
 }
 
 #[derive(Debug, Clone)]
@@ -1675,7 +1648,7 @@ impl Input {
         else {
             return None;
         };
-        let bytes = self.typed.as_ref()?.declared.storage.as_ref()?.default_value()?;
+        let bytes = self.typed.as_ref()?.declared.storage.as_ref()?.storage().default_value()?;
         Some(file::Version {
             key: prefix,
             block: *block,

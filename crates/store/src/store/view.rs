@@ -16,9 +16,6 @@ use crate::StoreError;
 pub(crate) const APPLIED: TableDefinition<'_, (), (u32, [u8; 32])> =
     TableDefinition::new("applied");
 
-/// The state database's format version.
-pub(crate) const METADATA: TableDefinition<'_, u8, u32> = TableDefinition::new("state_metadata");
-
 /// The state database's file name in the store directory.
 pub(crate) const FILE: &str = "state.redb";
 
@@ -162,7 +159,7 @@ pub(crate) fn create(
     let db = super::created(&creating, path.clone(), builder, writes.clone())?;
     let write = db.begin_write()?;
     crate::store::create_state_tables(&write)?;
-    let _ = write.open_table(METADATA)?.insert(0, crate::format::STATE)?;
+    let _ = write.open_table(crate::store::VERSION)?.insert((), crate::format::STATE)?;
     let _ = write.open_table(super::STORE_ID)?.insert((), *identity)?;
     crate::sync::commit(write, &writes)?;
     fs::rename(&creating, &path).map_err(crate::error::access(&path))?;

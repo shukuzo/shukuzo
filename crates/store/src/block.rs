@@ -233,11 +233,11 @@ impl<'row> Iterator for Extrinsics<'row> {
 
 /// The body of block `number` in a body file's region: its one run, whose value is the body's
 /// state version tag and the body as the network encodes it, handed to `read` as it is kept.
-pub(crate) fn file_body<T>(
+pub(crate) fn file_body<T, F: FnOnce(&[u8], Refuse) -> Result<T, StoreError>>(
     pages: &mut crate::file::raw::Pages<'_>,
     decoding: &mut crate::file::raw::paged::Decoding,
     number: u32,
-    read: impl FnOnce(&[u8], Refuse) -> Result<T, StoreError>,
+    read: F,
 ) -> Result<T, StoreError> {
     let found =
         pages.written(decoding, &number.to_be_bytes(), number, |stored| tagged(stored, read))?;
@@ -246,9 +246,9 @@ pub(crate) fn file_body<T>(
 }
 
 /// `stored`, a body row's value after its version tag, handed to `read`.
-fn tagged<T>(
+fn tagged<T, F: FnOnce(&[u8], Refuse) -> Result<T, StoreError>>(
     stored: &[u8],
-    read: impl FnOnce(&[u8], Refuse) -> Result<T, StoreError>,
+    read: F,
 ) -> Result<T, StoreError> {
     let Some(body) = stored.get(1..) else { return Err(malformed_file_body()) };
     read(body, malformed_file_body)
@@ -269,13 +269,13 @@ pub(crate) fn remove(
 /// records `appended`, the [`crate::store::APPENDED`] count of the commit adding it: a commit
 /// adding a proof to a block finalized before it advances that count first, and a commit
 /// finalizing the block records [`FINALIZED`].
-pub(crate) fn insert<'proof>(
+pub(crate) fn insert<'proof, Incoming: IntoIterator<Item = (ConsensusEngineId, &'proof [u8])>>(
     table: &mut Table<'_, Key, Row<'static>>,
     bodies: &mut Table<'_, Key, &'static [u8]>,
     hash: &H256,
     header: &Header,
     body: Option<&(StateVersion, &[u8])>,
-    justifications: impl IntoIterator<Item = (ConsensusEngineId, &'proof [u8])>,
+    justifications: Incoming,
     appended: u64,
 ) -> Result<(), StoreError> {
     let mut incoming = justifications.into_iter().peekable();
@@ -314,8 +314,14 @@ pub(crate) fn insert<'proof>(
     }
     let revision = next(previous.revision)?;
     let stored = Vec::from(previous.header);
-    let body = body.or(previous.body);
-    let proofs = proofs.or_else(|| previous.proofs.map(Vec::from));
+    let body = match body {
+        Some(body) => Some(body),
+        None => previous.body,
+    };
+    let proofs = match proofs {
+        Some(proofs) => Some(proofs),
+        None => previous.proofs.map(Vec::from),
+    };
     drop(existing);
     let row = Row { header: stored.as_slice(), body, proofs: proofs.as_deref(), revision };
     let _ = table.insert(key, row)?;
@@ -328,9 +334,9 @@ fn next(revision: u32) -> Result<u32, StoreError> {
 }
 
 /// Reads each proof of `bytes`, the SCALE encoding of [`Proofs`], borrowing its payload.
-pub(crate) fn proofs<'bytes>(
+pub(crate) fn proofs<'bytes, F: FnMut(u64, (ConsensusEngineId, &'bytes [u8]))>(
     bytes: Option<&'bytes [u8]>,
-    mut read: impl FnMut(u64, (ConsensusEngineId, &'bytes [u8])),
+    mut read: F,
 ) -> Result<(), StoreError> {
     let Some(mut bytes) = bytes else { return Ok(()) };
     let count = parity_scale_codec::Compact::<u32>::decode(&mut bytes)?;

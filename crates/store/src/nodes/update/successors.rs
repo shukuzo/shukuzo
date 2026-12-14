@@ -1,5 +1,5 @@
 use hash_db::Prefix;
-use shukuzo_core::merkle::{EMPTY_TRIE_ROOT, MerkleError};
+use shukuzo_core::merkle::MerkleError;
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
 use trie_db::node::{NodeHandle, NodeHandlePlan, NodePlan, OwnedNode};
@@ -21,7 +21,8 @@ struct Frame {
     edge: u8,
 }
 
-const _: () = assert!(size_of::<Frame>() <= 640);
+const _: () =
+    assert!(size_of::<Frame>() <= 640, "each successor trail frame stays within 640 bytes");
 
 /// The decoded trail for a sequence of nondecreasing seeks in one trie.
 pub(crate) struct Successors<'state> {
@@ -35,7 +36,7 @@ pub(crate) struct Successors<'state> {
 impl<'state> Successors<'state> {
     pub(crate) fn new(root: &H256, read: &'state Read<'state>) -> Self {
         Self {
-            root: if *root == EMPTY_TRIE_ROOT { None } else { Some(*root) },
+            root: if *root == shukuzo_core::merkle::EMPTY_TRIE_ROOT { None } else { Some(*root) },
             trail: Vec::with_capacity(INITIAL_DEPTH),
             path: NibbleVec::new(),
             found: None,
@@ -56,10 +57,12 @@ impl<'state> Successors<'state> {
                 &self.path,
             )?);
         }
+        // Bound: each pass pops one frame from `self.trail` until `self.path` is a prefix of `key` or empty.
         while !within(key, &self.path) {
             let _ = self.ascend();
         }
         let mut seek = Seek::Key(NibbleSlice::new(key));
+        // Bound: each pass descends an edge or pops an exhausted frame until a value is found or `self.trail` is empty.
         while let Some(frame) = self.trail.last() {
             match frame.step(&seek)? {
                 Step::After => {

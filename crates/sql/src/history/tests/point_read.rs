@@ -221,12 +221,6 @@ async fn version_read_deduplicates_authenticated_overlapping_changes() {
         index: 7,
     }]);
     let code = metadata_code(1, 1, declaration);
-    let metadata =
-        shukuzo_store::runtime::Code::new(&code, &shukuzo_test_support::runtime::executor())
-            .unwrap()
-            .metadata()
-            .unwrap();
-    let identity = metadata.identity();
     let states: Vec<_> = [4093_u32, 4094, 4095]
         .into_iter()
         .map(|block| {
@@ -263,10 +257,7 @@ async fn version_read_deduplicates_authenticated_overlapping_changes() {
     let row = tests::rows(&mut session, sql).await;
     assert_eq!(row.num_rows(), 1, "{sql}");
     assert_eq!(row.column(0).as_primitive::<UInt32Type>().value(0), 4094);
-    assert_eq!(
-        tests::opaque(row.column(1)),
-        [(Tree::Next(Box::new(Tree::Leaf(40_940))).encode(), identity)]
-    );
+    assert_eq!(tests::opaque(row.column(1)), [Tree::Next(Box::new(Tree::Leaf(40_940))).encode()]);
 }
 
 #[tokio::test]
@@ -529,7 +520,6 @@ async fn version_predicates_preserve_canonical_key_domains() {
             )
         };
         let code = metadata_code(1, 1, declaration());
-        let metadata = shukuzo_store::runtime::Metadata::try_new(&declaration().encode()).unwrap();
         let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Map");
         let state: BTreeMap<_, _> = core::iter::once((CODE.to_vec(), code))
             .chain(present.iter().enumerate().map(|(index, encoded)| {
@@ -552,33 +542,50 @@ async fn version_predicates_preserve_canonical_key_domains() {
         let bound = (!padding.is_empty()).then(|| {
             file_bytes(directory.path(), &store, Entry::Main(Entry::of(&prefix).into_owned()))
         });
-        let storage = store
-            .storage(&metadata, &Entry::Main(Entry::of(&prefix).into_owned()))
-            .unwrap()
+        let mut charge = shukuzo_core::memory::Charge::default();
+        let rows = store
+            .read_view()
+            .declarations(
+                shukuzo_store::code::declared::Kind::Storage,
+                "Measure",
+                "Map",
+                4095,
+                &mut charge,
+            )
             .unwrap();
+        let shukuzo_store::code::declared::Held::Typed {
+            declared: Some((resolved, _)),
+            retained: _,
+        } = &rows.last().unwrap().1
+        else {
+            panic!("declared storage");
+        };
+        let storage = resolved.storage();
+        let binding = resolved.bind(&storage.root.keys[0], &storage.definitions).unwrap();
+        let declaration =
+            shukuzo_core::schema::alignment::Declaration::bound("key_0", binding, &mut charge)
+                .unwrap();
+        let domain =
+            shukuzo_core::schema::alignment::Domain::new_charged(&[declaration], &mut charge)
+                .unwrap();
+        let program = shukuzo_core::decode::program::Program::declared(
+            binding,
+            &domain.selection(),
+            &mut charge,
+        )
+        .unwrap();
         let session = tests::session(&store, 1 << 20).await;
         for (index, encoded) in present.iter().chain(core::iter::once(&absent)).enumerate() {
             let suffix = [&blake2_128(encoded)[..], encoded.as_slice()].concat();
             let keys = KeyBatch::try_new(
-                storage.keys(),
-                storage.hashers(),
+                core::slice::from_ref(&program),
+                &[frame_decode::storage::StorageHasher::Blake2_128Concat],
                 &[&suffix],
                 &mut shukuzo_core::memory::Charge::default(),
             )
             .unwrap();
             let (_, column) = keys.columns().next().unwrap();
-            let mut charge = shukuzo_core::memory::Charge::default();
-            let declaration = shukuzo_core::schema::alignment::Declaration::new_charged(
-                storage.types(),
-                0,
-                &mut charge,
-            )
-            .unwrap();
-            let domain =
-                shukuzo_core::schema::alignment::Domain::new_charged(&[declaration], &mut charge)
-                    .unwrap();
-            let column = domain.project(&Arc::clone(column)).unwrap();
-            let argument = ScalarValue::try_from_array(&column, 0).unwrap();
+            let argument = ScalarValue::try_from_array(column, 0).unwrap();
             let (sql, parameters) = if argument.is_null() {
                 (
                     "SELECT value FROM Measure.Map VERSION AS OF 4095 WHERE key_0 IS NULL",
@@ -744,7 +751,9 @@ async fn an_account_key_narrows_under_every_spelling() {
     }
     while tests::close(&store).is_some() {}
     let mut session = tests::session(&store, 64 << 20).await;
-    let address = AccountId32::new(account(42)).to_ss58check();
+    let owner = AccountId32::new(account(42));
+    let address = owner.to_ss58check_with_version(42_u16.into());
+    let foreign = owner.to_ss58check_with_version(105_u16.into());
     let spellings = [
         format!("X'{}'", hex::encode(account(42))),
         format!("'{address}'"),
@@ -776,6 +785,10 @@ async fn an_account_key_narrows_under_every_spelling() {
         assert!(bytes.1 < scan.1, "{source}: the key reads {} of {}", bytes.1, scan.1);
         assert_eq!(text, bytes, "{source}: the address");
         assert_eq!(function, bytes, "{source}: from_ss58");
+        let sql = format!("SELECT value FROM {source} WHERE key_0 = '{foreign}'");
+        let error =
+            session.prepare(&sql, ParamValues::List(Vec::new()), false).await.err().unwrap();
+        assert!(shukuzo_core::error::report(&error).contains(&foreign), "{error}");
     }
 }
 
@@ -783,14 +796,27 @@ async fn an_account_key_narrows_under_every_spelling() {
 async fn wide_storage_keys_and_values_use_numeric_byte_order() {
     use sp_core::U256;
 
+    struct PrimitiveU256;
+    impl TypeInfo for PrimitiveU256 {
+        type Identity = Self;
+        fn type_info() -> scale_info::Type {
+            scale_info::Type::new(
+                scale_info::Path::default(),
+                Vec::new(),
+                scale_info::TypeDef::Primitive(scale_info::TypeDefPrimitive::U256),
+                Vec::new(),
+            )
+        }
+    }
+
     let declaration = storage_metadata(
         ("Measure", 7),
         "Physical",
         "Map",
         v14::StorageEntryType::Map {
             hashers: vec![v14::StorageHasher::Blake2_128Concat],
-            key: meta_type::<U256>(),
-            value: meta_type::<U256>(),
+            key: meta_type::<PrimitiveU256>(),
+            value: meta_type::<PrimitiveU256>(),
         },
     );
     let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Map");
@@ -825,7 +851,7 @@ async fn wide_storage_keys_and_values_use_numeric_byte_order() {
 }
 
 #[tokio::test]
-async fn account_text_comparisons_accept_equivalent_prefixes_and_refuse_bad_text() {
+async fn account_text_comparisons_require_the_chain_prefix_and_refuse_bad_text() {
     #[derive(TypeInfo)]
     #[expect(dead_code, reason = "only the declared record shape is read")]
     struct Owner {
@@ -858,7 +884,7 @@ async fn account_text_comparisons_accept_equivalent_prefixes_and_refuse_bad_text
     let second = account.to_ss58check_with_version(Ss58AddressFormat::from(105_u16));
     let mut session = tests::session(&store, 64 << 20).await;
     let selection = format!(
-        "SELECT '{first}' = value.account AS a, value.account <> '{second}' AS b, value.account IS NOT DISTINCT FROM '{second}' AS c, value.account IN ('{first}', NULL) AS d FROM Measure.Map WHERE key_0 = '{second}'"
+        "SELECT '{first}' = value.account AS a, value.account <> '{first}' AS b, value.account IS NOT DISTINCT FROM '{first}' AS c, value.account IN ('{first}', NULL) AS d FROM Measure.Map WHERE key_0 = '{first}'"
     );
     let rows = tests::rows(&mut session, &selection).await;
     assert_eq!(rows.num_rows(), 1);
@@ -883,7 +909,7 @@ async fn account_text_comparisons_accept_equivalent_prefixes_and_refuse_bad_text
     let mut parameter = statement
         .execute(
             "SELECT value.account = $1 FROM Measure.Map WHERE key_0 = $1",
-            ParamValues::List(vec![ScalarAndMetadata::new(ScalarValue::Utf8(Some(second)), None)]),
+            ParamValues::List(vec![ScalarAndMetadata::new(ScalarValue::Utf8(Some(first)), None)]),
         )
         .await
         .unwrap();
@@ -894,6 +920,22 @@ async fn account_text_comparisons_accept_equivalent_prefixes_and_refuse_bad_text
     );
     assert!(parameter.next().is_none());
 
+    for (sql, values) in [
+        (format!("SELECT value FROM Measure.Map WHERE key_0 = '{second}'"), Vec::new()),
+        (format!("SELECT from_ss58('{second}')"), Vec::new()),
+        (format!("SELECT value.account = '{second}' FROM Measure.Map"), Vec::new()),
+        (
+            String::from("SELECT value.account = $1 FROM Measure.Map"),
+            vec![ScalarAndMetadata::new(ScalarValue::Utf8(Some(second.clone())), None)],
+        ),
+    ] {
+        let statement = tests::session(&store, 64 << 20).await;
+        let failure = match statement.execute(&sql, ParamValues::List(values)).await {
+            Ok(mut rows) => rows.next().unwrap().unwrap_err().to_string(),
+            Err(error) => shukuzo_core::error::report(&error),
+        };
+        assert!(failure.contains(&second), "{sql}: {failure}");
+    }
     let sql = "SELECT value FROM Measure.Map WHERE key_0 = 'wrong'";
     let error = session.prepare(sql, ParamValues::List(Vec::new()), false).await.err().unwrap();
     assert!(format!("{error}").contains("ss58"), "{error}");
@@ -1139,7 +1181,9 @@ async fn cross_join_retains_typed_list_fields() {
     let [batch] = <[RecordBatch; 1]>::try_from(batches).unwrap();
     assert_eq!(batch.num_rows(), 1);
     let DataType::List(item) = batch.column(0).data_type() else { panic!("typed list") };
-    assert!(item.metadata().contains_key("scale_type"));
+    assert_eq!(item.data_type(), &DataType::UInt16);
+    assert!(!item.metadata().contains_key("scale_type"));
+    assert!(!item.metadata().contains_key("scale_path"));
     let first = batch.column(0).as_list::<i32>();
     assert_eq!(first.value(0).as_primitive::<UInt16Type>().values(), &values);
     assert_eq!(batch.column(0), batch.column(1));

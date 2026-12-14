@@ -4,17 +4,14 @@ use std::collections::BTreeMap;
 
 use frame_metadata::v14;
 use parity_scale_codec::Encode;
-use scale_info::meta_type;
 use serde_json::json;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::file::{self, Kind};
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::{ErrorKind, StoreError};
-use sp_storage::StateVersion;
-use sp_storage::well_known_keys::CODE;
+use sp_storage::{StateVersion, well_known_keys};
 
-use crate::code::extrinsics::{Call, ExampleCall, bare, runtime};
-use crate::code::{advance, advance_body, history_keeping, history_window, metadata_runtime};
+use crate::code::extrinsics::{self, Call, ExampleCall};
 
 /// Every header row a capture keeps.
 fn rows(blocks: &shukuzo_store::import::Blocks) -> Vec<shukuzo_store::finality::Row> {
@@ -32,10 +29,15 @@ fn rows(blocks: &shukuzo_store::import::Blocks) -> Vec<shukuzo_store::finality::
 
 #[test]
 fn captured_headers_preserve_head() {
-    let bytes = metadata_runtime(1, meta_type::<u32>(), v14::StorageHasher::Identity);
-    let states: Vec<_> = (0..5).map(|_| BTreeMap::from([(CODE.to_vec(), bytes.clone())])).collect();
+    let bytes = crate::code::metadata_runtime(
+        1,
+        scale_info::meta_type::<u32>(),
+        v14::StorageHasher::Identity,
+    );
+    let states: Vec<_> =
+        (0..5).map(|_| BTreeMap::from([(well_known_keys::CODE.to_vec(), bytes.clone())])).collect();
     let (directory, store, headers, mut authority, document) =
-        history_window(&states, 4092, json!({}), 1);
+        crate::code::history_window(&states, 4092, json!({}), 1);
     {
         let head = authority.head().unwrap().clone();
         let captured = store.blocks(&head, 4092..=4092, None).unwrap();
@@ -54,7 +56,7 @@ fn captured_headers_preserve_head() {
         let head = authority.head().unwrap().clone();
         let captured = store.blocks(&head, 0..=4095, None).unwrap();
         assert_eq!(crate::code::close(&store).unwrap(), Some(4094..=4095));
-        advance(&store, &mut authority, &headers[4], &states[3], &states[4]);
+        crate::code::advance(&store, &mut authority, &headers[4], &states[3], &states[4]);
         let expected: Vec<_> = core::iter::once(shukuzo_store::finality::Row {
             header: store.chain().genesis().clone(),
             proof: None,
@@ -154,29 +156,35 @@ fn captured_headers_preserve_head() {
 fn captured_bodies_preserve_bytes_and_availability() {
     for typed in [false, true] {
         let code = if typed {
-            runtime(1, 1, meta_type::<Call<u32>>())
+            extrinsics::runtime(1, 1, scale_info::meta_type::<Call<u32>>())
         } else {
-            metadata_runtime(1, meta_type::<u32>(), v14::StorageHasher::Identity)
+            crate::code::metadata_runtime(
+                1,
+                scale_info::meta_type::<u32>(),
+                v14::StorageHasher::Identity,
+            )
         };
-        let states = vec![BTreeMap::from([(CODE.to_vec(), code)]); 5];
+        let states = vec![BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]); 5];
         let bodies = vec![
             (StateVersion::V0, Vec::new()),
             (
                 StateVersion::V1,
-                (0..70_u32).map(|value| bare(Call::Example(ExampleCall::Value(value)))).collect(),
+                (0..70_u32)
+                    .map(|value| extrinsics::bare(Call::Example(ExampleCall::Value(value))))
+                    .collect(),
             ),
             (StateVersion::V0, Vec::new()),
             (
                 StateVersion::V0,
-                vec![bare(Call::Example(ExampleCall::Nested(vec![
+                vec![extrinsics::bare(Call::Example(ExampleCall::Nested(vec![
                     Call::Example(ExampleCall::Value(123_u32)),
                     Call::Example(ExampleCall::Empty),
                 ])))],
             ),
-            (StateVersion::V1, vec![bare(Call::Example(ExampleCall::Value(29_u32)))]),
+            (StateVersion::V1, vec![extrinsics::bare(Call::Example(ExampleCall::Value(29_u32)))]),
         ];
         let (directory, store, headers, mut authority, document) =
-            history_keeping(&states, 4092, json!({}), &bodies, |_| Pruning {
+            crate::code::history_keeping(&states, 4092, json!({}), &bodies, |_| Pruning {
                 states: Some(NonZeroU32::new(3).unwrap()),
                 blocks: Some(NonZeroU32::new(3).unwrap()),
             });
@@ -189,7 +197,7 @@ fn captured_bodies_preserve_bytes_and_availability() {
             );
         }
         for point in 1..4 {
-            advance_body(
+            crate::code::advance_body(
                 &store,
                 &mut authority,
                 &headers[point],
@@ -221,7 +229,14 @@ fn captured_bodies_preserve_bytes_and_availability() {
                 expected
             );
             assert_eq!(crate::code::close(&store).unwrap(), Some(4094..=4095));
-            advance_body(&store, &mut authority, &headers[4], &states[3], &states[4], &bodies[4].1);
+            crate::code::advance_body(
+                &store,
+                &mut authority,
+                &headers[4],
+                &states[3],
+                &states[4],
+                &bodies[4].1,
+            );
             for _ in 0..2 {
                 assert_eq!(
                     captured.bodies(captured.blocks(), &mut crate::admission()).unwrap(),

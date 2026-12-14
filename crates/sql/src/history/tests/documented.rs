@@ -203,33 +203,57 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
                 .unwrap();
             let name = datafusion::common::TableReference::partial(pallet, member);
             let number = head.header().number;
+            let mut charge = shukuzo_core::memory::Charge::default();
             let declaration = crate::storage::Declared::read(
                 &built.store.read_view(),
-                &built.store,
                 &name,
                 number,
+                shukuzo_core::memory::Charge::default(),
             )
             .unwrap()
-            .at(&name, number)
+            .at(&name, number, &mut charge)
             .unwrap()
             .unwrap();
             let shukuzo_core::merkle::Entry::Main(prefix) = &declaration.entry else { panic!() };
-            let storage = &declaration.storage;
+            let storage = declaration.storage();
+            let key_decl = shukuzo_core::schema::alignment::Declaration::bound(
+                "key_0",
+                declaration.binding(&storage.keys[0]).unwrap(),
+                &mut charge,
+            )
+            .unwrap();
+            let key_domain =
+                shukuzo_core::schema::alignment::Domain::new_charged(&[key_decl], &mut charge)
+                    .unwrap();
             let array = crate::arguments::key_array(
                 &datafusion::common::ScalarValue::UInt32(Some(id)),
-                storage.fields().field(0),
+                key_domain.field(),
             )
             .unwrap();
-            let suffix = shukuzo_core::storage::key(
-                storage.hashers()[0],
-                storage.types(),
-                0,
-                array.as_ref(),
+            let encoded_key = key_domain.literal(array.as_ref(), 0, &mut charge).unwrap().unwrap();
+            let mut suffix = Vec::new();
+            shukuzo_core::storage::append_reversible_key(
+                declaration.hashers()[0],
+                &encoded_key,
+                &mut suffix,
             )
-            .unwrap()
-            .row(0)
             .unwrap();
             let key = [prefix.bytes(), suffix.as_slice()].concat();
+            let val_decl = shukuzo_core::schema::alignment::Declaration::bound(
+                "value",
+                declaration.binding(&storage.value).unwrap(),
+                &mut charge,
+            )
+            .unwrap();
+            let val_domain =
+                shukuzo_core::schema::alignment::Domain::new_charged(&[val_decl], &mut charge)
+                    .unwrap();
+            let val_program = shukuzo_core::decode::program::Program::declared(
+                declaration.binding(&storage.value).unwrap(),
+                &val_domain.selection(),
+                &mut charge,
+            )
+            .unwrap();
             let slice = shukuzo_test_support::slice::slice();
             let mut expected = Vec::new();
             for (block, changes) in slice.blocks.iter().zip(&slice.changes) {
@@ -238,8 +262,7 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
                         let mut row = serde_json::json!({"block": block.header.number});
                         if let Some(value) = value {
                             let mut charge = shukuzo_core::memory::Charge::default();
-                            let (decoder, rest) = storage
-                                .value()
+                            let (decoder, rest) = val_program
                                 .decoder(1, value.len(), &mut charge)
                                 .unwrap()
                                 .append(value, &mut charge)

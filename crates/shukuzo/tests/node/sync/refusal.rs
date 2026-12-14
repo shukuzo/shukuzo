@@ -269,7 +269,7 @@ async fn opening_a_head_that_runs_code_this_binary_cannot_prepare_is_refused() {
             let database = redb::Database::open(path.join("store.redb")).unwrap();
             let write = database.begin_write().unwrap();
             let mut identities = write
-                .open_table(redb::TableDefinition::<u32, Option<[u8; 32]>>::new("code/1"))
+                .open_table(redb::TableDefinition::<u32, Option<[u8; 32]>>::new("code"))
                 .unwrap();
             let _ = identities.insert(0, Some(BlakeTwo256::hash(&missing).0)).unwrap();
             drop(identities);

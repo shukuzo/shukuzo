@@ -1,7 +1,7 @@
 use either::Either;
 use ethereum::BlockV3;
 use parity_scale_codec::Error;
-use shukuzo_core::block::ethereum::{Log, log};
+use shukuzo_core::block::ethereum::Log;
 use sp_core::U256;
 use sp_runtime::Digest;
 
@@ -10,7 +10,7 @@ use sp_runtime::Digest;
 pub(crate) type Block = Either<U256, BlockV3>;
 
 pub(crate) fn read(digest: &Digest) -> Result<Option<Block>, Error> {
-    Ok(match log(digest)? {
+    Ok(match shukuzo_core::block::ethereum::log(digest)? {
         Some(Log::Hashes { block: _, transactions }) => {
             Some(Either::Left(U256::from(transactions.len())))
         }

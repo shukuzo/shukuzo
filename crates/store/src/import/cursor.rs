@@ -36,17 +36,20 @@ fn follows<T: Ord + ?Sized>(next: &T, previous: &T, direction: Direction) -> boo
 
 pub(crate) fn declared(
     runtimes: &crate::runtime::Cache,
+    read: &ReadTransaction,
     entry: &Entry,
     identity: &[u8; crate::runtime::DIGEST_BYTES],
     blocks: &RangeInclusive<u32>,
 ) -> Result<Option<FileSchema>, StoreError> {
+    let facts =
+        || runtimes.facts(identity, || crate::runtime::metadata_for_identity(read, identity));
     let selected = match entry {
-        Entry::Main(Key::Prefix(_)) => runtimes
-            .storage(identity, entry, || runtimes.recorded_facts(identity))?
-            .map(FileSchema::Storage),
-        Entry::Extrinsics => runtimes
-            .table(identity, || runtimes.recorded_facts(identity))?
-            .map(|table| FileSchema::Extrinsics { table }),
+        Entry::Main(Key::Prefix(_)) => {
+            runtimes.storage(identity, entry, facts)?.map(FileSchema::Storage)
+        }
+        Entry::Extrinsics => {
+            runtimes.table(identity, facts)?.map(|table| FileSchema::Extrinsics { table })
+        }
         Entry::Main(Key::Short(_) | Key::ChildRoots) | Entry::Child(_) | Entry::Index(_) => {
             return Err(StoreError::UnsupportedEntry);
         }

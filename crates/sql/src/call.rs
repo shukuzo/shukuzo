@@ -23,14 +23,12 @@ use shukuzo_core::schema::alignment::Domain;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::{ErrorKind, Store, StoreError, schema};
 use sp_core::H256;
-use sp_core::traits::CallContext;
 use sp_runtime::generic::BlockId;
 use std::fmt;
 use std::sync::Arc;
 
 mod declared;
 mod output;
-mod projection;
 #[cfg(test)]
 mod tests;
 
@@ -237,14 +235,26 @@ impl Series {
             Some(view) => unwrap_view(view, output.bytes())?,
             None => output.bytes(),
         };
-        let value = decode(&run.program, raw, charge)
-            .map_err(|error| result_size(error, encoded, limit))?;
-        drop(output);
         let value = match &self.domain {
-            Some(domain) => projection::array(domain, &value, charge)
+            Some(_) => decode(&run.program, raw, charge)
                 .map_err(|error| result_size(error, encoded, limit))?,
-            None => Arc::new(NullArray::new(1)),
+            None => {
+                let mut rest = raw;
+                run.program
+                    .pass(&mut rest, charge)
+                    .map_err(external("runtime call decode"))
+                    .map_err(|error| result_size(error, encoded, limit))?;
+                if !rest.is_empty() {
+                    return Err(result_size(
+                        external("runtime call decode")(DecodeError::UnexpectedTrailingBytes),
+                        encoded,
+                        limit,
+                    ));
+                }
+                Arc::new(NullArray::new(1))
+            }
         };
+        drop(output);
         self.batch(block, &value, charge).map_err(|error| result_size(error, encoded, limit))
     }
 
@@ -252,13 +262,17 @@ impl Series {
         let Some(target) = self.views.fields().get(1) else {
             return Err(DataFusionError::Internal(String::from("call result has no value field")));
         };
-        let converted =
-            schema::view_bytes(value.as_ref()).map_err(external("runtime call result"))?;
-        charge
-            .grow(converted)
-            .map_err(StoreError::from)
-            .map_err(external("runtime call decode"))?;
-        let value = arrow::compute::cast(value, target.data_type())?;
+        let value = if value.data_type() == target.data_type() {
+            Arc::clone(value)
+        } else {
+            let converted =
+                schema::view_bytes(value.as_ref()).map_err(external("runtime call result"))?;
+            charge
+                .grow(converted)
+                .map_err(StoreError::from)
+                .map_err(external("runtime call decode"))?;
+            arrow::compute::cast(value, target.data_type())?
+        };
         let block = Arc::new(UInt32Array::from(vec![block]));
         Ok(RecordBatch::try_new(Arc::clone(&self.views), vec![block, value])?)
     }
@@ -393,14 +407,10 @@ pub(crate) fn table(
     } else {
         (Some(Pin::new(statement, request)?), request.blocks.clone())
     };
-    let prepared = statement.preparation()?;
-    let (runs, _runs) = prepared
-        .selected(declarations, CallContext::Offchain, Some)
-        .map_err(external("runtime call declarations"))?;
     let allocation = MemoryConsumer::new("runtime call declarations").register(&statement.pool);
     let mut charge = table::charge(Arc::new(allocation))?;
     let (runs, domain) =
-        declared::compile(&statement.tables.store, request, runs, columns, &mut charge)?;
+        declared::compile(&statement.view, request, declarations, columns, &mut charge)?;
     let value = if let Some(domain) = &domain {
         let (field, owner) = domain.field_with_owner();
         statement.retain_field(owner);

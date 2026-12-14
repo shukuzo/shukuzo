@@ -4,17 +4,17 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
-use nix::sys::signal::{Signal, raise};
+use nix::sys::signal::Signal;
 use sc_service::TaskManager;
 use shukuzo_store::{Cause, End};
+use shukuzo_test_support::{history, spec};
 use tokio::runtime::Handle;
 
-use crate::cli::logging::tests::{collecting, filtered};
-use crate::cli::stop::{Ended, Signals, Wait, status, until, wait};
+use crate::cli::stop::{self, Ended, Signals, Wait};
 
 /// A stop's deadline starting now, on Tokio's clock, for tests of the waits.
 pub(crate) fn deadline() -> tokio::time::Instant {
-    tokio::time::Instant::now() + crate::cli::stop::SHUTDOWN
+    tokio::time::Instant::now() + stop::SHUTDOWN
 }
 
 /// Signals delivered before shutdown completes are readable before a runtime driver dispatches
@@ -32,7 +32,7 @@ fn pending_stop_signals_do_not_wait_for_runtime_dispatch() {
                 ] {
                     let signals = Signals::capture().unwrap();
                     for signal in pair {
-                        raise(signal).unwrap();
+                        nix::sys::signal::raise(signal).unwrap();
                     }
                     assert_eq!(
                         signals.next().now_or_never().transpose().unwrap(),
@@ -57,26 +57,26 @@ fn final_status_reads_signals_delivered_after_the_wait() {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(
             async {
                 let signals = Signals::capture().unwrap();
-                raise(Signal::SIGINT).unwrap();
+                nix::sys::signal::raise(Signal::SIGINT).unwrap();
                 assert_eq!(signals.next().now_or_never().unwrap().unwrap(), Cause::Interrupt);
-                assert_eq!(status(Wait::Completed, &signals).unwrap(), ExitCode::SUCCESS);
+                assert_eq!(stop::status(Wait::Completed, &signals).unwrap(), ExitCode::SUCCESS);
                 assert_eq!(
-                    status(Wait::Interrupted, &signals).unwrap(),
-                    ExitCode::from(crate::cli::stop::INTERRUPTED)
+                    stop::status(Wait::Interrupted, &signals).unwrap(),
+                    ExitCode::from(stop::INTERRUPTED)
                 );
                 let tasks = TaskManager::new(Handle::current(), None).unwrap().into_task_registry();
                 for signal in [Signal::SIGINT, Signal::SIGTERM] {
                     assert_eq!(
-                        wait(async { Ok(tasks.clone()) }, None, deadline(), &mut None,)
+                        stop::wait(async { Ok(tasks.clone()) }, None, deadline(), &mut None,)
                             .now_or_never()
                             .unwrap()
                             .unwrap(),
                         Vec::<&str>::new()
                     );
-                    raise(signal).unwrap();
+                    nix::sys::signal::raise(signal).unwrap();
                     assert_eq!(
-                        status(Wait::Completed, &signals).unwrap(),
-                        ExitCode::from(crate::cli::stop::INTERRUPTED)
+                        stop::status(Wait::Completed, &signals).unwrap(),
+                        ExitCode::from(stop::INTERRUPTED)
                     );
                     assert!(!signals.pending().unwrap());
                 }
@@ -91,7 +91,6 @@ fn final_status_reads_signals_delivered_after_the_wait() {
 /// and ends the store with it, so every wait on the store returns the same error.
 #[tokio::test]
 async fn essential_failure_names_its_cause() {
-    const ANSWER: Duration = Duration::from_secs(10);
     let (_directory, store, _finalized) = crate::tests::closing_store();
     let mut manager = TaskManager::new(Handle::current(), None).unwrap();
     let (returned, ended) = tokio::sync::oneshot::channel();
@@ -105,7 +104,7 @@ async fn essential_failure_names_its_cause() {
         returned.send(()).unwrap();
     });
     let signals = Signals::capture().unwrap();
-    match until(&mut manager, &store, &signals).await {
+    match stop::until(&mut manager, &store, &signals).await {
         Ended::Failed(error) => {
             assert_eq!(
                 shukuzo_core::error::report(&*error),
@@ -119,7 +118,7 @@ async fn essential_failure_names_its_cause() {
         Ended::Signal(signal) => panic!("{signal}"),
         Ended::Crossed { set, block } => panic!("crossed to set {set} at block {block}"),
     }
-    tokio::time::timeout(ANSWER, ended)
+    tokio::time::timeout(shukuzo_test_utils::wait::ANSWER, ended)
         .await
         .expect("the failed task returns once it has ended the store")
         .unwrap();
@@ -133,9 +132,12 @@ async fn essential_failure_names_its_cause() {
     let (_directory, store, _finalized) = crate::tests::closing_store();
     let mut manager = TaskManager::new(Handle::current(), None).unwrap();
     manager.spawn_essential_handle().spawn("sdk", None, async {});
-    let ended = tokio::time::timeout(ANSWER, until(&mut manager, &store, &signals))
-        .await
-        .expect("the SDK essential failure reaches stop");
+    let ended = tokio::time::timeout(
+        shukuzo_test_utils::wait::ANSWER,
+        stop::until(&mut manager, &store, &signals),
+    )
+    .await
+    .expect("the SDK essential failure reaches stop");
     match ended {
         Ended::Failed(error) => {
             assert!(error.is::<sc_service::Error>(), "{error}");
@@ -155,13 +157,15 @@ async fn essential_failure_names_its_cause() {
 /// end naming the set and block, the value every wait on the store returns too.
 #[tokio::test]
 async fn a_crossing_ends_the_node_in_order() {
-    const ANSWER: Duration = Duration::from_secs(10);
     let (_directory, store, _finalized) = crate::tests::closing_store();
     let mut manager = TaskManager::new(Handle::current(), None).unwrap();
     let signals = Signals::capture().unwrap();
-    let until = until(&mut manager, &store, &signals);
+    let until = stop::until(&mut manager, &store, &signals);
     let _ = store.end(End::Crossed { set: 7, block: 2 });
-    match tokio::time::timeout(ANSWER, until).await.expect("the crossing reaches the stop") {
+    match tokio::time::timeout(shukuzo_test_utils::wait::ANSWER, until)
+        .await
+        .expect("the crossing reaches the stop")
+    {
         Ended::Crossed { set, block } => assert_eq!((set, block), (7, 2)),
         Ended::Signal(signal) => panic!("{signal}"),
         Ended::Failed(error) => panic!("{error}"),
@@ -177,7 +181,6 @@ async fn a_crossing_ends_the_node_in_order() {
 /// A panic in one of the node's own tasks ends the node as a failure naming the task.
 #[tokio::test]
 async fn supervised_panic_ends_the_node() {
-    const ANSWER: Duration = Duration::from_secs(10);
     let (_directory, store, _finalized) = crate::tests::closing_store();
     let mut manager = TaskManager::new(Handle::current(), None).unwrap();
     manager.spawn_handle().spawn(
@@ -190,7 +193,10 @@ async fn supervised_panic_ends_the_node() {
         }),
     );
     let signals = Signals::capture().unwrap();
-    let ended = tokio::time::timeout(ANSWER, until(&mut manager, &store, &signals));
+    let ended = tokio::time::timeout(
+        shukuzo_test_utils::wait::ANSWER,
+        stop::until(&mut manager, &store, &signals),
+    );
     match ended.await.expect("the panic ends the node") {
         Ended::Failed(error) => {
             assert_eq!(shukuzo_core::error::report(&*error), "task `backfill` panicked")
@@ -219,10 +225,14 @@ async fn waiting_names_running_tasks() {
     });
     shukuzo_test_utils::wait::completed("the shutdown task starts", started).await.unwrap();
     let tasks = manager.into_task_registry();
-    let (_guard, written) = collecting();
+    let (_guard, written) = crate::cli::logging::tests::collecting();
     let mut registry = None;
-    let waiting =
-        wait(async { Ok(tasks.clone()) }, Some(9_280_800..=9_287_999), deadline(), &mut registry);
+    let waiting = stop::wait(
+        async { Ok(tasks.clone()) },
+        Some(9_280_800..=9_287_999),
+        deadline(),
+        &mut registry,
+    );
     tokio::pin!(waiting);
     core::future::poll_fn(|context| {
         assert!(Future::poll(waiting.as_mut(), context).is_pending());
@@ -230,7 +240,7 @@ async fn waiting_names_running_tasks() {
     })
     .await;
     assert_eq!(written(), "");
-    tokio::time::advance(crate::cli::stop::GRACE).await;
+    tokio::time::advance(stop::GRACE).await;
     core::future::poll_fn(|context| {
         assert!(Future::poll(waiting.as_mut(), context).is_pending());
         core::task::Poll::Ready(())
@@ -250,16 +260,17 @@ async fn waiting_names_running_tasks() {
     assert!(running.is_empty(), "{running:?}");
 }
 
+const SPENT: Duration = Duration::from_secs(30);
+
 /// Waiting for a voter poll ends at the stop's deadline, not a fresh bound: with 30 s of the
 /// allowance already spent before the wait, it names the voter and returns 30 s later.
 #[tokio::test(start_paused = true)]
 async fn waiting_for_the_voter_ends_at_the_stop_deadline() {
-    const SPENT: Duration = Duration::from_secs(30);
-    let (_guard, written) = collecting();
+    let (_guard, written) = crate::cli::logging::tests::collecting();
     let deadline = deadline() - SPENT;
-    let running = wait(core::future::pending(), None, deadline, &mut None).await.unwrap();
+    let running = stop::wait(core::future::pending(), None, deadline, &mut None).await.unwrap();
     assert_eq!(running, ["grandpa-voter"]);
-    assert_eq!(self::deadline() - crate::cli::stop::SHUTDOWN, deadline);
+    assert_eq!(self::deadline() - stop::SHUTDOWN, deadline);
     assert!(
         written().ends_with("INFO shukuzo::node: Waiting tasks=\"grandpa-voter\" seconds=29\n"),
         "{:?}",
@@ -280,7 +291,6 @@ fn runtime() -> tokio::runtime::Runtime {
 
 /// The closing store's chain input, opened again over `directory` after its stop.
 fn reopened(directory: &std::path::Path) -> Arc<shukuzo_store::Store> {
-    use shukuzo_test_support::{history, spec};
     let initial = crate::tests::chain(&[spec::small_genesis()]);
     let next = history::child(initial.genesis(), initial.genesis().state_root);
     let mut database = redb::Database::builder();
@@ -337,7 +347,7 @@ fn teardown_waits_for_the_database_close_of_a_surviving_capture() {
         });
         let closed = store.closed();
         drop(store);
-        let (_guard, written) = collecting();
+        let (_guard, written) = crate::cli::logging::tests::collecting();
         let deadline = now() + Duration::from_millis(200);
         #[expect(
             clippy::disallowed_methods,
@@ -345,13 +355,13 @@ fn teardown_waits_for_the_database_close_of_a_surviving_capture() {
         )]
         let releaser = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(500));
-            raise(Signal::SIGINT).unwrap();
+            nix::sys::signal::raise(Signal::SIGINT).unwrap();
             std::thread::sleep(Duration::from_millis(200));
             release.send(()).unwrap();
         });
-        let interrupted = crate::cli::stop::teardown(
+        let interrupted = stop::teardown(
             runtime,
-            crate::cli::stop::Held { closed: Some(closed.clone()), store: None },
+            stop::Held { closed: Some(closed.clone()), store: None },
             || vec!["closing"],
             &signals,
             deadline,
@@ -412,9 +422,9 @@ fn second_signal_names_a_stalled_voter_and_waits_for_the_close() {
         };
         shukuzo_test_utils::wait::receive("the stalled voter enters its poll", &started).unwrap();
         let signals = runtime.block_on(async { Signals::capture() }).unwrap();
-        raise(Signal::SIGINT).unwrap();
+        nix::sys::signal::raise(Signal::SIGINT).unwrap();
         let closed = store.closed();
-        let (_guard, written) = collecting();
+        let (_guard, written) = crate::cli::logging::tests::collecting();
         #[expect(
             clippy::disallowed_methods,
             reason = "the test ends the stalled poll from its own thread while the stop waits"
@@ -423,7 +433,7 @@ fn second_signal_names_a_stalled_voter_and_waits_for_the_close() {
             std::thread::sleep(Duration::from_millis(800));
             release.send(()).unwrap();
         });
-        let stopped = crate::cli::stop::stop(
+        let stopped = stop::stop(
             runtime,
             &signals,
             shutdown(manager),
@@ -433,7 +443,7 @@ fn second_signal_names_a_stalled_voter_and_waits_for_the_close() {
         .unwrap();
         shukuzo_test_utils::wait::joined("the shutdown releaser returns", releaser).unwrap();
         assert!(closed.wait(Duration::ZERO), "the stop returned before redb closed");
-        assert_eq!(stopped.status, ExitCode::from(crate::cli::stop::INTERRUPTED));
+        assert_eq!(stopped.status, ExitCode::from(stop::INTERRUPTED));
         assert_eq!(stopped.running, ["grandpa-voter"]);
         assert_eq!(stopped.head, Some(1));
         assert!(
@@ -469,7 +479,7 @@ fn stopped_head_is_the_last_commit_before_the_close() {
                 .unwrap_or_default();
             shukuzo_store::testing::commit_empty(&writer, &finalized).unwrap();
         });
-        raise(Signal::SIGINT).unwrap();
+        nix::sys::signal::raise(Signal::SIGINT).unwrap();
         #[expect(
             clippy::disallowed_methods,
             reason = "the test starts the commit from its own thread while the stop waits"
@@ -479,7 +489,7 @@ fn stopped_head_is_the_last_commit_before_the_close() {
             release.send(()).unwrap();
         });
         let registry = ended(&runtime);
-        let stopped = crate::cli::stop::stop(
+        let stopped = stop::stop(
             runtime,
             &signals,
             async { Ok(registry) },
@@ -511,12 +521,12 @@ fn second_signal_during_the_join_ends_it() {
         )]
         let signaller = std::thread::spawn(|| {
             std::thread::sleep(Duration::from_millis(300));
-            raise(Signal::SIGINT).unwrap();
+            nix::sys::signal::raise(Signal::SIGINT).unwrap();
         });
         let started = now();
-        let interrupted = crate::cli::stop::teardown(
+        let interrupted = stop::teardown(
             runtime,
-            crate::cli::stop::Held { closed: None, store: None },
+            stop::Held { closed: None, store: None },
             Vec::new,
             &signals,
             started + Duration::from_secs(20),
@@ -562,7 +572,7 @@ fn stalled_database_close_is_named_at_the_deadline() {
     });
     let closed = store.closed();
     let registry = ended(&runtime);
-    let (_guard, written) = collecting();
+    let (_guard, written) = crate::cli::logging::tests::collecting();
     #[expect(
         clippy::disallowed_methods,
         reason = "the test resumes the close from its own thread while the stop waits"
@@ -572,7 +582,7 @@ fn stalled_database_close_is_named_at_the_deadline() {
         release.send(()).unwrap();
     });
     let observing = shukuzo_store::sync::testing::observe(directory.path(), observer);
-    let stopped = crate::cli::stop::stop(
+    let stopped = stop::stop(
         runtime,
         &signals,
         async { Ok(registry) },
@@ -612,7 +622,7 @@ fn failed_shutdown_waits_for_the_database_close() {
             .unwrap_or_default();
     });
     let closed = store.closed();
-    let (_guard, written) = collecting();
+    let (_guard, written) = crate::cli::logging::tests::collecting();
     #[expect(
         clippy::disallowed_methods,
         reason = "the test releases the capture from its own thread while the stop waits"
@@ -621,7 +631,7 @@ fn failed_shutdown_waits_for_the_database_close() {
         std::thread::sleep(Duration::from_millis(800));
         release.send(()).unwrap();
     });
-    let stopped = crate::cli::stop::stop(
+    let stopped = stop::stop(
         runtime,
         &signals,
         async { Err(std::io::Error::other("the voter did not acknowledge")) },
@@ -642,14 +652,14 @@ fn failed_shutdown_waits_for_the_database_close() {
 /// How long a test waits for a step it signals before failing.
 const STEP: Duration = Duration::from_secs(10);
 
+const CAUSE: &str = "close the file range 0 to 3599: disk full";
+const WAITING: &str = "WARN shukuzo::node: Waiting held=\"closing\"\n";
 /// An essential task's failure is reported once, before its teardown: the error line precedes the
 /// teardown naming what holds the store past the deadline, the SDK's report of an essential task
 /// ending during the teardown does not follow it, and the command's status is 1 once the database
 /// closes.
 #[test]
 fn essential_failure_reports_its_cause_before_the_teardown() {
-    const CAUSE: &str = "close the file range 0 to 3599: disk full";
-    const WAITING: &str = "WARN shukuzo::node: Waiting held=\"closing\"\n";
     let (_directory, store, finalized) = crate::tests::closing_store();
     shukuzo_store::testing::commit_empty(&store, &finalized).unwrap();
     let capture = store
@@ -660,7 +670,7 @@ fn essential_failure_reports_its_cause_before_the_teardown() {
         )
         .unwrap();
     let (dispatch, written, [reported, wrapped]) =
-        filtered("sc_service::task_manager", "closing-task");
+        crate::cli::logging::tests::filtered("sc_service::task_manager", "closing-task");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .on_thread_start({
@@ -724,11 +734,11 @@ fn essential_failure_reports_its_cause_before_the_teardown() {
         }
     });
     let error: Box<dyn core::error::Error + Send + Sync> = CAUSE.into();
-    let status = crate::cli::stop::failed(
+    let status = stop::failed(
         runtime,
         Arc::from(error),
         Some(tasks),
-        crate::cli::stop::Held { closed: Some(store.closed()), store: Some(store) },
+        stop::Held { closed: Some(store.closed()), store: Some(store) },
         &signals,
         now() + Duration::from_millis(300),
     )
@@ -793,7 +803,8 @@ fn failed_start_reports_its_cause_before_the_teardown() {
     };
     let closed = store.closed();
     let error = prepared.err().unwrap();
-    let (dispatch, written, _signals) = filtered("sc_service::task_manager", "closing-task");
+    let (dispatch, written, _signals) =
+        crate::cli::logging::tests::filtered("sc_service::task_manager", "closing-task");
     let _guard = shukuzo_test_support::capture::register(&dispatch);
     #[expect(
         clippy::disallowed_methods,
@@ -807,11 +818,11 @@ fn failed_start_reports_its_cause_before_the_teardown() {
             waiting
         }
     });
-    let status = crate::cli::stop::failed(
+    let status = stop::failed(
         runtime,
         Arc::new(error),
         None,
-        crate::cli::stop::Held { closed: Some(closed.clone()), store: Some(store) },
+        stop::Held { closed: Some(closed.clone()), store: Some(store) },
         &signals,
         now() + Duration::from_millis(300),
     )
@@ -853,7 +864,6 @@ fn a_worker_failure_ends_store_waits_and_the_stop_with_its_own_error() {
             .build()
             .unwrap()
             .block_on(async {
-                const ANSWER: Duration = Duration::from_secs(10);
                 let (_directory, store, _finalized) = crate::tests::closing_store();
                 let changed = store.changed().unwrap();
                 let (woken, waited) = std::sync::mpsc::sync_channel(1);
@@ -871,14 +881,19 @@ fn a_worker_failure_ends_store_waits_and_the_stop_with_its_own_error() {
                     }),
                 );
                 let signals = Signals::capture().unwrap();
-                let ended = tokio::time::timeout(ANSWER, until(&mut manager, &store, &signals))
+                let ended = tokio::time::timeout(
+                    shukuzo_test_utils::wait::ANSWER,
+                    stop::until(&mut manager, &store, &signals),
+                )
                     .await
                     .expect("the worker's failure ends the node");
                 let Ended::Failed(stopped) = ended else {
                     panic!("the node ended without the worker's failure");
                 };
                 assert_eq!(shukuzo_core::error::report(&*stopped), "backfill failed");
-                let waited = tokio::task::spawn_blocking(move || waited.recv_timeout(ANSWER))
+                let waited = tokio::task::spawn_blocking(move || {
+                    waited.recv_timeout(shukuzo_test_utils::wait::ANSWER)
+                })
                     .await
                     .unwrap()
                     .expect("a wait on the store outlived the worker's failure");
@@ -931,7 +946,7 @@ fn a_close_failing_during_the_stop_is_its_end() {
         resume.send(()).unwrap();
     });
     let registry = ended(&runtime);
-    let stopped = crate::cli::stop::stop(
+    let stopped = stop::stop(
         runtime,
         &signals,
         async { Ok(registry) },
@@ -962,7 +977,6 @@ fn a_signal_ends_store_waits_as_stopping() {
     shukuzo_test_utils::process::alone(|| {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(
             async {
-                const ANSWER: Duration = Duration::from_secs(10);
                 let (_directory, store, _finalized) = crate::tests::closing_store();
                 let mut manager = TaskManager::new(Handle::current(), None).unwrap();
                 let changed = store.changed().unwrap();
@@ -986,12 +1000,15 @@ fn a_signal_ends_store_waits_as_stopping() {
                     returned.send(()).unwrap();
                 });
                 let signals = Signals::capture().unwrap();
-                raise(Signal::SIGTERM).unwrap();
-                let ended = tokio::time::timeout(ANSWER, until(&mut manager, &store, &signals))
-                    .await
-                    .expect("the signal ends the node");
+                nix::sys::signal::raise(Signal::SIGTERM).unwrap();
+                let ended = tokio::time::timeout(
+                    shukuzo_test_utils::wait::ANSWER,
+                    stop::until(&mut manager, &store, &signals),
+                )
+                .await
+                .expect("the signal ends the node");
                 assert!(matches!(ended, Ended::Signal(Cause::Terminate)));
-                let waited = tokio::time::timeout(ANSWER, changed)
+                let waited = tokio::time::timeout(shukuzo_test_utils::wait::ANSWER, changed)
                     .await
                     .expect("a wait on the store outlived the stop")
                     .unwrap_err();
@@ -999,7 +1016,7 @@ fn a_signal_ends_store_waits_as_stopping() {
                     (waited.kind(), shukuzo_core::error::report(&waited)),
                     (shukuzo_store::ErrorKind::Ended, "the node is stopping: terminate".to_owned())
                 );
-                tokio::time::timeout(ANSWER, worker)
+                tokio::time::timeout(shukuzo_test_utils::wait::ANSWER, worker)
                     .await
                     .expect("the worker outlived the stop")
                     .unwrap();

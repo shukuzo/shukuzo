@@ -93,9 +93,8 @@ pub(crate) fn first(
 /// lease below the selected first block taken in that interval does, since a lease present at the
 /// selection lowers the first block to its own, so readers of the window never hold pruning off.
 pub(crate) fn prune(store: &Store) -> Result<Option<u32>, StoreError> {
-    let mut typed = BTreeMap::new();
     for _ in 0..PRUNE_SELECTIONS {
-        if let Some(start) = selected(store, &mut typed)? {
+        if let Some(start) = selected(store)? {
             return Ok(Some(start));
         }
     }
@@ -107,13 +106,6 @@ pub(crate) fn coalesce(ranges: &mut Vec<RangeInclusive<u32>>) {
     ranges.sort_unstable_by_key(|range| *range.start());
     ranges.dedup_by(|next, previous| crate::availability::merge_adjacent(next, previous));
 }
-
-/// The post-states one run of source states types.
-type Runs = Vec<(
-    RangeInclusive<u32>,
-    Option<[u8; crate::runtime::DIGEST_BYTES]>,
-    sp_core::traits::CallContext,
-)>;
 
 /// The block ranges of each index entry.
 type Ranges = BTreeMap<Entry, Vec<RangeInclusive<u32>>>;
@@ -127,35 +119,59 @@ struct Removal {
     previously_private: bool,
 }
 
-/// Adds to `required` the ranges of each index's source entries that typing `typed` reads, for the
+/// Adds to `required` the ranges of each index's source entries that typing `range` reads, for the
 /// index ranges in `indices`.
-#[expect(
-    clippy::type_complexity,
-    reason = "each typed interval carries its metadata identity and execution context"
-)]
-fn require_typed(
-    store: &Store,
+fn require_declared(
+    published: &crate::store::Committed,
     indices: &BTreeMap<Entry, Vec<RangeInclusive<u32>>>,
-    typed: &[(
-        RangeInclusive<u32>,
-        Option<[u8; crate::runtime::DIGEST_BYTES]>,
-        sp_core::traits::CallContext,
-    )],
+    range: &RangeInclusive<u32>,
     required: &mut BTreeMap<Entry, Vec<RangeInclusive<u32>>>,
 ) -> Result<(), StoreError> {
-    for (selected, identity, _) in typed {
+    use crate::code::declared::{self, Runtime, reader};
+    use shukuzo_core::memory::Charge;
+
+    let table = published.read.open_table(declared::DECLARATIONS)?;
+    let prepared = published.read.open_table(crate::runtime::PREPARED)?;
+    reader::visit(&published.read, range, *range.end(), |interval, runtime| {
         // reason: a post-state whose code this store does not hold, as a mid-chain start's
         // first, is raw and derives no index.
-        let Some(identity) = identity else { continue };
-        let Some(facts) = store.runtimes().recorded_facts(identity)? else {
-            return Err(StoreError::UnsupportedMetadata);
-        };
-        let (candidates, _) = Store::indices(&facts, None, None)?;
-        for (index, sources) in &candidates {
-            require_index(index, sources, indices, selected, required)?;
+        let Runtime::Read(code) = runtime else { return Ok(true) };
+        let selected =
+            (*interval.start()).max(*range.start())..=(*interval.end()).min(*range.end());
+        let state = code::state(*selected.start()).0;
+        let mut point =
+            reader::Point::recorded(&table, &prepared, state, code, Charge::default())?;
+        let mut scratch = Charge::default();
+        let event = point
+            .event_storage(&mut scratch)?
+            .map(|(source, _)| Entry::Main(shukuzo_core::merkle::Key::Prefix(source.prefix)));
+        for index in point.indices(&mut scratch)? {
+            let Entry::Index(path) = &index else { continue };
+            let Some(resolved) = point.index(path, &mut scratch)? else { continue };
+            let mut sources: BTreeMap<Entry, Vec<usize>> = resolved
+                .domain()
+                .sources
+                .iter()
+                .map(|(source, positions)| {
+                    (
+                        Entry::Main(shukuzo_core::merkle::Key::Prefix(source.prefix)),
+                        positions
+                            .iter()
+                            .map(|position| {
+                                usize::try_from(*position).expect("key position fits usize")
+                            })
+                            .collect(),
+                    )
+                })
+                .collect();
+            let _ = sources.insert(Entry::Extrinsics, Vec::new());
+            if let Some(event) = &event {
+                let _ = sources.entry(event.clone()).or_default();
+            }
+            require_index(&index, &sources, indices, &selected, required)?;
         }
-    }
-    Ok(())
+        Ok(true)
+    })
 }
 
 /// Adds the physical occurrences' source requirements for one logical index.
@@ -368,7 +384,7 @@ fn absent_child(
     });
     let child = sp_storage::ChildInfo::new_default(child);
     let genesis = store.chain().genesis_hash();
-    Ok(!crate::state::kept::child_held(state, &genesis, state.layers(block), None, &child)?)
+    Ok(!crate::state::kept::child_held(state, &genesis, state.layers(block), &child)?)
 }
 
 /// What the predecessor proves for an entry with a usable snapshot.
@@ -470,21 +486,14 @@ fn removals(
 /// Prepares the typing of the merged index ranges, and returns what typing them reads of the
 /// source entries with the merged ranges.
 fn typed_requirements(
-    store: &Store,
+    published: &crate::store::Committed,
     indices: &Ranges,
-    prepared: &mut BTreeMap<(u32, u32), (Runs, shukuzo_core::memory::Charge)>,
 ) -> Result<(Ranges, Vec<RangeInclusive<u32>>), StoreError> {
     let mut required: BTreeMap<Entry, Vec<RangeInclusive<u32>>> = BTreeMap::new();
     let mut merged: Vec<RangeInclusive<u32>> = indices.values().flatten().cloned().collect();
     coalesce(&mut merged);
     for range in &merged {
-        let _lease_guard = store.core().lease(*code::parents(range).start());
-        let key = (*range.start(), *range.end());
-        if let std::collections::btree_map::Entry::Vacant(entry) = prepared.entry(key) {
-            let _ = entry.insert(code::history::typed(store, range.clone(), None, None)?);
-        }
-        let typed = prepared.get(&key).expect("the key was inserted above");
-        require_typed(store, indices, &typed.0, &mut required)?;
+        require_declared(published, indices, range, &mut required)?;
     }
     Ok((required, merged))
 }
@@ -512,10 +521,7 @@ fn merkle_ranges(
     merkle
 }
 
-fn selected(
-    store: &Store,
-    prepared: &mut BTreeMap<(u32, u32), (Runs, shukuzo_core::memory::Charge)>,
-) -> Result<Option<u32>, StoreError> {
+fn selected(store: &Store) -> Result<Option<u32>, StoreError> {
     crate::probe::count(crate::probe::Site::PruneSelection, 1);
     let published = store.core().published.load_full();
     let Some(window) = window(store, &published.published) else {
@@ -560,7 +566,7 @@ fn selected(
     if remove.is_empty() {
         return settled(store, revision, start);
     }
-    let (mut required, merged) = typed_requirements(store, &indices, prepared)?;
+    let (mut required, merged) = typed_requirements(&published, &indices)?;
     // reason: kept history typed below the window keeps the code ranges its typing added above,
     // and execution reads the `RuntimeCode` pair at the window's parent state; the next close
     // types its range from its parent and executes it from the parent's parent, which a window
@@ -879,7 +885,7 @@ fn prune_code_history(
     // reason: facts of code run before a block recorded it go unused with no identity deleted.
     crate::runtime::follow_code(write, store)?;
     if forgotten {
-        code::declared::fold(write, store, None)?;
+        code::declared::fold(write, store)?;
     }
     let _ = code::history::prune::<code::history::HeapPages>(
         &mut write.open_table(<code::history::HeapPages as code::history::Family>::TABLE)?,

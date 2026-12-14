@@ -9,6 +9,7 @@ use core::pin::Pin;
 use core::task::{Context, Poll};
 use core::time::Duration;
 use std::sync::Arc;
+
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Maximum wait for a complete request, starting again after each HTTP response's output.
@@ -49,7 +50,7 @@ impl Sockets {
         Some(Socket {
             deadline: Some(Box::pin(tokio::time::sleep(self.timeout))),
             timeout: self.timeout,
-            _permit: permit,
+            permit,
         })
     }
 
@@ -65,7 +66,8 @@ pub struct Socket {
     /// Cleared by a complete request, armed when HTTP starts waiting for another one.
     deadline: Option<Pin<Box<tokio::time::Sleep>>>,
     timeout: Duration,
-    _permit: OwnedSemaphorePermit,
+    #[expect(dead_code, reason = "holds the listener semaphore permit until the socket drops")]
+    permit: OwnedSemaphorePermit,
 }
 
 impl Socket {
@@ -109,9 +111,11 @@ impl Socket {
 
 #[cfg(test)]
 mod tests {
-    use crate::sockets::{FIRST_REQUEST, Sockets};
     use std::sync::Arc;
+
     use tokio::sync::Semaphore;
+
+    use crate::sockets::Sockets;
 
     impl Sockets {
         pub(crate) fn permits(&self) -> Arc<Semaphore> {
@@ -121,19 +125,19 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn partial_input_keeps_one_deadline() {
-        let sockets = Sockets::new(1, FIRST_REQUEST);
+        let sockets = Sockets::new(1, crate::sockets::FIRST_REQUEST);
         let mut socket = sockets.admit().unwrap();
         assert!(futures::poll!(Box::pin(socket.expired())).is_pending());
-        tokio::time::advance(FIRST_REQUEST / 2).await;
+        tokio::time::advance(crate::sockets::FIRST_REQUEST / 2).await;
         socket.waiting();
         assert!(futures::poll!(Box::pin(socket.expired())).is_pending());
-        tokio::time::advance(FIRST_REQUEST / 2).await;
+        tokio::time::advance(crate::sockets::FIRST_REQUEST / 2).await;
         assert!(futures::poll!(Box::pin(socket.expired())).is_ready());
         socket.requested();
         assert!(futures::poll!(Box::pin(socket.expired())).is_pending());
         socket.waiting();
         assert!(futures::poll!(Box::pin(socket.expired())).is_pending());
-        tokio::time::advance(FIRST_REQUEST).await;
+        tokio::time::advance(crate::sockets::FIRST_REQUEST).await;
         assert!(futures::poll!(Box::pin(socket.expired())).is_ready());
     }
 }

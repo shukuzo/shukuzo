@@ -11,6 +11,7 @@ use jsonrpsee::{PendingSubscriptionSink, RpcModule};
 use serde_json::{Value, json};
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_test_utils::allocations::Peak;
+use shukuzo_test_utils::wait;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
@@ -21,7 +22,6 @@ use crate::rpc::server::call::{Inline, Shape, Subscriptions};
 use crate::rpc::server::connection::Connection;
 use crate::rpc::server::{Endpoint, Shared};
 use crate::sockets::Sockets;
-use shukuzo_test_utils::wait;
 
 const LISTENERS: usize = 2;
 const SOCKETS: usize = 2;
@@ -33,6 +33,8 @@ const MAX_BODY: usize = 2 << 20;
 // its body. Leave that bookkeeping room while filling every socket with parameter bytes.
 const BODY_BYTES: usize = MAX_BODY - 8192;
 const LARGE_ID_BYTES: usize = 14 << 20;
+const TEST_ID_BYTES: usize = 256 << 10;
+const MAX_BODY_BYTES: usize = 15 << 20;
 const LARGE_ROOT_BYTES: usize = 80 << 20;
 
 /// How a client reaches the server.
@@ -63,7 +65,8 @@ async fn half_closed_complete_request_waits_for_input_credit() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     let (stream, peer) = listener.accept().await.unwrap();
-    let (mut connection, _stop) = super::connection(stream, peer, wait::START);
+    let (mut connection, _stop) =
+        crate::rpc::server::connection::tests::connection(stream, peer, wait::START);
     Arc::get_mut(&mut connection.shared).unwrap().input = Arc::clone(&root);
     let mut module = RpcModule::new(());
     let _ = module.register_method("system_name", |_, _, _| "Shukuzo").unwrap();
@@ -105,7 +108,7 @@ async fn half_closed_complete_request_waits_for_input_credit() {
             drop(held);
             let mut received = Vec::new();
             assert_eq!(
-                super::answer(&mut client, &mut received).await,
+                crate::rpc::server::connection::tests::answer(&mut client, &mut received).await,
                 json!({"jsonrpc":"2.0", "id":1_u64, "result":"Shukuzo"})
             );
             assert_eq!(received, b"");
@@ -129,17 +132,17 @@ async fn escaped_subscription_input_credit_covers_decoder_and_sdk_copies() {
 
 #[tokio::test]
 async fn point_refusals_borrow_escaped_request_ids() {
-    const ID_BYTES: usize = 256 << 10;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let _client_guard = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     let (stream, peer) = listener.accept().await.unwrap();
-    let (mut connection, _stop) = super::connection(stream, peer, wait::START);
+    let (mut connection, _owner) =
+        crate::rpc::server::connection::tests::connection(stream, peer, wait::START);
     let point = crate::rpc::server::Entry::Point(Arc::new(|_, _, _| {
         Err(crate::rpc::RpcError::Refuse(Box::new(ErrorObject::from(ErrorCode::InvalidParams))))
     }));
     Arc::get_mut(&mut connection.shared).unwrap().entries = Arc::new(vec![("point", point)]);
     let calls = connection.calls(ConnectionId(0), None);
-    let mut id = "x".repeat(ID_BYTES - 1);
+    let mut id = "x".repeat(TEST_ID_BYTES - 1);
     id.push('a');
     let expected = MethodResponse::response(
         Id::Str(Cow::Borrowed(&id)),
@@ -152,21 +155,24 @@ async fn point_refusals_borrow_escaped_request_ids() {
     plain.extend_from_slice(id.as_bytes());
     plain.extend_from_slice(br#"","method":"point","params":[]}"#);
     let mut escaped = Vec::from(br#"{"jsonrpc":"2.0","id":""#);
-    escaped.extend_from_slice(&id.as_bytes()[..ID_BYTES - 1]);
+    escaped.extend_from_slice(&id.as_bytes()[..TEST_ID_BYTES - 1]);
     escaped.extend_from_slice(br#"\u0061","method":"point","params":[]}"#);
     let mut allocations = Vec::new();
     for body in [&plain, &escaped] {
-        let mut out = Vec::with_capacity(ID_BYTES + 1024);
+        let mut output = Vec::with_capacity(TEST_ID_BYTES + 1024);
         let before = shukuzo_test_utils::allocations::thread().unwrap();
-        assert!(matches!(calls.inline(Shape::Single, body, None, &mut out), Inline::Written(0)));
+        assert!(matches!(calls.inline(Shape::Single, body, None, &mut output), Inline::Written(0)));
         let used = shukuzo_test_utils::allocations::thread().unwrap().since(before);
-        assert_eq!(out, expected);
+        assert_eq!(output, expected);
         allocations.push(used);
     }
     // Escaping adds exactly one decoded field allocation. Refusal serialization borrows it,
     // just as it borrows the unescaped ID; a deep clone adds another ID-sized allocation.
     assert_eq!(allocations[1].allocations, allocations[0].allocations + 1);
-    assert_eq!(allocations[1].bytes, allocations[0].bytes + u64::try_from(ID_BYTES + 5).unwrap());
+    assert_eq!(
+        allocations[1].bytes,
+        allocations[0].bytes + u64::try_from(TEST_ID_BYTES + 5).unwrap()
+    );
 }
 
 /// A module whose subscription records the credit bytes the SDK received and retains its
@@ -194,7 +200,6 @@ fn retaining_module(
 }
 
 async fn subscription_id_credit(escaping: Escaping) {
-    const ID_BYTES: usize = 256 << 10;
     let escaped = escaping == Escaping::Escaped;
     let root = Arc::new(Budget::new(INPUT_BYTES).unwrap());
     let pending = Arc::new(parking_lot::Mutex::new(None));
@@ -204,7 +209,8 @@ async fn subscription_id_credit(escaping: Escaping) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let _client_guard = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     let (stream, peer) = listener.accept().await.unwrap();
-    let (mut connection, _stop) = super::connection(stream, peer, wait::START);
+    let (mut connection, _owner) =
+        crate::rpc::server::connection::tests::connection(stream, peer, wait::START);
     Arc::get_mut(&mut connection.shared).unwrap().input = Arc::clone(&root);
     connection.methods = Arc::new(Methods::from(module));
     let calls = connection.calls(
@@ -216,13 +222,13 @@ async fn subscription_id_credit(escaping: Escaping) {
         )),
     );
     let mut body = Vec::from(br#"{"jsonrpc":"2.0","id":""#);
-    body.resize(body.len() + ID_BYTES - 1, b'x');
+    body.resize(body.len() + TEST_ID_BYTES - 1, b'x');
     body.extend_from_slice(if escaped { br"\u0061" } else { b"a" });
     body.extend_from_slice(br#"","method":"chain_subscribeNewHeads","params":[]}"#);
     let mut credit =
         Arc::new(root.charge(crate::rpc::server::input::websocket_workspace(body.len())).unwrap());
     let charged_peak = credit.bytes();
-    let measured = shukuzo_test_utils::allocations::peak(ID_BYTES);
+    let measured = shukuzo_test_utils::allocations::peak(TEST_ID_BYTES);
     let mut answering = Box::pin(calls.answer(Shape::Single, &body, None, Some(&mut credit)));
     assert!(futures::poll!(answering.as_mut()).is_pending());
     assert!(pending.lock().is_some(), "the SDK subscription callback ran");
@@ -263,7 +269,6 @@ async fn subscription_id_credit(escaping: Escaping) {
 
 #[tokio::test]
 async fn large_subscription_ids_wait_for_four_buffer_credit_before_serving() {
-    const MAX_BODY_BYTES: usize = 15 << 20;
     let maximum = MAX_BODY_BYTES + crate::rpc::server::framing::HEAD_BYTES;
     let allowance = crate::rpc::server::input::websocket_completion(maximum);
     assert_eq!(allowance, 65_454_080);
@@ -278,7 +283,8 @@ async fn large_subscription_ids_wait_for_four_buffer_credit_before_serving() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     let (stream, peer) = listener.accept().await.unwrap();
-    let (mut connection, _stop) = super::connection(stream, peer, wait::START);
+    let (mut connection, _stop) =
+        crate::rpc::server::connection::tests::connection(stream, peer, wait::START);
     let endpoint = Arc::get_mut(&mut connection.endpoint).unwrap();
     endpoint.max_body = MAX_BODY_BYTES;
     endpoint.max_response = MAX_BODY_BYTES;
@@ -537,7 +543,8 @@ async fn queued_upgrade_preserves_large_websocket_messages_after_the_pending_ans
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     let (stream, peer) = listener.accept().await.unwrap();
-    let (mut connection, _stop) = super::connection(stream, peer, wait::START);
+    let (mut connection, _stop) =
+        crate::rpc::server::connection::tests::connection(stream, peer, wait::START);
     #[expect(clippy::disallowed_types, reason = "the call counts its entries for the polling test")]
     let entered = Arc::new(AtomicUsize::new(0));
     let release = Arc::new(Semaphore::new(0));
@@ -613,7 +620,11 @@ async fn idle_websocket_keepalive_uses_its_charged_control_storage_when_input_is
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     let (stream, peer) = listener.accept().await.unwrap();
-    let (mut connection, _stop) = super::connection(stream, peer, crate::sockets::FIRST_REQUEST);
+    let (mut connection, _stop) = crate::rpc::server::connection::tests::connection(
+        stream,
+        peer,
+        crate::sockets::FIRST_REQUEST,
+    );
     Arc::get_mut(&mut connection.shared).unwrap().input = Arc::clone(&root);
     let (packet, _) = request(1, Transport::WebSocket);
     let head = packet.array_windows::<4>().position(|bytes| bytes == b"\r\n\r\n").unwrap() + 4;
@@ -679,7 +690,8 @@ async fn every_socket(occupancy: Occupancy) {
         for place in 0..SOCKETS {
             let client = TcpStream::connect(socket.local_addr().unwrap()).await.unwrap();
             let (stream, peer) = socket.accept().await.unwrap();
-            let (mut connection, stop) = super::connection(stream, peer, wait::START);
+            let (mut connection, stop) =
+                crate::rpc::server::connection::tests::connection(stream, peer, wait::START);
             share(&mut connection, &mut endpoint, &mut shared, &root);
             connection.methods = Arc::clone(&methods);
             let id = listener * SOCKETS + place + 1;
@@ -887,12 +899,12 @@ async fn exchange(
     let response = if transport == Transport::WebSocket {
         websocket_answer(&mut client).await
     } else {
-        super::answer(&mut client, &mut received).await
+        crate::rpc::server::connection::tests::answer(&mut client, &mut received).await
     };
     assert_eq!(response, json!({"jsonrpc":"2.0", "id":id, "result":value_bytes}));
     if transport == Transport::Http {
         assert_eq!(
-            super::answer(&mut client, &mut received).await,
+            crate::rpc::server::connection::tests::answer(&mut client, &mut received).await,
             json!({"jsonrpc":"2.0", "id":id + CONNECTIONS, "result":value_bytes})
         );
     }
@@ -1009,7 +1021,11 @@ async fn partial_input_finishes(transport: Transport, finish: Finish) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     let (stream, peer) = listener.accept().await.unwrap();
-    let (mut connection, stop) = super::connection(stream, peer, crate::sockets::FIRST_REQUEST);
+    let (mut connection, owner) = crate::rpc::server::connection::tests::connection(
+        stream,
+        peer,
+        crate::sockets::FIRST_REQUEST,
+    );
     Arc::get_mut(&mut connection.endpoint).unwrap().max_body = MAX_BODY;
     Arc::get_mut(&mut connection.shared).unwrap().input = Arc::clone(&root);
     let sockets = connection.endpoint.sockets.permits();
@@ -1059,7 +1075,7 @@ async fn partial_input_finishes(transport: Transport, finish: Finish) {
                 }
                 Finish::Disconnect => drop(client),
                 Finish::Stop => {
-                    let _ = stop.send_replace(true);
+                    owner.stop();
                 }
             }
             served.await.unwrap();
@@ -1081,11 +1097,12 @@ async fn stopping_input_admission_cancels_its_wait_without_consuming_credit() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     let (stream, peer) = listener.accept().await.unwrap();
-    let (mut connection, stop) = super::connection(stream, peer, wait::START);
+    let (mut connection, owner) =
+        crate::rpc::server::connection::tests::connection(stream, peer, wait::START);
     Arc::get_mut(&mut connection.shared).unwrap().input = Arc::clone(&root);
     let local = tokio::task::LocalSet::new();
     let served = local.spawn_local(connection.serve());
-    client.write_all(&super::request(1)).await.unwrap();
+    client.write_all(&crate::rpc::server::connection::tests::request(1)).await.unwrap();
     local
         .run_until(wait::completed("server stop cancels input admission", async {
             wait::completed("input waits without owning bytes", async {
@@ -1095,7 +1112,7 @@ async fn stopping_input_admission_cancels_its_wait_without_consuming_credit() {
             })
             .await;
             assert_eq!(root.remaining(), 0);
-            let _ = stop.send_replace(true);
+            owner.stop();
             served.await.unwrap();
             assert_eq!(root.waiting(), 0);
             assert_eq!(root.remaining(), 0);
@@ -1149,7 +1166,8 @@ async fn cancelled_sdk_parameters_keep_their_input_credit_until_the_worker_ends(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     let (stream, peer) = listener.accept().await.unwrap();
-    let (mut connection, _stop) = super::connection(stream, peer, wait::START);
+    let (mut connection, _stop) =
+        crate::rpc::server::connection::tests::connection(stream, peer, wait::START);
     Arc::get_mut(&mut connection.endpoint).unwrap().max_body = MAX_BODY;
     Arc::get_mut(&mut connection.shared).unwrap().input = Arc::clone(&root);
     connection.methods = Arc::new(Methods::from(module));
@@ -1206,12 +1224,13 @@ async fn pipelined_disconnect_cancels_the_call_while_queued_input_waits_for_cred
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     let (stream, peer) = listener.accept().await.unwrap();
-    let (mut connection, _stop) = super::connection(stream, peer, wait::START);
+    let (mut connection, _stop) =
+        crate::rpc::server::connection::tests::connection(stream, peer, wait::START);
     Arc::get_mut(&mut connection.shared).unwrap().input = Arc::clone(&root);
     connection.methods = Arc::new(Methods::from(module));
     let local = tokio::task::LocalSet::new();
     let served = local.spawn_local(connection.serve());
-    client.write_all(&super::request(1)).await.unwrap();
+    client.write_all(&crate::rpc::server::connection::tests::request(1)).await.unwrap();
     local
         .run_until(wait::completed(
             "disconnect cancels a call whose input queue is paused",
@@ -1226,7 +1245,7 @@ async fn pipelined_disconnect_cancels_the_call_while_queued_input_waits_for_cred
                 let active = INPUT_BYTES - root.remaining();
                 assert!(active < 8192, "a completed small body kept {active} input bytes");
                 let occupied = root.charge(root.remaining()).unwrap();
-                client.write_all(&super::request(2)).await.unwrap();
+                client.write_all(&crate::rpc::server::connection::tests::request(2)).await.unwrap();
                 wait::completed("the queued request waits for input credit", async {
                     while root.waiting() == 0 {
                         tokio::task::yield_now().await;

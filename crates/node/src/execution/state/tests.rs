@@ -19,6 +19,7 @@ use shukuzo_core::block::Block;
 use shukuzo_store::Store;
 use shukuzo_store::chain::Request;
 use shukuzo_store::execution::{Pool, Response};
+use shukuzo_test_support::network::Peer;
 use shukuzo_test_utils::wait;
 use sp_core::{H256, Pair as _};
 use sp_runtime::traits::BlakeTwo256;
@@ -29,7 +30,6 @@ use sp_trie::StorageProof;
 use crate::execution::state::{
     self, Answer, Cursor, Interval, Peers, Ran, Reached, Reception, Reply, ResponseFault,
 };
-use shukuzo_test_support::network::{Peer, died, request_peer};
 
 #[test]
 fn compact_proof_memory_is_bounded_before_node_verification() {
@@ -168,7 +168,7 @@ async fn receive<const N: usize>(
         "the starting state is received",
         shukuzo_test_utils::process::PROGRESS,
         || format!("connected peers: {:?}", connected.lock()),
-        died(receiver, serving),
+        shukuzo_test_support::network::died(receiver, serving),
         reception.run(&requests, &mut peers, &mut stopped),
     )
     .await
@@ -225,7 +225,7 @@ fn open() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, Storage) {
             shukuzo_test_support::runtime::empty_metadata(),
         ),
     )];
-    top.extend((0u32..64).map(|key| (key.to_be_bytes().to_vec(), vec![42; 128])));
+    top.extend((0_u32..64).map(|key| (key.to_be_bytes().to_vec(), vec![42; 128])));
     let root = <BlakeTwo256 as sp_runtime::traits::Hash>::trie_root(top.clone(), StateVersion::V1);
     let header = shukuzo_test_support::history::header(0, H256::zero(), root);
     let key =
@@ -286,7 +286,7 @@ pub(crate) async fn connect(
         "the state peer answers the connection request",
         shukuzo_test_utils::process::PROGRESS,
         || format!("peer {}; no response received", peer.network().local_peer_id()),
-        died(receiver, [peer]),
+        shukuzo_test_support::network::died(receiver, [peer]),
         futures::future::try_join(connecting, responding),
     )
     .await
@@ -373,11 +373,11 @@ fn streamed_state_matches_sdk() {
     let alias = ChildInfo::new_default(b"b");
     for mixed in [false, true] {
         let mut source = sp_state_machine::new_in_mem::<BlakeTwo256>();
-        let mut main = (0u32..48)
+        let mut main = (0_u32..48)
             .map(|key| (key.to_be_bytes().to_vec(), Some(vec![7; 64])))
             .collect::<Vec<_>>();
         main.push((b"old".to_vec(), Some(vec![1; 64])));
-        let children = (0u8..16).map(|key| (vec![key], Some(vec![2; 64]))).collect::<Vec<_>>();
+        let children = (0_u8..16).map(|key| (vec![key], Some(vec![2; 64]))).collect::<Vec<_>>();
         source.insert(
             [
                 (None, main),
@@ -607,24 +607,10 @@ async fn overshoot_is_proven_on_busy_intervals() {
 /// cursor and an interior-free interval never split, and an unbounded end splits at the midpoint.
 #[test]
 fn interval_split_partitions_overlap_empty_key_and_skew() {
-    // Each case: the cursor, the end and the expected split key.
-    type Case<'a> = (&'a [&'a [u8]], Option<&'a [u8]>, Option<&'a [u8]>);
     let interval = |cursor: &[&[u8]], end: Option<&[u8]>| {
         Interval::new(cursor.iter().map(|key| key.to_vec()).collect(), end.map(<[u8]>::to_vec))
     };
-    let cases: [Case<'_>; 10] = [
-        (&[], None, Some(&[0x80])),
-        (&[&[0x26, 0xAA]], None, Some(&[0x93])),
-        (&[&[0xFE]], None, Some(&[0xFF])),
-        (&[&[0xFF, 0x01]], None, Some(&[0xFF, 0x01, 0x80])),
-        (&[&[0x10]], Some(&[0x20]), Some(&[0x18])),
-        (&[&[0x10, 0x05]], Some(&[0x11]), Some(&[0x10, 0x05, 0x80])),
-        (&[&[0x10]], Some(&[0x10, 0x40]), Some(&[0x10, 0x20])),
-        (&[&[0x10]], Some(&[0x10, 0x00, 0x05]), Some(&[0x10, 0x00])),
-        (&[&[0x10]], Some(&[0x10, 0x00]), None),
-        (&[&[0x10], &[0x01]], Some(&[0x20]), None),
-    ];
-    for (cursor, end, expected) in cases {
+    let check = |cursor: &[&[u8]], end: Option<&[u8]>, expected: Option<&[u8]>| {
         let interval = interval(cursor, end);
         let split = interval.split().map(|(_, key)| key);
         assert_eq!(split.as_deref(), expected, "{cursor:?} {end:?}");
@@ -634,7 +620,18 @@ fn interval_split_partitions_overlap_empty_key_and_skew() {
             }
             assert!(end.is_none_or(|end| key.as_slice() < end));
         }
-    }
+    };
+    // Each case: the cursor, the end and the expected split key.
+    check(&[], None, Some(&[0x80]));
+    check(&[&[0x26, 0xAA]], None, Some(&[0x93]));
+    check(&[&[0xFE]], None, Some(&[0xFF]));
+    check(&[&[0xFF, 0x01]], None, Some(&[0xFF, 0x01, 0x80]));
+    check(&[&[0x10]], Some(&[0x20]), Some(&[0x18]));
+    check(&[&[0x10, 0x05]], Some(&[0x11]), Some(&[0x10, 0x05, 0x80]));
+    check(&[&[0x10]], Some(&[0x10, 0x40]), Some(&[0x10, 0x20]));
+    check(&[&[0x10]], Some(&[0x10, 0x00, 0x05]), Some(&[0x10, 0x00]));
+    check(&[&[0x10]], Some(&[0x10, 0x00]), None);
+    check(&[&[0x10], &[0x01]], Some(&[0x20]), None);
     let widest = interval(&[], None).split().unwrap().0;
     assert!(widest.0 == 0 && widest.1 > interval(&[&[0x26]], None).split().unwrap().0.1);
     assert!(interval(&[&[0x18]], Some(&[0x18])).finished());
@@ -654,11 +651,11 @@ async fn sdk_state_sync_keeps_its_cursor_after_refusal_and_bad_peer() {
         let first = config(genesis);
         let protocol = first.0.protocol_name().clone();
         let bad_requests = first.1;
-        let bad = request_peer(&genesis, &[], first.0);
+        let bad = shukuzo_test_support::network::request_peer(&genesis, &[], first.0);
         let honest_config = config(genesis);
         let honest_requests = honest_config.1;
-        let honest = request_peer(&genesis, &[], honest_config.0);
-        let receiver = request_peer(&genesis, &[&bad, &honest], config(genesis).0);
+        let honest = shukuzo_test_support::network::request_peer(&genesis, &[], honest_config.0);
+        let receiver = shukuzo_test_support::network::request_peer(&genesis, &[&bad, &honest], config(genesis).0);
         connect(&receiver, &bad, &protocol, &bad_requests).await;
         connect(&receiver, &honest, &protocol, &honest_requests).await;
         let connected = Mutex::new(BTreeMap::from([(bad.network().local_peer_id(), None),
@@ -704,7 +701,7 @@ async fn sdk_state_sync_keeps_its_cursor_after_refusal_and_bad_peer() {
         assert_eq!(receiver.network().peer_reputation(&honest.network().local_peer_id()), 0);
         assert_eq!(received.header(), &header);
         assert_eq!(received.storage_root(core::iter::empty(), StateVersion::V1).0, header.state_root);
-        assert_eq!(received.storage(&42u32.to_be_bytes()).unwrap(), Some(vec![42; 128]));
+        assert_eq!(received.storage(&42_u32.to_be_bytes()).unwrap(), Some(vec![42; 128]));
         let after = sp_blockchain::HeaderBackend::info(&*store);
         assert_eq!(before.best_hash, after.best_hash);
         assert_eq!(before.finalized_hash, after.finalized_hash);
@@ -733,11 +730,11 @@ async fn streamed_state_refuses_non_advancing_proof() {
         let first = config(genesis);
         let protocol = first.0.protocol_name().clone();
         let stalling_requests = first.1;
-        let stalled = request_peer(&genesis, &[], first.0);
+        let stalled = shukuzo_test_support::network::request_peer(&genesis, &[], first.0);
         let honest_config = config(genesis);
         let honest_requests = honest_config.1;
-        let honest = request_peer(&genesis, &[], honest_config.0);
-        let receiver = request_peer(&genesis, &[&stalled, &honest], config(genesis).0);
+        let honest = shukuzo_test_support::network::request_peer(&genesis, &[], honest_config.0);
+        let receiver = shukuzo_test_support::network::request_peer(&genesis, &[&stalled, &honest], config(genesis).0);
         connect(&receiver, &stalled, &protocol, &stalling_requests).await;
         connect(&receiver, &honest, &protocol, &honest_requests).await;
         let connected = Mutex::new(BTreeMap::from([(stalled.network().local_peer_id(), None),
@@ -776,7 +773,7 @@ async fn streamed_state_refuses_non_advancing_proof() {
         assert_eq!(receiver.network().peer_reputation(&honest.network().local_peer_id()), 0);
         assert_eq!(received.header(), &header);
         assert_eq!(received.storage_root(core::iter::empty(), StateVersion::V1).0, header.state_root);
-        assert_eq!(received.storage(&63u32.to_be_bytes()).unwrap(), Some(vec![42; 128]));
+        assert_eq!(received.storage(&63_u32.to_be_bytes()).unwrap(), Some(vec![42; 128]));
     }).await.unwrap();
 }
 
@@ -791,11 +788,11 @@ async fn streamed_state_splits_key_space_across_peers() {
         let lower_config = config(genesis);
         let protocol = lower_config.0.protocol_name().clone();
         let lower_requests = lower_config.1;
-        let lower = request_peer(&genesis, &[], lower_config.0);
+        let lower = shukuzo_test_support::network::request_peer(&genesis, &[], lower_config.0);
         let upper_config = config(genesis);
         let upper_requests = upper_config.1;
-        let upper = request_peer(&genesis, &[], upper_config.0);
-        let receiver = request_peer(&genesis, &[&lower, &upper], config(genesis).0);
+        let upper = shukuzo_test_support::network::request_peer(&genesis, &[], upper_config.0);
+        let receiver = shukuzo_test_support::network::request_peer(&genesis, &[&lower, &upper], config(genesis).0);
         connect(&receiver, &lower, &protocol, &lower_requests).await;
         connect(&receiver, &upper, &protocol, &upper_requests).await;
         let connected = Mutex::new(BTreeMap::from([
@@ -878,7 +875,7 @@ async fn streamed_state_splits_key_space_across_peers() {
         let completed = reception.complete().unwrap();
         let received = completed;
         assert_eq!(
-            received.storage(&63u32.to_be_bytes()).unwrap(),
+            received.storage(&63_u32.to_be_bytes()).unwrap(),
             Some(vec![42; 128])
         );
         assert_eq!(
@@ -901,8 +898,8 @@ async fn known_archive_peer_is_not_sent_a_third_identical_request() {
         let protocol = state::protocol(&id, &genesis, None);
         let peer_config = config(genesis);
         let requests = peer_config.1;
-        let peer = request_peer(&genesis, &[], peer_config.0);
-        let receiver = request_peer(&genesis, &[&peer], config(genesis).0);
+        let peer = shukuzo_test_support::network::request_peer(&genesis, &[], peer_config.0);
+        let receiver = shukuzo_test_support::network::request_peer(&genesis, &[&peer], config(genesis).0);
         connect(&receiver, &peer, &protocol.0, &requests).await;
         let connected = Mutex::new(BTreeMap::from([(peer.network().local_peer_id(), None)]));
         let mut served = BTreeSet::from([peer.network().local_peer_id()]);
@@ -1026,7 +1023,7 @@ async fn state_response_penalties_preserve_unrelated_peers_and_received_progress
     let genesis = store.chain().genesis_hash();
     let configuration = config(genesis);
     let protocol = configuration.0.protocol_name().clone();
-    let receiver = request_peer(&genesis, &[], configuration.0);
+    let receiver = shukuzo_test_support::network::request_peer(&genesis, &[], configuration.0);
     let peer = PeerId::random();
     let honest = PeerId::random();
     let measured = Duration::from_millis(9);
@@ -1048,7 +1045,7 @@ async fn state_response_penalties_preserve_unrelated_peers_and_received_progress
     for (reply, penalty) in [
         (
             Reply::Fault(ResponseFault::Message(prost_sdk::DecodeError::new("bad response"))),
-            state::BAD_RESPONSE,
+            crate::request::rep::BAD_RESPONSE,
         ),
         (Reply::Fault(ResponseFault::Empty), state::BAD_STATE),
         (Reply::Fault(ResponseFault::Stalled), state::BAD_STATE),

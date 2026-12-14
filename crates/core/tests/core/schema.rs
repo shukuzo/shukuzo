@@ -8,6 +8,7 @@ use arrow::datatypes::{DataType, Field, Fields};
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use parity_scale_codec::{Compact, Encode};
 use scale_info::{PortableRegistry, PortableType, Registry, TypeDef, TypeDefPrimitive, TypeInfo};
+use shukuzo_core::schema::declaration::Tree;
 use shukuzo_core::schema::{Schema, SchemaError};
 
 use crate::support::decode;
@@ -39,8 +40,8 @@ fn variants(field: &Field) -> &Fields {
     variants
 }
 
-/// The portable type of an opaque recursive value: its bytes and metadata identity.
-fn opaque(field: &Field) -> u32 {
+/// The bytes and metadata identity of an opaque recursive value.
+fn opaque(field: &Field) {
     let columns = fields(field);
     assert_eq!(columns.len(), 2);
     assert_eq!(columns[0].name(), "encoded");
@@ -49,7 +50,8 @@ fn opaque(field: &Field) -> u32 {
     assert_eq!(columns[1].data_type(), &DataType::FixedSizeBinary(32));
     assert!(columns.iter().all(|column| column.is_nullable()));
     assert!(!columns[0].metadata().contains_key("scale_outer"));
-    columns[0].metadata()["scale_type"].parse().unwrap()
+    assert!(!columns[0].metadata().contains_key("scale_type"));
+    assert!(!columns[0].metadata().contains_key("scale_path"));
 }
 
 #[derive(TypeInfo)]
@@ -168,7 +170,12 @@ fn container_contract_pinned() {
     let record = fields(&columns[8]);
     assert_eq!(record[0].name(), "amount");
     assert_eq!(record[0].data_type(), &DataType::Decimal256(39, 0));
-    assert_eq!(record[0].metadata()["scale_path"], "core::schema::Amount");
+    assert!(!record[0].metadata().contains_key("scale_path"));
+    let root = schema.tree(id).unwrap();
+    let Tree::Record(items) = &root.root else { panic!("tuple") };
+    let Tree::Record(members) = items[8].1.body() else { panic!("record") };
+    let Tree::Wrapper { path, .. } = &members[0].1 else { panic!("amount") };
+    assert_eq!(path.to_string(), "core::schema::Amount");
     assert_eq!(record[0].metadata()["signed"], "false");
     assert!(record[1].is_nullable());
     let option = variants(&record[1]);
@@ -273,7 +280,8 @@ fn container_contract_pinned() {
         let schema = crate::support::schema::from_registry(registry, id);
         let field = &schema.columns()[0].1;
         assert!(!field.is_nullable());
-        assert_eq!(opaque(field), id);
+        assert_eq!(schema.columns()[0].0, id);
+        opaque(field);
     }
 }
 
@@ -597,7 +605,7 @@ fn storage_values_keep_whole_sequences() {
         })
         .unwrap();
     assert_eq!(schema.columns()[0].0, root);
-    assert_eq!(opaque(&schema.columns()[0].1), root);
+    opaque(&schema.columns()[0].1);
     let value = Recursive(vec![Recursive(Vec::new())]).encode();
     let mut cursor = value.as_slice();
     let _ = decode::column(&schema, 0, &mut cursor).unwrap();

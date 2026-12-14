@@ -20,7 +20,7 @@ pub(crate) struct Bans {
 }
 
 impl Bans {
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         expected: usize,
         duration: Duration,
         budget: Arc<Budget>,
@@ -39,9 +39,12 @@ impl Bans {
     }
 
     pub(crate) fn duplicate(&self) -> Result<Self, Error> {
-        let Ok(mut copy) =
-            Self::new(self.expected, self.duration, Arc::clone(&self.budget), *self.since.hasher())
-        else {
+        let Ok(mut copy) = Self::try_new(
+            self.expected,
+            self.duration,
+            Arc::clone(&self.budget),
+            *self.since.hasher(),
+        ) else {
             return Err(Error::ImmediatelyDropped);
         };
         copy.reserve(self.since.len())?;
@@ -88,6 +91,7 @@ impl Bans {
         }
         // reason: preserve the SDK's two-to-one cache pruning and unordered choice of survivors.
         if self.since.len() > 2 * self.expected {
+            // Bound: remove one ban per pass until the expected count remains.
             while self.since.len() > self.expected {
                 // reason: a count above expected contains at least one key.
                 let hash =

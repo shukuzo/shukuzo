@@ -44,12 +44,12 @@ fn catalogue_codecs_keep_their_bytes() {
         (
             "kind index changes",
             Kind::Storage(Storage::Changes(index())).encode(),
-            &*format!("00{index_hex}02"),
+            &*format!("00{index_hex}"),
         ),
         (
             "kind index snapshot",
             Kind::Storage(Storage::Snapshot(index())).encode(),
-            &*format!("01{index_hex}02"),
+            &*format!("01{index_hex}"),
         ),
         ("kind merkle", Kind::Chain(Chain::Merkle).encode(), "02"),
         ("kind block", Kind::Chain(Chain::Block).encode(), "03"),
@@ -112,7 +112,7 @@ fn region_codecs_keep_their_bytes() {
                 range: Range::Changes(32..=63),
             }
             .bytes(32),
-            &*format!("{chain_hex}050201200000003f00000020000000"),
+            &*format!("{chain_hex}0501200000003f00000020000000"),
         ),
         (
             "segment binding",
@@ -163,7 +163,7 @@ fn catalogue_values_keep_their_redb_bytes_and_names() {
             <Record as redb::Value>::as_bytes(&record),
             "0939b1e5118543e4c6f7730390d8cf0ebc7c916238ca720ba3f4890892189f20570f00000000000000012a0000002d00000007000000040007070707070707070707070707070707070707070707070707070707070707070300000000000000",
         ),
-        ("kind", <Kind as redb::Value>::as_bytes(&kind), "0005081474797065731c4163636f756e7402"),
+        ("kind", <Kind as redb::Value>::as_bytes(&kind), "0005081474797065731c4163636f756e74"),
         ("range", <Range as redb::Value>::as_bytes(&Range::Segment(42..=45)), "022a0000002d000000"),
         (
             "writes",

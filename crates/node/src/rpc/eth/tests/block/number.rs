@@ -1,4 +1,3 @@
-use crate::rpc::eth::tests::{self, Native, block, read};
 use ethereum::{BlockV3, PartialHeader, TransactionV3};
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
@@ -6,8 +5,10 @@ use sc_client_api::{Finalizer as _, HeaderBackend as _};
 use serde_json::{Value, json};
 use shukuzo_core::block::Header;
 use shukuzo_test_support::{history, runtime};
-use sp_core::{H256, U256};
+use sp_core::H256;
 use sp_runtime::DigestItem;
+
+use crate::rpc::eth::tests::{self, Native, block, read};
 
 pub(crate) const METHOD: &str = "eth_getBlockTransactionCountByNumber";
 
@@ -176,7 +177,8 @@ async fn block_base_fee_uses_the_parent_for_both_selectors() {
     let node = tests::native(false);
     let block = block::block(1);
     let code = |quote: u64| {
-        let price = ("EthereumRuntimeRPCApi_gas_price", Vec::new(), U256::from(quote).encode());
+        let price =
+            ("EthereumRuntimeRPCApi_gas_price", Vec::new(), sp_core::U256::from(quote).encode());
         let code = runtime::checking(&read::exports(1, 6), &[price]);
         read::committing(
             code,

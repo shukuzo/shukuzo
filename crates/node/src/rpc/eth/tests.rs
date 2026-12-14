@@ -2,8 +2,11 @@ use core::fmt::Write as _;
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
+use std::sync::Arc;
+
 use futures::StreamExt as _;
 use jsonrpsee::RpcModule;
+use sc_client_api::backend::{Backend as _, BlockImportOperation as _};
 use sc_network::NetworkPeers;
 use sc_network_sync::service::syncing_service::ToServiceCommand;
 use sc_network_sync::{SyncState, SyncStatus, SyncingService};
@@ -11,15 +14,12 @@ use sc_utils::mpsc::TracingUnboundedReceiver;
 use serde_json::{Value, json};
 use shukuzo_core::block::Block;
 use shukuzo_core::memory::Budget;
+use shukuzo_test_support::network::{Peer, peer};
 use sp_blockchain::HeaderBackend as _;
-use sp_core::{H160, H256};
-use std::sync::Arc;
 
 use crate::rpc::RuntimeCalls;
+use crate::rpc::eth::module;
 use crate::rpc::eth::tests::peers::Peers;
-use crate::rpc::eth::{module, peers_module, stateless_module};
-use crate::rpc::tests::runtime_client_at_fork;
-use shukuzo_test_support::network::{Peer, peer, unbound_peer};
 
 const ANSWER: Duration = Duration::from_secs(3);
 
@@ -30,11 +30,11 @@ pub(crate) use read::import_storage;
 
 pub(crate) const OVERRIDE_REQUEST_MIB: u32 = 15;
 
+const PREFIX: &str = r#"{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0101010101010101010101010101010101010101","gas":"0x5208"},"latest","#;
+const ACCOUNT: &str = r#"{"0000000000000000000000000000000000000000":{"state":{"#;
+const SUFFIX: &str = "}}}]}";
+const SLOT_BYTES: usize = 134;
 pub(crate) fn override_request_at_limit() -> (String, Range<usize>, usize) {
-    const PREFIX: &str = r#"{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x0101010101010101010101010101010101010101","gas":"0x5208"},"latest","#;
-    const ACCOUNT: &str = r#"{"0000000000000000000000000000000000000000":{"state":{"#;
-    const SUFFIX: &str = "}}}]}";
-    const SLOT_BYTES: usize = 134;
     let bytes = usize::try_from(OVERRIDE_REQUEST_MIB).unwrap() << 20;
     let slots = (bytes - PREFIX.len() - ACCOUNT.len() - SUFFIX.len() + 1) / SLOT_BYTES;
     let mut request = String::with_capacity(bytes);
@@ -94,7 +94,7 @@ async fn invalid(module: &RpcModule<()>, method: &str, params: Value) {
 }
 
 fn stateless() -> RpcModule<()> {
-    stateless_module().unwrap()
+    crate::rpc::eth::stateless_module().unwrap()
 }
 
 pub(crate) struct Native {
@@ -107,7 +107,8 @@ pub(crate) struct Native {
     synchronizer: Arc<SyncingService<Block>>,
     commands: TracingUnboundedReceiver<ToServiceCommand<Block>>,
     peer: Peer,
-    _directory: shukuzo_test_utils::directory::Scratch,
+    #[expect(dead_code, reason = "the test store needs its directory until it drops")]
+    directory: shukuzo_test_utils::directory::Scratch,
 }
 
 impl Native {
@@ -131,12 +132,12 @@ impl Native {
 }
 
 pub(crate) fn native(listening: bool) -> Native {
-    let (directory, store, client, finalized) = runtime_client_at_fork();
+    let (directory, store, client, finalized) = crate::rpc::tests::runtime_client_at_fork();
     shukuzo_store::testing::commit_empty(&store, &finalized).unwrap();
     let peer = if listening {
         peer(&store.chain().genesis_hash())
     } else {
-        unbound_peer(&store.chain().genesis_hash())
+        shukuzo_test_support::network::unbound_peer(&store.chain().genesis_hash())
     };
     let (sender, commands) = sc_utils::mpsc::tracing_unbounded("ethereum-sync", 1);
     let major = Arc::new(AtomicBool::new(false));
@@ -166,7 +167,9 @@ pub(crate) fn native(listening: bool) -> Native {
         crate::rpc::tests::clock,
     )
     .unwrap();
-    module.merge(super::submit::module(calls, Arc::clone(&simulation.pool)).unwrap()).unwrap();
+    module
+        .merge(crate::rpc::eth::submit::module(calls, Arc::clone(&simulation.pool)).unwrap())
+        .unwrap();
     Native {
         module,
         memo,
@@ -177,7 +180,7 @@ pub(crate) fn native(listening: bool) -> Native {
         synchronizer: sync,
         commands,
         peer,
-        _directory: directory,
+        directory,
     }
 }
 
@@ -197,11 +200,11 @@ async fn accounts_has_no_local_signer() {
 async fn uncle_count_by_hash_is_zero_after_hash_decoding() {
     let rpc = stateless();
     assert_eq!(
-        result(&rpc, "eth_getUncleCountByBlockHash", json!([H256::repeat_byte(7)])).await,
+        result(&rpc, "eth_getUncleCountByBlockHash", json!([sp_core::H256::repeat_byte(7)])).await,
         "0x0"
     );
     assert_eq!(
-        result(&rpc, "eth_getUncleCountByBlockHash", json!({"hash":H256::zero()})).await,
+        result(&rpc, "eth_getUncleCountByBlockHash", json!({"hash":sp_core::H256::zero()})).await,
         "0x0"
     );
     invalid(&rpc, "eth_getUncleCountByBlockHash", json!(["0x123"])).await;
@@ -219,8 +222,8 @@ fn selectors() -> Vec<Value> {
         json!("42"),
         json!("0x2a"),
         json!({"blockNumber":"0x2a"}),
-        json!({"blockHash":H256::repeat_byte(7), "requireCanonical":true}),
-        json!({"blockHash":H256::zero()}),
+        json!({"blockHash":sp_core::H256::repeat_byte(7), "requireCanonical":true}),
+        json!({"blockHash":sp_core::H256::zero()}),
         json!(u64::MAX),
     ]
 }
@@ -248,15 +251,17 @@ async fn uncle_by_hash_and_index_is_null_after_parameter_decoding() {
     let rpc = stateless();
     for index in [json!(0), json!("42"), json!("0x2a")] {
         assert_eq!(
-            result(&rpc, "eth_getUncleByBlockHashAndIndex", json!([H256::zero(), index])).await,
+            result(&rpc, "eth_getUncleByBlockHashAndIndex", json!([sp_core::H256::zero(), index]))
+                .await,
             Value::Null
         );
     }
-    invalid(&rpc, "eth_getUncleByBlockHashAndIndex", json!([H256::zero(), -1])).await;
+    invalid(&rpc, "eth_getUncleByBlockHashAndIndex", json!([sp_core::H256::zero(), -1])).await;
     invalid(&rpc, "eth_getUncleByBlockHashAndIndex", json!(["0x00", 0])).await;
-    invalid(&rpc, "eth_getUncleByBlockHashAndIndex", json!([H256::zero()])).await;
+    invalid(&rpc, "eth_getUncleByBlockHashAndIndex", json!([sp_core::H256::zero()])).await;
     let answer =
-        response(&rpc, "eth_getUncleByBlockHashAndIndex", json!([H256::zero(), "bad"])).await;
+        response(&rpc, "eth_getUncleByBlockHashAndIndex", json!([sp_core::H256::zero(), "bad"]))
+            .await;
     assert!(answer.get("result").is_none());
     assert_eq!(
         answer["error"],
@@ -308,7 +313,7 @@ async fn hashrate_is_a_zero_quantity() {
 async fn work_contains_exactly_three_zero_hashes() {
     assert_eq!(
         result(&stateless(), "eth_getWork", json!([])).await,
-        json!([H256::zero(), H256::zero(), H256::zero()])
+        json!([sp_core::H256::zero(), sp_core::H256::zero(), sp_core::H256::zero()])
     );
     assert_eq!(result(&stateless(), "eth_getWork", json!({})).await.as_array().unwrap().len(), 3);
 }
@@ -322,17 +327,18 @@ async fn submit_hashrate_decodes_quantity_and_hash_before_false() {
             "eth_submitHashrate",
             json!([
                 "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-                H256::zero()
+                sp_core::H256::zero()
             ])
         )
         .await,
         false
     );
     assert_eq!(
-        result(&rpc, "eth_submitHashrate", json!({"hashrate":"0x0","id":H256::zero()})).await,
+        result(&rpc, "eth_submitHashrate", json!({"hashrate":"0x0","id":sp_core::H256::zero()}))
+            .await,
         false
     );
-    invalid(&rpc, "eth_submitHashrate", json!(["0xg", H256::zero()])).await;
+    invalid(&rpc, "eth_submitHashrate", json!(["0xg", sp_core::H256::zero()])).await;
     invalid(&rpc, "eth_submitHashrate", json!(["0x0", "0x0"])).await;
 }
 
@@ -340,21 +346,26 @@ async fn submit_hashrate_decodes_quantity_and_hash_before_false() {
 async fn submit_work_decodes_nonce_and_hashes_before_false() {
     let rpc = stateless();
     assert_eq!(
-        result(&rpc, "eth_submitWork", json!(["0x0000000000000000", H256::zero(), H256::zero()]))
-            .await,
+        result(
+            &rpc,
+            "eth_submitWork",
+            json!(["0x0000000000000000", sp_core::H256::zero(), sp_core::H256::zero()])
+        )
+        .await,
         false
     );
     assert_eq!(
         result(
             &rpc,
             "eth_submitWork",
-            json!({"nonce":"0xffffffffffffffff", "pow_hash":H256::zero(),"mix_digest":H256::zero()})
+            json!({"nonce":"0xffffffffffffffff", "pow_hash":sp_core::H256::zero(),"mix_digest":sp_core::H256::zero()})
         )
         .await,
         false
     );
-    invalid(&rpc, "eth_submitWork", json!(["0x0", H256::zero(), H256::zero()])).await;
-    invalid(&rpc, "eth_submitWork", json!(["0x0000000000000000", H256::zero()])).await;
+    invalid(&rpc, "eth_submitWork", json!(["0x0", sp_core::H256::zero(), sp_core::H256::zero()]))
+        .await;
+    invalid(&rpc, "eth_submitWork", json!(["0x0000000000000000", sp_core::H256::zero()])).await;
 }
 
 #[tokio::test]
@@ -362,13 +373,13 @@ async fn send_transaction_reports_no_signer_after_request_decoding() {
     let rpc = stateless();
     for request in [
         json!({}),
-        json!({"from":H160::zero(),"to":H160::zero(),"value":"0x1","nonce":"0x0", "gas":"0x5208", "gasPrice":"0x1", "data":"0x00", "input":"0x00", "unknown":true}),
+        json!({"from":sp_core::H160::zero(),"to":sp_core::H160::zero(),"value":"0x1","nonce":"0x0", "gas":"0x5208", "gasPrice":"0x1", "data":"0x00", "input":"0x00", "unknown":true}),
         json!({"chainId":"0x1"}),
         json!({"chainId":"0x0000000000000001"}),
         json!({"chainId":"0xffffffffffffffff"}),
         json!({"chainId":"0000000000000001"}),
-        json!({"chainId":"0x1","type":"0x4", "accessList":[{"address":H160::zero(),"storageKeys":[H256::zero()]}],
-            "authorizationList":[{"chainId":1,"address":H160::zero(),"nonce":"0x0","yParity":false,"r":H256::zero(),"s":H256::zero()}]}),
+        json!({"chainId":"0x1","type":"0x4", "accessList":[{"address":sp_core::H160::zero(),"storageKeys":[sp_core::H256::zero()]}],
+            "authorizationList":[{"chainId":1,"address":sp_core::H160::zero(),"nonce":"0x0","yParity":false,"r":sp_core::H256::zero(),"s":sp_core::H256::zero()}]}),
     ] {
         let response = response(&rpc, "eth_sendTransaction", json!([request])).await;
         assert_eq!(response["error"], json!({"code":-32603,"message":"no signer available"}));
@@ -497,8 +508,6 @@ async fn syncing_uses_native_major_sync_and_preserves_status_errors() {
 
 #[tokio::test]
 async fn block_number_is_the_native_best_quantity() {
-    use sc_client_api::backend::{Backend as _, BlockImportOperation as _};
-
     let native = native(false);
     for params in [json!([]), json!({})] {
         assert_eq!(result(&native.module, "web3_clientVersion", params).await, "Shukuzo/1");
@@ -528,11 +537,11 @@ async fn block_number_is_the_native_best_quantity() {
 
 #[tokio::test]
 async fn peer_count_is_hexadecimal_native_sync_peers() {
-    let peer = unbound_peer(&H256::zero());
+    let peer = shukuzo_test_support::network::unbound_peer(&sp_core::H256::zero());
     let network = Arc::clone(peer.network());
     let peers = Arc::new(Peers::new(network));
     let network: Arc<dyn NetworkPeers + Send + Sync> = peers.clone();
-    let rpc = peers_module(network).unwrap();
+    let rpc = crate::rpc::eth::peers_module(network).unwrap();
     for (connected, expected) in [
         (0, "0x0"),
         (10, "0xa"),
@@ -569,7 +578,7 @@ async fn listening_uses_the_networks_current_listening_addresses() {
 #[tokio::test]
 async fn block_selector_objects_use_the_documented_order_independent_grammar() {
     let rpc = stateless();
-    let hash = H256::zero();
+    let hash = sp_core::H256::zero();
     for selector in [
         json!({"blockHash":hash, "blockNumber":"0x1"}),
         json!({"blockNumber":"0x1", "blockHash":hash}),

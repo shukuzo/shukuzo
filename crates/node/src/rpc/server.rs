@@ -2,11 +2,12 @@
 //! connection to the serving thread with the fewest, where one task reads, answers and writes it.
 //! It answers as `sc-rpc-server`'s `start_server` does.
 
-use crate::listener::{self, Presence};
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::num::NonZeroU32;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
+use std::sync::{Arc, Weak};
+
 use forwarded_header_value::ForwardedStanza;
 use jsonrpsee::core::BoxError;
 use jsonrpsee::core::traits::IdProvider;
@@ -16,10 +17,11 @@ use sc_rpc_server::{IpNetwork, RpcEndpoint, SubscriptionIdProvider};
 use sc_service::config::{RpcBatchRequestConfig, RpcConfiguration};
 use shukuzo_core::memory::Budget;
 use shukuzo_store::StoreError;
-use std::sync::{Arc, Weak};
 use substrate_prometheus_endpoint::Registry;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, watch};
+
+use crate::listener::{self, Presence};
 
 mod call;
 mod connection;
@@ -163,7 +165,7 @@ impl Endpoint {
 
     /// The headers tower-http's CORS layer adds (0.5.2 `cors/mod.rs`): a preflight's own answer,
     /// or the ones appended to an answer that passed through it.
-    fn cors(&self, head: &framing::Head, out: &mut Vec<u8>, headers: CorsHeaders) {
+    fn cors(&self, head: &framing::Head, buffer: &mut Vec<u8>, headers: CorsHeaders) {
         let origin = match &self.cors {
             Cors::Any => Some(&b"*"[..]),
             Cors::Listed(origins) => head
@@ -176,22 +178,22 @@ impl Endpoint {
         match headers {
             CorsHeaders::Preflight => {
                 if let Some(origin) = origin {
-                    framing::header(out, "access-control-allow-origin", origin);
+                    framing::header(buffer, "access-control-allow-origin", origin);
                 }
-                out.extend_from_slice(connection::VARY);
+                buffer.extend_from_slice(connection::VARY);
                 if any {
-                    out.extend_from_slice(
+                    buffer.extend_from_slice(
                         b"access-control-allow-methods: *\r\naccess-control-allow-headers: *\r\n",
                     );
                 }
             }
             CorsHeaders::Appended => {
-                out.extend_from_slice(connection::VARY);
+                buffer.extend_from_slice(connection::VARY);
                 if let Some(origin) = origin {
-                    framing::header(out, "access-control-allow-origin", origin);
+                    framing::header(buffer, "access-control-allow-origin", origin);
                 }
                 if any {
-                    out.extend_from_slice(b"access-control-expose-headers: *\r\n");
+                    buffer.extend_from_slice(b"access-control-expose-headers: *\r\n");
                 }
             }
         }
@@ -337,7 +339,8 @@ struct EndpointListener {
 const _: () = assert!(
     size_of::<EndpointListener>()
         == (size_of::<RpcEndpoint>() + size_of::<listener::Socket>() + size_of::<SocketAddr>())
-            .next_multiple_of(align_of::<EndpointListener>())
+            .next_multiple_of(align_of::<EndpointListener>()),
+    "the endpoint, socket and address fill EndpointListener up to alignment padding"
 );
 
 /// Reserves `config`'s addresses, or sc-rpc-server's localhost pair at its port where it states
@@ -382,6 +385,7 @@ pub(crate) fn bind(config: &RpcConfiguration) -> Result<Bound, BoxError> {
         bound.push(EndpointListener { endpoint, listener, address });
     }
     if bound.is_empty() {
+        // plainstyle-allow(io-error-constructor): a bind variant would change the boxed `AddrNotAvailable`.
         return Err(BoxError::from(std::io::Error::new(
             std::io::ErrorKind::AddrNotAvailable,
             "No listen address was successfully bound",
@@ -414,6 +418,7 @@ pub(crate) fn start(
         let maximum =
             widen(listener.endpoint.max_payload_in_mb) * widen(MEGABYTE) + framing::HEAD_BYTES;
         if input::websocket_completion(maximum) > INPUT_BYTES {
+            // plainstyle-allow(io-error-constructor): a configuration variant would change the boxed `InvalidInput`.
             return Err(BoxError::from(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "RPC request completion allowance for WebSocket input exceeds the node's 536870912-byte input ceiling",
@@ -426,7 +431,7 @@ pub(crate) fn start(
     };
     let methods = Arc::new(Methods::from(module));
     let metrics = match registry {
-        Some(registry) => Some(Arc::new(metrics::Metrics::new(
+        Some(registry) => Some(Arc::new(metrics::Metrics::try_new(
             registry,
             methods.method_names().chain(entries.iter().map(|(name, _)| *name)),
         )?)),
@@ -626,6 +631,7 @@ async fn accept(
     mut stopping: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let listener = TcpListener::from_std(listener)?;
+    // Bound: one socket per accept until stop, loss of methods or a closed receiver.
     loop {
         let (stream, peer) = tokio::select! {
             _ = stopping.wait_for(|stopped| *stopped) => break,
@@ -677,6 +683,7 @@ fn serve(
     let local = tokio::task::LocalSet::new();
     local.block_on(runtime, async {
         let mut stop = stopping.clone();
+        // Bound: one connection per message until stop or the last sender drops.
         loop {
             let accepted = tokio::select! {
                 _ = stop.wait_for(|stopped| *stopped) => break,
@@ -690,7 +697,7 @@ fn serve(
             drop(tokio::task::spawn_local(
                 connection::Connection {
                     read: input::Buffer::default(),
-                    out: connection::Output::default(),
+                    output: connection::Output::default(),
                     endpoint: accepted.endpoint,
                     shared: Arc::clone(shared),
                     methods: accepted.methods,
@@ -700,7 +707,7 @@ fn serve(
                     parking: idle::Parking::default(),
                     socket: accepted.socket,
                     stream: accepted.stream,
-                    _open: accepted.open,
+                    open: accepted.open,
                 }
                 .serve(),
             ));

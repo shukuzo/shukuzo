@@ -3,19 +3,31 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use frame_metadata::{v14, v15, v16};
+use frame_metadata::{v14, v15};
 use parity_scale_codec::Encode as _;
 use redb::ReadableDatabase as _;
 use scale_info::{MetaType, TypeInfo};
-use shukuzo_core::schema::declaration::{Address, Tree};
+use shukuzo_core::memory::{Budget, Charge};
+use shukuzo_core::schema::OuterEnum;
+use shukuzo_core::schema::declaration::{Address, Compiler, Tree};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 
-use crate::Store;
 use crate::code::declared::{self, Declaration, Runtime};
 use crate::code::tests::{self, Input};
+use crate::{Store, StoreError};
 
 /// A row of the declaration history as the database holds it.
 pub(crate) type Row = ((u8, String, String, u32), Vec<u8>);
+
+fn plain(name: &'static str, ty: MetaType) -> v14::StorageEntryMetadata {
+    v14::StorageEntryMetadata {
+        name,
+        modifier: v14::StorageEntryModifier::Optional,
+        ty: v14::StorageEntryType::Plain(ty),
+        default: Vec::new(),
+        docs: Vec::new(),
+    }
+}
 
 /// A runtime of spec `spec` whose pallet `Generated` stores under `prefix` each of `entries` as
 /// a plain value of its type.
@@ -31,16 +43,7 @@ pub(crate) fn runtime(
             name: "Generated",
             storage: Some(v14::PalletStorageMetadata {
                 prefix,
-                entries: entries
-                    .iter()
-                    .map(|(name, ty)| v14::StorageEntryMetadata {
-                        name: *name,
-                        modifier: v14::StorageEntryModifier::Optional,
-                        ty: v14::StorageEntryType::Plain(*ty),
-                        default: Vec::new(),
-                        docs: Vec::new(),
-                    })
-                    .collect(),
+                entries: entries.iter().map(|&(name, ty)| plain(name, ty)).collect(),
             }),
             calls: None,
             event: None,
@@ -104,8 +107,9 @@ pub(crate) fn row(
             v14::StorageEntryModifier::Optional,
             Vec::<u8>::new(),
             Vec::<u8>::new(),
-            tree,
+            tree.root,
             Vec::<u8>::new(),
+            tree.definitions,
         )
             .encode();
         Declaration { prefix: Some(prefix(pallet, member)), data: Ok(bytes) }
@@ -153,20 +157,36 @@ fn variant(kind: u8, member: &str, block: u32, code: &[u8]) -> Row {
         }
         _ => Tree::Primitive(scale_info::TypeDefPrimitive::U32),
     };
-    let bytes = (0_u8, index, [(None::<String>, tree)].as_slice(), Vec::<u8>::new()).encode();
+    let bytes =
+        (0_u8, index, [(None::<String>, tree)].as_slice(), Vec::<u8>::new(), Vec::<Tree>::new())
+            .encode();
     ((kind, String::from("Generated"), String::from(member), block), payload(bytes))
 }
 
 pub(crate) fn envelope(block: u32, code: &[u8]) -> Row {
     let types = types(&metadata(code));
-    let (general, roots, versions) = shukuzo_core::extrinsic::table::envelope(&types).unwrap();
-    let components = roots.map(|id| types.tree(id).unwrap());
+    let shukuzo_core::extrinsic::Envelope { general, components: roots, versions } =
+        shukuzo_core::extrinsic::table::envelope(&types).unwrap();
+    let mut compiler = Compiler::new(&types);
+    let components = roots.map(|id| compiler.tree(id).unwrap());
+    let definitions = compiler.finish(()).unwrap().definitions;
     assert_eq!(versions, [(0, Vec::new())]);
     let directory = [(0_u8, Vec::<u8>::new())];
     (
         (3, String::new(), String::new(), block),
-        payload((general, components, directory.as_slice()).encode()),
+        payload((general, components, directory.as_slice(), definitions).encode()),
     )
+}
+
+pub(crate) fn outer(kind: u8, block: u32, code: &[u8]) -> Row {
+    let schema = types(&metadata(code));
+    let [call, event] = schema.outer();
+    let id = match kind {
+        8 => call.unwrap(),
+        9 => event.unwrap(),
+        _ => unreachable!("outer kind"),
+    };
+    ((kind, String::new(), String::new(), block), payload(schema.outer_tree(id).unwrap().encode()))
 }
 
 pub(crate) fn selected(block: u32, code: &[u8]) -> Row {
@@ -217,8 +237,22 @@ fn recorded_codes_write_their_declarations() {
             row("Removed", 0, Some(("Old", first)), &[]),
             row("Removed", 8, None, &["Old"]),
             envelope(0, first),
+            outer(8, 0, first),
         ]
     );
+    let view = store.read_view();
+    for (name, previous) in [("Changed", 8), ("Kept", 0), ("Removed", 0)] {
+        let rows = view
+            .declarations(declared::Kind::Storage, "Generated", name, 16, &mut Charge::default())
+            .unwrap();
+        let (_, declared::Held::Typed { retained, .. }) = rows.last().unwrap() else {
+            panic!("retained prefix")
+        };
+        assert_eq!(
+            retained,
+            &[declared::Retained { prefix: prefix("Old", name), state: previous }]
+        );
+    }
 }
 
 #[derive(TypeInfo)]
@@ -310,31 +344,64 @@ fn calls_events_and_the_envelope_are_names_of_their_own_kind() {
             variant(2, "Changed", 8, second),
             variant(2, "Kept", 0, first),
             envelope(0, first),
+            outer(8, 0, first),
+            outer(8, 8, second),
+            outer(9, 0, first),
+            outer(9, 8, second),
         ]
     );
 
-    let read = store.core().db.begin_read().unwrap();
-    let names = read.open_table(declared::DECLARATIONS).unwrap();
-    let selected = |code: &[u8]| declared::Held::Typed {
-        declared: Some((None, BlakeTwo256::hash(code).0)),
-        retained: Vec::new(),
-    };
+    let view = store.read_view();
+    let mut charge = Charge::default();
     for (kind, pallet, member) in
         [(declared::Kind::Call, "Generated", "Nested"), (declared::Kind::Extension, "", "")]
     {
-        let bound = declared::read(&names, kind, pallet, member).unwrap();
-        assert_eq!(bound, [(0, selected(first)), (8, selected(second))]);
-        let declared::Held::Typed { declared: Some((None, code)), .. } = &bound[1].1 else {
+        let bound = view.declarations(kind, pallet, member, 8, &mut charge).unwrap();
+        let declared::Held::Typed { declared: Some((definition, _)), .. } = &bound[0].1 else {
+            panic!("declared name")
+        };
+        match definition.definition.as_ref() {
+            declared::Definition::Call(wire) => {
+                assert_eq!(kind, declared::Kind::Call);
+                assert_eq!(wire.root.indices, [0, 2]);
+                assert_eq!(wire.root.fields, [(None, Tree::OuterCall)]);
+            }
+            declared::Definition::Extension(wire) => {
+                assert_eq!(kind, declared::Kind::Extension);
+                assert_eq!(wire.root.components[2], Tree::OuterCall);
+                assert_eq!(wire.root.versions, [(0, Vec::new())]);
+            }
+            _ => panic!("unexpected declaration"),
+        }
+        assert_eq!(bound.len(), 2);
+        for ((state, held), (expected, bytes)) in bound.iter().zip([(0, first), (8, second)]) {
+            assert_eq!(*state, expected);
+            let declared::Held::Typed { declared: Some((resolved, hash)), retained } = held else {
+                panic!("selected runtime")
+            };
+            assert_eq!(*hash, BlakeTwo256::hash(bytes).0);
+            assert!(retained.is_empty());
+            assert!(Arc::ptr_eq(&resolved.definition, &definition.definition));
+            let schema = types(&metadata(bytes));
+            assert_eq!(
+                resolved.outer(OuterEnum::Call).unwrap().as_ref(),
+                &schema.outer_tree(schema.outer()[0].unwrap()).unwrap()
+            );
+            assert!(resolved.outer[1].is_none());
+        }
+        let declared::Held::Typed { declared: Some((resolved, code)), .. } = &bound[1].1 else {
             unreachable!()
         };
-        let (identity, spec) = store.declaring(code).unwrap();
+        let (_, spec) = store.declaring(code).unwrap();
         assert_eq!(spec, 2);
-        let table = store.recorded_table(&identity).unwrap().unwrap();
+        let binding = resolved.bind(&Tree::OuterCall, &[]).unwrap();
         // Generated.Nested(Generated.Changed(u64::MAX)) needs the second registry.
         let encoded = [vec![0, 2, 0, 1], u64::MAX.encode()].concat();
-        let call = shukuzo_core::decode::program::Program::try_new(table.types(), 2).unwrap();
+        let call =
+            shukuzo_core::decode::program::Program::skip_declared(binding, &mut Charge::default())
+                .unwrap();
         let mut input = encoded.as_slice();
-        call.pass_checked(&mut input, &mut shukuzo_core::memory::Charge::default()).unwrap();
+        call.pass_checked(&mut input, &mut Charge::default()).unwrap();
         assert_eq!(input, b"");
     }
 }
@@ -357,22 +424,7 @@ fn names(metadata: frame_metadata::RuntimeMetadataPrefixed) -> declared::compile
 
 #[test]
 fn the_envelope_distinguishes_an_empty_extension_version() {
-    let unit = scale_info::meta_type::<()>();
-    let call = scale_info::meta_type::<Calls<u32>>();
-    let mut native = v16::RuntimeMetadataV16::new(
-        Vec::new(),
-        v16::ExtrinsicMetadata {
-            versions: vec![4, 5],
-            address_ty: unit,
-            signature_ty: unit,
-            call_ty: call,
-            transaction_extensions_by_version: BTreeMap::from([(0, Vec::new())]),
-            transaction_extensions: Vec::new(),
-        },
-        Vec::new(),
-        v15::OuterEnums { call_enum_ty: call, event_enum_ty: unit, error_enum_ty: unit },
-        v15::CustomMetadata { map: BTreeMap::new() },
-    );
+    let mut native = methods();
     let row = |native| {
         names(frame_metadata::RuntimeMetadataPrefixed::from(native))
             .into_values()
@@ -430,6 +482,7 @@ fn replaced_codes_declare_from_the_state_they_are_selected_at() {
             row("Substituted", 20, Some(("Old", codes[2].as_slice())), &[]),
             row("Substituted", 30, None, &["Old"]),
             envelope(0, codes[0].as_slice()),
+            outer(8, 0, codes[0].as_slice()),
         ]
     );
 }
@@ -488,7 +541,7 @@ fn pruning_leaves_the_declarations_of_the_kept_codes() {
     }
     let write = store.core().db.begin_write().unwrap();
     assert!(write.delete_table(declared::DECLARATIONS).unwrap());
-    declared::fold(&write, &store, None).unwrap();
+    declared::fold(&write, &store).unwrap();
     assert_eq!(table_rows(&write.open_table(declared::DECLARATIONS).unwrap()), pruned);
     write.abort().unwrap();
 }
@@ -543,6 +596,7 @@ fn an_earlier_code_changes_the_next_declarations() {
             row("Removed", imported, Some(("Old", first)), &[]),
             row("Removed", imported + 8, None, &["Old"]),
             envelope(imported, first),
+            outer(8, imported, first),
         ]
     );
     record_code(&store, imported + 4, below);
@@ -561,12 +615,13 @@ fn an_earlier_code_changes_the_next_declarations() {
             row("Removed", imported, Some(("Old", first)), &[]),
             row("Removed", imported + 8, None, &["Old"]),
             envelope(imported, first),
+            outer(8, imported, first),
         ]
     );
 }
 
 fn revision(store: &Arc<Store>) -> u64 {
-    store.read_view().declarations_revision().unwrap()
+    store.read_view().declaration_key(0).unwrap().0
 }
 
 #[derive(TypeInfo)]
@@ -585,21 +640,17 @@ type Extrinsic<A> = sp_runtime::generic::UncheckedExtrinsic<A, Calls<u32>, (), (
 type Multi = sp_runtime::MultiAddress<sp_core::crypto::AccountId32, u32>;
 
 fn registry<A: TypeInfo + 'static>() -> v14::RuntimeMetadataV14 {
+    with_records::<A>(Vec::new())
+}
+
+fn with_records<A: TypeInfo + 'static>(
+    mut entries: Vec<v14::StorageEntryMetadata>,
+) -> v14::RuntimeMetadataV14 {
+    entries.insert(0, plain("Records", scale_info::meta_type::<Vec<(Events<u32>, bool)>>()));
     v14::RuntimeMetadataV14::new(
         vec![v14::PalletMetadata {
             name: "Generated",
-            storage: Some(v14::PalletStorageMetadata {
-                prefix: "Physical",
-                entries: vec![v14::StorageEntryMetadata {
-                    name: "Records",
-                    modifier: v14::StorageEntryModifier::Optional,
-                    ty: v14::StorageEntryType::Plain(scale_info::meta_type::<
-                        Vec<(Events<u32>, bool)>,
-                    >()),
-                    default: Vec::new(),
-                    docs: Vec::new(),
-                }],
-            }),
+            storage: Some(v14::PalletStorageMetadata { prefix: "Physical", entries }),
             calls: Some(v14::PalletCallMetadata { ty: scale_info::meta_type::<Acts<u32>>() }),
             event: Some(v14::PalletEventMetadata { ty: scale_info::meta_type::<Seen<u32>>() }),
             constants: Vec::new(),
@@ -630,6 +681,7 @@ fn storage_resolves_the_same_event_reference_in_each_runtime() {
     };
     let mut next = registry::<Multi>();
     let first = records(next.clone());
+    let original = next.clone();
     let id = admitted(next.clone()).unwrap().outer.events[0];
     let mut pallet = next.pallets[0].clone();
     pallet.name = "Added".into();
@@ -645,24 +697,175 @@ fn storage_resolves_the_same_event_reference_in_each_runtime() {
     added.index = pallet.index;
     events.variants.push(added);
     next.pallets.push(pallet);
-    assert_eq!(first, records(next));
+    assert_eq!(first, records(next.clone()));
 
-    let db = redb::Database::builder()
-        .create_with_backend(redb::backends::InMemoryBackend::new())
-        .unwrap();
-    let write = db.begin_write().unwrap();
-    let mut table = write.open_table(declared::DECLARATIONS).unwrap();
-    for (at, code) in [(0, [1; 32]), (10, [2; 32])] {
-        let _ = table.insert(((0, ""), ("", at)), Runtime::Read(code).encode().as_slice()).unwrap();
-    }
-    let bytes = (Some(first), Vec::<[u8; 32]>::new()).encode();
-    let _ = table.insert(((0, "Generated"), ("Records", 0)), bytes.as_slice()).unwrap();
-    let rows = declared::read(&table, declared::Kind::Storage, "Generated", "Records").unwrap();
-    let held = |code| declared::Held::Typed {
-        declared: Some((Some(prefix("Physical", "Records")), code)),
-        retained: Vec::new(),
+    let input = Input {
+        first: 0,
+        codes: [
+            shukuzo_test_support::runtime::metadata_code(1, 1, original.into()),
+            shukuzo_test_support::runtime::metadata_code(2, 1, next.into()),
+        ],
+        substitutes: serde_json::json!({}),
     };
-    assert_eq!(rows, [(0, held([1; 32])), (10, held([2; 32]))]);
+    let (_directory, store, codes) =
+        tests::coded(input, |number| usize::from(number >= 10), &[], |_| None, 16, None, 1024);
+    let read = |through, charge: &mut Charge| {
+        store.read_view().declarations(
+            declared::Kind::Storage,
+            "Generated",
+            "Records",
+            through,
+            charge,
+        )
+    };
+    let tiny = Arc::new(Budget::new(1).unwrap());
+    let mut refused = tiny.charge(0).unwrap();
+    assert_eq!(read(10, &mut refused).unwrap_err().kind(), crate::ErrorKind::Exhausted);
+    assert_eq!(tiny.remaining(), 1);
+    let budget = Arc::new(Budget::new(1 << 20).unwrap());
+    let mut charge = budget.charge(0).unwrap();
+    let rows = read(10, &mut charge).unwrap();
+    assert!(charge.bytes() > 0);
+    assert_eq!(budget.remaining() + charge.bytes(), 1 << 20);
+    let declared::Held::Typed { declared: Some((definition, _)), .. } = &rows[0].1 else {
+        panic!("declared storage")
+    };
+    let declared::Definition::Storage { prefix: key, entry } = definition.definition.as_ref()
+    else {
+        panic!("storage")
+    };
+    assert_eq!(*key, prefix("Physical", "Records"));
+    assert_eq!(
+        entry.root.value,
+        Tree::List {
+            length: None,
+            element: Box::new(Tree::Record(vec![
+                (None, Tree::OuterEvent),
+                (None, Tree::Primitive(scale_info::TypeDefPrimitive::Bool)),
+            ])),
+        }
+    );
+    assert_eq!(rows.len(), 2);
+    let [first_hash, next_hash] = codes.each_ref().map(|bytes| BlakeTwo256::hash(bytes).0);
+    for ((state, held), (at, code, count)) in
+        rows.iter().zip([(0, first_hash, 1), (10, next_hash, 2)])
+    {
+        assert_eq!(*state, at);
+        let declared::Held::Typed { declared: Some((bound, hash)), retained } = held else {
+            panic!("storage")
+        };
+        assert_eq!(*hash, code);
+        assert!(retained.is_empty());
+        assert!(Arc::ptr_eq(&definition.definition, &bound.definition));
+        assert!(bound.outer[0].is_none());
+        assert_eq!(
+            bound.outer(OuterEnum::Event).unwrap().pallets().unwrap().choices().len(),
+            count
+        );
+    }
+    let mut earlier = budget.charge(0).unwrap();
+    assert_eq!(read(0, &mut earlier).unwrap(), rows[..1]);
+    assert!(earlier.bytes() < charge.bytes());
+    drop(earlier);
+
+    let mut trailing = first.data.unwrap();
+    trailing.push(0);
+    let invalid = Declaration { prefix: first.prefix, data: Ok(trailing) };
+    let bytes = (Some(invalid), Vec::<[u8; 32]>::new()).encode();
+    let write = store.core().db.begin_write().unwrap();
+    {
+        let mut table = write.open_table(declared::DECLARATIONS).unwrap();
+        let _ = table.insert(((0, "Generated"), ("Records", 10)), bytes.as_slice()).unwrap();
+        let _ = table.insert(((9, ""), ("", 10)), &[][..]).unwrap();
+        let _ = table.insert(((0, ""), ("", 10)), &[][..]).unwrap();
+    }
+    store.commit_flushed(write, store.core().facts()).unwrap();
+    let held = charge.bytes();
+    assert!(matches!(
+        read(10, &mut charge),
+        Err(StoreError::InvalidScale(shukuzo_core::scale::ScaleError::UnexpectedBytes {
+            count: 1
+        }))
+    ));
+    assert_eq!(charge.bytes(), held);
+    assert_eq!(read(0, &mut charge).unwrap(), rows[..1]);
+    drop(rows);
+    drop(charge);
+    assert_eq!(budget.remaining(), 1 << 20);
+}
+
+#[test]
+fn admission_and_the_reader_have_the_same_nesting_boundary() {
+    use scale_info::{
+        Field, Path, PortableType, Type, TypeDef, TypeDefComposite, TypeDefPrimitive,
+        TypeDefVariant, Variant,
+    };
+    use shukuzo_core::scale::MAX_DEPTH;
+
+    let mut native = registry::<Multi>();
+    let entries = &mut native.pallets[0].storage.as_mut().unwrap().entries;
+    let template = entries.pop().unwrap();
+    let registry = &mut native.types.types;
+    let byte = registry
+        .iter()
+        .find(|ty| matches!(ty.ty.type_def, TypeDef::Primitive(TypeDefPrimitive::U8)))
+        .unwrap()
+        .id;
+    let mut roots = Vec::new();
+    for family in ["Record", "Enum"] {
+        let mut inner = byte;
+        for level in 1..=MAX_DEPTH {
+            let name = format!("{family}{level}");
+            let field = Field::new(Some("x".into()), inner.into(), None, Vec::new());
+            let body = if family == "Record" {
+                TypeDef::Composite(TypeDefComposite::new([field]))
+            } else {
+                TypeDef::Variant(TypeDefVariant::new([Variant::new(
+                    "A".into(),
+                    vec![field],
+                    0,
+                    Vec::new(),
+                )]))
+            };
+            let ty = Type::new(Path::from_segments_unchecked([name.clone()]), [], body, Vec::new());
+            let id = u32::try_from(registry.len()).unwrap();
+            registry.push(PortableType { id, ty });
+            inner = id;
+            if [32, 33, MAX_DEPTH - 1, MAX_DEPTH].contains(&level) {
+                entries.push(v14::StorageEntryMetadata {
+                    name: name.clone(),
+                    ty: v14::StorageEntryType::Plain(id.into()),
+                    ..template.clone()
+                });
+                roots.push((name, level, id));
+            }
+        }
+    }
+    let code = shukuzo_test_support::runtime::metadata_code(1, 1, native.into());
+    let schema = types(&metadata(&code));
+    let input = Input { first: 0, codes: [code], substitutes: serde_json::json!({}) };
+    let (_directory, store, _) = tests::coded(input, |_| 0, &[], |_| None, 8, None, 1024);
+    let view = store.read_view();
+    for (name, level, id) in roots {
+        let rows = view
+            .declarations(declared::Kind::Storage, "Generated", &name, 0, &mut Charge::default())
+            .unwrap();
+        if level == MAX_DEPTH {
+            let [(0, declared::Held::Unread(reason))] = rows.as_slice() else { panic!("{name}") };
+            let error = shukuzo_core::schema::SchemaError::NestingTooDeep { ty: byte };
+            assert_eq!(schema.tree(id).unwrap_err(), error);
+            assert!(reason.to_string().contains(&error.to_string()), "{name}: {reason}");
+        } else {
+            let [(0, declared::Held::Typed { declared: Some((bound, _)), .. })] = rows.as_slice()
+            else {
+                panic!("{name}")
+            };
+            let declared::Definition::Storage { entry, .. } = bound.definition.as_ref() else {
+                panic!("{name}")
+            };
+            assert_eq!(entry.root.value, schema.tree(id).unwrap().root);
+        }
+    }
 }
 
 #[test]
@@ -683,6 +886,59 @@ fn a_failed_classification_cannot_certify_a_unique_event_source() {
 }
 
 #[test]
+fn a_broken_sequence_refuses_event_discovery_on_admission_and_refold() {
+    let mut native =
+        with_records::<Multi>(vec![plain("Noise", scale_info::meta_type::<Vec<(u32, bool)>>())]);
+    assert!(admitted(native.clone()).unwrap().event().is_some());
+    let noise = &native.pallets[0].storage.as_ref().unwrap().entries[1];
+    let v14::StorageEntryType::Plain(id) = &noise.ty else { panic!("sequence") };
+    let scale_info::TypeDef::Sequence(list) = &native.types.types[id.id as usize].ty.type_def
+    else {
+        panic!("sequence")
+    };
+    let item = list.type_param.id as usize;
+    let scale_info::TypeDef::Tuple(pair) = &mut native.types.types[item].ty.type_def else {
+        panic!("tuple")
+    };
+    pair.fields[1] = u32::MAX.into();
+
+    let fresh = admitted(native.clone());
+    let outcome = fresh.as_ref().unwrap();
+    assert_eq!(outcome.event(), None);
+    assert_eq!(
+        outcome.events,
+        Err(declared::Unread::Invalid(String::from("Generated.Noise: portable schema is invalid")))
+    );
+    let retained = Arc::new(shukuzo_core::scale::decode_all(&fresh.encode()).unwrap());
+    let metadata = Arc::new(frame_metadata::RuntimeMetadataPrefixed::from(native));
+    let pallets = crate::schema::pallets(&metadata.1).unwrap();
+    let compile = |known| {
+        let mut rows = declared::compile::Names::new();
+        let resolved = declared::compile::resolve(
+            &metadata,
+            &outcome.identity,
+            &pallets,
+            known,
+            Some(&mut rows),
+        )
+        .unwrap();
+        assert_eq!(resolved.as_ref(), &fresh);
+        (resolved, rows)
+    };
+    let (_, written) = compile(None);
+    let (held, rebuilt) = compile(Some(Arc::clone(&retained)));
+    assert!(Arc::ptr_eq(&held, &retained));
+    assert!(written == rebuilt);
+    let row =
+        |entry| written.values().find(|row| row.prefix == Some(prefix("Physical", entry))).unwrap();
+    assert!(row("Records").data.is_ok());
+    assert_eq!(
+        row("Noise").data.as_ref().unwrap_err().to_string(),
+        "portable schema is invalid: portable type 4294967295 is absent"
+    );
+}
+
+#[test]
 fn an_invalid_call_family_is_not_an_absent_arm() {
     for id in [u32::MAX, registry::<Multi>().ty.id] {
         let mut native = registry::<Multi>();
@@ -692,9 +948,10 @@ fn an_invalid_call_family_is_not_an_absent_arm() {
             Input { first: 0, codes: [code, acting::<u32>(2)], substitutes: serde_json::json!({}) };
         let (_directory, store, _) =
             tests::coded(input, |number| usize::from(number >= 8), &[], |_| None, 16, None, 1024);
-        let read = store.core().db.begin_read().unwrap();
-        let names = read.open_table(declared::DECLARATIONS).unwrap();
-        let rows = declared::read(&names, declared::Kind::Call, "Generated", "Kept").unwrap();
+        let rows = store
+            .read_view()
+            .declarations(declared::Kind::Call, "Generated", "Kept", 8, &mut Charge::default())
+            .unwrap();
         assert_eq!(rows[0].0, 0);
         let declared::Held::Unread(reason) = &rows[0].1 else { panic!("{rows:?}") };
         assert!(matches!(rows[1], (8, declared::Held::Typed { declared: Some(_), .. })));
@@ -783,4 +1040,305 @@ fn an_address_holds_only_its_declared_accounts() {
     broken.types.types[0].id = 99;
     let reason = admitted(broken).unwrap_err().to_string();
     assert!(reason.ends_with("portable type 99 is at position 0 in the registry"), "{reason}");
+}
+
+#[test]
+fn an_index_keeps_every_declaration_at_its_path_and_only_reversible_sources() {
+    let mut native = registry::<Multi>();
+    let pallet = &mut native.pallets[0];
+    let key = pallet.event.as_ref().unwrap().ty;
+    let entries = &mut pallet.storage.as_mut().unwrap().entries;
+    for (name, hasher) in [
+        ("First", v14::StorageHasher::Identity),
+        ("Hidden", v14::StorageHasher::Blake2_256),
+        ("Second", v14::StorageHasher::Twox64Concat),
+    ] {
+        let mut entry = entries[0].clone();
+        entry.name = name.into();
+        entry.ty = v14::StorageEntryType::Map { hashers: vec![hasher], key, value: native.ty };
+        entries.push(entry);
+    }
+    let member = native.types.types[key.id as usize].clone();
+    let path = member.ty.path.clone();
+    let mut duplicate = member.clone();
+    duplicate.id = u32::try_from(native.types.types.len()).unwrap();
+    native.types.types.push(duplicate);
+    let mut other = member;
+    other.id = u32::try_from(native.types.types.len()).unwrap();
+    let scale_info::TypeDef::Variant(variants) = &mut other.ty.type_def else { panic!("variant") };
+    variants.variants[1].fields[0].ty = native.ty;
+    native.types.types.push(other);
+    let second = shukuzo_test_support::runtime::metadata_code(2, 1, native.clone().into());
+    let _ = native.pallets[0].storage.as_mut().unwrap().entries.pop();
+    let first = shukuzo_test_support::runtime::metadata_code(1, 1, native.into());
+    let input = Input { first: 0, codes: [first, second], substitutes: serde_json::json!({}) };
+    let (_directory, store, _) =
+        tests::coded(input, |number| usize::from(number >= 8), &[], |_| None, 16, None, 1024);
+    let rows = store
+        .read_view()
+        .declarations(declared::Kind::Index, "", &path.to_string(), 8, &mut Charge::default())
+        .unwrap();
+    assert!(matches!(
+        rows.as_slice(),
+        [
+            (0, declared::Held::Typed { declared: None, .. }),
+            (8, declared::Held::Typed { declared: Some(_), .. })
+        ]
+    ));
+    let declared::Held::Typed { declared: Some((bound, _)), .. } = &rows[1].1 else {
+        panic!("index")
+    };
+    let declared::Definition::Index(domain) = bound.definition.as_ref() else {
+        panic!("index domain")
+    };
+    let mut expected = ["First", "Second"].map(|name| declared::StorageName {
+        pallet: String::from("Generated"),
+        name: String::from(name),
+        prefix: prefix("Physical", name),
+    });
+    expected.sort_unstable_by_key(|source| source.prefix);
+    assert_eq!(domain.sources, expected.map(|source| (source, vec![0])));
+    assert_eq!(domain.candidates.len(), 2);
+    let mut payloads = Vec::new();
+    for wire in &domain.candidates {
+        let Tree::Named { path: actual, inner } = &wire.root else { panic!("named member") };
+        assert_eq!(actual, &path);
+        let Tree::Enum(arms) = inner.as_ref() else { panic!("enum") };
+        payloads.push(&arms[1].fields[0].1);
+    }
+    assert!(payloads.contains(&&Tree::Primitive(scale_info::TypeDefPrimitive::U32)));
+    assert!(payloads.contains(&&Tree::Record(Vec::new())));
+}
+
+fn methods() -> frame_metadata::v16::RuntimeMetadataV16 {
+    use frame_metadata::v16::{self, ItemDeprecationInfo::NotDeprecated};
+    let call = scale_info::meta_type::<Calls<u32>>();
+    let number = scale_info::meta_type::<u32>();
+    let unit = scale_info::meta_type::<()>();
+    let inputs = vec![v16::FunctionParamMetadata { name: "request", ty: call }];
+    v16::RuntimeMetadataV16::new(
+        vec![v16::PalletMetadata {
+            name: "Demo",
+            storage: None,
+            calls: None,
+            event: None,
+            constants: vec![v16::PalletConstantMetadata {
+                name: "Limit",
+                ty: number,
+                value: 31_u32.encode(),
+                docs: vec!["Ceiling"],
+                deprecation_info: NotDeprecated,
+            }],
+            error: Some(v16::PalletErrorMetadata {
+                ty: scale_info::meta_type::<Seen<u32>>(),
+                deprecation_info: v16::EnumDeprecationInfo(BTreeMap::new()),
+            }),
+            associated_types: Vec::new(),
+            view_functions: vec![v16::PalletViewFunctionMetadata {
+                id: [37; 32],
+                name: "read",
+                inputs: inputs.clone(),
+                output: number,
+                docs: vec!["Result"],
+                deprecation_info: NotDeprecated,
+            }],
+            index: 13,
+            docs: Vec::new(),
+            deprecation_info: NotDeprecated,
+        }],
+        v16::ExtrinsicMetadata {
+            versions: vec![4, 5],
+            address_ty: unit,
+            signature_ty: unit,
+            call_ty: call,
+            transaction_extensions_by_version: BTreeMap::from([(0, Vec::new())]),
+            transaction_extensions: Vec::new(),
+        },
+        vec![v16::RuntimeApiMetadata {
+            name: "Demo",
+            methods: vec![v16::RuntimeApiMethodMetadata {
+                name: "read",
+                inputs,
+                output: number,
+                docs: vec!["Result"],
+                deprecation_info: NotDeprecated,
+            }],
+            docs: Vec::new(),
+            version: 1.into(),
+            deprecation_info: NotDeprecated,
+        }],
+        v15::OuterEnums { call_enum_ty: call, event_enum_ty: unit, error_enum_ty: unit },
+        v15::CustomMetadata { map: BTreeMap::new() },
+    )
+}
+
+#[test]
+fn selected_methods_constants_and_errors_keep_their_complete_declarations() {
+    use declared::{Definition, Kind};
+    let mut native = methods();
+    let _ = native.extrinsic.transaction_extensions_by_version.insert(7, Vec::new());
+    let code = shukuzo_test_support::runtime::metadata_code(1, 1, native.into());
+    let input = Input { first: 0, codes: [code], substitutes: serde_json::json!({}) };
+    let (_directory, store, _) = tests::coded(input, |_| 0, &[], |_| None, 8, None, 1024);
+    let view = store.read_view();
+    let read = |kind, pallet, name| {
+        let mut rows = view.declarations(kind, pallet, name, 0, &mut Charge::default()).unwrap();
+        let Some((0, declared::Held::Typed { declared: Some((resolved, _)), .. })) = rows.pop()
+        else {
+            panic!("expected a declaration")
+        };
+        resolved
+    };
+    let number = Tree::Primitive(scale_info::TypeDefPrimitive::U32);
+    let api = read(Kind::Api, "Demo", "read");
+    let view = read(Kind::View, "Demo", "read");
+    let Definition::Api(method) = api.definition.as_ref() else { panic!("API") };
+    let Definition::View(function) = view.definition.as_ref() else { panic!("view") };
+    assert_eq!(method.root.inputs, [("request".into(), Tree::OuterCall)]);
+    assert_eq!(method.root.output, number);
+    assert_eq!(method.root.docs, ["Result"]);
+    assert_eq!(function.root.0, method.root);
+    assert_eq!(function.root.1, [37; 32]);
+    assert!(api.outer(OuterEnum::Call).is_ok());
+    assert_eq!(view.outer, api.outer);
+    let constant = read(Kind::Constant, "Demo", "Limit");
+    let Definition::Constant(value) = constant.definition.as_ref() else { panic!("constant") };
+    assert_eq!(value.root.ty, number);
+    assert_eq!(value.root.value, 31_u32.encode());
+    assert_eq!(value.root.docs, ["Ceiling"]);
+    let error = read(Kind::Error, "Demo", "Changed");
+    let Definition::Error(arm) = error.definition.as_ref() else { panic!("error") };
+    assert_eq!(arm.root.indices, [13, 1]);
+    assert_eq!(arm.root.fields, [(None, number)]);
+    let envelope = read(Kind::Extension, "", "");
+    let Definition::Extension(wire) = envelope.definition.as_ref() else { panic!("envelope") };
+    assert!(wire.root.general);
+    assert_eq!(wire.root.versions, [(0, Vec::new()), (7, Vec::new())]);
+}
+
+#[test]
+fn admission_keeps_ambiguous_names_as_unread() {
+    let mut native = registry::<Multi>();
+    let pallet = &native.pallets[0];
+    let calls = pallet.calls.as_ref().unwrap().ty.id;
+    let events = pallet.event.as_ref().unwrap().ty.id;
+    let scale_info::TypeDef::Variant(arms) = &mut native.types.types[calls as usize].ty.type_def
+    else {
+        panic!("calls")
+    };
+    arms.variants[1].name = "Kept".into();
+    let scale_info::TypeDef::Variant(arms) = &mut native.types.types[events as usize].ty.type_def
+    else {
+        panic!("events")
+    };
+    let fields = &mut arms.variants[0].fields;
+    let mut repeated = fields[0].clone();
+    repeated.name = Some("_0".into());
+    fields.push(repeated);
+    let code = shukuzo_test_support::runtime::metadata_code(1, 1, native.into());
+    let input = Input { first: 0, codes: [code], substitutes: serde_json::json!({}) };
+    let (_directory, store, _) = tests::coded(input, |_| 0, &[], |_| None, 8, None, 1024);
+    for (kind, message) in [
+        (declared::Kind::Call, "duplicate variant name or index"),
+        (declared::Kind::Event, "repeats a field name"),
+    ] {
+        let rows = store
+            .read_view()
+            .declarations(kind, "Generated", "Kept", 0, &mut Charge::default())
+            .unwrap();
+        let [(0, declared::Held::Unread(reason))] = rows.as_slice() else { panic!("{rows:?}") };
+        assert!(reason.to_string().contains(message), "{reason}");
+    }
+
+    let read = |kind, name| {
+        let mut rows = store
+            .read_view()
+            .declarations(kind, "Generated", name, 0, &mut Charge::default())
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        let (0, declared::Held::Typed { declared: Some((bound, _)), .. }) = rows.pop().unwrap()
+        else {
+            panic!("the name has its own declaration")
+        };
+        bound
+    };
+    let good = read(declared::Kind::Event, "Changed");
+    let declared::Definition::Event(wire) = good.definition.as_ref() else { panic!("event") };
+    assert_eq!(wire.root.indices, [0, 1]);
+    assert_eq!(wire.root.fields, [(None, Tree::Primitive(scale_info::TypeDefPrimitive::U32))]);
+    let storage = read(declared::Kind::Storage, "Records");
+    assert!(
+        matches!(storage.definition.as_ref(), declared::Definition::Storage { prefix: key, .. }
+        if *key == prefix("Physical", "Records"))
+    );
+    let failed = store
+        .read_view()
+        .declarations(declared::Kind::OuterEvent, "", "", 0, &mut Charge::default())
+        .unwrap();
+    let [(0, declared::Held::Unread(reason))] = failed.as_slice() else { panic!("{failed:?}") };
+    assert!(reason.to_string().contains("repeats a field name"), "{reason}");
+    for bound in [&good, &storage] {
+        assert!(matches!(bound.outer(OuterEnum::Event),
+            Err(StoreError::UnreadDeclaration(cause)) if cause.as_ref() == reason.as_ref()));
+        assert!(matches!(
+            bound.outer(OuterEnum::Call),
+            Err(StoreError::InvalidValue(
+                shukuzo_core::decode::DecodeError::MissingDeclaration { .. }
+            ))
+        ));
+    }
+}
+
+fn selected_metadata(store: &Store, block: u32) -> Result<(), StoreError> {
+    let current = store.core().published.load_full();
+    declared::reader::require(store.chain(), &current, &(block..=block), &mut Charge::default())
+}
+
+#[test]
+fn missing_metadata_keeps_the_missing_source_state() {
+    let (_directory, store, _) = tests::coded(Input::kept(8), |_| 0, &[], |_| None, 12, None, 1024);
+    assert!(matches!(selected_metadata(&store, 8), Err(StoreError::MissingCode { block: 7 })));
+    selected_metadata(&store, 9).unwrap();
+}
+
+#[test]
+fn unread_metadata_keeps_the_recorded_cause() {
+    let mut native = registry::<Multi>();
+    native.types.types[0].id = 99;
+    let unread = admitted(native.clone()).unwrap_err();
+    let code = shukuzo_test_support::runtime::metadata_code(2, 1, native.into());
+    let input =
+        Input { first: 0, codes: [acting::<u32>(1), code], substitutes: serde_json::json!({}) };
+    let (_directory, store, _) =
+        tests::coded(input, |number| usize::from(number >= 4), &[], |_| None, 8, None, 1024);
+    selected_metadata(&store, 4).unwrap();
+    assert!(
+        matches!(selected_metadata(&store, 5), Err(StoreError::UnreadDeclaration(reason)) if *reason == unread)
+    );
+}
+
+#[test]
+fn absent_metadata_api_names_the_executing_block() {
+    let code = shukuzo_test_support::runtime::module(&[
+        (
+            "Core_version",
+            shukuzo_test_support::runtime::version(
+                "generated",
+                2,
+                1,
+                &[("Core", 4), ("AuraApi", 1)],
+            )
+            .encode(),
+        ),
+        ("AuraApi_slot_duration", 1000_u64.encode()),
+    ]);
+    let input =
+        Input { first: 0, codes: [acting::<u32>(1), code], substitutes: serde_json::json!({}) };
+    let (_directory, store, _) =
+        tests::coded(input, |number| usize::from(number >= 4), &[], |_| None, 8, None, 1024);
+    selected_metadata(&store, 4).unwrap();
+    assert_eq!(
+        selected_metadata(&store, 5).unwrap_err().to_string(),
+        "the runtime at block 5 has no Metadata API"
+    );
 }

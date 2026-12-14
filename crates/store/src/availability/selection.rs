@@ -4,6 +4,7 @@ use core::ops::{ControlFlow, RangeInclusive};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::Entry;
 use shukuzo_kernel::blocks;
 
@@ -14,7 +15,6 @@ use crate::import::Occurrence;
 use crate::import::history::point::Seed;
 use crate::state::kept;
 use crate::store::{Committed, Core, FileCatalogue, Published};
-use shukuzo_core::memory::{Budget, Charge};
 
 /// The first file of each entry a statement names.
 pub(crate) type Files = Vec<(Entry, u32)>;
@@ -323,7 +323,7 @@ fn index_windows(
     let keys = Occurrence::Keys.entry(entry)?;
     let mut held = Vec::new();
     for storage in [Storage::Snapshot(keys.clone()), Storage::Changes(keys)] {
-        for range in super::filed_ranges(&facts.catalogue, storage, blocks) {
+        for range in availability::filed_ranges(&facts.catalogue, storage, blocks) {
             append(&mut held, range, working)?;
         }
     }
@@ -394,7 +394,7 @@ fn windows(
         if let Some(open) = open.filter(|range| !range.is_empty()) {
             append(&mut held, open.clone(), working)?;
         }
-        for range in super::code(&core.chain, published, blocks)? {
+        for range in availability::code(&core.chain, published, blocks)? {
             append(&mut held, range, working)?;
         }
     }
@@ -453,7 +453,8 @@ fn infer_windows(
     working: &mut Charge,
 ) -> Result<Ranges, StoreError> {
     let mut transitions = Vec::new();
-    for range in super::filed_ranges(&facts.catalogue, Storage::Changes(entry.clone()), span) {
+    for range in availability::filed_ranges(&facts.catalogue, Storage::Changes(entry.clone()), span)
+    {
         append(&mut transitions, range, working)?;
     }
     connect(&mut held, &transitions);
@@ -522,7 +523,7 @@ fn untouched(facts: &Published, entry: &Entry, gap: &RangeInclusive<u32>) -> boo
     let after = gap.start().saturating_add(1)..=*gap.end();
     [Storage::Snapshot(entry.clone()), Storage::Changes(entry.clone())]
         .into_iter()
-        .all(|kind| super::filed_ranges(&facts.catalogue, kind, &after).next().is_none())
+        .all(|kind| availability::filed_ranges(&facts.catalogue, kind, &after).next().is_none())
 }
 
 /// A snapshot or proved empty state starts a history. A written or unchanged interval can

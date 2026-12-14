@@ -2,12 +2,13 @@
 
 use core::net::SocketAddr;
 use core::time::Duration;
+use std::io;
+use std::os::fd::OwnedFd;
+
 use rustix::io::Errno;
 use rustix::net::{AddressFamily, SocketType};
 use sc_network::Multiaddr;
 use sc_network::multiaddr::Protocol;
-use std::io;
-use std::os::fd::OwnedFd;
 use tokio::net::{TcpListener, TcpStream};
 
 /// The wait before accepting again after a failure of the listener itself, such as descriptor
@@ -69,6 +70,7 @@ pub fn bind(
         {
             Ok(None)
         }
+        // plainstyle-allow(io-error-constructor): public `io::Result` signature cannot change, and returning the raw OS error would drop the listener name, address and flag
         Err(error) => Err(io::Error::new(
             error.kind(),
             format!(
@@ -86,9 +88,10 @@ pub fn bind(
 /// Returns the OS error if listening fails.
 pub fn listen(socket: Socket) -> io::Result<std::net::TcpListener> {
     if let Err(error) = rustix::net::listen(&socket.0, BACKLOG) {
-        let error = io::Error::from(error);
+        let error = io::Error::from_raw_os_error(error.raw_os_error());
         return match socket.local_addr() {
             Ok(address) => {
+                // plainstyle-allow(io-error-constructor): public `io::Result` signature cannot change, and returning the raw OS error would drop the bound address
                 Err(io::Error::new(error.kind(), format!("listen at {address}: {error}")))
             }
             Err(_) => Err(error),
@@ -135,6 +138,7 @@ pub(crate) fn socket(address: &Multiaddr) -> Option<SocketAddr> {
 /// Skips failed queued connections at once. Other failures, including descriptor exhaustion,
 /// delay the next attempt by `ACCEPT_RETRY`.
 pub async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
+    // Bound: waits on incoming TCP connections until one is accepted or the caller cancels the future.
     loop {
         let waiting = match listener.accept().await {
             Ok(accepted) => return accepted,
@@ -170,7 +174,7 @@ fn queued_failure(error: &io::Error) -> bool {
     ) || queued_network_failure(error.raw_os_error().map(Errno::from_raw_os_error))
 }
 
-// reason: Linux accept reports queued-connection network and firewall failures on the listener.
+// reason: the Linux kernel reports queued-connection network and firewall failures on the listener.
 #[cfg(target_os = "linux")]
 fn queued_network_failure(errno: Option<Errno>) -> bool {
     matches!(

@@ -8,6 +8,7 @@ use shukuzo_core::merkle::{Entry, Key};
 use crate::file::{self, Kind};
 use crate::finality::Finalized;
 use crate::import::history::point::Seed;
+use crate::state::kept::MerkleSource;
 use crate::store::{Core, Published};
 use crate::{Store, StoreError};
 
@@ -22,8 +23,7 @@ pub struct Row {
     pub absent: Arc<Inventory>,
 }
 
-// A row is held for each change point of a history.
-const _: () = assert!(size_of::<Row>() == 24);
+const _: () = assert!(size_of::<Row>() == 24, "a row is held for each change point of a history");
 
 pub(crate) mod selection;
 
@@ -45,16 +45,9 @@ impl Inventory {
         Ok(Arc::new(Self { entries, charge }))
     }
 
-    fn owned(source: BTreeSet<Entry>, budget: Option<&Arc<Budget>>) -> Result<Self, StoreError> {
-        let charge = crate::import::charge(budget, Self::resident(source.iter())?)?;
-        let mut entries = Self::buffer(source.len())?;
-        entries.extend(source);
-        Ok(Self { entries, charge })
-    }
-
     /// The bytes a shared set of `entries` holds: its owner, its slots and each entry's own.
-    pub(crate) fn resident<'entry>(
-        entries: impl Iterator<Item = &'entry Entry>,
+    pub(crate) fn resident<'entry, I: Iterator<Item = &'entry Entry>>(
+        entries: I,
     ) -> Result<usize, StoreError> {
         let mut bytes = size_of::<Self>() + 2 * size_of::<usize>();
         for entry in entries {
@@ -67,15 +60,6 @@ impl Inventory {
             bytes = total;
         }
         Ok(bytes)
-    }
-
-    /// Room for exactly `count` entries, whose bytes the caller has charged: an exact reservation
-    /// records the requested capacity, whatever the allocator grants.
-    fn buffer(count: usize) -> Result<Vec<Entry>, StoreError> {
-        let mut entries = Vec::new();
-        let reserved = entries.try_reserve_exact(count);
-        let Ok(()) = reserved else { return Err(StoreError::OutOfMemory) };
-        Ok(entries)
     }
 
     /// Whether the set holds `entry`.
@@ -97,10 +81,6 @@ impl Inventory {
         own.into_iter().flatten().chain(theirs.into_iter().flatten())
     }
 
-    fn matches(&self, other: &BTreeSet<Entry>) -> bool {
-        self.as_slice().iter().eq(other.iter())
-    }
-
     /// The entries of the set, sorted.
     pub fn as_slice(&self) -> &[Entry] {
         &self.entries
@@ -109,6 +89,26 @@ impl Inventory {
     /// The entries of the set, sorted, one by one.
     pub fn iter(&self) -> core::slice::Iter<'_, Entry> {
         self.entries.iter()
+    }
+
+    fn owned(source: BTreeSet<Entry>, budget: Option<&Arc<Budget>>) -> Result<Self, StoreError> {
+        let charge = crate::import::charge(budget, Self::resident(source.iter())?)?;
+        let mut entries = Self::buffer(source.len())?;
+        entries.extend(source);
+        Ok(Self { entries, charge })
+    }
+
+    /// Room for exactly `count` entries, whose bytes the caller has charged: an exact reservation
+    /// records the requested capacity, whatever the allocator grants.
+    fn buffer(count: usize) -> Result<Vec<Entry>, StoreError> {
+        let mut entries = Vec::new();
+        let reserved = entries.try_reserve_exact(count);
+        let Ok(()) = reserved else { return Err(StoreError::OutOfMemory) };
+        Ok(entries)
+    }
+
+    fn matches(&self, other: &BTreeSet<Entry>) -> bool {
+        self.as_slice().iter().eq(other.iter())
     }
 }
 
@@ -171,6 +171,16 @@ impl Rows {
         })
     }
 
+    /// The change points, in order.
+    pub fn as_slice(&self) -> &[Row] {
+        &self.points
+    }
+
+    /// The change points, in order, one by one.
+    pub fn iter(&self) -> core::slice::Iter<'_, Row> {
+        self.points.iter()
+    }
+
     pub(crate) fn push(
         &mut self,
         at: u32,
@@ -197,16 +207,6 @@ impl Rows {
             self.charge.reserve(&mut self.points, more)?;
         }
         Ok(())
-    }
-
-    /// The change points, in order.
-    pub fn as_slice(&self) -> &[Row] {
-        &self.points
-    }
-
-    /// The change points, in order, one by one.
-    pub fn iter(&self) -> core::slice::Iter<'_, Row> {
-        self.points.iter()
     }
 }
 
@@ -277,8 +277,8 @@ pub(crate) fn insert(
     Ok(())
 }
 
-pub(crate) fn entries<'entry>(
-    entries: impl IntoIterator<Item = &'entry Entry>,
+pub(crate) fn entries<'entry, I: IntoIterator<Item = &'entry Entry>>(
+    entries: I,
     charge: &mut Charge,
 ) -> Result<BTreeSet<Entry>, StoreError> {
     let mut result = BTreeSet::new();
@@ -655,8 +655,6 @@ pub(crate) fn merkle(
     catalogue: &crate::store::FileCatalogue<'_>,
     blocks: RangeInclusive<u32>,
 ) -> Result<(), StoreError> {
-    use crate::state::kept::MerkleSource;
-
     let kind = Kind::Chain(file::Chain::Merkle);
     let (mut block, end) = blocks.into_inner();
     // Bound: each source advances past at least one block of the interval.
@@ -901,10 +899,10 @@ fn add_closed_bodies(
 }
 
 /// Whether `prior` holds exactly the entries of `row` and the `additions`.
-fn holds_exactly<'entry, I: Iterator<Item = &'entry Entry>>(
+fn holds_exactly<'entry, I: Iterator<Item = &'entry Entry>, F: Fn() -> I>(
     prior: &Inventory,
     row: &Inventory,
-    additions: &impl Fn() -> I,
+    additions: &F,
 ) -> bool {
     let size = row.as_slice().len() + additions().filter(|entry| !row.contains(entry)).count();
     size == prior.as_slice().len()
@@ -921,11 +919,11 @@ enum Bodies {
     Rows,
 }
 
-fn native_bodies(
+fn native_bodies<I: Iterator<Item = RangeInclusive<u32>>>(
     rows: &mut Rows,
     table: &redb::ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>,
     head: u32,
-    closed: impl Iterator<Item = RangeInclusive<u32>>,
+    closed: I,
     blocks: &RangeInclusive<u32>,
     requested: &BTreeSet<Entry>,
 ) -> Result<(), StoreError> {

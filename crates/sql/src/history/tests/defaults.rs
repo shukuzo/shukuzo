@@ -115,25 +115,6 @@ fn mapping(session: &Session, entry: &str) -> Arc<shukuzo_store::schema::Storage
         .unwrap()
 }
 
-fn argument(storage: &Arc<shukuzo_store::schema::Storage>, suffix: Vec<u8>) -> ScalarValue {
-    let raw = arrow::array::RecordBatch::try_new(
-        shukuzo_store::schema::raw("suffix", "value"),
-        vec![
-            Arc::new(arrow::array::BinaryArray::from_vec(vec![&suffix])),
-            Arc::new(arrow::array::UInt32Array::from(vec![4095])),
-            Arc::new(arrow::array::BooleanArray::from(vec![None])),
-            Arc::new(arrow::array::BinaryArray::from(vec![None::<&[u8]>])),
-        ],
-    )
-    .unwrap();
-    let batch = storage
-        .decode_batches(raw, shukuzo_core::memory::Charge::default())
-        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
-        .unwrap()
-        .remove(0);
-    ScalarValue::try_from_array(batch.column(0), 0).unwrap()
-}
-
 #[tokio::test]
 async fn keyed_reads_keep_whole_values_and_digests() {
     let runtime = code(vec![v14::PalletMetadata {
@@ -247,7 +228,11 @@ async fn keyed_reads_keep_whole_values_and_digests() {
             let value = batch.column(0).as_list::<i32>().value(0);
             assert_eq!(value.len(), expected);
             if expected == 2 {
-                assert_eq!(value.null_count(), 0);
+                assert_eq!(value.null_count(), 1);
+                assert_eq!(
+                    value.as_primitive::<arrow::datatypes::UInt32Type>().iter().collect::<Vec<_>>(),
+                    [Some(7), None]
+                );
             }
         }
     }
@@ -267,11 +252,10 @@ async fn keyed_reads_keep_whole_values_and_digests() {
         .unwrap_err();
     assert!(error.to_string().contains("Blake2_256 digest"), "{error}");
 
-    let storage = mapping(&session, "Recursive");
     for (suffix, present) in
         [(recursive.encode(), true), (Tree::Next(Box::new(Tree::Leaf(2))).encode(), false)]
     {
-        let key = argument(&storage, suffix);
+        let key = ScalarValue::BinaryView(Some(suffix));
         let plan = session
             .prepare(
                 "SELECT value FROM Visible.Recursive WHERE key_0 = $1",

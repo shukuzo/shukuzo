@@ -1,4 +1,5 @@
-use crate::rpc::{RpcError, RuntimeCalls, memo};
+use std::sync::Arc;
+
 use jsonrpsee::core::RegisterMethodError;
 use jsonrpsee::types::{ErrorObjectOwned, Params};
 use jsonrpsee::{Extensions, RpcModule};
@@ -6,7 +7,8 @@ use parity_scale_codec::{Decode, Encode as _, Error, Input};
 use serde::{Deserialize, Serialize};
 use sp_core::{Bytes, H256};
 use sp_runtime::{OpaqueExtrinsic, Weight};
-use std::sync::Arc;
+
+use crate::rpc::{RpcError, RuntimeCalls, memo};
 
 /// Reasons a payment query fails.
 #[derive(Debug)]

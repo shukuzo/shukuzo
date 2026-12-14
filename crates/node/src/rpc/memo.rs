@@ -1,21 +1,22 @@
-use crate::rpc::RpcError;
-use crate::rpc::answer::Response;
-use crate::rpc::concurrency::{Permits, Subscription, TARGET, owned_permit};
-use core::future::ready;
 use core::hash::BuildHasher as _;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
+
 use futures::future::Either;
 use parking_lot::Mutex;
 use schnellru::{Limiter, LruMap};
 use shukuzo_store::SeedableRandomState;
 use sp_core::H256;
-use std::collections::HashMap;
-use std::sync::{Arc, Weak};
 use substrate_prometheus_endpoint::prometheus::core::{Collector, Desc};
 use substrate_prometheus_endpoint::prometheus::proto::MetricFamily;
 use substrate_prometheus_endpoint::{Gauge, PrometheusError, Registry, U64};
 use tokio::sync::{Semaphore, watch};
 use tokio::time::Instant;
+
+use crate::rpc::RpcError;
+use crate::rpc::answer::Response;
+use crate::rpc::concurrency::{self, Permits, Subscription};
 
 mod pending;
 pub(crate) use pending::PendingKey;
@@ -79,7 +80,8 @@ fn bytes(key: &Key, answer: &bytes::Bytes) -> usize {
 
 #[clippy::has_significant_drop]
 struct Retained {
-    _key: Arc<Key>,
+    #[expect(dead_code, reason = "the charged key stays alive until the last answer is dropped")]
+    key: Arc<Key>,
     #[expect(
         clippy::disallowed_types,
         reason = "the count that the limiter's `payload` declares, shared with every retained answer"
@@ -97,22 +99,23 @@ impl Drop for Retained {
 
 struct CachedBytes {
     value: bytes::Bytes,
-    _retained: Retained,
+    #[expect(dead_code, reason = "the last shared answer releases its payload charge on drop")]
+    retained: Retained,
 }
 
-// claim(banned-trait-impl): `bytes::Bytes::from_owner` accepts an owner only through `AsRef<[u8]>`.
+// plainstyle-allow(banned-trait-impl): `bytes::Bytes::from_owner` takes the cached answer as its owner and requires `AsRef<[u8]>`.
 impl AsRef<[u8]> for CachedBytes {
     fn as_ref(&self) -> &[u8] {
         &self.value
     }
 }
 
+const SHORT_BYTES: usize = 32;
 /// Bytes as `sp_core::Bytes` serializes them: a `0x` hex string.
 pub(crate) fn serialize_hex<S: serde::Serializer>(
     bytes: &[u8],
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    const SHORT_BYTES: usize = 32;
     if bytes.len() > SHORT_BYTES {
         // reason: `collect_str` streams long results into the response buffer.
         return serializer.collect_str(&Hex(bytes));
@@ -223,6 +226,7 @@ impl Entries {
             return answer;
         }
         // reason: the payload is a statistic of the cache's size; no other memory is published through it.
+        // Bound: evict one entry per pass until the answer fits or the cache is empty.
         while owned
             > available.saturating_sub(self.answers.limiter().payload.load(Ordering::Relaxed))
         {
@@ -234,8 +238,8 @@ impl Entries {
         let payload = Arc::clone(&self.answers.limiter().payload);
         // reason: the payload is a statistic of the cache's size; no other memory is published through it.
         let _ = payload.fetch_add(owned, Ordering::Relaxed);
-        let retained = Retained { _key: Arc::clone(&key), payload, bytes: owned };
-        let answer = bytes::Bytes::from_owner(CachedBytes { value: answer, _retained: retained });
+        let retained = Retained { key: Arc::clone(&key), payload, bytes: owned };
+        let answer = bytes::Bytes::from_owner(CachedBytes { value: answer, retained });
         let _ = self.answers.insert(key, answer.clone());
         answer
     }
@@ -361,10 +365,10 @@ impl Memo {
         }
     }
 
-    pub(crate) fn pending_prefix(
+    pub(crate) fn pending_prefix<F: FnOnce() -> Result<pending::Changes, RpcError>>(
         &self,
         key: PendingKey,
-        build: impl FnOnce() -> Result<pending::Changes, RpcError>,
+        build: F,
     ) -> Result<pending::Changes, RpcError> {
         let Some(changes) = self.pending.publication(key) else { return build() };
         // Overlay clones stay private to each simulation. The lock also elects one constructor.
@@ -381,6 +385,30 @@ impl Memo {
         self.count(crate::probe::Site::Executed, 1);
     }
 
+    /// Looks up the key before building the asynchronous producer state.
+    pub(crate) fn answer<
+        Execute: FnOnce(&Key) -> Result<bytes::Bytes, Box<sp_blockchain::Error>> + Send + 'static,
+        Prepare: FnOnce() -> Execute + Send,
+    >(
+        self: &Arc<Self>,
+        key: Key,
+        response: Option<Output<'_>>,
+        prepare: Prepare,
+    ) -> impl Future<Output = Result<bytes::Bytes, Failure>> + Send {
+        let mut entries = self.entries.lock();
+        if let Some(answer) = entries.kept(&key) {
+            drop(entries);
+            return Either::Left(core::future::ready(admit(response, &answer).map(|()| answer)));
+        }
+        let key = Arc::new(key);
+        let entry = self.waiting(&mut entries, &key);
+        Either::Right(self.answer_waiting(key, entry, response, prepare))
+    }
+
+    pub(crate) fn serving(&self) -> &Arc<Semaphore> {
+        &self.pool
+    }
+
     /// Adds `amount` to the count of `site`, which the tests read once the calls that add to it
     /// have answered.
     fn count(&self, site: crate::probe::Site, amount: usize) {
@@ -392,35 +420,18 @@ impl Memo {
         }
     }
 
-    /// Looks up the key before building the asynchronous producer state.
-    pub(crate) fn answer<
-        Execute: FnOnce(&Key) -> Result<bytes::Bytes, Box<sp_blockchain::Error>> + Send + 'static,
-    >(
-        self: &Arc<Self>,
-        key: Key,
-        response: Option<Output<'_>>,
-        prepare: impl FnOnce() -> Execute + Send,
-    ) -> impl Future<Output = Result<bytes::Bytes, Failure>> + Send {
-        let mut entries = self.entries.lock();
-        if let Some(answer) = entries.kept(&key) {
-            drop(entries);
-            return Either::Left(ready(admit(response, &answer).map(|()| answer)));
-        }
-        let key = Arc::new(key);
-        let entry = self.waiting(&mut entries, &key);
-        Either::Right(self.answer_waiting(key, entry, response, prepare))
-    }
-
     async fn answer_waiting<
         Execute: FnOnce(&Key) -> Result<bytes::Bytes, Box<sp_blockchain::Error>> + Send + 'static,
+        Prepare: FnOnce() -> Execute + Send,
     >(
         self: &Arc<Self>,
         key: Arc<Key>,
         mut entry: Entry,
         response: Option<Output<'_>>,
-        prepare: impl FnOnce() -> Execute + Send,
+        prepare: Prepare,
     ) -> Result<bytes::Bytes, Failure> {
         let mut prepare = Some(prepare);
+        // Bound: one producer per pass until the call gets a result or its future is dropped.
         loop {
             let (receiver, producer) = match entry {
                 Entry::Kept(answer) => {
@@ -442,10 +453,6 @@ impl Memo {
             }
             entry = self.enter(&key);
         }
-    }
-
-    pub(crate) fn serving(&self) -> &Arc<Semaphore> {
-        &self.pool
     }
 
     fn enter(self: &Arc<Self>, key: &Arc<Key>) -> Entry {
@@ -472,17 +479,23 @@ impl Memo {
     /// Starts the call's execution when this call was elected producer.
     async fn produce<
         Execute: FnOnce(&Key) -> Result<bytes::Bytes, Box<sp_blockchain::Error>> + Send + 'static,
+        Prepare: FnOnce() -> Execute + Send,
     >(
         &self,
         producer: Option<Running>,
         response: Option<Output<'_>>,
-        prepare: &mut Option<impl FnOnce() -> Execute + Send>,
+        prepare: &mut Option<Prepare>,
     ) -> Option<Queued> {
         let mut running = producer?;
         let permits = match response {
             Some(Output::Json(response) | Output::Scale(response)) => response.acquire().await,
             Some(Output::Subscription(subscription)) => self.admit_subscription(subscription).await,
-            None => match tokio::time::timeout(TARGET, owned_permit(&self.pool)).await {
+            None => match tokio::time::timeout(
+                concurrency::TARGET,
+                concurrency::owned_permit(&self.pool),
+            )
+            .await
+            {
                 Ok(permit) => Arc::new((None, permit)),
                 Err(_) => {
                     running.finish(Outcome::Answer(Err(Failure::Busy)));
@@ -541,7 +554,7 @@ impl Memo {
     }
     async fn admit_subscription(&self, subscription: &Subscription) -> Permits {
         let since = Instant::now();
-        let permit = owned_permit(&self.pool).await;
+        let permit = concurrency::owned_permit(&self.pool).await;
         subscription.exclude_wait(since.elapsed());
         Arc::new((None, permit))
     }
@@ -569,6 +582,7 @@ async fn wait(
     response: Option<Output<'_>>,
 ) -> Result<Option<bytes::Bytes>, Failure> {
     let since = matches!(response, Some(Output::Subscription(_))).then(Instant::now);
+    // Bound: the producer publishes an answer or abandonment before its sender drops.
     loop {
         let outcome = {
             let publication = receiver.borrow_and_update();
@@ -615,26 +629,29 @@ pub(crate) enum Failure {
 
 #[cfg(test)]
 mod tests {
-    use crate::rpc::answer::tests::response;
-    use crate::rpc::memo::{CALL_MEMO_BYTES, Failure, Key, Memo, Output, serialize_hex};
     use core::sync::atomic::Ordering;
+    use std::sync::Arc;
+
     use futures::FutureExt as _;
     use jsonrpsee::core::server::{MethodResponse, ResponsePayload};
     use jsonrpsee::types::Id;
-    use jsonrpsee::types::error::OVERSIZED_RESPONSE_CODE;
     use parity_scale_codec::{DecodeAll as _, Encode as _};
     use shukuzo_test_utils::allocations;
     use sp_core::{H256, U256};
-    use std::sync::Arc;
+
+    use crate::rpc::answer::tests::response;
+    use crate::rpc::memo::{self, Failure, Key, Memo, Output, serialize_hex};
+
+    const MAX_RESPONSE_BYTES: usize = 1 << 20;
 
     impl Memo {
-        pub(crate) async fn call(
+        pub(crate) async fn call<
+            F: FnOnce(&Key) -> Result<bytes::Bytes, Box<sp_blockchain::Error>> + Send + 'static,
+        >(
             self: &Arc<Self>,
             key: Key,
             response: Option<Output<'_>>,
-            execute: impl FnOnce(&Key) -> Result<bytes::Bytes, Box<sp_blockchain::Error>>
-            + Send
-            + 'static,
+            execute: F,
         ) -> Result<bytes::Bytes, Failure> {
             self.answer(key, response, || execute).await
         }
@@ -671,7 +688,7 @@ mod tests {
     #[tokio::test]
     async fn memo_publishes_the_worker_panic_to_every_waiter() {
         let memo = Arc::new(Memo::new(
-            CALL_MEMO_BYTES,
+            memo::CALL_MEMO_BYTES,
             Arc::new(tokio::sync::Semaphore::new(1)),
             shukuzo_store::SeedableRandomState::fixed(),
         ));
@@ -703,7 +720,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_subscription_produces_its_answer_when_the_shared_call_is_refused() {
         let memo = Arc::new(Memo::new(
-            CALL_MEMO_BYTES,
+            memo::CALL_MEMO_BYTES,
             Arc::new(tokio::sync::Semaphore::new(1)),
             shukuzo_store::SeedableRandomState::fixed(),
         ));
@@ -737,7 +754,7 @@ mod tests {
         for length in [10 << 20, 20 << 20] {
             let response = response(1 << 20, &Id::Number(1));
             let memo = Arc::new(Memo::new(
-                CALL_MEMO_BYTES,
+                memo::CALL_MEMO_BYTES,
                 Arc::new(tokio::sync::Semaphore::new(1)),
                 shukuzo_store::SeedableRandomState::fixed(),
             ));
@@ -772,13 +789,12 @@ mod tests {
             let peak = peak.unwrap();
             assert!(peak <= 4096, "reading {length} bytes allocated {peak} bytes");
             assert_eq!(response.budget().remaining(), before);
-            assert!(memo.resident_bytes() <= CALL_MEMO_BYTES);
+            assert!(memo.resident_bytes() <= memo::CALL_MEMO_BYTES);
         }
     }
 
     #[tokio::test]
     async fn scale_memo_results_fit_after_decoding_on_a_miss_and_a_hit() {
-        const MAX_RESPONSE_BYTES: usize = 1 << 20;
         let id = Id::Str("a".repeat(MAX_RESPONSE_BYTES - 128).into());
         let response = response(MAX_RESPONSE_BYTES, &id);
         let memo = Arc::new(Memo::new(
@@ -834,7 +850,7 @@ mod tests {
                 .unwrap()
                 .block_on(async {
                     let memo = Arc::new(Memo::new(
-                        CALL_MEMO_BYTES,
+                        memo::CALL_MEMO_BYTES,
                         Arc::new(tokio::sync::Semaphore::new(1)),
                         shukuzo_store::SeedableRandomState::fixed(),
                     ));
@@ -858,7 +874,7 @@ mod tests {
                         assert_eq!(answer, source);
                         assert_eq!(answer.as_ptr(), source.as_ptr());
                         assert!(memo.resident_bytes() >= length);
-                        assert!(memo.resident_bytes() <= CALL_MEMO_BYTES);
+                        assert!(memo.resident_bytes() <= memo::CALL_MEMO_BYTES);
                     }
                 });
         });
@@ -915,7 +931,7 @@ mod tests {
     async fn oversized_raw_memo_hits_allocate_only_their_refusal() {
         let length = 8 << 20;
         let memo = Arc::new(Memo::new(
-            CALL_MEMO_BYTES,
+            memo::CALL_MEMO_BYTES,
             Arc::new(tokio::sync::Semaphore::new(1)),
             shukuzo_store::SeedableRandomState::fixed(),
         ));
@@ -931,12 +947,12 @@ mod tests {
             .now_or_never()
             .unwrap();
         let allocated = allocations::thread().unwrap().since(allocated).bytes;
-        let Err(failure @ Failure::Exceeded { .. }) = answer else {
+        let Err(failure @ Failure::Exceeded { maximum: _ }) = answer else {
             panic!("an answer beyond the response allowance must be refused")
         };
         assert_eq!(
             jsonrpsee::types::ErrorObjectOwned::from(crate::rpc::RpcError::Call(failure)).code(),
-            OVERSIZED_RESPONSE_CODE
+            jsonrpsee::types::error::OVERSIZED_RESPONSE_CODE
         );
         assert!(allocated <= 1024, "refusal allocated {allocated} bytes");
         assert_eq!(response.budget().remaining(), before);

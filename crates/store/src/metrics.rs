@@ -876,9 +876,28 @@ mod tests {
                 .unwrap();
         }
         reads(&registry, &entries(1, 1, 1, 2, 4, 1));
+        let metadata = store
+            .runtime(
+                &store
+                    .state()
+                    .unwrap()
+                    .storage(sp_storage::well_known_keys::CODE)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap()
+            .metadata()
+            .unwrap();
+        let identity = metadata.identity();
+        let facts = store.facts(&metadata).unwrap().unwrap();
         // reason: a schema the code declares is found by the code's identity, kept once.
         for _ in 0..2 {
-            let _ = store.declared(&code, &shukuzo_core::merkle::Entry::Extrinsics).unwrap();
+            let _ = store
+                .runtimes()
+                .storage(&identity, &shukuzo_core::merkle::Entry::Extrinsics, || {
+                    Ok(Some(std::sync::Arc::clone(&facts)))
+                })
+                .unwrap();
         }
         reads(&registry, &entries(1, 1, 2, 2, 5, 1));
         store.runtimes().forget_code(code);

@@ -89,25 +89,29 @@ impl Request {
     }
 }
 
-/// The first byte of the record a store persists. It is neither first byte of the one-window
-/// record a store of an earlier development layout holds, so that record does not read as two
-/// counts.
-const RECORD: u8 = 2;
+/// The first byte of the development-format pruning record converted from version 11.
+const SOURCE_RECORD: u8 = 2;
 
 impl Pruning {
-    /// The record a store persists: its tag, the count of states and the count of bodies.
-    pub(crate) fn encode(&self) -> Vec<u8> {
-        (RECORD, self.states, self.blocks).encode()
+    /// Reads a stored record; SCALE refuses a zero count and any trailing bytes as it decodes.
+    pub(crate) fn decode(mut stored: &[u8]) -> Result<Self, StoreError> {
+        match <(Option<NonZeroU32>, Option<NonZeroU32>)>::decode_all(&mut stored) {
+            Ok((states, blocks)) => Ok(Self { states, blocks }),
+            Err(_) => Err(StoreError::UnsupportedPruning),
+        }
     }
 
-    /// Reads a stored record; SCALE refuses a zero count as it decodes. The record of an earlier
-    /// development layout, one window with a selection of items, is refused: no read of this
-    /// release can tell an item it did not keep from an empty one.
-    pub(crate) fn decode(mut stored: &[u8]) -> Result<Self, StoreError> {
+    /// Reads the version-11 tagged pruning record during one-time conversion.
+    pub(crate) fn decode_source(mut stored: &[u8]) -> Result<Self, StoreError> {
         match <(u8, Option<NonZeroU32>, Option<NonZeroU32>)>::decode_all(&mut stored) {
-            Ok((RECORD, states, blocks)) => Ok(Self { states, blocks }),
+            Ok((SOURCE_RECORD, states, blocks)) => Ok(Self { states, blocks }),
             Ok(_) | Err(_) => Err(StoreError::UnsupportedPruning),
         }
+    }
+
+    /// The record a store persists: the count of states and the count of bodies.
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        (self.states, self.blocks).encode()
     }
 }
 

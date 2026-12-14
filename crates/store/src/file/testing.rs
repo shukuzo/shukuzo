@@ -7,12 +7,9 @@ use std::{fs, io};
 use shukuzo_core::merkle::Entry;
 use sp_core::H256;
 
-use super::{
-    Chain, File, Input, Kind, READ_BYTES, Range, Row, Storage, domain, packed, payload_kind, raw,
-    trie,
-};
 use crate::StoreError;
-use crate::file::packed::{RegionKey, RegionRole};
+use crate::file::packed::{self, RegionKey, RegionRole};
+use crate::file::{Chain, File, Input, Kind, Range, Row, Storage, domain, raw};
 
 /// Writes rows for cross-crate test construction.
 pub fn write_test(
@@ -60,10 +57,10 @@ pub(crate) fn write_test_claim(
     let writer = packed::Packed::new(output, pending, &bytes, binding.domain(), allowance)?;
     let key = RegionKey::of(kind, range);
     let selected = rows.iter().filter(|row| domain.blocks().contains(&row.block));
-    let writer = if trie(kind) {
+    let writer = if crate::file::trie(kind) {
         writer.train_keys(|sampling| {
             sampling.region(
-                payload_kind(kind),
+                crate::file::payload_kind(kind),
                 domain,
                 raw::paged::Source::Rows(&mut |sink| feed(selected.clone(), sink)),
             )
@@ -225,7 +222,7 @@ pub(crate) fn native_at(
         "a test reads a shared file with its catalogue key"
     );
     let Some((region, kind, range)) = selected else { return Err(StoreError::MissingRegion) };
-    charge.grow(READ_BYTES.max(region.read_bytes()?))?;
+    charge.grow(crate::file::READ_BYTES.max(region.read_bytes()?))?;
     let mut reader = raw::Pages::open(
         Input::Shared(Arc::new(input)),
         region.base(),

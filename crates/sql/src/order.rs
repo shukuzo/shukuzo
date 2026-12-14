@@ -1,9 +1,10 @@
 //! The sort a scan reading its rows in the order of one column, forwards or backwards, takes.
 
+use std::sync::Arc;
+
 use datafusion::physical_expr::PhysicalSortExpr;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::{ExecutionPlan, SortOrderPushdownResult};
-use std::sync::Arc;
 
 /// How a scan reads its rows.
 #[derive(Debug, Clone, Copy)]
@@ -20,11 +21,11 @@ pub(crate) struct Reading {
 /// builds and declares, and is the whole order where it has one key; with more keys the sort
 /// stays above the scan and stops once its first key has passed its last row. A scan holding a
 /// limit never changes direction: its limit chose the rows from its own end.
-pub(crate) fn pushdown(
+pub(crate) fn pushdown<F: FnOnce(&PhysicalSortExpr) -> Arc<dyn ExecutionPlan>>(
     column: &str,
     reading: Reading,
     order: &[PhysicalSortExpr],
-    scan: impl FnOnce(&PhysicalSortExpr) -> Arc<dyn ExecutionPlan>,
+    scan: F,
 ) -> SortOrderPushdownResult<Arc<dyn ExecutionPlan>> {
     let Reading { reverse, limited } = reading;
     let Some(first) = order.first() else { return SortOrderPushdownResult::Unsupported };

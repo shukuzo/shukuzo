@@ -771,12 +771,6 @@ async fn history_preserves_authenticated_absence() {
         error: None,
         index: 0,
     }]);
-    let identity =
-        shukuzo_store::runtime::Code::new(&runtime, &shukuzo_test_support::runtime::executor())
-            .unwrap()
-            .metadata()
-            .unwrap()
-            .identity();
     let first = [key("Trees"), Tree::Next(Box::new(Tree::Leaf(1))).encode()].concat();
     let second = [key("Trees"), Tree::Next(Box::new(Tree::Leaf(2))).encode()].concat();
     let before = BTreeMap::from([
@@ -854,10 +848,7 @@ async fn history_preserves_authenticated_absence() {
     let rows = tests::collected(&context, "SELECT key_0, value FROM deletions").await;
     let mut keys = tests::opaque(rows.column(0));
     keys.sort();
-    assert_eq!(
-        keys,
-        [1, 2].map(|leaf| (Tree::Next(Box::new(Tree::Leaf(leaf))).encode(), identity))
-    );
+    assert_eq!(keys, [1, 2].map(|leaf| Tree::Next(Box::new(Tree::Leaf(leaf))).encode()));
     assert_eq!(rows.column(1).null_count(), 2);
 }
 

@@ -1,7 +1,7 @@
-use crate::cli::pruning;
-use crate::rpc::{QueryStorage, StorageDiff, query_storage_module, storage_diff_module};
-use crate::service;
 use core::assert_matches;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
 use jsonrpsee::RpcModule;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use sc_rpc_api::DenyUnsafe;
@@ -15,10 +15,11 @@ use shukuzo_store::Store;
 use shukuzo_test_support::{generated, history};
 use shukuzo_test_utils::wait;
 use sp_core::Pair as _;
-use sp_storage::well_known_keys::CODE;
-use sp_storage::{StateVersion, Storage};
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use sp_storage::{StateVersion, Storage, well_known_keys};
+
+use crate::cli::pruning;
+use crate::rpc::{QueryStorage, StorageDiff};
+use crate::service;
 
 async fn events(module: &RpcModule<()>, request: &str) -> Vec<Value> {
     let (_, mut notifications) = wait::completed(
@@ -93,7 +94,7 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
     let code = generated::code();
     let merkle = [None, Some(1), Some(2)].map(|value| {
         let mut rows = vec![Row {
-            entry: Entry::of(CODE).into_owned(),
+            entry: Entry::of(well_known_keys::CODE).into_owned(),
             value: StorageBytes::hashed(sp_crypto_hashing::blake2_256(&code).to_vec()),
         }];
         if let Some(value) = value {
@@ -118,7 +119,7 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
     let first = source.authority_set().advance(&headers[..1], None).unwrap().unwrap();
     let code_row = shukuzo_store::Row {
         child: None,
-        key: CODE.to_vec(),
+        key: well_known_keys::CODE.to_vec(),
         value: StorageBytes::hashed(code.clone()),
     };
     shukuzo_store::testing::bootstrap(&source, [code_row], &first);
@@ -139,7 +140,10 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
         operation
             .reset_storage(
                 Storage {
-                    top: BTreeMap::from([(CODE.to_vec(), code.clone()), (b"k".to_vec(), vec![2])]),
+                    top: BTreeMap::from([
+                        (well_known_keys::CODE.to_vec(), code.clone()),
+                        (b"k".to_vec(), vec![2])
+                    ]),
                     children_default: HashMap::new(),
                 },
                 StateVersion::V1
@@ -159,7 +163,7 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
     for kind in [
         shukuzo_store::file::Kind::Chain(shukuzo_store::file::Chain::Merkle),
         shukuzo_store::file::Kind::Storage(shukuzo_store::file::Storage::Snapshot(Entry::Main(
-            Entry::of(CODE).into_owned(),
+            Entry::of(well_known_keys::CODE).into_owned(),
         ))),
     ] {
         let _ = shukuzo_store::close::testing::copy_test(
@@ -171,8 +175,21 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
         )
         .unwrap();
     }
-    let service::Service { task_manager, parts: service::Parts { client, .. } } =
-        service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
+    let service::Service {
+        task_manager,
+        parts:
+            service::Parts {
+                client,
+                backend: _,
+                keystore_container: _,
+                import_queue: _,
+                transaction_pool: _,
+                link: _,
+                consensus: _,
+                head_executing: _,
+                start: _,
+            },
+    } = service::new_partial(&config, Arc::clone(&store), genesis).unwrap();
     // Files below the received state do not extend state coverage.
     assert_matches!(
         client.state_at(headers[0].hash()).unwrap_err(),
@@ -186,14 +203,14 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
     assert!(!shukuzo_store::testing::archive_history_complete(&store).unwrap());
     drop(last);
     let executor = task_manager.spawn_handle();
-    let mut replaced = storage_diff_module(StorageDiff {
+    let mut replaced = crate::rpc::storage_diff_module(StorageDiff {
         client: Arc::clone(&client),
         executor: executor.clone(),
     })
     .unwrap();
     replaced
         .merge(
-            query_storage_module(QueryStorage {
+            crate::rpc::query_storage_module(QueryStorage {
                 client: Arc::clone(&client),
                 store: Arc::clone(&store),
             })
@@ -218,7 +235,13 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
     let _ = sdk.extensions_mut().insert(DenyUnsafe::No);
     // The public SDK endpoint owns the count; the backend owns exclusive continuation.
     for (prefix, expected) in [
-        (json!("0x"), vec![json!(sp_core::storage::StorageKey(CODE.to_vec())), json!("0x6b")]),
+        (
+            json!("0x"),
+            vec![
+                json!(sp_core::storage::StorageKey(well_known_keys::CODE.to_vec())),
+                json!("0x6b"),
+            ],
+        ),
         (json!("0x6b"), vec![json!("0x6b")]),
     ] {
         let mut start = json!("0x");

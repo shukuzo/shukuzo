@@ -1,9 +1,10 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use jsonrpsee::core::async_trait;
 use sc_network::config::MultiaddrWithPeerId;
 use sc_network::{Multiaddr, NetworkPeers, ObservedRole, PeerId, ProtocolName, ReputationChange};
-use std::collections::HashSet;
-use std::sync::Arc;
 
 pub(crate) struct Peers {
     network: Arc<dyn NetworkPeers + Send + Sync>,

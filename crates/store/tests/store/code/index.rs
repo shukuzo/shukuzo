@@ -599,18 +599,24 @@ fn derived_changes_survive_reopen() {
             {
                 let mut files = write.open_table(crate::code::FILES).unwrap();
                 let keys = Kind::Storage(Storage::Changes(indexed(Occurrence::Keys)));
+                let keys_snapshot = Kind::Storage(Storage::Snapshot(indexed(Occurrence::Keys)));
+                let signers = Kind::Storage(Storage::Changes(indexed(Occurrence::Signers)));
                 let derived: Vec<_> = files
                     .iter()
                     .unwrap()
                     .map(|row| row.unwrap().0.value())
-                    .filter(|(entry, _)| entry == &kind || entry == &keys)
+                    .filter(|(entry, _)| {
+                        entry == &kind
+                            || entry == &keys
+                            || entry == &keys_snapshot
+                            || entry == &signers
+                    })
                     .collect();
                 for (source, from) in derived.iter().chain(omitted) {
                     assert!(files.remove((source.clone(), *from)).unwrap().is_some(), "{source:?}");
                 }
             }
-            let _ = write.open_table(crate::METADATA).unwrap().insert(0, 7).unwrap();
-            shukuzo_store::testing::of_earlier_inputs(&write, &[]);
+            let _ = write.open_table(crate::METADATA).unwrap().insert(27, 0).unwrap();
             write.commit().unwrap();
             drop(db);
             let store = crate::code::open(&copied, &document, None);
@@ -1887,19 +1893,23 @@ fn index_publication_counts_its_directory_synchronization() {
     {
         let mut files = write.open_table(crate::code::FILES).unwrap();
         let kind = Kind::Storage(Storage::Changes(indexed(Occurrence::Keys)));
+        let snapshot = Kind::Storage(Storage::Snapshot(indexed(Occurrence::Keys)));
+        let events = Kind::Storage(Storage::Changes(indexed(Occurrence::Events)));
+        let signers = Kind::Storage(Storage::Changes(indexed(Occurrence::Signers)));
         let derived: Vec<_> = files
             .iter()
             .unwrap()
             .map(|row| row.unwrap().0.value())
-            .filter(|(entry, _)| entry == &kind)
+            .filter(|(entry, _)| {
+                entry == &kind || entry == &snapshot || entry == &events || entry == &signers
+            })
             .collect();
         assert_ne!(derived, []);
         for key in derived {
             assert!(files.remove(key).unwrap().is_some());
         }
     }
-    let _ = write.open_table(crate::METADATA).unwrap().insert(0, 7).unwrap();
-    shukuzo_store::testing::of_earlier_inputs(&write, &[]);
+    let _ = write.open_table(crate::METADATA).unwrap().insert(27, 0).unwrap();
     write.commit().unwrap();
     drop(db);
     let registry = substrate_prometheus_endpoint::Registry::new();

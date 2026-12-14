@@ -22,7 +22,6 @@ use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::TrieBackendBuilder;
 use sp_trie::{LayoutV0, MemoryDB};
 
-use crate::request::rep::{BAD_RESPONSE, REFUSED};
 use crate::request::{Answered, Outgoing, Request};
 use crate::warp::WarpError;
 
@@ -435,12 +434,6 @@ impl Reception {
         self.progress.subscribe()
     }
 
-    /// Commits the received nodes once every interval is covered.
-    pub fn complete(self) -> Result<Completed, shukuzo_store::StoreError> {
-        // reason: `run` returns completion only after every request holding a clone answered.
-        Arc::into_inner(self.pool).expect("one reception owns its pool").complete()
-    }
-
     /// Requests every interval until the state is covered or no request can be sent with none in
     /// flight; the reception keeps its nodes and cursors for the next run. `wake` changing
     /// assigns newly eligible peers. A closed wake stops reception and dropping it cancels
@@ -457,6 +450,8 @@ impl Reception {
             if self.intervals.is_empty() {
                 return Ok(Ran::Complete);
             }
+            // Bound: each pass queues a request or marks that peer exhausted for the interval,
+            // stopping at parallel capacity or when no assignment remains.
             while answers.len() < peers.parallel {
                 let assigned = self.assign(&peers.connected.lock());
                 let Some((interval, peer)) = assigned else { break };
@@ -505,6 +500,12 @@ impl Reception {
             // reason: the stream is polled only while it holds a request.
             self.answered(answer.expect("a request in flight"), peers).await?;
         }
+    }
+
+    /// Commits the received nodes once every interval is covered.
+    pub fn complete(self) -> Result<Completed, shukuzo_store::StoreError> {
+        // reason: `run` returns completion only after every request holding a clone answered.
+        Arc::into_inner(self.pool).expect("one reception owns its pool").complete()
     }
 
     /// An idle interval and its fastest free peer, else a free peer and the upper part of the
@@ -626,7 +627,7 @@ impl Reception {
         self.holds.remove(&peer);
         match reply? {
             Reply::Silent(RequestFailure::Refused) => {
-                peers.network.report_peer(peer, REFUSED);
+                peers.network.report_peer(peer, crate::request::rep::REFUSED);
                 // Preserve SDK state reception's known-server retry policy. The independent
                 // durable count still refuses a third identical cursor.
                 if !peers.served.contains(&peer) {
@@ -640,7 +641,7 @@ impl Reception {
                 let _ = self.excluded.insert(peer);
             }
             Reply::Fault(ResponseFault::Message(_)) => {
-                peers.network.report_peer(peer, BAD_RESPONSE);
+                peers.network.report_peer(peer, crate::request::rep::BAD_RESPONSE);
                 let _ = self.excluded.insert(peer);
             }
             Reply::Fault(refusal) => {

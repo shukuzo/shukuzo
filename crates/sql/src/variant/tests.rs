@@ -1,5 +1,4 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray as _, BinaryArray, FixedSizeBinaryArray, StructArray};
@@ -24,6 +23,8 @@ use shukuzo_core::decode::DecodeError;
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::error::ErrorKind;
 use shukuzo_core::extrinsic::table::Table;
+use shukuzo_core::schema::alignment::Declaration;
+use shukuzo_core::schema::declaration::Compiler;
 use shukuzo_core::schema::{OuterEnum, Schema};
 
 use crate::variant::Variant;
@@ -65,29 +66,48 @@ fn v14() -> Vec<Runtime> {
         .collect()
 }
 
-/// `variant` reading every declaration in `runtimes`.
-fn variant(runtimes: &[&Runtime]) -> Variant {
-    let schemas: HashMap<_, _> = runtimes
-        .iter()
-        .map(|runtime| (runtime.schema.identity(), runtime.schema.clone()))
-        .collect();
+fn resolved_arm(
+    schema: &Schema,
+    spec: u32,
+    which: OuterEnum,
+    pallet: &str,
+    name: &str,
+) -> Option<super::Arm> {
+    let (indices, wrapped) = schema.outer_variant(which, pallet, name)?;
+    let TypeDef::Variant(inner) = &schema.registry().resolve(wrapped)?.type_def else {
+        return None;
+    };
+    let declared = inner.variants.iter().find(|variant| variant.name == name)?;
+    let mut builder = Compiler::new(schema);
+    let mut fields = Vec::with_capacity(declared.fields.len());
+    for field in &declared.fields {
+        fields.push((field.name.clone(), builder.tree(field.ty.id).unwrap()));
+    }
+    let wire = builder.finish(fields).unwrap();
+    let mut outer = [None, None];
+    for (slot, id) in schema.outer().into_iter().enumerate() {
+        if let Some(id) = id {
+            outer[slot] = Some(Arc::new(schema.outer_tree(id).unwrap()));
+        }
+    }
+    Some(super::Arm { spec, indices, fields: wire.root, definitions: wire.definitions, outer })
+}
+
+/// `variant` reading the named `which` declaration across `runtimes`.
+fn variant_for(runtimes: &[&Runtime], which: OuterEnum, pallet: &str, name: &str) -> Variant {
     let mut variant = Variant::new(
-        Arc::new(move |identity| {
-            schemas
-                .get(&identity)
-                .cloned()
-                .ok_or_else(|| DataFusionError::Plan("unrecorded metadata".into()))
-        }),
         Arc::new(UnboundedMemoryPool::default()),
         shukuzo_store::SeedableRandomState::fixed(),
     );
     let runs = runtimes
         .iter()
         .enumerate()
-        .map(|(position, runtime)| super::Run {
-            start: u32::try_from(position).unwrap(),
-            spec: u32::try_from(position).unwrap(),
-            schema: runtime.schema.clone(),
+        .map(|(position, runtime)| {
+            let block = u32::try_from(position).unwrap();
+            super::Run {
+                blocks: block..=block,
+                arm: resolved_arm(&runtime.schema, block, which, pallet, name),
+            }
         })
         .collect();
     scope(&mut variant, runs);
@@ -95,12 +115,8 @@ fn variant(runtimes: &[&Runtime]) -> Variant {
 }
 
 fn scope(variant: &mut Variant, runs: Vec<super::Run>) {
-    let calls = runs
-        .iter()
-        .map(|run| super::Run { start: run.start, spec: run.spec, schema: run.schema.clone() })
-        .collect();
     variant.scope(
-        vec![super::Input { runs: [Ok(calls), Ok(runs)], path: None }],
+        vec![super::Input { runs: Ok(runs), path: None }],
         crate::tables::FieldOwners::default(),
     );
 }
@@ -112,16 +128,34 @@ fn invoke(
     pallet: &str,
     name: &str,
 ) -> Result<ArrayRef> {
+    invoke_at(variant, field, values, ColumnarValue::Scalar(ScalarValue::UInt32(Some(0))), pallet, name)
+}
+
+fn invoke_at(
+    variant: &Variant,
+    field: &FieldRef,
+    values: ArrayRef,
+    block: ColumnarValue,
+    pallet: &str,
+    name: &str,
+) -> Result<ArrayRef> {
     let pallet = ScalarValue::Utf8(Some(pallet.into()));
     let name = ScalarValue::Utf8(Some(name.into()));
+    let position = ScalarValue::Int64(Some(0));
+    let block_scalar = match &block {
+        ColumnarValue::Scalar(value) => Some(value),
+        ColumnarValue::Array(_) => None,
+    };
     let arg_fields = vec![
         Arc::clone(field),
         Arc::new(Field::new("pallet", DataType::Utf8, false)),
         Arc::new(Field::new("name", DataType::Utf8, false)),
+        Arc::new(Field::new("input", DataType::Int64, false)),
+        Arc::new(Field::new("block", DataType::UInt32, true)),
     ];
     let return_field = variant.return_field_from_args(ReturnFieldArgs {
         arg_fields: &arg_fields,
-        scalar_arguments: &[None, Some(&pallet), Some(&name)],
+        scalar_arguments: &[None, Some(&pallet), Some(&name), Some(&position), block_scalar],
     })?;
     let number_rows = values.len();
     match variant.invoke_with_args(ScalarFunctionArgs {
@@ -129,6 +163,8 @@ fn invoke(
             ColumnarValue::Array(values),
             ColumnarValue::Scalar(pallet),
             ColumnarValue::Scalar(name),
+            ColumnarValue::Scalar(position),
+            block,
         ],
         arg_fields,
         number_rows,
@@ -152,33 +188,26 @@ fn bytes(values: &StructArray, row: usize) -> Vec<u8> {
 
 /// The bytes the encoding of `column`'s row `row` as portable type `id` of `schema` writes.
 fn encoded(schema: &Schema, id: u32, column: &dyn Array, row: usize) -> Vec<u8> {
-    // A root option is its payload made nullable; a member option keeps its tag.
-    let ty = schema.registry().resolve(id).unwrap();
-    if ty.path.segments == ["Option"] {
-        let TypeDef::Variant(option) = &ty.type_def else { panic!("prelude option") };
-        let value = column.as_struct();
-        let tag = value.column_by_name("tag").unwrap();
-        if tag.as_string::<i32>().value(row) == "None" {
-            return vec![0];
+    let mut builder = Compiler::new(schema);
+    let root = builder.tree(id).unwrap();
+    let wire = builder.finish(root).unwrap();
+    let mut outer = [None, None];
+    for (slot, outer_id) in schema.outer().into_iter().enumerate() {
+        if let Some(outer_id) = outer_id {
+            outer[slot] = Some(Arc::new(schema.outer_tree(outer_id).unwrap()));
         }
-        let some = option.variants.iter().find(|variant| variant.name == "Some").unwrap();
-        let payload =
-            value.column_by_name("variants").unwrap().as_struct().column_by_name("Some").unwrap();
-        return [
-            vec![1],
-            encoded(schema, some.fields[0].ty.id, payload.as_struct().column(0).as_ref(), row),
-        ]
-        .concat();
     }
-    let schema = schema.select(&[("value", id)]).unwrap();
-    let bytes = shukuzo_core::encode::rows(&schema, 0, column).unwrap_or_else(|error| {
-        panic!(
-            "{error}: expected {:?}, got {:?}",
-            schema.columns()[0].1.data_type(),
-            column.data_type()
-        )
-    });
-    bytes.row(row).unwrap()
+    let binding = shukuzo_core::decode::program::Binding {
+        tree: &wire.root,
+        definitions: &wire.definitions,
+        outer: outer.each_ref().map(Option::as_ref),
+    };
+    let mut charge = shukuzo_core::memory::Charge::default();
+    let declaration = Declaration::bound("value", binding, &mut charge).unwrap();
+    declaration
+        .native_literal(column, row, &mut charge)
+        .unwrap()
+        .unwrap_or_else(|| panic!("failed to encode {:?} for type {id}", column.data_type()))
 }
 
 /// Holds the opaque value at `row` of `values` to the registry of `schema`: its pallet and name
@@ -186,26 +215,26 @@ fn encoded(schema: &Schema, id: u32, column: &dyn Array, row: usize) -> Vec<u8> 
 /// bytes the registry delimits for that field. Nested opaque values are held alike. Returns the
 /// values checked.
 fn conform(
-    schema: &Schema,
-    variant: &Variant,
+    runtime: &Runtime,
+    which: OuterEnum,
     field: &FieldRef,
     values: &StructArray,
     row: usize,
     at: &str,
 ) -> usize {
+    let schema = &runtime.schema;
     let DataType::Struct(members) = field.data_type() else { panic!("{at}: opaque value") };
-    let id: u32 = members[2].metadata()["scale_type"].parse().unwrap();
-    let event = schema.outer()[1] == Some(id);
-    assert!(event || schema.outer()[0] == Some(id), "{at}: outer enum");
+    assert!(!members[2].metadata().contains_key("scale_type"));
+    assert!(!members[2].metadata().contains_key("scale_outer"));
     let (pallet, name, value) = (text(values, 0, row), text(values, 1, row), bytes(values, row));
-    let which = if event { OuterEnum::Event } else { OuterEnum::Call };
     let (index, wrapped) = schema.outer_variant(which, &pallet, &name).unwrap();
     assert_eq!(index, value[..2], "{at}: {pallet}.{name} index bytes");
     let TypeDef::Variant(inner) = &schema.registry().resolve(wrapped).unwrap().type_def else {
         panic!("{at}: pallet enum")
     };
     let declared = inner.variants.iter().find(|variant| variant.name == name).unwrap();
-    let payload = invoke(variant, field, Arc::new(values.slice(row, 1)), &pallet, &name).unwrap();
+    let variant = variant_for(&[runtime], which, &pallet, &name);
+    let payload = invoke(&variant, field, Arc::new(values.slice(row, 1)), &pallet, &name).unwrap();
     assert!(!payload.is_null(0), "{at}: {pallet}.{name}");
     let mut cursor = &value[2..];
     let mut checked = 1;
@@ -224,44 +253,36 @@ fn conform(
             delimited,
             "{at}: {pallet}.{name}.{label}"
         );
-        checked += nested(schema, variant, &payload.as_struct().fields()[position], column, at);
+        checked += nested(runtime, &payload.as_struct().fields()[position], column, at);
     }
     assert!(cursor.is_empty(), "{at}: {pallet}.{name} has bytes after its fields");
     checked
 }
 
 /// Holds every present opaque value inside `array` to the registry, as [`conform`] does.
-fn nested(
-    schema: &Schema,
-    variant: &Variant,
-    field: &FieldRef,
-    array: &ArrayRef,
-    at: &str,
-) -> usize {
+fn nested(runtime: &Runtime, field: &FieldRef, array: &ArrayRef, at: &str) -> usize {
     #[expect(clippy::wildcard_enum_match_arm, reason = "only containers hold nested values")]
     match field.data_type() {
         DataType::Struct(members)
-            if members.iter().map(|member| member.name().as_str()).eq([
-                "pallet",
-                "name",
-                "encoded",
-                "metadata_identity",
-            ]) =>
+            if members
+                .iter()
+                .map(|member| member.name().as_str())
+                .eq(["pallet", "name", "encoded"]) =>
         {
             let values = array.as_struct();
             (0..values.len())
                 .filter(|&row| values.is_valid(row) && values.column(1).is_valid(row))
-                .map(|row| conform(schema, variant, field, values, row, at))
+                .map(|row| conform(runtime, OuterEnum::Call, field, values, row, at))
                 .sum()
         }
         DataType::Struct(members) => members
             .iter()
             .zip(array.as_struct().columns())
-            .map(|(member, column)| nested(schema, variant, member, column, at))
+            .map(|(member, column)| nested(runtime, member, column, at))
             .sum(),
-        DataType::List(item) => nested(schema, variant, item, array.as_list::<i32>().values(), at),
+        DataType::List(item) => nested(runtime, item, array.as_list::<i32>().values(), at),
         DataType::FixedSizeList(item, _) => {
-            nested(schema, variant, item, array.as_fixed_size_list().values(), at)
+            nested(runtime, item, array.as_fixed_size_list().values(), at)
         }
         _ => 0,
     }
@@ -282,7 +303,6 @@ fn call_column(runtime: &Runtime) -> (FieldRef, ArrayRef) {
 fn conformance_finney_calls_and_events_match_their_registry() {
     let calls = |runtime: &Runtime| {
         let (field, values) = call_column(runtime);
-        let variant = variant(&[runtime]);
         let mut checked = 0;
         for (index, extrinsic) in runtime.extrinsics.iter().enumerate() {
             let at = format!("spec {} extrinsic {index}", runtime.spec);
@@ -302,6 +322,12 @@ fn conformance_finney_calls_and_events_match_their_registry() {
             assert_eq!(text(call, 0, 0), decoded.pallet_name(), "{at}");
             assert_eq!(text(call, 1, 0), decoded.call_name(), "{at}");
             assert_eq!(bytes(call, 0), extrinsic[decoded.call_data_range()], "{at}");
+            let variant = variant_for(
+                &[runtime],
+                OuterEnum::Call,
+                decoded.pallet_name(),
+                decoded.call_name(),
+            );
             let payload =
                 invoke(&variant, &field, value, decoded.pallet_name(), decoded.call_name())
                     .unwrap();
@@ -325,7 +351,7 @@ fn conformance_finney_calls_and_events_match_their_registry() {
                     decoded.call_name(),
                     argument.name()
                 );
-                checked += nested(&runtime.schema, &variant, member, column, &at);
+                checked += nested(runtime, member, column, &at);
             }
             checked += 1;
         }
@@ -363,7 +389,6 @@ fn conformance_finney_calls_and_events_match_their_registry() {
         panic!("event vector declaration")
     };
     let records = runtime.schema.select(&[("record", sequence.type_param.id)]).unwrap();
-    let variant = variant(&[&runtime]);
     let program = Program::try_new(&records, 0).unwrap();
     let mut events = 0;
     for number in [8_870_129, 8_870_204, 8_874_603] {
@@ -393,8 +418,8 @@ fn conformance_finney_calls_and_events_match_their_registry() {
         let values = column.value().as_struct().column(position).as_struct();
         for row in 0..values.len() {
             events += conform(
-                &runtime.schema,
-                &variant,
+                &runtime,
+                OuterEnum::Event,
                 field,
                 values,
                 row,
@@ -417,7 +442,7 @@ fn variant_is_null_for_null_values_other_variants_and_undeclared_pairs() {
     // Row 0 is the pair; every other row is another variant or null.
     let validity: Vec<bool> = (0..calls.len()).map(|row| row % 2 == 0).collect();
     let values = StructArray::new(fields.clone(), columns.clone(), Some(validity.clone().into()));
-    let variant = variant(&[oldest, newest]);
+    let variant = variant_for(&[oldest, newest], OuterEnum::Call, &pallet, &name);
     let payload = invoke(&variant, &field, Arc::new(values), &pallet, &name).unwrap();
     for (row, &valid) in validity.iter().enumerate() {
         let expected =
@@ -456,6 +481,7 @@ fn variant_is_null_for_null_values_other_variants_and_undeclared_pairs() {
             .unwrap(),
     );
     let values = StructArray::new(fields, columns, None);
+    let variant = variant_for(&[oldest, newest], OuterEnum::Call, &pallet, &name);
     let decodes = variant.decodes.load(Ordering::Relaxed);
     let payload = invoke(&variant, &field, Arc::new(values), &pallet, &name).unwrap();
     assert_eq!(payload.null_count(), calls.len());
@@ -471,9 +497,11 @@ fn variant_decodes_a_batch_of_many_metadata_row_by_row() {
     let (pallet, name) = (text(calls, 0, 0), text(calls, 1, 0));
     // Every recorded call of that pair, each followed by a null value, in one batch; each row
     // must equal what its own metadata, as the head, gives it.
-    let (mut parts, mut expected, mut identities) = (Vec::new(), Vec::new(), Vec::new());
-    for (runtime, (field, values)) in runtimes.iter().zip(&columns) {
-        let own = variant(&[runtime]);
+    let (mut parts, mut expected, mut identities, mut blocks) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (position, (runtime, (field, values))) in runtimes.iter().zip(&columns).enumerate() {
+        let block = u32::try_from(position).unwrap();
+        let own = variant_for(&[runtime], OuterEnum::Call, &pallet, &name);
         for row in 0..values.len() {
             let value = values.slice(row, 1);
             let call = value.as_struct();
@@ -483,8 +511,10 @@ fn variant_decodes_a_batch_of_many_metadata_row_by_row() {
             let payload = invoke(&own, field, Arc::clone(&value), &pallet, &name).unwrap();
             expected.push(Some(arrow::util::display::array_value_to_string(&payload, 0).unwrap()));
             parts.push(cast(&value, head.data_type()).unwrap());
+            blocks.push(Some(block));
             expected.push(None);
             parts.push(arrow::array::new_null_array(head.data_type(), 1));
+            blocks.push(None);
             if !identities.contains(&runtime.schema.identity()) {
                 identities.push(runtime.schema.identity());
             }
@@ -494,8 +524,10 @@ fn variant_decodes_a_batch_of_many_metadata_row_by_row() {
     let batch =
         arrow::compute::concat(&parts.iter().map(AsRef::as_ref).collect::<Vec<_>>()).unwrap();
     let all: Vec<_> = runtimes.iter().collect();
-    let variant = variant(&all);
-    let payload = invoke(&variant, head, batch, &pallet, &name).unwrap();
+    let variant = variant_for(&all, OuterEnum::Call, &pallet, &name);
+    let blocks: ArrayRef = Arc::new(arrow::array::UInt32Array::from(blocks));
+    let payload =
+        invoke_at(&variant, head, batch, ColumnarValue::Array(blocks), &pallet, &name).unwrap();
     for (row, expected) in expected.iter().enumerate() {
         match expected {
             Some(expected) => {
@@ -508,7 +540,7 @@ fn variant_decodes_a_batch_of_many_metadata_row_by_row() {
             None => assert!(payload.is_null(row), "row {row}"),
         }
     }
-    assert_eq!(variant.decodes.load(Ordering::Relaxed), identities.len());
+    assert_eq!(variant.decodes.load(Ordering::Relaxed), 1);
 }
 
 /// A unit and a boolean cannot align even though they share an Arrow datatype.
@@ -574,18 +606,32 @@ fn variant_refuses_a_changed_payload_member_type() {
         None,
     ));
     let mut variant = Variant::new(
-        Arc::new(|_| panic!("the declaration is refused before reading a row")),
         Arc::new(UnboundedMemoryPool::default()),
         shukuzo_store::SeedableRandomState::fixed(),
     );
     scope(
         &mut variant,
         vec![
-            super::Run { start: 1, spec: 1, schema: before },
-            super::Run { start: 2, spec: 2, schema: head },
+            super::Run {
+                blocks: 1..=1,
+                arm: resolved_arm(&before, 1, OuterEnum::Event, "Pallet", "Changed"),
+            },
+            super::Run {
+                blocks: 2..=2,
+                arm: resolved_arm(&head, 2, OuterEnum::Event, "Pallet", "Changed"),
+            },
         ],
     );
-    let report = invoke(&variant, &field, values, "Pallet", "Changed").unwrap_err().to_string();
+    let report = invoke_at(
+        &variant,
+        &field,
+        values,
+        ColumnarValue::Array(Arc::new(arrow::array::UInt32Array::from(vec![1, 2]))),
+        "Pallet",
+        "Changed",
+    )
+    .unwrap_err()
+    .to_string();
     for expected in ["Pallet.Changed.flag", "block 2", "spec 1", "spec 2"] {
         assert!(report.contains(expected), "{report}");
     }
@@ -651,20 +697,26 @@ fn variant_decoder_refuses_and_refunds_a_finite_pool_then_retries() {
     let query_pool: Arc<dyn MemoryPool> = pool.clone();
     let competing = MemoryConsumer::new("other query").register(&query_pool);
     let head = schema.clone();
-    let mut variant = Variant::new(
-        Arc::new(move |identity| {
-            assert_eq!(identity, schema.identity());
-            Ok(schema.clone())
-        }),
-        query_pool,
-        shukuzo_store::SeedableRandomState::fixed(),
+    let mut variant = Variant::new(query_pool, shukuzo_store::SeedableRandomState::fixed());
+    scope(
+        &mut variant,
+        vec![super::Run {
+            blocks: 1..=1,
+            arm: resolved_arm(&head, 1, OuterEnum::Call, "Ledger", "Store"),
+        }],
     );
-    scope(&mut variant, vec![super::Run { start: 1, spec: 1, schema: head }]);
-    let named = super::Named { event: false, pallet: "Ledger", name: "Store" };
-    let planned = variant.aligned(0, &named).unwrap();
+    let planned = variant.compiled(0, "Ledger", "Store").unwrap();
     let fields = pool.reserved();
     competing.try_grow((64 << 10) - fields - size_of::<&[u8]>()).unwrap();
-    let error = invoke(&variant, &field, Arc::clone(&values), "Ledger", "Store").unwrap_err();
+    let error = invoke_at(
+        &variant,
+        &field,
+        Arc::clone(&values),
+        ColumnarValue::Scalar(ScalarValue::UInt32(Some(1))),
+        "Ledger",
+        "Store",
+    )
+    .unwrap_err();
     let DataFusionError::Context(operation, error) = error else {
         panic!("variant decoder error lacks its operation");
     };
@@ -681,7 +733,15 @@ fn variant_decoder_refuses_and_refunds_a_finite_pool_then_retries() {
     drop(competing);
     assert_eq!(pool.reserved(), fields);
     let calls = pool.calls.load(Ordering::Relaxed);
-    let output = invoke(&variant, &field, values, "Ledger", "Store").unwrap();
+    let output = invoke_at(
+        &variant,
+        &field,
+        values,
+        ColumnarValue::Scalar(ScalarValue::UInt32(Some(1))),
+        "Ledger",
+        "Store",
+    )
+    .unwrap();
     assert_eq!(output.len(), 1);
     assert!(output.is_valid(0));
     assert_eq!(
@@ -742,7 +802,6 @@ fn ledger_call() -> (Schema, Vec<u8>) {
 #[test]
 fn variant_refuses_trailing_bytes_truncated_fields_and_failed_metadata_lookup() {
     let (schema, encoded) = ledger_call();
-    let identity = schema.identity();
     let field = Arc::clone(&schema.columns()[0].1);
     let program = Program::try_new(&schema, 0).unwrap();
     let (decoder, rest) = program
@@ -755,41 +814,46 @@ fn variant_refuses_trailing_bytes_truncated_fields_and_failed_metadata_lookup() 
         Arc::clone(decoder.finish(&mut shukuzo_core::memory::Charge::default()).unwrap().value());
     let pool = Arc::new(GreedyMemoryPool::new(64 << 10));
     let declared = schema.clone();
-    let mut variant = Variant::new(
-        Arc::new(move |identity| {
-            if identity == schema.identity() {
-                Ok(schema.clone())
-            } else {
-                Err(DataFusionError::Execution("metadata lookup failed".into()))
-            }
-        }),
-        pool.clone(),
-        shukuzo_store::SeedableRandomState::fixed(),
+    let mut variant = Variant::new(pool.clone(), shukuzo_store::SeedableRandomState::fixed());
+    scope(
+        &mut variant,
+        vec![super::Run {
+            blocks: 1..=1,
+            arm: resolved_arm(&declared, 1, OuterEnum::Call, "Ledger", "Store"),
+        }],
     );
-    scope(&mut variant, vec![super::Run { start: 1, spec: 1, schema: declared }]);
-    let named = super::Named { event: false, pallet: "Ledger", name: "Store" };
-    let _planned = variant.aligned(0, &named).unwrap();
+    let _planned = variant.compiled(0, "Ledger", "Store").unwrap();
     let retained = pool.reserved();
-    for (bytes, identity, message) in [
+    for (bytes, block, message) in [
         (
             [encoded.as_slice(), &[0xAA]].concat(),
-            identity,
-            Some(format!(
-                "variant: a Ledger.Store value under metadata 0x{} has 1 bytes after its fields",
-                hex::encode(identity)
+            1_u32,
+            Some(String::from(
+                "variant: a Ledger.Store value under spec 1 at block 1 has 1 bytes after its fields",
             )),
         ),
-        (encoded[..encoded.len() - 1].to_vec(), identity, None),
-        (encoded.clone(), [8; 32], Some("metadata lookup failed".into())),
+        (encoded[..encoded.len() - 1].to_vec(), 1_u32, None),
+        (
+            encoded.clone(),
+            9_u32,
+            Some(String::from("variant: block 9 is not declared for these blocks")),
+        ),
     ] {
         let value = valid.as_struct();
         let mut columns = value.columns().to_vec();
         columns[2] =
             cast(&BinaryArray::from(vec![bytes.as_slice()]), value.fields()[2].data_type())
                 .unwrap();
-        columns[3] = Arc::new(FixedSizeBinaryArray::try_from_iter([identity].into_iter()).unwrap());
         let damaged = Arc::new(StructArray::new(value.fields().clone(), columns, None));
-        let error = invoke(&variant, &field, damaged, "Ledger", "Store").unwrap_err();
+        let error = invoke_at(
+            &variant,
+            &field,
+            damaged,
+            ColumnarValue::Scalar(ScalarValue::UInt32(Some(block))),
+            "Ledger",
+            "Store",
+        )
+        .unwrap_err();
         match message {
             Some(expected) => {
                 let DataFusionError::Execution(actual) = error else {
@@ -803,14 +867,26 @@ fn variant_refuses_trailing_bytes_truncated_fields_and_failed_metadata_lookup() 
                 };
                 let error = error.downcast_ref::<DecodeError>().unwrap();
                 assert_eq!(error.kind(), ErrorKind::Source);
+                let inner = match error {
+                    DecodeError::Column { source, .. } => source.as_ref(),
+                    other => other,
+                };
                 assert!(
-                    matches!(error, DecodeError::Decode(cause) if cause.to_string() == "Not enough data to fill buffer"),
+                    matches!(inner, DecodeError::Decode(cause) if cause.to_string() == "Not enough data to fill buffer"),
                     "{error:?}"
                 );
             }
         }
         assert_eq!(pool.reserved(), retained);
-        let output = invoke(&variant, &field, Arc::clone(&valid), "Ledger", "Store").unwrap();
+        let output = invoke_at(
+            &variant,
+            &field,
+            Arc::clone(&valid),
+            ColumnarValue::Scalar(ScalarValue::UInt32(Some(1))),
+            "Ledger",
+            "Store",
+        )
+        .unwrap();
         assert_eq!(output.len(), 1);
         assert!(output.is_valid(0));
         drop(output);

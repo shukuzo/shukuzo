@@ -1,9 +1,5 @@
-use crate::rpc::eth::block::VERSION_FAILED;
-use crate::rpc::eth::read::{HashParams, call, capture};
-use crate::rpc::eth::wire::Bytes;
-use crate::rpc::eth::{EthError, transaction};
-use crate::rpc::{Captured, RpcError, RuntimeCalls, parameters};
-use crate::service::TransactionPool;
+use std::sync::Arc;
+
 use ethereum::{EnvelopedDecodable, EnvelopedEncodable, LegacyTransaction, TransactionV3};
 use jsonrpsee::core::RegisterMethodError;
 use jsonrpsee::types::ErrorObjectOwned;
@@ -15,10 +11,14 @@ use serde::Deserialize;
 use serde_json::Value;
 use sp_blockchain::HeaderBackend as _;
 use sp_core::H256;
-use sp_core::hashing::{blake2_64, keccak_256};
 use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::transaction_validity::{InvalidTransaction, TransactionSource};
-use std::sync::Arc;
+
+use crate::rpc::eth::read::{self, HashParams};
+use crate::rpc::eth::wire::Bytes;
+use crate::rpc::eth::{EthError, transaction};
+use crate::rpc::{Captured, RpcError, RuntimeCalls};
+use crate::service::TransactionPool;
 
 #[derive(Deserialize)]
 struct RawTransaction {
@@ -33,7 +33,7 @@ pub(crate) fn module(
     let mut module = RpcModule::new((runtime_calls, transaction_pool));
     let _ =
         module.register_async_method("eth_sendRawTransaction", async |params, context, ext| {
-            let named = parameters(&params, |sequence| {
+            let named = crate::rpc::parameters(&params, |sequence| {
                 Ok(RawTransaction { bytes: sequence.next().map_err(Box::new)? })
             })
             .map_err(|error| *error)?;
@@ -41,7 +41,7 @@ pub(crate) fn module(
             let (calls, pool) = context.as_ref();
             let best = calls.client.info().best_hash;
             let message = "cannot access `ConvertTransactionRuntimeApi`";
-            let at = capture(calls, &best, message)?;
+            let at = read::capture(calls, &best, message)?;
             let native = convert(calls, &ext, &at, transaction, message).await?;
             drop(at);
             let _ = pool
@@ -58,8 +58,9 @@ pub(crate) fn module(
     let _ = module.register_async_method(
         "eth_getTransactionByHash",
         async |params, context, ext| {
-            let named =
-                parameters(&params, |seq| Ok(HashParams { hash: seq.next().map_err(Box::new)? }))?;
+            let named = crate::rpc::parameters(&params, |seq| {
+                Ok(HashParams { hash: seq.next().map_err(Box::new)? })
+            })?;
             let (calls, pool) = context.as_ref();
             if let Some(found) = transaction::by_hash(calls, &ext, &named.hash).await? {
                 return Ok(Some(found));
@@ -82,7 +83,7 @@ async fn transactions(
     ext: &Extensions,
 ) -> Result<Vec<TransactionV3>, RpcError> {
     let Some((hash, transactions)) = pool.inventory() else { return Ok(Vec::new()) };
-    let at = capture(calls, &hash, VERSION_FAILED)?;
+    let at = read::capture(calls, &hash, crate::rpc::eth::block::VERSION_FAILED)?;
     let native: Vec<_> =
         transactions.iter().map(|transaction| transaction.data().as_ref()).collect();
     filtered(calls, ext, &at, &native).await
@@ -97,13 +98,13 @@ pub(crate) async fn filtered(
 ) -> Result<Vec<TransactionV3>, RpcError> {
     let method = "EthereumRuntimeRPCApi_extrinsic_filter";
     let message = "Runtime call failed";
-    match super::stored::api(at)? {
+    match crate::rpc::eth::stored::api(at)? {
         1 => {
             let legacy: Vec<LegacyTransaction> =
-                call(calls, extensions, method, extrinsics.encode(), at, message).await?;
+                read::call(calls, extensions, method, extrinsics.encode(), at, message).await?;
             Ok(legacy.into_iter().map(TransactionV3::Legacy).collect())
         }
-        2..=6 => call(calls, extensions, method, extrinsics.encode(), at, message).await,
+        2..=6 => read::call(calls, extensions, method, extrinsics.encode(), at, message).await,
         version => Err(RpcError::from(EthError::UnavailableApi { version })),
     }
 }
@@ -116,8 +117,11 @@ async fn convert(
     transaction: TransactionV3,
     message: &'static str,
 ) -> Result<OpaqueExtrinsic, RpcError> {
-    let version =
-        super::stored::api_version(at, blake2_64(b"ConvertTransactionRuntimeApi"), message)?;
+    let version = crate::rpc::eth::stored::api_version(
+        at,
+        sp_core::hashing::blake2_64(b"ConvertTransactionRuntimeApi"),
+        message,
+    )?;
     let arguments = match version {
         Some(2) => Encode::encode(&transaction),
         Some(1) => match transaction {
@@ -139,8 +143,15 @@ async fn convert(
             )));
         }
     };
-    call(calls, ext, "ConvertTransactionRuntimeApi_convert_transaction", arguments, at, message)
-        .await
+    read::call(
+        calls,
+        ext,
+        "ConvertTransactionRuntimeApi_convert_transaction",
+        arguments,
+        at,
+        message,
+    )
+    .await
 }
 
 /// The hash identifies exactly the canonical envelope supplied by the caller.
@@ -154,10 +165,10 @@ fn envelope(bytes: &[u8]) -> Result<(TransactionV3, H256), EthError> {
     if EnvelopedEncodable::encode(&transaction).as_ref() != bytes {
         return Err(EthError::Internal("decode transaction failed"));
     }
-    Ok((transaction, H256::from(keccak_256(bytes))))
+    Ok((transaction, H256::from(sp_core::hashing::keccak_256(bytes))))
 }
 
-fn submission_error(error: impl IntoPoolError) -> ErrorObjectOwned {
+fn submission_error<E: IntoPoolError>(error: E) -> ErrorObjectOwned {
     let message = match error.into_pool_error() {
         Ok(Error::AlreadyImported(_) | Error::TemporarilyBanned) => "already known",
         Ok(Error::TooLowPriority { old: _, new: _ }) => "replacement transaction underpriced",

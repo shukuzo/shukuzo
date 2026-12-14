@@ -10,7 +10,6 @@ use parity_scale_codec::{Compact, CompactAs, Encode};
 use redb::{ReadableDatabase as _, ReadableTable as _, Value as _};
 use sc_client_api::backend::NewBlockState;
 use scale_info::TypeInfo;
-use shukuzo_core::extrinsic::table::Table;
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_core::merkle::Entry;
 use sp_core::crypto::AccountId32;
@@ -20,10 +19,10 @@ use sp_runtime::traits::Hash as _;
 use sp_storage::StateVersion;
 use sp_storage::well_known_keys::CODE;
 
-use crate::file::raw::Presence;
 use crate::file::{Kind, Range, Row, Storage};
 use crate::import::Occurrence;
-use crate::import::index::tests::{self, RuntimeEvent, extraction};
+use crate::import::index::tests::{self, RuntimeEvent};
+use crate::import::index::{Source, extract};
 use crate::{IndexInput, StoreError};
 
 mod recording;
@@ -33,27 +32,23 @@ fn event_rows(
     index: &Entry,
     bytes: &[u8],
 ) -> Result<Vec<Row>, StoreError> {
-    let Entry::Index(path) = index else { unreachable!("an index path") };
     let source = metadata.resolution().as_ref().unwrap().event().ok_or_else(|| {
-        extraction::at_input(10, IndexInput::Event(None), StoreError::UnsupportedMetadata)
+        extract::at_input(10, IndexInput::Event(None), StoreError::UnsupportedMetadata)
     })?;
-    let declarations =
-        tests::schema(metadata, index)?.ok_or(StoreError::UnknownIndex { block: 10 })?;
-    let (storage, _) = declarations.get(&source).unwrap();
-    let types = storage
-        .types()
-        .registry()
-        .types
-        .iter()
-        .filter(|ty| ty.ty.path == *path)
-        .map(|ty| ty.id)
-        .collect::<BTreeSet<_>>();
+    let run = tests::schema(metadata, index)?.ok_or(StoreError::UnknownIndex { block: 10 })?;
+    let Some(Source::Events { storage }) = run.sources.get(&source) else {
+        return Err(extract::at_input(
+            10,
+            IndexInput::Event(None),
+            StoreError::UnsupportedMetadata,
+        ));
+    };
+    let domain = run.domain()?;
     let mut admit = tests::admission();
-    let events = extraction::Events::new(storage, &types, &mut admit)?;
+    let events = extract::Events::new(storage, &[(0, run.index.domain(), domain)], &mut admit)?;
     let mut rows = Vec::new();
-    assert!(events.values(&types, &source, 10, bytes, &mut admit, |row| {
-        let presence = if row.value.is_some() { Presence::Present } else { Presence::Absent };
-        rows.push(crate::file::raw::presence(row.key, row.block, presence));
+    assert!(events.values(&source, 10, bytes, &[0], &mut admit, |_, row| {
+        rows.push(row?);
         Ok(true)
     })?);
     Ok(rows)
@@ -131,8 +126,7 @@ fn an_ambiguous_event_source_refuses_derivation() {
 fn index_terms_preserve_the_encoded_source_and_ordinal() {
     let account = [31_u8; 32];
     let index = Entry::Index(tests::path(AccountId32::type_info()));
-    let (identity, metadata) = tests::identity_of(&tests::metadata(false)).unwrap();
-    let table = Arc::new(Table::try_new(metadata, &identity).unwrap().unwrap());
+    let table = tests::signer_of(&tests::metadata(false)).unwrap();
     let signed =
         tests::body(Preamble::Signed(MultiAddress::Id(AccountId32::new(account)), [37; 64], ()));
     let signer = tests::body_row(&index, Some(&table), &signed, 19, 64).unwrap().unwrap();
@@ -150,9 +144,9 @@ fn index_terms_preserve_the_encoded_source_and_ordinal() {
         (tests::entry("Second"), BTreeSet::new()),
         (tests::entry("Repeated"), BTreeSet::new()),
     ]);
-    let declaration = tests::schema(&runtime, &index).unwrap().map(|mut sources| {
-        sources.retain(|_, (_, positions)| !positions.is_empty());
-        sources
+    let declaration = tests::schema(&runtime, &index).unwrap().map(|mut run| {
+        run.sources.retain(|_, source| matches!(source, Source::Keys { .. }));
+        run
     });
     let storage = tests::storage(
         &Storage::Snapshot(index),
@@ -201,14 +195,11 @@ fn index_catalogue_and_packed_bindings_encode_the_revision() {
         let keys = (kind.clone(), block);
         assert_eq!(
             <(Kind, u32)>::as_bytes(&keys),
-            [11, tag, 5, 8, 16, b'k', b'e', b'y', b's', 4, b'T', 2, 32, 0, 0, 0]
+            [10, tag, 5, 8, 16, b'k', b'e', b'y', b's', 4, b'T', 32, 0, 0, 0]
         );
         let binding =
             Binding { chain: genesis.into(), kind: packed::Kind::of(&kind), range: range.clone() };
-        assert_eq!(
-            binding.bytes(32),
-            [&genesis[..], &[5, 2], &file_range, &[32, 0, 0, 0]].concat()
-        );
+        assert_eq!(binding.bytes(32), [&genesis[..], &[5], &file_range, &[32, 0, 0, 0]].concat());
         assert_eq!(
             RegionKey::of(&kind, &range).encode(),
             [1, 5, 8, 16, b'k', b'e', b'y', b's', 4, b'T', role, 32, 0, 0, 0]
@@ -447,13 +438,10 @@ fn prepared_lookup_matches_plain_and_compact_members() {
     let index = Entry::Index(path.clone());
     let declaration = tests::schema(&metadata, &index).unwrap().unwrap();
     let repeated = tests::entry("Repeated");
-    let (storage, positions) = &declaration[&repeated];
-    let domain = crate::import::index::domain::TypeDomain::new(
-        storage.types(),
-        &path,
-        &mut tests::admission(),
-    )
-    .unwrap();
+    let Source::Keys { storage, positions, keys: programs } = &declaration.sources[&repeated]
+    else {
+        panic!("Repeated is a key source");
+    };
     let first = tests::Blob(vec![3; 62]);
     let second = tests::Blob(vec![5; 63]);
     for padding in [64 << 10, 128 << 10, 256 << 10] {
@@ -463,13 +451,13 @@ fn prepared_lookup_matches_plain_and_compact_members() {
             let budget = Arc::new(Budget::new(3 * suffix.len() + (64 << 10)).unwrap());
             let mut charge = budget.charge(0).unwrap();
             let (members, copies) = crate::tests::allocations_of(key.len(), || {
-                crate::import::index::extract::storage_members(
+                extract::storage_members(
                     storage,
+                    programs,
                     positions,
                     &repeated,
                     &key,
                     3,
-                    &domain,
                     &mut charge,
                 )
                 .unwrap()
@@ -766,7 +754,13 @@ fn a_range_closing_refused_keeps_its_refusal_through_the_upgrade() {
     refused(&store);
     assert_eq!(listing(directory.path()), files);
     assert_eq!(store.revision(), revision);
-    record_version(&store, crate::format::STORE_UPGRADED);
+    let derived: Vec<_> = catalogued(&store)
+        .into_iter()
+        .filter(|((kind, _), _)| kind.is_derived())
+        .map(|(key, _)| key)
+        .collect();
+    forget(&store, &derived);
+    record_metadata(&store, crate::store::UNFILLED, 0);
     drop(store);
     let (store, index) = open_chunk_source(directory.path(), None, false);
     assert_eq!(unfilled(&store), Some(0));
@@ -776,121 +770,6 @@ fn a_range_closing_refused_keeps_its_refusal_through_the_upgrade() {
     filled(&store);
     assert_eq!(ready_chunks(&store, &index), []);
     refused(&store);
-}
-
-/// A version 7 store whose closed range lacks the index files closing writes has them once the fill
-/// after its open ends, as closing wrote them, and a second open does no work.
-#[test]
-fn an_earlier_version_derives_the_index_files_of_its_closed_ranges_after_open() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let (store, index) = open_chunk_source(directory.path(), None, true);
-    let closed = index_files(&store, &index);
-    drop(store);
-    // An open gives the rows of one kind naming one file and range one record, which holds all
-    // of their logical writes.
-    let (store, index) = open_chunk_source(directory.path(), None, false);
-    let reopened = index_files(&store, &index);
-    forget(&store, &closed_keys(&store, &index, &Occurrence::ALL));
-    assert_eq!(ready_chunks(&store, &index), []);
-    record_version(&store, crate::format::STORE_UPGRADED);
-    drop(store);
-    let (store, index) = open_chunk_source(directory.path(), None, false);
-    assert_eq!((ready_chunks(&store, &index), unfilled(&store)), (Vec::new(), Some(0)));
-    filled(&store);
-    assert_eq!(index_files(&store, &index), closed);
-    let history = chunk_history(&store, &index);
-    let budget = Arc::new(Budget::new(64 << 20).unwrap());
-    let pinned = lookup(&store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap();
-    assert_eq!(all_rows(&pinned), 5);
-    let (files, revision) = (listing(directory.path()), store.revision());
-    drop((pinned, history, store));
-    let (store, index) = open_chunk_source(directory.path(), None, false);
-    assert_eq!(store.revision(), revision);
-    assert_eq!(index_files(&store, &index), reopened);
-    // reason: an open empties the scratch directory the upgrade's writes left, and adds nothing.
-    assert!(listing(directory.path()).is_subset(&files));
-}
-
-fn version_nine(store: &crate::Store) {
-    let write = store.core().db.begin_write().unwrap();
-    let _ = write.open_table(crate::store::METADATA).unwrap().insert(0, 9).unwrap();
-    crate::store::testing::earlier_runtimes(&write);
-    store.commit_flushed(write, store.core().facts()).unwrap();
-}
-
-#[test]
-fn version_nine_replaces_prepared_rows_and_rederives_every_index() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let (store, index) = open_chunk_source(directory.path(), None, true);
-    let closed = index_files(&store, &index);
-    assert_ne!(closed, []);
-    let kept = chain_row(&store);
-    version_nine(&store);
-    drop(store);
-
-    let (store, index) = open_chunk_source(directory.path(), None, false);
-    assert_eq!(chain_row(&store), kept);
-    assert_eq!((index_files(&store, &index), unfilled(&store)), (Vec::new(), Some(0)));
-    let runs = store.read_view().runtime_runs(&(2..=31)).unwrap();
-    assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0].resolution.as_ref().unwrap().event(), Some(tests::entry("Events")));
-    filled(&store);
-    assert_eq!(index_files(&store, &index), closed);
-}
-
-/// A version 7 store, whose chain row holds index alias groups, keeps its row in this binary's
-/// form and forgets on open every index file the fill derives again, and once the fill after the
-/// open ends holds byte for byte the files closing writes: genesis's in its own file, then one
-/// file for each closed range.
-#[test]
-fn an_upgrade_from_version_7_derives_its_index_files_again() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let (document, index) = genesis_chain();
-    let store = genesis_open(directory.path(), &document);
-    let chain = crate::store::tests::Signed::new();
-    let key = tests::storage_key(&tests::entry("Events"), &[]);
-    let mut parent = store.chain().genesis().clone();
-    for number in 1_u8..=63 {
-        let record = [vec![1, 0, 0], [number; 32].to_vec(), vec![0]].concat();
-        let value = [Compact(1_u32).encode(), record].concat();
-        let (header, changed) = chain.child(&store, &parent, (&key, value), &[]);
-        crate::store::tests::import(&store, &header, changed, Vec::new(), NewBlockState::Final)
-            .unwrap();
-        store.close_all().unwrap();
-        parent = header;
-    }
-    let held = catalogued(&store);
-    let events = Kind::Storage(Storage::Changes(Occurrence::Events.entry(&index).unwrap()));
-    let file = |from| held.iter().find(|(key, _)| *key == (events.clone(), from)).unwrap();
-    assert_ne!(file(0).1.file.hash(), file(1).1.file.hash(), "{held:?}");
-    record_metadata(&store, 0, 7);
-    let kept = chain_row(&store);
-    drop(store);
-    let db = redb::Database::open(directory.path().join("store.redb")).unwrap();
-    let group = BTreeSet::from([
-        scale_info::Path::<scale_info::form::PortableForm> {
-            segments: vec!["a".into(), "Key".into()],
-        },
-        scale_info::Path { segments: vec!["b".into(), "Key".into()] },
-    ]);
-    let write = db.begin_write().unwrap();
-    crate::testing::of_earlier_inputs(&write, &[group]);
-    write.commit().unwrap();
-    drop(db);
-    let store = genesis_open(directory.path(), &document);
-    assert_eq!(chain_row(&store), kept);
-    let version = crate::store::metadata_row(store.core().published.load().metadata().unwrap(), 0);
-    assert_eq!((version.unwrap(), unfilled(&store)), (Some(crate::format::STORE), Some(0)));
-    assert!(catalogued(&store).iter().all(|((kind, _), _)| kind.derived().is_none()));
-    filled(&store);
-    assert_eq!(catalogued(&store), held);
-}
-
-/// The chain row `store` keeps.
-fn chain_row(store: &crate::Store) -> Vec<u8> {
-    let read = store.core().db.begin_read().unwrap();
-    let table = read.open_table(crate::store::CHAIN).unwrap();
-    table.get(0).unwrap().unwrap().value().to_vec()
 }
 
 /// Each catalogued region with its record.
@@ -937,15 +816,6 @@ fn a_derive_error_fails_the_fill_and_the_next_fill_derives() {
     let budget = Arc::new(Budget::new(64 << 20).unwrap());
     let pinned = lookup(&store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap();
     assert_eq!(all_rows(&pinned), 5);
-}
-
-/// Records `version`, one before [`crate::format::INPUTS`], as the store's, with the chain row in
-/// the form its binary wrote.
-fn record_version(store: &crate::Store, version: u32) {
-    let write = store.core().db.begin_write().unwrap();
-    let _ = write.open_table(crate::store::METADATA).unwrap().insert(0, version).unwrap();
-    crate::testing::of_earlier_inputs(&write, &[]);
-    store.commit_flushed(write, store.core().facts()).unwrap();
 }
 
 /// Records a metadata row.
@@ -1059,67 +929,10 @@ fn pruned(
     (chain, store, pruning)
 }
 
-#[test]
-fn upgrading_a_pruned_pack_retires_its_signer_postings() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let metadata =
-        tests::prefixed::<RuntimeEvent, MultiAddress<AccountId32, u32>>(false, true, false);
-    let account = [31; 32];
-    let signed =
-        tests::body(Preamble::Signed(MultiAddress::Id(AccountId32::new(account)), [37; 64], ()));
-    let body = [shukuzo_core::scale::decode_all(&signed).unwrap()];
-    let (chain, store, pruning) = pruned(directory.path(), metadata, &body);
-    let prefix = account.as_slice().encode();
-    let floor = store.core().facts().first_kept;
-    assert!((33..=63).contains(&floor), "{floor}");
-    let index = Entry::Index(tests::path(AccountId32::type_info()));
-    let signers = |store: &Arc<crate::Store>| {
-        let request =
-            crate::import::Requested { entries: BTreeSet::from([index.clone()]), blocks: 63..=63 };
-        let head = store.finalized(None).unwrap().unwrap();
-        let history = store.history(&head, &[request], None).unwrap();
-        store.prepare_lookup(
-            Arc::new(history),
-            index.clone(),
-            Occurrence::Signers,
-            63..=63,
-            &[&prefix],
-            &crate::store::tests::budget(),
-            &|| true,
-        )
-    };
-    let posted = signers(&store).unwrap();
-    let rows = posted
-        .rows(&prefix, 1, &mut tests::admission(), &|| true)
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(
-        rows[0].key(),
-        (account.as_slice(), Entry::Extrinsics, Compact(0_u32).encode()).encode()
-    );
-    drop(posted);
-    version_nine(&store);
-    drop(store);
-    let store = chain.reopen_pruned(directory.path(), pruning);
-    let refused = || {
-        let error = signers(&store).unwrap_err();
-        assert!(matches!(error, StoreError::MissingHistory { block: 63 }), "{error}");
-        assert_eq!(
-            error.to_string(),
-            "no history is kept at block 63; `shukuzo status` names the history this store keeps"
-        );
-    };
-    refused();
-    filled(&store);
-    refused();
-}
-
 /// A store keeping the last 40 states, whose four accounts each block writes again, reads its
 /// indices from the pruning floor, above its first history point, through the Keys snapshot
-/// pruning kept below the floor. A version 7 store without its index files has the Keys snapshot
-/// at the floor once the fill after the upgrade ends, from which an index proof of the block after
+/// pruning kept below the floor. Without its index files and with the fill mark at genesis it has
+/// the Keys snapshot at the floor once the fill ends, from which an index proof of the block after
 /// it verifies against the chain's roots.
 #[test]
 fn an_upgrade_derives_the_keys_snapshot_at_the_pruning_floor() {
@@ -1133,7 +946,7 @@ fn an_upgrade_derives_the_keys_snapshot_at_the_pruning_floor() {
     let held = index_files(&store, &index);
     assert!(held.iter().all(|(key, _, _)| *key != snapshot), "{held:?}");
     forget(&store, &held.into_iter().map(|(key, _, _)| key).collect::<Vec<_>>());
-    record_version(&store, crate::format::STORE_UPGRADED);
+    record_metadata(&store, crate::store::UNFILLED, 0);
     drop(store);
     let store = chain.reopen_pruned(directory.path(), pruning);
     filled(&store);
@@ -1271,16 +1084,15 @@ fn a_lookup_derives_a_missing_file_from_the_mark_and_finds_one_below_it_damaged(
     assert_eq!(unfilled(&store), Some(32));
 }
 
-/// A reader of a store with closed files, blocks above its last close and an earlier version's
-/// Index records derives runtime metadata, checks block times and runs a lookup without changing
-/// a byte or a modification time under the store.
+/// A reader of a store with closed files and blocks above its last close derives runtime metadata,
+/// checks block times and runs a lookup without changing a byte or a modification time under the
+/// store.
 #[test]
 fn a_reader_leaves_the_store_byte_identical() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, index) = open_chunk_source(directory.path(), None, true);
     let chain = Arc::clone(store.chain());
     drop(store);
-    let _ = crate::store::tests::legacy_index_records(directory.path());
     let before = crate::store::tests::tree(directory.path());
     let store = crate::store::tests::reader(directory.path(), chain).unwrap();
     let _ = store.read_view().clock().unwrap();
@@ -1560,7 +1372,7 @@ fn a_from_genesis_store_holds_its_genesis_index_files_after_its_first_close() {
     assert!(genesis.iter().all(|(_, blocks, _)| *blocks == (0, 0)), "{genesis:?}");
     assert_eq!(keys_at(&store, &index, 0), 1);
     forget(&store, &genesis.iter().map(|(key, _, _)| key.clone()).collect::<Vec<_>>());
-    record_version(&store, crate::format::STORE_UPGRADED);
+    record_metadata(&store, crate::store::UNFILLED, 0);
     drop(store);
     let store = genesis_open(directory.path(), &document);
     filled(&store);

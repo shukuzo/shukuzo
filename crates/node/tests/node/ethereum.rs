@@ -1,10 +1,11 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::Deserialize;
 use shukuzo_core::block::Block;
 use shukuzo_store::{BlockTrie, Store};
 use sp_blockchain::HeaderBackend;
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
-use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

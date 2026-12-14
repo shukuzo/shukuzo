@@ -302,14 +302,14 @@ fn hash_bytes<const WIDTH: usize>(starts: &[&[u8]]) -> Vec<u8> {
 
 /// Validates one storage suffix, visiting the SCALE bytes of each reversible part in order.
 /// The caller accepts the visited values only after the whole suffix has been checked.
-pub fn key_parts<'key, Each: FnMut(usize, &'key [u8])>(
+pub fn key_parts<'key, Hashers: IntoIterator<Item = StorageHasher>, Each: FnMut(usize, &'key [u8])>(
     keys: &[Program],
-    hashers: &[StorageHasher],
+    hashers: Hashers,
     mut suffix: &'key [u8],
     admit: &mut Charge,
     mut each: Each,
 ) -> Result<(), StorageError> {
-    for (part, &hasher) in hashers.iter().enumerate() {
+    for (part, hasher) in hashers.into_iter().enumerate() {
         let Some(program) = keys.get(part) else {
             return Err(StorageError::MissingProgram { part });
         };

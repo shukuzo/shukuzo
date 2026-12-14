@@ -3,13 +3,25 @@
 use core::{error, fmt};
 
 use frame_decode::extrinsics::ExtrinsicInfoError;
-use parity_scale_codec::{Compact, Decode as _};
+use parity_scale_codec::{Compact, Decode, Encode};
 
 use crate::decode::DecodeError;
 use crate::error::ErrorKind;
 use crate::schema::SchemaError;
+use crate::schema::declaration::Tree;
 
 pub mod table;
+
+/// The components of an extrinsic envelope, parameterized by component representation.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub struct Envelope<T = Tree> {
+    /// Whether this declaration accepts general extrinsics.
+    pub general: bool,
+    /// Address, signature and call.
+    pub components: [T; 3],
+    /// Every declared version, including those with no extension fields.
+    pub versions: Vec<(u8, Vec<(String, T)>)>,
+}
 
 /// Reasons extrinsics or their metadata are refused.
 #[derive(Debug)]

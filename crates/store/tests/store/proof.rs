@@ -70,7 +70,7 @@ fn proof_point_preserves_sdk_proof_vectors() {
         assert_eq!(read.finalized(), &header);
         assert_eq!(read.child(), child.as_ref());
         let point = Proof {
-            version: 2,
+            version: 1,
             chain: chain.genesis().hash(),
             specification: chain.hash(),
             extension: chain.extension().hash(),
@@ -154,13 +154,13 @@ fn proof_point_preserves_sdk_proof_vectors() {
             Err(error) if error.kind() == ErrorKind::Source
         ));
         let mut altered = point.clone();
-        altered.version = 1;
+        altered.version = 2;
         let error = Proof::read(&altered.encode()[..], &mut Charge::default()).unwrap_err();
-        assert_eq!(error.to_string(), "proof version 1 is unsupported, expected 2");
+        assert_eq!(error.to_string(), "proof version 2 is unsupported, expected 1");
         assert_eq!(error.kind(), ErrorKind::Source);
-        assert!(matches!(error, StoreError::UnsupportedProofVersion { version: 1 }));
+        assert!(matches!(error, StoreError::UnsupportedProofVersion { version: 2 }));
         assert!(
-            matches!(altered.verify(&chain, &budget), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::UnsupportedProofVersion { version: 1 }))
+            matches!(altered.verify(&chain, &budget), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::UnsupportedProofVersion { version: 2 }))
         );
         let mut altered = point.clone();
         let Kind::Point { rows, block: _, child: _, proof: _ } = &mut altered.kind else {
@@ -188,7 +188,7 @@ fn proof_interval_refuses_inconsistent_claims() {
     let (chain, header) = finalized(merkle.root());
     let file = File::import(&mut Cursor::new([1, 2, 3])).unwrap();
     let proof = Proof {
-        version: 2,
+        version: 1,
         chain: chain.genesis().hash(),
         specification: chain.hash(),
         extension: chain.extension().hash(),

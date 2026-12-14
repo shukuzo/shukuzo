@@ -1,10 +1,7 @@
-use crate::rpc::answer::{Response, ResponseLimit};
-use crate::rpc::concurrency::{Subscription, subscription_read};
-use crate::rpc::eth::receipt::LogInclusion;
-use crate::rpc::eth::wire::BlockNumberOrHash;
-use crate::rpc::eth::{EthError, block, receipt};
-use crate::rpc::{RpcError, RuntimeCalls, parameters};
 use core::time::Duration;
+use std::sync::Arc;
+use std::time::Instant;
+
 pub(crate) use filter::{Bloom, Filter};
 use jsonrpsee::core::RegisterMethodError;
 use jsonrpsee::{Extensions, RpcModule};
@@ -14,8 +11,13 @@ use shukuzo_core::block::Block;
 use shukuzo_store::ethereum::{Scope, Target};
 use sp_blockchain::{HeaderBackend as _, Info};
 use sp_core::H256;
-use std::sync::Arc;
-use std::time::Instant;
+
+use crate::rpc::answer::{Response, ResponseLimit};
+use crate::rpc::concurrency::Subscription;
+use crate::rpc::eth::receipt::{self, LogInclusion};
+use crate::rpc::eth::wire::BlockNumberOrHash;
+use crate::rpc::eth::{EthError, block};
+use crate::rpc::{RpcError, RuntimeCalls};
 
 mod filter;
 
@@ -39,7 +41,7 @@ pub(crate) fn module(
             .get::<crate::rpc::eth::filters::Owner>()
             .map(|owner| owner.budget.charge(Filter::decode_limit(params.as_str().unwrap_or(""))))
             .transpose()?;
-        let named = parameters(&params, |sequence| {
+        let named = crate::rpc::parameters(&params, |sequence| {
             Ok(Arguments { filter: sequence.next().map_err(Box::new)? })
         })?;
         query(calls, &ext, &named.filter, *now)
@@ -187,10 +189,6 @@ impl Output {
         timed(self.start + wait_time(extensions.get::<Arc<Subscription>>()), (self.clock)())
     }
 
-    pub(crate) fn into_rows(self) -> Vec<Box<RawValue>> {
-        self.rows
-    }
-
     /// Appends the logs of block `native` that `filter` matches and answers its parent,
     /// admitted as a subscription's read.
     pub(crate) async fn append(
@@ -201,7 +199,7 @@ impl Output {
         native: &H256,
         presence: LogInclusion,
     ) -> Result<H256, RpcError> {
-        let parent = subscription_read(extensions, || {
+        let parent = crate::rpc::concurrency::subscription_read(extensions, || {
             self.block(calls, extensions, filter, native, presence)
         })
         .await?;
@@ -210,6 +208,10 @@ impl Output {
             timed(self.start + wait_time(subscription), (self.clock)())?;
         }
         Ok(parent)
+    }
+
+    pub(crate) fn into_rows(self) -> Vec<Box<RawValue>> {
+        self.rows
     }
 
     /// Appends the logs of block `native` that `filter` matches and answers its parent.
@@ -269,16 +271,18 @@ fn wait_time(subscription: Option<&Arc<Subscription>>) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use super::{TIMEOUT, timed};
     use core::time::Duration;
+
     use jsonrpsee::types::ErrorObjectOwned;
+
+    use crate::rpc::eth::logs;
 
     #[test]
     fn the_log_deadline_refuses_when_the_supplied_clock_reaches_it() {
         let start = crate::rpc::tests::clock();
-        let deadline = start + TIMEOUT;
-        timed(start, deadline - Duration::from_millis(1)).unwrap();
-        let refused = ErrorObjectOwned::from(timed(start, deadline).unwrap_err());
+        let deadline = start + logs::TIMEOUT;
+        logs::timed(start, deadline - Duration::from_millis(1)).unwrap();
+        let refused = ErrorObjectOwned::from(logs::timed(start, deadline).unwrap_err());
         assert_eq!(refused.code(), -32603);
         assert_eq!(refused.message(), "query timeout of 10 seconds exceeded");
     }

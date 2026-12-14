@@ -5,12 +5,12 @@
 pub(crate) mod metrics;
 pub(crate) mod rpc;
 
-use crate::cli::logging::event;
-use crate::execution::state::Progress;
-use crate::service::Client;
-use crate::warp::{Climb, Warping};
-use chrono::{DateTime, SecondsFormat, Utc};
 use core::time::Duration;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::{Instant, SystemTime};
+
+use chrono::{DateTime, SecondsFormat, Utc};
 use futures::StreamExt as _;
 use sc_client_api::client::BlockImportNotification;
 use sc_client_api::{BlockchainEvents as _, HeaderBackend as _};
@@ -22,9 +22,11 @@ use sc_transaction_pool_api::TransactionPool as _;
 use shukuzo_core::block::Block;
 use shukuzo_store::Store;
 use sp_consensus::SyncOracle as _;
-use std::collections::VecDeque;
-use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+
+use crate::cli::logging::event;
+use crate::execution::state::Progress;
+use crate::service::Client;
+use crate::warp::{Climb, Warping};
 
 /// How often the informant reads the sync status.
 const TICK: Duration = Duration::from_secs(1);
@@ -42,7 +44,10 @@ const PROGRESS: Duration = Duration::from_secs(60);
 
 const RATE_SAMPLES: usize = 61;
 
-const _: () = assert!(PROGRESS.as_secs() / TICK.as_secs() + 1 == 61);
+const _: () = assert!(
+    PROGRESS.as_secs() / TICK.as_secs() + 1 == 61,
+    "the inclusive sample count over PROGRESS at TICK spacing is 61",
+);
 
 /// What the informant reads from the network on each tick.
 #[derive(Clone, Copy)]
@@ -267,6 +272,8 @@ pub(crate) async fn run(params: Params) -> Result<(), InformantError> {
     let mut tick = tokio::time::interval(TICK);
     let mut informant = Informant::new(Moment::now().instant);
     informant.checkpoint = store.chain().warp_start().1.map(|fork| fork.block.1);
+    // Bound: each pass takes one import notification or tick until import EOF, network failure or
+    // sync closure.
     loop {
         tokio::select! {
             notification = imports.next() => {
@@ -434,10 +441,10 @@ impl Informant {
         blocks_per_second(advanced, status.at.instant.saturating_duration_since(*first_at))
     }
 
-    fn observed(
+    fn observed<F: FnOnce() -> (Vec<Multiaddr>, Vec<Multiaddr>)>(
         &mut self,
         status: &mut Status,
-        addresses: impl FnOnce() -> (Vec<Multiaddr>, Vec<Multiaddr>),
+        addresses: F,
     ) {
         self.disconnected(status);
         let Moment { instant: at, wall } = status.at;
@@ -565,6 +572,8 @@ impl Informant {
     /// Keeps the catch-up's rate samples within `PROGRESS` and one per `TICK`.
     fn sampled(&mut self, at: Instant, best: u32) {
         if let Some(catchup) = &mut self.catchup {
+            // Bound: each pass pops the oldest sample while a second sample is at least PROGRESS
+            // old, bounded by the samples already queued.
             while catchup
                 .samples
                 .get(1)

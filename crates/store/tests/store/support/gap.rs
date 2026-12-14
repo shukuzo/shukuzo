@@ -7,10 +7,11 @@ use shukuzo_core::block::Header;
 use shukuzo_store::Store;
 use shukuzo_store::finality::WarpSyncFragment;
 const BLOCKS_PER_FILE: u32 = 32;
+use std::collections::BTreeMap;
+
 use sp_core::Pair as _;
 use sp_runtime::OpaqueExtrinsic;
 use sp_storage::{StateVersion, Storage};
-use std::collections::BTreeMap;
 
 /// The seed of the one authority of each hard fork of the chains these stores follow.
 pub(crate) const SEED: [u8; 32] = [1; 32];
@@ -76,6 +77,7 @@ pub(crate) fn warp(
             .collect(),
     )
     .unwrap();
+    // Bound: each close takes one pending snapshot or complete range until none remain.
     while {
         let _closing = store.import_lock().upgradable_read();
         store.close().unwrap()

@@ -1,9 +1,9 @@
-use crate::block::BLOCKS;
-use crate::close::extrinsics::rows;
 use parity_scale_codec::Encode as _;
 use redb::ReadableDatabase as _;
 use sp_runtime::OpaqueExtrinsic;
 use sp_storage::StateVersion;
+
+use crate::close::extrinsics;
 
 #[test]
 fn raw_bodies_copy_each_body_row_with_its_version_tag() {
@@ -13,7 +13,7 @@ fn raw_bodies_copy_each_body_row_with_its_version_tag() {
         .map(|bytes| OpaqueExtrinsic::from_bytes(&bytes.encode()).unwrap());
     let transaction = database.begin_write().unwrap();
     {
-        let mut table = transaction.open_table(BLOCKS).unwrap();
+        let mut table = transaction.open_table(crate::block::BLOCKS).unwrap();
         for (number, version, body) in [
             (1, StateVersion::V0, body.as_slice()),
             (2, StateVersion::V1, body.as_slice()),
@@ -40,12 +40,16 @@ fn raw_bodies_copy_each_body_row_with_its_version_tag() {
     }
     transaction.commit().unwrap();
     let read = database.begin_read().unwrap();
-    let blocks = read.open_table(BLOCKS).unwrap();
+    let blocks = read.open_table(crate::block::BLOCKS).unwrap();
     let bodies = read.open_table(crate::block::BODIES).unwrap();
-    let first: Vec<_> =
-        rows(&blocks, &bodies, 1..=3, 3, &[], 1024).unwrap().collect::<Result<_, _>>().unwrap();
-    let replay: Vec<_> =
-        rows(&blocks, &bodies, 1..=3, 3, &[], 1024).unwrap().collect::<Result<_, _>>().unwrap();
+    let first: Vec<_> = extrinsics::rows(&blocks, &bodies, 1..=3, 3, &[], 1024)
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let replay: Vec<_> = extrinsics::rows(&blocks, &bodies, 1..=3, 3, &[], 1024)
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
     assert_eq!(first, replay);
     let written: Vec<_> =
         first.iter().map(|row| (row.key().to_vec(), row.block, row.payload().to_vec())).collect();
@@ -61,7 +65,8 @@ fn raw_bodies_copy_each_body_row_with_its_version_tag() {
             (number.to_be_bytes().to_vec(), number, [vec![tag], body].concat())
         })
     );
-    let error = rows(&blocks, &bodies, 2..=2, 3, &[], 1).unwrap().next().unwrap().unwrap_err();
+    let error =
+        extrinsics::rows(&blocks, &bodies, 2..=2, 3, &[], 1).unwrap().next().unwrap().unwrap_err();
     assert_eq!(error.kind(), crate::ErrorKind::Exhausted);
 }
 
@@ -72,7 +77,7 @@ fn header_only_rows_need_a_closed_body_source() {
     let database = redb::Database::create(directory.path().join("body.redb")).unwrap();
     let transaction = database.begin_write().unwrap();
     {
-        let mut table = transaction.open_table(BLOCKS).unwrap();
+        let mut table = transaction.open_table(crate::block::BLOCKS).unwrap();
         let header = shukuzo_core::block::Header {
             number: 1,
             parent_hash: Default::default(),
@@ -93,8 +98,12 @@ fn header_only_rows_need_a_closed_body_source() {
     }
     transaction.commit().unwrap();
     let read = database.begin_read().unwrap();
-    let blocks = read.open_table(BLOCKS).unwrap();
+    let blocks = read.open_table(crate::block::BLOCKS).unwrap();
     let bodies = read.open_table(crate::block::BODIES).unwrap();
-    let error = rows(&blocks, &bodies, 1..=1, 1, &[], 1024).unwrap().next().unwrap().unwrap_err();
+    let error = extrinsics::rows(&blocks, &bodies, 1..=1, 1, &[], 1024)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap_err();
     assert!(matches!(error, crate::StoreError::MissingRecord), "{error:?}");
 }

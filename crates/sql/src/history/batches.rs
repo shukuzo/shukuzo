@@ -109,7 +109,6 @@ impl Projection {
             input.typed.as_deref(),
             decode::Decoding {
                 fields: &self.source.schema,
-                value_paths: self.source.selection.as_ref().map(|selection| &selection.programs),
                 decoded: self.output.split(0),
                 batch_size: bound,
                 empty,
@@ -186,7 +185,6 @@ impl Projection {
                 input.typed.as_deref(),
                 decode::Decoding {
                     fields: &source.schema,
-                    value_paths: source.selection.as_ref().map(|selection| &selection.programs),
                     decoded: output.split(0),
                     batch_size: bound,
                     empty,
@@ -218,7 +216,6 @@ impl Projection {
         let Some(batch) = rows.bodies(bound, &mut raw)? else { return Ok(None) };
         let decoding = decode::Decoding {
             fields: &source.schema,
-            value_paths: source.selection.as_ref().map(|selection| &selection.programs),
             decoded: output.split(0),
             batch_size: bound,
             empty: Emptiness::Kept,

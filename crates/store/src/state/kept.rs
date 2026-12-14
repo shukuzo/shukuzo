@@ -254,7 +254,7 @@ impl<R: StorageRow> HistoryRows<R> {
             || match (&entries, layers) {
                 (_, None) => true,
                 (Entries::Child(child), Some(layers)) => {
-                    !child_held(publication, chain, layers, None, child)?
+                    !child_held(publication, chain, layers, child)?
                 }
                 (Entries::First(_) | Entries::Listed(_) | Entries::Single(_), Some(_)) => false,
             };
@@ -543,14 +543,13 @@ impl<R: StorageRow> HistoryRows<R> {
     }
 
     /// The page of a short entry, which is its one key: its value is the held part's write,
-    /// otherwise what `get` answers from the block's merkle values or authenticated history.
+    /// otherwise what `value_of` answers from authenticated history.
     fn short_page(
         &self,
         key: &[u8],
         element: Option<&Element>,
         layers: Layers<'_>,
         place: Option<Place>,
-        merkle: Option<&MerkleValues>,
     ) -> Result<(Vec<Handed<R>>, Charge), StoreError> {
         let Layers { block, branch } = layers;
         if let Some(place) = place {
@@ -577,7 +576,6 @@ impl<R: StorageRow> HistoryRows<R> {
             &self.publication,
             &self.chain,
             Layers { block, branch: base },
-            merkle,
             &Target { child: None, key },
             &mut Charge::default(),
             &mut |found| {
@@ -613,10 +611,7 @@ impl<R: StorageRow> HistoryRows<R> {
             Entries::Child(child) => Some(child),
             Entries::First(_) | Entries::Listed(_) | Entries::Single(_) => None,
         };
-        let merkle = match &self.entries {
-            Entries::Listed(merkle) => Some(merkle),
-            Entries::First(_) | Entries::Single(_) | Entries::Child(_) => None,
-        };
+        let listed_entries = matches!(self.entries, Entries::Listed(_));
         let Some((block, branch)) = &self.layers else { return Ok(false) };
         let layers = Layers { block: *block, branch };
         let unlisted;
@@ -638,8 +633,8 @@ impl<R: StorageRow> HistoryRows<R> {
         if child.is_none() && beyond(key, &self.to) {
             return Ok(false);
         }
-        let listed = element.is_some() || merkle.is_none();
-        if merkle.is_some() && matches!(Entry::of(key), Key::Short(_)) {
+        let listed = element.is_some() || !listed_entries;
+        if listed_entries && matches!(Entry::of(key), Key::Short(_)) {
             if !matches!(&self.from, Bound::Excluded(from) if key == from.as_slice()) {
                 let place = self
                     .held_cursor
@@ -647,7 +642,7 @@ impl<R: StorageRow> HistoryRows<R> {
                     .and_then(Cursor::write)
                     .filter(|(current, _)| *current == key)
                     .map(|(_, place)| place);
-                let (page, charge) = self.short_page(key, element, layers, place, merkle)?;
+                let (page, charge) = self.short_page(key, element, layers, place)?;
                 if place.is_some()
                     && let Some(cursor) = &mut self.held_cursor
                 {
@@ -872,7 +867,6 @@ pub(crate) fn child_held(
     publication: &Publication,
     chain: &H256,
     layers: Layers<'_>,
-    merkle: Option<&MerkleValues>,
     child: &ChildInfo,
 ) -> Result<bool, StoreError> {
     let key = child.prefixed_storage_key();
@@ -880,21 +874,18 @@ pub(crate) fn child_held(
         publication,
         chain,
         layers,
-        merkle,
         &Target { child: None, key: key.as_slice() },
         &mut Charge::default(),
         &mut |value| Ok(value.is_some()),
     )
 }
 
-/// The value at `key` after `block`, which the caller holds leased. Held `merkle` values answer an
-/// absent main entry without a read; otherwise `value` answers it from the flat tables or from
-/// history.
+/// The value at `key` after `block`, which the caller holds leased, answered from the flat tables
+/// or from history.
 pub(crate) fn get(
     publication: &Publication,
     chain: &H256,
     block: Option<u32>,
-    merkle: Option<&MerkleValues>,
     budget: Option<&Arc<Budget>>,
     child: Option<&ChildInfo>,
     key: &[u8],
@@ -905,7 +896,6 @@ pub(crate) fn get(
         publication,
         chain,
         block,
-        merkle,
         &Target { child, key },
         &mut Charge::default(),
         &mut |found| {
@@ -967,12 +957,11 @@ pub(crate) fn value<T>(
     publication: &Publication,
     chain: &H256,
     block: u32,
-    merkle: Option<&MerkleValues>,
     target: &Target<'_>,
     admit: &mut Charge,
     receive: &mut impl FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
 ) -> Result<T, StoreError> {
-    value_of(publication, chain, publication.layers(block), merkle, target, admit, receive)
+    value_of(publication, chain, publication.layers(block), target, admit, receive)
 }
 
 /// Supplies a value of the state of `layers` only for the duration of `receive`: from its held
@@ -982,7 +971,6 @@ pub(crate) fn value_of<T>(
     publication: &Publication,
     chain: &H256,
     layers: Layers<'_>,
-    merkle: Option<&MerkleValues>,
     target: &Target<'_>,
     admit: &mut Charge,
     receive: &mut impl FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
@@ -993,34 +981,14 @@ pub(crate) fn value_of<T>(
     if child.is_none() && key == sp_storage::well_known_keys::CODE {
         crate::probe::count(crate::probe::Site::CodeValueRead, 1);
     }
-    let entry = match child {
-        None => Entry::of(key),
-        Some(_) => Key::ChildRoots,
-    };
-    let absent = merkle.is_some_and(|merkle| merkle.position(entry.bytes()).is_none());
-    if child.is_none() && absent {
-        return receive(None);
-    }
     let row = {
         let published = publication.at(block)?;
-        if absent && block >= published.published.drained() {
-            return receive(None);
-        }
         if let Some(place) = branch.get(Trie::of(child.map(ChildInfo::storage_key)), key) {
             let value = crate::generation::value(branch.changes(place), place.item());
             return receive(value.map(|value| StorageBytes {
                 hashed: value.hashed,
                 bytes: Cow::Borrowed(value.bytes),
             }));
-        }
-        let finalized_merkle =
-            published.published.committed.is_some_and(|head| head.number() == block)
-                && !published.published.merkle.elements().is_empty();
-        if merkle.is_none()
-            && finalized_merkle
-            && published.published.merkle.position(entry.bytes()).is_none()
-        {
-            return receive(None);
         }
         let flat = holding::flat_available(&published.published, block);
         let indexed = flat
@@ -1812,17 +1780,11 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    fn get(
-        store: &crate::Store,
-        number: u32,
-        state: &crate::BlockTrie,
-        key: &[u8],
-    ) -> Option<StorageBytes<Vec<u8>>> {
+    fn get(store: &crate::Store, number: u32, key: &[u8]) -> Option<StorageBytes<Vec<u8>>> {
         super::get(
             &Publication::current(store.core()),
             &store.chain().genesis_hash(),
             Some(number),
-            Some(state.merkle().unwrap()),
             None,
             None,
             key,
@@ -1883,11 +1845,10 @@ pub(crate) mod tests {
         .unwrap();
         let genesis = store.chain().genesis_hash();
         let get = |block: Option<u32>, child: Option<&ChildInfo>, key: &[u8]| {
-            super::get(
+            crate::state::kept::get(
                 &Publication::current(store.core()),
                 &genesis,
                 block,
-                Some(&merkle),
                 None,
                 child,
                 key,
@@ -1922,7 +1883,10 @@ pub(crate) mod tests {
         let error = get(Some(100), None, b"present").unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::Unavailable);
         assert!(matches!(error, StoreError::MissingHistory { block: 100 }), "{error:?}");
-        assert!(get(Some(100), None, b"absent").unwrap().is_none());
+        let absent = get(Some(100), None, b"absent").unwrap_err();
+        assert_eq!(absent.kind(), crate::ErrorKind::Unavailable);
+        assert!(matches!(absent, StoreError::MissingHistory { block: 100 }), "{absent:?}");
+        assert_eq!(absent.to_string(), error.to_string());
         assert_eq!(next(Some(100), None).unwrap_err().kind(), crate::ErrorKind::Unavailable);
         for upper in [Bound::Excluded(b"present".as_slice()), Bound::Included(b"pre".as_slice())] {
             assert!(rows(upper).next().is_none());
@@ -1934,9 +1898,13 @@ pub(crate) mod tests {
         assert!(cursor.rows.is_none());
         drop(cursor);
         let child = ChildInfo::new_default(b"absent-child");
-        assert!(get(Some(100), Some(&child), b"key").unwrap().is_none());
-        // reason: a scan of a child asks history whether the block holds the child, as the SDK
-        // backend's iteration does; a point read answers from the merkle values it holds.
+        let absent_child = get(Some(100), Some(&child), b"key").unwrap_err();
+        assert_eq!(absent_child.kind(), crate::ErrorKind::Unavailable);
+        assert!(
+            matches!(absent_child, StoreError::MissingHistory { block: 100 }),
+            "{absent_child:?}"
+        );
+        assert_eq!(absent_child.to_string(), error.to_string());
         assert_eq!(
             next(Some(100), Some(&child)).unwrap_err().kind(),
             crate::ErrorKind::Unavailable
@@ -1977,14 +1945,12 @@ pub(crate) mod tests {
                 )
                 .unwrap();
         }
-        let head = store.state().unwrap();
         let child = ChildInfo::new_default(b"absent-child");
         assert!(100 < store.core().published.load().published.drained());
         let error = super::get(
             &Publication::current(store.core()),
             &store.chain().genesis_hash(),
             Some(100),
-            Some(head.merkle().unwrap()),
             None,
             Some(&child),
             b"key",
@@ -2022,43 +1988,26 @@ pub(crate) mod tests {
             );
         }
         write.commit().unwrap();
-        let merkle = MerkleValues::new(vec![
-            Row {
-                entry: Entry::of(b"hashed").into_owned(),
-                value: StorageBytes::hashed(BlakeTwo256::hash(&code).as_bytes().to_vec()),
-            },
-            Row {
-                entry: Entry::of(b"inline").into_owned(),
-                value: StorageBytes::inline(inline.clone()),
-            },
-            Row {
-                entry: Entry::of(b"other").into_owned(),
-                value: StorageBytes::hashed(vec![9; 32]),
-            },
-        ])
-        .unwrap();
-        let get = |key: &[u8]| {
-            super::get(
+        let expected = StoreError::MissingHistory { block: 100 }.to_string();
+        for key in [b"hashed".as_slice(), b"inline", b"other", b"absent"] {
+            let error = crate::state::kept::get(
                 &Publication::current(store.core()),
                 &store.chain().genesis_hash(),
                 Some(100),
-                Some(&merkle),
                 None,
                 None,
                 key,
             )
-            .map(|found| found.map(|Charged { value, charge: _charge }| value))
-            .map_err(|error| error.kind())
-        };
-        for key in [b"hashed".as_slice(), b"inline", b"other"] {
+            .unwrap_err();
             assert_eq!(
-                get(key),
-                Err(crate::ErrorKind::Unavailable),
+                error.kind(),
+                crate::ErrorKind::Unavailable,
                 "{:?}",
                 String::from_utf8_lossy(key)
             );
+            assert!(matches!(error, StoreError::MissingHistory { block: 100 }), "{error:?}");
+            assert_eq!(error.to_string(), expected);
         }
-        assert_eq!(get(b"absent"), Ok(None));
     }
 
     #[test]
@@ -2249,7 +2198,6 @@ pub(crate) mod tests {
                 &Publication::current(store.core()),
                 &store.chain().genesis_hash(),
                 1,
-                None,
                 &Target { child: None, key },
                 &mut Charge::default(),
                 &mut |found| {
@@ -2311,17 +2259,13 @@ pub(crate) mod tests {
             let expected = rows(&store, number, &kept);
             assert_eq!(kept.merkle().unwrap().root(), root);
             for (key, value) in &expected {
-                assert_eq!(get(&store, number, &kept, key).as_ref(), Some(value));
+                assert_eq!(get(&store, number, key).as_ref(), Some(value));
             }
             for account in 0..5 {
                 for name in ["Written", "Second"] {
                     let key = [encode_storage_key_prefix("Kept", name).as_slice(), &[account; 32]]
                         .concat();
-                    assert_eq!(
-                        get(&store, number, &kept, &key),
-                        expected.get(&key).cloned(),
-                        "{number}"
-                    );
+                    assert_eq!(get(&store, number, &key), expected.get(&key).cloned(), "{number}");
                 }
             }
             assert!(crate::store::tests::only_published(&store));
@@ -2374,7 +2318,6 @@ pub(crate) mod tests {
             assert!(store.close().unwrap().is_some());
         }
         let number = 4094;
-        let kept = state(&store, number);
         let key = sp_storage::well_known_keys::CODE;
         let value = code;
         let get = || {
@@ -2382,7 +2325,6 @@ pub(crate) mod tests {
                 &Publication::current(store.core()),
                 &store.chain().genesis_hash(),
                 Some(number),
-                Some(kept.merkle().unwrap()),
                 None,
                 None,
                 key,
@@ -2454,7 +2396,6 @@ pub(crate) mod tests {
                 &Publication::current(store.core()),
                 &store.chain().genesis_hash(),
                 Some(4094),
-                None,
                 None,
                 Some(&child),
                 b"key"
@@ -2632,7 +2573,7 @@ pub(crate) mod tests {
             }
             assert_eq!(resumed, expected);
             for (key, value) in &expected {
-                assert_eq!(get(&store, *number, kept, key).as_ref(), Some(value));
+                assert_eq!(get(&store, *number, key).as_ref(), Some(value));
             }
         }
         assert!(crate::store::tests::only_published(&store));
@@ -3672,7 +3613,6 @@ pub(crate) mod tests {
                     &publication,
                     &store.chain().genesis_hash(),
                     block,
-                    None,
                     &Target { child: None, key: &key },
                     &mut Charge::default(),
                     &mut |found| Ok(found.map(|value| value.bytes.into_owned())),

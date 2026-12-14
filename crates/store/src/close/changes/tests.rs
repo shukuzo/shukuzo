@@ -107,7 +107,7 @@ fn declared_schema_maps_refuse_and_release_query_admission() {
     use std::collections::BTreeSet;
 
     let directory = shukuzo_test_utils::directory::scratch();
-    let store =
+    let _store =
         crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
     let limit = Arc::new(AtomicUsize::new(usize::MAX));
     let current = Arc::new(AtomicUsize::new(0));
@@ -128,27 +128,33 @@ fn declared_schema_maps_refuse_and_release_query_admission() {
         })
         .unwrap(),
     );
-    let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
-    let entries = BTreeSet::from([entry.clone()]);
     let index =
         Entry::Index(scale_info::Path { segments: vec!["admission".to_owned(), "Key".to_owned()] });
     let selected = BTreeSet::from([index.clone()]);
-    let context = sp_core::traits::CallContext::Onchain;
-    let typed = [(1..=2, None, context), (3..=4, None, context)];
-    let capture = || {
-        super::declared(
-            &store,
-            super::Typing { entries: &entries, indices: Some(&selected) },
-            1..=4,
-            typed.clone().map(Ok),
-            Some(&budget),
-        )
+    let capture = || -> Result<_, crate::StoreError> {
+        let mut charge = crate::import::charge(Some(&budget), 0)?;
+        let mut bodies = Vec::new();
+        let mut indices = super::Indices::new();
+        let _ = super::slot(&mut indices, &index, &mut charge)?;
+        for range in [1..=2, 3..=4] {
+            super::record_run(
+                &(1..=4),
+                range,
+                None,
+                Some(&selected),
+                &mut bodies,
+                &mut indices,
+                &mut charge,
+                Some(&budget),
+            )?;
+        }
+        Ok((bodies, indices, charge))
     };
-    let (schemas, indices, charge) = capture().unwrap();
-    assert_eq!(schemas[&entry].len(), 2);
-    assert_eq!(schemas[&entry][0].0, 1..=2);
-    assert_eq!(schemas[&entry][1].0, 3..=4);
-    assert!(schemas[&entry].iter().all(|(_, schema)| schema.is_none()));
+    let (bodies, indices, charge) = capture().unwrap();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[0].0, 1..=2);
+    assert_eq!(bodies[1].0, 3..=4);
+    assert!(bodies.iter().all(|(_, signer)| signer.is_none()));
     assert_eq!(indices[&index].len(), 2);
     assert!(indices[&index].iter().all(|(_, sources)| sources.is_none()));
     let retained = charge.bytes();
@@ -156,7 +162,7 @@ fn declared_schema_maps_refuse_and_release_query_admission() {
     assert!(retained > 0);
     assert_eq!(current.load(Ordering::Relaxed), retained);
     assert_eq!(budget.remaining(), budget.limit() - retained);
-    drop((schemas, indices, charge));
+    drop((bodies, indices, charge));
     assert_eq!(current.load(Ordering::Relaxed), 0);
     assert_eq!(budget.remaining(), budget.limit());
     for maximum in [1, retained / 2, maximum - 1] {

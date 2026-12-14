@@ -57,11 +57,6 @@ impl SharedCache {
         &self.hasher
     }
 
-    fn shard(&self, hash: &H256) -> Option<&Shard> {
-        let position = usize::from(hash.0[0]).checked_rem(self.nodes.len())?;
-        self.nodes.get(position)
-    }
-
     pub(crate) fn get(&self, hash: &H256) -> Option<Vec<u8>> {
         self.shard(hash)?.lock().get(hash).cloned()
     }
@@ -97,6 +92,11 @@ impl SharedCache {
                 self.insert(&hash, value);
             }
         }
+    }
+
+    fn shard(&self, hash: &H256) -> Option<&Shard> {
+        let position = usize::from(hash.0[0]).checked_rem(self.nodes.len())?;
+        self.nodes.get(position)
     }
 }
 

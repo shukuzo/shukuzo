@@ -1,18 +1,18 @@
+use crate::code::declared::Runtime;
+use crate::code::declared::reader::Point;
 use crate::code::history;
 use crate::import::index;
-use crate::runtime::Facts;
-use crate::schema::{Batches, ExtrinsicBatches, FileSchema, Selected, Storage};
+use crate::schema::{Batches, ExtrinsicBatches, Selected, Storage};
 use crate::{Store, StoreError};
 use arrow::array::cast::AsArray as _;
 use arrow::array::{Array as _, ArrayRef, BooleanArray, RecordBatch, UInt32Array};
 use arrow::datatypes::SchemaRef;
 use shukuzo_core::memory::{Budget, Charge};
-use shukuzo_core::merkle::{Entry, Key, StorageBytes};
+use shukuzo_core::merkle::{Entry, StorageBytes};
 
 use shukuzo_core::decode::program::{Decoder, Program};
-use shukuzo_core::extrinsic::table::{Selection, Table};
+use shukuzo_core::extrinsic::table::{Selection, Signer, Table};
 use shukuzo_core::storage::KeyBatch;
-use sp_core::traits::CallContext;
 
 use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,7 +26,7 @@ const RAW_HASHED: usize = 2;
 const RAW_VALUE: usize = 3;
 const EXTRINSIC_COLUMNS: usize = 4;
 
-pub(crate) type Schemas = BTreeMap<Entry, Vec<(RangeInclusive<u32>, Option<FileSchema>)>>;
+pub(crate) type BodyRun = (RangeInclusive<u32>, Option<Arc<Signer>>);
 pub(crate) type Indices = BTreeMap<Entry, Ranges>;
 /// The coordinates of a decoded storage item.
 struct Row {
@@ -689,135 +689,166 @@ fn slot<'map, T>(
     Ok(map.get_mut(entry).expect("the schema entry was inserted"))
 }
 
-/// The entries a typing writes schemas for.
-#[derive(Clone, Copy)]
-pub(crate) struct Typing<'entries> {
-    /// The entries to type.
-    pub entries: &'entries BTreeSet<Entry>,
-    /// The index entries to type, every index when none.
-    pub indices: Option<&'entries BTreeSet<Entry>>,
-}
-
 pub(crate) fn schemas(
     store: &Store,
     current: &Arc<crate::store::Committed>,
-    selection: Typing<'_>,
+    selected: Option<&BTreeSet<Entry>>,
     blocks: RangeInclusive<u32>,
     budget: Option<&Arc<Budget>>,
-) -> Result<(Schemas, Indices, Charge), StoreError> {
-    let (typed, _typed) = history::typed_in(store, current, blocks.clone(), None, budget)?;
-    // reason: each run's facts are read as it is typed, so one run's are held at a time.
-    let typed = typed.into_iter().map(|(range, identity, context)| {
-        identity
-            .map(|recorded| store.runtimes().recorded_facts(&recorded))
-            .transpose()
-            .map(|facts| (range, facts.flatten(), context))
-    });
-    declared(store, selection, blocks, typed, budget)
+) -> Result<(Vec<BodyRun>, Indices, Charge), StoreError> {
+    let mut working = crate::import::charge(budget, 0)?;
+    let mut charge = crate::import::charge(budget, 0)?;
+    let mut bodies = Vec::new();
+    let mut indices = Indices::new();
+    for entry in selected.into_iter().flatten().filter(|entry| matches!(entry, Entry::Index(_))) {
+        let _ = slot(&mut indices, entry, &mut charge)?;
+    }
+    if blocks.is_empty() {
+        return Ok((bodies, indices, charge));
+    }
+    let held = history::kept(store.chain(), current, &crate::code::parents(&blocks), &mut working)?;
+    let table = current.read.open_table(crate::code::declared::DECLARATIONS)?;
+    let prepared = current.read.open_table(crate::runtime::PREPARED)?;
+    crate::code::declared::reader::visit(&current.read, &blocks, *blocks.end(), |interval, runtime| {
+        let start = (*interval.start()).max(*blocks.start());
+        let end = (*interval.end()).min(*blocks.end());
+        if start > end {
+            return Ok(true);
+        }
+        for (sub, is_kept) in split_kept(start..=end, &held, &mut working)? {
+            let point = match (is_kept, &runtime) {
+                (true, Runtime::Read(code)) => {
+                    let state = crate::code::state(*sub.start()).0;
+                    Some(Point::recorded(
+                        &table,
+                        &prepared,
+                        state,
+                        *code,
+                        crate::import::charge(budget, 0)?,
+                    )?)
+                }
+                _ => None,
+            };
+            record_run(
+                &blocks,
+                sub,
+                point,
+                selected,
+                &mut bodies,
+                &mut indices,
+                &mut charge,
+                budget,
+            )?;
+        }
+        Ok(true)
+    })?;
+    Ok((bodies, indices, charge))
 }
 
 /// The schemas typing `blocks`: genesis by its own code, and each block by the code that executed
 /// it, whose metadata is derived where `runtimes/3` lacks it on the instance that executed the
 /// run's last block in `blocks`, under the `:heappages` that `heap_pages` reads at its parent.
 pub(crate) fn prepared(
-    store: &Store,
     state: &[crate::code::Run],
     execution: &[crate::code::Run],
     heap_pages: impl Fn(u32) -> Result<Option<u64>, StoreError>,
-    entries: &BTreeSet<Entry>,
     blocks: RangeInclusive<u32>,
-) -> Result<(Schemas, Indices), StoreError> {
-    let selection = Typing { entries, indices: None };
-    let mut typed = Vec::new();
+) -> Result<(Vec<BodyRun>, Indices), StoreError> {
+    let mut charge = Charge::default();
+    let mut bodies = Vec::new();
+    let mut indices = Indices::new();
     if blocks.contains(&0) {
         let selected =
             state.iter().find(|run| run.states.contains(&0)).and_then(|run| run.selection.as_ref());
-        let facts = facts_of(store, selected, None, selection, &heap_pages)?;
-        if typed.try_reserve(1).is_err() {
-            return Err(StoreError::OutOfMemory);
-        }
-        typed.push(Ok((0..=0, facts, CallContext::Offchain)));
+        let point = fresh_point(selected, None, &heap_pages)?;
+        record_run(&blocks, 0..=0, point, None, &mut bodies, &mut indices, &mut charge, None)?;
     }
     for crate::code::Run { states: range, selection: selected } in execution {
         let start = range.start().saturating_add(1).max(*blocks.start());
         let end = range.end().saturating_add(1).min(*blocks.end());
         if start <= end {
-            let facts = facts_of(
-                store,
-                selected.as_ref(),
-                crate::code::execution(end),
-                selection,
-                &heap_pages,
+            let point = fresh_point(selected.as_ref(), crate::code::execution(end), &heap_pages)?;
+            record_run(
+                &blocks,
+                start..=end,
+                point,
+                None,
+                &mut bodies,
+                &mut indices,
+                &mut charge,
+                None,
             )?;
-            if typed.try_reserve(1).is_err() {
-                return Err(StoreError::OutOfMemory);
-            }
-            typed.push(Ok((start..=end, facts, CallContext::Onchain)));
         }
     }
-    let (schemas, indices, _) = declared(store, selection, blocks, typed, None)?;
-    Ok((schemas, indices))
+    Ok((bodies, indices))
 }
 
-/// Whether one of `entries` is typed by metadata.
-fn needs_types(entries: &BTreeSet<Entry>) -> bool {
-    entries.iter().any(|entry| matches!(entry, Entry::Extrinsics | Entry::Main(Key::Prefix(_))))
-}
-
-/// The facts of the metadata of the code `selected` names, none when there is no code, no
-/// portable registry, or no entry needs the metadata and the code has no metadata API; derived
-/// under the `:heappages` at `executed`'s parent when `executed` names one.
-fn facts_of(
-    store: &Store,
+fn fresh_point(
     selected: Option<&crate::code::Selection>,
     executed: Option<u32>,
-    selection: Typing<'_>,
     heap_pages: &impl Fn(u32) -> Result<Option<u64>, StoreError>,
-) -> Result<Option<Arc<Facts>>, StoreError> {
+) -> Result<Option<Point<'static>>, StoreError> {
     let Some(selected) = selected else { return Ok(None) };
-    if !needs_types(selection.entries)
-        && selection.indices.is_none()
-        && selected
-            .code()
-            .version()
-            .api_version(&sp_crypto_hashing::blake2_64(b"Metadata"))
-            .is_none()
-    {
+    if selected.code().version().api_version(&crate::runtime::METADATA_API).is_none() {
         return Ok(None);
     }
     let metadata = match executed {
         Some(parent) => selected.code().executed_metadata(|| heap_pages(parent)),
         None => selected.code().metadata(),
     }?;
-    store.facts(&metadata)
+    if metadata.resolution().is_err() {
+        return Ok(None);
+    }
+    Point::fresh(&metadata).map(Some)
 }
 
-/// The schema `entry` takes from `prepared`'s metadata, none without metadata.
-fn file_schema(
-    store: &Store,
-    prepared: Option<&Arc<Facts>>,
-    entry: &Entry,
-) -> Result<Option<FileSchema>, StoreError> {
-    let Some(facts) = prepared else { return Ok(None) };
-    let identity = facts.metadata().identity();
-    if matches!(entry, Entry::Extrinsics) {
-        let table = store.runtimes().table(&identity, || Ok(Some(Arc::clone(facts))))?;
-        Ok(table.map(|table| FileSchema::Extrinsics { table }))
-    } else {
-        let storage = store.runtimes().storage(&identity, entry, || Ok(Some(Arc::clone(facts))))?;
-        Ok(storage.map(FileSchema::Storage))
+/// Splits `span` into maximal contiguous sub-ranges whose parent state is kept in `held` or not.
+pub(crate) fn split_kept(
+    span: RangeInclusive<u32>,
+    held: &[RangeInclusive<u32>],
+    charge: &mut Charge,
+) -> Result<Vec<(RangeInclusive<u32>, bool)>, StoreError> {
+    let mut parts = Vec::new();
+    let mut cursor = *span.start();
+    let end = *span.end();
+    for states in held {
+        let first = if *states.start() == 0 { 0 } else { states.start().saturating_add(1) };
+        let last = states.end().saturating_add(1);
+        if last < cursor {
+            continue;
+        }
+        if first > end {
+            break;
+        }
+        if first > cursor {
+            push(&mut parts, (cursor..=first - 1, false), charge)?;
+            cursor = first;
+        }
+        let through = last.min(end);
+        push(&mut parts, (cursor..=through, true), charge)?;
+        let Some(next) = through.checked_add(1) else {
+            return Ok(parts);
+        };
+        cursor = next;
+        if cursor > end {
+            return Ok(parts);
+        }
     }
+    if cursor <= end {
+        push(&mut parts, (cursor..=end, false), charge)?;
+    }
+    Ok(parts)
 }
 
 /// An index's ranges in block order, each with its sources where the runtime declares any.
-pub(crate) type Ranges = Vec<(RangeInclusive<u32>, Option<index::Sources>)>;
+pub(crate) type Ranges = Vec<(RangeInclusive<u32>, Option<index::IndexRun>)>;
 
 /// The ranges of an index entry first seen in `range`: unsourced before it within `blocks`, then
 /// sourced by `sources`.
 fn new_ranges(
     blocks: &RangeInclusive<u32>,
     range: &RangeInclusive<u32>,
-    sources: index::Sources,
+    sources: index::IndexRun,
     charge: &mut Charge,
 ) -> Result<Ranges, StoreError> {
     let mut ranges = Vec::new();
@@ -828,100 +859,36 @@ fn new_ranges(
     Ok(ranges)
 }
 
-/// The entries of `entries` that a range typed by metadata writes schemas for.
-fn wanted_entries(
-    entries: &BTreeSet<Entry>,
-    context: CallContext,
-    workspace: &mut Charge,
-) -> Result<Vec<Entry>, StoreError> {
-    let genesis = matches!(context, CallContext::Offchain);
-    let mut wanted = Vec::new();
-    for entry in entries.iter().filter(|entry| match entry {
-        Entry::Extrinsics => !genesis,
-        Entry::Main(Key::Prefix(_)) => true,
-        Entry::Main(Key::Short(_) | Key::ChildRoots) | Entry::Child(_) | Entry::Index(_) => false,
-    }) {
-        workspace.grow(crate::availability::entry_bytes(entry)?)?;
-        push(&mut wanted, entry.clone(), workspace)?;
-    }
-    Ok(wanted)
-}
-
-/// Adds the entries `dependencies` name, and the code and child prefix they need, to `entries`,
-/// and to `wanted` where a schema is written for them.
-fn depend<'entry>(
-    dependencies: impl IntoIterator<Item = &'entry Entry>,
-    entries: &mut BTreeSet<Entry>,
-    wanted: &mut Vec<Entry>,
-    workspace: &mut Charge,
-    temporary: &mut Charge,
-) -> Result<(), StoreError> {
-    let mut dependencies = crate::availability::entries(dependencies, workspace)?;
-    if !dependencies.is_empty() {
-        workspace.grow(sp_storage::well_known_keys::CODE.len())?;
-        crate::availability::insert(
-            &mut dependencies,
-            &Entry::Main(Entry::of(sp_storage::well_known_keys::CODE).into_owned()),
-            workspace,
-        )?;
-        if dependencies.iter().any(|entry| matches!(entry, Entry::Child(_))) {
-            crate::availability::insert(
-                &mut dependencies,
-                &Entry::Main(
-                    Entry::of(sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
-                        .into_owned(),
-                ),
-                workspace,
-            )?;
-        }
-    }
-    for source in &dependencies {
-        if entries.contains(source) {
-            continue;
-        }
-        crate::availability::insert(entries, source, temporary)?;
-        if matches!(source, Entry::Main(Key::Prefix(_))) {
-            workspace.grow(crate::availability::entry_bytes(source)?)?;
-            push(wanted, source.clone(), workspace)?;
-        }
-    }
-    Ok(())
-}
-
-fn declared(
-    store: &Store,
-    selection: Typing<'_>,
-    blocks: RangeInclusive<u32>,
-    typed: impl IntoIterator<
-        Item = Result<(RangeInclusive<u32>, Option<Arc<Facts>>, CallContext), StoreError>,
-    >,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one runtime interval updates both body signer runs and index runs under the caller's charge"
+)]
+fn record_run(
+    blocks: &RangeInclusive<u32>,
+    range: RangeInclusive<u32>,
+    mut point: Option<Point<'_>>,
+    selected: Option<&BTreeSet<Entry>>,
+    bodies: &mut Vec<BodyRun>,
+    indices: &mut Indices,
+    charge: &mut Charge,
     budget: Option<&Arc<Budget>>,
-) -> Result<(Schemas, Indices, Charge), StoreError> {
-    let Typing { entries, indices: selected } = selection;
-    let mut temporary = crate::import::charge(budget, 0)?;
-    let mut charge = crate::import::charge(budget, 0)?;
-    let mut entries = crate::availability::entries(entries, &mut temporary)?;
-    let mut sources = Schemas::new();
-    let mut indices = Indices::new();
-    for entry in selected.into_iter().flatten().filter(|entry| matches!(entry, Entry::Index(_))) {
-        let _ = slot(&mut indices, entry, &mut charge)?;
+) -> Result<(), StoreError> {
+    if range.contains(&0) {
+        push(bodies, (0..=0, None), charge)?;
+        if *range.end() >= 1 {
+            let signer = point.as_mut().map(|point| point.signer(charge)).transpose()?.flatten();
+            push(bodies, (1..=*range.end(), signer), charge)?;
+        }
+    } else {
+        let signer = point.as_mut().map(|point| point.signer(charge)).transpose()?.flatten();
+        push(bodies, (range.clone(), signer), charge)?;
     }
     let indexed = selected.is_none() || !indices.is_empty();
-    if !needs_types(&entries) && !indexed {
-        return Ok((sources, indices, charge));
-    }
-    for run in typed {
-        let (range, prepared, context) = run?;
-        let mut workspace = crate::import::charge(budget, 0)?;
-        if range.contains(&0) && entries.contains(&Entry::Extrinsics) {
-            push(slot(&mut sources, &Entry::Extrinsics, &mut charge)?, (0..=0, None), &mut charge)?;
-        }
-        let mut wanted = wanted_entries(&entries, context, &mut workspace)?;
-        let prepared = prepared.as_ref();
+    if indexed {
         let mut current_charge = crate::import::charge(budget, 0)?;
-        let mut current = match (prepared, indexed) {
-            (Some(described), true) => {
-                match index::schemas(store.runtimes(), described, selected, &mut current_charge)
+        let mut current = match point.as_mut() {
+            Some(point) => {
+                match index::schemas(point, selected, &mut current_charge)
                     .map_err(|cause| cause.index_sources(&range))
                 {
                     Ok(schemas) => schemas,
@@ -932,35 +899,19 @@ fn declared(
                     Err(error) => return Err(error),
                 }
             }
-            (None, _) | (Some(_), false) => BTreeMap::new(),
+            None => BTreeMap::new(),
         };
-        depend(
-            current.values().flat_map(|schemas| schemas.keys()),
-            &mut entries,
-            &mut wanted,
-            &mut workspace,
-            &mut temporary,
-        )?;
-        for entry in &wanted {
-            let schema = file_schema(store, prepared, entry)?;
-            push(slot(&mut sources, entry, &mut charge)?, (range.clone(), schema), &mut charge)?;
+        for (entry, ranges) in indices.iter_mut() {
+            push(ranges, (range.clone(), current.remove(entry)), charge)?;
         }
-        if indexed {
-            for (entry, ranges) in &mut indices {
-                push(ranges, (range.clone(), current.remove(entry)), &mut charge)?;
-            }
-            for (entry, found) in current {
-                let ranges = new_ranges(&blocks, &range, found, &mut charge)?;
-                charge.grow(crate::availability::tree_bytes::<(Entry, Ranges)>(1)?)?;
-                let _ = indices.insert(entry, ranges);
-            }
-            charge.absorb(current_charge);
+        for (entry, found) in current {
+            let ranges = new_ranges(blocks, &range, found, charge)?;
+            charge.grow(crate::availability::tree_bytes::<(Entry, Ranges)>(1)?)?;
+            let _ = indices.insert(entry, ranges);
         }
+        charge.absorb(current_charge);
     }
-    for ranges in sources.values_mut() {
-        ranges.sort_unstable_by_key(|(range, _)| *range.start());
-    }
-    Ok((sources, indices, charge))
+    Ok(())
 }
 
 #[cfg(test)]

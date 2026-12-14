@@ -1,14 +1,6 @@
-use crate::rpc::answer::{Response, Serialization};
-use crate::rpc::concurrency::{Connection, Permits, Subscription, subscription_read};
-use crate::rpc::eth::block::{self, VERSION_FAILED};
-use crate::rpc::eth::filters::route::{self, Head};
-use crate::rpc::eth::logs::{self, Filter};
-use crate::rpc::eth::read::capture;
-use crate::rpc::eth::receipt::LogInclusion;
-use crate::rpc::eth::{EthError, submit};
-use crate::rpc::{RpcError, RuntimeCalls, parameters};
-use crate::service::{TransactionPool, Valid};
-use crate::warp::syncing::Syncing;
+use std::sync::Arc;
+use std::time::Instant;
+
 use jsonrpsee::core::RegisterMethodError;
 use jsonrpsee::core::server::{SubscriptionCloseResponse, SubscriptionMessage, SubscriptionSink};
 use jsonrpsee::types::ErrorObjectOwned;
@@ -20,9 +12,17 @@ use shukuzo_core::block::Block;
 use shukuzo_core::memory::Charge;
 use sp_blockchain::HeaderBackend as _;
 use sp_core::H256;
-use std::sync::Arc;
-use std::time::Instant;
 use tokio::sync::broadcast;
+
+use crate::rpc::answer::{Response, Serialization};
+use crate::rpc::concurrency::{self, Connection, Permits, Subscription};
+use crate::rpc::eth::filters::route::{self, Head};
+use crate::rpc::eth::logs::{self, Filter};
+use crate::rpc::eth::receipt::LogInclusion;
+use crate::rpc::eth::{EthError, block, submit};
+use crate::rpc::{RpcError, RuntimeCalls};
+use crate::service::{TransactionPool, Valid};
+use crate::warp::syncing::Syncing;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -101,7 +101,7 @@ pub(crate) fn module(
                     return SubscriptionCloseResponse::None;
                 }
             };
-            let request = parameters(&params, |seq| {
+            let request = crate::rpc::parameters(&params, |seq| {
                 Ok(Subscribe {
                     kind: seq.next().map_err(Box::new)?,
                     params: seq.optional_next().map_err(Box::new)?,
@@ -187,18 +187,24 @@ impl Subscriptions {
         sink: &SubscriptionSink,
     ) -> Result<(), RpcError> {
         match feed {
-            Feed::Pending(mut updates) => loop {
-                let (native, valid) = updates.recv().await.map_err(|error| gap(&error))?;
-                let at = subscription_read(ext, || capture(&self.calls, &native, VERSION_FAILED))
+            Feed::Pending(mut updates) => {
+                // Bound: One transaction per pass until a gap, closure or cancellation.
+                loop {
+                    let (native, valid) = updates.recv().await.map_err(|error| gap(&error))?;
+                    let at = concurrency::subscription_read(ext, || {
+                        crate::rpc::eth::read::capture(&self.calls, &native, block::VERSION_FAILED)
+                    })
                     .await?;
-                for transaction in
-                    submit::filtered(&self.calls, ext, &at, &[valid.data().as_ref()]).await?
-                {
-                    send(sink, &transaction.hash()).await?;
+                    for transaction in
+                        submit::filtered(&self.calls, ext, &at, &[valid.data().as_ref()]).await?
+                    {
+                        send(sink, &transaction.hash()).await?;
+                    }
                 }
-            },
+            }
             Feed::Sync { initial, mut updates } => {
                 self.send_sync(ext, sink, SyncStatus::from(initial)).await?;
+                // Bound: One sync transition per pass until a gap, closure or cancellation.
                 loop {
                     let major = updates.recv().await.map_err(|error| gap(&error))?;
                     self.send_sync(ext, sink, SyncStatus::from(major)).await?;
@@ -206,6 +212,7 @@ impl Subscriptions {
             }
             Feed::Blocks { mut previous, mut updates } => {
                 let mut delivered = None;
+                // Bound: One head per pass until a gap, closure or cancellation.
                 loop {
                     let (number, hash) = updates.recv().await.map_err(|error| gap(&error))?;
                     let next = Head { number, hash };
@@ -238,9 +245,10 @@ impl Subscriptions {
         let maximum = logs::limit(ext).maximum();
         let old =
             if previous.number != 0 || !previous.hash.is_zero() { Some(previous) } else { None };
-        let path =
-            subscription_read(ext, || route::to(&self.calls, old, next, 0, maximum, self.clock))
-                .await?;
+        let path = concurrency::subscription_read(ext, || {
+            route::to(&self.calls, old, next, 0, maximum, self.clock)
+        })
+        .await?;
         let next_floor = path.delivered(delivered);
         let Some((log_filter, mut rows)) = rows else {
             for head in path.enacted {
@@ -248,7 +256,7 @@ impl Subscriptions {
             }
             return Ok(next_floor);
         };
-        let (first, last) = subscription_read(ext, || {
+        let (first, last) = concurrency::subscription_read(ext, || {
             let info = self.calls.client.info();
             let first = if let Some(from) = log_filter.lower_bound() {
                 logs::bound(&self.calls, &info, Some(from))?.0
@@ -326,7 +334,7 @@ fn gap(error: &broadcast::error::RecvError) -> RpcError {
     }
 }
 
-async fn send(sink: &SubscriptionSink, value: &impl Serialize) -> Result<(), RpcError> {
+async fn send<Value: Serialize>(sink: &SubscriptionSink, value: &Value) -> Result<(), RpcError> {
     let message = SubscriptionMessage::from_json(value).map_err(RpcError::Encode)?;
     let Ok(()) = sink.send_timeout(message, logs::TIMEOUT).await else {
         return Err(RpcError::from(EthError::Internal("Ethereum subscription delivery failed")));

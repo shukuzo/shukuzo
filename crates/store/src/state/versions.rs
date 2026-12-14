@@ -58,6 +58,7 @@ fn covered(
         })
         .peekable();
     let mut next = u64::from((*persisted.start()).max(1));
+    // Bound: consumes one earliest interval per pass until past persisted_end, a gap or stop.
     while next <= u64::from(persisted_end) {
         if stop() {
             return ControlFlow::Break(());
@@ -121,6 +122,7 @@ fn gap(
         })
         .peekable();
     let mut next = u64::from((*persisted.start()).max(1));
+    // Bound: consumes one earliest interval per pass until past persisted_end, a gap or stop.
     while next <= u64::from(persisted_end) {
         if stop() {
             return Ok(ControlFlow::Break(None));
@@ -156,8 +158,8 @@ fn gap(
 }
 
 /// The next constant interval of the entry, or `Continue(None)` when there is none.
-fn next_constant<E>(
-    constants: &mut impl Iterator<Item = Result<ControlFlow<(), RangeInclusive<u32>>, E>>,
+fn next_constant<I: Iterator<Item = Result<ControlFlow<(), RangeInclusive<u32>>, E>>, E>(
+    constants: &mut I,
 ) -> Result<ControlFlow<(), Option<RangeInclusive<u32>>>, StoreError>
 where
     StoreError: From<E>,
@@ -225,7 +227,7 @@ pub(crate) fn read<'read, F: FnMut() -> bool>(
         after: None,
         cursor: None,
         held,
-        _hold: hold,
+        hold,
         cancelled: cancelled.into_inner(),
         done: false,
     };
@@ -244,7 +246,11 @@ pub struct Versions<'read, F> {
     /// The held writes of the range still to hand out, newest first.
     held: Vec<Place>,
     /// Bounded work retains its lease. A client owns the State's captured sources.
-    _hold: crate::store::Hold,
+    #[expect(
+        dead_code,
+        reason = "keeps the bounded version read's publication lease held until drop"
+    )]
+    hold: crate::store::Hold,
     cancelled: F,
     done: bool,
 }
@@ -420,6 +426,7 @@ impl VersionCursor {
             .as_ref()
             .and_then(|row| row.history().next(first))
             .filter(|range| *range <= last);
+        // Bound: takes the next later history range until unindexed, overflow or past last.
         while let Some(range) = flat {
             let Some(row) = self.flat.as_ref() else { break };
             if !self.indexes.contains_key(&(range * self.blocks_per_file)) {
@@ -431,21 +438,23 @@ impl VersionCursor {
                 .filter(|range| *range <= last);
         }
         let range = first * self.blocks_per_file..=*self.blocks.end();
-        let indexed =
-            self.indexes.iter().filter(|(key, _)| range.contains(key)).find_map(|(key, index)| {
-                index
-                    .keys(&self.entry)
-                    .and_then(|keys| keys.get(self.key.as_slice()))
-                    .map(|_| key / self.blocks_per_file)
-            });
+        let mut indexed = None;
+        for (key, index) in &self.indexes {
+            if range.contains(key)
+                && index.keys(&self.entry).and_then(|keys| keys.get(self.key.as_slice())).is_some()
+            {
+                indexed = Some(key / self.blocks_per_file);
+                break;
+            }
+        }
         [flat, indexed].into_iter().flatten().min()
     }
 
     /// The files of the interval's key index that hold the key within the blocks.
-    fn indexed_files(
+    fn indexed_files<F: FnMut() -> bool>(
         &self,
         index: &crate::state::index::Index,
-        cancelled: &mut impl FnMut() -> bool,
+        cancelled: &mut F,
     ) -> Result<ControlFlow<(), Vec<Pending>>, StoreError> {
         let mut files = Vec::new();
         let Some(places) = index.keys(&self.entry).and_then(|keys| keys.get(self.key.as_slice()))
@@ -472,10 +481,10 @@ impl VersionCursor {
     }
 
     /// The files of an interval without a key index that hold the entry within the blocks.
-    fn listed_files(
+    fn listed_files<F: FnMut() -> bool>(
         &self,
         interval: u32,
-        cancelled: &mut impl FnMut() -> bool,
+        cancelled: &mut F,
     ) -> ControlFlow<(), Vec<Pending>> {
         let mut files = Vec::new();
         for file in crate::import::history::point::sources(&self.catalogue, &self.entry, interval) {
@@ -494,10 +503,10 @@ impl VersionCursor {
         ControlFlow::Continue(files)
     }
 
-    fn select(
+    fn select<F: FnMut() -> bool>(
         &mut self,
         interval: u32,
-        cancelled: &mut impl FnMut() -> bool,
+        cancelled: &mut F,
     ) -> Result<ControlFlow<()>, StoreError> {
         let first = interval * self.blocks_per_file;
         let found = match self.indexes.get(&first) {
@@ -510,13 +519,15 @@ impl VersionCursor {
         Ok(ControlFlow::Continue(()))
     }
 
-    fn next(
+    fn next<F: FnMut() -> bool>(
         &mut self,
-        cancelled: &mut impl FnMut() -> bool,
+        cancelled: &mut F,
     ) -> Result<ControlFlow<(), Option<u32>>, StoreError> {
+        // Bound: returns a block or selects a strictly later interval until exhausted or stopped.
         loop {
             let mut next = None;
             let mut index = 0;
+            // Bound: advances past a live row or swap-removes a spent row until none remain.
             while let Some(row) = self.rows.get_mut(index) {
                 if cancelled() {
                     return Ok(ControlFlow::Break(()));
@@ -538,6 +549,7 @@ impl VersionCursor {
                     }
                 }
             }
+            // Bound: pops one eligible pending file until the front starts later or empty.
             while self
                 .pending
                 .front()
@@ -575,11 +587,11 @@ impl VersionCursor {
         }
     }
 
-    fn read(
+    fn read<F: FnMut() -> bool>(
         &mut self,
         number: u32,
         value: &mut Answer,
-        cancelled: &mut impl FnMut() -> bool,
+        cancelled: &mut F,
     ) -> Result<ControlFlow<()>, StoreError> {
         for rows in &mut self.rows {
             if cancelled() {

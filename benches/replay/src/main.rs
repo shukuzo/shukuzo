@@ -8,7 +8,8 @@
 //! `shukuzo-replay <chain spec> <source store> <target store>` admits the source as a reader does
 //! and creates the target with the spec's chain and the source's file length, pruned to the last
 //! 256 blocks. Run again on a target it left, it resumes from the target's durable head. It raises
-//! its open-file limit as the node does.
+//! its open-file limit as the node does. Before starting a node on a replay target, create
+//! `<base>/chains/<chain-id>/history/` beside `store/`.
 
 #![forbid(unsafe_code)]
 
@@ -462,8 +463,8 @@ impl Replay {
         self.names(blocks, output)
     }
 
-    /// Compares the names of the target's files that end in `blocks` with the source's, writing
-    /// and counting a difference, then prunes the target.
+    /// Compares the names of the target's kept files that end in `blocks` with the source's,
+    /// writing and counting a difference, then prunes the target.
     fn names<W: Write>(
         &mut self,
         blocks: RangeInclusive<u32>,
@@ -538,8 +539,8 @@ fn block(source: &Arc<Store>, number: u32) -> Result<(Finalized, Vec<u8>), RunEr
     Ok((finalized, body.encode()))
 }
 
-/// The files `catalogue` records whose blocks end in `blocks`, each by its kind, first block,
-/// range and name.
+/// The kept files `catalogue` records whose blocks end in `blocks`, each by its kind, first block,
+/// range and name; derived index files are excluded.
 fn names(catalogue: &Snapshot, blocks: &RangeInclusive<u32>) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     for entry in catalogue.records() {
@@ -548,7 +549,7 @@ fn names(catalogue: &Snapshot, blocks: &RangeInclusive<u32>) -> BTreeSet<String>
             Range::Snapshot(block) => *block,
             Range::Changes(span) | Range::Segment(span) => *span.end(),
         };
-        if blocks.contains(&end) {
+        if !kind.is_derived() && blocks.contains(&end) {
             let name = entry.record.file.name();
             let _ = names.insert(format!("{kind:?} from {from}: {range:?} {name}"));
         }

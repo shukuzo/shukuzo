@@ -15,12 +15,13 @@ use arrow::array::{
 use arrow::datatypes::{Field, i256};
 use frame_decode::storage::StorageHasher;
 use parity_scale_codec::Encode;
-use scale_info::TypeInfo;
+use scale_info::{TypeDef, TypeInfo};
 use shukuzo_core::decode::DecodeError;
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::encode::{self, EncodeError};
 use shukuzo_core::error::ErrorKind;
 use shukuzo_core::memory::Charge;
+use shukuzo_core::schema::Schema;
 use shukuzo_core::schema::SchemaError;
 use shukuzo_core::storage::{self, StorageError};
 
@@ -159,6 +160,19 @@ fn encoding_programs_preserve_sliced_columns() {
     ]);
 }
 
+/// The declared type at a path of sequence elements and tuple positions.
+fn declared(schema: &Schema, positions: &[usize]) -> u32 {
+    let mut id = schema.columns()[0].0;
+    for &at in positions {
+        id = match &schema.registry().resolve(id).unwrap().type_def {
+            TypeDef::Sequence(list) if at == 0 => list.type_param.id,
+            TypeDef::Tuple(tuple) => tuple.fields[at].id,
+            _ => panic!("fixture path {positions:?}"),
+        };
+    }
+    id
+}
+
 #[test]
 fn encoding_fixed_items_refuses_values_in_row_order() {
     let schema = schema::<Vec<(u128, char)>>();
@@ -179,7 +193,7 @@ fn encoding_fixed_items_refuses_values_in_row_order() {
         (vec![i256::from_i128(7), i256::from_parts(0, 1)], vec!["a", "b"], 0, "u128 range"),
         (vec![i256::from_i128(7), i256::from_i128(11)], vec!["a", ""], 1, "empty char"),
     ] {
-        let ty: u32 = entries.fields()[index].metadata()["scale_type"].parse().unwrap();
+        let ty = declared(&schema, &[0, index]);
         let numbers = Decimal256Array::from(numbers).with_precision_and_scale(39, 0).unwrap();
         let values = StructArray::new(
             entries.fields().clone(),
@@ -217,9 +231,7 @@ fn encoding_zero_byte_items_refuses_false_units() {
     let encode = encode::rows(&schema, 0, &list).unwrap();
     let error = encode.row(0).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Source);
-    assert!(
-        matches!(error, EncodeError::InvalidUnit { ty } if ty == field.metadata()["scale_type"].parse::<u32>().unwrap())
-    );
+    assert!(matches!(error, EncodeError::InvalidUnit { ty } if ty == declared(&schema, &[0])));
 }
 
 #[test]
@@ -257,7 +269,7 @@ fn encoding_fixed_columns_checks_nulls_in_the_selected_rows() {
     let error = encode.row(1).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Source);
     assert!(
-        matches!(error, EncodeError::UnexpectedNull { ty } if ty == entries.fields()[0].metadata()["scale_type"].parse::<u32>().unwrap())
+        matches!(error, EncodeError::UnexpectedNull { ty } if ty == declared(&schema, &[0, 0]))
     );
 
     let values = StructArray::new(
@@ -278,7 +290,7 @@ fn encoding_fixed_columns_checks_nulls_in_the_selected_rows() {
     let error = encode.row(0).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Source);
     assert!(
-        matches!(error, EncodeError::UnexpectedNull { ty } if ty == entries.fields()[1].metadata()["scale_type"].parse::<u32>().unwrap())
+        matches!(error, EncodeError::UnexpectedNull { ty } if ty == declared(&schema, &[0, 1]))
     );
 }
 
@@ -322,9 +334,8 @@ fn encoding_zero_length_arrays_refuses_nonempty_values() {
         let encode = encode::rows(&schema, 0, value.as_ref()).unwrap();
         let error = encode.row(0).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Source);
-        assert!(
-            matches!(error, EncodeError::LengthMismatch { ty } if ty == field.metadata()["scale_type"].parse::<u32>().unwrap())
-        );
+        let id = declared(&schema, if fields.is_some() { &[0] } else { &[] });
+        assert!(matches!(error, EncodeError::LengthMismatch { ty } if ty == id));
     }
 
     let schema = schema::<[u32; 0]>();
@@ -558,6 +569,6 @@ fn encoding_options_of_uninhabited_types_preserves_none() {
     let invalid = NullArray::new(1);
     assert!(matches!(
         encode::rows(&schema, 0, &invalid).and_then(|encode| encode.row(0)),
-        Err(error) if error.kind() == ErrorKind::Source
+        Err(EncodeError::UnexpectedNull { ty }) if ty == schema.columns()[0].0
     ));
 }

@@ -1,4 +1,6 @@
-use crate::rpc::{RpcError, RuntimeCalls, memo};
+use std::fmt;
+use std::sync::Arc;
+
 use jsonrpsee::core::RegisterMethodError;
 use jsonrpsee::types::{ErrorObjectOwned, Params};
 use jsonrpsee::{Extensions, RpcModule};
@@ -8,8 +10,8 @@ use serde::de::{Error as _, IgnoredAny, MapAccess, Visitor};
 use serde::ser::SerializeSeq as _;
 use sp_core::H256;
 use sp_core::crypto::AccountId32;
-use std::fmt;
-use std::sync::Arc;
+
+use crate::rpc::{RpcError, RuntimeCalls, memo};
 
 #[cfg(test)]
 mod tests;
@@ -370,14 +372,14 @@ pub(crate) enum SubtensorError {
         message: &'static str,
         source: Box<sp_api::ApiError>,
     },
-    /// The named parameters of the call do not parse.
-    MalformedParams(serde_json::Error),
     /// An account given as bytes does not decode.
     MalformedAccount {
         /// Subtensor's message of the method.
         message: &'static str,
         source: Box<parity_scale_codec::Error>,
     },
+    /// The named parameters of the call do not parse.
+    MalformedParams(serde_json::Error),
     /// The method's runtime call failed.
     Query {
         /// Subtensor's message of the method.
@@ -592,6 +594,7 @@ impl<'de> Visitor<'de> for Named {
         let mut values: Vec<Option<Argument>> =
             core::iter::repeat_with(|| None).take(self.0.len()).collect();
         let mut at = None;
+        // Bound: consume one field per pass until the parameter object ends.
         while let Some(name) = map.next_key::<String>()? {
             if name == "at" {
                 if at.is_some() {
@@ -628,6 +631,10 @@ impl<'de> Visitor<'de> for Named {
             let Some(value) = value else { return Err(A::Error::missing_field(parameter.name)) };
             arguments.push(value);
         }
-        Ok((arguments, at.flatten()))
+        let at = match at {
+            Some(at) => at,
+            None => None,
+        };
+        Ok((arguments, at))
     }
 }

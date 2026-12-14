@@ -1,15 +1,17 @@
-use crate::rpc::concurrency::{Connection, subscription_read};
-use crate::rpc::eth::read::block;
-use crate::rpc::eth::wire::BlockNumberOrHash;
-use crate::rpc::eth::{EthError, stored};
-use crate::rpc::{RpcError, RuntimeCalls};
 use either::Either;
 use ethereum::{BlockV3, EnvelopedEncodable as _};
 use jsonrpsee::Extensions;
 use rlp::Encodable;
-use shukuzo_store::ethereum::{Lookup, Scope, Target, lookup};
+use shukuzo_core::block::ethereum::Log;
+use shukuzo_store::ethereum::{Lookup, Scope, Target};
 use sp_blockchain::HeaderBackend as _;
 use sp_core::{Bytes, H256, U256};
+
+use crate::rpc::concurrency::Connection;
+use crate::rpc::eth::read::block;
+use crate::rpc::eth::wire::BlockNumberOrHash;
+use crate::rpc::eth::{EthError, stored};
+use crate::rpc::{RpcError, RuntimeCalls};
 
 pub(crate) mod digest;
 pub(crate) mod format;
@@ -135,10 +137,13 @@ pub(crate) fn occurrence(
     hash: &H256,
     scope: Scope,
 ) -> Result<Option<(H256, Option<u32>)>, EthError> {
-    let answer = lookup(&calls.store, target, hash, scope).map_err(|error| EthError::Read {
-        message: "Fetch Ethereum occurrence failed",
-        source: Box::new(sp_blockchain::Error::from(error)),
-    })?;
+    let answer =
+        shukuzo_store::ethereum::lookup(&calls.store, target, hash, scope).map_err(|error| {
+            EthError::Read {
+                message: "Fetch Ethereum occurrence failed",
+                source: Box::new(sp_blockchain::Error::from(error)),
+            }
+        })?;
     match answer {
         Lookup::Found { native, position } => Ok(Some((native, position))),
         Lookup::Absent => Ok(None),
@@ -170,12 +175,11 @@ pub(crate) async fn ethereum_hash(
     extensions: &Extensions,
     native: &H256,
 ) -> Result<H256, RpcError> {
-    use shukuzo_core::block::ethereum::{Log, log};
     let _guard = match extensions.get::<Connection>() {
         Some(connection) => Some(connection.acquire().await),
         None => None,
     };
-    subscription_read(extensions, || {
+    crate::rpc::concurrency::subscription_read(extensions, || {
         let Some(header) = calls.client.header(*native).map_err(|source| EthError::Read {
             message: "Fetch native header failed",
             source: Box::new(source),
@@ -183,7 +187,7 @@ pub(crate) async fn ethereum_hash(
         else {
             return Err(RpcError::from(EthError::MissingHeader));
         };
-        match log(&header.digest).map_err(EthError::DecodeDigest)? {
+        match shukuzo_core::block::ethereum::log(&header.digest).map_err(EthError::DecodeDigest)? {
             Some(Log::Hashes { block, transactions: _ } | Log::Hash(block)) => Ok(block),
             Some(Log::Block(block)) => Ok(block.header.hash()),
             Some(Log::PreBlock(_)) | None => Ok(stored_header(calls, native)?.hash()),
@@ -202,7 +206,7 @@ pub(crate) async fn header(
     extensions: &Extensions,
     native: &H256,
 ) -> Result<serde_json::Value, RpcError> {
-    subscription_read(extensions, || {
+    crate::rpc::concurrency::subscription_read(extensions, || {
         let header = match digest_at(calls, native)? {
             Some(Either::Right(block)) => block.header,
             Some(Either::Left(_)) | None => stored_header(calls, native)?,

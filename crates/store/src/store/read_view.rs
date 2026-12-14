@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use redb::ReadableTableMetadata as _;
 use shukuzo_core::block::Block;
-use shukuzo_core::memory::Budget;
+use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::Entry;
 use sp_core::H256;
 use sp_core::traits::CallContext;
@@ -160,87 +160,73 @@ impl ReadView {
         )
     }
 
-    /// How often the declaration history's rows have changed: what is declared from them is
-    /// good for one value of it.
-    pub fn declarations_revision(&self) -> Result<u64, StoreError> {
-        let table = self.published.read.open_table(crate::code::declared::DECLARATIONS)?;
-        crate::code::declared::revision(&table)
+    /// The declaration revision and the first source state of the interval typing this block.
+    pub fn declaration_key(&self, block: u32) -> Result<(u64, Option<u32>), StoreError> {
+        use crate::code::declared;
+
+        let table = self.published.read.open_table(declared::DECLARATIONS)?;
+        let mut selections = declared::selections(&table, crate::code::state(block).0)?;
+        let first = selections.next_back().transpose()?.map(|(state, _)| state);
+        Ok((declared::revision(&table)?, first))
     }
 
     /// The full runtime intervals meeting `blocks`, from this publication. A gap has no code.
     pub fn runtime_runs(
         &self,
         blocks: &RangeInclusive<u32>,
+        charge: &mut Charge,
     ) -> Result<Vec<crate::code::declared::Run>, StoreError> {
         let mut runs = Vec::new();
-        self.visit_runtimes(blocks, |run| {
-            runs.push(run);
-            true
+        let mut working = charge.split(0);
+        let mut retained = charge.split(0);
+        self.visit_runtimes(blocks, &mut working, |run, mut owner| {
+            owner.grow(size_of::<crate::code::declared::Run>())?;
+            crate::code::history::push(&mut runs, run, &mut owner)?;
+            retained.absorb(owner);
+            Ok(true)
         })?;
+        charge.absorb(retained);
         Ok(runs)
     }
 
     /// Visits complete runtime intervals in block order until the reader returns false.
-    pub fn visit_runtimes<F: FnMut(crate::code::declared::Run) -> bool>(
+    pub fn visit_runtimes<
+        F: FnMut(crate::code::declared::Run, Charge) -> Result<bool, StoreError>,
+    >(
         &self,
         blocks: &RangeInclusive<u32>,
-        mut visit: F,
+        charge: &mut Charge,
+        visit: F,
     ) -> Result<(), StoreError> {
         if blocks.is_empty() {
             return Ok(());
         }
         let (head, _) = self.head().ok_or(StoreError::MissingHead)?;
-        let selected = self.published.read.open_table(crate::code::declared::DECLARATIONS)?;
-        let prepared = self.published.read.open_table(crate::runtime::PREPARED)?;
-        let mut selections = crate::code::declared::selections(&selected)?;
-        let mut current = selections.next().transpose()?;
-        // Bound: each pass consumes one selection, through the requested last block.
-        while let Some((state, runtime)) = current {
-            let first = if state == 0 { 0 } else { state.saturating_add(1) };
-            if first > *blocks.end() || first > head {
-                break;
-            }
-            current = selections.next().transpose()?;
-            let last = match &current {
-                Some((next, _)) => head.min(*next),
-                None => head,
-            };
-            if last < *blocks.start() {
-                continue;
-            }
-            if let Some(code) = runtime.code() {
-                let row = prepared.get(code)?.ok_or(StoreError::MissingRecord)?;
-                let (version, Some(choice)) =
-                    crate::runtime::head::<crate::code::declared::Resolution, _>(&mut row.value())?
-                else {
-                    return Err(StoreError::RecordMismatch);
-                };
-                let resolution = match choice {
-                    Ok(outcome) => outcome,
-                    Err(reason) => Err(reason),
-                };
-                if !visit(crate::code::declared::Run {
-                    blocks: first..=last,
-                    spec: version.spec_version,
-                    resolution,
-                }) {
-                    break;
-                }
-            }
-        }
-        Ok(())
+        crate::code::declared::reader::runtimes(&self.published.read, blocks, head, charge, visit)
     }
 
-    /// What the chain's runtimes declare as `pallet`.`member`: a row at each source state from
-    /// which that changes, ascending, typing blocks as `crate::code::typing` maps source states.
+    /// The post-state runtime holding at `block`, with its complete post-state interval.
+    pub fn post_state_runtime(
+        &self,
+        block: u32,
+        charge: &mut Charge,
+    ) -> Result<Option<crate::code::declared::Run>, StoreError> {
+        let (head, _) = self.head().ok_or(StoreError::MissingHead)?;
+        crate::code::declared::reader::post_state_runtime(&self.published.read, block, head, charge)
+    }
+
+    /// The declarations of `pallet`.`member` at source states `0..=through`, in order.
+    /// Keep `charge` with the returned rows. A failed read leaves it unchanged.
     pub fn declarations(
         &self,
         kind: crate::code::declared::Kind,
         pallet: &str,
         member: &str,
+        through: u32,
+        charge: &mut Charge,
     ) -> Result<Vec<(u32, crate::code::declared::Held)>, StoreError> {
         let table = self.published.read.open_table(crate::code::declared::DECLARATIONS)?;
-        crate::code::declared::read(&table, kind, pallet, member)
+        crate::code::declared::read(&table, kind, pallet, member, through, charge)
     }
 
     /// Every name of `kind` that a runtime selected at or below state `through` declares, each

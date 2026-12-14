@@ -11,7 +11,6 @@ use parity_scale_codec::{Compact, Encode};
 use redb::ReadableDatabase as _;
 use scale_info::form::PortableForm;
 use scale_info::{Path, TypeInfo, meta_type};
-use shukuzo_core::extrinsic::table::Table;
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_core::crypto::AccountId32;
@@ -27,13 +26,6 @@ use crate::import::index::identity::Occurrence;
 use crate::{ErrorKind, IndexInput, StoreError};
 
 pub(crate) type Keys = BTreeMap<Entry, BTreeSet<Vec<u8>>>;
-
-fn identity_of(
-    metadata: &crate::runtime::Metadata,
-) -> Option<([u8; super::METADATA_HASH_LEN], Arc<RuntimeMetadataPrefixed>)> {
-    let _ = shukuzo_core::schema::registry(&metadata.original().1)?;
-    Some((metadata.identity(), Arc::clone(metadata.original())))
-}
 
 fn sort(rows: &mut [Row]) {
     rows.sort_unstable_by(|left, right| {
@@ -92,7 +84,7 @@ fn storage_key(entry: &Entry, suffix: &[u8]) -> Vec<u8> {
 pub(crate) fn storage(
     kind: &Storage,
     range: &RangeInclusive<u32>,
-    schemas: &[(RangeInclusive<u32>, Option<index::Sources>)],
+    schemas: &[(RangeInclusive<u32>, Option<index::IndexRun>)],
     mut keys: Keys,
     mut writes: BTreeMap<Entry, Vec<(Vec<u8>, u32, bool)>>,
     allocate: &mut Charge,
@@ -113,12 +105,22 @@ pub(crate) fn storage(
     }
     if matches!(kind, Storage::Snapshot(_)) {
         let mut members = BTreeSet::new();
-        for (entry, (schema, positions)) in schemas[0].sources.into_iter().flatten() {
+        let run = schemas[0].sources.ok_or(StoreError::UnsupportedMetadata)?;
+        let domain = run.domain()?;
+        for (entry, source) in &run.sources {
+            let index::Source::Keys { storage, positions, keys: programs } = source else {
+                continue;
+            };
             // reason: storage checks the union of all declared source keys before deriving membership.
             for suffix in keys.get(entry).expect("required source keys") {
                 let key = storage_key(entry, suffix);
-                for (_, member) in index::members_in(schema, positions, &key, allocate)? {
-                    let term = (member, entry, suffix.as_slice());
+                for member in index::extract::storage_members(
+                    storage, programs, positions, entry, &key, point, allocate,
+                )? {
+                    let bytes = domain
+                        .encoded(member.declaration, member.bytes, allocate)
+                        .map_err(index::extract::alignment_error)?;
+                    let term = (bytes.as_ref(), entry, suffix.as_slice());
                     let bytes = term.encoded_size();
                     allocate.grow(bytes + crate::availability::tree_bytes::<Vec<u8>>(2)?)?;
                     let mut encoded = Vec::with_capacity(bytes);
@@ -135,6 +137,7 @@ pub(crate) fn storage(
     }
     // Each term includes its source entry and suffix, so different source keys never share a
     // membership. Fold one key's writes and declaration boundaries before the next key.
+    let domains = index::membership::Domains::new(&schemas, allocate)?;
     let mut output = Vec::new();
     for entry in &required {
         // reason: every required source's keys were checked above.
@@ -163,7 +166,7 @@ pub(crate) fn storage(
             let present = initial.next_if(|next| next.as_slice() == key).is_some();
             let end = at + written[at..].partition_point(|row| row.0.as_slice() == key);
             let fold = &mut index::KeyFold {
-                domains: None,
+                domains: &domains,
                 schemas: &schemas,
                 points: &points,
                 entry,
@@ -431,22 +434,18 @@ pub(crate) fn row(value: &[u8], source: &str, suffix: &[u8], block: u32, present
 pub(crate) fn schema(
     metadata: &crate::runtime::Metadata,
     entry: &Entry,
-) -> Result<Option<index::Sources>, StoreError> {
-    let runtimes = crate::runtime::Cache::new(
-        &crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]),
-        std::sync::Weak::new(),
-    );
+) -> Result<Option<index::IndexRun>, StoreError> {
     let budget = Arc::new(Budget::new(1 << 24).unwrap());
-    let Some(facts) = runtimes.facts(&metadata.identity(), || Ok(Some(metadata.clone())))? else {
-        return Err(StoreError::UnsupportedMetadata);
-    };
-    Ok(index::schemas(
-        &runtimes,
-        &facts,
-        Some(&BTreeSet::from([entry.clone()])),
-        &mut budget.charge(0)?,
-    )?
-    .remove(entry))
+    let mut point = crate::code::declared::reader::Point::fresh(metadata)?;
+    Ok(index::schemas(&mut point, Some(&BTreeSet::from([entry.clone()])), &mut budget.charge(0)?)?
+        .remove(entry))
+}
+
+pub(crate) fn signer_of(
+    metadata: &crate::runtime::Metadata,
+) -> Option<Arc<shukuzo_core::extrinsic::table::Signer>> {
+    let mut point = crate::code::declared::reader::Point::fresh(metadata).unwrap();
+    point.signer(&mut admission()).unwrap()
 }
 
 #[test]
@@ -468,7 +467,7 @@ fn event_type_change_keeps_written_membership() {
     )
     .unwrap();
     assert_eq!(selected.runs.len(), 1);
-    assert!(schemas[0].1.as_ref().unwrap().contains_key(&events));
+    assert!(schemas[0].1.as_ref().unwrap().sources.contains_key(&events));
     // reason: an event type change alone derives from the written keys only.
     let keys = BTreeMap::from([
         (entry("First"), BTreeSet::new()),
@@ -502,7 +501,7 @@ fn body(preamble: Preamble<MultiAddress<AccountId32, u32>, [u8; 64], ()>) -> Vec
 /// bare extrinsics.
 fn fold_body(
     indexes: &[&Entry],
-    table: Option<&Arc<Table>>,
+    signer: Option<&Arc<shukuzo_core::extrinsic::table::Signer>>,
     encoded: &[u8],
     block: u32,
     position: u32,
@@ -512,10 +511,7 @@ fn fold_body(
         .iter()
         .map(|index| index::Wanted::new(index, &[], block..=block, Occurrence::Signers))
         .collect();
-    let declarations = [(
-        block..=block,
-        table.map(|table| crate::schema::FileSchema::Extrinsics { table: Arc::clone(table) }),
-    )];
+    let declarations = [(block..=block, signer.cloned())];
     let bare = body(Preamble::Bare(4));
     let count = Compact(position + 1).encode();
     let mut parts = vec![count.as_slice()];
@@ -530,14 +526,14 @@ fn fold_body(
 /// The index row of one stored body under `index`, as one pass derives it for that index alone.
 fn body_row(
     index: &Entry,
-    table: Option<&Arc<Table>>,
+    signer: Option<&Arc<shukuzo_core::extrinsic::table::Signer>>,
     encoded: &[u8],
     block: u32,
     position: u32,
 ) -> Result<Option<Row>, StoreError> {
     let mut rows = Vec::new();
     let mut refused = None;
-    let _ = fold_body(&[index], table, encoded, block, position, &mut |_, batch| {
+    let _ = fold_body(&[index], signer, encoded, block, position, &mut |_, batch| {
         match batch {
             index::fold::Batch::Rows { rows: emitted, charge: _ } => rows.extend(emitted),
             index::fold::Batch::Refused(error) => refused = Some(error),
@@ -554,8 +550,7 @@ fn body_row(
 #[test]
 fn index_membership_is_derived_from_signers() {
     let metadata = metadata(false);
-    let (identity, metadata) = identity_of(&metadata).unwrap();
-    let table = Arc::new(Table::try_new(Arc::clone(&metadata), &identity).unwrap().unwrap());
+    let table = signer_of(&metadata).unwrap();
     let index = Entry::Index(path(AccountId32::type_info()));
     let signed = body(Preamble::Signed(MultiAddress::Id(AccountId32::new([31; 32])), [37; 64], ()));
     let row = body_row(&index, Some(&table), &signed, 19, 3).unwrap().unwrap();
@@ -626,8 +621,7 @@ fn index_membership_is_derived_from_signers() {
 #[test]
 fn undecodable_signer_refuses_only_its_account_index() {
     let metadata = metadata(false);
-    let (identity, metadata) = identity_of(&metadata).unwrap();
-    let table = Arc::new(Table::try_new(Arc::clone(&metadata), &identity).unwrap().unwrap());
+    let table = signer_of(&metadata).unwrap();
     let index = Entry::Index(path(AccountId32::type_info()));
     let other = Entry::Index(path(Alias::type_info()));
     let signed = vec![0x84_u8, 0, 31].encode();
@@ -651,8 +645,11 @@ fn undecodable_signer_refuses_only_its_account_index() {
 
 #[test]
 fn signer_preserves_its_decoder_reservation_error() {
-    let metadata = prefixed::<(), MultiAddress<AccountId32, u32>>(false, false, false);
-    let table = Arc::new(Table::try_new(Arc::new(metadata), &[0; 32]).unwrap().unwrap());
+    let metadata = crate::runtime::Metadata::try_new(
+        &prefixed::<(), MultiAddress<AccountId32, u32>>(false, false, false).encode(),
+    )
+    .unwrap();
+    let table = signer_of(&metadata).unwrap();
     let index = Entry::Index(path(AccountId32::type_info()));
     let signer = AccountId32::new([17; 32]);
     let expected = signer.encode();
@@ -682,8 +679,7 @@ fn signer_preserves_its_decoder_reservation_error() {
 #[test]
 fn signer_the_declaration_does_not_decode_refuses_its_region() {
     let metadata = metadata(false);
-    let (identity, metadata) = identity_of(&metadata).unwrap();
-    let table = Arc::new(Table::try_new(Arc::clone(&metadata), &identity).unwrap().unwrap());
+    let table = signer_of(&metadata).unwrap();
     let index = Entry::Index(path(AccountId32::type_info()));
     // A signed preamble of an extrinsic version the SDK does not know, a signed `Id` address
     // shorter than an account, a `Raw` address longer than the extrinsic and a variant
@@ -712,7 +708,8 @@ fn signer_the_declaration_does_not_decode_refuses_its_region() {
 fn finalized_raw_address_has_no_signer_posting() {
     use shukuzo_test_support::raw_signer;
     let (_, extrinsics, metadata) = raw_signer::block();
-    let table = Arc::new(Table::try_new(Arc::new(metadata), &[0; 32]).unwrap().unwrap());
+    let metadata = crate::runtime::Metadata::try_new(&metadata.encode()).unwrap();
+    let table = signer_of(&metadata).unwrap();
     let index = Entry::Index(path(AccountId32::type_info()));
     let mut rows = Vec::new();
     for (position, encoded) in extrinsics.iter().enumerate() {
@@ -725,7 +722,7 @@ fn finalized_raw_address_has_no_signer_posting() {
             assert_eq!(payload[..2], [0x84, 2]);
             assert_eq!(table.signed_account(encoded, &mut admission()).unwrap(), None);
             assert_eq!(
-                extraction::signer(
+                index::extract::signer(
                     Some(&table),
                     encoded,
                     raw_signer::NUMBER,
@@ -746,7 +743,7 @@ fn finalized_raw_address_has_no_signer_posting() {
         let encoded = &extrinsics[position];
         let account = table.signed_account(encoded, &mut admission()).unwrap().unwrap();
         assert_eq!(
-            extraction::signer(
+            index::extract::signer(
                 Some(&*table),
                 encoded,
                 raw_signer::NUMBER,
@@ -778,6 +775,7 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
     let mut keys: Keys = declaration
         .as_ref()
         .unwrap()
+        .sources
         .keys()
         .map(|entry| (entry.clone(), BTreeSet::new()))
         .collect();
@@ -914,7 +912,7 @@ fn from_state(
     store: &crate::Store,
     state: &crate::BlockTrie,
     index: &Entry,
-    schemas: &[(RangeInclusive<u32>, Option<index::Sources>)],
+    schemas: &[(RangeInclusive<u32>, Option<index::IndexRun>)],
     budget: &Arc<Budget>,
     active: Option<&dyn Fn() -> bool>,
 ) -> Result<index::Runs, StoreError> {
@@ -1028,7 +1026,7 @@ fn index_closing_source_rows(with_events: bool, key_count: u32, birth: bool, car
         let metadata = evented::<RuntimeEvent>(false, with_events, false);
         let index = Entry::Index(path(AccountId32::type_info()));
         let mut declaration = schema(&metadata, &index).unwrap();
-        declaration.as_mut().unwrap().retain(|entry, _| entry == &source);
+        declaration.as_mut().unwrap().sources.retain(|entry, _| entry == &source);
         let mut rows = (if carried { 3 } else { 2 }..=end)
             .filter(|_| !birth)
             .flat_map(|block| initial_keys.iter().map(move |key| (block, key)))
@@ -1176,10 +1174,6 @@ fn v14_bodies_resolve_their_signers() {
     let runtimes = vector["runtimes"].as_array().unwrap();
     assert_eq!(runtimes.len(), 43);
     let index = Entry::Index(path(AccountId32::type_info()));
-    let cache = crate::runtime::Cache::new(
-        &crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]),
-        std::sync::Weak::new(),
-    );
     for runtime in runtimes {
         let spec = runtime["spec_version"].as_u64().unwrap();
         let mut bytes = Vec::new();
@@ -1190,10 +1184,7 @@ fn v14_bodies_resolve_their_signers() {
         .unwrap();
         let metadata = crate::runtime::Metadata::try_new(&bytes).unwrap();
         let RuntimeMetadata::V14(declared) = &metadata.original().1 else { panic!("V14 metadata") };
-        let identity = metadata.identity();
-        let table = cache
-            .table(&identity, || cache.facts(&identity, || Ok(Some(metadata.clone()))))
-            .unwrap();
+        let table = signer_of(&metadata);
         let mut signed = 0;
         for block in runtime["blocks"].as_array().unwrap() {
             let number = u32::try_from(block["number"].as_u64().unwrap()).unwrap();
@@ -1219,7 +1210,7 @@ fn v14_bodies_resolve_their_signers() {
                     &declared.types,
                 )
                 .unwrap();
-                let signer = extraction::signer(
+                let signer = index::extract::signer(
                     table.as_deref(),
                     encoded,
                     number,
@@ -1528,15 +1519,9 @@ fn closing_and_kept_file_index_rows_are_equal() {
     let declared =
         |upgraded| schema(&evented::<RuntimeEvent>(upgraded, true, false), &index).unwrap();
     let schemas = vec![(4091..=4093, declared(false)), (4094..=4095, declared(true))];
-    assert!(schemas[0].1.as_ref().unwrap().contains_key(&entry("First")));
-    assert!(!schemas[1].1.as_ref().unwrap().contains_key(&entry("First")));
-    let (_, decoded) = identity_of(&evented::<RuntimeEvent>(false, true, false)).unwrap();
-    let declarations = [(
-        4091..=4095,
-        Some(crate::schema::FileSchema::Extrinsics {
-            table: Arc::new(Table::try_new(decoded, &[0; 32]).unwrap().unwrap()),
-        }),
-    )];
+    assert!(schemas[0].1.as_ref().unwrap().sources.contains_key(&entry("First")));
+    assert!(!schemas[1].1.as_ref().unwrap().sources.contains_key(&entry("First")));
+    let declarations = [(4091..=4095, signer_of(&evented::<RuntimeEvent>(false, true, false)))];
     let occurrences = [Occurrence::Keys, Occurrence::Events, Occurrence::Signers];
     let regions: Vec<_> = [4092..=4095, 4094..=4095]
         .into_iter()
@@ -1664,7 +1649,168 @@ fn closing_and_kept_file_index_rows_are_equal() {
     }
 }
 
-mod extraction;
+#[expect(trivial_numeric_casts, reason = "the Encode derive casts variant indices to usize")]
+#[test]
+fn a_trailing_unit_outside_the_event_arm_is_not_posted() {
+    #[derive(Encode, TypeInfo)]
+    struct TrailingUnit;
+    #[derive(Encode, TypeInfo)]
+    enum UnitPhase {
+        ApplyExtrinsic(u32),
+        Finalization,
+    }
+    #[derive(Encode, TypeInfo)]
+    enum UnitEvent {
+        With(TrailingUnit),
+        Empty,
+    }
+    #[derive(Encode, TypeInfo)]
+    enum UnitOuter {
+        Keys(UnitEvent),
+    }
+    #[derive(Encode, TypeInfo)]
+    struct TrailingRecord {
+        phase: UnitPhase,
+        event: UnitOuter,
+        trailing: TrailingUnit,
+    }
+    let metadata: RuntimeMetadataPrefixed = v15::RuntimeMetadataV15::new(
+        vec![v15::PalletMetadata {
+            name: "Pallet",
+            storage: Some(v15::PalletStorageMetadata {
+                prefix: "Keys",
+                entries: vec![
+                    v15::StorageEntryMetadata {
+                        name: "First",
+                        modifier: v15::StorageEntryModifier::Default,
+                        ty: v15::StorageEntryType::Map {
+                            hashers: vec![v15::StorageHasher::Identity],
+                            key: meta_type::<TrailingUnit>(),
+                            value: meta_type::<u32>(),
+                        },
+                        default: 0_u32.encode(),
+                        docs: Vec::new(),
+                    },
+                    v15::StorageEntryMetadata {
+                        name: "Second",
+                        modifier: v15::StorageEntryModifier::Default,
+                        ty: v15::StorageEntryType::Map {
+                            hashers: vec![v15::StorageHasher::Identity],
+                            key: meta_type::<TrailingUnit>(),
+                            value: meta_type::<u32>(),
+                        },
+                        default: 0_u32.encode(),
+                        docs: Vec::new(),
+                    },
+                    v15::StorageEntryMetadata {
+                        name: "Events",
+                        modifier: v15::StorageEntryModifier::Default,
+                        ty: v15::StorageEntryType::Plain(meta_type::<Vec<TrailingRecord>>()),
+                        default: vec![0],
+                        docs: Vec::new(),
+                    },
+                ],
+            }),
+            calls: None,
+            event: None,
+            constants: Vec::new(),
+            error: None,
+            index: 0,
+            docs: Vec::new(),
+        }],
+        v15::ExtrinsicMetadata {
+            version: 4,
+            address_ty: meta_type::<MultiAddress<AccountId32, u32>>(),
+            call_ty: meta_type::<Call>(),
+            signature_ty: meta_type::<[u8; 64]>(),
+            extra_ty: meta_type::<()>(),
+            signed_extensions: Vec::new(),
+        },
+        meta_type::<()>(),
+        Vec::new(),
+        v15::OuterEnums {
+            call_enum_ty: meta_type::<Call>(),
+            event_enum_ty: meta_type::<UnitOuter>(),
+            error_enum_ty: meta_type::<()>(),
+        },
+        v15::CustomMetadata { map: BTreeMap::new() },
+    )
+    .into();
+    let code = shukuzo_test_support::runtime::metadata_code(1, 1, metadata);
+    let events_key = encode_storage_key_prefix("Keys", "Events").to_vec();
+    let encoded_events = vec![
+        TrailingRecord {
+            phase: UnitPhase::ApplyExtrinsic(0),
+            event: UnitOuter::Keys(UnitEvent::With(TrailingUnit)),
+            trailing: TrailingUnit,
+        },
+        TrailingRecord {
+            phase: UnitPhase::Finalization,
+            event: UnitOuter::Keys(UnitEvent::Empty),
+            trailing: TrailingUnit,
+        },
+    ]
+    .encode();
+    let mut chain = crate::store::tests::Signed::bootstrapped(vec![(
+        None,
+        vec![(sp_storage::well_known_keys::CODE.to_vec(), Some(code))],
+    )]);
+    chain.headers[0].number = 1;
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = chain.open(directory.path(), None);
+    let parent =
+        shukuzo_test_support::history::child(&chain.headers[0], chain.headers[0].state_root);
+    crate::store::tests::import(
+        &store,
+        &parent,
+        Vec::new(),
+        Vec::new(),
+        sc_client_api::backend::NewBlockState::Final,
+    )
+    .unwrap();
+    let (header, writes) = chain.child(&store, &parent, (&events_key, encoded_events), &[]);
+    crate::store::tests::import(
+        &store,
+        &header,
+        writes,
+        Vec::new(),
+        sc_client_api::backend::NewBlockState::Final,
+    )
+    .unwrap();
+    store.close_all().unwrap();
+    let head = store.finalized(None).unwrap().unwrap();
+    let block = head.header().number;
+    let index = Entry::Index(path(TrailingUnit::type_info()));
+    let budget = Arc::new(Budget::new(64 << 20).unwrap());
+    let history = store
+        .history(
+            &head,
+            &[crate::import::Requested { entries: BTreeSet::from([index.clone()]), blocks: block..=block }],
+            Some(&budget),
+        )
+        .unwrap();
+    let prepared = store
+        .prepare_lookup(
+            Arc::new(history),
+            index,
+            Occurrence::Events,
+            block..=block,
+            &[&[]],
+            &budget,
+            &|| true,
+        )
+        .unwrap();
+    let mut charge = Charge::default();
+    let rows: Vec<_> = prepared
+        .rows(&[], usize::MAX, &mut charge, &|| true)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let expected = (Vec::<u8>::new(), entry("Events"), [0_u8, 0, 0].as_slice()).encode();
+    assert_eq!(rows.len(), 1, "only the occurrence inside the event arm is posted: {rows:?}");
+    assert_eq!(rows[0].key(), expected.as_slice());
+}
+
 mod readiness;
 
 mod boundary;

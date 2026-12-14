@@ -1,5 +1,4 @@
 use core::ops::RangeInclusive;
-use std::collections::BTreeSet;
 
 use arrow::array::{Array as _, ArrayRef, RecordBatch};
 use arrow::datatypes::{Field, SchemaRef};
@@ -10,8 +9,9 @@ use datafusion::physical_plan::SendableRecordBatchStream;
 use parity_scale_codec::{Compact, Decode as _};
 use shukuzo_core::memory::{Charge, MemoryError};
 use shukuzo_core::merkle::Entry;
+use shukuzo_store::code::declared::{Held, Kind};
 use shukuzo_store::import::{History, Index, Occurrence, keys_after};
-use shukuzo_store::{Store, StoreError, file};
+use shukuzo_store::{StoreError, file};
 
 use crate::error::external;
 use crate::session::control::StatementControl;
@@ -48,6 +48,7 @@ impl Prepared {
         blocks: RangeInclusive<u32>,
     ) -> Result<Self> {
         let history = statement.captured();
+        let format = statement.tables.store.chain().ss58_format();
         let query = history::query_for(&statement.pool, "lookup preparation")?;
         let mut charge = query.charge(size_of::<Self>()).map_err(memory)?;
         let mut seeks = Vec::new();
@@ -58,13 +59,13 @@ impl Prepared {
                 return Err(unindexed(statement, &entry, next.unwrap_or(first))?);
             }
             let (boundary, prefixes) =
-                encode(&history, &entry, occurrence, value, first, &mut charge)?;
+                encode(&history, &entry, occurrence, value, format, first, &mut charge)?;
             if boundary {
                 keep(&mut seeks, first..=first, prefixes, &mut charge)?;
                 if first < *span.end() {
                     let first = first + 1;
                     let (_, interior) =
-                        encode(&history, &entry, occurrence, value, first, &mut charge)?;
+                        encode(&history, &entry, occurrence, value, format, first, &mut charge)?;
                     keep(&mut seeks, first..=*span.end(), interior, &mut charge)?;
                 }
             } else {
@@ -91,6 +92,10 @@ impl Prepared {
 
     pub(crate) fn entry(&self) -> &Entry {
         self.index.entry()
+    }
+
+    pub(crate) fn source_name(&self, block: u32, prefix: &[u8]) -> Result<Option<(&str, &str)>, StoreError> {
+        self.index.source_name(block, prefix)
     }
 
     /// Visits matching candidates using the pinned catalogue, releasing each row with its charge.
@@ -180,6 +185,7 @@ fn encode(
     entry: &Entry,
     occurrence: Occurrence,
     value: &ScalarValue,
+    format: Option<sp_core::crypto::Ss58AddressFormat>,
     block: u32,
     charge: &mut Charge,
 ) -> Result<(bool, [Option<Vec<u8>>; 2])> {
@@ -188,7 +194,7 @@ fn encode(
         .lookup_encoding(entry, occurrence, block, &mut scratch)
         .map_err(external("lookup"))?;
     let field = encoding.field();
-    let typed = literal(value, field, &mut scratch)
+    let typed = literal(value, field, format, &mut scratch)
         .map_err(|error| error.context(format!("invalid lookup value at block {block}")))?;
     let prefixes = encoding.prefixes(typed.as_ref(), 0, charge).map_err(external("lookup"))?;
     if prefixes[1].is_none() {
@@ -199,7 +205,12 @@ fn encode(
     Ok((encoding.is_boundary(), prefixes))
 }
 
-pub(crate) fn literal(value: &ScalarValue, field: &Field, charge: &mut Charge) -> Result<ArrayRef> {
+pub(crate) fn literal(
+    value: &ScalarValue,
+    field: &Field,
+    format: Option<sp_core::crypto::Ss58AddressFormat>,
+    charge: &mut Charge,
+) -> Result<ArrayRef> {
     if value.is_null() {
         return Err(DataFusionError::Plan(String::from("a lookup value must be non-null")));
     }
@@ -207,9 +218,7 @@ pub(crate) fn literal(value: &ScalarValue, field: &Field, charge: &mut Charge) -
     let array = if let Some(Some(text)) = value.try_as_str()
         && field.metadata().contains_key(shukuzo_core::schema::ACCOUNT)
     {
-        let account = crate::ss58::account(text, 0)?;
-        let bytes = Vec::from(AsRef::<[u8]>::as_ref(&account));
-        ScalarValue::FixedSizeBinary(32, Some(bytes)).to_array()?
+        crate::ss58::literal(text, format)?.to_array()?
     } else {
         arguments::array(value, field)?
     };
@@ -248,26 +257,44 @@ fn refused(error: StoreError, occurrence: Occurrence, keys_from: Option<u32>) ->
 }
 
 fn unindexed(statement: &Statement, entry: &Entry, block: u32) -> Result<DataFusionError> {
-    let preparation = statement.preparation()?;
-    let store = &statement.tables.store;
+    let head = statement.tables.head.header().number;
+    let Entry::Index(path) = entry else {
+        return Err(external("lookup")(StoreError::InvalidSource));
+    };
     let query = history::query(&statement.pool)?;
-    let selected = BTreeSet::from([entry.clone()]);
-    let runs = preparation
-        .typed(block..=preparation.head().header().number)
+    let mut charge = query.charge(0).map_err(memory)?;
+    let (through, _) = shukuzo_store::code::state(head);
+    let rows = statement
+        .view
+        .declarations(Kind::Index, "", &path.to_string(), through, &mut charge)
         .map_err(external("lookup"))?;
     let mut start = None;
-    for (run, state, _) in runs {
-        let Some(identity) = preparation.identity(state).map_err(external("lookup"))? else {
-            start = None;
-            continue;
+    for (position, (state, held)) in rows.iter().enumerate() {
+        let first = if *state == 0 { 0 } else { state.saturating_add(1) };
+        let last = match rows.get(position + 1) {
+            Some((next, _)) => *next,
+            None => head,
         };
-        let facts = store.recorded_facts(&identity).map_err(external("lookup"))?;
-        let (indices, _charge) = Store::indices(&facts, Some(&selected), Some(&query))
-            .map_err(|cause| external("lookup")(cause.index_sources(&run)))?;
-        if indices.is_empty() {
-            start = None;
-        } else if start.is_none() {
-            start = Some(*run.start());
+        if last < block || first > head {
+            continue;
+        }
+        let first = first.max(block);
+        let last = last.min(head);
+        match held {
+            Held::Typed { declared: Some(_), retained: _ } => {
+                if start.is_none() {
+                    start = Some(first);
+                }
+            }
+            Held::Typed { declared: None, retained: _ } | Held::Untyped(_) => {
+                start = None;
+            }
+            Held::Unread(reason) => {
+                return Err(external("lookup")(
+                    StoreError::UnreadDeclaration(Box::new((**reason).clone()))
+                        .index_sources(&(first..=last)),
+                ));
+            }
         }
     }
     Ok(DataFusionError::Plan(match start {

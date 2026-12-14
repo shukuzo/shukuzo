@@ -1,9 +1,11 @@
+//! Reads values out of a verified state proof.
+
 use core::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use hash_db::HashDBRef;
-use shukuzo_core::merkle::EMPTY_TRIE_ROOT;
+use shukuzo_core::memory::{Budget, Charge};
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::ChildInfo;
@@ -13,7 +15,6 @@ use trie_db::{NodeCodec as _, Trie as _};
 use crate::StoreError;
 use crate::finality::Finalized;
 use crate::verify::Read;
-use shukuzo_core::memory::{Budget, Charge};
 
 type Layout = sp_trie::LayoutV1<BlakeTwo256>;
 
@@ -27,7 +28,8 @@ struct Nodes<'proof> {
     nodes: BTreeMap<H256, &'proof [u8]>,
     scratch: RefCell<Charge>,
     failure: Cell<Option<StoreError>>,
-    _charge: Charge,
+    #[expect(dead_code, reason = "keeps the proof node map charged until the lookup ends")]
+    charge: Charge,
 }
 
 impl Nodes<'_> {
@@ -58,12 +60,12 @@ impl Nodes<'_> {
 
 impl HashDBRef<BlakeTwo256, Vec<u8>> for Nodes<'_> {
     fn get(&self, key: &H256, _prefix: hash_db::Prefix<'_>) -> Option<Vec<u8>> {
-        let bytes = if *key == EMPTY_TRIE_ROOT {
+        let bytes = if *key == shukuzo_core::merkle::EMPTY_TRIE_ROOT {
             sp_trie::NodeCodec::<BlakeTwo256>::empty_node()
         } else {
             self.nodes.get(key).copied()?
         };
-        // reason: InvalidHash can copy a slice of this node into its boxed error.
+        // reason: an `InvalidHash` error can copy a slice of this node into its boxed error.
         let Some(owned) = bytes
             .len()
             .checked_mul(2)
@@ -81,7 +83,7 @@ impl HashDBRef<BlakeTwo256, Vec<u8>> for Nodes<'_> {
     }
 
     fn contains(&self, key: &H256, _prefix: hash_db::Prefix<'_>) -> bool {
-        *key == EMPTY_TRIE_ROOT || self.nodes.contains_key(key)
+        *key == shukuzo_core::merkle::EMPTY_TRIE_ROOT || self.nodes.contains_key(key)
     }
 }
 
@@ -114,7 +116,7 @@ pub fn read<'key, Keys: IntoIterator<Item = &'key Vec<u8>>>(
         nodes,
         scratch: RefCell::new(budget.charge(0)?),
         failure: Cell::new(None),
-        _charge: ownership,
+        charge: ownership,
     };
     let root = finalized.header().state_root;
     if !nodes.contains(&root, hash_db::EMPTY_PREFIX) {
@@ -152,5 +154,5 @@ pub fn read<'key, Keys: IntoIterator<Item = &'key Vec<u8>>>(
         None => 0,
     };
     charge.grow(child_bytes)?;
-    Ok(Read { finalized: finalized.clone(), child: child.cloned(), values, _charge: charge })
+    Ok(Read { finalized: finalized.clone(), child: child.cloned(), values, charge })
 }

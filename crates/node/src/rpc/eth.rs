@@ -1,6 +1,5 @@
-use crate::rpc::eth::wire::{BlockNumberOrHash, Bytes, Index, TransactionRequest};
-use crate::rpc::{RpcError, parameters};
-use crate::service::Client;
+use std::sync::Arc;
+
 use jsonrpsee::RpcModule;
 use jsonrpsee::core::RegisterMethodError;
 use jsonrpsee::types::ErrorObjectOwned;
@@ -12,7 +11,10 @@ use shukuzo_core::block::Block;
 use sp_blockchain::HeaderBackend as _;
 use sp_consensus::SyncOracle as _;
 use sp_core::{H160, H256, U256};
-use std::sync::Arc;
+
+use crate::rpc::eth::wire::{BlockNumberOrHash, Bytes, Index, TransactionRequest};
+use crate::rpc::{self, RpcError};
+use crate::service::Client;
 
 mod block;
 mod fee;
@@ -32,6 +34,8 @@ mod wire;
 /// Reasons an Ethereum method fails.
 #[derive(Debug)]
 pub(crate) enum EthError {
+    /// Several retained occurrences satisfy the selection.
+    Ambiguous { hash: H256 },
     /// An Ethereum block number does not fit a native block number.
     BlockNumberOverflow,
     /// An Ethereum runtime call failed.
@@ -42,10 +46,10 @@ pub(crate) enum EthError {
     },
     /// A block's Ethereum digest does not decode.
     DecodeDigest(parity_scale_codec::Error),
+    /// The producing state's fee source could not be read.
+    FeeSource(Box<RpcError>),
     /// The retained sources cannot conclusively answer a hash lookup.
     HashLookup { hash: H256, canonical: bool },
-    /// Several retained occurrences satisfy the selection.
-    Ambiguous { hash: H256 },
     /// An Ethereum read failed, answered as Frontier answers it: an internal error of this message.
     Internal(&'static str),
     /// An Ethereum runtime result does not decode.
@@ -56,12 +60,6 @@ pub(crate) enum EthError {
     },
     /// The block an Ethereum read selects has no header.
     MissingHeader,
-    /// A stored Ethereum value does not decode.
-    Stored {
-        /// Frontier's message of the read.
-        message: &'static str,
-        source: parity_scale_codec::Error,
-    },
     /// The request's Ethereum overrides exceed the RPC input allowance.
     OverrideMemory(shukuzo_core::memory::MemoryError),
     /// An Ethereum read selected pending state that cannot be prepared.
@@ -72,12 +70,16 @@ pub(crate) enum EthError {
         message: &'static str,
         source: Box<sp_blockchain::Error>,
     },
+    /// A stored Ethereum value does not decode.
+    Stored {
+        /// Frontier's message of the read.
+        message: &'static str,
+        source: parity_scale_codec::Error,
+    },
     /// The block's Ethereum runtime API has the unsupported `version`.
     UnavailableApi { version: u32 },
     /// No block of the native chain has the Ethereum read's `id`.
     UnknownBlock { id: sp_runtime::generic::BlockId<Block> },
-    /// The producing state's fee source could not be read.
-    FeeSource(Box<RpcError>),
 }
 
 impl From<EthError> for ErrorObjectOwned {
@@ -102,14 +104,18 @@ impl From<EthError> for ErrorObjectOwned {
             EthError::OverrideMemory(source) => {
                 internal("Ethereum state override memory", &shukuzo_store::StoreError::from(source))
             }
-            EthError::PendingState => {
-                unavailable("pending state is unavailable; select latest or finalized")
-            }
+            EthError::PendingState => Self::owned(
+                -32001,
+                "pending state is unavailable; select latest or finalized",
+                None::<()>,
+            ),
             EthError::Read { message, source } => internal(message, &source),
             EthError::Stored { message, source } => internal(message, &source),
-            EthError::UnavailableApi { version } => {
-                unavailable(format!("Ethereum runtime API version {version} is unavailable"))
-            }
+            EthError::UnavailableApi { version } => Self::owned(
+                -32001,
+                format!("Ethereum runtime API version {version} is unavailable"),
+                None::<()>,
+            ),
             EthError::UnknownBlock { id } => {
                 Self::owned(-32603, format!("Expect block number from id: {id}"), None::<()>)
             }
@@ -125,11 +131,6 @@ fn internal(message: &str, source: &dyn core::fmt::Display) -> ErrorObjectOwned 
     ErrorObjectOwned::owned(-32603, format!("{message}: {source}"), None::<()>)
 }
 
-/// The node's answer to a read of what it does not keep.
-fn unavailable(message: impl Into<String>) -> ErrorObjectOwned {
-    ErrorObjectOwned::owned(-32001, message, None::<()>)
-}
-
 /// The Ethereum runtime API's identifier, `blake2_64(b"EthereumRuntimeRPCApi")`.
 const API: [u8; 8] = [0x58, 0x22, 0x11, 0xF6, 0x5B, 0xB1, 0x4B, 0x89];
 
@@ -139,59 +140,72 @@ const WORK_PACKAGE_LEN: usize = 3;
 #[derive(Deserialize)]
 struct UncleCountByHashParams {
     #[serde(rename = "hash")]
-    _hash: H256,
+    #[expect(dead_code, reason = "the uncle query must validate the block hash")]
+    hash: H256,
 }
 
 #[derive(Deserialize)]
 struct UncleCountByNumberParams {
     #[serde(rename = "number_or_hash", alias = "numberOrHash")]
-    _number_or_hash: BlockNumberOrHash,
+    #[expect(dead_code, reason = "the uncle query must validate the selector")]
+    number_or_hash: BlockNumberOrHash,
 }
 
 #[derive(Deserialize)]
 struct UncleByHashParams {
     #[serde(rename = "hash")]
-    _hash: H256,
+    #[expect(dead_code, reason = "the uncle query must validate the block hash")]
+    hash: H256,
     #[serde(rename = "index")]
-    _index: Index,
+    #[expect(dead_code, reason = "the uncle query must validate the index")]
+    index: Index,
 }
 
 #[derive(Deserialize)]
 struct UncleByNumberParams {
     #[serde(rename = "number_or_hash", alias = "numberOrHash")]
-    _number_or_hash: BlockNumberOrHash,
+    #[expect(dead_code, reason = "the uncle query must validate the selector")]
+    number_or_hash: BlockNumberOrHash,
     #[serde(rename = "index")]
-    _index: Index,
+    #[expect(dead_code, reason = "the uncle query must validate the index")]
+    index: Index,
 }
 
 #[derive(Deserialize)]
 struct SubmitHashrateParams {
     #[serde(rename = "hashrate")]
-    _hashrate: U256,
+    #[expect(dead_code, reason = "the node checks the rate before declining it")]
+    hashrate: U256,
     #[serde(rename = "id")]
-    _id: H256,
+    #[expect(dead_code, reason = "the node checks the miner ID before declining the rate")]
+    id: H256,
 }
 
 #[derive(Deserialize)]
 struct SubmitWorkParams {
     #[serde(rename = "nonce")]
-    _nonce: wire::H64,
+    #[expect(dead_code, reason = "a work submission must have a valid nonce")]
+    nonce: wire::H64,
     #[serde(rename = "pow_hash", alias = "powHash")]
-    _pow_hash: H256,
+    #[expect(dead_code, reason = "a work submission must have a valid PoW hash")]
+    pow_hash: H256,
     #[serde(rename = "mix_digest", alias = "mixDigest")]
-    _mix_digest: H256,
+    #[expect(dead_code, reason = "a work submission must have a valid mix digest")]
+    mix_digest: H256,
 }
 
 #[derive(Deserialize)]
 struct SendTransactionParams {
     #[serde(rename = "request")]
-    _request: TransactionRequest,
+    #[expect(dead_code, reason = "the request must parse before reporting no signer")]
+    request: TransactionRequest,
 }
 
 #[derive(Deserialize)]
 struct BadBlocksParams {
     #[serde(rename = "number")]
-    _number: BlockNumberOrHash,
+    #[expect(dead_code, reason = "the block selector must parse even for an empty answer")]
+    number: BlockNumberOrHash,
 }
 
 #[derive(Deserialize)]
@@ -213,38 +227,38 @@ fn stateless_module() -> Result<RpcModule<()>, RegisterMethodError> {
         Ok::<[H256; WORK_PACKAGE_LEN], RpcError>([H256::zero(); WORK_PACKAGE_LEN])
     })?;
     let _ = module.register_method("eth_submitHashrate", |params, _, _| {
-        let _: SubmitHashrateParams = parameters(&params, |sequence| {
+        let _: SubmitHashrateParams = rpc::parameters(&params, |sequence| {
             Ok(SubmitHashrateParams {
-                _hashrate: sequence.next().map_err(Box::new)?,
-                _id: sequence.next().map_err(Box::new)?,
+                hashrate: sequence.next().map_err(Box::new)?,
+                id: sequence.next().map_err(Box::new)?,
             })
         })?;
         Ok::<bool, RpcError>(false)
     })?;
     let _ = module.register_method("eth_submitWork", |params, _, _| {
-        let _: SubmitWorkParams = parameters(&params, |sequence| {
+        let _: SubmitWorkParams = rpc::parameters(&params, |sequence| {
             Ok(SubmitWorkParams {
-                _nonce: sequence.next().map_err(Box::new)?,
-                _pow_hash: sequence.next().map_err(Box::new)?,
-                _mix_digest: sequence.next().map_err(Box::new)?,
+                nonce: sequence.next().map_err(Box::new)?,
+                pow_hash: sequence.next().map_err(Box::new)?,
+                mix_digest: sequence.next().map_err(Box::new)?,
             })
         })?;
         Ok::<bool, RpcError>(false)
     })?;
     let _ = module.register_method("eth_sendTransaction", |params, _, _| {
-        let _: SendTransactionParams = parameters(&params, |sequence| {
-            Ok(SendTransactionParams { _request: sequence.next().map_err(Box::new)? })
+        let _: SendTransactionParams = rpc::parameters(&params, |sequence| {
+            Ok(SendTransactionParams { request: sequence.next().map_err(Box::new)? })
         })?;
         Err::<H256, RpcError>(RpcError::from(EthError::Internal("no signer available")))
     })?;
     let _ = module.register_method("debug_getBadBlocks", |params, _, _| {
-        let _: BadBlocksParams = parameters(&params, |sequence| {
-            Ok(BadBlocksParams { _number: sequence.next().map_err(Box::new)? })
+        let _: BadBlocksParams = rpc::parameters(&params, |sequence| {
+            Ok(BadBlocksParams { number: sequence.next().map_err(Box::new)? })
         })?;
         Ok::<Vec<()>, RpcError>(Vec::new())
     })?;
     let _ = module.register_method("web3_sha3", |params, _, _| {
-        let named = parameters(&params, |sequence| {
+        let named = rpc::parameters(&params, |sequence| {
             Ok(Sha3Params { input: sequence.next().map_err(Box::new)? })
         })?;
         Ok::<H256, RpcError>(H256::from(sp_core::keccak_256(&named.input.into_vec())))
@@ -255,31 +269,31 @@ fn stateless_module() -> Result<RpcModule<()>, RegisterMethodError> {
 /// The uncle reads of `stateless_module`: a Substrate block has no uncles.
 fn register_uncles(module: &mut RpcModule<()>) -> Result<(), RegisterMethodError> {
     let _ = module.register_method("eth_getUncleCountByBlockHash", |params, _, _| {
-        let _: UncleCountByHashParams = parameters(&params, |sequence| {
-            Ok(UncleCountByHashParams { _hash: sequence.next().map_err(Box::new)? })
+        let _: UncleCountByHashParams = rpc::parameters(&params, |sequence| {
+            Ok(UncleCountByHashParams { hash: sequence.next().map_err(Box::new)? })
         })?;
         Ok::<U256, RpcError>(U256::zero())
     })?;
     let _ = module.register_method("eth_getUncleCountByBlockNumber", |params, _, _| {
-        let _: UncleCountByNumberParams = parameters(&params, |sequence| {
-            Ok(UncleCountByNumberParams { _number_or_hash: sequence.next().map_err(Box::new)? })
+        let _: UncleCountByNumberParams = rpc::parameters(&params, |sequence| {
+            Ok(UncleCountByNumberParams { number_or_hash: sequence.next().map_err(Box::new)? })
         })?;
         Ok::<U256, RpcError>(U256::zero())
     })?;
     let _ = module.register_method("eth_getUncleByBlockHashAndIndex", |params, _, _| {
-        let _: UncleByHashParams = parameters(&params, |sequence| {
+        let _: UncleByHashParams = rpc::parameters(&params, |sequence| {
             Ok(UncleByHashParams {
-                _hash: sequence.next().map_err(Box::new)?,
-                _index: sequence.next().map_err(Box::new)?,
+                hash: sequence.next().map_err(Box::new)?,
+                index: sequence.next().map_err(Box::new)?,
             })
         })?;
         Ok::<Option<()>, RpcError>(None)
     })?;
     let _ = module.register_method("eth_getUncleByBlockNumberAndIndex", |params, _, _| {
-        let _: UncleByNumberParams = parameters(&params, |sequence| {
+        let _: UncleByNumberParams = rpc::parameters(&params, |sequence| {
             Ok(UncleByNumberParams {
-                _number_or_hash: sequence.next().map_err(Box::new)?,
-                _index: sequence.next().map_err(Box::new)?,
+                number_or_hash: sequence.next().map_err(Box::new)?,
+                index: sequence.next().map_err(Box::new)?,
             })
         })?;
         Ok::<Option<()>, RpcError>(None)
@@ -377,7 +391,7 @@ pub(crate) fn module(
     let client = Arc::clone(&context.calls.client);
     let read = read::module(Arc::clone(context))?;
     let memoized: Vec<_> = read.method_names().collect();
-    let mut module = crate::rpc::answer::memo(read, &memoized);
+    let mut module = rpc::answer::memo(read, &memoized);
     module.merge(read::stored(Arc::clone(context), clock)?)?;
     module.merge(context.module()?)?;
     module.merge(stateless_module()?)?;

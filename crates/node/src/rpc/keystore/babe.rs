@@ -1,11 +1,11 @@
-use crate::rpc::RpcError;
-use crate::service::{Client, ConsensusMode};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use jsonrpsee::types::{ErrorCode, ErrorObjectOwned};
 use jsonrpsee::{Extensions, RpcModule};
 use sc_consensus::LongestChain;
 use sc_consensus_babe::Epoch;
-use sc_consensus_babe::authorship::claim_slot_using_keys;
-use sc_consensus_epochs::{ViableEpochDescriptor, descendent_query};
+use sc_consensus_epochs::ViableEpochDescriptor;
 use serde::Serialize;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_store::Store;
@@ -15,8 +15,9 @@ use sp_consensus_babe::digests::PreDigest;
 use sp_consensus_babe::{AuthorityId, BabeApi as _, Slot};
 use sp_core::crypto::{ByteArray as _, key_types};
 use sp_keystore::KeystorePtr;
-use std::collections::BTreeMap;
-use std::sync::Arc;
+
+use crate::rpc::RpcError;
+use crate::service::{Client, ConsensusMode};
 
 type Claims = BTreeMap<AuthorityId, EpochAuthorship>;
 
@@ -121,7 +122,7 @@ impl Babe {
         let epoch = {
             let changes = link.epoch_changes().shared_data();
             let Ok(Some(descriptor)) = changes.epoch_descriptor_for_child_of(
-                descendent_query(&*self.client),
+                sc_consensus_epochs::descendent_query(&*self.client),
                 &best.hash(),
                 best.number,
                 start,
@@ -155,9 +156,12 @@ impl Babe {
                 return Err(RpcError::from(BabeError::SlotOverflow));
             };
             for slot in first..end {
-                if let Some((claim, key)) =
-                    claim_slot_using_keys(Slot::from(slot), &epoch, keys, &local)
-                {
+                if let Some((claim, key)) = sc_consensus_babe::authorship::claim_slot_using_keys(
+                    Slot::from(slot),
+                    &epoch,
+                    keys,
+                    &local,
+                ) {
                     let entry = claims.entry(key).or_insert(EpochAuthorship::default());
                     match claim {
                         PreDigest::Primary { 0: _ } => entry.primary.push(slot),

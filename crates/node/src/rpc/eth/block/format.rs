@@ -1,9 +1,5 @@
-use super::{digest, header_json};
-use crate::pool::Snapshot;
-use crate::rpc::eth::read::{capture, decode_bytes};
-use crate::rpc::eth::simulation::Simulation;
-use crate::rpc::eth::{EthError, fee, stored, transaction};
-use crate::rpc::{RpcError, RuntimeCalls, call_at, memo};
+use std::sync::Arc;
+
 use either::Either;
 use ethereum::{BlockV3, TransactionV3};
 use jsonrpsee::Extensions;
@@ -15,7 +11,13 @@ use sp_blockchain::HeaderBackend as _;
 use sp_core::traits::CallContext;
 use sp_core::{H256, U256};
 use sp_state_machine::OverlayedChanges;
-use std::sync::Arc;
+
+use crate::pool::Snapshot;
+use crate::rpc::eth::block::digest;
+use crate::rpc::eth::simulation::Simulation;
+use crate::rpc::eth::transaction::Status;
+use crate::rpc::eth::{EthError, fee, stored};
+use crate::rpc::{RpcError, RuntimeCalls, memo};
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(from = "bool")]
@@ -79,7 +81,8 @@ pub(crate) async fn included(
 }
 
 fn fields(block: &BlockV3, hash: &H256) -> Map<String, Value> {
-    let Value::Object(mut answer) = header_json(&block.header, hash, rlp::encode(block).len())
+    let Value::Object(mut answer) =
+        crate::rpc::eth::block::header_json(&block.header, hash, rlp::encode(block).len())
     else {
         unreachable!("the header fields are an object");
     };
@@ -107,17 +110,16 @@ pub(crate) async fn speculative(
     .map_err(|cause| RpcError::Call(memo::Failure::Join(Arc::new(cause))))?
 }
 
+const CAPTURE_FAILED: &str = "Fetch pending Ethereum state failed";
+const BLOCK_FAILED: &str = "Fetch pending Ethereum block failed";
+const PENDING_BLOCK: &str = "EthereumRuntimeRPCApi_pending_block";
 fn pending_at(
     calls: &RuntimeCalls,
     best: &H256,
     pool: &Snapshot,
     detail: Transactions,
 ) -> Result<Option<Value>, RpcError> {
-    const CAPTURE_FAILED: &str = "Fetch pending Ethereum state failed";
-    const BLOCK_FAILED: &str = "Fetch pending Ethereum block failed";
-    const PENDING_BLOCK: &str = "EthereumRuntimeRPCApi_pending_block";
-
-    let at = capture(calls, best, CAPTURE_FAILED)?;
+    let at = crate::rpc::eth::read::capture(calls, best, CAPTURE_FAILED)?;
     let state = &at.state;
     let selection =
         state.execution_code(CallContext::Offchain).map_err(|source| EthError::Call {
@@ -141,15 +143,18 @@ fn pending_at(
     }
     let mut changes = OverlayedChanges::default();
     let executor = calls.store.chain().executor();
-    let block =
-        call_at(&calls.client, executor, state, &selection, &(PENDING_BLOCK, &input), &mut changes)
-            .map_err(|source| EthError::Call {
-                message: BLOCK_FAILED,
-                source: Arc::from(source),
-            })?;
-    let (block, statuses): (Option<BlockV3>, Option<Vec<transaction::Status>>) =
-        decode_bytes(PENDING_BLOCK, &block, BLOCK_FAILED)?;
-    let quote = call_at(
+    let block = crate::rpc::call_at(
+        &calls.client,
+        executor,
+        state,
+        &selection,
+        &(PENDING_BLOCK, &input),
+        &mut changes,
+    )
+    .map_err(|source| EthError::Call { message: BLOCK_FAILED, source: Arc::from(source) })?;
+    let (block, statuses): (Option<BlockV3>, Option<Vec<Status>>) =
+        crate::rpc::eth::read::decode_bytes(PENDING_BLOCK, &block, BLOCK_FAILED)?;
+    let quote = crate::rpc::call_at(
         &calls.client,
         executor,
         state,
@@ -165,7 +170,7 @@ fn pending_at(
 
 fn pending_fields(
     block: &BlockV3,
-    statuses: Vec<transaction::Status>,
+    statuses: Vec<Status>,
     quote: Option<&U256>,
     detail: Transactions,
 ) -> Result<Value, RpcError> {

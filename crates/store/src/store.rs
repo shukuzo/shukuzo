@@ -1,6 +1,7 @@
 mod admission;
 mod block_times;
 mod catalogue;
+mod convert;
 mod read_view;
 pub(crate) mod unsupported;
 pub use admission::Admission;
@@ -61,6 +62,7 @@ use crate::{
     schema,
 };
 
+pub(crate) const VERSION: TableDefinition<'_, (), u32> = TableDefinition::new("version");
 pub(crate) const METADATA: TableDefinition<'_, u8, u32> = TableDefinition::new("metadata");
 const STORE_ID_BYTES: usize = 32;
 const STORE_ID: TableDefinition<'_, (), [u8; STORE_ID_BYTES]> =
@@ -117,8 +119,7 @@ pub(crate) const APPENDED: u8 = 13;
 /// reference removal where no rows need forgetting. An open changing the window records
 /// its first kept block in the same transaction as the new block count.
 pub(crate) const FIRST_KEPT: u8 = 15;
-/// `metadata` key of the first block whose index files the fill after an upgrade has not reached,
-/// as [`crate::format::STORE_UPGRADED`] describes it.
+/// `metadata` key of the first block whose index files the fill after an upgrade has not reached.
 pub(crate) const UNFILLED: u8 = 27;
 const PRUNING: TableDefinition<'_, u8, &[u8]> = TableDefinition::new("pruning");
 /// The canonical configured genesis and interpretation inputs, including future hard forks.
@@ -1783,7 +1784,7 @@ fn database(directory: &Path) -> PathBuf {
 // The state database's layouts, shared by creation and validation.
 macro_rules! state_tables {
     ($transaction:ident, $required:ident) => {
-        $required($transaction, view::METADATA)?;
+        $required($transaction, VERSION)?;
         $required($transaction, STORE_ID)?;
         $required($transaction, view::APPLIED)?;
         $required($transaction, counts::LIVE)?;
@@ -1793,6 +1794,7 @@ macro_rules! state_tables {
 // The chain database's layouts, shared by creation and validation.
 macro_rules! chain_tables {
     ($transaction:ident, $required:ident) => {
+        $required($transaction, VERSION)?;
         $required($transaction, METADATA)?;
         $required($transaction, STORE_ID)?;
         $required($transaction, PRUNING)?;
@@ -1820,7 +1822,6 @@ macro_rules! chain_tables {
             $transaction,
             <crate::code::history::HeapPages as crate::code::history::Family>::TABLE,
         )?;
-        $required($transaction, crate::runtime::METADATA_IDENTITIES)?;
     };
 }
 
@@ -1839,7 +1840,7 @@ fn open_required<K: redb::Key + 'static, V: redb::Value + 'static>(
 ) -> Result<(), StoreError> {
     let _ = inventory.names.insert(String::from(table.name()));
     // reason: each database's version table was opened, typed, when its version was read.
-    if table.name() == METADATA.name() || table.name() == view::METADATA.name() {
+    if table.name() == VERSION.name() {
         return Ok(());
     }
     inventory.read.open_table(table).map(drop).map_err(|error| required(table.name(), error))
@@ -1857,7 +1858,7 @@ fn open_trie<K: redb::Key + 'static>(
 
 /// The refusal of a database in which the table `name` its format names does not open with
 /// `error`: one that lacks it, or holds a multimap at its name.
-fn required(name: &str, error: redb::TableError) -> StoreError {
+pub(crate) fn required(name: &str, error: redb::TableError) -> StoreError {
     if matches!(error, redb::TableError::TableDoesNotExist(_)) {
         return StoreError::MissingEntry { name: String::from(name) };
     }
@@ -1871,16 +1872,16 @@ fn required(name: &str, error: redb::TableError) -> StoreError {
 /// declaration.
 fn stored_version(
     read: &ReadTransaction,
-    table: TableDefinition<'_, u8, u32>,
+    table: TableDefinition<'_, (), u32>,
 ) -> Result<Option<u32>, StoreError> {
     let rows = read.open_table(table).map_err(|error| required(table.name(), error))?;
-    Ok(rows.get(0)?.map(|row| row.value()))
+    Ok(rows.get(())?.map(|row| row.value()))
 }
 
 /// Refuses what `read` holds beyond `declared`, the tables its format declares: any multimap,
 /// and any other table, which is another version of one of `families`, the derived families of
 /// this database, only where it names one with a numeric version.
-fn undeclared(
+pub(crate) fn undeclared(
     read: &ReadTransaction,
     declared: &BTreeSet<String>,
     families: &[&str],
@@ -1893,12 +1894,9 @@ fn undeclared(
         if declared.contains(name) {
             continue;
         }
-        let versioned = name.split_once('/').is_some_and(|(stem, version)| {
-            numbered(version)
-                && families
-                    .iter()
-                    .any(|family| family.split_once('/').is_some_and(|(held, _)| held == stem))
-        });
+        let versioned = name
+            .split_once('/')
+            .is_some_and(|(stem, version)| numbered(version) && families.contains(&stem));
         let name = String::from(name);
         return Err(if versioned {
             StoreError::UnsupportedDerivedTable { name }
@@ -1978,40 +1976,43 @@ fn open_chain(
     Ok((Arc::new(request.with_blocks_per_file(blocks_per_file)), pruning, changed))
 }
 
-/// The version of a chain database that is a store this binary opens, refusing one with no
-/// version or another than this binary's or the one its open upgrades, or one whose tables are not
-/// exactly those its format declares.
-fn require_tables(read: &ReadTransaction) -> Result<u32, StoreError> {
-    let version = stored_version(read, METADATA)?;
-    let Some(version @ crate::format::STORE_UPGRADED..=crate::format::STORE) = version else {
+fn admit_writable(
+    path: &Path,
+    cache_bytes: u64,
+    effects: crate::sync::Effects,
+    side: Option<&mut dyn FnMut() -> Result<(), StoreError>>,
+) -> Result<Admission, StoreError> {
+    let cache = crate::cache::split(cache_bytes).redb / 2;
+    Admission::inspect(path, cache, Roots::Opening, Some(convert::Writable { effects, side }))
+        .map_err(|error| admission::creating(path, error))
+}
+
+/// Refuses a chain database with no version or another than this binary's, or one whose tables
+/// are not exactly those its format declares.
+fn require_tables(read: &ReadTransaction) -> Result<(), StoreError> {
+    let version = stored_version(read, VERSION)?;
+    if version != Some(crate::format::STORE) {
         return Err(StoreError::UnsupportedVersion { found: version, opens: crate::format::STORE });
-    };
+    }
     let mut inventory = Inventory { read, names: BTreeSet::new() };
     let held = &mut inventory;
     chain_tables!(held, open_required);
-    let prepared =
-        if version < crate::format::STORE { runtime::PREVIOUS } else { runtime::PREPARED };
-    open_required(held, prepared)?;
-    if version >= crate::format::SLOTS {
-        open_required(held, runtime::DURATIONS)?;
-    }
+    open_required(held, runtime::PREPARED)?;
+    open_required(held, runtime::DURATIONS)?;
     open_required(held, code::declared::DECLARATIONS)?;
-    // Unmigrated stores may still contain these tables until the format freeze.
-    let retired = ["executed", "pending"];
-    held.names.extend(retired.map(String::from));
     undeclared(
         read,
         &inventory.names,
         &[
-            code::history::IDENTITIES.name(),
-            HeapPages::TABLE.name(),
-            prepared.name(),
-            runtime::DURATIONS.name(),
-            runtime::METADATA_IDENTITIES.name(),
-            crate::ethereum::OCCURRENCES.name(),
+            "code",
+            "heappages",
+            "runtimes",
+            "slot-durations",
+            "declarations",
+            "runtime-metadata",
+            "ethereum",
         ],
-    )?;
-    Ok(version)
+    )
 }
 
 /// Creates the state database's tables in `write`.
@@ -2041,8 +2042,8 @@ fn initialize(
     crate::unfinalized::write_leaves(&write, &mut crate::unfinalized::Leaves::new())?;
     let _ = chain.write(&write)?;
     chain.authority_set().write(&write, Recorder::Store)?;
+    let _ = write.open_table(VERSION)?.insert((), crate::format::STORE)?;
     let mut metadata = write.open_table(METADATA)?;
-    let _ = metadata.insert(0, crate::format::STORE)?;
     let _ = metadata.insert(OPEN, 0)?;
     let _ = metadata.insert(APPENDED, 0)?;
     let _ = metadata.insert(FIRST_KEPT, 0)?;
@@ -2160,7 +2161,7 @@ impl<T: redb::Key + 'static> redb::Key for Stored<T> {
 type StoredRecord = file::RecordOf<Stored<file::LogicalWrites>>;
 
 /// The catalogue tuple with its variable SCALE fields still in their stored representation.
-type RawRecord = Stored<StoredRecord>;
+pub(crate) type RawRecord = Stored<StoredRecord>;
 type RawCatalogue = TableDefinition<'static, (Stored<Kind>, u32), RawRecord>;
 
 const RAW_FILES: RawCatalogue = TableDefinition::new("files");
@@ -2188,7 +2189,7 @@ fn catalogue_record(mut bytes: &[u8]) -> Result<file::RecordOf<&[u8]>, StoreErro
 /// Refuses a state database that is not one this binary opens, as [`require_tables`] refuses a
 /// chain database.
 fn open_state_tables(read: &ReadTransaction) -> Result<(), StoreError> {
-    let version = stored_version(read, view::METADATA)?;
+    let version = stored_version(read, VERSION)?;
     if version != Some(crate::format::STATE) {
         return Err(StoreError::UnsupportedVersion { found: version, opens: crate::format::STATE });
     }
@@ -2198,54 +2199,6 @@ fn open_state_tables(read: &ReadTransaction) -> Result<(), StoreError> {
     open_trie(held, &crate::state::flat::MAIN)?;
     open_trie(held, &crate::state::flat::CHILDREN)?;
     undeclared(read, &inventory.names, &[])
-}
-
-/// The uncommitted upgrade of the chain database. A stop before commit leaves the earlier
-/// version, and the next open repeats the upgrade without writing the state database.
-pub(crate) fn upgraded(db: &Database) -> Result<WriteTransaction, StoreError> {
-    let write = db.begin_write()?;
-    create(&write, runtime::DURATIONS)?;
-    {
-        let mut metadata = write.open_table(METADATA)?;
-        let _ = metadata.insert(UNFILLED, 0)?;
-        let _ = metadata.insert(0, crate::format::STORE)?;
-    }
-    Ok(write)
-}
-
-/// Only key membership is unchanged across the upgrade. Keep its anchors where pruning
-/// removed the parent state, even if their pack also holds obsolete events or signers.
-fn forget_index_files(write: &WriteTransaction, next: &mut Published) -> Result<(), StoreError> {
-    let mut keys = Vec::new();
-    for kind in next.catalogue.kinds() {
-        let Kind::Storage(
-            file::Storage::Changes(entry @ Entry::Index(_))
-            | file::Storage::Snapshot(entry @ Entry::Index(_)),
-        ) = kind
-        else {
-            continue;
-        };
-        let (occurrence, _) = import::index::identity::decode(entry)?;
-        for (key, row) in next.catalogue.range(kind, ..) {
-            if occurrence == import::Occurrence::Keys
-                && let Some(parent) = row.record().range.blocks().start().checked_sub(1)
-                && parent < next.first_kept
-            {
-                continue;
-            }
-            keys.push(key.clone());
-        }
-    }
-    if keys.is_empty() {
-        return Ok(());
-    }
-    let (mut files, mut replay) = (write.open_table(FILES)?, write.open_table(REPLAY_FILES)?);
-    for key in &keys {
-        let _ = files.remove(key)?;
-        let _ = replay.remove(key)?;
-        next.remove(key);
-    }
-    catalogue_changed(&mut write.open_table(CATALOGUE_REVISION)?)
 }
 
 /// Opens the store whose database file is `store_file`, checking it against `chain` and the
@@ -2266,7 +2219,6 @@ fn open_database(
         db: inspected,
         state: inspected_state,
         read,
-        version: _,
         chain: identity,
         pruning: stored,
         files,
@@ -2294,14 +2246,6 @@ fn open_database(
         writes.directory_syncs.inc();
     }
     let db = existing(self::database(directory), database, writes.clone())?;
-    if files.legacy {
-        admission::retire_derived_records(&db, writes)?;
-    }
-    let version = stored_version(&db.begin_read()?, METADATA)?;
-    let upgrading = match version {
-        Some(from @ crate::format::STORE_UPGRADED..crate::format::STORE) => Some(from),
-        _ => None,
-    };
     let state = view::open(directory, &builder(state_cache), writes)?;
     if let Some(first_kept) = changed {
         let write = db.begin_write()?;
@@ -2309,26 +2253,21 @@ fn open_database(
         let _ = write.open_table(METADATA)?.insert(FIRST_KEPT, first_kept)?;
         crate::sync::commit(write, writes)?;
     }
-    Ok(Opened { db: Db::Writer(db), state: Db::Writer(state), chain, pruning, upgrading, files })
+    Ok(Opened { db: Db::Writer(db), state: Db::Writer(state), chain, pruning, files })
 }
 
 /// The store `admitted` for an open that only reads it, over the read-only databases admission
-/// opened. A store whose format the node's next open upgrades is refused, since a reader writes
-/// nothing.
+/// opened.
 fn reading(
     admitted: admission::Existing,
     request: crate::chain::Request,
 ) -> Result<Opened, StoreError> {
-    let admission::Existing { db, state, read, version, chain: identity, pruning: stored, files } =
-        admitted;
-    if version < crate::format::STORE {
-        return Err(StoreError::UpgradePending { found: version });
-    }
+    let admission::Existing { db, state, read, chain: identity, pruning: stored, files } = admitted;
     // reason: a reader requests no pruning, which keeps the stored one, so no window changes.
     let (chain, pruning, _) =
         open_chain(&read, request, pruning::Request::default(), stored, identity)?;
     let (db, state) = (Db::Reader(db), Db::Reader(state));
-    Ok(Opened { db, state, chain, pruning, upgrading: None, files })
+    Ok(Opened { db, state, chain, pruning, files })
 }
 
 /// The name a refusal gives the entry at `path`, a text only shown to the operator.
@@ -2472,7 +2411,7 @@ fn create_database(
     crate::sync::directory(writes.effects, directory);
     writes.directory_syncs.inc();
     let (db, state) = (Db::Writer(db), Db::Writer(state));
-    Ok(Opened { db, state, chain, pruning, upgrading: None, files: admission::Files::default() })
+    Ok(Opened { db, state, chain, pruning, files: admission::Files::default() })
 }
 
 /// Removes the file at `path`, reporting whether there was one.
@@ -3315,7 +3254,7 @@ impl<'open> Accepted<'open> {
         let importing = randomness.is_some();
         let (lock, opened) =
             open_source(&directory, source, randomness, &databases, request, requested)?;
-        let Opened { db, state, chain, pruning, upgrading, files } = opened;
+        let Opened { db, state, chain, pruning, files } = opened;
         // reason: building the head's tries admits each head row.
         let resumed = resume(&db.begin_read()?)?;
         let dense = match resumed.committed {
@@ -3346,9 +3285,6 @@ impl<'open> Accepted<'open> {
         // the work the last run left.
         if !importing {
             return store.reading();
-        }
-        if let Some(from) = upgrading {
-            store.upgrade(from)?;
         }
         store.prepare_head()?;
         store.finishing(registry)
@@ -3414,14 +3350,13 @@ struct OpenedCore {
     progress: Arc<progress::Progress>,
 }
 
-/// The databases and the chain and pruning an open settled on, the earlier version of the chain
-/// database the open upgrades, and the file catalogue admission read.
+/// The databases and the chain and pruning an open settled on, and the file catalogue admission
+/// read.
 struct Opened {
     db: Db,
     state: Db,
     chain: Arc<Chain>,
     pruning: Pruning,
-    upgrading: Option<u32>,
     files: admission::Files,
 }
 
@@ -3445,7 +3380,7 @@ impl Store {
         effects: crate::sync::Effects,
     ) -> Result<Checked, StoreError> {
         let (directory, source) =
-            Admission::inspect(path, cache_bytes / 2, Roots::Verified)?.into_parts();
+            Admission::inspect(path, cache_bytes / 2, Roots::Verified, None)?.into_parts();
         let admission::Source::Existing { lock: _lock, admitted } = source else {
             return Err(StoreError::MissingStore { path: directory });
         };
@@ -3453,7 +3388,6 @@ impl Store {
             db: inspected_db,
             state: inspected_state,
             read: inspected,
-            version: _,
             chain: _,
             pruning: _,
             files: _,
@@ -3541,7 +3475,18 @@ impl Store {
     ///
     /// The refusals of [`Self::admit_directory`], with that one reported as the creation's.
     pub fn admit_to_create(path: &Path, cache_bytes: u64) -> Result<Admission, StoreError> {
-        Self::admit_directory(path, cache_bytes).map_err(|error| admission::creating(path, error))
+        admit_writable(path, cache_bytes, crate::sync::issue, None)
+    }
+
+    /// [`Self::admit_to_create`] with a node-owned side-file conversion callback and explicit
+    /// synchronization effects.
+    pub fn admit_to_create_with(
+        path: &Path,
+        cache_bytes: u64,
+        effects: crate::sync::Effects,
+        side: &mut dyn FnMut() -> Result<(), StoreError>,
+    ) -> Result<Admission, StoreError> {
+        admit_writable(path, cache_bytes, effects, Some(side))
     }
 
     /// Inspect a store without opening its databases for writing.
@@ -3550,7 +3495,7 @@ impl Store {
     /// directory by anything other than the lock's holder is outside what it decides, and damage
     /// inside a supported store is diagnosed where it is read.
     pub fn admit_directory(path: &Path, cache_bytes: u64) -> Result<Admission, StoreError> {
-        Admission::inspect(path, crate::cache::split(cache_bytes).redb / 2, Roots::Opening)
+        Admission::inspect(path, crate::cache::split(cache_bytes).redb / 2, Roots::Opening, None)
     }
 
     /// Opens the store at `path`, its scratch merges sharing `merge_descriptors` descriptors.
@@ -3566,7 +3511,8 @@ impl Store {
             reason = "callers hand over a chain or its request through the public parameter bound"
         )]
         let chain = chain.into();
-        let admission = Self::admit_to_create(path, resources.budgets.cache_bytes)?;
+        let admission =
+            admit_writable(path, resources.budgets.cache_bytes, resources.effects, None)?;
         let creating = Some(creating);
         Self::accepted(admission, chain, resources, creating, merge_descriptors)?.open()
     }
@@ -3705,7 +3651,7 @@ impl Store {
             &publications,
         )?;
         let core = Arc::new(Core {
-            slots: block_times::Slots::open(&directory, &db, read, &writes)?,
+            slots: block_times::Slots::open(&directory, &db, read)?,
             hasher,
             chain: Arc::clone(chain),
             db: Arc::clone(&db),
@@ -3785,7 +3731,7 @@ impl Store {
         read: &ReadTransaction,
         files: admission::Files,
     ) -> Result<Published, StoreError> {
-        let admission::Files { kept: filed, mut replays, legacy: _ } = files;
+        let admission::Files { kept: filed, mut replays } = files;
         if metadata(&read.open_table(METADATA)?, FIRST_KEPT)? == 0 {
             replays.clear();
         }
@@ -4007,7 +3953,7 @@ impl Store {
         }
         let write = self.core.db.begin_write()?;
         if self.chain().write(&write)? {
-            code::declared::fold(&write, self, None)?;
+            code::declared::fold(&write, self)?;
             self.commit_flushed(write, self.core.facts())?;
         }
         // reason: an open refused before this point leaves its registry as it found it, so a
@@ -5508,23 +5454,6 @@ impl Store {
     /// either. SDK finality moves the finalized head past it.
     pub fn import_head(&self) -> Result<Option<u32>, StoreError> {
         metadata_row(self.core.published.load().metadata()?, IMPORT_HEAD)
-    }
-
-    /// Upgrades the chain database from version `from` with [`upgraded`], forgetting in its
-    /// transaction every index file the fill derives again, keeping there the chain inputs in this
-    /// version's encoding and deriving the declaration history of the recorded codes.
-    fn upgrade(&self, from: u32) -> Result<(), StoreError> {
-        crate::format::upgrading("chain database version", from, crate::format::STORE);
-        let mut next = self.core.facts();
-        let write = upgraded(self.core.db.writer()?)?;
-        forget_index_files(&write, &mut next)?;
-        if from < crate::format::SLOTS {
-            block_times::upgrade(self, &write)?;
-            let _ = self.chain().write(&write)?;
-        }
-        let _ = write.delete_table(code::declared::DECLARATIONS)?;
-        runtime::upgrade(&write, self)?;
-        self.commit_flushed(write, next)
     }
 
     /// The caller's hasher state for this open, also used by attached tables.

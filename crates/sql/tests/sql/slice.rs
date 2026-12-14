@@ -5,6 +5,8 @@
 //! The last complete range can remain pending for a subsequent close. Store work, closing
 //! included, runs on the calling thread.
 use core::num::NonZeroU32;
+use std::sync::Arc;
+
 use parity_scale_codec::Encode as _;
 use shukuzo_core::merkle::StorageBytes;
 use shukuzo_store::Store;
@@ -16,8 +18,6 @@ use shukuzo_test_support::recorded::Changes;
 use shukuzo_test_support::slice;
 use shukuzo_test_utils::directory::Scratch;
 use sp_storage::ChildInfo;
-use sp_storage::well_known_keys::CODE;
-use std::sync::Arc;
 
 /// The node's store cache and open-file capacity.
 const CACHE_BYTES: u64 = 256 << 20;
@@ -25,7 +25,8 @@ const CACHE_BYTES: u64 = 256 << 20;
 /// A store holding the slice, and the directory it lives in.
 pub(crate) struct Built {
     pub store: Arc<Store>,
-    pub _directory: Scratch,
+    #[expect(dead_code, reason = "the scratch directory stays alive until the store drops")]
+    pub directory: Scratch,
 }
 
 /// The slice committed into a new store at `blocks_per_file`.
@@ -40,7 +41,7 @@ pub(crate) fn imported(blocks_per_file: u32, stop: Option<u32>) -> Built {
     let code = slice
         .state
         .get(&None)
-        .and_then(|trie| trie.get(CODE))
+        .and_then(|trie| trie.get(sp_storage::well_known_keys::CODE))
         .expect("the slice state holds the runtime code");
     let threshold = Code::new(code, &executor)
         .expect("the recorded runtime code loads")
@@ -82,13 +83,13 @@ pub(crate) fn imported(blocks_per_file: u32, stop: Option<u32>) -> Built {
             store.close_all().expect("the earlier range closes");
             commit(&store, &finalized, body, recorded);
             if stop == Some(finalized.header().number) {
-                return Built { store, _directory: directory };
+                return Built { store, directory };
             }
         }
     }
     assert!(stop.is_none(), "the requested block was committed");
     store.close_all().expect("the final range closes");
-    Built { store, _directory: directory }
+    Built { store, directory }
 }
 
 /// Bootstraps `store` from the slice's first state under `genesis`.

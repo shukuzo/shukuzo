@@ -6,11 +6,8 @@ use jsonrpsee::RpcModule;
 use sc_service::config::{RpcBatchRequestConfig, RpcConfiguration};
 use serde_json::json;
 
-use crate::rpc::server::tests::configuration;
-use crate::rpc::server::tests::wire::{
-    Answer, Fin, PAUSE, UPGRADE, call, closed, exchange, frame, hosted, post,
-};
-use crate::rpc::server::{bind, start};
+use crate::rpc::server;
+use crate::rpc::server::tests::wire::{self, Answer, Fin};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn changes_no_answer() {
@@ -20,7 +17,7 @@ async fn changes_no_answer() {
         max_subs_per_conn: 2,
         message_buffer_capacity: 64,
         batch_config: RpcBatchRequestConfig::Limit(4),
-        ..configuration()
+        ..server::tests::configuration()
     };
     let mut module = RpcModule::new(());
     let hashes = [sp_core::H256::zero(), sp_core::H256::repeat_byte(1)];
@@ -38,9 +35,9 @@ async fn changes_no_answer() {
         reason = "start takes a weak store handle; this server has no store"
     )]
     let store = std::sync::Weak::new();
-    let served = start(
+    let served = server::start(
         &store,
-        bind(&config).unwrap(),
+        server::bind(&config).unwrap(),
         None,
         &tokio::runtime::Handle::current(),
         module,
@@ -88,21 +85,21 @@ fn splits(length: usize, seeds: u64) -> Vec<Vec<usize>> {
 
 /// The server's answer at `address` to `stream` written whole, and each split of `splits` whose
 /// pieces, written `pause` apart, get a different answer.
-fn chunkings(
+fn chunkings<F: Fn(&Answer) -> bool + Copy>(
     address: &SocketAddr,
     stream: &[u8],
     splits: &[Vec<usize>],
     pause: Duration,
-    done: impl Fn(&Answer) -> bool + Copy,
+    done: F,
 ) -> (Answer, Vec<(Vec<usize>, Answer)>) {
-    let whole = exchange(address, &[stream], pause, done);
+    let whole = wire::exchange(address, &[stream], pause, done);
     let mut differing = Vec::new();
     for split in splits {
         let bounds: Vec<usize> =
             core::iter::once(0).chain(split.iter().copied()).chain([stream.len()]).collect();
         let pieces: Vec<&[u8]> =
             bounds.array_windows::<2>().map(|&[from, to]| &stream[from..to]).collect();
-        let answer = exchange(address, &pieces, pause, done);
+        let answer = wire::exchange(address, &pieces, pause, done);
         if answer != whole {
             differing.push((split.clone(), answer));
         }
@@ -123,7 +120,7 @@ const SCAN: Duration = Duration::from_millis(2);
 /// answers 400 (jsonrpsee-core 0.24.11 `http_helpers.rs:155-170` decides single or batch from the
 /// first body frame alone), a difference kept on purpose.
 fn splitting(address: &SocketAddr) {
-    let block = call(&json!(1_i32), "chain_getBlockHash", &json!([1_i32]));
+    let block = wire::call(&json!(1_i32), "chain_getBlockHash", &json!([1_i32]));
     let padded = format!(" {block}");
     let keep_alive = format!(
         "POST / HTTP/1.1\r\nHost: {{host}}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{block}",
@@ -136,27 +133,27 @@ fn splitting(address: &SocketAddr) {
     );
     let fragmented = block.as_bytes().split_at_checked(9).unwrap();
     let websocket = [
-        Vec::from(UPGRADE.as_bytes()),
-        frame(Fin::Final, 0x1, block.as_bytes()),
-        frame(Fin::More, 0x1, fragmented.0),
-        frame(Fin::Final, 0x0, fragmented.1),
+        Vec::from(wire::UPGRADE.as_bytes()),
+        wire::frame(Fin::Final, 0x1, block.as_bytes()),
+        wire::frame(Fin::More, 0x1, fragmented.0),
+        wire::frame(Fin::Final, 0x0, fragmented.1),
     ]
     .concat();
     let streams: [(&str, Vec<u8>, Done); 6] = [
-        ("single call", post(&block), closed),
-        ("leading whitespace", post(&padded), closed),
-        ("chunked body", chunked.into_bytes(), closed),
-        ("pipelined", [keep_alive.as_bytes(), &post(&block)].concat(), closed),
+        ("single call", wire::post(&block), wire::closed),
+        ("leading whitespace", wire::post(&padded), wire::closed),
+        ("chunked body", chunked.into_bytes(), wire::closed),
+        ("pipelined", [keep_alive.as_bytes(), &wire::post(&block)].concat(), wire::closed),
         (
             "expect 100-continue",
             format!("POST / HTTP/1.1\r\nHost: {{host}}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n{block}", block.len()).into_bytes(),
-            closed,
+            wire::closed,
         ),
         ("WebSocket", websocket, upgraded),
     ];
     let mut sensitive = Vec::new();
     for (name, stream, done) in &streams {
-        let stream = hosted(stream, address);
+        let stream = wire::hosted(stream, address);
         let all = splits(stream.len(), 16);
         let (whole, differing) = chunkings(address, &stream, &all, SCAN, *done);
         assert!(whole.has_responses(), "{name}: {whole:?}");
@@ -168,8 +165,13 @@ fn splitting(address: &SocketAddr) {
         }
     }
     assert!(sensitive.is_empty(), "{sensitive:?}");
-    let stream = hosted(&post(&padded), address);
+    let stream = wire::hosted(&wire::post(&padded), address);
     let head = stream.array_windows::<4>().position(|window| window == b"\r\n\r\n").unwrap() + 4;
-    let split = exchange(address, &[&stream[..head + 1], &stream[head + 1..]], PAUSE, closed);
+    let split = wire::exchange(
+        address,
+        &[&stream[..head + 1], &stream[head + 1..]],
+        wire::PAUSE,
+        wire::closed,
+    );
     assert_eq!(split.first_status(), 200, "{split:?}");
 }

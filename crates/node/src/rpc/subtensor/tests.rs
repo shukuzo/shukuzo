@@ -1,11 +1,11 @@
-use crate::rpc::RpcError;
-use crate::rpc::subtensor::METHODS;
 use jsonrpsee::proc_macros::rpc;
 use jsonrpsee::types::Params;
 use parity_scale_codec::Encode as _;
 use serde_json::{Value, json};
 use sp_core::H256;
 use sp_core::crypto::AccountId32;
+
+use crate::rpc::RpcError;
 
 #[rpc(server)]
 trait ParametersApi {
@@ -144,7 +144,7 @@ impl ParametersApiServer for Parameters {
 }
 
 async fn compare(method: &str, reference: &str, parameters: &[String]) {
-    let method = METHODS.iter().find(|entry| entry.name == method).unwrap();
+    let method = crate::rpc::subtensor::METHODS.iter().find(|entry| entry.name == method).unwrap();
     let sdk = ParametersApiServer::into_rpc(Parameters);
     for parameters in parameters {
         let request =
@@ -172,9 +172,9 @@ async fn account_parameters_match_jsonrpsee() {
         "betaBasket_getStakerValidatorOwed",
         "accounts",
         &[
-            format!(r#"[{hotkey},{coldkey}]"#),
-            format!(r#"[{hotkey},{coldkey},null]"#),
-            format!(r#"[{hotkey},{coldkey},{at},true]"#),
+            format!("[{hotkey},{coldkey}]"),
+            format!("[{hotkey},{coldkey},null]"),
+            format!("[{hotkey},{coldkey},{at},true]"),
             format!(r#"{{"coldkey":{coldkey},"at":{at},"hotkey":{hotkey}}}"#),
             format!(r#"{{"hot\u006bey":{hotkey},"coldkey":{coldkey}}}"#),
             format!(r#"{{"hotkey":{hotkey},"coldkey":{coldkey},"unknown":[]}}"#),
@@ -186,7 +186,7 @@ async fn account_parameters_match_jsonrpsee() {
             format!(r#"{{"hotkey":{hotkey}}}"#),
             format!(r#"{{"hotkey":false,"coldkey":{coldkey}}}"#),
             format!(r#"{{"hotkey":{hotkey},"coldkey":"not-an-address"}}"#),
-            format!(r#"[{hotkey}]"#),
+            format!("[{hotkey}]"),
             "[]".into(),
         ],
     )
@@ -290,9 +290,9 @@ async fn coldkey_subnet_parameters_match_jsonrpsee() {
             method,
             "auto_stake",
             &[
-                format!(r#"[{coldkey},65535]"#),
-                format!(r#"[{coldkey},65535,null]"#),
-                format!(r#"[{coldkey},65535,{at},true]"#),
+                format!("[{coldkey},65535]"),
+                format!("[{coldkey},65535,null]"),
+                format!("[{coldkey},65535,{at},true]"),
                 format!(r#"{{"netuid":65535,"at":{at},"coldkey":{coldkey}}}"#),
                 format!(r#"{{"coldkey":{coldkey},"netuid":65535,"at":null}}"#),
                 format!(r#"{{"coldkey":{coldkey},"netuid":65536}}"#),
@@ -319,9 +319,9 @@ async fn basket_account_parameters_match_jsonrpsee() {
             method,
             parameter,
             &[
-                format!(r#"[{account}]"#),
-                format!(r#"[{account},null]"#),
-                format!(r#"[{account},{at},true]"#),
+                format!("[{account}]"),
+                format!("[{account},null]"),
+                format!("[{account},{at},true]"),
                 format!(r#"{{"{parameter}":{account},"at":{at}}}"#),
                 format!(r#"{{"{parameter}":{account},"unknown":[]}}"#),
                 format!(r#"{{"{parameter}":{account},"{parameter}":{account}}}"#),

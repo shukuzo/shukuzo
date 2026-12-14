@@ -17,6 +17,7 @@ use sc_transaction_pool_api::{
     TxInvalidityReportMap,
 };
 use shukuzo_test_support::generated::development;
+use shukuzo_test_utils::wait;
 use sp_core::H256;
 use sp_core::traits::SpawnNamed;
 use sp_runtime::OpaqueExtrinsic;
@@ -29,13 +30,10 @@ use substrate_prometheus_endpoint::Registry;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::pool::COMMANDS;
 use crate::pool::forks::Status;
 use crate::pool::tests::sdk;
 use crate::pool::validation::tests::Node;
-use crate::pool::worker::{FINALITY_TIMEOUT, STATUSES};
 use crate::service::TransactionPool;
-use shukuzo_test_utils::wait::{ANSWER, eventually};
 
 type Watch = Pin<Box<TransactionStatusStream<H256, H256>>>;
 /// The SDK's pool over the node's client, whose view revalidation runs within `maintain`.
@@ -45,7 +43,7 @@ type Sdk = sc_transaction_pool::ForkAwareTxPool<
 >;
 
 async fn within<T, F: Future<Output = T>>(future: F) -> T {
-    tokio::time::timeout(ANSWER, future).await.unwrap()
+    tokio::time::timeout(wait::ANSWER, future).await.unwrap()
 }
 
 /// Maintains the pool at the best block `hash` and waits for that view to be published.
@@ -111,9 +109,9 @@ async fn answers(own: &TransactionPool, theirs: &Sdk, at: H256, id: u32) -> (Str
 /// Waits until the pool's ready transactions are `expected`, which its task reaches between
 /// its commands when checking a mempool transaction missing from the new view.
 async fn becomes(node: &mut Node, pool: &TransactionPool, expected: &[H256]) {
-    eventually(
+    wait::eventually(
         "the pool's ready transactions",
-        ANSWER,
+        wait::ANSWER,
         || format!("{:?}; expected {expected:?}", ready(pool)),
         node.died(),
         async || ready(pool) == expected,
@@ -127,9 +125,9 @@ fn measured_node() -> (Node, Registry) {
 }
 
 async fn checks_finish(node: &mut Node, registry: &Registry, checked: u64) {
-    eventually(
+    wait::eventually(
         "the background checks finish",
-        ANSWER,
+        wait::ANSWER,
         || format!("{} completed checks", completed_view_checks(registry)),
         node.died(),
         async || completed_view_checks(registry) > checked,
@@ -232,8 +230,8 @@ async fn a_linear_chain_gives_the_statuses_and_answers_of_the_sdk_pool() {
 
     let peers = vec![String::from("peer")];
     let propagated = HashMap::from([(hash(37), peers.clone())]);
-    let mut admission = Vec::with_capacity(COMMANDS);
-    for _ in 0..COMMANDS {
+    let mut admission = Vec::with_capacity(crate::pool::COMMANDS);
+    for _ in 0..crate::pool::COMMANDS {
         admission.push(within(own.commands.reserve()).await.unwrap());
     }
     assert_eq!(own.commands.capacity(), 0);
@@ -366,7 +364,7 @@ async fn an_inclusion_without_finality_times_out_after_the_sdk_block_count() {
     assert_eq!(status(&mut watched).await, Some(TransactionStatus::InBlock((included, 0))));
 
     let mut tip = included;
-    for _ in 0..FINALITY_TIMEOUT {
+    for _ in 0..crate::pool::worker::FINALITY_TIMEOUT {
         tip = node.child(tip);
         best(&own, tip).await;
     }
@@ -645,9 +643,9 @@ async fn finality_revalidates_a_future_transaction_that_view_maintenance_kept() 
     within(own.maintain(finalized())).await;
     assert!(theirs.status().is_empty(), "SDK mempool invalidated the future transaction");
     let expected = Some(TransactionStatus::Invalid);
-    let sdk_status = tokio::time::timeout(ANSWER, sdk_watched.next()).await;
+    let sdk_status = tokio::time::timeout(wait::ANSWER, sdk_watched.next()).await;
     assert_eq!(sdk_status.expect("SDK finalized validation sends the watch status"), expected);
-    let own_status = tokio::time::timeout(ANSWER, watched.next()).await;
+    let own_status = tokio::time::timeout(wait::ANSWER, watched.next()).await;
     assert_eq!(own_status.expect("own finalized validation sends the watch status"), expected);
     assert!(own.status().is_empty());
     assert!(theirs.status().is_empty());
@@ -760,8 +758,8 @@ async fn a_runtime_api_error_removes_the_ready_transaction_from_the_new_view() {
     checked_best(&mut node, &registry, &own, base, next).await;
     assert_eq!(sdk_ready(&theirs), []);
     assert_eq!(ready(&own), []);
-    let mut admission = Vec::with_capacity(COMMANDS);
-    for _ in 0..COMMANDS {
+    let mut admission = Vec::with_capacity(crate::pool::COMMANDS);
+    for _ in 0..crate::pool::COMMANDS {
         admission.push(within(own.commands.reserve()).await.unwrap());
     }
     assert_eq!(own.commands.capacity(), 0);
@@ -932,9 +930,9 @@ async fn reported_transactions_leave_as_they_leave_the_sdk_pool() {
     best(&own, next).await;
     assert_eq!(sdk_ready(&theirs), [hash(39)]);
     becomes(&mut node, &own, &[hash(39)]).await;
-    eventually(
+    wait::eventually(
         "the transaction that needed the reported one waits again",
-        ANSWER,
+        wait::ANSWER,
         || format!("{:?}", own.status()),
         node.died(),
         async || own.status().future == 2,
@@ -1246,7 +1244,7 @@ async fn ready_transactions_are_announced_and_a_slow_watcher_loses_its_watch() {
     assert_eq!(within(announcements.next()).await, Some(hash(38)));
     assert!(announcements.next().now_or_never().is_none());
     let peers = vec![String::from("peer")];
-    for _ in 0..STATUSES + 4 {
+    for _ in 0..crate::pool::worker::STATUSES + 4 {
         own.on_broadcasted(HashMap::from([(hash(38), peers.clone())]));
         assert!(within(own.light(&base)).await.is_some());
     }
@@ -1254,7 +1252,7 @@ async fn ready_transactions_are_announced_and_a_slow_watcher_loses_its_watch() {
     while let Some(next) = status(&mut watched).await {
         statuses.push(next);
     }
-    assert_eq!(statuses.len(), STATUSES + 1);
+    assert_eq!(statuses.len(), crate::pool::worker::STATUSES + 1);
     assert_eq!(statuses[0], TransactionStatus::Ready);
     assert!(statuses[1..].iter().all(|next| *next == TransactionStatus::Broadcast(peers.clone())));
     assert_eq!(ready(&own), [hash(37), hash(38)]);

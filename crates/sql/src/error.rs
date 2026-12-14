@@ -25,19 +25,12 @@ pub(crate) enum SqlError {
     CountOverflow,
     /// Call inputs do not encode as SCALE; the inner error says why.
     InvalidArrays(EncodeError),
-    /// The block range of a read is empty.
-    InvalidRange,
     /// Call inputs do not select a schema; the inner error says why.
     InvalidSchema(SchemaError),
     /// A `TIMESTAMP AS OF` argument is not a time.
     MalformedTime {
         /// The argument as the statement wrote it.
         written: String,
-    },
-    /// The requested history lies past the imported head `head`.
-    MissingHistory {
-        /// The imported head.
-        head: u32,
     },
     /// The allocator refused a request.
     OutOfMemory,
@@ -120,14 +113,12 @@ impl SqlError {
             | Self::StatementTooLong { bytes: _ }
             | Self::TooManyTokens { tokens: _ } => ErrorKind::Exhausted,
             Self::InvalidArrays(source) => core_kind(source.kind()),
-            Self::InvalidRange => ErrorKind::Source,
             Self::MalformedTime { written: _ }
             | Self::TimeRange { written: _, span: _, head: _ }
             | Self::TimeBound { written: _, column: _, from: _, first: _, last: _ }
             | Self::Undeclared { written: _, first: _, last: _, spec: _, subject: _, outcome: _ }
             | Self::VersionTooLarge { relation: _, block: _, head: _ } => ErrorKind::Request,
             Self::InvalidSchema(source) => core_kind(source.kind()),
-            Self::MissingHistory { head: _ } => ErrorKind::Unavailable,
             Self::PinBlock(source) => {
                 if matches!(**source, sc_client_api::blockchain::Error::UnknownBlock(_)) {
                     ErrorKind::Unavailable
@@ -146,7 +137,6 @@ impl fmt::Display for SqlError {
             Self::BuildBatch(_) => f.write_str("a batch of the answer does not build"),
             Self::CountOverflow => f.write_str("run count overflows"),
             Self::InvalidArrays(_) => f.write_str("call inputs do not encode"),
-            Self::InvalidRange => f.write_str("availability requires a nonempty block range"),
             Self::InvalidSchema(_) => f.write_str("call inputs do not select a schema"),
             Self::MalformedTime { written } => write!(
                 f,
@@ -166,9 +156,6 @@ impl fmt::Display for SqlError {
                     "{written}: this node holds no timed block through the session block {head}."
                 ),
             },
-            Self::MissingHistory { head } => {
-                write!(f, "requested history exceeds imported head {head}")
-            }
             Self::OutOfMemory => f.write_str("allocator refused the request"),
             Self::PinBlock(_) => f.write_str("client refused to pin the block"),
             Self::Read(source) => fmt::Display::fmt(source, f),
@@ -208,9 +195,7 @@ impl error::Error for SqlError {
             Self::Read(source) => Some(source),
             Self::Reserve(source) => Some(source.as_ref()),
             Self::CountOverflow
-            | Self::InvalidRange
             | Self::MalformedTime { written: _ }
-            | Self::MissingHistory { head: _ }
             | Self::OutOfMemory
             | Self::SizeOverflow
             | Self::StatementTooLong { bytes: _ }

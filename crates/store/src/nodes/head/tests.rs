@@ -7,8 +7,8 @@ use sp_storage::StateVersion;
 use sp_trie::{LayoutV0, LayoutV1, MemoryDB, TrieDBMutBuilder, TrieMut as _};
 use trie_db::triedbmut;
 
-use super::{Payload, Rows, Trie, Write};
 use crate::StoreError;
+use crate::nodes::head::{Payload, Rows, Trie, Write};
 
 /// xorshift64 test values.
 struct Random(u64);
@@ -51,7 +51,8 @@ fn form(version: StateVersion, bytes: &[u8]) -> Payload {
 }
 
 fn begins(key: &[u8], path: &[u8], nibbles: usize) -> bool {
-    (0..nibbles).all(|at| super::nibble(key, at) == super::nibble(path, at))
+    (0..nibbles)
+        .all(|at| crate::nodes::head::nibble(key, at) == crate::nodes::head::nibble(path, at))
 }
 
 impl Rows for Table {
@@ -81,6 +82,31 @@ impl Rows for Table {
     }
 }
 
+fn apply<L: sp_trie::TrieLayout<Hash = BlakeTwo256>>(
+    db: &mut MemoryDB<BlakeTwo256>,
+    root: &mut H256,
+    writes: &[(Vec<u8>, Option<Vec<u8>>)],
+) -> Vec<Option<Payload>> {
+    let mut trie = TrieDBMutBuilder::<L>::from_existing(db, root).build();
+    let old = writes
+        .iter()
+        .map(|(key, value)| match value {
+            Some(value) => trie.insert(key, value).unwrap(),
+            None => trie.remove(key).unwrap(),
+        })
+        .map(|old| {
+            old.map(|old| match old {
+                triedbmut::Value::Inline(bytes) => Payload::Inline(Box::from(&bytes[..])),
+                triedbmut::Value::Node(hash) => Payload::Hashed(hash),
+                triedbmut::Value::NewNode(..) => {
+                    panic!("a fresh update replaces stored values only")
+                }
+            })
+        })
+        .collect();
+    drop(trie);
+    old
+}
 /// The SDK's trie over `db` at `root`, after `writes` under `version`, with the values its
 /// insertions and removals returned.
 fn sdk(
@@ -89,31 +115,6 @@ fn sdk(
     writes: &[(Vec<u8>, Option<Vec<u8>>)],
     version: StateVersion,
 ) -> Vec<Option<Payload>> {
-    fn apply<L: sp_trie::TrieLayout<Hash = BlakeTwo256>>(
-        db: &mut MemoryDB<BlakeTwo256>,
-        root: &mut H256,
-        writes: &[(Vec<u8>, Option<Vec<u8>>)],
-    ) -> Vec<Option<Payload>> {
-        let mut trie = TrieDBMutBuilder::<L>::from_existing(db, root).build();
-        let old = writes
-            .iter()
-            .map(|(key, value)| match value {
-                Some(value) => trie.insert(key, value).unwrap(),
-                None => trie.remove(key).unwrap(),
-            })
-            .map(|old| {
-                old.map(|old| match old {
-                    triedbmut::Value::Inline(bytes) => Payload::Inline(Box::from(&bytes[..])),
-                    triedbmut::Value::Node(hash) => Payload::Hashed(hash),
-                    triedbmut::Value::NewNode(..) => {
-                        panic!("a fresh update replaces stored values only")
-                    }
-                })
-            })
-            .collect();
-        drop(trie);
-        old
-    }
     match version {
         StateVersion::V0 => apply::<LayoutV0<BlakeTwo256>>(db, root, writes),
         StateVersion::V1 => apply::<LayoutV1<BlakeTwo256>>(db, root, writes),
@@ -267,7 +268,7 @@ fn block(
     let mut effective = writes.to_vec();
     effective.extend(replaced.taken.iter().map(|(_, key)| (key.clone(), None)));
     effective.sort();
-    let written = super::Written { writes: &effective, version, rows: &parent };
+    let written = crate::nodes::head::Written { writes: &effective, version, rows: &parent };
     for key in &keys {
         for nibbles in 0..=key.len() * 2 {
             assert_eq!(
@@ -388,7 +389,7 @@ fn absent_removal_takes_the_value_below_as_trie_db_does() {
 }
 
 /// Updates the deepest of keys that lie under `branches` branches, one below the other.
-fn deepest_update(branches: usize) -> Result<(Trie, super::Replaced), StoreError> {
+fn deepest_update(branches: usize) -> Result<(Trie, crate::nodes::head::Replaced), StoreError> {
     // Key `index` is `index` zero bytes, then 0x10: it leaves every longer key at a branch.
     let keys: Vec<Vec<u8>> =
         (0..=branches).map(|index| [vec![0; index], vec![0x10]].concat()).collect();
@@ -405,7 +406,7 @@ fn deepest_update(branches: usize) -> Result<(Trie, super::Replaced), StoreError
 
 #[test]
 fn update_refuses_a_key_below_more_branches_than_it_enters() {
-    let most = usize::from(super::MAX_LEVELS);
+    let most = usize::from(crate::nodes::head::MAX_LEVELS);
     let (_, replaced) = deepest_update(most).unwrap();
     assert_eq!(replaced.old, vec![Some(form(StateVersion::V1, &[1]))]);
     assert!(matches!(deepest_update(most + 1), Err(StoreError::TrieTooDeep)));

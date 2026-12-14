@@ -7,26 +7,22 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use parity_scale_codec::{Decode as _, DecodeAll as _};
+use parity_scale_codec::DecodeAll as _;
+use redb::{
+    ReadOnlyDatabase, ReadTransaction, ReadableDatabase as _, ReadableTable as _, TableHandle as _,
+};
 use rustix::fs::OFlags;
 use shukuzo_core::merkle::Entry;
 use sp_core::H256;
-
-use redb::{
-    ReadOnlyDatabase, ReadTransaction, ReadableDatabase as _, ReadableTable as _, TableDefinition,
-};
 
 use crate::StoreError;
 use crate::chain::Persisted;
 use crate::file::{self, Kind, Range, Storage};
 use crate::import::index::identity;
 use crate::pruning::Pruning;
-use crate::store::{self, Lock, Stored, view};
+use crate::store::{self, Lock, convert, view};
 
-pub(crate) const CREATING: &str = "creating-v3";
-
-/// The published Index revision whose records every open skips and the node's open retires.
-const LEGACY_INDEX_VERSION: u8 = 1;
+pub(crate) const CREATING: &str = "creating";
 
 /// A store inspected before opening it for writing.
 ///
@@ -58,8 +54,6 @@ pub(crate) struct Existing {
     /// The state database, opened read-only, which a reader's store keeps as its own.
     pub state: ReadOnlyDatabase,
     pub read: ReadTransaction,
-    /// The chain database's version, one this binary opens.
-    pub version: u32,
     pub chain: Persisted,
     pub pruning: Pruning,
     pub files: Files,
@@ -69,12 +63,11 @@ const _: () = assert!(
     size_of::<Existing>()
         == (2 * size_of::<ReadOnlyDatabase>()
             + size_of::<ReadTransaction>()
-            + size_of::<u32>()
             + size_of::<Persisted>()
             + size_of::<Pruning>()
             + size_of::<Files>())
         .next_multiple_of(align_of::<Existing>()),
-    "an admitted store is its two databases, read, version, chain identity, pruning and files",
+    "an admitted store is its two databases, read, chain identity, pruning and files",
 );
 
 /// The file catalogue as the one pass of admission over the file tables read it.
@@ -84,8 +77,6 @@ pub(crate) struct Files {
     pub kept: Vec<Filed>,
     /// The retired identities, by their catalogue key.
     pub replays: BTreeMap<(Kind, u32), [u8; size_of::<H256>()]>,
-    /// Whether a table holds a record of the legacy Index revision.
-    pub legacy: bool,
 }
 
 /// A row of the kept files' table: its key, the tag its stored kind begins with, and its record.
@@ -122,7 +113,12 @@ impl fmt::Debug for Admission {
 }
 
 impl Admission {
-    pub(crate) fn inspect(path: &Path, cache_bytes: u64, roots: Roots) -> Result<Self, StoreError> {
+    pub(crate) fn inspect(
+        path: &Path,
+        cache_bytes: u64,
+        roots: Roots,
+        writable: Option<convert::Writable<'_>>,
+    ) -> Result<Self, StoreError> {
         let (directory, held) = match store::lock(path) {
             Ok(locked) => locked,
             Err(StoreError::MissingStore { path: _ }) => {
@@ -132,6 +128,12 @@ impl Admission {
         };
         let main = store::database(&directory);
         let source = if present(&main)? {
+            let access = if writable.is_some() { Access::Writable } else { Access::ReadOnly };
+            if dispatch_source(&main, cache_bytes, roots, access)?
+                && let Some(writable) = writable
+            {
+                convert::convert(&directory, cache_bytes, writable)?;
+            }
             Source::Existing {
                 lock: held,
                 admitted: Box::new(existing(&directory, &main, cache_bytes, roots)?),
@@ -316,9 +318,9 @@ fn existing(
     owned_directories(directory)?;
     let db = read_only(main, cache_bytes, roots)?;
     let read = db.begin_read()?;
-    let version = store::require_tables(&read)?;
+    store::require_tables(&read)?;
     crate::finality::check_consensus_versions(&read)?;
-    let chain = kept_chain(&read, version)?;
+    let chain = kept_chain(&read)?;
     let pruning = kept_pruning(&read)?;
     let state = read_only(&directory.join(view::FILE), cache_bytes, roots)?;
     let state_read = state.begin_read()?;
@@ -331,7 +333,7 @@ fn existing(
         check_close_frontier(&read, block, chain.blocks_per_file())?;
     }
     crate::execution::admit_directory(directory, roots)?;
-    Ok(Existing { db, state, read, version, chain, pruning, files })
+    Ok(Existing { db, state, read, chain, pruning, files })
 }
 
 /// The subdirectories a store owns, each a directory of its own wherever it exists, so that
@@ -339,7 +341,51 @@ fn existing(
 /// names does not open as the directory it names.
 const OWNED: [&str; 2] = ["pending", "executions"];
 
-fn owned_directories(directory: &Path) -> Result<(), StoreError> {
+#[derive(Clone, Copy)]
+enum Access {
+    ReadOnly,
+    Writable,
+}
+
+/// Inspects a published chain database's version carrier read-only before ordinary admission.
+///
+/// Returns `Ok(false)` when `version` exists (proceed directly to format-1 admission; never falls
+/// back on an invalid `version` table). Returns `Ok(true)` when `version` is absent and
+/// `metadata[0] == 11` on a writable open. Refuses version 11 on a read-only open with
+/// `UpgradePending { found: 11 }`, refuses every other development version unchanged, and returns
+/// `MissingEntry { name: "version" }` when neither carrier table exists.
+fn dispatch_source(
+    main: &Path,
+    cache_bytes: u64,
+    roots: Roots,
+    access: Access,
+) -> Result<bool, StoreError> {
+    let db = read_only(main, cache_bytes, roots)?;
+    let read = db.begin_read()?;
+    match read.open_table(store::VERSION) {
+        Ok(_) => return Ok(false),
+        Err(redb::TableError::TableDoesNotExist(_)) => {}
+        Err(error) => return Err(store::required(store::VERSION.name(), error)),
+    }
+    let metadata = match read.open_table(store::METADATA) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => {
+            return Err(StoreError::MissingEntry { name: String::from(store::VERSION.name()) });
+        }
+        Err(error) => return Err(store::required(store::METADATA.name(), error)),
+    };
+    let found = metadata.get(0)?.map(|row| row.value());
+    match found {
+        Some(crate::format::SOURCE_STORE) if matches!(access, Access::Writable) => Ok(true),
+        Some(crate::format::SOURCE_STORE) => {
+            Err(StoreError::UpgradePending { found: crate::format::SOURCE_STORE })
+        }
+        Some(other) => Err(StoreError::UnsupportedSourceVersion { found: other }),
+        None => Err(StoreError::MissingEntry { name: String::from(store::VERSION.name()) }),
+    }
+}
+
+pub(crate) fn owned_directories(directory: &Path) -> Result<(), StoreError> {
     for name in OWNED {
         let path = directory.join(name);
         match fs::symlink_metadata(&path) {
@@ -358,10 +404,10 @@ fn kept_pruning(read: &ReadTransaction) -> Result<Pruning, StoreError> {
     Pruning::decode(row.value())
 }
 
-fn kept_chain(read: &ReadTransaction, version: u32) -> Result<Persisted, StoreError> {
+fn kept_chain(read: &ReadTransaction) -> Result<Persisted, StoreError> {
     let table = read.open_table(store::CHAIN)?;
     let Some(row) = table.get(0)? else { return Err(StoreError::MissingRecord) };
-    Persisted::read(row.value(), version)
+    Persisted::read(row.value())
 }
 
 fn state_identity(chain: &ReadTransaction, state: &ReadTransaction) -> Result<(), StoreError> {
@@ -435,12 +481,7 @@ fn kept_files(
     for row in read.open_table(store::RAW_FILES)?.iter()? {
         let (key, record) = row?;
         let (encoded, first) = key.value();
-        let (kind, revision) = catalogue_kind(encoded)?;
-        // reason: no read names an earlier revision's records, which the node's open retires.
-        if revision == Some(LEGACY_INDEX_VERSION) {
-            files.legacy = true;
-            continue;
-        }
+        let kind = catalogue_kind(encoded)?;
         let file::RecordOf { file, range, crc, writes } = store::catalogue_record(record.value())?;
         let writes = file::LogicalWrites::decode_all(&mut &*writes)?;
         if range.blocks().is_empty() {
@@ -473,11 +514,7 @@ fn kept_files(
     for row in read.open_table(store::RAW_REPLAY_FILES)?.iter()? {
         let (key, hash) = row?;
         let (encoded, first) = key.value();
-        let (kind, revision) = catalogue_kind(encoded)?;
-        if revision == Some(LEGACY_INDEX_VERSION) {
-            files.legacy = true;
-            continue;
-        }
+        let kind = catalogue_kind(encoded)?;
         let _ = files.replays.insert((kind, first), hash.value());
     }
     drained_segments(journals, applied, drained)?;
@@ -551,72 +588,23 @@ fn drained_segments(
     Ok(())
 }
 
-/// The kind a catalogue names, including the revision of a derived Index record.
-fn catalogue_kind(encoded: &[u8]) -> Result<(Kind, Option<u8>), StoreError> {
-    let mut input = encoded;
-    if matches!(input.first(), Some(0 | 1)) {
-        let storage = Storage::decode(&mut input)?;
-        let (Storage::Changes(entry) | Storage::Snapshot(entry)) = &storage;
-        if matches!(entry, Entry::Index(_)) {
-            let revision = u8::decode_all(&mut input)?;
-            match revision {
-                LEGACY_INDEX_VERSION => {}
-                file::INDEX_VERSION => {
-                    let _ = identity::decode(entry)?;
-                }
-                _ => {
-                    return Err(StoreError::UnsupportedArtifactVersion {
-                        artifact: crate::error::VersionedArtifact::IndexKind,
-                        found: Some(u32::from(revision)),
-                        expected: u32::from(file::INDEX_VERSION),
-                    });
-                }
-            }
-            return Ok((Kind::Storage(storage), Some(revision)));
-        }
+/// The kind a catalogue names, validating current Index identities.
+fn catalogue_kind(encoded: &[u8]) -> Result<Kind, StoreError> {
+    let kind = Kind::decode_all(&mut &*encoded)?;
+    if let Kind::Storage(
+        Storage::Changes(entry @ Entry::Index(_)) | Storage::Snapshot(entry @ Entry::Index(_)),
+    ) = &kind
+    {
+        let _ = identity::decode(entry)?;
     }
-    Ok((Kind::decode_all(&mut &*encoded)?, None))
+    Ok(kind)
 }
 
-/// Retires the derived Index records of the legacy revision, which admission found.
-pub(crate) fn retire_derived_records(
-    db: &redb::Database,
-    writes: &crate::metrics::Writes,
-) -> Result<(), StoreError> {
-    let write = db.begin_write()?;
-    let files = retire_from(&write, store::RAW_FILES)?;
-    let replay = retire_from(&write, store::RAW_REPLAY_FILES)?;
-    if files || replay {
-        store::catalogue_changed(&mut write.open_table(store::CATALOGUE_REVISION)?)?;
-        crate::sync::commit(write, writes)?;
-    }
-    Ok(())
-}
-
-fn retire_from<V: redb::Value + 'static>(
-    write: &redb::WriteTransaction,
-    table: TableDefinition<'_, (Stored<Kind>, u32), V>,
-) -> Result<bool, StoreError> {
-    let mut table = write.open_table(table)?;
-    let mut refusal = None;
-    let mut changed = false;
-    for row in table.extract_if(|(encoded, _), _| match catalogue_kind(encoded) {
-        Ok((_, revision)) => revision == Some(LEGACY_INDEX_VERSION),
-        Err(error) => {
-            refusal = Some(error);
-            false
-        }
-    })? {
-        let _ = row?;
-        changed = true;
-    }
-    match refusal {
-        Some(error) => Err(error),
-        None => Ok(changed),
-    }
-}
-
-fn read_only(path: &Path, cache_bytes: u64, roots: Roots) -> Result<ReadOnlyDatabase, StoreError> {
+pub(crate) fn read_only(
+    path: &Path,
+    cache_bytes: u64,
+    roots: Roots,
+) -> Result<ReadOnlyDatabase, StoreError> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => {

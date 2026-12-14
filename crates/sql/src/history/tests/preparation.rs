@@ -208,7 +208,8 @@ async fn point_reads_keep_the_native_value_schema_and_do_not_read_before_poll() 
         assert_eq!(observation.starts.load(Ordering::SeqCst), before);
         let schema = stream.schema();
         assert_eq!(schema.field(0).data_type(), &arrow::datatypes::DataType::Utf8View);
-        assert!(schema.field(0).metadata().contains_key("scale_type"));
+        assert!(!schema.field(0).metadata().contains_key("scale_type"));
+        assert!(!schema.field(0).metadata().contains_key("scale_path"));
         assert_eq!(schema.field(0).metadata()["default"], "0x");
         assert_eq!(schema.field(0).metadata()["modifier"], "Optional");
         let batches = stream.try_collect::<Vec<_>>().await.unwrap();

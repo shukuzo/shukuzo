@@ -1,12 +1,13 @@
 //! The host functions every kept `:code` blob imports, which the executing tuple must provide.
 
+use std::collections::BTreeSet;
+
 use sc_executor_common::runtime_blob::RuntimeBlob;
 use shukuzo_executor::{HostFunctions, MissingImports};
-use shukuzo_test_support::runtime::executor;
-use shukuzo_test_utils::vectors::protected;
+use shukuzo_test_support::runtime;
+use shukuzo_test_utils::vectors;
 use sp_state_machine::BasicExternalities;
 use sp_wasm_interface::HostFunctions as _;
-use std::collections::BTreeSet;
 use wasmparser::{Parser, Payload, TypeRef};
 
 /// The function imports of a `:code` value, as `module:name`.
@@ -30,7 +31,7 @@ fn imports(code: &[u8]) -> BTreeSet<String> {
 
 /// Calls `export` of `code` on an executor of `HostFunctions` that refuses missing host functions.
 fn call(code: &[u8], export: &str) -> Result<Vec<u8>, Box<sc_executor::error::Error>> {
-    executor().uncached_call(
+    runtime::executor().uncached_call(
         RuntimeBlob::uncompress_if_needed(code).unwrap(),
         &mut BasicExternalities::new_empty(),
         MissingImports::Reject,
@@ -42,7 +43,7 @@ fn call(code: &[u8], export: &str) -> Result<Vec<u8>, Box<sc_executor::error::Er
 /// Every kept `:code` blob: the protected recorded runtime, checked against its hash, and
 /// the Finney chain spec's genesis code and code substitutes.
 fn kept() -> Vec<Vec<u8>> {
-    let blob = protected("shapes/finney/runtime.code");
+    let blob = vectors::protected("shapes/finney/runtime.code");
     assert_eq!(
         hex::encode(sp_crypto_hashing::blake2_256(&blob)),
         "2cd343bec81ad88125ebc68a76e176fb566da800dabc0c2421a10bd6ff90f189"

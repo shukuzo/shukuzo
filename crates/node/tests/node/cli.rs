@@ -6,6 +6,7 @@ use std::ffi::OsString;
 
 use sc_network::config::SyncMode;
 use sc_service::config::MultiaddrWithPeerId;
+use sc_service::{BlocksPruning, PruningMode};
 use shukuzo_node::cli::options::{Decided, Misuse, Takes};
 use shukuzo_node::cli::pruning::{self, Existence, Mode, Retention};
 use shukuzo_node::cli::{self, Chain, Command, Interfaces, Metrics};
@@ -211,7 +212,7 @@ async fn finney_command_lines_follow_finney_as_their_scripts_ask() {
         assert_eq!(config.rpc.cors, None, "{name}");
         assert!(config.network.boot_nodes.iter().any(|node| node.to_string() == BOOTNODE));
         assert!(config.rpc.rate_limit.is_none(), "{name}");
-        // reason: Finney's largest answers, `getAllMechagraphs` at 22.4 MB among them, fit.
+        // reason: the largest Finney answers, `getAllMechagraphs` at 22.4 MB among them, fit.
         assert!(config.rpc.max_response_size >= 22, "{name}");
     }
 
@@ -413,8 +414,6 @@ fn displayed_pruning_flags_are_parsed_by_the_service() {
 /// new one the SDK's window of states and every body.
 #[test]
 fn pruning_is_parsed_once() {
-    use sc_service::{BlocksPruning, PruningMode};
-
     let window = NonZeroU32::new(256);
     let every = BlocksPruning::KeepFinalized;
     for (flags, states, blocks, sdk) in [

@@ -1,71 +1,64 @@
 //! `variant(value, 'Pallet', 'name')`: one variant of an opaque call or event value, typed on
-//! demand. Each row decodes under the metadata its value names, once per metadata identity in a
-//! batch. Its result aligns the declarations the statement reads.
+//! demand. Each row decodes under the declaration its runtime carries, aligned across the
+//! declarations the statement reads.
 
 use crate::error::external;
-use crate::tables::IDENTITY_LEN;
-use arrow::array::{Array, ArrayRef, AsArray as _, new_null_array};
-use arrow::compute::{cast, interleave};
-use arrow::datatypes::{DataType, Field, FieldRef};
+use crate::storage::{self, Disagreement};
+use crate::tables::FieldOwners;
+use arrow::array::{Array as _, AsArray as _, new_null_array};
+use arrow::compute::cast;
+use arrow::datatypes::{DataType, FieldRef, UInt32Type};
+use core::ops::RangeInclusive;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use shukuzo_core::decode::program::Program;
-use shukuzo_core::schema::{OuterEnum, Schema};
+use shukuzo_core::decode::program::{Binding, Program};
+use shukuzo_core::schema::alignment::{Declaration, Domain};
+use shukuzo_core::schema::declaration::{Fields, Tree, Wire};
 use shukuzo_store::SeedableRandomState;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-mod aligned;
 mod binding;
 
-pub(crate) use binding::bind;
+pub(crate) use binding::{OuterShape, bind};
+
+/// One declared call or event arm together with the reachable outer declarations of its runtime.
+pub(crate) struct Arm {
+    pub spec: u32,
+    pub indices: [u8; 2],
+    pub fields: Fields,
+    pub definitions: Vec<Tree>,
+    pub outer: [Option<Arc<Wire<Tree>>>; 2],
+}
 
 /// One execution declaration participating in a statement's opaque argument.
 pub(crate) struct Run {
-    pub start: u32,
-    pub spec: u32,
-    pub schema: Schema,
+    pub blocks: RangeInclusive<u32>,
+    pub arm: Option<Arm>,
 }
-
-const _: () = assert!(size_of::<Run>() == 136);
 
 pub(crate) type Runs = Result<Vec<Run>, Arc<DataFusionError>>;
 
 /// Declarations and projected payload members of one bound argument.
 pub(crate) struct Input {
-    /// The declarations of the named variant as a call's, then as an event's.
-    runs: [Runs; 2],
-    path: Option<Vec<String>>,
-}
-
-const _: () = assert!(size_of::<Input>() == 72);
-
-#[derive(PartialEq, Eq, Hash)]
-struct OutputKey {
-    input: usize,
-    event: bool,
-    pallet: String,
-    name: String,
+    pub runs: Runs,
+    pub path: Option<Vec<String>>,
 }
 
 struct Scope {
     inputs: Vec<Input>,
-    owners: crate::tables::FieldOwners,
-    outputs: parking_lot::Mutex<HashMap<OutputKey, Arc<aligned::Payload>, SeedableRandomState>>,
+    owners: FieldOwners,
+    outputs: parking_lot::Mutex<HashMap<usize, Arc<Compiled>, SeedableRandomState>>,
 }
 
 /// The `variant` function and the declarations participating in its statement.
 pub(crate) struct Variant {
     signature: Signature,
     scope: Scope,
-    /// The schema of the metadata a metadata identity names.
-    lookup: Arc<dyn Fn([u8; IDENTITY_LEN]) -> Result<Schema> + Send + Sync>,
     pool: Arc<dyn MemoryPool>,
-    /// Each identity's selection of one variant, `None` where its metadata declares no such pair.
-    selections: parking_lot::Mutex<HashMap<Key, Option<Arc<Selection>>, SeedableRandomState>>,
     /// The count of decodes that `invoke_with_args` runs.
     #[expect(
         clippy::disallowed_types,
@@ -74,45 +67,131 @@ pub(crate) struct Variant {
     decodes: core::sync::atomic::AtomicUsize,
 }
 
-/// A metadata identity, the event enum (or the call enum) and the pallet and variant names.
-#[derive(PartialEq, Eq, Hash)]
-struct Key {
-    identity: [u8; IDENTITY_LEN],
-    event: bool,
-    pallet: String,
-    name: String,
+struct CompiledRun {
+    blocks: RangeInclusive<u32>,
+    declared: Option<(u32, [u8; 2], Program)>,
 }
 
-/// The call or event variant a call's arguments name.
-#[derive(Clone, Copy)]
-struct Named<'name> {
-    /// Whether the variant is an event's rather than a call's.
-    event: bool,
-    /// The pallet that declares the variant.
-    pallet: &'name str,
-    /// The variant's name.
-    name: &'name str,
-}
-
-/// The selection of the call or event variant the arguments of a call name.
-struct Planned {
-    aligned: Arc<aligned::Payload>,
-    event: bool,
-    pallet: String,
-    name: String,
-}
-
-/// One variant of one metadata's pallet enum, selected for decoding.
-struct Selection {
-    /// The decode of the pallet enum narrowed to the variant, compiled once.
-    program: Program,
+struct Compiled {
     field: FieldRef,
-    native: FieldRef,
-    /// The pallet enum as the metadata's root `value`, whose types the variant's members name.
-    schema: Schema,
-    /// The variant's members and their portable types in `schema`.
-    members: Vec<(String, u32)>,
-    names: bool,
+    pallet: String,
+    name: String,
+    runs: Vec<CompiledRun>,
+}
+
+impl Compiled {
+    fn new(
+        pool: &Arc<dyn MemoryPool>,
+        declarations: &[Run],
+        pallet: &str,
+        name: &str,
+        owners: &FieldOwners,
+        path: Option<&[String]>,
+    ) -> Result<Self> {
+        let mut present = Vec::new();
+        for run in declarations {
+            if let Some(arm) = &run.arm {
+                present.push((run, arm));
+            }
+        }
+        if present.is_empty() {
+            return Err(refuse(&format!(
+                "no runtime of the requested blocks declares {pallet}.{name}"
+            )));
+        }
+        let admitted = MemoryConsumer::new("variant declarations").register(pool);
+        let mut charge = crate::table::charge(Arc::new(admitted))?;
+        let mut types = Vec::with_capacity(present.len());
+        let mut trees = Vec::with_capacity(present.len());
+        let mut present_runs = Vec::with_capacity(present.len());
+        for &(run, arm) in &present {
+            let tree = Tree::Record(arm.fields.clone());
+            let binding = Binding {
+                tree: &tree,
+                definitions: &arm.definitions,
+                outer: arm.outer.each_ref().map(Option::as_ref),
+            };
+            let declaration =
+                Declaration::bound("value", binding, &mut charge).map_err(external("variant"))?;
+            types.push(declaration);
+            trees.push((arm, tree));
+            present_runs.push(run);
+        }
+        let paths: Vec<Vec<String>> = path.map(|path| vec![Vec::from(path)]).unwrap_or_default();
+        let domain = match Domain::new_projected_charged(&types, &paths, &mut charge) {
+            Ok(domain) => domain,
+            Err(error) if error.is_incompatible() => {
+                return Err(disagreement(
+                    pallet,
+                    name,
+                    &present_runs,
+                    &types,
+                    &paths,
+                    &mut charge,
+                )?);
+            }
+            Err(error) => return Err(external("variant alignment")(error)),
+        };
+        let selection = domain.selection();
+        let mut compiled_present = Vec::with_capacity(trees.len());
+        for (arm, tree) in &trees {
+            let binding = Binding {
+                tree,
+                definitions: &arm.definitions,
+                outer: arm.outer.each_ref().map(Option::as_ref),
+            };
+            let program =
+                Program::declared(binding, &selection, &mut charge).map_err(external("variant"))?;
+            compiled_present.push((arm.spec, arm.indices, program));
+        }
+        let mut runs = Vec::with_capacity(declarations.len());
+        let mut compiled_iter = compiled_present.into_iter();
+        for run in declarations {
+            let declared = if run.arm.is_some() { compiled_iter.next() } else { None };
+            runs.push(CompiledRun { blocks: run.blocks.clone(), declared });
+        }
+        let (field, owner) = domain.field_with_owner();
+        owners.lock().push(owner);
+        Ok(Self {
+            field: Arc::new(field.as_ref().clone().with_nullable(true)),
+            pallet: String::from(pallet),
+            name: String::from(name),
+            runs,
+        })
+    }
+}
+
+fn disagreement(
+    pallet: &str,
+    name: &str,
+    runs: &[&Run],
+    types: &[Declaration],
+    paths: &[Vec<String>],
+    charge: &mut shukuzo_core::memory::Charge,
+) -> Result<DataFusionError> {
+    let Some(Disagreement { before, after, member }) = storage::disagreement(types, paths, charge)?
+    else {
+        return Ok(refuse("incompatible variant members"));
+    };
+    let earlier = runs.get(before).expect("the index names a declared variant");
+    let later = runs.get(after).expect("the index names a declared variant");
+    let earlier_spec = earlier.arm.as_ref().expect("a declared variant holds its arm").spec;
+    let later_spec = later.arm.as_ref().expect("a declared variant holds its arm").spec;
+    let (before_name, after_name) = Declaration::describe_pair(
+        types.get(before).expect("the index names a declaration"),
+        types.get(after).expect("the index names a declaration"),
+        &member,
+        charge,
+    )
+    .map_err(external("variant alignment"))?;
+    Ok(storage::changed(
+        &format!("{pallet}.{name}"),
+        &member,
+        None,
+        *later.blocks.start(),
+        (earlier_spec, before_name),
+        (later_spec, after_name),
+    ))
 }
 
 impl core::fmt::Debug for Variant {
@@ -136,12 +215,8 @@ impl core::hash::Hash for Variant {
 }
 
 impl Variant {
-    /// Reads each row's metadata through `lookup` and charges decoding to `pool`.
-    pub(crate) fn new(
-        lookup: Arc<dyn Fn([u8; IDENTITY_LEN]) -> Result<Schema> + Send + Sync>,
-        pool: Arc<dyn MemoryPool>,
-        hasher: SeedableRandomState,
-    ) -> Self {
+    /// Creates the `variant` scalar function, charging decoding to `pool`.
+    pub(crate) fn new(pool: Arc<dyn MemoryPool>, hasher: SeedableRandomState) -> Self {
         #[expect(
             clippy::disallowed_types,
             reason = "the counter that the `decodes` field declares"
@@ -152,18 +227,16 @@ impl Variant {
             signature: Signature::any(3, Volatility::Immutable),
             scope: Scope {
                 inputs: Vec::new(),
-                owners: crate::tables::FieldOwners::default(),
+                owners: FieldOwners::default(),
                 outputs: parking_lot::Mutex::new(HashMap::with_hasher(hasher)),
             },
-            lookup,
             pool,
-            selections: parking_lot::Mutex::new(HashMap::with_hasher(hasher)),
             decodes,
         }
     }
 
-    pub(crate) fn scope(&mut self, inputs: Vec<Input>, owners: crate::tables::FieldOwners) {
-        self.signature = Signature::any(4, Volatility::Immutable);
+    pub(crate) fn scope(&mut self, inputs: Vec<Input>, owners: FieldOwners) {
+        self.signature = Signature::any(5, Volatility::Immutable);
         let hasher = *self.scope.outputs.get_mut().hasher();
         self.scope = Scope {
             inputs,
@@ -172,35 +245,25 @@ impl Variant {
         };
     }
 
-    fn aligned(&self, input: usize, named: &Named<'_>) -> Result<Arc<aligned::Payload>> {
+    fn compiled(&self, input: usize, pallet: &str, name: &str) -> Result<Arc<Compiled>> {
         let scope = &self.scope;
-        let key = OutputKey {
-            input,
-            event: named.event,
-            pallet: String::from(named.pallet),
-            name: String::from(named.name),
+        if let Some(compiled) = scope.outputs.lock().get(&input).cloned() {
+            return Ok(compiled);
+        }
+        let Some(source) = scope.inputs.get(input) else {
+            return Err(refuse("the first argument is not a call or event value"));
         };
-        let cached = scope.outputs.lock().get(&key).cloned();
-        if let Some(payload) = cached {
-            return Ok(payload);
-        }
-        let mut declarations = Vec::new();
-        let source = scope.inputs.get(input);
-        let declared = source
-            .and_then(|source| source.runs.get(usize::from(named.event)))
-            .map(|runs| runs.as_ref().map_err(|error| DataFusionError::Shared(Arc::clone(error))))
-            .transpose()?;
-        for run in declared.into_iter().flat_map(|runs| runs.iter()) {
-            let selected =
-                self.selection(&run.schema.identity(), || Ok(run.schema.clone()), named)?;
-            if let Some(selection) = selected {
-                declarations.push((run, selection));
-            }
-        }
-        let path = source.and_then(|source| source.path.as_deref());
-        let output =
-            Arc::new(aligned::Payload::new(&self.pool, &declarations, named, &scope.owners, path)?);
-        let _ = scope.outputs.lock().insert(key, Arc::clone(&output));
+        let declared =
+            source.runs.as_ref().map_err(|error| DataFusionError::Shared(Arc::clone(error)))?;
+        let output = Arc::new(Compiled::new(
+            &self.pool,
+            declared,
+            pallet,
+            name,
+            &scope.owners,
+            source.path.as_deref(),
+        )?);
+        let _ = scope.outputs.lock().insert(input, Arc::clone(&output));
         Ok(output)
     }
 
@@ -210,80 +273,9 @@ impl Variant {
         let _ = self.decodes.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
 
-    /// The selection of `pallet`.`name` under the metadata `identity` names, prepared once.
-    fn selection(
-        &self,
-        identity: &[u8; IDENTITY_LEN],
-        schema: impl FnOnce() -> Result<Schema>,
-        named: &Named<'_>,
-    ) -> Result<Option<Arc<Selection>>> {
-        let &Named { event, pallet, name } = named;
-        let key = Key {
-            identity: *identity,
-            event,
-            pallet: String::from(pallet),
-            name: String::from(name),
-        };
-        if let Some(selection) = self.selections.lock().get(&key) {
-            return Ok(selection.clone());
-        }
-        let schema = schema()?;
-        let outer = if event { OuterEnum::Event } else { OuterEnum::Call };
-        let selection = match schema.outer_variant(outer, pallet, name) {
-            Some((_, wrapped)) => {
-                let schema = schema.select(&[("value", wrapped)]).map_err(external("variant"))?;
-                let selected = schema.columns().first().expect("a selection of one column has one");
-                let field = Arc::clone(&selected.1);
-                let DataType::Struct(members) = field.data_type() else {
-                    return Err(DataFusionError::Internal(String::from("pallet enum field")));
-                };
-                let Some((member, variants)) = members.find("variants") else {
-                    return Err(DataFusionError::Plan(format!(
-                        "variant: {pallet} does not map its variants as an enum"
-                    )));
-                };
-                let DataType::Struct(variants) = variants.data_type() else {
-                    return Err(DataFusionError::Internal(String::from("pallet enum variants")));
-                };
-                let Some((position, payload)) = variants.find(name) else {
-                    return Err(DataFusionError::Internal(String::from("pallet enum variant")));
-                };
-                let program = Program::selected(&schema, 0, &[vec![member, position]])
-                    .map_err(external("variant"))?;
-                let Some(declared) = schema.variant_members(0, name) else {
-                    return Err(DataFusionError::Internal(String::from("pallet enum variant")));
-                };
-                let listed = Vec::from(declared);
-                let names = schema.variant_is_named(0, name).unwrap_or(false);
-                Some(Arc::new(Selection {
-                    program,
-                    field: Arc::new(supplied(&shukuzo_core::schema::view(payload))),
-                    native: Arc::clone(payload),
-                    schema,
-                    members: listed,
-                    names,
-                }))
-            }
-            None => None,
-        };
-        if let Some(selection) = &selection {
-            let _ = self.selections.lock().insert(key, Some(Arc::clone(selection)));
-        }
-        Ok(selection)
-    }
-
-    /// The named call or event payload under the statement's runtime declarations.
-    fn planned(&self, fields: &[FieldRef], names: &[Option<&ScalarValue>]) -> Result<Planned> {
-        let [first, ..] = fields else { unreachable!("the signature admits three arguments") };
+    fn planned(&self, names: &[Option<&ScalarValue>]) -> Result<Arc<Compiled>> {
         let [_, pallet_argument, name_argument, ..] = names else {
             unreachable!("the signature admits three arguments")
-        };
-        let Some(event) = opaque(first) else {
-            return Err(refuse("the first argument is not a call or event value"));
-        };
-        let (Some(pallet), Some(name)) = (literal(*pallet_argument), literal(*name_argument))
-        else {
-            return Err(refuse("the pallet and the variant name are string literals"));
         };
         let input = match names.get(3) {
             Some(Some(ScalarValue::Int64(Some(input)))) => {
@@ -294,8 +286,17 @@ impl Variant {
                 return Err(DataFusionError::Internal(String::from("variant input position")));
             }
         };
-        let aligned = self.aligned(input, &Named { event, pallet: &pallet, name: &name })?;
-        Ok(Planned { aligned, event, pallet, name })
+        // Check a pre-bound non-outer refusal before literal checks if the source itself refused.
+        if let Some(source) = self.scope.inputs.get(input)
+            && let Err(error) = &source.runs
+        {
+            return Err(DataFusionError::Shared(Arc::clone(error)));
+        }
+        let (Some(pallet), Some(name)) = (literal(*pallet_argument), literal(*name_argument))
+        else {
+            return Err(refuse("the pallet and the variant name are string literals"));
+        };
+        self.compiled(input, &pallet, &name)
     }
 }
 
@@ -311,7 +312,7 @@ fn scalars(arguments: &[ColumnarValue]) -> Vec<Option<&ScalarValue>> {
 }
 
 /// A planning refusal of `variant`, stating `message`.
-fn refuse(message: &str) -> DataFusionError {
+pub(crate) fn refuse(message: &str) -> DataFusionError {
     DataFusionError::Plan(format!("variant: {message}"))
 }
 
@@ -325,31 +326,6 @@ fn literal(value: Option<&ScalarValue>) -> Option<String> {
         ) => Some(text.clone()),
         _ => None,
     }
-}
-
-/// Whether `field` is an opaque event value (`true`) or call value (`false`), as its `encoded`
-/// member states; `None` where it is neither.
-fn opaque(field: &Field) -> Option<bool> {
-    let DataType::Struct(members) = field.data_type() else { return None };
-    let names: Vec<_> = members.iter().map(|member| member.name().as_str()).collect();
-    if names != ["pallet", "name", "encoded", "metadata_identity"] {
-        return None;
-    }
-    match members.get(2)?.metadata().get("scale_outer").map(String::as_str) {
-        Some("event") => Some(true),
-        Some("call") => Some(false),
-        _ => None,
-    }
-}
-
-/// `field` made nullable with its members: a row whose metadata declares a member otherwise
-/// leaves it NULL.
-fn supplied(field: &Field) -> Field {
-    let field = field.clone().with_nullable(true);
-    let DataType::Struct(members) = field.data_type() else { return field };
-    let members: arrow::datatypes::Fields =
-        members.iter().map(|member| member.as_ref().clone().with_nullable(true)).collect();
-    field.with_data_type(DataType::Struct(members))
 }
 
 impl ScalarUDFImpl for Variant {
@@ -378,80 +354,108 @@ impl ScalarUDFImpl for Variant {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs<'_>) -> Result<FieldRef> {
-        let planned = self.planned(args.arg_fields, args.scalar_arguments)?;
-        Ok(Arc::clone(planned.aligned.field()))
+        let compiled = self.planned(args.scalar_arguments)?;
+        Ok(Arc::clone(&compiled.field))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let names = scalars(&args.args);
-        let planned = self.planned(&args.arg_fields, &names)?;
-        let (event, pallet, name) = (planned.event, planned.pallet.as_str(), planned.name.as_str());
+        let compiled = self.planned(&names)?;
         let first = args.args.first().expect("the signature admits three arguments");
         let values = first.to_array(args.number_rows)?;
         let values = values.as_struct();
-        let encoded = cast(values.column(2), &DataType::BinaryView)?;
+        let encoded_column = values
+            .column_by_name("encoded")
+            .ok_or_else(|| refuse("the first argument is not a call or event value"))?;
+        let encoded = cast(encoded_column, &DataType::BinaryView)?;
         let encoded = encoded.as_binary_view();
-        let identities = values.column(3).as_fixed_size_binary();
-        let groups = grouped(values, encoded, identities)?;
-        let mut indices = vec![(0, 0); values.len()];
-        let reservation = Arc::new(MemoryConsumer::new("variant").register(&self.pool));
-        let mut charge = crate::table::charge(reservation)?;
-        let mut arrays: Vec<ArrayRef> =
-            vec![new_null_array(planned.aligned.field().data_type(), 1)];
-        for (identity, rows) in groups {
-            // The index bytes first: a metadata whose rows are all other variants maps nothing.
-            let schema = (self.lookup)(identity)?;
-            let outer = if event { OuterEnum::Event } else { OuterEnum::Call };
-            let Some((index, _)) = schema.outer_variant(outer, pallet, name) else { continue };
-            let rows: Vec<_> =
-                rows.into_iter().filter(|&row| encoded.value(row).starts_with(&index)).collect();
-            if rows.is_empty() {
+        let block_argument =
+            args.args.get(4).ok_or_else(|| DataFusionError::Internal(String::from("variant block")))?;
+        let blocks = cast(&block_argument.to_array(args.number_rows)?, &DataType::UInt32)?;
+        let blocks = blocks.as_primitive::<UInt32Type>();
+
+        let mut matched_bytes = 0_usize;
+        let mut any_match = false;
+        for row in 0..values.len() {
+            if values.is_null(row) || encoded.is_null(row) {
                 continue;
             }
-            let Some(selection) =
-                self.selection(&identity, || Ok(schema), &Named { event, pallet, name })?
-            else {
+            let Some(run) = select_run(&compiled.runs, blocks, row)? else { continue };
+            let Some((_, indices, _)) = &run.declared else { continue };
+            let bytes = encoded.value(row);
+            if bytes.starts_with(indices) {
+                any_match = true;
+                matched_bytes = matched_bytes.saturating_add(bytes.len().saturating_sub(2));
+            }
+        }
+        if !any_match {
+            return Ok(ColumnarValue::Array(new_null_array(
+                compiled.field.data_type(),
+                values.len(),
+            )));
+        }
+
+        self.count_decode();
+        let reservation = Arc::new(MemoryConsumer::new("variant").register(&self.pool));
+        let mut charge = crate::table::charge(reservation)?;
+        let (_, _, initial) = compiled
+            .runs
+            .iter()
+            .find_map(|run| run.declared.as_ref())
+            .expect("a compiled variant has at least one declaring run");
+        let mut decoder =
+            initial.decoder(values.len(), matched_bytes, &mut charge).map_err(decode_error)?;
+        for row in 0..values.len() {
+            if values.is_null(row) || encoded.is_null(row) {
+                decoder.append_null(&mut charge).map_err(decode_error)?;
+                continue;
+            }
+            let Some(run) = select_run(&compiled.runs, blocks, row)? else {
+                decoder.append_null(&mut charge).map_err(decode_error)?;
                 continue;
             };
-            self.count_decode();
-            let bytes = rows.iter().map(|&row| encoded.value(row).len()).sum();
-            charge
-                .grow(rows.len() * size_of::<&[u8]>())
-                .map_err(shukuzo_store::StoreError::from)
-                .map_err(external("variant"))?;
-            let mut inputs: Vec<&[u8]> = rows
-                .iter()
-                .map(|&row| {
-                    encoded.value(row).get(1..).expect("a matched row holds its index byte")
-                })
-                .collect();
-            let decoder = selection
-                .program
-                .decoder(rows.len(), bytes, &mut charge)
-                .and_then(|decoder| decoder.extend(&mut inputs, &mut charge))
-                .map_err(decode_error)?;
-            if let Some(rest) = inputs.iter().find(|rest| !rest.is_empty()) {
+            let Some((spec, indices, program)) = &run.declared else {
+                decoder.append_null(&mut charge).map_err(decode_error)?;
+                continue;
+            };
+            let Some(payload) = encoded.value(row).strip_prefix(indices) else {
+                decoder.append_null(&mut charge).map_err(decode_error)?;
+                continue;
+            };
+            let bound = decoder.bind(program, &mut charge).map_err(external("variant"))?;
+            let (next, rest) = bound.append(payload, &mut charge).map_err(decode_error)?;
+            if !rest.is_empty() {
                 return Err(DataFusionError::Execution(format!(
-                    "variant: a {pallet}.{name} value under metadata 0x{} has {} bytes after its fields",
-                    hex(&identity),
+                    "variant: a {}.{} value under spec {spec} at block {} has {} bytes after its fields",
+                    compiled.pallet,
+                    compiled.name,
+                    blocks.value(row),
                     rest.len()
                 )));
             }
-            let column = decoder.finish(&mut charge).map_err(decode_error)?;
-            let payload = column.value().as_struct().column(0).as_struct().column(0);
-            for (position, &row) in rows.iter().enumerate() {
-                let slot = indices.get_mut(row).expect("a grouped row is a row of the values");
-                *slot = (arrays.len(), position);
-            }
-            arrays.push(planned.aligned.project(payload)?);
+            decoder = next;
         }
-        let sources: Vec<&dyn Array> = arrays.iter().map(AsRef::as_ref).collect();
-        let output = interleave(&sources, &indices)?;
-        drop(sources);
-        drop((arrays, indices));
-        shukuzo_store::schema::output::array(&output, charge)
+        let column = decoder.finish(&mut charge).map_err(decode_error)?;
+        shukuzo_store::schema::output::array(column.value(), charge)
             .map(ColumnarValue::Array)
             .map_err(external("variant"))
+    }
+}
+
+fn select_run<'runs>(
+    runs: &'runs [CompiledRun],
+    blocks: &arrow::array::UInt32Array,
+    row: usize,
+) -> Result<Option<&'runs CompiledRun>> {
+    if blocks.is_null(row) {
+        return Ok(None);
+    }
+    let block = blocks.value(row);
+    match runs.iter().find(|run| run.blocks.contains(&block)) {
+        Some(run) => Ok(Some(run)),
+        None => Err(DataFusionError::Execution(format!(
+            "variant: block {block} is not declared for these blocks"
+        ))),
     }
 }
 
@@ -463,33 +467,6 @@ fn decode_error(error: shukuzo_core::decode::DecodeError) -> DataFusionError {
         return external("variant")(shukuzo_store::StoreError::MemoryAdmission(cause));
     }
     external("variant")(error)
-}
-
-fn hex(identity: &[u8; IDENTITY_LEN]) -> String {
-    format!("{:x}", sp_core::H256(*identity))
-}
-
-/// The rows of `values` grouped by the metadata identity their value names, in order of first
-/// appearance; a row with a null value, identity or encoding belongs to no group.
-fn grouped(
-    values: &arrow::array::StructArray,
-    encoded: &arrow::array::BinaryViewArray,
-    identities: &arrow::array::FixedSizeBinaryArray,
-) -> Result<Vec<([u8; IDENTITY_LEN], Vec<usize>)>> {
-    let mut groups: Vec<([u8; IDENTITY_LEN], Vec<usize>)> = Vec::new();
-    for row in 0..values.len() {
-        if values.is_null(row) || identities.is_null(row) || encoded.is_null(row) {
-            continue;
-        }
-        let Ok(identity) = <[u8; IDENTITY_LEN]>::try_from(identities.value(row)) else {
-            return Err(DataFusionError::Internal(String::from("metadata identity width")));
-        };
-        match groups.iter_mut().find(|(group, _)| *group == identity) {
-            Some((_, rows)) => rows.push(row),
-            None => groups.push((identity, vec![row])),
-        }
-    }
-    Ok(groups)
 }
 
 #[cfg(test)]

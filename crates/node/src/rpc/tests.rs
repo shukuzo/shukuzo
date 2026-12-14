@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use jsonrpsee::RpcModule;
+use jsonrpsee::core::client::{TransportReceiverT as _, TransportSenderT as _};
 use jsonrpsee::core::server::{ConnectionId, MethodCallback, MethodResponse, ResponsePayload};
 use jsonrpsee::types::{ErrorObjectOwned, Id, Params};
 use parity_scale_codec::Encode as _;
@@ -21,20 +22,22 @@ use sc_rpc_spec_v2::archive::ArchiveApiServer as _;
 use shukuzo_test_support::spec;
 use shukuzo_test_utils::{allocations, wait};
 use sp_blockchain::HeaderBackend as _;
-use sp_core::{H160, U256};
 use sp_runtime::traits::Hash as _;
 use sp_state_machine::Backend as _;
 use substrate_prometheus_endpoint::Registry;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::rpc::{
-    ArchiveCallParams, ArchiveStorageDiffEvent, STORAGE_QUERY_BUF, StorageDiffParams,
-    storage_diff_forward,
-};
+use crate::rpc::{ArchiveCallParams, ArchiveStorageDiffEvent, StorageDiffParams};
+
+const ANSWER: Duration = Duration::from_secs(3);
+const MAX_RESPONSE_BYTES: usize = 1 << 20;
+const POOL_PERMITS: usize = 2;
+const POOL: u32 = 4;
+const MAXIMUM: usize = 16 << 10;
+const ALLOCATED: u64 = 512 << 10;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn closing_outer_receiver_releases_the_same_blocked_send() {
-    const ANSWER: Duration = Duration::from_secs(3);
     let (accepted, mut sinks) = mpsc::channel(1);
     let mut module = RpcModule::new(());
     let _ = module
@@ -53,12 +56,12 @@ async fn closing_outer_receiver_releases_the_same_blocked_send() {
     .await
     .unwrap();
     let sink = wait::completed("the subscription sink is accepted", sinks.recv()).await.unwrap();
-    let (tx, rx) = mpsc::channel(STORAGE_QUERY_BUF);
-    let mut forward = tokio::spawn(storage_diff_forward(sink, rx));
+    let (tx, rx) = mpsc::channel(crate::rpc::STORAGE_QUERY_BUF);
+    let mut forward = tokio::spawn(crate::rpc::storage_diff_forward(sink, rx));
     let (blocked, pending) = oneshot::channel();
     let mut worker = tokio::task::spawn_blocking(move || {
         futures::executor::block_on(async move {
-            for _ in 0..STORAGE_QUERY_BUF + 2 {
+            for _ in 0..crate::rpc::STORAGE_QUERY_BUF + 2 {
                 if tx.send(ArchiveStorageDiffEvent::StorageDiffDone).await.is_err() {
                     return false;
                 }
@@ -394,7 +397,6 @@ fn memo_hits_refuse_oversized_answers_without_copying() {
             .build()
             .unwrap()
             .block_on(async {
-                const MAX_RESPONSE_BYTES: usize = 1 << 20;
                 let (_directory, store, client) = runtime_client();
                 let block = store.chain().genesis_hash();
                 let pool = Arc::new(tokio::sync::Semaphore::new(1));
@@ -524,7 +526,6 @@ pub(crate) fn simulation(
 
 #[tokio::test]
 async fn ethereum_balance_keeps_a_valid_response_with_a_long_id() {
-    const MAX_RESPONSE_BYTES: usize = 1 << 20;
     let (_directory, store, client) = runtime_client();
     let pool = Arc::new(tokio::sync::Semaphore::new(1));
     let memo = Arc::new(crate::rpc::memo::Memo::new(
@@ -532,14 +533,16 @@ async fn ethereum_balance_keeps_a_valid_response_with_a_long_id() {
         Arc::clone(&pool),
         shukuzo_store::SeedableRandomState::fixed(),
     ));
-    let account = H160::zero();
+    let account = sp_core::H160::zero();
     let key = crate::rpc::memo::Key {
         block: store.chain().genesis_hash(),
         method: "EthereumRuntimeRPCApi_account_basic".to_owned(),
         arguments: account.encode(),
     };
     let _ = memo
-        .call(key, None, |_| Ok(memo_answer(&(U256::zero(), U256::zero()).encode())))
+        .call(key, None, |_| {
+            Ok(memo_answer(&(sp_core::U256::zero(), sp_core::U256::zero()).encode()))
+        })
         .await
         .unwrap();
     let peer = shukuzo_test_support::network::unbound_peer(&store.chain().genesis_hash());
@@ -586,7 +589,7 @@ async fn ethereum_balance_keeps_a_valid_response_with_a_long_id() {
     .to_string();
     let expected = MethodResponse::response(
         Id::Str(id.into()),
-        ResponsePayload::success(U256::zero()),
+        ResponsePayload::success(sp_core::U256::zero()),
         MAX_RESPONSE_BYTES,
     );
     assert_eq!(request.len(), 1_048_564);
@@ -760,7 +763,7 @@ async fn memo_occupancy_follows_insertion_and_eviction() {
     assert_eq!(gathered(&registry), Vec::new());
 }
 
-/// The production replacement shares state/archive keys and refuses busy outside MethodResult.
+/// The production replacement shares state/archive keys and refuses busy outside `MethodResult`.
 #[tokio::test(start_paused = true)]
 async fn memo_cross_rpc_single_flight() {
     let (_directory, store, client) = runtime_client();
@@ -979,7 +982,7 @@ async fn storage_diff_resumes_and_sends_every_sdk_event() {
         let changes = if number == 1 {
             Vec::new()
         } else {
-            (0..64u8).map(|index| (vec![b'z', index], Some(vec![index]))).collect::<Vec<_>>()
+            (0..64_u8).map(|index| (vec![b'z', index], Some(vec![index]))).collect::<Vec<_>>()
         };
         let mut operation = store.begin_operation().unwrap();
         store.begin_state_operation(&mut operation, parent.hash()).unwrap();
@@ -1266,7 +1269,7 @@ async fn memo_waiters_apply_their_own_response_allowances() {
     assert!(futures::poll!(second.as_mut()).is_pending());
     release.send(()).unwrap();
     let first = tokio::time::timeout(Duration::from_secs(3), first).await.unwrap().unwrap();
-    let Err(failure @ crate::rpc::memo::Failure::Exceeded { .. }) = first else {
+    let Err(failure @ crate::rpc::memo::Failure::Exceeded { maximum: _ }) = first else {
         panic!("the small response allowance must refuse its answer")
     };
     assert_eq!(
@@ -1280,7 +1283,7 @@ async fn memo_waiters_apply_their_own_response_allowances() {
             panic!("a refused hit must remain cached")
         })
         .await;
-    assert!(matches!(refused, Err(crate::rpc::memo::Failure::Exceeded { .. })));
+    assert!(matches!(refused, Err(crate::rpc::memo::Failure::Exceeded { maximum: _ })));
     let hit = memo
         .call(memo_key("sized", &[]), Some(crate::rpc::memo::Output::Json(&large)), |_| {
             panic!("an affordable hit must remain cached")
@@ -1338,10 +1341,7 @@ fn files(directory: &std::path::Path) -> usize {
         .unwrap()
         .map(|entry| {
             let entry = entry.unwrap();
-            match entry.file_type().unwrap().is_dir() {
-                true => files(&entry.path()),
-                false => 1,
-            }
+            if entry.file_type().unwrap().is_dir() { files(&entry.path()) } else { 1 }
         })
         .sum()
 }
@@ -1421,9 +1421,9 @@ async fn runtime_version_answers_without_compiling() {
         else {
             panic!("{method} is a point entry")
         };
-        let mut out = Vec::new();
-        entry(Params::new(Some(params)), &mut out, usize::MAX)
-            .map(|()| String::from_utf8(out).unwrap())
+        let mut output = Vec::new();
+        entry(Params::new(Some(params)), &mut output, usize::MAX)
+            .map(|()| String::from_utf8(output).unwrap())
     };
     let blocks = [store.chain().genesis().hash(), first.hash(), second.hash()];
     let prepared = (files(stored.path()), files(compiled.path()));
@@ -1555,9 +1555,10 @@ async fn runtime_version_answers_the_declared_version() {
     else {
         panic!("the runtime version is a point entry")
     };
-    let mut out = Vec::new();
-    entry(Params::new(Some(&format!("[\"{:?}\"]", header.hash()))), &mut out, usize::MAX).unwrap();
-    assert_eq!(String::from_utf8(out).unwrap(), serde_json::to_string(&declared).unwrap());
+    let mut output = Vec::new();
+    entry(Params::new(Some(&format!("[\"{:?}\"]", header.hash()))), &mut output, usize::MAX)
+        .unwrap();
+    assert_eq!(String::from_utf8(output).unwrap(), serde_json::to_string(&declared).unwrap());
     let sdk = sc_rpc::state::new_full::<shukuzo_store::Store, shukuzo_core::block::Block, _>(
         Arc::clone(&client),
         Arc::new(sp_core::testing::TaskExecutor::new()),
@@ -1755,7 +1756,6 @@ async fn replaced_methods_take_their_sdk_aliases() {
 /// under either name is answered from the memo.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn state_call_alias_is_admitted_by_the_memo_handler() {
-    const POOL_PERMITS: usize = 2;
     let (_directory, store, client) = runtime_client();
     let pool = Arc::new(tokio::sync::Semaphore::new(POOL_PERMITS));
     let memo = Arc::new(crate::rpc::memo::Memo::new(
@@ -1836,12 +1836,6 @@ async fn state_call_alias_is_admitted_by_the_memo_handler() {
 /// Bittensor starts two commitment pages beside a runtime request on its WebSocket.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bittensor_commitment_pages_can_wait_beside_a_runtime_call() {
-    use jsonrpsee::core::client::{
-        ReceivedMessage, TransportReceiverT as _, TransportSenderT as _,
-    };
-    use serde_json::{Value, json};
-
-    const POOL: u32 = 4;
     let (_directory, store, client) = runtime_client();
     let tasks = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
     let mut sdk = sc_rpc::state::new_full::<shukuzo_store::Store, shukuzo_core::block::Block, _>(
@@ -1880,14 +1874,15 @@ async fn bittensor_commitment_pages_can_wait_beside_a_runtime_call() {
     let mut requests = Vec::new();
     for (id, method, params) in [
         // Empty input selects the code-only answer and needs no serving permit.
-        (1_u64, "state_call", json!(["Core_version", "0x00", hash])),
-        (2, "state_getKeysPaged", json!(["0x", 100, "0x", hash])),
-        (3, "state_getKeysPaged", json!(["0x3a", 100, "0x3a", hash])),
+        (1_u64, "state_call", serde_json::json!(["Core_version", "0x00", hash])),
+        (2, "state_getKeysPaged", serde_json::json!(["0x", 100, "0x", hash])),
+        (3, "state_getKeysPaged", serde_json::json!(["0x3a", 100, "0x3a", hash])),
     ] {
         let request =
-            json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}).to_string();
+            serde_json::json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params})
+                .to_string();
         let answer = sdk.raw_json_request(&request, 1).await.unwrap().0;
-        let answer: Value = serde_json::from_str(&answer).unwrap();
+        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
         assert!(answer.get("result").is_some(), "{answer}");
         if method == "state_getKeysPaged" {
             assert!(!answer["result"].as_array().unwrap().is_empty(), "{request}");
@@ -1904,30 +1899,32 @@ async fn bittensor_commitment_pages_can_wait_beside_a_runtime_call() {
     // reason: the exempt unsubscription witnesses that the server read all three requests
     // while the pool was held. The before-limit test retains one additional rejected call.
     requests.push(
-        json!({"jsonrpc":"2.0", "id":4, "method":"state_unsubscribeStorage", "params":["absent"]})
-            .to_string(),
+        serde_json::json!({
+            "jsonrpc":"2.0", "id":4, "method":"state_unsubscribeStorage", "params":["absent"]
+        })
+        .to_string(),
     );
     for request in requests {
         sender.send(request).await.unwrap();
     }
-    let ReceivedMessage::Text(marker) =
+    let jsonrpsee::core::client::ReceivedMessage::Text(marker) =
         wait::completed("the last request is read", receiver.receive()).await.unwrap()
     else {
         panic!("an unsubscription returns one JSON answer");
     };
     assert_eq!(
-        serde_json::from_str::<Value>(&marker).unwrap(),
-        json!({"jsonrpc":"2.0", "id":4, "result":false})
+        serde_json::from_str::<serde_json::Value>(&marker).unwrap(),
+        serde_json::json!({"jsonrpc":"2.0", "id":4, "result":false})
     );
     drop(blocked);
     let mut received = BTreeMap::new();
     for _ in 0..expected.len() {
-        let ReceivedMessage::Text(answer) =
+        let jsonrpsee::core::client::ReceivedMessage::Text(answer) =
             wait::completed("an admitted request is answered", receiver.receive()).await.unwrap()
         else {
             panic!("the admitted request returns one JSON answer");
         };
-        let answer: Value = serde_json::from_str(&answer).unwrap();
+        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
         assert!(received.insert(answer["id"].as_u64().unwrap(), answer).is_none());
     }
     assert_eq!(received, expected);
@@ -2214,9 +2211,6 @@ fn enumeration_refuses_before_collecting(method: &'static str) {
             .build()
             .unwrap()
             .block_on(async {
-
-                const MAXIMUM: usize = 16 << 10;
-                const ALLOCATED: u64 = 512 << 10;
                 for count in [64_u32, 512] {
                     let (_directory, store, client) = runtime_client();
                     let rows: Vec<_> = (0..count)
@@ -2427,11 +2421,11 @@ fn xorshift_next(state: &mut u64) -> u64 {
 
 fn xorshift_bytes(state: &mut u64, max_len: usize) -> Vec<u8> {
     let len = usize::try_from(xorshift_next(state)).unwrap() % (max_len + 1);
-    let mut out = Vec::with_capacity(len);
+    let mut output = Vec::with_capacity(len);
     for _ in 0..len {
-        out.push((xorshift_next(state) % 4) as u8);
+        output.push((xorshift_next(state) % 4) as u8);
     }
-    out
+    output
 }
 
 #[test]
@@ -2792,9 +2786,9 @@ async fn code_errors_match_sdk_without_replay() {
     else {
         panic!("state_getRuntimeVersion is a point entry");
     };
-    let mut out = Vec::new();
+    let mut output = Vec::new();
     let point_err =
-        version_point(Params::new(Some(&format!("[\"{missing:?}\"]"))), &mut out, usize::MAX)
+        version_point(Params::new(Some(&format!("[\"{missing:?}\"]"))), &mut output, usize::MAX)
             .unwrap_err();
     let point_reply =
         MethodResponse::response(Id::Number(1), ResponsePayload::<()>::error(point_err), 1 << 20);
@@ -2819,7 +2813,7 @@ async fn archive_body_matches_sdk() {
     ];
     let mut header = shukuzo_test_support::history::child(fork.header(), fork.header().state_root);
     header.extrinsics_root = sp_runtime::traits::BlakeTwo256::ordered_trie_root(
-        extrinsics.iter().map(|extrinsic| extrinsic.encode()).collect(),
+        extrinsics.iter().map(parity_scale_codec::Encode::encode).collect(),
         sp_storage::StateVersion::V0,
     );
     let mut operation = store.begin_operation().unwrap();

@@ -92,8 +92,7 @@ pub struct Head {
     executor: Option<Arc<Executor>>,
     /// The latest finalized head served. It only moves forward, so it holds no older head's.
     latest: parking_lot::Mutex<Option<Arc<Declaration>>>,
-    /// The declarations of each metadata identity a head or session holds, shared by every head
-    /// under it; an identity none holds is declared again when next used.
+    /// Heads in one execution interval share its catalogue while a session holds it.
     runtimes: Arc<Runtimes>,
 }
 
@@ -103,22 +102,14 @@ impl core::fmt::Debug for Head {
     }
 }
 
-/// Each metadata identity's declarations under one revision of the declaration history, held
-/// while a head or session holds them.
+/// The catalogues held under each revision of the declaration history.
 #[expect(
     clippy::disallowed_types,
     reason = "declarations are dropped with their last holder, which a head or session holds at its own time"
 )]
 type Runtimes = parking_lot::Mutex<
-    HashMap<
-        (Option<[u8; METADATA_HASH_LEN]>, u64),
-        Weak<MemoryCatalogProvider>,
-        BuildHasherDefault<DefaultHasher>,
-    >,
+    HashMap<tables::CatalogKey, Weak<MemoryCatalogProvider>, BuildHasherDefault<DefaultHasher>>,
 >;
-
-/// The length of a runtime metadata identity, in bytes.
-pub(crate) const METADATA_HASH_LEN: usize = 32;
 
 /// A finalized head's tables and the declarations of its metadata.
 pub(crate) struct Declaration {
@@ -327,9 +318,7 @@ fn position(declared: &Declaration) -> (u64, u32) {
     (declared.revision, declared.tables.head.header().number)
 }
 
-/// The tables at `head` and the declarations of its metadata identity under the view's
-/// declaration history: the ones a head or session holds, else declared once and shared from
-/// here.
+/// The tables at `head` and the catalogue of the declaration history through it.
 fn declare(
     view: &ReadView,
     runtimes: &Runtimes,
@@ -338,19 +327,18 @@ fn declare(
 ) -> Result<Arc<Declaration>, DataFusionError> {
     let revision = view.revision();
     let tables = Arc::new(Tables::new(view, head)?);
-    let declared = (
-        tables.code.as_ref().map(|code| code.metadata.identity()),
-        view.declarations_revision().map_err(crate::error::external("declarations"))?,
-    );
+    let declared = view
+        .declaration_key(tables.head.header().number)
+        .map_err(crate::error::external("declarations"))?;
     #[expect(
         clippy::disallowed_types,
-        reason = "the entry for a metadata identity expires with the last head or session holding it"
+        reason = "a catalogue expires with the last head or session holding it"
     )]
     let held = runtimes.lock().get(&declared).and_then(Weak::upgrade);
     let catalog = match held {
         Some(catalog) => catalog,
         None => {
-            let catalog = Arc::new(tables::declare(naming, &tables, view)?);
+            let catalog = Arc::new(tables::declare(naming, &tables, view, declared)?);
             let mut runtimes = runtimes.lock();
             let mut expired: Vec<_> = runtimes
                 .iter()
@@ -393,9 +381,10 @@ pub(crate) fn template(store: &Store) -> SessionStateBuilder {
     if let Some(sum) = aggregates.iter_mut().find(|function| function.name() == "sum") {
         *sum = Arc::new(AggregateUDF::new_from_impl(arithmetic::IntegerSum::new(Arc::clone(sum))));
     }
-    let encode = Arc::new(ss58::encode(store.chain().ss58_format()));
-    let decode = Arc::new(ss58::decode());
-    let comparisons = Arc::new(ss58::Comparisons::new(Arc::clone(&decode)));
+    let format = store.chain().ss58_format();
+    let encode = Arc::new(ss58::encode(format));
+    let decode = Arc::new(ss58::decode(format));
+    let comparisons = Arc::new(ss58::Comparisons::new(Arc::clone(&decode), format));
     let first: Arc<dyn ExprPlanner> = Arc::<ss58::Comparisons>::clone(&comparisons);
     let mut existing_planners = SessionStateDefaults::default_expr_planners();
     let mut planners = Vec::with_capacity(existing_planners.len() + 2);
@@ -779,19 +768,26 @@ impl Session {
         let mut references = self.state.resolve_table_references(&statement)?;
         let catalog = &self.state.config_options().catalog;
         self.information_schema = discovery::requested(&references, &catalog.default_catalog);
-        references.retain(|name| !bindings.points_by_location.contains(name));
-        if declarations {
-            references.retain(|name| needs_declared_relation(name, catalog));
-            bindings.calls.retain(|call| {
-                !matches!(call.source, arguments::Source::Blocks { name: _, end: _ })
-            });
-        }
-        let tables = Arc::clone(&self.tables);
         let points = if declarations && !bindings.variants.used() {
             tables::Points::Fields
         } else {
             tables::Points::Rows
         };
+        if declarations {
+            references.retain(|name| needs_declared_relation(name, catalog));
+            bindings.calls.retain(|call| {
+                // The catalogue already owns the fields of an unversioned point.
+                if points == tables::Points::Fields
+                    && let arguments::Source::Point { name, block: None } = &call.source
+                {
+                    let _ = bindings.points_by_location.remove(name);
+                    return false;
+                }
+                !matches!(call.source, arguments::Source::Blocks { name: _, end: _ })
+            });
+        }
+        references.retain(|name| !bindings.points_by_location.contains(name));
+        let tables = Arc::clone(&self.tables);
         // reason: a statement naming no relation or call prepares nothing and reads no store.
         let (prepared, providers) = tables::Statement::new(
             tables,
@@ -896,24 +892,7 @@ fn variant(tables: &Tables, pool: &Arc<dyn MemoryPool>) -> Arc<ScalarUDF> {
 }
 
 fn variant_impl(tables: &Tables, pool: &Arc<dyn MemoryPool>) -> crate::variant::Variant {
-    // reason: a running stream holds the session state, and must not keep the store open.
-    let store = Arc::downgrade(&tables.store);
-    crate::variant::Variant::new(
-        Arc::new(move |identity| {
-            let Some(store) = store.upgrade() else {
-                return Err(DataFusionError::Execution(String::from(
-                    "variant: the store is closed",
-                )));
-            };
-            Ok(store
-                .recorded_facts(&identity)
-                .map_err(crate::error::external("variant"))?
-                .types()
-                .clone())
-        }),
-        Arc::clone(pool),
-        *tables.store.hasher(),
-    )
+    crate::variant::Variant::new(Arc::clone(pool), *tables.store.hasher())
 }
 
 /// Whether `statement` is `DESCRIBE` or `DESC` of a table or of a statement.

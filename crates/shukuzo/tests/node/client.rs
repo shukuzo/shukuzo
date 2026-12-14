@@ -998,20 +998,7 @@ fn any_proxy_type(code: &[u8]) -> (String, String) {
     };
     let mut variants = proxy_type.variants.clone();
     variants.sort_by_key(|variant| variant.index);
-    let whole = format!(
-        "named_struct('tag', '{}', 'variants', named_struct({}))",
-        variants[0].name,
-        variants
-            .iter()
-            .enumerate()
-            .map(|(position, variant)| format!(
-                "'{}', {}",
-                variant.name,
-                if position == 0 { "true" } else { "CAST(NULL AS BOOLEAN)" }
-            ))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
+    let whole = format!("named_struct('tag', '{}')", variants[0].name);
     (whole, format!("'{}'", variants[0].name))
 }
 
@@ -1135,16 +1122,16 @@ async fn runtime_call_set_follows_upgrades() {
         ),
         (
             "SELECT * FROM runtime_call('Core', 'version', block => 0)".to_owned(),
-            Err("metadata V14 at block 0 declares no runtime API"),
+            Err("runtime API Core.version is not declared at block 0"),
         ),
         (
             "SELECT * FROM runtime_call('DelegateInfoRuntimeApi', 'get_delegated_stake', block => 1)"
                 .to_owned(),
-            Err("Runtime API method `get_delegated_stake` not found"),
+            Err("runtime API DelegateInfoRuntimeApi.get_delegated_stake is not declared at block 1"),
         ),
         (
             format!("SELECT * FROM view_function('Proxy', 'is_superset', {any}, {any}, block => 0)"),
-            Err("metadata V14 at block 0 declares no view function"),
+            Err("view function Proxy.is_superset is not declared at block 0"),
         ),
         (
             format!("SELECT * FROM view_function('Proxy', 'is_superset', {any}, {any}, block => 1)"),

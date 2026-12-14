@@ -1,6 +1,6 @@
 # Shukuzo
 
-Shukuzo is a Bittensor node that keeps finalized history. It follows Finney through the SDK's sync, executes the blocks it keeps and checks each block's state root against its header, stores flat state and immutable history files, and serves the SDK's JSON-RPC, SQL and Flight SQL.
+Shukuzo is a Bittensor node that keeps finalized history. It follows Finney through the SDK's sync, checks each state it builds against the root in the block header, stores flat state and immutable history files, and serves the SDK's JSON-RPC, SQL and Flight SQL.
 
 The specification is [SHUKUZO.md](SHUKUZO.md). [Operating a node](docs/OPERATING.md) covers service setup, paths, backups and metrics. See [JSON-RPC](docs/OPERATING.md#json-rpc) for the served interface and [options](docs/OPERATING.md#options) for every option the node takes.
 
@@ -61,24 +61,26 @@ The [data directory](docs/OPERATING.md#data-directory) section describes base pa
 shukuzo
 ```
 
-The node runs one historical execution per core it may use, and no more than the free disk holds seeds for while half of it stays free; each seed copies the head's state. The executor has 64 call slots for the head and one per historical execution. Its cache holds two runtimes, and each historical execution keeps the runtime it ran last beside them. Bound the cores with the process's CPU affinity, such as systemd's `CPUAffinity`.
+The executor has 64 call slots and caches two runtimes. Bound the cores with the process's CPU affinity, such as systemd's `CPUAffinity`.
 
 Options of other Substrate nodes are accepted. Those that change nothing on Shukuzo are named once at start, so they can be removed; [options](docs/OPERATING.md#options) lists what Shukuzo does for each.
 
 To retain and serve every Finney state and body, follow [Serve Finney history from genesis](docs/OPERATING.md#serve-finney-history-from-genesis).
 
-### What the node keeps and executes
+### Where sync starts and what the node keeps
 
 | Choice | What happens |
 |---|---|
-| a new store | The node proves finality from the chain spec's trusted checkpoint to the current head, downloads the head's state, and follows the head. Behind the head it fetches the headers, kept bodies and available finality justifications, newest first, through SDK block requests to its peers, and executes them, checking every block's state root. |
-| a store holding finalized state | The node follows on in full from its finalized head. |
+| a new store | In warp mode the node proves finality from the chain spec's trusted checkpoint to a target block W, starts at the state selected below and works forward to W, applying exact changes received from peers or executing a block when no accepted changes cover it, checking each resulting state root against its authenticated header, then hands off to the SDK at W. |
+| a store holding finalized state | While `history/` exists beside `store/`, the node resumes history from its committed head. After hand-off it follows on in full from its finalized head. Keep both directories together across restarts. |
 | no pruning flags | A new store keeps the states of the last 256 finalized blocks and the body of every block, as the SDK's node does by default. An existing store keeps what it recorded. |
-| `--state-pruning N` | The store keeps the states of the last N finalized blocks and prunes older ones as the head moves. Execution stops at the window's first block, which starts from a state received from peers. |
-| `--state-pruning archive-canonical` | Keeps every state from genesis. The node fetches and executes every block behind the warp target, back to genesis. |
+| `--state-pruning N` | Keeps the states of the last N finalized blocks and prunes older ones as the head moves. A window longer than one file range starts at `max(0, W + 1 − N)`; a shorter window or one exactly a file range long starts at W and grows as new blocks arrive. |
+| `--state-pruning archive-canonical` | Starts from the chain spec's genesis state and keeps every finalized state. A store whose history starts later needs a new base path for this sync. |
 | `--blocks-pruning N` | The store serves the bodies of the last N finalized blocks and the empty genesis body. |
-| `--blocks-pruning archive-canonical` (the default of a new store) | Keeps every block's body. The node fetches every body behind the warp target, back to genesis, and serves them to its peers. |
+| `--blocks-pruning archive-canonical` (the default of a new store) | Keeps every block's body. The node also fetches bodies below its starting state and checks them against their authenticated headers. |
 | `archive` for either flag | Keeps what `archive-canonical` keeps, and the start says so: the store keeps finalized history, never displaced forks. |
+
+A window starting below the chain's trusted warp checkpoint is refused; choose a smaller count or start an archive in an empty base path. A chain whose first hard fork follows genesis has no genesis state and starts at W. On a chain with a genesis state, `--sync full` starts a new store at genesis and executes blocks in order.
 
 A pruning flag left out of the command line leaves its stored value. Another positive `--state-pruning` number changes a window: narrowing refuses older reads immediately and lets pruning remove their files; widening grows from the first kept block as the head advances. The number and first kept block are recorded together before recovery. A store keeping all states and one keeping a finite window never become each other; a request to convert between them is refused. `--blocks-pruning` takes another value at any start. Narrowing removes older bodies. Widening asks peers for missing bodies within the new count and verifies each against its authenticated header.
 
@@ -99,7 +101,7 @@ Logs go to standard error and command results to standard output. This example s
 2026-11-13T03:22:23.920802Z  INFO shukuzo::serve: Prometheus addresses="127.0.0.1:9615"
 ```
 
-The events you see depend on the log filter, sync progress and available peers. `Connected` reports the first peer. Under warp, `Warp` reports verified finality proofs and imported state. `Live` reports that the node is following the head. `Backfill` reports historical fetches; `--log shukuzo=debug` adds execution and peer detail. `Status` is written every 5 seconds.
+The events you see depend on the log filter, sync progress and available peers. `Connected` reports the first peer. Under warp, `Warp` reports verified finality proofs and imported state. `Receiving` reports the history range, peer refusals and completion. `Live` reports that the node is following the head. `Backfill` reports earlier headers, bodies and justifications. `Status` is written every 5 seconds.
 
 The `P2P` line lists configured addresses. The node reports the Flight SQL addresses before starting the serving task. Check readiness with the RPC and SQL requests in [Status](docs/OPERATING.md#status).
 

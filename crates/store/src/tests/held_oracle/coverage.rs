@@ -13,15 +13,14 @@ use sc_client_api::backend::{
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::StorageBytes;
 use sp_blockchain::HeaderBackend as _;
-use sp_consensus_grandpa::GRANDPA_ENGINE_ID;
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::{Backend as _, InMemoryBackend, IterArgs, StorageIterator as _};
 use sp_storage::{ChildInfo, StateVersion};
 
-use crate::store::backend::tests::{Signed, update_storage};
+use crate::store::backend::tests::Signed;
 use crate::tests::held_oracle::generator::SplitMix64;
-use crate::tests::held_oracle::model::{BlockEntries, BlockOp, execute_on_backend};
+use crate::tests::held_oracle::model::{BlockEntries, BlockOp};
 use crate::{BlockTrie, Store};
 
 type StorageBatch = Vec<(Option<ChildInfo>, Vec<(Vec<u8>, Option<Vec<u8>>)>)>;
@@ -37,7 +36,7 @@ struct BlockNode {
 }
 
 struct ChainFixture {
-    _directory: shukuzo_test_utils::directory::Scratch,
+    directory: shukuzo_test_utils::directory::Scratch,
     signed: Signed,
     store: Option<Arc<Store>>,
     nodes: Vec<BlockNode>,
@@ -103,7 +102,7 @@ impl ChainFixture {
         };
 
         Self {
-            _directory: directory,
+            directory,
             signed,
             store: Some(store),
             nodes: vec![BlockNode { parent: None, header, hash, model, sdk }],
@@ -129,13 +128,15 @@ impl ChainFixture {
         let (next_model, model_removals) = self.nodes[parent].model.apply_block(ops, version);
 
         let parent_state = self.store().state_at(parent_hash, TrieCacheContext::Untrusted).unwrap();
-        let (store_changes, store_removals) = execute_on_backend(&parent_state, ops, version);
+        let (store_changes, store_removals) =
+            crate::tests::held_oracle::model::execute_on_backend(&parent_state, ops, version);
         drop(parent_state);
         assert_eq!(store_removals, model_removals);
 
         let next_sdk = if self.with_sdk {
             let parent_sdk = self.nodes[parent].sdk.as_ref().unwrap();
-            let (sdk_changes, sdk_removals) = execute_on_backend(parent_sdk, ops, version);
+            let (sdk_changes, sdk_removals) =
+                crate::tests::held_oracle::model::execute_on_backend(parent_sdk, ops, version);
             assert_eq!(sdk_removals, model_removals);
             assert_eq!(store_changes.main_storage_changes, sdk_changes.main_storage_changes);
             assert_eq!(store_changes.child_storage_changes, sdk_changes.child_storage_changes);
@@ -162,7 +163,7 @@ impl ChainFixture {
 
         let mut operation = self.store().begin_operation().unwrap();
         self.store().begin_state_operation(&mut operation, parent_hash).unwrap();
-        update_storage(
+        crate::store::backend::tests::update_storage(
             &mut operation,
             store_changes.main_storage_changes,
             store_changes.child_storage_changes,
@@ -238,7 +239,12 @@ impl ChainFixture {
         for header in prefix {
             operation.mark_finalized(header.hash(), None).unwrap();
         }
-        operation.mark_finalized(last.hash(), Some((GRANDPA_ENGINE_ID, justification))).unwrap();
+        operation
+            .mark_finalized(
+                last.hash(),
+                Some((sp_consensus_grandpa::GRANDPA_ENGINE_ID, justification)),
+            )
+            .unwrap();
         if !best_survives {
             operation.mark_head(last.hash()).unwrap();
         }
@@ -248,7 +254,7 @@ impl ChainFixture {
 
     fn reopen(&mut self) {
         drop(self.store.take());
-        let path = self._directory.path().to_path_buf();
+        let path = self.directory.path().to_path_buf();
         let reopened = self
             .signed
             .reopen_pruned(&path, crate::pruning::Pruning { states: None, blocks: None });
@@ -291,7 +297,7 @@ fn make_sized_value(rng: &mut SplitMix64, tag: u8, kind: usize) -> Vec<u8> {
         _ => 1100,
     };
     let salt = (rng.draw() & 0xFF) as u8;
-    (0..len).map(|idx| tag.wrapping_add(salt).wrapping_add((idx & 0xFF) as u8)).collect()
+    (0..len).map(|index| tag.wrapping_add(salt).wrapping_add((index & 0xFF) as u8)).collect()
 }
 
 fn main_key(prefix_id: u8, slot: u8) -> Vec<u8> {
@@ -406,11 +412,15 @@ pub(crate) fn deep_btree_levels_and_subtree_sweeps_match_model() {
             });
         }
         if step < 20 {
-            for idx in 0_u8..2 {
+            for index in 0_u8..2 {
                 ops.push(BlockOp::SetChild {
                     child: b"alpha".to_vec(),
-                    key: child_key(step, idx),
-                    value: make_sized_value(&mut rng, step.wrapping_add(idx), usize::from(idx) + 1),
+                    key: child_key(step, index),
+                    value: make_sized_value(
+                        &mut rng,
+                        step.wrapping_add(index),
+                        usize::from(index) + 1,
+                    ),
                 });
             }
         }
@@ -435,16 +445,16 @@ pub(crate) fn deep_btree_levels_and_subtree_sweeps_match_model() {
             key: main_key(step - 24, 31),
             value: make_sized_value(&mut rng, step, 3),
         });
-        for idx in 0_u8..4 {
+        for index in 0_u8..4 {
             ops.push(BlockOp::SetChild {
                 child: b"alpha".to_vec(),
-                key: child_key(20 + (step - 24), idx),
-                value: make_sized_value(&mut rng, step, usize::from(idx)),
+                key: child_key(20 + (step - 24), index),
+                value: make_sized_value(&mut rng, step, usize::from(index)),
             });
             ops.push(BlockOp::SetChild {
                 child: b"beta".to_vec(),
-                key: child_key(step - 24, idx),
-                value: make_sized_value(&mut rng, step, usize::from(idx) + 1),
+                key: child_key(step - 24, index),
+                value: make_sized_value(&mut rng, step, usize::from(index) + 1),
             });
         }
         tip = fixture.import(tip, &ops, StateVersion::V1, true);
@@ -558,16 +568,16 @@ fn assert_storage_changes_match(
         let initial = fixture.nodes[initial_idx].model.value(child_bytes, key).map(Vec::from);
 
         let mut expected = Vec::new();
-        let mut prev = initial.clone();
+        let mut previous = initial.clone();
         for &node in &lineage {
             let number = fixture.nodes[node].header.number;
             if number < from_block || number > tip_number {
                 continue;
             }
             let current = fixture.nodes[node].model.value(child_bytes, key).map(Vec::from);
-            if current != prev {
+            if current != previous {
                 expected.push((number, current.clone()));
-                prev = current;
+                previous = current;
             }
         }
 
@@ -694,14 +704,14 @@ pub(crate) fn closed_files_storage_changes_and_transition_keys_match_model() {
     let initial_main: KeyValuePairs = tracked_main
         .iter()
         .enumerate()
-        .map(|(idx, key)| (key.clone(), make_sized_value(&mut rng, 1, idx)))
+        .map(|(index, key)| (key.clone(), make_sized_value(&mut rng, 1, index)))
         .collect();
     let initial_children: ChildKeyValueList = vec![(
         b"alpha".to_vec(),
         tracked_child
             .iter()
             .enumerate()
-            .map(|(idx, key)| (key.clone(), make_sized_value(&mut rng, 2, idx + 1)))
+            .map(|(index, key)| (key.clone(), make_sized_value(&mut rng, 2, index + 1)))
             .collect(),
     )];
 
@@ -714,12 +724,12 @@ pub(crate) fn closed_files_storage_changes_and_transition_keys_match_model() {
     let mut block_34 = 0_usize;
     for step in 1_u32..=40 {
         let mut ops = Vec::new();
-        let idx = usize::try_from(step).unwrap() % tracked_main.len();
+        let index = usize::try_from(step).unwrap() % tracked_main.len();
         if step.is_multiple_of(5) {
-            ops.push(BlockOp::DeleteMain { key: tracked_main[idx].clone() });
+            ops.push(BlockOp::DeleteMain { key: tracked_main[index].clone() });
         } else {
             ops.push(BlockOp::SetMain {
-                key: tracked_main[idx].clone(),
+                key: tracked_main[index].clone(),
                 value: make_sized_value(
                     &mut rng,
                     (step & 0xFF) as u8,

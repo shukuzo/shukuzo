@@ -13,12 +13,10 @@ use shukuzo_store::finality::record;
 use shukuzo_test_support::{generated, history, spec};
 use shukuzo_test_utils::wait;
 use sp_consensus_babe::digests::{PreDigest, SecondaryPlainPreDigest};
-use sp_consensus_grandpa::GRANDPA_ENGINE_ID;
 use sp_core::Pair as _;
 
-use crate::service::consensus::{Shutdown, spawn_voter};
-use crate::service::engines::tests::constructions;
-use crate::service::tests::{authority, justify};
+use crate::service::consensus::Shutdown;
+use crate::service::tests;
 
 mod babe_rpc;
 
@@ -60,10 +58,10 @@ async fn close(store: Arc<shukuzo_store::Store>, service: crate::service::Servic
 async fn a_justification_releases_a_held_crossing_that_ends_the_run() {
     let directory = shukuzo_test_utils::directory::scratch();
     let genesis = generated::genesis();
-    let next = || vec![(authority(1).public(), 1)];
+    let next = || vec![(tests::authority(1).public(), 1)];
     let mut first = history::child(&genesis, genesis.state_root);
     first.digest.push(sp_runtime::DigestItem::Consensus(
-        GRANDPA_ENGINE_ID,
+        sp_consensus_grandpa::GRANDPA_ENGINE_ID,
         sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(
             sp_consensus_grandpa::ScheduledChange { next_authorities: next(), delay: 0 },
         )
@@ -72,7 +70,7 @@ async fn a_justification_releases_a_held_crossing_that_ends_the_run() {
     let second = history::child(&first, first.state_root);
     let third = history::child(&second, second.state_root);
     let mut origin = spec::fork(0, (genesis.hash(), 0));
-    origin.authorities = vec![(authority(0).public(), 1)];
+    origin.authorities = vec![(tests::authority(0).public(), 1)];
     let mut declared = spec::fork(7, (second.hash(), 2));
     declared.authorities = next();
     let document = serde_json::to_vec(&spec::document(
@@ -111,7 +109,7 @@ async fn a_justification_releases_a_held_crossing_that_ends_the_run() {
     assert!(held.as_mut().now_or_never().is_none(), "the held fork holds the next import");
     assert!(store.ended().is_none());
 
-    let proof = (GRANDPA_ENGINE_ID, justify(&first, 0).encode());
+    let proof = (sp_consensus_grandpa::GRANDPA_ENGINE_ID, tests::justify(&first, 0).encode());
     justifying.import_justification(first.hash(), first.number, proof).await.unwrap();
     assert!(matches!(store.ended(), Some(End::Crossed { set: 7, block: 2 })));
     let refused = wait::completed("the justification releases the held import", held).await;
@@ -119,7 +117,7 @@ async fn a_justification_releases_a_held_crossing_that_ends_the_run() {
     let before = shukuzo_store::sync::testing::counts(&store).root_updates;
     let refused = importing.import_block(incoming(third.clone())).await;
     assert!(matches!(refused, Err(sp_consensus::Error::ClientImport(_))), "{refused:?}");
-    let proof = (GRANDPA_ENGINE_ID, justify(&second, 1).encode());
+    let proof = (sp_consensus_grandpa::GRANDPA_ENGINE_ID, tests::justify(&second, 1).encode());
     let refused = justifying.import_justification(second.hash(), second.number, proof).await;
     assert!(matches!(refused, Err(sp_consensus::Error::ClientImport(_))), "{refused:?}");
     assert_eq!(shukuzo_store::sync::testing::counts(&store).root_updates - before, 0);
@@ -138,16 +136,17 @@ async fn a_justification_releases_a_held_crossing_that_ends_the_run() {
     close(store, service).await;
 }
 
+struct Dropped(Arc<AtomicBool>);
+
+impl Drop for Dropped {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 /// The stop acknowledgement follows destruction of the SDK future, while its network is live.
 #[tokio::test]
 async fn voter_stop_drops_the_future_before_acknowledging() {
-    struct Dropped(Arc<AtomicBool>);
-    impl Drop for Dropped {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::SeqCst);
-        }
-    }
-
     let manager = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
     let dropped = Arc::new(AtomicBool::new(false));
     let held = Dropped(Arc::clone(&dropped));
@@ -157,7 +156,8 @@ async fn voter_stop_drops_the_future_before_acknowledging() {
         began.send(()).unwrap();
         core::future::pending::<()>().await;
     };
-    let stop = spawn_voter(&manager.spawn_essential_handle(), voter.boxed());
+    let stop =
+        crate::service::consensus::spawn_voter(&manager.spawn_essential_handle(), voter.boxed());
     wait::completed("the voter starts", started).await.unwrap();
     let registry = wait::completed("the voter acknowledges its stop", stop(manager)).await.unwrap();
     assert!(dropped.load(Ordering::SeqCst));
@@ -184,7 +184,8 @@ async fn voter_completion_acknowledges_a_concurrent_stop() {
             wait::completed("the voter receives its stop request", finishing).await.unwrap();
         assert!(wait.send(stop(manager)).is_ok());
     };
-    let stop = spawn_voter(&manager.spawn_essential_handle(), voter.boxed());
+    let stop =
+        crate::service::consensus::spawn_voter(&manager.spawn_essential_handle(), voter.boxed());
     assert!(finish.send((stop, manager)).is_ok());
     let acknowledgement =
         wait::completed("the voter produces its stop acknowledgement", waiting).await.unwrap();
@@ -201,28 +202,31 @@ async fn voter_completion_acknowledges_a_concurrent_stop() {
     .unwrap();
 }
 
+struct ManagerDropped(Arc<AtomicBool>, Option<tokio::sync::oneshot::Sender<()>>);
+
+impl Drop for ManagerDropped {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+        if let Some(ended) = self.1.take() {
+            let _sent = ended.send(());
+        }
+    }
+}
+
+struct VoterDropped(Arc<AtomicBool>, Option<tokio::sync::oneshot::Sender<bool>>);
+
+impl Drop for VoterDropped {
+    fn drop(&mut self) {
+        if let Some(ended) = self.1.take() {
+            let _sent = ended.send(!self.0.load(Ordering::SeqCst));
+        }
+    }
+}
+
 /// A second signal may drop the wait while a voter poll is still running. Its shutdown request
 /// owns the manager already, so the network cannot be cancelled before that poll and voter end.
 #[tokio::test]
 async fn voter_owns_the_manager_when_the_stop_wait_is_dropped() {
-    struct ManagerDropped(Arc<AtomicBool>, Option<tokio::sync::oneshot::Sender<()>>);
-    impl Drop for ManagerDropped {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::SeqCst);
-            if let Some(ended) = self.1.take() {
-                let _sent = ended.send(());
-            }
-        }
-    }
-    struct VoterDropped(Arc<AtomicBool>, Option<tokio::sync::oneshot::Sender<bool>>);
-    impl Drop for VoterDropped {
-        fn drop(&mut self) {
-            if let Some(ended) = self.1.take() {
-                let _sent = ended.send(!self.0.load(Ordering::SeqCst));
-            }
-        }
-    }
-
     let mut manager =
         sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
     let dropped = Arc::new(AtomicBool::new(false));
@@ -238,7 +242,8 @@ async fn voter_owns_the_manager_when_the_stop_wait_is_dropped() {
         wait::receive("the voter is released from its poll", &ending).unwrap();
         core::future::pending::<()>().await;
     };
-    let stop = spawn_voter(&manager.spawn_essential_handle(), voter.boxed());
+    let stop =
+        crate::service::consensus::spawn_voter(&manager.spawn_essential_handle(), voter.boxed());
     wait::completed("the voter starts", started).await.unwrap();
     drop(stop(manager));
     let dropped_before_release = dropped.load(Ordering::SeqCst);
@@ -254,23 +259,16 @@ async fn voter_owns_the_manager_when_the_stop_wait_is_dropped() {
 /// A caller dropping the optional shutdown wait leaves GRANDPA running until the manager stops.
 #[tokio::test]
 async fn dropping_voter_stop_does_not_stop_the_voter() {
-    struct VoterDropped(Arc<AtomicBool>);
-    impl Drop for VoterDropped {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::SeqCst);
-        }
-    }
-
     let manager = sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
     let dropped = Arc::new(AtomicBool::new(false));
-    let held = VoterDropped(Arc::clone(&dropped));
+    let held = Dropped(Arc::clone(&dropped));
     let (began, started) = tokio::sync::oneshot::channel();
     let voter = async move {
         let _held = held;
         began.send(()).unwrap();
         core::future::pending::<()>().await;
     };
-    drop(spawn_voter(&manager.spawn_essential_handle(), voter.boxed()));
+    drop(crate::service::consensus::spawn_voter(&manager.spawn_essential_handle(), voter.boxed()));
     wait::completed("the voter starts", started).await.unwrap();
     assert!(!dropped.load(Ordering::SeqCst), "the voter is still running");
     shukuzo_test_support::service::shutdown(manager).await;
@@ -324,7 +322,7 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
         let refused = sc_consensus::Verifier::verify(engines, block).await.err().unwrap();
         assert!(refused.contains("Bad signature"), "slot {slot}: {refused}");
     }
-    assert_eq!(constructions(&engines.engines), (1, false));
+    assert_eq!(crate::service::engines::tests::constructions(&engines.engines), (1, false));
 
     let publication = engines.state();
     let initial = Arc::clone(&*publication.borrow());
@@ -419,7 +417,7 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
         let reader = engines.state();
         assert!(Arc::ptr_eq(&selected, &*reader.borrow()));
     }
-    assert_eq!(constructions(&engines.engines), (1, true));
+    assert_eq!(crate::service::engines::tests::constructions(&engines.engines), (1, true));
     assert_eq!(shukuzo_store::sync::testing::counts(&store).root_updates - before, 0);
 
     drop(rpc);
@@ -436,7 +434,7 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
         assert!(Arc::ptr_eq(&selected, &*partial.parts.consensus.state().borrow()));
     }
     assert_eq!(
-        constructions(&partial.parts.consensus.engines),
+        crate::service::engines::tests::constructions(&partial.parts.consensus.engines),
         (0, true),
         "one startup construction, zero from reads"
     );

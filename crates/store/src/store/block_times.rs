@@ -14,12 +14,12 @@ use sp_consensus_aura::sr25519::AuthoritySignature;
 use sp_consensus_babe::digests::CompatibleDigestItem as _;
 use sp_runtime::DigestItem;
 
+use crate::StoreError;
 use crate::code::declared::{self, Duration};
-use crate::finality::{Finalized, HeaderWalk};
+use crate::finality::Finalized;
 use crate::store::{self, Db, ReadView};
-use crate::{Store, StoreError};
 
-pub(crate) const FILE: &str = "block-times";
+pub(crate) const FILE: &str = "block-times-1";
 pub(crate) const CRC: u8 = 16;
 const BYTES: usize = size_of::<u64>();
 const WIDTH: u64 = 8;
@@ -73,33 +73,24 @@ impl Slots {
         directory: &Path,
         db: &Db,
         read: &ReadTransaction,
-        writes: &crate::metrics::Writes,
     ) -> Result<Self, StoreError> {
         let path = directory.join(FILE);
         let rows = read.open_table(store::METADATA)?;
-        let upgrading = store::metadata(&rows, 0)? < crate::format::SLOTS;
         let head = store::resume(read)?.committed;
         let writer = matches!(db, Db::Writer(_));
-        let access = match (writer, upgrading) {
-            (true, true) => OFlags::RDWR | OFlags::CREATE,
-            (true, false) => OFlags::RDWR,
-            (false, _) => OFlags::RDONLY,
-        };
+        let access = if writer { OFlags::RDWR } else { OFlags::RDONLY };
         let Some((file, state)) = store::regular(&path, access)? else {
             return Err(StoreError::MistypedEntry { name: store::named(&path) });
         };
-        if writer && upgrading {
-            crate::close::synced(directory, writes);
-        }
         let slots = Self { file: Arc::new(file), path };
         let (bytes, crc) = match head {
-            Some(head) if !upgrading => {
+            Some(head) => {
                 let count = (u64::from(head.number()) + 1)
                     .checked_sub(u64::from(first(&rows)?))
                     .ok_or(StoreError::RecordMismatch)?;
                 (count * WIDTH, store::metadata(&rows, CRC)?)
             }
-            Some(_) | None => (0, 0),
+            None => (0, 0),
         };
         slots.verify(bytes, crc)?;
         if writer && state.len() > bytes {
@@ -155,46 +146,6 @@ impl Slots {
     }
 }
 
-pub(crate) fn upgrade(store: &Store, write: &WriteTransaction) -> Result<(), StoreError> {
-    let mut rows = write.open_table(store::METADATA)?;
-    let _ = rows.remove(17)?;
-    let current = store.core.published.load();
-    let Some(head) = current.published.committed else {
-        let _ = rows.remove(CRC)?;
-        return Ok(());
-    };
-    let from = first(&rows)?;
-    let mut headers = HeaderWalk::new(
-        &store.chain().genesis_hash(),
-        &current.published.catalogue,
-        current.blocks()?,
-        Some(head.number()),
-        None,
-        None,
-    );
-    let slots = &store.core.slots;
-    let mut page = Vec::with_capacity(PAGE);
-    let mut crc = 0;
-    let mut at = 0;
-    for block in from..=head.number() {
-        let row = headers
-            .row(block, &mut shukuzo_core::memory::Charge::default(), None)?
-            .ok_or(StoreError::MissingHeader { block })?;
-        page.extend_from_slice(&slot(&row.header)?.to_le_bytes());
-        if page.len() == PAGE || block == head.number() {
-            slots.file.write_all_at(&page, at).map_err(StoreError::Write)?;
-            crc = crc32c::crc32c_append(crc, &page);
-            let bytes = u64::try_from(page.len()).expect("a page fits u64");
-            store.core.writes.slot_bytes.inc_by(bytes);
-            at += bytes;
-            page.clear();
-        }
-    }
-    slots.sync(&store.core.writes);
-    let _ = rows.insert(CRC, crc)?;
-    Ok(())
-}
-
 /// The slot file and the executing code runs through a single publication's finalized head.
 #[derive(Debug)]
 pub struct Clock {
@@ -238,11 +189,8 @@ impl Clock {
             let table = current.read.open_table(crate::runtime::DURATIONS)?;
             let mut low = from;
             let mut code = None;
-            for selection in declared::selections(&selected)? {
+            for selection in declared::selections(&selected, crate::code::state(head).0)? {
                 let (state, held) = selection?;
-                if state >= head {
-                    break;
-                }
                 if low <= state {
                     runs.push(Run { blocks: low..=state, code });
                 }

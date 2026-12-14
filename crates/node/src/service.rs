@@ -504,6 +504,83 @@ pub fn inputs(config: &Configuration) -> Result<Inputs, std::io::Error> {
 /// An archive warp-syncs as a window does: the SDK refuses warp sync only for a client that
 /// `requires_full_sync` (`builder.rs:1418-1424`), which the store never does, since it executes
 /// every block it backfills behind the warp target.
+/// Admits the node's store under `data_path` for a writable open, converting a version-11 store
+/// and its node-owned side files (`history/hashes-*`, `offchain/1`) to release format 1 under the
+/// store directory lock.
+///
+/// # Errors
+///
+/// The refusals of [`Store::admit_to_create`] and any node-owned side-file conversion failure.
+pub fn admit_store(
+    data_path: &Path,
+    effects: shukuzo_store::sync::Effects,
+) -> Result<shukuzo_store::Admission, shukuzo_store::StoreError> {
+    let directory = store_directory(data_path);
+    Store::admit_to_create_with(&directory, CACHE_BYTES, effects, &mut || {
+        convert_node_files(data_path, effects)
+    })
+}
+
+/// Converts node-owned files outside `store/` during one-time version-11 conversion: trails
+/// completed `history/hashes-<top>` files and removes retired `offchain/1` and `offchain/1.next`
+/// files, removing `offchain/` only when empty.
+fn convert_node_files(
+    data_path: &Path,
+    effects: shukuzo_store::sync::Effects,
+) -> Result<(), shukuzo_store::StoreError> {
+    crate::history::convert_hashes(&data_path.join("history"), effects)?;
+    remove_obsolete_offchain(data_path, effects)
+}
+
+fn remove_obsolete_offchain(
+    data_path: &Path,
+    effects: shukuzo_store::sync::Effects,
+) -> Result<(), shukuzo_store::StoreError> {
+    let offchain = data_path.join("offchain");
+    match std::fs::symlink_metadata(&offchain) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(shukuzo_store::StoreError::MistypedEntry {
+                name: format!("{}", offchain.display()),
+            });
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            shukuzo_store::sync::directory(effects, data_path);
+            return Ok(());
+        }
+        Err(error) => return Err(path_error(&offchain, error)),
+    }
+    for name in ["1", "1.next"] {
+        let path = offchain.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                std::fs::remove_file(&path).map_err(|source| path_error(&path, source))?;
+            }
+            Ok(_) => {
+                return Err(shukuzo_store::StoreError::MistypedEntry {
+                    name: format!("{}", path.display()),
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(path_error(&path, error)),
+        }
+    }
+    shukuzo_store::sync::directory(effects, &offchain);
+    let empty = std::fs::read_dir(&offchain)
+        .map_err(|source| path_error(&offchain, source))?
+        .next()
+        .is_none();
+    if empty {
+        std::fs::remove_dir(&offchain).map_err(|source| path_error(&offchain, source))?;
+    }
+    shukuzo_store::sync::directory(effects, data_path);
+    Ok(())
+}
+
+fn path_error(path: &Path, source: std::io::Error) -> shukuzo_store::StoreError {
+    shukuzo_store::StoreError::AccessPath { path: path.to_path_buf(), source }
+}
+
 pub fn open(
     config: &Configuration,
     chain: Request,
@@ -512,8 +589,7 @@ pub fn open(
     randomness: &Randomness,
 ) -> Result<(Arc<Store>, NodeKeyConfig), OpenError> {
     data_path(config.base_path.path(), &config.data_path)?;
-    let directory = store_directory(&config.data_path);
-    let admission = Store::admit_to_create(&directory, CACHE_BYTES)?;
+    let admission = admit_store(&config.data_path, resources.effects)?;
     let inputs = inputs(config)?;
     data_directories(
         config.base_path.path(),

@@ -20,15 +20,16 @@ use crate::rpc::server::{CorsHeaders, Endpoint, Shared};
 use core::cell::RefCell;
 use core::net::SocketAddr;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use jsonrpsee::Extensions;
-use jsonrpsee::core::server::{ConnectionId, MethodResponse, Methods};
-use jsonrpsee::types::error::{ErrorCode, reject_too_big_request};
-use jsonrpsee::types::{ErrorObject, Id, Response, ResponseSuccess};
-use sc_rpc_api::system::helpers::Health;
-use shukuzo_core::memory::Budget;
 use std::collections::VecDeque;
 use std::io::IoSlice;
 use std::sync::Arc;
+
+use jsonrpsee::Extensions;
+use jsonrpsee::core::server::{ConnectionId, MethodResponse, Methods};
+use jsonrpsee::types::error::ErrorCode;
+use jsonrpsee::types::{ErrorObject, Id, Response, ResponseSuccess};
+use sc_rpc_api::system::helpers::Health;
+use shukuzo_core::memory::Budget;
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
@@ -102,6 +103,19 @@ pub(crate) struct Output {
 }
 
 impl Output {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.chunks.is_empty() && self.open.is_empty()
+    }
+
+    /// At least `WRITE_BYTES` wait for the socket.
+    pub(crate) fn full(&self) -> bool {
+        self.pending() >= WRITE_BYTES
+    }
+
+    pub(crate) fn pending(&self) -> usize {
+        self.queued + self.open.len()
+    }
+
     pub(crate) fn push(&mut self, chunk: Chunk) {
         self.close();
         let length = chunk.as_slice().len();
@@ -117,27 +131,6 @@ impl Output {
         &mut self.open
     }
 
-    /// Queues the bytes written in place as one chunk.
-    fn close(&mut self) {
-        if !self.open.is_empty() {
-            self.queued += self.open.len();
-            self.chunks.push_back(Chunk::Bytes(core::mem::take(&mut self.open)));
-        }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.chunks.is_empty() && self.open.is_empty()
-    }
-
-    /// At least `WRITE_BYTES` wait for the socket.
-    pub(crate) fn full(&self) -> bool {
-        self.pending() >= WRITE_BYTES
-    }
-
-    pub(crate) fn pending(&self) -> usize {
-        self.queued + self.open.len()
-    }
-
     /// Writes what the socket takes without waiting.
     pub(crate) fn write(&mut self, stream: &TcpStream) -> std::io::Result<()> {
         self.write_pending(stream).map(drop)
@@ -146,6 +139,7 @@ impl Output {
     /// Writes what the socket takes and returns the number of bytes still queued.
     pub(crate) fn write_pending(&mut self, stream: &TcpStream) -> std::io::Result<usize> {
         self.close();
+        // Bound: each write drains queued bytes or returns on a stall or error.
         while !self.chunks.is_empty() {
             let mut slices = [IoSlice::new(&[]); SLICES];
             let mut count = 0;
@@ -164,6 +158,7 @@ impl Output {
             let ready =
                 slices.get(..count).expect("the loop fills at most as many slices as exist");
             let mut wrote = match stream.try_write_vectored(ready) {
+                // plainstyle-allow(io-error-constructor): a new variant would need mapping back to `WriteZero`.
                 Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),
                 Ok(wrote) => wrote,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -172,6 +167,7 @@ impl Output {
                 Err(error) => return Err(error),
             };
             self.queued -= wrote;
+            // Bound: each pass removes a written chunk or ends at a partial write.
             while wrote > 0 {
                 // reason: the kernel wrote no more than the slices held.
                 let first = self.chunks.front().expect("written bytes were queued");
@@ -214,8 +210,10 @@ impl Output {
     /// no byte for `KEEPALIVE_TIMEOUT`, so only a stalled client is released.
     pub(crate) async fn flush(&mut self, stream: &TcpStream) -> std::io::Result<()> {
         let mut deadline = tokio::time::Instant::now() + crate::sockets::KEEPALIVE_TIMEOUT;
+        // Bound: each write drains bytes or keeps the same stall deadline until timeout.
         while !self.is_empty() {
             let Ok(ready) = tokio::time::timeout_at(deadline, stream.writable()).await else {
+                // plainstyle-allow(io-error-constructor): a new variant would need mapping back to `TimedOut`.
                 return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
             };
             ready?;
@@ -226,6 +224,14 @@ impl Output {
             }
         }
         Ok(())
+    }
+
+    /// Queues the bytes written in place as one chunk.
+    fn close(&mut self) {
+        if !self.open.is_empty() {
+            self.queued += self.open.len();
+            self.chunks.push_back(Chunk::Bytes(core::mem::take(&mut self.open)));
+        }
     }
 }
 
@@ -260,7 +266,7 @@ impl Drop for Open {
 /// One accepted connection's socket and buffers, and what it answers from.
 pub(crate) struct Connection {
     pub read: Buffer,
-    pub out: Output,
+    pub output: Output,
     pub endpoint: Arc<Endpoint>,
     pub shared: Arc<Shared>,
     pub methods: Arc<Methods>,
@@ -273,7 +279,11 @@ pub(crate) struct Connection {
     pub socket: crate::sockets::Socket,
     /// Dropped after `socket`, so its place is free before the peer sees EOF.
     pub stream: TcpStream,
-    pub _open: Open,
+    #[expect(
+        dead_code,
+        reason = "the drop returns the connection's place in its thread's open count"
+    )]
+    pub open: Open,
 }
 
 /// What follows one answered request.
@@ -323,9 +333,9 @@ impl Connection {
         });
         let _ = extensions.insert(connection.clone());
         let transport = if subscriptions.is_some() {
-            super::metrics::Transport::Ws
+            crate::rpc::server::metrics::Transport::Ws
         } else {
-            super::metrics::Transport::Http
+            crate::rpc::server::metrics::Transport::Http
         };
         Calls {
             methods: Arc::clone(&self.methods),
@@ -345,11 +355,25 @@ impl Connection {
         }
     }
 
+    /// Writes queued output unless it stalls (`Output::flush`): whether it was written.
+    pub(crate) async fn flushed(&mut self) -> bool {
+        let written = tokio::select! {
+            biased;
+            _ = self.stop.wait_for(|stopped| *stopped) => false,
+            written = self.output.flush(&self.stream) => written.is_ok(),
+        };
+        if !written {
+            self.output = Output::default();
+        }
+        written
+    }
+
     /// Serves HTTP requests until the connection closes or upgrades.
     pub(crate) async fn serve(mut self) {
         // reason: the id only tells connections apart; no other memory is published through it.
         let id = ConnectionId(self.shared.connections.fetch_add(1, Ordering::Relaxed));
         let calls = self.calls(id, None);
+        // Bound: read or serve one request at a time until close, stop or upgrade.
         loop {
             if self.read.bytes().is_empty() {
                 self.read = Buffer::default();
@@ -375,7 +399,7 @@ impl Connection {
                 self.read = Buffer::default();
             }
             match next {
-                Next::Request if self.out.full() => {
+                Next::Request if self.output.full() => {
                     if !self.flushed().await {
                         return;
                     }
@@ -389,26 +413,15 @@ impl Connection {
                     drop(calls);
                     // reason: the session is a task of its own, so an idle WebSocket holds no
                     // HTTP connection's task beside its own.
-                    drop(tokio::task::spawn_local(super::websocket::serve(self, id, *limiter)));
+                    drop(tokio::task::spawn_local(crate::rpc::server::websocket::serve(
+                        self, id, *limiter,
+                    )));
                     return;
                 }
             }
         }
         // reason: a client that has gone takes no answer; the connection ends either way.
         let _ = self.flushed().await;
-    }
-
-    /// Writes queued output unless it stalls (`Output::flush`): whether it was written.
-    pub(crate) async fn flushed(&mut self) -> bool {
-        let written = tokio::select! {
-            biased;
-            _ = self.stop.wait_for(|stopped| *stopped) => false,
-            written = self.out.flush(&self.stream) => written.is_ok(),
-        };
-        if !written {
-            self.out = Output::default();
-        }
-        written
     }
 
     /// Writes what is queued, then waits for more request bytes; `Ended` at the client's end, a
@@ -488,9 +501,9 @@ impl Connection {
             // reason: the body refusals follow a head, answered in `request`.
             Refusal::TooLarge | Refusal::Body => unreachable!("a head refusal"),
         };
-        let out = self.out.bytes();
-        framing::status(out, status, Version::Http11);
-        framing::end(out, Some("close"), Some(0));
+        let output = self.output.bytes();
+        framing::status(output, status, Version::Http11);
+        framing::end(output, Some("close"), Some(0));
     }
 
     /// Answers one request whose head is read, in the SDK's layer order.
@@ -507,10 +520,10 @@ impl Connection {
         }
         if pending.head.method == Some(Method::Options) {
             let next = self.skip(&mut pending);
-            let out = self.out.bytes();
-            framing::status(out, http::StatusCode::OK, pending.head.version());
-            endpoint.cors(&pending.head, out, CorsHeaders::Preflight);
-            framing::end(out, connection(&pending.head, &next), Some(0));
+            let output = self.output.bytes();
+            framing::status(output, http::StatusCode::OK, pending.head.version());
+            endpoint.cors(&pending.head, output, CorsHeaders::Preflight);
+            framing::end(output, connection(&pending.head, &next), Some(0));
             return next;
         }
         if pending.upgrade.is_some() {
@@ -565,10 +578,10 @@ impl Connection {
         let upgrade = pending.upgrade.is_some();
         let next = self.skip(pending);
         let connection = if upgrade { None } else { connection(&pending.head, &next) };
-        let out = self.out.bytes();
-        framing::status(out, status, pending.head.version());
-        framing::header(out, "content-type", content_type);
-        framing::end(out, connection, Some(body.len()));
+        let output = self.output.bytes();
+        framing::status(output, status, pending.head.version());
+        framing::header(output, "content-type", content_type);
+        framing::end(output, connection, Some(body.len()));
         self.send(pending, Chunk::from(body));
         Some(if matches!(next, Next::Close) { Next::Close } else { Next::Request })
     }
@@ -577,10 +590,10 @@ impl Connection {
     fn origin_refusal(&mut self, pending: &mut Pending) -> Next {
         let next = self.skip(pending);
         let body = b"Provided Origin is not allowed.\n";
-        let out = self.out.bytes();
-        framing::status(out, http::StatusCode::FORBIDDEN, pending.head.version());
-        framing::header(out, "content-type", TEXT);
-        framing::end(out, None, Some(body.len()));
+        let output = self.output.bytes();
+        framing::status(output, http::StatusCode::FORBIDDEN, pending.head.version());
+        framing::header(output, "content-type", TEXT);
+        framing::end(output, None, Some(body.len()));
         self.send(pending, Chunk::from(Vec::from(body)));
         if matches!(next, Next::Close) { Next::Close } else { Next::Request }
     }
@@ -606,7 +619,7 @@ impl Connection {
     async fn request_body(&mut self, pending: &mut Pending) -> Result<Body, Next> {
         if pending.continue_owed {
             pending.continue_owed = false;
-            self.out.bytes().extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
+            self.output.bytes().extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
         }
         match self.body(pending).await {
             Ok(Some(body)) => Ok(body),
@@ -614,7 +627,10 @@ impl Connection {
             Err(Refusal::TooLarge) => {
                 let max =
                     u32::try_from(self.endpoint.max_body).expect("the request bound is a u32");
-                let answer = MethodResponse::error(Id::Null, reject_too_big_request(max));
+                let answer = MethodResponse::error(
+                    Id::Null,
+                    jsonrpsee::types::error::reject_too_big_request(max),
+                );
                 Err(self.json(
                     pending,
                     http::StatusCode::PAYLOAD_TOO_LARGE,
@@ -650,7 +666,7 @@ impl Connection {
                 (
                     shape,
                     input.len() - bytes.len(),
-                    calls.inline(shape, bytes, limiter, self.out.bytes()),
+                    calls.inline(shape, bytes, limiter, self.output.bytes()),
                 )
             })
         };
@@ -676,14 +692,14 @@ impl Connection {
                 let answer = in_flight(
                     &self.stream,
                     &mut self.stop,
-                    &mut self.read,
-                    &mut self.out,
                     self.endpoint.input_limit(),
                     &self.shared.input,
                     Box::into_pin(Box::write(
                         Box::new_uninit(),
                         calls.answer(shape, request_body, limiter, Some(&mut work)),
                     )),
+                    &mut self.read,
+                    &mut self.output,
                 )
                 .await?;
                 drop(input);
@@ -702,9 +718,9 @@ impl Connection {
 
     /// Queues the head of an answer written in place from `at`, before the answer.
     fn written(&mut self, pending: &Pending, at: usize, next: Next) -> Next {
-        let out = self.out.bytes();
-        let length = out.len() - at;
-        let end = out.len();
+        let output = self.output.bytes();
+        let length = output.len() - at;
+        let end = output.len();
         let template = &mut self.last.answer;
         if template.is_empty() {
             framing::status(template, http::StatusCode::OK, pending.head.version());
@@ -715,11 +731,11 @@ impl Connection {
             }
             template.extend_from_slice(b"content-length: ");
         }
-        out.extend_from_slice(template);
-        framing::length_end(out, length);
+        output.extend_from_slice(template);
+        framing::length_end(output, length);
         // reason: the head, written after the answer whose length it gives, moves before it.
-        let head = out.len() - end;
-        let written = out.get_mut(at..).expect("the answer starts within the output");
+        let head = output.len() - end;
+        let written = output.get_mut(at..).expect("the answer starts within the output");
         assert!(head <= written.len());
         #[expect(
             clippy::disallowed_methods,
@@ -753,14 +769,14 @@ impl Connection {
                     match in_flight(
                         &self.stream,
                         &mut self.stop,
-                        &mut self.read,
-                        &mut self.out,
                         self.endpoint.input_limit(),
                         &self.shared.input,
                         Box::into_pin(Box::write(
                             Box::new_uninit(),
                             calls.answer(shape, bytes, limiter, None),
                         )),
+                        &mut self.read,
+                        &mut self.output,
                     )
                     .await
                     {
@@ -788,10 +804,10 @@ impl Connection {
                 _ => (http::StatusCode::INTERNAL_SERVER_ERROR, Vec::new()),
             }
         };
-        let out = self.out.bytes();
-        framing::status(out, status, pending.head.version());
-        framing::header(out, "content-type", JSON);
-        framing::end(out, connection(&pending.head, &next), Some(body.len()));
+        let output = self.output.bytes();
+        framing::status(output, status, pending.head.version());
+        framing::header(output, "content-type", JSON);
+        framing::end(output, connection(&pending.head, &next), Some(body.len()));
         self.send(&pending, Chunk::from(body));
         next
     }
@@ -805,21 +821,21 @@ impl Connection {
         let mut handshake = soketto::handshake::http::Server::new();
         match handshake.receive_request(request) {
             Ok(response) => {
-                let out = self.out.bytes();
-                framing::status(out, response.status(), pending.head.version());
+                let output = self.output.bytes();
+                framing::status(output, response.status(), pending.head.version());
                 for (name, value) in response.headers() {
-                    framing::header(out, name.as_str(), value.as_bytes());
+                    framing::header(output, name.as_str(), value.as_bytes());
                 }
-                self.endpoint.cors(&pending.head, out, CorsHeaders::Appended);
-                framing::end(out, None, None);
+                self.endpoint.cors(&pending.head, output, CorsHeaders::Appended);
+                framing::end(output, None, None);
                 Next::Upgrade(Box::new(limiter))
             }
             Err(error) => {
                 let body = format!("Could not upgrade connection: {error}").into_bytes();
-                let out = self.out.bytes();
-                framing::status(out, http::StatusCode::OK, pending.head.version());
-                self.endpoint.cors(&pending.head, out, CorsHeaders::Appended);
-                framing::end(out, connection(&pending.head, &next), Some(body.len()));
+                let output = self.output.bytes();
+                framing::status(output, http::StatusCode::OK, pending.head.version());
+                self.endpoint.cors(&pending.head, output, CorsHeaders::Appended);
+                framing::end(output, connection(&pending.head, &next), Some(body.len()));
                 self.send(&pending, Chunk::from(body));
                 next
             }
@@ -835,10 +851,10 @@ impl Connection {
         if let Chunk::Bytes(bytes) = &body
             && bytes.len() <= COPIED_BYTES
         {
-            self.out.bytes().extend_from_slice(bytes);
+            self.output.bytes().extend_from_slice(bytes);
             return;
         }
-        self.out.push(body);
+        self.output.push(body);
     }
 
     /// A `text/plain` answer through CORS.
@@ -849,11 +865,11 @@ impl Connection {
         body: &[u8],
         next: Next,
     ) -> Next {
-        let out = self.out.bytes();
-        framing::status(out, status, pending.head.version());
-        framing::header(out, "content-type", TEXT);
-        self.endpoint.cors(&pending.head, out, CorsHeaders::Appended);
-        framing::end(out, connection(&pending.head, &next), Some(body.len()));
+        let output = self.output.bytes();
+        framing::status(output, status, pending.head.version());
+        framing::header(output, "content-type", TEXT);
+        self.endpoint.cors(&pending.head, output, CorsHeaders::Appended);
+        framing::end(output, connection(&pending.head, &next), Some(body.len()));
         self.send(pending, Chunk::from(Vec::from(body)));
         next
     }
@@ -866,17 +882,18 @@ impl Connection {
         body: Chunk,
         next: Next,
     ) -> Next {
-        let out = self.out.bytes();
-        framing::status(out, status, pending.head.version());
-        framing::header(out, "content-type", JSON);
-        self.endpoint.cors(&pending.head, out, CorsHeaders::Appended);
-        framing::end(out, connection(&pending.head, &next), Some(body.as_slice().len()));
+        let output = self.output.bytes();
+        framing::status(output, status, pending.head.version());
+        framing::header(output, "content-type", JSON);
+        self.endpoint.cors(&pending.head, output, CorsHeaders::Appended);
+        framing::end(output, connection(&pending.head, &next), Some(body.as_slice().len()));
         self.send(pending, body);
         next
     }
 
     /// The request's whole body; `None` when the client ended first.
     async fn body(&mut self, pending: &mut Pending) -> Result<Option<Body>, Refusal> {
+        // Bound: each read adds input until the body ends, refusal, stop or EOF.
         loop {
             if let Some(body) = pending.body(self.read.bytes_mut(), self.endpoint.max_body)? {
                 return Ok(Some(body));
@@ -900,6 +917,7 @@ impl Connection {
             return Next::Close;
         }
         let mut read = false;
+        // Bound: check buffered input, then check again after at most one read.
         loop {
             match pending.body(self.read.bytes_mut(), self.endpoint.max_body) {
                 Ok(Some(body)) => {
@@ -961,11 +979,11 @@ fn authority(head: &framing::Head) -> Option<Authority> {
 async fn in_flight<F: Future>(
     stream: &TcpStream,
     stop: &mut watch::Receiver<bool>,
-    queued: &mut Buffer,
-    output: &mut Output,
     maximum: usize,
     root: &Arc<Budget>,
     call: F,
+    queued: &mut Buffer,
+    output: &mut Output,
 ) -> Option<F::Output> {
     let allowance = input::completion(maximum);
     if queued.bytes().is_empty() {
@@ -977,6 +995,7 @@ async fn in_flight<F: Future>(
     let mut disconnected = std::pin::pin!(input::closed(stream));
     let paused = core::cell::Cell::new(false);
     let mut next = framing::Queued::default();
+    // Bound: flush once and read ahead one request until reply, stop or disconnect.
     loop {
         let end = next.end(queued.bytes(), maximum);
         let complete = end.is_some_and(|end| queued.bytes().len() >= end);

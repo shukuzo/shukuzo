@@ -1,5 +1,6 @@
-use crate::store::tests::Signed;
-use crate::{Store, Unfinalized};
+use std::path::Path;
+use std::sync::Arc;
+
 use sc_client_api::backend::{Backend, BlockImportOperation as _, NewBlockState, TrieCacheContext};
 use shukuzo_core::block::Block;
 use sp_core::H256;
@@ -8,8 +9,11 @@ use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::backend::AsTrieBackend as _;
 use sp_state_machine::{Backend as _, BackendTransaction, InMemoryBackend, IndexOperation};
 use sp_storage::{ChildInfo, StateVersion};
-use std::path::Path;
-use std::sync::Arc;
+use sp_trie::{LayoutV1, TrieDBBuilder};
+use trie_db::TrieDBNodeIterator;
+
+use crate::store::tests::Signed;
+use crate::{Store, Unfinalized};
 
 #[test]
 fn miss_reconstructs() {
@@ -135,9 +139,6 @@ fn branch_node(
     transaction: &BackendTransaction<BlakeTwo256>,
     prefix: &[u8],
 ) -> Option<(H256, Vec<u8>, i32)> {
-    use sp_trie::{LayoutV1, TrieDBBuilder};
-    use trie_db::TrieDBNodeIterator;
-
     let trie =
         TrieDBBuilder::<LayoutV1<BlakeTwo256>>::new(sdk.backend_storage(), sdk.root()).build();
     let mut nodes = TrieDBNodeIterator::new(&trie).unwrap();

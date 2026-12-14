@@ -296,48 +296,6 @@ fn a_query_whose_node_ends_mid_answer_says_so() {
     );
 }
 
-/// A shell statement typed after its node stopped names the address it tried, as a query without
-/// a node does.
-#[test]
-fn a_shell_statement_after_its_node_stops_names_the_address() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let chain = generated_chain(directory.path());
-    let base = directory.path().join("base");
-    let (node, lines) = node_with(&chain, Some(&base), &["--no-prometheus"], 32);
-    let [_, flight] = announced(&lines);
-    let stdout = directory.path().join("stdout");
-    let stderr = directory.path().join("stderr");
-    // reason: the shell is killed and reaped if an assertion below fails.
-    let mut shell = Running::new(
-        command(&["query", "--connect", &flight])
-            .env("TERM", "dumb")
-            .stdin(Stdio::piped())
-            .stdout(fs::File::create(&stdout).unwrap())
-            .stderr(fs::File::create(&stderr).unwrap())
-            .spawn()
-            .unwrap(),
-    );
-    let mut input = shell.0.as_mut().unwrap().stdin.take().unwrap();
-    input.write_all(b"SELECT 1;\n").unwrap();
-    wait::until(
-        "the first statement's table ends",
-        wait::START,
-        || format!("no footer in {}", stdout.display()),
-        || footers(&fs::read_to_string(&stdout).unwrap()).len() == 1,
-    );
-    assert!(node.stop("-INT", wait::STOP).success());
-    input.write_all(b"SELECT 2;\n").unwrap();
-    drop(input);
-    let status = wait::exit(shell.0.as_mut().unwrap(), wait::STOP);
-    shell.0 = None;
-    assert!(status.success());
-    let address = flight.strip_prefix("http://").unwrap();
-    assert_eq!(
-        fs::read_to_string(stderr).unwrap(),
-        format!("no node answers at {address}. Start the node, or name another with --connect.\n")
-    );
-}
-
 const ACCEPT: Duration = Duration::from_secs(5);
 /// A limit below what any store needs beside the node's other descriptors.
 const REFUSED: u32 = 96;

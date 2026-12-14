@@ -9,7 +9,7 @@ use frame_decode::storage::StorageHasher;
 use parity_scale_codec::{Compact, Decode as _, Encode};
 use scale_info::Path;
 use shukuzo_core::decode::DecodeError;
-use shukuzo_core::decode::program::Program;
+use shukuzo_core::decode::program::{Program, Selection};
 use shukuzo_core::error::ErrorKind;
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_core::merkle::{Element, Entry, Key, MerkleValues, Row, StorageBytes};
@@ -399,9 +399,15 @@ fn a_fixed_layout_batch_costs_the_same_allocations_for_any_row_count() {
     assert_eq!(batch(&balance, &fixed(1)), batch(&balance, &fixed(1000)));
 }
 
-fn array_allocations<const N: usize>(count: usize) -> Calls {
+fn array_allocations<const N: usize>(count: usize, declared: bool) -> Calls {
     let schema = schema::<[u32; N]>();
-    let program = Program::try_new(&schema, 0).unwrap();
+    let program = if declared {
+        let (id, field) = &schema.columns()[0];
+        let selection = Selection::new(Arc::clone(field));
+        Program::declared(&schema.tree(*id).unwrap(), &selection, &mut Charge::default()).unwrap()
+    } else {
+        Program::try_new(&schema, 0).unwrap()
+    };
     let values: Vec<[u32; N]> = (0..count)
         .map(|row| core::array::from_fn(|item| (row * N + item) as u32 ^ 0x8123_4567))
         .collect();
@@ -440,9 +446,17 @@ fn array_allocations<const N: usize>(count: usize) -> Calls {
 
 #[test]
 fn fixed_array_width_adds_only_the_scalar_column_bytes() {
+    for declared in [false, true] {
+        array_width(declared);
+    }
+}
+
+fn array_width(declared: bool) {
     for count in [16, 256] {
-        let narrow = array_allocations::<4>(count);
-        for wide in [array_allocations::<16>(count), array_allocations::<64>(count)] {
+        let narrow = array_allocations::<4>(count, declared);
+        for wide in
+            [array_allocations::<16>(count, declared), array_allocations::<64>(count, declared)]
+        {
             assert_eq!(wide.allocations, narrow.allocations, "{count} rows");
             assert_eq!(
                 wide.bytes, narrow.bytes,

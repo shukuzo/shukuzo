@@ -17,14 +17,16 @@ use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use frame_decode::storage::decode_storage_key_with_info;
 use parity_scale_codec::{Compact, Encode};
+use shukuzo_core::decode::program::Program;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, Key};
+use shukuzo_core::schema::alignment::AlignmentError;
 
+use crate::code::declared::Resolved;
+use crate::code::declared::reader::Point;
 use crate::file::raw::Presence;
-use crate::schema::Storage;
-use crate::{StoreError, availability, file, import, pruning, runtime};
+use crate::{StoreError, availability, file, import};
 
 /// Bytes of a SCALE `Compact<u32>` at its widest.
 const COMPACT_LEN: usize = 5;
@@ -35,10 +37,26 @@ const EVENT_SUFFIX_BYTES: usize = 2 + COMPACT_LEN;
 /// Pallet indices a byte names.
 const PALLET_COUNT: usize = 256;
 
-/// Bytes of a runtime metadata's hash.
-const METADATA_HASH_LEN: usize = 32;
+/// One index's resolved declaration, compiled value domain, and posting sources for a runtime run.
+#[derive(Clone)]
+pub(crate) struct IndexRun {
+    pub(crate) index: Resolved,
+    pub(crate) domain: Result<Arc<domain::TypeDomain>, Arc<AlignmentError>>,
+    pub(crate) sources: BTreeMap<Entry, Source>,
+}
 
-pub(crate) type Sources = BTreeMap<Entry, (Arc<Storage>, Vec<usize>)>;
+impl IndexRun {
+    pub(crate) fn domain(&self) -> Result<&Arc<domain::TypeDomain>, StoreError> {
+        self.domain.as_ref().map_err(|error| StoreError::InvalidIndexDomain(Arc::clone(error)))
+    }
+}
+
+/// One source entry posting into an index run.
+#[derive(Clone)]
+pub(crate) enum Source {
+    Keys { storage: Resolved, positions: Vec<(usize, usize)>, keys: Arc<[Program]> },
+    Events { storage: Resolved },
+}
 
 /// The first history point, which every store holding history has.
 pub(crate) fn first_point(metadata: &redb::ReadOnlyTable<u8, u32>) -> Result<u32, StoreError> {
@@ -61,12 +79,12 @@ pub(crate) fn derived_after(kind: &file::Storage, parent: u32, history: u32) -> 
 
 /// Derives an index's snapshot at a block from its declarations alone: a closing from the state it
 /// applied, a fill from the state pruning kept with the block.
-pub(crate) type Full<'full> = dyn Fn(&Entry, &[(RangeInclusive<u32>, Option<Sources>)], u32) -> Result<Runs, StoreError>
+pub(crate) type Full<'full> = dyn Fn(&Entry, &[(RangeInclusive<u32>, Option<IndexRun>)], u32) -> Result<Runs, StoreError>
     + 'full;
 
 fn snapshot_declarations<'schemas>(
     index: &Entry,
-    schemas: &'schemas [(RangeInclusive<u32>, Option<Sources>)],
+    schemas: &'schemas [(RangeInclusive<u32>, Option<IndexRun>)],
     point: u32,
     budget: Option<&Arc<shukuzo_core::memory::Budget>>,
 ) -> Result<(Selection<'schemas>, Charge), StoreError> {
@@ -84,33 +102,22 @@ pub(crate) fn snapshot_from_state<B: sp_state_machine::Backend<sp_runtime::trait
     builder: RunBuilder,
     state: &B,
     index: &Entry,
-    declarations: &[(RangeInclusive<u32>, Option<Sources>)],
+    declarations: &[(RangeInclusive<u32>, Option<IndexRun>)],
     budget: Option<&Arc<shukuzo_core::memory::Budget>>,
     active: Option<&dyn Fn() -> bool>,
 ) -> Result<Runs, StoreError> {
     import::require_active(active)?;
-    let (Selection { runs, required: _ }, mut metadata) =
+    let (Selection { runs, required: _ }, _metadata) =
         snapshot_declarations(index, declarations, builder.point(), budget)?;
-    let declared = runs.first().expect("a selection holds at least one declaration").sources;
-    let domain = snapshot_domain(index, declared, &mut metadata)?;
-    snapshot_keys(builder, declared, &domain, budget, active, |prefix, append| {
+    let declared = runs
+        .first()
+        .expect("a selection holds at least one declaration")
+        .sources
+        .ok_or(StoreError::UnsupportedMetadata)?;
+    let domain = declared.domain()?;
+    snapshot_keys(builder, declared, domain, budget, active, |prefix, append| {
         snapshot_state_keys(state, prefix, append)
     })
-}
-
-fn snapshot_domain(
-    index: &Entry,
-    sources: Option<&Sources>,
-    admit: &mut Charge,
-) -> Result<domain::TypeDomain, StoreError> {
-    let Entry::Index(path) = index else { return Err(StoreError::UnsupportedEntry) };
-    let (source, _) = sources
-        .into_iter()
-        .flatten()
-        .map(|(_, declared)| declared)
-        .find(|(_, positions)| !positions.is_empty())
-        .ok_or(StoreError::UnsupportedMetadata)?;
-    domain::TypeDomain::new(source.types(), path, admit).map_err(extract::alignment_error)
 }
 
 fn snapshot_state_keys<B: sp_state_machine::Backend<sp_runtime::traits::BlakeTwo256>>(
@@ -131,7 +138,7 @@ fn snapshot_state_keys<B: sp_state_machine::Backend<sp_runtime::traits::BlakeTwo
 
 fn snapshot_keys(
     mut snapshot: RunBuilder,
-    sources: Option<&Sources>,
+    declared: &IndexRun,
     domain: &domain::TypeDomain,
     budget: Option<&Arc<shukuzo_core::memory::Budget>>,
     active: Option<&dyn Fn() -> bool>,
@@ -141,24 +148,22 @@ fn snapshot_keys(
     ) -> Result<(), StoreError>,
 ) -> Result<Runs, StoreError> {
     let point = snapshot.point();
-    for (entry, (schema, positions)) in sources.into_iter().flatten() {
-        if positions.is_empty() {
-            continue;
-        }
+    for (entry, source) in &declared.sources {
+        let Source::Keys { storage, positions, keys } = source else { continue };
         import::require_active(active)?;
-        // reason: pruning's candidates contain only FRAME storage prefixes and Extrinsics, which schema omits.
+        // reason: index storage sources are always main storage prefixes.
         let Entry::Main(Key::Prefix(prefix)) = entry else { unreachable!("index storage source") };
         scan(prefix.as_slice(), &mut |key: &[u8]| -> Result<(), StoreError> {
             let suffix = key.get(prefix.len()..).expect("a scanned key starts with its prefix");
             import::require_active(active)?;
             let mut scratch = import::charge(budget, 0)?;
             let projected = extract::storage_members(
-                schema,
+                storage,
+                keys,
                 positions,
                 entry,
                 key,
                 point,
-                domain,
                 &mut scratch,
             )?;
             let mut members = BTreeSet::new();
@@ -192,7 +197,7 @@ pub(crate) struct Wanted<'index> {
     /// The kind of occurrence this physical region certifies.
     occurrence: identity::Occurrence,
     /// The index's declarations over the closing's blocks.
-    declarations: &'index [(RangeInclusive<u32>, Option<Sources>)],
+    declarations: &'index [(RangeInclusive<u32>, Option<IndexRun>)],
     /// The blocks the file covers.
     blocks: RangeInclusive<u32>,
     /// The prefixes a lookup keeps of the rows; a closing keeps them all.
@@ -202,7 +207,7 @@ pub(crate) struct Wanted<'index> {
 impl<'index> Wanted<'index> {
     pub(crate) const fn new(
         index: &'index Entry,
-        declarations: &'index [(RangeInclusive<u32>, Option<Sources>)],
+        declarations: &'index [(RangeInclusive<u32>, Option<IndexRun>)],
         blocks: RangeInclusive<u32>,
         occurrence: identity::Occurrence,
     ) -> Self {
@@ -243,31 +248,87 @@ impl<'index> Wanted<'index> {
 }
 
 pub(crate) fn schemas(
-    runtimes: &runtime::Cache,
-    facts: &Arc<runtime::Facts>,
+    point: &mut Point<'_>,
     selected: Option<&BTreeSet<Entry>>,
     charge: &mut Charge,
-) -> Result<BTreeMap<Entry, Sources>, StoreError> {
-    let mut indices = BTreeMap::new();
-    let identity = facts.metadata().identity();
-    let candidates = pruning::candidates(facts, selected, charge)?;
-    for (index, sources) in candidates {
-        let mut schemas = Sources::new();
-        for (entry, positions) in sources {
-            if matches!(entry, Entry::Extrinsics) {
-                continue;
-            }
-            let Some(schema) =
-                runtimes.storage(&identity, &entry, || Ok(Some(Arc::clone(facts))))?
-            else {
-                return Err(StoreError::UnsupportedMetadata);
-            };
-            charge.grow(availability::tree_bytes::<(Entry, (Arc<Storage>, Vec<usize>))>(1)?)?;
-            let _ = schemas.insert(entry, (schema, positions));
+) -> Result<BTreeMap<Entry, IndexRun>, StoreError> {
+    let event = point.event_storage(charge)?;
+    let mut scratch = charge.split(0);
+    let wanted = match selected {
+        Some(entries) => {
+            availability::entries(entries.iter().filter(|entry| matches!(entry, Entry::Index(_))), &mut scratch)?
         }
-
-        charge.grow(availability::tree_bytes::<(Entry, Sources)>(1)?)?;
-        let _ = indices.insert(index, schemas);
+        None => point.indices(&mut scratch)?,
+    };
+    let mut key_programs: BTreeMap<[u8; crate::code::HASH_BYTES], Arc<[Program]>> = BTreeMap::new();
+    let mut indices = BTreeMap::new();
+    for entry in wanted {
+        let Entry::Index(path) = &entry else { continue };
+        let Some(index) = point.index(path, charge)? else { continue };
+        let domain = match domain::TypeDomain::new(&index, charge) {
+            Ok(domain) => Ok(domain),
+            Err(StoreError::InvalidIndexDomain(error)) => Err(error),
+            Err(error) => return Err(error),
+        };
+        let mut sources = BTreeMap::new();
+        for (name, raw_positions) in &index.domain().sources {
+            let storage = point.storage(name, charge)?;
+            let keys = match key_programs.get(&name.prefix) {
+                Some(compiled) => Arc::clone(compiled),
+                None => {
+                    let entry_decl = storage.storage();
+                    let mut programs = Vec::new();
+                    charge.reserve(&mut programs, entry_decl.root.keys.len())?;
+                    for key_tree in &entry_decl.root.keys {
+                        let site = storage.bind(key_tree, &entry_decl.definitions)?;
+                        programs.push(
+                            Program::skip_declared(site, charge)
+                                .map_err(extract::alignment_error)?,
+                        );
+                    }
+                    let compiled: Arc<[Program]> = Arc::from(programs);
+                    scratch.grow(availability::tree_bytes::<(
+                        [u8; crate::code::HASH_BYTES],
+                        Arc<[Program]>,
+                    )>(1)?)?;
+                    let _ = key_programs.insert(name.prefix, Arc::clone(&compiled));
+                    compiled
+                }
+            };
+            let entry_decl = storage.storage();
+            let mut positions = Vec::new();
+            charge.reserve(&mut positions, raw_positions.len())?;
+            for &raw in raw_positions {
+                let part = usize::try_from(raw).map_err(|_| StoreError::CountOverflow)?;
+                let key_tree = entry_decl.root.keys.get(part).ok_or(StoreError::RecordMismatch)?;
+                let site = storage.bind(key_tree, &entry_decl.definitions)?;
+                let slot = domain::position(index.domain(), site, &mut scratch)
+                    .map_err(extract::alignment_error)?
+                    .ok_or(StoreError::RecordMismatch)?;
+                positions.push((part, slot));
+            }
+            let source_entry = Entry::Main(Key::Prefix(name.prefix));
+            charge.grow(
+                availability::tree_bytes::<(Entry, Source)>(1)?
+                    + availability::entry_bytes(&source_entry)?,
+            )?;
+            let _ = sources.insert(source_entry, Source::Keys { storage, positions, keys });
+        }
+        if let Some((event_name, event_storage)) = &event {
+            let event_entry = Entry::Main(Key::Prefix(event_name.prefix));
+            if !sources.contains_key(&event_entry) {
+                charge.grow(
+                    availability::tree_bytes::<(Entry, Source)>(1)?
+                        + availability::entry_bytes(&event_entry)?,
+                )?;
+                let _ = sources.insert(event_entry, Source::Events { storage: event_storage.clone() });
+            }
+        }
+        charge.grow(
+            availability::tree_bytes::<(Entry, IndexRun)>(1)?
+                + availability::entry_bytes(&entry)?,
+        )?;
+        let _ = indices.insert(entry, IndexRun { index, domain, sources });
     }
     Ok(indices)
 }
@@ -281,7 +342,7 @@ struct Selection<'schemas> {
 fn declarations<'schemas>(
     kind: &file::Storage,
     range: &RangeInclusive<u32>,
-    schemas: &'schemas [(RangeInclusive<u32>, Option<Sources>)],
+    schemas: &'schemas [(RangeInclusive<u32>, Option<IndexRun>)],
     admit: &mut Charge,
 ) -> Result<Selection<'schemas>, StoreError> {
     if !matches!(
@@ -326,8 +387,8 @@ fn declarations<'schemas>(
         }
         for (declared, _) in declaration
             .iter()
-            .flat_map(|sources| sources.iter())
-            .filter(|(_, (_, positions))| !positions.is_empty())
+            .flat_map(|run| run.sources.iter())
+            .filter(|(_, source)| matches!(source, Source::Keys { .. }))
         {
             if !required.contains(declared) {
                 admit.grow(declared.encoded_size() + availability::tree_bytes::<Entry>(2)?)?;
@@ -345,7 +406,7 @@ fn declarations<'schemas>(
 /// A block range and the sources declared over it.
 pub(crate) struct Declaration<'sources> {
     blocks: RangeInclusive<u32>,
-    sources: Option<&'sources Sources>,
+    sources: Option<&'sources IndexRun>,
 }
 
 /// Joins `next` into `previous` when both declare one membership, ending where `next` ends.
@@ -372,7 +433,7 @@ struct KeyFold<'fold, 'sources> {
     /// Admits the bytes the rows and the workspace grow by.
     admit: &'fold mut Charge,
     /// The representative domains of the declaration runs and their boundary comparisons.
-    domains: Option<&'fold membership::Domains>,
+    domains: &'fold membership::Domains,
 }
 
 /// One key's membership fold in one plan: its presence after the folded blocks, the latest
@@ -469,9 +530,9 @@ impl Folded {
         let Entry::Main(prefix) = entry else {
             unreachable!("a membership source is main storage")
         };
-        let Some(suffix) = key.strip_prefix(prefix.bytes()) else {
+        if key.strip_prefix(prefix.bytes()).is_none() {
             return Err(StoreError::UnexpectedKey);
-        };
+        }
         let before = self.present;
         if let Some(present) = write {
             self.present = present;
@@ -479,97 +540,39 @@ impl Folded {
         let previous = self.selected;
         self.select(schemas, block);
         let unchanged = before == self.present && previous == self.selected;
-        if let Some(domains) = domains {
-            // A key present before and after under one declaration keeps its members.
-            if unchanged && before {
-                return Ok(());
-            }
-            let before_declared = declared_at(schemas, previous, entry);
-            let after_declared = declared_at(schemas, self.selected, entry);
-            let before = if before { Presence::Present } else { Presence::Absent };
-            let after = if self.present { Presence::Present } else { Presence::Absent };
-            let boundary =
-                if previous != self.selected { domains.boundary(self.selected) } else { None };
-            let transition = membership::Transition {
-                entry,
-                key,
-                block,
-                before: domains.state(previous, before_declared, before),
-                after: domains.state(self.selected, after_declared, after),
-                boundary,
-                written: write.is_some(),
-            };
-            return transition.rows(admit, output);
-        }
-        if unchanged {
+        // A key present before and after under one declaration keeps its members.
+        if unchanged && before {
             return Ok(());
         }
-        let mut scratch = admit.split(0);
-        let before = if before {
-            declared_members(schemas, previous, entry, key, &mut scratch)?
-        } else {
-            BTreeSet::new()
+        let before_declared = declared_at(schemas, previous, entry);
+        let after_declared = declared_at(schemas, self.selected, entry);
+        let before = if before { Presence::Present } else { Presence::Absent };
+        let after = if self.present { Presence::Present } else { Presence::Absent };
+        let boundary =
+            if previous != self.selected { domains.boundary(self.selected) } else { None };
+        let transition = membership::Transition {
+            entry,
+            key,
+            block,
+            before: domains.state(previous, before_declared, before),
+            after: domains.state(self.selected, after_declared, after),
+            boundary,
+            written: write.is_some(),
         };
-        let next = if self.present {
-            declared_members(schemas, self.selected, entry, key, &mut scratch)?
-        } else {
-            BTreeSet::new()
-        };
-        for (keys, presence) in [
-            (before.difference(&next), Presence::Absent),
-            (next.difference(&before), Presence::Present),
-        ] {
-            for (_, member) in keys {
-                let term = (*member, entry, suffix);
-                let bytes = term.encoded_size();
-                if output.len() == output.capacity() {
-                    grow_rows(output, &mut scratch, admit)?;
-                }
-                admit.grow(bytes + file::raw::PRESENCE_BYTES)?;
-                output.push(indexed(&term, block, presence));
-            }
-        }
-        Ok(())
+        transition.rows(admit, output)
     }
 }
 
-/// The source declaration of `entry` in run `at`, if the run declares one.
-/// The members `key` has under the declaration of run `at`, none where that run does not declare
-/// `entry`.
-fn declared_members<'key>(
-    schemas: &[Declaration<'_>],
-    at: usize,
-    entry: &Entry,
-    key: &'key [u8],
-    admit: &mut Charge,
-) -> Result<Members<'key>, StoreError> {
-    match declared_at(schemas, at, entry) {
-        Some((schema, positions)) => members_in(schema, positions, key, admit),
-        None => Ok(BTreeSet::new()),
-    }
-}
-
+/// The key source declaration of `entry` in run `at`, if the run declares one.
 fn declared_at<'sources>(
     schemas: &[Declaration<'sources>],
     at: usize,
     entry: &Entry,
-) -> Option<&'sources (Arc<Storage>, Vec<usize>)> {
+) -> Option<&'sources Source> {
     let run = schemas.get(at).expect("a folded declaration index is in range");
-    run.sources.and_then(|sources| sources.get(entry))
-}
-
-/// Doubles the capacity of a full row vector after admitting the bytes it needs.
-fn grow_rows(
-    output: &mut Vec<file::Row>,
-    scratch: &mut Charge,
-    admit: &mut Charge,
-) -> Result<(), StoreError> {
-    let previous = output.capacity();
-    let capacity = previous.max(2).checked_mul(2).ok_or(StoreError::SizeOverflow)?;
-    // The old allocation overlaps the new one only during this scratch fold.
-    scratch.grow(previous * size_of::<file::Row>())?;
-    admit.reserve(output, capacity - output.len())?;
-    Ok(())
+    run.sources
+        .and_then(|run| run.sources.get(entry))
+        .filter(|source| matches!(source, Source::Keys { .. }))
 }
 
 /// The index row of `term` at `block`, encoded once into the buffer that becomes the row.
@@ -580,7 +583,7 @@ pub(crate) fn indexed(term: &impl Encode, block: u32, presence: Presence) -> fil
 }
 
 pub(crate) fn ranges(
-    schemas: &[(RangeInclusive<u32>, Option<Sources>)],
+    schemas: &[(RangeInclusive<u32>, Option<IndexRun>)],
 ) -> Vec<RangeInclusive<u32>> {
     let mut ranges: Vec<RangeInclusive<u32>> = Vec::new();
     for (range, schema) in schemas {
@@ -609,19 +612,19 @@ pub(crate) struct Signed<'body> {
     pub position: u32,
 }
 
-/// The event entry of each declaration over `blocks`: a source declared without key positions,
-/// with its storage.
+/// The event entry of each declaration over `blocks`, with its storage and index run.
 type Events<'declarations> = Vec<Event<'declarations>>;
 
 /// One declaration's event entry and its storage over its blocks.
 struct Event<'declarations> {
     blocks: RangeInclusive<u32>,
     entry: &'declarations Entry,
-    storage: &'declarations Storage,
+    storage: &'declarations Resolved,
+    run: &'declarations IndexRun,
 }
 
 fn events<'declarations>(
-    declarations: &'declarations [(RangeInclusive<u32>, Option<Sources>)],
+    declarations: &'declarations [(RangeInclusive<u32>, Option<IndexRun>)],
     blocks: &RangeInclusive<u32>,
     admit: &mut Charge,
 ) -> Result<Events<'declarations>, StoreError> {
@@ -630,15 +633,16 @@ fn events<'declarations>(
     let to = declarations.partition_point(|(range, _)| range.start() <= blocks.end());
     let selected =
         declarations.get(from..to).ok_or(StoreError::MissingMetadata { block: *blocks.start() })?;
-    for (range, sources) in selected {
+    for (range, run) in selected {
         let range = (*range.start()).max(*blocks.start())..=(*range.end()).min(*blocks.end());
-        let Some((entry, (storage, _))) =
-            sources.iter().flatten().find(|(_, (_, positions))| positions.is_empty())
+        let Some(run) = run.as_ref() else { continue };
+        let Some((entry, Source::Events { storage })) =
+            run.sources.iter().find(|(_, source)| matches!(source, Source::Events { .. }))
         else {
             continue;
         };
         admit.grow(3 * size_of::<Event<'_>>())?;
-        events.push(Event { blocks: range, entry, storage: storage.as_ref() });
+        events.push(Event { blocks: range, entry, storage, run });
     }
     Ok(events)
 }
@@ -661,21 +665,40 @@ fn event_suffix(
     Some((suffix, used))
 }
 
-/// Whether two declarations derive one membership from the same keys. The event entry, declared
-/// without key positions, contributes no membership, so a change of its type alone keeps it.
-fn same(left: Option<&Sources>, right: Option<&Sources>) -> bool {
+/// Whether two declarations derive one membership from the same keys. The event entry contributes
+/// no membership, so a change of its type alone keeps it.
+fn same(left: Option<&IndexRun>, right: Option<&IndexRun>) -> bool {
     match (left, right) {
         (Some(left), Some(right)) => {
-            let mut left = left.iter().filter(|(_, (_, positions))| !positions.is_empty());
-            let mut right = right.iter().filter(|(_, (_, positions))| !positions.is_empty());
+            if left.index != right.index {
+                return false;
+            }
+            let mut left =
+                left.sources.iter().filter(|(_, source)| matches!(source, Source::Keys { .. }));
+            let mut right =
+                right.sources.iter().filter(|(_, source)| matches!(source, Source::Keys { .. }));
             loop {
                 match (left.next(), right.next()) {
                     (
-                        Some((left, (left_schema, left_positions))),
-                        Some((right, (right_schema, right_positions))),
-                    ) if left == right
+                        Some((
+                            left_entry,
+                            Source::Keys {
+                                storage: left_storage,
+                                positions: left_positions,
+                                keys: _,
+                            },
+                        )),
+                        Some((
+                            right_entry,
+                            Source::Keys {
+                                storage: right_storage,
+                                positions: right_positions,
+                                keys: _,
+                            },
+                        )),
+                    ) if left_entry == right_entry
                         && left_positions == right_positions
-                        && left_schema.compatible(right_schema) => {}
+                        && same_keys(left_storage, right_storage) => {}
                     (None, None) => return true,
                     _ => return false,
                 }
@@ -686,41 +709,13 @@ fn same(left: Option<&Sources>, right: Option<&Sources>) -> bool {
     }
 }
 
-type Members<'key> = BTreeSet<([u8; COMPACT_LEN], &'key [u8])>;
-
-/// Distinct member bytes in the canonical term key order, borrowed from the complete storage key.
-fn members_in<'key>(
-    schema: &Storage,
-    positions: &[usize],
-    key: &'key [u8],
-    admit: &mut Charge,
-) -> Result<Members<'key>, StoreError> {
-    admit.grow(
-        3 * schema.info().keys.len().max(4)
-            * size_of::<frame_decode::storage::StorageKeyPart<u32>>(),
-    )?;
-    let mut cursor = key;
-    let mut members = BTreeSet::new();
-    // A key its metadata does not decode, such as one a hasher migration left behind, holds no
-    // member: the chain wrote it, so it is kept, and no index row names it.
-    let parts =
-        match decode_storage_key_with_info(&mut cursor, schema.info(), schema.types().registry()) {
-            Ok(parts) if cursor.is_empty() => parts,
-            Ok(_) | Err(_) => return Ok(members),
-        };
-    for &position in positions {
-        // reason: pruning selects reversible FRAME key parts after the fixed 32-byte entry prefix.
-        let part = parts.parts().nth(position).expect("a selected position names a key part");
-        let range = part.value().expect("a selected key part is reversible").range();
-        let member = key.get(range).expect("a key part's range lies inside its key");
-        let Ok(length) = u32::try_from(member.len()) else { return Err(StoreError::KeyTooLong) };
-        let mut prefix = [0; COMPACT_LEN];
-        Compact(length).encode_to(&mut &mut prefix[..]);
-        // reason: SCALE Compact<u32> length words are prefix-free, so zero padding preserves encoded key order.
-        admit.grow(availability::tree_bytes::<([u8; COMPACT_LEN], &[u8])>(2)?)?;
-        let _ = members.insert((prefix, member));
-    }
-    Ok(members)
+fn same_keys(left: &Resolved, right: &Resolved) -> bool {
+    let left_decl = left.storage();
+    let right_decl = right.storage();
+    left_decl.root.hashers == right_decl.root.hashers
+        && left_decl.root.keys == right_decl.root.keys
+        && left_decl.definitions == right_decl.definitions
+        && left.outer == right.outer
 }
 
 #[cfg(test)]

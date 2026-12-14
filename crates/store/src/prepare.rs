@@ -74,16 +74,18 @@ impl Results {
 ///
 /// Under a preparation the transaction returned is empty: the SDK hands it only to
 /// `update_db_storage`, and the import takes the nodes from the held update instead.
-pub(crate) fn root_result(
-    computed: Option<&Results>,
-    key: &Key,
-    main: sp_state_machine::StorageCollection,
-    children: sp_state_machine::ChildStorageCollection,
-    compute: impl FnOnce(
+pub(crate) fn root_result<
+    F: FnOnce(
         Option<TrieUpdate>,
         sp_state_machine::StorageCollection,
         sp_state_machine::ChildStorageCollection,
     ) -> Result<TrieUpdate, StoreError>,
+>(
+    computed: Option<&Results>,
+    key: &Key,
+    main: sp_state_machine::StorageCollection,
+    children: sp_state_machine::ChildStorageCollection,
+    compute: F,
 ) -> (H256, BackendTransaction<BlakeTwo256>) {
     if let Some(returned) = computed.and_then(|owner| owner.cached(key, &main, &children)) {
         return returned;
@@ -279,7 +281,7 @@ impl AuxStore for Backend {
     ) -> sp_blockchain::Result<()> {
         Err(unsupported())
     }
-    // claim(accessor-prefix): the SDK's `AuxStore` trait names this method.
+    // plainstyle-allow(accessor-prefix): the SDK's `AuxStore` trait names this method.
     fn get_aux(&self, key: &[u8]) -> sp_blockchain::Result<Option<Vec<u8>>> {
         AuxStore::get_aux(self.store.as_ref(), key)
     }
@@ -345,7 +347,7 @@ impl backend::Backend<Block> for Backend {
     fn remove_leaf_block(&self, _: H256) -> sp_blockchain::Result<()> {
         Err(unsupported())
     }
-    // claim(accessor-prefix): the SDK's `Backend` trait names this method.
+    // plainstyle-allow(accessor-prefix): the SDK's `Backend` trait names this method.
     fn get_import_lock(&self) -> &parking_lot::RwLock<()> {
         self.store.import_lock()
     }
@@ -368,81 +370,117 @@ mod tests {
     use sp_state_machine::Backend as _;
     use sp_storage::{ChildInfo, StateVersion};
 
-    use crate::nodes::update::{Key, TrieUpdate};
-    use crate::prepare::Results;
+    type StorageRow<'row> = (&'row [u8], Option<Vec<u8>>);
+    type ChildGroup<'row> = (&'row ChildInfo, Vec<StorageRow<'row>>);
 
-    /// An update over no key whose rows are `main` and `children`, as `extend` holds them.
-    fn update_of(
-        main: sp_state_machine::StorageCollection,
-        children: sp_state_machine::ChildStorageCollection,
-    ) -> TrieUpdate {
-        TrieUpdate {
-            root: H256::repeat_byte(2),
-            transaction: Default::default(),
-            main,
-            children,
-            old: (Vec::new(), Vec::new()),
-            taken: (Vec::new(), Vec::new()),
-            lost: Vec::new(),
-            head: None,
-            rewritten: false,
-        }
+    fn root_of<B: sp_state_machine::Backend<sp_runtime::traits::BlakeTwo256>>(
+        state: &B,
+        main: &[StorageRow<'_>],
+        groups: &[ChildGroup<'_>],
+        version: StateVersion,
+    ) -> H256 {
+        state
+            .full_storage_root(
+                main.iter().map(|(key, value)| (*key, value.as_deref())),
+                groups.iter().map(|(child, rows)| {
+                    (*child, rows.iter().map(|(key, value)| (*key, value.as_deref())))
+                }),
+                version,
+            )
+            .0
     }
 
-    /// A repeated request of the same normalized rows, child root rows joined into the main
-    /// rows as `extend` holds them, takes the held root; a request writing another value does not.
+    /// Repeated preparation root requests share one update only when parent, state version and
+    /// normalized main and child rows match, and release their held result when the scope ends.
     #[test]
-    fn a_repeated_request_takes_the_held_root() {
-        let bytes = 32_769;
-        let main = vec![
-            (b"z".to_vec(), Some(vec![2; bytes])),
-            (b"a".to_vec(), Some(Vec::new())),
-            (b"z".to_vec(), None),
-        ];
-        let children = vec![
-            (b"z".to_vec(), vec![(b"b".to_vec(), Some(vec![3; bytes]))]),
-            (b"a".to_vec(), Vec::new()),
-            (b"z".to_vec(), vec![(b"b".to_vec(), None), (b"a".to_vec(), Some(Vec::new()))]),
-            (b"z".to_vec(), vec![(b"b".to_vec(), Some(vec![4; bytes]))]),
-        ];
-        let (requested, groups) = crate::nodes::update::normalized(main, children);
-        let mut ordered = requested.clone();
-        for (child, _) in &groups {
-            let joined = ChildInfo::new_default(child).prefixed_storage_key();
-            ordered.push((joined.into_inner(), Some(vec![9; 32])));
-        }
-        crate::unfinalized::normalize(&mut ordered, core::mem::swap);
-        let key = Key::new(&H256::repeat_byte(1), StateVersion::V1);
+    fn prepared_root_requests_separate_parent_version_and_child_updates() {
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = crate::store::backend::tests::Signed::new().open(directory.path(), None);
-        let results = Results::new(store.core());
-        let _ = results.record(&key, update_of(ordered, groups.clone()));
-        let cached = results.cached(&key, &requested, &groups).map(|(root, _)| root);
-        assert_eq!(cached, Some(H256::repeat_byte(2)));
-        let mut other = groups;
-        let (_, rows) = other.iter_mut().find(|(child, _)| child.as_slice() == b"z").unwrap();
-        rows[0].1 = Some(vec![5; bytes]);
-        assert!(results.cached(&key, &requested, &other).is_none());
-    }
-
-    /// A held result is taken to be continued only by a request of its parent and version.
-    #[test]
-    fn previous_takes_the_held_result_of_the_same_parent_and_version() {
-        let parent = H256::repeat_byte(1);
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = crate::store::backend::tests::Signed::new().open(directory.path(), None);
-        let results = Results::new(store.core());
-        let rows = |value: u8| vec![(vec![value], Some(vec![value]))];
-        let _ =
-            results.record(&Key::new(&parent, StateVersion::V1), update_of(rows(1), Vec::new()));
-        assert!(results.previous(&Key::new(&parent, StateVersion::V0)).is_none());
-        assert!(results.previous(&Key::new(&H256::repeat_byte(3), StateVersion::V1)).is_none());
-        let previous = results.previous(&Key::new(&parent, StateVersion::V1));
-        assert_eq!(previous.map(|update| update.root), Some(H256::repeat_byte(2)));
-        assert!(
-            results.cached(&Key::new(&parent, StateVersion::V1), &rows(1), &Vec::new()).is_none()
+        let chain = crate::store::backend::tests::Signed::new();
+        let store = chain.open(directory.path(), None);
+        let sdk_genesis =
+            sp_state_machine::InMemoryBackend::<sp_runtime::traits::BlakeTwo256>::from((
+                chain.storage(),
+                StateVersion::V1,
+            ));
+        let genesis = chain.headers[0].clone();
+        let mut sdk_child = sdk_genesis.clone();
+        let parent_write = vec![(b"parent".to_vec(), Some(vec![9; 64]))];
+        let (child_root, child_tx) = sdk_child.full_storage_root(
+            parent_write.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
+            core::iter::empty::<(&ChildInfo, core::iter::Empty<(&[u8], Option<&[u8]>)>)>(),
+            StateVersion::V1,
         );
+        sdk_child.insert(core::iter::once((None, parent_write.clone())), StateVersion::V1);
+        let child_header = history::child(&genesis, child_root);
+        let mut operation = store.begin_operation().unwrap();
+        store.begin_state_operation(&mut operation, genesis.hash()).unwrap();
+        operation.update_db_storage(child_tx).unwrap();
+        operation.update_storage(parent_write, Vec::new()).unwrap();
+        operation
+            .set_block_data(child_header.clone(), Some(Vec::new()), None, None, NewBlockState::Best)
+            .unwrap();
+        store.commit_operation(operation).unwrap();
+
+        let bytes = 32_769;
+        let main = [
+            (b"z".as_slice(), Some(vec![2; bytes])),
+            (b"a".as_slice(), Some(Vec::new())),
+            (b"z".as_slice(), None),
+        ];
+        let child_z = ChildInfo::new_default(b"z");
+        let child_a = ChildInfo::new_default(b"a");
+        let children = [
+            (&child_a, Vec::new()),
+            (
+                &child_z,
+                vec![
+                    (b"b".as_slice(), Some(vec![3; bytes])),
+                    (b"b".as_slice(), None),
+                    (b"a".as_slice(), Some(Vec::new())),
+                    (b"b".as_slice(), Some(vec![4; bytes])),
+                ],
+            ),
+        ];
+        let other_children = [
+            (&child_a, Vec::new()),
+            (
+                &child_z,
+                vec![(b"a".as_slice(), Some(Vec::new())), (b"b".as_slice(), Some(vec![5; bytes]))],
+            ),
+        ];
+        let expected_v1 = root_of(&sdk_genesis, &main, &children, StateVersion::V1);
+        let expected_other_child = root_of(&sdk_genesis, &main, &other_children, StateVersion::V1);
+        let expected_v0 = root_of(&sdk_genesis, &main, &children, StateVersion::V0);
+        let expected_child_parent = root_of(&sdk_child, &main, &children, StateVersion::V1);
+        assert_ne!(expected_v1, expected_other_child);
+        assert_ne!(expected_v1, expected_v0);
+        assert_ne!(expected_v1, expected_child_parent);
+
+        let backend = crate::prepare::Backend::new(Arc::clone(&store));
+        let _lock = backend.lock();
+        let scope = backend.scope();
+        let state = backend.state_at(genesis.hash(), TrieCacheContext::Untrusted).unwrap();
+        let before = crate::sync::testing::counts(&store).root_updates;
+        assert_eq!(root_of(&state, &main, &children, StateVersion::V1), expected_v1);
+        assert_eq!(crate::sync::testing::counts(&store).root_updates, before + 1);
+        assert_eq!(crate::sync::testing::counts(&store).root_results_held, 1);
+        assert_eq!(root_of(&state, &main, &children, StateVersion::V1), expected_v1);
+        assert_eq!(crate::sync::testing::counts(&store).root_updates, before + 1);
+        assert_eq!(root_of(&state, &main, &other_children, StateVersion::V1), expected_other_child);
+        assert_eq!(crate::sync::testing::counts(&store).root_updates, before + 2);
+        assert_eq!(root_of(&state, &main, &children, StateVersion::V0), expected_v0);
+        assert_eq!(crate::sync::testing::counts(&store).root_updates, before + 3);
+        let child_state =
+            backend.state_at(child_header.hash(), TrieCacheContext::Untrusted).unwrap();
+        assert_eq!(
+            root_of(&child_state, &main, &children, StateVersion::V1),
+            expected_child_parent
+        );
+        assert_eq!(crate::sync::testing::counts(&store).root_updates, before + 4);
+        let prepared = scope.finish().unwrap();
+        drop((prepared, state, child_state));
         assert_eq!(crate::sync::testing::counts(&store).root_results_held, 0);
+        assert_eq!(crate::sync::testing::counts(&store).active_preparations, 0);
     }
     #[test]
     fn preparation_backend_refuses_store_mutations() {

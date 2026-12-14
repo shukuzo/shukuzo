@@ -9,7 +9,7 @@ use sp_blockchain::{Backend as _, HeaderBackend as _};
 use sp_state_machine::Backend as _;
 
 use crate::Store;
-use crate::store::backend::tests::{Signed, finalize, import};
+use crate::store::backend::tests::Signed;
 
 fn key() -> Vec<u8> {
     [[0x42; 32].as_slice(), &[0]].concat()
@@ -27,7 +27,14 @@ fn held(blocks: u32) -> (tempfile::TempDir, Signed, Arc<Store>, Vec<Header>) {
         .map(|number| {
             let (header, changes) =
                 chain.child(&store, &parent, (&key(), number.to_le_bytes().repeat(16)), &[]);
-            import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
+            crate::store::backend::tests::import(
+                &store,
+                &header,
+                changes,
+                Vec::new(),
+                NewBlockState::Best,
+            )
+            .unwrap();
             parent = header.clone();
             header
         })
@@ -86,7 +93,7 @@ fn recovery_heap_stays_within_its_limit() {
         for (blocks, limit) in [16, 64, 256].into_iter().zip(limits) {
             let (directory, chain, store, headers) = held(blocks);
             if finalized {
-                finalize(
+                crate::store::backend::tests::finalize(
                     &store,
                     &headers.iter().collect::<Vec<_>>(),
                     chain.justify(headers.last().unwrap()),
@@ -151,7 +158,14 @@ fn recovery_preserves_import_order_across_height_order() {
     siblings.sort_unstable_by_key(|(header, _)| core::cmp::Reverse(header.hash()));
     let mut headers = Vec::new();
     for (index, (header, changes)) in siblings.into_iter().enumerate() {
-        import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
+        crate::store::backend::tests::import(
+            &store,
+            &header,
+            changes,
+            Vec::new(),
+            NewBlockState::Best,
+        )
+        .unwrap();
         let mut parent = header.clone();
         headers.push(header);
         if index < 2 {
@@ -162,7 +176,14 @@ fn recovery_preserves_import_order_across_height_order() {
                     (&key(), vec![10 + index as u8 * 2 + height; 64]),
                     &[],
                 );
-                import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
+                crate::store::backend::tests::import(
+                    &store,
+                    &header,
+                    changes,
+                    Vec::new(),
+                    NewBlockState::Best,
+                )
+                .unwrap();
                 parent = header.clone();
                 headers.push(header);
             }
@@ -208,7 +229,8 @@ fn recovery_preserves_import_order_across_height_order() {
         );
     }
     let (next, changes) = chain.child(&store, parent, (&key(), vec![99; 64]), &[]);
-    import(&store, &next, changes, Vec::new(), NewBlockState::Best).unwrap();
+    crate::store::backend::tests::import(&store, &next, changes, Vec::new(), NewBlockState::Best)
+        .unwrap();
     assert_eq!(
         store.tree.read().get(&next.hash()).unwrap().order,
         orders.iter().max().unwrap() + 1

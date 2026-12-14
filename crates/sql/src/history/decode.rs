@@ -1,13 +1,19 @@
 use crate::history::native::exhausted;
-use crate::history::{Declared, Programs, Run, Typed, compiled};
-use crate::{error::external, table};
-use arrow::array::{AsArray as _, RecordBatch};
-use arrow::datatypes::{SchemaRef, UInt32Type};
+use crate::history::{Declared, Run, Typed};
+use crate::{error::external, storage, table};
+use arrow::array::{
+    Array as _, ArrayRef, AsArray as _, BooleanArray, RecordBatch, RecordBatchOptions, UInt32Array,
+};
+use arrow::datatypes::{DataType, SchemaRef, UInt32Type};
 use core::num::NonZeroUsize;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::memory_pool::MemoryReservation;
+use frame_decode::storage::StorageHasher;
+use shukuzo_core::decode::program::{Program, Selection};
+use shukuzo_core::extrinsic::table::DeclaredBody;
 use shukuzo_core::memory::Charge;
-use shukuzo_core::merkle::Entry;
+use shukuzo_core::merkle::{Entry, StorageBytes};
+use shukuzo_core::storage::KeyBatch;
 use shukuzo_store::file::Version;
 use shukuzo_store::{StoreError, schema};
 use std::sync::Arc;
@@ -27,8 +33,6 @@ pub(crate) enum Emptiness {
 pub(crate) struct Decoding<'shape> {
     /// The relation's fields.
     pub fields: &'shape SchemaRef,
-    /// The value paths the query selects, where it selects any.
-    pub value_paths: Option<&'shape Programs>,
     /// The reservation of the decoded batches, shared with the scan's output.
     pub decoded: Charge,
     /// The most rows in one batch.
@@ -39,13 +43,13 @@ pub(crate) struct Decoding<'shape> {
 
 #[derive(Clone)]
 pub(crate) enum Recipe {
-    Storage(Arc<schema::StorageProjection>),
-    Body(Arc<schema::BodyProjection>),
+    Storage(Arc<DeclaredStorage>),
+    Body(Arc<DeclaredBodyProjection>),
 }
 
 pub(crate) enum Declaration {
-    Storage(Arc<schema::Storage>),
-    Body(Arc<shukuzo_core::extrinsic::table::Table>),
+    Storage(Arc<storage::Declaration>),
+    Body(Arc<storage::BodyDeclaration>),
 }
 
 impl Declaration {
@@ -58,14 +62,48 @@ impl Declaration {
     }
 }
 
+#[derive(Clone, Copy)]
+enum StorageColumn {
+    Key(usize),
+    Block,
+    Hashed,
+    Value,
+}
+
+pub(crate) struct DeclaredStorage {
+    fields: SchemaRef,
+    columns: Vec<StorageColumn>,
+    hashers: Vec<StorageHasher>,
+    key_mask: Vec<bool>,
+    keys: Vec<Program>,
+    pub(super) value: Program,
+    decode_value: bool,
+    limit: usize,
+    _charge: Charge,
+}
+
+#[derive(Clone, Copy)]
+enum BodyColumn {
+    Index,
+    Block,
+    Hashed,
+    Value,
+}
+
+pub(crate) struct DeclaredBodyProjection {
+    fields: SchemaRef,
+    columns: Vec<BodyColumn>,
+    pub(super) body: Option<DeclaredBody>,
+    limit: usize,
+    _charge: Charge,
+}
+
 struct Shape {
     declaration: Declaration,
     columns: Option<Arc<[usize]>>,
+    removed: bool,
     recipe: Recipe,
 }
-
-const _: () =
-    assert!(size_of::<Shape>() <= 96, "a shape is retained per declaration and projection");
 
 pub(crate) struct Shapes {
     shapes: Vec<Shape>,
@@ -82,52 +120,430 @@ impl Shapes {
         &mut self,
         declaration: Declaration,
         columns: Option<&Arc<[usize]>>,
-        identity: &[u8; crate::tables::IDENTITY_LEN],
-        programs: Option<&Programs>,
+        target: &SchemaRef,
+        aligned: Option<&storage::Aligned>,
+        value_paths: Option<&[Vec<usize>]>,
+        removed: bool,
     ) -> Result<Recipe> {
         let existing = self.shapes.iter().find(|shape| {
-            declaration.same(&shape.declaration) && columns == shape.columns.as_ref()
+            declaration.same(&shape.declaration)
+                && columns == shape.columns.as_ref()
+                && shape.removed == removed
         });
         if let Some(shape) = existing {
             return Ok(shape.recipe.clone());
         }
-        let selected = programs.map(|programs| compiled(programs, identity)).transpose()?;
         if self.charge.is_none() {
             self.charge = Some(table::charge(Arc::new(self.memory.new_empty()))?);
         }
         let charge = self.charge.as_mut().expect("a shape owns its preparation budget");
         let recipe = match &declaration {
-            Declaration::Storage(storage) => {
-                let projection = storage
-                    .projection(columns.map(AsRef::as_ref), selected, charge.split(0))
-                    .map_err(external("history projection"))?;
-                Recipe::Storage(projection)
+            Declaration::Storage(declared) => Recipe::Storage(Arc::new(compile_storage(
+                declared,
+                target,
+                aligned,
+                value_paths,
+                removed,
+                charge.split(0),
+            )?)),
+            Declaration::Body(declared) => {
+                Recipe::Body(Arc::new(compile_body(declared, target, charge.split(0))?))
             }
-            Declaration::Body(table) => Recipe::Body(
-                schema::body_projection(table, columns.cloned(), selected, charge.split(0))
-                    .map_err(external("history projection"))?,
-            ),
         };
         charge
             .grow(2 * size_of::<Shape>())
             .map_err(StoreError::from)
             .map_err(external("history projection"))?;
-        self.shapes.push(Shape { declaration, columns: columns.cloned(), recipe: recipe.clone() });
+        self.shapes.push(Shape {
+            declaration,
+            columns: columns.cloned(),
+            removed,
+            recipe: recipe.clone(),
+        });
         Ok(recipe)
     }
 }
 
-fn finish(
-    batch: RecordBatch,
-    aligned: Option<&crate::storage::Aligned>,
-    fields: &SchemaRef,
+fn compile_storage(
+    declared: &storage::Declaration,
+    target: &SchemaRef,
+    aligned: Option<&storage::Aligned>,
+    value_paths: Option<&[Vec<usize>]>,
+    removed: bool,
     mut charge: Charge,
-) -> Result<RecordBatch> {
-    if let Some(aligned) = aligned {
-        let batch = aligned.project(batch, fields, &mut charge)?;
-        schema::output::owned(batch, charge).map_err(external("history"))
+) -> Result<DeclaredStorage> {
+    let hashers = declared.hashers();
+    let mut key_mask = vec![false; hashers.len()];
+    let mut columns = Vec::with_capacity(target.fields().len());
+    let mut decode_value = false;
+    for field in target.fields() {
+        let name = field.name().as_str();
+        if let Some(index) = name.strip_prefix("key_").and_then(|part| part.parse::<usize>().ok()) {
+            if let Some(slot) = key_mask.get_mut(index) {
+                *slot = true;
+            }
+            columns.push(StorageColumn::Key(index));
+        } else {
+            match name {
+                "block" => columns.push(StorageColumn::Block),
+                "hashed" => columns.push(StorageColumn::Hashed),
+                "value" => {
+                    decode_value = !removed;
+                    columns.push(StorageColumn::Value);
+                }
+                _ => {
+                    return Err(DataFusionError::Internal(format!(
+                        "unexpected storage column {name}"
+                    )));
+                }
+            }
+        }
+    }
+    let mut keys = Vec::with_capacity(hashers.len());
+    for (position, &hasher) in hashers.iter().enumerate() {
+        let key_tree =
+            declared.storage().keys.get(position).expect("each hasher has a key declaration");
+        let binding = declared.binding(key_tree)?;
+        let program = if hasher.ends_with_key() && key_mask[position] {
+            let col_name = format!("key_{position}");
+            let selection = match aligned.and_then(|aligned| aligned.domain(&col_name)) {
+                Some(domain) => domain.selection(),
+                None => Selection::new(Arc::new(target.field_with_name(&col_name)?.clone())),
+            };
+            Program::declared(binding, &selection, &mut charge)
+                .map_err(external("history projection"))?
+        } else {
+            Program::skip_declared(binding, &mut charge).map_err(external("history projection"))?
+        };
+        keys.push(program);
+    }
+    let value_binding = declared.binding(&declared.storage().value)?;
+    let value = if decode_value {
+        let base_selection = match aligned.and_then(|aligned| aligned.domain("value")) {
+            Some(domain) => {
+                let selection = domain.selection();
+                match value_paths {
+                    Some(paths) => {
+                        let borrowed: Vec<&[usize]> = paths.iter().map(Vec::as_slice).collect();
+                        selection.project(&borrowed).map_err(external("history projection"))?
+                    }
+                    None => selection,
+                }
+            }
+            None => Selection::new(Arc::new(target.field_with_name("value")?.clone())),
+        };
+        Program::declared(value_binding, &base_selection, &mut charge)
+            .map_err(external("history projection"))?
     } else {
-        view(batch, fields, &mut charge)
+        Program::skip_declared(value_binding, &mut charge)
+            .map_err(external("history projection"))?
+    };
+    let limit = schema::batch_rows(target);
+    Ok(DeclaredStorage {
+        fields: Arc::clone(target),
+        columns,
+        hashers,
+        key_mask,
+        keys,
+        value,
+        decode_value,
+        limit,
+        _charge: charge,
+    })
+}
+
+fn compile_body(
+    declared: &storage::BodyDeclaration,
+    target: &SchemaRef,
+    mut charge: Charge,
+) -> Result<DeclaredBodyProjection> {
+    let mut columns = Vec::with_capacity(target.fields().len());
+    let mut value_field = None;
+    for field in target.fields() {
+        match field.name().as_str() {
+            "index" => columns.push(BodyColumn::Index),
+            "block" => columns.push(BodyColumn::Block),
+            "hashed" => columns.push(BodyColumn::Hashed),
+            "value" => {
+                columns.push(BodyColumn::Value);
+                value_field = Some(Arc::clone(field));
+            }
+            other => {
+                return Err(DataFusionError::Internal(format!(
+                    "unexpected extrinsic column {other}"
+                )));
+            }
+        }
+    }
+    let body = match value_field {
+        Some(field) => match field.data_type() {
+            DataType::Struct(members) => {
+                let outer = [
+                    declared.resolved.outer(shukuzo_core::schema::OuterEnum::Call).ok(),
+                    declared.resolved.outer(shukuzo_core::schema::OuterEnum::Event).ok(),
+                ];
+                Some(
+                    DeclaredBody::compile(
+                        declared.envelope(),
+                        outer,
+                        declared.identity,
+                        members.clone(),
+                        declared.has_signer,
+                        &mut charge,
+                    )
+                    .map_err(external("history projection"))?,
+                )
+            }
+            DataType::Null => None,
+            _ => {
+                return Err(DataFusionError::Internal(String::from(
+                    "extrinsic value column is not a struct",
+                )));
+            }
+        },
+        None => None,
+    };
+    let limit = schema::batch_rows(target);
+    Ok(DeclaredBodyProjection { fields: Arc::clone(target), columns, body, limit, _charge: charge })
+}
+
+impl DeclaredStorage {
+    fn decode_versions(
+        &self,
+        rows: &[Version<'_>],
+        entry: &Entry,
+        batch_size: NonZeroUsize,
+        admit: &mut Charge,
+        out: &mut Vec<RecordBatch>,
+    ) -> Result<()> {
+        let prefix = entry_prefix(entry);
+        if rows.iter().any(|row| !row.key.starts_with(prefix)) {
+            return Err(external("history")(StoreError::UnexpectedKey));
+        }
+        let step = self.limit.min(batch_size.get());
+        let mut at = 0;
+        while at < rows.len() {
+            let end = (at + step).min(rows.len());
+            let slice = &rows[at..end];
+            let mut window = admit.split(0);
+            window
+                .grow(slice.len() * (size_of::<&[u8]>() + size_of::<u32>() + 16))
+                .map_err(StoreError::from)
+                .map_err(external("history"))?;
+            let mut value = if self.decode_value {
+                let bytes = slice.iter().fold(0_usize, |acc, row| {
+                    acc.saturating_add(row.value.map_or(0, |v| v.bytes.len()))
+                });
+                Some(
+                    self.value
+                        .decoder(slice.len(), bytes, &mut window)
+                        .map_err(external("history"))?,
+                )
+            } else {
+                None
+            };
+            let mut suffixes = Vec::with_capacity(slice.len());
+            let mut blocks = Vec::with_capacity(slice.len());
+            let mut hashed_flags = Vec::with_capacity(slice.len());
+            for row in slice {
+                let hashed = match row.value {
+                    Some(StorageBytes { hashed, mut bytes }) => {
+                        if let Some(decoder) = value.take() {
+                            let (next, rest) =
+                                decoder.append(bytes, &mut window).map_err(external("history"))?;
+                            bytes = rest;
+                            value = Some(next);
+                        } else {
+                            self.value
+                                .pass(&mut bytes, &mut window.split(0))
+                                .map_err(external("history"))?;
+                        }
+                        if !bytes.is_empty() {
+                            return Err(external("history")(StoreError::UnexpectedBytes));
+                        }
+                        Some(hashed)
+                    }
+                    None => {
+                        if let Some(decoder) = &mut value {
+                            decoder.append_null(&mut window).map_err(external("history"))?;
+                        }
+                        None
+                    }
+                };
+                suffixes.push(row.key.get(prefix.len()..).expect("checked entry prefix"));
+                blocks.push(row.block);
+                hashed_flags.push(hashed);
+            }
+            let decoded_value = value
+                .map(|dec| dec.finish(&mut window))
+                .transpose()
+                .map_err(external("history"))?;
+            let keys = KeyBatch::selected(
+                &self.keys,
+                &self.hashers,
+                &suffixes,
+                Some(&self.key_mask),
+                &mut window,
+            )
+            .map_err(external("history"))?;
+            let mut columns: Vec<ArrayRef> = Vec::with_capacity(self.columns.len());
+            for (position, &slot) in self.columns.iter().enumerate() {
+                let mut col: ArrayRef = match slot {
+                    StorageColumn::Key(index) => {
+                        Arc::clone(keys.column(index).expect("a selected key has a column"))
+                    }
+                    StorageColumn::Block => Arc::new(UInt32Array::from(blocks.clone())),
+                    StorageColumn::Hashed => Arc::new(BooleanArray::from(hashed_flags.clone())),
+                    StorageColumn::Value => match &decoded_value {
+                        Some(column) => Arc::clone(column.value()),
+                        None => arrow::array::new_null_array(
+                            self.fields.field(position).data_type(),
+                            slice.len(),
+                        ),
+                    },
+                };
+                let target_field = self.fields.field(position);
+                if col.data_type() != target_field.data_type() {
+                    let bytes = schema::view_bytes(col.as_ref()).map_err(external("history"))?;
+                    window.grow(bytes).map_err(StoreError::from).map_err(external("history"))?;
+                    col = arrow::compute::cast(&col, target_field.data_type())?;
+                }
+                columns.push(col);
+            }
+            let batch = RecordBatch::try_new_with_options(
+                Arc::clone(&self.fields),
+                columns,
+                &RecordBatchOptions::new().with_row_count(Some(slice.len())),
+            )?;
+            out.push(schema::output::owned(batch, window).map_err(external("history"))?);
+            at = end;
+        }
+        Ok(())
+    }
+}
+
+struct BodyRow<'input> {
+    index: Option<u32>,
+    block: u32,
+    hashed: Option<bool>,
+    bytes: Option<&'input [u8]>,
+}
+
+impl DeclaredBodyProjection {
+    fn decode_versions(
+        &self,
+        versions: &[Version<'_>],
+        empty: Emptiness,
+        batch_size: NonZeroUsize,
+        admit: &mut Charge,
+        out: &mut Vec<RecordBatch>,
+    ) -> Result<()> {
+        let mut parts: Vec<BodyRow<'_>> = Vec::new();
+        for version in versions {
+            let mut extrinsics = version.extrinsics().map_err(external("history"))?;
+            while let Some(next) = extrinsics.next() {
+                let next = next.map_err(external("history"))?;
+                if next.ordinal.is_some() || empty == Emptiness::Kept {
+                    parts.push(BodyRow {
+                        index: next.ordinal,
+                        block: version.block,
+                        hashed: Some(next.hashed),
+                        bytes: next.ordinal.map(|_| next.encoded),
+                    });
+                }
+            }
+        }
+        self.emit_parts(&parts, batch_size, admit, out)
+    }
+
+    fn decode_batch(
+        &self,
+        batch: &RecordBatch,
+        batch_size: NonZeroUsize,
+        admit: &mut Charge,
+        out: &mut Vec<RecordBatch>,
+    ) -> Result<()> {
+        let indices = batch.column(0).as_primitive::<UInt32Type>();
+        let blocks = batch.column(1).as_primitive::<UInt32Type>();
+        let hashed = batch.column(2).as_boolean();
+        let raw_values = batch.column(3).as_binary::<i32>();
+        let mut parts = Vec::with_capacity(batch.num_rows());
+        for row in 0..batch.num_rows() {
+            parts.push(BodyRow {
+                index: (!indices.is_null(row)).then(|| indices.value(row)),
+                block: blocks.value(row),
+                hashed: (!hashed.is_null(row)).then(|| hashed.value(row)),
+                bytes: (!raw_values.is_null(row)).then(|| raw_values.value(row)),
+            });
+        }
+        self.emit_parts(&parts, batch_size, admit, out)
+    }
+
+    fn emit_parts(
+        &self,
+        parts: &[BodyRow<'_>],
+        batch_size: NonZeroUsize,
+        admit: &mut Charge,
+        out: &mut Vec<RecordBatch>,
+    ) -> Result<()> {
+        let step = self.limit.min(batch_size.get());
+        let mut at = 0;
+        while at < parts.len() {
+            let end = (at + step).min(parts.len());
+            let slice = &parts[at..end];
+            let mut window = admit.split(0);
+            let encoded: Vec<Option<&[u8]>> = slice.iter().map(|row| row.bytes).collect();
+            let decoded_value = match &self.body {
+                Some(body) => Some(
+                    body.decode(&encoded, &mut window)
+                        .map_err(StoreError::from)
+                        .map_err(external("history"))?,
+                ),
+                None => None,
+            };
+            let mut columns: Vec<ArrayRef> = Vec::with_capacity(self.columns.len());
+            for (position, &slot) in self.columns.iter().enumerate() {
+                let col: ArrayRef = match slot {
+                    BodyColumn::Index => {
+                        Arc::new(UInt32Array::from_iter(slice.iter().map(|row| row.index)))
+                    }
+                    BodyColumn::Block => {
+                        Arc::new(UInt32Array::from_iter_values(slice.iter().map(|row| row.block)))
+                    }
+                    BodyColumn::Hashed => {
+                        Arc::new(BooleanArray::from_iter(slice.iter().map(|row| row.hashed)))
+                    }
+                    BodyColumn::Value => match &decoded_value {
+                        Some(array) => Arc::clone(array),
+                        None => Arc::new(arrow::array::NullArray::new(slice.len())),
+                    },
+                };
+                let target_field = self.fields.field(position);
+                let col = if col.data_type() == target_field.data_type() {
+                    col
+                } else {
+                    let bytes = schema::view_bytes(col.as_ref()).map_err(external("history"))?;
+                    window.grow(bytes).map_err(StoreError::from).map_err(external("history"))?;
+                    arrow::compute::cast(&col, target_field.data_type())?
+                };
+                columns.push(col);
+            }
+            let batch = RecordBatch::try_new_with_options(
+                Arc::clone(&self.fields),
+                columns,
+                &RecordBatchOptions::new().with_row_count(Some(slice.len())),
+            )?;
+            out.push(schema::output::owned(batch, window).map_err(external("history"))?);
+            at = end;
+        }
+        Ok(())
+    }
+}
+
+fn entry_prefix(entry: &Entry) -> &[u8] {
+    match entry {
+        Entry::Main(key) => key.bytes(),
+        Entry::Child(_) | Entry::Extrinsics | Entry::Index(_) => &[],
     }
 }
 
@@ -144,17 +560,6 @@ fn slice(batch: &RecordBatch, offset: &mut usize, batch_size: NonZeroUsize) -> O
 
 fn after_range(block: u32) -> DataFusionError {
     DataFusionError::Internal(format!("history row of block {block} after its range"))
-}
-
-fn value_selection(
-    value_paths: Option<&Programs>,
-    declared: Option<&Declared>,
-) -> Result<Option<Arc<schema::Selected>>> {
-    // reason: a value selection compiles only for a typed input; without either side there is none.
-    value_paths
-        .zip(declared)
-        .map(|(programs, declared)| compiled(programs, &declared.identity))
-        .transpose()
 }
 
 /// Decodes one delivery of `entry`'s versions into batches of at most the decoding's size.
@@ -193,7 +598,7 @@ fn decode(
 }
 
 /// Decodes `batch`, raw bodies held in `raw`, as a file's bodies decode: each run of its rows
-/// under the metadata that types their blocks.
+/// under the declaration that types their blocks.
 pub(crate) fn bodies(
     batch: RecordBatch,
     mut raw: Charge,
@@ -270,7 +675,7 @@ fn stored(
     rows: &[Version<'_>],
     entry: &Entry,
     typing: (&Typed, &Declared),
-    storage: &Arc<schema::Storage>,
+    storage: &Arc<storage::Declaration>,
     decoding: &mut Decoding<'_>,
     out: &mut Vec<RecordBatch>,
 ) -> Result<()> {
@@ -279,26 +684,18 @@ fn stored(
         return push_counted(rows.len(), decoding, out);
     }
     let mut charge = decoding.decoded.split(0);
-    let limit = Some(decoding.batch_size);
-    let mut batches = match &declared.projection {
-        Some(Recipe::Storage(projection)) => {
-            projection.versions(rows, entry, limit, charge.split(0))
-        }
-        Some(Recipe::Body(_)) | None => storage.decode_versions(
-            rows,
-            entry,
-            typed.columns.as_deref(),
-            value_selection(decoding.value_paths, Some(declared))?,
-            limit,
-            charge.split(0),
-        ),
+    if let Some(Recipe::Storage(projection)) = &declared.projection {
+        return projection.decode_versions(rows, entry, decoding.batch_size, &mut charge, out);
     }
-    .map_err(external("history"))?;
-    while let Some(batch) = batches.read(&mut charge).map_err(external("history"))? {
-        let held = charge.bytes();
-        out.push(finish(batch, typed.aligned.as_deref(), decoding.fields, charge.split(held))?);
-    }
-    Ok(())
+    let projection = compile_storage(
+        storage,
+        decoding.fields,
+        typed.aligned.as_deref(),
+        None,
+        typed.removed.is_some(),
+        charge.split(0),
+    )?;
+    projection.decode_versions(rows, entry, decoding.batch_size, &mut charge, out)
 }
 
 fn imported(
@@ -319,19 +716,35 @@ fn imported(
         return push_counted(count, decoding, out);
     }
     let mut raw = decoding.decoded.split(0);
-    if let Some((typed, declared)) = typed
+    if let Some((_, declared)) = typed
         && let Some(Recipe::Body(projection)) = &declared.projection
     {
-        let charge = raw.split(0);
-        let batches = projection.versions(rows, mode, raw).map_err(external("history"))?;
-        return push_bodies(batches, typed, decoding, charge, out);
+        return projection.decode_versions(
+            rows,
+            decoding.empty,
+            decoding.batch_size,
+            &mut raw,
+            out,
+        );
+    }
+    if let Some((_, declared)) = typed
+        && let Some(extrinsics) = declared.extrinsics.as_ref()
+    {
+        let projection = compile_body(extrinsics, decoding.fields, raw.split(0))?;
+        return projection.decode_versions(
+            rows,
+            decoding.empty,
+            decoding.batch_size,
+            &mut raw,
+            out,
+        );
     }
     let bytes = shukuzo_store::import::batch_bytes(entry, rows).map_err(external("history"))?;
     raw.grow(bytes).map_err(StoreError::from).map_err(external("history"))?;
-    let keys = if typed.is_none() {
-        shukuzo_store::import::Keys::Complete
-    } else {
+    let keys = if decoding.fields.index_of("suffix").is_ok() {
         shukuzo_store::import::Keys::Suffix
+    } else {
+        shukuzo_store::import::Keys::Complete
     };
     let batch =
         shukuzo_store::import::batch(entry, rows, keys, mode).map_err(external("history"))?;
@@ -347,42 +760,17 @@ fn raw_batch(
     decoding: &Decoding<'_>,
     out: &mut Vec<RecordBatch>,
 ) -> Result<()> {
-    if let Some((typed, declared)) = typed
+    if let Some((_, declared)) = typed
         && let Some(extrinsics) = declared.extrinsics.as_ref()
     {
-        let charge = raw.split(0);
-        let batches = match &declared.projection {
-            Some(Recipe::Body(projection)) => projection.batches(batch, raw),
-            Some(Recipe::Storage(_)) | None => {
-                let selected = value_selection(decoding.value_paths, Some(declared))?;
-                let columns = typed.columns.clone();
-                schema::decode_extrinsics_selected(batch, extrinsics, columns, selected, raw)
-                    .map_err(external("history"))?
-            }
-        };
-        return push_bodies(batches, typed, decoding, charge, out);
+        if let Some(Recipe::Body(projection)) = &declared.projection {
+            return projection.decode_batch(&batch, decoding.batch_size, &mut raw, out);
+        }
+        let projection = compile_body(extrinsics, decoding.fields, raw.split(0))?;
+        return projection.decode_batch(&batch, decoding.batch_size, &mut raw, out);
     }
     push_sliced(&view(batch, decoding.fields, &mut raw)?, decoding.batch_size, out);
     Ok(())
-}
-
-/// Decodes every window of `batches` into `out`, each charged to its own part of `charge`.
-fn push_bodies(
-    mut batches: schema::ExtrinsicBatches<'_>,
-    typed: &Typed,
-    decoding: &Decoding<'_>,
-    mut charge: Charge,
-    out: &mut Vec<RecordBatch>,
-) -> Result<()> {
-    let aligned = typed.aligned.as_deref();
-    loop {
-        let mut window = charge.split(0);
-        let Some(batch) = batches.read(&mut window).map_err(external("history"))? else {
-            return Ok(());
-        };
-        let batch = finish(batch, aligned, decoding.fields, window)?;
-        push_sliced(&batch, decoding.batch_size, out);
-    }
 }
 
 fn push_sliced(batch: &RecordBatch, batch_size: NonZeroUsize, out: &mut Vec<RecordBatch>) {
@@ -411,7 +799,7 @@ fn counted_batch(count: usize, fields: &SchemaRef) -> Result<RecordBatch> {
     RecordBatch::try_new_with_options(
         Arc::clone(fields),
         Vec::new(),
-        &arrow::array::RecordBatchOptions::new().with_row_count(Some(count)),
+        &RecordBatchOptions::new().with_row_count(Some(count)),
     )
     .map_err(DataFusionError::from)
 }

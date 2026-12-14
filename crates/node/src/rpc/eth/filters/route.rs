@@ -1,8 +1,10 @@
-use crate::rpc::eth::{EthError, logs};
-use crate::rpc::{RpcError, RuntimeCalls};
+use std::time::Instant;
+
 use sp_blockchain::HeaderBackend as _;
 use sp_core::H256;
-use std::time::Instant;
+
+use crate::rpc::eth::{EthError, logs};
+use crate::rpc::{RpcError, RuntimeCalls};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Head {
@@ -10,7 +12,10 @@ pub(crate) struct Head {
     pub hash: H256,
 }
 
-const _: () = assert!(size_of::<Head>() == size_of::<u32>() + size_of::<H256>());
+const _: () = assert!(
+    size_of::<Head>() == size_of::<u32>() + size_of::<H256>(),
+    "a route head occupies only its block number and hash",
+);
 
 impl Head {
     pub(crate) fn best(calls: &RuntimeCalls) -> Self {
@@ -65,6 +70,7 @@ pub(crate) fn to(
     let start = clock();
     let mut current = previous.copied();
     let mut best = *next;
+    // Bound: Each step descends at least one branch toward a common head or the floor.
     loop {
         if current.is_some_and(|head| head.hash == best.hash) {
             break;

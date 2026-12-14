@@ -131,16 +131,18 @@ fn raw_calls_restore_the_metadata_index_after_pruning() {
         crate::runtime::follow_code(&write, &history.store).unwrap();
         write.commit().unwrap();
 
-        assert!(matches!(
-            history.store.recorded_facts(&identity),
-            Err(StoreError::UnknownMetadata)
-        ));
+        {
+            let read = history.store.core().db.begin_read().unwrap();
+            assert!(read.open_table(crate::runtime::PREPARED).unwrap().get(hash).unwrap().is_none());
+        }
         let _ = code.serialized_call(Call::parse("Core_version", &[]).unwrap()).unwrap();
         assert_eq!(facts.typed.get().is_some(), typed);
         {
             let read = history.store.core().db.begin_read().unwrap();
-            let index = read.open_table(crate::runtime::METADATA_IDENTITIES).unwrap();
-            assert!(index.get((identity, hash)).unwrap().is_some(), "typed={typed}");
+            assert!(
+                read.open_table(crate::runtime::PREPARED).unwrap().get(hash).unwrap().is_some(),
+                "typed={typed}"
+            );
         }
         let _ = history.commit(
             vec![(sp_storage::well_known_keys::CODE.to_vec(), Some(blob.clone()))],
@@ -148,10 +150,7 @@ fn raw_calls_restore_the_metadata_index_after_pruning() {
         );
         let reopened = history.reopened();
         assert_eq!(reopened.store.metadata_identity(&hash).unwrap(), identity);
-        assert_eq!(
-            reopened.store.recorded_facts(&identity).unwrap().metadata().identity(),
-            identity
-        );
+        assert_eq!(reopened.store.declaring(&hash).unwrap().0, identity);
     }
 }
 
@@ -229,7 +228,7 @@ fn version_and_raw_calls_do_not_decode_the_type_registry() {
     let selected: crate::runtime::Choice<_> = Some(Ok((outcome, b"".as_slice())));
     let row = ((runtime.version(), selected, calls), None::<Vec<u8>>).encode();
     let write = store.core().db.begin_write().unwrap();
-    crate::runtime::write_recording(&write, &runtime.hash(), &row, None).unwrap();
+    crate::runtime::write_recording(&write, &runtime.hash(), &row).unwrap();
     write.commit().unwrap();
     store.runtimes().forget_code(runtime.hash());
 
@@ -323,7 +322,7 @@ fn a_response_only_row_records_the_first_selection_failure() {
         assert!(facts.metadata().unwrap().is_none());
         let write = store.core().db.begin_write().unwrap();
         let cache = store.runtimes();
-        let admitted = cache.admitted(&write, &hash, None, || Ok(Some(&blob))).unwrap().unwrap();
+        let admitted = cache.admitted(&write, &hash, || Ok(Some(&blob))).unwrap().unwrap();
         let _ = cache.declared(&write, admitted).unwrap();
         write.commit().unwrap();
     }
@@ -355,7 +354,7 @@ fn a_live_caller_keeps_the_selection_and_responses_recorded_at_admission() {
         let _ = code.serialized_call(Call::CORE).unwrap();
         let write = store.core().db.begin_write().unwrap();
         let cache = store.runtimes();
-        let selection = cache.admitted(&write, &hash, None, || Ok(Some(&blob))).unwrap().unwrap();
+        let selection = cache.admitted(&write, &hash, || Ok(Some(&blob))).unwrap().unwrap();
         let _ = cache.declared(&write, selection).unwrap();
         write.commit().unwrap();
         let admitted = stored(&store, &hash).unwrap().unwrap();
@@ -884,7 +883,8 @@ fn invalid_storage_is_unread_only_at_its_own_entry() {
         let (_, invalid) = pallet.entry(0).unwrap();
         let (_, clock) = pallet.entry(1).unwrap();
         let error = pallet.schema(invalid, facts.types()).unwrap().err().unwrap();
-        assert_eq!(pallet.schema(clock, facts.types()).unwrap().unwrap().info().value_id, value_id);
+        assert_eq!(pallet.entries().nth(1).unwrap().2.as_ref().unwrap().value_id, value_id);
+        let _ = pallet.schema(clock, facts.types()).unwrap().unwrap();
         assert!(
             matches!(&error, StoreError::ReadMetadata(source) if matches!(**source, frame_decode::storage::StorageInfoError::StorageTypeNotFound { id, .. } if id == u32::MAX)),
             "{error}"
@@ -963,7 +963,6 @@ fn recorded_metadata_ignores_unrelated_rows_and_observes_later_writes() {
     });
     assert_eq!(declared, (identity, 99));
     assert_eq!(allocations, [0]);
-    assert_eq!(store.recorded_facts(&identity).unwrap().metadata().identity(), identity);
 }
 
 #[test]
@@ -977,21 +976,15 @@ fn pruning_one_code_keeps_metadata_of_another_code() {
     let facts = code.record().unwrap();
     let encoded = facts.encode();
     let write = store.core().db.begin_write().unwrap();
-    super::write_recording(
-        &write,
-        &obsolete,
-        &encoded,
-        Some(&facts.metadata().unwrap().unwrap().identity()),
-    )
-    .unwrap();
+    super::write_recording(&write, &obsolete, &encoded).unwrap();
     super::follow_code(&write, &store).unwrap();
     write.commit().unwrap();
 
     let read = store.core().db.begin_read().unwrap();
-    let identities = read.open_table(super::METADATA_IDENTITIES).unwrap();
-    assert!(identities.get((identity, obsolete)).unwrap().is_none());
-    assert!(identities.get((identity, code.hash())).unwrap().is_some());
-    assert_eq!(store.recorded_facts(&identity).unwrap().metadata().identity(), identity);
+    let prepared = read.open_table(super::PREPARED).unwrap();
+    assert!(prepared.get(obsolete).unwrap().is_none());
+    assert!(prepared.get(code.hash()).unwrap().is_some());
+    assert_eq!(store.declaring(&code.hash()).unwrap().0, identity);
 }
 
 /// Code this binary cannot prepare is refused at every runtime call the store makes, its version

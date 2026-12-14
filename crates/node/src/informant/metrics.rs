@@ -1,11 +1,13 @@
-use super::{Moment, Status};
-use sc_service::config::Role;
 use std::sync::Arc;
 use std::time::SystemTime;
+
+use sc_service::config::Role;
 use substrate_prometheus_endpoint::prometheus::core::{Collector, Desc, Describer as _};
 use substrate_prometheus_endpoint::prometheus::proto::{self, Metric, MetricFamily, MetricType};
 use substrate_prometheus_endpoint::{Gauge, Opts, PrometheusError, Registry, U64};
 use tokio::sync::watch;
+
+use crate::informant::{Moment, Status};
 
 const HEIGHT: &str = "The store's blocks by status: drained, changes written to history segments; applied, flat rows applied through this block; first_kept, first served state";
 
@@ -26,7 +28,7 @@ struct Metrics {
 }
 
 impl Metrics {
-    fn new(
+    fn try_new(
         status: watch::Receiver<Option<Arc<Status>>>,
         role: Role,
         name: &str,
@@ -173,7 +175,7 @@ pub(crate) fn register(
     name: &str,
     version: &str,
 ) -> Result<(), PrometheusError> {
-    let metrics = Metrics::new(status, role, name, version)?;
+    let metrics = Metrics::try_new(status, role, name, version)?;
     // Prometheus identifies the SDK's collectors by descriptor, including its sourced gauge.
     for desc in [&metrics.peers, &metrics.major] {
         registry.unregister(Box::new(Gauge::<U64>::new(&desc.fq_name, &desc.help)?))?;
@@ -213,7 +215,10 @@ fn family(desc: &Desc, metrics: Vec<Metric>) -> MetricFamily {
     family
 }
 
-fn heights(desc: &Desc, values: impl IntoIterator<Item = (&'static str, u32)>) -> MetricFamily {
+fn heights<Values: IntoIterator<Item = (&'static str, u32)>>(
+    desc: &Desc,
+    values: Values,
+) -> MetricFamily {
     let mut metrics = Vec::new();
     for (label, value) in values {
         let mut metric = gauge(desc, f64::from(value));
@@ -230,19 +235,21 @@ fn heights(desc: &Desc, values: impl IntoIterator<Item = (&'static str, u32)>) -
 
 #[cfg(test)]
 mod tests {
-    use super::Metrics;
-    use crate::informant::{Moment, Status};
     use core::time::Duration;
+    use std::sync::Arc;
+    use std::time::SystemTime;
+
     use sc_network::service::traits::NetworkStatus;
     use sc_network_sync::{SyncState, SyncStatus};
     use sc_service::config::Role;
     use shukuzo_store::Store;
-    use std::sync::Arc;
-    use std::time::SystemTime;
     use substrate_prometheus_endpoint::prometheus::core::Collector as _;
     use substrate_prometheus_endpoint::prometheus::proto::MetricFamily;
     use substrate_prometheus_endpoint::{Gauge, Registry, U64};
     use tokio::sync::watch;
+
+    use crate::informant::metrics::Metrics;
+    use crate::informant::{Moment, Status};
 
     fn status(
         store: &Store,
@@ -282,7 +289,7 @@ mod tests {
         families
             .iter()
             .filter(|family| family.get_name() == name)
-            .flat_map(|family| family.get_metric())
+            .flat_map(MetricFamily::get_metric)
             .filter(|metric| match status {
                 Some(status) => metric
                     .get_label()
@@ -313,7 +320,7 @@ mod tests {
         let mut second = status(&store, 0, Some(200), &started);
         Arc::get_mut(&mut second).unwrap().sync.num_peers = 0;
         let (published, source) = watch::channel(Some(first));
-        super::register(&registry, source, Role::Full, "status", "1").unwrap();
+        crate::informant::metrics::register(&registry, source, Role::Full, "status", "1").unwrap();
 
         peers.set(0);
         major.set(0);
@@ -344,7 +351,7 @@ mod tests {
         drop(store);
         assert!(released.upgrade().is_none());
         let (published, source) = watch::channel(Some(first));
-        let metrics = Metrics::new(source, Role::Full, "status", "1").unwrap();
+        let metrics = Metrics::try_new(source, Role::Full, "status", "1").unwrap();
         let captured = metrics.capture();
         let _ = published.send_replace(Some(second));
         let first = metrics.families(captured);
@@ -367,7 +374,7 @@ mod tests {
     #[test]
     fn missing_status_has_no_chain_or_pool_samples() {
         let (_published, source) = watch::channel(None);
-        let metrics = Metrics::new(source, Role::Full, "status", "1").unwrap();
+        let metrics = Metrics::try_new(source, Role::Full, "status", "1").unwrap();
         let families = metrics.collect();
         assert_eq!(values(&families, "substrate_build_info", None), [1.0]);
         assert_eq!(values(&families, "substrate_node_roles", None), [1.0]);
@@ -394,7 +401,7 @@ mod tests {
             let mut snapshot = status(&store, 0, announced, &Moment::now());
             Arc::get_mut(&mut snapshot).unwrap().sync.best_seen_block = Some(7);
             let (_published, source) = watch::channel(Some(snapshot));
-            let families = Metrics::new(source, Role::Full, "status", "1").unwrap().collect();
+            let families = Metrics::try_new(source, Role::Full, "status", "1").unwrap().collect();
             assert_eq!(
                 values(&families, "substrate_block_height", Some("sync_target")),
                 [expected]
@@ -408,7 +415,7 @@ mod tests {
         let now = Moment::now();
         let idle = status(&store, 0, None, &now);
         let (published, source) = watch::channel(Some(idle));
-        let metrics = Metrics::new(source, Role::Full, "status", "1").unwrap();
+        let metrics = Metrics::try_new(source, Role::Full, "status", "1").unwrap();
         let idle_families = metrics.collect();
         assert!(
             idle_families
@@ -439,7 +446,7 @@ mod tests {
             },
         );
         let (_published, source) = watch::channel(Some(snapshot));
-        let families = Metrics::new(source, Role::Full, "status", "1").unwrap().collect();
+        let families = Metrics::try_new(source, Role::Full, "status", "1").unwrap().collect();
         assert_eq!(
             values(&families, "substrate_process_start_time_seconds", None),
             Vec::<f64>::new()

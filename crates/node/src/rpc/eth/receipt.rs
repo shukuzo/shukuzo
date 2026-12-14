@@ -1,12 +1,12 @@
 //! The original receipt envelopes and their positions in the committed Ethereum block.
-use crate::rpc::eth::logs::Bloom;
-use crate::rpc::eth::{EthError, stored};
-use crate::rpc::{RpcError, RuntimeCalls};
 use ethereum::{EIP658ReceiptData, EnvelopedEncodable as _, ReceiptV4};
 use serde_json::{Value, json};
 use shukuzo_core::block::Header;
-use shukuzo_core::block::ethereum::{Log as Digest, log};
 use sp_core::{H256, U256};
+
+use crate::rpc::eth::logs::Bloom;
+use crate::rpc::eth::{EthError, stored};
+use crate::rpc::{RpcError, RuntimeCalls};
 
 pub(crate) mod format;
 
@@ -78,30 +78,35 @@ impl Log<'_> {
     }
 }
 
+const UNAVAILABLE: EthError = EthError::Internal("Ethereum block is unavailable");
 /// Visits the logs of the block after `header` in block order, with their original positions
 /// before filtering. A block whose digest commits no transaction, or whose logs bloom rules out
 /// every log the filter of `bloom` matches, is not read. A visitor may return an error
 /// to stop at its request limit.
-pub(crate) fn logs(
+pub(crate) fn logs<F: FnMut(Log<'_>) -> Result<(), RpcError>>(
     calls: &RuntimeCalls,
     native: &H256,
     native_header: &Header,
     bloom: &Bloom,
-    mut visit: impl FnMut(Log<'_>) -> Result<(), RpcError>,
+    mut visit: F,
 ) -> Result<(), RpcError> {
-    const UNAVAILABLE: EthError = EthError::Internal("Ethereum block is unavailable");
-    let digest = log(&native_header.digest).map_err(EthError::DecodeDigest)?;
+    let digest = shukuzo_core::block::ethereum::log(&native_header.digest)
+        .map_err(EthError::DecodeDigest)?;
     let (block_hash, header, transactions) = match digest {
         // A digest without transactions answers before any state is read.
-        Some(Digest::Hashes { block: _, transactions: [] }) => return Ok(()),
-        Some(Digest::Hashes { block, transactions }) => {
+        Some(shukuzo_core::block::ethereum::Log::Hashes { block: _, transactions: [] }) => {
+            return Ok(());
+        }
+        Some(shukuzo_core::block::ethereum::Log::Hashes { block, transactions }) => {
             let header = stored::header(calls, native)?.ok_or(UNAVAILABLE)?;
             (block, header, transactions.iter().map(|hash| H256(*hash)).collect())
         }
-        Some(Digest::Block(block)) => included(*block),
-        Some(Digest::PreBlock(_) | Digest::Hash(_)) | None => {
-            included(stored::block(calls, native)?.ok_or(UNAVAILABLE)?)
-        }
+        Some(shukuzo_core::block::ethereum::Log::Block(block)) => included(*block),
+        Some(
+            shukuzo_core::block::ethereum::Log::PreBlock(_)
+            | shukuzo_core::block::ethereum::Log::Hash(_),
+        )
+        | None => included(stored::block(calls, native)?.ok_or(UNAVAILABLE)?),
     };
     let number = header.number;
     if transactions.is_empty() || !bloom.admits(&header.logs_bloom.0) {
@@ -113,7 +118,8 @@ pub(crate) fn logs(
             "Ethereum receipt count does not match the committed block",
         )));
     }
-    let mut log_index = 0_u64;
+    let mut log_index: u64 = 0;
+    // reason: the count check above requires one receipt per transaction hash.
     for (index, (transaction_hash, receipt)) in transactions.into_iter().zip(&receipts).enumerate()
     {
         let rows = &data(receipt).logs;

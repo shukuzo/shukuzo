@@ -169,3 +169,94 @@ fn call_coverage_stays_at_the_captured_publication_during_import() {
     let pin = Pin::new(&after, &request).unwrap();
     assert_eq!(pin.hash, next.hash());
 }
+
+#[test]
+fn unread_post_state_api_reports_its_own_spec_and_interval() {
+    use frame_metadata::v15;
+    use scale_info::meta_type;
+
+    let first_meta = v15::RuntimeMetadataV15::new(
+        Vec::new(),
+        v15::ExtrinsicMetadata {
+            version: 4,
+            address_ty: meta_type::<()>(),
+            call_ty: meta_type::<()>(),
+            signature_ty: meta_type::<()>(),
+            extra_ty: meta_type::<()>(),
+            signed_extensions: Vec::new(),
+        },
+        meta_type::<()>(),
+        Vec::new(),
+        v15::OuterEnums {
+            call_enum_ty: meta_type::<()>(),
+            event_enum_ty: meta_type::<()>(),
+            error_enum_ty: meta_type::<()>(),
+        },
+        v15::CustomMetadata { map: BTreeMap::new() },
+    );
+    let mut second_meta = v15::RuntimeMetadataV15::new(
+        Vec::new(),
+        v15::ExtrinsicMetadata {
+            version: 4,
+            address_ty: meta_type::<()>(),
+            call_ty: meta_type::<()>(),
+            signature_ty: meta_type::<()>(),
+            extra_ty: meta_type::<()>(),
+            signed_extensions: Vec::new(),
+        },
+        meta_type::<()>(),
+        vec![v15::RuntimeApiMetadata {
+            name: "Foo",
+            methods: vec![v15::RuntimeApiMethodMetadata {
+                name: "bar",
+                inputs: Vec::new(),
+                output: meta_type::<()>(),
+                docs: Vec::new(),
+            }],
+            docs: Vec::new(),
+        }],
+        v15::OuterEnums {
+            call_enum_ty: meta_type::<()>(),
+            event_enum_ty: meta_type::<()>(),
+            error_enum_ty: meta_type::<()>(),
+        },
+        v15::CustomMetadata { map: BTreeMap::new() },
+    );
+    second_meta.apis[0].methods[0].output = u32::MAX.into();
+    let code_v1 = metadata_code(1, 1, first_meta.into());
+    let code_v2 = metadata_code(2, 1, second_meta.into());
+    let (_directory, store, _, _) = crate::history::tests::imported(
+        vec![
+            BTreeMap::from([(CODE.to_vec(), code_v1)]),
+            BTreeMap::from([(CODE.to_vec(), code_v2.clone())]),
+            BTreeMap::from([(CODE.to_vec(), code_v2)]),
+        ],
+        [Vec::new(), Vec::new(), Vec::new()],
+        None,
+        &[],
+        false,
+    );
+
+    let view = store.read_view();
+    let request = Request {
+        function: Function::Api,
+        owner: String::from("Foo"),
+        name: String::from("bar"),
+        blocks: 4094..=4094,
+        inputs: Vec::new(),
+    };
+    let error = crate::call::declared::compile(
+        &view,
+        &request,
+        4094..=4094,
+        &crate::arguments::Columns::default(),
+        &mut shukuzo_core::memory::Charge::default(),
+    )
+    .err()
+    .expect("unread post-state API must refuse");
+    let text = crate::error::wording(&error).to_string();
+    assert!(
+        text.contains("spec 2") && text.contains("blocks 4094 to 4095"),
+        "post-state unread API must name spec 2 over blocks 4094 to 4095: {text}"
+    );
+}

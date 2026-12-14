@@ -1,4 +1,5 @@
-use crate::error::external;
+use std::sync::Arc;
+
 use arrow::array::{Array, ArrayRef, AsArray as _, FixedSizeBinaryBuilder, StringBuilder};
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, FieldRef};
@@ -16,13 +17,9 @@ use datafusion::logical_expr::{
     ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility,
 };
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator};
-use shukuzo_core::schema::ACCOUNT;
-use sp_core::crypto::{AccountId32, Ss58AddressFormat, Ss58Codec as _};
-use std::sync::Arc;
-
-/// The longest SS58 text of a 32-byte account; upstream base58 decoding grows faster than linearly
-/// before any length check.
-const MAX_TEXT: usize = 50;
+use shukuzo_core::schema;
+use shukuzo_core::ss58::{self, DecodeError, Format};
+use sp_core::crypto::Ss58AddressFormat;
 
 /// The length of an account, in bytes.
 const ACCOUNT_LEN: i32 = 32;
@@ -56,6 +53,15 @@ fn shaped(output: ArrayRef, shape: Shape) -> Result<ColumnarValue> {
     })
 }
 
+fn required(format: Option<Ss58AddressFormat>) -> Result<Format> {
+    let Some(format) = format else {
+        return Err(DataFusionError::Plan(String::from(
+            "ss58 requires properties.ss58Format in the chain specification",
+        )));
+    };
+    Ok(Format::bind(format.prefix()).expect("the chain validates its SS58 format"))
+}
+
 pub(crate) fn encode(format: Option<Ss58AddressFormat>) -> ScalarUDF {
     ScalarUDF::from(SimpleScalarUDF::new_with_signature(
         "ss58",
@@ -74,32 +80,29 @@ pub(crate) fn encode(format: Option<Ss58AddressFormat>) -> ScalarUDF {
         ),
         DataType::Utf8,
         Arc::new(move |arguments| {
-            let Some(format) = format else {
-                return Err(DataFusionError::Plan(String::from(
-                    "ss58 requires properties.ss58Format in the chain specification",
-                )));
-            };
+            let format = required(format)?;
             let (input, shape) = argument(arguments, &DataType::BinaryView)?;
             let input = input.as_binary_view();
-            let mut output = StringBuilder::with_capacity(input.len(), input.len() * MAX_TEXT);
+            let mut output =
+                StringBuilder::with_capacity(input.len(), input.len() * ss58::MAX_TEXT);
             for (row, bytes) in input.iter().enumerate() {
                 let Some(bytes) = bytes else {
                     output.append_null();
                     continue;
                 };
-                let Ok(account) = AccountId32::try_from(bytes) else {
+                let Ok(account) = <&[u8; ss58::ACCOUNT_BYTES]>::try_from(bytes) else {
                     return Err(DataFusionError::Execution(format!(
                         "ss58 requires a 32-byte account value at batch row {row}"
                     )));
                 };
-                output.append_value(account.to_ss58check_with_version(format));
+                output.append_value(format.encode(account, &mut [0; ss58::MAX_TEXT]));
             }
             shaped(Arc::new(output.finish()), shape)
         }),
     ))
 }
 
-pub(crate) fn decode() -> ScalarUDF {
+pub(crate) fn decode(format: Option<Ss58AddressFormat>) -> ScalarUDF {
     ScalarUDF::from(SimpleScalarUDF::new_with_signature(
         "from_ss58",
         Signature::one_of(
@@ -112,12 +115,13 @@ pub(crate) fn decode() -> ScalarUDF {
         DataType::FixedSizeBinary(ACCOUNT_LEN),
         Arc::new(move |arguments| {
             let (input, shape) = argument(arguments, &DataType::Utf8View)?;
-            shaped(decode_text(input.as_ref())?, shape)
+            shaped(decode_text(input.as_ref(), format)?, shape)
         }),
     ))
 }
 
-fn decode_text(input: &dyn Array) -> Result<ArrayRef> {
+fn decode_text(input: &dyn Array, format: Option<Ss58AddressFormat>) -> Result<ArrayRef> {
+    let format = required(format)?;
     let input = input.as_string_view();
     let mut output = FixedSizeBinaryBuilder::with_capacity(input.len(), ACCOUNT_LEN);
     for (row, text) in input.iter().enumerate() {
@@ -125,21 +129,40 @@ fn decode_text(input: &dyn Array) -> Result<ArrayRef> {
             output.append_null();
             continue;
         };
-        let account = account(text, row)?;
-        output.append_value(AsRef::<[u8]>::as_ref(&account))?;
+        output.append_value(account(text, Some(row), format)?)?;
     }
     Ok(Arc::new(output.finish()))
 }
 
-pub(crate) fn account(text: &str, row: usize) -> Result<AccountId32> {
-    if text.len() > MAX_TEXT {
-        return Err(DataFusionError::Execution(format!(
-            "from_ss58 AccountId32 exceeds {MAX_TEXT} characters at batch row {row}"
-        )));
-    }
-    AccountId32::from_ss58check_with_version(text)
-        .map(|(account, _)| account)
-        .map_err(|error| external("ss58")(error).context(format!("from_ss58 at batch row {row}")))
+pub(crate) fn literal(text: &str, format: Option<Ss58AddressFormat>) -> Result<ScalarValue> {
+    let bytes = account(text, None, required(format)?)?;
+    Ok(ScalarValue::FixedSizeBinary(ACCOUNT_LEN, Some(Vec::from(bytes))))
+}
+
+fn account(text: &str, row: Option<usize>, format: Format) -> Result<[u8; ss58::ACCOUNT_BYTES]> {
+    let reason = match format.decode(text) {
+        Ok(bytes) => return Ok(bytes),
+        Err(DecodeError::ChecksumMismatch) => String::from("invalid checksum"),
+        Err(DecodeError::InvalidDigit) => String::from("invalid base58 character"),
+        Err(DecodeError::InvalidLength) => String::from("invalid length or leading zeroes"),
+        Err(DecodeError::PrefixMismatch) => format!("expected SS58 prefix {}", format.number()),
+        Err(DecodeError::TextTooLong) => {
+            return Err(match row {
+                Some(row) => DataFusionError::Execution(format!(
+                    "from_ss58 AccountId32 exceeds {} characters at batch row {row}",
+                    ss58::MAX_TEXT
+                )),
+                None => DataFusionError::Plan(format!(
+                    "SS58 account exceeds {} characters",
+                    ss58::MAX_TEXT
+                )),
+            });
+        }
+    };
+    Err(DataFusionError::Plan(match row {
+        Some(row) => format!("from_ss58 at batch row {row}: '{text}': {reason}"),
+        None => format!("from_ss58: '{text}': {reason}"),
+    }))
 }
 
 #[derive(Debug)]
@@ -238,12 +261,12 @@ impl Comparisons {
         matches!(expression, Expr::InList(_))
     }
 
-    pub(crate) fn new(decode: Arc<ScalarUDF>) -> Self {
+    pub(crate) fn new(decode: Arc<ScalarUDF>, format: Option<Ss58AddressFormat>) -> Self {
         let bound = Arc::new(ScalarUDF::from(SimpleScalarUDF::new_with_signature(
             "account_comparison_operand",
             Signature::any(1, Volatility::Immutable),
             DataType::BinaryView,
-            Arc::new(bound_operand),
+            Arc::new(move |arguments| bound_operand(arguments, format)),
         )));
         Self { decode, bound }
     }
@@ -311,19 +334,24 @@ fn conversion(text: &Expr, other: &Expr, schema: &DFSchema) -> Result<Conversion
     {
         return Err(DataFusionError::Plan(format!("cannot compare {hasher} digest with text")));
     }
-    if data != DataType::FixedSizeBinary(ACCOUNT_LEN) || !metadata.inner().contains_key(ACCOUNT) {
+    if data != DataType::FixedSizeBinary(ACCOUNT_LEN)
+        || !metadata.inner().contains_key(schema::ACCOUNT)
+    {
         return Ok(Conversion::Keep);
     }
     Ok(if parameter { Conversion::Parameter } else { Conversion::Address })
 }
 
-fn bound_operand(arguments: &[ColumnarValue]) -> Result<ColumnarValue> {
+fn bound_operand(
+    arguments: &[ColumnarValue],
+    format: Option<Ss58AddressFormat>,
+) -> Result<ColumnarValue> {
     let [value] = arguments else {
         return Err(DataFusionError::Internal(String::from("account comparison has one operand")));
     };
     if value.data_type().is_string() {
         let (input, shape) = argument(arguments, &DataType::Utf8View)?;
-        let output = decode_text(input.as_ref())?;
+        let output = decode_text(input.as_ref(), format)?;
         return shaped(cast(&output, &DataType::BinaryView)?, shape);
     }
     if !crate::arguments::is_binary(&value.data_type()) && value.data_type() != DataType::Null {
@@ -339,11 +367,11 @@ fn bound_operand(arguments: &[ColumnarValue]) -> Result<ColumnarValue> {
 pub(crate) fn parameter(value: ScalarAndMetadata) -> ScalarAndMetadata {
     let (value, metadata) = value.into_inner();
     let Some(metadata) = metadata else { return ScalarAndMetadata::new(value, None) };
-    if !metadata.inner().contains_key(ACCOUNT) {
+    if !metadata.inner().contains_key(schema::ACCOUNT) {
         return ScalarAndMetadata::new(value, Some(metadata));
     }
     let mut fields = metadata.inner().clone();
-    let _ = fields.remove(ACCOUNT);
+    let _ = fields.remove(schema::ACCOUNT);
     ScalarAndMetadata::new(value, Some(FieldMetadata::new(fields)))
 }
 
@@ -369,8 +397,11 @@ impl ScalarUDFImpl for Metadata {
 
     fn return_field_from_args(&self, args: ReturnFieldArgs<'_>) -> Result<FieldRef> {
         for key in args.scalar_arguments.iter().skip(1).step_by(2) {
-            if key.and_then(ScalarValue::try_as_str).flatten() == Some(ACCOUNT) {
-                return Err(DataFusionError::Plan(format!("with_metadata cannot set {ACCOUNT}")));
+            if matches!(key.and_then(ScalarValue::try_as_str), Some(Some(schema::ACCOUNT))) {
+                return Err(DataFusionError::Plan(format!(
+                    "with_metadata cannot set {}",
+                    schema::ACCOUNT
+                )));
             }
         }
         self.0.return_field_from_args(args)

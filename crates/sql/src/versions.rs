@@ -66,7 +66,15 @@ impl Source {
         row: &Vec<usize>,
         context: &Arc<TaskContext>,
     ) -> Result<Option<SendableRecordBatchStream>> {
-        let Some(declared) = self.declared.at(&self.name, block)? else { return Ok(None) };
+        if block < self.aligned.compatible_from()
+            && let Some(error) = self.aligned.incompatibility()
+        {
+            return Err(error);
+        }
+        let mut charge = shukuzo_core::memory::Charge::default();
+        let Some(declared) = self.declared.at(&self.name, block, &mut charge)? else {
+            return Ok(None);
+        };
         let keyed = self.keyed.iter().find(|(owner, _)| Arc::ptr_eq(owner, &declared));
         let Some((_, key)) = keyed else { return Ok(None) };
         let plan = self.slots.at(&declared, key, &self.aligned, block, Some(row), context)?;
@@ -85,16 +93,11 @@ pub(crate) fn table(
 ) -> Result<ViewTable> {
     let last = statement.tables.head.header().number;
     let aligned = storage::chain_shape(statement, name, last, chain, columns)?;
+    let compatible_from = aligned.compatible_from();
     let mut keyed = Vec::with_capacity(chain.len());
-    for owner in chain {
-        let parts = owner.storage.hashers().len();
-        let key = match storage::lookup(
-            statement,
-            name,
-            &owner.storage,
-            keys,
-            storage::KeyScope::Exact,
-        )? {
+    for owner in chain.iter().filter(|owner| owner.first >= compatible_from) {
+        let parts = owner.hasher_count();
+        let key = match storage::lookup(statement, name, owner, keys, storage::KeyScope::Exact)? {
             storage::Lookup::Key(suffix) => history::slot(&owner.entry, &suffix),
             storage::Lookup::Scan if parts == 0 => history::slot(&owner.entry, &[]),
             storage::Lookup::Missing => continue,

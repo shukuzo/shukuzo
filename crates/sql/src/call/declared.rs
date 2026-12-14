@@ -1,22 +1,21 @@
 use super::{Function, Request};
+use crate::arguments;
 use crate::error::{SqlError, external};
 use crate::storage::{self, Disagreement};
-use crate::{arguments, tables};
 use arrow::array::ArrayRef;
-use arrow::datatypes::{DataType, Field};
+use arrow::datatypes::Field;
 use core::ops::RangeInclusive;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
-use frame_decode::runtime_apis::RuntimeApiTypeInfo as _;
-use frame_decode::view_functions::ViewFunctionTypeInfo as _;
-use frame_metadata::RuntimeMetadata;
 use parity_scale_codec::{Compact, Encode as _};
-use shukuzo_core::decode::program::Program;
+use shukuzo_core::decode::program::{Binding, Program};
 use shukuzo_core::memory::{Charge, MemoryError};
+use shukuzo_core::schema::ACCOUNT;
 use shukuzo_core::schema::alignment::{AlignmentError, Declaration, Domain};
-use shukuzo_core::schema::{ACCOUNT, Schema};
-use shukuzo_store::code::Run;
-use shukuzo_store::{Store, StoreError};
-use sp_core::crypto::{AccountId32, Ss58Codec as _};
+use shukuzo_core::schema::declaration::Tree;
+use shukuzo_store::code::declared::{Definition, Held, Kind, Method, Resolved};
+use shukuzo_store::{ReadView, StoreError};
+use sp_core::crypto::Ss58AddressFormat;
+use std::sync::Arc;
 
 /// Width in bytes of a view function identifier.
 const VIEW_ID_BYTES: usize = 32;
@@ -30,238 +29,184 @@ pub(crate) struct Call {
 struct Signature {
     blocks: RangeInclusive<u32>,
     spec: u32,
-    inputs: Vec<Parameter>,
-    result: Schema,
+    resolved: Arc<Resolved>,
     view: Option<[u8; VIEW_ID_BYTES]>,
 }
 
-struct Parameter {
-    name: String,
-    ty: Schema,
-}
-
-const _: () =
-    assert!(size_of::<Parameter>() <= 192, "an input retains its selected schema by value");
-
 impl Signature {
-    fn read(store: &Store, run: Run, request: &Request, charge: &mut Charge) -> Result<Self> {
-        let block = *run.states.start();
-        let Some(selection) = run.selection else {
-            return Err(DataFusionError::Plan(format!(
-                "{request} has no runtime metadata at block {block}"
-            )));
-        };
-        let code = selection.code();
-        let spec = code.version().spec_version;
-        let metadata = code.metadata().map_err(|error| {
-            external("call metadata")(error)
-                .context(format!("{request} at block {block} (spec {spec})"))
-        })?;
-        let facts = tables::facts(store, &metadata)
-            .map_err(|error| error.context(format!("{request} at block {block} (spec {spec})")))?;
-        let result =
-            Self::from_metadata(&metadata, request, run.states, spec, facts.types(), charge);
-        result.map_err(|error| error.context(format!("{request} at block {block} (spec {spec})")))
-    }
-
-    fn from_metadata(
-        metadata: &shukuzo_store::runtime::Metadata,
-        request: &Request,
-        blocks: RangeInclusive<u32>,
-        spec: u32,
-        types: &Schema,
-        charge: &mut Charge,
-    ) -> Result<Self> {
-        let info = Method::read(&metadata.original().1, request, *blocks.start())?;
-        let mut inputs = Vec::new();
-        charge.reserve(&mut inputs, info.inputs.len()).map_err(memory_error)?;
-        for (name, id) in info.inputs {
-            charge.grow(name.len()).map_err(memory_error)?;
-            let ty = types.select_charged(&name, id, charge).map_err(declaration_error)?;
-            inputs.push(Parameter { name, ty });
+    fn method(&self) -> &Method {
+        match self.resolved.definition.as_ref() {
+            Definition::Api(wire) => &wire.root,
+            Definition::View(wire) => &wire.root.0,
+            _ => unreachable!("call declaration holds an api or view method"),
         }
-        let result =
-            types.select_charged("value", info.output, charge).map_err(declaration_error)?;
-        Ok(Self { blocks, spec, inputs, result, view: info.view })
     }
 
-    fn parameter(&self, name: &str) -> Result<&Parameter> {
-        let Some(input) = self.inputs.iter().find(|input| input.name == name) else {
+    fn definitions(&self) -> &[Tree] {
+        match self.resolved.definition.as_ref() {
+            Definition::Api(wire) => &wire.definitions,
+            Definition::View(wire) => &wire.definitions,
+            _ => unreachable!("call declaration holds an api or view method"),
+        }
+    }
+
+    fn parameter(&self, name: &str) -> Result<&Tree> {
+        let Some((_, tree)) = self.method().inputs.iter().find(|(found, _)| found == name) else {
             return Err(DataFusionError::Internal(format!(
                 "call parameter {name} was not matched"
             )));
         };
-        Ok(input)
-    }
-}
-
-struct Method {
-    inputs: Vec<(String, u32)>,
-    output: u32,
-    view: Option<[u8; VIEW_ID_BYTES]>,
-}
-
-impl Method {
-    fn read(metadata: &RuntimeMetadata, request: &Request, block: u32) -> Result<Self> {
-        let Request { function, owner, name, blocks: _, inputs: _ } = request;
-        match (function, metadata) {
-            (Function::Api, RuntimeMetadata::V15(declared)) => {
-                let info = declared.runtime_api_info(owner, name).map_err(method_error)?;
-                Ok(Self::api(&info))
-            }
-            (Function::Api, RuntimeMetadata::V16(declared)) => {
-                let info = declared.runtime_api_info(owner, name).map_err(method_error)?;
-                Ok(Self::api(&info))
-            }
-            (Function::View, RuntimeMetadata::V16(declared)) => {
-                let info = declared.view_function_info(owner, name).map_err(method_error)?;
-                Ok(Self {
-                    inputs: info
-                        .inputs
-                        .iter()
-                        .map(|input| (String::from(input.name.as_ref()), input.id))
-                        .collect(),
-                    output: info.output_id,
-                    view: Some(info.query_id),
-                })
-            }
-            (_, declared) => Err(DataFusionError::Plan(format!(
-                "metadata V{} at block {block} declares no {}",
-                declared.version(),
-                function.kind()
-            ))),
-        }
+        Ok(tree)
     }
 
-    fn api(info: &frame_decode::runtime_apis::RuntimeApiInfo<'_, u32>) -> Self {
-        Self {
-            inputs: info
-                .inputs
-                .iter()
-                .map(|input| (String::from(input.name.as_ref()), input.id))
-                .collect(),
-            output: info.output_id,
-            view: None,
-        }
+    fn binding<'tree>(&'tree self, tree: &'tree Tree) -> Result<Binding<'tree>> {
+        self.resolved.bind(tree, self.definitions()).map_err(external("call declarations"))
     }
-}
 
-fn method_error(error: impl core::fmt::Display) -> DataFusionError {
-    DataFusionError::Plan(format!("{error}"))
+    fn output_binding(&self) -> Result<Binding<'_>> {
+        self.binding(&self.method().output)
+    }
 }
 
 pub(crate) fn compile(
-    store: &Store,
+    view: &ReadView,
     request: &Request,
-    runs: Vec<Run>,
+    blocks: RangeInclusive<u32>,
     columns: &arguments::Columns,
     charge: &mut Charge,
 ) -> Result<(Vec<Call>, Option<Domain>)> {
-    let mut declarations = Vec::new();
+    let kind = match request.function {
+        Function::Api => Kind::Api,
+        Function::View => Kind::View,
+    };
     let mut workspace = charge.split(0);
-    workspace.reserve(&mut declarations, runs.len()).map_err(memory_error)?;
-    for run in runs {
-        declarations.push(Signature::read(store, run, request, &mut workspace)?);
+    let raw = view
+        .declarations(kind, &request.owner, &request.name, *blocks.end(), &mut workspace)
+        .map_err(external("call declarations"))?;
+    let store = view.store();
+    let ends = raw
+        .iter()
+        .skip(1)
+        .map(|(next, _)| next.saturating_sub(1))
+        .chain(core::iter::once(u32::MAX));
+    let mut declarations = Vec::new();
+    // reason: every row has its end, the state before the next row or the last state.
+    for ((start, held), end) in raw.iter().zip(ends) {
+        let span = (*start).max(*blocks.start())..=end.min(*blocks.end());
+        if span.is_empty() {
+            continue;
+        }
+        let block = *span.start();
+        let (resolved, code) = match held {
+            Held::Typed { declared: Some((resolved, code)), retained: _ } => (resolved, code),
+            Held::Typed { declared: None, retained: _ } => {
+                return Err(DataFusionError::Plan(format!(
+                    "{request} is not declared at block {block}"
+                )));
+            }
+            Held::Unread(_) | Held::Untyped(Some(_)) => {
+                return Err(crate::error::declared::failed_post_state(
+                    view,
+                    block,
+                    &request.to_string(),
+                    request.function.kind(),
+                    held.reason(),
+                    &mut workspace,
+                )?);
+            }
+            Held::Untyped(None) => {
+                return Err(DataFusionError::Plan(format!(
+                    "{request} has no runtime metadata at block {block}"
+                )));
+            }
+        };
+        let (_, spec) = store.declaring(code).map_err(external("call declarations"))?;
+        let view_id = match resolved.definition.as_ref() {
+            Definition::Api(_) => None,
+            Definition::View(wire) => Some(wire.root.1),
+            _ => unreachable!("call declaration holds an api or view method"),
+        };
+        declarations.push(Signature {
+            blocks: span,
+            spec,
+            resolved: Arc::new(resolved.clone()),
+            view: view_id,
+        });
     }
     let Some(first) = declarations.first() else {
         return Err(DataFusionError::Plan(format!(
             "{request} has no runtime metadata at block {}",
-            request.blocks.start()
+            blocks.start()
         )));
     };
     let Some(last) = declarations.last() else {
         return Err(DataFusionError::Internal(String::from("call declarations have no last run")));
     };
     names(request, first, &declarations)?;
-    if request.inputs.len() != last.inputs.len() {
+    if request.inputs.len() != last.method().inputs.len() {
         return Err(DataFusionError::Plan(format!(
             "{request} at block {} declares {} inputs, got {}",
             last.blocks.start(),
-            last.inputs.len(),
+            last.method().inputs.len(),
             request.inputs.len()
         )));
     }
-    let mut schemas = Vec::new();
-    workspace.reserve(&mut schemas, declarations.len()).map_err(memory_error)?;
-    for input in &last.inputs {
-        schemas.clear();
+    for (name, _) in &last.method().inputs {
+        let mut types = Vec::with_capacity(declarations.len());
         for declaration in &declarations {
-            schemas.push(&declaration.parameter(&input.name)?.ty);
+            let binding = declaration.binding(declaration.parameter(name)?)?;
+            types.push(
+                Declaration::bound(name, binding, &mut workspace).map_err(declaration_error)?,
+            );
         }
-        let _ = align(request, &input.name, &declarations, &schemas, &[], charge)?;
+        let _ = align(request, name, &declarations, &types, &[], charge)?;
     }
     let paths = columns.paths("value");
     let result = if columns.uses("value") {
-        schemas.clear();
-        schemas.extend(declarations.iter().map(|run| &run.result));
-        Some(align(request, "value", &declarations, &schemas, &paths, charge)?)
+        let mut types = Vec::with_capacity(declarations.len());
+        for declaration in &declarations {
+            let binding = declaration.output_binding()?;
+            types.push(
+                Declaration::bound("value", binding, &mut workspace).map_err(declaration_error)?,
+            );
+        }
+        Some(align(request, "value", &declarations, &types, &paths, charge)?)
     } else {
         None
     };
+    let format = store.chain().ss58_format();
     let mut calls = Vec::new();
     charge.reserve(&mut calls, declarations.len()).map_err(memory_error)?;
     for run in &declarations {
         let block = run.blocks.start();
-        let input = encode(run, last, &request.inputs, charge).map_err(|error| {
+        let input = encode(run, last, &request.inputs, format, charge).map_err(|error| {
             error.context(format!("{request} at block {block} (spec {})", run.spec))
         })?;
-        let program = result_program(&run.result, &paths, charge)?;
+        let binding = run.output_binding()?;
+        let program = match &result {
+            Some(domain) => Program::declared(binding, &domain.selection(), charge)
+                .map_err(declaration_error)?,
+            None => Program::skip_declared(binding, charge).map_err(declaration_error)?,
+        };
         calls.push(Call { blocks: run.blocks.clone(), input, program });
     }
     Ok((calls, result))
 }
 
-/// Projects complete record members by their name in this runtime, retaining the native layout
-/// of nested values for alignment. A tagged enum's tag requires its native arms.
-fn result_program(schema: &Schema, paths: &[Vec<String>], charge: &mut Charge) -> Result<Program> {
-    if paths.is_empty() || paths.iter().any(Vec::is_empty) {
-        return whole_result_program(schema);
-    }
-    let [(_, native)] = schema.columns() else {
-        return Err(DataFusionError::Internal(String::from("runtime call has one result")));
-    };
-    let DataType::Struct(fields) = native.data_type() else { return whole_result_program(schema) };
-    if fields.find("tag").is_some() && fields.find("variants").is_some() {
-        return whole_result_program(schema);
-    }
-    let count = fields.iter().filter(|field| requested_member(field, paths)).count();
-    if count == 0 || count == fields.len() {
-        return whole_result_program(schema);
-    }
-    let mut indices = Vec::new();
-    let mut scratch = charge.split(0);
-    scratch.reserve(&mut indices, count).map_err(memory_error)?;
-    let bytes = count.checked_mul(size_of::<usize>()).ok_or(MemoryError::Overflow);
-    scratch.grow(bytes.map_err(memory_error)?).map_err(memory_error)?;
-    for (index, field) in fields.iter().enumerate() {
-        if requested_member(field, paths) {
-            indices.push(vec![index]);
-        }
-    }
-    Program::selected_charged(schema, 0, &indices, charge).map_err(external("runtime call result"))
-}
-
-fn whole_result_program(schema: &Schema) -> Result<Program> {
-    Program::try_new(schema, 0).map_err(external("runtime call result"))
-}
-
-fn requested_member(field: &Field, paths: &[Vec<String>]) -> bool {
-    paths.iter().any(|path| path.first().is_some_and(|name| name == field.name()))
-}
-
 fn names(request: &Request, first: &Signature, declarations: &[Signature]) -> Result<()> {
+    let first_inputs = &first.method().inputs;
     for run in declarations {
-        let repeated = run.inputs.iter().enumerate().any(|(position, input)| {
-            run.inputs.iter().take(position).any(|prior| prior.name == input.name)
+        let run_inputs = &run.method().inputs;
+        let repeated = run_inputs.iter().enumerate().any(|(position, (name, _))| {
+            run_inputs.iter().take(position).any(|(prior, _)| prior == name)
         });
-        let same = run.inputs.len() == first.inputs.len()
-            && run
-                .inputs
+        let same = run_inputs.len() == first_inputs.len()
+            && run_inputs
                 .iter()
-                .all(|input| first.inputs.iter().any(|prior| prior.name == input.name));
+                .all(|(name, _)| first_inputs.iter().any(|(prior, _)| prior == name));
         if repeated || !same {
-            let before: Vec<_> = first.inputs.iter().map(|input| &input.name).collect();
-            let after: Vec<_> = run.inputs.iter().map(|input| &input.name).collect();
+            let before: Vec<_> = first_inputs.iter().map(|(name, _)| name).collect();
+            let after: Vec<_> = run_inputs.iter().map(|(name, _)| name).collect();
             return Err(DataFusionError::Plan(format!(
                 "cannot read {request} over blocks {} to {}: at block {} the parameter names \
                  change from {before:?} (spec {}) to {after:?} (spec {}), or are repeated",
@@ -280,23 +225,14 @@ fn align(
     request: &Request,
     member: &str,
     signatures: &[Signature],
-    schemas: &[&Schema],
+    types: &[Declaration],
     paths: &[Vec<String>],
     charge: &mut Charge,
 ) -> Result<Domain> {
-    let mut types = Vec::new();
-    let mut workspace = charge.split(0);
-    workspace.reserve(&mut types, schemas.len()).map_err(memory_error)?;
-    for &schema in schemas {
-        types.push(
-            Declaration::new_charged(schema, 0, &mut workspace)
-                .map_err(external("call declaration"))?,
-        );
-    }
-    match Domain::new_projected_charged(&types, paths, charge) {
+    match Domain::new_projected_charged(types, paths, charge) {
         Ok(domain) => Ok(domain),
         Err(error) if error.is_incompatible() => {
-            Err(disagreement(request, member, signatures, &types, paths, &mut workspace)?)
+            Err(disagreement(request, member, signatures, types, paths, charge)?)
         }
         Err(error) => Err(declaration_error(error)),
     }
@@ -322,13 +258,20 @@ fn disagreement(
     // reason: each signature contributes one declaration at the same position.
     let old = signatures.get(before).expect("the index names a signature");
     let new = signatures.get(after).expect("the index names a signature");
+    let (earlier, later) = Declaration::describe_pair(
+        types.get(before).expect("the index names a declaration"),
+        types.get(after).expect("the index names a declaration"),
+        &path,
+        charge,
+    )
+    .map_err(external("call alignment"))?;
     Ok(storage::changed(
         &format!("{request}.{member}"),
         &path,
         Some(&request.blocks),
         *new.blocks.start(),
-        (old.spec, storage::describe(types, before, &path, charge)?),
-        (new.spec, storage::describe(types, after, &path, charge)?),
+        (old.spec, earlier),
+        (new.spec, later),
     ))
 }
 
@@ -336,39 +279,35 @@ fn encode(
     run: &Signature,
     last: &Signature,
     values: &[ScalarValue],
+    format: Option<Ss58AddressFormat>,
     charge: &mut Charge,
 ) -> Result<Vec<u8>> {
     let mut input = Vec::new();
     let mut allocation = charge.split(0);
-    for parameter in &run.inputs {
-        let Some(position) = last.inputs.iter().position(|prior| prior.name == parameter.name)
-        else {
-            return Err(DataFusionError::Internal(format!(
-                "unmatched call parameter {}",
-                parameter.name
-            )));
+    let last_inputs = &last.method().inputs;
+    for (name, tree) in &run.method().inputs {
+        let Some(position) = last_inputs.iter().position(|(prior, _)| prior == name) else {
+            return Err(DataFusionError::Internal(format!("unmatched call parameter {name}")));
         };
         let Some(value) = values.get(position) else {
             return Err(DataFusionError::Internal(format!(
                 "no call argument at position {position}"
             )));
         };
-        let Some((_, field)) = parameter.ty.columns().first() else {
-            return Err(DataFusionError::Internal(String::from(
-                "call parameter type has no field",
-            )));
-        };
         let mut workspace = charge.split(0);
-        let declaration = Declaration::new_charged(&parameter.ty, 0, &mut workspace)
+        let binding = run.binding(tree)?;
+        let declaration =
+            Declaration::bound(name, binding, &mut workspace).map_err(declaration_error)?;
+        let domain = Domain::new_charged(core::slice::from_ref(&declaration), &mut workspace)
             .map_err(declaration_error)?;
-        let value = array(value, field)?;
+        let field = domain.field();
+        let value = array(value, field, format)?;
         let Some(bytes) = declaration
             .native_literal(value.as_ref(), 0, &mut workspace)
             .map_err(declaration_error)?
         else {
             return Err(DataFusionError::Plan(format!(
-                "argument {} cannot be encoded as {}",
-                parameter.name,
+                "argument {name} cannot be encoded as {}",
                 field.data_type()
             )));
         };
@@ -396,20 +335,17 @@ fn encode(
     }
 }
 
-fn array(value: &ScalarValue, field: &Field) -> Result<ArrayRef> {
+fn array(
+    value: &ScalarValue,
+    field: &Field,
+    format: Option<Ss58AddressFormat>,
+) -> Result<ArrayRef> {
     if field.metadata().contains_key(ACCOUNT)
         && let Some(Some(text)) = value.try_as_str()
     {
-        const SS58_TEXT: usize = 50;
-        if text.len() > SS58_TEXT {
-            return Err(DataFusionError::Plan(format!(
-                "SS58 account exceeds {SS58_TEXT} characters"
-            )));
-        }
-        let (account, _) =
-            AccountId32::from_ss58check_with_version(text).map_err(external("SS58 account"))?;
-        let bytes = Vec::from(AsRef::<[u8]>::as_ref(&account));
-        return arguments::array(&ScalarValue::FixedSizeBinary(32, Some(bytes)), field);
+        let account = crate::ss58::literal(text, format)
+            .map_err(|error| error.context(format!("argument {}", field.name())))?;
+        return arguments::array(&account, field);
     }
     arguments::call_array(value, field)
 }

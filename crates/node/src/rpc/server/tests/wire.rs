@@ -106,7 +106,7 @@ impl Answer {
 }
 
 /// The bytes of `bytes` at `range`, which the caller keeps inside them.
-fn part(bytes: &[u8], range: impl core::slice::SliceIndex<[u8], Output = [u8]>) -> &[u8] {
+fn part<Range: core::slice::SliceIndex<[u8], Output = [u8]>>(bytes: &[u8], range: Range) -> &[u8] {
     bytes.get(range).expect("the range lies within the bytes")
 }
 
@@ -235,7 +235,8 @@ fn dechunk(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
 
 /// A connection to `address`; a read waits for the server to answer or close.
 fn connect(address: &SocketAddr) -> TcpStream {
-    let stream = TcpStream::connect(address).expect("the server accepts connections");
+    let stream = TcpStream::connect_timeout(address, shukuzo_test_utils::wait::ANSWER)
+        .expect("the server accepts connections");
     stream.set_nodelay(true).expect("a connected stream sets no delay");
     stream
 }
@@ -243,18 +244,18 @@ fn connect(address: &SocketAddr) -> TcpStream {
 /// `bytes` with every `{host}` replaced by `address`.
 pub(crate) fn hosted(bytes: &[u8], address: &SocketAddr) -> Vec<u8> {
     let host = format!("{address}");
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut output = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {
         if part(bytes, at..).starts_with(b"{host}") {
-            out.extend_from_slice(host.as_bytes());
+            output.extend_from_slice(host.as_bytes());
             at += 6;
         } else {
-            out.extend_from_slice(part(bytes, at..=at));
+            output.extend_from_slice(part(bytes, at..=at));
             at += 1;
         }
     }
-    out
+    output
 }
 
 /// A POST of `body` from an allowed origin, the connection closed after its answer.
@@ -306,11 +307,11 @@ pub(crate) const UPGRADE: &str = "GET / HTTP/1.1\r\nHost: {host}\r\nOrigin: http
 
 /// What the server at `address` writes when `pieces` are written in turn, `pause` apart, read
 /// until `done` holds of what arrived or the server closes.
-pub(crate) fn exchange(
+pub(crate) fn exchange<F: Fn(&Answer) -> bool>(
     address: &SocketAddr,
     pieces: &[&[u8]],
     pause: Duration,
-    done: impl Fn(&Answer) -> bool,
+    done: F,
 ) -> Answer {
     let mut stream = connect(address);
     for (index, piece) in pieces.iter().enumerate() {

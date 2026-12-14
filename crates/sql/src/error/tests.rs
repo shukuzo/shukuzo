@@ -6,7 +6,7 @@ use datafusion::common::{self, Column, DataFusionError, Diagnostic, TableReferen
 use datafusion::sql::sqlparser::parser::ParserError;
 use shukuzo_core::schema::declaration::{Address, Outer};
 use shukuzo_store::StoreError;
-use shukuzo_store::code::declared::{Event, Outcomes, Run, Unread};
+use shukuzo_store::code::declared::{Outcomes, Run, StorageName, Unread};
 
 use crate::error::declared::Rule;
 use crate::error::{self, SqlError};
@@ -153,7 +153,7 @@ fn declaration_refusals_name_the_runtime_interval_and_the_next_read() {
     events.outer.events.push(3);
     let mut entries = events.clone();
     for pallet in ["System", "Foo"] {
-        entries.events.as_mut().unwrap().push(Event {
+        entries.events.as_mut().unwrap().push(StorageName {
             pallet: pallet.into(),
             name: "Events".into(),
             prefix: [0; 32],

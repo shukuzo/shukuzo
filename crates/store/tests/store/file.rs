@@ -1,18 +1,17 @@
+use std::fs::OpenOptions;
+use std::io::{self, Cursor, Read};
+
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::{File, file};
-use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use std::fs::OpenOptions;
-use std::io;
-use std::io::{Cursor, Read};
 
 #[test]
 fn file_identity_matches_blake2b() {
     let mut reader = Cursor::new(b"prefixabc");
     reader.set_position(6);
     let actual = File::import(&mut reader).unwrap();
-    let hash = H256::from_slice(
+    let hash = sp_core::H256::from_slice(
         &hex::decode("bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319").unwrap(),
     );
     let claim = File::decode_all(&mut (hash, 3_u64).encode().as_slice()).unwrap();
@@ -21,7 +20,7 @@ fn file_identity_matches_blake2b() {
     assert_eq!(actual.hash(), hash);
     assert_eq!(actual.bytes(), 3);
     assert_eq!(actual.name(), hex::encode(hash));
-    for encoded in [(H256::zero(), 3_u64).encode(), (hash, 4_u64).encode()] {
+    for encoded in [(sp_core::H256::zero(), 3_u64).encode(), (hash, 4_u64).encode()] {
         let claim = File::decode_all(&mut encoded.as_slice()).unwrap();
         assert_ne!(actual, claim);
     }

@@ -1,6 +1,7 @@
-use crate::finality::Finalized;
-use crate::{StoreError, finality};
 use core::ops::RangeInclusive;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 #[cfg(any(test, feature = "testing"))]
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::{MerkleValues, StorageBytes};
@@ -8,8 +9,9 @@ use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
 use sp_storage::ChildInfo;
 use sp_trie::TrieConfiguration as _;
-use std::collections::BTreeMap;
-use std::sync::Arc;
+
+use crate::StoreError;
+use crate::finality::{self, Finalized};
 
 /// Values obtained from an SDK proof at one finalized state; absence is a proved value.
 ///
@@ -18,7 +20,11 @@ pub struct Read {
     finalized: Finalized,
     child: Option<ChildInfo>,
     values: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-    _charge: shukuzo_core::memory::Charge,
+    #[expect(
+        dead_code,
+        reason = "keeps the proved values and child info charged until the read drops"
+    )]
+    charge: shukuzo_core::memory::Charge,
 }
 
 impl Read {
@@ -79,28 +85,6 @@ impl Proven {
         Ok(Self { blocks, values, held: step, code, charge })
     }
 
-    /// Folds in the next block, `finalized`, whose `values`, admitted under `step`, fold to its
-    /// state root and replace the last block's.
-    pub(crate) fn push(
-        &mut self,
-        values: MerkleValues,
-        finalized: Finalized,
-        mut step: shukuzo_core::memory::Charge,
-    ) -> Result<(), StoreError> {
-        authenticate(&values, &finalized, &mut step)?;
-        let value = code_value(&values);
-        if code_value(&self.values) != value {
-            let hash = crate::code::history::authenticated_value(value.as_ref());
-            if self.code.last().is_none_or(|(_, before)| *before != hash) {
-                self.code.push((finalized.header().number, hash));
-            }
-        }
-        self.blocks.push(finalized);
-        self.values = values;
-        self.held = step;
-        Ok(())
-    }
-
     /// Code identities computed where the proof's state roots were authenticated.
     pub(crate) fn code_hash(&self, number: u32) -> Result<Option<H256>, StoreError> {
         let _ = self.covering(number..=number)?;
@@ -137,6 +121,28 @@ impl Proven {
         }
         Err(StoreError::MissingAncestry)
     }
+
+    /// Folds in the next block, `finalized`, whose `values`, admitted under `step`, fold to its
+    /// state root and replace the last block's.
+    pub(crate) fn push(
+        &mut self,
+        values: MerkleValues,
+        finalized: Finalized,
+        mut step: shukuzo_core::memory::Charge,
+    ) -> Result<(), StoreError> {
+        authenticate(&values, &finalized, &mut step)?;
+        let value = code_value(&values);
+        if code_value(&self.values) != value {
+            let hash = crate::code::history::authenticated_value(value.as_ref());
+            if self.code.last().is_none_or(|(_, before)| *before != hash) {
+                self.code.push((finalized.header().number, hash));
+            }
+        }
+        self.blocks.push(finalized);
+        self.values = values;
+        self.held = step;
+        Ok(())
+    }
 }
 
 /// Checks that `values` fold to `finalized`'s state root under `step`, which then holds what
@@ -161,7 +167,6 @@ fn code_value(values: &MerkleValues) -> Option<StorageBytes<&[u8]>> {
         .map(|at| values.elements().get(at).expect("position indexes the elements").value())
 }
 
-/// Reads values out of a verified state proof.
 pub mod read;
 
 /// Checks `encoded`, a body as the network encodes it, against `finalized`'s extrinsics root in

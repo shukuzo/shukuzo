@@ -777,7 +777,7 @@ fn queued_upgrade_executes_new_code_and_keeps_both_facts() {
                 let db = redb::Database::open(database).unwrap();
                 let read = db.begin_read().unwrap();
                 let rows = read
-                    .open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("runtimes/3"))
+                    .open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("runtimes"))
                     .unwrap();
                 assert_eq!(
                     rows.len().unwrap(),
@@ -786,7 +786,7 @@ fn queued_upgrade_executes_new_code_and_keeps_both_facts() {
                 );
                 // Both codes declare 6000 through BABE. Only the second disagrees through Aura.
                 let durations = read
-                    .open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("slot-durations/1"))
+                    .open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("slot-durations"))
                     .unwrap();
                 let outcomes = [(0_u8, 6000_u64).encode(), (2_u8, 12000_u64, 6000_u64).encode()];
                 for ((hash, spec_version), outcome) in hashes.into_iter().zip([1, 2]).zip(outcomes) {

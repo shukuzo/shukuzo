@@ -1,13 +1,15 @@
 //! Idle HTTP connections, each marked with the order in which it began to wait.
 
-use crate::rpc::server::input;
 use core::net::{IpAddr, SocketAddr};
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll};
+use std::sync::Arc;
+
 use futures::task::AtomicWaker;
 use parking_lot::Mutex;
-use std::sync::Arc;
 use tokio::net::TcpStream;
+
+use crate::rpc::server::input;
 
 /// The mark of a connection that is not waiting idle.
 const ACTIVE: u64 = u64::MAX;
@@ -177,11 +179,13 @@ impl Parking {
 
 #[cfg(test)]
 mod tests {
-    use super::{Idle, Parking};
-    use crate::rpc::server::input;
     use core::net::{IpAddr, Ipv4Addr};
     use core::task::{Context, Poll, Waker};
+
     use tokio::io::AsyncWriteExt as _;
+
+    use crate::rpc::server::idle::{Idle, Parking};
+    use crate::rpc::server::input;
 
     const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
@@ -202,13 +206,14 @@ mod tests {
         assert!(!idle.close_oldest(&LOCAL));
     }
 
+    const OTHER: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+    const THIRD: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+
     /// An arrival chooses the longest-waiting connection of its own address even when another
     /// address has waited longer, and the longest-waiting of any address when none of its own
     /// waits.
     #[test]
     fn an_arrival_chooses_its_own_address_first() {
-        const OTHER: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
-        const THIRD: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
         let idle = Idle::default();
         let other = idle.register(&OTHER);
         let older = idle.register(&LOCAL);

@@ -19,9 +19,13 @@ pub(crate) mod point;
 pub(crate) mod server;
 mod subtensor;
 
-use crate::service::{Client, TransactionPool};
 use core::borrow::Borrow;
 use core::ops::ControlFlow;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Instant;
+
 use futures::FutureExt as _;
 use jsonrpsee::core::server::{DisconnectError, MethodCallback};
 use jsonrpsee::core::{BoxError, RegisterMethodError};
@@ -30,7 +34,8 @@ use jsonrpsee::{Extensions, PendingSubscriptionSink, RpcModule, SubscriptionClos
 use sc_client_api::{ExecutorProvider as _, HeaderBackend as _};
 use sc_network::multiaddr::Protocol;
 use sc_rpc::utils::Subscription;
-use sc_rpc_api::{DenyUnsafe, chain, state::Error};
+use sc_rpc_api::state::Error;
+use sc_rpc_api::{DenyUnsafe, chain};
 use sc_rpc_spec_v2::archive;
 use sc_service::config::{Multiaddr, PrometheusConfig};
 use sc_service::{RpcHandlers, SpawnTaskHandle, SpawnTasksParams};
@@ -48,11 +53,9 @@ use sp_core::traits::{CallContext, RuntimeCode, SpawnNamed, WrappedRuntimeCode};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, IterArgs, OverlayedChanges, StateMachine};
 use sp_storage::ChildInfo;
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
-use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
+
+use crate::service::{Client, TransactionPool};
 
 /// How many JSON-RPC calls run at once: the server serves on as many threads and its pool admits
 /// as many calls.
@@ -62,11 +65,11 @@ pub(crate) const SERVING: usize = 2;
 /// object that [`ErrorObjectOwned::from`] renders with the SDK's code and message.
 #[derive(Debug)]
 pub(crate) enum RpcError {
-    /// `babe_epochAuthorship` failed; the inner error says why.
-    Babe(keystore::babe::BabeError),
     /// Unwinds native answer construction so its worker releases the partial answer and serving
     /// permits before the caller writes the busy reply.
     AnswerTimeout,
+    /// `babe_epochAuthorship` failed; the inner error says why.
+    Babe(keystore::babe::BabeError),
     /// The serving pool or the connection holds no room for the call.
     Busy,
     /// A memoized runtime call failed.
@@ -521,9 +524,9 @@ fn application<Cause: core::error::Error + Send + Sync + 'static>(
 }
 
 /// `rpc_methods`, listing the module's methods and the server's `entries`.
-fn discovery(
+fn discovery<Entries: Iterator<Item = &'static str>>(
     module: &mut RpcModule<()>,
-    entries: impl Iterator<Item = &'static str>,
+    entries: Entries,
     consensus: tokio::sync::watch::Receiver<Arc<crate::service::ConsensusMode>>,
 ) -> Result<(), RegisterMethodError> {
     let mut names: Vec<_> = module.method_names().chain(entries).collect();
@@ -642,9 +645,13 @@ pub(crate) fn handler(callback: &MethodCallback) -> *const () {
 /// `params` read as the server code that jsonrpsee's `rpc` attribute generates reads them, which
 /// is how the SDK's methods read theirs: an object into `Named` by the parameters' names,
 /// anything else in order by `positional`, each trailing `Option` parameter optional.
-fn parameters<'params, Named: Deserialize<'params>>(
+fn parameters<
+    'params,
+    Named: Deserialize<'params>,
+    F: FnOnce(&mut ParamsSequence<'params>) -> Result<Named, Box<ErrorObjectOwned>>,
+>(
     params: &'params Params<'params>,
-    positional: impl FnOnce(&mut ParamsSequence<'params>) -> Result<Named, Box<ErrorObjectOwned>>,
+    positional: F,
 ) -> Result<Named, Box<ErrorObjectOwned>> {
     if params.is_object() {
         return params.parse().map_err(Box::new);
@@ -679,6 +686,11 @@ pub(crate) struct KeptBlock {
 #[derive(Clone)]
 pub(crate) struct Hex<B>(pub B);
 
+const _: () = assert!(
+    size_of::<Hex<Vec<u8>>>() == size_of::<Vec<u8>>(),
+    "a hex extrinsic occupies only its byte vector"
+);
+
 impl<B: AsRef<[u8]>> Serialize for Hex<B> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         memo::serialize_hex(self.0.as_ref(), serializer)
@@ -704,11 +716,8 @@ impl BlockReads {
             .map_err(|error| read_block(sp_blockchain::Error::from(error)))?;
         let justifications = sc_client_api::BlockBackend::justifications(&*self.client, *hash)
             .map_err(read_block)?;
-        // reason: `Option::zip` keeps the block only where header and body are both kept.
-        Ok(header.zip(extrinsics).map(|(header, extrinsics)| SignedBlock {
-            block: KeptBlock { header, extrinsics },
-            justifications,
-        }))
+        let (Some(header), Some(extrinsics)) = (header, extrinsics) else { return Ok(None) };
+        Ok(Some(SignedBlock { block: KeptBlock { header, extrinsics }, justifications }))
     }
 }
 
@@ -745,24 +754,20 @@ struct ArchiveBodyParams {
 /// `ArchiveApi::archive_v1_body` (`substrate/client/rpc-spec-v2/src/archive/api.rs:42-43`).
 fn archive_body_module(context: BlockReads) -> Result<RpcModule<()>, RegisterMethodError> {
     let mut module = RpcModule::new(context);
-    let _ = module.register_method(
-        "archive_v1_body",
-        |params, bodies, _| -> Result<Option<Vec<Hex<Vec<u8>>>>, RpcError> {
-            let hash = parameters(&params, |sequence| {
-                Ok(ArchiveBodyParams { hash: sequence.next().map_err(Box::new)? })
-            })?
-            .hash;
-            // reason: the SDK's archive answers null for an absent block and for any failed
-            // read alike (`substrate/client/rpc-spec-v2/src/archive/archive.rs:120-131`), and
-            // the store writes a body only with its header.
-            let Ok(extrinsics) =
-                bodies.store.extrinsics(&hash, |extrinsic| Hex(Vec::from(extrinsic)))
-            else {
-                return Ok(None);
-            };
-            Ok(extrinsics)
-        },
-    )?;
+    let _ = module.register_method("archive_v1_body", |params, bodies, _| {
+        let hash = parameters(&params, |sequence| {
+            Ok(ArchiveBodyParams { hash: sequence.next().map_err(Box::new)? })
+        })?
+        .hash;
+        // reason: the SDK's archive answers null for an absent block and for any failed
+        // read alike (`substrate/client/rpc-spec-v2/src/archive/archive.rs:120-131`), and
+        // the store writes a body only with its header.
+        let Ok(extrinsics) = bodies.store.extrinsics(&hash, |extrinsic| Hex(Vec::from(extrinsic)))
+        else {
+            return Ok(None);
+        };
+        Ok::<_, RpcError>(extrinsics)
+    })?;
     Ok(module.remove_context())
 }
 
@@ -943,13 +948,13 @@ impl RuntimeCalls {
 
     /// `method` at block `at` for a JSON answer: a code-only fact from the code `state` selects,
     /// any other call through the memo.
-    async fn respond<State: Borrow<BlockTrie> + Send + 'static>(
+    async fn respond<State: Borrow<BlockTrie> + Send + 'static, F: FnOnce() -> State + Send>(
         &self,
         response: Option<&answer::Response>,
         method: String,
         input: sp_core::Bytes,
         at: &H256,
-        state: impl FnOnce() -> State + Send,
+        state: F,
     ) -> Result<Answered, memo::Failure> {
         let Some(call) = shukuzo_store::runtime::Call::parse(&method, &input) else {
             return self
@@ -972,13 +977,16 @@ impl RuntimeCalls {
 
     /// A kept answer leaves its request's state in place. The elected producer takes that
     /// state into the blocking execution only after it has its permits.
-    async fn execute_bytes<State: Borrow<BlockTrie> + Send + 'static>(
+    async fn execute_bytes<
+        State: Borrow<BlockTrie> + Send + 'static,
+        F: FnOnce() -> State + Send,
+    >(
         &self,
         response: Option<memo::Output<'_>>,
         method: String,
         input: sp_core::Bytes,
         at: &H256,
-        state: impl FnOnce() -> State + Send,
+        state: F,
     ) -> Result<bytes::Bytes, memo::Failure> {
         let block = *at;
         self.memo
@@ -1329,6 +1337,7 @@ fn block_walk(
     }
     let mut hashes = vec![to_meta.hash];
     let mut last = to_meta.clone();
+    // Bound: each parent lowers the height by one until the start height or cancellation.
     while last.number > from_meta.number {
         if cancelled(stopped) {
             return Ok(None);
@@ -1551,8 +1560,11 @@ impl StorageDiff {
             };
             let (tx, rx) = mpsc::channel(STORAGE_QUERY_BUF);
             let worker = crate::blocking::run(move || {
-                // reason: `Option::zip` serves the call only while its connection and its permits are both held.
-                storage_diff(&client, &hash, &previous_hash, items, &tx, connection.zip(permits));
+                let serving = match (connection, permits) {
+                    (Some(connection), Some(permits)) => Some((connection, permits)),
+                    (None, _) | (_, None) => None,
+                };
+                storage_diff(&client, &hash, &previous_hash, items, &tx, serving);
             });
             let forward = storage_diff_forward(sink, rx);
             let (joined, ()) = futures::future::join(worker, forward).await;
@@ -1569,6 +1581,7 @@ impl StorageDiff {
 /// Forwards the worker's events until the subscription or the worker ends; returning drops `rx`,
 /// whose closing stops the worker.
 async fn storage_diff_forward(sink: Subscription, mut rx: mpsc::Receiver<ArchiveStorageDiffEvent>) {
+    // Bound: forward one event at a time until the worker or subscription closes.
     loop {
         tokio::select! {
             () = sink.closed() => return,
@@ -1629,7 +1642,7 @@ fn storage_diff(
         Ok(ControlFlow::Continue(common)) => common,
         Ok(ControlFlow::Break(())) => return,
         Err(error) => {
-            let _ = events.send(ArchiveStorageDiffEvent::err(format!("{error}")));
+            let _ = events.send(ArchiveStorageDiffEvent::err(diff_message(&error)));
             return;
         }
     };
@@ -1652,7 +1665,7 @@ fn storage_diff(
             Ok(false) => return,
             Err(error) => {
                 if !tx.is_closed() {
-                    let _ = events.send(ArchiveStorageDiffEvent::err(format!("{error}")));
+                    let _ = events.send(ArchiveStorageDiffEvent::err(diff_message(&error)));
                 }
                 return;
             }
@@ -1735,6 +1748,7 @@ fn common_ancestor(
     };
     let finalized = client.info().finalized_number;
     let (mut current_ok, mut earlier_ok) = (None, None);
+    // Bound: lower one height per parent until a common ancestor, missing header or cancellation.
     while current.hash != earlier.hash {
         if cancelled() {
             return Ok(ControlFlow::Break(()));
@@ -1827,18 +1841,17 @@ fn trie_diff(
 /// Reasons a trie's diff stops with an error event.
 #[derive(Debug)]
 enum DiffError {
-    /// A state read failed, rendered as the SDK renders it.
-    State(Box<sp_blockchain::Error>),
     /// The candidate keys of the transitions could not be read.
     Candidates(shukuzo_store::StoreError),
+    /// A state read failed, rendered as the SDK renders it.
+    State(Box<sp_blockchain::Error>),
 }
 
-impl core::fmt::Display for DiffError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::State(error) => core::fmt::Display::fmt(error, f),
-            Self::Candidates(error) => core::fmt::Display::fmt(error, f),
-        }
+/// The inner error's message as sent in a storage diff event.
+fn diff_message(error: &DiffError) -> String {
+    match error {
+        DiffError::Candidates(source) => format!("{source}"),
+        DiffError::State(source) => format!("{source}"),
     }
 }
 
@@ -1876,6 +1889,7 @@ impl TrieDiff<'_, '_> {
         prefix: &[u8],
     ) -> Result<bool, DiffError> {
         let mut after = None;
+        // Bound: each key advances `after` until the prefix ends or the receiver closes.
         loop {
             let next = candidates
                 .next(self.query.child.as_ref(), prefix, after.as_deref(), &|| self.tx.is_closed())
@@ -1931,10 +1945,10 @@ impl TrieDiff<'_, '_> {
 
     /// Compares one raw field across `sides`; `Break(())` on close, `Continue(None)` when
     /// unchanged, or the operation and value to send.
-    fn compare<Value: PartialEq>(
+    fn compare<Value: PartialEq, F: Fn(&BlockTrie) -> Result<Option<Value>, DiffError>>(
         &self,
         sides: Sides,
-        read: impl Fn(&BlockTrie) -> Result<Option<Value>, DiffError>,
+        read: F,
     ) -> Result<ControlFlow<(), Option<(ArchiveStorageDiffOperationType, Value)>>, DiffError> {
         let (current, earlier) = match sides {
             Sides::Current => (read(self.state)?, None),
@@ -1984,6 +1998,7 @@ impl TrieDiff<'_, '_> {
             current.next().transpose().map_err(failed)?,
             earlier.next().transpose().map_err(failed)?,
         );
+        // Bound: consume at least one key until both iterators end or the receiver closes.
         loop {
             if self.tx.is_closed() {
                 return Ok(false);

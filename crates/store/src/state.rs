@@ -985,13 +985,9 @@ impl FlatStorage {
         if let Some(Element::Short { key, hashed: true, value }) = element
             && value.as_ref() == hash.as_bytes()
         {
-            return self.layered(
-                self.layers(&self.branch),
-                Some(merkle),
-                None,
-                key,
-                &mut |stored| Ok(stored.map(|stored| stored.bytes.into_owned())),
-            );
+            return self.layered(self.layers(&self.branch), None, key, &mut |stored| {
+                Ok(stored.map(|stored| stored.bytes.into_owned()))
+            });
         }
         // reason: only prefixes shorter than an entry id, outside the child prefix, name nodes
         // above the elements.
@@ -1010,7 +1006,7 @@ impl FlatStorage {
         {
             return Ok(Some(value));
         }
-        self.keyspaced_node(merkle, hash, prefix)
+        self.keyspaced_node(hash, prefix)
     }
 
     /// The node at `hash` and `prefix` in `child`, or in the main trie if absent, rebuilt from
@@ -1036,10 +1032,9 @@ impl FlatStorage {
     }
 
     /// The node at `hash` and `prefix` in the child trie of whichever SDK keyspace begins
-    /// `prefix`, among the children of the finalized state that `merkle` holds.
+    /// `prefix`, among the children of the finalized state.
     fn keyspaced_node(
         &self,
-        merkle: &MerkleValues,
         hash: &H256,
         prefix: &Prefix<'_>,
     ) -> Result<Option<Vec<u8>>, StoreError> {
@@ -1051,7 +1046,6 @@ impl FlatStorage {
             // reason: a stored child root is the 32-byte root the store computed for it.
             let root = self.layered(
                 self.layers(&self.branch),
-                Some(merkle),
                 None,
                 &child.prefixed_storage_key(),
                 &mut |value| Ok(value.is_some()),

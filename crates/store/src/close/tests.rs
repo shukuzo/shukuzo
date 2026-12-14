@@ -1948,7 +1948,6 @@ fn head_closing_packs_entries_by_kind() {
                     Some(block),
                     None,
                     None,
-                    None,
                     key,
                 )
                 .unwrap()
@@ -2461,11 +2460,18 @@ pub(crate) fn kept_account_index() -> Entry {
 #[test]
 fn packed_index_keeps_disconnected_declaration_domains() {
     use crate::file::packed::{Packed, RegionKey, RegionRole};
-    let declarations = [
-        (32..=39, Some(crate::import::index::Sources::new())),
-        (40..=47, None),
-        (48..=63, Some(crate::import::index::Sources::new())),
-    ];
+    use scale_info::TypeInfo as _;
+    let index = Entry::Index(crate::import::index::tests::path(
+        sp_core::crypto::AccountId32::type_info(),
+    ));
+    let declared = crate::import::index::tests::schema(
+        &crate::import::index::tests::metadata(false),
+        &index,
+    )
+    .unwrap()
+    .unwrap();
+    let declarations =
+        [(32..=39, Some(declared.clone())), (40..=47, None), (48..=63, Some(declared))];
     let ranges = crate::import::index::ranges(&declarations);
     assert_eq!(ranges, [32..=39, 48..=63]);
     let pending = shukuzo_test_utils::directory::scratch();

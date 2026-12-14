@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use futures::StreamExt as _;
+use sc_client_api::client::BlockImportNotification;
 use sc_consensus::ImportQueue as _;
 use sc_network::config::{FullNetworkConfiguration, Params};
 use sc_network::service::traits::{
@@ -26,14 +27,15 @@ use sp_consensus::block_validation::DefaultBlockAnnounceValidator;
 use sp_core::H256;
 use tokio::runtime::Handle;
 
-use crate::cli::logging::tests::capture;
-use crate::cli::pruning;
-use crate::cli::pruning::Existence;
-use crate::cli::stop::{Ended, Signals, until};
+use crate::cli::logging;
+use crate::cli::pruning::{self, Existence};
+use crate::cli::stop::{Ended, Signals};
 use crate::execution::state::Progress;
 use crate::informant::{Informant, Moment, Sample, Status};
 use crate::service;
 use crate::warp::{Climb, Warping};
+
+const ANSWER: Duration = Duration::from_secs(3);
 
 /// 2026-10-15 at `hour:minute:second` UTC.
 fn at(hour: u64, minute: u64, second: u64) -> SystemTime {
@@ -43,7 +45,7 @@ fn at(hour: u64, minute: u64, second: u64) -> SystemTime {
 #[test]
 fn stall_names_what_the_node_knows() {
     let listen: Vec<Multiaddr> = vec!["/ip4/0.0.0.0/tcp/30333".parse().unwrap()];
-    let written = capture(|| {
+    let written = logging::tests::capture(|| {
         crate::informant::stalled(
             0,
             Some(at(10, 38, 57)),
@@ -61,7 +63,7 @@ fn stall_names_what_the_node_knows() {
          listen=\"/ip4/0.0.0.0/tcp/30333\"\n"
     );
     let external: Vec<Multiaddr> = vec!["/ip4/203.0.113.7/tcp/30333".parse().unwrap()];
-    let written = capture(|| {
+    let written = logging::tests::capture(|| {
         crate::informant::stalled(3, None, 9_285_452, None, &external, &listen);
     });
     assert_eq!(
@@ -116,9 +118,9 @@ fn warp_never_reports_block_zero() {
             &Following { info: info.clone(), sync: sync.clone(), target: sync.best_seen_block },
             &Activity { major: true, warp: Some(&warp), waiting: None },
         );
-        let written = capture(|| informant.status(&observed, &sample, None));
+        let written = logging::tests::capture(|| informant.status(&observed, &sample, None));
         assert!(written.starts_with(" INFO shukuzo::status: Status phase=\"warp\""), "{written:?}");
-        if matches!(warp, Warping::Receiving { .. }) {
+        if matches!(warp, Warping::Receiving { number: _, hash: _, progress: _ }) {
             assert!(carries(written.trim_end(), "bytes=1073741824"), "{written:?}");
             assert!(!written.contains(" done="), "{written:?}");
         }
@@ -138,7 +140,7 @@ fn history_starts_at_its_first_block() {
     let started = Instant::now();
     let informant = Informant::new(started);
     let climb = Climb { from: 63, block: 63, to: 100, received: 0, executed: 0, sending: 0 };
-    let written = capture(|| informant.history(&climb, started));
+    let written = logging::tests::capture(|| informant.history(&climb, started));
     assert!(written.contains("block=63 left=37 percent=0"), "{written}");
 }
 
@@ -184,7 +186,7 @@ fn warp_unproven_is_named_once_per_wait() {
         for (warp, named) in
             [(hold, true), (hold, false), (hold, false), (resume, false), (hold, true)]
         {
-            let written = capture(|| informant.waited_for_warp(Some(warp)));
+            let written = logging::tests::capture(|| informant.waited_for_warp(Some(warp)));
             assert_eq!(written.matches(message).count(), usize::from(named), "{written}");
         }
     }
@@ -270,11 +272,11 @@ fn backfill_waiting_names_its_block_until_served() {
                 waiting: informant.waiting.map(|(block, _)| block),
             },
         );
-        capture(|| {
+        logging::tests::capture(|| {
             informant.status(&observed, &sample, Some(41));
         })
     };
-    let waiting = capture(|| {
+    let waiting = logging::tests::capture(|| {
         informant.waited(started, Some(5_119_999), 8);
         informant.waited(started + Duration::from_secs(1), Some(5_119_999), 8);
     });
@@ -299,18 +301,18 @@ fn backfill_waiting_names_its_block_until_served() {
         );
     }
     let mut disconnected = Informant::new(started);
-    let disconnected = capture(|| disconnected.waited(started, Some(5_119_999), 0));
+    let disconnected = logging::tests::capture(|| disconnected.waited(started, Some(5_119_999), 0));
     assert_eq!(disconnected, " INFO shukuzo::sync: Backfill waiting=5119999 peers=0\n");
     let mut logged = Informant::new(started);
     assert_eq!(
-        capture(|| {
+        logging::tests::capture(|| {
             logged.waited(started, Some(5_119_999), 8);
             logged.waited(started + Duration::from_secs(252), None, 9);
         }),
         " INFO shukuzo::sync: Backfill waiting=5119999 peers=8\n \
          INFO shukuzo::sync: Backfill received=5119999 ms=252000\n"
     );
-    let resumed = capture(|| {
+    let resumed = logging::tests::capture(|| {
         informant.waited(started + Duration::from_secs(252), None, 9);
         informant.waited(started + Duration::from_secs(253), None, 9);
     });
@@ -336,7 +338,7 @@ fn backfill_counts_are_logged_without_rates() {
     let first = crate::backfill::Counts { bytes: 2048, refused: 1, requested: 7, held: 3 };
     let next = crate::backfill::Counts { bytes: 4096, refused: 2, requested: 8, held: 4 };
     let last = crate::backfill::Counts { bytes: 8192, refused: 3, requested: 9, held: 5 };
-    let written = capture(|| {
+    let written = logging::tests::capture(|| {
         informant.counts(started, &crate::backfill::Counts::default());
         informant.counts(started, &first);
         informant.counts(started + Duration::from_secs(1), &first);
@@ -357,8 +359,6 @@ fn backfill_counts_are_logged_without_rates() {
 /// Its native error must end the existing client manager through supervision.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminated_network_backend_ends_the_node() {
-    const ANSWER: Duration = Duration::from_secs(3);
-
     let directory = shukuzo_test_utils::directory::scratch();
     let document = generated::document(&[(generated::genesis().hash(), 0)]);
     let chain_path = directory.path().join("chain.json");
@@ -541,9 +541,12 @@ async fn terminated_network_backend_ends_the_node() {
     let terminated = tokio::time::timeout(ANSWER, network.status()).await.unwrap().is_err();
     let ended = if returned_error {
         Some(
-            tokio::time::timeout(ANSWER, until(&mut client_tasks, &node.parts.backend, &signals))
-                .await
-                .expect("the informant error must reach the stop route"),
+            tokio::time::timeout(
+                ANSWER,
+                crate::cli::stop::until(&mut client_tasks, &node.parts.backend, &signals),
+            )
+            .await
+            .expect("the informant error must reach the stop route"),
         )
     } else {
         None
@@ -605,8 +608,6 @@ async fn terminated_network_backend_ends_the_node() {
 /// through supervision and the stop boundary.
 #[tokio::test]
 async fn store_failure_preserves_its_cause() {
-    const ANSWER: Duration = Duration::from_secs(3);
-
     let source =
         StoreError::Read(io::Error::new(io::ErrorKind::PermissionDenied, "permission denied"));
     let expected = shukuzo_core::error::report(&source);
@@ -620,7 +621,10 @@ async fn store_failure_preserves_its_cause() {
         }),
     );
     let signals = Signals::capture().unwrap();
-    match tokio::time::timeout(ANSWER, until(&mut manager, &store, &signals)).await.unwrap() {
+    match tokio::time::timeout(ANSWER, crate::cli::stop::until(&mut manager, &store, &signals))
+        .await
+        .unwrap()
+    {
         Ended::Failed(error) => {
             assert_eq!(shukuzo_core::error::report(&*error), expected);
             assert_eq!(expected, "file read failed: permission denied");
@@ -676,8 +680,8 @@ fn block_backfill_progress_ignores_head_growth() {
             Some(0)
         );
         assert_eq!(store.window().start, wanted);
-        let middle = (4 + wanted) / 2;
-        let written = capture(|| {
+        let middle = u32::midpoint(4, wanted);
+        let written = logging::tests::capture(|| {
             let _ = shukuzo_store::testing::record_ancestry(
                 &store,
                 (middle..4)
@@ -755,7 +759,7 @@ fn stall_counts_from_the_end_of_the_warp() {
     let proving = Warping::Proving(WarpSyncPhase::DownloadingWarpProofs);
     let mut tick = |seconds: u64, warp: Option<&Warping>| {
         let at = started + Duration::from_secs(seconds);
-        capture(|| {
+        logging::tests::capture(|| {
             informant.observed(
                 &mut observation(
                     &store,
@@ -907,7 +911,7 @@ fn following_tick(
     major: bool,
     waiting: Option<u32>,
 ) -> Vec<String> {
-    capture(|| {
+    logging::tests::capture(|| {
         informant.observed(
             &mut observation(
                 store,
@@ -1221,7 +1225,7 @@ fn local_reputation_disconnect_is_named_once_from_the_publication() {
     let mut first = snapshot(0);
     let mut informant = Informant::new(first.at.instant);
     let render = |informant: &mut Informant, status: &mut Status| -> Vec<String> {
-        capture(|| {
+        logging::tests::capture(|| {
             informant.observed(status, || (Vec::new(), Vec::new()));
         })
         .lines()
@@ -1257,8 +1261,6 @@ fn local_reputation_disconnect_is_named_once_from_the_publication() {
 
 #[tokio::test]
 async fn ordinary_import_progress_receives_no_catchup_summary() {
-    use sc_client_api::client::BlockImportNotification;
-
     #[expect(clippy::disallowed_methods, reason = "the test owns the sync observation clock")]
     let started = Instant::now();
     let (_directory, store, partial) = import_client();
@@ -1288,7 +1290,7 @@ async fn ordinary_import_progress_receives_no_catchup_summary() {
                 major,
                 None,
             );
-            let suppressed = capture(|| {
+            let suppressed = logging::tests::capture(|| {
                 if notify && !major {
                     for number in 101..=last {
                         informant.imported(
@@ -1300,7 +1302,7 @@ async fn ordinary_import_progress_receives_no_catchup_summary() {
                 }
             });
             assert!(suppressed.is_empty(), "{suppressed}");
-            let ordinary = capture(|| {
+            let ordinary = logging::tests::capture(|| {
                 informant.imported(
                     started + Duration::from_secs(1),
                     &notification(last + 1, sp_consensus::BlockOrigin::NetworkBroadcast),
@@ -1410,7 +1412,7 @@ fn status_names_the_stores_hold_at_every_interval() {
                 &Activity { major, warp: None, waiting: None },
             );
             observed.store.held = Some(hold.clone());
-            let events: Vec<String> = capture(|| {
+            let events: Vec<String> = logging::tests::capture(|| {
                 informant.observed(&mut observed, || (Vec::new(), Vec::new()));
             })
             .lines()
@@ -1514,7 +1516,7 @@ fn executing_block_suppresses_stall_and_shows_in_sync_status() {
             &Activity { major: true, warp: None, waiting: None },
         );
         observed.executing = executing;
-        let events: Vec<String> = capture(|| {
+        let events: Vec<String> = logging::tests::capture(|| {
             informant.observed(&mut observed, || (Vec::new(), Vec::new()));
         })
         .lines()

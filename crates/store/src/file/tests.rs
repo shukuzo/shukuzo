@@ -167,10 +167,10 @@ fn native_merkle_reads_select_block_and_key_bounds() {
         assert_eq!(crate::tests::read_rows(scan).unwrap(), expected);
     }
 }
-/// Each kind decodes from its own bytes, which `golden` pins, and its size hint is its tag's,
-/// its entry's and a derived kind's version byte; a derived kind decodes only at its version.
+/// Each kind decodes from its own bytes, which `golden` pins, and its size hint is its tag's
+/// and its entry's; short or trailing inputs are refused.
 #[test]
-fn file_kinds_decode_their_bytes_and_derived_kinds_only_their_version() {
+fn file_kinds_decode_their_bytes_and_refuse_trailing_or_short_inputs() {
     let path = Path { segments: vec!["types".into(), "Account".into()] };
     let entries = [
         Entry::Main(Key::Prefix([7; 32])),
@@ -181,33 +181,23 @@ fn file_kinds_decode_their_bytes_and_derived_kinds_only_their_version() {
         Entry::Index(path),
     ];
     for entry in entries {
-        let version = if matches!(entry, Entry::Index(_)) { Some(2_u8) } else { None };
+        let derived = matches!(entry, Entry::Index(_));
         for kind in [
             Kind::Storage(Storage::Changes(entry.clone())),
             Kind::Storage(Storage::Snapshot(entry.clone())),
         ] {
-            assert_eq!(kind.derived(), version);
-            assert_eq!(kind.size_hint(), 1 + entry.size_hint() + usize::from(version.is_some()));
+            assert_eq!(kind.is_derived(), derived);
+            assert_eq!(kind.size_hint(), 1 + entry.size_hint());
             let encoded = kind.encode();
             assert_eq!(Kind::decode_all(&mut encoded.as_slice()).unwrap(), kind);
-            if version.is_some() {
-                let (_, unversioned) = encoded.split_last().unwrap();
-                for wrong in [0, 1, u8::MAX] {
-                    let other = [unversioned, &[wrong]].concat();
-                    assert_eq!(
-                        Kind::decode_all(&mut other.as_slice()),
-                        Err(parity_scale_codec::Error::from("derived Kind of another version"))
-                    );
-                }
-                assert_eq!(
-                    Kind::decode_all(&mut &*unversioned),
-                    Err(parity_scale_codec::Error::from("Not enough data to fill buffer"))
-                );
-            }
+            let trailing = [encoded.as_slice(), &[0]].concat();
+            let _ = Kind::decode_all(&mut trailing.as_slice()).unwrap_err();
+            let (_, short) = encoded.split_last().unwrap();
+            let _ = Kind::decode_all(&mut &*short).unwrap_err();
         }
     }
     for kind in [Kind::Chain(Chain::Merkle), Kind::Chain(Chain::Block)] {
-        assert_eq!(kind.derived(), None);
+        assert!(!kind.is_derived());
         assert_eq!(kind.size_hint(), 1);
         assert_eq!(Kind::decode_all(&mut kind.encode().as_slice()).unwrap(), kind);
     }

@@ -303,7 +303,8 @@ fn apply_model(
 fn head_value_cache_tracks_imports_forks_reorgs_reverts_and_closes() {
     let child_name = Vec::from(b"head-child".as_slice());
     let child_info = ChildInfo::new_default(&child_name);
-    let keys = [map_key(0x61, 1), map_key(0x61, 2), map_key(0x61, 3), map_key(0x61, 4)];
+    let keys =
+        [map_key(0x61, 1), map_key(0x61, 2), map_key(0x62, 1), map_key(0x63, 1), map_key(0x61, 3)];
     let (chain, directory) = (Signed::new(), shukuzo_test_utils::directory::scratch());
     let store = chain.open(directory.path(), None);
     let mut main_a = std::collections::BTreeMap::new();
@@ -428,38 +429,4 @@ fn trusted_execution_samples_one_read_while_untrusted_times_every_read() {
         u64::try_from(keys.len()).expect("key count fits u64"),
         "untrusted state times every read"
     );
-}
-
-/// Reads above the finalized head short-circuit absent 32-byte prefixes via the finalized merkle
-/// table without probing flat storage, while still returning brand-new prefixes written in
-/// unfinalized blocks.
-#[test]
-fn finalized_head_merkle_short_circuits_absent_base_without_hiding_unfinalized_prefix() {
-    let existing = map_key(0x71, 1);
-    let unfinalized_only = map_key(0x72, 1);
-    let absent_prefix = map_key(0x73, 1);
-    let (chain, directory) = (Signed::new(), shukuzo_test_utils::directory::scratch());
-    let store = chain.open(directory.path(), None);
-    let first = child(
-        &store,
-        &chain.headers[0],
-        vec![(existing.clone(), Some(vec![5; 16]))],
-        Vec::new(),
-        NewBlockState::Best,
-    );
-    let base = close_through_segment(&store, &chain, &chain.headers[0], vec![first]);
-    let tip = child(
-        &store,
-        &base,
-        vec![(unfinalized_only.clone(), Some(vec![9; 16]))],
-        Vec::new(),
-        NewBlockState::Best,
-    );
-    let state = opened(&store, &tip);
-    assert_eq!(state.storage(&existing).unwrap(), Some(vec![5; 16]));
-    assert_eq!(state.storage(&unfinalized_only).unwrap(), Some(vec![9; 16]));
-    let (_, counts) = crate::state::kept::reads::tests::measure(|| {
-        assert_eq!(state.storage(&absent_prefix).unwrap(), None);
-    });
-    assert_eq!(counts.flat_probes, 0, "absent finalized prefix should not probe state.redb");
 }

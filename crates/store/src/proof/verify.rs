@@ -154,7 +154,7 @@ mod tests {
         let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(1 << 20).unwrap());
         for count in [8, 32] {
             let proof = Proof {
-                version: 2,
+                version: 1,
                 chain: chain.genesis().hash(),
                 specification: chain.hash(),
                 extension: chain.extension().hash(),
@@ -224,7 +224,7 @@ mod tests {
             .collect();
         let chain = chain(&forks);
         let proof = Proof {
-            version: 2,
+            version: 1,
             chain: chain.genesis().hash(),
             specification: chain.hash(),
             extension: chain.extension().hash(),
@@ -474,7 +474,7 @@ mod tests {
         assert!(matches!(refused(&trailing), StoreError::Decode(_)));
 
         let mut old = proof;
-        old.version = 1;
-        assert!(matches!(refused(&old), StoreError::UnsupportedProofVersion { version: 1 }));
+        old.version = 2;
+        assert!(matches!(refused(&old), StoreError::UnsupportedProofVersion { version: 2 }));
     }
 }

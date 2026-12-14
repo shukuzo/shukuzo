@@ -119,7 +119,7 @@ fn a_finality_batch_syncs_the_chain_database_twice_whatever_its_length() {
         // justifications and authority set, and the finalized number regresses.
         assert_eq!(
             finality,
-            [Synced::File("block-times".into()), Synced::Chain, Synced::Chain],
+            [Synced::File("block-times-1".into()), Synced::Chain, Synced::Chain],
             "finalizing {blocks} blocks"
         );
         assert_eq!(store.core().writes.flushed.get(), flushed + 1);

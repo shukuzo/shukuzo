@@ -2,8 +2,7 @@
 //! lets go on, or a block branching below the committed head, until a block imports.
 use core::fmt;
 
-use super::Unsupported;
-use super::unsupported::grouped;
+use crate::store::Unsupported;
 
 /// A block refused at import because its parent is a committed block below the committed head:
 /// a chain this node can no longer follow, as `sc-client-db` refuses a block below its
@@ -23,9 +22,9 @@ impl fmt::Display for BelowCommitted {
         write!(
             f,
             "#{} branches at #{} below committed #{}; if the network finalized that chain, sync into a new base path",
-            grouped(self.block),
-            grouped(self.branch),
-            grouped(self.committed)
+            crate::store::unsupported::grouped(self.block),
+            crate::store::unsupported::grouped(self.branch),
+            crate::store::unsupported::grouped(self.committed)
         )
     }
 }

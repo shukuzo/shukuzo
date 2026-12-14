@@ -1,4 +1,7 @@
 use core::time::Duration;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
 use parity_scale_codec::Encode as _;
 use prost_sdk::encoding::{self, DecodeContext, WireType};
 use prost_sdk::{DecodeError, Message as _};
@@ -12,8 +15,7 @@ use shukuzo_core::block::Block;
 use shukuzo_core::memory::Budget;
 use shukuzo_core::scale::{self, ScaleError};
 use shukuzo_store::execution::Requests;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use sp_blockchain::HeaderBackend as _;
 
 pub(crate) mod rep;
 
@@ -126,8 +128,8 @@ pub(crate) fn failed(failure: &RequestFailure) -> (Option<ReputationChange>, boo
 
 /// The fastest of the `candidates`, peers with their response times, that is idle and has not
 /// failed this request; unmeasured peers go first.
-pub(crate) fn select_peer(
-    candidates: impl Iterator<Item = (PeerId, Option<Duration>)>,
+pub(crate) fn select_peer<Candidates: Iterator<Item = (PeerId, Option<Duration>)>>(
+    candidates: Candidates,
     busy: &BTreeSet<PeerId>,
     excluded: &BTreeSet<PeerId>,
 ) -> Option<PeerId> {
@@ -141,7 +143,10 @@ pub(crate) fn select_peer(
 // at most three times 16 MiB, or 48 MiB, while converting one response.
 const RESPONSE_MEMORY: usize = 16 * 1024 * 1024;
 
-const _: () = assert!(sc_network::MAX_RESPONSE_SIZE == 16 * 1024 * 1024);
+const _: () = assert!(
+    sc_network::MAX_RESPONSE_SIZE == 16 * 1024 * 1024,
+    "the response memory budget matches the SDK maximum response size",
+);
 
 /// Transient holds belong to their requests; expiry never changes a durable send count.
 pub(crate) struct Backoff<K> {
@@ -160,6 +165,21 @@ impl<K> Default for Backoff<K> {
 }
 
 impl<K: Ord + Clone> Backoff<K> {
+    pub(crate) fn held(&self) -> impl Iterator<Item = &K> {
+        self.until.keys()
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        !self.until.is_empty()
+    }
+
+    pub(crate) async fn lapsed(&self) {
+        match self.until.values().min() {
+            Some(until) => tokio::time::sleep_until(*until).await,
+            None => core::future::pending().await,
+        }
+    }
+
     /// The caller supplies the configured timeout less the request's elapsed send time.
     pub(crate) fn hold(&mut self, key: K, remaining: Duration) {
         let now = tokio::time::Instant::now();
@@ -180,27 +200,12 @@ impl<K: Ord + Clone> Backoff<K> {
         expired
     }
 
-    pub(crate) fn held(&self) -> impl Iterator<Item = &K> {
-        self.until.keys()
-    }
-
-    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
+    pub(crate) fn retain<F: FnMut(&K) -> bool>(&mut self, mut keep: F) {
         self.until.retain(|key, _| keep(key));
     }
 
     pub(crate) fn remove(&mut self, key: &K) {
         let _ = self.until.remove(key);
-    }
-
-    pub(crate) fn pending(&self) -> bool {
-        !self.until.is_empty()
-    }
-
-    pub(crate) async fn lapsed(&self) {
-        match self.until.values().min() {
-            Some(until) => tokio::time::sleep_until(*until).await,
-            None => core::future::pending().await,
-        }
     }
 }
 
@@ -311,6 +316,7 @@ pub(crate) fn decode_all<T: parity_scale_codec::Decode>(
 pub(crate) fn state_response(bytes: &[u8]) -> Result<sc_network_sync::StateResponse, DecodeError> {
     let mut response = sc_network_sync::StateResponse::default();
     let mut remaining = bytes;
+    // Bound: each pass decodes a protobuf key and skips or merges its field from `remaining` until empty or decoding fails.
     while !remaining.is_empty() {
         let (tag, wire) = encoding::decode_key(&mut remaining)?;
         // reason: proof requests never use entries; decoding them would allocate records that
@@ -358,6 +364,7 @@ fn admit_blocks(bytes: &[u8], maximum: u32) -> Result<(), BlockResponseError> {
     }
     let mut count = 0;
     let mut remaining = bytes;
+    // Bound: each pass decodes a protobuf key and consumes a block or skips a field from `remaining` until empty, `maximum` is exceeded, or decoding fails.
     while !remaining.is_empty() {
         let (tag, wire) =
             encoding::decode_key(&mut remaining).map_err(|error| undecodable(&error))?;
@@ -399,6 +406,7 @@ const INDEXED_BODY_FIELD: u32 = 9;
 /// Charges the memory one block's fields keep, against the response's budget.
 fn admit_block_fields(mut block: &[u8], memory: &mut Budget) -> Result<(), BlockResponseError> {
     let (mut body, mut indexed_body) = (0, 0);
+    // Bound: each pass decodes a protobuf key and consumes or skips a field from `block` until empty, the response budget is exceeded, or decoding fails.
     while !block.is_empty() {
         let (tag, wire) = encoding::decode_key(&mut block).map_err(|error| undecodable(&error))?;
         if matches!(tag, 1..=6 | 8..=9) {
@@ -547,6 +555,67 @@ impl Downloader {
         Ok(Some(Reserved { inner: Arc::clone(&self.inner), peer: *peer, request }))
     }
 
+    /// One local cancellation per SDK peer with a download in flight. The strategy consumes
+    /// these before scheduling again; native backfill handles refusal before creating a future.
+    pub(crate) fn take_denied(&self) -> Vec<PeerId> {
+        core::mem::take(&mut *self.denied.lock()).into_iter().collect()
+    }
+
+    pub(crate) fn denied(&self, peer: &PeerId) -> bool {
+        self.denied.lock().remove(peer)
+    }
+
+    /// Finality is already durable when sync calls this. Imported best alone is insufficient:
+    /// fork recovery may ask for its range again. A finalized range with all required bodies
+    /// held needs neither SDK download nor historical backfill.
+    pub(crate) fn retire_finalized(&self) -> Result<(), shukuzo_store::StoreError> {
+        let Some((head, _)) = self.store.head() else { return Ok(()) };
+        self.counts.retire_blocks(|encoded| {
+            let BlockKey { from, maximum, direction, fields, multiple }: BlockKey<
+                FromBlock<sp_core::H256, u32>,
+            > = parity_scale_codec::DecodeAll::decode_all(&mut &*encoded)
+                .expect("a counted block key is the encoding `block_key` writes");
+            let fields = BlockAttributes::from_be_u32(fields)
+                .expect("a counted block key encodes the attributes of a block request");
+            let supported =
+                BlockAttributes::HEADER | BlockAttributes::BODY | BlockAttributes::JUSTIFICATION;
+            let unsupported = !fields.difference(supported).is_empty();
+            let refused = maximum == 0 || maximum > crate::cli::MAX_BLOCKS_PER_REQUEST;
+            if !multiple || refused || unsupported {
+                return Ok(false);
+            }
+            let first = match from {
+                FromBlock::Number(number) => number,
+                FromBlock::Hash(hash) => {
+                    let Some(number) = self.store.number(hash)? else { return Ok(false) };
+                    if number > head || self.store.hash(number)? != Some(hash) {
+                        return Ok(false);
+                    }
+                    number
+                }
+            };
+            let (low, high) = match direction {
+                Direction::Ascending => {
+                    let Some(last) = first.checked_add(maximum - 1) else { return Ok(false) };
+                    (first, last)
+                }
+                Direction::Descending => (first.saturating_sub(maximum - 1), first),
+            };
+            if high > head {
+                return Ok(false);
+            }
+            for number in low..=high {
+                let Some(hash) = self.store.hash(number)? else { return Ok(false) };
+                if fields.contains(BlockAttributes::BODY)
+                    && self.store.extrinsics(&hash, |_| ())?.is_none()
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
+    }
+
     async fn admit(
         &self,
         peer: &PeerId,
@@ -593,69 +662,6 @@ impl Downloader {
         let counts = Arc::clone(&self.counts);
         let peer = peer.to_bytes();
         Ok(crate::blocking::run(move || replan(&counts, &peer, request)).await??)
-    }
-
-    /// One local cancellation per SDK peer with a download in flight. The strategy consumes
-    /// these before scheduling again; native backfill handles refusal before creating a future.
-    pub(crate) fn take_denied(&self) -> Vec<PeerId> {
-        core::mem::take(&mut *self.denied.lock()).into_iter().collect()
-    }
-
-    pub(crate) fn denied(&self, peer: &PeerId) -> bool {
-        self.denied.lock().remove(peer)
-    }
-
-    /// Finality is already durable when sync calls this. Imported best alone is insufficient:
-    /// fork recovery may ask for its range again. A finalized range with all required bodies
-    /// held needs neither SDK download nor historical backfill.
-    pub(crate) fn retire_finalized(&self) -> Result<(), shukuzo_store::StoreError> {
-        use sp_blockchain::HeaderBackend as _;
-
-        let Some((head, _)) = self.store.head() else { return Ok(()) };
-        self.counts.retire_blocks(|encoded| {
-            let BlockKey { from, maximum, direction, fields, multiple }: BlockKey<
-                FromBlock<sp_core::H256, u32>,
-            > = parity_scale_codec::DecodeAll::decode_all(&mut &*encoded)
-                .expect("a counted block key is the encoding `block_key` writes");
-            let fields = BlockAttributes::from_be_u32(fields)
-                .expect("a counted block key encodes the attributes of a block request");
-            let supported =
-                BlockAttributes::HEADER | BlockAttributes::BODY | BlockAttributes::JUSTIFICATION;
-            let unsupported = !fields.difference(supported).is_empty();
-            let refused = maximum == 0 || maximum > crate::cli::MAX_BLOCKS_PER_REQUEST;
-            if !multiple || refused || unsupported {
-                return Ok(false);
-            }
-            let first = match from {
-                FromBlock::Number(number) => number,
-                FromBlock::Hash(hash) => {
-                    let Some(number) = self.store.number(hash)? else { return Ok(false) };
-                    if number > head || self.store.hash(number)? != Some(hash) {
-                        return Ok(false);
-                    }
-                    number
-                }
-            };
-            let (low, high) = match direction {
-                Direction::Ascending => {
-                    let Some(last) = first.checked_add(maximum - 1) else { return Ok(false) };
-                    (first, last)
-                }
-                Direction::Descending => (first.saturating_sub(maximum - 1), first),
-            };
-            if high > head {
-                return Ok(false);
-            }
-            for number in low..=high {
-                let Some(hash) = self.store.hash(number)? else { return Ok(false) };
-                if fields.contains(BlockAttributes::BODY)
-                    && self.store.extrinsics(&hash, |_| ())?.is_none()
-                {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        })
     }
 }
 

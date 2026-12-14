@@ -118,28 +118,21 @@ fn each_place(
     while let Some(run) = runs.next()? {
         let at = run.at();
         let (arrays, inline) = run.places();
-        let arrays: Vec<_> = arrays.collect();
         // A segment's key holds its versions in one array or inline; a range's changes file
         // may hold one array per segment beside its inline run, which its entry names.
-        let found = match (arrays.as_slice(), inline) {
-            ([(array, first, last)], None) => {
-                KeyLocation { segment, first: *first, last: *last, at, array: Some(*array) }
-            }
-            (arrays, inline) => {
-                let spans = arrays.iter().map(|(_, first, last)| (*first, *last)).chain(inline);
-                let mut span: Option<(u32, u32)> = None;
-                for (from, to) in spans {
-                    span = Some(match span {
-                        Some((first, last)) => (first.min(from), last.max(to)),
-                        None => (from, to),
-                    });
+        let mut found =
+            inline.map(|(first, last)| KeyLocation { segment, first, last, at, array: None });
+        for (array, first, last) in arrays {
+            match &mut found {
+                Some(held) => {
+                    held.first = held.first.min(first);
+                    held.last = held.last.max(last);
+                    held.array = None;
                 }
-                let Some((first, last)) = span else {
-                    return Err(StoreError::MissingVersion { block: segment });
-                };
-                KeyLocation { segment, first, last, at, array: None }
+                None => found = Some(KeyLocation { segment, first, last, at, array: Some(array) }),
             }
-        };
+        }
+        let found = found.ok_or(StoreError::MissingVersion { block: segment })?;
         place(run.key(), found);
     }
     Ok(())
@@ -358,5 +351,106 @@ mod tests {
         assert_eq!(latest(&places, 35), Some(&place(10, 20)));
         assert_eq!(latest(&places, 40), Some(&place(40, 45)));
         assert_eq!(latest(&places, 1000), Some(&place(70, 90)));
+    }
+
+    /// Indexing a closed range's Keys covers inline-only, single-array, multi-array and mixed
+    /// runs in key order, keeps direct array addressing only for a sole array with no inline
+    /// versions, reads no array page and adds no heap allocation beyond the run walk.
+    #[test]
+    fn each_place_indexes_inline_array_and_mixed_runs_without_reading_arrays() {
+        let mut history = crate::store::drain::tests::History::new(64, Vec::new());
+        let keys = [0u8, 1, 2, 3, 4].map(|tag| [[0x99; 32].as_slice(), &[tag]].concat());
+        for number in 64u32..128 {
+            let offset = number - 64;
+            let value = Some(number.to_le_bytes().repeat(4));
+            let present = [
+                offset == 5 || offset == 40,
+                (0..16).contains(&offset),
+                (0..16).contains(&offset) || (40..56).contains(&offset),
+                offset == 2 || (40..56).contains(&offset),
+                (0..16).contains(&offset) || offset == 60,
+            ];
+            let main = keys
+                .iter()
+                .zip(present)
+                .filter_map(
+                    |(key, write)| {
+                        if write { Some((key.clone(), value.clone())) } else { None }
+                    },
+                )
+                .collect();
+            let _ = history.commit(main, Vec::new());
+            if (number + 1).is_multiple_of(32) {
+                crate::store::tests::drain(&history.store);
+            }
+        }
+        history.store.close_all().unwrap();
+        let entry = shukuzo_core::merkle::Entry::Main(
+            shukuzo_core::merkle::Entry::of(&keys[0]).into_owned(),
+        );
+        let kind = crate::file::Kind::Storage(crate::file::Storage::Changes(entry));
+        let published = history.store.core().published.load_full();
+        let (_, kept) = published.published.catalogue.range(&kind, 64..=127).next().unwrap();
+        assert_eq!(kept.record().range, crate::file::Range::Changes(64..=127));
+        let chain = history.store.chain().genesis_hash();
+        let mut pages = kept.held(&chain, &kind).into_sized().unwrap();
+        let mut shapes = Vec::new();
+        let mut runs = pages.runs(&core::ops::Bound::Unbounded);
+        while let Some(run) = runs.next().unwrap() {
+            let (arrays, inline) = run.places();
+            shapes.push((run.at(), arrays.collect::<Vec<_>>(), inline));
+        }
+        assert_eq!(
+            shapes.iter().map(|(_, arrays, inline)| (arrays.len(), *inline)).collect::<Vec<_>>(),
+            [
+                (0, Some((69, 104))),
+                (1, None),
+                (2, None),
+                (1, Some((66, 66))),
+                (1, Some((124, 124))),
+            ]
+        );
+        crate::probe::tests::clear(crate::probe::Site::ArrayIndexParsed);
+        crate::probe::tests::clear(crate::probe::Site::KeyVersionWalked);
+        let mut pages = kept.held(&chain, &kind).into_sized().unwrap();
+        let mut indexed = Vec::new();
+        crate::state::index::each_place(&(64..=127), &mut pages, |key, found| {
+            indexed.push((key.to_vec(), found));
+        })
+        .unwrap();
+        let loc = |index: usize, first, last, array| {
+            let at = shapes[index].0;
+            (keys[index].clone(), KeyLocation { segment: 64, first, last, at, array })
+        };
+        assert_eq!(
+            indexed,
+            [
+                loc(0, 69, 104, None),
+                loc(1, 64, 79, Some(shapes[1].1[0].0)),
+                loc(2, 64, 119, None),
+                loc(3, 66, 119, None),
+                loc(4, 64, 124, None),
+            ]
+        );
+        assert_eq!(crate::probe::tests::counted(crate::probe::Site::ArrayIndexParsed), 0);
+        assert_eq!(crate::probe::tests::counted(crate::probe::Site::KeyVersionWalked), 0);
+        let mut pages = kept.held(&chain, &kind).into_sized().unwrap();
+        let ((), raw_bytes) = crate::tests::allocated_bytes(|| {
+            let mut runs = pages.runs(&core::ops::Bound::Unbounded);
+            while let Some(run) = runs.next().unwrap() {
+                let (arrays, inline) = run.places();
+                let _ = core::hint::black_box((run.key(), run.at(), arrays.count(), inline));
+            }
+        });
+        let raw_calls = crate::tests::calls();
+        let mut pages = kept.held(&chain, &kind).into_sized().unwrap();
+        let ((), place_bytes) = crate::tests::allocated_bytes(|| {
+            crate::state::index::each_place(&(64..=127), &mut pages, |key, found| {
+                let _ = core::hint::black_box((key, found));
+            })
+            .unwrap();
+        });
+        let place_calls = crate::tests::calls();
+        assert_eq!((place_calls, place_bytes), (raw_calls, raw_bytes));
     }
 }

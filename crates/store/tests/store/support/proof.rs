@@ -1,6 +1,7 @@
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 use sp_core::H256;
-use std::collections::BTreeMap;
 
 pub(crate) const FILES: [(&str, &[u8]); 4] = [
     ("main-v0.json", include_bytes!("../../../../../vectors/proof/main-v0.json")),

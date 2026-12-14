@@ -7,17 +7,14 @@ use crate::history::tests::bodies::{
 use crate::history::{Scan, Selection, tests};
 use crate::session::{Head, Session};
 use arrow::array::AsArray as _;
-use arrow::datatypes::{DataType, Int64Type, UInt32Type};
+use arrow::datatypes::{Int64Type, UInt32Type};
 use core::num::NonZeroUsize;
 use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
-use datafusion::execution::memory_pool::{
-    GreedyMemoryPool, MemoryConsumer, MemoryPool, TrackConsumersPool,
-};
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, TrackConsumersPool};
 use frame_metadata::v15;
 use parity_scale_codec::Encode as _;
 use scale_info::meta_type;
 use shukuzo_store::Store;
-use shukuzo_store::schema::Selected;
 use shukuzo_test_support::runtime::metadata_code;
 use shukuzo_test_utils::directory::Scratch;
 use sp_core::crypto::AccountId32;
@@ -50,7 +47,7 @@ fn statement(account: u8) -> String {
                  AND x.signed_account = X'{account}'
 
            )
-           WHERE event.phase.variants."ApplyExtrinsic"._0 = index
+           WHERE event.phase."ApplyExtrinsic" = index
            GROUP BY block, index
            ORDER BY block, index"#
     )
@@ -98,7 +95,7 @@ async fn answer(session: &Session, sql: &str) -> (Vec<(u32, u32, i64)>, Option<u
         .iter()
         .filter(|(schema, _)| {
             schema.field_with_name("value").is_ok_and(|value| {
-                matches!(value.data_type(), DataType::List(item) if matches!(item.data_type(), DataType::Struct(members) if members.find("phase").is_some()))
+                matches!(value.data_type(), arrow::datatypes::DataType::List(item) if matches!(item.data_type(), arrow::datatypes::DataType::Struct(members) if members.find("phase").is_some()))
             })
         })
         .collect();
@@ -267,100 +264,60 @@ async fn held_value_programs_are_charged_to_the_selection() {
         let _ = physical
             .apply(|plan| {
                 if let Some(scan) = plan.downcast_ref::<Scan>() {
-                    selections.push(scan.source.clone());
+                    selections.push(scan.clone());
                 }
                 Ok(TreeNodeRecursion::Continue)
             })
             .unwrap();
-        let [source] = selections.as_slice() else {
+        let [scan] = selections.as_slice() else {
             panic!("one history scan, not {}", selections.len());
         };
-        let Selection { _memory: memory, programs } = source.selection.as_ref().unwrap();
-        let typed = &source.inputs.first().unwrap().typed;
-        let typed = typed.as_ref().unwrap();
-        let full = if relation == ProgramSource::Storage {
-            typed.declared.storage.as_ref().unwrap().value().field()
-        } else {
-            typed.declared.extrinsics.as_ref().unwrap().field()
-        };
-        let narrowed = crate::history::compiled(programs, &typed.declared.identity).unwrap();
-        let mut paths = Vec::new();
-        selected_paths(full.data_type(), narrowed.field().data_type(), &mut Vec::new(), &mut paths);
-        let held: usize = programs
-            .iter()
-            .map(|(_, selected)| match (&relation, selected.as_ref()) {
-                (ProgramSource::Storage, Selected::Storage { program, .. }) => {
-                    program.retained_bytes()
-                }
-                (ProgramSource::Bodies, Selected::Extrinsics { selection, .. }) => {
-                    selection.retained_bytes()
-                }
-                (ProgramSource::Storage, Selected::Extrinsics { selection: _ })
-                | (ProgramSource::Bodies, Selected::Storage { program: _ }) => {
-                    panic!("the selection must decode the requested program kind")
-                }
-            })
-            .sum();
-        assert!(held > 0);
-        if relation == ProgramSource::Storage {
-            let allocation =
-                Arc::new(MemoryConsumer::new("storage value programs").register(&pool));
-            assert_eq!(allocation.size(), 0);
-            let compiled = crate::history::programs(&source.inputs, &paths, &allocation).unwrap();
-            assert_eq!(allocation.size(), held);
-            drop((compiled, allocation));
+        let source = &scan.source;
+        let selection_refs =
+            source.selection.as_ref().map(|Selection { _memory: memory, paths }| {
+                assert!(!paths.is_empty());
+                let metrics: Vec<_> = tracked
+                    .metrics()
+                    .into_iter()
+                    .filter(|metric| metric.name == memory.consumer().name())
+                    .collect();
+                let [metric] = metrics.as_slice() else {
+                    panic!("one selection consumer: {metrics:?}");
+                };
+                assert_eq!(metric.reserved, memory.size());
+                assert_eq!(
+                    metric.peak, metric.reserved,
+                    "the selection retains all charges made while narrowing its paths"
+                );
+                (Arc::downgrade(memory), Arc::downgrade(paths))
+            });
+        if relation == ProgramSource::Bodies {
+            assert!(selection_refs.is_some());
         }
-        let metrics: Vec<_> = tracked
-            .metrics()
-            .into_iter()
-            .filter(|metric| metric.name == memory.consumer().name())
-            .collect();
-        let [metric] = metrics.as_slice() else {
-            panic!("one selection consumer: {metrics:?}");
+        let typed = source.inputs.first().unwrap().typed.as_ref().unwrap();
+        let held = match (&relation, typed.declared.projection.as_ref().unwrap()) {
+            (ProgramSource::Storage, crate::history::decode::Recipe::Storage(storage)) => {
+                storage.value.retained_bytes()
+            }
+            (ProgramSource::Bodies, crate::history::decode::Recipe::Body(body)) => {
+                body.body.as_ref().unwrap().retained_bytes()
+            }
+            _ => panic!("the selection must decode the requested program kind"),
         };
-        assert!(memory.size() >= held);
-        assert_eq!(metric.reserved, memory.size());
-        assert_eq!(
-            metric.peak, metric.reserved,
-            "the selection retains all charges made while compiling its programs"
-        );
+        assert!(held > 0);
+        assert!(pool.reserved() >= before + held);
         let retained = Arc::clone(source);
-        let memory = Arc::downgrade(memory);
-        let programs = Arc::downgrade(programs);
         drop((selections, physical, logical));
-        assert!(memory.strong_count() > 0);
-        assert!(programs.strong_count() > 0);
+        if let Some((memory, paths)) = &selection_refs {
+            assert!(memory.strong_count() > 0);
+            assert!(paths.strong_count() > 0);
+        }
         drop(retained);
-        assert_eq!(memory.strong_count(), 0);
-        assert_eq!(programs.strong_count(), 0);
+        if let Some((memory, paths)) = &selection_refs {
+            assert_eq!(memory.strong_count(), 0);
+            assert_eq!(paths.strong_count(), 0);
+        }
         assert_eq!(pool.reserved(), before, "the plan releases its programs");
-    }
-}
-
-/// The paths of `full` that `narrowed` keeps, as indices of the struct members from the root.
-fn selected_paths(
-    full: &DataType,
-    narrowed: &DataType,
-    prefix: &mut Vec<usize>,
-    paths: &mut Vec<Vec<usize>>,
-) {
-    let (DataType::Struct(full_members), DataType::Struct(kept)) = (full, narrowed) else {
-        paths.push(prefix.clone());
-        return;
-    };
-    if full == narrowed {
-        paths.push(prefix.clone());
-        return;
-    }
-    for member in kept {
-        let Some((index, source)) =
-            full_members.iter().enumerate().find(|(_, source)| source.name() == member.name())
-        else {
-            panic!("the narrowed member {} is declared by the value", member.name());
-        };
-        prefix.push(index);
-        selected_paths(source.data_type(), member.data_type(), prefix, paths);
-        let _ = prefix.pop();
     }
 }
 

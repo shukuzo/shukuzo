@@ -911,3 +911,37 @@ fn extrinsic_allocation_refusals_preserve_the_cause_and_stop_allocating() {
         );
     }
 }
+
+#[test]
+fn declared_body_without_signer_answers_null_signed_account() {
+    use shukuzo_core::extrinsic::Envelope;
+    use shukuzo_core::extrinsic::table::DeclaredBody;
+    use shukuzo_core::schema::declaration::{Tree, Wire};
+
+    let envelope = Wire {
+        root: Envelope {
+            general: false,
+            components: [Tree::Bytes(Some(20)), Tree::Bytes(Some(64)), Tree::Record(Vec::new())],
+            versions: vec![(4, Vec::new())],
+        },
+        definitions: Vec::new(),
+    };
+    let selected = arrow::datatypes::Fields::from(vec![
+        Arc::new(arrow::datatypes::Field::new("preamble", DataType::UInt8, true)),
+        Arc::new(arrow::datatypes::Field::new(
+            "signed_account",
+            DataType::FixedSizeBinary(32),
+            true,
+        )),
+    ]);
+    let mut charge = Charge::default();
+    let body =
+        DeclaredBody::compile(&envelope, [None, None], [0; 32], selected, false, &mut charge)
+            .unwrap();
+    let bare = vec![4_u8].encode();
+    let rows = body.decode(&[Some(bare.as_slice()), None], &mut charge).unwrap();
+    let signer = rows.as_struct().column_by_name("signed_account").unwrap();
+    assert_eq!(signer.data_type(), &DataType::FixedSizeBinary(32));
+    assert_eq!(signer.len(), 2);
+    assert!(signer.is_null(0) && signer.is_null(1));
+}

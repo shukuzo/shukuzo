@@ -12,7 +12,7 @@ use crate::file::{self, Kind};
 use crate::import::cursor;
 use crate::import::index::Wanted;
 use crate::import::index::fold::{Batch, Emit, Fold};
-use crate::{StoreError, schema};
+use crate::{StoreError, close};
 use shukuzo_core::memory::{Budget, Charge};
 
 #[clippy::has_significant_drop]
@@ -122,7 +122,7 @@ pub(crate) fn rows(
     captured: Option<&Arc<crate::store::Committed>>,
     chain: &crate::chain::Chain,
     wanted: &[Wanted<'_>],
-    declarations: &[(RangeInclusive<u32>, Option<schema::FileSchema>)],
+    declarations: &[close::changes::BodyRun],
     history: u32,
     budget: Option<&Arc<Budget>>,
     batch_rows: usize,
@@ -186,7 +186,7 @@ fn derive(
             // reason: the fold yields only main storage index sources.
             let Entry::Main(key) = &entry else { unreachable!("an index source is main storage") };
             if begun.event() {
-                let carried = carried_value(&publication, read, &merkle.0, key.bytes())?;
+                let carried = carried_value(&publication, read, key.bytes())?;
                 fold.carry(carried);
             }
             let state =
@@ -276,7 +276,7 @@ fn replay_entry(
             entry,
             None,
             range,
-            &crate::close::merge::Selection::new(published, |installed| installed).only(&admits),
+            &close::merge::Selection::new(published, |installed| installed).only(&admits),
             budget,
         )?;
         let parent = state.merkle.position(key.bytes()).map(|_| state);
@@ -288,7 +288,7 @@ fn replay_entry(
             entry,
             base,
             range,
-            &crate::close::merge::Selection::new(published, |installed| installed),
+            &close::merge::Selection::new(published, |installed| installed),
             budget,
         )?;
         replay(&mut merge, fold, emit, active)
@@ -326,15 +326,16 @@ fn replay_changed(
         crate::probe::count(crate::probe::Site::RowReplayed(role), 1);
         if fold.starts(row.key()) {
             let present = match parent {
-                Some(&Origin { publication, merkle, published: _ }) => crate::state::kept::value(
-                    publication,
-                    &genesis,
-                    point,
-                    Some(merkle),
-                    &crate::state::kept::Target { child: None, key: row.key() },
-                    &mut crate::import::charge(budget, 0)?,
-                    &mut |found| Ok(found.is_some()),
-                )?,
+                Some(&Origin { publication, merkle: _, published: _ }) => {
+                    crate::state::kept::value(
+                        publication,
+                        &genesis,
+                        point,
+                        &crate::state::kept::Target { child: None, key: row.key() },
+                        &mut crate::import::charge(budget, 0)?,
+                        &mut |found| Ok(found.is_some()),
+                    )?
+                }
                 None => false,
             };
             let presence = if present { Presence::Present } else { Presence::Absent };
@@ -398,19 +399,10 @@ fn parent_view(
 fn carried_value(
     publication: &crate::state::kept::Publication,
     read: &Read<'_>,
-    merkle: &shukuzo_core::merkle::MerkleValues,
     key: &[u8],
 ) -> Result<Option<(Vec<u8>, Charge)>, StoreError> {
     let &Read { genesis, point, budget, core: _ } = read;
-    let found = crate::state::kept::get(
-        publication,
-        &genesis,
-        Some(point),
-        Some(merkle),
-        budget,
-        None,
-        key,
-    )?;
+    let found = crate::state::kept::get(publication, &genesis, Some(point), budget, None, key)?;
     Ok(found.map(shrunk))
 }
 
@@ -516,7 +508,7 @@ mod tests {
     use crate::file::{self, Kind};
     use crate::import::index::identity::Occurrence;
     use crate::import::index::tests::{Blob, entry, evented, metadata, path, schema};
-    use crate::import::index::{Sources, Wanted};
+    use crate::import::index::{IndexRun, Wanted};
     use shukuzo_core::memory::{Budget, Charge};
 
     /// The rows the derivations of this thread read while the watch lives: base and change
@@ -640,7 +632,7 @@ mod tests {
         let index = Entry::Index(path(AccountId32::type_info()));
         let selected = |upgraded| {
             let mut sources = schema(&metadata(upgraded), &index).unwrap().unwrap();
-            sources.retain(|entry, _| entry == &source_entry);
+            sources.sources.retain(|entry, _| entry == &source_entry);
             Some(sources)
         };
         let schemas = [(0..=2, selected(false)), (3..=4, selected(true)), (5..=6, selected(false))];
@@ -760,7 +752,7 @@ mod tests {
         install(&store, &source_entry, 2, &rows);
         let index = Entry::Index(path(AccountId32::type_info()));
         let mut sources = schema(&metadata(false), &index).unwrap().unwrap();
-        sources.retain(|entry, _| entry == &source_entry);
+        sources.sources.retain(|entry, _| entry == &source_entry);
         let schemas = [(0..=2, Some(sources))];
         let mut actual = Vec::new();
         super::rows(
@@ -913,7 +905,7 @@ mod tests {
     type Write = (Vec<u8>, u32, bool);
 
     /// An index's selected sources under the declaration of one block range.
-    type Declared = (RangeInclusive<u32>, Option<Sources>);
+    type Declared = (RangeInclusive<u32>, Option<IndexRun>);
 
     /// A generation write of a main-storage key at a block, with its value or a deletion.
     type Written = (Vec<u8>, u32, Option<Vec<u8>>);
@@ -1127,7 +1119,7 @@ mod tests {
     fn accounts(sources: &[&Entry], end: u32) -> (Entry, [Declared; 1]) {
         let index = Entry::Index(path(AccountId32::type_info()));
         let mut selected = schema(&metadata(false), &index).unwrap().unwrap();
-        selected.retain(|entry, _| sources.contains(&entry));
+        selected.sources.retain(|entry, _| sources.contains(&entry));
         (index, [(0..=end, Some(selected))])
     }
 
@@ -1416,7 +1408,7 @@ mod tests {
         resume(&store, 8);
         let index = Entry::Index(path(Blob::type_info()));
         let mut selected = schema(&evented::<()>(false, false, true), &index).unwrap().unwrap();
-        selected.retain(|entry, _| entry == &source);
+        selected.sources.retain(|entry, _| entry == &source);
         let schemas = [(0..=8, Some(selected))];
         let budget = Arc::new(Budget::new(64 << 20).unwrap());
         let (actual, reads) = streamed(&store, (&index, &schemas), 1..=8, &budget, &mut || {});
@@ -1475,12 +1467,12 @@ mod tests {
         let index = Entry::Index(path(Blob::type_info()));
         let declared = schema(&evented::<()>(false, false, true), &index).unwrap().unwrap();
         let mut selected = declared.clone();
-        selected.retain(|entry, _| entry == &source);
+        selected.sources.retain(|entry, _| entry == &source);
         // A second declaration of the source beside another one is a boundary at block 1, where
         // the fold re-evaluates every parent key, so the parent keys are rebuilt and charged.
         let first = entry("First");
         let mut beside = declared;
-        beside.retain(|entry, _| *entry == source || *entry == first);
+        beside.sources.retain(|entry, _| *entry == source || *entry == first);
         let schemas = [(0..=0, Some(selected)), (1..=1, Some(beside))];
         // reason: the merge hands its winning row out by move rather than copying its key, so the
         // fold's work and the held row peak just above six key lengths.

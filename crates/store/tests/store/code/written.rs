@@ -1,7 +1,8 @@
-use shukuzo_store::verify::Proven;
-use shukuzo_store::{Store, StoreError};
 use std::path::Path;
 use std::sync::Arc;
+
+use shukuzo_store::verify::Proven;
+use shukuzo_store::{Store, StoreError};
 
 pub(crate) fn open(path: &Path, document: &[u8]) -> Arc<Store> {
     crate::code::open(path, document, Some(shukuzo_store::pruning::Pruning::default()))

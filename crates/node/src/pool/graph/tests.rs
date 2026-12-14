@@ -12,9 +12,7 @@ use sp_runtime::transaction_validity::{TransactionValidity, ValidTransaction};
 
 use crate::pool::Transaction;
 use crate::pool::forks::Submission;
-use crate::pool::graph::{
-    Changes, Dependency, Graph, Provider, Ready, Recent, SLOT_BYTES, Stage, Updates,
-};
+use crate::pool::graph::{Changes, Dependency, Graph, Provider, Ready, Recent, Stage, Updates};
 use crate::pool::tests::{sdk, transaction};
 use crate::pool::validation::Valid;
 
@@ -71,7 +69,7 @@ fn options() -> Options {
 fn new(rows: &[(u32, TransactionValidity)], options: Options) -> (Graph, sdk::Pool, Arc<Budget>) {
     let (sdk, _) = sdk::new(rows, options.clone());
     let budget = Arc::new(Budget::new(4 << 20).unwrap());
-    let graph = Graph::new(options.ready, options.future, Arc::clone(&budget)).unwrap();
+    let graph = Graph::try_new(options.ready, options.future, Arc::clone(&budget)).unwrap();
     (graph, sdk, budget)
 }
 
@@ -425,7 +423,7 @@ fn graph_metadata_does_not_copy_or_charge_extrinsic_body_bytes() {
         let (mut graph, _, budget) = new(&[], options());
         let empty = budget.remaining();
         let transaction = transaction(
-            sp_runtime::OpaqueExtrinsic::from_bytes(&vec![0u8; bytes].encode()).unwrap(),
+            sp_runtime::OpaqueExtrinsic::from_bytes(&vec![0_u8; bytes].encode()).unwrap(),
         );
         let data = Arc::clone(&transaction.data);
         let before = shukuzo_test_utils::allocations::thread().unwrap();
@@ -495,11 +493,16 @@ fn occupied_slots_alone_grow_storage_and_the_growth_overlap_is_charged() {
                     if graph.indices.charge.bytes() == old_providers { 0 } else { old_providers };
                 assert!(
                     usize::try_from(allocated.bytes).unwrap()
-                        <= remaining - budget.remaining() + old * SLOT_BYTES + released_providers
+                        <= remaining - budget.remaining()
+                            + old * crate::pool::graph::SLOT_BYTES
+                            + released_providers
                 );
             }
             drop(changes);
-            assert_eq!(graph.charge.bytes(), size_of::<Graph>() + graph.entries.len() * SLOT_BYTES);
+            assert_eq!(
+                graph.charge.bytes(),
+                size_of::<Graph>() + graph.entries.len() * crate::pool::graph::SLOT_BYTES
+            );
             assert_eq!(
                 graph.indices.charge.bytes(),
                 graph.indices.providers.capacity() * size_of::<Provider>(),
@@ -555,7 +558,7 @@ fn resubmission_keeps_the_sdk_order_with_repeated_dependency_edges() {
         options.ready.count = count;
         options.future.count = 1;
         let budget = Arc::new(Budget::new(8 << 20).unwrap());
-        let mut graph = Graph::new(options.ready, options.future, Arc::clone(&budget)).unwrap();
+        let mut graph = Graph::try_new(options.ready, options.future, Arc::clone(&budget)).unwrap();
         let mut owners = Vec::new();
         for id in 0..count {
             let transaction = transaction(development::extrinsic(id as u32));

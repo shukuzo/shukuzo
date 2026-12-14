@@ -91,6 +91,7 @@ fn failed_mapping_initialization_retries_without_poisoning_other_roots() {
     };
     declaration.fields[1].name = declaration.fields[0].name.clone();
     let runtime = Schema::try_new(metadata(registry), &IDENTITY, &[]).unwrap();
+    assert_eq!(runtime.tree(invalid), Err(SchemaError::DuplicateField { ty: invalid, index: 1 }));
     for attempt in 0..2 {
         let error = runtime.select(&[("bad", invalid)]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Source, "attempt {attempt}");
@@ -271,19 +272,31 @@ fn trees_have_no_registry_numbers() {
             .id;
         let schema = Schema::try_new(metadata(registry.into()), &IDENTITY, &[]).unwrap();
         let tree = schema.tree(root).unwrap();
-        let Tree::Record(fields) = &tree else { panic!("tuple") };
+        let Tree::Record(fields) = &tree.root else { panic!("tuple") };
         assert_eq!(fields[0].1, Tree::Option(Box::new(Tree::Account)));
         assert_eq!(fields[1].1, Tree::ModuleError);
-        assert!(matches!(&fields[2].1, Tree::Recursive(path) if path.ends_with("::Left")));
+        assert_eq!(fields[2].1, Tree::Recursive(0));
+        assert_eq!(tree.definitions.len(), 2);
+        for (index, name) in ["Left", "Right"].iter().enumerate() {
+            let Tree::Named { path, inner } = &tree.definitions[index] else {
+                panic!("named type")
+            };
+            assert!(path.to_string().ends_with(&format!("::{name}")));
+            let Tree::Enum(arms) = inner.as_ref() else { panic!("recursive enum") };
+            assert_eq!(arms[1].fields[0].1, Tree::Recursive(u32::from(index == 0)));
+        }
         assert_eq!(
-            schema.address(root).unwrap().1,
+            schema.address(root).unwrap(),
             crate::schema::declaration::Address::One {
                 path: "address._0".into(),
                 id: schema.accounts()[0]
             }
         );
         let bytes = tree.encode();
-        assert_eq!(crate::scale::decode_all::<Tree>(&bytes).unwrap(), tree);
+        assert_eq!(
+            crate::scale::decode_all::<crate::schema::declaration::Wire<Tree>>(&bytes).unwrap(),
+            tree
+        );
         (root, bytes)
     };
     let left = compile(scale_info::meta_type::<u32>());
@@ -300,6 +313,29 @@ fn outer_trees_reference_the_runtime() {
     .unwrap();
     let schema = Schema::try_new(Arc::new(metadata), &IDENTITY, &[]).unwrap();
     let [Some(call), Some(event)] = schema.outer() else { panic!("both outer types") };
-    assert_eq!(schema.tree(call).unwrap(), Tree::OuterCall);
-    assert_eq!(schema.tree(event).unwrap(), Tree::OuterEvent);
+    assert_eq!(schema.tree(call).unwrap().root, Tree::OuterCall);
+    assert_eq!(schema.tree(event).unwrap().root, Tree::OuterEvent);
+}
+
+#[test]
+fn declaration_names_must_select_one_member_or_arm() {
+    let mut registry = Registry::new();
+    let record = registry.register_type(&scale_info::meta_type::<Invalid>()).id;
+    let choice = registry.register_type(&scale_info::meta_type::<Left>()).id;
+    let mut registry: scale_info::PortableRegistry = registry.into();
+    let TypeDef::Composite(fields) = &mut registry.types[record as usize].ty.type_def else {
+        panic!("record")
+    };
+    fields.fields[0].name = None;
+    fields.fields[1].name = Some("_0".into());
+    let TypeDef::Variant(arms) = &mut registry.types[choice as usize].ty.type_def else {
+        panic!("enum")
+    };
+    arms.variants[0].name = "X".into();
+    arms.variants[0].index = 7;
+    arms.variants[1].name = "X".into();
+    arms.variants[1].index = 9;
+    let runtime = Schema::try_new(metadata(registry), &IDENTITY, &[]).unwrap();
+    assert_eq!(runtime.tree(record), Err(SchemaError::DuplicateField { ty: record, index: 1 }));
+    assert_eq!(runtime.tree(choice), Err(SchemaError::DuplicateVariant { ty: choice, index: 9 }));
 }

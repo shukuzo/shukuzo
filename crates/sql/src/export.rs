@@ -20,9 +20,7 @@ use core::fmt;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
-use shukuzo_core::scale::MAX_DEPTH;
-use shukuzo_core::schema::ACCOUNT;
-use sp_core::crypto::{AccountId32, Ss58AddressFormat, Ss58Codec as _};
+use shukuzo_core::{scale, schema, ss58};
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::sync::Arc;
@@ -94,7 +92,7 @@ impl<W: Write + Send> Writer<W> {
                     )));
                 }
                 for field in schema.fields() {
-                    parquet(field.data_type(), field.name(), Depth::new(MAX_DEPTH))?;
+                    parquet(field.data_type(), field.name(), Depth::new(scale::MAX_DEPTH))?;
                 }
                 let properties = WriterProperties::builder()
                     .set_max_row_group_bytes(Some(EXPORT_ROW_GROUP_BYTES))
@@ -162,7 +160,7 @@ pub struct Text {
     /// Each column's type with every dictionary and run-end encoding replaced by its values' type.
     kinds: Vec<DataType>,
     /// The chain's SS58 format, which a result schema with an account column carries.
-    format: Option<Ss58AddressFormat>,
+    format: Option<u16>,
 }
 
 impl Text {
@@ -170,7 +168,7 @@ impl Text {
     pub fn new(schema: &Schema) -> Result<Self, ArrowError> {
         let format = match schema.metadata().get(SS58_FORMAT) {
             Some(number) => match number.parse::<u16>() {
-                Ok(format) => Some(Ss58AddressFormat::from(format)),
+                Ok(format) => Some(format),
                 Err(error) => {
                     return Err(ArrowError::SchemaError(format!(
                         "the result's SS58 format {number:?} is not a 16-bit number: {error}"
@@ -228,7 +226,7 @@ impl Text {
         field: &Field,
     ) -> Result<Option<Address<'array>>, ArrowError> {
         if field.data_type() != &DataType::FixedSizeBinary(32)
-            || !field.metadata().contains_key(ACCOUNT)
+            || !field.metadata().contains_key(schema::ACCOUNT)
         {
             return Ok(None);
         }
@@ -236,6 +234,9 @@ impl Text {
             return Err(ArrowError::SchemaError(String::from(
                 "account display requires properties.ss58Format in the chain specification",
             )));
+        };
+        let Some(format) = ss58::Format::bind(format) else {
+            return Err(ArrowError::SchemaError(format!("invalid SS58 format {format}")));
         };
         Ok(Some(Address { values: array.as_fixed_size_binary(), format }))
     }
@@ -441,22 +442,23 @@ fn hex<E>(bytes: &[u8], mut write: impl FnMut(&[u8]) -> Result<(), E>) -> Result
 #[derive(Clone, Copy)]
 struct Address<'array> {
     values: &'array FixedSizeBinaryArray,
-    format: Ss58AddressFormat,
+    format: ss58::Format,
 }
 
 impl Address<'_> {
     /// The SS58 text of the value at `row`, or None when it is null.
-    fn text(self, row: usize) -> Option<String> {
+    fn text(self, row: usize, output: &mut [u8; ss58::MAX_TEXT]) -> Option<&str> {
         let bytes = valid(self.values, row)?;
-        let account = AccountId32::try_from(bytes).expect("an account column holds 32-byte values");
-        Some(account.to_ss58check_with_version(self.format))
+        let account = <&[u8; ss58::ACCOUNT_BYTES]>::try_from(bytes)
+            .expect("an account column holds 32-byte values");
+        Some(self.format.encode(account, output))
     }
 }
 
 impl DisplayIndex for Address<'_> {
     fn write(&self, idx: usize, f: &mut dyn fmt::Write) -> FormatResult {
-        match self.text(idx) {
-            Some(text) => f.write_str(&text)?,
+        match self.text(idx, &mut [0; ss58::MAX_TEXT]) {
+            Some(text) => f.write_str(text)?,
             None => f.write_str(NULL)?,
         }
         Ok(())
@@ -465,7 +467,7 @@ impl DisplayIndex for Address<'_> {
 
 impl Encoder for Address<'_> {
     fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
-        match self.text(idx) {
+        match self.text(idx, &mut [0; ss58::MAX_TEXT]) {
             Some(text) => {
                 out.push(b'"');
                 out.extend_from_slice(text.as_bytes());
@@ -633,7 +635,8 @@ fn escape(field: &mut String, text: &str) {
 fn parquet(kind: &DataType, path: &str, depth: Depth) -> Result<(), ArrowError> {
     let Some(below) = depth.descend() else {
         return Err(ArrowError::MemoryError(format!(
-            "export exceeds the accepted nesting depth of {MAX_DEPTH} at {path}"
+            "export exceeds the accepted nesting depth of {} at {path}",
+            scale::MAX_DEPTH
         )));
     };
     match kind {

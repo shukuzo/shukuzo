@@ -1,7 +1,8 @@
 use core::cmp::Reverse;
 use std::sync::Arc;
 
-use sc_transaction_pool_api::{InPoolTransaction as _, PoolStatus, error::Error};
+use sc_transaction_pool_api::error::Error;
+use sc_transaction_pool_api::{InPoolTransaction as _, PoolStatus};
 use shukuzo_core::memory::{Budget, Charge};
 use sp_core::H256;
 
@@ -79,24 +80,8 @@ impl Ready {
         })
     }
 
-    fn empty_page(&self, start: usize) -> Page {
-        let slots = vec![None; (self.slots - start).min(PAGE)].into_boxed_slice();
-        Page { slots, charge: None }
-    }
-
-    pub(crate) fn prepare(&mut self) {
-        let used = self.pages.len() * PAGE;
-        for start in (used..self.slots).step_by(PAGE) {
-            self.pages.push(Arc::new(self.empty_page(start)));
-        }
-    }
-
     pub(crate) fn status(&self) -> &PoolStatus {
         &self.status
-    }
-
-    pub(crate) fn update_status(&mut self, status: PoolStatus) {
-        self.status = status;
     }
 
     pub(crate) fn transactions(&self) -> impl ExactSizeIterator<Item = &Arc<Valid>> {
@@ -116,28 +101,19 @@ impl Ready {
         if row.fact.hash() == hash { Some((&row.fact, row.promotion)) } else { None }
     }
 
-    fn hash_bound(&self, hash: &H256) -> usize {
-        self.by_hash.partition_point(|slot| row(&self.pages, *slot).fact.hash() < hash)
+    pub(crate) fn capacity(&self) -> usize {
+        self.order.capacity()
     }
 
-    fn split(&self, priority: u64) -> usize {
-        if matches!(self.traversal, Traversal::Independent) {
-            return self
-                .order
-                .partition_point(|slot| *row(&self.pages, *slot).fact.priority() >= priority);
+    pub(crate) fn prepare(&mut self) {
+        let used = self.pages.len() * PAGE;
+        for start in (used..self.slots).step_by(PAGE) {
+            self.pages.push(Arc::new(self.empty_page(start)));
         }
-        self.transactions().position(|fact| *fact.priority() < priority).unwrap_or(self.order.len())
     }
 
-    fn order_index(&self, slot: usize) -> Option<usize> {
-        if matches!(self.traversal, Traversal::Independent) {
-            let key = row(&self.pages, slot).rank();
-            return self
-                .order
-                .binary_search_by(|other| key.cmp(&row(&self.pages, *other).rank()))
-                .ok();
-        }
-        self.order.iter().position(|other| *other == slot)
+    pub(crate) fn update_status(&mut self, status: PoolStatus) {
+        self.status = status;
     }
 
     /// Reuses all untouched pages and splices the two lists of slot indices.
@@ -198,18 +174,47 @@ impl Ready {
         self.order.push(slot);
     }
 
-    fn draft_slot(&mut self, slot: usize) -> &mut Option<Row> {
-        let page = self.pages.get_mut(slot / PAGE).expect("a page was reserved for every slot");
-        let editable = Arc::get_mut(page).expect("a reserved page belongs to this draft");
-        editable.slots.get_mut(slot % PAGE).expect("a row was reserved for this slot")
-    }
-
     pub(crate) fn finish(&mut self, traversal: Traversal) {
         self.traversal = traversal;
         self.by_hash.extend_from_slice(&self.order);
         let pages = &self.pages;
         self.by_hash.sort_unstable_by_key(|slot| *row(pages, *slot).fact.hash());
         self.seal();
+    }
+
+    fn empty_page(&self, start: usize) -> Page {
+        let slots = vec![None; (self.slots - start).min(PAGE)].into_boxed_slice();
+        Page { slots, charge: None }
+    }
+
+    fn hash_bound(&self, hash: &H256) -> usize {
+        self.by_hash.partition_point(|slot| row(&self.pages, *slot).fact.hash() < hash)
+    }
+
+    fn split(&self, priority: u64) -> usize {
+        if matches!(self.traversal, Traversal::Independent) {
+            return self
+                .order
+                .partition_point(|slot| *row(&self.pages, *slot).fact.priority() >= priority);
+        }
+        self.transactions().position(|fact| *fact.priority() < priority).unwrap_or(self.order.len())
+    }
+
+    fn order_index(&self, slot: usize) -> Option<usize> {
+        if matches!(self.traversal, Traversal::Independent) {
+            let key = row(&self.pages, slot).rank();
+            return self
+                .order
+                .binary_search_by(|other| key.cmp(&row(&self.pages, *other).rank()))
+                .ok();
+        }
+        self.order.iter().position(|other| *other == slot)
+    }
+
+    fn draft_slot(&mut self, slot: usize) -> &mut Option<Row> {
+        let page = self.pages.get_mut(slot / PAGE).expect("a page was reserved for every slot");
+        let editable = Arc::get_mut(page).expect("a reserved page belongs to this draft");
+        editable.slots.get_mut(slot % PAGE).expect("a row was reserved for this slot")
     }
 
     /// Shared pages already own their reservations. Transfer each new page's charge before
@@ -224,10 +229,6 @@ impl Ready {
             + self.pages.capacity() * size_of::<Arc<Page>>()
             + (self.capacity() + self.by_hash.capacity()) * size_of::<usize>();
         self.charge.shrink(self.charge.bytes() - fixed);
-    }
-
-    pub(crate) fn capacity(&self) -> usize {
-        self.order.capacity()
     }
 }
 

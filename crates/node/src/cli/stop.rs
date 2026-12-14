@@ -28,7 +28,10 @@ pub const SHUTDOWN: Duration = Duration::from_secs(60);
 const GRACE: Duration = Duration::from_secs(1);
 /// How often a stopping node looks for its tasks' end.
 const POLL: Duration = Duration::from_millis(100);
-const _: () = assert!(POLL.as_millis() < GRACE.as_millis() && GRACE.as_secs() < SHUTDOWN.as_secs());
+const _: () = assert!(
+    POLL.as_millis() < GRACE.as_millis() && GRACE.as_secs() < SHUTDOWN.as_secs(),
+    "the stop poll interval is shorter than the grace window, which is shorter than the shutdown limit",
+);
 
 /// The two native signal pipes, read directly before choosing the status and watched by Tokio
 /// while waiting. Reading them needs no runtime-driver dispatch of pending notifications.
@@ -175,6 +178,7 @@ pub async fn until(
 
 /// The end of `store`'s progress, once one is set.
 async fn first_end(store: &shukuzo_store::Store) -> End {
+    // Bound: each pass awaits a store change and stops once `store.ended()` is set or the caller cancels the future.
     loop {
         // reason: registered before the end is read, so an end between them wakes it.
         let changed = store.changed();
@@ -224,13 +228,14 @@ pub async fn wait<Shutdown: Future<Output = std::io::Result<TaskRegistry>>>(
 
 /// Waits for `shutdown` to hand over the registry, keeps it in `tasks`, then waits for its tasks
 /// to end.
-async fn ended(
-    shutdown: core::pin::Pin<&mut impl Future<Output = std::io::Result<TaskRegistry>>>,
+async fn ended<Shutdown: Future<Output = std::io::Result<TaskRegistry>>>(
+    shutdown: core::pin::Pin<&mut Shutdown>,
     tasks: &mut Option<TaskRegistry>,
 ) -> std::io::Result<()> {
     if tasks.is_none() {
         *tasks = Some(shutdown.await?);
     }
+    // Bound: each pass sleeps `POLL` and stops once no task remains running or `wait`'s `timeout_at(deadline)` cancels the future.
     while tasks.as_ref().is_some_and(|registry| !registry.running_tasks().is_empty()) {
         tokio::time::sleep(POLL).await;
     }
@@ -401,6 +406,7 @@ pub fn teardown<Holders: FnOnce() -> Vec<&'static str>>(
     let mut unread = None;
     let mut joined = false;
     let mut holders = Some(holders);
+    // Bound: each pass waits up to `POLL` and stops once the database has closed and the runtime join has ended, `deadline` has passed, or a second signal arrived.
     loop {
         // reason: a failed signal read is returned once the database has closed.
         match signals.pending() {

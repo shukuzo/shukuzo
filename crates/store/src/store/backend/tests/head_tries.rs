@@ -6,8 +6,6 @@
 
 use std::collections::BTreeMap;
 
-use crate::Store;
-use crate::store::backend::tests::{Signed, update_storage};
 use parity_scale_codec::Encode as _;
 use sc_client_api::backend::{Backend, BlockImportOperation as _, NewBlockState, TrieCacheContext};
 use shukuzo_core::block::Header;
@@ -17,8 +15,10 @@ use sp_state_machine::backend::AsTrieBackend as _;
 use sp_state_machine::{
     Backend as _, ChildStorageCollection, InMemoryBackend, IterArgs, StorageCollection,
 };
-use sp_storage::well_known_keys::CODE;
 use sp_storage::{ChildInfo, StateVersion};
+
+use crate::Store;
+use crate::store::backend::tests::{self, Signed};
 
 /// The SDK's state after each block, by hash.
 type Sdk = BTreeMap<H256, InMemoryBackend<BlakeTwo256>>;
@@ -95,7 +95,7 @@ fn import(
     };
     let mut operation = store.begin_operation().unwrap();
     store.begin_state_operation(&mut operation, header.parent_hash).unwrap();
-    update_storage(&mut operation, main, children, version).unwrap();
+    tests::update_storage(&mut operation, main, children, version).unwrap();
     operation.set_block_data(header.clone(), Some(Vec::new()), None, None, leaf).unwrap();
     store.commit_operation(operation).unwrap();
     let _ = sdk.insert(header.hash(), after);
@@ -154,6 +154,7 @@ fn matches(store: &Store, sdk: &Sdk, header: &Header) {
 
 /// Drains every generation at or below `block`.
 fn drain_through(store: &Store, block: u32) {
+    // Bound: each pass drains one pending generation until `published.drained()` reaches `block`.
     while store.core.published.load().published.drained() < block {
         crate::store::tests::drain(store);
     }
@@ -209,7 +210,7 @@ fn first_writes() -> (StorageCollection, ChildStorageCollection) {
 /// removed, and one long row is written again.
 fn second_writes(next: StateVersion) -> StorageCollection {
     let mut written: StorageCollection = vec![
-        (Vec::from(CODE), Some(code(next))),
+        (Vec::from(sp_storage::well_known_keys::CODE), Some(code(next))),
         (map(0x60, 0), None),
         (map(0x80, 0), None),
         (map(0x50, 0), Some(vec![7; 40])),
@@ -282,9 +283,34 @@ fn after_abandoned_root(
     fifth
 }
 
+fn after_reopen(
+    chain: &Signed,
+    directory: &shukuzo_test_utils::directory::Scratch,
+    sdk: &mut Sdk,
+    fifth: &Header,
+    next: StateVersion,
+) {
+    let reopened = tests::reopen(chain, directory);
+    matches(&reopened, sdk, fifth);
+    let sixth = import(
+        &reopened,
+        sdk,
+        fifth,
+        (vec![(near(&[0x12]), None), (map(0x70, 0), None)], vec![child(b"ap", 17)]),
+        next,
+        NewBlockState::Best,
+    );
+    tests::finalize(&reopened, &[fifth, &sixth], chain.justify(&sixth), Vec::new()).unwrap();
+    drain_through(&reopened, sixth.number);
+    matches(&reopened, sdk, &sixth);
+}
+
 /// Blocks under `base` whose second block declares `next`, the version of those after it.
 fn history(base: StateVersion, next: StateVersion) {
-    let chain = Signed::bootstrapped(vec![(None, vec![(Vec::from(CODE), Some(code(base)))])]);
+    let chain = Signed::bootstrapped(vec![(
+        None,
+        vec![(Vec::from(sp_storage::well_known_keys::CODE), Some(code(base)))],
+    )]);
     let directory = shukuzo_test_utils::directory::scratch();
     let store = chain.open(directory.path(), None);
     let genesis = chain.headers[0].clone();
@@ -328,7 +354,7 @@ fn history(base: StateVersion, next: StateVersion) {
 
     // Finality displaces the pinned fork, which keeps its state through the drain.
     Backend::pin_block(&*store, fork_tip.hash()).unwrap();
-    super::finalize(
+    tests::finalize(
         &store,
         &[&first, &second, &third, &fourth],
         chain.justify(&fourth),
@@ -345,17 +371,5 @@ fn history(base: StateVersion, next: StateVersion) {
     Backend::unpin_block(&*store, fork_tip.hash());
     drop(store);
 
-    let reopened = super::reopen(&chain, &directory);
-    matches(&reopened, &sdk, &fifth);
-    let sixth = import(
-        &reopened,
-        &mut sdk,
-        &fifth,
-        (vec![(near(&[0x12]), None), (map(0x70, 0), None)], vec![child(b"ap", 17)]),
-        next,
-        NewBlockState::Best,
-    );
-    super::finalize(&reopened, &[&fifth, &sixth], chain.justify(&sixth), Vec::new()).unwrap();
-    drain_through(&reopened, sixth.number);
-    matches(&reopened, &sdk, &sixth);
+    after_reopen(&chain, &directory, &mut sdk, &fifth, next);
 }

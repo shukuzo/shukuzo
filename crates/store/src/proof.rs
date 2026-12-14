@@ -1,15 +1,17 @@
-use crate::StoreError;
-use crate::chain::Spec;
-use crate::verify::{Proven, Read};
+use std::io::BufRead;
+
 use either::Either;
 use parity_scale_codec::{Decode, Encode};
 use shukuzo_core::block::Header;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::scale::ScaleError;
 use sp_core::H256;
-use std::io::BufRead;
 
-pub(crate) const VERSION: u32 = 2;
+use crate::StoreError;
+use crate::chain::Spec;
+use crate::verify::{Proven, Read};
+
+pub(crate) const VERSION: u32 = 1;
 /// The memory a proof of this format verifies within. It belongs to the format beside `VERSION`:
 /// a producer writes only proofs that verify within it, so any verifier accepts them.
 pub const VERIFY_BYTES: usize = 256 << 20;

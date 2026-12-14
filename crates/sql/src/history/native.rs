@@ -468,14 +468,6 @@ fn file_rows(
     let FileInput { index, view, kind, typed } = *file;
     let Reading { context, scan, counters, batch_size: _, active } = reading;
     let (Storage::Changes(entry) | Storage::Snapshot(entry)) = kind;
-    if let Some(typed) = typed
-        && typed.aligned.is_none()
-        && (typed.declared.storage.is_some() || typed.declared.extrinsics.is_some())
-    {
-        let _ = view
-            .declaration(entry, &typed.declared.identity, blocks)
-            .map_err(external("history"))?;
-    }
     let memory = MemoryConsumer::new("history input").register(context.memory_pool());
     let mut cursor =
         view.scan(&Kind::Storage(kind.clone()), blocks.clone()).map_err(external("history"))?;

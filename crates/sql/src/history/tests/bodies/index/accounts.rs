@@ -37,5 +37,5 @@ pub(crate) enum Transfer {
 #[derive(Encode, TypeInfo)]
 pub(crate) enum Nested {
     #[codec(index = 1)]
-    B(Outer),
+    Contains(Outer),
 }

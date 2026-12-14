@@ -1,7 +1,3 @@
-use crate::rpc::eth::block::selected;
-use crate::rpc::eth::wire::{BlockNumberOrHash, Index};
-use crate::rpc::eth::{EthError, stored};
-use crate::rpc::{RpcError, RuntimeCalls};
 use either::Either;
 use ethereum::{EnvelopedEncodable as _, Log, TransactionV3};
 use jsonrpsee::Extensions;
@@ -9,6 +5,10 @@ use parity_scale_codec::Decode;
 use serde_json::Value;
 use shukuzo_store::ethereum::{Scope, Target};
 use sp_core::{H160, H256, U256};
+
+use crate::rpc::eth::wire::{BlockNumberOrHash, Index};
+use crate::rpc::eth::{EthError, stored};
+use crate::rpc::{RpcError, RuntimeCalls};
 
 mod encoded;
 
@@ -24,12 +24,14 @@ pub(crate) struct Status {
     from: H160,
     to: Option<H160>,
     created: Option<H160>,
-    _logs: Vec<Log>,
-    _bloom: [u8; BLOOM_LEN],
+    #[expect(dead_code, reason = "SCALE includes the status logs before the bloom")]
+    logs: Vec<Log>,
+    #[expect(dead_code, reason = "SCALE includes the status bloom after the logs")]
+    bloom: [u8; BLOOM_BYTES],
 }
 
 /// Length in bytes of the logs bloom of a transaction status.
-const BLOOM_LEN: usize = 256;
+const BLOOM_BYTES: usize = 256;
 
 pub(crate) async fn by_number(
     calls: &RuntimeCalls,
@@ -37,7 +39,7 @@ pub(crate) async fn by_number(
     selector: &BlockNumberOrHash,
     index: Index,
 ) -> Result<Option<Value>, RpcError> {
-    let (block_hash, complete) = selected(calls, selector)?;
+    let (block_hash, complete) = crate::rpc::eth::block::selected(calls, selector)?;
     at(calls, extensions, &block_hash, complete, index.get(), None).await
 }
 
@@ -48,9 +50,15 @@ pub(crate) async fn by_hash(
     hash: &H256,
 ) -> Result<Option<Value>, RpcError> {
     let Some((native, index)) = occurrence(calls, hash)? else { return Ok(None) };
-    let answer =
-        at(calls, extensions, &native, super::block::digest_at(calls, &native)?, index, Some(hash))
-            .await?;
+    let answer = at(
+        calls,
+        extensions,
+        &native,
+        crate::rpc::eth::block::digest_at(calls, &native)?,
+        index,
+        Some(hash),
+    )
+    .await?;
     let answer = answer
         .ok_or(EthError::Internal("Ethereum occurrence is missing its included transaction"))?;
     Ok(Some(answer))
@@ -60,7 +68,7 @@ pub(crate) async fn at(
     calls: &RuntimeCalls,
     extensions: &Extensions,
     block_hash: &H256,
-    complete: Option<super::block::digest::Block>,
+    complete: Option<crate::rpc::eth::block::digest::Block>,
     index: usize,
     expected: Option<&H256>,
 ) -> Result<Option<Value>, RpcError> {
@@ -75,7 +83,7 @@ pub(crate) async fn at(
         TransactionV3::Legacy(bid) => bid.gas_price,
         TransactionV3::EIP2930(bid) => bid.gas_price,
         TransactionV3::EIP1559(_) | TransactionV3::EIP7702(_) => {
-            super::fee::at(calls, extensions, block_hash).await?.charged(transaction)
+            crate::rpc::eth::fee::at(calls, extensions, block_hash).await?.charged(transaction)
         }
     };
     let statuses = stored::statuses(calls, block_hash)?;
@@ -151,8 +159,10 @@ pub(crate) fn occurrence(
     calls: &RuntimeCalls,
     hash: &H256,
 ) -> Result<Option<(H256, usize)>, RpcError> {
-    let found = super::block::occurrence(calls, Target::Transaction, hash, Scope::Canonical);
-    let Some((native, index)) = super::block::known(found.map_err(RpcError::from))? else {
+    let found =
+        crate::rpc::eth::block::occurrence(calls, Target::Transaction, hash, Scope::Canonical);
+    let Some((native, index)) = crate::rpc::eth::block::known(found.map_err(RpcError::from))?
+    else {
         return Ok(None);
     };
     let index =
@@ -161,15 +171,19 @@ pub(crate) fn occurrence(
 }
 
 pub(crate) fn raw(calls: &RuntimeCalls, hash: &H256) -> Result<Option<sp_core::Bytes>, RpcError> {
-    use shukuzo_core::block::ethereum::{Log, log};
     let Some((native, index)) = occurrence(calls, hash)? else { return Ok(None) };
     let header = calls
         .client
         .header(native)
-        .map_err(super::runtime::error)?
+        .map_err(crate::rpc::eth::runtime::error)?
         .ok_or(EthError::MissingHeader)?;
-    let block = match log(&header.digest).map_err(EthError::DecodeDigest)? {
-        Some(Log::PreBlock(block) | Log::Block(block)) => *block,
+    let block = match shukuzo_core::block::ethereum::log(&header.digest)
+        .map_err(EthError::DecodeDigest)?
+    {
+        Some(
+            shukuzo_core::block::ethereum::Log::PreBlock(block)
+            | shukuzo_core::block::ethereum::Log::Block(block),
+        ) => *block,
         _ => stored::block(calls, &native)?
             .ok_or(EthError::Internal("included Ethereum transaction payload is unavailable"))?,
     };

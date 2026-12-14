@@ -3,75 +3,24 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use frame_metadata::v14::{StorageEntryModifier, StorageEntryType, StorageHasher};
+use frame_metadata::v14::StorageEntryType;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
-use parity_scale_codec::{Decode, Encode as _};
+use parity_scale_codec::Encode;
+use shukuzo_core::extrinsic::Envelope;
 use shukuzo_core::merkle::{Entry, Key};
 use shukuzo_core::schema::Schema;
-use shukuzo_core::schema::declaration::{Address, Fields, Outer, Tree};
+use shukuzo_core::schema::declaration::{Address, Compiler, Outer, Wire};
 
 use crate::StoreError;
-use crate::code::declared::{Declaration, Event, Kind, Name, Outcomes, Resolution, Unread};
+use crate::code::declared::{
+    Arm, Constant, Declaration, Domain, Kind, Method, Name, Outcomes, Resolution, Storage,
+    StorageName, Unread,
+};
 
 pub(crate) type Names = BTreeMap<Name, Declaration>;
 
 pub(crate) fn unread<E: core::error::Error + 'static>(error: E) -> Unread {
     Unread::Invalid(shukuzo_core::error::report(&error))
-}
-
-/// Only the trees can refer to the runtime that typed the block. Values and docs follow them.
-pub(crate) fn references(kind: Kind, mut data: &[u8]) -> Result<bool, StoreError> {
-    let mut pending = match kind {
-        Kind::Storage => {
-            let (_, mut keys, value): (
-                (Vec<StorageHasher>, StorageEntryModifier, Vec<u8>),
-                Vec<Tree>,
-                Tree,
-            ) = Decode::decode(&mut data)?;
-            keys.push(value);
-            keys
-        }
-        Kind::Call | Kind::Event | Kind::Error => {
-            let (_, fields) = <([u8; 2], Fields)>::decode(&mut data)?;
-            fields.into_iter().map(|(_, tree)| tree).collect()
-        }
-        Kind::Constant => vec![Tree::decode(&mut data)?],
-        Kind::Api | Kind::View => {
-            let (inputs, output) = <(Vec<(String, Tree)>, Tree)>::decode(&mut data)?;
-            inputs.into_iter().map(|(_, tree)| tree).chain([output]).collect()
-        }
-        Kind::Extension => {
-            let (_, components, versions) =
-                <(bool, [Tree; 3], Vec<(u8, Vec<(String, Tree)>)>)>::decode(&mut data)?;
-            let mut trees = Vec::from(components);
-            for (_, members) in versions {
-                trees.extend(members.into_iter().map(|(_, tree)| tree));
-            }
-            trees
-        }
-    };
-    // Bound: every step consumes one node of the finite declaration.
-    while let Some(node) = pending.pop() {
-        match node {
-            Tree::OuterCall | Tree::OuterEvent | Tree::Recursive(_) => return Ok(true),
-            Tree::List { length: _, element: inner }
-            | Tree::Option(inner)
-            | Tree::Compact(inner)
-            | Tree::Wrapper { path: _, inner } => pending.push(*inner),
-            Tree::Record(fields) => pending.extend(fields.into_iter().map(|(_, field)| field)),
-            Tree::Enum(arms) => {
-                for arm in arms {
-                    pending.extend(arm.fields.into_iter().map(|(_, field)| field));
-                }
-            }
-            Tree::Primitive(_)
-            | Tree::Account
-            | Tree::ModuleError
-            | Tree::Bytes(_)
-            | Tree::Bits { store: _, order: _ } => {}
-        }
-    }
-    Ok(false)
 }
 
 // The metadata versions have distinct pallet and method types with the same fields.
@@ -84,44 +33,62 @@ macro_rules! pallets {
                         unreachable!("a pallet entry is a key prefix")
                     };
                     let owner = || format!("{}.{name}", pallet.name);
-                    let candidate = match &raw.ty {
-                        StorageEntryType::Plain(value) if matches!($events, Some(Ok(_))) => {
-                            match $types.registry().resolve(value.id) {
-                                Some(ty) => matches!(ty.type_def, scale_info::TypeDef::Sequence(_)),
-                                None => {
-                                    $events = Some(Err(Unread::UnknownType { entry: owner(), id: value.id }));
-                                    false
-                                }
+                    let candidate = if let StorageEntryType::Plain(value) = &raw.ty
+                        && matches!($events, Some(Ok(_)))
+                    {
+                        match $types.registry().resolve(value.id) {
+                            Some(ty) => matches!(ty.type_def, scale_info::TypeDef::Sequence(_)),
+                            None => {
+                                $events = Some(Err(Unread::UnknownType { entry: owner(), id: value.id }));
+                                false
                             }
                         }
-                        StorageEntryType::Plain(_) | StorageEntryType::Map { .. } => false,
+                    } else {
+                        false
                     };
                     if !candidate && $names.is_none() {
                         continue;
                     }
                     let data = (|| -> Result<_, StoreError> {
                         let info = info.map_err(|error| StoreError::from(error.clone()))?;
-                        let value = $types.tree(info.value_id)?;
-                        if candidate && value.event_records() && let Some(Ok(found)) = &mut $events {
-                            found.push(Event { pallet: pallet.name.clone(), name: name.to_owned(), prefix: *prefix });
-                        }
-                        if $names.is_none() {
-                            return Ok(Vec::new());
-                        }
-                        let hashers = match &raw.ty {
-                            StorageEntryType::Plain(_) => &[][..],
-                            StorageEntryType::Map { hashers, key: _, value: _ } => hashers.as_slice(),
-                        };
-                        let keys = info.keys.iter().map(|key| $types.tree(key.key_id)).collect::<Result<Vec<_>, _>>()?;
-                        Ok(((hashers, &raw.modifier, &raw.default), (keys, value, &raw.docs)).encode())
+                        let mut compiler = Compiler::new(&$types);
+                        let value = compiler.tree(info.value_id)?;
+                        let keys = info.keys.iter().map(|key| compiler.tree(key.key_id)).collect::<Result<Vec<_>, _>>()?;
+                        compiler.finish((keys, value)).map_err(StoreError::from)
                     })();
-                    if candidate && let Err(error) = &data {
-                        $events = Some(Err(Unread::Invalid(format!("{}: {error}", owner()))));
+                    if candidate && let Some(Ok(found)) = &mut $events {
+                        match &data {
+                            Ok(wire) => {
+                                if let Some((_, mut direct)) = crate::schema::events::members(&wire.root.1)
+                                    && direct.next().is_some()
+                                {
+                                    found.push(StorageName {
+                                        pallet: pallet.name.clone(),
+                                        name: name.to_owned(),
+                                        prefix: *prefix,
+                                    });
+                                }
+                            }
+                            Err(error) => $events = Some(Err(Unread::Invalid(format!("{}: {error}", owner())))),
+                        }
                     }
-                    if let Some(names) = $names.as_deref_mut() {
-                        let name = Name::new(Kind::Storage, &pallet.name, name);
-                        let _ = names.insert(name, Declaration { prefix: Some(*prefix), data: data.map_err(unread) });
-                    }
+                    let Some(names) = $names.as_deref_mut() else { continue };
+                    let hashers = match &raw.ty {
+                        StorageEntryType::Plain(_) => &[][..],
+                        StorageEntryType::Map { hashers, key: _, value: _ } => hashers.as_slice(),
+                    };
+                    let data = data.map(|Wire { root: (keys, value), definitions }| Wire {
+                        root: Storage {
+                            hashers: hashers.to_vec(),
+                            modifier: raw.modifier.clone(),
+                            default: raw.default.clone(),
+                            keys,
+                            value,
+                            docs: raw.docs.clone(),
+                        }, definitions
+                    }.encode());
+                    let name = Name::new(Kind::Storage, &pallet.name, name);
+                    let _ = names.insert(name, Declaration { prefix: Some(*prefix), data: data.map_err(unread) });
                 }
             }
             let Some(names) = $names.as_deref_mut() else { continue };
@@ -138,7 +105,10 @@ macro_rules! pallets {
                 let name = Name::new(Kind::Constant, &pallet.name, &constant.name);
                 let data = $types
                     .tree(constant.ty.id)
-                    .map(|tree| (tree, &constant.value, &constant.docs).encode())
+                    .map(|wire| Wire {
+                        root: Constant { ty: wire.root, value: constant.value.clone(), docs: constant.docs.clone() },
+                        definitions: wire.definitions,
+                    }.encode())
                     .map_err(unread);
                 let _ = names.insert(name, Declaration { prefix: None, data });
             }
@@ -157,12 +127,14 @@ macro_rules! methods {
         for method in &$owner.$methods {
             let name = Name::new(Kind::$kind, &$owner.name, &method.name);
             let data = (|| -> Result<_, StoreError> {
+                let mut compiler = Compiler::new(&$types);
                 let mut inputs = Vec::with_capacity(method.inputs.len());
                 for param in &method.inputs {
-                    inputs.push((&param.name, $types.tree(param.ty.id)?));
+                    inputs.push((param.name.clone(), compiler.tree(param.ty.id)?));
                 }
-                let outputs = $types.tree(method.output.id)?;
-                Ok((inputs, outputs, (&method.docs, ($(&method.$view)?))).encode())
+                let output = compiler.tree(method.output.id)?;
+                let inputs = Method { inputs, output, docs: method.docs.clone() };
+                Ok(compiler.finish((inputs, $(method.$view,)?))?.encode())
             })()
             .map_err(unread);
             let _ = $names.insert(name, Declaration { prefix: None, data });
@@ -219,6 +191,13 @@ pub(crate) fn resolve(
     if let Some(names) = names {
         let _ =
             names.insert(Name::new(Kind::Extension, "", ""), Declaration { prefix: None, data });
+        for (kind, id) in [Kind::OuterCall, Kind::OuterEvent].into_iter().zip(types.outer()) {
+            if let Some(id) = id {
+                let data = types.outer_tree(id).map(|tree| tree.encode()).map_err(unread);
+                let _ = names.insert(Name::new(kind, "", ""), Declaration { prefix: None, data });
+            }
+        }
+        domains(&types, pallets, names);
     }
     Ok(resolved)
 }
@@ -229,28 +208,29 @@ fn envelope(
     selected: bool,
     result: &mut Option<Address>,
 ) -> Result<Vec<u8>, StoreError> {
-    let (general, [address, signature, call], versions) =
+    let Envelope { general, components: [address, signature, call], versions } =
         shukuzo_core::extrinsic::table::envelope(types)?;
+    let mut compiler = Compiler::new(types);
     let tree = if fresh {
-        let (tree, found) = types.address(address)?;
+        let (tree, found) = compiler.address(address)?;
         *result = Some(found);
         if !selected {
             return Ok(Vec::new());
         }
         tree
     } else {
-        types.tree(address)?
+        compiler.tree(address)?
     };
-    let components = [tree, types.tree(signature)?, types.tree(call)?];
+    let components = [tree, compiler.tree(signature)?, compiler.tree(call)?];
     let mut directory = Vec::with_capacity(versions.len());
     for (version, roots) in versions {
         let mut members = Vec::with_capacity(roots.len());
         for (name, id) in roots {
-            members.push((name, types.tree(id)?));
+            members.push((name.clone(), compiler.tree(id)?));
         }
         directory.push((version, members));
     }
-    Ok((general, components, directory).encode())
+    Ok(compiler.finish(Envelope { general, components, versions: directory })?.encode())
 }
 
 fn arms(types: &Schema, names: &mut Names, pallet: &str, index: u8, kind: Kind, id: u32) {
@@ -264,12 +244,86 @@ fn arms(types: &Schema, names: &mut Names, pallet: &str, index: u8, kind: Kind, 
         let _ = names.insert(Name::new(kind, pallet, ""), Declaration { prefix: None, data });
         return;
     };
-    for arm in &variants.variants {
+    let arms = match shukuzo_core::schema::declaration::variants(id, variants) {
+        Ok(arms) => arms,
+        Err(error) => {
+            let data = Err(unread(error));
+            let _ = names.insert(Name::new(kind, pallet, ""), Declaration { prefix: None, data });
+            return;
+        }
+    };
+    for arm in arms {
         let name = Name::new(kind, pallet, &arm.name);
         let data = types
-            .payload_tree(&arm.fields)
-            .map(|payload| ((index, arm.index), payload, &arm.docs).encode())
+            .payload_tree(id, &arm.fields)
+            .map(|payload| {
+                Wire {
+                    root: Arm {
+                        indices: [index, arm.index],
+                        fields: payload.root,
+                        docs: arm.docs.clone(),
+                    },
+                    definitions: payload.definitions,
+                }
+                .encode()
+            })
             .map_err(unread);
         let _ = names.insert(name, Declaration { prefix: None, data });
+    }
+}
+
+fn domains(types: &Schema, pallets: &crate::schema::Declarations, names: &mut Names) {
+    let registry = types.registry();
+    let mut charge = shukuzo_core::memory::Charge::default();
+    let indices = match crate::pruning::indices(registry, pallets, None, &mut charge) {
+        Ok(indices) => indices,
+        Err(error) => {
+            let _ = names.insert(
+                Name::new(Kind::Index, "", ""),
+                Declaration { prefix: None, data: Err(unread(error)) },
+            );
+            return;
+        }
+    };
+    let owners: BTreeMap<_, _> = pallets
+        .iter()
+        .flat_map(|pallet| pallet.entries().map(|(name, entry, _)| (entry, (pallet.name(), name))))
+        .collect();
+    for (index, entries) in indices {
+        let Entry::Index(path) = index else { unreachable!("indices are named by a path") };
+        let sources = entries
+            .into_iter()
+            .filter_map(|(entry, positions)| {
+                let Entry::Main(Key::Prefix(prefix)) = entry else { return None };
+                let positions = positions
+                    .into_iter()
+                    .map(|position| {
+                        u32::try_from(position).expect("key positions fit the metadata length")
+                    })
+                    .collect();
+                let &(pallet, name) =
+                    owners.get(&entry).expect("an index source is a pallet entry");
+                Some((
+                    StorageName { pallet: String::from(pallet), name: String::from(name), prefix },
+                    positions,
+                ))
+            })
+            .collect();
+        let data = registry
+            .types
+            .iter()
+            .filter(|ty| ty.ty.path == path)
+            .map(|ty| types.tree(ty.id))
+            .collect::<Result<Vec<_>, _>>()
+            .map(|mut candidates| {
+                candidates.sort_by_cached_key(Encode::encode);
+                candidates.dedup();
+                Domain { sources, candidates }.encode()
+            })
+            .map_err(unread);
+        let _ = names.insert(
+            Name::new(Kind::Index, "", &path.to_string()),
+            Declaration { prefix: None, data },
+        );
     }
 }

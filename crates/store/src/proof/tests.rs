@@ -8,7 +8,7 @@ use sp_core::H256;
 
 #[test]
 fn proof_refuses_another_version_before_decoding_its_body() {
-    for version in [1, 3] {
+    for version in [0, 2] {
         for body in [&[][..], &[255, 255, 255][..]] {
             let bytes = [&[version, 0, 0, 0][..], body].concat();
             let error = Proof::read(&bytes[..], &mut Charge::default()).unwrap_err();
@@ -18,7 +18,7 @@ fn proof_refuses_another_version_before_decoding_its_body() {
             ));
             assert_eq!(
                 error.to_string(),
-                format!("proof version {version} is unsupported, expected 2")
+                format!("proof version {version} is unsupported, expected 1")
             );
         }
     }
@@ -26,7 +26,7 @@ fn proof_refuses_another_version_before_decoding_its_body() {
 
 fn example(kind: Kind) -> Proof {
     Proof {
-        version: 2,
+        version: 1,
         chain: H256::repeat_byte(0x11),
         specification: H256::repeat_byte(0x22),
         extension: H256::repeat_byte(0x33),
@@ -47,7 +47,7 @@ fn example(kind: Kind) -> Proof {
 
 fn envelope(body: &[u8]) -> Vec<u8> {
     [
-        &[2, 0, 0, 0][..],
+        &[1, 0, 0, 0][..],
         &[0x11; 32],
         &[0x22; 32],
         &[0x33; 32],
@@ -63,7 +63,7 @@ fn envelope(body: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn point_proof_preserves_the_complete_version_two_envelope() {
+fn point_proof_preserves_the_complete_version_one_envelope() {
     let bytes = envelope(&[0, 7, 0, 0, 0, 0, 4, 4, b'k', 1, 4, b'v', 4, 8, 0xAB, 0xCD]);
     let proof = example(Kind::Point {
         block: 7,
@@ -76,7 +76,7 @@ fn point_proof_preserves_the_complete_version_two_envelope() {
 }
 
 #[test]
-fn interval_proof_preserves_the_complete_version_two_envelope() {
+fn interval_proof_preserves_the_complete_version_one_envelope() {
     let body = [
         &[1, 7, 0, 0, 0, 8, 0, 0, 0, 4, 4, 7, 0, 0, 0, 4, 0x71, 4, 0, 4][..],
         &[

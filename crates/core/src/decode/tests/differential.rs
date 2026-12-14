@@ -403,6 +403,16 @@ struct Unit {
     value: (),
 }
 
+#[test]
+fn a_null_compact_unit_names_its_declaring_type() {
+    let (registry, id) = registered::<Compact<Unit>>();
+    let schema = schema_of(registry, id);
+    let null = arrow::array::new_null_array(schema.columns()[0].1.data_type(), 1);
+    let rows = encode::rows(&schema, 0, null.as_ref()).unwrap();
+    let error = rows.row(0).unwrap_err();
+    assert_eq!(error.to_string(), format!("value of portable type {id} is null"));
+}
+
 fn check_fixed_columns<T: Encode + scale_info::TypeInfo + 'static>(values: &[T]) {
     let (registry, id) = registered::<T>();
     let schema = schema_of(registry, id);

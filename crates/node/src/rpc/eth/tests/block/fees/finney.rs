@@ -1,20 +1,20 @@
-use super::version;
-use crate::rpc::eth::tests::block::block;
-use crate::rpc::eth::tests::read::{committing, import_storage, import_storage_at};
-use crate::rpc::eth::tests::{Native, native, result};
 use ethereum::eip2930::TransactionSignature;
 use ethereum::{
     BlockV3, EIP658ReceiptData, EIP1559Transaction, EIP2930Transaction, Header, LegacyTransaction,
     Log, ReceiptV4, TransactionAction, TransactionV3, legacy,
 };
 use parity_scale_codec::Encode as _;
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use shukuzo_core::block::ethereum::{CURRENT_BLOCK, CURRENT_RECEIPTS, CURRENT_STATUSES};
 use shukuzo_test_support::runtime;
 use sp_core::{Bytes, H160, H256, U256};
 use sp_runtime::DigestItem;
 use sp_state_machine::StorageCollection;
+
+use crate::rpc::eth::logs::Filter;
+use crate::rpc::eth::tests::block::block;
+use crate::rpc::eth::tests::{self, Native, read};
 
 const STOCK: &str = "https://archive.sub.latent.to";
 const WEI_PER_RAO: u64 = 1_000_000_000;
@@ -231,12 +231,12 @@ fn code(
     exports.extend_from_slice(calls);
     let code = runtime::checking(
         &[
-            ("Core_version", version(spec).encode()),
+            ("Core_version", tests::block::fees::version(spec).encode()),
             ("Metadata_metadata", runtime::empty_metadata().encode().encode()),
         ],
         &exports,
     );
-    committing(code, &[(CURRENT_BLOCK, Some(block.encode()))])
+    read::committing(code, &[(shukuzo_core::block::ethereum::CURRENT_BLOCK, Some(block.encode()))])
 }
 
 async fn mined_price(vector: u32, spec: u32, expected_price: u64) {
@@ -259,8 +259,8 @@ async fn mined_price(vector: u32, spec: u32, expected_price: u64) {
     let sender: H160 = decode(&transaction["from"]);
     let before_balance = quantity(before);
     let after_balance = quantity(after);
-    let node = native(false);
-    let older = import_storage(
+    let node = tests::native(false);
+    let older = read::import_storage(
         &node,
         code(
             spec,
@@ -284,9 +284,13 @@ async fn mined_price(vector: u32, spec: u32, expected_price: u64) {
         )],
     );
     let receipts = receipts(transactions, index, receipt, block.header.gas_used);
-    changes.push((CURRENT_STATUSES.to_vec(), Some(statuses(transactions).encode())));
-    changes.push((CURRENT_RECEIPTS.to_vec(), Some(receipts.encode())));
-    let selected = import_storage_at(
+    changes.push((
+        shukuzo_core::block::ethereum::CURRENT_STATUSES.to_vec(),
+        Some(statuses(transactions).encode()),
+    ));
+    changes
+        .push((shukuzo_core::block::ethereum::CURRENT_RECEIPTS.to_vec(), Some(receipts.encode())));
+    let selected = read::import_storage_at(
         &node,
         &older,
         changes,
@@ -302,15 +306,17 @@ async fn mined_price(vector: u32, spec: u32, expected_price: u64) {
         expected_tx["gasPrice"] = json!(U256::from(expected_price));
     }
     let by_hash =
-        result(&node.module, tx_req["method"].as_str().unwrap(), tx_req["params"].clone()).await;
+        tests::result(&node.module, tx_req["method"].as_str().unwrap(), tx_req["params"].clone())
+            .await;
     assert_eq!(by_hash, expected_tx, "V{vector}");
     assert_eq!(
-        result(&node.module, "eth_getTransactionByBlockHashAndIndex", json!([hash, index])).await,
+        tests::result(&node.module, "eth_getTransactionByBlockHashAndIndex", json!([hash, index]))
+            .await,
         expected_tx,
         "V{vector}"
     );
     assert_eq!(
-        result(
+        tests::result(
             &node.module,
             "eth_getTransactionByBlockNumberAndIndex",
             json!([selected.number, index])
@@ -319,11 +325,12 @@ async fn mined_price(vector: u32, spec: u32, expected_price: u64) {
         expected_tx,
         "V{vector}"
     );
-    let rich = result(&node.module, "eth_getBlockByNumber", json!([selected.number, true])).await;
+    let rich =
+        tests::result(&node.module, "eth_getBlockByNumber", json!([selected.number, true])).await;
     assert_eq!(rich["baseFeePerGas"], parent["baseFeePerGas"], "V{vector}");
     assert_eq!(rich["transactions"][index], expected_tx, "V{vector}");
 
-    let actual_receipt = result(
+    let actual_receipt = tests::result(
         &node.module,
         receipt_req["method"].as_str().unwrap(),
         receipt_req["params"].clone(),
@@ -336,7 +343,7 @@ async fn mined_price(vector: u32, spec: u32, expected_price: u64) {
     }
     expected_receipt["effectiveGasPrice"] = json!(U256::from(expected_price));
     assert_eq!(actual_receipt, expected_receipt, "V{vector}");
-    let all = result(&node.module, "eth_getBlockReceipts", json!([selected.number])).await;
+    let all = tests::result(&node.module, "eth_getBlockReceipts", json!([selected.number])).await;
     assert_eq!(all[index], actual_receipt, "V{vector}");
 
     let before = balance(&node, before_req, older.number).await;
@@ -351,7 +358,7 @@ async fn mined_price(vector: u32, spec: u32, expected_price: u64) {
 
 async fn balance(node: &Native, request: &Value, height: u32) -> U256 {
     quantity(
-        &result(
+        &tests::result(
             &node.module,
             request["method"].as_str().unwrap(),
             json!([request["params"][0], height]),
@@ -389,18 +396,19 @@ async fn mined_prices_match_finney_sender_balances_and_signed_bids() {
 async fn block_headers_follow_the_parent_through_finney_base_fee_motion() {
     let mut rows = exchanges(13);
     rows.sort_by_key(|(_, row)| quantity(&row["number"]));
-    let node = native(false);
+    let node = tests::native(false);
     let ((_, parent), blocks) = rows.split_first().unwrap();
     assert_eq!(blocks.len(), 3);
     let predecessor =
         BlockV3 { header: header(parent), transactions: Vec::new(), ommers: Vec::new() };
     let mut previous = quantity(&parent["baseFeePerGas"]);
-    let _ = import_storage(&node, code(497, previous, &predecessor, &[]));
+    let _ = read::import_storage(&node, code(497, previous, &predecessor, &[]));
     for (_, row) in blocks {
         let quote = quantity(&row["baseFeePerGas"]);
-        let selected = import_storage(&node, code(497, quote, &block_from(row), &[]));
+        let selected = read::import_storage(&node, code(497, quote, &block_from(row), &[]));
         let actual =
-            result(&node.module, "eth_getBlockByNumber", json!([selected.number, true])).await;
+            tests::result(&node.module, "eth_getBlockByNumber", json!([selected.number, true]))
+                .await;
         assert_eq!(actual["baseFeePerGas"], json!(previous), "{}", row["number"]);
         assert_eq!(actual["number"], row["number"]);
         assert_eq!(actual["gasUsed"], row["gasUsed"]);
@@ -418,7 +426,7 @@ async fn fee_history_shifts_quotes_and_reports_paid_rewards() {
         .collect();
     assert_eq!(rows.len(), 2);
     for row in rows {
-        let node = native(false);
+        let node = tests::native(false);
         let stock = &row["response"]["result"];
         let stock_fees = stock["baseFeePerGas"].as_array().unwrap();
         let ratios = stock["gasUsedRatio"].as_array().unwrap();
@@ -426,16 +434,20 @@ async fn fee_history_shifts_quotes_and_reports_paid_rewards() {
         let mut sample = block(1);
         sample.header.gas_limit = U256::from(75_000_000);
         let floor = U256::from(5_000_000_000_u64);
-        let _ = import_storage(&node, code(497, floor, &sample, &[]));
+        let _ = read::import_storage(&node, code(497, floor, &sample, &[]));
         let mut height = 0;
         for (quote, ratio) in stock_fees.iter().zip(ratios) {
             sample.header.gas_used =
                 U256::from((ratio.as_f64().unwrap() * 75_000_000.0).round() as u64);
-            height = import_storage(&node, code(497, quantity(quote), &sample, &[])).number;
+            height = read::import_storage(&node, code(497, quantity(quote), &sample, &[])).number;
         }
         let count = ratios.len();
-        let actual =
-            result(&node.module, "eth_feeHistory", json!([row["params"][0], height, points])).await;
+        let actual = tests::result(
+            &node.module,
+            "eth_feeHistory",
+            json!([row["params"][0], height, points]),
+        )
+        .await;
         assert_eq!(actual["oldestBlock"], json!(U256::from(height + 1 - count as u32)));
         assert_eq!(actual["gasUsedRatio"], stock["gasUsedRatio"]);
         let mut fees = vec![json!(floor)];
@@ -450,7 +462,6 @@ async fn fee_history_shifts_quotes_and_reports_paid_rewards() {
 
 #[test]
 fn recorded_blooms_admit_every_log_their_block_and_receipt_accrue() {
-    use crate::rpc::eth::logs::Filter;
     let bloom = |row: &Value| -> [u8; 256] {
         let digits = row["logsBloom"].as_str().unwrap().strip_prefix("0x").unwrap();
         hex::decode(digits).unwrap().try_into().unwrap()
@@ -477,7 +488,7 @@ fn recorded_blooms_admit_every_log_their_block_and_receipt_accrue() {
                     data: decode::<Bytes>(&log["data"]).0,
                 })
                 .collect();
-            assert_eq!(super::super::logs::accrued(&decoded), blooms[0], "V{vector}");
+            assert_eq!(tests::block::logs::accrued(&decoded), blooms[0], "V{vector}");
             if logs.is_empty() {
                 assert!(blooms[0].iter().all(|byte| *byte == 0), "V{vector}");
                 assert!(!admits(json!({"address": H160::repeat_byte(1)}), &blooms[0]));

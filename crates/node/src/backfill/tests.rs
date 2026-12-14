@@ -6,11 +6,11 @@ struct Bounds {
     justifications: usize,
 }
 
-async fn run_backfill(
+async fn run_backfill<F: FnOnce() -> futures::stream::BoxStream<'static, SyncEvent>>(
     store: Arc<Store>,
     inner: Arc<dyn BlockDownloader<Block>>,
     requests: Arc<shukuzo_store::execution::Requests>,
-    subscribe: impl FnOnce() -> futures::stream::BoxStream<'static, SyncEvent>,
+    subscribe: F,
     watches: crate::backfill::Watches,
     bounds: Bounds,
     handlers: crate::backfill::Handlers<
@@ -52,12 +52,12 @@ fn block_timeout(store: &Store) -> Duration {
 const BLOCKS_PER_REQUEST: u32 = crate::cli::MAX_BLOCKS_PER_REQUEST;
 const FILE_BLOCKS: u32 = 32;
 
-async fn backfill(
+async fn backfill<F: Fn(PeerId, ReputationChange) + Send + Sync>(
     store: Arc<Store>,
     downloader: Arc<dyn BlockDownloader<Block>>,
     peers: futures::stream::BoxStream<'static, SyncEvent>,
     waiting: tokio::sync::watch::Sender<Option<u32>>,
-    report: impl Fn(PeerId, ReputationChange) + Send + Sync,
+    report: F,
 ) -> Result<(), crate::backfill::BackfillError> {
     let counts = request_counts(&store);
     run_backfill(
@@ -78,6 +78,10 @@ async fn backfill(
     .await
 }
 use core::time::Duration;
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::Arc;
+
 use futures::channel::oneshot;
 use futures::{FutureExt as _, StreamExt as _};
 use parity_scale_codec::{Compact, Decode as _, DecodeAll as _, Encode};
@@ -100,13 +104,9 @@ use shukuzo_store::finality::WarpSyncFragment;
 use shukuzo_test_support::generated;
 use shukuzo_test_utils::wait;
 use sp_blockchain::{Backend as _, HeaderBackend as _};
-use sp_consensus_grandpa::GRANDPA_ENGINE_ID;
 use sp_core::{H256, Pair as _};
 use sp_runtime::OpaqueExtrinsic;
 use sp_storage::StateVersion;
-use std::collections::BTreeSet;
-use std::path::Path;
-use std::sync::Arc;
 
 use crate::backfill::{Backfill, Counts, Fetching, Proof, Required};
 use crate::fetch::{Delivery, Target, Window};
@@ -633,19 +633,21 @@ async fn progressed<T: core::fmt::Debug>(
     .await;
 }
 
+struct Woken(core::sync::atomic::AtomicBool);
+
+impl std::task::Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Polls through internal self-wakes after blocking reservations reached their observed requests.
 /// The frontier response has not been supplied, so only controlled replies can make progress.
 fn parked(driver: &mut Driver<'_>) {
-    struct Woken(core::sync::atomic::AtomicBool);
-    impl std::task::Wake for Woken {
-        fn wake(self: Arc<Self>) {
-            self.wake_by_ref();
-        }
-
-        fn wake_by_ref(self: &Arc<Self>) {
-            self.0.store(true, core::sync::atomic::Ordering::Relaxed);
-        }
-    }
     let woken = Arc::new(Woken(core::sync::atomic::AtomicBool::new(false)));
     let waker = core::task::Waker::from(Arc::clone(&woken));
     let mut context = core::task::Context::from_waker(&waker);
@@ -710,10 +712,11 @@ fn complete(store: &Store, headers: &[Header]) {
 /// replies arrive in, is asked for the next window. A malicious highest link changes no stored
 /// frontier, and its window waits for a peer that has not failed it; retrying that window with an
 /// honest peer then imports the held replies and finishes at genesis.
+const PEERS: usize = 5;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backfill_bounds_pending_and_held_responses() {
     tokio::time::timeout(ANSWER, async {
-        const PEERS: usize = 5;
         let directory = shukuzo_test_utils::directory::scratch();
         let headers = saturated_headers();
         let store = warped(directory.path(), &headers, None);
@@ -960,7 +963,7 @@ async fn backfill_driver_restarts_from_its_authenticated_frontier() {
             shukuzo_test_utils::process::PROGRESS,
             || format!("{} store owners", Arc::strong_count(&store)),
             core::future::pending(),
-            // reason: Arc has no notification for its reference count changing.
+            // reason: an `Arc` has no notification for its reference count changing.
             async || Arc::strong_count(&store) == 1,
         )
         .await;
@@ -1006,11 +1009,12 @@ async fn backfill_driver_restarts_from_its_authenticated_frontier() {
 /// One requested reply and the remaining held replies leave request slots for replacements. The
 /// malicious peer is penalised through the real network service, and its window is asked of the
 /// honest one before the range publishes.
+// reason: the first peer listed takes the highest window, one request per peer, and the
+// honest peer, answered at once, takes the next three.
+const ASKED: usize = 4;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_peers_backfill_to_genesis_past_an_invalid_link() {
-    // reason: the first peer listed takes the highest window, one request per peer, and the
-    // honest peer, answered at once, takes the next three.
-    const ASKED: usize = 4;
     tokio::time::timeout(ANSWER, async {
         let directory = shukuzo_test_utils::directory::scratch();
         let headers = saturated_headers();
@@ -1094,10 +1098,8 @@ async fn two_peers_backfill_to_genesis_past_an_invalid_link() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gap_bodies_close_in_both_backfill_and_local_closing_orders() {
-    const RANGE: u32 = 32;
-
-    let target = RANGE + RANGE / 4;
-    let end = 2 * RANGE - 1;
+    let target = FILE_BLOCKS + FILE_BLOCKS / 4;
+    let end = 2 * FILE_BLOCKS - 1;
     let mut headers = headers();
     while headers.last().unwrap().number < end {
         let parent = headers.last().unwrap();
@@ -1117,7 +1119,7 @@ async fn gap_bodies_close_in_both_backfill_and_local_closing_orders() {
             &headers[..=target as usize],
             pruning,
             &[],
-            RANGE,
+            FILE_BLOCKS,
         );
         let peers = Arc::new(Peers {
             headers: headers.clone(),
@@ -1190,21 +1192,21 @@ async fn gap_bodies_close_in_both_backfill_and_local_closing_orders() {
             drive().await;
         }
         assert!(store.lowest_block().unwrap().unwrap().number <= store.window().start);
-        let files = store.files(Some(&[Entry::Extrinsics]), RANGE, end + 1).unwrap();
+        let files = store.files(Some(&[Entry::Extrinsics]), FILE_BLOCKS, end + 1).unwrap();
         assert!(
             files.iter().any(|shukuzo_store::testing::KeptFile { kind, from, file: _ }| *kind
                 == Kind::Storage(file::Storage::Changes(Entry::Extrinsics))
-                && *from == RANGE),
+                && *from == FILE_BLOCKS),
             "target range body prefix was not closed: local first {local_first}"
         );
-        for number in [RANGE, target - 1, target, end] {
+        for number in [FILE_BLOCKS, target - 1, target, end] {
             assert_eq!(
                 store.body(headers[number as usize].hash()).unwrap(),
                 Some(Vec::new()),
                 "block {number}, local-first {local_first}, body files {files:?}"
             );
         }
-        for number in [RANGE, target - 1] {
+        for number in [FILE_BLOCKS, target - 1] {
             assert!(!store.have_state_at(headers[number as usize].hash(), number));
         }
         drop(peers);
@@ -1223,12 +1225,11 @@ async fn gap_bodies_close_in_both_backfill_and_local_closing_orders() {
 /// A store keeping a window of states and every body backfills below that window to genesis:
 /// it keeps and serves the body of each ancestor and holds no state below the window, where a
 /// store keeping as many bodies as states stops at the window's first block.
+const STATES: u32 = 4;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bodies_backfill_below_the_window_of_states() {
-    const RANGE: u32 = 32;
-    const STATES: u32 = 4;
-
-    let target = RANGE + RANGE / 4;
+    let target = FILE_BLOCKS + FILE_BLOCKS / 4;
     let headers = headers();
     let count = core::num::NonZeroU32::new;
     for (blocks, lowest) in [(None, 0), (count(STATES), target - STATES + 1)] {
@@ -1238,7 +1239,7 @@ async fn bodies_backfill_below_the_window_of_states() {
             &headers[..=target as usize],
             Some(shukuzo_store::pruning::Pruning { states: count(STATES), blocks }),
             &[],
-            RANGE,
+            FILE_BLOCKS,
         );
         assert_eq!(store.window().start, target - STATES + 1);
         assert_eq!(store.window().floor(), lowest);
@@ -1275,31 +1276,31 @@ async fn bodies_backfill_below_the_window_of_states() {
     }
 }
 
+const UNDERIVABLE_TARGET: u32 = FILE_BLOCKS + 8;
+
 #[test]
 fn backfill_releases_held_proofs_when_no_set_can_be_derived_in_the_state_window() {
-    const RANGE: u32 = 32;
-    const TARGET: u32 = RANGE + 8;
     let headers = headers();
     for states in [None, core::num::NonZeroU32::new(4)] {
         let directory = shukuzo_test_utils::directory::scratch();
         let pruning = shukuzo_store::pruning::Pruning { states, blocks: None };
         let store = warped_with_blocks_per_file(
             directory.path(),
-            &headers[..=TARGET as usize],
+            &headers[..=UNDERIVABLE_TARGET as usize],
             Some(pruning),
             &[],
-            RANGE,
+            FILE_BLOCKS,
         );
         let _ = shukuzo_store::testing::record_ancestry(
             &store,
-            headers[RANGE as usize..TARGET as usize]
+            headers[FILE_BLOCKS as usize..UNDERIVABLE_TARGET as usize]
                 .iter()
                 .rev()
                 .map(|header| (header.clone(), Vec::new()))
                 .collect(),
         )
         .unwrap();
-        let settled_from = if states.is_some() { None } else { Some(TARGET) };
+        let settled_from = if states.is_some() { None } else { Some(UNDERIVABLE_TARGET) };
         assert_eq!(store.justification_floor().unwrap(), settled_from);
         let (peers, _received) = paused(&store);
         let peer = PeerId::random();
@@ -1319,7 +1320,7 @@ fn backfill_releases_held_proofs_when_no_set_can_be_derived_in_the_state_window(
                 timeout: block_timeout(&store),
                 holds: Default::default(),
             },
-            held: (RANGE..=TARGET)
+            held: (FILE_BLOCKS..=UNDERIVABLE_TARGET)
                 .map(|number| {
                     let hash = headers[number as usize].hash();
                     (number, (hash, vec![0_u8], peer))
@@ -1332,33 +1333,33 @@ fn backfill_releases_held_proofs_when_no_set_can_be_derived_in_the_state_window(
             recording: false,
             settling: true,
             job: None,
-            justifications: super::MAX_HELD_JUSTIFICATIONS,
+            justifications: crate::backfill::MAX_HELD_JUSTIFICATIONS,
         };
         assert!(backfill.start().unwrap());
-        assert_eq!(backfill.next_block(), Some(RANGE - 1));
-        assert!(!backfill.held.contains_key(&TARGET), "durably settled proof");
+        assert_eq!(backfill.next_block(), Some(FILE_BLOCKS - 1));
+        assert!(!backfill.held.contains_key(&UNDERIVABLE_TARGET), "durably settled proof");
 
         assert_eq!(
             backfill.held.len(),
-            if states.is_some() { 0 } else { (TARGET - RANGE) as usize }
+            if states.is_some() { 0 } else { (UNDERIVABLE_TARGET - FILE_BLOCKS) as usize }
         );
     }
 }
 
+const WIDENING_TARGET: u32 = 2 * FILE_BLOCKS + 8;
+const WIDENING_MISSING: u32 = WIDENING_TARGET - 4;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn widening_bodies_repairs_authenticated_history_across_a_restart() {
-    const RANGE: u32 = 32;
-    const TARGET: u32 = 2 * RANGE + 8;
-    const MISSING: u32 = TARGET - 4;
     let directory = shukuzo_test_utils::directory::scratch();
     let mut headers = headers();
     let extrinsic = OpaqueExtrinsic::from_bytes(&vec![5_u8; 3].encode()).unwrap();
-    headers[MISSING as usize].extrinsics_root =
+    headers[WIDENING_MISSING as usize].extrinsics_root =
         <sp_runtime::traits::BlakeTwo256 as sp_runtime::traits::Hash>::ordered_trie_root(
             vec![extrinsic.encode()],
             StateVersion::V1,
         );
-    for number in (MISSING + 1) as usize..=TARGET as usize {
+    for number in (WIDENING_MISSING + 1) as usize..=WIDENING_TARGET as usize {
         headers[number].parent_hash = headers[number - 1].hash();
     }
     let states = core::num::NonZeroU32::new(4);
@@ -1366,19 +1367,22 @@ async fn widening_bodies_repairs_authenticated_history_across_a_restart() {
     let wide = shukuzo_store::pruning::Pruning { states, blocks: None };
     let store = warped_with_blocks_per_file(
         directory.path(),
-        &headers[..=TARGET as usize],
+        &headers[..=WIDENING_TARGET as usize],
         Some(narrow),
         &[],
-        RANGE,
+        FILE_BLOCKS,
     );
     let _ = shukuzo_store::testing::record_ancestry(
         &store,
-        headers[1..TARGET as usize]
+        headers[1..WIDENING_TARGET as usize]
             .iter()
             .rev()
             .map(|header| {
-                let body =
-                    if header.number == MISSING { vec![extrinsic.encode()] } else { Vec::new() };
+                let body = if header.number == WIDENING_MISSING {
+                    vec![extrinsic.encode()]
+                } else {
+                    Vec::new()
+                };
                 (header.clone(), body)
             })
             .collect(),
@@ -1389,16 +1393,16 @@ async fn widening_bodies_repairs_authenticated_history_across_a_restart() {
     drop(store);
 
     let forks = [(headers[0].hash(), 0)];
-    let (store, _) = open_with_blocks_per_file(directory.path(), Some(wide), &forks, RANGE);
-    let missing = &headers[MISSING as usize];
+    let (store, _) = open_with_blocks_per_file(directory.path(), Some(wide), &forks, FILE_BLOCKS);
+    let missing = &headers[WIDENING_MISSING as usize];
     assert_eq!(state_start - 1, missing.number);
     assert_eq!(store.header(missing.hash()).unwrap().as_ref(), Some(missing));
     assert_eq!(store.body(missing.hash()).unwrap(), None);
     assert_eq!(store.body(headers[state_start as usize].hash()).unwrap(), Some(Vec::new()));
-    let mut unauthenticated = store.body_hole(Some(TARGET)).unwrap().unwrap();
+    let mut unauthenticated = store.body_hole(Some(WIDENING_TARGET)).unwrap().unwrap();
     assert!(matches!(
         unauthenticated.push(vec![(missing.clone(), Vec::new())]),
-        Err(shukuzo_store::StoreError::ExtrinsicsRootMismatch { block: MISSING, .. })
+        Err(shukuzo_store::StoreError::ExtrinsicsRootMismatch { block: WIDENING_MISSING, .. })
     ));
     assert_eq!(store.body(missing.hash()).unwrap(), None);
     drop(unauthenticated);
@@ -1416,29 +1420,33 @@ async fn widening_bodies_repairs_authenticated_history_across_a_restart() {
     assert_eq!(repair.request.fields, BlockAttributes::HEADER | BlockAttributes::BODY);
     let response = (0..repair.request.max.unwrap())
         .map(|offset| {
-            let header = &headers[(MISSING - offset) as usize];
-            let body = if header.number == MISSING { vec![extrinsic.clone()] } else { Vec::new() };
+            let header = &headers[(WIDENING_MISSING - offset) as usize];
+            let body = if header.number == WIDENING_MISSING {
+                vec![extrinsic.clone()]
+            } else {
+                Vec::new()
+            };
             (header.clone(), body)
         })
         .collect();
     repair.answer.send(Ok(encoded_response(response))).unwrap();
     let next = requested(&mut driver, &mut received).await;
-    assert_eq!(next.top(), 2 * RANGE - 1);
+    assert_eq!(next.top(), 2 * FILE_BLOCKS - 1);
     assert_eq!(store.body(missing.hash()).unwrap(), Some(vec![extrinsic.clone()]));
     next.empty();
     tokio::select! {
         result = &mut driver => panic!("backfill ended with a missing body: {result:?}"),
-        missing = tokio::time::timeout(ANSWER, unserved.wait_for(|block| *block == Some(2 * RANGE - 1))) => {
-            assert_eq!(*missing.unwrap().unwrap(), Some(2 * RANGE - 1));
+        missing = tokio::time::timeout(ANSWER, unserved.wait_for(|block| *block == Some(2 * FILE_BLOCKS - 1))) => {
+            assert_eq!(*missing.unwrap().unwrap(), Some(2 * FILE_BLOCKS - 1));
         }
     }
     drop(driver);
     drop(store);
 
-    let (store, _) = open_with_blocks_per_file(directory.path(), None, &forks, RANGE);
+    let (store, _) = open_with_blocks_per_file(directory.path(), None, &forks, FILE_BLOCKS);
     assert_eq!(store.body(missing.hash()).unwrap(), Some(vec![extrinsic.clone()]));
     let (peers, mut received) = paused(&store);
-    let (waiting, unserved) = tokio::sync::watch::channel(Some(2 * RANGE - 1));
+    let (waiting, unserved) = tokio::sync::watch::channel(Some(2 * FILE_BLOCKS - 1));
     let mut driver: Driver<'_> = Box::pin(backfill(
         Arc::clone(&store),
         peers,
@@ -1447,19 +1455,24 @@ async fn widening_bodies_repairs_authenticated_history_across_a_restart() {
         |peer, change| panic!("{peer} reported: {change:?}"),
     ));
     let repair = requested(&mut driver, &mut received).await;
-    assert_eq!(repair.top(), 2 * RANGE - 1);
+    assert_eq!(repair.top(), 2 * FILE_BLOCKS - 1);
     repair.answer(&headers, false);
     finish(&mut driver, &mut received, &headers, None).await;
     assert_eq!(*unserved.borrow(), None);
     assert_eq!(store.lowest_block().unwrap().unwrap().number, 0);
     assert_eq!(store.window().start, state_start);
     let head = store.finalized(None).unwrap().unwrap();
-    let bodies = store.blocks(&head, MISSING - 1..=MISSING, None).unwrap();
+    let bodies = store.blocks(&head, WIDENING_MISSING - 1..=WIDENING_MISSING, None).unwrap();
     assert_eq!(
-        bodies.bodies(MISSING - 1..=MISSING, &mut shukuzo_core::memory::Charge::default()).unwrap(),
+        bodies
+            .bodies(
+                WIDENING_MISSING - 1..=WIDENING_MISSING,
+                &mut shukuzo_core::memory::Charge::default()
+            )
+            .unwrap(),
         std::collections::BTreeMap::from([
-            (MISSING - 1, Vec::new()),
-            (MISSING, vec![extrinsic.encode()])
+            (WIDENING_MISSING - 1, Vec::new()),
+            (WIDENING_MISSING, vec![extrinsic.encode()])
         ]),
     );
     let entry = Entry::Extrinsics;
@@ -1468,18 +1481,19 @@ async fn widening_bodies_repairs_authenticated_history_across_a_restart() {
             &head,
             &[shukuzo_store::import::Requested {
                 entries: BTreeSet::from([entry.clone()]),
-                blocks: MISSING - 1..=MISSING,
+                blocks: WIDENING_MISSING - 1..=WIDENING_MISSING,
             }],
             None,
         )
         .unwrap();
-    let kept = captured.kept(&entry, MISSING - 1..=MISSING).unwrap();
+    let kept = captured.kept(&entry, WIDENING_MISSING - 1..=WIDENING_MISSING).unwrap();
     let [range] = kept.as_slice() else { panic!("a single repaired range") };
-    assert_eq!(*range, MISSING - 1..=MISSING);
+    assert_eq!(*range, WIDENING_MISSING - 1..=WIDENING_MISSING);
 
-    for header in &headers[..=TARGET as usize] {
+    for header in &headers[..=WIDENING_TARGET as usize] {
         assert_eq!(store.header(header.hash()).unwrap().as_ref(), Some(header));
-        let body = if header.number == MISSING { vec![extrinsic.clone()] } else { Vec::new() };
+        let body =
+            if header.number == WIDENING_MISSING { vec![extrinsic.clone()] } else { Vec::new() };
         assert_eq!(store.body(header.hash()).unwrap(), Some(body), "{}", header.number);
         if header.number < state_start {
             assert!(!store.have_state_at(header.hash(), header.number));
@@ -1489,8 +1503,7 @@ async fn widening_bodies_repairs_authenticated_history_across_a_restart() {
 
 #[test]
 fn gap_body_closing_preserves_the_bootstrap_boundary() {
-    const RANGE: u32 = 32;
-    let target = RANGE - 1;
+    let target = FILE_BLOCKS - 1;
     let mut headers = headers();
     while headers.last().unwrap().number < target {
         let parent = headers.last().unwrap();
@@ -1499,7 +1512,7 @@ fn gap_body_closing_preserves_the_bootstrap_boundary() {
     headers.truncate(target as usize + 1);
     for first in [target, 0] {
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = warped_with_blocks_per_file(directory.path(), &headers, None, &[], RANGE);
+        let store = warped_with_blocks_per_file(directory.path(), &headers, None, &[], FILE_BLOCKS);
         assert!(store.chain().is_file_range_end(target));
         let _ = shukuzo_store::testing::record_ancestry(
             &store,
@@ -1674,7 +1687,8 @@ fn peers_asked(peers: &PausedPeers) -> Vec<(PeerId, u32)> {
 /// A store warp-synced to the generated chain's head, backfilling through `paused` peers from two
 /// peers holding none of its blocks below the head, as peers warp-synced above them hold none.
 struct Lacking {
-    _directory: shukuzo_test_utils::directory::Scratch,
+    #[expect(dead_code, reason = "keeps the scratch directory alive while the fixture runs")]
+    directory: shukuzo_test_utils::directory::Scratch,
     headers: Vec<Header>,
     store: Arc<Store>,
     peers: Arc<PausedPeers>,
@@ -1704,7 +1718,7 @@ impl Lacking {
         (
             Self {
                 headers,
-                _directory: directory,
+                directory,
                 store,
                 peers,
                 received,
@@ -2386,8 +2400,11 @@ fn response_limits_justifications_to_the_remaining_count() {
             if legacy {
                 block.justification = proof;
             } else {
-                block.justifications =
-                    sp_runtime::Justifications::from((GRANDPA_ENGINE_ID, proof)).encode();
+                block.justifications = sp_runtime::Justifications::from((
+                    sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+                    proof,
+                ))
+                .encode();
             }
             block
         });
@@ -2420,41 +2437,46 @@ fn held_and_waiting_justifications_share_the_byte_bound() {
         ..Default::default()
     };
     let held = std::collections::BTreeMap::from([(1, (H256::zero(), vec![0; 3], peer))]);
-    let response = super::Response::new(
+    let response = crate::backfill::Response::new(
         &peer,
         vec![block(2, 6)],
-        super::Occupancy { holding: 1, limit: 10 },
+        crate::backfill::Occupancy { holding: 1, limit: 10 },
         Duration::ZERO,
-        super::Occupancy { holding: 3, limit: 12 },
+        crate::backfill::Occupancy { holding: 3, limit: 12 },
     )
     .unwrap();
     let mut windows = std::collections::BTreeMap::from([(
         2,
         Window { blocks: 1, state: Delivery::Held(response), asked: BTreeSet::from([peer]) },
     )]);
-    let count = held.len() + super::waiting_proofs(&windows).0;
-    let bytes = super::justification_bytes(&held) + super::waiting_proofs(&windows).1;
+    let count = held.len() + crate::backfill::waiting_proofs(&windows).0;
+    let bytes =
+        crate::backfill::justification_bytes(&held) + crate::backfill::waiting_proofs(&windows).1;
     assert_eq!((count, bytes), (2, 9));
-    let incoming = super::Response::new(
+    let incoming = crate::backfill::Response::new(
         &peer,
         vec![block(3, 4)],
-        super::Occupancy { holding: count, limit: 10 },
+        crate::backfill::Occupancy { holding: count, limit: 10 },
         Duration::ZERO,
-        super::Occupancy { holding: bytes, limit: 12 },
+        crate::backfill::Occupancy { holding: bytes, limit: 12 },
     )
     .unwrap();
     assert_eq!(incoming.blocks.into_blocks().1.len(), 1);
     assert!(incoming.justifications.is_empty());
-    assert_eq!(super::justification_bytes(&held) + super::waiting_proofs(&windows).1, 9);
+    assert_eq!(
+        crate::backfill::justification_bytes(&held) + crate::backfill::waiting_proofs(&windows).1,
+        9
+    );
     windows.clear();
-    let bytes = super::justification_bytes(&held) + super::waiting_proofs(&windows).1;
+    let bytes =
+        crate::backfill::justification_bytes(&held) + crate::backfill::waiting_proofs(&windows).1;
     assert_eq!(bytes, 3);
-    let _ = super::Response::new(
+    let _ = crate::backfill::Response::new(
         &peer,
         vec![block(3, 4)],
-        super::Occupancy { holding: 1, limit: 10 },
+        crate::backfill::Occupancy { holding: 1, limit: 10 },
         Duration::ZERO,
-        super::Occupancy { holding: bytes, limit: 12 },
+        crate::backfill::Occupancy { holding: bytes, limit: 12 },
     )
     .unwrap();
 }
@@ -2466,16 +2488,16 @@ fn speculative_proof_bytes_do_not_block_the_frontier() {
     let store = warped(directory.path(), &headers, None);
     let top = headers.last().unwrap().number - 1;
     let header = headers[top as usize].clone();
-    let response = super::Response::new(
+    let response = crate::backfill::Response::new(
         &PeerId::random(),
         vec![sc_network_sync::BlockData {
             header: header.encode(),
             justification: vec![0; 2],
             ..Default::default()
         }],
-        super::Occupancy { holding: 18, limit: super::MAX_HELD_JUSTIFICATIONS },
+        crate::backfill::Occupancy { holding: 18, limit: crate::backfill::MAX_HELD_JUSTIFICATIONS },
         Duration::ZERO,
-        super::Occupancy { holding: 18, limit: 19 },
+        crate::backfill::Occupancy { holding: 18, limit: 19 },
     )
     .expect("local speculative occupancy must not refuse an honest frontier response");
     let blocks = response.blocks.into_blocks().1;
@@ -2503,7 +2525,7 @@ fn response_scale_headers_bound_digest_allocation() {
     assert_eq!(decoded.digest.logs().len(), items);
     drop(decoded);
     let block = sc_network_sync::BlockData { header: encoded, ..Default::default() };
-    assert_eq!(super::header(&block).err(), Some(rep::BAD_MESSAGE));
+    assert_eq!(crate::backfill::header(&block).err(), Some(rep::BAD_MESSAGE));
 }
 
 #[test]
@@ -2511,13 +2533,14 @@ fn response_scale_justifications_bound_list_allocation() {
     let maximum = sc_network::MAX_RESPONSE_SIZE as usize;
     let items = maximum / size_of::<([u8; 4], Vec<u8>)>() + 1;
     let mut encoded = Encode::encode(&Compact(items as u32));
-    encoded.extend((GRANDPA_ENGINE_ID, Vec::<u8>::new()).encode().repeat(items));
+    encoded
+        .extend((sp_consensus_grandpa::GRANDPA_ENGINE_ID, Vec::<u8>::new()).encode().repeat(items));
     assert!(encoded.len() < maximum);
     let decoded = sp_runtime::Justifications::decode_all(&mut encoded.as_slice()).unwrap();
     assert_eq!(decoded.iter().count(), items);
     drop(decoded);
     let mut block = sc_network_sync::BlockData { justifications: encoded, ..Default::default() };
-    assert_eq!(super::legacy(&mut block).err(), Some(rep::BAD_MESSAGE));
+    assert_eq!(crate::backfill::legacy(&mut block).err(), Some(rep::BAD_MESSAGE));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2577,8 +2600,11 @@ async fn backfill_keeps_justifications_from_its_one_block_pass() {
                 .unwrap();
                 for block in &mut response.blocks {
                     if flooding {
-                        block.justifications =
-                            sp_runtime::Justifications::from((GRANDPA_ENGINE_ID, vec![0])).encode();
+                        block.justifications = sp_runtime::Justifications::from((
+                            sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+                            vec![0],
+                        ))
+                        .encode();
                         continue;
                     }
                     let header = Header::decode(&mut block.header.as_slice()).unwrap();
@@ -2597,9 +2623,11 @@ async fn backfill_keeps_justifications_from_its_one_block_pass() {
                         if header.number == 129 {
                             block.justification = proof;
                         } else {
-                            block.justifications =
-                                sp_runtime::Justifications::from((GRANDPA_ENGINE_ID, proof))
-                                    .encode();
+                            block.justifications = sp_runtime::Justifications::from((
+                                sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+                                proof,
+                            ))
+                            .encode();
                         }
                     }
                 }
@@ -2632,7 +2660,7 @@ async fn backfill_keeps_justifications_from_its_one_block_pass() {
                 assert_eq!(
                     sp_blockchain::Backend::justifications(&*store, header.hash()).unwrap(),
                     Some(sp_runtime::Justifications::from((
-                        GRANDPA_ENGINE_ID,
+                        sp_consensus_grandpa::GRANDPA_ENGINE_ID,
                         shukuzo_test_support::justification::justification(
                             header,
                             core::slice::from_ref(&key),
@@ -2854,21 +2882,22 @@ async fn backfill_selects_peers_by_their_response_time() {
 fn received_headers_require_complete_scale_values() {
     let expected = generated::genesis();
     let mut block = sc_network_sync::BlockData::default();
-    assert_eq!(super::header(&block).unwrap_err(), rep::BAD_RESPONSE);
+    assert_eq!(crate::backfill::header(&block).unwrap_err(), rep::BAD_RESPONSE);
     block.header = vec![1];
-    assert_eq!(super::header(&block).unwrap_err(), rep::BAD_MESSAGE);
+    assert_eq!(crate::backfill::header(&block).unwrap_err(), rep::BAD_MESSAGE);
     block.header = expected.encode();
-    assert_eq!(super::header(&block).unwrap(), expected);
+    assert_eq!(crate::backfill::header(&block).unwrap(), expected);
     block.header.push(0);
-    assert_eq!(super::header(&block).unwrap_err(), rep::BAD_MESSAGE);
+    assert_eq!(crate::backfill::header(&block).unwrap_err(), rep::BAD_MESSAGE);
 }
 
 #[test]
 fn received_justifications_preserve_sdk_legacy_mapping() {
     let proof = vec![1, 2, 3];
-    let expected = sp_runtime::Justifications::from((GRANDPA_ENGINE_ID, proof.clone()));
+    let expected =
+        sp_runtime::Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.clone()));
     let legacy = |justifications: Vec<u8>, justification: Vec<u8>, empty: bool| {
-        super::legacy(&mut sc_network_sync::BlockData {
+        crate::backfill::legacy(&mut sc_network_sync::BlockData {
             justifications,
             justification,
             is_empty_justification: empty,
@@ -2880,7 +2909,10 @@ fn received_justifications_preserve_sdk_legacy_mapping() {
     assert_eq!(legacy(expected.encode(), vec![4], false).unwrap(), Some(expected.clone()));
     assert_eq!(
         legacy(Vec::new(), Vec::new(), true).unwrap(),
-        Some(sp_runtime::Justifications::from((GRANDPA_ENGINE_ID, Vec::new())))
+        Some(sp_runtime::Justifications::from((
+            sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+            Vec::new()
+        )))
     );
     let mut trailing = expected.encode();
     trailing.push(0);
@@ -2910,7 +2942,11 @@ fn held_justifications_use_the_received_headers_hash() {
         message_queue: Vec::new(),
         justification: Vec::new(),
         is_empty_justification: false,
-        justifications: sp_runtime::Justifications::from((GRANDPA_ENGINE_ID, proof)).encode(),
+        justifications: sp_runtime::Justifications::from((
+            sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+            proof,
+        ))
+        .encode(),
         indexed_body: Vec::new(),
     };
     let response = crate::backfill::Response::new(
@@ -2918,7 +2954,10 @@ fn held_justifications_use_the_received_headers_hash() {
         vec![block],
         crate::backfill::Occupancy { holding: 0, limit: crate::backfill::MAX_HELD_JUSTIFICATIONS },
         Duration::ZERO,
-        crate::backfill::Occupancy { holding: 0, limit: super::MAX_HELD_JUSTIFICATION_BYTES },
+        crate::backfill::Occupancy {
+            holding: 0,
+            limit: crate::backfill::MAX_HELD_JUSTIFICATION_BYTES,
+        },
     )
     .unwrap();
     assert_eq!(response.justifications.get(&7).unwrap().0, header.hash());
@@ -2947,7 +2986,7 @@ async fn ancestry_enactment_proof(set: Option<u64>) {
             let mut header = shukuzo_test_support::history::child(parent, parent.state_root);
             if header.number == 2 {
                 header.digest.push(sp_runtime::DigestItem::Consensus(
-                    GRANDPA_ENGINE_ID,
+                    sp_consensus_grandpa::GRANDPA_ENGINE_ID,
                     sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(
                         sp_consensus_grandpa::ScheduledChange {
                             next_authorities: vec![(key.public(), 1)],
@@ -2998,7 +3037,7 @@ async fn ancestry_enactment_proof(set: Option<u64>) {
                     let mut response = <sc_network_sync::BlockResponse as prost_sdk::Message>::decode(bytes.as_slice()).unwrap();
                     if let Some(block) = response.blocks.iter_mut().find(|block| Header::decode(&mut block.header.as_slice()).unwrap().number == 2) {
                         sender = Some(ancestry.peer);
-                        block.justifications = sp_runtime::Justifications::from((GRANDPA_ENGINE_ID, shukuzo_test_support::justification::justification(&headers[2], core::slice::from_ref(&key), 1, set).encode())).encode();
+                        block.justifications = sp_runtime::Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, shukuzo_test_support::justification::justification(&headers[2], core::slice::from_ref(&key), 1, set).encode())).encode();
                     }
                     ancestry.answer.send(Ok(prost_sdk::Message::encode_to_vec(&response))).unwrap();
                 }
@@ -3014,7 +3053,7 @@ async fn ancestry_enactment_proof(set: Option<u64>) {
         let answer = |request: Asked, set| {
             let bytes = request.response(&headers, false);
             let mut response = <sc_network_sync::BlockResponse as prost_sdk::Message>::decode(bytes.as_slice()).unwrap();
-            response.blocks[0].justifications = sp_runtime::Justifications::from((GRANDPA_ENGINE_ID, shukuzo_test_support::justification::justification(&headers[2], core::slice::from_ref(&key), 1, set).encode())).encode();
+            response.blocks[0].justifications = sp_runtime::Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, shukuzo_test_support::justification::justification(&headers[2], core::slice::from_ref(&key), 1, set).encode())).encode();
             request.answer.send(Ok(prost_sdk::Message::encode_to_vec(&response))).unwrap();
         };
         let missing = required.peer;
@@ -3046,19 +3085,20 @@ async fn ancestry_enactment_proof(set: Option<u64>) {
 /// are pending, each peer holds one request across both routes, a missing and then an invalid
 /// proof are each asked again of the next peer that frees before any data window, and fetch
 /// descends while the proof waits.
+const SHARED_PROOF_TARGET: u32 = 5 * FILE_BLOCKS + 8;
+const SHARED_PROOF_SIGNAL: u32 = 4 * FILE_BLOCKS + 6;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn required_proof_shares_peers_with_lower_range_fetch() {
     tokio::time::timeout(ANSWER, async {
-        const TARGET: u32 = 5 * FILE_BLOCKS + 8;
-        const SIGNAL: u32 = 4 * FILE_BLOCKS + 6;
         let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
         let mut headers = vec![generated::genesis()];
-        while headers.len() <= TARGET as usize {
+        while headers.len() <= SHARED_PROOF_TARGET as usize {
             let parent = headers.last().unwrap();
             let mut header = shukuzo_test_support::history::child(parent, parent.state_root);
-            if header.number == SIGNAL {
+            if header.number == SHARED_PROOF_SIGNAL {
                 header.digest.push(sp_runtime::DigestItem::Consensus(
-                    GRANDPA_ENGINE_ID,
+                    sp_consensus_grandpa::GRANDPA_ENGINE_ID,
                     sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(
                         sp_consensus_grandpa::ScheduledChange {
                             next_authorities: vec![(key.public(), 1)],
@@ -3083,7 +3123,7 @@ async fn required_proof_shares_peers_with_lower_range_fetch() {
             })
         };
         document["shukuzo"]["hardForks"] =
-            serde_json::json!([fork(0, SIGNAL - 4), fork(1, SIGNAL + 2)]);
+            serde_json::json!([fork(0, SHARED_PROOF_SIGNAL - 4), fork(1, SHARED_PROOF_SIGNAL + 2)]);
         let (chain, storage) = Request::new(
             &serde_json::to_vec(&document).unwrap(),
             &shukuzo_test_support::runtime::executor(),
@@ -3107,12 +3147,12 @@ async fn required_proof_shares_peers_with_lower_range_fetch() {
                 1,
             ),
         };
-        store.warp(&[fragment(SIGNAL + 2), fragment(TARGET)]).unwrap();
+        store.warp(&[fragment(SHARED_PROOF_SIGNAL + 2), fragment(SHARED_PROOF_TARGET)]).unwrap();
         let mut operation = store.begin_operation().unwrap();
         let _ = operation.reset_storage(storage, StateVersion::V1).unwrap();
         operation
             .set_block_data(
-                headers[TARGET as usize].clone(),
+                headers[SHARED_PROOF_TARGET as usize].clone(),
                 Some(Vec::new()),
                 None,
                 None,
@@ -3135,9 +3175,9 @@ async fn required_proof_shares_peers_with_lower_range_fetch() {
                 <sc_network_sync::BlockResponse as prost_sdk::Message>::decode(bytes.as_slice())
                     .unwrap();
             response.blocks[0].justifications = sp_runtime::Justifications::from((
-                GRANDPA_ENGINE_ID,
+                sp_consensus_grandpa::GRANDPA_ENGINE_ID,
                 shukuzo_test_support::justification::justification(
-                    &headers[SIGNAL as usize],
+                    &headers[SHARED_PROOF_SIGNAL as usize],
                     core::slice::from_ref(&key),
                     1,
                     set,
@@ -3154,13 +3194,13 @@ async fn required_proof_shares_peers_with_lower_range_fetch() {
             if request.request.fields == BlockAttributes::JUSTIFICATION {
                 break request;
             }
-            if request.top() < SIGNAL / FILE_BLOCKS * FILE_BLOCKS {
+            if request.top() < SHARED_PROOF_SIGNAL / FILE_BLOCKS * FILE_BLOCKS {
                 let _ = lower.insert(request.top(), request);
             } else {
                 request.answer(&headers, false);
             }
         };
-        assert_eq!((required.top(), required.request.max), (SIGNAL, Some(1)));
+        assert_eq!((required.top(), required.request.max), (SHARED_PROOF_SIGNAL, Some(1)));
         let (first, second) = (4 * FILE_BLOCKS - 1, 3 * FILE_BLOCKS - 1);
         assert_eq!(
             lower.keys().copied().collect::<Vec<_>>(),
@@ -3196,7 +3236,7 @@ async fn required_proof_shares_peers_with_lower_range_fetch() {
         let [descent, retry] = asked;
         assert_eq!(
             (retry.peer, retry.top(), retry.request.fields),
-            (next, SIGNAL, BlockAttributes::JUSTIFICATION),
+            (next, SHARED_PROOF_SIGNAL, BlockAttributes::JUSTIFICATION),
             "the freed peer is asked for the proof before the wanted window"
         );
         assert_eq!(
@@ -3227,7 +3267,7 @@ async fn required_proof_shares_peers_with_lower_range_fetch() {
         let retry = requested(&mut driver, &mut received).await;
         assert_eq!(
             (retry.peer, retry.top(), retry.request.fields),
-            (last, SIGNAL, BlockAttributes::JUSTIFICATION)
+            (last, SHARED_PROOF_SIGNAL, BlockAttributes::JUSTIFICATION)
         );
         assert_eq!(shukuzo_store::testing::finality_validated(&store).unwrap(), validated);
         proof(retry, 0);
@@ -3242,7 +3282,10 @@ async fn required_proof_shares_peers_with_lower_range_fetch() {
             }
         }
         complete(&store, &headers);
-        assert_eq!(shukuzo_store::testing::finality_validated(&store).unwrap(), Some(TARGET));
+        assert_eq!(
+            shukuzo_store::testing::finality_validated(&store).unwrap(),
+            Some(SHARED_PROOF_TARGET)
+        );
         assert_eq!(reports.lock().len(), 2);
     })
     .await
@@ -3330,7 +3373,7 @@ async fn required_proofs_refuse_malformed_and_wrong_block_hashes_without_writes(
         0,
     )
     .encode();
-    let proofs = sp_runtime::Justifications::from((GRANDPA_ENGINE_ID, proof));
+    let proofs = sp_runtime::Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof));
     let response = sc_network_sync::BlockData {
         hash: headers[1].hash().encode(),
         justifications: proofs.encode(),

@@ -1,12 +1,12 @@
 use core::ops::RangeInclusive;
 use std::collections::BTreeMap;
 
+use parity_scale_codec::Encode as _;
 use redb::ReadableDatabase as _;
 use shukuzo_core::merkle::Entry;
 
 use crate::close::{Replacement, Revisions};
 use crate::file::{self, Kind};
-use crate::store::FILES;
 use crate::{Store, StoreError};
 
 #[cfg(test)]
@@ -21,7 +21,7 @@ pub(crate) fn blocks(store: &Store, blocks: RangeInclusive<u32>) -> Result<bool,
     let capture = store.core().files.read();
     let published = store.core().published.load_full();
     let read = &published.read;
-    let file_rows = read.open_table(FILES)?;
+    let file_rows = read.open_table(crate::store::FILES)?;
     if crate::close::holds(
         &file_rows,
         &Kind::Chain(file::Chain::Block),
@@ -51,7 +51,7 @@ pub(crate) fn blocks(store: &Store, blocks: RangeInclusive<u32>) -> Result<bool,
     drop(capture);
     bodies(store, blocks.clone())?;
     crate::close::holds(
-        &store.core().db.begin_read()?.open_table(FILES)?,
+        &store.core().db.begin_read()?.open_table(crate::store::FILES)?,
         &Kind::Chain(file::Chain::Block),
         &file::Range::Changes(blocks),
     )
@@ -60,6 +60,9 @@ pub(crate) fn blocks(store: &Store, blocks: RangeInclusive<u32>) -> Result<bool,
 /// Removes the gap rows below `start`, the first block of the pruning window, whose block file
 /// holds their headers, as `sc-client-db`'s block pruning discards bodies below its window.
 pub(crate) fn prune(store: &Store, start: u32) -> Result<(), StoreError> {
+    // Bound: each further pass follows one commit by another writer that changed a captured
+    // block or file row under `writing`; a pass with no such commit records and returns, and
+    // the other exits are no covered row or an error.
     loop {
         let read = store.core().db.begin_read()?;
         #[expect(
@@ -67,7 +70,7 @@ pub(crate) fn prune(store: &Store, start: u32) -> Result<(), StoreError> {
             reason = "Before the first committed state, the block-row reader can include only genesis."
         )]
         let committed = crate::store::resume(&read)?.committed.map_or(0, |head| head.number());
-        let files = read.open_table(FILES)?;
+        let files = read.open_table(crate::store::FILES)?;
         let settled = store.settled_from()?;
         let kind = Kind::Chain(file::Chain::Block);
         let block_rows = read.open_table(crate::block::BLOCKS)?;
@@ -127,6 +130,9 @@ pub(crate) fn prune(store: &Store, start: u32) -> Result<(), StoreError> {
 
 /// Closes authenticated bodies and refreshes headers before retiring their captured rows.
 pub(crate) fn bodies(store: &Store, blocks: RangeInclusive<u32>) -> Result<(), StoreError> {
+    // Bound: each further pass follows one commit by another writer that changed a captured
+    // block or file row under `writing`; a pass with no such commit records and returns, and
+    // the other exits are a body hole, empty revisions, or an error.
     loop {
         let read = store.core().db.begin_read()?;
         #[expect(
@@ -151,9 +157,12 @@ pub(crate) fn bodies(store: &Store, blocks: RangeInclusive<u32>) -> Result<(), S
         }
         // reason: a range exists only when a body row set `first` and a row set `end`; either
         // missing leaves none.
-        let range = first.zip(end).map(|(first, end)| first..=end);
+        let range = match (first, end) {
+            (Some(first), Some(end)) => Some(first..=end),
+            (None, _) | (_, None) => None,
+        };
         let kind = Kind::Storage(file::Storage::Changes(Entry::Extrinsics));
-        let files = read.open_table(FILES)?;
+        let files = read.open_table(crate::store::FILES)?;
         let range = widened(&files, &kind, &blocks, store.chain().blocks_per_file(), range)?;
         let covered = match &range {
             Some(range) => {
@@ -197,8 +206,8 @@ pub(crate) fn bodies(store: &Store, blocks: RangeInclusive<u32>) -> Result<(), S
 /// `range` widened over the files of `kind` that touch `blocks`, where there is a range. Every
 /// writer of `kind` keeps a file inside one file range, so only files from `blocks`' first file
 /// range on can touch it.
-fn widened(
-    files: &impl redb::ReadableTable<(Kind, u32), file::Record>,
+fn widened<T: redb::ReadableTable<(Kind, u32), file::Record>>(
+    files: &T,
     kind: &Kind,
     blocks: &RangeInclusive<u32>,
     blocks_per_file: u32,
@@ -219,9 +228,9 @@ fn widened(
 }
 
 /// The blocks the rewritten block file covers: `blocks` and the held block files of its file range.
-fn header_span(
+fn header_span<T: redb::ReadableTable<(Kind, u32), file::Record>>(
     store: &Store,
-    files: &impl redb::ReadableTable<(Kind, u32), file::Record>,
+    files: &T,
     blocks: &RangeInclusive<u32>,
 ) -> Result<RangeInclusive<u32>, StoreError> {
     let kind = Kind::Chain(file::Chain::Block);
@@ -285,17 +294,19 @@ fn headers(
 
 /// Records native identities and logical counts in one flushed transaction, after one sync of the
 /// directory that names the written files, each of which its writer synced.
-pub(crate) fn record(
+pub(crate) fn record<
+    F: FnOnce(
+        &redb::WriteTransaction,
+        &mut crate::store::Published,
+        &mut crate::close::Files<'_>,
+        &mut crate::close::Blocks<'_>,
+        &mut redb::Table<'_, u8, u32>,
+    ) -> Result<(), StoreError>,
+>(
     store: &Store,
     mut written: Vec<Replacement>,
     revisions: Option<&Revisions>,
-    also: impl FnOnce(
-        &redb::WriteTransaction,
-        &mut crate::store::Published,
-        &mut super::Files<'_>,
-        &mut super::Blocks<'_>,
-        &mut redb::Table<'_, u8, u32>,
-    ) -> Result<(), StoreError>,
+    also: F,
 ) -> Result<bool, StoreError> {
     if !written.is_empty() {
         crate::close::synced(&store.core().directory, &store.core().writes);
@@ -305,7 +316,7 @@ pub(crate) fn record(
     let transaction = store.core().db.begin_write()?;
     let mut catalogue_revision = transaction.open_table(crate::store::CATALOGUE_REVISION)?;
     let mut metadata = transaction.open_table(crate::store::METADATA)?;
-    let mut files = transaction.open_table(FILES)?;
+    let mut files = transaction.open_table(crate::store::FILES)?;
     let mut block_rows = transaction.open_table(crate::block::BLOCKS)?;
     if let Some(revisions) = revisions
         && !revisions.matches(&block_rows)?
@@ -349,12 +360,15 @@ pub(crate) fn install(
 
 /// Writes an authenticated source through closing's native writer and publication ledger: the
 /// rows `rows` returns.
-pub(crate) fn write_rows<I: Iterator<Item = Result<file::raw::Row, StoreError>>>(
+pub(crate) fn write_rows<
+    I: Iterator<Item = Result<file::raw::Row, StoreError>>,
+    F: Fn() -> Result<I, StoreError>,
+>(
     store: &Store,
     directory: &std::path::Path,
     kind: Kind,
     blocks: RangeInclusive<u32>,
-    rows: impl Fn() -> Result<I, StoreError>,
+    rows: F,
 ) -> Result<Replacement, StoreError> {
     let range = file::Range::Changes(blocks.clone());
     let declaration = file::packed::Binding {
@@ -416,16 +430,18 @@ pub(crate) struct Proved {
 /// Records later proofs of finalized blocks in their owning files or still-open block rows, in
 /// one commit that advances the appended count the proofs record, so captures holding an earlier
 /// count omit them.
-pub(crate) fn justifications(
-    store: &Store,
-    proofs: &[Proved],
-    also: impl FnOnce(
+pub(crate) fn justifications<
+    F: FnOnce(
         &redb::WriteTransaction,
-        &super::Files<'_>,
-        &mut super::Blocks<'_>,
+        &crate::close::Files<'_>,
+        &mut crate::close::Blocks<'_>,
         &mut redb::Table<'_, crate::block::Key, &'static [u8]>,
         &mut redb::Table<'_, u8, u32>,
     ) -> Result<(), StoreError>,
+>(
+    store: &Store,
+    proofs: &[Proved],
+    also: F,
 ) -> Result<(), StoreError> {
     let _closing_guard = store.closing().lock();
     let appended = advanced_appended(store)?;
@@ -490,7 +506,7 @@ pub(crate) fn prepare_justifications(
     let mut sources = BTreeMap::new();
     let kind = Kind::Chain(file::Chain::Block);
     let read = store.core().db.begin_read()?;
-    let files = read.open_table(FILES)?;
+    let files = read.open_table(crate::store::FILES)?;
     for Proved { hash: _, header, proof: _ } in proofs {
         if let Some((key, row)) = files
             .range((kind.clone(), 0)..=(kind.clone(), header.number))?
@@ -536,6 +552,7 @@ fn pinned_rows(
     let mut input =
         pin.scan_blocks(allowance, blocks, None, crate::generation::Direction::Forward)?;
     let mut rows = Vec::new();
+    // Bound: each pass consumes the next pinned page in block order until EOF or error.
     while let Some(page) = input.read(allowance)? {
         rows.extend(page);
     }
@@ -548,7 +565,6 @@ fn with_proof(
     proofs: &[Proved],
     appended: u32,
 ) -> Result<file::raw::Row, StoreError> {
-    use parity_scale_codec::Encode as _;
     let Some(Proved { hash: _, header: _, proof }) =
         proofs.iter().find(|proved| proved.header.number == row.block)
     else {
@@ -579,7 +595,7 @@ pub(crate) fn prepare_body(
 ) -> Result<Replacement, StoreError> {
     let kind = Kind::Storage(file::Storage::Changes(Entry::Extrinsics));
     let read = store.core().db.begin_read()?;
-    let files = read.open_table(FILES)?;
+    let files = read.open_table(crate::store::FILES)?;
     let found = files
         .range((kind.clone(), 0)..=(kind.clone(), number))?
         .next_back()

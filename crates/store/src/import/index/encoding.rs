@@ -1,10 +1,8 @@
 use arrow::array::Array;
 use arrow::datatypes::FieldRef;
-use scale_info::Path;
-use scale_info::form::PortableForm;
 use shukuzo_core::memory::Charge;
-use shukuzo_core::schema::Schema;
 use std::fmt;
+use std::sync::Arc;
 
 use super::boundary::Boundary;
 use super::domain::TypeDomain;
@@ -18,7 +16,7 @@ pub struct LookupEncoding {
 }
 
 enum Encoding {
-    Run(Box<TypeDomain>),
+    Run(Arc<TypeDomain>),
     Boundary(Box<Boundary>),
 }
 
@@ -33,32 +31,20 @@ impl fmt::Debug for LookupEncoding {
 
 impl LookupEncoding {
     pub(crate) fn new(
-        schema: &Schema,
-        predecessor: Option<&Schema>,
-        path: &Path<PortableForm>,
+        current: &Arc<TypeDomain>,
+        predecessor: Option<&Arc<TypeDomain>>,
         charge: &mut Charge,
     ) -> Result<Self, StoreError> {
-        let current = TypeDomain::new(schema, path, charge).map_err(alignment_error)?;
-        if let Some(predecessor) =
-            predecessor.filter(|previous| previous.identity() != schema.identity())
+        if let Some(older) = predecessor
+            && !Arc::ptr_eq(older, current)
+            && !current.same_encoding(older)
         {
-            let older = TypeDomain::new(predecessor, path, charge).map_err(alignment_error)?;
-            if !current.same_encoding(&older) {
-                let (older, _older_guard) = older.into_declarations();
-                let (current, _current_guard) = current.into_declarations();
-                let mut owner = charge.split(0);
-                owner.grow(size_of::<Boundary>())?;
-                let boundary =
-                    Boundary::new(older, current, &mut owner).map_err(alignment_error)?;
-                return Ok(Self {
-                    encoding: Encoding::Boundary(Box::new(boundary)),
-                    _allocation: owner,
-                });
-            }
+            let mut owner = charge.split(0);
+            owner.grow(size_of::<Boundary>())?;
+            let boundary = Boundary::new(older, current, &mut owner).map_err(alignment_error)?;
+            return Ok(Self { encoding: Encoding::Boundary(Box::new(boundary)), _allocation: owner });
         }
-        let mut owner = charge.split(0);
-        owner.grow(size_of::<TypeDomain>())?;
-        Ok(Self { encoding: Encoding::Run(Box::new(current)), _allocation: owner })
+        Ok(Self { encoding: Encoding::Run(Arc::clone(current)), _allocation: charge.split(0) })
     }
 
     /// The field used to bind the current run's value. Its owner is this encoding.

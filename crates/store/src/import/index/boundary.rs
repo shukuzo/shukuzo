@@ -1,10 +1,12 @@
 use arrow::array::Array;
 use parity_scale_codec::{Compact, Encode as _};
 use shukuzo_core::memory::{Charge, MemoryError};
-use shukuzo_core::schema::alignment::{AlignmentError, Declaration, Domain};
+use shukuzo_core::schema::alignment::{AlignmentError, Domain};
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use crate::file::raw::Presence;
+use crate::import::index::domain::TypeDomain;
 
 pub(crate) struct Member<'bytes> {
     pub declaration: usize,
@@ -18,8 +20,8 @@ struct Aligned<'bytes> {
 
 /// Both encoders and their common comparison domain for one declaration boundary.
 pub(crate) struct Boundary {
-    older: Domain,
-    newer: Domain,
+    older: Arc<TypeDomain>,
+    newer: Arc<TypeDomain>,
     common: Domain,
     newer_at: usize,
     side_framed: bool,
@@ -29,23 +31,18 @@ pub(crate) struct Boundary {
 
 impl Boundary {
     pub(crate) fn new(
-        mut older: Vec<Declaration>,
-        newer: Vec<Declaration>,
+        older: &Arc<TypeDomain>,
+        newer: &Arc<TypeDomain>,
         admit: &mut Charge,
     ) -> Result<Self, AlignmentError> {
-        let old_domain = Domain::new_charged(&older, admit)?;
-        let new_domain = Domain::new_charged(&newer, admit)?;
-        let newer_at = older.len();
-        let mut scratch = admit.split(0);
-        scratch.reserve(&mut older, newer.len())?;
-        older.extend(newer);
-        let common = Domain::new_charged(&older, admit)?;
-        let side_framed = !old_domain.same_encoding(&new_domain);
-        let older_matches_common = common.same_encoding(&old_domain);
-        let newer_matches_common = common.same_encoding(&new_domain);
+        let newer_at = older.declarations.len();
+        let common = Domain::across(&older.declarations, &newer.declarations, admit)?;
+        let side_framed = !older.same_encoding(newer);
+        let older_matches_common = common.same_encoding(&older.domain);
+        let newer_matches_common = common.same_encoding(&newer.domain);
         Ok(Self {
-            older: old_domain,
-            newer: new_domain,
+            older: Arc::clone(older),
+            newer: Arc::clone(newer),
             common,
             newer_at,
             side_framed,
@@ -61,9 +58,9 @@ impl Boundary {
         admit: &mut Charge,
     ) -> Result<Vec<Aligned<'bytes>>, AlignmentError> {
         let (domain, offset, identical) = if matches!(side, Presence::Present) {
-            (&self.newer, self.newer_at, self.newer_matches_common)
+            (&self.newer.domain, self.newer_at, self.newer_matches_common)
         } else {
-            (&self.older, 0, self.older_matches_common)
+            (&self.older.domain, 0, self.older_matches_common)
         };
         let mut aligned = Vec::new();
         admit.reserve(&mut aligned, members.len())?;
@@ -128,12 +125,12 @@ impl Boundary {
     ) -> Result<[Option<Vec<u8>>; 2], AlignmentError> {
         let mut scratch = admit.split(0);
         if !self.side_framed {
-            let value = self.newer.literal(literal, row, &mut scratch)?;
+            let value = self.newer.domain.literal(literal, row, &mut scratch)?;
             let seek = value.as_deref().map(|bytes| prefix(bytes, None, admit)).transpose()?;
             return Ok([None, seek]);
         }
-        let older = self.older.literal(literal, row, &mut scratch)?;
-        let newer = self.newer.literal(literal, row, &mut scratch)?;
+        let older = self.older.domain.literal(literal, row, &mut scratch)?;
+        let newer = self.newer.domain.literal(literal, row, &mut scratch)?;
         let mut prefixes = admit.split(0);
         let seeks = [
             older.as_deref().map(|bytes| prefix(bytes, Some(false), &mut prefixes)).transpose()?,

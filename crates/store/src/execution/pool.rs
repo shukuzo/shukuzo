@@ -7,25 +7,26 @@
 use core::cmp::Ordering;
 use core::fmt;
 use core::ops::Bound;
-use shukuzo_core::merkle::StorageBytes;
 use std::fs;
 
 use redb::{ReadableDatabase as _, TableDefinition};
 use shukuzo_core::block::Header;
+use shukuzo_core::merkle::StorageBytes;
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{
     Backend, BackendTransaction, DefaultError, IterArgs, StateMachineStats, StorageIterator,
     UsageInfo,
 };
-use sp_storage::{ChildInfo, StateVersion, well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX};
+use sp_storage::{ChildInfo, StateVersion};
 use trie_db::node::Value;
 
 use crate::nodes::stored::{self, StoredRow};
-use crate::{Store, StoreError, store::FileBackend};
+use crate::store::FileBackend;
+use crate::{Store, StoreError};
 
 /// Byte length of a trie root.
-const ROOT_LEN: usize = 32;
+const ROOT_BYTES: usize = 32;
 
 // A row's value is whether it was received hashed, then its bytes; a child row's key is its
 // trie's root, then its key in that trie.
@@ -38,7 +39,7 @@ const CHILDREN: TableDefinition<'static, ChildKey<'static>, crate::state::Merkle
 /// tuple of its fields in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ChildKey<'key> {
-    root: [u8; ROOT_LEN],
+    root: [u8; ROOT_BYTES],
     key: &'key [u8],
 }
 
@@ -53,14 +54,14 @@ impl redb::Value for ChildKey<'_> {
         Self: 'child;
 
     fn fixed_width() -> Option<usize> {
-        <([u8; ROOT_LEN], &'static [u8]) as redb::Value>::fixed_width()
+        <([u8; ROOT_BYTES], &'static [u8]) as redb::Value>::fixed_width()
     }
 
     fn from_bytes<'key>(data: &'key [u8]) -> ChildKey<'key>
     where
         Self: 'key,
     {
-        let (root, key) = <([u8; ROOT_LEN], &'static [u8]) as redb::Value>::from_bytes(data);
+        let (root, key) = <([u8; ROOT_BYTES], &'static [u8]) as redb::Value>::from_bytes(data);
         ChildKey { root, key }
     }
 
@@ -68,17 +69,17 @@ impl redb::Value for ChildKey<'_> {
     where
         Self: 'key,
     {
-        <([u8; ROOT_LEN], &'static [u8]) as redb::Value>::as_bytes(&(value.root, value.key))
+        <([u8; ROOT_BYTES], &'static [u8]) as redb::Value>::as_bytes(&(value.root, value.key))
     }
 
     fn type_name() -> redb::TypeName {
-        <([u8; ROOT_LEN], &'static [u8]) as redb::Value>::type_name()
+        <([u8; ROOT_BYTES], &'static [u8]) as redb::Value>::type_name()
     }
 }
 
 impl redb::Key for ChildKey<'_> {
     fn compare(data1: &[u8], data2: &[u8]) -> Ordering {
-        <([u8; ROOT_LEN], &'static [u8]) as redb::Key>::compare(data1, data2)
+        <([u8; ROOT_BYTES], &'static [u8]) as redb::Key>::compare(data1, data2)
     }
 }
 
@@ -139,7 +140,9 @@ impl Response {
         let main = main?;
         let mut children = Vec::new();
         for row in &main {
-            if let Some(storage_key) = row.key.strip_prefix(DEFAULT_CHILD_STORAGE_KEY_PREFIX) {
+            if let Some(storage_key) =
+                row.key.strip_prefix(sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
+            {
                 let child_trie_root = crate::execution::trie::child_root(&row.value.bytes)?;
                 let child = ChildInfo::new_default(storage_key);
                 let rows: Result<Vec<StoredRow>, StoreError> =
@@ -175,6 +178,7 @@ fn level_rows(
     let mut rows = Vec::with_capacity(values.len());
     let mut expected = values.iter();
     let mut next = expected.next();
+    // Bound: each pass pulls one node from `iter` until `expected` ends or `iter` exhausts.
     while let Some((key, expected_value)) = next {
         let Some(item) = iter.next() else { return Err(StoreError::InvalidProof) };
         let (mut path, _, node) = item.map_err(shukuzo_core::merkle::MerkleError::from)?;
@@ -273,7 +277,7 @@ impl Pool {
         let read = db.begin_read()?;
         let main = read.open_table(MAIN)?;
         let children = read.open_table(CHILDREN)?;
-        Ok(Completed { main, children, _db: db, header, _directory: directory })
+        Ok(Completed { main, children, _db: db, header, directory })
     }
 }
 
@@ -284,7 +288,11 @@ pub struct Completed {
     children: ChildTable,
     _db: redb::Database,
     header: Header,
-    _directory: tempfile::TempDir,
+    #[expect(
+        dead_code,
+        reason = "keeps the reception's temporary directory alive until the database drops"
+    )]
+    directory: tempfile::TempDir,
 }
 
 impl fmt::Debug for Completed {
@@ -313,7 +321,7 @@ fn row(key: &[u8], value: &StorageBytes<&[u8]>) -> StoredRow {
 
 fn child_rows(
     table: &ChildTable,
-    child: &[u8; ROOT_LEN],
+    child: &[u8; ROOT_BYTES],
     start: &Bound<&[u8]>,
 ) -> Result<Stream, StoreError> {
     let root = *child;
@@ -358,7 +366,7 @@ impl Completed {
     }
 
     /// The root of `child`, the empty trie's when the main trie names none.
-    pub(crate) fn root_of(&self, child: &ChildInfo) -> Result<[u8; ROOT_LEN], StoreError> {
+    pub(crate) fn root_of(&self, child: &ChildInfo) -> Result<[u8; ROOT_BYTES], StoreError> {
         match self.main.get(child.prefixed_storage_key().as_slice())? {
             Some(value) => Ok(crate::execution::trie::child_root(value.value().bytes)?.0),
             None => Ok(shukuzo_core::merkle::EMPTY_TRIE_ROOT.0),
@@ -391,10 +399,10 @@ impl Completed {
     }
 
     /// The root of one trie's rows after `delta`, each changed value in `version`'s form.
-    fn rebuilt<'delta>(
+    fn rebuilt<'delta, I: Iterator<Item = (&'delta [u8], Option<&'delta [u8]>)>>(
         &self,
         child: Option<&ChildInfo>,
-        delta: impl Iterator<Item = (&'delta [u8], Option<&'delta [u8]>)>,
+        delta: I,
         version: StateVersion,
     ) -> Result<H256, StoreError> {
         let mut delta: Vec<_> = delta.collect();
@@ -406,6 +414,7 @@ impl Completed {
         let mut rows = self.trie(child, &Bound::Unbounded)?.peekable();
         let mut changes = changes.peekable();
         let merged = core::iter::from_fn(move || {
+            // Bound: each pass consumes a `changes` removal until a row, error or `None` returns.
             loop {
                 let order = match (rows.peek(), changes.peek()) {
                     (None, None) => return None,
@@ -474,7 +483,9 @@ impl Iterator for Rows<'_> {
             Ok(row) => row,
             Err(error) => return Some(Err(error)),
         };
-        if let Some(storage) = key.strip_prefix(DEFAULT_CHILD_STORAGE_KEY_PREFIX) {
+        if let Some(storage) =
+            key.strip_prefix(sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
+        {
             let rows = crate::execution::trie::child_root(&value.bytes)
                 .and_then(|root| child_rows(&self.completed.children, &root.0, &Bound::Unbounded));
             match rows {
@@ -626,7 +637,8 @@ impl Backend<BlakeTwo256> for Completed {
         state_version: StateVersion,
     ) -> (H256, bool, BackendTransaction<BlakeTwo256>) {
         match self.rebuilt(Some(child_info), delta, state_version) {
-            // reason: as `storage_root`.
+            // reason: a received state is never committed through this backend; the store adopts
+            // its rows, so the root and emptiness flag alone answer the call.
             Ok(root) => {
                 (root, root == shukuzo_core::merkle::EMPTY_TRIE_ROOT, BackendTransaction::default())
             }

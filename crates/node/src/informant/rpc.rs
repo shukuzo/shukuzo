@@ -9,8 +9,7 @@ use serde::{Deserialize, Serialize};
 use sp_core::H256;
 use tokio::sync::watch;
 
-use crate::cli::logging::{counted, duration, grouped, size};
-use crate::informant::{Moment, Status, WarpStep, millis, warping};
+use crate::informant::{Moment, Status, WarpStep};
 use crate::warp::Warping;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -71,7 +70,7 @@ pub(crate) struct Response {
 }
 
 fn warp_progress(warp: &Warping) -> Option<Warp> {
-    let (step, progress) = warping(Some(warp))?;
+    let (step, progress) = crate::informant::warping(Some(warp))?;
     Some(Warp {
         step,
         target: match warp {
@@ -100,13 +99,13 @@ impl Response {
              Serving   RPC {}\n",
             self.name.escape_debug(),
             self.version.escape_debug(),
-            duration(self.uptime_ms),
-            duration(self.age_ms),
-            grouped(self.best),
-            grouped(self.finalized),
-            counted(u64::from(self.peers), "peer"),
-            grouped(self.drained),
-            grouped(self.applied),
+            crate::cli::logging::duration(self.uptime_ms),
+            crate::cli::logging::duration(self.age_ms),
+            crate::cli::logging::grouped(self.best),
+            crate::cli::logging::grouped(self.finalized),
+            crate::cli::logging::counted(u64::from(self.peers), "peer"),
+            crate::cli::logging::grouped(self.drained),
+            crate::cli::logging::grouped(self.applied),
             self.history(),
             self.progress(),
             self.activity(),
@@ -121,8 +120,8 @@ impl Response {
         Self {
             name: String::from(crate::cli::NAME),
             version: String::from(crate::cli::version()),
-            uptime_ms: millis(at, status.started.instant),
-            age_ms: millis(at, status.at.instant),
+            uptime_ms: crate::informant::millis(at, status.started.instant),
+            age_ms: crate::informant::millis(at, status.at.instant),
             best: info.best_number,
             best_hash: info.best_hash,
             finalized: info.finalized_number,
@@ -136,9 +135,10 @@ impl Response {
             warp,
             waiting: status.waiting,
             reason: status.reason(),
-            executing: status
-                .executing
-                .map(|(block, since)| Executing { block, elapsed_ms: millis(at, since) }),
+            executing: status.executing.map(|(block, since)| Executing {
+                block,
+                elapsed_ms: crate::informant::millis(at, since),
+            }),
             drained: status.store.drained,
             applied: status.store.applied,
             history: status.store.history.map(|history| History {
@@ -152,10 +152,15 @@ impl Response {
     fn history(&self) -> String {
         let mut lines = String::new();
         if let Some(History { from, to, gap }) = self.history {
-            write!(lines, "History   states #{} to #{}, ", grouped(from), grouped(to))
-                .expect("a String accepts every write");
+            write!(
+                lines,
+                "History   states #{} to #{}, ",
+                crate::cli::logging::grouped(from),
+                crate::cli::logging::grouped(to)
+            )
+            .expect("a String accepts every write");
             match gap {
-                Some(gap) => writeln!(lines, "gap from #{}", grouped(gap)),
+                Some(gap) => writeln!(lines, "gap from #{}", crate::cli::logging::grouped(gap)),
                 None => writeln!(lines, "complete"),
             }
             .expect("a String accepts every write");
@@ -167,7 +172,11 @@ impl Response {
     fn activity(&self) -> String {
         match self.executing {
             Some(Executing { block, elapsed_ms }) => {
-                format!("Active    executing #{} ({})\n", grouped(block), duration(elapsed_ms))
+                format!(
+                    "Active    executing #{} ({})\n",
+                    crate::cli::logging::grouped(block),
+                    crate::cli::logging::duration(elapsed_ms)
+                )
             }
             None => String::new(),
         }
@@ -187,22 +196,28 @@ impl Response {
         if let Some(warp) = &self.warp {
             write!(progress, "  {}", warp.step.as_str()).expect("a String accepts every write");
             if let Some(target) = warp.target {
-                write!(progress, " #{}", grouped(target)).expect("a String accepts every write");
+                write!(progress, " #{}", crate::cli::logging::grouped(target))
+                    .expect("a String accepts every write");
             }
             if let Some(percent) = warp.percent {
                 write!(progress, "  {percent}%").expect("a String accepts every write");
             }
             if let Some(received) = warp.bytes {
-                write!(progress, "  {}", size(received)).expect("a String accepts every write");
+                write!(progress, "  {}", crate::cli::logging::size(received))
+                    .expect("a String accepts every write");
             }
         }
         if let Some(target) = self.target {
-            write!(progress, "  target #{}", grouped(target))
+            write!(progress, "  target #{}", crate::cli::logging::grouped(target))
                 .expect("a String accepts every write");
         }
         if let Some(remaining) = self.remaining {
-            write!(progress, "  {} remaining", counted(u64::from(remaining), "block"))
-                .expect("a String accepts every write");
+            write!(
+                progress,
+                "  {} remaining",
+                crate::cli::logging::counted(u64::from(remaining), "block")
+            )
+            .expect("a String accepts every write");
         }
         if let Some(rate) = self.rate {
             write!(progress, "  {rate:.2} blk/s").expect("a String accepts every write");
@@ -234,6 +249,7 @@ pub(crate) fn module(
 #[cfg(test)]
 mod tests {
     use core::time::Duration;
+
     use sc_network::service::traits::NetworkStatus;
     use sc_network_sync::{SyncState, SyncStatus, WarpSyncPhase};
     use shukuzo_store::chain::Request;

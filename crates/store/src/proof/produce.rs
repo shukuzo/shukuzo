@@ -307,20 +307,36 @@ fn index_sources(
     budget: Option<&std::sync::Arc<shukuzo_core::memory::Budget>>,
     pending: &mut VecDeque<(Entry, RangeInclusive<u32>)>,
 ) -> Result<(), StoreError> {
-    let (typed, _typed) = code::history::metadata(store, current, point..=*range.end(), budget)?;
-    for (blocks, identity, _) in typed {
-        let Some(facts) = store.runtimes().recorded_facts(&identity)? else {
-            return Err(StoreError::UnsupportedMetadata);
+    use crate::code::declared::{self, Runtime, reader};
+
+    let Entry::Index(path) = entry else { unreachable!("only index entries declare sources") };
+    let span = point..=*range.end();
+    let mut charge = crate::import::charge(budget, 0)?;
+    reader::require(store.chain(), current, &span, &mut charge)?;
+    let table = current.read.open_table(declared::DECLARATIONS)?;
+    let prepared = current.read.open_table(crate::runtime::PREPARED)?;
+    reader::visit(&current.read, &span, *span.end(), |interval, runtime| {
+        let Runtime::Read(code) = runtime else {
+            return Err(StoreError::RecordMismatch);
         };
-        let (candidates, _candidates_charge) = Store::indices(&facts, None, budget)?;
-        for (source, positions) in candidates.get(entry).into_iter().flatten() {
-            if !matches!(source, Entry::Extrinsics) && !positions.is_empty() {
-                pending.push_back((source.clone(), blocks.clone()));
+        let blocks = (*interval.start()).max(*span.start())..=(*interval.end()).min(*span.end());
+        let state = code::state(*blocks.start()).0;
+        let mut point = reader::Point::recorded(&table, &prepared, state, code, charge.split(0))?;
+        let mut scratch = charge.split(0);
+        let _ = point.event_storage(&mut scratch)?;
+        if let Some(resolved) = point.index(path, &mut scratch)? {
+            for (source, positions) in &resolved.domain().sources {
+                if !positions.is_empty() {
+                    pending.push_back((
+                        Entry::Main(shukuzo_core::merkle::Key::Prefix(source.prefix)),
+                        blocks.clone(),
+                    ));
+                }
             }
         }
         pending.push_back((Entry::Main(Entry::of(CODE).into_owned()), code::parents(&blocks)));
-    }
-    Ok(())
+        Ok(true)
+    })
 }
 
 /// A charge on a fresh budget of what a verifier holds: what a proof reads and keeps while it is

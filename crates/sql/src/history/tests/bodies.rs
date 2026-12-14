@@ -4,7 +4,7 @@ use crate::session::Session;
 use crate::{history, table};
 use arrow::array::{Array as _, ArrayRef, AsArray as _, RecordBatch, UInt32Array};
 use arrow::compute::concat_batches;
-use arrow::datatypes::{DataType, Int64Type, UInt8Type, UInt32Type};
+use arrow::datatypes::{DataType, Int64Type, UInt32Type};
 use datafusion::common::ScalarValue;
 use frame_metadata::v15;
 use parity_scale_codec::{Compact, Decode as _, Encode};
@@ -252,7 +252,7 @@ async fn events_and_extrinsics_preserve_values() {
     let mut opened = tests::session(&store, 64 << 20).await;
     let events = tests::rows(
         &mut opened,
-        "SELECT block, index, extrinsic_index, event.pallet, event.name FROM events          WHERE block BETWEEN 4094 AND 4095 ORDER BY block, index",
+        "SELECT block, index, phase.\"ApplyExtrinsic\", event.pallet, event.name FROM events          WHERE block BETWEEN 4094 AND 4095 ORDER BY block, index",
     )
     .await;
     assert_eq!(events.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4094, 4094]);
@@ -463,7 +463,10 @@ async fn events_and_extrinsics_preserve_values() {
         .await
         .unwrap();
     let rows = concat_batches(&rows[0].schema(), &rows).unwrap();
-    assert_eq!(rows.column(1).as_primitive::<UInt8Type>().values().as_ref(), &[0, 2]);
+    assert_eq!(
+        rows.column(1).as_string_view().iter().collect::<Vec<_>>(),
+        [Some("ApplyExtrinsic"), Some("Initialization")]
+    );
     let rows = context
         .sql("SELECT event.name, event.encoded FROM ledger_events ORDER BY index")
         .await
@@ -671,8 +674,8 @@ async fn events_and_extrinsics_preserve_values() {
         (
             "SELECT block, index, preamble, address, signature, call, extensions, signed_account FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY block, index"
                 .into(),
-            // reason: all columns still need the per-run programs for the shared shape.
-            vec![true],
+            // reason: selecting every column reads the whole value struct without narrowing.
+            vec![false],
         ),
         (
             format!(
@@ -721,7 +724,7 @@ async fn events_and_extrinsics_preserve_values() {
     }
     assert!(narrowings.iter().all(|(_, matches, _)| *matches), "{narrowings:#?}");
     let plan = session
-        .prepare("SELECT block, index, signed_account, encode(signed_account, 'hex') AS signer, encode(address.variants.\"Id\"._0, 'hex') AS address, call.encoded AS amount FROM extrinsics WHERE block BETWEEN 4094 AND 4095 AND signed_account IS NOT NULL AND address.variants.\"Id\"._0 IS NOT NULL AND call.name = 'Store' ORDER BY amount DESC LIMIT 10", datafusion::common::ParamValues::List(Vec::new()), false)
+        .prepare("SELECT block, index, signed_account, encode(signed_account, 'hex') AS signer, encode(address.\"Id\", 'hex') AS address, call.encoded AS amount FROM extrinsics WHERE block BETWEEN 4094 AND 4095 AND signed_account IS NOT NULL AND address.\"Id\" IS NOT NULL AND call.name = 'Store' ORDER BY amount DESC LIMIT 10", datafusion::common::ParamValues::List(Vec::new()), false)
         .await.map(|(plan, _)| plan)
         .unwrap();
     let selected = datafusion::dataframe::DataFrame::new(session.state().clone(), plan)
@@ -766,7 +769,7 @@ async fn events_and_extrinsics_preserve_values() {
         ("SELECT count(signed_account) FROM items", 1),
         ("SELECT count(*) FROM items a JOIN items b USING (signed_account)", 1),
         ("SELECT count(*) FROM items WHERE signed_account IS NULL", 3),
-        ("SELECT count(*) FROM items WHERE address.variants.\"Id\"._0 = signed_account", 1),
+        ("SELECT count(*) FROM items WHERE address.\"Id\" = signed_account", 1),
         ("SELECT count(extensions) FROM items", 2),
         ("SELECT count(address) FROM items", 2),
         ("SELECT count(*) FROM items WHERE call.name = 'Empty'", 1),
@@ -821,7 +824,6 @@ async fn genesis(
 async fn events_use_parent_runtime_at_genesis_and_upgrade() {
     let key = frame_decode::storage::encode_storage_key_prefix("Storage", "Events").to_vec();
     let declaration = metadata(meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new());
-    let identity = tests::decoded(declaration.clone().into()).identity();
     let [old, new] = narrowed(declaration);
     {
         let mut states: Vec<_> = [0, 17, 19]
@@ -897,12 +899,11 @@ async fn events_use_parent_runtime_at_genesis_and_upgrade() {
                 phase.column_by_name("tag").unwrap().as_string_view().value(0),
                 "ApplyExtrinsic"
             );
-            let variants = phase.column_by_name("variants").unwrap().as_struct();
-            let applied = variants.column_by_name("ApplyExtrinsic").unwrap().as_struct();
+            let applied = phase.column_by_name("ApplyExtrinsic").unwrap();
             assert!(applied.is_valid(0), "{sql}");
-            assert_eq!(applied.column(0).as_primitive::<UInt32Type>().value(0), 0);
+            assert_eq!(applied.as_primitive::<UInt32Type>().value(0), 0);
             for name in ["Finalization", "Initialization"] {
-                assert!(variants.column_by_name(name).unwrap().is_null(0), "{sql}: {name}");
+                assert!(phase.column_by_name(name).is_none(), "{sql}: {name}");
             }
             let event = record.column_by_name("event").unwrap().as_struct();
             assert!(event.is_valid(0), "{sql}");
@@ -912,13 +913,30 @@ async fn events_use_parent_runtime_at_genesis_and_upgrade() {
                 event.column_by_name("encoded").unwrap().as_binary_view().value(0),
                 Event::Ledger(LedgerEvent::Stored(19)).encode()
             );
-            assert_eq!(
-                event.column_by_name("metadata_identity").unwrap().as_fixed_size_binary().value(0),
-                identity
-            );
             let topics = record.column_by_name("topics").unwrap().as_list::<i32>();
             assert!(topics.is_valid(0), "{sql}");
             assert_eq!(topics.value_length(0), 0, "{sql}");
+        }
+        for (sql, expected_amounts) in [
+            (
+                "SELECT variant(value.event, 'Ledger', 'Stored')['_0'] FROM (SELECT block, unnest(value) AS value FROM table_changes('Ledger.Events', 4094, 4095)) ORDER BY block",
+                vec![17_u64, 19],
+            ),
+            (
+                "SELECT variant(value.event, 'Ledger', 'Stored')['_0'] FROM (SELECT unnest(value) AS value FROM Ledger.Events)",
+                vec![19],
+            ),
+            (
+                "SELECT variant(value.event, 'Ledger', 'Stored')['_0'] FROM (SELECT unnest(value) AS value FROM Ledger.Events VERSION AS OF 4095)",
+                vec![19],
+            ),
+        ] {
+            let rows = tests::rows(&mut session, sql).await;
+            assert_eq!(
+                rows.column(0).as_primitive::<arrow::datatypes::UInt64Type>().values(),
+                expected_amounts.as_slice(),
+                "{sql}"
+            );
         }
     }
     let state = BTreeMap::from([(CODE.to_vec(), old), (key, Vec::<EventRecord>::new().encode())]);

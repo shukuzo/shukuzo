@@ -22,9 +22,6 @@ use crate::memory::{Budget, Charge, MemoryError};
 pub mod alignment;
 pub mod declaration;
 
-/// Arrow field metadata key for a portable type's path.
-pub(crate) const TYPE_PATH: &str = "scale_path";
-
 /// Field metadata identifying a value decoded from an `AccountId32` declaration.
 pub const ACCOUNT: &str = "shukuzo.account";
 
@@ -413,24 +410,34 @@ impl Schema {
     }
 
     /// Compiles a declaration root without projecting it into an Arrow field.
-    pub fn tree(&self, id: u32) -> Result<declaration::Tree, SchemaError> {
-        declaration::Compiler::new(self).node(id, COLUMN)
+    pub fn tree(&self, id: u32) -> Result<declaration::Wire<declaration::Tree>, SchemaError> {
+        let mut compiler = declaration::Compiler::new(self);
+        let tree = compiler.tree(id)?;
+        compiler.finish(tree)
+    }
+
+    /// Compiles the designated outer type itself, keeping nested occurrences symbolic.
+    pub fn outer_tree(&self, id: u32) -> Result<declaration::Wire<declaration::Tree>, SchemaError> {
+        let mut compiler = declaration::Compiler::new(self);
+        let tree = compiler.definition(id)?;
+        compiler.finish(tree)
     }
 
     /// Compiles one pallet arm's payload.
     pub fn payload_tree(
         &self,
+        id: u32,
         fields: &[scale_info::Field<PortableForm>],
-    ) -> Result<declaration::Fields, SchemaError> {
-        declaration::Compiler::new(self).fields_tree(fields, COLUMN)
+    ) -> Result<declaration::Wire<declaration::Fields>, SchemaError> {
+        let mut compiler = declaration::Compiler::new(self);
+        let payload = compiler.fields_tree(id, fields, COLUMN)?;
+        compiler.finish(payload)
     }
 
     /// Keeps the account node of the address itself, independently of unrelated registry ids.
-    pub fn address(
-        &self,
-        id: u32,
-    ) -> Result<(declaration::Tree, declaration::Address), SchemaError> {
-        declaration::Compiler::new(self).address(id)
+    pub fn address(&self, id: u32) -> Result<declaration::Address, SchemaError> {
+        let (_, address) = declaration::Compiler::new(self).address(id)?;
+        Ok(address)
     }
 
     pub(crate) fn wide_limbs(&self, id: u32) -> Option<u32> {
@@ -544,7 +551,7 @@ impl Schema {
             None => Charge::default(),
         };
         if allocation.budget().is_some() {
-            Program::reserve_build(self, &root.1, &mut allocation)?;
+            Program::reserve_build(self, root.0, &root.1, &mut allocation)?;
         }
         let program = slot.filled(|| {
             Program::build(self, root, Arc::clone(&root.1), &BTreeSet::new())
@@ -570,7 +577,7 @@ impl Schema {
             return program.clone().map_err(CompileError::decode);
         }
         let mut allocation = charge.split(0);
-        Program::reserve_build(self, &root.1, &mut allocation)?;
+        Program::reserve_build(self, root.0, &root.1, &mut allocation)?;
         Program::build(self, root, Arc::clone(&root.1), &BTreeSet::new())
             .map(|program| program.own_build(allocation))
             .map_err(CompileError::decode)
@@ -1067,16 +1074,11 @@ fn outer_mapping(
     let mut pallets = Vec::new();
     let mut positions = Box::new([u16::MAX; INDEX_COUNT]);
     if let TypeDef::Variant(value) = &ty.type_def {
-        for variant in &value.variants {
+        for variant in declaration::variants(id, value)? {
             let wrapped = wrapped_enum(registry, outer, &variant.fields)?;
             let slot = positions
                 .get_mut(usize::from(variant.index))
                 .expect("a variant index is below 256");
-            // reason: SCALE decodes the first variant declaring an index, so a second one would
-            // name a pallet the bytes do not select.
-            if *slot != u16::MAX || pallets.iter().any(|(_, name, _)| *name == variant.name) {
-                return Err(SchemaError::DuplicateVariant { ty: id, index: variant.index });
-            }
             *slot = u16::try_from(pallets.len()).expect("at most 256 pallets exist");
             pallets.push((variant.index, variant.name.clone(), wrapped));
         }
@@ -1169,11 +1171,7 @@ fn mapping(
             let unit = compact_unit(registry, recursive, outer, id, value.type_param.id)?;
             Mapping::Compact { target: value.type_param.id, unit }
         }
-        TypeDef::BitSequence(value) => {
-            let (order, store) = portable_registry::bits_from_metadata(value, registry)
-                .map_err(|source| SchemaError::InvalidBitSequence { ty: id, source })?;
-            Mapping::Bits(Format::new(store, order))
-        }
+        TypeDef::BitSequence(value) => Mapping::Bits(declaration::bits(registry, id, value)?),
     })
 }
 
@@ -1184,12 +1182,7 @@ fn variant_mapping(
     value: &scale_info::TypeDefVariant<PortableForm>,
 ) -> Result<Mapping, SchemaError> {
     let mut variants = Vec::new();
-    let mut names = BTreeSet::new();
-    let mut indices = BTreeSet::new();
-    for variant in &value.variants {
-        if !names.insert(&variant.name) || !indices.insert(variant.index) {
-            return Err(SchemaError::DuplicateVariant { ty: id, index: variant.index });
-        }
+    for variant in declaration::variants(id, value)? {
         variants.push((variant.index, variant.name.clone(), named(id, &variant.fields)?));
     }
     variants.sort_unstable_by_key(|variant| variant.0);
@@ -1281,7 +1274,7 @@ const fn unsigned(id: u32) -> SchemaError {
 
 /// Member names, `_{index}` where unnamed, refusing a repeated one.
 fn named(id: u32, fields: &[scale_info::Field<PortableForm>]) -> Result<Members, SchemaError> {
-    let mut names = BTreeSet::new();
+    declaration::fields_named(id, fields)?;
     let mut members = Vec::with_capacity(fields.len());
     for (index, field) in fields.iter().enumerate() {
         #[expect(
@@ -1289,9 +1282,6 @@ fn named(id: u32, fields: &[scale_info::Field<PortableForm>]) -> Result<Members,
             reason = "SHUKUZO 749 names unnamed tuple fields _0, _1; scale-info states them as None"
         )]
         let name = field.name.clone().unwrap_or_else(|| format!("_{index}"));
-        if !names.insert(name.clone()) {
-            return Err(SchemaError::DuplicateField { ty: id, index });
-        }
         members.push((name, field.ty.id));
     }
     Ok(members)
@@ -1417,13 +1407,7 @@ impl Types<'_> {
         depth: Depth,
     ) -> Result<usize, alignment::AlignmentError> {
         let next = deeper(id, depth)?;
-        let Some(ty) = self.registry.resolve(id) else {
-            return Err(alignment::AlignmentError::Schema(absent(id)));
-        };
-        let mut bytes = FIELD + name.len();
-        for part in &ty.path.segments {
-            bytes = bytes.checked_add(2 * (part.len() + 2)).ok_or(MemoryError::Overflow)?;
-        }
+        let bytes = FIELD + name.len();
         let children = match self.schema.mapping(id) {
             _ if self.schema.recursive(id) => 3 * FIELD,
             Mapping::Compact { target, unit: _ } | Mapping::Newtype(target) => {
@@ -1470,11 +1454,6 @@ impl Types<'_> {
         Ok(bytes)
     }
 
-    fn path(&self, id: u32) -> Result<String, SchemaError> {
-        let Some(ty) = self.registry.resolve(id) else { return Err(absent(id)) };
-        Ok(ty.path.segments.join("::"))
-    }
-
     // A sequence element becomes a root, but keeps its declaration's nested Option depth.
     fn projected(
         &self,
@@ -1487,7 +1466,7 @@ impl Types<'_> {
         let mut output = match mapping {
             _ if self.schema.recursive(id) => {
                 let _ = deeper(id, depth)?;
-                self.opaque(id, name, None)?
+                Self::opaque(name, None)
             }
             Mapping::Primitive(primitive) => primitive_field(name, primitive),
             Mapping::Compact { target, unit: _ } | Mapping::Newtype(target) => {
@@ -1510,7 +1489,7 @@ impl Types<'_> {
             }
             Mapping::Outer { event, pallets: _, positions: _ } => {
                 let _ = deeper(id, depth)?;
-                self.opaque(id, name, Some(*event))?
+                Self::opaque(name, Some(*event))
             }
             Mapping::Variant { variants, option: _, positions: _ } if variants.is_empty() => {
                 let mut output = Field::new(name, DataType::Null, false);
@@ -1529,21 +1508,12 @@ impl Types<'_> {
             }
         };
         output.set_nullable(place == Place::Member || output.is_nullable());
-        self.projected_metadata(id, output)
-    }
-
-    fn projected_metadata(&self, id: u32, mut output: Field) -> Result<Field, SchemaError> {
-        let _ = output.metadata_mut().insert(String::from("scale_type"), format!("{id}"));
-        let path = self.path(id)?;
         if self.schema.account(id) {
             let _ = output.metadata_mut().insert(String::from(ACCOUNT), String::from("true"));
         }
-        let fixed = path.starts_with("substrate_fixed::");
-        let _ = output.metadata_mut().insert(String::from(TYPE_PATH), path);
-        if fixed
+        if let DataType::Struct(fields) = output.data_type()
             && let Some(ty) = self.registry.resolve(id)
             && let Some(bits) = alignment::fixed_bits(self.registry, ty)
-            && let DataType::Struct(fields) = output.data_type()
             && let [member] = fields.as_ref()
         {
             let mut member = member.as_ref().clone();
@@ -1591,26 +1561,17 @@ impl Types<'_> {
 
     /// An opaque value: the pallet and variant names of an outer enum value (`event` given), then
     /// the value's bytes and the identity of the metadata they decode under.
-    fn opaque(&self, id: u32, name: &str, event: Option<bool>) -> Result<Field, SchemaError> {
-        // A list's unnested items keep their members' fields but lose their own field's
-        // metadata, so the encoded member also names the type it holds and, for an outer enum,
-        // its kind, which a reader under other metadata cannot tell from the type's id.
-        let mut encoded = Field::new("encoded", DataType::Binary, true);
+    fn opaque(name: &str, event: Option<bool>) -> Field {
+        let encoded = Field::new("encoded", DataType::Binary, true);
         let mut members = Vec::new();
-        if let Some(event) = event {
-            let _ = encoded.metadata_mut().insert(
-                String::from("scale_outer"),
-                String::from(if event { "event" } else { "call" }),
-            );
+        if event.is_some() {
             // Views: a name of up to twelve bytes is held in its row.
             members.push(Field::new("pallet", DataType::Utf8View, true));
             members.push(Field::new("name", DataType::Utf8View, true));
         }
-        let _ = encoded.metadata_mut().insert(String::from("scale_type"), format!("{id}"));
-        let _ = encoded.metadata_mut().insert(String::from(TYPE_PATH), self.path(id)?);
         members.push(encoded);
         members.push(Field::new("metadata_identity", DataType::FixedSizeBinary(32), true));
-        Ok(Field::new(name, DataType::Struct(Fields::from(members)), false))
+        Field::new(name, DataType::Struct(Fields::from(members)), false)
     }
 
     fn payload(

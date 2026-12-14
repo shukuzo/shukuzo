@@ -7,7 +7,8 @@ use parity_scale_codec::{Decode as _, Encode as _, Input};
 use parking_lot::Mutex;
 use sc_client_api::HeaderBackend as _;
 use sc_client_api::backend::Backend as _;
-use sc_transaction_pool_api::{InPoolTransaction, error::Error};
+use sc_transaction_pool_api::InPoolTransaction;
+use sc_transaction_pool_api::error::Error;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_store::{SeedableRandomState, Store};
@@ -51,7 +52,8 @@ const _: () = assert!(
         >= size_of::<Validation>()
             + size_of::<Valid>()
             + size_of::<Mutex<Charge>>()
-            + 6 * size_of::<usize>()
+            + 6 * size_of::<usize>(),
+    "a completion covers Validation, Valid, the shared charge and their three Arc headers"
 );
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -71,7 +73,8 @@ pub struct Valid {
     source: TransactionSource,
     validity: ValidTransaction,
     valid_till: u64,
-    _charge: Arc<Mutex<Charge>>,
+    #[expect(dead_code, reason = "keeps the shared validation answer charged for its lifetime")]
+    charge: Arc<Mutex<Charge>>,
 }
 
 impl fmt::Debug for Valid {
@@ -130,7 +133,7 @@ pub(crate) struct At {
 }
 
 impl At {
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         client: Arc<Client>,
         store: Arc<Store>,
         hash: &H256,
@@ -182,6 +185,19 @@ pub(crate) struct Completed(Arc<Validation>);
 pub(crate) struct Validated(Completed);
 
 impl Validation {
+    pub(crate) async fn wait(this: Arc<Self>) -> Result<Completed, PoolError> {
+        let mut completed = this.completed.clone();
+        // Bound: the sole producer signals once after storing the result or closes the watch.
+        loop {
+            if this.result.get().is_some() {
+                return Ok(Completed(this));
+            }
+            let Ok(()) = completed.changed().await else {
+                return Err(PoolError::ValidationClosed);
+            };
+        }
+    }
+
     /// Adds `amount` to the count of `site` in its queue's table, and runs the hook a test set.
     fn count(&self, site: crate::probe::Site, amount: usize) {
         cfg_select! {
@@ -202,18 +218,6 @@ impl Validation {
         }
     }
 
-    pub(crate) async fn wait(this: Arc<Self>) -> Result<Completed, PoolError> {
-        let mut completed = this.completed.clone();
-        loop {
-            if this.result.get().is_some() {
-                return Ok(Completed(this));
-            }
-            let Ok(()) = completed.changed().await else {
-                return Err(PoolError::ValidationClosed);
-            };
-        }
-    }
-
     fn valid(&self, validity: ValidTransaction) -> Valid {
         let valid_till = u64::from(self.at.block.number).saturating_add(validity.longevity);
         Valid {
@@ -222,7 +226,7 @@ impl Validation {
             source: self.key.source,
             validity,
             valid_till,
-            _charge: Arc::clone(&self.charge),
+            charge: Arc::clone(&self.charge),
         }
     }
 
@@ -270,7 +274,7 @@ impl Validated {
         self.0.at()
     }
     pub(crate) fn result(&self) -> &Validity {
-        // reason: Completed::validated constructs this only from a runtime validity answer.
+        // reason: only a runtime validity answer reaches Validated in Completed::validated.
         self.0.result().as_ref().expect("a runtime validity answer")
     }
 }
@@ -311,20 +315,7 @@ pub(crate) struct Queue {
 }
 
 impl Queue {
-    pub(crate) fn budget(&self) -> &Arc<Budget> {
-        &self.metadata
-    }
-
-    /// The table a validation of this queue counts into: the queue's own, under test.
-    fn shared_counts(&self) -> crate::Counted {
-        cfg_select! {
-            test => self.counts.clone(),
-            _ => {
-                let _ = (&self.counts,);
-            }
-        }
-    }
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         spawn: Arc<dyn SpawnNamed>,
         max_input_bytes: usize,
         hasher: SeedableRandomState,
@@ -352,13 +343,16 @@ impl Queue {
         })
     }
 
+    pub(crate) fn budget(&self) -> &Arc<Budget> {
+        &self.metadata
+    }
     pub(crate) fn validate(
         &self,
         transaction: &Arc<Transaction>,
         source: TransactionSource,
         at: Arc<At>,
     ) -> Result<Arc<Validation>, Error> {
-        if transaction.encoded_size() > self.max_input_bytes {
+        if transaction.encoded_len() > self.max_input_bytes {
             return Err(Error::ImmediatelyDropped);
         }
         let key = Key { hash: transaction.hash, source, at: at.block.hash };
@@ -425,6 +419,16 @@ impl Queue {
         );
         Ok(validation)
     }
+
+    /// The table a validation of this queue counts into: the queue's own, under test.
+    fn shared_counts(&self) -> crate::Counted {
+        cfg_select! {
+            test => self.counts.clone(),
+            _ => {
+                let _ = (&self.counts,);
+            }
+        }
+    }
 }
 
 impl Drop for Queue {
@@ -436,7 +440,7 @@ impl Drop for Queue {
 
 fn complete(running: &Validation, workspace: &Arc<Budget>) -> Result<Validity, PoolError> {
     let output =
-        workspace.charge(OUTPUT_BYTES + running.transaction.encoded_size() + ARGUMENT_BYTES);
+        workspace.charge(OUTPUT_BYTES + running.transaction.encoded_len() + ARGUMENT_BYTES);
     running.reach(crate::probe::Site::Validating);
     let (result, retained) = match output {
         Ok(output) => match validate(running) {

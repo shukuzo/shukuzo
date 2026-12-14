@@ -6,7 +6,6 @@ use sc_transaction_pool::Options;
 use sc_transaction_pool_api::error::Error;
 use shukuzo_core::memory::Budget;
 use shukuzo_test_utils::allocations;
-use sp_core::H256;
 
 use crate::pool::bans::Bans;
 use crate::pool::tests::sdk;
@@ -19,7 +18,7 @@ fn now() -> Instant {
 fn new(count: usize, duration: Duration) -> (Bans, Arc<Budget>) {
     let budget = Arc::new(Budget::new(4 << 20).unwrap());
     (
-        Bans::new(
+        Bans::try_new(
             count,
             duration,
             Arc::clone(&budget),
@@ -36,8 +35,8 @@ fn configured_ban_duration_and_explicit_cleanup_match_sdk() {
     let (mut bans, _) = new(16, duration);
     let options = Options { ban_time: duration, ..Options::default() };
     let (pool, at) = sdk::new(&[], options);
-    let live = H256::repeat_byte(1);
-    let expired = H256::repeat_byte(2);
+    let live = sp_core::H256::repeat_byte(1);
+    let expired = sp_core::H256::repeat_byte(2);
     let current = now();
     let past = current - duration - Duration::from_secs(1);
     bans.ban(current, &[live]).unwrap();
@@ -61,7 +60,7 @@ fn configured_ban_duration_and_explicit_cleanup_match_sdk() {
 fn expiry_is_inclusive_and_repeated_bans_refresh_without_growing_records() {
     let duration = Duration::from_secs(7);
     let (mut bans, _) = new(16, duration);
-    let hash = H256::repeat_byte(1);
+    let hash = sp_core::H256::repeat_byte(1);
     let start = now();
     bans.ban(start, &[hash]).unwrap();
     let bytes = bans.charge.bytes();
@@ -102,7 +101,7 @@ fn configured_count_keeps_sdk_pruning_counts_and_charges_table_growth_overlap() 
         options.future.count = 0;
         let (pool, _) = sdk::new(&[], options);
         for id in 0..=4 * count {
-            let hash = H256::from_low_u64_be(id as u64);
+            let hash = sp_core::H256::from_low_u64_be(id as u64);
             let old_count = bans.since.len();
             let old_capacity = bans.since.capacity();
             let old_charge = bans.charge.bytes();
@@ -119,7 +118,9 @@ fn configured_count_keeps_sdk_pruning_counts_and_charges_table_growth_overlap() 
             }
             pool.validated_pool().ban(&time, [hash]);
             let sdk_count = (0..=id)
-                .filter(|id| pool.validated_pool().is_banned(&H256::from_low_u64_be(*id as u64)))
+                .filter(|id| {
+                    pool.validated_pool().is_banned(&sp_core::H256::from_low_u64_be(*id as u64))
+                })
                 .count();
             assert_eq!(bans.since.len(), sdk_count);
             if id < 2 * count {
@@ -130,7 +131,11 @@ fn configured_count_keeps_sdk_pruning_counts_and_charges_table_growth_overlap() 
                     bans.since.len(),
                     if old_count == 2 * count { count } else { old_count + 1 }
                 );
-                assert!(bans.since.keys().all(|hash| *hash <= H256::from_low_u64_be(id as u64)));
+                assert!(
+                    bans.since
+                        .keys()
+                        .all(|hash| *hash <= sp_core::H256::from_low_u64_be(id as u64))
+                );
             }
         }
         bans.clear_timeouts(time + duration + Duration::from_nanos(1));
@@ -150,7 +155,10 @@ fn metadata_refusal_changes_no_ban_and_prepared_capacity_needs_no_more_allocatio
     let floor_counts = allocations::thread().unwrap().since(before);
     assert!(matches!(floor, Err(shukuzo_core::memory::MemoryError::Exhausted)));
     let before = allocations::thread().unwrap();
-    assert!(matches!(bans.ban(time, &[H256::repeat_byte(1)]), Err(Error::ImmediatelyDropped)));
+    assert!(matches!(
+        bans.ban(time, &[sp_core::H256::repeat_byte(1)]),
+        Err(Error::ImmediatelyDropped)
+    ));
     let refused = allocations::thread().unwrap().since(before);
     assert_eq!(refused.allocations, floor_counts.allocations);
     assert!(refused.bytes <= floor_counts.bytes);
@@ -165,7 +173,7 @@ fn metadata_refusal_changes_no_ban_and_prepared_capacity_needs_no_more_allocatio
         assert_eq!(budget.remaining(), 0);
     }
     drop(held);
-    let hashes: Vec<_> = (0..33).map(H256::from_low_u64_be).collect();
+    let hashes: Vec<_> = (0..33).map(sp_core::H256::from_low_u64_be).collect();
     bans.reserve(hashes.len()).unwrap();
     let charge = bans.charge.bytes();
     let held = budget.charge(budget.remaining()).unwrap();

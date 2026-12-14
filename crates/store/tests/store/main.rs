@@ -38,6 +38,7 @@ pub(crate) const RANDOMNESS: shukuzo_store::Randomness =
 #[global_allocator]
 static ALLOCATOR: Counting<System> = Counting(System);
 
+const VERSION: TableDefinition<'_, (), u32> = TableDefinition::new("version");
 const METADATA: TableDefinition<'_, u8, u32> = TableDefinition::new("metadata");
 
 pub(crate) fn budget() -> Arc<shukuzo_core::memory::Budget> {
@@ -134,10 +135,14 @@ fn store_refuses_unknown_version() {
     {
         let db = Database::open(path.join("store.redb")).unwrap();
         let write = db.begin_write().unwrap();
-        let _ = write.open_table(METADATA).unwrap().insert(0, 11).unwrap();
+        let _ = write
+            .open_table(VERSION)
+            .unwrap()
+            .insert((), shukuzo_store::format::STORE + 1)
+            .unwrap();
         write.commit().unwrap();
     }
-    let refused = |result: Result<Arc<Store>, StoreError>| matches!(result, Err(error) if error.kind() == ErrorKind::Newer && matches!(error, StoreError::UnsupportedVersion { found: Some(11), opens: shukuzo_store::format::STORE }));
+    let refused = |result: Result<Arc<Store>, StoreError>| matches!(result, Err(error) if error.kind() == ErrorKind::Newer && matches!(error, StoreError::UnsupportedVersion { found: Some(found), opens: shukuzo_store::format::STORE } if found == shukuzo_store::format::STORE + 1));
     assert!(refused(open(&path)));
     assert!(refused(Store::open_existing(
         &path,
@@ -151,7 +156,7 @@ fn store_refuses_unknown_version() {
     {
         let db = Database::open(path.join("store.redb")).unwrap();
         let write = db.begin_write().unwrap();
-        let _ = write.open_table(METADATA).unwrap().insert(0, 99).unwrap();
+        let _ = write.open_table(VERSION).unwrap().insert((), 99).unwrap();
         write.commit().unwrap();
     }
     assert!(matches!(
@@ -161,12 +166,12 @@ fn store_refuses_unknown_version() {
     {
         let db = Database::open(path.join("store.redb")).unwrap();
         let read = db.begin_read().unwrap();
-        assert_eq!(read.open_table(METADATA).unwrap().get(0).unwrap().unwrap().value(), 99);
+        assert_eq!(read.open_table(VERSION).unwrap().get(()).unwrap().unwrap().value(), 99);
     }
     {
         let db = Database::open(path.join("store.redb")).unwrap();
         let write = db.begin_write().unwrap();
-        let _ = write.open_table(METADATA).unwrap().insert(0, 0).unwrap();
+        let _ = write.open_table(VERSION).unwrap().insert((), 0).unwrap();
         write.commit().unwrap();
     }
     let older = open(&path).err().unwrap();
@@ -192,13 +197,13 @@ fn store_refuses_unknown_version() {
     // row records no version.
     assert!(matches!(
         open(&unversioned).err().unwrap(),
-        StoreError::MissingEntry { name } if name == "metadata"
+        StoreError::MissingEntry { name } if name == "version"
     ));
     {
         let db = Database::open(unversioned.join("store.redb")).unwrap();
         assert_eq!(db.begin_read().unwrap().list_tables().unwrap().count(), 0);
         let write = db.begin_write().unwrap();
-        let _ = write.open_table(METADATA).unwrap();
+        let _ = write.open_table(VERSION).unwrap();
         write.commit().unwrap();
     }
     assert!(matches!(
@@ -705,7 +710,13 @@ fn admission_refuses_an_older_store_with_a_positive_pruning_floor() {
     let pending = path.join("pending");
     fs::create_dir_all(&pending).unwrap();
     fs::write(pending.join("untouched"), b"unchanged").unwrap();
-    for version in [2, 3, 5, 6] {
+    {
+        let db = Database::open(path.join("store.redb")).unwrap();
+        let write = db.begin_write().unwrap();
+        assert!(write.delete_table(VERSION).unwrap());
+        write.commit().unwrap();
+    }
+    for version in [2, 3, 5, 6, 10] {
         let db = Database::open(path.join("store.redb")).unwrap();
         let write = db.begin_write().unwrap();
         let mut metadata = write.open_table(METADATA).unwrap();
@@ -718,10 +729,7 @@ fn admission_refuses_an_older_store_with_a_positive_pruning_floor() {
         let opened = open_input(path, &input);
         assert!(matches!(
             opened,
-            Err(StoreError::UnsupportedVersion {
-                found: Some(found),
-                opens: shukuzo_store::format::STORE
-            }) if found == version
+            Err(StoreError::UnsupportedSourceVersion { found }) if found == version
         ));
         assert!(store_image(path) == before, "the older store changed before refusal");
     }
@@ -737,13 +745,17 @@ fn a_fresh_store_records_its_format_and_table_inventory() {
     let main = main.begin_read().unwrap();
     let state = state.begin_read().unwrap();
     let metadata = main.open_table(METADATA).unwrap();
+    assert!(metadata.get(0).unwrap().is_none());
     assert!(metadata.get(1).unwrap().is_none());
     assert!(metadata.get(14).unwrap().is_none());
-    assert_eq!(metadata.get(0).unwrap().unwrap().value(), 10);
-    let versions = TableDefinition::<u8, u32>::new("state_metadata");
-    let versions = state.open_table(versions).unwrap();
-    assert_eq!(versions.get(0).unwrap().unwrap().value(), 3);
-    assert!(versions.get(1).unwrap().is_none());
+    assert_eq!(
+        main.open_table(VERSION).unwrap().get(()).unwrap().unwrap().value(),
+        shukuzo_store::format::STORE
+    );
+    assert_eq!(
+        state.open_table(VERSION).unwrap().get(()).unwrap().unwrap().value(),
+        shukuzo_store::format::STATE
+    );
     let identity = TableDefinition::<(), [u8; 32]>::new("store_identity");
     assert_eq!(
         main.open_table(identity).unwrap().get(()).unwrap().unwrap().value(),
@@ -766,15 +778,15 @@ fn a_fresh_store_records_its_format_and_table_inventory() {
             "catalogue_revision",
             "chain",
             "changes",
-            "code/1",
-            "declarations/1",
+            "code",
+            "declarations",
             "displaced",
             "drained",
-            "ethereum/3",
+            "ethereum",
             "files",
             "finalized_authority_set",
             "grandpa_signals",
-            "heappages/1",
+            "heappages",
             "import_order",
             "key_lookup",
             "leaves",
@@ -782,10 +794,10 @@ fn a_fresh_store_records_its_format_and_table_inventory() {
             "pruning",
             "replay_files",
             "resume",
-            "runtime-metadata/1",
-            "runtimes/3",
-            "slot-durations/1",
+            "runtimes",
+            "slot-durations",
             "store_identity",
+            "version",
         ]
     );
     assert_eq!(
@@ -798,9 +810,9 @@ fn a_fresh_store_records_its_format_and_table_inventory() {
             "graves",
             "head",
             "live_counts",
-            "state_metadata",
             "store_identity",
-            "values"
+            "values",
+            "version",
         ]
     );
 }
@@ -838,7 +850,7 @@ fn admission_identifies_a_newer_store_before_check_repairs_it() {
         {
             let database = Database::open(&main).unwrap();
             let write = database.begin_write().unwrap();
-            let _ = write.open_table(METADATA).unwrap().insert(0, 99).unwrap();
+            let _ = write.open_table(VERSION).unwrap().insert((), 99).unwrap();
             write.commit().unwrap();
         }
         if dirty {

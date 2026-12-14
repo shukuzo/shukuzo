@@ -148,19 +148,16 @@ fn finney_metadatas() -> Vec<(String, Arc<RuntimeMetadataPrefixed>, [u8; 32])> {
     metadatas
 }
 
-/// The opaque values `field` holds, as `(path, kind)`: `call` or `event` for the outer enums and
-/// `None` for any other opaque value.
-fn opaque_values(
-    field: &arrow::datatypes::Field,
-    path: &str,
-    found: &mut Vec<(String, Option<String>)>,
-) {
+/// The opaque values `field` holds, as `(path, is_outer)`: `true` for the outer enums (which carry
+/// `pallet` and `name` alongside `encoded`) and `false` for any other opaque value.
+fn opaque_values(field: &arrow::datatypes::Field, path: &str, found: &mut Vec<(String, bool)>) {
     let path = format!("{path}.{}", field.name());
     // reason: every other data type is a leaf that holds no opaque value.
     if let DataType::Struct(members) = field.data_type() {
         let named = |name: &str| members.iter().find(|member| member.name() == name);
         if let (Some(encoded), Some(_)) = (named("encoded"), named("metadata_identity")) {
-            found.push((path, encoded.metadata().get("scale_outer").cloned()));
+            assert_eq!(encoded.metadata().get("scale_outer"), None);
+            found.push((path, named("pallet").is_some() && named("name").is_some()));
             return;
         }
         for member in members {
@@ -174,7 +171,7 @@ fn opaque_values(
 fn storage_values<M: StorageEntryInfo + StorageTypeInfo<TypeId = u32>>(
     declared: &M,
     runtime: &Schema,
-    found: &mut Vec<(String, Option<String>)>,
+    found: &mut Vec<(String, bool)>,
 ) {
     for (pallet, entry) in declared.storage_tuples() {
         let info = declared.storage_info(&pallet, &entry).unwrap();
@@ -203,11 +200,8 @@ fn finney_values_hold_no_opaque_type_but_call_and_event() {
         for (_, field) in table.types().columns() {
             opaque_values(field, "extrinsic", &mut found);
         }
-        for (path, kind) in &found {
-            assert!(
-                matches!(kind.as_deref(), Some("call" | "event")),
-                "{name}: {path} is an opaque value other than a call or an event"
-            );
+        for (path, is_outer) in &found {
+            assert!(*is_outer, "{name}: {path} is an opaque value other than a call or an event");
         }
         outer += found.len();
     }
@@ -231,10 +225,9 @@ fn finney_events_are_their_pallet_name_and_bytes() {
         event.iter().map(|field| field.name()).collect::<Vec<_>>(),
         ["pallet", "name", "encoded", "metadata_identity"]
     );
-    assert_eq!(
-        event[2].metadata().get("scale_type"),
-        Some(&declared.outer_enums.event_enum_ty.id.to_string())
-    );
+    assert_eq!(schema.outer()[1], Some(declared.outer_enums.event_enum_ty.id));
+    assert!(!event[2].metadata().contains_key("scale_type"));
+    assert!(!event[2].metadata().contains_key("scale_path"));
     // Names by index, read from the pallets' own event declarations.
     let named = |encoded: &[u8]| {
         let pallet = declared.pallets.iter().find(|pallet| pallet.index == encoded[0]).unwrap();
@@ -512,7 +505,8 @@ fn v14_event_enum_wraps_every_pallets_event() {
     let identity = [3; 32];
     let schema = Schema::try_new(Arc::clone(&metadata), &identity, &[("event", event)]).unwrap();
     let field = &schema.columns()[0].1;
-    assert_eq!(field.metadata().get("scale_type"), Some(&event.to_string()));
+    assert_eq!(schema.outer()[1], Some(event));
+    assert!(!field.metadata().contains_key("scale_type"));
     let DataType::Struct(fields) = field.data_type() else { panic!("outer value") };
     assert_eq!(
         fields.iter().map(|field| field.name()).collect::<Vec<_>>(),
@@ -972,7 +966,6 @@ fn an_outer_compact_over_another_outer_type_is_refused() {
 
 #[test]
 fn outer_values_state_their_kind() {
-    // A reader under other metadata tells a call from an event by the encoded member alone.
     let metadata = declaring(
         scale_info::meta_type::<RemarkCall>(),
         scale_info::meta_type::<RemarkEvent>(),
@@ -987,7 +980,8 @@ fn outer_values_state_their_kind() {
         let DataType::Struct(members) = schema.columns()[0].1.data_type() else {
             panic!("opaque value")
         };
-        assert_eq!(members[2].metadata()["scale_outer"], expected);
+        assert_eq!(schema.outer()[usize::from(expected == "event")], Some(id));
+        assert!(!members[2].metadata().contains_key("scale_outer"), "{expected}");
     }
 }
 

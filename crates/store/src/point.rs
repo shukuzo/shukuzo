@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
+use shukuzo_core::memory::Budget;
 use shukuzo_core::merkle::Entry;
 
 use crate::{StoreError, file};
-use shukuzo_core::memory::Budget;
 
 pub(crate) struct ChangesKeys<'pages> {
     from: u32,
@@ -49,6 +49,7 @@ pub(crate) fn derive<'pages>(
     let _working_guard = crate::import::charge(budget, pages.row_required()?)?;
     // reason: pruning must refuse damaged runs before opening its write transaction.
     let mut runs = pages.runs(&core::ops::Bound::Unbounded);
+    // Bound: each pass takes one authenticated run from the finite region until EOF or error.
     while runs.next()?.is_some() {}
     Ok(Some(ChangesKeys::new(pages, from, budget)))
 }
@@ -82,6 +83,7 @@ pub(crate) fn forget(
         crate::import::charge(removed.budget.as_ref(), removed.keys.row_required()?)?;
     let mut runs = removed.keys.runs(&core::ops::Bound::Unbounded);
     let mut decoding = file::raw::paged::Decoding::default();
+    // Bound: each pass takes one authenticated run from the finite region until EOF or error.
     while let Some(run) = runs.next()? {
         let key = run.key();
         if held(&mut kept, &mut decoding, key)? {

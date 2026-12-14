@@ -6,8 +6,8 @@ use sp_state_machine::{Backend as _, IterArgs};
 use sp_storage::ChildInfo;
 
 use crate::state::diff::TransitionKeys;
-use crate::state::versions::tests::{child, headers, opened};
-use crate::store::backend::tests::{Signed, finalize};
+use crate::state::versions::tests::{child, headers};
+use crate::store::backend::tests::{self, Signed};
 use crate::{BlockTrie, Store};
 
 type Difference = Vec<(Vec<u8>, Option<Vec<u8>>)>;
@@ -52,6 +52,7 @@ fn difference(
     };
     let mut after = None;
     let mut actual = Vec::new();
+    // Bound: each pass advances `after` strictly past the returned key until the finite key set is exhausted.
     while let ControlFlow::Continue(Some(key)) =
         keys.next(child, prefix, after.as_deref(), &|| false).unwrap()
     {
@@ -74,6 +75,7 @@ fn difference(
 fn rest(keys: &TransitionKeys<'_>, prefix: &[u8], first: Vec<u8>) -> Vec<Vec<u8>> {
     let mut after = Some(first.clone());
     let mut actual = vec![first];
+    // Bound: each pass advances `after` strictly past the returned key until the finite key set is exhausted.
     while let ControlFlow::Continue(Some(key)) =
         keys.next(None, prefix, after.as_deref(), &|| false).unwrap()
     {
@@ -96,8 +98,8 @@ fn assert_differences(store: &Store, headers: &[Header], fork: &[Header]) {
         .into_iter()
         .chain(headers.array_windows::<2>().map(|[from, to]| (from, to, from.number)))
     {
-        let state = opened(store, to);
-        let previous = opened(store, from);
+        let state = crate::state::versions::tests::opened(store, to);
+        let previous = crate::state::versions::tests::opened(store, from);
         let info = ChildInfo::new_default(b"changes");
         for child in [None, Some(&info)] {
             for prefix in [b"".as_slice(), &[0x42; 32], b"missing"] {
@@ -127,7 +129,7 @@ fn differences_equal_state_comparisons_across_storage_and_forks() {
     assert_differences(&store, &headers, &fork);
     for (first, last) in [(1, 34), (35, 66)] {
         let route: Vec<_> = headers[first..=last].iter().collect();
-        finalize(&store, &route, chain.justify(&headers[last]), Vec::new()).unwrap();
+        tests::finalize(&store, &route, chain.justify(&headers[last]), Vec::new()).unwrap();
         store.close_all().unwrap();
         assert_differences(&store, &headers, &fork);
     }
@@ -141,9 +143,9 @@ fn transition_keys_restart_seeks_and_resume_after_cancellation() {
     let store = chain.open(directory.path(), None);
     let headers = headers(&store, &chain.headers[0], 35);
     let route: Vec<_> = headers[1..].iter().collect();
-    finalize(&store, &route, chain.justify(&headers[6]), Vec::new()).unwrap();
-    let state = opened(&store, &headers[6]);
-    let previous = opened(&store, &headers[5]);
+    tests::finalize(&store, &route, chain.justify(&headers[6]), Vec::new()).unwrap();
+    let state = crate::state::versions::tests::opened(&store, &headers[6]);
+    let previous = crate::state::versions::tests::opened(&store, &headers[5]);
     for persisted in [false, true] {
         if persisted {
             let generations = store.overlay().read().generations.len();
@@ -219,10 +221,10 @@ fn paused_unfinalized_difference_keeps_payloads_without_writer_capacity() {
             let headers = headers(&store, &chain.headers[0], 35);
             let route: Vec<_> = headers[1..].iter().collect();
             if finalized {
-                finalize(&store, &route, chain.justify(&headers[6]), Vec::new()).unwrap();
+                tests::finalize(&store, &route, chain.justify(&headers[6]), Vec::new()).unwrap();
             }
-            let state = opened(&store, &headers[6]);
-            let previous = opened(&store, &headers[5]);
+            let state = crate::state::versions::tests::opened(&store, &headers[6]);
+            let previous = crate::state::versions::tests::opened(&store, &headers[5]);
             let prefix = [0x42; 32];
             let expected = plain(&state, &previous, None, &prefix);
             assert_eq!(expected.len(), 3);
@@ -234,7 +236,7 @@ fn paused_unfinalized_difference_keeps_payloads_without_writer_capacity() {
             let after = next_key(&keys, None, &prefix, None).unwrap();
             assert_eq!(after, expected[0].0);
             if !finalized {
-                finalize(&store, &route, chain.justify(&headers[6]), Vec::new()).unwrap();
+                tests::finalize(&store, &route, chain.justify(&headers[6]), Vec::new()).unwrap();
             }
             let overlay = store.overlay().read();
             let payloads: Vec<_> = overlay

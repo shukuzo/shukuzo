@@ -1,8 +1,12 @@
+use core::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::BTreeMap;
+
 use hash_db::HashDB as _;
+use shukuzo_core::merkle::StorageBytes;
 use shukuzo_core::merkle::testing::RawRow;
-use shukuzo_core::merkle::{EMPTY_TRIE_ROOT, StorageBytes};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_trie::{LayoutV1, MemoryDB, TrieConfiguration as _};
+use trie_db::TrieMut as _;
 
 use crate::nodes::delta::Delta;
 use crate::nodes::update::TrieUpdate;
@@ -16,7 +20,7 @@ fn empty_key_update_matches_sdk() {
         let new = vec![2; 64];
         let root = sp_trie::delta_trie_root::<LayoutV1<BlakeTwo256>, _, _, _, _, _>(
             &mut sdk,
-            EMPTY_TRIE_ROOT,
+            shukuzo_core::merkle::EMPTY_TRIE_ROOT,
             [(key, Some(old.as_slice()))],
             None,
             None,
@@ -118,95 +122,90 @@ fn delta_preserves_read_error() {
     );
 }
 
+fn check<
+    L: sp_trie::TrieConfiguration<Hash = BlakeTwo256, Codec = sp_trie::NodeCodec<BlakeTwo256>>,
+>(
+    version: sp_storage::StateVersion,
+) {
+    let mut rows = (0..8192_u32)
+        .map(|number| {
+            (
+                sp_crypto_hashing::blake2_256(&number.to_le_bytes()).to_vec(),
+                vec![(number % 251) as u8; 64],
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut source = crate::nodes::Table::with_hasher(crate::SeedableRandomState::fixed());
+    let mut root = sp_core::H256::zero();
+    {
+        let mut trie = sp_trie::TrieDBMutBuilder::<L>::new(&mut source, &mut root).build();
+        for (key, value) in &rows {
+            let _ = trie.insert(key, value).unwrap();
+        }
+    }
+    let delta = rows
+        .keys()
+        .step_by(16)
+        .enumerate()
+        .map(|(number, key)| {
+            (
+                key.clone(),
+                if number % 2 == 0 { Some(vec![(number % 251) as u8; 128]) } else { None },
+            )
+        })
+        .collect::<Vec<_>>();
+    let borrowed =
+        delta.iter().map(|(key, value)| (key.as_slice(), value.as_deref())).collect::<Vec<_>>();
+    let reads = AtomicUsize::new(0);
+    let mut nodes = Delta::over(
+        |hash: &sp_core::H256, prefix| {
+            let Some((node, count)) = source.raw(hash, prefix) else {
+                return Ok(None);
+            };
+            if count <= 0 {
+                return Ok(None);
+            }
+            let _ = reads.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(node.clone()))
+        },
+        crate::SeedableRandomState::fixed(),
+    );
+    let read = nodes.get(&root, hash_db::EMPTY_PREFIX).unwrap();
+    assert_eq!(&read, source.raw(&root, hash_db::EMPTY_PREFIX).unwrap().0);
+    drop(read);
+    reads.store(0, Ordering::Relaxed);
+    let mut reference = source.clone();
+    let expected = sp_trie::delta_trie_root::<L, _, _, _, _, _>(
+        &mut reference,
+        root,
+        borrowed.iter().copied(),
+        None,
+        None,
+    )
+    .unwrap();
+    let actual = nodes.apply_captured::<L>(&[], &root, &borrowed).unwrap().0;
+    assert_eq!(actual, expected);
+    let mut merged = source.clone();
+    merged.consolidate(nodes.nodes.clone());
+    assert_eq!(merged.keys(), reference.keys());
+    for (hash, (node, count)) in reference.drain() {
+        assert_eq!(merged.raw(&hash, hash_db::EMPTY_PREFIX), Some((&node, count)));
+    }
+    assert!(reads.load(Ordering::Relaxed) > 200);
+    for (key, value) in delta {
+        match value {
+            Some(value) => {
+                let _ = rows.insert(key, value);
+            }
+            None => {
+                let _ = rows.remove(&key);
+            }
+        }
+    }
+    assert_eq!(actual, BlakeTwo256::trie_root(rows.into_iter().collect(), version));
+}
 #[test]
 fn lazy_delta_matches_the_sdk_root_with_many_node_reads() {
-    fn check<
-        L: sp_trie::TrieConfiguration<Hash = BlakeTwo256, Codec = sp_trie::NodeCodec<BlakeTwo256>>,
-    >(
-        version: sp_storage::StateVersion,
-    ) {
-        use core::sync::atomic::{AtomicUsize, Ordering};
-        use std::collections::BTreeMap;
-
-        use trie_db::TrieMut as _;
-
-        let mut rows = (0..8192_u32)
-            .map(|number| {
-                (
-                    sp_crypto_hashing::blake2_256(&number.to_le_bytes()).to_vec(),
-                    vec![(number % 251) as u8; 64],
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        let mut source = crate::nodes::Table::with_hasher(crate::SeedableRandomState::fixed());
-        let mut root = sp_core::H256::zero();
-        {
-            let mut trie = sp_trie::TrieDBMutBuilder::<L>::new(&mut source, &mut root).build();
-            for (key, value) in &rows {
-                let _ = trie.insert(key, value).unwrap();
-            }
-        }
-        let delta = rows
-            .keys()
-            .step_by(16)
-            .enumerate()
-            .map(|(number, key)| {
-                (
-                    key.clone(),
-                    if number % 2 == 0 { Some(vec![(number % 251) as u8; 128]) } else { None },
-                )
-            })
-            .collect::<Vec<_>>();
-        let borrowed =
-            delta.iter().map(|(key, value)| (key.as_slice(), value.as_deref())).collect::<Vec<_>>();
-        let reads = AtomicUsize::new(0);
-        let mut nodes = Delta::over(
-            |hash: &sp_core::H256, prefix| {
-                let Some((node, count)) = source.raw(hash, prefix) else {
-                    return Ok(None);
-                };
-                if count <= 0 {
-                    return Ok(None);
-                }
-                let _ = reads.fetch_add(1, Ordering::Relaxed);
-                Ok(Some(node.clone()))
-            },
-            crate::SeedableRandomState::fixed(),
-        );
-        let read = nodes.get(&root, hash_db::EMPTY_PREFIX).unwrap();
-        assert_eq!(&read, source.raw(&root, hash_db::EMPTY_PREFIX).unwrap().0);
-        drop(read);
-        reads.store(0, Ordering::Relaxed);
-        let mut reference = source.clone();
-        let expected = sp_trie::delta_trie_root::<L, _, _, _, _, _>(
-            &mut reference,
-            root,
-            borrowed.iter().copied(),
-            None,
-            None,
-        )
-        .unwrap();
-        let actual = nodes.apply_captured::<L>(&[], &root, &borrowed).unwrap().0;
-        assert_eq!(actual, expected);
-        let mut merged = source.clone();
-        merged.consolidate(nodes.nodes.clone());
-        assert_eq!(merged.keys(), reference.keys());
-        for (hash, (node, count)) in reference.drain() {
-            assert_eq!(merged.raw(&hash, hash_db::EMPTY_PREFIX), Some((&node, count)));
-        }
-        assert!(reads.load(Ordering::Relaxed) > 200);
-        for (key, value) in delta {
-            match value {
-                Some(value) => {
-                    let _ = rows.insert(key, value);
-                }
-                None => {
-                    let _ = rows.remove(&key);
-                }
-            }
-        }
-        assert_eq!(actual, BlakeTwo256::trie_root(rows.into_iter().collect(), version));
-    }
     check::<sp_trie::LayoutV0<BlakeTwo256>>(sp_storage::StateVersion::V0);
     check::<LayoutV1<BlakeTwo256>>(sp_storage::StateVersion::V1);
 }
@@ -219,7 +218,7 @@ fn delta_holds_a_new_root_equal_to_a_removed_node() {
     let (first, second) = (vec![1; 40], vec![2; 40]);
     let root = sp_trie::delta_trie_root::<LayoutV1<BlakeTwo256>, _, _, _, _, _>(
         &mut parent,
-        EMPTY_TRIE_ROOT,
+        shukuzo_core::merkle::EMPTY_TRIE_ROOT,
         [
             (vec![0x11, 0xA5, 0x55], Some(first.clone())),
             (vec![0x11, 0xB5, 0x55], Some(second.clone())),

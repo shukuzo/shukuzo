@@ -1,8 +1,4 @@
 //! The initialized state used by pending calls and account reads.
-use crate::pool::Ready;
-use crate::rpc::RpcError;
-use crate::rpc::eth::EthError;
-use crate::rpc::eth::runtime::{Execution, error};
 use frame_decode::constants::ConstantTypeInfo as _;
 use frame_metadata::RuntimeMetadata;
 use parity_scale_codec::{DecodeAll as _, Encode as _};
@@ -10,26 +6,30 @@ use sc_transaction_pool_api::InPoolTransaction as _;
 use shukuzo_core::block::Header;
 use sp_consensus_babe::digests::{CompatibleDigestItem as _, PreDigest, SecondaryPlainPreDigest};
 use sp_consensus_babe::{BabeConfiguration, BabeConfigurationV1, Slot, SlotDuration};
-use sp_core::H256;
-use sp_core::hashing::twox_128;
 use sp_inherents::InherentData;
 use sp_runtime::generic::DigestItem;
 use sp_runtime::traits::Header as _;
 use sp_runtime::{ApplyExtrinsicResult, Digest, ExtrinsicInclusionMode, OpaqueExtrinsic};
 use sp_state_machine::Backend as _;
 
+use crate::pool::Ready;
+use crate::rpc::RpcError;
+use crate::rpc::eth::EthError;
+use crate::rpc::eth::runtime::Execution;
+
+const CORE_WITH_INCLUSION_MODE: u32 = 5;
 pub(crate) fn apply(
     state: &mut Execution<'_>,
     timing: &Timing,
     ready: &Ready,
 ) -> Result<(), RpcError> {
-    const CORE_WITH_INCLUSION_MODE: u32 = 5;
     let (digest, data) = timing.inherents()?;
     let (parent_number, parent) = state.selection().at();
     let Some(number) = parent_number.checked_add(1) else {
-        return Err(error("pending block number overflows"));
+        return Err(crate::rpc::eth::runtime::error("pending block number overflows"));
     };
-    let header = Header::new(number, H256::zero(), H256::zero(), parent, digest).encode();
+    let header =
+        Header::new(number, sp_core::H256::zero(), sp_core::H256::zero(), parent, digest).encode();
     let inclusion = if state
         .if_present::<()>("EthereumRuntimeRPCApi_initialize_pending_block", &header)?
         .is_some()
@@ -80,19 +80,21 @@ impl Timing {
 
     fn inherents(&self) -> Result<(Digest, InherentData), RpcError> {
         let mut data = InherentData::new();
-        data.put_data(sp_timestamp::INHERENT_IDENTIFIER, &self.timestamp).map_err(error)?;
+        data.put_data(sp_timestamp::INHERENT_IDENTIFIER, &self.timestamp)
+            .map_err(crate::rpc::eth::runtime::error)?;
         // Shukuzo follows Finney without authoring or holding a shield key.
-        data.put_data(*b"shieldpk", &Option::<()>::None).map_err(error)?;
+        data.put_data(*b"shieldpk", &Option::<()>::None)
+            .map_err(crate::rpc::eth::runtime::error)?;
         let item = if self.babe {
             data.put_data(sp_consensus_babe::inherents::INHERENT_IDENTIFIER, &self.slot)
-                .map_err(error)?;
+                .map_err(crate::rpc::eth::runtime::error)?;
             DigestItem::babe_pre_digest(PreDigest::SecondaryPlain(SecondaryPlainPreDigest {
                 slot: self.slot,
                 authority_index: 0,
             }))
         } else {
             data.put_data(sp_consensus_aura::inherents::INHERENT_IDENTIFIER, &self.slot)
-                .map_err(error)?;
+                .map_err(crate::rpc::eth::runtime::error)?;
             <DigestItem as sp_consensus_aura::digests::CompatibleDigestItem<
                 sp_consensus_aura::sr25519::AuthoritySignature,
             >>::aura_pre_digest(self.slot)
@@ -118,12 +120,17 @@ pub(crate) fn timing(
             None => return Err(RpcError::from(EthError::PendingState)),
         }
     } else if state.api(b"AuraApi").is_some() {
-        state.selection().code().aura_slot_duration().map_err(error)?.as_millis()
+        state
+            .selection()
+            .code()
+            .aura_slot_duration()
+            .map_err(crate::rpc::eth::runtime::error)?
+            .as_millis()
     } else {
         return Err(RpcError::from(EthError::PendingState));
     };
     if duration == 0 {
-        return Err(error("consensus slot duration is zero"));
+        return Err(crate::rpc::eth::runtime::error("consensus slot duration is zero"));
     }
     let predicted = now.saturating_add(duration);
     let slot_start = predicted - predicted % duration;
@@ -134,7 +141,7 @@ pub(crate) fn timing(
 }
 
 fn earliest_timestamp(state: &Execution<'_>) -> Result<u64, RpcError> {
-    let metadata = state.selection().code().metadata().map_err(error)?;
+    let metadata = state.selection().code().metadata().map_err(crate::rpc::eth::runtime::error)?;
     let metadata = &metadata.original().1;
     let constant = match metadata {
         RuntimeMetadata::V14(version) => version.constant_info("Timestamp", "MinimumPeriod"),
@@ -153,15 +160,23 @@ fn earliest_timestamp(state: &Execution<'_>) -> Result<u64, RpcError> {
         | RuntimeMetadata::V10(_)
         | RuntimeMetadata::V11(_)
         | RuntimeMetadata::V12(_)
-        | RuntimeMetadata::V13(_) => return Err(error("runtime metadata before V14")),
+        | RuntimeMetadata::V13(_) => {
+            return Err(crate::rpc::eth::runtime::error("runtime metadata before V14"));
+        }
     }
-    .map_err(error)?;
+    .map_err(crate::rpc::eth::runtime::error)?;
     let mut constant_bytes = constant.bytes;
-    let minimum = u64::decode_all(&mut constant_bytes).map_err(error)?;
-    let key = [twox_128(b"Timestamp"), twox_128(b"Now")];
-    let stored = state.captured().state.storage(key.as_flattened()).map_err(error)?;
+    let minimum = u64::decode_all(&mut constant_bytes).map_err(crate::rpc::eth::runtime::error)?;
+    let key = [sp_core::hashing::twox_128(b"Timestamp"), sp_core::hashing::twox_128(b"Now")];
+    let stored = state
+        .captured()
+        .state
+        .storage(key.as_flattened())
+        .map_err(crate::rpc::eth::runtime::error)?;
     let parent = match stored {
-        Some(bytes) => u64::decode_all(&mut bytes.as_slice()).map_err(error)?,
+        Some(bytes) => {
+            u64::decode_all(&mut bytes.as_slice()).map_err(crate::rpc::eth::runtime::error)?
+        }
         // Timestamp.Now uses ValueQuery, with zero before the first timestamp inherent.
         None => 0,
     };

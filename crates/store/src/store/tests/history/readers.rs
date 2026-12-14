@@ -471,7 +471,6 @@ fn every_reader_at_the_warp_target_answers_its_state_or_refuses() {
                     Some(at),
                     None,
                     None,
-                    None,
                     &case.key,
                 )
                 .unwrap();

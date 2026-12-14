@@ -14,7 +14,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 
-use crate::rpc::server::tests::http;
+use crate::rpc::server::tests;
 
 const PATHS: [&str; 6] =
     ["/metrics", "/metrics?ignored=yes", "/metrics/", "/", "/METRICS", "/metrics%2f"];
@@ -33,7 +33,7 @@ async fn answer(
     protocol: Protocol,
 ) -> http::Response<Result<Bytes, hyper::Error>> {
     if matches!(protocol, Protocol::Http1) {
-        return http(*address, method, path, "localhost", Bytes::from_static(b"ignored"))
+        return tests::http(*address, method, path, "localhost", Bytes::from_static(b"ignored"))
             .await
             .map(Ok);
     }

@@ -350,6 +350,48 @@ fn selected_extrinsic_fields_match_complete_output() {
 }
 
 #[test]
+fn a_body_ends_at_its_last_active_selected_root() {
+    let table = table(metadata(scale_info::meta_type::<u64>()));
+    let read = |rows: &[Option<&[u8]>], paths: &[Vec<usize>]| {
+        table.rows_selection(rows, &table.selection(paths).unwrap(), &mut Charge::default())
+    };
+    let signed = Preamble::Signed(7_u64, (), ()).encode().encode();
+    let bare = Preamble::<(), (), ()>::Bare(4).encode().encode();
+    let general = Preamble::<(), (), _>::General(7, 11_u32).encode().encode();
+    let empty = Preamble::<(), (), ()>::General(3, ()).encode().encode();
+    let rows = [Some(signed.as_slice()), Some(&bare), Some(&general), Some(&empty), None];
+    let selected = read(&rows, &[vec![1], vec![4, 1, 2, 0]]).unwrap();
+    let address = field(&selected, "address").as_primitive::<arrow::datatypes::UInt64Type>();
+    assert_eq!(address.iter().collect::<Vec<_>>(), [Some(7), None, None, None, None]);
+    let extensions = field(&selected, "extensions");
+    let mode = field(field(field(extensions, "variants"), "7"), "Mode");
+    assert_eq!(
+        mode.as_primitive::<arrow::datatypes::UInt32Type>().iter().collect::<Vec<_>>(),
+        [None, None, Some(11), None, None]
+    );
+    assert!(selected.is_null(4));
+    let short = Preamble::Signed(7_u32, (), ()).encode().encode();
+    for (bytes, path) in [
+        (&short, vec![1]),
+        (&signed, vec![2]),
+        (&signed, vec![3]),
+        (&general, vec![4, 1, 2, 1]),
+        (&general, vec![3]),
+    ] {
+        assert!(matches!(read(&[Some(bytes)], &[path]), Err(ExtrinsicError::InvalidComponent(_))));
+        assert!(matches!(
+            table.rows(&[Some(bytes)], &mut Charge::default()),
+            Err(ExtrinsicError::InvalidComponent(_))
+        ));
+    }
+    let unknown = Preamble::<(), (), ()>::General(9, ()).encode().encode();
+    assert!(matches!(
+        read(&[Some(&unknown)], &[vec![1]]),
+        Err(ExtrinsicError::UnknownVersion { version: 9 })
+    ));
+}
+
+#[test]
 fn v14_extrinsics_with_a_call_require_address_and_signature_types() {
     let metadata =
         declaring(scale_info::meta_type::<UncheckedExtrinsic<[u8; 32], Call, [u8; 64], ()>>());

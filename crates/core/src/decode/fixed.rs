@@ -1,4 +1,3 @@
-use crate::decode::Depth;
 use crate::decode::program::{Leaf, Node, Op};
 
 /// A complete list item's SCALE stride and the positions of its fixed-width Arrow columns.
@@ -85,8 +84,8 @@ fn columns_of(
     let mut flat = true;
     let (size, validate) = match item(ops, at) {
         Op::Leaf { leaf, node: _, ty: _ } => leaf_width(*leaf)?,
-        Op::Unit { node: _, ty: _ } | Op::Constant { node: _, ty: _ } => {
-            validity_of(nodes, node, validity, Depth::ROOT);
+        Op::Unit { node: _, ty: _ } => {
+            validity.push(node);
             (0, true)
         }
         Op::Struct { members, node: _, ty: _ } => {
@@ -103,10 +102,11 @@ fn columns_of(
             }
         }
         Op::Skip(_)
-        | Op::Null(_)
+        | Op::Null { .. }
         | Op::Bits { node: _, ty: _, format: _ }
         | Op::Option { some: _, scratch: _ }
         | Op::Variant(_)
+        | Op::Encoded(_)
         | Op::Outer(_) => return None,
     };
     columns.push(Column { path: path.clone().into_boxed_slice(), op: at, offset: 0, size });
@@ -160,14 +160,6 @@ fn members_of(
         flat &= child_flat;
     }
     Some((size, validate, flat))
-}
-
-fn validity_of(nodes: &[Node], node: u32, validity: &mut Vec<u32>, depth: Depth) {
-    let below = depth.descend().expect("a schema's column nests within the walk budget");
-    validity.push(node);
-    for &child in item(nodes, node).children() {
-        validity_of(nodes, child, validity, below);
-    }
 }
 
 fn item<T>(items: &[T], index: u32) -> &T {

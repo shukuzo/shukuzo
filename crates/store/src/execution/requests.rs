@@ -88,7 +88,7 @@ pub(crate) fn check_existing(
     path: &Path,
     roots: Roots,
 ) -> Result<bool, StoreError> {
-    let Some(metadata) = super::regular_metadata(path)? else { return Ok(false) };
+    let Some(metadata) = crate::execution::regular_metadata(path)? else { return Ok(false) };
     if metadata.len() == 0 {
         return Err(StoreError::DatabaseEmpty);
     }
@@ -113,7 +113,11 @@ pub(crate) fn check_existing(
 /// Counts reserved sends across reconnects and restarts, outside every removable scratch directory.
 pub struct Requests {
     db: redb::Database,
-    _store: Arc<Store>,
+    #[expect(
+        dead_code,
+        reason = "keeps the store and its directory lock alive while the ledger is open"
+    )]
+    store: Arc<Store>,
     writes: crate::metrics::Writes,
 }
 
@@ -126,8 +130,8 @@ impl fmt::Debug for Requests {
 impl Requests {
     /// Opens the request counts in the store's `executions` directory with `cache` bytes of cache.
     pub fn open(store: Arc<Store>, cache: usize) -> Result<Self, StoreError> {
-        let directory = store.core().directory.join(super::DIRECTORY);
-        if !super::real_directory(&directory)? {
+        let directory = store.core().directory.join(crate::execution::DIRECTORY);
+        if !crate::execution::real_directory(&directory)? {
             fs::create_dir_all(&directory).map_err(crate::error::access(&directory))?;
         }
         let path = directory.join(FILE);
@@ -159,7 +163,7 @@ impl Requests {
             crate::sync::directory(writes.effects, &directory);
             db
         };
-        Ok(Self { db, _store: store, writes })
+        Ok(Self { db, store, writes })
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -207,40 +211,6 @@ impl Requests {
     /// Reserves a warp proof request from `begin` before transmission.
     pub fn reserve_warp(&self, peer: &[u8], number: u32, begin: &H256) -> Result<bool, StoreError> {
         self.reserve_key(&RequestKey { protocol: WARP, peer, request: begin.as_bytes() }, number)
-    }
-
-    fn reserve_key(&self, key: &RequestKey<'_>, number: u32) -> Result<bool, StoreError> {
-        self.reserve_with_capacity(key, number, MAX_LIVE_REQUEST_IDENTITIES)
-    }
-
-    fn reserve_with_capacity(
-        &self,
-        key: &RequestKey<'_>,
-        number: u32,
-        capacity: u64,
-    ) -> Result<bool, StoreError> {
-        let write = self.db.begin_write()?;
-        {
-            let mut rows = write.open_table(REQUESTS)?;
-            let count = match rows.get(key)? {
-                Some(row) => row.value().1,
-                None => {
-                    if rows.len()? >= capacity {
-                        return Ok(false);
-                    }
-                    0
-                }
-            };
-            if count > crate::execution::MAX_SAME_REQUESTS {
-                return Err(StoreError::RecordMismatch);
-            }
-            if count == crate::execution::MAX_SAME_REQUESTS {
-                return Ok(false);
-            }
-            let _ = rows.insert(key, (number, count + 1))?;
-        }
-        crate::sync::commit(write, &self.writes)?;
-        Ok(true)
     }
 
     /// Forgets a block request for every peer after flushed progress makes it unreachable on restart.
@@ -298,6 +268,40 @@ impl Requests {
     /// Forgets every cursor after the received state's durable seed or import can recover it.
     pub fn retire_state(&self, block: &H256) -> Result<(), StoreError> {
         self.retire(block.as_bytes(), None)
+    }
+
+    fn reserve_key(&self, key: &RequestKey<'_>, number: u32) -> Result<bool, StoreError> {
+        self.reserve_with_capacity(key, number, MAX_LIVE_REQUEST_IDENTITIES)
+    }
+
+    fn reserve_with_capacity(
+        &self,
+        key: &RequestKey<'_>,
+        number: u32,
+        capacity: u64,
+    ) -> Result<bool, StoreError> {
+        let write = self.db.begin_write()?;
+        {
+            let mut rows = write.open_table(REQUESTS)?;
+            let count = match rows.get(key)? {
+                Some(row) => row.value().1,
+                None => {
+                    if rows.len()? >= capacity {
+                        return Ok(false);
+                    }
+                    0
+                }
+            };
+            if count > crate::execution::MAX_SAME_REQUESTS {
+                return Err(StoreError::RecordMismatch);
+            }
+            if count == crate::execution::MAX_SAME_REQUESTS {
+                return Ok(false);
+            }
+            let _ = rows.insert(key, (number, count + 1))?;
+        }
+        crate::sync::commit(write, &self.writes)?;
+        Ok(true)
     }
 
     fn retire(&self, protocol: &[u8], request: Option<&[u8]>) -> Result<(), StoreError> {

@@ -1,9 +1,7 @@
 use core::iter;
 
-use hash_db::EMPTY_PREFIX;
 use shukuzo_core::merkle::StorageBytes;
 use shukuzo_core::merkle::testing::RawRow;
-use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_trie::MemoryDB;
 
@@ -36,7 +34,7 @@ fn streaming_nodes_match_mixed_sdk_nodes_and_positioned_roots() {
         assert_eq!(BlakeTwo256::hash(&root_node), root);
         drop(root_node);
         for hash in reference.keys().keys() {
-            let (expected, count) = reference.raw(hash, EMPTY_PREFIX).unwrap();
+            let (expected, count) = reference.raw(hash, hash_db::EMPTY_PREFIX).unwrap();
             if count <= 0 {
                 continue;
             }
@@ -51,7 +49,7 @@ fn streaming_nodes_match_mixed_sdk_nodes_and_positioned_roots() {
                 let mut reference = MemoryDB::<BlakeTwo256>::default();
                 let root =
                     shukuzo_core::merkle::testing::rebuild(&mut reference, &selected).unwrap();
-                let encoded = &reference.raw(&root, EMPTY_PREFIX).unwrap().0;
+                let encoded = &reference.raw(&root, hash_db::EMPTY_PREFIX).unwrap().0;
                 let expected = shukuzo_core::merkle::reposition(encoded, 3).unwrap();
                 let input = selected.into_iter().map(stored);
                 let actual = read::rebuild(&BlakeTwo256::hash(&expected), 3, input, None)
@@ -66,7 +64,7 @@ fn streaming_nodes_match_mixed_sdk_nodes_and_positioned_roots() {
         }
     }
     let row = StoredRow { key: b"pa".to_vec(), value: StorageBytes::inline(vec![7; 3]) };
-    let error = read::rebuild(&H256::zero(), 5, iter::once(Ok(row)), None).err().unwrap();
+    let error = read::rebuild(&sp_core::H256::zero(), 5, iter::once(Ok(row)), None).err().unwrap();
     assert!(matches!(
         error,
         StoreError::InvalidMerkle(shukuzo_core::merkle::MerkleError::DepthTooLarge)
@@ -80,7 +78,7 @@ fn streaming_rebuild_returns_the_first_row_error() {
         Err(StoreError::MalformedPage),
     ];
     assert!(matches!(
-        read::rebuild(&H256::zero(), 0, input.into_iter(), None),
+        read::rebuild(&sp_core::H256::zero(), 0, input.into_iter(), None),
         Err(StoreError::MalformedPage)
     ));
 }
@@ -96,7 +94,7 @@ fn streaming_single_long_key_rebuilds_its_leaf() {
     )
     .unwrap();
     let rows = iter::once(Ok(StoredRow { key, value: StorageBytes::hashed(value) }));
-    let (actual, found) = read::rebuild(&H256::zero(), 0, rows, None)
+    let (actual, found) = read::rebuild(&sp_core::H256::zero(), 0, rows, None)
         .expect("a single long native key does not allocate a full depth stack");
     assert_eq!(actual, expected);
     assert!(found.is_none());
@@ -113,7 +111,7 @@ fn streaming_branch_value_chain_rebuilds() {
     let mut reference = MemoryDB::<BlakeTwo256>::default();
     let expected = shukuzo_core::merkle::testing::rebuild(&mut reference, &rows).unwrap();
     let input = rows.into_iter().map(|RawRow { key, value }| Ok(StoredRow { key, value }));
-    let (actual, found) = read::rebuild(&H256::zero(), 0, input, None).unwrap();
+    let (actual, found) = read::rebuild(&sp_core::H256::zero(), 0, input, None).unwrap();
     assert_eq!(actual, expected);
     assert!(found.is_none());
 }
@@ -128,7 +126,7 @@ fn rebuilt_value_reaches_each_consumer() {
         for requested in [false, true] {
             let cache =
                 crate::nodes::SharedCache::new(1 << 20, crate::SeedableRandomState::fixed());
-            let output = if requested { expected } else { H256::zero() };
+            let output = if requested { expected } else { sp_core::H256::zero() };
             let row = StoredRow { key: b"k".to_vec(), value: StorageBytes::hashed(value.clone()) };
             let ((actual, found), copies) = crate::tests::allocations_of(value.len(), || {
                 read::rebuild(&output, 0, iter::once(Ok(row)), cached.then_some(&cache)).unwrap()

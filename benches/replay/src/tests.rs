@@ -177,7 +177,25 @@ fn fixture() -> Fixture {
         shukuzo_store::testing::commit(store, header, main, children, body, &finalized).unwrap();
     }
     store.close_all().unwrap();
-    let names = names(&store.capture().unwrap(), &(0..=u32::MAX));
+    let catalogue = store.capture().unwrap();
+    let names = catalogue
+        .records()
+        .filter_map(|entry| {
+            let kind = entry.kind;
+            if matches!(
+                kind,
+                Kind::Storage(
+                    file::Storage::Changes(Entry::Index(_))
+                        | file::Storage::Snapshot(Entry::Index(_))
+                )
+            ) {
+                return None;
+            }
+            let (from, range, name) = (entry.from, &entry.record.range, entry.record.file.name());
+            Some(format!("{kind:?} from {from}: {range:?} {name}"))
+        })
+        .collect();
+    drop(catalogue);
     let closed = store.closed();
     drop(store);
     assert!(closed.wait(Duration::from_secs(60)));
@@ -331,6 +349,146 @@ fn a_replay_stopped_after_a_range_ends_compares_the_range_when_it_resumes() {
     assert!(closed.iter().all(|closed| closed.wait(Duration::from_secs(60))));
     let replay = run(&fixture.arguments(), clock, &mut io::sink()).unwrap();
     fixture.replayed(&replay);
+}
+
+fn close_replay(replay: Replay) {
+    let closed = [replay.source.closed(), replay.target.closed()];
+    drop(replay);
+    assert!(closed.iter().all(|closed| closed.wait(Duration::from_secs(60))));
+}
+
+fn has_file(catalogue: &Snapshot, kind: &Kind, range: &Range) -> bool {
+    catalogue.records().any(|entry| entry.kind == kind && entry.record.range == *range)
+}
+
+fn record_empty_derived(store: &Arc<Store>, entries: &[(Kind, Range)], budget: &Arc<Budget>) {
+    for (kind, range) in entries {
+        assert!(!has_file(&store.capture().unwrap(), kind, range));
+        let _ =
+            shukuzo_store::close::testing::record_rows(store, kind, range, &[], budget).unwrap();
+        assert!(has_file(&store.capture().unwrap(), kind, range));
+    }
+}
+
+fn assert_kept_mismatch(
+    fixture: &Fixture,
+    replay: Replay,
+    blocks: &RangeInclusive<u32>,
+    file: &File,
+    budget: &Arc<Budget>,
+) {
+    let from = *blocks.start();
+    let kind = Kind::Storage(file::Storage::Changes(Entry::Main(Entry::of(&key(0)).into_owned())));
+    let mut input = fs::File::open(fixture.source().join(file.name())).unwrap();
+    let mut rows =
+        file::read_selected_test(&mut input, replay.source.chain(), budget, (&kind, from))
+            .unwrap()
+            .rows;
+    rows.sort_by(|one, other| (one.key(), one.block).cmp(&(other.key(), other.block)));
+    let _ = rows.pop().unwrap();
+    let range = Range::Changes(blocks.clone());
+    let _ =
+        shukuzo_store::close::testing::record_rows(&replay.target, &kind, &range, &rows, budget)
+            .unwrap();
+    let changed = replay
+        .target
+        .capture()
+        .unwrap()
+        .records()
+        .find(|entry| entry.kind == &kind && entry.from == from && entry.record.range == range)
+        .unwrap()
+        .record
+        .file;
+    assert_ne!(*file, changed);
+    close_replay(replay);
+    let mut output = Vec::new();
+    let failure = run(&fixture.arguments(), clock, &mut output).err().unwrap();
+    assert_matches!(failure, RunError::Differing { ranges: 1 });
+    let output = String::from_utf8(output).unwrap();
+    assert!(
+        output.contains(&format!("the source's {kind:?} from {from}: {range:?} {};", file.name())),
+        "{output}"
+    );
+    assert!(
+        output
+            .contains(&format!("the target's {kind:?} from {from}: {range:?} {};", changed.name())),
+        "{output}"
+    );
+    let mut diagnostics = Vec::new();
+    assert_eq!(report(&failure, &mut diagnostics), ExitCode::FAILURE);
+    assert!(String::from_utf8(diagnostics).unwrap().contains("files of 1 closed ranges differ"));
+}
+
+#[test]
+fn a_resumed_replay_ignores_only_index_files() {
+    let fixture = fixture();
+    let replay = run(&fixture.arguments(), clock, &mut io::sink()).unwrap();
+    let index = replay
+        .catalogue
+        .records()
+        .find_map(|entry| match entry.kind {
+            Kind::Storage(file::Storage::Changes(index @ Entry::Index(_))) => Some(index.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let budget = Arc::new(Budget::new(64 << 20).unwrap());
+    let (blocks, file) = replay.ranges().pop().unwrap();
+    assert_eq!(*blocks.end(), LAST);
+
+    let target_only = [
+        (
+            Kind::Storage(file::Storage::Changes(Entry::Index(scale_info::Path {
+                segments: vec!["keys".into(), "TargetOnly".into()],
+            }))),
+            Range::Changes(blocks.clone()),
+        ),
+        (Kind::Storage(file::Storage::Snapshot(index.clone())), Range::Snapshot(LAST - 1)),
+    ];
+    for (kind, range) in &target_only {
+        assert!(!has_file(&replay.catalogue, kind, range));
+    }
+    record_empty_derived(&replay.target, &target_only, &budget);
+    close_replay(replay);
+    let replay = run(&fixture.arguments(), clock, &mut io::sink()).unwrap();
+    fixture.replayed(&replay);
+    assert_eq!(replay.differing, 0);
+
+    close_replay(replay);
+    let source_only = [
+        (
+            Kind::Storage(file::Storage::Changes(Entry::Index(scale_info::Path {
+                segments: vec!["keys".into(), "SourceOnly".into()],
+            }))),
+            Range::Changes(blocks.clone()),
+        ),
+        (Kind::Storage(file::Storage::Snapshot(index)), Range::Snapshot(LAST)),
+    ];
+    {
+        let (request, _) =
+            Request::new(&fixture.document, &runtime::executor(), None, None).unwrap();
+        let source = Store::open(
+            &fixture.source(),
+            request,
+            None,
+            resources(),
+            None,
+            &shukuzo_store::testing::OTHER_RANDOMNESS,
+        )
+        .unwrap();
+        record_empty_derived(&source, &source_only, &budget);
+        let closed = source.closed();
+        drop(source);
+        assert!(closed.wait(Duration::from_secs(60)));
+    }
+    let replay = run(&fixture.arguments(), clock, &mut io::sink()).unwrap();
+    for (kind, range) in &source_only {
+        assert!(has_file(&replay.catalogue, kind, range));
+        assert!(!has_file(&replay.target.capture().unwrap(), kind, range));
+    }
+    assert_eq!(names(&replay.catalogue, &(0..=u32::MAX)), fixture.names);
+    assert_eq!(replay.differing, 0);
+
+    assert_kept_mismatch(&fixture, replay, &blocks, &file, &budget);
 }
 
 #[test]

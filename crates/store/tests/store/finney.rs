@@ -6,7 +6,6 @@ use arrow::datatypes::{DataType, UInt32Type};
 use frame_metadata::RuntimeMetadata;
 use frame_metadata::v14::StorageEntryType;
 use parity_scale_codec::{Compact, Decode as _, DecodeAll as _};
-use scale_info::TypeInfo as _;
 use serde_json::{Value, json};
 use shukuzo_core::block::Header;
 use shukuzo_store::chain::Request;
@@ -291,7 +290,6 @@ fn finney_events_name_the_raw_signers_account() {
         names: &mut Vec<String>,
         found: &mut Vec<(Vec<String>, Vec<u8>)>,
     ) {
-        let path = sp_core::crypto::AccountId32::type_info().path.segments.join("::");
         for (field, column) in array.fields().iter().zip(array.columns()) {
             if column.is_null(row) {
                 continue;
@@ -302,7 +300,7 @@ fn finney_events_name_the_raw_signers_account() {
             }
             if let DataType::Struct(_) = column.data_type() {
                 accounts(column.as_struct(), row, names, found);
-            } else if field.metadata().get("scale_path") == Some(&path) {
+            } else if field.metadata().contains_key(shukuzo_core::schema::ACCOUNT) {
                 let value = column.as_fixed_size_binary().value(row).to_vec();
                 found.push((names.clone(), value));
             }

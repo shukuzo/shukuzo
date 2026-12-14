@@ -3,28 +3,31 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use arrow::datatypes::{DataType, Field};
 use parity_scale_codec::{Compact, Decode as _, Encode as _};
-use shukuzo_core::decode::program::{Program, ScannedMember};
-use shukuzo_core::extrinsic::table::Table;
+use shukuzo_core::decode::program::{Binding, Program, ScannedMember, Selection};
+use shukuzo_core::extrinsic::table::Signer;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
+use shukuzo_core::schema::OuterEnum;
 use shukuzo_core::schema::alignment::AlignmentError;
+use shukuzo_core::schema::declaration::{Tree, Wire};
 
-use crate::schema::Storage;
+use crate::code::declared::{Domain as DeclaredDomain, Resolved};
 use crate::{ErrorKind, IndexInput, StoreError};
 
 use crate::import::index::boundary::Member;
-use crate::import::index::domain::TypeDomain;
+use crate::import::index::domain::{self, TypeDomain};
 use crate::import::index::{PALLET_COUNT, event_suffix};
 
 /// Visits the selected parts of a whole key after verifying every selected and unselected part.
 pub(crate) fn storage_members<'key>(
-    schema: &Storage,
-    positions: &[usize],
+    storage: &Resolved,
+    keys: &[Program],
+    positions: &[(usize, usize)],
     entry: &Entry,
     key: &'key [u8],
     block: u32,
-    domain: &TypeDomain,
     admit: &mut Charge,
 ) -> Result<Vec<Member<'key>>, StoreError> {
     let Entry::Main(prefix) = entry else { return Err(StoreError::UnsupportedEntry) };
@@ -34,21 +37,14 @@ pub(crate) fn storage_members<'key>(
     };
     let mut members = Vec::new();
     admit.reserve(&mut members, positions.len())?;
-    let mut unknown = None;
     let decoded = shukuzo_core::storage::key_parts(
-        schema.keys(),
-        schema.hashers(),
+        keys,
+        storage.storage().root.hashers(),
         suffix,
         admit,
         |part, bytes| {
-            if !positions.contains(&part) {
-                return;
-            }
-            let (id, _) = schema.types().columns().get(part).expect("each key part has a column");
-            if let Some(declaration) = domain.position(*id) {
+            if let Some(&(_, declaration)) = positions.iter().find(|&&(index, _)| index == part) {
                 members.push(Member { declaration, bytes });
-            } else {
-                unknown = Some(*id);
             }
         },
     );
@@ -59,10 +55,6 @@ pub(crate) fn storage_members<'key>(
             return Err(failure);
         }
         return Err(error);
-    }
-    if let Some(id) = unknown {
-        let failure = key_error(block, key, StoreError::UnknownType { id }, admit)?;
-        return Err(failure);
     }
     Ok(members)
 }
@@ -78,47 +70,94 @@ fn key_error(
 }
 
 pub(crate) fn signer<'encoded>(
-    table: Option<&Table>,
+    signer: Option<&Signer>,
     encoded: &'encoded [u8],
     block: u32,
     position: u32,
     admit: &mut Charge,
 ) -> Result<Option<&'encoded [u8]>, StoreError> {
-    let Some(table) = table else {
+    let Some(signer) = signer else {
         return Err(at_input(block, IndexInput::Signer(position), StoreError::UnsupportedMetadata));
     };
-    table.signed_account(encoded, admit).map_err(|error| {
+    signer.signed_account(encoded, admit).map_err(|error| {
         at_input(block, IndexInput::Signer(position), StoreError::from(error).reservation())
     })
 }
 
-/// The complete event record and the extent of its event member, excluding phase and topics, for
-/// every Events index `domains` names by its wanted file, one walk serving them all.
+/// One wanted event file, its value domain, and its `(report_id, candidate_slot)` bindings.
+struct Target {
+    at: usize,
+    domain: Arc<TypeDomain>,
+    slots: Vec<(u32, usize)>,
+}
+
+/// The complete event record and the extent of its unique direct event member, for every Events
+/// index `domains` names by its wanted file, one walk serving them all.
 pub(crate) struct Events {
     program: Program,
-    outer: u32,
     keyed: [bool; PALLET_COUNT],
-    domains: Vec<(usize, TypeDomain)>,
+    targets: Vec<Target>,
 }
 
 impl Events {
     pub(crate) fn new(
-        storage: &Storage,
-        domains: Vec<(usize, TypeDomain)>,
+        storage: &Resolved,
+        domains: &[(usize, &DeclaredDomain, &Arc<TypeDomain>)],
         admit: &mut Charge,
     ) -> Result<Self, StoreError> {
-        let registry = storage.types().registry();
-        let [_, outer, _] = storage.event_layout()?;
-        let keyed = crate::schema::events::keyed(registry, outer)?;
-        let mut work = admit.split(0);
-        let ids = domains.iter().map(|(_, domain)| domain.len()).sum::<usize>();
-        work.grow(crate::availability::tree_bytes::<u32>(ids + 1)?)?;
-        let mut reported: BTreeSet<_> =
-            domains.iter().flat_map(|(_, domain)| domain.ids()).collect();
-        let _ = reported.insert(outer);
-        let program = Program::scanner_item(storage.types(), 0, &reported, &mut work)?;
-        admit.absorb(work.split(program.retained_bytes()));
-        Ok(Self { program, outer, keyed, domains })
+        let (record, direct, _) = storage.event_record()?;
+        let keyed = crate::schema::events::keyed(storage.outer(OuterEnum::Event)?)?;
+        let mut scratch = admit.split(0);
+        let mut candidates: Vec<&Wire<Tree>> = Vec::new();
+        let mut targets = Vec::new();
+        admit.reserve(&mut targets, domains.len())?;
+        for &(at, declared, domain) in domains {
+            let mut slots = Vec::new();
+            admit.reserve(&mut slots, declared.candidates.len())?;
+            for (slot, candidate) in declared.candidates.iter().enumerate() {
+                let mut found = None;
+                for (position, seen) in candidates.iter().enumerate() {
+                    if domain::same_wire(seen, Binding::from(candidate), &mut scratch)
+                        .map_err(alignment_error)?
+                    {
+                        found = Some(position);
+                        break;
+                    }
+                }
+                let id = match found {
+                    Some(position) => position,
+                    None => {
+                        scratch.reserve(&mut candidates, 1)?;
+                        candidates.push(candidate);
+                        candidates.len() - 1
+                    }
+                };
+                let report = u32::try_from(id + 1).map_err(|_| StoreError::SizeOverflow)?;
+                slots.push((report, slot));
+            }
+            targets.push(Target { at, domain: Arc::clone(domain), slots });
+        }
+        let field = Arc::new(Field::new("record", DataType::Null, true));
+        let program = Program::reporting(
+            record,
+            &Selection::new(field),
+            |site| {
+                if core::ptr::eq(site.tree, direct) {
+                    return Ok(Some(0));
+                }
+                for (id, candidate) in candidates.iter().enumerate() {
+                    if domain::same_wire(candidate, site, &mut scratch)? {
+                        let report = u32::try_from(id + 1)
+                            .map_err(|_| shukuzo_core::memory::MemoryError::Overflow)?;
+                        return Ok(Some(report));
+                    }
+                }
+                Ok(None)
+            },
+            admit,
+        )
+        .map_err(alignment_error)?;
+        Ok(Self { program, keyed, targets })
     }
 
     /// Walks the event records of `value` once, handing each of the wanted files `takers` its
@@ -179,25 +218,27 @@ impl Events {
         let invalid = || {
             at_input(block, IndexInput::Event(Some(position)), StoreError::UnsupportedEventShape)
         };
-        let start = if record.first() == Some(&0) { 5 } else { 1 };
-        let event = found
-            .iter()
-            .find(|member| member.ty() == self.outer && member.range().start == start)
-            .ok_or_else(invalid)?;
+        let mut reports = found.iter();
+        let event = reports.find(|member| member.ty() == 0).ok_or_else(invalid)?;
+        let members = reports.as_slice().get(..event.descendants()).ok_or_else(invalid)?;
         let encoded = record.get(event.range().clone()).ok_or_else(invalid)?;
         let (suffix, used) = event_suffix(encoded, &self.keyed, position).ok_or_else(invalid)?;
         let suffix = suffix.get(..used).expect("a compact position fits its suffix");
-        let payload = start + 2..event.range().end;
-        for (at, domain) in self.domains.iter().filter(|(at, _)| takers.contains(at)) {
+        let payload = event.range().start + 2;
+        for Target { at, domain, slots } in &self.targets {
+            if !takers.contains(at) {
+                continue;
+            }
             let mut scratch = admit.split(0);
-            let values = match occurrences(domain, source, found, &payload, &mut scratch) {
+            let values = match occurrences(domain, slots, source, members, payload, &mut scratch) {
                 Ok(values) => values,
-                Err(error) => {
+                Err(error @ StoreError::InvalidIndexInput { .. }) => {
                     if !emit(*at, Err(error))? {
                         return Ok(false);
                     }
                     continue;
                 }
+                Err(error) => return Err(error),
             };
             for value in values {
                 let term = (value.as_ref(), entry, suffix);
@@ -216,23 +257,24 @@ impl Events {
     }
 }
 
-/// The distinct occurrences in `domain` of the members `found` within the event `payload` of the
+/// The distinct occurrences in `domain` of the members `found` within the event payload of the
 /// record `source`, charged to `scratch`.
 fn occurrences<'record>(
     domain: &TypeDomain,
+    slots: &[(u32, usize)],
     source: &Record<'record>,
     found: &[ScannedMember],
-    payload: &core::ops::Range<usize>,
+    payload: usize,
     scratch: &mut Charge,
 ) -> Result<BTreeSet<Cow<'record, [u8]>>, StoreError> {
     let Record { entry: _, block, position, bytes: record } = *source;
     let mut values = BTreeSet::<Cow<'record, [u8]>>::new();
     for member in found {
         let range = member.range();
-        if range.start < payload.start
-            || range.end > payload.end
-            || domain.position(member.ty()).is_none()
-        {
+        let Some(&(_, declaration)) = slots.iter().find(|&&(ty, _)| ty == member.ty()) else {
+            continue;
+        };
+        if range.start < payload {
             continue;
         }
         let raw = record.get(range.clone()).ok_or_else(|| {
@@ -243,7 +285,7 @@ fn occurrences<'record>(
             at_input(block, IndexInput::Event(Some(position)), StoreError::from(error))
         })?;
         let mut member_charge = scratch.split(0);
-        let value = domain.occurrence(member.ty(), plain, &mut member_charge).map_err(|error| {
+        let value = domain.encoded(declaration, plain, &mut member_charge).map_err(|error| {
             at_input(block, IndexInput::Event(Some(position)), alignment_error(error))
         })?;
         if values.contains(value.as_ref()) {

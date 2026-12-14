@@ -479,6 +479,11 @@ pub enum StoreError {
         /// The block number.
         block: u32,
     },
+    /// The selected version declares no Metadata API.
+    MissingMetadataApi {
+        /// The block executed by that runtime.
+        block: u32,
+    },
     /// The trie node `hash` is absent.
     MissingNode {
         /// The node's hash.
@@ -729,6 +734,11 @@ pub enum StoreError {
         /// The version this release keeps in that database.
         opens: u32,
     },
+    /// A development-layout store version other than the single source version this build converts.
+    UnsupportedSourceVersion {
+        /// The version recorded in the development database's `metadata[0]`.
+        found: u32,
+    },
     /// The store's format predates this binary's, and only the node's open upgrades it.
     UpgradePending {
         /// The store's version, below this binary's, which only the node's open upgrades.
@@ -781,6 +791,9 @@ impl StoreError {
             | Self::UnsupportedVersion { found, opens: newest }
                 if *found > Some(*newest) =>
             {
+                ErrorKind::Newer
+            }
+            Self::UnsupportedSourceVersion { found } if *found > crate::format::SOURCE_STORE => {
                 ErrorKind::Newer
             }
             Self::AccessPath { path: _, source: _ }
@@ -847,6 +860,7 @@ impl StoreError {
             | Self::Unpreparable(_)
             | Self::Unsupported(_)
             | Self::UnfinishedClose { first: _, last: _ }
+            | Self::UnsupportedSourceVersion { found: _ }
             | Self::UpgradePending { found: _ } => ErrorKind::Request,
             Self::FileLengthMismatch { file: _ }
             | Self::MalformedFile { file: _ }
@@ -925,6 +939,7 @@ impl StoreError {
             | Self::UnsupportedHardFork
             | Self::UnsupportedMetadata
             | Self::UnsupportedEventShape
+            | Self::MissingMetadataApi { block: _ }
             | Self::UnsupportedProofVersion { version: _ } => ErrorKind::Source,
             Self::MissingAncestry
             | Self::MissingAuthoritySet
@@ -1223,6 +1238,9 @@ impl StoreError {
             Self::MissingMetadata { block } => {
                 write!(out, "no storage metadata is kept at block {block}")
             }
+            Self::MissingMetadataApi { block } => {
+                write!(out, "the runtime at block {block} has no Metadata API")
+            }
             Self::MissingNode { hash } => write!(out, "trie node {hash:#x} is absent"),
             Self::MissingParentState { block } => {
                 write!(out, "no state of block {block}'s parent is kept")
@@ -1372,6 +1390,11 @@ impl StoreError {
             Self::UnsupportedVersion { found: Some(version), opens } => {
                 write!(out, "store version {version} is not one this binary opens, up to version {opens}")
             }
+            Self::UnsupportedSourceVersion { found } => write!(
+                out,
+                "store version {found} cannot be converted by this build, which converts version {} only",
+                crate::format::SOURCE_STORE
+            ),
             Self::UpgradePending { found } => write!(
                 out,
                 "store version {found} predates this binary's {}; start this binary's node once and it upgrades the store in place",
@@ -1517,6 +1540,7 @@ impl error::Error for StoreError {
             | Self::MissingHistory { block: _ }
             | Self::MissingJustification { block: _ }
             | Self::MissingMetadata { block: _ }
+            | Self::MissingMetadataApi { block: _ }
             | Self::MissingNode { hash: _ }
             | Self::MissingParentState { block: _ }
             | Self::MissingRecord
@@ -1578,6 +1602,7 @@ impl error::Error for StoreError {
             | Self::MistypedEntry { name: _ }
             | Self::UnsupportedDerivedTable { name: _ }
             | Self::UnsupportedVersion { found: _, opens: _ }
+            | Self::UnsupportedSourceVersion { found: _ }
             | Self::FillingIndex { mark: _, block: _ }
             | Self::ReadOnly
             | Self::UnfinishedClose { first: _, last: _ }

@@ -10,6 +10,7 @@ use sc_network_sync::strategy::warp::{EncodedProof, VerificationResult, WarpSync
 use shukuzo_core::block::Block;
 use shukuzo_store::Store;
 use shukuzo_store::finality::{self, AuthoritySet};
+use sp_blockchain::Backend as _;
 use sp_consensus_grandpa::{AuthorityList, SetId};
 use sp_core::H256;
 
@@ -93,26 +94,6 @@ const WARP_PROOF_BYTES: usize = MAX_WARP_PROOF_BYTES - WARP_PROOF_MARGIN;
 const BEST_JUSTIFICATION: &[u8] = b"grandpa_best_justification";
 
 impl WarpProvider {
-    /// Hands the store the fragments of `proof`, whose verification by GRANDPA is `verified`.
-    fn warped(
-        &self,
-        proof: &EncodedProof,
-        set_id: SetId,
-        verified: VerificationResult<Block>,
-    ) -> Result<VerificationResult<Block>, BoxError> {
-        let fragments = finality::WarpSyncProof::new(&proof.0)?;
-        // reason: the warp asks from the declared checkpoint's parent, so its proof opens
-        // at the checkpoint or above; a declared hard fork below it would otherwise start
-        // a proof, and the store's fold, under the checkpoint.
-        if let (_, Some(checkpoint)) = self.store.chain().warp_start()
-            && fragments.first_number()? < checkpoint.block.1
-        {
-            return Err(BoxError::from("the warp proof opens below the declared checkpoint"));
-        }
-        self.store.warp_encoded(fragments, set_id)?;
-        Ok(verified)
-    }
-
     /// The provider over `store`, verifying with GRANDPA's shared `set` and the chain input's
     /// hard forks, timing verification from `started`.
     pub(crate) fn new(
@@ -146,6 +127,26 @@ impl WarpProvider {
             checkpoints,
             started,
         }
+    }
+
+    /// Hands the store the fragments of `proof`, whose verification by GRANDPA is `verified`.
+    fn warped(
+        &self,
+        proof: &EncodedProof,
+        set_id: SetId,
+        verified: VerificationResult<Block>,
+    ) -> Result<VerificationResult<Block>, BoxError> {
+        let fragments = finality::WarpSyncProof::new(&proof.0)?;
+        // reason: the warp asks from the declared checkpoint's parent, so its proof opens
+        // at the checkpoint or above; a declared hard fork below it would otherwise start
+        // a proof, and the store's fold, under the checkpoint.
+        if let (_, Some(checkpoint)) = self.store.chain().warp_start()
+            && fragments.first_number()? < checkpoint.block.1
+        {
+            return Err(BoxError::from("the warp proof opens below the declared checkpoint"));
+        }
+        self.store.warp_encoded(fragments, set_id)?;
+        Ok(verified)
     }
 
     /// The SDK's fragments over one captured head and the store's recorded set changes.
@@ -268,9 +269,9 @@ fn begin(
 
 /// The proof's first fragment, the configured checkpoint's where one lies above `begin`, and the
 /// set and block number after which the set changes follow.
-fn opening<'changes>(
+fn opening<'changes, C: DoubleEndedIterator<Item = &'changes (SetId, u32)>>(
     proving: &Proving<'_>,
-    changes: impl DoubleEndedIterator<Item = &'changes (SetId, u32)>,
+    changes: C,
     checkpoint: Option<&Checkpoint>,
     fragments: &mut Fragments,
     // plainstyle-allow(erased-error): the proof builder answers `WarpSyncProvider::generate`, whose error is boxed.
@@ -299,9 +300,9 @@ fn opening<'changes>(
 /// The fragment of each set change after block `after`, from set `expected` on, that hands authority
 /// over, while the proof fits;
 /// the set that follows the last one, and whether the changes are unbroken.
-fn linked<'changes>(
+fn linked<'changes, C: Iterator<Item = &'changes (SetId, u32)>>(
     proving: &Proving<'_>,
-    changes: impl Iterator<Item = &'changes (SetId, u32)>,
+    changes: C,
     after: u32,
     mut expected: SetId,
     fragments: &mut Fragments,
@@ -334,9 +335,9 @@ fn linked<'changes>(
 
 /// The newest justification the store holds as the proof's last fragment, where it lies within
 /// the finalized chain and past the fragments.
-fn add_best<'changes>(
+fn add_best<'changes, C: Iterator<Item = &'changes (SetId, u32)>>(
     proving: &Proving<'_>,
-    links: Links<impl Iterator<Item = &'changes (SetId, u32)>>,
+    links: Links<C>,
     fragments: &mut Fragments,
     // plainstyle-allow(erased-error): the proof builder answers `WarpSyncProvider::generate`, whose error is boxed.
 ) -> Result<(), Box<dyn core::error::Error + Send + Sync>> {
@@ -387,7 +388,6 @@ fn kept_justification(
     hash: &H256,
     // plainstyle-allow(erased-error): the proof builder answers `WarpSyncProvider::generate`, whose error is boxed.
 ) -> Result<Option<Vec<u8>>, Box<dyn core::error::Error + Send + Sync>> {
-    use sp_blockchain::Backend as _;
     Ok(store
         .justifications(*hash)?
         .and_then(|proofs| proofs.into_justification(sp_consensus_grandpa::GRANDPA_ENGINE_ID)))

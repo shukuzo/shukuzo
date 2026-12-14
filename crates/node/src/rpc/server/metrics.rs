@@ -17,11 +17,12 @@ use std::hash::DefaultHasher;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use crate::rpc::RpcError;
 use substrate_prometheus_endpoint::{
     Counter, CounterVec, Histogram, HistogramOpts, HistogramVec, Opts, PrometheusError, Registry,
-    U64, register,
+    U64,
 };
+
+use crate::rpc::RpcError;
 
 const HISTOGRAM_BUCKETS: [f64; 11] = [
     5.0,
@@ -161,12 +162,12 @@ impl Limit {
 }
 
 impl Metrics {
-    pub(crate) fn new(
+    pub(crate) fn try_new<Methods: Iterator<Item = &'static str>>(
         registry: &Registry,
-        methods: impl Iterator<Item = &'static str>,
+        methods: Methods,
     ) -> Result<Self, PrometheusError> {
         Ok(Self {
-            calls_time: register(
+            calls_time: substrate_prometheus_endpoint::register(
                 HistogramVec::new(
                     HistogramOpts::new(
                         "substrate_rpc_calls_time",
@@ -177,7 +178,7 @@ impl Metrics {
                 )?,
                 registry,
             )?,
-            calls_started: register(
+            calls_started: substrate_prometheus_endpoint::register(
                 CounterVec::new(
                     Opts::new(
                         "substrate_rpc_calls_started",
@@ -187,7 +188,7 @@ impl Metrics {
                 )?,
                 registry,
             )?,
-            calls_finished: register(
+            calls_finished: substrate_prometheus_endpoint::register(
                 CounterVec::new(
                     Opts::new(
                         "substrate_rpc_calls_finished",
@@ -197,28 +198,28 @@ impl Metrics {
                 )?,
                 registry,
             )?,
-            connections_rejected: register(
+            connections_rejected: substrate_prometheus_endpoint::register(
                 Counter::new(
                     "substrate_rpc_connections_rejected",
                     "Number of RPC connections rejected at the connection limit with no idle connection to replace",
                 )?,
                 registry,
             )?,
-            sessions_opened: register(
+            sessions_opened: substrate_prometheus_endpoint::register(
                 Counter::new(
                     "substrate_rpc_sessions_opened",
                     "Number of persistent RPC sessions opened",
                 )?,
                 registry,
             )?,
-            sessions_closed: register(
+            sessions_closed: substrate_prometheus_endpoint::register(
                 Counter::new(
                     "substrate_rpc_sessions_closed",
                     "Number of persistent RPC sessions closed",
                 )?,
                 registry,
             )?,
-            sessions_time: register(
+            sessions_time: substrate_prometheus_endpoint::register(
                 HistogramVec::new(
                     HistogramOpts::new(
                         "substrate_rpc_sessions_time",

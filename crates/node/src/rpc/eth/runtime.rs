@@ -1,4 +1,7 @@
-use crate::rpc::{Captured, RpcError, RuntimeCalls};
+use core::fmt::Display;
+use std::borrow::Cow;
+
+use jsonrpsee::types::ErrorObjectOwned;
 use parity_scale_codec::DecodeAll;
 use sc_client_api::ExecutorProvider as _;
 use shukuzo_core::memory::Charge;
@@ -6,12 +9,10 @@ use shukuzo_store::code::Selection;
 use sp_core::traits::{CallContext, RuntimeCode, WrappedRuntimeCode};
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::{Backend as _, Ext, OverlayedChanges};
-use std::borrow::Cow;
 
-use core::fmt::Display;
-use jsonrpsee::types::ErrorObjectOwned;
+use crate::rpc::{Captured, RpcError, RuntimeCalls};
 
-pub(crate) fn error(message: impl Display) -> RpcError {
+pub(crate) fn error<Message: Display>(message: Message) -> RpcError {
     RpcError::Refuse(Box::new(ErrorObjectOwned::owned(-32603, format!("{message}"), None::<()>)))
 }
 
@@ -27,7 +28,10 @@ pub(crate) struct Execution<'calls> {
 }
 
 impl<'calls> Execution<'calls> {
-    pub(crate) fn new(calls: &'calls RuntimeCalls, captured: Captured) -> Result<Self, RpcError> {
+    pub(crate) fn try_new(
+        calls: &'calls RuntimeCalls,
+        captured: Captured,
+    ) -> Result<Self, RpcError> {
         let selection = captured.state.execution_code(CallContext::Offchain).map_err(error)?;
         Ok(Self {
             calls,
@@ -42,12 +46,17 @@ impl<'calls> Execution<'calls> {
         &self.captured
     }
 
-    pub(crate) fn changes(&mut self) -> &mut OverlayedChanges<BlakeTwo256> {
-        &mut self.changes
-    }
-
     pub(crate) fn selection(&self) -> &Selection {
         &self.selection
+    }
+
+    pub(crate) fn api(&self, name: &[u8]) -> Option<u32> {
+        let id = sp_core::hashing::blake2_64(name);
+        self.selection.code().version().api_version(&id)
+    }
+
+    pub(crate) fn changes(&mut self) -> &mut OverlayedChanges<BlakeTwo256> {
+        &mut self.changes
     }
 
     pub(crate) fn retain_override_input(&mut self, charge: Charge) {
@@ -64,11 +73,6 @@ impl<'calls> Execution<'calls> {
     ) -> (&Captured, &mut OverlayedChanges<BlakeTwo256>, &mut Charge) {
         let charge = self.override_input.as_mut().expect("overrides own their input reservation");
         (&self.captured, &mut self.changes, charge)
-    }
-
-    pub(crate) fn api(&self, name: &[u8]) -> Option<u32> {
-        let id = sp_core::hashing::blake2_64(name);
-        self.selection.code().version().api_version(&id)
     }
 
     pub(crate) fn execute<T: DecodeAll>(
@@ -145,9 +149,9 @@ impl<'calls> Execution<'calls> {
     }
 
     /// An estimate probes several gas limits, each from the same unmodified initial state.
-    pub(crate) fn discard<T>(
+    pub(crate) fn discard<T, F: FnOnce(&mut Self) -> Result<T, RpcError>>(
         &mut self,
-        action: impl FnOnce(&mut Self) -> Result<T, RpcError>,
+        action: F,
     ) -> Result<T, RpcError> {
         self.changes.start_transaction();
         let result = action(self);

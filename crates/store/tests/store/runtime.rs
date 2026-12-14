@@ -1,16 +1,15 @@
 use core::assert_matches;
-use parity_scale_codec::{DecodeAll as _, Encode as _};
-use sc_executor::read_embedded_version;
-use sc_executor_common::runtime_blob::RuntimeBlob;
+use std::path::Path;
 
+use parity_scale_codec::{DecodeAll as _, Encode as _};
+use sc_executor_common::runtime_blob::RuntimeBlob;
 use shukuzo_executor::Executor;
 use shukuzo_store::runtime::Code;
 use shukuzo_store::{ErrorKind, StoreError};
-use shukuzo_test_support::runtime::{empty_metadata, executor, trapping};
+use shukuzo_test_support::runtime::executor;
 use sp_core::traits::{CallContext, CodeExecutor as _, RuntimeCode, WrappedRuntimeCode};
 use sp_state_machine::BasicExternalities;
 use sp_version::RuntimeVersion;
-use std::path::Path;
 
 mod metadata;
 
@@ -57,7 +56,8 @@ fn embedded_version_equals_core_version() {
         let blob = std::fs::read(&path).unwrap();
         let hash = sp_crypto_hashing::blake2_256(&blob);
         let version =
-            read_embedded_version(&RuntimeBlob::uncompress_if_needed(&blob).unwrap()).unwrap();
+            sc_executor::read_embedded_version(&RuntimeBlob::uncompress_if_needed(&blob).unwrap())
+                .unwrap();
         let bytes = executor
             .call(
                 &mut BasicExternalities::new_empty(),
@@ -91,11 +91,13 @@ fn embedded_version_equals_core_version() {
 fn blob_without_version_section_falls_back() {
     let executor = executor();
     let wasm = metadata::module(1, &[], &[], "", "");
-    assert!(read_embedded_version(&RuntimeBlob::new(&wasm).unwrap()).unwrap().is_none());
+    assert!(
+        sc_executor::read_embedded_version(&RuntimeBlob::new(&wasm).unwrap()).unwrap().is_none()
+    );
     let code = Code::new(&wasm, &executor).unwrap();
     assert_eq!(code.version().spec_version, 17);
     let version = code.version().clone();
-    let trapped = trapping();
+    let trapped = shukuzo_test_support::runtime::trapping();
     assert!(
         matches!(new(&trapped, &executor), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::CallRuntime(_)))
     );
@@ -126,7 +128,8 @@ fn runtime_heap_refuses_oversized_allocation() {
     assert_eq!(error.kind(), ErrorKind::Source);
     assert!(matches!(&error, StoreError::CallRuntime(_)), "{error:?}");
     assert!(shukuzo_core::error::report(&error).contains("Allocator ran out of space"), "{error}");
-    let valid = metadata::module(1, &[], &empty_metadata().encode(), "", "");
+    let valid =
+        metadata::module(1, &[], &shukuzo_test_support::runtime::empty_metadata().encode(), "", "");
     let code = Code::new(&valid, &executor).unwrap();
     let _ = code.metadata().unwrap();
 }

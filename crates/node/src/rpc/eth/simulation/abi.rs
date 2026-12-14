@@ -1,12 +1,11 @@
-use crate::rpc::RpcError;
-use crate::rpc::eth::wire::TransactionRequest;
 use evm_core::{ExitError, ExitReason};
 use parity_scale_codec::{Decode, Encode as _};
 use sp_core::{Bytes, H160, U256};
 use sp_runtime::DispatchError;
 
-use super::{ACCESS_LIST, error, with_data};
-use crate::rpc::eth::runtime::Execution;
+use crate::rpc::RpcError;
+use crate::rpc::eth::runtime::{self, Execution};
+use crate::rpc::eth::wire::TransactionRequest;
 
 /// The fee fields passed to the runtime and used to cap gas estimates.
 pub(crate) struct Fees {
@@ -18,15 +17,15 @@ pub(crate) struct Fees {
 impl Fees {
     pub(crate) fn new(request: &TransactionRequest) -> Result<Self, RpcError> {
         match (request.gas_price, request.max_fee_per_gas, request.max_priority_fee_per_gas) {
-            (Some(_), Some(_), Some(_)) => {
-                Err(error("both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) specified"))
-            }
+            (Some(_), Some(_), Some(_)) => Err(runtime::error(
+                "both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) specified",
+            )),
             (Some(legacy), None, None) => {
                 Ok(Self { legacy: Some(legacy), max: None, priority: None })
             }
             (None, Some(max), Some(priority)) => {
                 if priority > max {
-                    return Err(error(
+                    return Err(runtime::error(
                         "Invalid input: `max_priority_fee_per_gas` greater than `max_fee_per_gas`",
                     ));
                 }
@@ -38,16 +37,23 @@ impl Fees {
 
     pub(crate) fn cap(&self) -> U256 {
         let zero = U256::zero();
-        self.legacy.or(self.max).unwrap_or(zero)
+        match self.legacy {
+            Some(price) => price,
+            None => self.max.unwrap_or(zero),
+        }
     }
 }
 
 #[derive(Decode)]
 struct ProofUsage {
-    _ref_time_limit: Option<u64>,
-    _proof_size_limit: Option<u64>,
-    _ref_time_usage: Option<u64>,
-    _proof_size_usage: Option<u64>,
+    #[expect(dead_code, reason = "SCALE includes the reference time limit")]
+    ref_time_limit: Option<u64>,
+    #[expect(dead_code, reason = "SCALE includes the proof size limit")]
+    proof_size_limit: Option<u64>,
+    #[expect(dead_code, reason = "SCALE includes the reference time used")]
+    ref_time_usage: Option<u64>,
+    #[expect(dead_code, reason = "SCALE includes the proof size used")]
+    proof_size_usage: Option<u64>,
 }
 
 #[derive(Decode)]
@@ -55,7 +61,8 @@ struct Legacy<V> {
     reason: ExitReason,
     value: V,
     gas: U256,
-    _logs: Vec<ethereum::Log>,
+    #[expect(dead_code, reason = "SCALE includes logs at the end of the result")]
+    logs: Vec<ethereum::Log>,
 }
 
 #[derive(Decode)]
@@ -63,8 +70,10 @@ struct Current<V> {
     reason: ExitReason,
     value: V,
     gas: (U256, U256),
-    _weight: Option<ProofUsage>,
-    _logs: Vec<ethereum::Log>,
+    #[expect(dead_code, reason = "SCALE includes optional weight before the logs")]
+    weight: Option<ProofUsage>,
+    #[expect(dead_code, reason = "SCALE includes logs at the end of the result")]
+    logs: Vec<ethereum::Log>,
 }
 
 pub(crate) struct Outcome {
@@ -77,9 +86,15 @@ impl Outcome {
     pub(crate) fn success(self) -> Result<Bytes, RpcError> {
         match self.reason {
             ExitReason::Succeed(_) => Ok(Bytes(self.data)),
-            ExitReason::Error(ExitError::OutOfGas) => Err(error("out of gas")),
-            ExitReason::Error(cause) => Err(with_data(format!("evm error: {cause:?}"), Vec::new())),
-            ExitReason::Fatal(cause) => Err(with_data(format!("evm fatal: {cause:?}"), Vec::new())),
+            ExitReason::Error(ExitError::OutOfGas) => Err(runtime::error("out of gas")),
+            ExitReason::Error(cause) => Err(crate::rpc::eth::simulation::with_data(
+                format!("evm error: {cause:?}"),
+                Vec::new(),
+            )),
+            ExitReason::Fatal(cause) => Err(crate::rpc::eth::simulation::with_data(
+                format!("evm fatal: {cause:?}"),
+                Vec::new(),
+            )),
             ExitReason::Revert(_) => {
                 let mut message = String::from("VM Exception while processing transaction: revert");
                 if let Some(reason) = revert_reason(&self.data).filter(|reason| !reason.is_empty())
@@ -87,15 +102,15 @@ impl Outcome {
                     message.push(' ');
                     message.push_str(reason);
                 }
-                Err(with_data(message, self.data))
+                Err(crate::rpc::eth::simulation::with_data(message, self.data))
             }
         }
     }
 }
 
+const WORD_BYTES: usize = 32;
 /// Solidity Error(string). Custom errors and panic payloads retain their original data.
 fn revert_reason(data: &[u8]) -> Option<&str> {
-    const WORD_BYTES: usize = 32;
     if data.get(..4)? != [0x08, 0xC3, 0x79, 0xA0] {
         return None;
     }
@@ -172,12 +187,14 @@ impl Invocation<'_> {
             1 => self.fees.legacy.encode_to(&mut input),
             2..=6 => (self.fees.max, self.fees.priority).encode_to(&mut input),
             version => {
-                return Err(error(format!("Unsupported EthereumRuntimeRPCApi version: {version}")));
+                return Err(runtime::error(format!(
+                    "Unsupported EthereumRuntimeRPCApi version: {version}"
+                )));
             }
         }
         let nonce = if matches!(mode, Mode::Execute) { request.nonce } else { None };
         (nonce, false).encode_to(&mut input);
-        if self.version >= ACCESS_LIST {
+        if self.version >= crate::rpc::eth::simulation::ACCESS_LIST {
             Some(request.access_list.as_deref().unwrap_or(&[])).encode_to(&mut input);
         }
         if self.version == AUTHORIZATION_LIST {
@@ -201,7 +218,7 @@ impl Invocation<'_> {
                 .execute::<Result<Legacy<V>, DispatchError>>(method, input)?
                 .map(|outcome| (outcome.reason, outcome.value, outcome.gas))
         };
-        result.map_err(|cause| error(format!("execution fatal: {cause:?}")))
+        result.map_err(|cause| runtime::error(format!("execution fatal: {cause:?}")))
     }
 }
 

@@ -1,6 +1,7 @@
-use crate::rpc::eth::wire::{self, AccessListItem, AuthorizationListItem};
 use serde::Deserialize;
 use sp_core::{H160, U256};
+
+use crate::rpc::eth::wire::{self, AccessListItem, AuthorizationListItem};
 
 /// A transaction to execute against the selected Finney state.
 #[derive(Deserialize)]
@@ -15,9 +16,11 @@ pub(crate) struct TransactionRequest {
     pub max_fee_per_gas: Option<U256>,
     pub max_priority_fee_per_gas: Option<U256>,
     #[serde(rename = "type")]
-    pub _transaction_type: Option<U256>,
+    #[expect(dead_code, reason = "the decoder validates type before simulation")]
+    pub transaction_type: Option<U256>,
     #[serde(rename = "chainId", default, deserialize_with = "wire::chain_id")]
-    pub _chain_id: Option<u64>,
+    #[expect(dead_code, reason = "the decoder validates chainId before simulation")]
+    pub chain_id: Option<u64>,
     #[serde(flatten, deserialize_with = "wire::data")]
     pub data: Vec<u8>,
     pub access_list: Option<Vec<AccessListItem>>,

@@ -67,6 +67,17 @@ fn read(
     head: u32,
     requested: &BTreeSet<Entry>,
 ) -> Result<Rows, StoreError> {
+    read_budget(store, published, blocks, head, requested, None)
+}
+
+fn read_budget(
+    store: &Store,
+    published: &Arc<crate::store::Committed>,
+    blocks: RangeInclusive<u32>,
+    head: u32,
+    requested: &BTreeSet<Entry>,
+    budget: Option<&Arc<shukuzo_core::memory::Budget>>,
+) -> Result<Rows, StoreError> {
     super::nonempty(&blocks)?;
     let origin = crate::close::start_at(
         &published.read,
@@ -81,7 +92,7 @@ fn read(
         published.published.states(head).as_slice(),
         requested,
         (head, origin),
-        None,
+        budget,
     )?;
     super::states(store, &published.published, &mut rows, *blocks.end())?;
     Ok(rows)
@@ -410,6 +421,25 @@ fn availability_is_computed_across_missing_ranges() {
     assert!(!at(&availability, base + 3).absent.contains(&absent));
     let last = store.availability(u32::MAX..=u32::MAX, base + 6).unwrap();
     assert_eq!(last.as_slice()[0].at, u32::MAX);
+    let _ = file(&store, &Kind::Storage(Storage::Changes(Entry::Extrinsics)), base + 1..=base + 2);
+    let index = Entry::Index(scale_info::Path::from_segments_unchecked([
+        "sp_core".into(),
+        "crypto".into(),
+        "AccountId32".into(),
+    ]));
+    let published = store.core().published.load_full();
+    let closed = read(
+        &store,
+        &published,
+        base + 1..=base + 3,
+        base + 6,
+        &BTreeSet::from([Entry::Extrinsics, index.clone()]),
+    )
+    .unwrap();
+    assert!(has(&closed, base + 1, &Entry::Extrinsics));
+    assert!(has(&closed, base + 2, &Entry::Extrinsics));
+    assert!(!has(&closed, base + 3, &Entry::Extrinsics));
+    assert!(!has(&closed, base + 1, &index));
 }
 
 #[test]
@@ -588,102 +618,6 @@ fn availability_errors_are_exact() {
 }
 
 #[test]
-fn immutable_inventories_fit_their_retained_entries() {
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(768 << 10).unwrap());
-    let mut inventories = Vec::new();
-    for offset in 0_u32..4 {
-        let source: BTreeSet<_> = (0_u32..512)
-            .map(|number| {
-                Entry::Child((number * 4 + offset).to_be_bytes().to_vec().into_boxed_slice())
-            })
-            .collect();
-        let inventory = super::Inventory::new(&source, Some(&budget)).unwrap();
-        assert_eq!(
-            inventory.as_slice().iter().collect::<Vec<_>>(),
-            source.iter().collect::<Vec<_>>()
-        );
-        assert!(source.iter().all(|entry| inventory.contains(entry)));
-        inventories.push(inventory);
-    }
-    assert_eq!(inventories.len(), 4);
-    drop(inventories);
-    assert_eq!(budget.remaining(), budget.limit());
-    admitted_rows_keep_their_account();
-    body_projection_keeps_its_account();
-}
-
-fn admitted_rows_keep_their_account() {
-    let tiny = Arc::new(shukuzo_core::memory::Budget::new(1).unwrap());
-    assert_eq!(Rows::new(Some(&tiny)).unwrap_err().kind(), ErrorKind::Exhausted);
-    let mut working = tiny.charge(0).unwrap();
-    let mut entries = BTreeSet::new();
-    assert_eq!(
-        super::insert(&mut entries, &Entry::Extrinsics, &mut working).unwrap_err().kind(),
-        ErrorKind::Exhausted
-    );
-    assert!(entries.is_empty());
-    assert_eq!(tiny.remaining(), tiny.limit());
-
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(1 << 20).unwrap());
-    let mut rows = Rows::new(Some(&budget)).unwrap();
-    rows.push(
-        1,
-        BTreeSet::from([Entry::Extrinsics]),
-        BTreeSet::new(),
-        budget.charge(0).unwrap(),
-        budget.charge(0).unwrap(),
-    )
-    .unwrap();
-    let retained = Arc::clone(&rows.as_slice()[0].available);
-    drop(rows);
-    assert!(retained.contains(&Entry::Extrinsics));
-    assert!(budget.remaining() < budget.limit());
-    drop(retained);
-    assert_eq!(budget.remaining(), budget.limit());
-}
-
-fn body_projection_keeps_its_account() {
-    let budget = Arc::new(shukuzo_core::memory::Budget::new(1 << 20).unwrap());
-    let foreign = Arc::new(shukuzo_core::memory::Budget::new(1 << 20).unwrap());
-    let entry = Entry::Child(b"kept".to_vec().into_boxed_slice());
-    let base = super::Inventory::new(&BTreeSet::from([entry.clone()]), Some(&budget)).unwrap();
-    let prior =
-        super::Inventory::new(&BTreeSet::from([entry.clone(), Entry::Extrinsics]), Some(&foreign))
-            .unwrap();
-    let empty = super::Inventory::new(&BTreeSet::new(), Some(&budget)).unwrap();
-    let mut rows = Rows::new(Some(&budget)).unwrap();
-    for (at, available) in [(0, prior), (1, Arc::clone(&base))] {
-        rows.reserve().unwrap();
-        rows.points.push(Row { at, available, absent: Arc::clone(&empty) });
-    }
-    let index = Entry::Index(scale_info::Path::from_segments_unchecked([
-        "sp_core".into(),
-        "crypto".into(),
-        "AccountId32".into(),
-    ]));
-    let requested = BTreeSet::from([Entry::Extrinsics, index.clone()]);
-    let pressure = budget.charge(budget.remaining()).unwrap();
-    let err = super::add_bodies(&mut rows, 1, 1, super::Bodies::Closed, &(0..=1), 1, &requested);
-    assert_eq!(err.unwrap_err().kind(), ErrorKind::Exhausted);
-    assert!(Arc::ptr_eq(&rows.as_slice()[1].available, &base));
-    drop(pressure);
-
-    super::add_bodies(&mut rows, 1, 1, super::Bodies::Closed, &(0..=1), 1, &requested).unwrap();
-    assert!(rows.as_slice()[1].available.contains(&Entry::Extrinsics));
-    assert!(rows.as_slice()[1].available.contains(&entry));
-    assert!(!rows.as_slice()[1].available.contains(&index));
-    rows.reserve().unwrap();
-    rows.points.push(Row { at: 2, available: Arc::clone(&base), absent: Arc::clone(&empty) });
-    super::add_bodies(&mut rows, 2, 2, super::Bodies::Closed, &(0..=2), 2, &requested).unwrap();
-    assert!(Arc::ptr_eq(&rows.as_slice()[1].available, &rows.as_slice()[2].available));
-    super::add_bodies(&mut rows, 2, 2, super::Bodies::Rows, &(0..=2), 2, &requested).unwrap();
-    assert!(rows.as_slice()[2].available.contains(&index));
-    drop((rows, base, empty));
-    assert_eq!(budget.remaining(), budget.limit());
-    assert_eq!(foreign.remaining(), foreign.limit());
-}
-
-#[test]
 fn block_capture_ignores_unrelated_state_inventory() {
     use crate::block::BLOCKS;
     use crate::chain::tests::chain;
@@ -735,7 +669,32 @@ fn block_capture_ignores_unrelated_state_inventory() {
         store.authority_set().advance(core::slice::from_ref(&header), None).unwrap().unwrap();
     let allowance = 128 << 10;
     assert!(merkle_file.bytes() < allowance as u64);
+    let published = store.core().published.load_full();
+    let tiny = Arc::new(shukuzo_core::memory::Budget::new(1).unwrap());
+    assert_eq!(
+        store.blocks(&finalized, 1..=1, Some(&tiny)).unwrap_err().kind(),
+        ErrorKind::Exhausted
+    );
+    assert_eq!(tiny.remaining(), tiny.limit());
+    let index = Entry::Index(scale_info::Path::from_segments_unchecked([
+        "sp_core".into(),
+        "crypto".into(),
+        "AccountId32".into(),
+    ]));
+    let requested = BTreeSet::from([Entry::Extrinsics, index.clone()]);
+    assert_eq!(
+        read_budget(&store, &published, 1..=1, 1, &requested, Some(&tiny)).unwrap_err().kind(),
+        ErrorKind::Exhausted
+    );
+    assert_eq!(tiny.remaining(), tiny.limit());
+    assert!(Arc::ptr_eq(&published, &store.core().published.load_full()));
     let query = Arc::new(shukuzo_core::memory::Budget::new(allowance).unwrap());
+    let rows = read_budget(&store, &published, 1..=1, 1, &requested, Some(&query)).unwrap();
+    assert!(has(&rows, 1, &Entry::Extrinsics));
+    assert!(has(&rows, 1, &index));
+    assert!(query.remaining() < query.limit());
+    drop(rows);
+    assert_eq!(query.remaining(), query.limit());
     let blocks = store.blocks(&finalized, 1..=1, Some(&query)).unwrap();
     assert_eq!(
         blocks.bodies(1..=1, &mut shukuzo_core::memory::Charge::default()).unwrap(),
@@ -757,6 +716,7 @@ fn block_capture_ignores_unrelated_state_inventory() {
         header
     );
     drop(blocks);
+    assert_eq!(query.remaining(), query.limit());
 }
 
 #[test]
@@ -899,22 +859,15 @@ fn generated_state_intervals_answer_as_the_sdk_backend() {
             let root = if number < complete { headers[0].state_root } else { root };
             headers.push(history::child(headers.last().unwrap(), root));
         }
-        let store = Store::open(
+        let store = crate::testing::open(
             directory.path(),
             chain,
             Some(crate::pruning::Pruning {
                 states: core::num::NonZeroU32::new(head - start + 1),
                 blocks: core::num::NonZeroU32::new(head - start + 1),
             }),
-            crate::Resources {
-                hasher: crate::SeedableRandomState::fixed(),
-                effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
-            },
-            None,
-            &crate::testing::RANDOMNESS,
-        )
-        .unwrap();
+            crate::sync::testing::observed,
+        );
         let signer = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
         store
             .warp(&[crate::finality::WarpSyncFragment {

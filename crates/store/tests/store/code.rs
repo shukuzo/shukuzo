@@ -1579,7 +1579,13 @@ fn a_substitute_added_past_the_head_is_read_once_reached() {
     let store = crate::open_input(directory.path(), &spec).unwrap();
     let declarations = store
         .read_view()
-        .declarations(code::declared::Kind::Storage, "Example", "Encoded")
+        .declarations(
+            code::declared::Kind::Storage,
+            "Example",
+            "Encoded",
+            4,
+            &mut shukuzo_core::memory::Charge::default(),
+        )
         .unwrap()
         .into_iter()
         .map(|(state, held)| match held {
@@ -2669,7 +2675,7 @@ fn typed_declaration_errors_are_exact() {
         let states = [
             BTreeMap::from([(CODE.to_vec(), valid.clone())]),
             BTreeMap::from([(CODE.to_vec(), code.clone())]),
-            BTreeMap::from([(CODE.to_vec(), code), (key.to_vec(), 1_u32.encode())]),
+            BTreeMap::from([(CODE.to_vec(), code.clone()), (key.to_vec(), 1_u32.encode())]),
         ];
         let first = first_before_file_end(states.len());
         let states = through_file_range(&states, first);
@@ -2685,28 +2691,55 @@ fn typed_declaration_errors_are_exact() {
             continue;
         }
         advance_through(&store, &mut authority, &headers, &states);
-        let error = settle(&store).unwrap_err();
-        let StoreError::ProgressClosed(error) = error else {
-            panic!("closing failed without ending the store's progress: {error}")
-        };
+        settle(&store).unwrap();
+        let view = store.read_view();
+        let state = first + 1;
+        let rows = view
+            .declarations(
+                code::declared::Kind::Storage,
+                "Example",
+                entry,
+                state,
+                &mut shukuzo_core::memory::Charge::default(),
+            )
+            .unwrap();
         match expected {
             "metadata" => {
-                assert!(error.kind() == ErrorKind::Source, "{error}")
-            }
-            "schema" => assert!(
-                error.kind() == ErrorKind::Exhausted
-                    && matches!(
-                        *error,
-                        StoreError::InvalidSchema(
-                            shukuzo_core::schema::SchemaError::NestingTooDeep { ty: _ }
-                        )
+                assert!(
+                    matches!(
+                        rows.last(),
+                        Some(&(at, code::declared::Held::Untyped(Some(hash))))
+                            if at == state && hash == sp_core::hashing::blake2_256(&code)
                     ),
-                "{error}"
-            ),
-            "storage" => assert!(
-                error.kind() == ErrorKind::Source && matches!(*error, StoreError::ReadMetadata(_)),
-                "{error}"
-            ),
+                    "{rows:?}"
+                );
+                let error = store.runtime(&code).unwrap().metadata().unwrap_err();
+                assert!(error.kind() == ErrorKind::Source, "{error}");
+            }
+            "schema" => {
+                let Some(&(at, code::declared::Held::Unread(ref reason))) =
+                    rows.last()
+                else {
+                    panic!("expected unread nesting error: {rows:?}");
+                };
+                assert_eq!(at, state);
+                assert!(
+                    reason.to_string().contains("exceeds the accepted nesting depth"),
+                    "{reason}"
+                );
+            }
+            "storage" => {
+                let Some(&(at, code::declared::Held::Unread(ref reason))) =
+                    rows.last()
+                else {
+                    panic!("expected unread storage metadata error: {rows:?}");
+                };
+                assert_eq!(at, state);
+                assert!(
+                    reason.to_string().contains("runtime metadata does not describe its storage"),
+                    "{reason}"
+                );
+            }
             _ => unreachable!(),
         }
     }

@@ -1,5 +1,6 @@
-use crate::StoreError;
 use core::ops::RangeInclusive;
+
+use crate::StoreError;
 
 /// Streams authenticated headers and justifications in committed block order.
 pub(crate) fn rows(
@@ -31,8 +32,8 @@ fn live_row(
 }
 
 /// Merges native keys in order, keeping the current row when a stored key is repeated.
-pub(crate) fn merge(
-    live: impl Iterator<Item = Result<crate::file::raw::Row, StoreError>>,
+pub(crate) fn merge<Live: Iterator<Item = Result<crate::file::raw::Row, StoreError>>>(
+    live: Live,
     pins: &[(u32, crate::pin::Pin<'_>)],
     blocks: RangeInclusive<u32>,
     allowance: usize,
@@ -68,6 +69,7 @@ fn next_held<'pins>(
     blocks: &RangeInclusive<u32>,
     allowance: usize,
 ) -> Result<Option<crate::file::raw::Row>, StoreError> {
+    // Bound: each pass returns a row or takes the next page or pin until both run out.
     loop {
         if let Some(row) = page.next() {
             return Ok(Some(row));

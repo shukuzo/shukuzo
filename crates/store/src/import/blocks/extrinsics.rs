@@ -2,7 +2,8 @@ use core::ops::RangeInclusive;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::import::{Direction, blocks::BodyWalk};
+use crate::import::Direction;
+use crate::import::blocks::BodyWalk;
 use crate::{StoreError, file, finality};
 
 /// Reads complete bodies into `output` through the first body reaching either target and returns
@@ -11,10 +12,10 @@ use crate::{StoreError, file, finality};
 pub(crate) fn read_batch(
     mut input: file::raw::paged::rows::BlockRows<'_>,
     walk: &BodyWalk<'_>,
-    output: &mut BTreeMap<u32, Vec<Vec<u8>>>,
     budget: Option<&Arc<shukuzo_core::memory::Budget>>,
-    admit: &mut shukuzo_core::memory::Charge,
     active: Option<&dyn Fn() -> bool>,
+    admit: &mut shukuzo_core::memory::Charge,
+    output: &mut BTreeMap<u32, Vec<Vec<u8>>>,
 ) -> Result<RangeInclusive<u32>, StoreError> {
     let BodyWalk { blocks, direction, max_blocks, max_bytes } = *walk;
     if blocks.is_empty() {
@@ -24,14 +25,16 @@ pub(crate) fn read_batch(
     let pass = input.pass_bytes()?;
     let mut working = crate::import::charge(budget, pass)?;
     let mut expected = Some(if reverse { *blocks.end() } else { *blocks.start() });
-    let mut count = 0_usize;
-    let mut bytes = 0_usize;
+    let mut count: usize = 0;
+    let mut bytes: usize = 0;
+    // Bound: each body steps one block toward the far end of the range or meets a target.
     while let Some(block) = expected {
         crate::import::require_active(active)?;
         if input.block()? != Some(block) {
             return Err(StoreError::MalformedBody);
         }
         let mut read = false;
+        // Bound: each read consumes a page until the block changes or the input ends.
         while input.block()? == Some(block) {
             let Some(next) = input.next_bytes(&|| active.is_some_and(|active| !active()))? else {
                 return Err(StoreError::QueryClosed);
@@ -41,7 +44,7 @@ pub(crate) fn read_batch(
                 working.grow(required - working.bytes())?;
             }
             let page = input.read_block::<file::Row>(next)?;
-            take_page(&page, block, output, admit, &mut bytes, &mut read)?;
+            take_page(&page, block, admit, &mut bytes, &mut read, output)?;
         }
         count += 1;
         if count >= max_blocks || bytes >= max_bytes {
@@ -61,16 +64,16 @@ pub(crate) fn read_batch(
 fn take_page(
     page: &[file::Row],
     block: u32,
-    output: &mut BTreeMap<u32, Vec<Vec<u8>>>,
     admit: &mut shukuzo_core::memory::Charge,
     bytes: &mut usize,
     read: &mut bool,
+    output: &mut BTreeMap<u32, Vec<Vec<u8>>>,
 ) -> Result<(), StoreError> {
     for row in page {
         if *read {
             return Err(StoreError::MalformedBody);
         }
-        take_row(row, block, output, admit, bytes)?;
+        take_row(row, block, admit, bytes, output)?;
         *read = true;
     }
     Ok(())
@@ -80,9 +83,9 @@ fn take_page(
 fn take_row(
     row: &file::Row,
     block: u32,
-    output: &mut BTreeMap<u32, Vec<Vec<u8>>>,
     admit: &mut shukuzo_core::memory::Charge,
     bytes: &mut usize,
+    output: &mut BTreeMap<u32, Vec<Vec<u8>>>,
 ) -> Result<(), StoreError> {
     let extrinsics = file::extrinsics(row.key(), row.payload())?;
     let left = usize::try_from(extrinsics.left()).expect("an extrinsic count fits usize");
@@ -101,9 +104,9 @@ fn take_row(
 
 /// One body of `count` extrinsics, its slots admitted with its map entry and each extrinsic
 /// before it is copied; `bytes` gains each extrinsic's bytes and slot.
-pub(crate) fn body<'input>(
+pub(crate) fn body<'input, Extrinsics: Iterator<Item = Result<&'input [u8], StoreError>>>(
     count: usize,
-    extrinsics: impl Iterator<Item = Result<&'input [u8], StoreError>>,
+    extrinsics: Extrinsics,
     admit: &mut shukuzo_core::memory::Charge,
     bytes: &mut usize,
 ) -> Result<Vec<Vec<u8>>, StoreError> {
@@ -126,16 +129,17 @@ pub(crate) fn body<'input>(
 
 #[cfg(test)]
 mod tests {
-    use crate::file;
-    use crate::import::Direction;
-    use shukuzo_core::memory::Budget;
-    use sp_core::H256;
     use std::collections::BTreeMap;
 
+    use shukuzo_core::memory::Budget;
+
+    use crate::file;
+    use crate::import::Direction;
+
+    const COUNT: u32 = 8192;
+    const BYTES: usize = 8 << 20;
     #[test]
     fn body_output_does_not_retain_decode_workspace() {
-        const COUNT: u32 = 8192;
-        const BYTES: usize = 8 << 20;
         let payload = |index: u32| {
             let mut bytes = vec![7; 32];
             bytes[..4].copy_from_slice(&index.to_le_bytes());
@@ -154,7 +158,7 @@ mod tests {
         let kind =
             file::Kind::Storage(file::Storage::Changes(shukuzo_core::merkle::Entry::Extrinsics));
         let range = file::Range::Changes(1..=2);
-        let binding = file::tests::binding(H256::zero(), &kind, &range).unwrap();
+        let binding = file::tests::binding(sp_core::H256::zero(), &kind, &range).unwrap();
         let mut output = tempfile::tempfile().unwrap();
         let (_, region) = crate::tests::write_rows(
             &mut output,
@@ -193,9 +197,15 @@ mod tests {
                 max_blocks,
                 max_bytes,
             };
-            let covered =
-                super::read_batch(input, &walk, &mut decoded, Some(&budget), &mut charge, None)
-                    .unwrap();
+            let covered = crate::import::blocks::extrinsics::read_batch(
+                input,
+                &walk,
+                Some(&budget),
+                None,
+                &mut charge,
+                &mut decoded,
+            )
+            .unwrap();
             assert_eq!(covered, block..=block);
             let (number, body) = decoded.pop_first().unwrap();
             assert!(decoded.is_empty());
@@ -225,7 +235,6 @@ mod tests {
     /// row it copies beside it.
     #[test]
     fn a_body_read_charges_its_pass_beside_the_reader() {
-        const BYTES: usize = 8 << 20;
         let extrinsic = parity_scale_codec::Encode::encode(&vec![7_u8; 64]);
         let body =
             [parity_scale_codec::Encode::encode(&parity_scale_codec::Compact(1_u32)), extrinsic]
@@ -236,7 +245,7 @@ mod tests {
         let kind =
             file::Kind::Storage(file::Storage::Changes(shukuzo_core::merkle::Entry::Extrinsics));
         let range = file::Range::Changes(1..=2);
-        let binding = file::tests::binding(H256::zero(), &kind, &range).unwrap();
+        let binding = file::tests::binding(sp_core::H256::zero(), &kind, &range).unwrap();
         let mut output = tempfile::tempfile().unwrap();
         let (_, region) = crate::tests::write_rows(
             &mut output,
@@ -275,8 +284,15 @@ mod tests {
             max_bytes: usize::MAX,
         };
         let mut admit = shukuzo_core::memory::Charge::default();
-        let read =
-            super::read_batch(input, &walk, &mut decoded, Some(&budget), &mut admit, None).unwrap();
+        let read = crate::import::blocks::extrinsics::read_batch(
+            input,
+            &walk,
+            Some(&budget),
+            None,
+            &mut admit,
+            &mut decoded,
+        )
+        .unwrap();
         assert_eq!((read, decoded.len()), (1..=2, 2));
         let row = rows[0].capacity() + size_of::<file::Row>();
         assert!(*largest.lock() <= pass + row, "{} beside {workspace}", *largest.lock());
@@ -285,7 +301,6 @@ mod tests {
     /// A body file refuses a block of its range it holds no row for.
     #[test]
     fn body_rows_refuse_a_missing_block() {
-        const BYTES: usize = 8 << 20;
         let extrinsic = parity_scale_codec::Encode::encode(&vec![1_u8, 2, 3]);
         let body =
             [parity_scale_codec::Encode::encode(&parity_scale_codec::Compact(1_u32)), extrinsic]
@@ -299,7 +314,7 @@ mod tests {
                 shukuzo_core::merkle::Entry::Extrinsics,
             ));
             let range = file::Range::Changes(1..=3);
-            let binding = file::tests::binding(H256::zero(), &kind, &range).unwrap();
+            let binding = file::tests::binding(sp_core::H256::zero(), &kind, &range).unwrap();
             let mut output = tempfile::tempfile().unwrap();
             let (_, region) = crate::tests::write_rows(
                 &mut output,
@@ -333,13 +348,13 @@ mod tests {
                 max_blocks: usize::MAX,
                 max_bytes: usize::MAX,
             };
-            let read = super::read_batch(
+            let read = crate::import::blocks::extrinsics::read_batch(
                 input,
                 &walk,
-                &mut decoded,
                 Some(&budget),
-                &mut shukuzo_core::memory::Charge::default(),
                 None,
+                &mut shukuzo_core::memory::Charge::default(),
+                &mut decoded,
             );
             if *blocks.end() == 2 {
                 assert_eq!(read.unwrap(), blocks, "a complete file reads");

@@ -1,60 +1,57 @@
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use arrow::array::Array;
-
-use scale_info::Path;
-use scale_info::form::PortableForm;
-use shukuzo_core::memory::{Charge, MemoryError};
-use shukuzo_core::schema::Schema;
+use shukuzo_core::decode::program::Binding;
+use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::alignment::{AlignmentError, Declaration, Domain};
+use shukuzo_core::schema::declaration::{Fields, Tree, Wire};
 
-use crate::import::index::Sources;
-use crate::{ErrorKind, StoreError};
+use crate::StoreError;
+use crate::code::declared::{Domain as DeclaredDomain, Resolved};
+use crate::import::index::{IndexRun, extract::alignment_error};
 
-/// The declarations of one index type in one executing runtime.
+/// The declarations at one path, in their recorded order.
 pub(crate) struct TypeDomain {
-    positions: BTreeMap<u32, usize>,
-    declarations: Vec<Declaration>,
-    domain: Domain,
-    charge: Charge,
+    pub(crate) declarations: Vec<Declaration>,
+    pub(crate) domain: Domain,
+    _charge: Charge,
 }
 
 impl TypeDomain {
-    pub(crate) fn new(
-        schema: &Schema,
-        index: &Path<PortableForm>,
-        admit: &mut Charge,
-    ) -> Result<Self, AlignmentError> {
-        let mut scratch = admit.split(0);
-        let mut candidates = Vec::new();
-        for ty in schema.registry().types.iter().filter(|ty| ty.ty.path == *index) {
-            if candidates.len() == candidates.capacity() {
-                let additional = candidates.len().max(1);
-                scratch.reserve(&mut candidates, additional)?;
-            }
-            candidates.push(ty);
+    pub(crate) fn new(index: &Resolved, admit: &mut Charge) -> Result<Arc<Self>, StoreError> {
+        let mut charge = admit.split(0);
+        let candidates = &index.domain().candidates;
+        let mut declarations = Vec::new();
+        charge.reserve(&mut declarations, candidates.len())?;
+        for candidate in candidates {
+            let bound = index.bind(&candidate.root, &candidate.definitions)?;
+            let declaration =
+                Declaration::bound("member", bound, &mut charge).map_err(alignment_error)?;
+            declarations.push(declaration);
         }
+        Self::compile(declarations, charge).map_err(alignment_error)
+    }
+
+    /// The single-declaration domain for SDK account signers.
+    pub(crate) fn account(admit: &mut Charge) -> Result<Arc<Self>, StoreError> {
         let mut charge = admit.split(0);
         let mut declarations = Vec::new();
-        let mut positions = BTreeMap::new();
-        charge.reserve(&mut declarations, candidates.len())?;
-        let Ok(position_bytes) = crate::availability::tree_bytes::<(u32, usize)>(candidates.len())
-        else {
-            return Err(AlignmentError::from(MemoryError::Overflow));
-        };
-        charge.grow(position_bytes)?;
-        for candidate in candidates {
-            let _ = positions.insert(candidate.id, declarations.len());
-            declarations.push(Declaration::try_from_type_charged(
-                schema,
-                "member",
-                candidate.id,
-                &mut charge,
-            )?);
-        }
+        charge.reserve(&mut declarations, 1)?;
+        let tree = Tree::Account;
+        let declaration = Declaration::bound("member", Binding::from(&tree), &mut charge)
+            .map_err(alignment_error)?;
+        declarations.push(declaration);
+        Self::compile(declarations, charge).map_err(alignment_error)
+    }
+
+    pub(crate) fn compile(
+        declarations: Vec<Declaration>,
+        mut charge: Charge,
+    ) -> Result<Arc<Self>, AlignmentError> {
+        charge.grow(crate::code::history::arc_bytes::<Self>())?;
         let domain = Domain::new_charged(&declarations, &mut charge)?;
-        Ok(Self { positions, declarations, domain, charge })
+        Ok(Arc::new(Self { declarations, domain, _charge: charge }))
     }
 
     pub(crate) fn field(&self) -> &arrow::datatypes::FieldRef {
@@ -76,14 +73,6 @@ impl TypeDomain {
         self.domain.same_encoding(&other.domain)
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.positions.len()
-    }
-
-    pub(crate) fn ids(&self) -> impl Iterator<Item = u32> {
-        self.positions.keys().copied()
-    }
-
     pub(crate) fn encoded<'value>(
         &self,
         position: usize,
@@ -92,63 +81,129 @@ impl TypeDomain {
     ) -> Result<Cow<'value, [u8]>, AlignmentError> {
         self.domain.occurrence(position, bytes, admit)
     }
-
-    pub(crate) fn position(&self, id: u32) -> Option<usize> {
-        self.positions.get(&id).copied()
-    }
-
-    pub(crate) fn occurrence<'value>(
-        &self,
-        id: u32,
-        bytes: &'value [u8],
-        admit: &mut Charge,
-    ) -> Result<Cow<'value, [u8]>, AlignmentError> {
-        let position = self.position(id).ok_or(AlignmentError::UnknownDeclaration)?;
-        self.domain.occurrence(position, bytes, admit)
-    }
-
-    pub(crate) fn into_declarations(self) -> (Vec<Declaration>, Charge) {
-        (self.declarations, self.charge)
-    }
 }
 
-pub(crate) fn key_schema(sources: Option<&Sources>) -> Option<&Schema> {
-    let (_, (storage, _)) = sources?.iter().find(|(_, (_, positions))| !positions.is_empty())?;
-    Some(storage.types())
+/// The position in `domain.candidates` that matches `site`, if any.
+pub(crate) fn position(
+    domain: &DeclaredDomain,
+    site: Binding<'_>,
+    charge: &mut Charge,
+) -> Result<Option<usize>, AlignmentError> {
+    for (slot, candidate) in domain.candidates.iter().enumerate() {
+        if same_wire(candidate, site, charge)? {
+            return Ok(Some(slot));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn same_wire(
+    candidate: &Wire<Tree>,
+    site: Binding<'_>,
+    charge: &mut Charge,
+) -> Result<bool, AlignmentError> {
+    if candidate.definitions.is_empty() && !matches!(site.tree, Tree::Recursive(_)) {
+        return Ok(candidate.root == *site.tree);
+    }
+    let mut scratch = charge.split(0);
+    let mut seen = Vec::new();
+    same_tree(
+        &candidate.root,
+        &candidate.definitions,
+        site.tree,
+        site.definitions,
+        &mut seen,
+        &mut scratch,
+    )
+}
+
+fn same_fields(
+    left: &Fields,
+    left_defs: &[Tree],
+    right: &Fields,
+    right_defs: &[Tree],
+    seen: &mut Vec<(*const Tree, *const Tree)>,
+    charge: &mut Charge,
+) -> Result<bool, AlignmentError> {
+    if left.len() != right.len() {
+        return Ok(false);
+    }
+    for ((a, old), (b, new)) in left.iter().zip(right) {
+        if a != b || !same_tree(old, left_defs, new, right_defs, seen, charge)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn same_tree(
+    left: &Tree,
+    left_defs: &[Tree],
+    right: &Tree,
+    right_defs: &[Tree],
+    seen: &mut Vec<(*const Tree, *const Tree)>,
+    charge: &mut Charge,
+) -> Result<bool, AlignmentError> {
+    let pair = (core::ptr::from_ref(left), core::ptr::from_ref(right));
+    if matches!(left, Tree::Recursive(_)) || matches!(right, Tree::Recursive(_)) {
+        if seen.contains(&pair) {
+            return Ok(true);
+        }
+        charge.reserve(seen, 1)?;
+        seen.push(pair);
+        let left = match left {
+            Tree::Recursive(slot) => {
+                let Ok(index) = usize::try_from(*slot) else { return Ok(false) };
+                let Some(body) = left_defs.get(index) else { return Ok(false) };
+                body
+            }
+            other => other,
+        };
+        let right = match right {
+            Tree::Recursive(slot) => {
+                let Ok(index) = usize::try_from(*slot) else { return Ok(false) };
+                let Some(body) = right_defs.get(index) else { return Ok(false) };
+                body
+            }
+            other => other,
+        };
+        return same_tree(left, left_defs, right, right_defs, seen, charge);
+    }
+    match (left, right) {
+        (Tree::Named { path: a, inner: old }, Tree::Named { path: b, inner: new })
+        | (Tree::Wrapper { path: a, inner: old }, Tree::Wrapper { path: b, inner: new }) => {
+            Ok(a == b && same_tree(old, left_defs, new, right_defs, seen, charge)?)
+        }
+        (Tree::List { length: a, element: old }, Tree::List { length: b, element: new }) => {
+            Ok(a == b && same_tree(old, left_defs, new, right_defs, seen, charge)?)
+        }
+        (Tree::Option(old), Tree::Option(new)) | (Tree::Compact(old), Tree::Compact(new)) => {
+            same_tree(old, left_defs, new, right_defs, seen, charge)
+        }
+        (Tree::Record(old), Tree::Record(new)) => {
+            same_fields(old, left_defs, new, right_defs, seen, charge)
+        }
+        (Tree::Enum(old), Tree::Enum(new)) => {
+            if old.len() != new.len() {
+                return Ok(false);
+            }
+            for (a, b) in old.iter().zip(new) {
+                if a.index != b.index
+                    || a.name != b.name
+                    || !same_fields(&a.fields, left_defs, &b.fields, right_defs, seen, charge)?
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(left == right),
+    }
 }
 
 /// Whether the boundary changes the key encoding on both sides of a declaration.
-pub(crate) fn cuts(
-    logical: &shukuzo_core::merkle::Entry,
-    older: Option<&Sources>,
-    newer: Option<&Sources>,
-    admit: &mut Charge,
-) -> Result<bool, StoreError> {
-    use shukuzo_core::merkle::Entry;
-
-    let Entry::Index(path) = logical else { return Err(StoreError::UnsupportedEntry) };
-    let (Some(older), Some(newer)) = (key_schema(older), key_schema(newer)) else {
-        return Ok(false);
-    };
-    if older.identity() == newer.identity() {
-        return Ok(false);
-    }
-    let domains = paired(older, newer, path, admit);
-    match domains {
-        Ok((before, after)) => Ok(!before.same_encoding(&after)),
-        // A producer will refuse that declaration. There is no encoding under which to cut it.
-        Err(error) if error.kind() == ErrorKind::Source => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-fn paired(
-    older: &Schema,
-    newer: &Schema,
-    path: &Path<PortableForm>,
-    admit: &mut Charge,
-) -> Result<(TypeDomain, TypeDomain), StoreError> {
-    let older = TypeDomain::new(older, path, admit).map_err(super::extract::alignment_error)?;
-    let newer = TypeDomain::new(newer, path, admit).map_err(super::extract::alignment_error)?;
-    Ok((older, newer))
+pub(crate) fn cuts(older: Option<&IndexRun>, newer: Option<&IndexRun>) -> bool {
+    let (Some(older), Some(newer)) = (older, newer) else { return false };
+    let (Ok(older), Ok(newer)) = (&older.domain, &newer.domain) else { return false };
+    !older.same_encoding(newer)
 }

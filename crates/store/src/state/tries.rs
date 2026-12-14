@@ -11,8 +11,7 @@ use redb::{AccessGuard, ReadableTable, TableDefinition, TableHandle as _};
 use shukuzo_core::merkle::{Entry, MerkleValues, StorageBytes};
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
-use sp_storage::{ChildInfo, StateVersion};
+use sp_storage::{ChildInfo, StateVersion, well_known_keys};
 
 use crate::StoreError;
 use crate::nodes::head::{Head, Payload, Rows, Trie, Write, Written};
@@ -34,8 +33,8 @@ pub(crate) fn row_payload(row: &Row<'_>) -> Option<Payload> {
 
 /// A head row's value as the trie holds it: a stored value hash is the trie's, and `values` is
 /// read only for a long value the trie keeps inline.
-pub(crate) fn stored<K: redb::Key + 'static>(
-    values: &impl ReadableTable<K, &'static [u8]>,
+pub(crate) fn stored<K: redb::Key + 'static, V: ReadableTable<K, &'static [u8]>>(
+    values: &V,
     key: K::SelfType<'_>,
     row: &Row<'_>,
 ) -> Result<Payload, StoreError> {
@@ -70,8 +69,8 @@ impl HeadRow for Stored<Row<'static>> {
 }
 
 /// The head's main row `found` as the trie holds it.
-fn main_row<R: HeadRow>(
-    values: &impl ReadableTable<MainKey, &'static [u8]>,
+fn main_row<R: HeadRow, V: ReadableTable<MainKey, &'static [u8]>>(
+    values: &V,
     found: HeadEntry<'_, MainKey, R>,
 ) -> Result<(Vec<u8>, Payload), StoreError> {
     let (key, row) = found?;
@@ -86,8 +85,8 @@ struct ChildRow {
 }
 
 /// The head's child row `found`.
-fn child_row<R: HeadRow>(
-    values: &impl ReadableTable<ChildKey, &'static [u8]>,
+fn child_row<R: HeadRow, V: ReadableTable<ChildKey, &'static [u8]>>(
+    values: &V,
     found: HeadEntry<'_, ChildKey, R>,
 ) -> Result<ChildRow, StoreError> {
     let (key, row) = found?;
@@ -174,13 +173,17 @@ impl Rows for ChildRows<'_> {
 
 /// The tries of head rows `main` and `child_rows`, the rows of each child in one run: the child
 /// table orders its keys by child first.
-fn build(
-    main: impl Iterator<Item = Result<(Vec<u8>, Payload), StoreError>>,
-    child_rows: impl Iterator<Item = Result<ChildRow, StoreError>>,
+fn build<
+    M: Iterator<Item = Result<(Vec<u8>, Payload), StoreError>>,
+    C: Iterator<Item = Result<ChildRow, StoreError>>,
+>(
+    main: M,
+    child_rows: C,
 ) -> Result<Head, StoreError> {
     let main = Trie::build(main)?;
     let mut rows = child_rows.peekable();
     let mut children = BTreeMap::new();
+    // Bound: each pass consumes one child's first row and its contiguous run until `rows` is exhausted.
     while let Some(found) = rows.next() {
         let ChildRow { child, row } = found?;
         let run = iter::once(Ok(row)).chain(iter::from_fn(|| {
@@ -192,7 +195,7 @@ fn build(
         }));
         let trie = Trie::build(run)?;
         let child = child
-            .strip_prefix(DEFAULT_CHILD_STORAGE_KEY_PREFIX)
+            .strip_prefix(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
             .ok_or(StoreError::RecordMismatch)?;
         let _ = children.insert(Vec::from(child), trie);
     }
@@ -232,11 +235,14 @@ pub(crate) fn imported(flat: &flat::Tables<'_>) -> Result<(Head, MerkleValues), 
 /// Refuses a head whose main state names a child root its child rows do not hash to, or that
 /// holds child rows no main row names.
 fn check_child_roots(head: &Head, main: &flat::Trie<'_, MainKey>) -> Result<(), StoreError> {
-    let mut named = 0_usize;
-    for found in main.head.range(DEFAULT_CHILD_STORAGE_KEY_PREFIX..)? {
+    let mut named: usize = 0;
+    for found in main.head.range(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX..)? {
         let (key, row) = found?;
         let key = key.value();
-        let Some(child) = key.strip_prefix(DEFAULT_CHILD_STORAGE_KEY_PREFIX) else { break };
+        let Some(child) = key.strip_prefix(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
+        else {
+            break;
+        };
         let trie = head.children.get(child);
         named += usize::from(trie.is_some());
         let root = *trie.unwrap_or(&Trie::EMPTY).root();
@@ -566,7 +572,7 @@ mod tests {
             )
             .unwrap();
         write.commit().unwrap();
-        let refused = super::dense(&database.begin_read().unwrap()).map(drop);
+        let refused = crate::state::tries::dense(&database.begin_read().unwrap()).map(drop);
         assert!(matches!(refused, Err(StoreError::MalformedRecord)), "{refused:?}");
     }
 }

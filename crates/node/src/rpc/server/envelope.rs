@@ -5,8 +5,9 @@
 //! field refused, the fields also as a four-element array), with the same id, method and params.
 //! The differential test below compares it with that derived struct over generated bodies.
 
-use jsonrpsee::types::Id;
 use std::borrow::Cow;
+
+use jsonrpsee::types::Id;
 
 /// A request's fields: its id, its method and its raw params, borrowed from the body unless a
 /// string's escapes had to be decoded.
@@ -79,10 +80,15 @@ pub(crate) fn batch(body: &[u8]) -> Option<impl Iterator<Item = &[u8]> + Clone> 
 }
 
 impl<'body> Envelope<'body> {
+    /// The envelope of `body`, `None` where serde refuses it.
+    pub(crate) fn parse(body: &'body [u8]) -> Option<Self> {
+        Self::read(body, Kind::Call)
+    }
+
     /// SDK-retained fields and temporary escaped subscription-ID decoding. The method is
     /// dropped after lookup, before retaining either receipt.
     pub(crate) fn owned_bytes(&self, kind: CallKind) -> (usize, usize) {
-        let copies = super::input::SDK_ID_COPIES;
+        let copies = crate::rpc::server::input::SDK_ID_COPIES;
         let (id, decoded) = match (&self.id, kind) {
             (Id::Str(Cow::Borrowed(text)), CallKind::Plain) => (text.len(), 0),
             (Id::Str(Cow::Owned(text)), CallKind::Plain) => (text.capacity(), 0),
@@ -97,11 +103,6 @@ impl<'body> Envelope<'body> {
             None => 0,
         };
         (id + params, decoded)
-    }
-
-    /// The envelope of `body`, `None` where serde refuses it.
-    pub(crate) fn parse(body: &'body [u8]) -> Option<Self> {
-        Self::read(body, Kind::Call)
     }
 
     fn read(body: &'body [u8], kind: Kind) -> Option<Self> {
@@ -152,6 +153,7 @@ enum Escape {
 impl<'body> Reader<'body> {
     /// Skips JSON whitespace; the byte after it, `None` at the end.
     fn whitespace(&mut self) -> Option<u8> {
+        // Bound: one whitespace byte at a time until a token or end of input.
         while let Some(b' ' | b'\n' | b'\t' | b'\r') = self.bytes.get(self.at) {
             self.at += 1;
         }
@@ -187,6 +189,7 @@ impl<'body> Reader<'body> {
         let mut method = None;
         let mut params = None;
         let mut first = true;
+        // Bound: one field at a time until the closing brace or invalid input.
         loop {
             let mut next = self.whitespace()?;
             if next == b'}' {
@@ -378,6 +381,7 @@ impl<'body> Reader<'body> {
     }
 
     fn digits(&mut self) {
+        // Bound: one digit at a time until a non-digit or end of input.
         while self.bytes.get(self.at).is_some_and(u8::is_ascii_digit) {
             self.at += 1;
         }
@@ -387,6 +391,7 @@ impl<'body> Reader<'body> {
     /// escapes with paired surrogates, UTF-8; borrowed unless it holds an escape.
     fn string(&mut self) -> Option<Cow<'body, str>> {
         let start = self.at;
+        // Bound: scan bytes until a quote, escape, control byte or end of input.
         loop {
             match *self.bytes.get(self.at)? {
                 b'"' => {
@@ -403,6 +408,7 @@ impl<'body> Reader<'body> {
         }
         // Decode into one exact allocation: escaped fields never grow a second scratch copy.
         let mut end = self.at;
+        // Bound: skip a byte or escape pair until an unescaped quote or end of input.
         loop {
             match *self.bytes.get(end)? {
                 b'"' => break,
@@ -414,6 +420,7 @@ impl<'body> Reader<'body> {
         text.extend_from_slice(
             self.bytes.get(start..self.at).expect("a string lies within the body"),
         );
+        // Bound: decode a byte or escape until the closing quote or invalid input.
         loop {
             let byte = *self.bytes.get(self.at)?;
             self.at += 1;
@@ -476,7 +483,7 @@ impl<'body> Reader<'body> {
     fn hex(&mut self) -> Option<u16> {
         let digits = self.bytes.get(self.at..self.at + 4)?;
         self.at += 4;
-        let mut unit = 0_u16;
+        let mut unit: u16 = 0;
         for digit in digits {
             let value = match digit {
                 b'0'..=b'9' => digit - b'0',
@@ -493,6 +500,7 @@ impl<'body> Reader<'body> {
     /// escapes' syntax and control bytes (`SliceRead::ignore_str`), nested without a depth bound.
     fn skip(&mut self) -> Option<()> {
         let mut open = Open::default();
+        // Bound: consume values or opening delimiters until the outer value ends or fails.
         loop {
             let opened = match self.whitespace()? {
                 b'n' => self.literal(b"null").map(|()| None)?,
@@ -526,6 +534,7 @@ impl<'body> Reader<'body> {
                 }
                 self.at += 1;
             }
+            // Bound: pop one container per closing delimiter until a comma, end or error.
             loop {
                 let Some(container) = open.top() else { return Some(()) };
                 match self.whitespace()? {
@@ -565,6 +574,7 @@ impl<'body> Reader<'body> {
 
     /// A string whose `"` is taken, skipped.
     fn skip_string(&mut self) -> Option<()> {
+        // Bound: skip a byte or escape until the closing quote or invalid input.
         loop {
             let byte = *self.bytes.get(self.at)?;
             self.at += 1;
@@ -627,10 +637,11 @@ fn bit(depth: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use jsonrpsee::types::{InvalidRequest, Notification, TwoPointZero};
     use serde::Deserialize;
     use serde_json::value::RawValue;
+
+    use super::*;
 
     /// The serde envelope the one-pass reader replaced: `jsonrpsee_types::Request`'s fields with
     /// its derived semantics, its id read by one visitor accepting what `Id`'s untagged derive
@@ -649,37 +660,39 @@ mod tests {
 
     struct Identifier<'a>(Id<'a>);
 
+    struct IdentifierVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for IdentifierVisitor {
+        type Value = Identifier<'de>;
+        fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            formatter.write_str("null, an unsigned integer or a string")
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(Identifier(Id::Null))
+        }
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Identifier(Id::Number(v)))
+        }
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            match u64::try_from(v) {
+                Ok(unsigned) => Ok(Identifier(Id::Number(unsigned))),
+                Err(_) => Err(E::invalid_value(serde::de::Unexpected::Signed(v), &self)),
+            }
+        }
+        fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+            Ok(Identifier(Id::Str(Cow::Borrowed(v))))
+        }
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Identifier(Id::Str(Cow::Owned(v.to_owned()))))
+        }
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Identifier(Id::Str(Cow::Owned(v))))
+        }
+    }
+
     impl<'de: 'a, 'a> Deserialize<'de> for Identifier<'a> {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            struct Visitor;
-            impl<'de> serde::de::Visitor<'de> for Visitor {
-                type Value = Identifier<'de>;
-                fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                    formatter.write_str("null, an unsigned integer or a string")
-                }
-                fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                    Ok(Identifier(Id::Null))
-                }
-                fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
-                    Ok(Identifier(Id::Number(v)))
-                }
-                fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                    match u64::try_from(v) {
-                        Ok(unsigned) => Ok(Identifier(Id::Number(unsigned))),
-                        Err(_) => Err(E::invalid_value(serde::de::Unexpected::Signed(v), &self)),
-                    }
-                }
-                fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
-                    Ok(Identifier(Id::Str(Cow::Borrowed(v))))
-                }
-                fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-                    Ok(Identifier(Id::Str(Cow::Owned(v.to_owned()))))
-                }
-                fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
-                    Ok(Identifier(Id::Str(Cow::Owned(v))))
-                }
-            }
-            deserializer.deserialize_any(Visitor)
+            deserializer.deserialize_any(IdentifierVisitor)
         }
     }
 
@@ -701,13 +714,13 @@ mod tests {
             let invalid = serde_json::from_slice::<InvalidRequest<'_>>(body).map(|value| value.id);
             match invalid {
                 Ok(id) => assert_eq!(
-                    super::invalid(body),
+                    crate::rpc::server::envelope::invalid(body),
                     Some(id),
                     "SDK refusal id differs for {:?}",
                     String::from_utf8_lossy(body)
                 ),
                 Err(error) => assert!(
-                    super::invalid(body).is_none(),
+                    crate::rpc::server::envelope::invalid(body).is_none(),
                     "SDK refused {:?}: {error}",
                     String::from_utf8_lossy(body)
                 ),
@@ -722,7 +735,7 @@ mod tests {
         for body in [
             &br#"["2.0","method",[]]"#[..],
             br#"["2.0","method"]"#,
-            br#"[1]"#,
+            b"[1]",
             br#"["a\u0020b"]"#,
             br#"{"id":1,"id":2}"#,
             br#"{"jsonrpc":"2.0","method":"x","id":[],"params":null}"#,
@@ -752,7 +765,7 @@ mod tests {
                 ),
                 Err(_) => None,
             };
-            let actual = batch(&bytes).map(|entries| entries.collect::<Vec<_>>());
+            let actual = batch(&bytes).map(Iterator::collect::<Vec<_>>);
             assert_eq!(actual, expected, "{:?}", String::from_utf8_lossy(&bytes));
         }
     }
@@ -771,7 +784,7 @@ mod tests {
         assert_eq!(used.bytes, 0);
     }
 
-    /// SplitMix64: the generator's deterministic randomness.
+    /// `SplitMix64`: the generator's deterministic randomness.
     struct Random(u64);
 
     impl Random {
@@ -875,17 +888,17 @@ mod tests {
     struct Generator(Random);
 
     impl Generator {
-        fn space(&mut self, out: &mut Vec<u8>) {
+        fn space(&mut self, buffer: &mut Vec<u8>) {
             if self.0.chance(25) {
                 // reason: whitespace JSON refuses (the last three) stays rare, so most bodies
                 // reach the fields.
                 let spaces = if self.0.chance(2) { &SPACES[..] } else { &SPACES[..5] };
-                out.extend_from_slice(self.0.pick(spaces));
+                buffer.extend_from_slice(self.0.pick(spaces));
             }
         }
 
         /// A string's bytes after its opening quote, with its closing quote.
-        fn string_body(&mut self, out: &mut Vec<u8>, base: &str) {
+        fn string_body(&mut self, buffer: &mut Vec<u8>, base: &str) {
             for character in base.chars() {
                 if self.0.chance(15) {
                     let unit = u32::from(character);
@@ -895,46 +908,46 @@ mod tests {
                         } else {
                             format!("\\u{unit:04X}")
                         };
-                        out.extend_from_slice(escaped.as_bytes());
+                        buffer.extend_from_slice(escaped.as_bytes());
                         continue;
                     }
                 }
-                out.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes());
+                buffer.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes());
             }
             if self.0.chance(4) {
                 for _ in 0..self.0.below(4) {
-                    out.extend_from_slice(self.0.pick(&PIECES));
+                    buffer.extend_from_slice(self.0.pick(&PIECES));
                 }
             }
-            out.push(b'"');
+            buffer.push(b'"');
         }
 
-        fn string(&mut self, out: &mut Vec<u8>, base: &str) {
-            out.push(b'"');
-            self.string_body(out, base);
+        fn string(&mut self, buffer: &mut Vec<u8>, base: &str) {
+            buffer.push(b'"');
+            self.string_body(buffer, base);
         }
 
-        fn number(&mut self, out: &mut Vec<u8>) {
+        fn number(&mut self, buffer: &mut Vec<u8>) {
             if self.0.chance(70) {
-                out.extend_from_slice(self.0.pick(&NUMBERS).as_bytes());
+                buffer.extend_from_slice(self.0.pick(&NUMBERS).as_bytes());
             } else {
-                out.extend_from_slice(self.0.next().to_string().as_bytes());
+                buffer.extend_from_slice(self.0.next().to_string().as_bytes());
             }
         }
 
         /// Any value, nested at most `depth` deep, occasionally very deep.
-        fn value(&mut self, out: &mut Vec<u8>, depth: usize) {
-            self.space(out);
+        fn value(&mut self, buffer: &mut Vec<u8>, depth: usize) {
+            self.space(buffer);
             match self.0.below(if depth == 0 { 7 } else { 10 }) {
-                0 => out.extend_from_slice(b"null"),
-                1 => out.extend_from_slice(self.0.pick(&[
+                0 => buffer.extend_from_slice(b"null"),
+                1 => buffer.extend_from_slice(self.0.pick(&[
                     &b"true"[..],
                     b"false",
                     b"nul",
                     b"tru",
                     b"nulll",
                 ])),
-                2 | 3 => self.number(out),
+                2 | 3 => self.number(buffer),
                 4..=6 => {
                     let base = *self.0.pick(&[
                         "",
@@ -944,64 +957,64 @@ mod tests {
                         "\u{e9}t\u{e9}",
                         "\u{1f600}",
                     ]);
-                    self.string(out, base);
+                    self.string(buffer, base);
                 }
                 7 if self.0.chance(3) => {
                     let deep = 1 + self.0.below(300);
-                    out.extend(core::iter::repeat_n(b'[', deep));
-                    out.extend(core::iter::repeat_n(b']', deep));
+                    buffer.extend(core::iter::repeat_n(b'[', deep));
+                    buffer.extend(core::iter::repeat_n(b']', deep));
                 }
                 7 | 8 => {
-                    out.push(b'[');
+                    buffer.push(b'[');
                     let count = self.0.below(4);
                     for index in 0..count {
                         if index > 0 {
-                            self.separator(out, b',');
+                            self.separator(buffer, b',');
                         }
-                        self.value(out, depth - 1);
+                        self.value(buffer, depth - 1);
                     }
-                    self.space(out);
-                    out.push(b']');
+                    self.space(buffer);
+                    buffer.push(b']');
                 }
                 _ => {
-                    out.push(b'{');
+                    buffer.push(b'{');
                     let count = self.0.below(4);
                     for index in 0..count {
                         if index > 0 {
-                            self.separator(out, b',');
+                            self.separator(buffer, b',');
                         }
-                        self.space(out);
+                        self.space(buffer);
                         let base = *self.0.pick(&UNKNOWN);
-                        self.string(out, base);
-                        self.separator(out, b':');
-                        self.value(out, depth - 1);
+                        self.string(buffer, base);
+                        self.separator(buffer, b':');
+                        self.value(buffer, depth - 1);
                     }
-                    self.space(out);
-                    out.push(b'}');
+                    self.space(buffer);
+                    buffer.push(b'}');
                 }
             }
         }
 
         /// `separator`, rarely missing, doubled or another.
-        fn separator(&mut self, out: &mut Vec<u8>, separator: u8) {
-            self.space(out);
+        fn separator(&mut self, buffer: &mut Vec<u8>, separator: u8) {
+            self.space(buffer);
             match self.0.below(300) {
                 0 => {}
-                1 => out.extend_from_slice(&[separator, separator]),
-                2 => out.push(*self.0.pick(b",:;")),
-                _ => out.push(separator),
+                1 => buffer.extend_from_slice(&[separator, separator]),
+                2 => buffer.push(*self.0.pick(b",:;")),
+                _ => buffer.push(separator),
             }
-            self.space(out);
+            self.space(buffer);
         }
 
         /// A field's value: mostly the kind the field takes, sometimes any value.
-        fn field(&mut self, out: &mut Vec<u8>, name: &str) {
+        fn field(&mut self, buffer: &mut Vec<u8>, name: &str) {
             if self.0.chance(3) {
-                return self.value(out, 3);
+                return self.value(buffer, 3);
             }
-            self.space(out);
+            self.space(buffer);
             match name {
-                "jsonrpc" if self.0.chance(80) => out.extend_from_slice(b"\"2.0\""),
+                "jsonrpc" if self.0.chance(80) => buffer.extend_from_slice(b"\"2.0\""),
                 "jsonrpc" => {
                     let version = *self.0.pick(&[
                         "\"2.0\"",
@@ -1015,44 +1028,44 @@ mod tests {
                         "null",
                         "\"2.0",
                     ]);
-                    out.extend_from_slice(version.as_bytes());
+                    buffer.extend_from_slice(version.as_bytes());
                 }
                 "id" => match self.0.below(4) {
-                    0 | 1 => self.number(out),
+                    0 | 1 => self.number(buffer),
                     2 => {
                         let base = *self.0.pick(&["", "1", "seven", "a\u{e9}", "\u{1f600}"]);
-                        self.string(out, base);
+                        self.string(buffer, base);
                     }
-                    _ => out.extend_from_slice(self.0.pick(&[&b"null"[..], b"true", b"[]", b"{}", b"[1]"])),
+                    _ => buffer.extend_from_slice(self.0.pick(&[&b"null"[..], b"true", b"[]", b"{}", b"[1]"])),
                 },
                 "method" => {
                     let base = *self.0.pick(&["chain_getHeader", "state_getStorage", "", "m\u{e9}thod"]);
-                    self.string(out, base);
+                    self.string(buffer, base);
                 }
                 _ => match self.0.below(4) {
-                    0 => out.extend_from_slice(self.0.pick(&[&b"null"[..], b"nul", b"[]", b"{}"])),
-                    1 => out.extend_from_slice(br#"["0x0707070707070707070707070707070707070707070707070707070707070707","0x00"]"#),
-                    _ => self.value(out, 4),
+                    0 => buffer.extend_from_slice(self.0.pick(&[&b"null"[..], b"nul", b"[]", b"{}"])),
+                    1 => buffer.extend_from_slice(br#"["0x0707070707070707070707070707070707070707070707070707070707070707","0x00"]"#),
+                    _ => self.value(buffer, 4),
                 },
             }
         }
 
         /// One body: an object of fields, sometimes the four-element array form, then mutated.
         fn body(&mut self) -> Vec<u8> {
-            let mut out = Vec::new();
-            self.space(&mut out);
+            let mut buffer = Vec::new();
+            self.space(&mut buffer);
             if self.0.chance(10) {
-                out.push(b'[');
+                buffer.push(b'[');
                 let count = self.0.below(7);
                 for index in 0..count {
                     if index > 0 {
-                        self.separator(&mut out, b',');
+                        self.separator(&mut buffer, b',');
                     }
                     let name = NAMES[index.min(3)];
-                    self.field(&mut out, name);
+                    self.field(&mut buffer, name);
                 }
-                self.space(&mut out);
-                out.push(b']');
+                self.space(&mut buffer);
+                buffer.push(b']');
             } else {
                 let mut names =
                     NAMES.iter().copied().filter(|_| self.0.chance(97)).collect::<Vec<_>>();
@@ -1066,57 +1079,57 @@ mod tests {
                 for index in (1..names.len()).rev() {
                     names.swap(index, self.0.below(index + 1));
                 }
-                out.push(b'{');
+                buffer.push(b'{');
                 for (index, name) in names.iter().enumerate() {
                     if index > 0 {
-                        self.separator(&mut out, b',');
+                        self.separator(&mut buffer, b',');
                     }
-                    self.space(&mut out);
-                    self.string(&mut out, name);
-                    self.separator(&mut out, b':');
+                    self.space(&mut buffer);
+                    self.string(&mut buffer, name);
+                    self.separator(&mut buffer, b':');
                     if NAMES.contains(name) {
-                        self.field(&mut out, name);
+                        self.field(&mut buffer, name);
                     } else {
-                        self.value(&mut out, 3);
+                        self.value(&mut buffer, 3);
                     }
                 }
                 if self.0.chance(3) {
-                    out.push(b',');
+                    buffer.push(b',');
                 }
-                self.space(&mut out);
-                out.push(b'}');
+                self.space(&mut buffer);
+                buffer.push(b'}');
             }
             if self.0.chance(2) {
-                out.extend_from_slice(self.0.pick(&[&b"x"[..], b"}", b",", b"{}", b"\0", b"]"]));
+                buffer.extend_from_slice(self.0.pick(&[&b"x"[..], b"}", b",", b"{}", b"\0", b"]"]));
             }
-            self.space(&mut out);
+            self.space(&mut buffer);
             if self.0.chance(5) {
                 for _ in 0..1 + self.0.below(3) {
-                    self.mutate(&mut out);
+                    self.mutate(&mut buffer);
                 }
             }
-            out
+            buffer
         }
 
         /// A byte flipped, removed, inserted or a span repeated.
-        fn mutate(&mut self, out: &mut Vec<u8>) {
-            if out.is_empty() {
+        fn mutate(&mut self, buffer: &mut Vec<u8>) {
+            if buffer.is_empty() {
                 return;
             }
-            let at = self.0.below(out.len());
+            let at = self.0.below(buffer.len());
             match self.0.below(4) {
-                0 => out[at] ^= 1 << self.0.below(8),
+                0 => buffer[at] ^= 1 << self.0.below(8),
                 1 => {
-                    let _ = out.remove(at);
+                    let _ = buffer.remove(at);
                 }
                 2 => {
                     let byte = *self.0.pick(b"{}[],:\"\\ 0-.eEnu\xff\x80");
-                    out.insert(at, byte);
+                    buffer.insert(at, byte);
                 }
                 _ => {
-                    let end = (at + self.0.below(8)).min(out.len());
-                    let span = out[at..end].to_vec();
-                    let _ = out.splice(at..at, span);
+                    let end = (at + self.0.below(8)).min(buffer.len());
+                    let span = buffer[at..end].to_vec();
+                    let _ = buffer.splice(at..at, span);
                 }
             }
         }

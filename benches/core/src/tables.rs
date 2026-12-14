@@ -85,7 +85,7 @@ fn measure(
     };
     let source = Schema::try_new(Arc::clone(&metadata), &identity, &[]).unwrap();
     let (signature, extensions) = extract();
-    let signer = source.address(signature.address_id).unwrap().1.signer();
+    let signer = source.address(signature.address_id).unwrap().signer();
     let expected = Table::try_from_schema(&source, signer).unwrap();
     let columns = expected.types().columns();
     assert_eq!(columns[0].0, signature.address_id);

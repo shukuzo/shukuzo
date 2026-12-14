@@ -1,10 +1,11 @@
 //! Mined receipts, with cumulative gas and block-wide log positions retained at full width.
-use super::{Log, LogInclusion, data, fields, gas_used};
-use crate::rpc::eth::{EthError, fee, stored, transaction};
-use crate::rpc::{RpcError, RuntimeCalls};
 use jsonrpsee::Extensions;
 use serde_json::{Value, json};
 use sp_core::{H256, U256};
+
+use crate::rpc::eth::receipt::{Log, LogInclusion, fields};
+use crate::rpc::eth::{EthError, fee, stored, transaction};
+use crate::rpc::{RpcError, RuntimeCalls};
 
 /// Formats either every included receipt or the single requested occurrence. Prefixes
 /// still include all receipts before the selected one, even where their logs are omitted.
@@ -35,12 +36,13 @@ pub(crate) async fn at(
     let prices = fee::at(calls, extensions, native).await?;
     let block_hash = block.header.hash();
     let mut total = U256::zero();
-    let mut offset = 0_u64;
+    let mut offset: u64 = 0;
     let mut answers = Vec::with_capacity(if only.is_some() { 1 } else { count });
+    // reason: the checks above require both lengths to equal the block's transaction count.
     for (index, (status, receipt)) in statuses.iter().zip(&receipts).take(count).enumerate() {
-        let (gas, cumulative) = gas_used(&receipts, index, &total)?;
+        let (gas, cumulative) = crate::rpc::eth::receipt::gas_used(&receipts, index, &total)?;
         total = cumulative;
-        let rows = &data(receipt).logs;
+        let rows = &crate::rpc::eth::receipt::data(receipt).logs;
         let first = offset;
         offset += u64::try_from(rows.len()).expect("a SCALE vector count fits in u64");
         if only.is_some_and(|(found, _)| found != index) {

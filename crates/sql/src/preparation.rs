@@ -1,10 +1,6 @@
-use crate::error::SqlError;
-use crate::tables::IDENTITY_LEN;
 use core::ops::RangeInclusive;
 use parking_lot::Mutex;
-use shukuzo_core::memory::Charge;
-use shukuzo_core::merkle::Entry;
-use shukuzo_store::code::{self, Run};
+use shukuzo_store::code;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::{ReadView, StoreError};
 use sp_core::traits::CallContext;
@@ -76,79 +72,6 @@ impl Preparation {
             self.query.as_ref(),
         )?);
         Ok(Arc::clone(self.blocks.lock().get_or_insert(blocks)))
-    }
-
-    pub(crate) fn read(
-        &self,
-        blocks: RangeInclusive<u32>,
-    ) -> Result<impl DoubleEndedIterator<Item = RangeInclusive<u32>>, SqlError> {
-        if blocks.is_empty() {
-            return Err(SqlError::InvalidRange);
-        }
-        let head = self.finalized.header().number;
-        if *blocks.end() > head {
-            return Err(SqlError::MissingHistory { head });
-        }
-        Ok(self.source.sources().filter_map(move |(range, _)| overlap(range, &blocks)))
-    }
-
-    /// The runtime each run of `states` selects under `context`, coalesced as `code::prepare`
-    /// coalesces them.
-    pub(crate) fn selected<T, Row: FnMut(Run) -> Option<T>>(
-        &self,
-        states: RangeInclusive<u32>,
-        context: CallContext,
-        row: Row,
-    ) -> Result<(Vec<T>, Charge), StoreError> {
-        let mut charge = self.source.charge()?;
-        let runs = code::project(
-            self.source.sources().filter_map(|(range, source)| {
-                overlap(range, &states).map(|common| (common, source))
-            }),
-            context,
-            &mut charge,
-            row,
-        )?;
-        Ok((runs, charge))
-    }
-
-    /// The typed runs of `blocks`: each run's source state and context (see `code::typing`).
-    pub(crate) fn typed(
-        &self,
-        blocks: RangeInclusive<u32>,
-    ) -> Result<impl DoubleEndedIterator<Item = (RangeInclusive<u32>, u32, CallContext)>, SqlError>
-    {
-        let runs = self.read(code::parents(&blocks))?;
-        Ok(code::typing(runs.map(|run| (run, ())), &blocks).map(|typed| {
-            (typed.blocks.clone(), code::state(*typed.blocks.start()).0, typed.context)
-        }))
-    }
-
-    /// [`Self::typed`] for `entry`: Extrinsics have no genesis body.
-    pub(crate) fn entry(
-        &self,
-        entry: &Entry,
-        blocks: RangeInclusive<u32>,
-    ) -> Result<impl DoubleEndedIterator<Item = (RangeInclusive<u32>, u32, CallContext)>, SqlError>
-    {
-        let extrinsics = *entry == Entry::Extrinsics;
-        Ok(self
-            .typed(blocks)?
-            .filter(move |(_, _, context)| !extrinsics || *context == CallContext::Onchain))
-    }
-
-    pub(crate) fn identity(&self, block: u32) -> Result<Option<[u8; IDENTITY_LEN]>, StoreError> {
-        Ok(self.declared(block)?.map(|(identity, _)| identity))
-    }
-
-    /// The metadata identity and spec version state `block` declares (see
-    /// `code::Source::declared`).
-    pub(crate) fn declared(
-        &self,
-        block: u32,
-    ) -> Result<Option<([u8; IDENTITY_LEN], u32)>, StoreError> {
-        let Some((_, Some(source))) = self.source.source(block) else { return Ok(None) };
-        source.declared()
     }
 }
 

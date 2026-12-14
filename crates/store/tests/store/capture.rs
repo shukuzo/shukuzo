@@ -1,5 +1,10 @@
 //! The warmed history captures' allocation counts, measured under the counting allocator.
 
+use std::collections::BTreeSet;
+use std::io::Write as _;
+
+use parity_scale_codec::Encode as _;
+use shukuzo_core::merkle::{Entry, Key};
 use shukuzo_test_utils::allocations;
 
 #[expect(
@@ -13,11 +18,6 @@ mod capture_history;
 /// stay within their allocation limits and repeat their counts for each requested set size.
 #[test]
 fn history_capture_allocation_counts() {
-    use parity_scale_codec::Encode as _;
-    use shukuzo_core::merkle::{Entry, Key};
-    use std::collections::BTreeSet;
-    use std::io::Write as _;
-
     let (_directory, store, _) = capture_history::store(63);
     let head = store.finalized(None).unwrap().unwrap();
     let blocks = 31..=63;

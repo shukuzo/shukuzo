@@ -1,10 +1,23 @@
 //! Compiles portable declarations to SCALE trees independent of registry numbering.
 
+#![expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::disallowed_methods,
+    trivial_numeric_casts,
+    reason = "the parity_scale_codec::Encode enum derive writes the variant index with a cast and conversion"
+)]
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+
 use frame_metadata::RuntimeMetadata;
-use parity_scale_codec::{Decode, Encode};
+use parity_scale_codec::{Decode, Encode, Input, Output};
+use scale_bits::scale::format::{Format, OrderFormat, StoreFormat};
 use scale_info::form::PortableForm;
 use scale_info::{
-    Field, IntoPortable as _, PortableRegistry, Type, TypeDef, TypeDefPrimitive, TypeInfo as _,
+    Field, IntoPortable as _, Path, PortableRegistry, Type, TypeDef, TypeDefPrimitive,
+    TypeInfo as _,
 };
 
 use crate::decode::Depth;
@@ -78,87 +91,114 @@ impl Outer {
 /// A record in declaration order. Unnamed fields are positional.
 pub type Fields = Vec<(Option<String>, Tree)>;
 
-pub use encoded::{Address, Tree};
+/// A declaration with its finite definitions in first-use order.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub struct Wire<T> {
+    /// The roots in declaration order.
+    pub root: T,
+    /// The body of each local recursive reference.
+    pub definitions: Vec<Tree>,
+}
 
-#[expect(
-    clippy::as_conversions,
-    clippy::cast_possible_truncation,
-    clippy::disallowed_methods,
-    trivial_numeric_casts,
-    reason = "the parity_scale_codec::Encode enum derive writes the variant index with a cast and conversion"
-)]
-mod encoded {
-    use super::{Arm, Fields};
-    use parity_scale_codec::{Decode, Encode};
-    use scale_info::TypeDefPrimitive;
+/// The validated SCALE bit layout. Its code is the store byte count and the order bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bits(pub Format);
 
-    /// One declared type. References stop at recursive groups and at the runtime's outer enums.
-    #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
-    pub enum Tree {
-        /// A SCALE primitive.
-        Primitive(TypeDefPrimitive),
-        /// The linked SDK's account type.
-        Account,
-        /// The linked SDK's module error.
-        ModuleError,
-        /// A byte sequence or fixed array.
-        Bytes(Option<u32>),
-        /// A sequence or fixed array of the element.
-        List {
-            /// The length of a fixed array.
-            length: Option<u32>,
-            /// The element declaration.
-            element: Box<Self>,
-        },
-        /// A tuple or composite.
-        Record(Fields),
-        /// The SCALE index, name and payload of each arm.
-        Enum(Vec<Arm>),
-        /// A validated prelude option.
-        Option(Box<Self>),
-        /// A compact value.
-        Compact(Box<Self>),
-        /// A named single-field type.
-        Wrapper {
-            /// The declared path.
-            path: String,
-            /// The wrapped declaration.
-            inner: Box<Self>,
-        },
-        /// Bit storage and bit order.
-        Bits {
-            /// The storage integer.
-            store: TypeDefPrimitive,
-            /// The order's path.
-            order: String,
-        },
-        /// The call arms of this runtime.
-        OuterCall,
-        /// The event arms of this runtime.
-        OuterEvent,
-        /// A type belonging to a recursive group.
-        Recursive(String),
-    }
-
-    /// The account paths of a single address. Only one match selects a decoder.
-    #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
-    pub enum Address {
-        /// The address declares no SDK account.
-        None,
-        /// The one declared account and its position in this registry.
-        One {
-            /// The account's path in the address.
-            path: String,
-            /// The node the decoder reports.
-            id: u32,
-        },
-        /// A repeated path or alternative paths, in encoding order.
-        Several(Vec<String>),
+impl Encode for Bits {
+    fn encode_to<T: Output + ?Sized>(&self, output: &mut T) {
+        let bytes = match self.0.store {
+            StoreFormat::U8 => 1_u8,
+            StoreFormat::U16 => 2,
+            StoreFormat::U32 => 4,
+            StoreFormat::U64 => 8,
+        };
+        (bytes, self.0.order == OrderFormat::Msb0).encode_to(output);
     }
 }
 
+impl Decode for Bits {
+    fn decode<T: Input>(input: &mut T) -> Result<Self, parity_scale_codec::Error> {
+        let (bytes, high) = <(u8, bool)>::decode(input)?;
+        let store = match bytes {
+            1 => StoreFormat::U8,
+            2 => StoreFormat::U16,
+            4 => StoreFormat::U32,
+            8 => StoreFormat::U64,
+            _ => return Err("invalid bit store width".into()),
+        };
+        let order = if high { OrderFormat::Msb0 } else { OrderFormat::Lsb0 };
+        Ok(Self(Format::new(store, order)))
+    }
+}
+
+/// One declared type. References stop at recursive groups and at the runtime's outer enums.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub enum Tree {
+    /// A SCALE primitive.
+    Primitive(TypeDefPrimitive),
+    /// The linked SDK's account type.
+    Account,
+    /// The linked SDK's module error.
+    ModuleError,
+    /// A byte sequence or fixed array.
+    Bytes(Option<u32>),
+    /// A sequence or fixed array of the element.
+    List {
+        /// The length of a fixed array.
+        length: Option<u32>,
+        /// The element declaration.
+        element: Box<Self>,
+    },
+    /// A tuple or composite.
+    Record(Fields),
+    /// The SCALE index, name and payload of each arm.
+    Enum(Vec<Arm>),
+    /// A validated prelude option.
+    Option(Box<Self>),
+    /// A compact value.
+    Compact(Box<Self>),
+    /// A record or enum with a declared path.
+    Named {
+        /// Every segment, including the module.
+        path: Path<PortableForm>,
+        /// The record or enum body.
+        inner: Box<Self>,
+    },
+    /// A named single-field type.
+    Wrapper {
+        /// The declared path.
+        path: Path<PortableForm>,
+        /// The wrapped declaration.
+        inner: Box<Self>,
+    },
+    /// Bit storage and bit order.
+    Bits(Bits),
+    /// The call arms of this runtime.
+    OuterCall,
+    /// The event arms of this runtime.
+    OuterEvent,
+    /// The zero-based position of a recursive type in this declaration's definitions.
+    Recursive(u32),
+}
+
+/// The account paths of a single address. Only one match selects a decoder.
+#[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
+pub enum Address {
+    /// The address declares no SDK account.
+    None,
+    /// The one declared account and its position in this registry.
+    One {
+        /// The account's path in the address.
+        path: String,
+        /// The node the decoder reports.
+        id: u32,
+    },
+    /// A repeated path or alternative paths, in encoding order.
+    Several(Vec<String>),
+}
+
 /// The SDK path used for both type recognition and account index keys.
-pub fn account_path() -> scale_info::Path<PortableForm> {
+pub fn account_path() -> Path<PortableForm> {
     sp_core::crypto::AccountId32::type_info().path.into_portable(&mut scale_info::Registry::new())
 }
 
@@ -231,21 +271,43 @@ impl Address {
     }
 }
 
-pub(crate) struct Compiler<'schema> {
+/// Compiles the roots of one declaration with a single directory of recursive types.
+#[derive(Debug)]
+pub struct Compiler<'schema> {
     schema: &'schema Schema,
     account: Option<u32>,
+    positions: BTreeMap<u32, u32>,
+    pending: Vec<u32>,
 }
 
 impl<'schema> Compiler<'schema> {
-    pub(crate) fn new(schema: &'schema Schema) -> Self {
-        Self { schema, account: None }
+    /// Starts a declaration in this runtime.
+    pub fn new(schema: &'schema Schema) -> Self {
+        Self { schema, account: None, positions: BTreeMap::new(), pending: Vec::new() }
+    }
+
+    /// Compiles one root in the declaration.
+    pub fn tree(&mut self, id: u32) -> Result<Tree, SchemaError> {
+        self.node(id, schema::COLUMN)
+    }
+
+    /// Closes cycles after compiling the roots. A back edge always names an existing slot.
+    pub fn finish<T>(mut self, root: T) -> Result<Wire<T>, SchemaError> {
+        let mut definitions = Vec::with_capacity(self.pending.len());
+        // Each distinct recursive type enters pending once.
+        while let Some(&id) = self.pending.get(definitions.len()) {
+            definitions.push(self.definition(id)?);
+        }
+        Ok(Wire { root, definitions })
     }
 
     pub(crate) fn fields_tree(
         &mut self,
+        id: u32,
         fields: &[Field<PortableForm>],
         depth: Depth,
     ) -> Result<Fields, SchemaError> {
+        fields_named(id, fields)?;
         let mut members = Vec::with_capacity(fields.len());
         for field in fields {
             members.push((field.name.clone(), self.node(field.ty.id, depth)?));
@@ -253,9 +315,8 @@ impl<'schema> Compiler<'schema> {
         Ok(members)
     }
 
-    pub(crate) fn node(&mut self, id: u32, depth: Depth) -> Result<Tree, SchemaError> {
-        let registry = self.schema.registry();
-        let Some(ty) = registry.resolve(id) else { return Err(schema::absent(id)) };
+    fn node(&mut self, id: u32, depth: Depth) -> Result<Tree, SchemaError> {
+        let Some(ty) = self.schema.registry().resolve(id) else { return Err(schema::absent(id)) };
         let [call, event] = self.schema.outer;
         if Some(id) == call {
             return Ok(Tree::OuterCall);
@@ -264,9 +325,37 @@ impl<'schema> Compiler<'schema> {
             return Ok(Tree::OuterEvent);
         }
         if self.schema.recursive(id) {
-            return Ok(Tree::Recursive(ty.path.to_string()));
+            let at = self.positions.entry(id).or_insert_with(|| {
+                let position =
+                    u32::try_from(self.pending.len()).expect("one slot per portable type");
+                self.pending.push(id);
+                position
+            });
+            return Ok(Tree::Recursive(*at));
         }
+        self.body(id, ty, depth)
+    }
+
+    pub(crate) fn definition(&mut self, id: u32) -> Result<Tree, SchemaError> {
+        let Some(ty) = self.schema.registry().resolve(id) else { return Err(schema::absent(id)) };
+        self.body(id, ty, schema::COLUMN)
+    }
+
+    fn body(
+        &mut self,
+        id: u32,
+        ty: &Type<PortableForm>,
+        depth: Depth,
+    ) -> Result<Tree, SchemaError> {
+        let registry = self.schema.registry();
         let below = schema::deeper(id, depth)?;
+        let named = |tree| {
+            if ty.path.segments.is_empty() {
+                tree
+            } else {
+                Tree::Named { path: ty.path.clone(), inner: Box::new(tree) }
+            }
+        };
         match &ty.type_def {
             TypeDef::Primitive(value) => Ok(Tree::Primitive(value.clone())),
             TypeDef::Composite(record) => {
@@ -281,11 +370,11 @@ impl<'schema> Compiler<'schema> {
                     && field.name.is_none()
                 {
                     return Ok(Tree::Wrapper {
-                        path: ty.path.to_string(),
+                        path: ty.path.clone(),
                         inner: Box::new(self.node(field.ty.id, below)?),
                     });
                 }
-                Ok(Tree::Record(self.fields_tree(&record.fields, below)?))
+                Ok(named(Tree::Record(self.fields_tree(id, &record.fields, below)?)))
             }
             TypeDef::Tuple(tuple) => {
                 let mut fields = Vec::with_capacity(tuple.fields.len());
@@ -300,26 +389,32 @@ impl<'schema> Compiler<'schema> {
                     return Ok(Tree::Option(Box::new(self.node(inner, below)?)));
                 }
                 let mut arms = Vec::with_capacity(value.variants.len());
-                for arm in &value.variants {
+                for arm in variants(id, value)? {
                     arms.push(Arm {
                         index: arm.index,
                         name: arm.name.clone(),
-                        fields: self.fields_tree(&arm.fields, below)?,
+                        fields: self.fields_tree(id, &arm.fields, below)?,
                     });
                 }
                 arms.sort_unstable_by_key(|arm| arm.index);
-                Ok(Tree::Enum(arms))
+                Ok(named(Tree::Enum(arms)))
             }
             TypeDef::Sequence(value) => self.list_tree(value.type_param.id, None, below),
-            TypeDef::Array(value) => self.list_tree(value.type_param.id, Some(value.len), below),
+            TypeDef::Array(value) => {
+                if i32::try_from(value.len).is_err() {
+                    return Err(SchemaError::ArrayTooLong { ty: id });
+                }
+                self.list_tree(value.type_param.id, Some(value.len), below)
+            }
             TypeDef::Compact(value) => {
                 Ok(Tree::Compact(Box::new(self.node(value.type_param.id, below)?)))
             }
-            TypeDef::BitSequence(value) => bits(registry, id, value),
+            TypeDef::BitSequence(value) => Ok(Tree::Bits(Bits(bits(registry, id, value)?))),
         }
     }
 
-    pub(crate) fn address(mut self, id: u32) -> Result<(Tree, Address), SchemaError> {
+    /// Compiles the address before the signature and the extension roots.
+    pub fn address(&mut self, id: u32) -> Result<(Tree, Address), SchemaError> {
         let tree = self.node(id, schema::COLUMN)?;
         let account = tree.address(self.account);
         Ok((tree, account))
@@ -335,6 +430,90 @@ impl<'schema> Compiler<'schema> {
             return Ok(Tree::Bytes(length));
         }
         Ok(Tree::List { length, element: Box::new(self.node(id, depth)?) })
+    }
+}
+
+/// The variants of a declared enum, including the validated prelude option.
+#[derive(Debug, Clone, Copy)]
+pub enum Variants<'tree> {
+    /// Explicitly named and numbered arms.
+    Enum(&'tree [Arm]),
+    /// The payload of Some.
+    Option(&'tree Tree),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Payload<'tree> {
+    Unit,
+    Single(&'tree Tree),
+    Record(&'tree Fields),
+}
+
+/// A declared discriminant, label and payload in wire order.
+#[derive(Clone, Copy, Debug)]
+pub struct Choice<'tree> {
+    /// The encoded tag.
+    pub index: u8,
+    /// The declared arm name.
+    pub name: &'tree str,
+    pub(crate) payload: Payload<'tree>,
+}
+
+impl<'tree> Variants<'tree> {
+    fn of(tree: &'tree Tree) -> Option<Self> {
+        match tree.body() {
+            Tree::Enum(arms) => Some(Self::Enum(arms)),
+            Tree::Option(inner) => Some(Self::Option(inner)),
+            _ => None,
+        }
+    }
+
+    /// The same arm order used by the variant walk and its dispatch table.
+    pub fn choices(self) -> impl ExactSizeIterator<Item = Choice<'tree>> + Clone {
+        let count = match self {
+            Self::Enum(arms) => arms.len(),
+            Self::Option(_) => 2,
+        };
+        (0..count).map(move |position| match self {
+            Self::Enum(arms) => {
+                let arm = arms.get(position).expect("one position per arm");
+                Choice { index: arm.index, name: &arm.name, payload: Payload::of(arm) }
+            }
+            Self::Option(_) if position == 0 => {
+                Choice { index: 0, name: "None", payload: Payload::Unit }
+            }
+            Self::Option(inner) => {
+                Choice { index: 1, name: "Some", payload: Payload::Single(inner) }
+            }
+        })
+    }
+}
+
+impl<'tree> Payload<'tree> {
+    fn of(arm: &'tree Arm) -> Self {
+        match arm.fields.as_slice() {
+            [] => Self::Unit,
+            [(_, inner)] => Self::Single(inner),
+            [_, _, ..] => Self::Record(&arm.fields),
+        }
+    }
+}
+
+impl Wire<Tree> {
+    /// The designated outer enum's own arms.
+    pub fn pallets(&self) -> Option<Variants<'_>> {
+        Variants::of(&self.root)
+    }
+
+    /// The wrapped enum only when the outer arm has one direct variant field.
+    pub fn wrapped<'wire>(&'wire self, pallet: Choice<'wire>) -> Option<Variants<'wire>> {
+        let Payload::Single(field) = pallet.payload else { return None };
+        let field = if let Tree::Recursive(slot) = field {
+            self.definitions.get(schema::as_index(*slot))?
+        } else {
+            field
+        };
+        Variants::of(field)
     }
 }
 
@@ -364,7 +543,10 @@ impl Tree {
                         places(fields, &format!("{path}.{name}"), cardinality, &mut pending);
                     }
                 }
-                Self::Option(inner) | Self::Wrapper { inner, path: _ } | Self::Compact(inner) => {
+                Self::Option(inner)
+                | Self::Named { inner, path: _ }
+                | Self::Wrapper { inner, path: _ }
+                | Self::Compact(inner) => {
                     pending.push((inner, path, cardinality));
                 }
                 Self::List { length: _, element } => {
@@ -374,7 +556,7 @@ impl Tree {
                 | Self::Bytes(_)
                 | Self::Recursive(_)
                 | Self::ModuleError
-                | Self::Bits { store: _, order: _ }
+                | Self::Bits(_)
                 | Self::OuterCall
                 | Self::OuterEvent => {}
             }
@@ -385,11 +567,9 @@ impl Tree {
         }
     }
 
-    /// Whether this value is a list of records holding the runtime's event.
-    pub fn event_records(&self) -> bool {
-        let Self::List { length: None, element } = self else { return false };
-        let Self::Record(fields) = element.as_ref() else { return false };
-        fields.iter().any(|(_, field)| matches!(field, Self::OuterEvent))
+    /// The structural declaration, retaining single-field wrappers.
+    pub fn body(&self) -> &Self {
+        if let Self::Named { inner, path: _ } = self { inner } else { self }
     }
 }
 
@@ -409,19 +589,42 @@ fn places<'tree>(
     }
 }
 
-fn bits(
+/// An enum's arms in declaration order. Both the index and the public name must select one arm.
+pub fn variants(
+    id: u32,
+    value: &scale_info::TypeDefVariant<PortableForm>,
+) -> Result<&[scale_info::Variant<PortableForm>], SchemaError> {
+    let mut names = BTreeSet::new();
+    let mut indices = BTreeSet::new();
+    for variant in &value.variants {
+        if !names.insert(&variant.name) || !indices.insert(variant.index) {
+            return Err(SchemaError::DuplicateVariant { ty: id, index: variant.index });
+        }
+    }
+    Ok(&value.variants)
+}
+
+pub(super) fn fields_named(id: u32, fields: &[Field<PortableForm>]) -> Result<(), SchemaError> {
+    let mut names = BTreeSet::new();
+    for (index, field) in fields.iter().enumerate() {
+        let name = match &field.name {
+            Some(name) => Cow::Borrowed(name.as_str()),
+            None => Cow::Owned(format!("_{index}")),
+        };
+        if !names.insert(name) {
+            return Err(SchemaError::DuplicateField { ty: id, index });
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn bits(
     registry: &PortableRegistry,
     id: u32,
     value: &scale_info::TypeDefBitSequence<PortableForm>,
-) -> Result<Tree, SchemaError> {
-    let _ = scale_type_resolver::portable_registry::bits_from_metadata(value, registry)
-        .map_err(|source| SchemaError::InvalidBitSequence { ty: id, source })?;
-    let Some(store) = registry.resolve(value.bit_store_type.id) else {
-        return Err(schema::absent(value.bit_store_type.id));
-    };
-    let TypeDef::Primitive(store) = &store.type_def else { unreachable!("validated bit storage") };
-    let Some(order) = registry.resolve(value.bit_order_type.id) else {
-        return Err(schema::absent(value.bit_order_type.id));
-    };
-    Ok(Tree::Bits { store: store.clone(), order: format!("{}", order.path) })
+) -> Result<Format, SchemaError> {
+    let (order, store) =
+        scale_type_resolver::portable_registry::bits_from_metadata(value, registry)
+            .map_err(|source| SchemaError::InvalidBitSequence { ty: id, source })?;
+    Ok(Format::new(store, order))
 }

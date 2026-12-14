@@ -12,9 +12,9 @@ use core::time::Duration;
 use core::{error, fmt, iter, mem};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::mpsc::SyncSender;
 
-use futures::channel::mpsc::{Receiver, Sender, channel};
+use futures::channel::mpsc::{Receiver, Sender};
 use parity_scale_codec::Encode as _;
 use parking_lot::Mutex;
 use sc_service::Role;
@@ -80,10 +80,10 @@ pub(crate) enum PoolError {
     ReadBlockNumber(Box<sp_blockchain::Error>),
     /// The client could not read the route to a new best block.
     ReadTreeRoute(Box<sp_blockchain::Error>),
-    /// The metrics registry refused the pool's metrics.
-    RegisterMetrics(Box<PrometheusError>),
     /// The runtime's API version could not be read.
     ReadVersion(Box<sp_api::ApiError>),
+    /// The metrics registry refused the pool's metrics.
+    RegisterMetrics(Box<PrometheusError>),
     /// The store refused a memory charge or a read; the inner error says why.
     Store(StoreError),
     /// The client holds no block `hash` to validate in.
@@ -161,7 +161,8 @@ pub(crate) struct Transaction {
     hash: H256,
     data: Arc<OpaqueExtrinsic>,
     bytes: Charge,
-    _metadata: Charge,
+    #[expect(dead_code, reason = "keeps the transaction metadata charged for its lifetime")]
+    metadata: Charge,
 }
 
 pub(crate) struct Incoming {
@@ -171,7 +172,7 @@ pub(crate) struct Incoming {
 }
 
 impl Incoming {
-    fn new(data: OpaqueExtrinsic, bytes: &Arc<Budget>) -> Result<Self, Error> {
+    fn try_new(data: OpaqueExtrinsic, bytes: &Arc<Budget>) -> Result<Self, Error> {
         let size = data.encoded_size();
         let Ok(charge) = bytes.charge(size) else { return Err(Error::ImmediatelyDropped) };
         // reason: hash_of uses the codec's loose size hint; encode_to keeps exact capacity.
@@ -184,12 +185,12 @@ impl Incoming {
 }
 
 impl Transaction {
-    fn new(
+    fn try_new(
         data: OpaqueExtrinsic,
         bytes: &Arc<Budget>,
         metadata: &Arc<Budget>,
     ) -> Result<Arc<Self>, Error> {
-        Self::capture(Incoming::new(data, bytes)?, metadata)
+        Self::capture(Incoming::try_new(data, bytes)?, metadata)
     }
 
     fn capture(incoming: Incoming, metadata: &Arc<Budget>) -> Result<Arc<Self>, Error> {
@@ -197,10 +198,10 @@ impl Transaction {
             return Err(Error::ImmediatelyDropped);
         };
         let Incoming { hash, data, bytes } = incoming;
-        Ok(Arc::new(Self { hash, data: Arc::new(data), bytes, _metadata: charge }))
+        Ok(Arc::new(Self { hash, data: Arc::new(data), bytes, metadata: charge }))
     }
 
-    fn encoded_size(&self) -> usize {
+    fn encoded_len(&self) -> usize {
         self.bytes.bytes()
     }
 }
@@ -379,6 +380,7 @@ impl Iterator for Transactions {
     type Item = Arc<Valid>;
 
     fn next(&mut self) -> Option<Arc<Valid>> {
+        // Bound: advance one ready slot until a transaction passes or the view ends.
         loop {
             let (transaction, promotion) = self.ready.at_position(self.next)?;
             let transaction = Arc::clone(transaction);
@@ -457,6 +459,39 @@ pub struct TransactionPool {
 }
 
 impl TransactionPool {
+    /// The pool over `client` within `limits` and the task that serves it, whose validations
+    /// `spawn` runs.
+    pub(crate) fn new(
+        client: Arc<Client>,
+        store: Arc<Store>,
+        spawn: Arc<dyn SpawnNamed>,
+        registry: Option<&Registry>,
+        limits: Limits,
+        role: Role,
+    ) -> Result<(Self, Worker), PoolError> {
+        let metrics = registry
+            .map(Metrics::try_new)
+            .transpose()
+            .map_err(|error| PoolError::RegisterMetrics(Box::new(error)))?;
+        let (commands, received) = mpsc::channel(COMMANDS);
+        let (maintenance, events) = mpsc::channel(COMMANDS);
+        let snapshot = Arc::new(Snapshot { ready: None, future: Vec::new() });
+        let published = Mutex::new(Published {
+            snapshot,
+            ready_revision: Some(0),
+            former: forks::FormerReady::EMPTY,
+            sinks: Vec::new(),
+            promotions: None,
+        });
+        let hasher = *store.hasher();
+        let shared = Arc::new(Shared { published, watches: Arc::new(WatchStreams::new(hasher)) });
+        let chain = Chain { client, store, spawn, limits, role };
+        let submitted = metrics.as_ref().map(Metrics::submitted);
+        let worker = Worker::try_new(chain, received, events, Arc::clone(&shared), metrics)?;
+        let bytes = Arc::clone(worker.bytes());
+        Ok((Self { hasher, commands, maintenance, shared, bytes, submitted }, worker))
+    }
+
     /// The native block and its ready and queued transactions, taken from one publication.
     pub fn inventory(&self) -> Option<(H256, Vec<Arc<Valid>>)> {
         let snapshot = self.snapshot();
@@ -480,71 +515,6 @@ impl TransactionPool {
             .subscribe()
     }
 
-    /// The pool over `client` within `limits` and the task that serves it, whose validations
-    /// `spawn` runs.
-    pub(crate) fn new(
-        client: Arc<Client>,
-        store: Arc<Store>,
-        spawn: Arc<dyn SpawnNamed>,
-        registry: Option<&Registry>,
-        limits: Limits,
-        role: Role,
-    ) -> Result<(Self, Worker), PoolError> {
-        let metrics = registry
-            .map(Metrics::new)
-            .transpose()
-            .map_err(|error| PoolError::RegisterMetrics(Box::new(error)))?;
-        let (commands, received) = mpsc::channel(COMMANDS);
-        let (maintenance, events) = mpsc::channel(COMMANDS);
-        let snapshot = Arc::new(Snapshot { ready: None, future: Vec::new() });
-        let published = Mutex::new(Published {
-            snapshot,
-            ready_revision: Some(0),
-            former: forks::FormerReady::EMPTY,
-            sinks: Vec::new(),
-            promotions: None,
-        });
-        let hasher = *store.hasher();
-        let shared = Arc::new(Shared { published, watches: Arc::new(WatchStreams::new(hasher)) });
-        let chain = Chain { client, store, spawn, limits, role };
-        let submitted = metrics.as_ref().map(Metrics::submitted);
-        let worker = Worker::new(chain, received, events, Arc::clone(&shared), metrics)?;
-        let bytes = Arc::clone(worker.bytes());
-        Ok((Self { hasher, commands, maintenance, shared, bytes, submitted }, worker))
-    }
-
-    fn incoming(&self, data: OpaqueExtrinsic) -> Result<Incoming, Error> {
-        if let Some(submitted) = &self.submitted {
-            submitted.inc();
-        }
-        let incoming = Incoming::new(data, &self.bytes)?;
-        if self.commands.is_closed() {
-            return Err(Error::ImmediatelyDropped);
-        }
-        if self.shared.imported(&incoming.hash) {
-            return Err(Error::AlreadyImported(Box::new(incoming.hash)));
-        }
-        Ok(incoming)
-    }
-
-    fn synchronous<T>(&self, command: impl FnOnce(SyncSender<T>) -> Command) -> Option<T> {
-        let (reply, answer) = sync_channel(1);
-        let command = command(reply);
-        let rpc_thread = Handle::try_current()
-            .is_ok_and(|runtime| matches!(runtime.runtime_flavor(), RuntimeFlavor::CurrentThread));
-        if rpc_thread {
-            // reason: the RPC serving thread has its own runtime; the pool runs on the node's.
-            futures::executor::block_on(self.commands.send(command)).ok()?;
-            return answer.recv().ok();
-        }
-        // reason: a node runtime worker hands its other tasks, including the pool, to another
-        // worker while the SDK's synchronous call waits.
-        tokio::task::block_in_place(|| {
-            self.commands.blocking_send(command).ok()?;
-            answer.recv().ok()
-        })
-    }
-
     /// A pending block needs a ready view at its exact parent. A failed or dropped request
     /// cannot establish that the pool has no transactions.
     pub(crate) async fn ready_for_block(&self, at: &H256) -> Option<Arc<Ready>> {
@@ -560,6 +530,38 @@ impl TransactionPool {
             None => ready.transactions().len() == 0,
         };
         if current { published.ready_revision } else { None }
+    }
+
+    fn incoming(&self, data: OpaqueExtrinsic) -> Result<Incoming, Error> {
+        if let Some(submitted) = &self.submitted {
+            submitted.inc();
+        }
+        let incoming = Incoming::try_new(data, &self.bytes)?;
+        if self.commands.is_closed() {
+            return Err(Error::ImmediatelyDropped);
+        }
+        if self.shared.imported(&incoming.hash) {
+            return Err(Error::AlreadyImported(Box::new(incoming.hash)));
+        }
+        Ok(incoming)
+    }
+
+    fn synchronous<T, F: FnOnce(SyncSender<T>) -> Command>(&self, command: F) -> Option<T> {
+        let (reply, answer) = std::sync::mpsc::sync_channel(1);
+        let command = command(reply);
+        let rpc_thread = Handle::try_current()
+            .is_ok_and(|runtime| matches!(runtime.runtime_flavor(), RuntimeFlavor::CurrentThread));
+        if rpc_thread {
+            // reason: the RPC serving thread has its own runtime; the pool runs on the node's.
+            futures::executor::block_on(self.commands.send(command)).ok()?;
+            return answer.recv().ok();
+        }
+        // reason: a node runtime worker hands its other tasks, including the pool, to another
+        // worker while the SDK's synchronous call waits.
+        tokio::task::block_in_place(|| {
+            self.commands.blocking_send(command).ok()?;
+            answer.recv().ok()
+        })
     }
 
     /// The ready transactions at block `at`, once the pool has a fork there.
@@ -693,7 +695,7 @@ impl sc_transaction_pool_api::TransactionPool for TransactionPool {
     }
 
     fn import_notification_stream(&self) -> ImportNotificationStream<H256> {
-        let (sink, stream) = channel(ANNOUNCEMENTS);
+        let (sink, stream) = futures::channel::mpsc::channel(ANNOUNCEMENTS);
         self.shared.published.lock().sinks.push(sink);
         stream
     }

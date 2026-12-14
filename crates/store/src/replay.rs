@@ -13,9 +13,9 @@ use sp_state_machine::{ChildStorageCollection, StorageCollection};
 use crate::StoreError;
 use crate::chain::Chain;
 use crate::file::packed::{self, Directory, RegionRole};
+use crate::file::raw::Pages;
 use crate::file::raw::paged::Keys;
-use crate::file::raw::paged::rows::{BlockRows, budget_need};
-use crate::file::raw::{Pages, size};
+use crate::file::raw::paged::rows::BlockRows;
 use crate::file::{Input, Range};
 
 #[cfg(test)]
@@ -108,14 +108,17 @@ impl Received {
             }
             if region.key().role == RegionRole::Changes {
                 let descriptor = region.descriptor()?;
-                let (need, dictionary) = (budget_need(descriptor)?, descriptor.dictionary_bytes()?);
-                changes.push((region, need, size(dictionary)?));
+                let (need, dictionary) = (
+                    crate::file::raw::paged::rows::budget_need(descriptor)?,
+                    descriptor.dictionary_bytes()?,
+                );
+                changes.push((region, need, crate::file::raw::size(dictionary)?));
             }
             Ok(())
         })?;
-        let mut least = 0_usize;
-        let mut want = 0_usize;
-        let mut dictionaries = 0_usize;
+        let mut least: usize = 0;
+        let mut want: usize = 0;
+        let mut dictionaries: usize = 0;
         let mut largest = 0;
         for (_, (at_least, wanted), dictionary) in &changes {
             least = least.saturating_add(*at_least);
@@ -129,7 +132,7 @@ impl Received {
             return Err(StoreError::InsufficientMemory);
         };
         let mut regions = Vec::new();
-        let mut held = 0_usize;
+        let mut held: usize = 0;
         for (region, (at_least, wanted), _) in changes {
             let child = match &region.key().entry {
                 Some(Entry::Child(child)) => Some(Vec::from(&**child)),
@@ -148,6 +151,11 @@ impl Received {
         Ok(Self { regions, blocks: range, workspace: held.saturating_sub(shared) })
     }
 
+    /// The bytes the file's readers hold, which the open charged.
+    pub fn workspace(&self) -> usize {
+        self.workspace
+    }
+
     /// The rows block `number` changes, main and child, held within [`BLOCK_BYTES`]; a block
     /// past it is refused. Blocks are read one after another from the range's start; any other
     /// number is refused.
@@ -158,7 +166,7 @@ impl Received {
         if self.blocks.next() != Some(number) {
             return Err(StoreError::InvalidRange);
         }
-        let mut held = 0_usize;
+        let mut held: usize = 0;
         let mut main = Vec::new();
         let mut children = Vec::new();
         for Region { child, rows } in &mut self.regions {
@@ -182,11 +190,6 @@ impl Received {
             }
         }
         Ok((main, children))
-    }
-
-    /// The bytes the file's readers hold, which the open charged.
-    pub fn workspace(&self) -> usize {
-        self.workspace
     }
 }
 

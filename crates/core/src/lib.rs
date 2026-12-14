@@ -31,4 +31,5 @@ pub mod memory;
 pub mod merkle;
 pub mod scale;
 pub mod schema;
+pub mod ss58;
 pub mod storage;

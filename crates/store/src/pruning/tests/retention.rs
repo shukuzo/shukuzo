@@ -2,6 +2,7 @@
 
 use core::num::NonZeroU32;
 use core::ops::Range;
+use std::collections::BTreeSet;
 
 use parity_scale_codec::Encode as _;
 use redb::ReadableDatabase as _;
@@ -11,17 +12,17 @@ use sc_client_api::backend::{
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_blockchain::{Backend as _, HeaderBackend as _};
-use sp_core::{H256, traits::CallContext};
+use sp_core::H256;
+use sp_core::traits::CallContext;
 use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, ChildStorageCollection, StorageCollection};
-use sp_storage::{ChildInfo, StateVersion, well_known_keys::CODE};
-use std::collections::BTreeSet;
+use sp_storage::{ChildInfo, StateVersion};
 
 use crate::Store;
 use crate::file::{self, Kind, Storage};
 use crate::pruning::Pruning;
-use crate::store::backend::tests::{Signed, finalize, import, settle, update_storage};
+use crate::store::backend::tests::Signed;
 
 /// The blocks a followed chain adds over its bootstrap block.
 const BLOCKS: u8 = 12;
@@ -52,9 +53,16 @@ fn follow(
         let body = body(index);
         let (header, changes) =
             chain.child(store, &parent, (&[b'k', index][..], vec![index; 40]), &body);
-        import(store, &header, changes, body, NewBlockState::Best).unwrap();
-        finalize(store, &[&header], chain.justify(&header), Vec::new()).unwrap();
-        settle(store).unwrap();
+        crate::store::backend::tests::import(store, &header, changes, body, NewBlockState::Best)
+            .unwrap();
+        crate::store::backend::tests::finalize(
+            store,
+            &[&header],
+            chain.justify(&header),
+            Vec::new(),
+        )
+        .unwrap();
+        crate::store::backend::tests::settle(store).unwrap();
         if prune {
             let _ = store.prune().unwrap();
         }
@@ -195,7 +203,12 @@ fn first_kept_block_replays_from_its_private_parent_after_reopen() {
     // reason: the bootstrap wrote `:code` and no block after it changed it, so its flat row names
     // the bootstrap block, below the first kept block's parent.
     let read = store.core().state.begin_read().unwrap();
-    let code = crate::state::flat::tests::fact(&read, crate::state::flat::MAIN, CODE).unwrap();
+    let code = crate::state::flat::tests::fact(
+        &read,
+        crate::state::flat::MAIN,
+        sp_storage::well_known_keys::CODE,
+    )
+    .unwrap();
     assert_eq!(code.block, chain.headers[0].number);
 }
 
@@ -322,13 +335,15 @@ pub(crate) fn append(
     };
     let mut operation = store.begin_operation().unwrap();
     store.begin_state_operation(&mut operation, parent.hash()).unwrap();
-    update_storage(&mut operation, main, children, StateVersion::V1).unwrap();
+    crate::store::backend::tests::update_storage(&mut operation, main, children, StateVersion::V1)
+        .unwrap();
     operation
         .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Best)
         .unwrap();
     store.commit_operation(operation).unwrap();
-    finalize(store, &[&header], chain.justify(&header), Vec::new()).unwrap();
-    settle(store).unwrap();
+    crate::store::backend::tests::finalize(store, &[&header], chain.justify(&header), Vec::new())
+        .unwrap();
+    crate::store::backend::tests::settle(store).unwrap();
     header
 }
 
@@ -548,9 +563,11 @@ fn replay_ordinary_state_accepts_an_unfinalized_parent_and_an_unknown_child() {
     let store = chain.open_pruned(directory.path(), Pruning::default());
     let bootstrap = &chain.headers[0];
     let (best, changes) = chain.child(&store, bootstrap, (b"fork", vec![1]), &[]);
-    import(&store, &best, changes, Vec::new(), NewBlockState::Best).unwrap();
+    crate::store::backend::tests::import(&store, &best, changes, Vec::new(), NewBlockState::Best)
+        .unwrap();
     let (fork, changes) = chain.child(&store, bootstrap, (b"fork", vec![2]), &[]);
-    import(&store, &fork, changes, Vec::new(), NewBlockState::Normal).unwrap();
+    crate::store::backend::tests::import(&store, &fork, changes, Vec::new(), NewBlockState::Normal)
+        .unwrap();
     let unknown = Header { number: fork.number + 1, parent_hash: fork.hash(), ..fork.clone() };
     assert!(store.header(unknown.hash()).unwrap().is_none());
     let state = store.replay_parent(&unknown).unwrap().unwrap();

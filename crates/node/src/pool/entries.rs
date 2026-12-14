@@ -43,7 +43,7 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         transaction: Arc<Transaction>,
         source: TransactionSource,
         now: Instant,
@@ -63,28 +63,13 @@ impl Entry {
         })
     }
 
-    fn order(&self) -> Order {
-        // reason: new mints a timestamp, and admission finishes before the next mutation.
-        let time = self.source.timestamp.expect("a submitted transaction's time");
-        // reason: the SDK protects pending priorities from capacity replacement.
-        Order {
-            pending: self.priority.is_none(),
-            priority: self.priority,
-            time,
-            hash: self.transaction.hash,
-        }
-    }
-
-    fn bytes(&self) -> usize {
-        self.transaction.encoded_size()
-    }
     pub(crate) fn source(&self) -> TransactionSource {
         self.source.source
     }
+
     pub(crate) fn transaction(&self) -> &Arc<Transaction> {
         &self.transaction
     }
-
     pub(crate) fn uncertain(&self, contexts: usize) -> bool {
         self.validations.len() < contexts
             || self.validations.iter().any(|validation| {
@@ -94,7 +79,6 @@ impl Entry {
                 )
             })
     }
-
     pub(crate) fn remember(&mut self, validation: Validated) -> Result<(), Error> {
         let found = self.validations.iter_mut().find(|previous| {
             previous.at() == validation.at() && previous.source() == validation.source()
@@ -117,11 +101,28 @@ impl Entry {
         self.validations.push(validation);
         Ok(())
     }
+
+    fn order(&self) -> Order {
+        // reason: try_new sets the timestamp, and admission finishes before the next mutation.
+        let time = self.source.timestamp.expect("a submitted transaction's time");
+        // reason: the SDK protects pending priorities from capacity replacement.
+        Order {
+            pending: self.priority.is_none(),
+            priority: self.priority,
+            time,
+            hash: self.transaction.hash,
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.transaction.encoded_len()
+    }
 }
 
 pub(crate) struct Removed {
     pub entries: Vec<Entry>,
-    pub _charge: Charge,
+    #[expect(dead_code, reason = "keeps the removed entries buffer charged for its lifetime")]
+    pub charge: Charge,
 }
 
 pub(crate) struct Entries {
@@ -136,7 +137,7 @@ pub(crate) struct Entries {
 }
 
 impl Entries {
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         limit: PoolLimit,
         budget: Arc<Budget>,
     ) -> Result<Self, crate::pool::PoolError> {
@@ -159,24 +160,6 @@ impl Entries {
         })
     }
 
-    fn occupied(&self, slot: usize) -> &Entry {
-        self.entries.get(slot).and_then(Option::as_ref).expect("an indexed mempool entry")
-    }
-
-    fn hash_bound(&self, hash: &H256) -> usize {
-        self.by_hash.partition_point(|slot| self.occupied(*slot).transaction.hash < *hash)
-    }
-
-    fn hash_index(&self, hash: &H256) -> Option<usize> {
-        let index = self.hash_bound(hash);
-        let slot = *self.by_hash.get(index)?;
-        if self.occupied(slot).transaction.hash == *hash { Some(index) } else { None }
-    }
-
-    fn slot(&self, hash: &H256) -> Option<usize> {
-        self.by_hash.get(self.hash_index(hash)?).copied()
-    }
-
     pub(crate) fn contains(&self, hash: &H256) -> bool {
         self.hash_index(hash).is_some()
     }
@@ -184,23 +167,35 @@ impl Entries {
     pub(crate) fn len(&self) -> usize {
         self.by_hash.len()
     }
+
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }
+
     pub(crate) fn iter(&self) -> impl Iterator<Item = &Entry> + Clone {
         self.order.iter().take(self.len()).map(|slot| self.occupied(*slot))
     }
+
     pub(crate) fn hashes(&self) -> impl ExactSizeIterator<Item = &H256> {
         self.by_hash.iter().map(|slot| &self.occupied(*slot).transaction.hash)
     }
+
     pub(crate) fn entry(&self, hash: &H256) -> Option<&Entry> {
         self.slot(hash).map(|slot| self.occupied(slot))
+    }
+    pub(crate) fn full(&self, additional_bytes: usize) -> bool {
+        self.len() == self.limit.count || additional_bytes > self.limit.total_bytes - self.bytes()
+    }
+    pub(crate) fn removed(&self, count: usize) -> Result<Removed, Error> {
+        let Ok(charge) = self.budget.charge(count * size_of::<Entry>()) else {
+            return Err(Error::ImmediatelyDropped);
+        };
+        Ok(Removed { entries: Vec::with_capacity(count), charge })
     }
     pub(crate) fn entry_mut(&mut self, hash: &H256) -> Option<&mut Entry> {
         let slot = self.slot(hash)?;
         self.entries.get_mut(slot).and_then(Option::as_mut)
     }
-
     pub(crate) fn remember_answers(&mut self, ordered: &[&(H256, Completed)]) {
         for entry in self.entries.iter_mut().flatten() {
             let hash = &entry.transaction.hash;
@@ -214,7 +209,6 @@ impl Entries {
             }
         }
     }
-
     pub(crate) fn rechecked(&mut self, number: u32, ordered: &[(H256, bool)]) {
         for entry in self.entries.iter_mut().flatten() {
             let hash = &entry.transaction.hash;
@@ -222,76 +216,6 @@ impl Entries {
                 entry.validated_at = u64::from(number);
             }
         }
-    }
-
-    pub(crate) fn full(&self, additional_bytes: usize) -> bool {
-        self.len() == self.limit.count || additional_bytes > self.limit.total_bytes - self.bytes()
-    }
-
-    fn reserve(&mut self) -> Result<(), Error> {
-        if self.len() == self.entries.capacity() {
-            let old = self.entries.capacity();
-            let capacity = old + (self.limit.count - old).min(old.max(INITIAL_ENTRIES));
-            let Ok(()) = self.charge.grow(capacity * ENTRY_BYTES) else {
-                return Err(Error::ImmediatelyDropped);
-            };
-            let mut entries = Vec::with_capacity(capacity);
-            entries.append(&mut self.entries);
-            self.entries = entries;
-            let mut by_hash = Vec::with_capacity(capacity);
-            by_hash.append(&mut self.by_hash);
-            self.by_hash = by_hash;
-            let mut order = Vec::with_capacity(capacity);
-            order.append(&mut self.order);
-            self.order = order;
-            self.charge.shrink(old * ENTRY_BYTES);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn removed(&self, count: usize) -> Result<Removed, Error> {
-        let Ok(charge) = self.budget.charge(count * size_of::<Entry>()) else {
-            return Err(Error::ImmediatelyDropped);
-        };
-        Ok(Removed { entries: Vec::with_capacity(count), _charge: charge })
-    }
-
-    fn push(&mut self, entry: Entry) {
-        let index = self.hash_bound(&entry.transaction.hash);
-        let incoming = self.len();
-        // reason: the free suffix can supply a slot if previous removals left one.
-        let slot = match self.order.get(incoming) {
-            Some(&slot) => {
-                *self.entries.get_mut(slot).expect("a free index names a slot") = Some(entry);
-                slot
-            }
-            None => {
-                let slot = self.entries.len();
-                self.entries.push(Some(entry));
-                self.order.push(slot);
-                slot
-            }
-        };
-        self.bytes += self.occupied(slot).bytes();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the partition position is in the hash index"
-        )]
-        self.by_hash.insert(index, slot);
-    }
-
-    fn take(&mut self, index: usize) -> Entry {
-        #[expect(clippy::disallowed_methods, reason = "the index was found in the hash list")]
-        let slot = self.by_hash.remove(index);
-        let order =
-            self.order.iter().position(|ordered| *ordered == slot).expect("every slot is ordered");
-        #[expect(clippy::disallowed_methods, reason = "the order position was found in the list")]
-        let vacant = self.order.remove(order);
-        self.order.push(vacant);
-        let entry =
-            self.entries.get_mut(slot).and_then(Option::take).expect("an indexed mempool entry");
-        self.bytes -= entry.bytes();
-        entry
     }
 
     pub(crate) fn insert(&mut self, entry: Entry) -> Result<Removed, Error> {
@@ -355,6 +279,83 @@ impl Entries {
         for entry in self.entries.iter_mut().flatten() {
             entry.validations.retain(|validation| retained.contains(&validation.at()));
         }
+    }
+
+    fn occupied(&self, slot: usize) -> &Entry {
+        self.entries.get(slot).and_then(Option::as_ref).expect("an indexed mempool entry")
+    }
+
+    fn hash_bound(&self, hash: &H256) -> usize {
+        self.by_hash.partition_point(|slot| self.occupied(*slot).transaction.hash < *hash)
+    }
+
+    fn hash_index(&self, hash: &H256) -> Option<usize> {
+        let index = self.hash_bound(hash);
+        let slot = *self.by_hash.get(index)?;
+        if self.occupied(slot).transaction.hash == *hash { Some(index) } else { None }
+    }
+
+    fn slot(&self, hash: &H256) -> Option<usize> {
+        self.by_hash.get(self.hash_index(hash)?).copied()
+    }
+
+    fn reserve(&mut self) -> Result<(), Error> {
+        if self.len() == self.entries.capacity() {
+            let old = self.entries.capacity();
+            let capacity = old + (self.limit.count - old).min(old.max(INITIAL_ENTRIES));
+            let Ok(()) = self.charge.grow(capacity * ENTRY_BYTES) else {
+                return Err(Error::ImmediatelyDropped);
+            };
+            let mut entries = Vec::with_capacity(capacity);
+            entries.append(&mut self.entries);
+            self.entries = entries;
+            let mut by_hash = Vec::with_capacity(capacity);
+            by_hash.append(&mut self.by_hash);
+            self.by_hash = by_hash;
+            let mut order = Vec::with_capacity(capacity);
+            order.append(&mut self.order);
+            self.order = order;
+            self.charge.shrink(old * ENTRY_BYTES);
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, entry: Entry) {
+        let index = self.hash_bound(&entry.transaction.hash);
+        let incoming = self.len();
+        // reason: the free suffix can supply a slot if previous removals left one.
+        let slot = match self.order.get(incoming) {
+            Some(&slot) => {
+                *self.entries.get_mut(slot).expect("a free index names a slot") = Some(entry);
+                slot
+            }
+            None => {
+                let slot = self.entries.len();
+                self.entries.push(Some(entry));
+                self.order.push(slot);
+                slot
+            }
+        };
+        self.bytes += self.occupied(slot).bytes();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the partition position is in the hash index"
+        )]
+        self.by_hash.insert(index, slot);
+    }
+
+    fn take(&mut self, index: usize) -> Entry {
+        #[expect(clippy::disallowed_methods, reason = "the index was found in the hash list")]
+        let slot = self.by_hash.remove(index);
+        let order =
+            self.order.iter().position(|ordered| *ordered == slot).expect("every slot is ordered");
+        #[expect(clippy::disallowed_methods, reason = "the order position was found in the list")]
+        let vacant = self.order.remove(order);
+        self.order.push(vacant);
+        let entry =
+            self.entries.get_mut(slot).and_then(Option::take).expect("an indexed mempool entry");
+        self.bytes -= entry.bytes();
+        entry
     }
 }
 

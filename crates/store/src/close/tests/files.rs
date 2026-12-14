@@ -6,12 +6,10 @@ use std::sync::Arc;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_test_utils::directory::Scratch;
 use sp_storage::ChildInfo;
-use sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
 
 use crate::Store;
-use crate::close::tests::{native, segment_rows, written};
+use crate::close::tests;
 use crate::file::{self, Kind, raw};
-use crate::store::RESUME;
 
 type Payload<'a> = StorageBytes<&'a [u8]>;
 type Key<'a> = (&'a [u8], &'a [u8], u32);
@@ -37,24 +35,23 @@ pub(crate) fn store_with_blocks_per_file(
         .iter()
         .map(|&((child, key, number), value)| {
             let child = if !child.is_empty() {
-                Some(child.strip_prefix(DEFAULT_CHILD_STORAGE_KEY_PREFIX).unwrap())
+                Some(
+                    child
+                        .strip_prefix(sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
+                        .unwrap(),
+                )
             } else {
                 None
             };
-            crate::close::tests::change(
-                crate::generation::KeyRef::Storage { child, key },
-                number,
-                value,
-            )
-            .unwrap()
+            tests::change(crate::generation::KeyRef::Storage { child, key }, number, value).unwrap()
         })
         .collect();
-    segment_rows(&store, rows).unwrap();
+    tests::segment_rows(&store, rows).unwrap();
     (directory, store)
 }
 
 fn read(bytes: Vec<u8>) -> Vec<Row> {
-    native(&bytes)
+    tests::native(&bytes)
         .2
         .into_iter()
         .map(|row| {
@@ -116,9 +113,9 @@ fn changes_file_round_trips() {
     let per_file = store.chain().blocks_per_file();
     let entry = Entry::Main(Entry::of(&prefix).into_owned());
     let kind = Kind::Storage(file::Storage::Changes(entry.clone()));
-    let output = written(&store, &kind, 1..=per_file - 1).unwrap().unwrap();
+    let output = tests::written(&store, &kind, 1..=per_file - 1).unwrap().unwrap();
     assert!(output.len() > 64 << 10, "encoded Changes bytes: {}", output.len());
-    let (found, range, encoded) = native(&output);
+    let (found, range, encoded) = tests::native(&output);
     assert_eq!(found, kind);
     assert_eq!(range, file::Range::Changes(1..=per_file - 1));
     assert_eq!(encoded.len(), per_file as usize - 1);
@@ -134,8 +131,8 @@ fn changes_file_round_trips() {
             .map(|(number, value)| (empty.clone(), number, Some(StorageBytes::inline(value)))),
     );
     assert_eq!(read(output), expected);
-    let last_output = written(&store, &kind, u32::MAX..=u32::MAX).unwrap().unwrap();
-    assert_eq!(native(&last_output).1, file::Range::Changes(u32::MAX..=u32::MAX));
+    let last_output = tests::written(&store, &kind, u32::MAX..=u32::MAX).unwrap().unwrap();
+    assert_eq!(tests::native(&last_output).1, file::Range::Changes(u32::MAX..=u32::MAX));
     assert_eq!(
         read(last_output),
         vec![(last.clone(), u32::MAX, Some(StorageBytes::inline(b"last".to_vec())))]
@@ -163,7 +160,7 @@ fn changes_stay_within_the_entry_and_range() {
     let next = ChildInfo::new_default(b"ab");
     let namespace = child.prefixed_storage_key();
     let next_namespace = next.prefixed_storage_key();
-    let root = [DEFAULT_CHILD_STORAGE_KEY_PREFIX, b"a"].concat();
+    let root = [sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX, b"a"].concat();
     let (_directory, store) = store(&[
         ((b"", b"a", 1), Some(StorageBytes::inline(b"short"))),
         ((b"", b"ab", 1), Some(StorageBytes::inline(b"longer"))),
@@ -186,9 +183,10 @@ fn changes_stay_within_the_entry_and_range() {
             (root.clone(), 1, Some(StorageBytes::inline(b"root".to_vec()))),
         ),
     ] {
-        let output = written(&store, &Kind::Storage(file::Storage::Changes(entry.clone())), 1..=1)
-            .unwrap()
-            .unwrap();
+        let output =
+            tests::written(&store, &Kind::Storage(file::Storage::Changes(entry.clone())), 1..=1)
+                .unwrap()
+                .unwrap();
         assert_eq!(read(output), vec![expected]);
     }
     for (entry, range) in [
@@ -196,7 +194,7 @@ fn changes_stay_within_the_entry_and_range() {
         (Entry::Main(Entry::of(b"absent").into_owned()), 1..=2),
     ] {
         assert!(
-            written(&store, &Kind::Storage(file::Storage::Changes(entry.clone())), range)
+            tests::written(&store, &Kind::Storage(file::Storage::Changes(entry.clone())), range)
                 .unwrap()
                 .is_none()
         );
@@ -243,7 +241,7 @@ fn snapshot_preserves_point_state_and_empty_entries() {
         crate::state::tests::merkle(&table).unwrap().0
     });
     let write = current.core().db.begin_write().unwrap();
-    let _ = write.open_table(RESUME).unwrap().insert(0, (0, [0; 32])).unwrap();
+    let _ = write.open_table(crate::store::RESUME).unwrap().insert(0, (0, [0; 32])).unwrap();
     current.commit_flushed(write, current.core().facts()).unwrap();
     crate::store::tests::overlay(&current, merkle);
     for (entry, expected) in [
@@ -265,29 +263,30 @@ fn snapshot_preserves_point_state_and_empty_entries() {
         ),
         (Entry::Main(Entry::of(b"absent").into_owned()), Vec::new()),
     ] {
-        let output = written(&current, &Kind::Storage(file::Storage::Snapshot(entry)), 0..=0)
-            .unwrap()
-            .unwrap();
-        let (_, range, rows) = native(&output);
+        let output =
+            tests::written(&current, &Kind::Storage(file::Storage::Snapshot(entry)), 0..=0)
+                .unwrap()
+                .unwrap();
+        let (_, range, rows) = tests::native(&output);
         assert_eq!(rows.len(), expected.len());
         assert_eq!(range, file::Range::Snapshot(0));
         assert_eq!(read(output), expected);
     }
     let write = current.core().db.begin_write().unwrap();
-    let _ = write.open_table(RESUME).unwrap().insert(0, (u32::MAX, [0; 32])).unwrap();
+    let _ = write.open_table(crate::store::RESUME).unwrap().insert(0, (u32::MAX, [0; 32])).unwrap();
     let _ = write.open_table(crate::store::DRAINED).unwrap().insert((), (u32::MAX, 0)).unwrap();
     current.commit_flushed(write, current.core().facts()).unwrap();
     crate::store::tests::stated(&current, |write| {
         crate::store::tests::applied(write, u32::MAX);
     });
-    let output = written(
+    let output = tests::written(
         &current,
         &Kind::Storage(file::Storage::Snapshot(Entry::Main(Entry::of(b"a").into_owned()))),
         u32::MAX..=u32::MAX,
     )
     .unwrap()
     .unwrap();
-    assert_eq!(native(&output).1, file::Range::Snapshot(u32::MAX));
+    assert_eq!(tests::native(&output).1, file::Range::Snapshot(u32::MAX));
     assert_eq!(read(output)[0].1, u32::MAX);
 }
 
@@ -320,7 +319,11 @@ fn head(store: &Store, number: u32, values: &[(Vec<u8>, bool, Vec<u8>)]) {
         0,
     )
     .unwrap();
-    let _ = write.open_table(RESUME).unwrap().insert(0, (number, header.hash().0)).unwrap();
+    let _ = write
+        .open_table(crate::store::RESUME)
+        .unwrap()
+        .insert(0, (number, header.hash().0))
+        .unwrap();
     let _ = write.open_table(crate::store::DRAINED).unwrap().insert((), (number, 0)).unwrap();
     let mut facts = store.core().facts();
     facts.drained_merkle = merkle.clone();
@@ -352,24 +355,20 @@ fn global_files_preserve_their_rows() {
             (b"e", u32::MAX, Some(StorageBytes::inline(b"last".as_slice()))),
         ],
     ] {
-        segment_rows(
+        tests::segment_rows(
             &producer,
             changes
                 .into_iter()
                 .map(|(key, number, value)| {
-                    crate::close::tests::change(
-                        crate::generation::KeyRef::Merkle(key),
-                        number,
-                        value,
-                    )
-                    .unwrap()
+                    tests::change(crate::generation::KeyRef::Merkle(key), number, value).unwrap()
                 })
                 .collect(),
         )
         .unwrap();
     }
-    let output = written(&producer, &Kind::Chain(file::Chain::Merkle), 2..=3).unwrap().unwrap();
-    assert_eq!(native(&output).1, file::Range::Changes(2..=3));
+    let output =
+        tests::written(&producer, &Kind::Chain(file::Chain::Merkle), 2..=3).unwrap().unwrap();
+    assert_eq!(tests::native(&output).1, file::Range::Changes(2..=3));
     assert_eq!(
         read(output),
         vec![
@@ -383,9 +382,10 @@ fn global_files_preserve_their_rows() {
     head(&producer, u32::MAX - 1, &snapshot);
     // reason: the last range's segment covers its file range from the start.
     let last = u32::MAX / producer.chain().blocks_per_file() * producer.chain().blocks_per_file();
-    let output =
-        written(&producer, &Kind::Chain(file::Chain::Merkle), last..=u32::MAX).unwrap().unwrap();
-    assert_eq!(native(&output).1, file::Range::Changes(last..=u32::MAX));
+    let output = tests::written(&producer, &Kind::Chain(file::Chain::Merkle), last..=u32::MAX)
+        .unwrap()
+        .unwrap();
+    assert_eq!(tests::native(&output).1, file::Range::Changes(last..=u32::MAX));
     assert!(read(output).iter().any(|row| row.0 == b"e" && row.1 == u32::MAX));
     head(&producer, u32::MAX, &snapshot);
     let revision = producer.revision();
@@ -416,8 +416,8 @@ fn global_files_preserve_their_rows() {
     }
     producer.commit_flushed(write, producer.core().facts()).unwrap();
     let kind = Kind::Chain(file::Chain::Block);
-    let output = written(&producer, &kind, 2..=3).unwrap().unwrap();
-    let (found, range, rows) = native(&output);
+    let output = tests::written(&producer, &kind, 2..=3).unwrap().unwrap();
+    let (found, range, rows) = tests::native(&output);
     assert_eq!(found, kind);
     assert_eq!(range, file::Range::Changes(2..=3));
     assert_eq!(rows.iter().map(|row| row.block).collect::<Vec<_>>(), [2, 3]);
@@ -442,14 +442,17 @@ fn global_files_preserve_their_rows() {
             assert_eq!(facts, &[0]);
         }
     }
-    let output = written(&producer, &kind, u32::MAX..=u32::MAX).unwrap().unwrap();
-    assert_eq!(native(&output).1, file::Range::Changes(u32::MAX..=u32::MAX));
-    assert!(written(&producer, &kind, 5..=6).unwrap().is_none());
-    assert_eq!(native(&written(&producer, &kind, 0..=0).unwrap().unwrap()).2.len(), 1);
+    let output = tests::written(&producer, &kind, u32::MAX..=u32::MAX).unwrap().unwrap();
+    assert_eq!(tests::native(&output).1, file::Range::Changes(u32::MAX..=u32::MAX));
+    assert!(tests::written(&producer, &kind, 5..=6).unwrap().is_none());
+    assert_eq!(
+        tests::native(&tests::written(&producer, &kind, 0..=0).unwrap().unwrap()).2.len(),
+        1
+    );
     let (_directory, empty) = store(&[]);
     head(&empty, 0, &[]);
-    crate::close::tests::segment_through(&empty, 1).unwrap();
-    let output = written(&empty, &Kind::Chain(file::Chain::Merkle), 1..=1).unwrap().unwrap();
+    tests::segment_through(&empty, 1).unwrap();
+    let output = tests::written(&empty, &Kind::Chain(file::Chain::Merkle), 1..=1).unwrap().unwrap();
     assert_eq!(read(output), []);
 }
 

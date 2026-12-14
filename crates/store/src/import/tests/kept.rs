@@ -1175,7 +1175,6 @@ fn served(store: &Arc<Store>) -> Vec<String> {
                     &crate::state::kept::Publication::current(store.core()),
                     &genesis,
                     Some(number),
-                    Some(merkle),
                     None,
                     None,
                     key,
@@ -1212,7 +1211,6 @@ fn lazy_runtime_preparation_serves_what_the_store_served() {
     let db = redb::Database::open(directory.path().join("store.redb")).unwrap();
     let write = db.begin_write().unwrap();
     write.open_table(crate::runtime::PREPARED).unwrap().retain(|_, _| false).unwrap();
-    write.open_table(crate::runtime::METADATA_IDENTITIES).unwrap().retain(|_, _| false).unwrap();
     write.commit().unwrap();
     drop(db);
     let store = Store::open(

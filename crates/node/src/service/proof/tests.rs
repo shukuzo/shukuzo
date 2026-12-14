@@ -10,8 +10,8 @@ use shukuzo_test_support::{generated, history, justification, spec};
 use sp_blockchain::{Backend as _, HeaderBackend as _};
 use sp_core::{H256, Pair as _};
 
-use crate::service::proof::{Checkpoint, WARP_PROOF_BYTES, WarpProvider, checkpoint};
-use crate::service::tests::{authority, justify, open};
+use crate::service::proof::{self, Checkpoint, WarpProvider};
+use crate::service::tests;
 
 mod proofs;
 
@@ -39,7 +39,7 @@ fn changing(
     forced: bool,
 ) -> shukuzo_core::block::Header {
     let change = sp_consensus_grandpa::ScheduledChange {
-        next_authorities: vec![(authority(set_id).public(), 1)],
+        next_authorities: vec![(tests::authority(set_id).public(), 1)],
         delay: 0,
     };
     let log = if forced {
@@ -102,7 +102,7 @@ fn warped_changes(
         };
         headers.push(header);
     }
-    let (store, storage) = open(directory);
+    let (store, storage) = tests::open(directory);
     let target = fragments[fragments.len() - 1] as usize;
     let import = store.import_lock().write();
     store
@@ -112,9 +112,9 @@ fn warped_changes(
                 .map(|number| shukuzo_store::finality::WarpSyncFragment {
                     header: headers[*number as usize].clone(),
                     justification: if forced && *number == 10 {
-                        justify(&headers[10], 1)
+                        tests::justify(&headers[10], 1)
                     } else {
-                        justify(
+                        tests::justify(
                             &headers[*number as usize],
                             changes.partition_point(|change| change < number) as u64,
                         )
@@ -152,7 +152,7 @@ fn changed(
                         let proof = justified.contains(&number).then(|| {
                             sp_runtime::Justifications::from((
                                 sp_consensus_grandpa::GRANDPA_ENGINE_ID,
-                                justify(header, set(number)).encode(),
+                                tests::justify(header, set(number)).encode(),
                             ))
                         });
                         (header.hash(), proof)
@@ -194,7 +194,7 @@ fn finalize(
             set_id.map(|set_id| {
                 sp_runtime::Justifications::from((
                     sp_consensus_grandpa::GRANDPA_ENGINE_ID,
-                    justify(header, set_id).encode(),
+                    tests::justify(header, set_id).encode(),
                 ))
             }),
             NewBlockState::Final,
@@ -210,7 +210,7 @@ fn finalize(
 fn best(store: &shukuzo_store::Store, header: &shukuzo_core::block::Header, set_id: u64) {
     sc_client_api::backend::AuxStore::insert_aux(
         store,
-        &[(&b"grandpa_best_justification"[..], &justify(header, set_id).encode()[..])],
+        &[(&b"grandpa_best_justification"[..], &tests::justify(header, set_id).encode()[..])],
         &[],
     )
     .unwrap();
@@ -280,7 +280,7 @@ fn warp_proof_refuses_gaps_and_unconfigured_forced_changes() {
     let (fragments, finished) =
         provider(&store).proof(&store.authority_set(), store.as_ref(), start, usize::MAX).unwrap();
     assert_eq!((numbers(&fragments), finished), (vec![3, 6, 10], true));
-    assert_eq!(fragments[1].justification, justify(&headers[6], 1).into());
+    assert_eq!(fragments[1].justification, tests::justify(&headers[6], 1).into());
     let transition = changing(&headers[10], 3, false);
     finalize(&store, &transition, None);
     let error = provider(&store)
@@ -301,7 +301,10 @@ fn warp_proof_refuses_gaps_and_unconfigured_forced_changes() {
                     let proof = (number == 3).then(|| {
                         sp_runtime::Justifications::from((
                             sp_consensus_grandpa::GRANDPA_ENGINE_ID,
-                            parity_scale_codec::Encode::encode(&justify(header, set(number))),
+                            parity_scale_codec::Encode::encode(&tests::justify(
+                                header,
+                                set(number),
+                            )),
                         ))
                     });
                     (header.hash(), proof)
@@ -373,7 +376,7 @@ fn warp_proof_carries_the_change_its_warp_target_enacts() {
     assert_eq!(store.settle_justifications(1, &[]).unwrap(), shukuzo_store::Settlement::Settled(1));
     proves(&store, "backfilled");
     drop(store);
-    let (store, _) = open(directory.path());
+    let (store, _) = tests::open(directory.path());
     proves(&store, "restarted");
 }
 
@@ -443,7 +446,8 @@ fn warp_proof_ends_with_the_justification_of_the_writer_that_set_the_head() {
     let (store, headers) = warped(directory.path(), false);
     // reason: the voter's justification is of a later round than the one the block keeps.
     let voted = |header: &shukuzo_core::block::Header| {
-        justification::justification(header, core::slice::from_ref(&authority(2)), 2, 2).encode()
+        justification::justification(header, core::slice::from_ref(&tests::authority(2)), 2, 2)
+            .encode()
     };
     let best = |header: &shukuzo_core::block::Header| {
         sc_client_api::backend::AuxStore::insert_aux(
@@ -771,7 +775,7 @@ impl sc_client_api::backend::Backend<shukuzo_core::block::Block> for Counted {
 
 fn sdk_set(id: u64, changes: &[(u64, u32)]) -> SharedAuthoritySet<H256, u32> {
     let encoded = (
-        vec![(authority(id).public(), 1_u64)],
+        vec![(tests::authority(id).public(), 1_u64)],
         id,
         Vec::<u8>::new(),
         None::<u32>,
@@ -845,7 +849,7 @@ fn warp_proof_reads_only_recorded_set_end_headers() {
     let (counted, _reads) = Counted::new(&store);
     let serving = provider(&store);
     let (fragments, finished) = serving
-        .proof(&store.authority_set(), &*counted, chain[0].hash(), WARP_PROOF_BYTES)
+        .proof(&store.authority_set(), &*counted, chain[0].hash(), proof::WARP_PROOF_BYTES)
         .expect("proof does not refold non-set headers");
     assert_eq!(
         (numbers(&fragments), finished, counted.take()),
@@ -866,7 +870,7 @@ fn warp_proof_reads_only_recorded_set_end_headers() {
         let reference = sdk.generate(start).unwrap().0;
         assert_eq!(counted.take(), complete.len() + 1, "SDK {index}");
         assert_eq!(product.0, reference, "request {index}");
-        let _ = sdk.verify(&product, 0, vec![(authority(0).public(), 1)]).unwrap();
+        let _ = sdk.verify(&product, 0, vec![(tests::authority(0).public(), 1)]).unwrap();
     }
     assert_eq!(followed.len(), 4);
 }
@@ -893,15 +897,18 @@ fn warp_checkpoint_context_follows_its_source() {
     let forks = store.chain().extension().hard_forks();
     let cached = [OnceLock::new(), OnceLock::new()];
     assert!(cached.iter().all(|cell| cell.get().is_none()));
-    let next = parts(checkpoint(&store, store.as_ref(), forks, &cached, 1, 0).unwrap());
+    let next = parts(proof::checkpoint(&store, store.as_ref(), forks, &cached, 1, 0).unwrap());
     assert_eq!(next, Some((forks[1].block.0, 1, 1)));
-    let first = parts(checkpoint(&store, store.as_ref(), forks, &cached, 0, 0).unwrap());
+    let first = parts(proof::checkpoint(&store, store.as_ref(), forks, &cached, 0, 0).unwrap());
     assert_eq!(first, Some((forks[0].block.0, 0, 0)));
-    assert_eq!(parts(checkpoint(&store, store.as_ref(), forks, &cached, 1, 0).unwrap()), next);
+    assert_eq!(
+        parts(proof::checkpoint(&store, store.as_ref(), forks, &cached, 1, 0).unwrap()),
+        next
+    );
     let noncanonical = [spec::small_genesis(), spec::fork(1, (H256::repeat_byte(9), 1))];
     assert_eq!(
         parts(
-            checkpoint(
+            proof::checkpoint(
                 &store,
                 store.as_ref(),
                 &store_forks(&noncanonical),
@@ -915,21 +922,26 @@ fn warp_checkpoint_context_follows_its_source() {
     );
     let absent = store_forks(&[spec::fork(3, (H256::repeat_byte(7), 20))]);
     assert_eq!(
-        parts(checkpoint(&store, store.as_ref(), &absent, &[OnceLock::new()], 1, 0).unwrap()),
+        parts(
+            proof::checkpoint(&store, store.as_ref(), &absent, &[OnceLock::new()], 1, 0).unwrap()
+        ),
         None
     );
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, headers) = changed(directory.path(), &[3, 6]);
     let height = headers[10].number;
     assert_eq!(
-        parts(checkpoint(&store, store.as_ref(), &absent, &[OnceLock::new()], height, 0).unwrap()),
+        parts(
+            proof::checkpoint(&store, store.as_ref(), &absent, &[OnceLock::new()], height, 0)
+                .unwrap()
+        ),
         None
     );
     let fork = spec::fork(0, (headers[3].hash(), 3));
     let cached = [OnceLock::new()];
     assert_eq!(
         parts(
-            checkpoint(
+            proof::checkpoint(
                 &store,
                 store.as_ref(),
                 &store_forks(core::slice::from_ref(&fork)),
@@ -943,7 +955,7 @@ fn warp_checkpoint_context_follows_its_source() {
     );
     assert_eq!(
         parts(
-            checkpoint(
+            proof::checkpoint(
                 &store,
                 store.as_ref(),
                 &store_forks(core::slice::from_ref(&fork)),
@@ -958,7 +970,8 @@ fn warp_checkpoint_context_follows_its_source() {
     let mut overflow = fork;
     overflow.set_id = u64::MAX;
     let cached = [OnceLock::new()];
-    let Err(error) = checkpoint(&store, store.as_ref(), &store_forks(&[overflow]), &cached, 10, 0)
+    let Err(error) =
+        proof::checkpoint(&store, store.as_ref(), &store_forks(&[overflow]), &cached, 10, 0)
     else {
         panic!("an overflowing set id is an error")
     };
@@ -973,7 +986,7 @@ fn warp_proof_bound_does_not_read_later_changes() {
     ancestors(&store, &headers[1..10]);
     let first = shukuzo_store::finality::WarpSyncFragment {
         header: headers[3].clone(),
-        justification: justify(&headers[3], 0),
+        justification: tests::justify(&headers[3], 0),
     };
     let bound = first.encoded_size() + 1;
     let (counted, _) = Counted::new(&store);

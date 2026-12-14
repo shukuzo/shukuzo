@@ -675,7 +675,7 @@ async fn serve(
     let (store, prepared) = blocking::run(move || {
         service::data_path(config.base_path.path(), &config.data_path)?;
         let directory = service::store_directory(&config.data_path);
-        let admission = Store::admit_to_create(&directory, service::CACHE_BYTES)?;
+        let admission = service::admit_store(&config.data_path, shukuzo_store::sync::issue)?;
         let new = !admission.exists();
         let pruning =
             cli::pruning::parse(retention, if new { Existence::New } else { Existence::Existing });
@@ -1331,8 +1331,8 @@ mod tests {
         assert!(closed.wait(ANSWER));
         let db = redb::Database::open(path.join("store.redb")).unwrap();
         let write = db.begin_write().unwrap();
-        let metadata = redb::TableDefinition::<u8, u32>::new("metadata");
-        let _ = write.open_table(metadata).unwrap().insert(0, 255).unwrap();
+        let version = redb::TableDefinition::<(), u32>::new("version");
+        let _ = write.open_table(version).unwrap().insert((), 255).unwrap();
         write.commit().unwrap();
         drop(db);
         let before = data_image(&data);

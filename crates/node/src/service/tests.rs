@@ -863,3 +863,37 @@ async fn opening_prepares_the_head_runtime_the_client_runs() {
         drop(store);
     }
 }
+
+#[test]
+fn convert_node_files_converts_hashes_and_cleans_offchain_only() {
+    let scratch = shukuzo_test_utils::directory::scratch();
+    let data = scratch.path().join("data");
+    let history = data.join("history");
+    let received = history.join("received");
+    let offchain = data.join("offchain");
+    std::fs::create_dir_all(&received).unwrap();
+    std::fs::create_dir_all(&offchain).unwrap();
+    std::fs::write(received.join("chunk"), b"kept").unwrap();
+    std::fs::write(history.join("hashes-1"), [0x22_u8; 64]).unwrap();
+    std::fs::write(offchain.join("1"), b"legacy-offchain").unwrap();
+    std::fs::write(offchain.join("1.next"), b"legacy-offchain-next").unwrap();
+
+    crate::service::convert_node_files(&data, shukuzo_store::sync::testing::observed).unwrap();
+    assert_eq!(
+        std::fs::read(history.join("hashes-1")).unwrap(),
+        [&[0x22_u8; 64][..], b"SZHSH001"].concat()
+    );
+    assert_eq!(std::fs::read(received.join("chunk")).unwrap(), b"kept");
+    assert!(!offchain.exists(), "empty offchain directory is removed");
+
+    // Retry is idempotent when offchain is already absent.
+    crate::service::convert_node_files(&data, shukuzo_store::sync::testing::observed).unwrap();
+
+    // Non-empty offchain directory retains unrelated entries while removing 1 and 1.next.
+    std::fs::create_dir_all(&offchain).unwrap();
+    std::fs::write(offchain.join("1"), b"stale").unwrap();
+    std::fs::write(offchain.join("other"), b"keep").unwrap();
+    crate::service::convert_node_files(&data, shukuzo_store::sync::testing::observed).unwrap();
+    assert!(!offchain.join("1").exists());
+    assert_eq!(std::fs::read(offchain.join("other")).unwrap(), b"keep");
+}

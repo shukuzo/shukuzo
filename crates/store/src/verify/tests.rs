@@ -9,10 +9,7 @@ use shukuzo_test_support::spec;
 use sp_core::H256;
 use sp_runtime::Digest;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use sp_state_machine::{
-    InMemoryBackend, prove_child_read_on_trie_backend, prove_read_on_trie_backend,
-    read_child_proof_check, read_proof_check,
-};
+use sp_state_machine::InMemoryBackend;
 use sp_storage::{ChildInfo, StateVersion};
 use sp_trie::{StorageProof, TrieConfiguration as _};
 use trie_db::node::Value;
@@ -167,8 +164,10 @@ fn point_proof_reads_match_sdk_for_native_and_damaged_nodes() {
             .unwrap();
         for selected in [None, Some(&child), Some(&absent)] {
             let proof = match selected {
-                Some(child) => prove_child_read_on_trie_backend(&backend, child, &keys),
-                None => prove_read_on_trie_backend(&backend, &keys),
+                Some(child) => {
+                    sp_state_machine::prove_child_read_on_trie_backend(&backend, child, &keys)
+                }
+                None => sp_state_machine::prove_read_on_trie_backend(&backend, &keys),
             }
             .unwrap();
             let nodes: Vec<_> = proof.iter_nodes().cloned().collect();
@@ -186,15 +185,17 @@ fn point_proof_reads_match_sdk_for_native_and_damaged_nodes() {
                 ("root only", root_only),
             ] {
                 let sdk = match selected {
-                    Some(child) => read_child_proof_check::<BlakeTwo256, _>(
+                    Some(child) => sp_state_machine::read_child_proof_check::<BlakeTwo256, _>(
                         header.state_root,
                         proof.clone(),
                         child,
                         &keys,
                     ),
-                    None => {
-                        read_proof_check::<BlakeTwo256, _>(header.state_root, proof.clone(), &keys)
-                    }
+                    None => sp_state_machine::read_proof_check::<BlakeTwo256, _>(
+                        header.state_root,
+                        proof.clone(),
+                        &keys,
+                    ),
                 };
                 if !empty && selected.is_none() && name == "root only" {
                     assert_eq!(proof.iter_nodes().count(), 1);
@@ -336,7 +337,7 @@ fn native_merkle_deltas_share_large_unchanged_short_values() {
                 &parent.elements()[parent.position(b":code").unwrap()],
                 &next.elements()[next.position(b":code").unwrap()],
             ),
-            (Element::Short { value: old, .. }, Element::Short { value: new, .. })
+            (Element::Short { value: old, key: _, hashed: _ }, Element::Short { value: new, key: _, hashed: _ })
                 if Arc::ptr_eq(old, new)
         ));
     }
@@ -429,15 +430,15 @@ fn proven_code_identities_are_charged_before_the_fold() {
     }
 }
 
+#[derive(Default)]
+struct Reservations {
+    used: usize,
+    refused: bool,
+    earlier_value: bool,
+}
+
 #[test]
 fn point_proof_admission_refusals_preserve_their_cause_and_release_charges() {
-    #[derive(Default)]
-    struct Reservations {
-        used: usize,
-        refused: bool,
-        earlier_value: bool,
-    }
-
     let child = ChildInfo::new_default(b"child");
     let entries =
         BTreeMap::from([(b"a".to_vec(), Some(vec![1; 17])), (b"b".to_vec(), Some(vec![2; 65]))]);
@@ -463,8 +464,10 @@ fn point_proof_admission_refusals_preserve_their_cause_and_release_charges() {
         .unwrap();
     for selected in [None, Some(&child)] {
         let proof = match selected {
-            None => prove_read_on_trie_backend(&backend, &keys),
-            Some(child) => prove_child_read_on_trie_backend(&backend, child, &keys),
+            None => sp_state_machine::prove_read_on_trie_backend(&backend, &keys),
+            Some(child) => {
+                sp_state_machine::prove_child_read_on_trie_backend(&backend, child, &keys)
+            }
         }
         .unwrap();
         let budget = Arc::new(shukuzo_core::memory::Budget::new(1 << 20).unwrap());

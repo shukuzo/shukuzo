@@ -1,30 +1,42 @@
 use crate::error::external;
-use crate::tables::IDENTITY_LEN;
 use core::ops::RangeInclusive;
 use datafusion::common::{DataFusionError, Result, TableReference};
+use frame_decode::storage::StorageHasher;
+use shukuzo_core::decode::program::Binding;
+use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, Key};
-use shukuzo_store::code::declared::{Held, Kind};
-use shukuzo_store::schema::Storage;
-use shukuzo_store::{ReadView, Store, code};
+use shukuzo_core::schema::declaration::Tree;
+use shukuzo_store::code::declared::{Definition, Held, Kind, Resolved, Storage, Unread};
+use shukuzo_store::{ReadView, code};
 use std::sync::Arc;
 
 /// One declaration of a name: every runtime from its first block to the name's next declaration
-/// decodes and types the rows as its storage does.
+/// decodes and types the rows as its storage declaration does.
 pub(crate) struct Declaration {
     /// The first block whose rows it types.
     pub first: u32,
     pub spec: u32,
     pub entry: Entry,
-    /// The code whose metadata supplies this storage decoder.
-    pub code: [u8; IDENTITY_LEN],
-    pub storage: Arc<Storage>,
+    pub resolved: Arc<Resolved>,
 }
 
 impl Declaration {
-    /// The identity of the metadata that decodes the rows this declaration types.
-    pub(crate) fn identity(&self, store: &Store) -> Result<[u8; IDENTITY_LEN]> {
-        let (identity, _) = store.declaring(&self.code).map_err(external("declarations"))?;
-        Ok(identity)
+    pub(crate) fn storage(&self) -> &Storage {
+        &self.resolved.storage().root
+    }
+
+    pub(crate) fn hasher_count(&self) -> usize {
+        self.storage().hashers.len()
+    }
+
+    pub(crate) fn hashers(&self) -> Vec<StorageHasher> {
+        self.storage().hashers().collect()
+    }
+
+    pub(crate) fn binding<'tree>(&'tree self, tree: &'tree Tree) -> Result<Binding<'tree>> {
+        self.resolved
+            .bind(tree, &self.resolved.storage().definitions)
+            .map_err(external("declarations"))
     }
 }
 
@@ -43,7 +55,7 @@ enum Row {
         /// The name's earlier prefixes that no runtime declares.
         retained: Vec<Entry>,
     },
-    Unread(Arc<DataFusionError>),
+    Unread(Option<Unread>),
     /// The runtimes have no metadata this node reads.
     Untyped,
 }
@@ -61,15 +73,12 @@ impl Rows<Held> {
         pallet: &str,
         member: &str,
         head: u32,
+        charge: &mut Charge,
     ) -> Result<Self> {
         let (through, _) = code::state(head);
-        let held = view.declarations(kind, pallet, member).map_err(external("declarations"))?;
-        let mut rows = Vec::with_capacity(held.len().saturating_add(1));
-        if held.first().is_none_or(|(state, _)| *state > 0) {
-            rows.push((0, Held::Untyped(None)));
-        }
-        rows.extend(held.into_iter().take_while(|(state, _)| *state <= through));
-        Ok(Self(rows))
+        view.declarations(kind, pallet, member, through, charge)
+            .map(Self)
+            .map_err(external("declarations"))
     }
 }
 
@@ -94,10 +103,18 @@ impl<T> Rows<T> {
             .map(|(index, ((state, row), end))| (*state..=end, (index, row)));
         code::typing(states, blocks).map(|typed| (typed.value.0, typed.blocks, typed.value.1))
     }
+
+    /// The complete execution interval typed by row `index`.
+    pub(crate) fn interval(&self, index: usize) -> RangeInclusive<u32> {
+        let (state, _) = self.0.get(index).expect("the index names a declaration row");
+        let end = self.0.get(index + 1).map_or(u32::MAX, |(next, _)| *next);
+        first(*state)..=end
+    }
 }
 
 /// A storage name's rows of the declaration history, each declaration loaded.
 pub(crate) struct Declared {
+    view: ReadView,
     rows: Rows<Row>,
 }
 
@@ -105,12 +122,15 @@ impl Declared {
     /// The history of `name` as the runtimes typing the blocks through `head` declare it.
     pub(crate) fn read(
         view: &ReadView,
-        store: &Store,
         name: &TableReference,
         head: u32,
+        mut charge: Charge,
     ) -> Result<Self> {
+        let store = view.store();
         let held = match name.schema() {
-            Some(pallet) => Rows::read(view, Kind::Storage, pallet, name.table(), head)?,
+            Some(pallet) => {
+                Rows::read(view, Kind::Storage, pallet, name.table(), head, &mut charge)?
+            }
             None => Rows(vec![(0, Held::Untyped(None))]),
         };
         let mut rows = Vec::with_capacity(held.0.len());
@@ -122,38 +142,67 @@ impl Declared {
                     continue;
                 }
                 Held::Unread(_) | Held::Untyped(Some(_)) => {
-                    let failure = crate::error::declared::failed(
-                        view,
-                        first(state),
-                        &name.to_string(),
-                        "a storage entry",
-                        row.reason(),
-                    )?;
-                    rows.push((state, Row::Unread(Arc::new(failure))));
+                    rows.push((state, Row::Unread(row.reason().cloned())));
                     continue;
                 }
             };
             let declared = match declared {
-                Some((prefix, code)) => {
-                    let entry = Entry::Main(Key::Prefix(
-                        prefix.expect("a storage declaration owns a prefix"),
-                    ));
-                    let Some((spec, storage)) =
-                        store.declared(&code, &entry).map_err(external("declarations"))?
+                Some((definition, code)) => {
+                    let Definition::Storage { prefix, entry: _ } = definition.definition.as_ref()
                     else {
-                        return Err(DataFusionError::Internal(format!(
-                            "the code recorded as declaring {name} from state {state} declares no such entry"
-                        )));
+                        unreachable!("a storage name holds a storage declaration")
                     };
-                    Some(Arc::new(Declaration { first: first(state), spec, entry, code, storage }))
+                    let entry = Entry::Main(Key::Prefix(*prefix));
+                    let (_, spec) = store.declaring(&code).map_err(external("declarations"))?;
+                    Some(Arc::new(Declaration {
+                        first: first(state),
+                        spec,
+                        entry,
+                        resolved: Arc::new(definition),
+                    }))
                 }
                 None => None,
             };
             let retained =
-                retained.into_iter().map(|prefix| Entry::Main(Key::Prefix(prefix))).collect();
+                retained.into_iter().map(|held| Entry::Main(Key::Prefix(held.prefix))).collect();
             rows.push((state, Row::Typed { declared, retained }));
         }
-        Ok(Self { rows: Rows(rows) })
+        Ok(Self { view: view.clone(), rows: Rows(rows) })
+    }
+
+    /// The last typed declaration of the name in the captured history, if any.
+    pub(crate) fn latest_typed(&self) -> Option<&Arc<Declaration>> {
+        self.rows.0.iter().rev().find_map(|(_, row)| match row {
+            Row::Typed { declared: Some(declared), retained: _ } => Some(declared),
+            _ => None,
+        })
+    }
+
+    /// The history through the selected block and the declaration that types that block.
+    pub(crate) fn point(
+        &self,
+        name: &TableReference,
+        block: u32,
+        charge: &mut Charge,
+    ) -> Result<(Vec<Arc<Declaration>>, Arc<Declaration>)> {
+        let Some(own) = self.at(name, block, charge)? else {
+            let through = 0..=block;
+            let spans = self.rows.typed(&through).filter_map(|(_, span, row)| {
+                matches!(row, Row::Typed { declared: Some(_), .. }).then_some(span)
+            });
+            return Err(crate::error::declared::absent(name, block, spans));
+        };
+        Ok((self.declarations(), own))
+    }
+
+    fn declarations(&self) -> Vec<Arc<Declaration>> {
+        let mut chain = Vec::new();
+        for (_, row) in &self.rows.0 {
+            if let Row::Typed { declared: Some(declared), retained: _ } = row {
+                chain.push(Arc::clone(declared));
+            }
+        }
+        chain
     }
 
     /// Every declaration of the name in block order, and the last of them; refused where no
@@ -162,31 +211,32 @@ impl Declared {
         &self,
         name: &TableReference,
         requested: &RangeInclusive<u32>,
+        charge: &mut Charge,
     ) -> Result<(Vec<Arc<Declaration>>, Arc<Declaration>)> {
-        let mut chain = Vec::new();
-        for (_, row) in &self.rows.0 {
-            if let Row::Typed { declared: Some(declared), retained: _ } = row {
-                chain.push(Arc::clone(declared));
-            }
-        }
+        let chain = self.declarations();
         if let Some(last) = chain.last().cloned() {
             return Ok((chain, last));
         }
-        for (_, _, row) in self.rows.typed(requested) {
-            if let Row::Unread(error) = row {
-                return Err(DataFusionError::Shared(Arc::clone(error)));
+        for (_, span, row) in self.rows.typed(requested) {
+            if let Row::Unread(reason) = row {
+                return Err(self.unread(name, *span.start(), reason.as_ref(), charge)?);
             }
         }
-        Err(DataFusionError::Plan(format!(
-            "no runtime of the chain declares the storage entry {name}"
-        )))
+        Err(crate::error::declared::unknown_storage(name))
     }
 
     /// The declaration typing `name` at `block`; none where its runtime declares no such name.
-    pub(crate) fn at(&self, name: &TableReference, block: u32) -> Result<Option<Arc<Declaration>>> {
+    pub(crate) fn at(
+        &self,
+        name: &TableReference,
+        block: u32,
+        charge: &mut Charge,
+    ) -> Result<Option<Arc<Declaration>>> {
         match self.rows.typed(&(block..=block)).next() {
             Some((_, _, Row::Typed { declared, retained: _ })) => Ok(declared.clone()),
-            Some((_, _, Row::Unread(error))) => Err(DataFusionError::Shared(Arc::clone(error))),
+            Some((_, _, Row::Unread(reason))) => {
+                Err(self.unread(name, block, reason.as_ref(), charge)?)
+            }
             Some((_, _, Row::Untyped)) | None => Err(unknown(name, block)),
         }
     }
@@ -197,11 +247,12 @@ impl Declared {
         &self,
         name: &TableReference,
         blocks: &RangeInclusive<u32>,
+        charge: &mut Charge,
     ) -> Result<Vec<Run>> {
         let mut runs = Vec::new();
         for (index, span, row) in self.rows.typed(blocks) {
-            if let Row::Unread(error) = row {
-                return Err(DataFusionError::Shared(Arc::clone(error)));
+            if let Row::Unread(reason) = row {
+                return Err(self.unread(name, *span.start(), reason.as_ref(), charge)?);
             }
             let Row::Typed { declared, retained } = row else {
                 return Err(unknown(name, *span.start()));
@@ -217,12 +268,29 @@ impl Declared {
                 let removed = Some(Arc::from(format!("{name}")));
                 runs.push(Run {
                     span: span.clone(),
-                    declared: self.owner(name, index, prefix)?,
+                    declared: self.owner(name, index, prefix, charge)?,
                     removed,
                 });
             }
         }
         Ok(runs)
+    }
+
+    fn unread(
+        &self,
+        name: &TableReference,
+        block: u32,
+        reason: Option<&Unread>,
+        charge: &mut Charge,
+    ) -> Result<DataFusionError> {
+        crate::error::declared::failed(
+            &self.view,
+            block,
+            &name.to_string(),
+            "a storage entry",
+            reason,
+            charge,
+        )
     }
 
     /// The declaration that last had `prefix` before the row at `index` retained it.
@@ -231,11 +299,13 @@ impl Declared {
         name: &TableReference,
         index: usize,
         prefix: &Entry,
+        charge: &mut Charge,
     ) -> Result<Arc<Declaration>> {
         for (state, row) in self.rows.0.iter().take(index).rev() {
             match row {
-                Row::Unread(error) => {
-                    return Err(DataFusionError::Shared(Arc::clone(error))
+                Row::Unread(reason) => {
+                    return Err(self
+                        .unread(name, first(*state), reason.as_ref(), charge)?
                         .context("cannot establish the last owner of a retained storage prefix"));
                 }
                 Row::Untyped => {

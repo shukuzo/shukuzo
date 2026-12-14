@@ -1,22 +1,20 @@
 //! Canonical Finney fee samples from the selected native ancestry.
-use crate::rpc::answer::Response;
-use crate::rpc::eth::block::{VERSION_FAILED, optional};
-use crate::rpc::eth::fee::{Prices, producing, quote, unavailable};
-use crate::rpc::eth::read::capture;
-use crate::rpc::eth::receipt::gas_used;
-use crate::rpc::eth::runtime::error;
-use crate::rpc::eth::wire::BlockNumberOrHash;
-use crate::rpc::eth::{EthError, stored};
-use crate::rpc::{RpcError, RuntimeCalls, parameters};
 use ethereum::BlockV3;
 use jsonrpsee::core::RegisterMethodError;
 use jsonrpsee::types::ErrorObjectOwned;
 use jsonrpsee::{Extensions, RpcModule};
+use serde::de::Error as _;
 use serde::ser::SerializeSeq as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use shukuzo_core::block::Header;
 use sp_blockchain::HeaderBackend as _;
-use sp_core::{H256, U256, U512};
+use sp_core::{H256, U256};
+
+use crate::rpc::answer::Response;
+use crate::rpc::eth::fee::{self, Prices};
+use crate::rpc::eth::wire::BlockNumberOrHash;
+use crate::rpc::eth::{EthError, stored};
+use crate::rpc::{RpcError, RuntimeCalls};
 
 const MAX_BLOCKS: u32 = 1024;
 const PRIORITY_BLOCKS: u32 = 20;
@@ -39,6 +37,9 @@ struct Request {
 }
 
 #[derive(Deserialize)]
+struct Bounded(#[serde(deserialize_with = "count")] u32);
+
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum Count {
     Integer(u64),
@@ -46,7 +47,6 @@ enum Count {
 }
 
 fn count<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
-    use serde::de::Error as _;
     let count = match Count::deserialize(deserializer)? {
         Count::Integer(number) => U256::from(number),
         Count::Text(text) => match text.parse::<u64>() {
@@ -109,9 +109,7 @@ fn invalid(message: &'static str) -> RpcError {
 
 pub(crate) fn register(module: &mut RpcModule<RuntimeCalls>) -> Result<(), RegisterMethodError> {
     let _ = module.register_async_method("eth_feeHistory", async |params, calls, ext| {
-        let request: Request = parameters(&params, |seq| {
-            #[derive(Deserialize)]
-            struct Bounded(#[serde(deserialize_with = "count")] u32);
+        let request: Request = crate::rpc::parameters(&params, |seq| {
             let Bounded(block_count) = seq.next().map_err(Box::new)?;
             Ok(Request {
                 block_count,
@@ -125,7 +123,8 @@ pub(crate) fn register(module: &mut RpcModule<RuntimeCalls>) -> Result<(), Regis
         }) {
             return Err(invalid("reward percentiles must be ordered numbers in [0,100]"));
         }
-        let native = optional(&calls, &request.newest_block)?.ok_or(EthError::MissingHeader)?;
+        let native = crate::rpc::eth::block::optional(&calls, &request.newest_block)?
+            .ok_or(EthError::MissingHeader)?;
         history(&calls, &ext, &native, request.block_count, request.reward_percentiles).await
     })?;
     let _ = module.register_async_method("eth_maxPriorityFeePerGas", async |_, calls, ext| {
@@ -140,7 +139,7 @@ async fn priority(calls: &RuntimeCalls, ext: &Extensions, native: &H256) -> Resu
     let mut minimum = U256::MAX;
     for _ in 0..count {
         let header = header(calls, &at)?;
-        let prices = producing(calls, ext, &header).await?;
+        let prices = fee::producing(calls, ext, &header).await?;
         if !prices.charges_tip {
             return Ok(U256::zero());
         }
@@ -156,13 +155,21 @@ async fn priority(calls: &RuntimeCalls, ext: &Extensions, native: &H256) -> Resu
 }
 
 fn header(calls: &RuntimeCalls, at: &H256) -> Result<Header, RpcError> {
-    Ok(calls.client.header(*at).map_err(error)?.ok_or(EthError::MissingHeader)?)
+    Ok(calls
+        .client
+        .header(*at)
+        .map_err(crate::rpc::eth::runtime::error)?
+        .ok_or(EthError::MissingHeader)?)
 }
 
 /// An immutable upper endpoint selects the ancestry once, even when native best advances.
 fn interval(calls: &RuntimeCalls, native: &H256, count: u32) -> Result<(u32, u32), RpcError> {
-    let number = calls.client.number(*native).map_err(error)?.ok_or(EthError::MissingHeader)?;
-    if calls.client.hash(number).map_err(error)? != Some(*native) {
+    let number = calls
+        .client
+        .number(*native)
+        .map_err(crate::rpc::eth::runtime::error)?
+        .ok_or(EthError::MissingHeader)?;
+    if calls.client.hash(number).map_err(crate::rpc::eth::runtime::error)? != Some(*native) {
         return Err(RpcError::from(EthError::Internal("fee history requires a canonical block")));
     }
     let first = number.saturating_sub(count.saturating_sub(1));
@@ -198,7 +205,7 @@ async fn history(
     let mut at = *native;
     for index in (0..count).rev() {
         let header = header(calls, &at)?;
-        let prices = producing(calls, ext, &header).await?;
+        let prices = fee::producing(calls, ext, &header).await?;
         let block = if reward.is_some() && prices.charges_tip {
             Some(current_block(calls, &at)?)
         } else {
@@ -227,8 +234,10 @@ async fn history(
     }
     fees.reverse();
     ratios.reverse();
-    let newest = capture(calls, native, VERSION_FAILED).map_err(unavailable)?;
-    fees.push(quote(calls, ext, &newest).await?);
+    let newest =
+        crate::rpc::eth::read::capture(calls, native, crate::rpc::eth::block::VERSION_FAILED)
+            .map_err(fee::unavailable)?;
+    fees.push(fee::quote(calls, ext, &newest).await?);
     Ok(History {
         oldest_block: U256::from(first),
         base_fee_per_gas: fees,
@@ -265,7 +274,7 @@ fn weights(
     let mut rewards = Vec::with_capacity(receipts.len());
     let mut prior = U256::zero();
     for (index, transaction) in block.transactions.iter().enumerate() {
-        let (gas, cumulative) = gas_used(&receipts, index, &prior)?;
+        let (gas, cumulative) = crate::rpc::eth::receipt::gas_used(&receipts, index, &prior)?;
         prior = cumulative;
         if !gas.is_zero() {
             rewards
@@ -297,9 +306,9 @@ fn percentile(rewards: &[Reward], point: f64) -> U256 {
     let shift = F64_EXPONENT_BIAS + u64::from(F64_FRACTION_BITS) - exponent.max(1);
     let numerator = last.gas.full_mul(U256::from(significand));
     // The exclusive rank is ceil(total * point / 100) - 1, with no rounding of gas.
-    // claim(runtime-shift): U512 shifts at or beyond 512 to zero.
-    let rank = ((numerator - U512::one()) / U512::from(PERCENT)) >> shift;
-    let index = rewards.partition_point(|row| U512::from(row.gas) <= rank);
+    // plainstyle-allow(runtime-shift): sp_core::U512 has no unbounded shift; an overwide rank must give zero
+    let rank = ((numerator - sp_core::U512::one()) / sp_core::U512::from(PERCENT)) >> shift;
+    let index = rewards.partition_point(|row| sp_core::U512::from(row.gas) <= rank);
     // reason: the rank is strictly below the last gas prefix for every percentage up to 100.
     rewards.get(index).expect("the rank is below total gas").tip
 }

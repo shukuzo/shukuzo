@@ -9,11 +9,11 @@
 
 pub(crate) mod syncing;
 
-use crate::execution::state::{Peers, Progress, Ran, Reception};
-use crate::history::Start;
 use core::convert::Infallible;
 use core::time::Duration;
-use core::{error, fmt};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
 use futures::StreamExt as _;
 use futures::channel::oneshot;
 use futures::stream::FusedStream as _;
@@ -43,8 +43,9 @@ use sp_core::H256;
 use sp_runtime::SaturatedConversion as _;
 use sp_runtime::traits::BlakeTwo256;
 use sp_trie::{LayoutV0, LayoutV1, TrieConfiguration as _};
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+
+use crate::execution::state::{Peers, Progress, Ran, Reception};
+use crate::history::Start;
 
 /// How often the warp reads the sync service's peers and their best blocks.
 const PEERS: Duration = Duration::from_secs(1);
@@ -115,11 +116,11 @@ pub enum WarpError {
     Untargeted,
 }
 
-impl fmt::Display for WarpError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl core::fmt::Display for WarpError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Execution { number, source: _ } => write!(f, "execute block #{number}"),
-            Self::Fetch(source) => fmt::Display::fmt(source, f),
+            Self::Fetch(source) => core::fmt::Display::fmt(source, f),
             Self::Foreign { path } => write!(f, "{} is not a history file", path.display()),
             Self::History(_) => f.write_str("history files failed"),
             Self::Import { number, hash, source: _ } => {
@@ -137,9 +138,9 @@ impl fmt::Display for WarpError {
             Self::Records { number } => {
                 write!(f, "the hash files do not record block #{number} as its child names it")
             }
-            Self::Refused(refusal) => fmt::Display::fmt(refusal, f),
+            Self::Refused(refusal) => core::fmt::Display::fmt(refusal, f),
             Self::Stopped => f.write_str("the sync service stopped during warp sync"),
-            Self::Store(source) => fmt::Display::fmt(source, f),
+            Self::Store(source) => core::fmt::Display::fmt(source, f),
             Self::Task(_) => f.write_str("warp task failed"),
             Self::Unrecorded { number } => write!(f, "no hash file records block #{number}"),
             Self::Untargeted => f.write_str("SDK warp sync finished without a target"),
@@ -147,14 +148,14 @@ impl fmt::Display for WarpError {
     }
 }
 
-impl error::Error for WarpError {
-    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+impl core::error::Error for WarpError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Execution { number: _, source } => Some(&**source),
-            Self::Fetch(source) => error::Error::source(source),
+            Self::Fetch(source) => core::error::Error::source(source),
             Self::History(source) => Some(source),
             Self::Import { number: _, hash: _, source } => Some(&**source),
-            Self::Store(source) => error::Error::source(&**source),
+            Self::Store(source) => core::error::Error::source(&**source),
             Self::Task(source) => Some(source),
             Self::Foreign { path: _ }
             | Self::MissingCode { number: _ }
@@ -697,7 +698,7 @@ fn verify_proof(
 /// Names `peer` leaving the warp for `reason`: its answer proves nothing.
 fn refused(
     peer: &PeerId,
-    reason: &(dyn error::Error + 'static),
+    reason: &(dyn core::error::Error + 'static),
 ) -> Option<VerificationResult<Block>> {
     crate::cli::logging::event::Warp::Refused { peer: &format!("{peer}"), reason }.emit();
     None
@@ -744,6 +745,8 @@ async fn proofs(
     let mut pending = None::<futures::future::BoxFuture<'static, (PeerId, ProofAnswer)>>;
     let mut events = network.sync.event_stream("warp-proofs").fuse();
     let mut clock = tokio::time::interval(PEERS);
+    // Bound: each pass handles one proof answer, peer event or peer-list refresh, stopping on
+    // verified completion, failure or cancellation.
     loop {
         if started
             && pending.is_none()
@@ -878,6 +881,8 @@ async fn download<C: sp_blockchain::HeaderBackend<Block> + 'static>(
     let mut excluded = Excluded::default();
     let mut events = network.sync.event_stream("warp-download").fuse();
     let mut clock = tokio::time::interval(PEERS);
+    // Bound: each pass applies warp actions, one response, peer event or refresh, stopping on
+    // `Finished`, failure or cancellation.
     loop {
         if let Some(result) = apply_actions(warp, network, &mut pending) {
             return result;
@@ -954,10 +959,17 @@ fn apply_actions<C: sp_blockchain::HeaderBackend<Block> + 'static>(
                 *pending = Some(Pending { peer: peer_id, key, request });
             }
             SyncingAction::CancelRequest { peer_id, key } => {
-                drop(pending.take_if(|pending| pending.peer == peer_id && pending.key == key));
+                if pending
+                    .as_ref()
+                    .is_some_and(|current| current.peer == peer_id && current.key == key)
+                {
+                    drop(pending.take());
+                }
             }
             SyncingAction::DropPeer(BadPeer(peer, change)) => {
-                drop(pending.take_if(|pending| pending.peer == peer));
+                if pending.as_ref().is_some_and(|current| current.peer == peer) {
+                    drop(pending.take());
+                }
                 network.handle.disconnect_peer(peer, network.announce.clone());
                 network.handle.report_peer(peer, change);
             }
@@ -1074,7 +1086,9 @@ async fn refresh<C: sp_blockchain::HeaderBackend<Block> + 'static>(
     let Ok(peers) = network.sync.peers_info().await else { return Err(WarpError::Stopped) };
     let connected: BTreeSet<PeerId> = peers.iter().map(|(peer, _)| *peer).collect();
     // reason: SDK sync drops a removed peer's pending requests with it (`engine.rs:817-818`).
-    drop(pending.take_if(|pending| !connected.contains(&pending.peer)));
+    if pending.as_ref().is_some_and(|current| !connected.contains(&current.peer)) {
+        drop(pending.take());
+    }
     for gone in known.difference(&connected) {
         warp.remove_peer(gone);
     }
@@ -1141,6 +1155,7 @@ pub(crate) async fn receive(
             served: &mut served,
             parallel: network.parallel,
         };
+        // Bound: each pass runs state reception until complete, failed or `woken` closes.
         loop {
             let _ = status.send_replace(Some(Warping::Receiving {
                 number,
@@ -1175,6 +1190,8 @@ async fn follow(
 ) -> Result<Infallible, WarpError> {
     let mut events = network.sync.event_stream("warp-follow").fuse();
     let mut clock = tokio::time::interval(PEERS);
+    // Bound: each pass refreshes serving peers on one sync event or tick, stopping when refresh
+    // fails or the caller's `select!` drops this future.
     loop {
         tokio::select! {
             event = events.next(), if !events.is_terminated() => {

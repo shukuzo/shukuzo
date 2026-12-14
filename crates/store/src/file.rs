@@ -15,9 +15,6 @@ use sp_core::H256;
 use crate::StoreError;
 use crate::store::Stored;
 
-/// The version of the index files this binary derives, carried in their files-table kind.
-pub(crate) const INDEX_VERSION: u8 = 2;
-
 /// The rows one batch of a history read holds at most.
 pub const PAGE_ROWS: u32 = 512;
 /// The row bytes one batch of a point read holds at most.
@@ -498,29 +495,19 @@ impl fmt::Debug for Kind {
 }
 
 impl Kind {
-    /// The version this binary writes for a derived kind, which only the index files are; kept
-    /// kinds carry none.
-    pub(crate) fn derived(&self) -> Option<u8> {
-        if matches!(
+    /// Whether this kind names a derived index file rather than a kept history file.
+    pub fn is_derived(&self) -> bool {
+        matches!(
             self,
             Self::Storage(Storage::Changes(Entry::Index(_)) | Storage::Snapshot(Entry::Index(_)))
-        ) {
-            Some(INDEX_VERSION)
-        } else {
-            None
-        }
+        )
     }
 }
 
 impl Encode for Kind {
     fn size_hint(&self) -> usize {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "a kind that is not derived encodes no version"
-        )]
-        let derived = self.derived().map_or(0, |version| version.size_hint());
         match self {
-            Self::Storage(kind) => kind.size_hint() + derived,
+            Self::Storage(kind) => kind.size_hint(),
             Self::Chain(kind) => kind.size_hint(),
         }
     }
@@ -530,9 +517,6 @@ impl Encode for Kind {
             Self::Storage(kind) => kind.encode_to(dest),
             Self::Chain(kind) => kind.encode_to(dest),
         }
-        if let Some(version) = self.derived() {
-            version.encode_to(dest);
-        }
     }
 }
 
@@ -541,18 +525,12 @@ impl Decode for Kind {
     fn decode<I: parity_scale_codec::Input>(
         input: &mut I,
     ) -> Result<Self, parity_scale_codec::Error> {
-        let kind = match u8::decode(input)? {
-            0 => Self::Storage(Storage::Changes(Entry::decode(input)?)),
-            1 => Self::Storage(Storage::Snapshot(Entry::decode(input)?)),
-            2 => Self::Chain(Chain::Merkle),
-            3 => Self::Chain(Chain::Block),
-            _ => return Err(parity_scale_codec::Error::from("invalid Kind variant")),
-        };
-        match kind.derived() {
-            Some(version) if u8::decode(input)? != version => {
-                Err(parity_scale_codec::Error::from("derived Kind of another version"))
-            }
-            Some(_) | None => Ok(kind),
+        match u8::decode(input)? {
+            0 => Ok(Self::Storage(Storage::Changes(Entry::decode(input)?))),
+            1 => Ok(Self::Storage(Storage::Snapshot(Entry::decode(input)?))),
+            2 => Ok(Self::Chain(Chain::Merkle)),
+            3 => Ok(Self::Chain(Chain::Block)),
+            _ => Err(parity_scale_codec::Error::from("invalid Kind variant")),
         }
     }
 }

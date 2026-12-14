@@ -9,7 +9,10 @@ use parity_scale_codec::Encode;
 use scale_info::{TypeInfo, meta_type};
 use shukuzo_test_support::runtime::metadata_code;
 
+use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::Schema;
+use shukuzo_core::schema::alignment::{Declaration, Domain};
+use shukuzo_core::schema::declaration::Compiler;
 use sp_runtime::{MultiAddress, OpaqueExtrinsic};
 use sp_storage::well_known_keys::CODE;
 use std::collections::BTreeMap;
@@ -66,7 +69,6 @@ async fn query_arguments_reencode_exactly() {
             .unwrap()
             .id;
         let code = metadata_code(1, 1, metadata.into());
-        // reason: a recursive key is opaque and names the metadata it was read under.
         let identity =
             shukuzo_store::runtime::Code::new(&code, &shukuzo_test_support::runtime::executor())
                 .unwrap()
@@ -79,6 +81,12 @@ async fn query_arguments_reencode_exactly() {
             &[("value", id)],
         )
         .unwrap();
+        let mut compiler = Compiler::new(&index_types);
+        let root = compiler.tree(id).unwrap();
+        let wire = compiler.finish(root).unwrap();
+        let mut charge = Charge::default();
+        let index_decl = Declaration::bound("value", (&wire).into(), &mut charge).unwrap();
+        let index_domain = Domain::new_charged(&[index_decl], &mut charge).unwrap();
         let prefix = encode_storage_key_prefix("Storage", "Keys").to_vec();
         let mut state = BTreeMap::from([(CODE.to_vec(), code)]);
         for value in [3, 5] {
@@ -155,11 +163,9 @@ async fn query_arguments_reencode_exactly() {
                     result.column(0).as_binary_view().value(0),
                     [prefix.clone(), encoded([3, 5][row])].concat()
                 );
-                let field = &index_types.columns()[0].1;
+                let field = index_domain.field();
                 let array = arguments::array(&parameter, field).unwrap();
-                let bytes = shukuzo_core::encode::rows(&index_types, 0, array.as_ref())
-                    .and_then(|encode| encode.row(0))
-                    .unwrap();
+                let bytes = index_domain.literal(array.as_ref(), 0, &mut charge).unwrap().unwrap();
                 assert_eq!(bytes, encoded([3, 5][row]), "index");
             }
         }

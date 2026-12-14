@@ -16,7 +16,7 @@ use crate::{Store, StoreError, runtime};
 use shukuzo_core::memory::{Budget, Charge};
 
 /// The bytes of a runtime code hash.
-const HASH_BYTES: usize = 32;
+pub(crate) const HASH_BYTES: usize = 32;
 
 /// What the chain's runtimes declare under each name, held by the state it changes at.
 pub mod declared;
@@ -71,7 +71,7 @@ pub struct Source {
         reason = "the kept header is read once when a source is first prepared, from any thread, and a failed read leaves it unset"
     )]
     header: Option<OnceLock<H256>>,
-    value: history::Release,
+    hash: H256,
     reader: Arc<Reader>,
 }
 
@@ -90,20 +90,9 @@ impl fmt::Debug for Source {
 }
 
 impl Source {
-    fn content(
-        &self,
-        budget: Option<&Arc<Budget>>,
-    ) -> Result<Option<history::Content>, StoreError> {
-        let reader = &self.reader;
-        let publication =
-            crate::state::kept::Publication::new(&reader.core, reader.core.published.load_full())
-                .charged(budget);
-        self.value.read(&publication, &reader.runtimes, budget)
-    }
-
-    /// The authenticated hash of the state's stored code, even when its bytes are unavailable.
+    /// The authenticated hash of the state's stored code.
     pub fn stored_hash(&self) -> H256 {
-        self.value.hash()
+        self.hash
     }
 
     /// The selected code may differ from the stored code at this source.
@@ -116,7 +105,7 @@ impl Source {
     /// the stored code's version is neither recorded nor held. `runtimes/3` answers that version,
     /// so the code's bytes are read only where it records none, and no metadata is decoded.
     pub fn identity(&self) -> Result<Option<Identity>, StoreError> {
-        let stored = self.value.hash();
+        let stored = self.hash;
         if !self.replacement_possible() {
             return Ok(Some(Identity { hash: stored.0, substitute: None }));
         }
@@ -147,7 +136,7 @@ impl Source {
                 *kept.get_or_init(|| header)
             }
         };
-        let code = content.code(&self.value.hash(), &self.reader.runtimes)?;
+        let code = content.code(&self.hash, &self.reader.runtimes)?;
         Ok(Some(Selection::new(
             &self.reader.core.chain,
             &self.reader.runtimes,
@@ -164,9 +153,20 @@ impl Source {
     /// little, and no recorded metadata is decoded.
     pub fn declared(&self) -> Result<Option<([u8; HASH_BYTES], u32)>, StoreError> {
         let Reader { core, runtimes, charge, _lease: _ } = &*self.reader;
-        selected_declaration(&core.chain, runtimes, self.state, &self.value.hash(), || {
+        selected_declaration(&core.chain, runtimes, self.state, &self.hash, || {
             self.content(charge.budget())
         })
+    }
+
+    fn content(
+        &self,
+        budget: Option<&Arc<Budget>>,
+    ) -> Result<Option<history::Content>, StoreError> {
+        let reader = &self.reader;
+        let publication =
+            crate::state::kept::Publication::new(&reader.core, reader.core.published.load_full())
+                .charged(budget);
+        history::read(&publication, &reader.runtimes, self.state, &self.hash, budget)
     }
 }
 
@@ -351,9 +351,7 @@ impl Capture {
             .chain(chain.substitutes().values().map(|(_, code)| code));
         hashes.extend(configured.map(|code| code.hash()));
         let captured = self.sources.iter().filter_map(|(_, source)| source.as_ref());
-        hashes.extend(
-            captured.filter(|source| source.value.held()).map(|source| source.value.hash().0),
-        );
+        hashes.extend(captured.map(|source| source.hash.0));
         hashes.sort_unstable();
         hashes.dedup();
         Ok(hashes)

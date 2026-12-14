@@ -1,23 +1,21 @@
-use crate::rpc::concurrency::Connection;
-use crate::rpc::eth::block::format::{Transactions, speculative};
-use crate::rpc::eth::simulation::Simulation;
-use crate::rpc::eth::tests::block::number::populated;
-use crate::rpc::eth::tests::read::import_storage;
-use crate::rpc::eth::tests::{Native, native, result};
 use core::fmt::Write as _;
+use std::sync::Arc;
+
 use frame_metadata::v14::{PalletConstantMetadata, PalletMetadata};
 use jsonrpsee::{Extensions, RpcModule};
 use parity_scale_codec::Encode as _;
 use sc_transaction_pool_api::{ChainEvent, MaintainedTransactionPool as _, TransactionPool as _};
 use serde_json::{Value, json};
 use shukuzo_test_support::runtime;
-use sp_core::hashing::twox_128;
-use sp_core::storage::well_known_keys::CODE;
-use sp_core::{H160, H256, U256};
+use sp_core::H256;
 use sp_inherents::InherentData;
 use sp_runtime::transaction_validity::{TransactionSource, TransactionValidity, ValidTransaction};
 use sp_runtime::{ApplyExtrinsicResult, ExtrinsicInclusionMode, OpaqueExtrinsic};
-use std::sync::Arc;
+
+use crate::rpc::concurrency::Connection;
+use crate::rpc::eth::block::format::Transactions;
+use crate::rpc::eth::simulation::Simulation;
+use crate::rpc::eth::tests::{self, Native};
 
 const SLOT_MILLIS: u64 = 6_000;
 const FIRST: u64 = 18_000;
@@ -27,14 +25,18 @@ const WALL: u64 = UNROUNDED - SLOT_MILLIS;
 
 #[tokio::test]
 async fn a_canceled_pending_block_waiter_does_not_own_the_replaced_publication() {
-    let node = native(false);
+    let node = tests::native(false);
     let simulation = node.simulation();
     let best = import_parent(&node, &simulation, 6_000).await;
     let old = Arc::downgrade(&simulation.pool.snapshot());
     let _permit_guard = simulation.serving.try_acquire().unwrap();
     let mut extensions = Extensions::new();
     let _ = extensions.insert(Connection::new(Arc::clone(&simulation.serving), 1));
-    let mut waiting = Box::pin(speculative(&simulation, &extensions, Transactions::Hashes));
+    let mut waiting = Box::pin(crate::rpc::eth::block::format::speculative(
+        &simulation,
+        &extensions,
+        Transactions::Hashes,
+    ));
     assert!(futures::poll!(waiting.as_mut()).is_pending());
 
     let transaction = shukuzo_test_support::generated::development::extrinsic(37);
@@ -52,7 +54,7 @@ async fn a_canceled_pending_block_waiter_does_not_own_the_replaced_publication()
 
 #[tokio::test]
 async fn pending_requests_reuse_the_prefix_until_the_slot_ready_view_or_parent_changes() {
-    let node = native(false);
+    let node = tests::native(false);
     let simulation = node.simulation();
     let best = import_parent(&node, &simulation, 6_000).await;
     let within = pending_module(&simulation, || WALL);
@@ -85,7 +87,7 @@ async fn pending_requests_reuse_the_prefix_until_the_slot_ready_view_or_parent_c
 
 #[tokio::test]
 async fn pending_transaction_count_includes_ready_native_extrinsics() {
-    let node = native(false);
+    let node = tests::native(false);
     let simulation = node.simulation();
     let best = import_parent(&node, &simulation, 6_000).await;
     let rpc = pending_module(&simulation, || WALL);
@@ -97,17 +99,17 @@ async fn pending_transaction_count_includes_ready_native_extrinsics() {
     );
     assert_eq!(simulation.pool.status().ready, 1);
 
-    let pending = result(&rpc, "eth_getBlockByNumber", json!(["pending", true])).await;
+    let pending = tests::result(&rpc, "eth_getBlockByNumber", json!(["pending", true])).await;
     assert_eq!(pending["transactions"], json!([]));
     assert_eq!(
-        result(&rpc, "eth_getBlockTransactionCountByNumber", json!(["pending"])).await,
+        tests::result(&rpc, "eth_getBlockTransactionCountByNumber", json!(["pending"])).await,
         "0x1",
     );
 }
 
 #[tokio::test]
 async fn pending_requests_keep_the_original_timestamp_when_slot_start_is_too_early() {
-    let node = native(false);
+    let node = tests::native(false);
     let simulation = node.simulation();
     let _ = import_parent(&node, &simulation, 15_500).await;
     let rpc = pending_module(&simulation, || WALL);
@@ -133,15 +135,18 @@ fn pending_module(simulation: &Simulation, timestamp: fn() -> u64) -> RpcModule<
 }
 
 async fn pending_balance(rpc: &RpcModule<()>) -> Value {
-    result(rpc, "eth_getBalance", json!([H160::zero(), "pending"])).await
+    tests::result(rpc, "eth_getBalance", json!([sp_core::H160::zero(), "pending"])).await
 }
 
 async fn import_parent(node: &Native, simulation: &Simulation, timestamp: u64) -> H256 {
-    let mut key = twox_128(b"Timestamp").to_vec();
-    key.extend(twox_128(b"Now"));
-    let best = import_storage(
+    let mut key = sp_core::hashing::twox_128(b"Timestamp").to_vec();
+    key.extend(sp_core::hashing::twox_128(b"Now"));
+    let best = tests::read::import_storage(
         node,
-        vec![(CODE.to_vec(), Some(runtime_code())), (key, Some(timestamp.encode()))],
+        vec![
+            (sp_core::storage::well_known_keys::CODE.to_vec(), Some(runtime_code())),
+            (key, Some(timestamp.encode())),
+        ],
     )
     .hash();
     simulation.pool.maintain(ChainEvent::NewBestBlock { hash: best, tree_route: None }).await;
@@ -161,23 +166,24 @@ fn runtime_code() -> Vec<u8> {
         let inherent = OpaqueExtrinsic::from_bytes(&[4, marker]).unwrap();
         let encoded = data.put(&vec![inherent].encode());
         let key = data.put(&[marker]);
-        let balance = data.put(&(U256::from(time / 1_000), U256::zero()).encode());
+        let balance =
+            data.put(&(sp_core::U256::from(time / 1_000), sp_core::U256::zero()).encode());
         write!(
             inherents,
-            r#"(if (i64.eq (i64.load offset={offset} (local.get $input))
-            (i64.const {time})) (then (return (i64.const {encoded}))))"#
+            "(if (i64.eq (i64.load offset={offset} (local.get $input))
+            (i64.const {time})) (then (return (i64.const {encoded}))))"
         )
         .unwrap();
         write!(
             apply,
-            r#"(if (i32.eq (i32.load8_u offset=1 (local.get $input))
-            (i32.const {marker})) (then (call $set (i64.const {key}) (i64.const {value}))))"#
+            "(if (i32.eq (i32.load8_u offset=1 (local.get $input))
+            (i32.const {marker})) (then (call $set (i64.const {key}) (i64.const {value}))))"
         )
         .unwrap();
         write!(
             current,
-            r#"(if (call $exists (i64.const {key}))
-            (then (return (i64.const {balance}))))"#
+            "(if (call $exists (i64.const {key}))
+            (then (return (i64.const {balance}))))"
         )
         .unwrap();
     }
@@ -245,9 +251,9 @@ fn fixed_exports() -> [(&'static str, Vec<u8>); 7] {
         ("Core_initialize_block", ExtrinsicInclusionMode::AllExtrinsics.encode()),
         (
             "EthereumRuntimeRPCApi_pending_block",
-            (Some(populated(11, 0)), Some(Vec::<()>::new())).encode(),
+            (Some(tests::block::number::populated(11, 0)), Some(Vec::<()>::new())).encode(),
         ),
-        ("EthereumRuntimeRPCApi_gas_price", U256::from(100).encode()),
+        ("EthereumRuntimeRPCApi_gas_price", sp_core::U256::from(100).encode()),
         (
             "TaggedTransactionQueue_validate_transaction",
             TransactionValidity::Ok(ValidTransaction {

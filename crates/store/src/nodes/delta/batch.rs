@@ -1,5 +1,5 @@
 use hash_db::HashDB;
-use shukuzo_core::merkle::{EMPTY_TRIE_ROOT, MerkleError};
+use shukuzo_core::merkle::MerkleError;
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
 use trie_db::triedbmut::Value;
@@ -55,6 +55,11 @@ struct Visiting<'rows> {
     child: Option<ChildSlot>,
 }
 
+const _: () = assert!(
+    size_of::<Visiting<'_>>() == 944,
+    "each visiting frame holds one top node and its optional child slot",
+);
+
 struct ChildSlot {
     index: usize,
     occupied: bool,
@@ -65,12 +70,17 @@ struct Encoding<'rows> {
     index: usize,
 }
 
-pub(crate) fn apply(
+const _: () = assert!(
+    size_of::<Encoding<'_>>() == 936,
+    "each encoding frame holds one top node and its child index",
+);
+
+pub(crate) fn apply<F: FnMut(Option<Prior>)>(
     db: &mut Database<'_>,
     root: &H256,
     rows: &[(&[u8], Option<&[u8]>)],
     threshold: Option<u32>,
-    captured: impl FnMut(Option<Prior>),
+    captured: F,
 ) -> Result<H256, StoreError> {
     if rows.is_empty() {
         return Ok(*root);
@@ -79,15 +89,19 @@ pub(crate) fn apply(
         .map(|threshold| usize::try_from(threshold).expect("the value threshold fits usize"));
     let mut update =
         Update { db, rows, threshold, captured, encoding: Vec::new(), visiting: Vec::new() };
-    let initial =
-        if *root == EMPTY_TRIE_ROOT { None } else { Some(Link::Stored(Reference::Hash(*root))) };
+    let initial = if *root == shukuzo_core::merkle::EMPTY_TRIE_ROOT {
+        None
+    } else {
+        Some(Link::Stored(Reference::Hash(*root)))
+    };
     let mut path = NibbleVec::new();
     let mut tree = update.read(initial, &path)?;
+    // Bound: each pass visits and removes at least one change from `update.rows` until it is empty.
     while !update.rows.is_empty() {
         tree = update.visit(tree, &mut path)?;
     }
     if tree.empty() {
-        return Ok(EMPTY_TRIE_ROOT);
+        return Ok(shukuzo_core::merkle::EMPTY_TRIE_ROOT);
     }
     let Reference::Hash(computed) = update.seal(tree, &mut path, Position::Root)? else {
         unreachable!("the root always has a hash");
@@ -162,6 +176,7 @@ impl<'rows, C: FnMut(Option<Prior>)> Update<'_, 'rows, C> {
         let mut frames = core::mem::take(&mut self.visiting);
         frames.push(Visiting { top, child: None });
         let mut returning = false;
+        // Bound: each pass descends a finite key or pops a frame until the root frame completes.
         loop {
             let frame = frames.last_mut().expect("the active slot has a frame");
             if !returning && let Some(nibble) = self.edit_slot(&mut frame.top, path)? {
@@ -184,6 +199,7 @@ impl<'rows, C: FnMut(Option<Prior>)> Update<'_, 'rows, C> {
         top: &mut Top<'rows>,
         path: &mut NibbleVec,
     ) -> Result<Option<u8>, StoreError> {
+        // Bound: each pass splits a partial once, consumes the first change, or exits when leaving this prefix.
         while let Some(&(key, write)) = self.rows.first() {
             if !within(key, path) {
                 break;
@@ -384,6 +400,7 @@ impl<'rows, C: FnMut(Option<Prior>)> Update<'_, 'rows, C> {
         path: &mut NibbleVec,
         position: Position,
     ) -> Result<Reference, StoreError> {
+        // Bound: each pass descends to a pending child or encodes and pops a frame until the stack is empty.
         loop {
             if let Some((index, pending)) = pending_child(&mut top) {
                 path.append(&top.partial);

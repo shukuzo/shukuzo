@@ -4,13 +4,13 @@ use core::fmt;
 use std::sync::Arc;
 
 use redb::{ReadableDatabase as _, ReadableTable as _};
+use shukuzo_core::memory::Budget;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use tempfile::NamedTempFile;
 
-use crate::file::{File, Kind};
+use crate::file::{self, File, Kind};
 use crate::import::Changes;
-use crate::{Store, StoreError, file};
-use shukuzo_core::memory::Budget;
+use crate::{Store, StoreError};
 
 /// A written test range awaiting publication to its target store.
 pub(crate) struct Pending {
@@ -381,8 +381,12 @@ pub(crate) fn written(
     if matches!(kind, Kind::Storage(_)) {
         reader.logical_counts(|block, rows| count(&mut counts, block, rows))?;
     }
-    let record =
-        super::file_record(&kind, range, &file::raw::Claim { file, footer_crc: footer }, &counts)?;
+    let record = crate::close::file_record(
+        &kind,
+        range,
+        &file::raw::Claim { file, footer_crc: footer },
+        &counts,
+    )?;
     Ok(Pending { store: Arc::clone(store), temporary, kind, record })
 }
 

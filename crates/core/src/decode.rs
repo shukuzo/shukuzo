@@ -64,6 +64,22 @@ pub(crate) const NESTED_TYPES: Depth = Depth::new(MAX_NESTED_TYPES);
 /// Reasons SCALE values are not decoded into Arrow columns.
 #[derive(Debug)]
 pub enum DecodeError {
+    /// An input refused while writing a declared column.
+    Column {
+        /// The selected destination.
+        field: FieldRef,
+        /// Position within the original group of inputs, before any split or expansion.
+        position: usize,
+        /// The refusal at this position.
+        source: Box<Self>,
+    },
+    /// A declared list or byte column exceeds the range of its offsets.
+    Extent {
+        /// The number of items the column would need.
+        items: u64,
+    },
+    /// A declared bit sequence sets unused bits in its last word.
+    NonzeroPadding,
     /// A column would hold more items than an Arrow list addresses.
     ColumnTooLong {
         /// Portable type of the column's values.
@@ -115,6 +131,13 @@ pub enum DecodeError {
     RecursionTooDeep,
     /// The input ends inside a value.
     UnexpectedEnd,
+    /// Bytes remain after a delimited value.
+    UnexpectedTrailingBytes,
+    /// A member needs a declaration that was not bound.
+    MissingDeclaration {
+        /// The path within the declared root.
+        path: String,
+    },
     /// A selected field path names a position outside its field.
     UnknownField {
         /// Depth of the path step that names the position.
@@ -138,19 +161,24 @@ impl DecodeError {
     /// The class a caller acts on.
     pub const fn kind(&self) -> ErrorKind {
         match self {
+            Self::Column { source, field: _, position: _ } => source.kind(),
             Self::Memory(_)
+            | Self::Extent { items: _ }
             | Self::ColumnTooLong { ty: _, items: _ }
             | Self::InsufficientMemory { requested: _ }
             | Self::LengthOverflow => ErrorKind::Exhausted,
             Self::Decode(_)
             | Self::InvalidChar { code: _ }
             | Self::InvalidCompact { ty: _ }
+            | Self::NonzeroPadding
             | Self::InvalidPadding { ty: _ }
             | Self::InvalidPath { depth: _ }
             | Self::MalformedText(_)
             | Self::NestingTooDeep { ty: _ }
             | Self::RecursionTooDeep
             | Self::UnexpectedEnd
+            | Self::UnexpectedTrailingBytes
+            | Self::MissingDeclaration { path: _ }
             | Self::UnknownField { depth: _ }
             | Self::UnknownVariant { index: _ }
             | Self::UnsupportedBitSequence { ty: _ }
@@ -181,6 +209,13 @@ impl From<Utf8Error> for DecodeError {
 impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Column { field, position, source: _ } => {
+                write!(f, "column {} at input {position}", field.name())
+            }
+            Self::Extent { items } => {
+                write!(f, "column needs {items} items, beyond Arrow's i32 extent")
+            }
+            Self::NonzeroPadding => f.write_str("bit sequence has nonzero padding"),
             Self::Memory(source) => source.fmt(f),
             Self::ColumnTooLong { ty, items } => write!(
                 f,
@@ -215,6 +250,8 @@ impl fmt::Display for DecodeError {
                 f.write_str("decoding exceeds the runtime's nested call depth")
             }
             Self::UnexpectedEnd => f.write_str("input ends inside a value"),
+            Self::UnexpectedTrailingBytes => f.write_str("bytes follow the declared value"),
+            Self::MissingDeclaration { path } => write!(f, "missing declaration for {path}"),
             Self::UnknownField { depth } => {
                 write!(f, "field position at depth {depth} is outside the schema")
             }
@@ -232,20 +269,25 @@ impl fmt::Display for DecodeError {
 impl error::Error for DecodeError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
+            Self::Column { source, field: _, position: _ } => Some(source.as_ref()),
             Self::Memory(source) => error::Error::source(source),
             Self::Decode(source) => Some(source),
             Self::InvalidSchema(source) => Some(source),
             Self::MalformedText(source) => Some(source),
-            Self::ColumnTooLong { ty: _, items: _ }
+            Self::Extent { items: _ }
+            | Self::ColumnTooLong { ty: _, items: _ }
             | Self::InsufficientMemory { requested: _ }
             | Self::InvalidChar { code: _ }
             | Self::InvalidCompact { ty: _ }
+            | Self::NonzeroPadding
             | Self::InvalidPadding { ty: _ }
             | Self::InvalidPath { depth: _ }
             | Self::LengthOverflow
             | Self::NestingTooDeep { ty: _ }
             | Self::RecursionTooDeep
             | Self::UnexpectedEnd
+            | Self::UnexpectedTrailingBytes
+            | Self::MissingDeclaration { path: _ }
             | Self::UnknownField { depth: _ }
             | Self::UnknownVariant { index: _ }
             | Self::UnsupportedBitSequence { ty: _ }

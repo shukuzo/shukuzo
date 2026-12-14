@@ -1,21 +1,23 @@
 use core::mem;
 use core::ops::RangeInclusive;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use parity_scale_codec::{Compact, Encode as _};
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::{Entry, StorageBytes};
 
+use crate::code::declared::Resolved;
 use crate::file::raw::Presence;
 use crate::import::index::domain::TypeDomain;
-use crate::import::index::extract::{self, alignment_error};
+use crate::import::index::extract::{self};
 use crate::import::index::identity::Occurrence;
 use crate::import::index::membership::Domains;
 use crate::import::index::{
-    Events, Folded, KeyFold, Selection, Signed, Wanted, boundary, declarations, declared_at, events,
+    Events, Folded, KeyFold, Selection, Signed, Source as IndexSource, Wanted, boundary,
+    declarations, declared_at, events,
 };
-use crate::{ErrorKind, IndexInput, StoreError, file, schema};
+use crate::{ErrorKind, IndexInput, StoreError, file};
 
 struct Membership<'wanted> {
     point: u32,
@@ -165,7 +167,7 @@ fn push(
 /// per row. Rows leave in batches of at most `limit` per wanted file.
 pub(crate) struct Fold<'wanted> {
     wanted: &'wanted [Wanted<'wanted>],
-    declarations: &'wanted [(RangeInclusive<u32>, Option<schema::FileSchema>)],
+    declarations: &'wanted [crate::close::changes::BodyRun],
     plans: Arc<(Vec<Membership<'wanted>>, Charge)>,
     pending: BTreeSet<Entry>,
     source: Option<Source>,
@@ -176,12 +178,19 @@ pub(crate) struct Fold<'wanted> {
     changes: Vec<file::Row>,
     events: Arc<[Events<'wanted>]>,
     compilation: Charge,
-    signer_domains: BTreeMap<(usize, [u8; super::METADATA_HASH_LEN]), TypeDomain>,
-    event_scanners: BTreeMap<[u8; super::METADATA_HASH_LEN], extract::Events>,
+    signer_domain: Option<Arc<TypeDomain>>,
+    event_scanner: Option<EventScanner>,
     takers: Vec<usize>,
     outputs: Vec<Output>,
     limit: usize,
     bodies: bool,
+}
+
+struct EventScanner {
+    entry: Entry,
+    blocks: RangeInclusive<u32>,
+    events: extract::Events,
+    _charge: Charge,
 }
 
 /// What a fold is built from: the inputs a partition shares with the fold it splits from, and the
@@ -190,7 +199,7 @@ struct Parts<'wanted> {
     /// The wanted Index changes files.
     wanted: &'wanted [Wanted<'wanted>],
     /// The declarations the bodies are indexed under.
-    declarations: &'wanted [(RangeInclusive<u32>, Option<schema::FileSchema>)],
+    declarations: &'wanted [crate::close::changes::BodyRun],
     /// The membership plan of each wanted file.
     plans: Arc<(Vec<Membership<'wanted>>, Charge)>,
     /// The source entries whose rows the fold awaits.
@@ -204,7 +213,7 @@ struct Parts<'wanted> {
 impl<'wanted> Fold<'wanted> {
     pub(crate) fn new(
         wanted: &'wanted [Wanted<'wanted>],
-        declarations_for_bodies: &'wanted [(RangeInclusive<u32>, Option<schema::FileSchema>)],
+        declarations_for_bodies: &'wanted [crate::close::changes::BodyRun],
         history: u32,
         mut retained: Charge,
         limit: usize,
@@ -216,7 +225,7 @@ impl<'wanted> Fold<'wanted> {
         staging.reserve(&mut event_sources, wanted.len())?;
         let mut pending = BTreeSet::new();
         for source in wanted {
-            let Wanted { index, declarations: schemas, blocks, occurrence: _, prefixes: _ } =
+            let Wanted { index: _, declarations: schemas, blocks, occurrence: _, prefixes: _ } =
                 source;
             let point = blocks.start().saturating_sub(1).max(history);
             let changed = point.saturating_add(1)..=*blocks.end();
@@ -236,7 +245,7 @@ impl<'wanted> Fold<'wanted> {
             event_sources.push(current_events);
             let mut incompatible = None;
             let domains = if source.occurrence() == Occurrence::Keys {
-                match Domains::new(index, &selected.runs, &mut retained) {
+                match Domains::new(&selected.runs, &mut retained) {
                     Err(StoreError::InvalidIndexDomain(error)) if retained.budget().is_none() => {
                         incompatible = Some(error);
                         selected.runs.clear();
@@ -302,8 +311,8 @@ impl<'wanted> Fold<'wanted> {
             changes: Vec::new(),
             events,
             compilation,
-            signer_domains: BTreeMap::new(),
-            event_scanners: BTreeMap::new(),
+            signer_domain: None,
+            event_scanner: None,
             takers,
             outputs,
             limit: limit.max(1),
@@ -361,8 +370,8 @@ impl<'wanted> Fold<'wanted> {
         let member = self.plans.0.iter().any(|plan| {
             plan.selected.runs.iter().any(|run| {
                 run.sources
-                    .and_then(|sources| sources.get(&entry))
-                    .is_some_and(|(_, positions)| !positions.is_empty())
+                    .and_then(|run| run.sources.get(&entry))
+                    .is_some_and(|source| matches!(source, IndexSource::Keys { .. }))
             })
         });
         let complete = member
@@ -527,6 +536,7 @@ impl<'wanted> Fold<'wanted> {
         for (folded, &at) in self.folded.iter_mut().zip(&source.plans) {
             // reason: the source's plans hold positions found in `plans` when it began.
             let plan = self.plans.0.get(at).expect("a source plan is a membership plan");
+            let Some(domains) = plan.domains.as_ref() else { continue };
             let mut fold = KeyFold {
                 schemas: plan.selected.runs.as_slice(),
                 points: &plan.blocks,
@@ -534,7 +544,7 @@ impl<'wanted> Fold<'wanted> {
                 key: self.key.as_slice(),
                 output: &mut self.changes,
                 admit: &mut self.current,
-                domains: plan.domains.as_ref(),
+                domains,
             };
             if self.outputs.get(at).expect("a request has an output").refused {
                 continue;
@@ -639,41 +649,55 @@ impl<'wanted> Fold<'wanted> {
     ) -> Result<bool, StoreError> {
         self.takers.clear();
         let mut storage = None;
+        let (mut valid_start, mut valid_end) = (0_u32, u32::MAX);
         // reason: each requested index has one list of event declarations, and every index's
         // declaration at a block comes from the one code run typing it.
         for (at, (wanted, declared)) in self.wanted.iter().zip(self.events.iter()).enumerate() {
-            if wanted.occurrence() != Occurrence::Events
-                || self.outputs.get(at).expect("a request has an output").refused
-            {
+            if wanted.occurrence() != Occurrence::Events {
                 continue;
             }
-            if let Some(event) =
-                declared.iter().find(|event| event.entry == entry && event.blocks.contains(&block))
-            {
-                storage = Some(event.storage);
-                // reason: the fold reserved one taker per wanted file.
-                self.takers.push(at);
+            let active =
+                declared.iter().find(|event| event.entry == entry && event.blocks.contains(&block));
+            if let Some(event) = active {
+                valid_start = valid_start.max(*event.blocks.start());
+                valid_end = valid_end.min(*event.blocks.end());
+                if !self.outputs.get(at).expect("a request has an output").refused {
+                    storage = Some(event.storage);
+                    // reason: the fold reserved one taker per wanted file.
+                    self.takers.push(at);
+                }
+            } else {
+                for event in declared.iter().filter(|event| event.entry == entry) {
+                    if *event.blocks.end() < block {
+                        valid_start = valid_start.max(event.blocks.end().saturating_add(1));
+                    } else if *event.blocks.start() > block {
+                        valid_end = valid_end.min(event.blocks.start().saturating_sub(1));
+                    }
+                }
             }
         }
         let Some(storage) = storage else { return Ok(true) };
-        let metadata = storage.metadata();
-        if !self.event_scanners.contains_key(&metadata)
-            && !self.compile_events(storage, block, emit)?
+        let valid = valid_start..=valid_end;
+        if !self
+            .event_scanner
+            .as_ref()
+            .is_some_and(|cached| cached.blocks.contains(&block) && cached.entry == *entry)
+            && !self.compile_events(entry, storage, block, valid, emit)?
         {
             return Ok(false);
         }
-        let Some(scanner) = self.event_scanners.get_mut(&metadata) else {
+        let Some(scanner) = self.event_scanner.as_mut() else {
             // reason: a scanner that does not compile refused every taker.
             return Ok(true);
         };
-        let Some(bytes) = value.or_else(|| storage.info().default_value.as_deref()) else {
+        let Some(bytes) = value.or_else(|| storage.storage().root.default_value()) else {
             let error =
                 extract::at_input(block, IndexInput::Event(None), StoreError::UnsupportedMetadata);
             return refuse_each(&mut self.outputs, &self.takers, error, emit);
         };
         let mut scratch = self.current.split(0);
         let (outputs, limit) = (&mut self.outputs, self.limit);
-        let walked = scanner.values(
+        let walked = scanner.events.values(
             entry,
             block,
             bytes,
@@ -693,50 +717,49 @@ impl<'wanted> Fold<'wanted> {
         }
     }
 
-    /// Compiles the one event scanner of `storage`'s metadata, over the domain of each Events
-    /// request declared under it: a request whose index its types cannot hold is refused, and a
-    /// scanner that cannot compile refuses the block's takers. False stops the fold.
+    /// Compiles the one event scanner for the active runs over `valid`: a request whose index its
+    /// types cannot hold is refused, and a scanner that cannot compile refuses the block's takers.
+    /// False stops the fold.
     fn compile_events(
         &mut self,
-        storage: &schema::Storage,
+        entry: &Entry,
+        storage: &Resolved,
         block: u32,
+        valid: RangeInclusive<u32>,
         emit: &mut Emit<'_>,
     ) -> Result<bool, StoreError> {
-        let metadata = storage.metadata();
-        let charge = &mut self.compilation;
-        let node = crate::availability::tree_bytes::<(
-            [u8; super::METADATA_HASH_LEN],
-            extract::Events,
-        )>(1)?;
-        charge.grow(node)?;
+        self.event_scanner = None;
+        let mut charge = self.compilation.split(0);
         let mut domains = Vec::new();
         let mut listed = charge.split(0);
         listed.reserve(&mut domains, self.wanted.len())?;
         // reason: each requested index has one list of event declarations.
         let requests = self.wanted.iter().zip(self.events.iter()).enumerate();
         for (at, (wanted, declared)) in requests {
-            if wanted.occurrence() != Occurrence::Events
-                || !declared.iter().any(|event| event.storage.metadata() == metadata)
-            {
+            if wanted.occurrence() != Occurrence::Events {
                 continue;
             }
-            let Entry::Index(path) = wanted.index() else {
-                return Err(StoreError::UnsupportedEntry);
+            let Some(event) =
+                declared.iter().find(|event| event.entry == entry && event.blocks.contains(&block))
+            else {
+                continue;
             };
-            match TypeDomain::new(storage.types(), path, charge) {
-                Ok(domain) => domains.push((at, domain)),
+            match event.run.domain() {
+                Ok(domain) => domains.push((at, event.run.index.domain(), domain)),
                 Err(error) => {
                     let output = self.outputs.get_mut(at).expect("a request has an output");
-                    if !output.refused && !refuse(output, at, alignment_error(error), emit)? {
+                    if !output.refused && !refuse(output, at, error, emit)? {
                         return Ok(false);
                     }
                 }
             }
         }
-        match extract::Events::new(storage, domains, charge) {
-            Ok(scanner) => {
-                charge.absorb(listed);
-                let _ = self.event_scanners.insert(metadata, scanner);
+        let compiled = extract::Events::new(storage, &domains, &mut charge);
+        drop((domains, listed));
+        match compiled {
+            Ok(events) => {
+                self.event_scanner =
+                    Some(EventScanner { entry: entry.clone(), blocks: valid, events, _charge: charge });
                 Ok(true)
             }
             Err(error) => {
@@ -757,15 +780,15 @@ impl<'wanted> Fold<'wanted> {
             self.current.budget(),
             3 * self.wanted.len() * size_of::<usize>(),
         )?;
-        let declaration = self.declarations.iter().find(|(blocks, _)| blocks.contains(&row.block));
-        let table = match declaration {
-            Some((_, Some(schema::FileSchema::Extrinsics { table, .. }))) => Some(table.as_ref()),
-            _ => None,
-        };
-        // reason: a signer is an occurrence of its account type's index only; with no table or no
+        let signer = self
+            .declarations
+            .iter()
+            .find(|(blocks, _)| blocks.contains(&row.block))
+            .and_then(|(_, signer)| signer.as_deref());
+        // reason: a signer is an occurrence of its account type's index only; without a unique
         // account declaration, every Signers index takes the decode's refusal.
-        let signer_index =
-            table.and_then(shukuzo_core::extrinsic::table::Table::account).map(|(_, path)| path);
+        let account_path =
+            signer.filter(|signer| signer.unique()).map(|_| shukuzo_core::schema::declaration::account_path());
         let mut users = Vec::new();
         // reason: fold construction made one output per request.
         for (at, (wanted, output)) in self.wanted.iter().zip(&self.outputs).enumerate() {
@@ -775,7 +798,8 @@ impl<'wanted> Fold<'wanted> {
             {
                 continue;
             }
-            if signer_index
+            if account_path
+                .as_ref()
                 .is_none_or(|own| matches!(wanted.index(), Entry::Index(path) if path == own))
             {
                 users.push(at);
@@ -789,18 +813,17 @@ impl<'wanted> Fold<'wanted> {
                 continue;
             };
             let mut scratch = crate::import::charge(self.current.budget(), 0)?;
-            let account = match extract::signer(table, encoded, row.block, position, &mut scratch) {
+            let account = match extract::signer(signer, encoded, row.block, position, &mut scratch) {
                 Ok(Some(account)) => account,
                 Ok(None) => continue,
                 Err(error) => return refuse_each(&mut self.outputs, &users, error, emit),
             };
-            let table = table.expect("an extracted signer has its table");
             let signed = Signed { account, block: row.block, position };
             for &at in &users {
                 if self.outputs.get(at).expect("a request has an output").refused {
                     continue;
                 }
-                let more = match self.signer_row(at, table, &signed, &mut scratch) {
+                let more = match self.signer_row(&signed, &mut scratch) {
                     Ok(term) => push(&mut self.outputs, self.limit, at, term, emit)?,
                     Err(error) => refuse(
                         self.outputs.get_mut(at).expect("a request has an output"),
@@ -819,31 +842,19 @@ impl<'wanted> Fold<'wanted> {
 
     fn signer_row(
         &mut self,
-        at: usize,
-        table: &shukuzo_core::extrinsic::table::Table,
         signed: &Signed<'_>,
         admit: &mut Charge,
     ) -> Result<file::Row, StoreError> {
         let (block, position) = (signed.block, signed.position);
-        let id = table.account_type().expect("an extracted signer has its account declaration");
-        let key = (at, table.types().identity());
-        let domain = match self.signer_domains.entry(key) {
-            std::collections::btree_map::Entry::Vacant(slot) => {
-                let compilation = &mut self.compilation;
-                let node = crate::availability::tree_bytes::<(
-                    (usize, [u8; super::METADATA_HASH_LEN]),
-                    TypeDomain,
-                )>(1)?;
-                compilation.grow(node)?;
-                let path = shukuzo_core::schema::declaration::account_path();
-                slot.insert(
-                    TypeDomain::new(table.types(), &path, compilation).map_err(alignment_error)?,
-                )
+        let domain = match &self.signer_domain {
+            Some(domain) => domain,
+            None => {
+                let domain = TypeDomain::account(&mut self.compilation)?;
+                self.signer_domain.insert(domain)
             }
-            std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
         };
-        let value = domain.occurrence(id, signed.account, admit).map_err(|error| {
-            extract::at_input(block, IndexInput::Signer(position), alignment_error(error))
+        let value = domain.encoded(0, signed.account, admit).map_err(|error| {
+            extract::at_input(block, IndexInput::Signer(position), extract::alignment_error(error))
         })?;
         let ordinal = Compact(position).encode();
         let term = (value.as_ref(), Entry::Extrinsics, ordinal.as_slice());
@@ -918,11 +929,11 @@ impl Admission<'_> {
                 };
                 let Ok(members) = extract::storage_members(
                     declared.storage,
+                    declared.keys,
                     declared.positions,
                     &self.entry,
                     key,
                     plan.point,
-                    declared.domain,
                     &mut scratch,
                 ) else {
                     return Ok(true);

@@ -6,9 +6,9 @@
 //! implementation or, for storage, the store's value read, and writes its JSON result in place, as
 //! the SDK's serde prints it.
 
-use crate::rpc::server::{Entries, Entry, Point};
-use crate::rpc::{HashParams, RpcError, client_error, code_error, parameters, state_error};
-use crate::service::Client;
+use std::io::Write as _;
+use std::sync::Arc;
+
 use jsonrpsee::types::Params;
 use parity_scale_codec::{Encode as _, Output};
 use sc_rpc_api::chain::ChainApiServer;
@@ -22,8 +22,10 @@ use sp_core::storage::StorageKey;
 use sp_rpc::list::ListOrValue;
 use sp_rpc::number::NumberOrHex;
 use sp_runtime::generic::DigestItem;
-use std::io::Write as _;
-use std::sync::Arc;
+
+use crate::rpc::server::{Entries, Entry, Point};
+use crate::rpc::{HashParams, RpcError};
+use crate::service::Client;
 
 /// The entries over the SDK's chain implementation, `client`'s best block and `store`.
 pub(crate) fn entries(
@@ -53,20 +55,24 @@ fn runtime_version(client: Arc<Client>) -> Point {
             None => client.info().best_hash,
         };
         // reason: the SDK renders its runtime API's unknown-block error (`client.rs:1678-1680`).
-        let state = client.state_at(hash).map_err(client_error)?;
-        let version = state.runtime_version().map_err(|fault| client_error(code_error(fault)))?;
+        let state = client.state_at(hash).map_err(crate::rpc::client_error)?;
+        let version = state
+            .runtime_version()
+            .map_err(|fault| crate::rpc::client_error(crate::rpc::code_error(fault)))?;
         serde_json::to_writer(output, &version).map_err(|error| {
-            client_error(sp_blockchain::Error::Backend(shukuzo_core::error::report(&error)))
+            crate::rpc::client_error(sp_blockchain::Error::Backend(shukuzo_core::error::report(
+                &error,
+            )))
         })
     })
 }
 
 /// `chain_getHeader` over `chain`.
 fn header(chain: Arc<sc_rpc::chain::Chain<Block, Client>>) -> Point {
-    Arc::new(move |params: Params<'_>, out: &mut Vec<u8>, _limit: usize| -> Result<(), RpcError> {
+    Arc::new(move |params, output, _| {
         match ChainApiServer::header(&*chain, hash(&params)?)? {
-            Some(found) => header_json(out, &found),
-            None => out.extend_from_slice(b"null"),
+            Some(found) => header_json(&found, output),
+            None => output.extend_from_slice(b"null"),
         }
         Ok(())
     })
@@ -74,7 +80,7 @@ fn header(chain: Arc<sc_rpc::chain::Chain<Block, Client>>) -> Point {
 
 /// The optional block hash a call names, as its only param.
 fn hash(params: &Params<'_>) -> Result<Option<H256>, RpcError> {
-    let named = parameters(params, |sequence| {
+    let named = crate::rpc::parameters(params, |sequence| {
         Ok(HashParams { hash: sequence.optional_next().map_err(Box::new)? })
     })?;
     Ok(named.hash)
@@ -95,39 +101,39 @@ struct StorageParams {
 /// by the request size, so the server runs such a call on the blocking pool
 /// (`server::call::listed`), as the SDK's blocking registration runs every call.
 fn block_hash(chain: Arc<sc_rpc::chain::Chain<Block, Client>>) -> Point {
-    Arc::new(move |params: Params<'_>, out: &mut Vec<u8>, limit: usize| -> Result<(), RpcError> {
-        let number = parameters(&params, |sequence| {
+    Arc::new(move |params, output, limit| {
+        let number = crate::rpc::parameters(&params, |sequence| {
             Ok(BlockHashParams { hash: sequence.optional_next().map_err(Box::new)? })
         })?
         .hash;
         match ChainApiServer::block_hash(&*chain, number)? {
-            ListOrValue::Value(hash) => block(out, hash.as_ref()),
-            ListOrValue::List(hashes) => block_list(out, hashes, limit),
+            ListOrValue::Value(hash) => block(hash.as_ref(), output),
+            ListOrValue::List(hashes) => block_list(hashes, limit, output),
         }
         Ok(())
     })
 }
 
-/// Block hashes as a JSON array, stopping once `out` reaches `limit`.
-fn block_list(out: &mut Vec<u8>, hashes: Vec<Option<H256>>, limit: usize) {
-    out.push(b'[');
+/// Block hashes as a JSON array, stopping once `output` reaches `limit`.
+fn block_list(hashes: Vec<Option<H256>>, limit: usize, output: &mut Vec<u8>) {
+    output.push(b'[');
     for (index, hash) in hashes.into_iter().enumerate() {
-        if out.len() >= limit {
+        if output.len() >= limit {
             return;
         }
         if index > 0 {
-            out.push(b',');
+            output.push(b',');
         }
-        block(out, hash.as_ref());
+        block(hash.as_ref(), output);
     }
-    out.push(b']');
+    output.push(b']');
 }
 
 /// `state_getStorage` as sc-rpc's `FullState::storage` answers it (`state_full.rs:246-254`):
 /// the value at the block named, or at `client`'s best, read from `store`.
 fn storage(client: Arc<Client>, store: Arc<Store>) -> Point {
-    Arc::new(move |params: Params<'_>, out: &mut Vec<u8>, _limit: usize| -> Result<(), RpcError> {
-        let StorageParams { key, hash } = parameters(&params, |sequence| {
+    Arc::new(move |params, output, _| {
+        let StorageParams { key, hash } = crate::rpc::parameters(&params, |sequence| {
             Ok(StorageParams {
                 key: sequence.next().map_err(Box::new)?,
                 hash: sequence.optional_next().map_err(Box::new)?,
@@ -138,28 +144,28 @@ fn storage(client: Arc<Client>, store: Arc<Store>) -> Point {
             None => client.info().best_hash,
         };
         match store.value(&hash, &key.0).map_err(|error| {
-            state_error(Error::Client(Box::new(sp_blockchain::Error::from(error))))
+            crate::rpc::state_error(Error::Client(Box::new(sp_blockchain::Error::from(error))))
         })? {
-            Some(value) => bytes(out, &value),
-            None => out.extend_from_slice(b"null"),
+            Some(value) => bytes(&value, output),
+            None => output.extend_from_slice(b"null"),
         }
         Ok(())
     })
 }
 
 /// An optional block hash as serde prints it.
-fn block(out: &mut Vec<u8>, hash: Option<&H256>) {
+fn block(hash: Option<&H256>, output: &mut Vec<u8>) {
     match hash {
-        Some(hash) => bytes(out, hash.as_bytes()),
-        None => out.extend_from_slice(b"null"),
+        Some(hash) => bytes(hash.as_bytes(), output),
+        None => output.extend_from_slice(b"null"),
     }
 }
 
 /// Bytes as `sp_core::bytes::serialize` prints them: a string of `0x` and lowercase hex.
-fn bytes(out: &mut Vec<u8>, value: &[u8]) {
-    out.extend_from_slice(b"\"0x");
-    Hex(out).write(value);
-    out.push(b'"');
+fn bytes(value: &[u8], output: &mut Vec<u8>) {
+    output.extend_from_slice(b"\"0x");
+    Hex(output).write(value);
+    output.push(b'"');
 }
 
 /// An `Output` that appends each byte written to it as two lowercase hex digits.
@@ -174,38 +180,38 @@ impl Output for Hex<'_> {
 /// A header as its serde derive prints it (`sp-runtime` `generic/header.rs`): its fields in
 /// order, the hashes as `0x` hex, the number as `U256`'s `0x` hex without leading zeros, and each
 /// digest log as `0x` hex of its SCALE bytes.
-fn header_json(out: &mut Vec<u8>, header: &Header) {
-    out.extend_from_slice(br#"{"parentHash":"#);
-    bytes(out, header.parent_hash.as_bytes());
-    out.extend_from_slice(br#","number":"0x"#);
-    write!(out, "{:x}", header.number).expect("a Vec accepts every write");
-    out.extend_from_slice(br#"","stateRoot":"#);
-    bytes(out, header.state_root.as_bytes());
-    out.extend_from_slice(br#","extrinsicsRoot":"#);
-    bytes(out, header.extrinsics_root.as_bytes());
-    out.extend_from_slice(br#","digest":{"logs":["#);
+fn header_json(header: &Header, output: &mut Vec<u8>) {
+    output.extend_from_slice(br#"{"parentHash":"#);
+    bytes(header.parent_hash.as_bytes(), output);
+    output.extend_from_slice(br#","number":"0x"#);
+    write!(output, "{:x}", header.number).expect("a Vec accepts every write");
+    output.extend_from_slice(br#"","stateRoot":"#);
+    bytes(header.state_root.as_bytes(), output);
+    output.extend_from_slice(br#","extrinsicsRoot":"#);
+    bytes(header.extrinsics_root.as_bytes(), output);
+    output.extend_from_slice(br#","digest":{"logs":["#);
     for (index, log) in header.digest.logs.iter().enumerate() {
         if index > 0 {
-            out.push(b',');
+            output.push(b',');
         }
-        out.extend_from_slice(b"\"0x");
-        digest_item(&mut Hex(out), log);
-        out.push(b'"');
+        output.extend_from_slice(b"\"0x");
+        digest_item(log, &mut Hex(output));
+        output.push(b'"');
     }
-    out.extend_from_slice(b"]}}");
+    output.extend_from_slice(b"]}}");
 }
 
 /// `item`'s SCALE bytes, as `DigestItemRef`'s `Encode` makes them (`sp-runtime`
 /// `generic/digest.rs:405-415`) without the `Vec` its `encode` returns.
 /// reason: `DigestItemType`, whose discriminants are these leading bytes (`digest.rs:201-209`),
 /// is private to `sp-runtime`; the property test compares every kind with the SDK's bytes.
-fn digest_item(out: &mut Hex<'_>, item: &DigestItem) {
+fn digest_item(item: &DigestItem, output: &mut Hex<'_>) {
     match item {
-        DigestItem::Other(data) => (0_u8, data).encode_to(out),
-        DigestItem::Consensus(engine, data) => (4_u8, engine, data).encode_to(out),
-        DigestItem::Seal(engine, data) => (5_u8, engine, data).encode_to(out),
-        DigestItem::PreRuntime(engine, data) => (6_u8, engine, data).encode_to(out),
-        DigestItem::RuntimeEnvironmentUpdated => 8_u8.encode_to(out),
+        DigestItem::Other(data) => (0_u8, data).encode_to(output),
+        DigestItem::Consensus(engine, data) => (4_u8, engine, data).encode_to(output),
+        DigestItem::Seal(engine, data) => (5_u8, engine, data).encode_to(output),
+        DigestItem::PreRuntime(engine, data) => (6_u8, engine, data).encode_to(output),
+        DigestItem::RuntimeEnvironmentUpdated => 8_u8.encode_to(output),
     }
 }
 
@@ -274,7 +280,7 @@ pub(crate) mod tests {
                 digest: sp_runtime::generic::Digest { logs },
             };
             let mut written = Vec::new();
-            header_json(&mut written, &header);
+            header_json(&header, &mut written);
             assert_eq!(
                 String::from_utf8(written).unwrap(),
                 serde_json::to_string(&header).unwrap(),

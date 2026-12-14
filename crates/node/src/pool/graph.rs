@@ -6,9 +6,8 @@ use std::sync::Arc;
 
 use sc_service::Role;
 use sc_transaction_pool::PoolLimit;
-use sc_transaction_pool_api::{
-    InPoolTransaction as _, PoolStatus, TransactionStatus, error::Error,
-};
+use sc_transaction_pool_api::error::Error;
+use sc_transaction_pool_api::{InPoolTransaction as _, PoolStatus, TransactionStatus};
 use shukuzo_core::memory::{Budget, Charge};
 use sp_core::H256;
 use sp_runtime::transaction_validity::TransactionTag;
@@ -53,6 +52,7 @@ struct Entry {
     stage: Stage,
     missing: Vec<usize>,
     dependencies: Vec<Dependency>,
+    // plainstyle-allow(underscore-item): the charge is held for the value's lifetime and read only by tests; a role name needs a dead_code expectation the test target leaves unfulfilled.
     _charge: Charge,
 }
 
@@ -84,7 +84,7 @@ fn take(
 }
 
 fn remove_from_status(status: &mut PoolStatus, entry: &Entry) {
-    let bytes = entry.fact.transaction().encoded_size();
+    let bytes = entry.fact.transaction().encoded_len();
     match entry.stage {
         Stage::Ready(_) => {
             status.ready -= 1;
@@ -141,7 +141,10 @@ struct Provider {
     tag: usize,
 }
 
-const _: () = assert!(size_of::<Provider>() == 2 * size_of::<usize>());
+const _: () = assert!(
+    size_of::<Provider>() == 2 * size_of::<usize>(),
+    "a provider holds one word each for its slot and tag index"
+);
 
 fn provided(entries: &[Option<Entry>], provider: Provider) -> &[u8] {
     occupied(entries, provider.slot)
@@ -161,7 +164,7 @@ struct Indices {
 }
 
 impl Indices {
-    fn new(budget: &Arc<Budget>, slots: usize) -> Result<Self, shukuzo_store::StoreError> {
+    fn try_new(budget: &Arc<Budget>, slots: usize) -> Result<Self, shukuzo_store::StoreError> {
         let charge = budget.charge(slots * size_of::<Provider>())?;
         Ok(Self {
             hashes: Vec::new(),
@@ -305,6 +308,7 @@ impl Indices {
     /// Old heap entries can survive unrelated removals. The insertion count distinguishes
     /// them from a later transaction in the same slot.
     fn worst_ready(&mut self, entries: &[Option<Entry>]) -> Option<usize> {
+        // Bound: pop stale promotions until a live one is found or the heap is empty.
         while let Some(&Reverse((_, promotion, slot))) = self.eviction.peek() {
             if entries.get(slot).and_then(Option::as_ref).is_some_and(
                 |entry| matches!(entry.stage, Stage::Ready(current) if promotion == current),
@@ -324,12 +328,14 @@ pub(crate) struct Changes {
 
 pub(crate) struct Updates {
     pub statuses: Vec<(H256, TransactionStatus<H256, H256>)>,
-    pub _charge: Charge,
+    #[expect(dead_code, reason = "keeps the status updates buffer charged for its lifetime")]
+    pub charge: Charge,
 }
 
 struct Recent {
     tags: Vec<TransactionTag>,
-    _charge: Charge,
+    #[expect(dead_code, reason = "keeps the recent pruned tags charged for their lifetime")]
+    charge: Charge,
 }
 
 struct Renewal<'answer> {
@@ -338,7 +344,10 @@ struct Renewal<'answer> {
     slot: usize,
 }
 
-const _: () = assert!(size_of::<Renewal<'_>>() == 3 * size_of::<usize>());
+const _: () = assert!(
+    size_of::<Renewal<'_>>() == 3 * size_of::<usize>(),
+    "a renewal holds one word each for its validity reference, order and slot"
+);
 
 pub(crate) struct Graph {
     entries: Vec<Option<Entry>>,
@@ -361,7 +370,7 @@ pub(crate) struct Graph {
 }
 
 impl Graph {
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         ready_limit: PoolLimit,
         future_limit: PoolLimit,
         budget: Arc<Budget>,
@@ -382,7 +391,7 @@ impl Graph {
         let charge = budget.charge(size_of::<Self>())?;
         let mut graph = Self {
             entries: Vec::new(),
-            indices: Indices::new(&budget, slots.min(INITIAL_SLOTS))?,
+            indices: Indices::try_new(&budget, slots.min(INITIAL_SLOTS))?,
             stack: Vec::new(),
             group: Vec::new(),
             selected: Vec::new(),
@@ -461,36 +470,6 @@ impl Graph {
         })
     }
 
-    fn grow(&mut self) -> Result<(), shukuzo_store::StoreError> {
-        let old = self.entries.len();
-        let slots = old + (self.max_slots - old).min(old.max(INITIAL_SLOTS));
-        self.charge.grow(slots * SLOT_BYTES)?;
-        let mut entries = Vec::with_capacity(slots);
-        entries.append(&mut self.entries);
-        entries.resize_with(slots, || None);
-        self.entries = entries;
-        self.indices.grow(old, slots);
-        self.stack = Vec::with_capacity(slots);
-        self.group = Vec::with_capacity(slots);
-        self.selected = vec![false; slots];
-        self.edges = Vec::with_capacity(slots);
-        self.ranked = BinaryHeap::with_capacity(slots);
-        self.charge.shrink(old * SLOT_BYTES);
-        Ok(())
-    }
-
-    fn changes(&self, count: usize) -> Result<Changes, Error> {
-        let Ok(charge) =
-            self.budget.charge(count * size_of::<(H256, TransactionStatus<H256, H256>)>())
-        else {
-            return Err(Error::ImmediatelyDropped);
-        };
-        Ok(Changes {
-            outcome: Ok(()),
-            updates: Updates { statuses: Vec::with_capacity(count), _charge: charge },
-        })
-    }
-
     pub(crate) fn updates(&self) -> Result<Updates, Error> {
         Ok(self.changes(2 * self.entries.len())?.updates)
     }
@@ -539,17 +518,40 @@ impl Graph {
         entries.take(self.status.future).map(|entry| &entry.fact)
     }
 
-    fn slot(&self, hash: &H256) -> Option<usize> {
-        self.indices.slot(&self.entries, hash)
+    pub(crate) fn status(&self) -> PoolStatus {
+        self.status.clone()
     }
 
-    fn provider(&self, tag: &[u8]) -> Option<usize> {
-        self.indices.provider(&self.entries, tag)
+    pub(crate) fn next_ready(&self) -> Result<Ready, Error> {
+        let mut ready = self.submission_ready()?;
+        ready.prepare();
+        Ok(ready)
     }
 
-    fn entry(&self, index: usize) -> &Entry {
-        // reason: work indices are minted only for occupied slots and consumed before reuse.
-        occupied(&self.entries, index)
+    /// Reserves room for a rebuild without allocating pages the old view can provide.
+    pub(crate) fn submission_ready(&self) -> Result<Ready, Error> {
+        let slots = self.entries.len() + 1;
+        let capacity = self.ready_limit.count.max(self.status.ready).min(slots);
+        Ready::reserve(slots, capacity, self.status(), &self.budget)
+    }
+
+    /// Inserts a new ready root into a publication after at most one eviction. It is eligible
+    /// from the first step of the traversal and leaves the order of surviving entries intact.
+    pub(crate) fn insert_ready_root(
+        &self,
+        ready: &mut Ready,
+        previous: &Ready,
+        hash: &H256,
+        removed: Option<&H256>,
+    ) -> bool {
+        let Some(slot) = self.slot(hash) else { return false };
+        let added = self.entry(slot);
+        let Stage::Ready(promotion) = added.stage else { return false };
+        if !added.dependencies.is_empty() {
+            return false;
+        }
+        ready.update_status(self.status());
+        ready.insert(previous, slot, Row { fact: Arc::clone(&added.fact), promotion }, removed)
     }
 
     pub(crate) fn submit(
@@ -575,7 +577,7 @@ impl Graph {
             let Ok(()) = self.grow() else { return Err(Error::ImmediatelyDropped) };
         }
         let statuses = self
-            .admission_statuses(fact.transaction().encoded_size())
+            .admission_statuses(fact.transaction().encoded_len())
             .unwrap_or(2 * self.entries.len());
         let mut changes = self.changes(statuses)?;
         let Ok(charge) = self
@@ -610,7 +612,7 @@ impl Graph {
         self.indices.insert(&self.entries, index);
         if future {
             self.status.future += 1;
-            self.status.future_bytes += self.entry(index).fact.transaction().encoded_size();
+            self.status.future_bytes += self.entry(index).fact.transaction().encoded_len();
             changes
                 .updates
                 .statuses
@@ -625,9 +627,293 @@ impl Graph {
         Ok(changes)
     }
 
+    pub(crate) fn remove_into(&mut self, hashes: &[H256], updates: &mut Updates) {
+        self.select(hashes);
+        self.drop_selected(updates);
+    }
+
+    /// Replaces a batch of independent ready transactions in place when its dependencies and
+    /// provided tags are unchanged. Their new insertion order is the order of the SDK's
+    /// remove and reimport pass.
+    pub(crate) fn renew_independent(&mut self, at: &H256, answers: &[(H256, Completed)]) -> bool {
+        let Ok(_guard) = self.budget.charge(answers.len() * size_of::<Renewal<'_>>()) else {
+            return false;
+        };
+        let mut renewals = Vec::with_capacity(answers.len());
+        for (order, (_, answer)) in answers.iter().enumerate() {
+            if answer.at() != *at {
+                continue;
+            }
+            let Some(valid) = answer.accepted() else { return false };
+            if !valid.requires().is_empty() {
+                return false;
+            }
+            renewals.push(Renewal { valid, order, slot: NO_WAITER });
+        }
+        renewals.sort_unstable_by_key(|renewal| *renewal.valid.hash());
+        for (slot, entry) in self.entries.iter().enumerate() {
+            let Some(entry) = entry else { continue };
+            if !matches!(entry.stage, Stage::Ready(_)) || !entry.fact.requires().is_empty() {
+                return false;
+            }
+            let found = renewals.binary_search_by_key(entry.fact.hash(), |item| *item.valid.hash());
+            if let Ok(index) = found {
+                let renewal = renewals.get_mut(index).expect("the binary search found a renewal");
+                if renewal.valid.provides() != entry.fact.provides() {
+                    return false;
+                }
+                renewal.slot = slot;
+            }
+        }
+        if renewals.iter().any(|renewal| renewal.slot == NO_WAITER) {
+            return false;
+        }
+        renewals.sort_unstable_by_key(|renewal| renewal.order);
+        for Renewal { valid, order: _, slot } in renewals {
+            self.admission += 1;
+            self.insertion += 1;
+            // reason: the complete batch was matched to occupied slots before replacing anything.
+            let entry = occupied_mut(&mut self.entries, slot);
+            entry.fact = Arc::clone(valid);
+            entry.admission = self.admission;
+            entry.stage = Stage::Ready(self.insertion);
+        }
+        self.indices.rebuild_eviction(&self.entries);
+        true
+    }
+
+    /// Removes a reported root and its subtree, returning the root.
+    pub(crate) fn remove_root(&mut self, hash: &H256) -> Option<Arc<Valid>> {
+        let index = self.slot(hash)?;
+        self.reset_edges();
+        self.select_subtree(index);
+        let root = take(&mut self.entries, &mut self.status, &mut self.indices, index).fact;
+        #[expect(clippy::disallowed_methods, reason = "the full range cannot be out of bounds")]
+        let removed = self.group.drain(..);
+        for child in removed {
+            if child != index {
+                drop(take(&mut self.entries, &mut self.status, &mut self.indices, child));
+            }
+        }
+        self.commit_edges();
+        Some(root)
+    }
+
+    /// Removes each subtree in revalidation order, keeping its transactions for resubmission.
+    pub(crate) fn remove_facts<'hash, I: IntoIterator<Item = &'hash H256>>(
+        &mut self,
+        hashes: I,
+        left: &mut Vec<Arc<Valid>>,
+    ) {
+        self.reset_edges();
+        for hash in hashes {
+            let index = self.slot(hash);
+            if let Some(index) = index
+                && !flag(&self.selected, index)
+            {
+                self.select_subtree(index);
+            }
+        }
+        #[expect(clippy::disallowed_methods, reason = "the full range cannot be out of bounds")]
+        let removed = self.group.drain(..);
+        for index in removed {
+            // reason: the removal traversal records each occupied slot once.
+            left.push(take(&mut self.entries, &mut self.status, &mut self.indices, index).fact);
+        }
+        self.commit_edges();
+    }
+
+    pub(crate) fn clear_pruned(&mut self) {
+        self.recent = [None, None];
+    }
+
+    /// Advances the SDK's two batches of recently pruned tags.
+    pub(crate) fn remember_pruned(&mut self, tags: &[TransactionTag]) -> Result<(), Error> {
+        let next = if tags.is_empty() {
+            None
+        } else {
+            let bytes =
+                tags.iter().map(|tag| size_of::<TransactionTag>() + tag.len()).sum::<usize>();
+            let bytes = bytes + size_of::<Recent>() + 2 * size_of::<usize>();
+            let Ok(charge) = self.budget.charge(bytes) else {
+                return Err(Error::ImmediatelyDropped);
+            };
+            Some(Arc::new(Recent { tags: Vec::from(tags), charge }))
+        };
+        let [newest, oldest] = &mut self.recent;
+        *oldest = mem::replace(newest, next);
+        Ok(())
+    }
+
+    pub(crate) fn prune_tags<F: FnMut(Arc<Valid>)>(
+        &mut self,
+        tags: &[TransactionTag],
+        observe: F,
+    ) -> Result<Updates, Error> {
+        self.reset_edges();
+        for tag in tags {
+            self.select_pruned(tag);
+        }
+        let future = self.status().future;
+        let Ok(updates_charge) =
+            self.budget.charge(future * size_of::<(H256, TransactionStatus<H256, H256>)>())
+        else {
+            return Err(Error::ImmediatelyDropped);
+        };
+        let Ok(_workspace_guard) =
+            self.budget.charge(future * (size_of::<usize>() + size_of::<H256>()))
+        else {
+            return Err(Error::ImmediatelyDropped);
+        };
+        self.remember_pruned(tags)?;
+        let mut pending = Vec::with_capacity(future);
+        let mut failed = Vec::with_capacity(future);
+        let mut updates = Updates { statuses: Vec::with_capacity(future), charge: updates_charge };
+        for slot in 0..self.entries.len() {
+            let entry = self.entries.get(slot).and_then(Option::as_ref);
+            if entry.is_some_and(|entry| {
+                matches!(entry.stage, Stage::Future)
+                    && entry.fact.provides().iter().any(|provided| tags.contains(provided))
+            }) {
+                let removed = take(&mut self.entries, &mut self.status, &mut self.indices, slot);
+                failed.push(*removed.fact.hash());
+            }
+        }
+        self.take_pruned(observe);
+        // reason: future missing tags are independent of the ready removals; every root is
+        // collected before any promotion, in the SDK's input-tag order.
+        for tag in tags {
+            self.satisfy_tag(tag);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the full range cannot be out of bounds"
+            )]
+            pending.extend(self.group.drain(..).rev());
+        }
+        for root in pending {
+            let hash = *self.entry(root).fact.hash();
+            if self.promote(root, &mut updates).is_err() {
+                failed.push(hash);
+            }
+        }
+        for hash in failed {
+            updates.statuses.push((hash, TransactionStatus::Dropped));
+        }
+        Ok(updates)
+    }
+
+    pub(crate) fn ready(&mut self) -> Result<Ready, Error> {
+        let status = self.status();
+        let mut ready = Ready::reserve(self.entries.len(), status.ready, status, &self.budget)?;
+        self.fill_ready(&mut ready);
+        Ok(ready)
+    }
+
+    /// Fills `ready` with the ready transactions in the SDK's order: the best one first, by
+    /// priority and then by earlier promotion, among those whose providers are all before it.
+    /// A transaction taken before one of its providers waits in that provider's list, which
+    /// the two work buffers hold as one first waiter for each slot and one next waiter.
+    pub(crate) fn fill_ready(&mut self, ready: &mut Ready) {
+        ready.prepare();
+        ready.update_status(self.status());
+        self.selected.fill(false);
+        let slots = self.entries.len();
+        self.stack.clear();
+        self.stack.resize_with(slots, || NO_WAITER);
+        self.group.clear();
+        self.group.resize_with(slots, || NO_WAITER);
+        let mut ranked = mem::take(&mut self.ranked).into_vec();
+        ranked.clear();
+        for (index, slot) in self.entries.iter().enumerate() {
+            let Some(entry) = slot else { continue };
+            if let Stage::Ready(promotion) = entry.stage {
+                ranked.push((*entry.fact.priority(), Reverse(promotion), index));
+            }
+        }
+        let mut ranked = BinaryHeap::from(ranked);
+        // Bound: drain the heap. A slot waits at most once per unselected provider.
+        while let Some((_, Reverse(promotion), index)) = ranked.pop() {
+            let entry = occupied(&self.entries, index);
+            let awaited = entry
+                .dependencies
+                .iter()
+                .map(|dependency| dependency.provider)
+                .find(|provider| !flag(&self.selected, *provider));
+            if let Some(provider) = awaited {
+                let first = self.stack.get_mut(provider).expect("a first waiter for every slot");
+                let next = mem::replace(first, index);
+                *self.group.get_mut(index).expect("a next waiter for every slot") = next;
+                continue;
+            }
+            mark(&mut self.selected, index);
+            ready.push(index, Row { fact: Arc::clone(&entry.fact), promotion });
+            let first = self.stack.get_mut(index).expect("a first waiter for every slot");
+            let mut waiter = mem::replace(first, NO_WAITER);
+            // Bound: unlink one waiter at a time until the list ends at NO_WAITER.
+            while waiter != NO_WAITER {
+                let waiting = occupied(&self.entries, waiter);
+                if let Stage::Ready(waited) = waiting.stage {
+                    ranked.push((*waiting.fact.priority(), Reverse(waited), waiter));
+                }
+                let next = self.group.get_mut(waiter).expect("a next waiter for every slot");
+                waiter = mem::replace(next, NO_WAITER);
+            }
+        }
+        self.stack.clear();
+        self.group.clear();
+        self.ranked = ranked;
+        let traversal =
+            if self.has_dependencies { Traversal::Dependent } else { Traversal::Independent };
+        ready.finish(traversal);
+    }
+
+    fn grow(&mut self) -> Result<(), shukuzo_store::StoreError> {
+        let old = self.entries.len();
+        let slots = old + (self.max_slots - old).min(old.max(INITIAL_SLOTS));
+        self.charge.grow(slots * SLOT_BYTES)?;
+        let mut entries = Vec::with_capacity(slots);
+        entries.append(&mut self.entries);
+        entries.resize_with(slots, || None);
+        self.entries = entries;
+        self.indices.grow(old, slots);
+        self.stack = Vec::with_capacity(slots);
+        self.group = Vec::with_capacity(slots);
+        self.selected = vec![false; slots];
+        self.edges = Vec::with_capacity(slots);
+        self.ranked = BinaryHeap::with_capacity(slots);
+        self.charge.shrink(old * SLOT_BYTES);
+        Ok(())
+    }
+
+    fn changes(&self, count: usize) -> Result<Changes, Error> {
+        let Ok(charge) =
+            self.budget.charge(count * size_of::<(H256, TransactionStatus<H256, H256>)>())
+        else {
+            return Err(Error::ImmediatelyDropped);
+        };
+        Ok(Changes {
+            outcome: Ok(()),
+            updates: Updates { statuses: Vec::with_capacity(count), charge },
+        })
+    }
+
+    fn slot(&self, hash: &H256) -> Option<usize> {
+        self.indices.slot(&self.entries, hash)
+    }
+
+    fn provider(&self, tag: &[u8]) -> Option<usize> {
+        self.indices.provider(&self.entries, tag)
+    }
+
+    fn entry(&self, index: usize) -> &Entry {
+        // reason: work indices are minted only for occupied slots and consumed before reuse.
+        occupied(&self.entries, index)
+    }
+
     fn promote(&mut self, root: usize, updates: &mut Updates) -> Result<(), Error> {
         let start = updates.statuses.len();
         self.stack.push(root);
+        // Bound: drain the root and each slot leaving Future once, or refuse the root.
         while let Some(current) = self.stack.pop() {
             self.unlock(current);
             self.insertion += 1;
@@ -694,7 +980,7 @@ impl Graph {
         occupied_mut(&mut self.entries, current).stage = Stage::Ready(insertion);
         self.indices.promoted(&self.entries, current, insertion);
         self.status.ready += 1;
-        self.status.ready_bytes += self.entry(current).fact.transaction().encoded_size();
+        self.status.ready_bytes += self.entry(current).fact.transaction().encoded_len();
         updates.statuses.push((*self.entry(current).fact.hash(), TransactionStatus::Ready));
     }
 
@@ -820,6 +1106,7 @@ impl Graph {
         remaining: usize,
         edges: &mut BinaryHeap<(NonZeroUsize, usize, usize)>,
     ) {
+        // Bound: clear one position for this entry and provider until none remain.
         while let Some((order, edge)) = self.unlock_positions(index, provider).min() {
             // reason: index remains occupied for the whole staged removal.
             dependency_mut(&mut self.entries, index, edge).work = None;
@@ -864,6 +1151,7 @@ impl Graph {
         }
         self.detach_edges(root);
         self.stack.push(root);
+        // Bound: push each child once and pop spent parents until the stack empties.
         while let Some(&parent) = self.stack.last() {
             if let Some(child) = self.child(parent) {
                 mark(&mut self.selected, child);
@@ -888,11 +1176,6 @@ impl Graph {
         }
     }
 
-    pub(crate) fn remove_into(&mut self, hashes: &[H256], updates: &mut Updates) {
-        self.select(hashes);
-        self.drop_selected(updates);
-    }
-
     fn drop_selected(&mut self, updates: &mut Updates) {
         #[expect(clippy::disallowed_methods, reason = "the full range cannot be out of bounds")]
         let removed = self.group.drain(..);
@@ -900,97 +1183,6 @@ impl Graph {
             // reason: the removal traversal records each occupied slot once.
             let entry = take(&mut self.entries, &mut self.status, &mut self.indices, index);
             updates.statuses.push((*entry.fact.hash(), TransactionStatus::Dropped));
-        }
-        self.commit_edges();
-    }
-
-    /// Replaces a batch of independent ready transactions in place when its dependencies and
-    /// provided tags are unchanged. Their new insertion order is the order of the SDK's
-    /// remove and reimport pass.
-    pub(crate) fn renew_independent(&mut self, at: &H256, answers: &[(H256, Completed)]) -> bool {
-        let Ok(_guard) = self.budget.charge(answers.len() * size_of::<Renewal<'_>>()) else {
-            return false;
-        };
-        let mut renewals = Vec::with_capacity(answers.len());
-        for (order, (_, answer)) in answers.iter().enumerate() {
-            if answer.at() != *at {
-                continue;
-            }
-            let Some(valid) = answer.accepted() else { return false };
-            if !valid.requires().is_empty() {
-                return false;
-            }
-            renewals.push(Renewal { valid, order, slot: NO_WAITER });
-        }
-        renewals.sort_unstable_by_key(|renewal| *renewal.valid.hash());
-        for (slot, entry) in self.entries.iter().enumerate() {
-            let Some(entry) = entry else { continue };
-            if !matches!(entry.stage, Stage::Ready(_)) || !entry.fact.requires().is_empty() {
-                return false;
-            }
-            let found = renewals.binary_search_by_key(entry.fact.hash(), |item| *item.valid.hash());
-            if let Ok(index) = found {
-                let renewal = renewals.get_mut(index).expect("the binary search found a renewal");
-                if renewal.valid.provides() != entry.fact.provides() {
-                    return false;
-                }
-                renewal.slot = slot;
-            }
-        }
-        if renewals.iter().any(|renewal| renewal.slot == NO_WAITER) {
-            return false;
-        }
-        renewals.sort_unstable_by_key(|renewal| renewal.order);
-        for Renewal { valid, order: _, slot } in renewals {
-            self.admission += 1;
-            self.insertion += 1;
-            // reason: the complete batch was matched to occupied slots before replacing anything.
-            let entry = occupied_mut(&mut self.entries, slot);
-            entry.fact = Arc::clone(valid);
-            entry.admission = self.admission;
-            entry.stage = Stage::Ready(self.insertion);
-        }
-        self.indices.rebuild_eviction(&self.entries);
-        true
-    }
-
-    /// Removes a reported root and its subtree, returning the root.
-    pub(crate) fn remove_root(&mut self, hash: &H256) -> Option<Arc<Valid>> {
-        let index = self.slot(hash)?;
-        self.reset_edges();
-        self.select_subtree(index);
-        let root = take(&mut self.entries, &mut self.status, &mut self.indices, index).fact;
-        #[expect(clippy::disallowed_methods, reason = "the full range cannot be out of bounds")]
-        let removed = self.group.drain(..);
-        for child in removed {
-            if child != index {
-                drop(take(&mut self.entries, &mut self.status, &mut self.indices, child));
-            }
-        }
-        self.commit_edges();
-        Some(root)
-    }
-
-    /// Removes each subtree in revalidation order, keeping its transactions for resubmission.
-    pub(crate) fn remove_facts<'hash>(
-        &mut self,
-        hashes: impl IntoIterator<Item = &'hash H256>,
-        left: &mut Vec<Arc<Valid>>,
-    ) {
-        self.reset_edges();
-        for hash in hashes {
-            let index = self.slot(hash);
-            if let Some(index) = index
-                && !flag(&self.selected, index)
-            {
-                self.select_subtree(index);
-            }
-        }
-        #[expect(clippy::disallowed_methods, reason = "the full range cannot be out of bounds")]
-        let removed = self.group.drain(..);
-        for index in removed {
-            // reason: the removal traversal records each occupied slot once.
-            left.push(take(&mut self.entries, &mut self.status, &mut self.indices, index).fact);
         }
         self.commit_edges();
     }
@@ -1017,11 +1209,8 @@ impl Graph {
         }
     }
 
-    pub(crate) fn status(&self) -> PoolStatus {
-        self.status.clone()
-    }
-
     fn enforce_limits(&mut self, changes: &mut Changes) {
+        // Bound: each eviction removes at least one entry until both queues fit.
         loop {
             let status = self.status();
             let worst = if self.ready_limit.is_exceeded(status.ready, status.ready_bytes) {
@@ -1055,6 +1244,7 @@ impl Graph {
         {
             self.stack.push(provider);
         }
+        // Bound: pop the root, then each parent freed by its last child, until empty.
         while let Some(index) = self.stack.pop() {
             mark(&mut self.selected, index);
             self.detach_edges(index);
@@ -1088,7 +1278,7 @@ impl Graph {
         })
     }
 
-    fn take_pruned(&mut self, mut observe: impl FnMut(Arc<Valid>)) {
+    fn take_pruned<F: FnMut(Arc<Valid>)>(&mut self, mut observe: F) {
         #[expect(clippy::disallowed_methods, reason = "the full range cannot be out of bounds")]
         let pruned = self.group.drain(..);
         for index in pruned {
@@ -1097,180 +1287,6 @@ impl Graph {
             observe(entry.fact);
         }
         self.commit_edges();
-    }
-
-    pub(crate) fn clear_pruned(&mut self) {
-        self.recent = [None, None];
-    }
-
-    /// Advances the SDK's two batches of recently pruned tags.
-    pub(crate) fn remember_pruned(&mut self, tags: &[TransactionTag]) -> Result<(), Error> {
-        let next = if tags.is_empty() {
-            None
-        } else {
-            let bytes =
-                tags.iter().map(|tag| size_of::<TransactionTag>() + tag.len()).sum::<usize>();
-            let bytes = bytes + size_of::<Recent>() + 2 * size_of::<usize>();
-            let Ok(charge) = self.budget.charge(bytes) else {
-                return Err(Error::ImmediatelyDropped);
-            };
-            Some(Arc::new(Recent { tags: Vec::from(tags), _charge: charge }))
-        };
-        let [newest, oldest] = &mut self.recent;
-        *oldest = mem::replace(newest, next);
-        Ok(())
-    }
-
-    pub(crate) fn prune_tags(
-        &mut self,
-        tags: &[TransactionTag],
-        observe: impl FnMut(Arc<Valid>),
-    ) -> Result<Updates, Error> {
-        self.reset_edges();
-        for tag in tags {
-            self.select_pruned(tag);
-        }
-        let future = self.status().future;
-        let Ok(updates_charge) =
-            self.budget.charge(future * size_of::<(H256, TransactionStatus<H256, H256>)>())
-        else {
-            return Err(Error::ImmediatelyDropped);
-        };
-        let Ok(_workspace_guard) =
-            self.budget.charge(future * (size_of::<usize>() + size_of::<H256>()))
-        else {
-            return Err(Error::ImmediatelyDropped);
-        };
-        self.remember_pruned(tags)?;
-        let mut pending = Vec::with_capacity(future);
-        let mut failed = Vec::with_capacity(future);
-        let mut updates = Updates { statuses: Vec::with_capacity(future), _charge: updates_charge };
-        for slot in 0..self.entries.len() {
-            let entry = self.entries.get(slot).and_then(Option::as_ref);
-            if entry.is_some_and(|entry| {
-                matches!(entry.stage, Stage::Future)
-                    && entry.fact.provides().iter().any(|provided| tags.contains(provided))
-            }) {
-                let removed = take(&mut self.entries, &mut self.status, &mut self.indices, slot);
-                failed.push(*removed.fact.hash());
-            }
-        }
-        self.take_pruned(observe);
-        // reason: future missing tags are independent of the ready removals; every root is
-        // collected before any promotion, in the SDK's input-tag order.
-        for tag in tags {
-            self.satisfy_tag(tag);
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "the full range cannot be out of bounds"
-            )]
-            pending.extend(self.group.drain(..).rev());
-        }
-        for root in pending {
-            let hash = *self.entry(root).fact.hash();
-            if self.promote(root, &mut updates).is_err() {
-                failed.push(hash);
-            }
-        }
-        for hash in failed {
-            updates.statuses.push((hash, TransactionStatus::Dropped));
-        }
-        Ok(updates)
-    }
-
-    pub(crate) fn ready(&mut self) -> Result<Ready, Error> {
-        let status = self.status();
-        let mut ready = Ready::reserve(self.entries.len(), status.ready, status, &self.budget)?;
-        self.fill_ready(&mut ready);
-        Ok(ready)
-    }
-
-    pub(crate) fn next_ready(&self) -> Result<Ready, Error> {
-        let mut ready = self.submission_ready()?;
-        ready.prepare();
-        Ok(ready)
-    }
-
-    /// Reserves room for a rebuild without allocating pages the old view can provide.
-    pub(crate) fn submission_ready(&self) -> Result<Ready, Error> {
-        let slots = self.entries.len() + 1;
-        let capacity = self.ready_limit.count.max(self.status.ready).min(slots);
-        Ready::reserve(slots, capacity, self.status(), &self.budget)
-    }
-
-    /// Inserts a new ready root into a publication after at most one eviction. It is eligible
-    /// from the first step of the traversal and leaves the order of surviving entries intact.
-    pub(crate) fn insert_ready_root(
-        &self,
-        ready: &mut Ready,
-        previous: &Ready,
-        hash: &H256,
-        removed: Option<&H256>,
-    ) -> bool {
-        let Some(slot) = self.slot(hash) else { return false };
-        let added = self.entry(slot);
-        let Stage::Ready(promotion) = added.stage else { return false };
-        if !added.dependencies.is_empty() {
-            return false;
-        }
-        ready.update_status(self.status());
-        ready.insert(previous, slot, Row { fact: Arc::clone(&added.fact), promotion }, removed)
-    }
-
-    /// Fills `ready` with the ready transactions in the SDK's order: the best one first, by
-    /// priority and then by earlier promotion, among those whose providers are all before it.
-    /// A transaction taken before one of its providers waits in that provider's list, which
-    /// the two work buffers hold as one first waiter for each slot and one next waiter.
-    pub(crate) fn fill_ready(&mut self, ready: &mut Ready) {
-        ready.prepare();
-        ready.update_status(self.status());
-        self.selected.fill(false);
-        let slots = self.entries.len();
-        self.stack.clear();
-        self.stack.resize_with(slots, || NO_WAITER);
-        self.group.clear();
-        self.group.resize_with(slots, || NO_WAITER);
-        let mut ranked = mem::take(&mut self.ranked).into_vec();
-        ranked.clear();
-        for (index, slot) in self.entries.iter().enumerate() {
-            let Some(entry) = slot else { continue };
-            if let Stage::Ready(promotion) = entry.stage {
-                ranked.push((*entry.fact.priority(), Reverse(promotion), index));
-            }
-        }
-        let mut ranked = BinaryHeap::from(ranked);
-        while let Some((_, Reverse(promotion), index)) = ranked.pop() {
-            let entry = occupied(&self.entries, index);
-            let awaited = entry
-                .dependencies
-                .iter()
-                .map(|dependency| dependency.provider)
-                .find(|provider| !flag(&self.selected, *provider));
-            if let Some(provider) = awaited {
-                let first = self.stack.get_mut(provider).expect("a first waiter for every slot");
-                let next = mem::replace(first, index);
-                *self.group.get_mut(index).expect("a next waiter for every slot") = next;
-                continue;
-            }
-            mark(&mut self.selected, index);
-            ready.push(index, Row { fact: Arc::clone(&entry.fact), promotion });
-            let first = self.stack.get_mut(index).expect("a first waiter for every slot");
-            let mut waiter = mem::replace(first, NO_WAITER);
-            while waiter != NO_WAITER {
-                let waiting = occupied(&self.entries, waiter);
-                if let Stage::Ready(waited) = waiting.stage {
-                    ranked.push((*waiting.fact.priority(), Reverse(waited), waiter));
-                }
-                let next = self.group.get_mut(waiter).expect("a next waiter for every slot");
-                waiter = mem::replace(next, NO_WAITER);
-            }
-        }
-        self.stack.clear();
-        self.group.clear();
-        self.ranked = ranked;
-        let traversal =
-            if self.has_dependencies { Traversal::Dependent } else { Traversal::Independent };
-        ready.finish(traversal);
     }
 }
 

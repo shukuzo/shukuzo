@@ -1,23 +1,21 @@
-use crate::rpc::RpcError;
-use crate::rpc::eth::EthError;
-use crate::rpc::eth::simulation::overrides;
-use crate::rpc::eth::tests::{
-    Native, import_storage, measured_input, native, override_request_at_limit,
-};
 use core::fmt::Write as _;
 use core::sync::atomic::Ordering;
+use std::sync::Arc;
+
 use jsonrpsee::Extensions;
 use serde_json::value::RawValue;
 use shukuzo_core::memory::{Budget, MemoryError};
-use shukuzo_test_utils::allocations::peak;
-use sp_core::{H160, H256};
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::OverlayedChanges;
-use std::sync::Arc;
 
+use crate::rpc::RpcError;
+use crate::rpc::eth::EthError;
+use crate::rpc::eth::simulation::overrides;
+use crate::rpc::eth::tests::Native;
+
+const ROWS: u32 = 4096;
 #[test]
 fn the_tombstone_charge_covers_live_allocations_in_each_insertion_order() {
-    const ROWS: u32 = 4096;
     let orders: [fn(u32) -> u32; 3] = [
         |index| index,
         |index| ROWS - 1 - index,
@@ -27,7 +25,7 @@ fn the_tombstone_charge_covers_live_allocations_in_each_insertion_order() {
         let mut changes = OverlayedChanges::<BlakeTwo256>::default();
         let root = overrides::overlay_node_bytes(changes.changes());
         let row = overrides::overlay_row_bytes(changes.changes()) + overrides::STORAGE_KEY_BYTES;
-        let actual = peak(1_usize);
+        let actual = shukuzo_test_utils::allocations::peak(1_usize);
         for index in 0..ROWS {
             let key = order(index);
             let mut bytes = vec![0; overrides::STORAGE_KEY_BYTES];
@@ -45,20 +43,20 @@ fn the_tombstone_charge_covers_live_allocations_in_each_insertion_order() {
 
 #[tokio::test]
 async fn the_request_limit_slot_map_charge_covers_the_allocation_peak() {
-    let node = native(false);
-    let (request, raw, slots) = override_request_at_limit();
+    let node = crate::rpc::eth::tests::native(false);
+    let (request, raw, slots) = crate::rpc::eth::tests::override_request_at_limit();
     let bytes = request.capacity();
     let text = request[raw].to_owned();
     drop(request);
     measure_override(&node, text, slots, bytes, input_limit()).await;
 
-    let mut text = format!(r#"{{"{:#x}":{{"stateDiff":{{"#, H160::zero());
+    let mut text = format!(r#"{{"{:#x}":{{"stateDiff":{{"#, sp_core::H160::zero());
     let requested = 100_000_u32;
     for number in 0..requested {
         if number != 0 {
             text.push(',');
         }
-        let slot = H256::from_low_u64_be(u64::from(number));
+        let slot = sp_core::H256::from_low_u64_be(u64::from(number));
         write!(text, r#""{slot:#x}":"{slot:#x}""#).unwrap();
     }
     text.push_str("}}}");
@@ -66,18 +64,21 @@ async fn the_request_limit_slot_map_charge_covers_the_allocation_peak() {
     let body = text.len();
     measure_override(&node, text, requested as usize, body, input_limit()).await;
 
-    let prefix = overrides::map_key(b"EVM", b"AccountStorages", H160::zero().as_bytes());
+    let prefix = overrides::map_key(b"EVM", b"AccountStorages", sp_core::H160::zero().as_bytes());
     let admitted_rows = 458_074_u32;
     let rows = (0..admitted_rows)
         .map(|number| {
             let mut key = Vec::with_capacity(overrides::STORAGE_KEY_BYTES);
             key.extend_from_slice(&prefix);
-            overrides::append_key(&mut key, H256::from_low_u64_be(u64::from(number)).as_bytes());
-            (key, Some(vec![1; H256::len_bytes()]))
+            overrides::append_key(
+                &mut key,
+                sp_core::H256::from_low_u64_be(u64::from(number)).as_bytes(),
+            );
+            (key, Some(vec![1; sp_core::H256::len_bytes()]))
         })
         .collect();
-    let _ = import_storage(&node, rows);
-    let text = format!(r#"{{"{:#x}":{{"state":{{}}}}}}"#, H160::zero());
+    let _ = crate::rpc::eth::tests::import_storage(&node, rows);
+    let text = format!(r#"{{"{:#x}":{{"state":{{}}}}}}"#, sp_core::H160::zero());
 
     let body = text.len();
     measure_override(&node, text, admitted_rows as usize, body, input_limit()).await;
@@ -85,7 +86,7 @@ async fn the_request_limit_slot_map_charge_covers_the_allocation_peak() {
 
 #[test]
 fn two_request_limit_slot_maps_do_not_fit_the_input_budget_together() {
-    let (request, raw, _) = override_request_at_limit();
+    let (request, raw, _) = crate::rpc::eth::tests::override_request_at_limit();
     let raw: &RawValue = serde_json::from_str(&request[raw]).unwrap();
     let input = crate::rpc::server::input().unwrap();
     let _bodies =
@@ -95,10 +96,11 @@ fn two_request_limit_slot_maps_do_not_fit_the_input_budget_together() {
     assert!(matches!(second, Err(RpcError::Eth(EthError::OverrideMemory(MemoryError::Exhausted)))));
 }
 
+const ACCOUNTS: u32 = 240_000;
+
 #[tokio::test]
 async fn dense_code_account_charges_cover_the_live_overlay() {
-    const ACCOUNTS: u32 = 240_000;
-    let node = native(false);
+    let node = crate::rpc::eth::tests::native(false);
     let capacity = 59 * usize::try_from(ACCOUNTS).unwrap() + 1;
     let mut text = String::with_capacity(capacity);
     text.push('{');
@@ -118,14 +120,14 @@ fn input_limit() -> usize {
 }
 
 async fn measure_override(node: &Native, text: String, rows: usize, body: usize, limit: usize) {
-    let (input, reserved_peak) = measured_input(limit);
+    let (input, reserved_peak) = crate::rpc::eth::tests::measured_input(limit);
     let simulation =
         crate::rpc::tests::simulation(node.calls(), Arc::clone(&node.pool), Arc::clone(&input));
     simulation
         .with_state(&Extensions::new(), None, move |state| {
             let _transport = input.charge(body).unwrap();
             let raw: &RawValue = serde_json::from_str(&text).unwrap();
-            let actual = peak(1_usize);
+            let actual = shukuzo_test_utils::allocations::peak(1_usize);
             let decoded = overrides::Accounts::decode(raw, &input)?;
             let decode_charge = charged(&input, body);
             assert!(actual.bytes() <= decode_charge);

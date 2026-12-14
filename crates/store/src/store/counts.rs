@@ -1,7 +1,8 @@
-use crate::StoreError;
 use parity_scale_codec::Encode as _;
 use redb::{ReadableTable as _, Table, TableDefinition};
 use shukuzo_core::merkle::Entry;
+
+use crate::StoreError;
 
 pub(crate) const LIVE: TableDefinition<'_, &'static [u8], u64> =
     TableDefinition::new("live_counts");
@@ -36,8 +37,8 @@ mod tests {
     use redb::ReadableTable as _;
     use shukuzo_core::merkle::Entry;
 
-    use super::{LIVE, add};
     use crate::StoreError;
+    use crate::store::counts;
 
     /// An entry's count moves by the net change of its keys, and leaves the table at zero.
     #[test]
@@ -45,19 +46,19 @@ mod tests {
         let directory = shukuzo_test_utils::directory::scratch();
         let database = redb::Database::create(directory.path().join("live.redb")).unwrap();
         let write = database.begin_write().unwrap();
-        let mut live = write.open_table(LIVE).unwrap();
+        let mut live = write.open_table(counts::LIVE).unwrap();
         let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
         let other = Entry::Main(Entry::of(&[8; 32]).into_owned());
         let rows = |live: &redb::Table<'_, &'static [u8], u64>| {
             live.iter().unwrap().map(|row| row.unwrap().1.value()).collect::<Vec<_>>()
         };
 
-        add(&mut live, &entry, 3).unwrap();
+        counts::add(&mut live, &entry, 3).unwrap();
         assert_eq!(rows(&live), [3]);
-        add(&mut live, &entry, -3).unwrap();
+        counts::add(&mut live, &entry, -3).unwrap();
         assert_eq!(rows(&live), [0_u64; 0], "a count that reaches zero leaves the table");
-        assert!(matches!(add(&mut live, &other, -1), Err(StoreError::RecordMismatch)));
-        add(&mut live, &other, 0).unwrap();
+        assert!(matches!(counts::add(&mut live, &other, -1), Err(StoreError::RecordMismatch)));
+        counts::add(&mut live, &other, 0).unwrap();
         assert_eq!(rows(&live), [0_u64; 0], "a zero delta writes no row");
     }
 }

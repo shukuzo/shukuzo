@@ -1,9 +1,10 @@
+use std::sync::Arc;
+
 use parking_lot::Mutex;
 use sp_consensus_babe::Slot;
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::OverlayedChanges;
-use std::sync::Arc;
 
 pub(crate) type Changes = OverlayedChanges<BlakeTwo256>;
 

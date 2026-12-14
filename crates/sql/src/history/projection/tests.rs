@@ -97,7 +97,7 @@ async fn projection_metadata_lives_through_stream_and_refunds_each_delivery() {
     let source = Arc::new(HistoryTable {
         inputs: Vec::new(),
         schema: fields(),
-        selection: Some(Selection { _memory: Arc::new(selected), programs: Arc::from([]) }),
+        selection: Some(Selection { _memory: Arc::new(selected), paths: Arc::from([]) }),
         pool: Arc::clone(&pool),
     });
     let plan = Arc::new(Scan {

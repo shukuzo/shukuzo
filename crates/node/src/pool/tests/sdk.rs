@@ -1,4 +1,7 @@
-use futures::future::{Ready, ready};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use futures::future::Ready;
 use parity_scale_codec::Encode as _;
 use sc_transaction_pool::{ChainApi, Options, TimedTransactionSource, ValidateTransactionPriority};
 use sc_transaction_pool_api::InPoolTransaction as _;
@@ -11,8 +14,6 @@ use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::generic::BlockId;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_runtime::transaction_validity::{TransactionSource, TransactionValidity, ValidTransaction};
-use std::collections::BTreeMap;
-use std::sync::Arc;
 
 pub(crate) type Pool = sc_transaction_pool::Pool<Api, ()>;
 
@@ -34,7 +35,7 @@ impl ChainApi for Api {
         uxt: Arc<OpaqueExtrinsic>,
         _: ValidateTransactionPriority,
     ) -> Self::ValidationFuture {
-        ready(self.validate_transaction_blocking(at, source, uxt))
+        futures::future::ready(self.validate_transaction_blocking(at, source, uxt))
     }
 
     fn validate_transaction_blocking(
@@ -44,7 +45,7 @@ impl ChainApi for Api {
         uxt: Arc<OpaqueExtrinsic>,
     ) -> Result<TransactionValidity, Error> {
         assert_eq!(at, self.at);
-        Ok(self.transactions.get(&hash(&uxt)).unwrap().clone())
+        Ok(self.transactions[&hash(&uxt)].clone())
     }
 
     fn block_id_to_number(&self, at: &BlockId<Block>) -> Result<Option<u32>, Error> {
@@ -62,7 +63,7 @@ impl ChainApi for Api {
     }
 
     fn block_body(&self, at: H256) -> Self::BodyFuture {
-        ready(Err(Error::InvalidBlockId(format!("{at:?}"))))
+        futures::future::ready(Err(Error::InvalidBlockId(format!("{at:?}"))))
     }
 
     fn block_header(&self, at: H256) -> Result<Option<Header>, Error> {

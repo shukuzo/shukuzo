@@ -15,7 +15,7 @@ use scale_bits::scale::format::Format;
 use scale_info::{PortableRegistry, Registry, TypeDef, TypeDefPrimitive, TypeInfo};
 use scale_type_resolver::{BitsOrderFormat, BitsStoreFormat};
 use shukuzo_core::decode::DecodeError;
-use shukuzo_core::decode::program::Program;
+use shukuzo_core::decode::program::{Program, Selection};
 use shukuzo_core::encode;
 use shukuzo_core::error::ErrorKind;
 use shukuzo_core::memory::{Charge, MemoryError};
@@ -25,6 +25,7 @@ use shukuzo_core::storage::{self, KeyBatch, StorageError};
 use crate::support::decode;
 use crate::support::schema::schema;
 
+mod declared;
 mod scan;
 mod vectors;
 
@@ -571,6 +572,11 @@ fn bit_rows_reject_noncanonical_padding() {
                 &[("value", root)],
             )
             .unwrap();
+            let field = &schema.columns()[0].1;
+            let selection = Selection::new(Arc::clone(field));
+            let mut charge = Charge::default();
+            let declared =
+                Program::declared(&schema.tree(root).unwrap(), &selection, &mut charge).unwrap();
             for length in
                 [0, 1, 3, width - 1, width, width + 1, 2 * width - 1, 2 * width, 2 * width + 1]
             {
@@ -587,6 +593,16 @@ fn bit_rows_reject_noncanonical_padding() {
                     encode::rows(&schema, 0, row.value().as_ref()).unwrap().row(0).unwrap(),
                     bytes
                 );
+                let (decoded, rest) = declared
+                    .decoder(1, 0, &mut charge)
+                    .unwrap()
+                    .append(&followed, &mut charge)
+                    .unwrap();
+                assert_eq!(rest, [0x5A]);
+                assert_eq!(decoded.finish(&mut charge).unwrap().value(), row.value());
+                let mut rest = followed.as_slice();
+                declared.pass_checked(&mut rest, &mut charge).unwrap();
+                assert_eq!(rest, [0x5A]);
                 if length.is_multiple_of(width) {
                     continue;
                 }
@@ -606,6 +622,24 @@ fn bit_rows_reject_noncanonical_padding() {
                         ),
                         "{store:?} {order:?} length {length} padding bit {bit}"
                     );
+                    let selected = declared
+                        .decoder(1, 0, &mut charge)
+                        .unwrap()
+                        .append(&tampered, &mut charge)
+                        .unwrap_err();
+                    let checked =
+                        declared.pass_checked(&mut tampered.as_slice(), &mut charge).unwrap_err();
+                    for error in [selected, checked] {
+                        let report = shukuzo_core::error::report(&error);
+                        assert_eq!(
+                            report,
+                            "column value at input 0: bit sequence has nonzero padding"
+                        );
+                        assert!(
+                            matches!(error, DecodeError::Column { field: column, position: 0, source }
+                            if Arc::ptr_eq(&column, field) && matches!(*source, DecodeError::NonzeroPadding))
+                        );
+                    }
                 }
             }
         }
@@ -629,7 +663,7 @@ fn a_storage_key_part_must_decode_its_text() {
     );
     assert!(matches!(projected, Err(StorageError::InvalidKey(_))));
     let result =
-        storage::key_parts(&programs, &hashers, &invalid, &mut Charge::default(), |_, _| {
+        storage::key_parts(&programs, hashers, &invalid, &mut Charge::default(), |_, _| {
             panic!("invalid key has no reversible part");
         });
     assert!(matches!(result, Err(StorageError::InvalidKey(_))));
@@ -675,7 +709,7 @@ fn storage_key_reconstructs_hashers() {
 
     let programs = decode::programs(&schema);
     let mut parts = Vec::new();
-    storage::key_parts(&programs, &hashers, &suffix, &mut Charge::default(), |part, bytes| {
+    storage::key_parts(&programs, hashers, &suffix, &mut Charge::default(), |part, bytes| {
         parts.push((part, bytes));
     })
     .unwrap();
@@ -699,7 +733,7 @@ fn storage_key_reconstructs_hashers() {
             Err(StorageError::HashMismatch { part: found }) if found == part
         ));
         assert!(matches!(
-            storage::key_parts(&programs, &hashers, &bad, &mut Charge::default(), |_, _| {}),
+            storage::key_parts(&programs, hashers, &bad, &mut Charge::default(), |_, _| {}),
             Err(StorageError::HashMismatch { part: found }) if found == part
         ));
     }

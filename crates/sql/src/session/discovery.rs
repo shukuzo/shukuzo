@@ -33,7 +33,7 @@ pub(crate) const RELATIONS: [(&str, &str); 6] = [
     ),
     (
         "events",
-        "One row per event: block, timestamp, index, extrinsic_index, phase, event and topics. History; bounds on block are inclusive and default to genesis through the session block, and a statement reads every block of its range or is refused.",
+        "One row per event: block, timestamp, index, and the fields of the runtime's declared event record. History; bounds on block are inclusive and default to genesis through the session block, and a statement reads every block of its range or is refused.",
     ),
     (
         "extrinsics",

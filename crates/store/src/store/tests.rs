@@ -8,9 +8,6 @@ mod writes;
 
 pub(crate) use crate::store::tests::faults::PowerLoss;
 
-const EXECUTED: TableDefinition<'_, u32, u32> = TableDefinition::new("executed");
-const PENDING: RawCatalogue = TableDefinition::new("pending");
-
 /// The process-wide logger registration.
 static INSTALLED: std::sync::Once = std::sync::Once::new();
 
@@ -518,9 +515,9 @@ fn file_range_length_is_fixed_before_existing_store_recovery() {
             .db
             .begin_read()
             .unwrap()
-            .open_table(METADATA)
+            .open_table(VERSION)
             .unwrap()
-            .get(0)
+            .get(())
             .unwrap()
             .unwrap()
             .value();
@@ -1550,6 +1547,7 @@ fn opening_the_fold_layout_preserves_the_recorded_policy() {
     let store = signed.open(directory.path(), Some(1000));
     let old: TableDefinition<'_, u32, (u32, &[u8])> = TableDefinition::new("availability_folded");
     let write = store.core.db.begin_write().unwrap();
+    assert!(write.delete_table(VERSION).unwrap());
     let _ = write.open_table(METADATA).unwrap().insert(0, 1).unwrap();
     let marker = b"old span".as_slice();
     let _ = write.open_table(old).unwrap().insert(0, (7, marker)).unwrap();
@@ -1573,10 +1571,7 @@ fn opening_the_fold_layout_preserves_the_recorded_policy() {
         &crate::testing::RANDOMNESS,
     )
     .expect_err("layout 1 must be refused");
-    assert!(matches!(
-        error,
-        StoreError::UnsupportedVersion { found: Some(1), opens: crate::format::STORE }
-    ));
+    assert!(matches!(error, StoreError::UnsupportedSourceVersion { found: 1 }));
     assert_eq!(recorded_policy(directory.path()), before);
 
     let db = Database::open(directory.path().join("store.redb")).unwrap();
@@ -2682,7 +2677,7 @@ fn a_code_deletion_refuses_only_the_blocks_it_executes() {
                 .unwrap();
         }
     }
-    code::declared::fold(&write, &store, None).unwrap();
+    code::declared::fold(&write, &store).unwrap();
     store.commit_flushed(write, store.core().facts()).unwrap();
     let clock = store.read_view().clock().unwrap();
     assert_eq!(clock.at(4073).unwrap(), 4_073_000);
@@ -3927,10 +3922,10 @@ fn admission_refuses_a_format_3_store_without_replay_markers() {
     refuse_before_recovery(directory.path(), &chain);
 }
 
-/// A catalogue key naming an index of another version, or with a malformed version, is refused
-/// before recovery, for a changes or a snapshot index, in the kept catalogue.
+/// A catalogue key with trailing bytes after an index kind is refused before recovery, for a
+/// changes or a snapshot index, in the kept catalogue.
 #[test]
-fn admission_refuses_unknown_and_malformed_index_catalogue_revisions() {
+fn admission_refuses_malformed_index_catalogue_keys() {
     let index = Entry::Index(scale_info::Path {
         segments: vec![String::from("example"), String::from("AccountId")],
     });
@@ -3940,7 +3935,7 @@ fn admission_refuses_unknown_and_malformed_index_catalogue_revisions() {
     >::new("files");
     for storage in [Storage::Changes(index.clone()), Storage::Snapshot(index)] {
         let encoded = storage.encode();
-        for suffix in [[file::INDEX_VERSION + 1].as_slice(), &[0xFF; 2]] {
+        for suffix in [&[1][..], &[2][..], &[0xFF; 2][..]] {
             let chain = Signed::new();
             let directory = shukuzo_test_utils::directory::scratch();
             let store = chain.open(directory.path(), Some(100));
@@ -3964,167 +3959,14 @@ fn admission_refuses_unknown_and_malformed_index_catalogue_revisions() {
             drop(db);
 
             let refused = Store::admit_directory(directory.path(), 64 << 20).map(drop);
-            // reason: a one-byte suffix records another index version; bytes that are not one
-            // version do not decode.
-            let expected = match suffix {
-                [version] => matches!(
-                    refused,
-                    Err(StoreError::UnsupportedArtifactVersion {
-                        artifact: crate::error::VersionedArtifact::IndexKind,
-                        found: Some(found),
-                        expected,
-                    }) if found == u32::from(*version) && expected == u32::from(file::INDEX_VERSION)
-                ),
-                _ => matches!(refused, Err(StoreError::Decode(_))),
-            };
-            assert!(expected, "{} {storage:?} {suffix:?}: {refused:?}", files.name());
+            assert!(
+                matches!(refused, Err(StoreError::Decode(_))),
+                "{} {storage:?} {suffix:?}: {refused:?}",
+                files.name()
+            );
             refuse_before_recovery(directory.path(), &chain);
         }
     }
-}
-
-/// Old and current records can share the catalogue. Admission leaves the older ones intact,
-/// while writable open drops only those derived records in one catalogue commit.
-#[test]
-fn writable_open_retires_old_index_records_in_all_catalogues() {
-    // The v1 files bind the genesis runtime from before the fixture declared Aura.
-    let directory = shukuzo_test_utils::directory::scratch();
-    let code = shukuzo_test_support::runtime::module(&[
-        (
-            "Core_version",
-            shukuzo_test_support::runtime::version(
-                "generated",
-                1,
-                1,
-                &[("Core", 4), ("Metadata", 1)],
-            )
-            .encode(),
-        ),
-        ("Metadata_metadata", shukuzo_test_support::runtime::empty_metadata().encode().encode()),
-    ]);
-    let top = vec![
-        (sp_storage::well_known_keys::CODE.to_vec(), code),
-        (b"a".to_vec(), b"one".to_vec()),
-        (b"b".to_vec(), b"two".to_vec()),
-    ];
-    let root = BlakeTwo256::trie_root(top.clone(), StateVersion::V1);
-    let genesis = shukuzo_test_support::history::header(0, H256::zero(), root);
-    let document = spec::document("generated", top, &[spec::fork(0, (genesis.hash(), 0))]);
-    let request = Arc::new(chain_of(&document).0);
-    let open = || open_arc(directory.path(), Arc::clone(&request));
-    let store = open();
-    let chain = store.chain().genesis_hash();
-    let fixtures: Vec<serde_json::Value> =
-        serde_json::from_str(include_str!("tests/index-v1.json")).unwrap();
-    let logical = Entry::Index(scale_info::Path {
-        segments: vec!["sp_core".into(), "crypto".into(), "AccountId32".into()],
-    });
-    let entry = import::Occurrence::Keys.entry(&logical).unwrap();
-    let current = Kind::Storage(Storage::Changes(entry));
-    let current_record =
-        close::tests::native_record(&store, &current, Range::Changes(5..=5), Vec::new());
-    let revision = store.revision();
-    let code = {
-        let published = store.core().published.load_full();
-        published.published.committed
-    };
-    drop(store);
-
-    let db = Database::open(directory.path().join("store.redb")).unwrap();
-    let write = db.begin_write().unwrap();
-    let files = write.open_table(RAW_FILES).unwrap();
-    let initial = files.len().unwrap();
-    drop(files);
-    let mut paths = Vec::new();
-    let mut keys = Vec::new();
-    for (ordinal, fixture) in fixtures.iter().enumerate() {
-        assert_eq!(fixture["genesis"].as_str().unwrap(), hex::encode(chain.0));
-        let key = hex::decode(fixture["key"].as_str().unwrap()).unwrap();
-        let key = <(Stored<Kind>, u32) as redb::Value>::from_bytes(&key);
-        assert_eq!(key.0.last(), Some(&1));
-        let bytes = hex::decode(fixture["file"].as_str().unwrap()).unwrap();
-        let record = hex::decode(fixture["record"].as_str().unwrap()).unwrap();
-        let raw = catalogue_record(&record).unwrap();
-        assert_eq!(raw.file.hash().0, sp_crypto_hashing::blake2_256(&bytes));
-        let path = directory.path().join(raw.file.name());
-        fs::write(&path, bytes).unwrap();
-        paths.push(path);
-        keys.push((key.0.to_vec(), key.1, raw.file.hash().0));
-        if ordinal != 2 {
-            let _ = write.open_table(RAW_FILES).unwrap().insert(key, record.as_slice()).unwrap();
-        }
-        let _ = write.open_table(RAW_REPLAY_FILES).unwrap().insert(key, raw.file.hash().0).unwrap();
-    }
-    let _ = write.open_table(FILES).unwrap().insert((current.clone(), 5), &current_record).unwrap();
-    write.commit().unwrap();
-    drop(db);
-    let _ = Store::admit_directory(directory.path(), 64 << 20).unwrap();
-    assert!(paths.iter().all(|path| path.exists()));
-
-    let store = open();
-    assert_eq!(store.revision(), revision + 1);
-    let read = store.core().db.begin_read().unwrap();
-    assert_eq!(read.open_table(RAW_FILES).unwrap().len().unwrap(), initial + 1);
-    let _ = read.open_table(FILES).unwrap().get((current, 5)).unwrap().unwrap();
-    for (key, first, _) in &keys {
-        let key = (key.as_slice(), *first);
-        assert!(read.open_table(RAW_FILES).unwrap().get(key).unwrap().is_none());
-        assert!(read.open_table(RAW_REPLAY_FILES).unwrap().get(key).unwrap().is_none());
-    }
-    assert_eq!(store.core().published.load().published.committed, code);
-    drop((read, store));
-    let store = open();
-    assert_eq!(store.revision(), revision + 1);
-}
-
-/// A reader leaves an earlier version's Index records in the files table and out of the catalogue
-/// it serves, and the node's next open retires them.
-#[test]
-fn a_reader_skips_old_index_records_the_node_retires() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let forks = [spec::small_genesis()];
-    let store = open(directory.path(), &forks);
-    let (chain, revision, catalogue) =
-        (Arc::clone(store.chain()), store.revision(), served(&store));
-    drop(store);
-    let legacy = legacy_index_records(directory.path());
-    let held = |store: &Store| {
-        let read = store.core().db.begin_read().unwrap();
-        let files = read.open_table(RAW_FILES).unwrap();
-        let held = legacy
-            .iter()
-            .filter(|(kind, from)| files.get((kind.as_slice(), *from)).unwrap().is_some());
-        held.count()
-    };
-    let before = tree(directory.path());
-    let read = reader(directory.path(), chain).unwrap();
-    assert_eq!((read.revision(), served(&read)), (revision, catalogue));
-    assert_eq!(held(&read), legacy.len());
-    drop(read);
-    assert!(tree(directory.path()) == before, "the reader changed the store");
-    let store = open(directory.path(), &forks);
-    assert_eq!((store.revision(), held(&store)), (revision + 1, 0));
-}
-
-/// Catalogues the revision 1 Index records of `tests/index-v1.json` with their files in the
-/// closed store at `directory`, as an earlier version left them, and returns their keys.
-pub(crate) fn legacy_index_records(directory: &Path) -> Vec<(Vec<u8>, u32)> {
-    let fixtures: Vec<serde_json::Value> =
-        serde_json::from_str(include_str!("tests/index-v1.json")).unwrap();
-    let db = Database::open(directory.join("store.redb")).unwrap();
-    let write = db.begin_write().unwrap();
-    let mut keys = Vec::new();
-    for fixture in &fixtures {
-        let key = hex::decode(fixture["key"].as_str().unwrap()).unwrap();
-        let record = hex::decode(fixture["record"].as_str().unwrap()).unwrap();
-        let file = hex::decode(fixture["file"].as_str().unwrap()).unwrap();
-        fs::write(directory.join(catalogue_record(&record).unwrap().file.name()), file).unwrap();
-        let key = <(Stored<Kind>, u32) as redb::Value>::from_bytes(&key);
-        let _ = write.open_table(RAW_FILES).unwrap().insert(key, record.as_slice()).unwrap();
-        keys.push((key.0.to_vec(), key.1));
-    }
-    write.commit().unwrap();
-    keys
 }
 
 /// The catalogue `store` serves, each key with the file and range of its record.
@@ -4134,171 +3976,91 @@ fn served(store: &Store) -> Vec<((Kind, u32), File, Range)> {
     served.map(|(key, record)| (key.clone(), record.file, record.range.clone())).collect()
 }
 
-/// A reader refuses a store whose format the node's next open upgrades, and leaves it as it found
-/// it.
+/// A reader refuses a version 11 store that the node converts, and leaves it as it found it.
 #[test]
 fn a_reader_refuses_a_store_the_node_upgrades() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = open(directory.path(), &[spec::small_genesis()]);
     let chain = Arc::clone(store.chain());
     let write = store.core().db.begin_write().unwrap();
-    let _ = write.open_table(METADATA).unwrap().insert(0, crate::format::STORE_UPGRADED).unwrap();
-    crate::testing::of_earlier_inputs(&write, &[]);
+    assert!(write.delete_table(VERSION).unwrap());
+    let _ = write.open_table(METADATA).unwrap().insert(0, crate::format::SOURCE_STORE).unwrap();
     store.commit_flushed(write, store.core().facts()).unwrap();
     drop(store);
     let before = tree(directory.path());
     let refused = reader(directory.path(), chain).map(drop);
     assert!(
-        matches!(refused, Err(StoreError::UpgradePending { found: crate::format::STORE_UPGRADED })),
+        matches!(refused, Err(StoreError::UpgradePending { found: crate::format::SOURCE_STORE })),
         "{refused:?}"
     );
     assert!(tree(directory.path()) == before, "the refusal changed the store");
 }
 
-/// A pre-freeze store may contain a separated prefix and an unreadable waiting catalogue.
+/// A warped window store's complete start governs readers and continued import.
 #[test]
 fn the_complete_start_alone_governs_readers_and_continued_import() {
-    let key = (b"unreadable".as_slice(), 2);
     let code = sp_storage::well_known_keys::CODE;
-    for legacy in [false, true] {
-        let (directory, store, headers, storage) = history::warped_window_with(None, None);
-        let path = directory.path();
-        let start = &headers[4];
-        let hash = start.hash();
-        store.close_all().unwrap();
-        let catalogue = served(&store);
-        assert_ne!(catalogue, Vec::new());
-        let ledger = Requests::open(Arc::clone(&store), 1 << 20).unwrap();
-        for _ in 0..2 {
-            assert!(ledger.reserve(b"peer", 4, hash.as_bytes(), &[]).unwrap());
-        }
-        drop(ledger);
-        let checkpoint = path.join("executions").join(hex::encode(hash)).join("state.redb");
-        if legacy {
-            fs::create_dir_all(checkpoint.parent().unwrap()).unwrap();
-            fs::write(&checkpoint, b"abandoned").unwrap();
-            let write = store.core.db.begin_write().unwrap();
-            let _ = write.open_table(EXECUTED).unwrap().insert(0, 2).unwrap();
-            let _ = write.open_table(PENDING).unwrap().insert(key, &[255][..]).unwrap();
-            let _ = write.open_table(METADATA).unwrap().insert(11, 2).unwrap();
-            store.commit_unfinalized(write).unwrap();
-        }
-        let inventory = |store: &Store| {
-            let read = store.core.db.begin_read().unwrap();
-            let names = read
-                .list_tables()
-                .unwrap()
-                .map(|table| table.name().to_owned())
-                .collect::<BTreeSet<_>>();
-            assert_eq!(names.contains(EXECUTED.name()), legacy);
-            assert_eq!(names.contains(PENDING.name()), legacy);
-            assert_eq!(
-                read.open_table(METADATA).unwrap().get(11).unwrap().map(|row| row.value()),
-                legacy.then_some(2)
-            );
-            if legacy {
-                assert_eq!(read.open_table(EXECUTED).unwrap().get(0).unwrap().unwrap().value(), 2);
-                assert_eq!(
-                    read.open_table(PENDING).unwrap().get(key).unwrap().unwrap().value(),
-                    &[255]
-                );
-                assert_eq!(fs::read(&checkpoint).unwrap(), b"abandoned");
-            }
-        };
-        let verify = |store: &Store, head: &Header| {
-            inventory(store);
-            assert_eq!(store.head(), Some((head.number, head.hash())));
-            assert_eq!(store.core.facts().states(head.number), Some(4..=head.number));
-            for header in &headers[2..4] {
-                assert!(matches!(
-                    store.state_at(header.hash(), TrieCacheContext::Untrusted),
-                    Err(sp_blockchain::Error::UnknownBlock(_))
-                ));
-            }
-            let state = store.state_at(head.hash(), TrieCacheContext::Untrusted).unwrap();
-            assert_eq!(*state.root(), head.state_root);
-            assert_eq!(state.storage(code).unwrap().as_ref(), storage.top.get(code));
-        };
-        verify(&store, start);
-        let chain = Arc::clone(store.chain());
-        drop(store);
-        assert!(Store::check(path, 64 << 20, crate::sync::testing::observed).unwrap().intact);
-        let before = tree(path);
-        let read = reader(path, Arc::clone(&chain)).unwrap();
-        verify(&read, start);
-        assert_eq!(served(&read), catalogue);
-        drop(read);
-        assert!(tree(path) == before, "the reader changed the store");
-
-        let (store, _) = history::warped_store(path);
-        verify(&store, start);
-        assert_eq!(served(&store), catalogue);
-        let ledger = Requests::open(Arc::clone(&store), 1 << 20).unwrap();
-        assert_eq!(ledger.count(b"peer", hash.as_bytes(), &[]).unwrap(), 2);
-        assert!(!ledger.reserve(b"peer", 4, hash.as_bytes(), &[]).unwrap());
-        drop(ledger);
-        let next = shukuzo_test_support::history::child(start, start.state_root);
-        let mut operation = store.begin_operation().unwrap();
-        store.begin_state_operation(&mut operation, hash).unwrap();
-        operation.update_storage(Vec::new(), Vec::new()).unwrap();
-        operation
-            .set_block_data(next.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
-            .unwrap();
-        store.commit_operation(operation).unwrap();
-        verify(&store, &next);
-        store.close_all().unwrap();
-        inventory(&store);
-        let _ = store.prune().unwrap();
-        verify(&store, &next);
-        let kept = served(&store);
-        drop(store);
-        assert!(Store::check(path, 64 << 20, crate::sync::testing::observed).unwrap().intact);
-        let (store, _) = history::warped_store(path);
-        verify(&store, &next);
-        assert_eq!(served(&store), kept);
+    let (directory, store, headers, storage) = history::warped_window_with(None, None);
+    let path = directory.path();
+    let start = &headers[4];
+    let hash = start.hash();
+    store.close_all().unwrap();
+    let catalogue = served(&store);
+    assert_ne!(catalogue, Vec::new());
+    let ledger = Requests::open(Arc::clone(&store), 1 << 20).unwrap();
+    for _ in 0..2 {
+        assert!(ledger.reserve(b"peer", 4, hash.as_bytes(), &[]).unwrap());
     }
-}
-
-/// Admission reads no file an old index record names, since the writable open retires the record
-/// before anything reads it: a missing or a damaged file of one stops nothing, and leaves with it.
-#[test]
-fn admission_reads_no_file_of_an_old_index_record() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let forks = [spec::small_genesis()];
-    let store = open(directory.path(), &forks);
-    let revision = store.revision();
+    drop(ledger);
+    let verify = |store: &Store, head: &Header| {
+        assert_eq!(store.head(), Some((head.number, head.hash())));
+        assert_eq!(store.core.facts().states(head.number), Some(4..=head.number));
+        for header in &headers[2..4] {
+            assert!(matches!(
+                store.state_at(header.hash(), TrieCacheContext::Untrusted),
+                Err(sp_blockchain::Error::UnknownBlock(_))
+            ));
+        }
+        let state = store.state_at(head.hash(), TrieCacheContext::Untrusted).unwrap();
+        assert_eq!(*state.root(), head.state_root);
+        assert_eq!(state.storage(code).unwrap().as_ref(), storage.top.get(code));
+    };
+    verify(&store, start);
+    let chain = Arc::clone(store.chain());
     drop(store);
-    let fixtures: Vec<serde_json::Value> =
-        serde_json::from_str(include_str!("tests/index-v1.json")).unwrap();
-    let db = Database::open(directory.path().join("store.redb")).unwrap();
-    let write = db.begin_write().unwrap();
-    let mut keys = Vec::new();
-    let mut damaged = Vec::new();
-    for (ordinal, fixture) in fixtures.iter().enumerate() {
-        let key = hex::decode(fixture["key"].as_str().unwrap()).unwrap();
-        let record = hex::decode(fixture["record"].as_str().unwrap()).unwrap();
-        let path = directory.path().join(catalogue_record(&record).unwrap().file.name());
-        // reason: the first record's file is missing, the others' are damaged.
-        if ordinal != 0 {
-            fs::write(&path, b"damaged").unwrap();
-            damaged.push(path);
-        }
-        let stored = <(Stored<Kind>, u32) as redb::Value>::from_bytes(&key);
-        let _ = write.open_table(RAW_FILES).unwrap().insert(stored, record.as_slice()).unwrap();
-        keys.push(key);
-    }
-    write.commit().unwrap();
-    drop(db);
+    assert!(Store::check(path, 64 << 20, crate::sync::testing::observed).unwrap().intact);
+    let before = tree(path);
+    let read = reader(path, Arc::clone(&chain)).unwrap();
+    verify(&read, start);
+    assert_eq!(served(&read), catalogue);
+    drop(read);
+    assert!(tree(path) == before, "the reader changed the store");
 
-    let _ = Store::admit_directory(directory.path(), 64 << 20).unwrap();
-    let store = open(directory.path(), &forks);
-    assert_eq!(store.revision(), revision + 1);
-    let read = store.core().db.begin_read().unwrap();
-    for key in &keys {
-        let stored = <(Stored<Kind>, u32) as redb::Value>::from_bytes(key);
-        assert!(read.open_table(RAW_FILES).unwrap().get(stored).unwrap().is_none());
-    }
-    assert!(damaged.iter().all(|path| !path.exists()));
+    let (store, _) = history::warped_store(path);
+    verify(&store, start);
+    assert_eq!(served(&store), catalogue);
+    let ledger = Requests::open(Arc::clone(&store), 1 << 20).unwrap();
+    assert_eq!(ledger.count(b"peer", hash.as_bytes(), &[]).unwrap(), 2);
+    assert!(!ledger.reserve(b"peer", 4, hash.as_bytes(), &[]).unwrap());
+    drop(ledger);
+    let next = shukuzo_test_support::history::child(start, start.state_root);
+    let mut operation = store.begin_operation().unwrap();
+    store.begin_state_operation(&mut operation, hash).unwrap();
+    operation.update_storage(Vec::new(), Vec::new()).unwrap();
+    operation
+        .set_block_data(next.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
+        .unwrap();
+    store.commit_operation(operation).unwrap();
+    verify(&store, &next);
+    store.close_all().unwrap();
+    let _ = store.prune().unwrap();
+    verify(&store, &next);
+    let kept = served(&store);
+    drop(store);
+    assert!(Store::check(path, 64 << 20, crate::sync::testing::observed).unwrap().intact);
+    let (store, _) = history::warped_store(path);
+    verify(&store, &next);
+    assert_eq!(served(&store), kept);
 }
 
 fn refuse_before_recovery(path: &Path, chain: &Signed) {
@@ -4686,7 +4448,7 @@ fn admission_refuses_an_unsupported_state_version_before_recovery() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = chain.open(directory.path(), Some(100));
     let write = store.core().state.begin_write().unwrap();
-    let _ = write.open_table(view::METADATA).unwrap().insert(0, 99).unwrap();
+    let _ = write.open_table(VERSION).unwrap().insert((), 99).unwrap();
     write.commit().unwrap();
     drop(store);
 
@@ -4764,10 +4526,13 @@ fn admission_refuses_an_undeclared_table_in_either_database() {
     for (file, table) in [
         ("store.redb", "unfamiliar"),
         ("state.redb", "unfamiliar"),
+        ("store.redb", "executed"),
+        ("store.redb", "pending"),
         ("store.redb", "pending/1"),
         ("store.redb", "executed_old"),
         ("state.redb", "executed"),
         ("state.redb", "pending"),
+        ("state.redb", "state_metadata"),
     ] {
         let chain = Signed::new();
         let directory = shukuzo_test_utils::directory::scratch();
@@ -4813,8 +4578,9 @@ fn each_format_declares_each_table_once() -> Result<(), String> {
 #[test]
 fn admission_names_a_missing_version_or_identity_table() {
     for (file, missing) in [
+        ("store.redb", VERSION.name()),
         ("store.redb", METADATA.name()),
-        (view::FILE, view::METADATA.name()),
+        (view::FILE, VERSION.name()),
         (view::FILE, STORE_ID.name()),
         (view::FILE, counts::LIVE.name()),
     ] {
@@ -4859,15 +4625,14 @@ fn admission_refuses_a_multimap_at_a_required_table() {
     refuse_before_recovery(directory.path(), &chain);
 }
 
-/// A replay key naming an index of another version is refused by that version, as a catalogue
-/// key is.
+/// A replay key with trailing bytes after an index kind is refused before any write.
 #[test]
-fn admission_refuses_a_replay_key_of_another_index_version() {
+fn admission_refuses_a_malformed_replay_index_key() {
     let index = Storage::Changes(Entry::Index(scale_info::Path {
         segments: vec![String::from("example"), String::from("AccountId")],
     }))
     .encode();
-    for version in [0, file::INDEX_VERSION + 1] {
+    for version in [0_u8, 1, 2] {
         let chain = Signed::new();
         let directory = shukuzo_test_utils::directory::scratch();
         let path = directory.path();
@@ -4899,14 +4664,7 @@ fn admission_refuses_a_replay_key_of_another_index_version() {
         let unchanged = databases.map(read_database) == before;
         for refused in [reopened, Store::admit_directory(path, 64 << 20).map(drop)] {
             assert!(
-                matches!(
-                    refused,
-                    Err(StoreError::UnsupportedArtifactVersion {
-                        artifact: crate::error::VersionedArtifact::IndexKind,
-                        found: Some(found),
-                        expected,
-                    }) if found == u32::from(version) && expected == u32::from(file::INDEX_VERSION)
-                ),
+                matches!(refused, Err(StoreError::Decode(_))),
                 "version {version}: {refused:?}, databases unchanged: {unchanged}"
             );
         }
@@ -4955,7 +4713,7 @@ fn admission_requires_every_current_table_family() {
         ("store.redb", <HeapPages as code::history::Family>::TABLE.name()),
         ("store.redb", runtime::PREPARED.name()),
         ("store.redb", runtime::DURATIONS.name()),
-        ("store.redb", runtime::METADATA_IDENTITIES.name()),
+        ("store.redb", code::declared::DECLARATIONS.name()),
     ] {
         let chain = Signed::new();
         let directory = shukuzo_test_utils::directory::scratch();
@@ -5191,11 +4949,7 @@ pub(crate) fn derived(store: &Store) -> BTreeMap<String, Vec<String>> {
     let files = files.iter().unwrap().filter_map(|row| {
         let (key, record) = row.unwrap();
         let (kind, from) = key.value();
-        if kind.derived().is_some() {
-            Some(format!("{kind:?} {from} {:?}", record.value()))
-        } else {
-            None
-        }
+        if kind.is_derived() { Some(format!("{kind:?} {from} {:?}", record.value())) } else { None }
     });
     let _ = derived.insert(FILES.name().to_owned(), files.collect());
     derived

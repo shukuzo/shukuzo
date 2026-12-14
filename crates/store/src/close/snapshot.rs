@@ -1,12 +1,12 @@
-use crate::close::{SNAPSHOT_FILES, SNAPSHOT_MULTIPLE};
-use crate::file::{Kind, Storage};
-use crate::{BlockTrie, StoreError, file};
+use core::ops::Bound;
+use std::collections::BTreeMap;
+
 use parity_scale_codec::Encode as _;
 use shukuzo_core::merkle::{Entry, Key};
-
-use core::ops::Bound;
 use sp_storage::ChildInfo;
-use std::collections::BTreeMap;
+
+use crate::file::{self, Kind, Storage};
+use crate::{BlockTrie, StoreError};
 
 /// Logical rows per block of one file: storage writes, extrinsics or index occurrences, but no
 /// vector element after a value's first and no empty-body marker.
@@ -240,7 +240,7 @@ fn changed(
     let changes = Kind::Storage(Storage::Changes(entry.clone()));
     let (kept, kept_files) = rows_after(&settings.chain, files, &changes, entry, since, boundary)?;
     let (written, written_files) = written_rows(current, changes, since, boundary);
-    Ok((kept + written, kept_files + written_files >= SNAPSHOT_FILES))
+    Ok((kept + written, kept_files + written_files >= crate::close::SNAPSHOT_FILES))
 }
 
 /// The storage entries of `entries` whose snapshot closing writes at `closing`'s end, against
@@ -250,11 +250,11 @@ fn changed(
 /// the trigger compares the writes since the latest snapshot, read from native file metadata and
 /// from `current`, this closing's changes files with the per-block counts their writers
 /// returned, with the entry's live count at the boundary.
-pub(crate) fn select_storage<'entries>(
+pub(crate) fn select_storage<'entries, I: IntoIterator<Item = &'entries Entry>>(
     settings: &Selecting,
     published: &crate::store::Published,
     view: &crate::store::view::View,
-    entries: impl IntoIterator<Item = &'entries Entry>,
+    entries: I,
     starts: &BTreeMap<Entry, u32>,
     current: &BTreeMap<(Kind, u32), Current>,
     closing: &file::Range,
@@ -273,7 +273,7 @@ pub(crate) fn select_storage<'entries>(
         let (written, many_files) =
             changed(settings, &published.catalogue, current, entry, since, boundary)?;
         let live = live_count(view, entry)?;
-        if many_files || written > u128::from(SNAPSHOT_MULTIPLE) * u128::from(live) {
+        if many_files || written > u128::from(crate::close::SNAPSHOT_MULTIPLE) * u128::from(live) {
             selected.push(entry.clone());
         }
     }
@@ -298,13 +298,14 @@ pub(crate) fn index_due(
 
 #[cfg(test)]
 mod tests {
-    use crate::close::snapshot::{Counts, Current, Selecting};
-    use crate::file::{Kind, LogicalWrites, Range, Storage};
-    use crate::store::{RESUME, tests::open};
+    use std::collections::{BTreeMap, BTreeSet};
+
     use parity_scale_codec::Encode as _;
     use shukuzo_core::merkle::{Entry, StorageBytes};
     use sp_storage::ChildInfo;
-    use std::collections::{BTreeMap, BTreeSet};
+
+    use crate::close::snapshot::{Counts, Current, Selecting};
+    use crate::file::{Kind, LogicalWrites, Range, Storage};
 
     /// A native file of `entry` over `range` written into the store's directory, with its record.
     fn written(
@@ -371,7 +372,8 @@ mod tests {
     /// range's close applies it before the snapshot rule reads it.
     fn boundary(store: &crate::Store, entry: &Entry, block: u32, live: u64) {
         let write = store.core().db.begin_write().unwrap();
-        let _ = write.open_table(RESUME).unwrap().insert(0, (block, [0; 32])).unwrap();
+        let _ =
+            write.open_table(crate::store::RESUME).unwrap().insert(0, (block, [0; 32])).unwrap();
         store.commit_flushed(write, store.core().facts()).unwrap();
         crate::store::tests::stated(store, |write| {
             let _ = write
@@ -405,7 +407,10 @@ mod tests {
     #[test]
     fn index_snapshots_only_at_first_and_due() {
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
         let storage = Entry::Main(Entry::of(b"a").into_owned());
         let index =
             Entry::Index(scale_info::Path { segments: vec!["generated".into(), "Account".into()] });
@@ -425,7 +430,7 @@ mod tests {
         let published = &loaded.published;
         let closing = Range::Changes(end..=end);
         assert_eq!(
-            super::select_storage(
+            crate::close::snapshot::select_storage(
                 &settings,
                 published,
                 &published.view,
@@ -437,14 +442,26 @@ mod tests {
             .unwrap(),
             [storage]
         );
-        assert!(!super::index_due(&settings, published, &index, None, &closing));
-        assert!(super::index_due(&settings, published, &index, None, &Range::Snapshot(end)));
+        assert!(!crate::close::snapshot::index_due(&settings, published, &index, None, &closing));
+        assert!(crate::close::snapshot::index_due(
+            &settings,
+            published,
+            &index,
+            None,
+            &Range::Snapshot(end)
+        ));
         let blocks_per_file = settings.blocks_per_file;
         let gap = Range::Changes(blocks_per_file..=2 * blocks_per_file - 1);
-        assert!(super::index_due(&settings, published, &index, Some(blocks_per_file), &gap));
+        assert!(crate::close::snapshot::index_due(
+            &settings,
+            published,
+            &index,
+            Some(blocks_per_file),
+            &gap
+        ));
         install(&store, &index, Range::Snapshot(blocks_per_file - 1), &[]);
         let reloaded = store.core().published.load_full();
-        assert!(!super::index_due(
+        assert!(!crate::close::snapshot::index_due(
             &settings,
             &reloaded.published,
             &index,
@@ -485,7 +502,7 @@ mod tests {
         for (rows, expected) in
             [(&[8192, 8193, 12286][..], false), (&[8192, 8193, 12286, 12287][..], true)]
         {
-            let selected = super::select_storage(
+            let selected = crate::close::snapshot::select_storage(
                 &Selecting {
                     chain: store.chain().genesis_hash(),
                     blocks_per_file: store.chain().blocks_per_file(),
@@ -502,7 +519,7 @@ mod tests {
         }
         let absent = Entry::Main(Entry::of(b"absent").into_owned());
         assert_eq!(
-            super::select_storage(
+            crate::close::snapshot::select_storage(
                 &Selecting {
                     chain: store.chain().genesis_hash(),
                     blocks_per_file: store.chain().blocks_per_file(),
@@ -524,12 +541,15 @@ mod tests {
     #[test]
     fn snapshot_counts_a_written_file_after_its_first_block() {
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
         let entry = Entry::Main(Entry::of(b"a").into_owned());
         install(&store, &entry, Range::Snapshot(4096), &[4096]);
         boundary(&store, &entry, 8191, 1);
         for (last, expected) in [(4100, false), (4101, true)] {
-            let selected = super::select_storage(
+            let selected = crate::close::snapshot::select_storage(
                 &Selecting {
                     chain: store.chain().genesis_hash(),
                     blocks_per_file: store.chain().blocks_per_file(),
@@ -549,7 +569,10 @@ mod tests {
     #[test]
     fn snapshot_counts_child_keyspace_exactly() {
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
         let child = ChildInfo::new_default(b"a");
         let neighbour = ChildInfo::new_default(b"ab").prefixed_storage_key();
         let namespace = child.prefixed_storage_key();
@@ -562,7 +585,7 @@ mod tests {
                 Some(StorageBytes::inline(b"value".as_slice())),
                 0,
             );
-            for key in 0u8..10 {
+            for key in 0_u8..10 {
                 crate::state::flat::tests::insert(
                     write,
                     crate::state::flat::CHILDREN,
@@ -575,7 +598,7 @@ mod tests {
                 (namespace.as_slice(), vec![(b"key".to_vec(), b"value".to_vec())]),
                 (
                     neighbour.as_slice(),
-                    (0u8..10).map(|key| (vec![key], b"value".to_vec())).collect(),
+                    (0_u8..10).map(|key| (vec![key], b"value".to_vec())).collect(),
                 ),
             ] {
                 let root = <sp_runtime::traits::BlakeTwo256 as sp_runtime::traits::Hash>::trie_root(
@@ -597,7 +620,7 @@ mod tests {
             .0
         });
         let write = store.core().db.begin_write().unwrap();
-        let _ = write.open_table(RESUME).unwrap().insert(0, (4095, [0; 32])).unwrap();
+        let _ = write.open_table(crate::store::RESUME).unwrap().insert(0, (4095, [0; 32])).unwrap();
         store.commit_flushed(write, store.core().facts()).unwrap();
         crate::store::tests::overlay(&store, merkle);
         let state = crate::store::tests::state(&store).unwrap();
@@ -614,7 +637,7 @@ mod tests {
         boundary(&store, &entry, 8191, 1);
         boundary(&store, &Entry::Child(b"ab".as_slice().into()), 8191, 10);
         assert_eq!(
-            super::select_storage(
+            crate::close::snapshot::select_storage(
                 &Selecting {
                     chain: store.chain().genesis_hash(),
                     blocks_per_file: store.chain().blocks_per_file(),
@@ -635,7 +658,10 @@ mod tests {
     fn snapshot_selection_borrows_unused_logical_counts() {
         for bytes in [1021, 8197] {
             let directory = shukuzo_test_utils::directory::scratch();
-            let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+            let store = crate::store::tests::open(
+                directory.path(),
+                &[shukuzo_test_support::spec::small_genesis()],
+            );
             let entry = Entry::Main(Entry::of(b"key").into_owned());
             let (kind, mut record) = written(&store, &entry, Range::Snapshot(4095), &[4095]);
             record.writes = LogicalWrites::new(vec![
@@ -658,7 +684,7 @@ mod tests {
             let starts = BTreeMap::new();
             let current = BTreeMap::new();
             let (selected, copies) = crate::tests::allocations_of(bytes, || {
-                super::select_storage(
+                crate::close::snapshot::select_storage(
                     &Selecting {
                         chain: store.chain().genesis_hash(),
                         blocks_per_file: store.chain().blocks_per_file(),

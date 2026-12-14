@@ -15,7 +15,7 @@ use sp_core::H256;
 use sp_core::traits::SpawnEssentialNamed;
 
 use crate::service::GrandpaBlockImport;
-use crate::service::engines::{EngineError, Engines, client_error};
+use crate::service::engines::{EngineError, Engines};
 
 /// Transfers task ownership to the voter, which drops itself before stopping the network.
 ///
@@ -98,6 +98,7 @@ fn held(store: &Store) -> Result<bool, StoreError> {
 
 /// Waits while an earlier authority enactment holds the store's next hard fork.
 async fn admitted(store: &Store) -> Result<(), StoreError> {
+    // Bound: each pass awaits a store change and stops once the holding enactment finishes, the fork expires, or the store ends.
     while held(store)? {
         // reason: registered before the check that follows, so the commit of the justification
         // releasing the hold wakes it.
@@ -142,7 +143,10 @@ impl BlockImport<Block> for Consensus {
                 self.engines.selected(&previous)
             };
             let selected = selected.map_err(|failure| {
-                sp_consensus::Error::ClientImport(format!("{}", client_error(failure)))
+                sp_consensus::Error::ClientImport(format!(
+                    "{}",
+                    crate::service::engines::client_error(failure)
+                ))
             })?;
             if !Arc::ptr_eq(&selected, &previous) {
                 let _ = self.published.send_replace(selected);
@@ -247,6 +251,7 @@ pub(crate) fn spawn_voter(
         .boxed(),
     );
     Box::new(move |manager| match stop.send(manager) {
+        // plainstyle-allow(io-error-constructor): `Shutdown` is a public type fixing `io::Result`; closing this would change its public signature or turn a lost acknowledgement into success
         Ok(()) => async move { stopped.await.map_err(std::io::Error::other) }.boxed(),
         // reason: the receiver drops after the voter, so a failed send also establishes order.
         Err(manager) => futures::future::ready(Ok(manager.into_task_registry())).boxed(),

@@ -1,0 +1,843 @@
+//! Resolves each name in the selection that types the source state.
+
+use core::ops::RangeInclusive;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use scale_info::Path;
+use scale_info::form::PortableForm;
+use shukuzo_core::decode::DecodeError;
+use shukuzo_core::decode::program::Binding;
+use shukuzo_core::extrinsic::Envelope;
+use shukuzo_core::extrinsic::table::Signer;
+use shukuzo_core::memory::Charge;
+use shukuzo_core::merkle::Entry;
+use shukuzo_core::schema::OuterEnum;
+use shukuzo_core::schema::declaration::{Address, Tree, Wire};
+
+use crate::code::declared::definition::References;
+use crate::code::declared::{
+    Declaration, Definition, Domain, Held, Kind, Outcomes, Resolution, Run, Runtime, Storage,
+    StorageName, Unread, selections,
+};
+use crate::code::history;
+use crate::{StoreError, code};
+
+type Outer = Option<Result<Arc<Wire<Tree>>, Arc<Unread>>>;
+
+/// A declaration with the symbolic children used by this runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolved {
+    /// The name's own definition, shared across every interval it spans.
+    pub definition: Arc<Definition>,
+    pub(crate) outer: [Outer; 2],
+}
+
+impl Resolved {
+    /// Requires the designated outer only when binding a value that uses it.
+    pub fn outer(&self, kind: OuterEnum) -> Result<&Arc<Wire<Tree>>, StoreError> {
+        let (layout, name) = match kind {
+            OuterEnum::Call => (&self.outer[0], "outer call"),
+            OuterEnum::Event => (&self.outer[1], "outer event"),
+        };
+        match layout {
+            Some(Ok(wire)) => Ok(wire),
+            Some(Err(reason)) => Err(StoreError::UnreadDeclaration(Box::new((**reason).clone()))),
+            None => Err(DecodeError::MissingDeclaration { path: String::from(name) }.into()),
+        }
+    }
+
+    /// Binds a tree and its local definitions, demanding only the outers reachable from `tree`.
+    pub fn bind<'tree>(
+        &'tree self,
+        tree: &'tree Tree,
+        definitions: &'tree [Tree],
+    ) -> Result<Binding<'tree>, StoreError> {
+        let mut needed = References::reachable(tree, definitions);
+        let mut outer = [None, None];
+        loop {
+            if needed.calls && outer[0].is_none() {
+                let wire = self.outer(OuterEnum::Call)?;
+                outer[0] = Some(wire);
+                needed.events |= References::wire_of(wire).events;
+            } else if needed.events && outer[1].is_none() {
+                let wire = self.outer(OuterEnum::Event)?;
+                outer[1] = Some(wire);
+                needed.calls |= References::wire_of(wire).calls;
+            } else {
+                break;
+            }
+        }
+        Ok(Binding { tree, definitions, outer })
+    }
+
+    /// The index domain held by an index declaration.
+    pub fn domain(&self) -> &Domain {
+        let Definition::Index(domain) = self.definition.as_ref() else {
+            unreachable!("an index name declares a domain")
+        };
+        domain
+    }
+
+    /// The storage declaration held by a storage name.
+    pub fn storage(&self) -> &Wire<Storage> {
+        let Definition::Storage { entry, prefix: _ } = self.definition.as_ref() else {
+            unreachable!("a storage name declares an entry")
+        };
+        entry
+    }
+
+    /// The extrinsic envelope held by an extension declaration.
+    pub fn envelope(&self) -> &Wire<Envelope> {
+        let Definition::Extension(envelope) = self.definition.as_ref() else {
+            unreachable!("an extension name declares an envelope")
+        };
+        envelope
+    }
+}
+
+/// A former prefix of this name, still present in storage after the declaration changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Retained {
+    /// The physical entry.
+    pub prefix: [u8; code::HASH_BYTES],
+    /// The last owning row's source state, or the intervening gap or refusal.
+    pub state: u32,
+}
+
+fn retained(
+    prefixes: &[[u8; code::HASH_BYTES]],
+    rows: &[(u32, Held)],
+    charge: &mut Charge,
+) -> Result<Vec<Retained>, StoreError> {
+    let mut held = Vec::new();
+    charge.reserve(&mut held, prefixes.len())?;
+    for &prefix in prefixes {
+        let (state, _) = rows
+            .iter()
+            .rev()
+            .find(|(_, row)| match row {
+                Held::Typed { declared: Some((bound, _)), retained: _ } => {
+                    matches!(
+                        bound.definition.as_ref(),
+                        Definition::Storage { prefix: owned, entry: _ } if *owned == prefix
+                    )
+                }
+                Held::Typed { declared: None, retained: _ } => false,
+                Held::Unread(_) | Held::Untyped(_) => true,
+            })
+            .ok_or(StoreError::RecordMismatch)?;
+        held.push(Retained { prefix, state: *state });
+    }
+    Ok(held)
+}
+
+struct Row {
+    state: u32,
+    definition: Result<Option<Arc<Definition>>, Arc<Unread>>,
+    references: References,
+    retained: Vec<[u8; code::HASH_BYTES]>,
+}
+
+fn at(rows: &[Row], state: u32) -> Option<&Row> {
+    let end = rows.partition_point(|row| row.state <= state);
+    rows.get(end.checked_sub(1)?)
+}
+
+fn steps(
+    table: &impl redb::ReadableTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>,
+    kind: Kind,
+    pallet: &str,
+    member: &str,
+    through: u32,
+    charge: &mut Charge,
+    scratch: &mut Charge,
+) -> Result<Vec<Row>, StoreError> {
+    let name = (kind.tag(), pallet);
+    let mut rows = Vec::new();
+    for row in table.range((name, (member, 0))..=(name, (member, through)))? {
+        let (key, value) = row?;
+        let state = key.value().1.1;
+        let row = stored(kind, state, value.value(), charge, scratch)?;
+        history::push(&mut rows, row, scratch)?;
+    }
+    Ok(rows)
+}
+
+fn stored(
+    kind: Kind,
+    state: u32,
+    value: &[u8],
+    charge: &mut Charge,
+    scratch: &mut Charge,
+) -> Result<Row, StoreError> {
+    let mut bytes = charge.split(0);
+    let (step, retained): (Option<Declaration>, Vec<[u8; code::HASH_BYTES]>) =
+        shukuzo_core::scale::decode_all_with(
+            value,
+            |count| Ok(bytes.grow(count)?),
+            StoreError::from,
+        )?;
+    scratch.absorb(bytes.split(size_of_val(retained.as_slice())));
+    if matches!(step, Some(Declaration { data: Err(_), .. })) {
+        charge.absorb(bytes);
+    }
+    row_of(kind, state, step, retained, charge)
+}
+
+fn row_of(
+    kind: Kind,
+    state: u32,
+    step: Option<Declaration>,
+    retained: Vec<[u8; code::HASH_BYTES]>,
+    charge: &mut Charge,
+) -> Result<Row, StoreError> {
+    let mut references = References::default();
+    let definition = match step {
+        Some(Declaration { prefix, data: Ok(data) }) => {
+            charge.grow(history::arc_bytes::<Definition>())?;
+            let definition = Definition::read(kind, prefix, &data, charge)?;
+            references = definition.references();
+            Ok(Some(Arc::new(definition)))
+        }
+        Some(Declaration { prefix: _, data: Err(reason) }) => {
+            charge.grow(history::arc_bytes::<Unread>())?;
+            Err(Arc::new(reason))
+        }
+        None => Ok(None),
+    };
+    Ok(Row { state, definition, references, retained })
+}
+
+fn dependencies<T: Default>(
+    mut needed: References,
+    mut load: impl FnMut(Kind) -> Result<(T, References), StoreError>,
+) -> Result<[T; 2], StoreError> {
+    let mut layouts = [T::default(), T::default()];
+    let [call, event] = &mut layouts;
+    let mut call = Some(call);
+    let mut event = Some(event);
+    // Each outer can refer to the other. Resolve each at most once.
+    loop {
+        let (kind, slot) = if needed.calls
+            && let Some(slot) = call.take()
+        {
+            (Kind::OuterCall, slot)
+        } else if needed.events
+            && let Some(slot) = event.take()
+        {
+            (Kind::OuterEvent, slot)
+        } else {
+            return Ok(layouts);
+        };
+        let (layout, references) = load(kind)?;
+        *slot = layout;
+        needed.calls |= references.calls;
+        needed.events |= references.events;
+    }
+}
+
+fn layout(row: Option<&Row>) -> (Outer, References) {
+    let Some(row) = row else { return (None, References::default()) };
+    let outer = match &row.definition {
+        Err(reason) => Some(Err(Arc::clone(reason))),
+        Ok(None) => None,
+        Ok(Some(held)) => {
+            let Definition::Outer(wire) = held.as_ref() else { unreachable!("outer row") };
+            Some(Ok(Arc::clone(wire)))
+        }
+    };
+    (outer, row.references)
+}
+
+fn resolve(
+    row: &Row,
+    state: u32,
+    calls: &[Row],
+    events: &[Row],
+) -> Result<Option<Resolved>, Arc<Unread>> {
+    let definition = match &row.definition {
+        Err(reason) => return Err(Arc::clone(reason)),
+        Ok(None) => return Ok(None),
+        Ok(Some(held)) => Arc::clone(held),
+    };
+    let outer = dependencies(row.references, |kind| {
+        let rows = match kind {
+            Kind::OuterCall => calls,
+            Kind::OuterEvent => events,
+            _ => unreachable!("outer kind"),
+        };
+        Ok(layout(at(rows, state)))
+    })
+    .expect("in-memory lookup is infallible");
+    Ok(Some(Resolved { definition, outer }))
+}
+
+/// Every change of the name along the selections in one captured publication.
+pub(crate) fn read(
+    table: &impl redb::ReadableTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>,
+    kind: Kind,
+    pallet: &str,
+    member: &str,
+    through: u32,
+    output: &mut Charge,
+) -> Result<Vec<(u32, Held)>, StoreError> {
+    let mut kept = output.split(0);
+    let charge = &mut kept;
+    let mut scratch = charge.split(0);
+    let mut load = |kind, pallet: &str, member: &str| {
+        steps(table, kind, pallet, member, through, charge, &mut scratch)
+    };
+    let names = load(kind, pallet, member)?;
+    let family = if !member.is_empty()
+        && matches!(kind, Kind::Call | Kind::Event | Kind::Error | Kind::Index)
+    {
+        load(kind, pallet, "")?
+    } else {
+        Vec::new()
+    };
+    let mut calls = Vec::new();
+    let mut events = Vec::new();
+    let direct = names.iter().any(|row| row.references.calls);
+    if direct {
+        calls = load(Kind::OuterCall, "", "")?;
+    }
+    if names.iter().chain(&calls).any(|row| row.references.events) {
+        events = load(Kind::OuterEvent, "", "")?;
+    }
+    if !direct && events.iter().any(|row| row.references.calls) {
+        calls = load(Kind::OuterCall, "", "")?;
+    }
+    let mut rows = Vec::new();
+    // Name, family and retained-prefix steps are all written at selection boundaries.
+    let mut selected = selections(table, through)?.peekable();
+    if !matches!(selected.peek(), Some(Ok((0, _)))) {
+        history::push(&mut rows, (0, Held::Untyped(None)), charge)?;
+    }
+    for selection in selected {
+        let (state, runtime) = selection?;
+        let held = match runtime {
+            Runtime::Read(code) => {
+                if let Some(Row { definition: Err(reason), .. }) = at(&family, state) {
+                    Held::Unread(Arc::clone(reason))
+                } else if let Some(row) = at(&names, state) {
+                    match resolve(row, state, &calls, &events) {
+                        Err(reason) => Held::Unread(reason),
+                        Ok(definition) => {
+                            if row.references == References::default()
+                                && row.state < state
+                                && matches!(rows.last(), Some((_, Held::Typed { .. })))
+                            {
+                                continue;
+                            }
+                            let declared = definition.map(|bound| (bound, code));
+                            let retained = retained(&row.retained, &rows, charge)?;
+                            Held::Typed { declared, retained }
+                        }
+                    }
+                } else {
+                    Held::UNDECLARED
+                }
+            }
+            Runtime::Unread(code) => Held::Untyped(Some(code)),
+            Runtime::Missing => Held::Untyped(None),
+        };
+        if matches!(held, Held::Unread(_) | Held::Untyped(Some(_)))
+            || rows.last().is_none_or(|(_, last)| last != &held)
+        {
+            history::push(&mut rows, (state, held), charge)?;
+        }
+    }
+    output.absorb(kept);
+    Ok(rows)
+}
+
+/// The source of a point declaration, either captured in `declarations/1` or freshly compiled.
+enum Input<'read> {
+    Recorded {
+        table: &'read redb::ReadOnlyTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>,
+        state: u32,
+    },
+    Fresh(code::declared::compile::Names),
+}
+
+impl Input<'_> {
+    fn load(
+        &mut self,
+        kind: Kind,
+        pallet: &str,
+        member: &str,
+        charge: &mut Charge,
+    ) -> Result<Option<Row>, StoreError> {
+        match self {
+            Self::Fresh(names) => {
+                let name = code::declared::Name::new(kind, pallet, member);
+                names
+                    .get(&name)
+                    .map(|step| row_of(kind, 0, Some(step.clone()), Vec::new(), charge))
+                    .transpose()
+            }
+            Self::Recorded { table, state } => {
+                let name = (kind.tag(), pallet);
+                let mut range = table.range((name, (member, 0))..=(name, (member, *state)))?;
+                let Some((key, value)) = range.next_back().transpose()? else {
+                    return Ok(None);
+                };
+                let mut scratch = charge.split(0);
+                let mut row = stored(kind, key.value().1.1, value.value(), charge, &mut scratch)?;
+                row.retained = Vec::new();
+                Ok(Some(row))
+            }
+        }
+    }
+}
+
+/// One selected runtime's declarations, reading each requested name and shared outer once.
+pub(crate) struct Point<'read> {
+    input: Input<'read>,
+    pub(crate) outcomes: Outcomes,
+    _charge: Charge,
+    calls: Option<(Outer, References)>,
+    events: Option<(Outer, References)>,
+    storages: BTreeMap<[u8; code::HASH_BYTES], Resolved>,
+}
+
+impl<'read> Point<'read> {
+    pub(crate) fn recorded(
+        table: &'read redb::ReadOnlyTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>,
+        prepared: &redb::ReadOnlyTable<[u8; code::HASH_BYTES], &'static [u8]>,
+        state: u32,
+        code: [u8; code::HASH_BYTES],
+        mut charge: Charge,
+    ) -> Result<Self, StoreError> {
+        let Selected { resolution: Some(Ok(outcomes)), .. } =
+            selected(prepared, code, &mut charge)?
+        else {
+            return Err(StoreError::RecordMismatch);
+        };
+        Ok(Self {
+            input: Input::Recorded { table, state },
+            outcomes,
+            _charge: charge,
+            calls: None,
+            events: None,
+            storages: BTreeMap::new(),
+        })
+    }
+
+    pub(crate) fn fresh(metadata: &crate::runtime::Metadata) -> Result<Self, StoreError> {
+        let input = Input::Fresh(metadata.names()?);
+        let outcomes = metadata
+            .resolution()
+            .as_ref()
+            .map_err(|reason| StoreError::UnreadDeclaration(Box::new(reason.clone())))?
+            .clone();
+        Ok(Self {
+            input,
+            outcomes,
+            _charge: Charge::default(),
+            calls: None,
+            events: None,
+            storages: BTreeMap::new(),
+        })
+    }
+
+    /// All active index entries declared at this point.
+    pub(crate) fn indices(&self, charge: &mut Charge) -> Result<BTreeSet<Entry>, StoreError> {
+        let mut entries = BTreeSet::new();
+        let mut insert = |path: &str| -> Result<(), StoreError> {
+            if !path.is_empty() {
+                let count = path.split("::").count();
+                charge.grow(
+                    crate::availability::tree_bytes::<Entry>(1)?
+                        + path.len()
+                        + count * size_of::<String>(),
+                )?;
+                let segments = path.split("::").map(String::from).collect();
+                let _ = entries.insert(Entry::Index(Path { segments }));
+            }
+            Ok(())
+        };
+        match &self.input {
+            Input::Fresh(names) => {
+                for name in names.keys().filter(|name| name.kind == Kind::Index) {
+                    insert(&name.member)?;
+                }
+            }
+            Input::Recorded { table, state } => {
+                let start = (Kind::Index.tag(), "");
+                let end = (Kind::Index.tag() + 1, "");
+                let mut current = String::new();
+                let mut active = false;
+                for item in table.range((start, ("", 0))..(end, ("", 0)))? {
+                    let (key, value) = item?;
+                    let (_, (path, at)) = key.value();
+                    if path != current {
+                        if active {
+                            insert(&current)?;
+                        }
+                        current.clear();
+                        current.push_str(path);
+                        active = false;
+                    }
+                    if at <= *state {
+                        // A stored row encodes `(Option<Declaration>, Vec<[u8; 32]>)`.
+                        active = value.value().first() == Some(&1);
+                    }
+                }
+                if active {
+                    insert(&current)?;
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Reads one index domain if declared at this point.
+    pub(crate) fn index(
+        &mut self,
+        path: &Path<PortableForm>,
+        charge: &mut Charge,
+    ) -> Result<Option<Resolved>, StoreError> {
+        let member = path.segments.join("::");
+        if let Some(family) = self.input.load(Kind::Index, "", "", charge)?
+            && let Err(reason) = family.definition
+        {
+            return Err(StoreError::UnreadDeclaration(Box::new((*reason).clone())));
+        }
+        self.take(Kind::Index, "", &member, charge)
+    }
+
+    /// Reads one storage entry declared at this point.
+    pub(crate) fn storage(
+        &mut self,
+        name: &StorageName,
+        charge: &mut Charge,
+    ) -> Result<Resolved, StoreError> {
+        if let Some(cached) = self.storages.get(&name.prefix) {
+            return Ok(cached.clone());
+        }
+        let resolved = self
+            .take(Kind::Storage, &name.pallet, &name.name, charge)?
+            .ok_or(StoreError::RecordMismatch)?;
+        if !matches!(
+            resolved.definition.as_ref(),
+            Definition::Storage { prefix, entry: _ } if *prefix == name.prefix
+        ) {
+            return Err(StoreError::RecordMismatch);
+        }
+        self._charge
+            .grow(crate::availability::tree_bytes::<([u8; code::HASH_BYTES], Resolved)>(1)?)?;
+        let _ = self.storages.insert(name.prefix, resolved.clone());
+        Ok(resolved)
+    }
+
+    /// Reads the unique event-record storage entry, or returns the admission failure if event
+    /// discovery failed on this runtime.
+    pub(crate) fn event_storage(
+        &mut self,
+        charge: &mut Charge,
+    ) -> Result<Option<(StorageName, Resolved)>, StoreError> {
+        let events = match &self.outcomes.events {
+            Ok(events) => events,
+            Err(reason) => {
+                return Err(match reason {
+                    Unread::UnknownType { id, entry: _ } => StoreError::UnknownType { id: *id },
+                    Unread::Version(_) | Unread::Invalid(_) => {
+                        StoreError::UnreadDeclaration(Box::new(reason.clone()))
+                    }
+                });
+            }
+        };
+        let [event] = events.as_slice() else { return Ok(None) };
+        let event = event.clone();
+        let resolved = self.storage(&event, charge)?;
+        Ok(Some((event, resolved)))
+    }
+
+    /// Builds the signer extractor for this runtime's declared extrinsic envelope.
+    pub(crate) fn signer(
+        &mut self,
+        charge: &mut Charge,
+    ) -> Result<Option<Arc<Signer>>, StoreError> {
+        let Ok(address) = &self.outcomes.address else {
+            return Ok(None);
+        };
+        let has_one = matches!(address, Address::One { .. });
+        let resolved = match self.take(Kind::Extension, "", "", charge) {
+            Ok(Some(resolved)) => resolved,
+            Ok(None) | Err(StoreError::UnreadDeclaration(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let envelope = resolved.envelope();
+        let selected = if has_one {
+            Some(resolved.bind(&envelope.root.components[0], &envelope.definitions)?)
+        } else {
+            None
+        };
+        let signer = Signer::new(&envelope.root, selected, charge)
+            .map_err(crate::import::index::extract::alignment_error)?;
+        charge.grow(history::arc_bytes::<Signer>())?;
+        Ok(Some(Arc::new(signer)))
+    }
+
+    fn take(
+        &mut self,
+        kind: Kind,
+        pallet: &str,
+        member: &str,
+        charge: &mut Charge,
+    ) -> Result<Option<Resolved>, StoreError> {
+        let Some(row) = self.input.load(kind, pallet, member, charge)? else {
+            return Ok(None);
+        };
+        let definition = match row.definition {
+            Err(reason) => return Err(StoreError::UnreadDeclaration(Box::new((*reason).clone()))),
+            Ok(None) => return Ok(None),
+            Ok(Some(held)) => held,
+        };
+        let outer = dependencies(row.references, |outer_kind| self.outer(outer_kind, charge))?;
+        Ok(Some(Resolved { definition, outer }))
+    }
+
+    fn outer(
+        &mut self,
+        kind: Kind,
+        charge: &mut Charge,
+    ) -> Result<(Outer, References), StoreError> {
+        let cached = match kind {
+            Kind::OuterCall => &self.calls,
+            Kind::OuterEvent => &self.events,
+            _ => unreachable!("outer kind"),
+        };
+        if let Some((layout, refs)) = cached {
+            return Ok((layout.clone(), *refs));
+        }
+        let loaded = self.input.load(kind, "", "", charge)?;
+        let (outer, refs) = layout(loaded.as_ref());
+        let slot = match kind {
+            Kind::OuterCall => &mut self.calls,
+            Kind::OuterEvent => &mut self.events,
+            _ => unreachable!("outer kind"),
+        };
+        *slot = Some((outer.clone(), refs));
+        Ok((outer, refs))
+    }
+}
+
+/// Decodes only the `runtimes/3` prefix (version and resolution), never the raw metadata.
+struct Selected {
+    spec: u32,
+    resolution: Option<Resolution>,
+    metadata: bool,
+}
+
+impl parity_scale_codec::Decode for Selected {
+    fn decode<I: parity_scale_codec::Input>(
+        input: &mut I,
+    ) -> Result<Self, parity_scale_codec::Error> {
+        let (version, selection) = crate::runtime::head(input)?;
+        let selection: Option<Result<Resolution, Unread>> = selection;
+        Ok(Self {
+            spec: version.spec_version,
+            resolution: selection.map(Result::flatten),
+            metadata: version.api_version(&crate::runtime::METADATA_API).is_some(),
+        })
+    }
+}
+
+fn selected(
+    prepared: &redb::ReadOnlyTable<[u8; code::HASH_BYTES], &'static [u8]>,
+    code: [u8; code::HASH_BYTES],
+    charge: &mut Charge,
+) -> Result<Selected, StoreError> {
+    let row = prepared.get(code)?.ok_or(StoreError::MissingRecord)?;
+    shukuzo_core::scale::decode_prefix_with(
+        &mut row.value(),
+        |bytes| Ok(charge.grow(bytes)?),
+        StoreError::from,
+    )
+}
+
+/// Every complete execution interval meeting the request, including a leading gap.
+pub(crate) fn visit<F: FnMut(RangeInclusive<u32>, Runtime) -> Result<bool, StoreError>>(
+    read: &redb::ReadTransaction,
+    blocks: &RangeInclusive<u32>,
+    head: u32,
+    mut visit: F,
+) -> Result<(), StoreError> {
+    if blocks.is_empty() || *blocks.start() > head {
+        return Ok(());
+    }
+    let table = read.open_table(code::declared::DECLARATIONS)?;
+    let mut current = Runtime::Missing;
+    let mut first = 0;
+    for selection in selections(&table, code::state(head).0)? {
+        let (state, runtime) = selection?;
+        if state != 0 {
+            if state >= *blocks.start() && !visit(first..=state, current)? {
+                return Ok(());
+            }
+            if state >= *blocks.end() {
+                return Ok(());
+            }
+            first = state + 1;
+        }
+        current = runtime;
+    }
+    let _ = visit(first..=head, current)?;
+    Ok(())
+}
+
+/// Visits every selected runtime meeting `blocks`, charging each row's resolution to `charge`.
+pub(crate) fn runtimes<F: FnMut(Run, Charge) -> Result<bool, StoreError>>(
+    read: &redb::ReadTransaction,
+    blocks: &RangeInclusive<u32>,
+    head: u32,
+    charge: &mut Charge,
+    mut emit: F,
+) -> Result<(), StoreError> {
+    let prepared = read.open_table(crate::runtime::PREPARED)?;
+    visit(read, blocks, head, |blocks, runtime| {
+        let Some(code) = runtime.code() else { return Ok(true) };
+        let mut owner = charge.split(0);
+        let Selected { spec, resolution: Some(resolution), metadata: _ } =
+            selected(&prepared, code, &mut owner)?
+        else {
+            return Err(StoreError::RecordMismatch);
+        };
+        emit(Run { blocks, spec, resolution }, owner)
+    })
+}
+
+/// The post-state runtime holding at `block`, with its complete post-state interval through `head`.
+pub(crate) fn post_state_runtime(
+    read: &redb::ReadTransaction,
+    block: u32,
+    head: u32,
+    charge: &mut Charge,
+) -> Result<Option<Run>, StoreError> {
+    if block > head {
+        return Ok(None);
+    }
+    let table = read.open_table(code::declared::DECLARATIONS)?;
+    let mut current: Option<(u32, Runtime)> = None;
+    let mut end = head;
+    for selection in selections(&table, head)? {
+        let (state, runtime) = selection?;
+        if state <= block {
+            current = Some((state, runtime));
+        } else {
+            end = state.saturating_sub(1);
+            break;
+        }
+    }
+    let Some((start, runtime)) = current else { return Ok(None) };
+    let Some(code) = runtime.code() else { return Ok(None) };
+    let prepared = read.open_table(crate::runtime::PREPARED)?;
+    let Selected { spec, resolution: Some(resolution), metadata: _ } =
+        selected(&prepared, code, charge)?
+    else {
+        return Err(StoreError::RecordMismatch);
+    };
+    Ok(Some(Run { blocks: start..=end, spec, resolution }))
+}
+
+/// The source state of missing code and the executing block of an absent API are distinct.
+pub(crate) fn unavailable(
+    read: &redb::ReadTransaction,
+    code: Option<[u8; code::HASH_BYTES]>,
+    block: u32,
+    charge: &mut Charge,
+) -> StoreError {
+    let Some(code) = code else { return StoreError::MissingCode { block: code::state(block).0 } };
+    match read
+        .open_table(crate::runtime::PREPARED)
+        .map_err(StoreError::from)
+        .and_then(|table| selected(&table, code, charge))
+    {
+        Err(error) => error,
+        Ok(Selected { metadata: false, .. }) => StoreError::MissingMetadataApi { block },
+        Ok(Selected { resolution: Some(Err(reason)), .. }) => {
+            StoreError::UnreadDeclaration(Box::new(reason))
+        }
+        Ok(Selected { resolution: Some(Ok(_)) | None, .. }) => StoreError::RecordMismatch,
+    }
+}
+
+/// Requires a readable selected runtime for every block in `blocks`, checking held `:code`
+/// availability before interpreting declarations.
+pub(crate) fn require(
+    chain: &crate::chain::Chain,
+    current: &crate::store::Committed,
+    blocks: &RangeInclusive<u32>,
+    charge: &mut Charge,
+) -> Result<(), StoreError> {
+    let states = code::parents(blocks);
+    let held = history::kept(chain, current, &states, charge)?;
+    let missing = crate::availability::unkept_in(&held, &states);
+    // State s types block s + 1, and state zero also types genesis.
+    let end = match missing {
+        Some(0) => return Err(StoreError::MissingCode { block: 0 }),
+        Some(state) => state,
+        None => *blocks.end(),
+    };
+    visit(&current.read, blocks, end, |interval, runtime| match runtime {
+        Runtime::Read(_) => Ok(true),
+        Runtime::Unread(_) | Runtime::Missing => {
+            let block = (*interval.start()).max(*blocks.start());
+            Err(unavailable(&current.read, runtime.code(), block, charge))
+        }
+    })?;
+    if let Some(block) = missing {
+        return Err(StoreError::MissingCode { block });
+    }
+    Ok(())
+}
+
+/// The execution metadata identities over `blocks` in `current`, `None` where `:code` is not kept
+/// or its runtime is unread.
+pub(crate) fn identities(
+    chain: &crate::chain::Chain,
+    current: &crate::store::Committed,
+    blocks: &RangeInclusive<u32>,
+    charge: &mut Charge,
+) -> Result<Vec<(RangeInclusive<u32>, Option<[u8; crate::runtime::DIGEST_BYTES]>)>, StoreError> {
+    let mut working = charge.split(0);
+    let held = history::kept(chain, current, &code::parents(blocks), &mut working)?;
+    let prepared = current.read.open_table(crate::runtime::PREPARED)?;
+    let mut runs: Vec<(RangeInclusive<u32>, Option<[u8; crate::runtime::DIGEST_BYTES]>)> =
+        Vec::new();
+    visit(&current.read, blocks, *blocks.end(), |interval, runtime| {
+        let start = (*interval.start()).max(*blocks.start());
+        let end = (*interval.end()).min(*blocks.end());
+        if start > end {
+            return Ok(true);
+        }
+        let identity = match runtime {
+            Runtime::Read(code) => {
+                let mut temp = charge.split(0);
+                let Selected { resolution: Some(Ok(outcomes)), .. } =
+                    selected(&prepared, code, &mut temp)?
+                else {
+                    return Err(StoreError::RecordMismatch);
+                };
+                Some(outcomes.identity)
+            }
+            Runtime::Unread(_) | Runtime::Missing => None,
+        };
+        for (sub, is_kept) in crate::close::changes::split_kept(start..=end, &held, &mut working)? {
+            let value = if is_kept { identity } else { None };
+            if let Some((last_range, last_id)) = runs.last_mut()
+                && *last_id == value
+                && last_range.end().checked_add(1) == Some(*sub.start())
+            {
+                *last_range = *last_range.start()..=*sub.end();
+            } else {
+                history::push(&mut runs, (sub, value), charge)?;
+            }
+        }
+        Ok(true)
+    })?;
+    Ok(runs)
+}

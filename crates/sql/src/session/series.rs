@@ -1,16 +1,17 @@
+use core::cmp::Ordering;
+use core::{fmt, hash};
+use std::sync::Arc;
+
 use arrow::array::timezone::Tz;
 use arrow::datatypes::{
     DataType, Date32Type, IntervalMonthDayNano, TimeUnit, TimestampNanosecondType,
 };
-use core::cmp::Ordering;
-use core::{fmt, hash};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
 use datafusion::logical_expr::{
     ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
 };
 use shukuzo_core::memory::Charge;
-use std::sync::Arc;
 
 /// The Arrow list and value builders' initial allocation.
 const BUILDER_BYTES: usize = 32 << 10;
@@ -18,9 +19,11 @@ const BUILDER_BYTES: usize = 32 << 10;
 pub(crate) const NAMES: [&str; 2] = ["range", "generate_series"];
 
 pub(crate) fn functions(pool: &Arc<dyn MemoryPool>) -> [Arc<ScalarUDF>; 2] {
-    use datafusion::functions_nested::range::{gen_series_udf, range_udf};
-    [range_udf(), gen_series_udf()]
-        .map(|engine| Arc::new(ScalarUDF::new_from_impl(Series { engine, pool: Arc::clone(pool) })))
+    [
+        datafusion::functions_nested::range::range_udf(),
+        datafusion::functions_nested::range::gen_series_udf(),
+    ]
+    .map(|engine| Arc::new(ScalarUDF::new_from_impl(Series { engine, pool: Arc::clone(pool) })))
 }
 
 /// The engine builds the series once the query admits its list buffers.
@@ -108,10 +111,11 @@ fn reserve(args: &ScalarFunctionArgs, upper: Upper, charge: &mut Charge) -> Resu
     let rows = args
         .args
         .iter()
-        .find_map(|value| match value {
+        .filter_map(|value| match value {
             ColumnarValue::Array(array) => Some(array.len()),
             ColumnarValue::Scalar(_) => None,
         })
+        .next()
         .unwrap_or(1);
     let Some(fixed) = rows.checked_mul(96).and_then(|bytes| bytes.checked_add(BUILDER_BYTES))
     else {
@@ -123,7 +127,7 @@ fn reserve(args: &ScalarFunctionArgs, upper: Upper, charge: &mut Charge) -> Resu
         let values: Result<Vec<_>> = args
             .args
             .iter()
-            .map(|arg| match arg {
+            .map(|argument| match argument {
                 ColumnarValue::Array(array) => ScalarValue::try_from_array(array.as_ref(), row),
                 ColumnarValue::Scalar(value) => Ok(value.clone()),
             })
@@ -231,6 +235,7 @@ fn temporal(
     };
     let direction = second.cmp(&start);
     let mut current = start;
+    // Bound: each continued pass charges one element and Sizing::add limits the total to i32::MAX.
     while includes(&current, &stop, direction, upper) {
         let Some(following) = TimestampNanosecondType::add_month_day_nano(current, step, zone)
         else {
@@ -266,6 +271,7 @@ fn dates(
     let direction =
         if step.months < 0_i32 || step.days < 0_i32 { Ordering::Less } else { Ordering::Greater };
     let mut current = start;
+    // Bound: each continued pass charges one element and Sizing::add limits the total to i32::MAX.
     while includes(&current, &stop, direction, Upper::Included) {
         sizing.add(1)?;
         let Some(following) = Date32Type::add_month_day_nano_opt(current, step) else { break };
@@ -284,14 +290,14 @@ fn includes<T: Ord>(current: &T, stop: &T, direction: Ordering, upper: Upper) ->
 
 #[cfg(test)]
 mod tests {
-    use super::functions;
+    use std::sync::Arc;
+
     use arrow::array::AsArray as _;
     use arrow::datatypes::Int64Type;
     use datafusion::common::DataFusionError;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::prelude::{SessionConfig, SessionContext};
-    use std::sync::Arc;
 
     #[tokio::test]
     async fn series_are_admitted_before_constant_or_array_materialization() {
@@ -299,7 +305,7 @@ mod tests {
         let runtime =
             RuntimeEnvBuilder::new().with_memory_pool(Arc::clone(&pool)).build_arc().unwrap();
         let context = SessionContext::new_with_config_rt(SessionConfig::new(), runtime);
-        for function in functions(&pool) {
+        for function in crate::session::series::functions(&pool) {
             context.register_udf(function.as_ref().clone());
         }
         for sql in [

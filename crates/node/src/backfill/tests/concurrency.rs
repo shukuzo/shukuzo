@@ -3,6 +3,9 @@
 
 use core::num::NonZeroU32;
 use core::time::Duration;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
 use futures::channel::oneshot;
 use parity_scale_codec::Decode as _;
 use parking_lot::Mutex;
@@ -15,14 +18,9 @@ use shukuzo_core::block::{Block, Header};
 use shukuzo_store::Store;
 use sp_blockchain::{Backend as _, HeaderBackend as _};
 use sp_runtime::OpaqueExtrinsic;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use tokio::sync::watch;
 
-use crate::backfill::tests::{
-    ANSWER, Asked, BLOCKS_PER_REQUEST, Driver, complete, saturated_headers, warped,
-    warped_with_blocks_per_file,
-};
+use crate::backfill::tests::{Asked, Driver};
 
 /// Peers whose responses the test owns, each asked at most once at a time, without reading the
 /// store, so a test may hold the store's files lock while backfill fetches.
@@ -54,7 +52,7 @@ impl BlockDownloader<Block> for Controlled {
         let FromBlock::Number(top) = request.from else {
             panic!("backfill requests blocks by number")
         };
-        assert!(request.max.unwrap() <= BLOCKS_PER_REQUEST);
+        assert!(request.max.unwrap() <= crate::backfill::tests::BLOCKS_PER_REQUEST);
         let previous = self.pending.lock().insert(who, top);
         assert_eq!(previous, None, "{who} asked for {top} while asked for another");
         let (answer, response) = oneshot::channel();
@@ -113,7 +111,7 @@ fn driver<'a>(
     peers: &[PeerId],
     waiting: &watch::Sender<Option<u32>>,
 ) -> Driver<'a> {
-    sized(store, downloader, peers, BLOCKS_PER_REQUEST, waiting)
+    sized(store, downloader, peers, crate::backfill::tests::BLOCKS_PER_REQUEST, waiting)
 }
 
 /// `driver`, asking for `blocks` blocks per request.
@@ -124,19 +122,19 @@ fn sized<'a>(
     blocks: u32,
     waiting: &watch::Sender<Option<u32>>,
 ) -> Driver<'a> {
-    Box::pin(super::run_backfill(
+    Box::pin(crate::backfill::tests::run_backfill(
         Arc::clone(store),
         Arc::<Controlled>::clone(downloader),
-        super::request_counts(store),
+        crate::backfill::tests::request_counts(store),
         {
-            let peers = super::connected(peers);
+            let peers = crate::backfill::tests::connected(peers);
             move || peers
         },
         crate::backfill::Watches {
             waiting: waiting.clone(),
             counts: watch::channel(crate::backfill::Counts::default()).0,
         },
-        super::Bounds {
+        crate::backfill::tests::Bounds {
             blocks_per_request: blocks,
             justifications: crate::backfill::MAX_HELD_JUSTIFICATIONS,
         },
@@ -170,17 +168,17 @@ async fn finish(
     received: &mut tokio::sync::mpsc::Receiver<Asked>,
     headers: &[Header],
 ) {
-    super::finish(driver, received, headers, None).await;
+    crate::backfill::tests::finish(driver, received, headers, None).await;
 }
 
 /// With more connected peers than four, each idle peer is asked at once for its own window: the
 /// nearest windows, disjoint, one request per peer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_connected_peer_is_asked_for_a_disjoint_window() {
-    tokio::time::timeout(ANSWER, async {
+    tokio::time::timeout(crate::backfill::tests::ANSWER, async {
         let directory = shukuzo_test_utils::directory::scratch();
-        let headers = saturated_headers();
-        let store = warped(directory.path(), &headers, None);
+        let headers = crate::backfill::tests::saturated_headers();
+        let store = crate::backfill::tests::warped(directory.path(), &headers, None);
         let target = headers.last().unwrap().number;
         let (downloader, mut received) = controlled();
         let known: Vec<_> = (0..10).map(|_| PeerId::random()).collect();
@@ -196,14 +194,19 @@ async fn each_connected_peer_is_asked_for_a_disjoint_window() {
         windows.sort_unstable();
         let nearest: Vec<_> = (0..known.len() as u32)
             .rev()
-            .map(|index| (target - 1 - index * BLOCKS_PER_REQUEST, BLOCKS_PER_REQUEST))
+            .map(|index| {
+                (
+                    target - 1 - index * crate::backfill::tests::BLOCKS_PER_REQUEST,
+                    crate::backfill::tests::BLOCKS_PER_REQUEST,
+                )
+            })
             .collect();
         assert_eq!(windows, nearest, "the nearest disjoint windows");
         for request in asked {
             request.answer(&headers, false);
         }
         finish(&mut driver, &mut received, &headers).await;
-        complete(&store, &headers);
+        crate::backfill::tests::complete(&store, &headers);
     })
     .await
     .unwrap();
@@ -223,7 +226,7 @@ const RANGE: u32 = 32;
     reason = "the test holds the files lock across backfill's turns to keep a range recording"
 )]
 async fn a_range_boundary_is_crossed_with_a_lower_request_pending() {
-    tokio::time::timeout(ANSWER, async {
+    tokio::time::timeout(crate::backfill::tests::ANSWER, async {
         for peers in [1, 4] {
             let directory = shukuzo_test_utils::directory::scratch();
             let headers = crate::backfill::tests::headers();
@@ -232,7 +235,13 @@ async fn a_range_boundary_is_crossed_with_a_lower_request_pending() {
                 0 => target - 1,
                 _ => (target / RANGE - index + 1) * RANGE - 1,
             };
-            let store = warped_with_blocks_per_file(directory.path(), &headers, None, &[], RANGE);
+            let store = crate::backfill::tests::warped_with_blocks_per_file(
+                directory.path(),
+                &headers,
+                None,
+                &[],
+                RANGE,
+            );
             let (downloader, mut received) = controlled();
             let known: Vec<_> = (0..peers).map(|_| PeerId::random()).collect();
             let waiting = watch::channel(None).0;
@@ -273,7 +282,7 @@ async fn a_range_boundary_is_crossed_with_a_lower_request_pending() {
             for request in second.into_iter().chain([third]) {
                 request.answer(&headers, false);
             }
-            super::progressed(
+            crate::backfill::tests::progressed(
                 "backfill authenticates the range and waits for recording",
                 &mut driver,
                 || (*waiting.borrow(), store.files_lock().try_read().is_none()),
@@ -286,7 +295,7 @@ async fn a_range_boundary_is_crossed_with_a_lower_request_pending() {
             assert_eq!(fourth.top(), range_top(3));
             fourth.answer(&headers, false);
             finish(&mut driver, &mut received, &headers).await;
-            complete(&store, &headers);
+            crate::backfill::tests::complete(&store, &headers);
         }
     })
     .await
@@ -298,18 +307,18 @@ async fn a_range_boundary_is_crossed_with_a_lower_request_pending() {
 /// target once, in whole and in `RANGE`-block files.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn requests_ask_for_the_blocks_per_request_passed() {
-    tokio::time::timeout(ANSWER, async {
+    tokio::time::timeout(crate::backfill::tests::ANSWER, async {
         let all = crate::backfill::tests::headers();
         for (blocks, blocks_per_file, headers) in [
             (1, 2048, &all[..]),
             (64, 2048, &all[..]),
             (128, 2048, &all[..]),
             (64, RANGE, &all[..]),
-            (BLOCKS_PER_REQUEST, 2048, &all[..=1]),
+            (crate::backfill::tests::BLOCKS_PER_REQUEST, 2048, &all[..=1]),
         ] {
             let directory = shukuzo_test_utils::directory::scratch();
             let store =
-                warped_with_blocks_per_file(directory.path(), headers, None, &[], blocks_per_file);
+                crate::backfill::tests::warped_with_blocks_per_file(directory.path(), headers, None, &[], blocks_per_file);
             assert_eq!(store.lowest_block().unwrap().as_ref(), headers.last());
             let (downloader, mut received) = controlled();
             let mut driver =
@@ -333,7 +342,7 @@ async fn requests_ask_for_the_blocks_per_request_passed() {
                     },
                 }
             }
-            complete(&store, headers);
+            crate::backfill::tests::complete(&store, headers);
             let mut expected = Vec::new();
             let mut below = headers.last().unwrap().number;
             while below > 0 {
@@ -359,7 +368,7 @@ async fn requests_ask_for_the_blocks_per_request_passed() {
     reason = "the files lock keeps started recording pending until the peer stream closes"
 )]
 async fn a_closed_peer_stream_waits_for_started_recording() {
-    tokio::time::timeout(ANSWER, async {
+    tokio::time::timeout(crate::backfill::tests::ANSWER, async {
         let directory = shukuzo_test_utils::directory::scratch();
         let mut headers = vec![shukuzo_test_support::generated::genesis()];
         for _ in 0..4 {
@@ -369,7 +378,7 @@ async fn a_closed_peer_stream_waits_for_started_recording() {
                 parent.state_root,
             ));
         }
-        let store = warped_with_blocks_per_file(directory.path(), &headers, None, &[], RANGE);
+        let store = crate::backfill::tests::warped_with_blocks_per_file(directory.path(), &headers, None, &[], RANGE);
         let (downloader, mut received) = controlled();
         let empty = crate::backfill::tests::backfill(
             Arc::clone(&store),
@@ -396,12 +405,12 @@ async fn a_closed_peer_stream_waits_for_started_recording() {
             }
             event
         }));
-        let mut driver: Driver<'_> = Box::pin(super::run_backfill(Arc::clone(&store),
+        let mut driver: Driver<'_> = Box::pin(crate::backfill::tests::run_backfill(Arc::clone(&store),
             downloader,
             crate::backfill::tests::request_counts(&store),
-            move || peers, crate::backfill::Watches { waiting: watch::channel(None).0, counts: watch::channel(crate::backfill::Counts::default()).0 }, super::Bounds { blocks_per_request: BLOCKS_PER_REQUEST, justifications: crate::backfill::MAX_HELD_JUSTIFICATIONS }, crate::backfill::Handlers { report: |peer, change| panic!("{peer} reported: {change:?}"), disconnect: |peer| panic!("{peer} disconnected") }));
+            move || peers, crate::backfill::Watches { waiting: watch::channel(None).0, counts: watch::channel(crate::backfill::Counts::default()).0 }, crate::backfill::tests::Bounds { blocks_per_request: crate::backfill::tests::BLOCKS_PER_REQUEST, justifications: crate::backfill::MAX_HELD_JUSTIFICATIONS }, crate::backfill::Handlers { report: |peer, change| panic!("{peer} reported: {change:?}"), disconnect: |peer| panic!("{peer} disconnected") }));
         let recording = store.files_lock().read();
-        let request = asked_within(&mut driver, &mut received, ANSWER).await;
+        let request = asked_within(&mut driver, &mut received, crate::backfill::tests::ANSWER).await;
         assert_eq!(
             (request.peer, request.top(), request.request.max),
             (peer, 3, Some(4))
@@ -437,7 +446,7 @@ async fn a_closed_peer_stream_waits_for_started_recording() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backfill_requests_stop_at_the_pruning_floor() {
-    tokio::time::timeout(ANSWER, async {
+    tokio::time::timeout(crate::backfill::tests::ANSWER, async {
         let mut headers = vec![shukuzo_test_support::generated::genesis()];
         for _ in 0..77 {
             let parent = headers.last().unwrap();
@@ -446,12 +455,12 @@ async fn backfill_requests_stop_at_the_pruning_floor() {
         for (head, kept, first, blocks, expected) in [
             (77, 41, 37, 16, vec![(76, 13), (63, 16), (47, 11)]),
             (77, 1, 77, 16, Vec::new()),
-            (40, 36, 5, BLOCKS_PER_REQUEST,vec![(39, 8),(31, 27)]),
-            (40, 1, 40, BLOCKS_PER_REQUEST,Vec::new()),
+            (40, 36, 5, crate::backfill::tests::BLOCKS_PER_REQUEST,vec![(39, 8),(31, 27)]),
+            (40, 1, 40, crate::backfill::tests::BLOCKS_PER_REQUEST,Vec::new()),
         ] {
             let headers = &headers[..=head as usize];
             let directory = shukuzo_test_utils::directory::scratch();
-            let store = warped_with_blocks_per_file(
+            let store = crate::backfill::tests::warped_with_blocks_per_file(
                 directory.path(),
                 headers,
                 Some(shukuzo_store::pruning::Pruning {

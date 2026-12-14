@@ -1,42 +1,28 @@
 use crate::error::{converted, external};
 use crate::history;
 use crate::tables::{IDENTITY_LEN, Statement};
+use arrow::datatypes::{DataType, Field};
 use core::ops::{ControlFlow, RangeInclusive};
 use datafusion::common::{DataFusionError, Result};
 use parity_scale_codec::{Compact, Decode as _};
-use scale_info::form::PortableForm;
-use scale_info::{Field, PortableRegistry, TypeDef, Variant};
-use shukuzo_core::decode::program::{Program, ScannedMember};
+use shukuzo_core::decode::program::{Program, ScannedMember, Selection};
 use shukuzo_core::memory::Charge;
-use shukuzo_core::merkle::Entry;
+use shukuzo_core::merkle::{Entry, Key};
+use shukuzo_core::schema::SchemaError;
+use shukuzo_core::schema::alignment::AlignmentError;
+use shukuzo_core::schema::declaration::Tree;
 use shukuzo_store::availability::Provenance;
+use shukuzo_store::code::declared::{Definition, Held, Kind, Resolved, StorageName};
 use shukuzo_store::import::History;
-use shukuzo_store::schema::Storage;
-use shukuzo_store::{ErrorKind, StoreError};
+use shukuzo_store::{ErrorKind, ReadView, StoreError};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-/// One validated event, before Arrow projection. The bytes borrow the captured record.
+/// One validated event record, before Arrow projection. The bytes borrow the captured row.
 pub(crate) struct Record<'record> {
     pub index: u32,
-    pub extrinsic_index: Option<u32>,
-    pub phase: u8,
-    pub identity: &'record [u8; IDENTITY_LEN],
-    pub pallet: &'record str,
-    pub name: &'record str,
-    pub encoded: &'record [u8],
-    pub payload: &'record [u8],
-    pub fields: &'record [Field<PortableForm>],
-    pub topics: &'record [u8],
-}
-
-/// One checked event encoding and its application position.
-struct Encoded<'record> {
-    extrinsic_index: Option<u32>,
-    encoded: &'record [u8],
-    payload: &'record [u8],
-    phase: u8,
-    topics: &'record [u8],
+    pub bytes: &'record [u8],
+    pub event: &'record [u8],
 }
 
 /// One event an index posting names in its block: its position and its pallet and variant
@@ -57,24 +43,12 @@ pub(crate) struct Reader {
 pub(crate) struct Run {
     blocks: RangeInclusive<u32>,
     identity: [u8; IDENTITY_LEN],
-    storage: Arc<Storage>,
-    outer: u32,
-    topics: u32,
-    phase: u32,
+    storage: Resolved,
     source: Entry,
     scan: Program,
+    keyed: [bool; 256],
+    event_member: usize,
 }
-
-const _: () = assert!(
-    size_of::<Run>()
-        <= size_of::<RangeInclusive<u32>>()
-            + size_of::<[u8; IDENTITY_LEN]>()
-            + size_of::<Arc<Storage>>()
-            + size_of::<Entry>()
-            + size_of::<Program>()
-            + 4 * size_of::<u32>(),
-    "an event run keeps its source, compilation and three portable type IDs",
-);
 
 impl Reader {
     pub(crate) fn new(
@@ -87,8 +61,12 @@ impl Reader {
             history::charge(&history, size_of::<Self>()).map_err(external("events"))?;
         let mut runs = Vec::new();
         if !blocks.is_empty() {
-            let declared =
-                crate::error::declared::Rule::Events.read(&statement.view, &blocks, written)?;
+            let declared = crate::error::declared::Rule::Events.read(
+                &statement.view,
+                &blocks,
+                written,
+                &mut allocation,
+            )?;
             for selected in declared {
                 let first = (*selected.blocks.start()).max(*blocks.start());
                 let span = first..=(*selected.blocks.end()).min(*blocks.end());
@@ -101,13 +79,11 @@ impl Reader {
                     run.blocks = *run.blocks.start()..=*span.end();
                     continue;
                 }
-                let store = &statement.tables.store;
-                let source = outcomes.event().expect("the read requires one event entry");
-                let Some(storage) =
-                    store.recorded_storage(&identity, &source).map_err(at_block(first))?
-                else {
-                    return Err(at_block(first)(StoreError::RecordMismatch));
-                };
+                let source_name =
+                    outcomes.event_source().expect("the read requires one event entry");
+                let source = Entry::Main(Key::Prefix(source_name.prefix));
+                let storage = event_storage(&statement.view, source_name, first, &mut allocation)
+                    .map_err(at_block(first))?;
                 let last = *span.end();
                 let run = Run::new(span, &identity, source, storage, &mut allocation).map_err(
                     |error| {
@@ -145,55 +121,19 @@ impl Reader {
             .filter(|run| run.blocks.contains(&block))
     }
 
-    /// Visits the events of `block`: those `witnesses` name, in one forward pass that stops at the
-    /// last of them, or without them every event. A witness whose position the block's events do
-    /// not hold, or whose event there carries other pallet and variant indices, disagrees with the
-    /// index that posted it.
-    pub(crate) fn visit(
+    /// Opens the event records of `block` for one forward pass borrowing the captured row.
+    /// A witness whose position the block's events do not hold, or whose event there carries
+    /// other pallet and variant indices, disagrees with the index that posted it.
+    pub(crate) fn records<R>(
         &self,
         block: u32,
         witnesses: Option<&[(u32, Witness)]>,
         charge: &mut Charge,
-        mut each: impl FnMut(Record<'_>, &mut Charge) -> Result<()>,
-    ) -> Result<()> {
-        let Some(mut witnesses) = witnesses else {
-            return self.pass(block, None, charge, |run, index, encoded, charge| {
-                run.describe(index, &encoded)
-                    .map_err(at_record(block, index))
-                    .and_then(|record| each(record, charge))
-                    .map(|()| true)
-            });
-        };
-        let posted = witnesses.first().map(|(_, witness)| witness.index);
-        self.pass(block, posted, charge, |run, index, encoded, charge| {
-            while let Some(((_, witness), rest)) = witnesses.split_first()
-                && witness.index == index
-            {
-                if !encoded.encoded.starts_with(&witness.tags) {
-                    return Err(mismatch(block, index));
-                }
-                each(run.describe(index, &encoded).map_err(at_record(block, index))?, charge)?;
-                witnesses = rest;
-            }
-            Ok(!witnesses.is_empty())
-        })?;
-        match witnesses.first() {
-            Some((_, witness)) => Err(mismatch(block, witness.index)),
-            None => Ok(()),
-        }
-    }
-
-    /// Walks the events of `block` in order while `each` asks for the next. A walk reads a block
-    /// keeping no value as the declared default; a read of the event at `posted` refuses it.
-    fn pass(
-        &self,
-        block: u32,
-        posted: Option<u32>,
-        charge: &mut Charge,
-        mut each: impl FnMut(&Run, u32, Encoded<'_>, &mut Charge) -> Result<bool>,
-    ) -> Result<()> {
+        body: impl FnOnce(Records<'_>, &mut Charge) -> Result<R>,
+    ) -> Result<R> {
         let Some(run) = self.run(block) else { return Err(missing(block)) };
         let Entry::Main(prefix) = &run.source else { return Err(missing(block)) };
+        let posted = witnesses.and_then(|list| list.first().map(|(_, witness)| witness.index));
         let mut source = charge.split(0);
         let (row, _reads) = self.history.point_row(
             &run.source,
@@ -214,6 +154,8 @@ impl Reader {
             (None, Some(index)) => return Err(mismatch(block, index)),
             (None, None) => run
                 .storage
+                .storage()
+                .root
                 .default_value()
                 .ok_or(StoreError::UnsupportedMetadata)
                 .map_err(at_block(block))?,
@@ -223,28 +165,82 @@ impl Reader {
             .map_err(StoreError::from)
             .map_err(at_block(block))?
             .0;
+        body(Records { run, block, count, input, witnesses, source }, charge)
+    }
+}
+
+/// One block's validated event records borrowing the captured storage row.
+pub(crate) struct Records<'input> {
+    run: &'input Run,
+    block: u32,
+    count: u32,
+    input: &'input [u8],
+    witnesses: Option<&'input [(u32, Witness)]>,
+    source: Charge,
+}
+
+impl<'input> Records<'input> {
+    pub(crate) fn expected(&self) -> usize {
+        match self.witnesses {
+            Some(list) => list.len(),
+            None => usize::try_from(self.count).unwrap_or(0),
+        }
+    }
+
+    pub(crate) const fn bytes(&self) -> usize {
+        self.input.len()
+    }
+
+    pub(crate) fn walk(mut self, mut each: impl FnMut(Record<'input>) -> Result<()>) -> Result<()> {
         let mut next = 0;
-        let walked =
-            run.scan.scan_members(&mut input, count, &mut source, |index, bytes, found| {
+        let walked = self.run.scan.scan_members(
+            &mut self.input,
+            self.count,
+            &mut self.source,
+            |index, bytes, found| {
                 next = index + 1;
-                let read = run
-                    .encoded(bytes, found)
-                    .map_err(at_record(block, index))
-                    .and_then(|encoded| each(run, index, encoded, charge));
+                let read = event_bytes(&self.run.keyed, bytes, found)
+                    .map_err(at_record(self.block, index))
+                    .and_then(|event| {
+                        let record = Record { index, bytes, event };
+                        let Some(remaining) = &mut self.witnesses else {
+                            each(record)?;
+                            return Ok(true);
+                        };
+                        while let Some(((_, witness), rest)) = remaining.split_first()
+                            && witness.index == index
+                        {
+                            if !record.event.starts_with(&witness.tags) {
+                                return Err(mismatch(self.block, index));
+                            }
+                            each(Record {
+                                index: record.index,
+                                bytes: record.bytes,
+                                event: record.event,
+                            })?;
+                            *remaining = rest;
+                        }
+                        Ok(!remaining.is_empty())
+                    });
                 match read {
-                    Ok(false) if next < count => ControlFlow::Break(Ok(())),
+                    Ok(false) if next < self.count => ControlFlow::Break(Ok(())),
                     Ok(_) => ControlFlow::Continue(()),
                     Err(error) => ControlFlow::Break(Err(error)),
                 }
-            });
+            },
+        );
         if let ControlFlow::Break(read) =
-            walked.map_err(StoreError::from).map_err(at_record(block, next))?
+            walked.map_err(StoreError::from).map_err(at_record(self.block, next))?
         {
             return read;
         }
-        if !input.is_empty() {
-            let error = shukuzo_core::scale::ScaleError::UnexpectedBytes { count: input.len() };
-            return Err(at_block(block)(StoreError::from(error)));
+        if !self.input.is_empty() {
+            let error =
+                shukuzo_core::scale::ScaleError::UnexpectedBytes { count: self.input.len() };
+            return Err(at_block(self.block)(StoreError::from(error)));
+        }
+        if let Some((_, witness)) = self.witnesses.and_then(|list| list.first()) {
+            return Err(mismatch(self.block, witness.index));
         }
         Ok(())
     }
@@ -255,108 +251,111 @@ impl Run {
         blocks: RangeInclusive<u32>,
         identity: &[u8; IDENTITY_LEN],
         source: Entry,
-        storage: Arc<Storage>,
+        storage: Resolved,
         charge: &mut Charge,
     ) -> Result<Self, StoreError> {
-        let types = storage.types();
-        let [phase, outer, topics] = storage.event_layout()?;
-        let mut work = charge.split(0);
-        work.grow(12 * (size_of::<u32>() + 2 * size_of::<usize>()))?;
-        let scan = Program::scanner_item(types, 0, &BTreeSet::from([outer, topics]), &mut work)?;
-        charge.absorb(work.split(scan.retained_bytes()));
-        Ok(Self { blocks, identity: *identity, storage, outer, topics, phase, source, scan })
-    }
-
-    fn encoded<'record>(
-        &self,
-        bytes: &'record [u8],
-        found: &[ScannedMember],
-    ) -> Result<Encoded<'record>, StoreError> {
-        let (&phase, tail) = bytes.split_first().ok_or(StoreError::UnsupportedEventShape)?;
-        let (extrinsic_index, start) = if phase == 0 {
-            let ordinal = tail
-                .first_chunk::<{ size_of::<u32>() }>()
-                .ok_or(StoreError::UnsupportedEventShape)?;
-            (Some(u32::from_le_bytes(*ordinal)), 1 + size_of::<u32>())
-        } else {
-            (None, 1)
-        };
-        let event = found
-            .iter()
-            .find(|member| member.ty() == self.outer && member.range().start == start)
-            .ok_or(StoreError::UnsupportedEventShape)?;
-        let topics = found
-            .iter()
-            .find(|member| {
-                member.ty() == self.topics
-                    && member.range().start == event.range().end
-                    && member.range().end == bytes.len()
-            })
-            .ok_or(StoreError::UnsupportedEventShape)?;
-        let encoded = bytes.get(event.range().clone()).ok_or(StoreError::UnsupportedEventShape)?;
-        let payload = encoded.get(2..).ok_or(StoreError::UnsupportedEventShape)?;
-        let topics = bytes.get(topics.range().clone()).ok_or(StoreError::UnsupportedEventShape)?;
-        Ok(Encoded { extrinsic_index, encoded, payload, phase, topics })
-    }
-
-    fn describe<'record>(
-        &'record self,
-        index: u32,
-        event: &Encoded<'record>,
-    ) -> Result<Record<'record>, StoreError> {
-        let Encoded { extrinsic_index, encoded, payload, phase, topics } = *event;
-        let [pallet, arm] = encoded.first_chunk().expect("encoded events keep two tags");
-        let registry = self.storage.types().registry();
-        let pallet = variant(registry, self.outer, *pallet)?;
-        let [wrapped] = pallet.fields.as_slice() else {
-            return Err(StoreError::UnsupportedEventShape);
-        };
-        let arm = variant(registry, wrapped.ty.id, *arm)?;
-        Ok(Record {
-            index,
-            extrinsic_index,
-            phase,
-            identity: &self.identity,
-            pallet: &pallet.name,
-            name: &arm.name,
-            encoded,
-            payload,
-            fields: &arm.fields,
-            topics,
-        })
+        let (record, direct, event_member) = storage.event_record()?;
+        let keyed = storage.event_keyed()?;
+        let field = Arc::new(Field::new("record", DataType::Null, true));
+        let scan = Program::reporting(
+            record,
+            &Selection::new(field),
+            |site| Ok(core::ptr::eq(site.tree, direct).then_some(0)),
+            charge,
+        )
+        .map_err(alignment_error)?;
+        Ok(Self { blocks, identity: *identity, storage, source, scan, keyed, event_member })
     }
 
     pub(crate) const fn blocks(&self) -> &RangeInclusive<u32> {
         &self.blocks
     }
 
+    pub(crate) const fn identity(&self) -> &[u8; IDENTITY_LEN] {
+        &self.identity
+    }
+
+    pub(crate) const fn storage(&self) -> &Resolved {
+        &self.storage
+    }
+
     pub(crate) const fn source(&self) -> &Entry {
         &self.source
     }
 
-    pub(crate) fn topics(&self) -> (&Storage, u32) {
-        (&self.storage, self.topics)
-    }
-
-    pub(crate) fn phase_name(&self, index: u8) -> Result<&str, StoreError> {
-        Ok(&variant(self.storage.types().registry(), self.phase, index)?.name)
+    pub(crate) fn event_column_name(&self) -> String {
+        event_column_name(&self.storage, self.event_member)
     }
 }
 
-fn variant(
-    registry: &PortableRegistry,
-    id: u32,
-    index: u8,
-) -> Result<&Variant<PortableForm>, StoreError> {
-    let Some(TypeDef::Variant(declaration)) = registry.resolve(id).map(|item| &item.type_def)
-    else {
-        return Err(StoreError::UnsupportedEventShape);
+pub(crate) fn event_storage(
+    view: &ReadView,
+    source: &StorageName,
+    block: u32,
+    charge: &mut Charge,
+) -> Result<Resolved, StoreError> {
+    let (state, _) = shukuzo_store::code::state(block);
+    let mut rows = view.declarations(Kind::Storage, &source.pallet, &source.name, state, charge)?;
+    match rows.pop() {
+        Some((_, Held::Typed { declared: Some((storage, _)), retained: _ }))
+            if matches!(
+                storage.definition.as_ref(),
+                Definition::Storage { prefix, entry: _ } if *prefix == source.prefix
+            ) =>
+        {
+            Ok(storage)
+        }
+        Some((_, Held::Unread(reason))) => {
+            Err(StoreError::UnreadDeclaration(Box::new((*reason).clone())))
+        }
+        _ => Err(StoreError::RecordMismatch),
+    }
+}
+
+pub(crate) fn event_column_name(storage: &Resolved, event_member: usize) -> String {
+    let Tree::List { length: None, element } = &storage.storage().root.value else {
+        unreachable!("validated event record list");
     };
-    declaration
-        .variants
-        .iter()
-        .find(|variant| variant.index == index)
-        .ok_or(StoreError::UnsupportedEventShape)
+    let Tree::Record(fields) = element.body() else {
+        unreachable!("validated event record");
+    };
+    let (name, _) = fields.get(event_member).expect("validated direct event position");
+    match name {
+        Some(name) if !name.is_empty() => name.clone(),
+        _ => format!("_{event_member}"),
+    }
+}
+
+fn event_bytes<'record>(
+    keyed: &[bool; 256],
+    bytes: &'record [u8],
+    found: &[ScannedMember],
+) -> Result<&'record [u8], StoreError> {
+    let event =
+        found.iter().find(|member| member.ty() == 0).ok_or(StoreError::UnsupportedEventShape)?;
+    let encoded = bytes.get(event.range().clone()).ok_or(StoreError::UnsupportedEventShape)?;
+    let [pallet, _arm] = encoded.first_chunk::<2>().ok_or(StoreError::UnsupportedEventShape)?;
+    if !keyed[usize::from(*pallet)] {
+        return Err(StoreError::UnsupportedEventShape);
+    }
+    Ok(encoded)
+}
+
+fn alignment_error(error: AlignmentError) -> StoreError {
+    match error {
+        AlignmentError::Memory(error) => StoreError::from(error),
+        AlignmentError::Decode(error) => StoreError::from(error).reservation(),
+        AlignmentError::Schema(error) => StoreError::from(error),
+        AlignmentError::Encode(error) => StoreError::from(error),
+        AlignmentError::Arrow(error) => StoreError::from(*error),
+        AlignmentError::Nesting => StoreError::from(SchemaError::NestingTooDeep { ty: 0 }),
+        AlignmentError::Empty
+        | AlignmentError::Incompatible
+        | AlignmentError::IncompatibleMember(_)
+        | AlignmentError::OutsideDomain
+        | AlignmentError::UnexpectedTrailingBytes
+        | AlignmentError::UnknownDeclaration => StoreError::UnsupportedEventShape,
+    }
 }
 
 fn keep<T>(items: &mut Vec<T>, item: T, charge: &mut Charge) -> Result<(), StoreError> {

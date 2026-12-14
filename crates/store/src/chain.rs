@@ -6,8 +6,6 @@ use std::sync::Arc;
 use parity_scale_codec::{Decode, Encode};
 use redb::{ReadableTable as _, WriteTransaction};
 use sc_client_api::{BadBlocks, ForkBlocks};
-use scale_info::form::PortableForm;
-use scale_info::{Path, TypeDefPrimitive};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::value::RawValue;
@@ -270,21 +268,9 @@ impl fmt::Debug for Persisted {
 }
 
 impl Persisted {
-    /// The inputs a chain database of `version` keeps as `bytes`; [`Chain::write`] keeps them in
-    /// this binary's encoding once the node's open upgrades the store.
-    pub(crate) fn read(bytes: &[u8], version: u32) -> Result<Self, StoreError> {
-        let stored = if version < crate::format::SLOTS {
-            let mut rest = bytes;
-            let (blocks_per_file, genesis, inputs) = Decode::decode(&mut rest)?;
-            let _ = Option::<(shukuzo_core::merkle::Entry, TypeDefPrimitive)>::decode(&mut rest)?;
-            if version < crate::format::INPUTS {
-                let _ = Vec::<BTreeSet<Path<PortableForm>>>::decode(&mut rest)?;
-            }
-            let (substitutes, checkpoint) = shukuzo_core::scale::decode_all(rest)?;
-            Self { blocks_per_file, genesis, inputs, substitutes, checkpoint }
-        } else {
-            shukuzo_core::scale::decode_all(bytes)?
-        };
+    /// The inputs a chain database keeps as `bytes`, as [`Chain::write`] writes them.
+    pub(crate) fn read(bytes: &[u8]) -> Result<Self, StoreError> {
+        let stored: Self = shukuzo_core::scale::decode_all(bytes)?;
         validate_blocks_per_file(stored.blocks_per_file)?;
         Ok(stored)
     }
@@ -297,6 +283,11 @@ impl Persisted {
     /// The genesis hash the store was created for.
     pub(crate) const fn genesis(&self) -> &H256 {
         &self.genesis
+    }
+
+    /// The persisted code substitutes `(spec_version, from_block, code_hash)`.
+    pub(crate) fn substitutes(&self) -> &[(u32, u32, [u8; CODE_HASH_BYTES])] {
+        &self.substitutes
     }
 }
 

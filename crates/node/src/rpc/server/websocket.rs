@@ -16,13 +16,14 @@ use crate::rpc::server::metrics::Limiter;
 use core::cell::Cell;
 use core::pin::Pin;
 use core::task::Poll;
+use std::sync::Arc;
+
 use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
 use jsonrpsee::core::server::{BoundedSubscriptions, ConnectionId, MethodResponse};
-use jsonrpsee::types::error::{ErrorCode, reject_too_big_request};
+use jsonrpsee::types::error::ErrorCode;
 use jsonrpsee::types::{ErrorObject, Id};
 use shukuzo_core::memory::{Budget, Charge};
-use std::sync::Arc;
 
 /// soketto's bound on one frame's payload (`base.rs:333`), refused as a protocol error.
 const FRAME_BYTES: u64 = 256 * 1024 * 1024;
@@ -112,9 +113,10 @@ pub(crate) async fn serve(mut connection: Connection, id: ConnectionId, limiter:
         calls.subscriptions.as_ref().expect("a WebSocket connection's calls hold subscriptions");
     let mut running: Waiting<'_> = None;
     let mut session = Session::new(connection.read.control(CONTROL_INPUT_BYTES));
-    let mut pacing = Pacing::new(&mut connection.out);
+    let mut pacing = Pacing::new(&mut connection.output);
     // reason: one wait for the stop, registered once for the session, not once per wait.
     let mut stopped = std::pin::pin!(stopped(connection.stop.clone()));
+    // Bound: one socket, timer or call event at a time until close, expiry or server stop.
     let end = loop {
         let pending = match prepare(
             &mut connection,
@@ -128,7 +130,7 @@ pub(crate) async fn serve(mut connection: Connection, id: ConnectionId, limiter:
             Ok(pending) => pending,
             Err(end) => break end,
         };
-        let full = pending >= super::connection::WRITE_BYTES;
+        let full = pending >= crate::rpc::server::connection::WRITE_BYTES;
         let holding = session.holding(endpoint.max_body);
         // reason: a pong held behind full output is queued once the socket takes more, even
         // where the write above took all of it.
@@ -144,23 +146,23 @@ pub(crate) async fn serve(mut connection: Connection, id: ConnectionId, limiter:
                 connection.socket.poll_expired(context)
             }) => break End::Close(NORMAL),
             _ = pacing.ping.tick(), if !pacing.paused.get() && !holding => {
-                if let Err(end) = pacing.ping(&mut connection.out) { break end; }
+                if let Err(end) = pacing.ping(&mut connection.output) { break end; }
             }
             Some((answer, length)) = next_answer(&mut running), if running.as_ref().is_some_and(|running| !running.is_empty()) && !full => {
                 session.waiting -= length;
-                queue(&mut connection.out, answer);
+                queue(&mut connection.output, answer);
             }
             Some(message) = core::future::poll_fn(|context| subscriptions.poll_message(context, endpoint.max_response)), if !full => {
-                if let Some(end) = streamed(message, &mut connection.out) { break end; }
+                if let Some(end) = streamed(message, &mut connection.output) { break end; }
             }
             ready = writable(&connection.stream, &mut pacing.output), if writing => {
                 if let Err(end) = ready { break end; }
-                if let Err(end) = pacing.write(&mut connection.out, &connection.stream) { break end; }
+                if let Err(end) = pacing.write(&mut connection.output, &connection.stream) { break end; }
             }
             received = session.receive(&mut connection.read, &connection.stream, &connection.shared.input,
                 endpoint.input_limit(), &pacing.paused, &pacing.data), if !holding => {
                 pacing.heard = tokio::time::Instant::now();
-                if let Some(end) = answered(received, &mut connection.out, &mut session) { break end; }
+                if let Some(end) = answered(received, &mut connection.output, &mut session) { break end; }
             }
         }
     };
@@ -183,7 +185,7 @@ fn calls(connection: &Connection, id: ConnectionId) -> Calls {
             endpoint.message_buffer,
         )),
     );
-    super::observe_subscription(&calls);
+    crate::rpc::server::observe_subscription(&calls);
     calls
 }
 
@@ -216,10 +218,10 @@ fn next_answer(running: &mut Waiting<'_>) -> impl Future<Output = Option<(Option
 /// Queues a subscription's message, or ends the connection where it is too large.
 fn streamed(
     message: Result<bytes::Bytes, MessageError>,
-    out: &mut super::connection::Output,
+    writer: &mut crate::rpc::server::connection::Output,
 ) -> Option<End> {
     match message {
-        Ok(message) => frame(out, TEXT, Chunk::from(message)),
+        Ok(message) => frame(writer, TEXT, Chunk::from(message)),
         Err(MessageError::TooLarge) => return Some(End::Close(MESSAGE_TOO_BIG)),
     }
     None
@@ -228,7 +230,7 @@ fn streamed(
 /// Acts on what the session received: a control frame is answered, and a close ends the connection.
 fn answered(
     received: Result<Received, End>,
-    out: &mut super::connection::Output,
+    writer: &mut crate::rpc::server::connection::Output,
     session: &mut Session,
 ) -> Option<End> {
     let (opcode, length) = match received {
@@ -242,10 +244,10 @@ fn answered(
         .get(HEADER_BYTES..HEADER_BYTES + length)
         .expect("a received control frame lies in its input");
     match opcode {
-        PING if out.full() => session.pong = Some(Vec::from(payload)),
-        PING => frame(out, PONG, Chunk::from(Vec::from(payload))),
+        PING if writer.full() => session.pong = Some(Vec::from(payload)),
+        PING => frame(writer, PONG, Chunk::from(Vec::from(payload))),
         PONG => {}
-        CLOSE => return Some(closing(out, payload)),
+        CLOSE => return Some(closing(writer, payload)),
         _ => unreachable!("a validated control frame"),
     }
     None
@@ -272,10 +274,10 @@ struct Pacing {
 }
 
 impl Pacing {
-    fn new(out: &mut super::connection::Output) -> Self {
+    fn new(writer: &mut crate::rpc::server::connection::Output) -> Self {
         // reason: the SDK pings at once (jsonrpsee `ws.rs:209-215`); the interval's first tick is a
         // period later.
-        frame(out, PING, Chunk::from(Vec::new()));
+        frame(writer, PING, Chunk::from(Vec::new()));
         let mut ping = tokio::time::interval(crate::sockets::KEEPALIVE);
         // reason: ticks a stalled thread missed are not periods the client was idle; they are
         // skipped, so a data message read late is never followed by inactivity it did not have.
@@ -297,47 +299,44 @@ impl Pacing {
         }
     }
 
-    fn ping(&mut self, out: &mut super::connection::Output) -> Result<(), End> {
+    fn ping(&mut self, writer: &mut crate::rpc::server::connection::Output) -> Result<(), End> {
         if self.heard.elapsed() >= INACTIVE {
             self.missed += 1;
             if self.missed == MISSED {
                 return Err(End::Close(NORMAL));
             }
         }
-        frame(out, PING, Chunk::from(Vec::new()));
+        frame(writer, PING, Chunk::from(Vec::new()));
         Ok(())
     }
 
     fn write(
         &mut self,
-        out: &mut super::connection::Output,
+        writer: &mut crate::rpc::server::connection::Output,
         stream: &tokio::net::TcpStream,
     ) -> Result<usize, End> {
         if let Some(deadline) = &self.output {
             let deadline = deadline.deadline();
-            return self.write_window(out, stream, deadline);
+            return self.write_window(writer, stream, deadline);
         }
-        let Ok(pending) = out.write_pending(stream) else { return Err(End::Gone) };
+        let Ok(pending) = writer.write_pending(stream) else { return Err(End::Gone) };
         if pending != 0 {
             self.written(0, pending);
         }
         Ok(pending)
     }
 
-    // reason: counting progress before and after a write costs instructions on every
-    // immediately writable session; only a session with pending output needs that calculation.
-    #[cold]
     fn write_window(
         &mut self,
-        out: &mut super::connection::Output,
+        writer: &mut crate::rpc::server::connection::Output,
         stream: &tokio::net::TcpStream,
         deadline: tokio::time::Instant,
     ) -> Result<usize, End> {
         if tokio::time::Instant::now() >= deadline {
             return Err(End::Close(NORMAL));
         }
-        let before = out.pending();
-        let Ok(pending) = out.write_pending(stream) else { return Err(End::Gone) };
+        let before = writer.pending();
+        let Ok(pending) = writer.write_pending(stream) else { return Err(End::Gone) };
         self.written(before - pending, pending);
         Ok(pending)
     }
@@ -369,7 +368,15 @@ fn prepare<'calls>(
     if !connection.read.bytes().is_empty() {
         observed(&pacing.data);
     }
-    frames(&mut connection.read, &mut connection.out, calls, running, session, max_body, limiter)?;
+    frames(
+        &mut connection.read,
+        &mut connection.output,
+        calls,
+        running,
+        session,
+        max_body,
+        limiter,
+    )?;
     let holding = session.holding(max_body);
     if pacing.paused.get() || holding {
         pacing.was_paused = true;
@@ -393,16 +400,16 @@ fn prepare<'calls>(
     if connection.read.bytes().is_empty() && session.fragmented.is_none() {
         connection.read = Buffer::default();
     }
-    if !connection.out.full()
+    if !connection.output.full()
         && let Some(pong) = session.pong.take()
     {
-        frame(&mut connection.out, PONG, Chunk::from(pong));
+        frame(&mut connection.output, PONG, Chunk::from(pong));
     }
     // reason: the answers to every frame of one read leave in one write, before the wait.
-    if connection.out.is_empty() {
+    if connection.output.is_empty() {
         Ok(0)
     } else {
-        pacing.write(&mut connection.out, &connection.stream)
+        pacing.write(&mut connection.output, &connection.stream)
     }
 }
 
@@ -410,12 +417,12 @@ fn prepare<'calls>(
 async fn finish(connection: &mut Connection, end: End, opened: Option<std::time::Instant>) {
     if let End::Close(code) = end {
         // reason: a closing server sends nothing after the frame in progress but its close.
-        connection.out.abandon();
-        frame(&mut connection.out, CLOSE, Chunk::from(Vec::from(code.to_be_bytes())));
+        connection.output.abandon();
+        frame(&mut connection.output, CLOSE, Chunk::from(Vec::from(code.to_be_bytes())));
     }
     if !matches!(end, End::Gone) {
         // reason: a client that stalls the close's output has gone (`Output::flush`).
-        Box::pin(connection.out.flush(&connection.stream)).await.unwrap_or(());
+        Box::pin(connection.output.flush(&connection.stream)).await.unwrap_or(());
     }
     if let (Some(metrics), Some(opened)) = (&connection.shared.metrics, opened) {
         metrics.closed(opened);
@@ -443,7 +450,11 @@ pub(crate) struct Session {
 /// Free the control allocation before returning its root credit.
 struct Control {
     bytes: Box<[u8; CONTROL_INPUT_BYTES]>,
-    _credit: Charge,
+    #[expect(
+        dead_code,
+        reason = "the drop returns the control buffer's root credit after its allocation"
+    )]
+    credit: Charge,
 }
 
 enum Received {
@@ -465,7 +476,7 @@ impl Session {
             waiting: 0,
             pong: None,
             probed: 0,
-            input: Control { bytes: Box::new([0; CONTROL_INPUT_BYTES]), _credit: credit },
+            input: Control { bytes: Box::new([0; CONTROL_INPUT_BYTES]), credit },
             received: 0,
         }
     }
@@ -536,6 +547,7 @@ impl Session {
         data: &Observed,
         context: &mut core::task::Context<'_>,
     ) -> Poll<Result<Received, End>> {
+        // Bound: read one header and any control payload, yielding on stalled reads.
         loop {
             let probed = self
                 .input
@@ -601,13 +613,14 @@ impl Session {
 /// Handles every complete frame in `read`, then drops the bytes it used.
 pub(crate) fn frames<'calls>(
     read: &mut Buffer,
-    out: &mut super::connection::Output,
+    writer: &mut crate::rpc::server::connection::Output,
     calls: &'calls Calls,
     running: &mut Waiting<'calls>,
     session: &mut Session,
     max_message: usize,
     limiter: Option<&'calls Limiter>,
 ) -> Result<(), End> {
+    // Bound: consume frames or discarded bytes until input runs short or the queue fills.
     loop {
         // reason: at the bound the next message stays unread until a waiting call ends, as the
         // SDK's server stops reading while its calls fill the connection's buffer.
@@ -638,10 +651,13 @@ pub(crate) fn frames<'calls>(
             session.discard = length;
             let max = u32::try_from(max_message).expect("the request bound is a u32");
             refuse(
-                out,
+                writer,
                 running,
                 session,
-                MethodResponse::error(Id::Null, reject_too_big_request(max)),
+                MethodResponse::error(
+                    Id::Null,
+                    jsonrpsee::types::error::reject_too_big_request(max),
+                ),
                 0,
             );
             continue;
@@ -653,10 +669,10 @@ pub(crate) fn frames<'calls>(
             unmask(payload, mask);
         }
         match (header.fin, header.opcode, session.fragmented) {
-            (_, PING, _) if out.full() => session.pong = Some(Vec::from(&*payload)),
-            (_, PING, _) => frame(out, PONG, Chunk::from(Vec::from(&*payload))),
+            (_, PING, _) if writer.full() => session.pong = Some(Vec::from(&*payload)),
+            (_, PING, _) => frame(writer, PONG, Chunk::from(Vec::from(&*payload))),
             (_, PONG, _) => {}
-            (_, CLOSE, _) => return Err(closing(out, payload)),
+            (_, CLOSE, _) => return Err(closing(writer, payload)),
             (fin, CONTINUE, Some(_)) | (fin, TEXT | BINARY, None) => {
                 // Compact frame headers in place. A fragmented message has one allocation,
                 // which the JSON parser borrows and a deferred call takes unchanged.
@@ -669,7 +685,7 @@ pub(crate) fn frames<'calls>(
                 session.message += length;
                 remove(read.bytes_mut(), session.message..end);
                 if fin {
-                    dispatch(read, out, calls, running, session, limiter);
+                    dispatch(read, writer, calls, running, session, limiter);
                 } else if header.opcode != CONTINUE {
                     session.fragmented = Some(header.opcode);
                 }
@@ -698,7 +714,7 @@ fn remove(read: &mut Vec<u8>, range: core::ops::Range<usize>) {
 /// Answers the complete message at the front of `read`, in place or as a waiting call.
 fn dispatch<'calls>(
     read: &mut Buffer,
-    out: &mut super::connection::Output,
+    writer: &mut crate::rpc::server::connection::Output,
     calls: &'calls Calls,
     running: &mut Waiting<'calls>,
     session: &mut Session,
@@ -709,13 +725,13 @@ fn dispatch<'calls>(
     session.message = 0;
     let message = read.bytes().get(..length).expect("a complete message lies in the read buffer");
     let Some((shape, body)) = call::shape(message) else {
-        refuse(out, running, session, parse_error(), length);
+        refuse(writer, running, session, parse_error(), length);
         remove(read.bytes_mut(), 0..length);
         return;
     };
-    if !out.full() {
-        let inline = calls.inline(shape, body, limiter, out.bytes());
-        if answered_inline(out, inline) {
+    if !writer.full() {
+        let inline = calls.inline(shape, body, limiter, writer.bytes());
+        if answered_inline(writer, inline) {
             remove(read.bytes_mut(), 0..length);
             return;
         }
@@ -736,17 +752,17 @@ pub(crate) fn unmask(payload: &mut [u8], mask: [u8; MASK_BYTES]) {
     for bytes in words {
         *bytes = (u64::from_le_bytes(*bytes) ^ word).to_le_bytes();
     }
-    // reason: the tail bounds the loop, and the cycled mask has no end.
-    for (byte, key) in rest.iter_mut().zip(mask.into_iter().cycle()) {
+    // reason: the tail has at most seven bytes and the repeated mask word has eight.
+    for (byte, key) in rest.iter_mut().zip(word.to_le_bytes()) {
         *byte ^= key;
     }
 }
 
 /// The answer to the client's close: its code echoed, 1002 for a code RFC 6455 forbids, an
 /// empty close for none; a reason that is not UTF-8 is a protocol error (`close_answer`).
-fn closing(out: &mut super::connection::Output, payload: &[u8]) -> End {
+fn closing(writer: &mut crate::rpc::server::connection::Output, payload: &[u8]) -> End {
     let Some((code, reason)) = payload.split_first_chunk::<2>() else {
-        frame(out, CLOSE, Chunk::from(Vec::new()));
+        frame(writer, CLOSE, Chunk::from(Vec::new()));
         return End::Answered;
     };
     if core::str::from_utf8(reason).is_err() {
@@ -757,7 +773,7 @@ fn closing(out: &mut super::connection::Output, payload: &[u8]) -> End {
         1000..=1003 | 1007..=1011 | 1012 | 1013 | 1015 | 3000..=4999 => code,
         _ => 1002,
     };
-    frame(out, CLOSE, Chunk::from(Vec::from(code.to_be_bytes())));
+    frame(writer, CLOSE, Chunk::from(Vec::from(code.to_be_bytes())));
     End::Answered
 }
 
@@ -783,17 +799,17 @@ fn wait<'calls>(
 
 /// Queues a refusal's answer, or holds it as a waiting call while output is full.
 fn refuse(
-    out: &mut super::connection::Output,
+    writer: &mut crate::rpc::server::connection::Output,
     running: &mut Waiting<'_>,
     session: &mut Session,
     answer: MethodResponse,
     bytes: usize,
 ) {
-    if out.full() {
+    if writer.full() {
         hold(running, session, move || core::future::ready(Some(Reply::Call(answer))), bytes);
         return;
     }
-    queue(out, Some(Reply::Call(answer)));
+    queue(writer, Some(Reply::Call(answer)));
 }
 
 /// Holds `call`, of a message of `bytes`, among the waiting calls; once they hold the message
@@ -813,15 +829,15 @@ fn hold<'calls, Call: Future<Output = Option<Reply>> + 'calls, Make: FnOnce() ->
 }
 
 /// Queues an answer made in place as a text frame: whether the call was answered.
-fn answered_inline(out: &mut super::connection::Output, inline: Inline) -> bool {
+fn answered_inline(writer: &mut crate::rpc::server::connection::Output, inline: Inline) -> bool {
     match inline {
-        Inline::Answered(answer) => queue(out, answer),
+        Inline::Answered(answer) => queue(writer, answer),
         Inline::Written(at) => {
-            let out = out.bytes();
-            let length = out.len() - at;
+            let bytes = writer.bytes();
+            let length = bytes.len() - at;
             let (header, size) = header(TEXT, length);
-            out.extend_from_slice(header.get(..size).expect("a header size is within its bytes"));
-            let written = out.get_mut(at..).expect("the written answer lies in the output");
+            bytes.extend_from_slice(header.get(..size).expect("a header size is within its bytes"));
+            let written = bytes.get_mut(at..).expect("the written answer lies in the output");
             // reason: the frame's header, written after the payload whose length it gives, moves
             // before it.
             #[expect(
@@ -837,20 +853,20 @@ fn answered_inline(out: &mut super::connection::Output, inline: Inline) -> bool 
 
 /// Queues a call's answer as a text frame and then honours its completion sender
 /// (`ws.rs:166-184`); a subscription's answer is already in its sink.
-fn queue(out: &mut super::connection::Output, answer: Option<Reply>) {
+fn queue(writer: &mut crate::rpc::server::connection::Output, answer: Option<Reply>) {
     let mut answer = match answer {
         Some(Reply::Call(answer)) => answer,
         Some(Reply::Native(answer)) => {
             let success = answer.is_success();
             let (bytes, notify) = answer.into_parts();
-            frame(out, TEXT, Chunk::from(bytes));
+            frame(writer, TEXT, Chunk::from(bytes));
             if let Some(notify) = notify {
                 notify.notify(success);
             }
             return;
         }
         Some(Reply::Refused(_)) => unreachable!("a refusal is encoded before output"),
-        Some(Reply::Batch(answers)) => return frame(out, TEXT, Chunk::from(answers)),
+        Some(Reply::Batch(answers)) => return frame(writer, TEXT, Chunk::from(answers)),
         Some(Reply::Subscription { bytes: _, success: _ }) | None => return,
     };
     if answer.is_subscription() {
@@ -861,11 +877,11 @@ fn queue(out: &mut super::connection::Output, answer: Option<Reply>) {
     let (text, notify) = answer.into_parts();
     match reservation {
         Some(reservation) => frame(
-            out,
+            writer,
             TEXT,
             Chunk::from(crate::rpc::answer::encoded(text.into_bytes(), Some(reservation))),
         ),
-        None => frame(out, TEXT, Chunk::from(text.into_bytes())),
+        None => frame(writer, TEXT, Chunk::from(text.into_bytes())),
     }
     if let Some(notify) = notify {
         notify.notify(success);
@@ -873,7 +889,7 @@ fn queue(out: &mut super::connection::Output, answer: Option<Reply>) {
 }
 
 /// One unmasked final frame.
-fn frame(out: &mut super::connection::Output, opcode: u8, payload: Chunk) {
+fn frame(writer: &mut crate::rpc::server::connection::Output, opcode: u8, payload: Chunk) {
     let length = match &payload {
         Chunk::Bytes(bytes) => bytes.len(),
         Chunk::Owned(bytes) => bytes.len(),
@@ -887,15 +903,15 @@ fn frame(out: &mut super::connection::Output, opcode: u8, payload: Chunk) {
         let mut whole = Vec::with_capacity(size + length);
         whole.extend_from_slice(bytes.get(..size).expect("a header size is within its bytes"));
         whole.extend_from_slice(payload);
-        out.push(Chunk::Bytes(whole));
+        writer.push(Chunk::Bytes(whole));
         return;
     }
-    out.push(Chunk::Header {
+    writer.push(Chunk::Header {
         bytes,
         // reason: a header is at most 10 bytes.
         length: u8::try_from(size).expect("a header is at most ten bytes"),
     });
-    out.push(payload);
+    writer.push(payload);
 }
 
 /// The header of an unmasked final frame of `length` payload bytes, and its size.
@@ -931,33 +947,6 @@ pub(crate) struct Header {
 }
 
 impl Header {
-    fn needed(bytes: &[u8]) -> usize {
-        let Some(second) = bytes.get(1) else { return 2 };
-        let length = match second & 0x7F {
-            LENGTH_16 => 4,
-            LENGTH_64 => 10,
-            _ => 2,
-        };
-        length + if second & 0x80 != 0 { 4 } else { 0 }
-    }
-
-    fn validate(&self) -> Result<(), End> {
-        let refused = self.reserved
-            || matches!(self.opcode, 0x3..=0x7 | 0xB..=0xF)
-            || self.length > FRAME_BYTES;
-        let bad_control =
-            self.opcode & 0x8 != 0 && (!self.fin || self.length > u64::from(CONTROL_BYTES));
-        if refused || bad_control {
-            return Err(End::Close(NORMAL));
-        }
-        Ok(())
-    }
-
-    /// The payload's length: a validated frame's is within the frame bound.
-    fn payload(&self) -> usize {
-        usize::try_from(self.length).expect("a validated frame length fits a usize")
-    }
-
     /// The header at the start of `bytes`, `None` until it has arrived.
     pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
         let (&first, &second) = (bytes.first()?, bytes.get(1)?);
@@ -987,6 +976,33 @@ impl Header {
             length,
             size,
         })
+    }
+
+    fn needed(bytes: &[u8]) -> usize {
+        let Some(second) = bytes.get(1) else { return 2 };
+        let length = match second & 0x7F {
+            LENGTH_16 => 4,
+            LENGTH_64 => 10,
+            _ => 2,
+        };
+        length + if second & 0x80 != 0 { 4 } else { 0 }
+    }
+
+    fn validate(&self) -> Result<(), End> {
+        let refused = self.reserved
+            || matches!(self.opcode, 0x3..=0x7 | 0xB..=0xF)
+            || self.length > FRAME_BYTES;
+        let bad_control =
+            self.opcode & 0x8 != 0 && (!self.fin || self.length > u64::from(CONTROL_BYTES));
+        if refused || bad_control {
+            return Err(End::Close(NORMAL));
+        }
+        Ok(())
+    }
+
+    /// The payload's length: a validated frame's is within the frame bound.
+    fn payload(&self) -> usize {
+        usize::try_from(self.length).expect("a validated frame length fits a usize")
     }
 }
 
@@ -1054,19 +1070,22 @@ mod tests {
     /// it takes, however much is still pending.
     #[tokio::test(start_paused = true)]
     async fn pending_output_closes_only_when_nothing_drains() {
-        use crate::sockets::KEEPALIVE_TIMEOUT;
-        use tokio::time::{Instant, advance};
-
         let mut output = Output::default();
-        let mut pacing = super::Pacing::new(&mut output);
-        let opened = Instant::now();
+        let mut pacing = crate::rpc::server::websocket::Pacing::new(&mut output);
+        let opened = tokio::time::Instant::now();
         pacing.written(0, 100);
-        advance(KEEPALIVE_TIMEOUT / 2).await;
+        tokio::time::advance(crate::sockets::KEEPALIVE_TIMEOUT / 2).await;
         pacing.written(0, 100);
-        assert_eq!(pacing.output.as_ref().unwrap().deadline(), opened + KEEPALIVE_TIMEOUT);
+        assert_eq!(
+            pacing.output.as_ref().unwrap().deadline(),
+            opened + crate::sockets::KEEPALIVE_TIMEOUT
+        );
         pacing.written(1, 99 + 1000);
-        assert_eq!(pacing.output.as_ref().unwrap().deadline(), Instant::now() + KEEPALIVE_TIMEOUT);
-        advance(KEEPALIVE_TIMEOUT / 2).await;
+        assert_eq!(
+            pacing.output.as_ref().unwrap().deadline(),
+            tokio::time::Instant::now() + crate::sockets::KEEPALIVE_TIMEOUT
+        );
+        tokio::time::advance(crate::sockets::KEEPALIVE_TIMEOUT / 2).await;
         pacing.written(1099, 0);
         assert!(pacing.output.is_none());
     }
@@ -1077,13 +1096,13 @@ mod tests {
         let _client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         let (socket, _) = listener.accept().await.unwrap();
         let mut output = Output::default();
-        let mut pacing = super::Pacing::new(&mut output);
+        let mut pacing = crate::rpc::server::websocket::Pacing::new(&mut output);
         pacing.written(0, output.pending());
         pacing.paused.set(true);
         tokio::time::advance(crate::sockets::KEEPALIVE_TIMEOUT).await;
         assert!(matches!(
             pacing.write(&mut output, &socket),
-            Err(super::End::Close(super::NORMAL))
+            Err(crate::rpc::server::websocket::End::Close(crate::rpc::server::websocket::NORMAL))
         ));
         assert!(!output.is_empty());
     }
@@ -1130,7 +1149,7 @@ mod tests {
             }
         };
         let mut output = Output::default();
-        super::queue(&mut output, Some(reply));
+        crate::rpc::server::websocket::queue(&mut output, Some(reply));
         let charged = root.limit() - root.remaining();
         assert!(
             charged >= expected.len(),
@@ -1151,7 +1170,11 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        super::frame(&mut output, super::TEXT, Chunk::from(message));
+        crate::rpc::server::websocket::frame(
+            &mut output,
+            crate::rpc::server::websocket::TEXT,
+            Chunk::from(message),
+        );
         let charged = root.limit() - root.remaining();
         assert!(charged >= expected.len());
         assert!(
@@ -1171,7 +1194,10 @@ mod tests {
         output.write(&socket).unwrap();
         assert!(!output.is_empty(), "the large reply must remain partly queued");
         assert!(root.limit() - root.remaining() >= expected.len());
-        let (header, size) = super::header(super::TEXT, expected.len());
+        let (header, size) = crate::rpc::server::websocket::header(
+            crate::rpc::server::websocket::TEXT,
+            expected.len(),
+        );
         let mut framed = Vec::from(&header[..size]);
         framed.extend_from_slice(&expected);
         let received = async {
@@ -1266,7 +1292,7 @@ mod tests {
                             answer.as_result(),
                             MethodResponse::error(id.clone(), ErrorCode::InternalError).as_result()
                         );
-                        super::queue(&mut output, Some(reply));
+                        crate::rpc::server::websocket::queue(&mut output, Some(reply));
                     }
                 }
             }
@@ -1283,7 +1309,11 @@ mod tests {
             .unwrap()
             .unwrap();
             assert_eq!(message.as_ref(), expected.as_ref());
-            super::frame(&mut output, super::TEXT, Chunk::from(message));
+            crate::rpc::server::websocket::frame(
+                &mut output,
+                crate::rpc::server::websocket::TEXT,
+                Chunk::from(message),
+            );
         }
         drop(output);
         drop(expected);
@@ -1293,7 +1323,7 @@ mod tests {
         );
         let mut output = Output::default();
         for reply in original {
-            super::queue(&mut output, Some(reply));
+            crate::rpc::server::websocket::queue(&mut output, Some(reply));
         }
         assert!(output.is_empty());
         assert_eq!(root.remaining(), root.limit());

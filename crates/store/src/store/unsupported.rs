@@ -1,11 +1,13 @@
 //! Code this binary cannot prepare: a refusal the executor's runtimes hold in place of a runtime,
 //! for this process only, so a newer binary on the same store prepares the code and continues.
-use super::Store;
-use crate::StoreError;
-use crate::unfinalized::Materialized;
 use core::fmt;
-use shukuzo_executor::Unpreparable;
 use std::sync::Arc;
+
+use shukuzo_executor::Unpreparable;
+
+use crate::StoreError;
+use crate::store::Store;
+use crate::unfinalized::Materialized;
 
 /// This binary cannot prepare the code that runs from block `block`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,11 +43,11 @@ impl fmt::Display for Unsupported {
 }
 
 /// The statement of `code`, which this binary cannot prepare, wherever it reaches an operator.
-pub(crate) fn lacking(out: &mut fmt::Formatter<'_>, code: &Unpreparable) -> fmt::Result {
+pub(crate) fn lacking(formatter: &mut fmt::Formatter<'_>, code: &Unpreparable) -> fmt::Result {
     let imports = code.imports();
     let functions = if imports.len() == 1 { "function" } else { "functions" };
     write!(
-        out,
+        formatter,
         "code that needs host {functions} {}, which this Shukuzo lacks; a newer Shukuzo runs it",
         imports.join(", ")
     )

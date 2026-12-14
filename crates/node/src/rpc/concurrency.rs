@@ -1,11 +1,13 @@
-use crate::rpc::RpcError;
 use core::time::Duration;
+use std::sync::Arc;
+
 use jsonrpsee::Extensions;
 use jsonrpsee::core::server::MethodCallback;
 use parking_lot::Mutex;
-use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use tokio::time::Instant;
+
+use crate::rpc::RpcError;
 
 pub(crate) const TARGET: Duration = Duration::from_secs(1);
 /// A permit of `semaphore`, waited for; no path closes an RPC semaphore.
@@ -150,9 +152,9 @@ impl Subscription {
 
 /// Admits the synchronous reads a subscription performs between waiting for events and
 /// executing a separately admitted runtime call.
-pub(crate) async fn subscription_read<T>(
+pub(crate) async fn subscription_read<T, F: FnOnce() -> Result<T, RpcError>>(
     extensions: &Extensions,
-    read: impl FnOnce() -> Result<T, RpcError>,
+    read: F,
 ) -> Result<T, RpcError> {
     let Some(subscription) = extensions.get::<Arc<Subscription>>() else { return read() };
     let _guard = subscription.admit().await;
@@ -161,11 +163,15 @@ pub(crate) async fn subscription_read<T>(
 
 #[cfg(test)]
 mod tests {
-    use crate::rpc::concurrency::{Admission, Connection, Immediate, TARGET};
+    use std::sync::Arc;
+
     use jsonrpsee::RpcModule;
     use jsonrpsee::core::server::Methods;
-    use std::sync::Arc;
     use tokio::sync::Semaphore;
+
+    use crate::rpc::concurrency::{self, Admission, Connection, Immediate};
+
+    const CAPACITY: usize = 3;
 
     impl Connection {
         /// The semaphore that bounds the connection's calls.
@@ -214,7 +220,7 @@ mod tests {
             "a call beyond the connection's slots waits for one"
         );
         drop(excess);
-        tokio::time::advance(2 * TARGET).await;
+        tokio::time::advance(2 * concurrency::TARGET).await;
         assert!(futures::poll!(first.as_mut()).is_pending());
         assert!(futures::poll!(second.as_mut()).is_pending());
         drop(first);
@@ -224,10 +230,10 @@ mod tests {
         assert_eq!(connection.calls.available_permits(), 0);
         drop(held);
         assert!(futures::poll!(replacement.as_mut()).is_pending());
-        let second = tokio::time::timeout(3 * TARGET, second).await.unwrap();
+        let second = tokio::time::timeout(3 * concurrency::TARGET, second).await.unwrap();
         assert!(futures::poll!(replacement.as_mut()).is_pending());
         drop(second);
-        drop(tokio::time::timeout(3 * TARGET, replacement).await.unwrap());
+        drop(tokio::time::timeout(3 * concurrency::TARGET, replacement).await.unwrap());
         assert_eq!(connection.calls.available_permits(), 2);
         assert_eq!(pool.available_permits(), 1);
     }
@@ -249,13 +255,13 @@ mod tests {
         );
         drop(excess);
         assert_eq!(connection.calls.available_permits(), 0);
-        tokio::time::advance(2 * TARGET).await;
+        tokio::time::advance(2 * concurrency::TARGET).await;
         assert!(futures::poll!(waiting.as_mut()).is_pending());
         drop(waiting);
         assert_eq!(connection.calls.available_permits(), 1);
         drop(held);
         drop(
-            tokio::time::timeout(3 * TARGET, connection.admit(read, Admission::Pool))
+            tokio::time::timeout(3 * concurrency::TARGET, connection.admit(read, Admission::Pool))
                 .await
                 .unwrap()
                 .unwrap(),
@@ -273,10 +279,11 @@ mod tests {
         let call = connection.acquire().await;
         let mut continuation = Box::pin(connection.acquire());
         assert!(futures::poll!(continuation.as_mut()).is_pending());
-        tokio::time::advance(2 * TARGET).await;
+        tokio::time::advance(2 * concurrency::TARGET).await;
         assert!(futures::poll!(continuation.as_mut()).is_pending());
         drop(call);
-        let continuation = tokio::time::timeout(3 * TARGET, continuation).await.unwrap();
+        let continuation =
+            tokio::time::timeout(3 * concurrency::TARGET, continuation).await.unwrap();
         assert_eq!(connection.calls.available_permits(), 0);
         assert_eq!(pool.available_permits(), 0);
         drop(continuation);
@@ -296,7 +303,7 @@ mod tests {
         drop(call);
         assert!(futures::poll!(second.as_mut()).is_pending());
         drop(first);
-        let second = tokio::time::timeout(3 * TARGET, second).await.unwrap();
+        let second = tokio::time::timeout(3 * concurrency::TARGET, second).await.unwrap();
         assert_eq!(connection.calls.available_permits(), 0);
         assert_eq!(pool.available_permits(), 0);
         drop(second);
@@ -497,7 +504,6 @@ mod tests {
 
     #[tokio::test]
     async fn serving_weight_never_exceeds_p() {
-        const CAPACITY: usize = 3;
         let pool = Arc::new(Semaphore::new(CAPACITY));
         let mut held = Vec::with_capacity(CAPACITY);
         for _ in 0..CAPACITY {

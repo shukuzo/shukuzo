@@ -1,19 +1,20 @@
-use crate::rpc::RpcError;
-use crate::rpc::eth::filters::Progress;
-use crate::rpc::eth::logs::Filter;
 use core::hash::BuildHasherDefault;
 use core::time::Duration;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::DefaultHasher;
+use std::sync::Arc;
+
 use futures::FutureExt as _;
 use jsonrpsee::core::server::ConnectionId;
 use jsonrpsee::types::ErrorObjectOwned;
 use parking_lot::Mutex;
 use shukuzo_core::memory::{Budget, Charge};
 use sp_core::U256;
-use sp_core::hashing::blake2_64;
-use std::collections::{BTreeMap, HashMap};
-use std::hash::DefaultHasher;
-use std::sync::Arc;
 use tokio::time::Instant;
+
+use crate::rpc::RpcError;
+use crate::rpc::eth::filters::Progress;
+use crate::rpc::eth::logs::Filter;
 
 /// Filters idle for the time of 100 Finney blocks release their registrations and retained bytes.
 const IDLE: Duration = Duration::from_secs(20 * 60);
@@ -38,7 +39,8 @@ struct Entry {
 pub(crate) struct Lease {
     filter: Option<Filter>,
     progress: tokio::sync::Mutex<Progress>,
-    _charge: Charge,
+    #[expect(dead_code, reason = "the lease holds its input budget until it drops")]
+    charge: Charge,
 }
 
 impl Lease {
@@ -107,7 +109,7 @@ impl Registry {
                 lease: Arc::new(Lease {
                     filter,
                     progress: tokio::sync::Mutex::new(progress),
-                    _charge: charge,
+                    charge,
                 }),
             },
         );
@@ -116,25 +118,6 @@ impl Registry {
             self.spawn_expiration();
         }
         Ok(U256::from(id))
-    }
-
-    fn spawn_expiration(self: &Arc<Self>) {
-        // An idle task does not keep the endpoint alive between scans.
-        let registry = Arc::downgrade(self);
-        self.spawner.spawn(
-            "ethereum-filter-expiration",
-            None,
-            async move {
-                let mut delay = IDLE;
-                loop {
-                    tokio::time::sleep(delay).await;
-                    let Some(active) = registry.upgrade() else { return };
-                    let Some(next) = active.expire() else { return };
-                    delay = next;
-                }
-            }
-            .boxed(),
-        );
     }
 
     pub(crate) fn lease(&self, id: usize) -> Result<Arc<Lease>, RpcError> {
@@ -161,6 +144,26 @@ impl Registry {
             return Err(missing(id));
         }
         Ok(true)
+    }
+
+    fn spawn_expiration(self: &Arc<Self>) {
+        // An idle task does not keep the endpoint alive between scans.
+        let registry = Arc::downgrade(self);
+        self.spawner.spawn(
+            "ethereum-filter-expiration",
+            None,
+            async move {
+                let mut delay = IDLE;
+                // Bound: Each tick scans once until the registry is dropped or empty.
+                loop {
+                    tokio::time::sleep(delay).await;
+                    let Some(active) = registry.upgrade() else { return };
+                    let Some(next) = active.expire() else { return };
+                    delay = next;
+                }
+            }
+            .boxed(),
+        );
     }
 
     fn expire(&self) -> Option<Duration> {
@@ -211,11 +214,11 @@ fn missing(id: usize) -> RpcError {
     )))
 }
 
+const ROUNDS: u8 = 4;
+const HALF: u32 = usize::BITS / 2;
 /// A keyed permutation keeps the full Index width and never repeats a serial in this endpoint.
 /// A fresh key space on restart keeps old bearer IDs independent of the next process.
 fn opaque(seed: [u64; 2], serial: usize) -> usize {
-    const HALF: u32 = usize::BITS / 2;
-    const ROUNDS: u8 = 4;
     let mask = usize::MAX >> HALF;
     let hash_mask = u64::try_from(mask).expect("half a pointer fits a u64 hash");
     let (mut left, mut right) = (serial >> HALF, serial & mask);
@@ -224,7 +227,8 @@ fn opaque(seed: [u64; 2], serial: usize) -> usize {
         let right_word = u64::try_from(right).expect("half a pointer fits in u64");
         let input =
             [seed_left, seed_right, u64::from(round).to_le_bytes(), right_word.to_le_bytes()];
-        let hash = u64::from_le_bytes(blake2_64(input.as_flattened())) & hash_mask;
+        let hash =
+            u64::from_le_bytes(sp_core::hashing::blake2_64(input.as_flattened())) & hash_mask;
         let half = usize::try_from(hash).expect("the masked hash fits half a pointer");
         (left, right) = (right, left ^ half);
     }

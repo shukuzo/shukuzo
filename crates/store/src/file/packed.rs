@@ -88,9 +88,6 @@ pub(crate) struct Binding {
 impl Binding {
     pub(crate) fn bytes(&self, blocks_per_file: u32) -> Vec<u8> {
         let mut bytes = (self.chain, self.kind).encode();
-        if self.kind == Kind::Index {
-            file::INDEX_VERSION.encode_to(&mut bytes);
-        }
         self.range.file().encode_to(&mut bytes);
         blocks_per_file.encode_to(&mut bytes);
         bytes
@@ -103,9 +100,6 @@ impl Binding {
     ) -> Result<Self, StoreError> {
         let found = H256::decode(&mut bytes)?;
         let kind = Kind::decode(&mut bytes)?;
-        if kind == Kind::Index && u8::decode(&mut bytes)? != file::INDEX_VERSION {
-            return Err(StoreError::BindingMismatch);
-        }
         let range = Range::decode(&mut bytes)?;
         let declared = u32::decode(&mut bytes)?;
         let sized = declared != 0 && declared == blocks_per_file;

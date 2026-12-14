@@ -19,10 +19,9 @@ use crate::pool::forks::{Changed, Enactment, Forks, StaleTransaction, Submission
 use crate::pool::tests::{sdk, transaction};
 use crate::pool::validation::tests::Node;
 use crate::pool::validation::{At, Queue};
-use shukuzo_test_utils::wait::{ANSWER, eventually};
 
 fn new_forks(best: Arc<At>, others: &[Arc<At>], options: &Options, queue: Queue) -> Forks {
-    Forks::new(
+    Forks::try_new(
         best,
         others,
         &crate::pool::Limits {
@@ -44,7 +43,7 @@ fn now() -> Instant {
 
 async fn submit(forks: &mut Forks, id: u32) -> Submitted {
     tokio::time::timeout(
-        ANSWER,
+        shukuzo_test_utils::wait::ANSWER,
         forks.submit(
             transaction(development::extrinsic(id)),
             Submission::Checked(TransactionSource::External),
@@ -68,11 +67,13 @@ async fn revalidate(forks: &mut Forks, node: &Node, next: sp_core::H256) -> Chan
     let mut answers = Vec::new();
     while let Some(StaleTransaction { transaction, source }) = stale.transactions.pop() {
         let validation = forks.validate(&transaction, source).unwrap();
-        let completed =
-            tokio::time::timeout(ANSWER, crate::pool::validation::Validation::wait(validation))
-                .await
-                .unwrap()
-                .unwrap();
+        let completed = tokio::time::timeout(
+            shukuzo_test_utils::wait::ANSWER,
+            crate::pool::validation::Validation::wait(validation),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(completed.result().is_ok(), "the runtime returns a validity answer");
         assert!(forks.placed(&transaction.hash));
         answers.push((transaction.hash, completed));
@@ -260,7 +261,7 @@ async fn publication_capacity_is_reserved_before_any_fork_changes() {
     let budget = Arc::clone(forks.queue.budget());
     let charge = budget.charge(budget.remaining()).unwrap();
     let answer = tokio::time::timeout(
-        ANSWER,
+        shukuzo_test_utils::wait::ANSWER,
         forks.submit(
             transaction(development::extrinsic(37)),
             Submission::Checked(TransactionSource::External),
@@ -291,9 +292,9 @@ async fn retiring_side_forks_releases_their_pins_and_preserves_best_ready() {
     assert_eq!(forks.entries.entry_mut(&hash).unwrap().validations.len(), 2);
     assert!(retired.upgrade().is_some());
     forks.retire(&[]);
-    eventually(
+    shukuzo_test_utils::wait::eventually(
         "retired side fork pin released",
-        ANSWER,
+        shukuzo_test_utils::wait::ANSWER,
         || format!("{} retired state references remain", retired.strong_count()),
         node.died(),
         async || retired.upgrade().is_none(),
@@ -324,7 +325,7 @@ async fn global_replacement_matches_sdk_and_reuses_its_best_validation() {
     let pool = node.sdk(options.clone());
     let at = node.runtime_table(&rows);
     tokio::time::timeout(
-        ANSWER,
+        shukuzo_test_utils::wait::ANSWER,
         pool.maintain(ChainEvent::NewBestBlock { hash: at, tree_route: None }),
     )
     .await
@@ -333,7 +334,7 @@ async fn global_replacement_matches_sdk_and_reuses_its_best_validation() {
     let mut owners = Vec::new();
     for (id, calls) in [(1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (2, 7)] {
         let expected = tokio::time::timeout(
-            ANSWER,
+            shukuzo_test_utils::wait::ANSWER,
             pool.submit_one(at, TransactionSource::External, development::extrinsic(id)),
         )
         .await
@@ -341,7 +342,7 @@ async fn global_replacement_matches_sdk_and_reuses_its_best_validation() {
         let transaction = transaction(development::extrinsic(id));
         let weak = Arc::downgrade(&transaction);
         let actual = tokio::time::timeout(
-            ANSWER,
+            shukuzo_test_utils::wait::ANSWER,
             forks.submit(transaction, Submission::Checked(TransactionSource::External)),
         )
         .await
@@ -370,9 +371,9 @@ async fn global_replacement_matches_sdk_and_reuses_its_best_validation() {
         canonical.sort_unstable();
         expected.sort_unstable();
         assert_eq!(canonical, expected);
-        eventually(
+        shukuzo_test_utils::wait::eventually(
             "only admitted canonical transactions remain",
-            ANSWER,
+            shukuzo_test_utils::wait::ANSWER,
             || {
                 format!(
                     "canonical entries and retained references: {:?}",
@@ -397,9 +398,9 @@ async fn global_replacement_matches_sdk_and_reuses_its_best_validation() {
     }
     assert_eq!(forks.entries.len(), 3);
     drop(forks);
-    eventually(
+    shukuzo_test_utils::wait::eventually(
         "canonical transactions released",
-        ANSWER,
+        shukuzo_test_utils::wait::ANSWER,
         || {
             format!(
                 "canonical transaction references: {:?}",
@@ -425,7 +426,7 @@ async fn duplicates_keep_the_canonical_owner_without_revalidating_any_fork() {
     let hash = transaction.hash;
     let owner = Arc::downgrade(&transaction);
     let submitted = tokio::time::timeout(
-        ANSWER,
+        shukuzo_test_utils::wait::ANSWER,
         forks.submit(transaction, Submission::Checked(TransactionSource::External)),
     )
     .await
@@ -448,9 +449,9 @@ async fn duplicates_keep_the_canonical_owner_without_revalidating_any_fork() {
         ));
     }
     drop((before, forks));
-    eventually(
+    shukuzo_test_utils::wait::eventually(
         "the single canonical owner released",
-        ANSWER,
+        shukuzo_test_utils::wait::ANSWER,
         || format!("{} canonical transaction references remain", owner.strong_count()),
         node.died(),
         async || owner.upgrade().is_none(),
@@ -477,7 +478,7 @@ async fn full_pool_refusal_keeps_every_fork_and_the_ready_publication() {
     let pool = node.sdk(options.clone());
     let at = node.runtime_table(&rows);
     tokio::time::timeout(
-        ANSWER,
+        shukuzo_test_utils::wait::ANSWER,
         pool.maintain(ChainEvent::NewBestBlock { hash: at, tree_route: None }),
     )
     .await
@@ -485,7 +486,7 @@ async fn full_pool_refusal_keeps_every_fork_and_the_ready_publication() {
     let mut forks = new_forks(node.at(at), &[], &options, node.queue());
     assert_eq!(submit(&mut forks, 1).await.result.unwrap(), sdk::hash(&development::extrinsic(1)));
     let _ = tokio::time::timeout(
-        ANSWER,
+        shukuzo_test_utils::wait::ANSWER,
         pool.submit_one(at, TransactionSource::External, development::extrinsic(1)),
     )
     .await
@@ -495,7 +496,7 @@ async fn full_pool_refusal_keeps_every_fork_and_the_ready_publication() {
     for (calls, id) in (2..).zip(2..=5) {
         let actual = submit(&mut forks, id).await;
         let expected = tokio::time::timeout(
-            ANSWER,
+            shukuzo_test_utils::wait::ANSWER,
             pool.submit_one(at, TransactionSource::External, development::extrinsic(id)),
         )
         .await
@@ -536,7 +537,7 @@ async fn global_and_view_eviction_release_the_same_dependency_subtree_as_sdk() {
         let pool = node.sdk(options.clone());
         let at = node.runtime_table(&rows);
         tokio::time::timeout(
-            ANSWER,
+            shukuzo_test_utils::wait::ANSWER,
             pool.maintain(ChainEvent::NewBestBlock { hash: at, tree_route: None }),
         )
         .await
@@ -547,14 +548,14 @@ async fn global_and_view_eviction_release_the_same_dependency_subtree_as_sdk() {
             let transaction = transaction(development::extrinsic(id));
             owners.push(Arc::downgrade(&transaction));
             let actual = tokio::time::timeout(
-                ANSWER,
+                shukuzo_test_utils::wait::ANSWER,
                 forks.submit(transaction, Submission::Checked(TransactionSource::External)),
             )
             .await
             .unwrap()
             .unwrap();
             let expected = tokio::time::timeout(
-                ANSWER,
+                shukuzo_test_utils::wait::ANSWER,
                 pool.submit_one(at, TransactionSource::External, development::extrinsic(id)),
             )
             .await
@@ -573,17 +574,17 @@ async fn global_and_view_eviction_release_the_same_dependency_subtree_as_sdk() {
             forks.ready().transactions().map(|entry| *entry.hash()).collect::<Vec<_>>(),
             [sdk::hash(&development::extrinsic(3))]
         );
-        eventually(
+        shukuzo_test_utils::wait::eventually(
             "SDK dependency subtree removed from canonical inventory",
-            ANSWER,
+            shukuzo_test_utils::wait::ANSWER,
             || format!("SDK pool status {:?}; expected mempool (1, 0)", pool.status()),
             node.died(),
             async || pool.mempool_len().await == (1, 0),
         )
         .await;
-        eventually(
+        shukuzo_test_utils::wait::eventually(
             "removed dependency owners released",
-            ANSWER,
+            shukuzo_test_utils::wait::ANSWER,
             || {
                 format!(
                     "{} parent references; {} child references",
@@ -602,7 +603,7 @@ async fn global_and_view_eviction_release_the_same_dependency_subtree_as_sdk() {
         assert_eq!(forks.best.bans.contains(&child), future_count == 1);
         let actual = submit(&mut forks, 2).await.result.unwrap_err().into_pool_error().unwrap();
         let expected = tokio::time::timeout(
-            ANSWER,
+            shukuzo_test_utils::wait::ANSWER,
             pool.submit_one(at, TransactionSource::External, development::extrinsic(2)),
         )
         .await
@@ -619,9 +620,9 @@ async fn global_and_view_eviction_release_the_same_dependency_subtree_as_sdk() {
             assert_eq!(forks.queue.calls(), 3);
         }
         drop(forks);
-        eventually(
+        shukuzo_test_utils::wait::eventually(
             "remaining canonical owner released",
-            ANSWER,
+            shukuzo_test_utils::wait::ANSWER,
             || format!("{} canonical transaction references remain", owners[2].strong_count()),
             node.died(),
             async || owners[2].upgrade().is_none(),
@@ -794,9 +795,9 @@ async fn captured_fork_selection_preserves_settled_admissions_and_sdk_ready_orde
     assert!(held_b.upgrade().is_some());
     assert!(body_a.upgrade().is_some());
     drop(ready_a);
-    eventually(
+    shukuzo_test_utils::wait::eventually(
         "old ready state and its exclusive transaction released",
-        ANSWER,
+        shukuzo_test_utils::wait::ANSWER,
         || {
             format!(
                 "{} state references; {} transaction references",
@@ -810,9 +811,9 @@ async fn captured_fork_selection_preserves_settled_admissions_and_sdk_ready_orde
     .await;
     assert!(held_b.upgrade().is_some());
     drop(ready_b);
-    eventually(
+    shukuzo_test_utils::wait::eventually(
         "last ready state released",
-        ANSWER,
+        shukuzo_test_utils::wait::ANSWER,
         || format!("{} state references remain", held_b.strong_count()),
         node.died(),
         async || held_b.upgrade().is_none(),
@@ -891,7 +892,7 @@ async fn revalidation_gives_the_sdk_subtree_order_at_the_next_state() {
         let pool = node.sdk_revalidation();
         let parent = node.runtime_table(&rows);
         tokio::time::timeout(
-            ANSWER,
+            shukuzo_test_utils::wait::ANSWER,
             pool.maintain(ChainEvent::NewBestBlock { hash: parent, tree_route: None }),
         )
         .await
@@ -903,7 +904,7 @@ async fn revalidation_gives_the_sdk_subtree_order_at_the_next_state() {
             assert_eq!(
                 actual,
                 tokio::time::timeout(
-                    ANSWER,
+                    shukuzo_test_utils::wait::ANSWER,
                     pool.submit_one(
                         parent,
                         TransactionSource::External,
@@ -924,7 +925,7 @@ async fn revalidation_gives_the_sdk_subtree_order_at_the_next_state() {
         let next = node.child(parent);
         for _ in 0..2 {
             tokio::time::timeout(
-                ANSWER,
+                shukuzo_test_utils::wait::ANSWER,
                 pool.maintain(ChainEvent::NewBestBlock { hash: next, tree_route: None }),
             )
             .await
@@ -960,9 +961,9 @@ async fn failed_fork_calls_release_workspace_before_following_submissions() {
     assert_eq!(forks.entries.entry_mut(&first).unwrap().validations.len(), 1);
     assert!(forks.entries.entry_mut(&first).unwrap().uncertain(3));
     assert!(forks.others.iter().all(|fork| !fork.bans.contains(&first)));
-    eventually(
+    shukuzo_test_utils::wait::eventually(
         "failed calls released their workspace",
-        ANSWER,
+        shukuzo_test_utils::wait::ANSWER,
         || format!("{} validation workspace bytes remain charged", forks.queue.workspace_used()),
         node.died(),
         async || forks.queue.workspace_used() == 0,
@@ -972,9 +973,9 @@ async fn failed_fork_calls_release_workspace_before_following_submissions() {
     assert_eq!(second, sdk::hash(&development::extrinsic(38)));
     assert_eq!(forks.entries.entry_mut(&second).unwrap().validations.len(), 1);
     assert_eq!(forks.queue.calls(), 2);
-    eventually(
+    shukuzo_test_utils::wait::eventually(
         "following calls released their workspace",
-        ANSWER,
+        shukuzo_test_utils::wait::ANSWER,
         || format!("{} validation workspace bytes remain charged", forks.queue.workspace_used()),
         node.died(),
         async || forks.queue.workspace_used() == 0,
@@ -1003,7 +1004,7 @@ async fn revalidation_excludes_invalid_dependency_subtrees_as_sdk_does() {
         let pool = node.sdk_revalidation();
         let parent = node.runtime_table(&rows);
         tokio::time::timeout(
-            ANSWER,
+            shukuzo_test_utils::wait::ANSWER,
             pool.maintain(ChainEvent::NewBestBlock { hash: parent, tree_route: None }),
         )
         .await
@@ -1013,7 +1014,7 @@ async fn revalidation_excludes_invalid_dependency_subtrees_as_sdk_does() {
         for id in 1..=6 {
             let actual = submit(&mut forks, id).await.result.unwrap();
             let expected = tokio::time::timeout(
-                ANSWER,
+                shukuzo_test_utils::wait::ANSWER,
                 pool.submit_one(parent, TransactionSource::External, development::extrinsic(id)),
             )
             .await
@@ -1040,7 +1041,7 @@ async fn revalidation_excludes_invalid_dependency_subtrees_as_sdk_does() {
         let next = node.runtime_table_at(parent, &updated);
         for _ in 0..2 {
             tokio::time::timeout(
-                ANSWER,
+                shukuzo_test_utils::wait::ANSWER,
                 pool.maintain(ChainEvent::NewBestBlock { hash: next, tree_route: None }),
             )
             .await
@@ -1102,7 +1103,7 @@ async fn revalidation_keeps_sdk_unlock_order_after_sibling_invalidation() {
         let pool = node.sdk_revalidation();
         let parent = node.runtime_table(&rows);
         tokio::time::timeout(
-            ANSWER,
+            shukuzo_test_utils::wait::ANSWER,
             pool.maintain(ChainEvent::NewBestBlock { hash: parent, tree_route: None }),
         )
         .await
@@ -1112,7 +1113,7 @@ async fn revalidation_keeps_sdk_unlock_order_after_sibling_invalidation() {
         for id in 1..=4 {
             let actual = submit(&mut forks, id).await.result.unwrap();
             let expected = tokio::time::timeout(
-                ANSWER,
+                shukuzo_test_utils::wait::ANSWER,
                 pool.submit_one(parent, TransactionSource::External, development::extrinsic(id)),
             )
             .await
@@ -1133,7 +1134,7 @@ async fn revalidation_keeps_sdk_unlock_order_after_sibling_invalidation() {
         let next = node.runtime_table_at(parent, &updated);
         for _ in 0..2 {
             tokio::time::timeout(
-                ANSWER,
+                shukuzo_test_utils::wait::ANSWER,
                 pool.maintain(ChainEvent::NewBestBlock { hash: next, tree_route: None }),
             )
             .await

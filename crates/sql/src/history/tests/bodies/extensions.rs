@@ -85,7 +85,7 @@ async fn extension_alignment_follows_the_version_and_projected_member() {
     let mut session = tests::session(&store, 64 << 20).await;
     let read = |last| {
         format!(
-            "SELECT extensions['variants']['0']['Probe']['amount'] FROM extrinsics WHERE block BETWEEN 4094 AND {last} ORDER BY block"
+            "SELECT extensions['0']['Probe']['amount'] FROM extrinsics WHERE block BETWEEN 4094 AND {last} ORDER BY block"
         )
     };
     let rows = tests::rows(&mut session, &read(4095)).await;
@@ -96,7 +96,7 @@ async fn extension_alignment_follows_the_version_and_projected_member() {
         .err()
         .expect("the selected extension member changes incompatibly");
     let message = shukuzo_core::error::report(&error);
-    for expected in ["extensions.variants.0.Probe.amount", "block 4096", "spec 2", "spec 3"] {
+    for expected in ["extensions.0.Probe.amount", "block 4096", "spec 2", "spec 3"] {
         assert!(message.contains(expected), "{message}");
     }
 }

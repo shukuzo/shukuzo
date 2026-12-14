@@ -3,7 +3,7 @@ use parity_scale_codec::{DecodeAll as _, Encode as _};
 use sc_client_api::Finalizer as _;
 use serde_json::{Value, json};
 use shukuzo_test_support::runtime;
-use sp_core::{Bytes, H160, H256, U256};
+use sp_core::{Bytes, H256};
 use sp_runtime::DigestItem;
 use sp_state_machine::StorageCollection;
 
@@ -28,12 +28,12 @@ pub(crate) fn receipts(seed: u8) -> Vec<ReceiptV4> {
         .map(|(index, variant)| {
             variant(EIP658ReceiptData {
                 status_code: (index % 2) as u8,
-                used_gas: (U256::from(1) << 72)
-                    + U256::from(seed)
-                    + U256::from((index + 1) * 21_000),
+                used_gas: (sp_core::U256::from(1) << 72)
+                    + sp_core::U256::from(seed)
+                    + sp_core::U256::from((index + 1) * 21_000),
                 logs_bloom: Default::default(),
                 logs: vec![Log {
-                    address: H160::repeat_byte(seed + index as u8),
+                    address: sp_core::H160::repeat_byte(seed + index as u8),
                     topics: vec![H256::repeat_byte(seed), H256::repeat_byte(index as u8)],
                     data: vec![0, seed, index as u8],
                 }],

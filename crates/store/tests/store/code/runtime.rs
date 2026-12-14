@@ -128,7 +128,7 @@ fn prepared_runtime_survives_reopen_and_store_drop() {
     assert_eq!(logged_calls(TARGET), 1, "reopen reads successful persisted facts");
 }
 
-/// The version and metadata identity of code named by its hash come from one call: `runtimes/3`
+/// The version and metadata identity of code named by its hash come from one call: `runtimes`
 /// answers without reading bytes for the code a store records, whose metadata the recording
 /// derived.
 #[test]
@@ -181,12 +181,11 @@ fn executed_substitute_owns_persisted_facts() {
     drop(store);
     let db = redb::Database::open(directory.path().join("store.redb")).unwrap();
     let read = db.begin_read().unwrap();
-    let table =
-        read.open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("runtimes/3")).unwrap();
+    let table = read.open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("runtimes")).unwrap();
     assert!(table.get(sp_crypto_hashing::blake2_256(&original)).unwrap().is_none());
     let row = table.get(selected.code().hash()).unwrap().unwrap();
     let durations =
-        read.open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("slot-durations/1")).unwrap();
+        read.open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("slot-durations")).unwrap();
     assert!(durations.get(sp_crypto_hashing::blake2_256(&original)).unwrap().is_none());
     assert_eq!(durations.get(selected.code().hash()).unwrap().unwrap().value(), [1]);
     #[expect(clippy::type_complexity, reason = "the persisted runtime fact inventory")]
@@ -226,7 +225,7 @@ fn aborted_runtime_row_keeps_successful_facts() {
     let db = redb::Database::open(directory.path().join("store.redb")).unwrap();
     let write = db.begin_write().unwrap();
     let _ = write
-        .open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("runtimes/3"))
+        .open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("runtimes"))
         .unwrap()
         .insert(sp_crypto_hashing::blake2_256(&blob), b"partial runtime fact".as_slice())
         .unwrap();
@@ -437,7 +436,7 @@ fn slot_starts_use_the_executing_codes_duration() {
         Err(shukuzo_store::StoreError::MissingSlot { block: 4 })
     );
     assert_eq!(store.head().unwrap().0, 3);
-    let path = directory.path().join("block-times");
+    let path = directory.path().join("block-times-1");
     let bytes = [1_u64, 2, 5].map(u64::to_le_bytes).concat();
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     drop(store);
@@ -455,7 +454,7 @@ fn a_window_starts_with_the_imported_states_successor() {
     let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
     let (directory, store, headers, mut authority, _) =
         code::history(&[state.clone(), state.clone()], 8, json!({}));
-    let path = directory.path().join("block-times");
+    let path = directory.path().join("block-times-1");
     assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
     code::advance(&store, &mut authority, &headers[1], &state, &state);
     assert_eq!(std::fs::read(&path).unwrap(), 9_u64.to_le_bytes());
