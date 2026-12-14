@@ -40,57 +40,13 @@ std = []
 name = "redb"
 path = "src/lib.rs"
 
-[[example]]
-name = "int_keys"
-path = "examples/int_keys.rs"
-
-[[example]]
-name = "multithread"
-path = "examples/multithread.rs"
-
-[[example]]
-name = "special_values"
-path = "examples/special_values.rs"
-
-[[test]]
-name = "backward_compatibility"
-path = "tests/backward_compatibility.rs"
-
-[[test]]
-name = "basic_tests"
-path = "tests/basic_tests.rs"
-
-[[test]]
-name = "check_integrity_failure"
-path = "tests/check_integrity_failure.rs"
-
-[[test]]
-name = "check_integrity_nondurable"
-path = "tests/check_integrity_nondurable.rs"
-
-[[test]]
-name = "corrupted_btree_descent"
-path = "tests/corrupted_btree_descent.rs"
-
 [[test]]
 name = "crash_consistency"
 path = "tests/crash_consistency.rs"
 
 [[test]]
-name = "cursor_tests"
-path = "tests/cursor_tests.rs"
-
-[[test]]
 name = "integration_tests"
 path = "tests/integration_tests.rs"
-
-[[test]]
-name = "multimap_tests"
-path = "tests/multimap_tests.rs"
-
-[[test]]
-name = "multithreading_tests"
-path = "tests/multithreading_tests.rs"
 
 [dependencies.chrono_v0_4]
 version = "0.4.41"
@@ -107,10 +63,6 @@ optional = true
 
 [dev-dependencies.rand]
 version = "0.10.1"
-
-[dev-dependencies.redb2_6]
-version = "=2.6.0"
-package = "redb"
 
 [dev-dependencies.tempfile]
 version = "3.5.0"
