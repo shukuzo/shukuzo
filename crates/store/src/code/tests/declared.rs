@@ -5,14 +5,13 @@ use std::sync::Arc;
 
 use frame_metadata::{v14, v15};
 use parity_scale_codec::Encode as _;
-use redb::{ReadableDatabase as _, ReadableTable as _};
+use redb::ReadableDatabase as _;
 use scale_info::{MetaType, TypeInfo, meta_type};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 
-use super::{Input, coded};
-use crate::code::declared::{DECLARATIONS, Held};
-use crate::runtime::{METADATA_IDENTITIES, PREPARED};
-use crate::{Store, StoreError};
+use crate::Store;
+use crate::code::declared::{self, Held};
+use crate::code::tests::{self, Input};
 
 /// A row of the declaration history as the database holds it.
 pub(crate) type Row = ((u8, String, String, u32), Vec<u8>);
@@ -54,7 +53,7 @@ pub(crate) fn runtime(
 /// Every row of the declaration history in `store`'s database.
 pub(crate) fn rows(store: &Store) -> Vec<Row> {
     let read = store.core().db.begin_read().unwrap();
-    table_rows(&read.open_table(DECLARATIONS).unwrap())
+    table_rows(&read.open_table(declared::DECLARATIONS).unwrap())
 }
 
 /// Every row of the declaration history `table` holds, without the one that says how they were
@@ -120,17 +119,12 @@ pub(crate) fn selected(block: u32, code: &[u8]) -> Row {
     ((0, String::new(), String::new(), block), held.encode())
 }
 
-/// A store with the codes it records and the codes that replace them.
-struct Coded {
-    directory: shukuzo_test_utils::directory::Scratch,
-    store: Arc<Store>,
-    codes: [Vec<u8>; 3],
-    replacing: Vec<Vec<u8>>,
-}
-
-/// A store whose state import and finalized blocks record three codes in turn, with no code
-/// replacing them.
-fn upgraded() -> Coded {
+/// The state import and each finalized block write, with the code they record, a row for
+/// each name the selected runtime declares otherwise than the one before: none for a name
+/// declared alike, one where its type or its prefix changes, the prefix no runtime declares any
+/// more retained.
+#[test]
+fn recorded_codes_write_their_declarations() {
     let (narrow, wide) = (meta_type::<u32>(), meta_type::<u64>());
     let input = Input {
         first: 0,
@@ -141,7 +135,7 @@ fn upgraded() -> Coded {
         ],
         substitutes: serde_json::json!({}),
     };
-    let (directory, store, codes) = coded(
+    let (_directory, store, codes) = tests::coded(
         input,
         |number| match number {
             0..8 => 0,
@@ -154,46 +148,6 @@ fn upgraded() -> Coded {
         None,
         1024,
     );
-    Coded { directory, store, codes, replacing: Vec::new() }
-}
-
-/// A store whose third code the chain substitutes from state 30, with the substitute after its
-/// codes.
-fn replaced() -> Coded {
-    let narrow = meta_type::<u32>();
-    let substitute = runtime(3, "Old", &[("Substitute", narrow)]);
-    let input = Input {
-        first: 0,
-        codes: [
-            runtime(1, "Old", &[("Stored", narrow)]),
-            runtime(2, "Old", &[("Second", narrow)]),
-            runtime(3, "Old", &[("Substituted", narrow)]),
-        ],
-        substitutes: serde_json::json!({"30": format!("0x{}", hex::encode(&substitute))}),
-    };
-    let (directory, store, codes) = coded(
-        input,
-        |number| match number {
-            0..10 => 0,
-            10..20 => 1,
-            _ => 2,
-        },
-        &[],
-        |_| None,
-        40,
-        None,
-        1024,
-    );
-    Coded { directory, store, codes, replacing: vec![substitute] }
-}
-
-/// The state import and each finalized block write, with the code they record, a row for
-/// each name the selected runtime declares otherwise than the one before: none for a name
-/// declared alike, one where its type or its prefix changes, the prefix no runtime declares any
-/// more retained.
-#[test]
-fn recorded_codes_write_their_declarations() {
-    let Coded { directory: _directory, store, codes, replacing: _ } = upgraded();
     let [first, second, third] = codes.each_ref().map(Vec::as_slice);
     assert_eq!(
         rows(&store),
@@ -287,7 +241,7 @@ fn calls_events_and_the_envelope_are_names_of_their_own_kind() {
         substitutes: serde_json::json!({}),
     };
     let (_directory, store, codes) =
-        coded(input, |number| usize::from(number >= 8), &[], |_| None, 16, None, 1024);
+        tests::coded(input, |number| usize::from(number >= 8), &[], |_| None, 16, None, 1024);
     let [first, second] = codes.each_ref().map(Vec::as_slice);
     assert_eq!(
         rows(&store),
@@ -310,8 +264,31 @@ fn calls_events_and_the_envelope_are_names_of_their_own_kind() {
 /// state, and the state the chain substitutes it from.
 #[test]
 fn replaced_codes_declare_from_the_state_they_are_selected_at() {
-    let Coded { directory: _directory, store, codes, replacing } = replaced();
-    let substitute = replacing[0].as_slice();
+    let narrow = meta_type::<u32>();
+    let substitute = runtime(3, "Old", &[("Substitute", narrow)]);
+    let input = Input {
+        first: 0,
+        codes: [
+            runtime(1, "Old", &[("Stored", narrow)]),
+            runtime(2, "Old", &[("Second", narrow)]),
+            runtime(3, "Old", &[("Substituted", narrow)]),
+        ],
+        substitutes: serde_json::json!({"30": format!("0x{}", hex::encode(&substitute))}),
+    };
+    let (_directory, store, codes) = tests::coded(
+        input,
+        |number| match number {
+            0..10 => 0,
+            10..20 => 1,
+            _ => 2,
+        },
+        &[],
+        |_| None,
+        40,
+        None,
+        1024,
+    );
+    let substitute = substitute.as_slice();
     assert_eq!(
         rows(&store),
         [
@@ -339,7 +316,7 @@ fn forgetting(
     // reason: six writes through 63 exceed four times the one live `:code` key, so closing
     // snapshots `:code` there and pruning drops the writes of the first file.
     let writes = [(0, 0), (8, 1), (16, 0), (24, 1), (40, 2), (48, 1), (136, 2)];
-    coded(
+    tests::coded(
         input,
         |number| writes[writes.partition_point(|(block, _)| *block <= number) - 1].1,
         &[],
@@ -381,74 +358,12 @@ fn pruning_leaves_the_declarations_of_the_kept_codes() {
         assert!(!names, "{key:?}");
     }
     let write = store.core().db.begin_write().unwrap();
-    assert!(write.delete_table(DECLARATIONS).unwrap());
-    crate::code::declared::fold(&write, &store).unwrap();
-    assert_eq!(table_rows(&write.open_table(DECLARATIONS).unwrap()), pruned);
+    assert!(write.delete_table(declared::DECLARATIONS).unwrap());
+    declared::fold(&write, &store).unwrap();
+    assert_eq!(table_rows(&write.open_table(declared::DECLARATIONS).unwrap()), pruned);
     write.abort().unwrap();
-}
-
-/// The store in `directory` opened again, after `store` closed it.
-fn reopened(directory: &shukuzo_test_utils::directory::Scratch, store: Arc<Store>) -> Arc<Store> {
-    let chain = Arc::clone(store.chain());
-    let pruning = store.pruning().clone();
-    drop(store);
-    Store::open(
-        directory.path(),
-        chain,
-        Some(pruning),
-        crate::Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-    .unwrap()
 }
 
 fn revision(store: &Arc<Store>) -> u64 {
     store.read_view().declarations_revision().unwrap()
-}
-
-/// Sets `store` back to the chain database an earlier binary left: version 5, without the
-/// declaration history and without the facts of the code `unrun`, which that binary recorded
-/// only for a runtime it had run.
-fn earlier(store: &Store, unrun: &[u8]) -> Result<(), StoreError> {
-    let unrun = BlakeTwo256::hash(unrun).0;
-    let write = store.core().db.begin_write()?;
-    let _ = write.open_table(crate::store::METADATA)?.insert(0, 5)?;
-    crate::testing::of_earlier_inputs(&write, &[]);
-    assert!(write.delete_table(DECLARATIONS)?);
-    assert!(write.open_table(PREPARED)?.remove(unrun)?.is_some());
-    let mut identities = write.open_table(METADATA_IDENTITIES)?;
-    let mut named = Vec::new();
-    for row in identities.iter()? {
-        let (identity, code) = row?.0.value();
-        if code == unrun {
-            named.push(identity);
-        }
-    }
-    for identity in named {
-        let _ = identities.remove((identity, unrun))?;
-    }
-    drop(identities);
-    Ok(write.commit()?)
-}
-
-/// Opening a version-5 store derives the declaration history its codes were admitted with, byte
-/// for byte, reading from the store the one code whose facts it lacks.
-#[test]
-fn an_earlier_store_derives_the_declarations_admission_wrote() {
-    for Coded { directory, store, codes, replacing: _ } in [upgraded(), replaced()] {
-        let admitted = rows(&store);
-        earlier(&store, &codes[0]).unwrap();
-        let store = reopened(&directory, store);
-        assert_eq!(rows(&store), admitted);
-        let read = store.core().db.begin_read().unwrap();
-        let version = read.open_table(crate::store::METADATA).unwrap().get(0).unwrap();
-        assert_eq!(version.map(|version| version.value()), Some(crate::format::STORE));
-        let facts = read.open_table(PREPARED).unwrap();
-        assert!(facts.get(BlakeTwo256::hash(&codes[0]).0).unwrap().is_some());
-    }
 }

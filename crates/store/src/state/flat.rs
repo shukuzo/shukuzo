@@ -6,8 +6,6 @@
 //! once: its value answers wherever its block is not after the read's, and otherwise its ranges
 //! name the file holding the version.
 
-pub(crate) mod upgrade;
-
 use core::ops::RangeInclusive;
 use shukuzo_core::merkle::StorageBytes;
 
@@ -16,12 +14,6 @@ use redb::{ReadableTable, TableDefinition, TableHandle as _};
 
 use crate::StoreError;
 use crate::store::Stored;
-
-/// The encoding of the flat state in the state database.
-pub(crate) const LAYOUT: u32 = 3;
-
-/// The version of the fields kept files derive, [`crate::store::FLAT_ROWS`]'s value.
-pub(crate) const VERSION: u32 = 1;
 
 /// The most bytes of a value its head row holds. A longer value is held in `values` and its head
 /// row holds its hash, so a row is at most a key and 45 bytes and a leaf of `head` one page.
@@ -772,7 +764,6 @@ pub(crate) mod tests {
 
     mod reads;
     mod scans;
-    mod upgrading;
 
     impl Ranges {
         /// Ascending ranges, each once.

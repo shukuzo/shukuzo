@@ -74,8 +74,15 @@ fn read(
         published.metadata()?,
         store.chain().blocks_per_file(),
     )?;
-    let mut rows =
-        super::selection::project(store.core(), published, &blocks, head, requested, origin, None)?;
+    let mut rows = crate::availability::selection::project(
+        store.core(),
+        published,
+        &blocks,
+        &published.published.states(head),
+        requested,
+        (head, origin),
+        None,
+    )?;
     super::states(store, &published.published, &mut rows, *blocks.end())?;
     Ok(rows)
 }
@@ -104,7 +111,14 @@ fn install(
         file: claim.file,
         range,
         crc: claim.footer_crc,
-        writes: crate::file::LogicalWrites::default(),
+        writes: match kind {
+            Kind::Storage(Storage::Changes(entry) | Storage::Snapshot(entry))
+                if !rows.is_empty() =>
+            {
+                crate::file::LogicalWrites::new(vec![(entry.clone(), rows.len() as u64)]).unwrap()
+            }
+            Kind::Storage(_) | Kind::Chain(_) => crate::file::LogicalWrites::default(),
+        },
     };
     // reason: the range's close writes each key's newest version to its flat row, which point
     // reads take first.
@@ -165,7 +179,9 @@ fn file(store: &Store, kind: &Kind, blocks: RangeInclusive<u32>) -> File {
     };
     let mut rows = Vec::new();
     let mut push = |key: &[u8], number, value: Option<StorageBytes<&[u8]>>| {
-        rows.push(crate::file::raw::storage(key, number, value, 1 << 20).unwrap());
+        if !snapshot || value.is_some() {
+            rows.push(crate::file::raw::storage(key, number, value, 1 << 20).unwrap());
+        }
     };
     let mut all = changes(store);
     if let Kind::Chain(Chain::Merkle) = kind {
@@ -380,6 +396,13 @@ fn availability_is_computed_across_missing_ranges() {
     remove(&store, &Kind::Chain(Chain::Merkle), base + 2);
     let _ = file(&store, &Kind::Chain(Chain::Merkle), base + 5..=base + 6);
     let availability = store.availability(base..=base + 7, base + 6).unwrap();
+    for block in base + 2..=base + 7 {
+        assert!(!has(&availability, block, &absent));
+        assert!(!at(&availability, block).absent.contains(&absent));
+    }
+    // A file beyond the gap can extend a new snapshot, but cannot supply it.
+    let _ = file(&store, &Kind::Storage(Storage::Snapshot(absent.clone())), base + 4..=base + 4);
+    let availability = store.availability(base..=base + 7, base + 6).unwrap();
     assert!(has(&availability, base + 1, &absent));
     for block in base + 2..=base + 7 {
         assert_eq!(has(&availability, block, &absent), (base + 4..=base + 6).contains(&block));
@@ -411,6 +434,22 @@ fn availability_is_computed_from_authenticated_absence() {
     let _ = file(&store, &Kind::Chain(Chain::Merkle), base + 2..=base + 4);
     let availability = store.availability(base..=base + 5, base + 4).unwrap();
     for block in base..=base + 5 {
+        let row = at(&availability, block);
+        assert!(!row.available.contains(&created));
+        assert!(!row.absent.contains(&created));
+        assert_eq!(row.available.contains(&child), block == base + 4);
+        assert_eq!(row.absent.contains(&child), block == base + 4);
+    }
+    let initial = Kind::Storage(Storage::Snapshot(created.clone()));
+    let empty_child = Kind::Storage(Storage::Snapshot(child.clone()));
+    for block in base + 1..=base + 2 {
+        let _ = file(&store, &initial, block..=block);
+    }
+    for block in base + 1..=base + 3 {
+        let _ = file(&store, &empty_child, block..=block);
+    }
+    let availability = store.availability(base..=base + 5, base + 4).unwrap();
+    for block in base..=base + 5 {
         let written = base + 1..=base + 4;
         assert_eq!(has(&availability, block, &created), written.contains(&block));
         assert_eq!(has(&availability, block, &child), written.contains(&block));
@@ -419,13 +458,21 @@ fn availability_is_computed_from_authenticated_absence() {
         assert_eq!(interval.absent.contains(&child), written.contains(&block));
         assert!(interval.absent.iter().all(|entry| interval.available.contains(entry)));
     }
+    for block in base + 1..=base + 2 {
+        remove(&store, &initial, block);
+    }
+    for block in base + 1..=base + 3 {
+        remove(&store, &empty_child, block);
+    }
     remove(&store, &Kind::Chain(Chain::Merkle), base + 2);
     let availability = store.availability(base..=base + 5, base + 4).unwrap();
     for block in base..=base + 5 {
         assert!(!has(&availability, block, &created));
         assert_eq!(has(&availability, block, &child), block == base + 4);
+        let absent = &at(&availability, block).absent;
+        assert_eq!(absent.contains(&child), block == base + 4);
+        assert_eq!(absent.as_slice().len(), usize::from(block == base + 4));
     }
-    assert!(availability.as_slice().iter().all(|interval| interval.absent.as_slice().is_empty()));
     let directory = shukuzo_test_utils::directory::scratch();
     let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
     let base = BLOCKS_PER_FILE - 3;
@@ -440,10 +487,18 @@ fn availability_is_computed_from_authenticated_absence() {
     let _ = file(&store, &Kind::Storage(Storage::Snapshot(created.clone())), base + 2..=base + 2);
     let _ = file(&store, &Kind::Chain(Chain::Merkle), base + 2..=base + 2);
     let availability = store.availability(base + 1..=base + 2, base + 2).unwrap();
+    for block in base + 1..=base + 2 {
+        let row = at(&availability, block);
+        assert_eq!(row.available.contains(&created), block == base + 2);
+        assert_eq!(row.absent.contains(&created), block == base + 2);
+    }
+    let _ = file(&store, &initial, base + 1..=base + 1);
+    let availability = store.availability(base + 1..=base + 2, base + 2).unwrap();
     for interval in &availability {
         assert!(interval.absent.contains(&created));
         assert!(interval.available.contains(&created));
     }
+    remove(&store, &initial, base + 1);
     remove(&store, &Kind::Storage(Storage::Snapshot(created.clone())), base + 2);
     assert!(
         store
@@ -458,8 +513,8 @@ fn availability_is_computed_from_authenticated_absence() {
         read(&store, &published, base + 1..=base + 2, base + 2, &BTreeSet::from([created.clone()]))
             .unwrap();
     for interval in &availability {
-        assert!(interval.absent.contains(&created));
-        assert!(interval.available.contains(&created));
+        assert!(!interval.absent.contains(&created));
+        assert!(!interval.available.contains(&created));
     }
 }
 

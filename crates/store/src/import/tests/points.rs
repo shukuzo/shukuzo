@@ -209,7 +209,6 @@ fn accepted_points_choose_native_predecessors_before_one_file_search() {
                         key,
                         block,
                         &crate::store::Hold::Work(receiver.core().lease(block)),
-                        crate::import::history::point::Absent::Captured(None),
                         crate::import::history::point::Provenance::Reported,
                         &mut shukuzo_core::memory::Charge::default(),
                     );
@@ -274,7 +273,6 @@ fn accepted_points_choose_native_predecessors_before_one_file_search() {
             &keys[0],
             4,
             &crate::store::Hold::Work(receiver.core().lease(4)),
-            crate::import::history::point::Absent::Captured(None),
             crate::import::history::point::Provenance::Reported,
             &mut Arc::new(shukuzo_core::memory::Budget::new(1).unwrap()).charge(0).unwrap(),
         );
@@ -345,7 +343,6 @@ fn accepted_overlapping_changes_select_latest_native_point_once() {
         &key,
         4,
         &crate::store::Hold::Work(receiver.core().lease(4)),
-        crate::import::history::point::Absent::Captured(None),
         crate::import::history::point::Provenance::Reported,
         &mut shukuzo_core::memory::Charge::default(),
     );
@@ -419,7 +416,6 @@ fn overlapping_locations_select_the_exact_predecessor() {
         &key,
         10,
         &crate::store::Hold::Work(receiver.core().lease(10)),
-        crate::import::history::point::Absent::Captured(None),
         crate::import::history::point::Provenance::Reported,
         &mut shukuzo_core::memory::Charge::default(),
     );
@@ -475,7 +471,6 @@ fn ranged_reads_are_admitted_and_counted() {
             key,
             4,
             &crate::store::Hold::Work(receiver.core().lease(4)),
-            crate::import::history::point::Absent::Captured(None),
             crate::import::history::point::Provenance::Reported,
             &mut crate::tests::observed_charge(move |bytes| {
                 observed.lock().unwrap().push(bytes);
@@ -620,7 +615,6 @@ fn a_detached_catalogue_lives_only_for_its_call() {
                 &key,
                 0,
                 &crate::store::Hold::Work(store.core().lease(0)),
-                crate::import::history::point::Absent::Captured(None),
                 crate::import::history::point::Provenance::Applied,
                 &mut shukuzo_core::memory::Charge::default(),
             )
@@ -724,7 +718,6 @@ fn key_pages_resume_after_a_range_merge_replaces_segments() {
             block: 31,
             prefix: prefix.to_vec(),
             limit: crate::import::history::point::Limit { rows: 8, bytes: 32 << 10 },
-            absent: crate::import::history::point::Absent::Captured(None),
             provenance: crate::import::history::point::Provenance::Reported,
             admit,
         },
@@ -796,7 +789,6 @@ fn point_reads_below_the_finalized_head_stay_at_their_block() {
             &key,
             at,
             &crate::store::Hold::Work(store.core().lease(at)),
-            crate::import::history::point::Absent::Captured(None),
             crate::import::history::point::Provenance::Reported,
             &mut shukuzo_core::memory::Charge::default(),
         );

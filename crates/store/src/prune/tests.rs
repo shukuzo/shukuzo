@@ -1066,31 +1066,17 @@ fn availability_follows_pruning() {
     head(&store, 1);
     let _ = store.prune().unwrap();
     assert!(has(&store, &kind, 0));
-    assert!(!store.availability(0..=0, 1).unwrap().as_slice()[0].available.contains(&entry));
+    assert_eq!(store.core().published.load().published.first_kept, 0);
+    assert!(store.availability(0..=0, 1).unwrap().as_slice()[0].available.contains(&entry));
     let _ = file(&store, &kind, 1..=1);
     head(&store, 2);
     let _ = store.prune().unwrap();
     assert!(!has(&store, &kind, 0));
+    assert_eq!(store.core().published.load().published.first_kept, 2);
     assert!(
         !store.availability(0..=0, 2).unwrap().as_slice()[0].available.contains(&entry),
         "pruning starts a files generation"
     );
-}
-
-/// The window's first block, which is also the history start backfill stops at, saturates at
-/// genesis and holds at the maximum height, where `head + 1` would overflow.
-#[test]
-fn window_start_holds_at_the_maximum_height() {
-    use crate::prune::kept_from;
-    assert_eq!(kept_from(u32::MAX, None, 0), 0);
-    assert_eq!(kept_from(u32::MAX, recent(1), 0), u32::MAX);
-    assert_eq!(kept_from(u32::MAX, recent(256), 0), u32::MAX - 255);
-    assert_eq!(kept_from(u32::MAX, recent(u32::MAX), 0), 1);
-    assert_eq!(kept_from(10, recent(256), 0), 0);
-    assert_eq!(kept_from(255, recent(256), 0), 0);
-    assert_eq!(kept_from(256, recent(256), 0), 1);
-    assert_eq!(kept_from(256, recent(256), 100), 100);
-    assert_eq!(kept_from(256, recent(16), 100), 241);
 }
 
 #[test]
@@ -1384,7 +1370,6 @@ fn a_client_point_read_below_the_window_refuses() {
                 block: 4095,
                 prefix: b"a".to_vec(),
                 limit: crate::import::history::point::Limit { rows: 8, bytes: 1 << 20 },
-                absent: crate::import::history::point::Absent::Captured(None),
                 provenance: crate::import::history::point::Provenance::Applied,
                 admit: shukuzo_core::memory::Charge::default(),
             },
@@ -1411,7 +1396,6 @@ fn a_client_point_read_below_the_window_refuses() {
             b"a",
             block,
             &client(&store, block),
-            crate::import::history::point::Absent::Captured(None),
             crate::import::history::point::Provenance::Applied,
             &mut shukuzo_core::memory::Charge::default(),
         )
@@ -2031,10 +2015,12 @@ fn captured_body_releases_only_its_selected_identity() {
 fn a_history_keeps_only_its_selected_native_files() {
     let directory = tempfile::tempdir().unwrap();
     let store = keeping(directory.path(), Pruning::default());
-    let head = store.finalized(None).unwrap().unwrap();
     let kind = changes_of_a();
     let entry = Entry::Main(Entry::of(b"a").into_owned());
     let blocks = 4000..=4000;
+    let _ = file(&store, &Kind::Storage(file::Storage::Snapshot(entry.clone())), blocks.clone());
+    head(&store, 8196);
+    let head = store.finalized(None).unwrap().unwrap();
     let inputs = [crate::import::Requested {
         entries: std::collections::BTreeSet::from([entry]),
         blocks: blocks.clone(),

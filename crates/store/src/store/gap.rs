@@ -309,7 +309,8 @@ impl crate::store::Published {
     /// head.
     pub(crate) fn first_body(&self, pruning: &crate::pruning::Pruning, pin: Option<u32>) -> u32 {
         let Some(head) = self.finalized() else { return 0 };
-        let first = pruning.first_body(&head);
+        let count = pruning.blocks.map(core::num::NonZeroU32::get).unwrap_or(0);
+        let first = shukuzo_kernel::blocks::floor(head.number(), count, 0);
         match pin {
             Some(pinned) => first.min(pinned),
             None => first,

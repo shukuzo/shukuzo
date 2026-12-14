@@ -113,15 +113,6 @@ pub(crate) fn trie_rows<
     })))
 }
 
-/// The logical writes of `entry` that one file's record declares.
-fn logical(record: &file::Record, entry: &Entry) -> u128 {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "LogicalWrites omits entries whose file contains zero logical writes."
-    )]
-    record.writes.iter().find(|(held, _)| held == entry).map_or(0, |(_, count)| u128::from(*count))
-}
-
 /// Logical writes and changes files intersecting the interval after the base snapshot.
 fn rows_after(
     chain: &sp_core::H256,
@@ -152,7 +143,7 @@ fn rows_after(
         }
         count += 1;
         if *blocks.start() > since && *blocks.end() <= end {
-            rows += logical(record, entry);
+            rows += u128::from(record.writes.count(entry));
         } else {
             rows += kept_rows(kept, chain, kind, since, end)?;
         }
@@ -263,7 +254,7 @@ fn latest(
     let blocks_per_file = settings.blocks_per_file;
     // reason: a snapshot below the base of the closing's interval misses the changes of the
     // blocks validation has not joined between them.
-    let latest = crate::state::kept::source(published, &published.catalogue, entry, boundary, None)
+    let latest = crate::state::kept::source(published, &published.catalogue, entry, boundary)
         .snapshot()
         .map(|crate::import::history::point::Catalogued { key, held: _ }| key.1);
     let floor = match entry {

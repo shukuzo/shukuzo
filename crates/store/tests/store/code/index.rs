@@ -13,6 +13,7 @@ use redb::{Database, ReadableTable as _};
 use scale_info::{Path, TypeInfo, meta_type};
 use serde_json::json;
 use shukuzo_core::merkle::{Entry, StorageBytes};
+use shukuzo_store::availability::Provenance;
 use shukuzo_store::file::{File, Kind, Range, Storage};
 use shukuzo_store::import::Occurrence;
 use shukuzo_store::pruning::Pruning;
@@ -585,7 +586,7 @@ fn derived_changes_survive_reopen() {
             vec![(Kind::Storage(Storage::Changes(entry("First"))), 28)],
             vec![(Kind::Storage(Storage::Changes(Entry::Extrinsics)), 28)],
         ];
-        // reason: after an upgrade from version 6, a lookup writes an index file the store lacks
+        // reason: after an upgrade from version 7, a lookup writes an index file the store lacks
         // from every source its declaration names, here on a copy whose catalogue lost the index
         // file and the sources `omitted`; a range it cannot derive stays without a file, and the
         // lookup refuses it.
@@ -608,13 +609,47 @@ fn derived_changes_survive_reopen() {
                     assert!(files.remove((source.clone(), *from)).unwrap().is_some(), "{source:?}");
                 }
             }
-            let _ = write.open_table(crate::METADATA).unwrap().insert(0, 6).unwrap();
+            let _ = write.open_table(crate::METADATA).unwrap().insert(0, 7).unwrap();
             shukuzo_store::testing::of_earlier_inputs(&write, &[]);
             write.commit().unwrap();
             drop(db);
             let store = crate::code::open(&copied, &document, None);
             store.close_all()?;
             let head = store.finalized(None).unwrap().unwrap();
+            if !leading && omitted == snapshots("First") {
+                let first = entry("First");
+                let requested = shukuzo_store::import::Requested {
+                    entries: BTreeSet::from([first.clone()]),
+                    blocks: 27..=31,
+                };
+                let history = store.history(&head, &[requested], None).unwrap();
+                let point = store.require_point(&head, &first, 27);
+                let (exact, _) = history.point_row(
+                    &first,
+                    27,
+                    &key("First", &alice),
+                    Provenance::Applied,
+                    &mut shukuzo_core::memory::Charge::default(),
+                );
+                let cursor = history.point_rows(
+                    first.clone(),
+                    27,
+                    encode_storage_key_prefix("Keys", "First").to_vec(),
+                    16,
+                    1 << 20,
+                    Provenance::Applied,
+                    shukuzo_core::memory::Charge::default(),
+                );
+                assert!(matches!(point, Err(StoreError::MissingHistory { block: 27 })));
+                assert_matches!(exact, Err(StoreError::MissingHistory { block: 27 }));
+                assert!(matches!(cursor, Err(StoreError::MissingHistory { block: 27 })));
+                for start in [27, 28] {
+                    assert_matches!(
+                        history.scan_sources(&first, start..=31, |_, _| panic!("unseeded scan")),
+                        Err(StoreError::MissingHistory { block }) if block == start
+                    );
+                }
+            }
             prepare(&store, &head, 29..=31)?;
             prepare_kind(&store, &head, Occurrence::Signers, 29..=31)?;
             Ok(selected(&store))
@@ -1837,7 +1872,7 @@ fn syncs(registry: &substrate_prometheus_endpoint::Registry) -> BTreeMap<String,
 /// names them before it records them, and the store counts each.
 #[test]
 fn index_publication_counts_its_directory_synchronization() {
-    // reason: closing writes the index with the range; the upgrade of a version 6 store forgets
+    // reason: closing writes the index with the range; the upgrade of a version 7 store forgets
     // every index file, and the first lookup over the range derives them again, publishing the
     // Keys snapshot at the first history point and then the range's files.
     let (directory, source) = withheld();
@@ -1860,7 +1895,7 @@ fn index_publication_counts_its_directory_synchronization() {
             assert!(files.remove(key).unwrap().is_some());
         }
     }
-    let _ = write.open_table(crate::METADATA).unwrap().insert(0, 6).unwrap();
+    let _ = write.open_table(crate::METADATA).unwrap().insert(0, 7).unwrap();
     shukuzo_store::testing::of_earlier_inputs(&write, &[]);
     write.commit().unwrap();
     drop(db);

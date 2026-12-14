@@ -3,26 +3,21 @@
 //! range, at the close, and at the state import and pruning, so the per-block commits of
 //! the chain database never pay for it.
 
-use crate::StoreError;
-use crate::state::flat::upgrade;
-use redb::{
-    Database, ReadOnlyTable, ReadTransaction, ReadableDatabase as _, ReadableTable as _,
-    TableDefinition,
-};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+
+use redb::{Database, ReadOnlyTable, ReadTransaction, ReadableDatabase as _, TableDefinition};
+
+use crate::StoreError;
 
 /// The last block of the last range applied to the flat rows and branch rows, or of the imported
 /// state before the first close.
 pub(crate) const APPLIED: TableDefinition<'_, (), (u32, [u8; 32])> =
     TableDefinition::new("applied");
 
-/// Format versions of the state database and its flat rows.
+/// The state database's format version.
 pub(crate) const METADATA: TableDefinition<'_, u8, u32> = TableDefinition::new("state_metadata");
-
-/// The version key for the flat-row encoding.
-pub(crate) const FLAT_LAYOUT: u8 = 1;
 
 /// The state database's file name in the store directory.
 pub(crate) const FILE: &str = "state.redb";
@@ -135,37 +130,20 @@ impl View {
 
 /// Opens the state database of the existing store in `directory`. A store is named only after
 /// its state database (`create`), so a store without one lost it, and opening refuses it: its
-/// flat state is the state every read below the key indexes answers from. A flat state of the
-/// layout before this one is upgraded first.
+/// flat state is the state every read below the key indexes answers from.
 pub(crate) fn open(
     directory: &Path,
     builder: &redb::Builder,
     writes: &crate::metrics::Writes,
 ) -> Result<Database, StoreError> {
-    let writes = writes.database("state");
-    let db = match super::existing(directory.join(FILE), builder, writes.clone()) {
+    match crate::store::existing(directory.join(FILE), builder, writes.database("state")) {
         Err(StoreError::AccessPath { path: _, source })
             if source.kind() == std::io::ErrorKind::NotFound =>
         {
-            return Err(StoreError::MissingStore { path: PathBuf::from(directory) });
+            Err(StoreError::MissingStore { path: PathBuf::from(directory) })
         }
-        opened => opened?,
-    };
-    if let Some(from @ (upgrade::FROM | upgrade::BRANCHED)) = layout(&db.begin_read()?)? {
-        crate::format::upgrading("state database flat layout", from, crate::state::flat::LAYOUT);
-        upgrade::upgrade(&db, &writes)?;
+        opened => opened,
     }
-    Ok(db)
-}
-
-/// The flat layout the state database read by `read` records.
-pub(crate) fn layout(read: &ReadTransaction) -> Result<Option<u32>, StoreError> {
-    Ok(read.open_table(METADATA)?.get(FLAT_LAYOUT)?.map(|row| row.value()))
-}
-
-/// The flat layout the state database written by `write` records.
-pub(crate) fn layout_in(write: &redb::WriteTransaction) -> Result<Option<u32>, StoreError> {
-    Ok(write.open_table(METADATA)?.get(FLAT_LAYOUT)?.map(|row| row.value()))
 }
 
 /// Creates the empty state database of a store being created in `directory`, synchronized
@@ -183,11 +161,8 @@ pub(crate) fn create(
     let creating = directory.join("pending").join(FILE);
     let db = super::created(&creating, path.clone(), builder, writes.clone())?;
     let write = db.begin_write()?;
-    super::create_state_tables(&write)?;
-    let mut metadata = write.open_table(METADATA)?;
-    let _ = metadata.insert(0, crate::format::STATE)?;
-    let _ = metadata.insert(FLAT_LAYOUT, crate::state::flat::LAYOUT)?;
-    drop(metadata);
+    crate::store::create_state_tables(&write)?;
+    let _ = write.open_table(METADATA)?.insert(0, crate::format::STATE)?;
     let _ = write.open_table(super::STORE_ID)?.insert((), *identity)?;
     crate::sync::commit(write, &writes)?;
     fs::rename(&creating, &path).map_err(crate::error::access(&path))?;

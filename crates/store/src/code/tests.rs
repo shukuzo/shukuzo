@@ -363,10 +363,10 @@ fn statement_reads_no_cached_code() {
 /// naming a recorded runtime loads no code.
 #[test]
 fn declared_sources_load_no_recorded_code() {
-    let runtime = |spec_version, entry| {
+    let runtime = |spec_version, system_version, entry| {
         shukuzo_test_support::runtime::metadata_code(
             spec_version,
-            1,
+            system_version,
             shukuzo_test_support::runtime::storage_metadata(
                 ("Example", 0),
                 "Example",
@@ -375,10 +375,10 @@ fn declared_sources_load_no_recorded_code() {
             ),
         )
     };
-    let substitute = runtime(3, "Substitute");
+    let substitute = runtime(3, 0, "Substitute");
     let input = Input {
         first: 0,
-        codes: [runtime(1, "Stored"), runtime(2, "Second"), runtime(3, "Substituted")],
+        codes: [runtime(1, 1, "Stored"), runtime(2, 1, "Second"), runtime(3, 1, "Substituted")],
         substitutes: serde_json::json!({"30": format!("0x{}", hex::encode(substitute))}),
     };
     let code = |number| match number {
@@ -427,6 +427,10 @@ fn declared_sources_load_no_recorded_code() {
         store.runtimes().forget_code(*hash);
     }
     crate::probe::tests::clear(crate::probe::Site::CodeValueRead);
+    assert_eq!(
+        &store.state().unwrap().runtime_version().unwrap(),
+        selections.last().unwrap().code().version()
+    );
     assert_eq!(declared(), selected);
     assert_eq!(crate::code::identities(capture.sources(), &mut charge).unwrap(), identified);
     let (typed, _charge) =

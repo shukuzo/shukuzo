@@ -37,7 +37,6 @@ pub use crate::import::blocks::{Blocks, HeaderProof, HeaderSteps};
 pub(crate) mod history;
 pub(crate) mod index;
 pub use crate::import::history::point::Rows;
-pub use crate::import::history::point::latest::{LatestRows, LatestSource};
 pub use crate::import::history::{
     History, LookupMetadata, LookupRuns, LookupSource, Requested, keys_after,
 };

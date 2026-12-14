@@ -99,7 +99,6 @@ fn drain_preserves_every_main_and_child_native_version() {
                 key,
                 block,
                 &crate::store::Hold::Work(store.core.lease(block)),
-                crate::import::history::point::Absent::Captured(None),
                 crate::import::history::point::Provenance::Reported,
                 &mut allocated,
             );
@@ -519,31 +518,8 @@ impl History {
 
     /// This history with its store closed and opened again over its directory.
     pub(crate) fn reopened(self) -> Self {
-        self.reopened_after(|_, _| {})
-    }
-
-    /// This history with its store closed, `change` committed to its chain database and its
-    /// state database, and the store opened again over its directory.
-    pub(crate) fn reopened_after(
-        self,
-        change: impl FnOnce(&redb::WriteTransaction, &redb::WriteTransaction),
-    ) -> Self {
-        self.reopened_over(|directory| {
-            let db = redb::Database::open(directory.join("store.redb")).unwrap();
-            let state = redb::Database::open(directory.join(crate::store::view::FILE)).unwrap();
-            let (write, stated) = (db.begin_write().unwrap(), state.begin_write().unwrap());
-            change(&write, &stated);
-            stated.commit().unwrap();
-            write.commit().unwrap();
-        })
-    }
-
-    /// This history with its store closed, `closed` run over its directory, and the store
-    /// opened again over it.
-    pub(crate) fn reopened_over(self, closed: impl FnOnce(&std::path::Path)) -> Self {
         let Self { store, states, chain, sdk, authorities, _directory } = self;
         drop(store);
-        closed(_directory.path());
         let store = crate::Store::open(
             _directory.path(),
             chain.chain(),
@@ -895,12 +871,7 @@ fn merge_unlinks_a_shared_segment_after_its_last_reader() {
 
 /// The file start, or none for the flat row, and the written block `select` chooses for
 /// `key` at `block`, and the row gets it took.
-fn selected(
-    store: &crate::Store,
-    key: &[u8],
-    block: u32,
-    absent: Option<u32>,
-) -> (Option<(Option<u32>, u32)>, usize) {
+fn selected(store: &crate::Store, key: &[u8], block: u32) -> (Option<(Option<u32>, u32)>, usize) {
     let entry = Entry::Main(Entry::of(key).into_owned());
     let published = store.core.published.load_full();
     let mut reads = Vec::new();
@@ -912,14 +883,16 @@ fn selected(
             catalogue: &published.published.catalogue,
             indexes: &published.published.indexes,
             blocks_per_file: store.chain().blocks_per_file(),
-            provenance: crate::availability::Provenance::Applied,
         },
         &crate::import::history::point::EntryKey { entry: &entry, key },
         block,
-        absent,
         &mut shukuzo_core::memory::Charge::default(),
-        &mut reads,
-        None,
+        Some(&mut reads),
+        either::Either::Right(crate::import::history::point::Seed::files(
+            &published.published,
+            &entry,
+            block,
+        )),
     )
     .unwrap()
     .map(|selected| match selected {
@@ -928,7 +901,7 @@ fn selected(
             written,
             keys: _,
         } => (Some(*from), written),
-        Selected::Flat { row: _, written } => (None, written),
+        Selected::Flat { row: _, written, snapshot: _ } => (None, written),
         Selected::Held { .. } => unreachable!("no selection is held"),
     });
     (selected, crate::probe::tests::counted(crate::probe::Site::FlatRowGot))
@@ -938,8 +911,7 @@ fn selected(
 /// with a key index. A point read takes the greatest place starting at or before its block,
 /// whose version precedes every later place's, in the newest range holding the key; it gets
 /// no flat row. An inline version at offset 10 and one at 40, in successive segments, read
-/// at 35 answer 10; arrays alike; a key only the closing range holds is found there; a
-/// version at or below the absence boundary is the boundary's.
+/// at 35 answer 10. Arrays behave alike. A key only the closing range holds is found there.
 #[test]
 fn indexed_points_select_the_greatest_place_at_or_before_their_block() {
     let blocks_per_file = 64;
@@ -975,26 +947,11 @@ fn indexed_points_select_the_greatest_place_at_or_before_their_block() {
         vec![first, 2 * first],
         "the closing and the open range are indexed"
     );
-    assert_eq!(selected(store, &inline, first + 35, None), (Some((Some(first), first + 10)), 0));
-    assert_eq!(
-        selected(store, &inline, first + 40, None),
-        (Some((Some(first + 32), first + 40)), 0)
-    );
-    assert_eq!(selected(store, &array, first + 35, None), (Some((Some(first), first + 15)), 0));
-    assert_eq!(
-        selected(store, &array, first + 45, None),
-        (Some((Some(first + 32), first + 45)), 0)
-    );
-    assert_eq!(
-        selected(store, &closing, 2 * first + 20, None),
-        (Some((Some(first), first + 5)), 0)
-    );
-    assert_eq!(selected(store, &inline, first + 35, Some(first + 20)), (None, 0));
-    assert_eq!(
-        selected(store, &inline, first + 35, Some(first + 9)),
-        (Some((Some(first), first + 10)), 0)
-    );
-    assert_eq!(selected(store, &array, first + 9, Some(first + 9)), (None, 0));
+    assert_eq!(selected(store, &inline, first + 35), (Some((Some(first), first + 10)), 0));
+    assert_eq!(selected(store, &inline, first + 40), (Some((Some(first + 32), first + 40)), 0));
+    assert_eq!(selected(store, &array, first + 35), (Some((Some(first), first + 15)), 0));
+    assert_eq!(selected(store, &array, first + 45), (Some((Some(first + 32), first + 45)), 0));
+    assert_eq!(selected(store, &closing, 2 * first + 20), (Some((Some(first), first + 5)), 0));
     let loaded = store.core.published.load();
     let index = &loaded.published.indexes[&first];
     let entry = Entry::Main(Entry::of(&array).into_owned());
@@ -1010,7 +967,6 @@ fn indexed_points_select_the_greatest_place_at_or_before_their_block() {
         &flat,
         2 * first + 31,
         &crate::store::Hold::Work(store.core.lease(2 * first + 31)),
-        crate::import::history::point::Absent::Captured(None),
         crate::import::history::point::Provenance::Reported,
         &mut shukuzo_core::memory::Charge::default(),
     );
@@ -1022,7 +978,6 @@ fn indexed_points_select_the_greatest_place_at_or_before_their_block() {
             block: 2 * first + 31,
             prefix: vec![0x44; 32],
             limit: crate::import::history::point::Limit { rows: 16, bytes: 1 << 20 },
-            absent: crate::import::history::point::Absent::Captured(None),
             provenance: crate::import::history::point::Provenance::Reported,
             admit: shukuzo_core::memory::Charge::default(),
         },
@@ -1071,7 +1026,7 @@ fn indexed_misses_fall_to_the_row() {
         vec![2 * blocks_per_file, 3 * blocks_per_file]
     );
     assert_eq!(
-        selected(store, &key, 3 * blocks_per_file + 20, None),
+        selected(store, &key, 3 * blocks_per_file + 20),
         (Some((None, blocks_per_file + 5)), 1)
     );
     history.verify(&[key, other], &[]);
@@ -1246,7 +1201,7 @@ fn oversized_eligible_runs_stay_inline_with_1_mib_values() {
         "the range file holds the key with no array"
     );
     assert_eq!(
-        selected(&history.store, &key, 2 * blocks_per_file - 2, None),
+        selected(&history.store, &key, 2 * blocks_per_file - 2),
         (Some((Some(blocks_per_file), 2 * blocks_per_file - 2)), 0),
         "the range file's version, through the block's range's Keys before the row"
     );
@@ -1289,20 +1244,20 @@ fn closed_range_reads_skip_an_array_starting_after_their_block() {
         "two arrays and no inline version"
     );
     assert_eq!(
-        selected(&history.store, &key, blocks_per_file + 40, None),
+        selected(&history.store, &key, blocks_per_file + 40),
         (Some((Some(blocks_per_file), blocks_per_file + 31)), 0),
         "the key index"
     );
     history.store.close_all().unwrap();
     assert!(!history.store.core.published.load().published.indexes.contains_key(&blocks_per_file));
     assert_eq!(
-        selected(&history.store, &key, blocks_per_file + 40, None),
+        selected(&history.store, &key, blocks_per_file + 40),
         (Some((Some(blocks_per_file), blocks_per_file + 31)), 0),
         "the block's range's Keys, before the row"
     );
     let history = history.reopened();
     assert_eq!(
-        selected(&history.store, &key, blocks_per_file + 40, None),
+        selected(&history.store, &key, blocks_per_file + 40),
         (Some((Some(blocks_per_file), blocks_per_file + 31)), 0),
         "after reopening"
     );

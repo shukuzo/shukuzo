@@ -2282,8 +2282,7 @@ fn a_pass_skips_an_irrelevant_final_runs_page_without_decoding() {
                 At { page: 0, run: 0 },
                 Window { lower: 105, block: 105 },
                 |_| false,
-                &mut None,
-                None
+                &mut None
             )
             .unwrap()
             .is_none()
@@ -2297,7 +2296,6 @@ fn a_pass_skips_an_irrelevant_final_runs_page_without_decoding() {
             Window { lower: 105, block: 105 },
             |key| key >= b"key".as_slice(),
             &mut None,
-            None,
         )
         .unwrap()
         .unwrap();
@@ -2336,7 +2334,7 @@ fn passed_runs_load_no_entry() {
         let mut bounds = None;
         while let Some(at) = next {
             let Some(walked) =
-                passing.pass(&mut decoding, at, window, |_| false, &mut bounds, None).unwrap()
+                passing.pass(&mut decoding, at, window, |_| false, &mut bounds).unwrap()
             else {
                 break;
             };
@@ -2381,7 +2379,6 @@ fn passed_runs_load_no_entry() {
                     Window { lower: 1, block: 0 },
                     |key| key >= bound.as_slice(),
                     &mut bounds,
-                    None,
                 )
                 .unwrap()
             else {
@@ -2412,14 +2409,7 @@ fn passed_runs_load_no_entry() {
     while let Some(at) = next {
         let decodes = unread.reads.unit_decodes;
         let passed = unread
-            .pass(
-                &mut decoding,
-                at,
-                Window { lower: 4_096, block: 4_096 },
-                |_| false,
-                &mut bounds,
-                None,
-            )
+            .pass(&mut decoding, at, Window { lower: 4_096, block: 4_096 }, |_| false, &mut bounds)
             .unwrap();
         assert_eq!(unread.reads.unit_decodes, decodes);
         let Some(walked) = passed else {

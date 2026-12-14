@@ -604,7 +604,7 @@ async fn a_read_drops_the_markers_of_empty_bodies() {
     let relation = crate::history::Relation::Outcomes { aligned: None, plan: Arc::new(outcomes) };
     let (_, plan) = crate::history::read(
         &statement,
-        Entry::Extrinsics,
+        &Entry::Extrinsics,
         4093..=4095,
         4093,
         &relation,

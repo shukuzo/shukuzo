@@ -1,11 +1,11 @@
 use std::path::Path;
 
-use redb::{ReadableDatabase as _, TableHandle as _};
+use redb::ReadableDatabase as _;
 use sc_client_api::backend::NewBlockState;
 use sp_blockchain::HeaderBackend as _;
 
-use crate::store::backend::tests::{Signed, finalize, import};
-use crate::store::{COMMITTED, FINALIZED, MERKLE, METADATA, RESUME, view};
+use crate::store::backend::tests::{self, Signed};
+use crate::store::{self, view};
 
 /// A store of `chain` at `path` with three finalized blocks, closed.
 fn written(chain: &mut Signed, path: &Path) {
@@ -13,8 +13,8 @@ fn written(chain: &mut Signed, path: &Path) {
     for index in 1..=3_u8 {
         let parent = chain.headers[chain.headers.len() - 1].clone();
         let (header, changes) = chain.child(&store, &parent, (b"a", vec![index; 8]), &[]);
-        import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
-        finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
+        tests::import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
+        tests::finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
         chain.headers.push(header);
     }
 }
@@ -22,66 +22,45 @@ fn written(chain: &mut Signed, path: &Path) {
 /// A head as the chain database records it: its number and hash.
 type Head = Option<(u32, [u8; 32])>;
 
-/// The chain database's version, its two heads, and whether it holds the Merkle table.
-fn recorded(path: &Path) -> (Option<u32>, Head, Head, bool) {
+/// The chain database's version and its two heads.
+fn recorded(path: &Path) -> (Option<u32>, Head, Head) {
     let db = redb::Database::open(path.join("store.redb")).unwrap();
     let read = db.begin_read().unwrap();
-    let version = read.open_table(METADATA).unwrap().get(0).unwrap().map(|row| row.value());
-    let resume = read.open_table(RESUME).unwrap();
+    let version = read.open_table(store::METADATA).unwrap().get(0).unwrap().map(|row| row.value());
+    let resume = read.open_table(store::RESUME).unwrap();
     let head = |key| resume.get(key).unwrap().map(|row| row.value());
-    let merkle = read.list_tables().unwrap().any(|table| table.name() == MERKLE.name());
-    (version, head(COMMITTED), head(FINALIZED), merkle)
+    (version, head(store::COMMITTED), head(store::FINALIZED))
 }
 
 /// The chain row the chain database at `path` keeps.
 fn chain_row(path: &Path) -> Vec<u8> {
     let db = redb::Database::open(path.join("store.redb")).unwrap();
     let read = db.begin_read().unwrap();
-    read.open_table(crate::store::CHAIN).unwrap().get(0).unwrap().unwrap().value().to_vec()
+    read.open_table(store::CHAIN).unwrap().get(0).unwrap().unwrap().value().to_vec()
 }
 
-/// Rewrites the closed chain database at `path` as `version` records the same store: version 3
-/// with one head, each with the Merkle table, and each before version 6 without the declaration
-/// history.
+/// Rewrites the closed chain database at `path` as `version` records the same store.
 fn downgrade(path: &Path, version: u32) {
     let db = redb::Database::open(path.join("store.redb")).unwrap();
     let write = db.begin_write().unwrap();
-    if version < crate::format::DECLARED {
-        let _ = write.delete_table(crate::code::declared::DECLARATIONS).unwrap();
-    }
-    if version == crate::format::STORE_UPGRADED {
-        let _ = write.open_table(RESUME).unwrap().remove(FINALIZED).unwrap();
-    }
-    let _ = write.open_table(MERKLE).unwrap().insert(b"a".as_slice(), b"b".as_slice()).unwrap();
-    let _ = write.open_table(METADATA).unwrap().insert(0, version).unwrap();
+    let _ = write.open_table(store::METADATA).unwrap().insert(0, version).unwrap();
     crate::testing::of_earlier_inputs(&write, &[]);
-    let _ = write.open_table(METADATA).unwrap().insert(16, 3).unwrap();
+    let _ = write.open_table(store::METADATA).unwrap().insert(16, 3).unwrap();
     std::fs::remove_file(path.join("block-times")).unwrap();
     write.commit().unwrap();
 }
 
-/// Leaves the chain database at `path` as a process killed during its upgrade from `version`
-/// leaves it: the file as the open database, version 3's finalized row the open commits first,
-/// and the upgrade's uncommitted transaction have written it.
-fn killed(path: &Path, version: u32) {
+/// Captures the chain database at `path` just before the upgrade commits.
+fn killed(path: &Path) {
     let file = path.join("store.redb");
     let image = path.join("killed");
     {
         let db = redb::Builder::new().set_cache_size(1 << 16).open(&file).unwrap();
-        if version == crate::format::STORE_UPGRADED {
-            crate::store::finalized_recorded(&db).unwrap().commit().unwrap();
-        }
-        let upgrade = crate::store::upgraded(&db).unwrap();
+        let upgrade = store::upgraded(&db).unwrap();
         let _ = std::fs::copy(&file, &image).unwrap();
         drop(upgrade);
     }
     std::fs::rename(&image, &file).unwrap();
-}
-
-/// The finalized head a chain database of `version` records for a store finalized through its
-/// committed head `committed`.
-fn finalized_at(version: u32, committed: Head) -> Head {
-    if version == crate::format::STORE_UPGRADED { None } else { committed }
 }
 
 #[test]
@@ -109,22 +88,18 @@ fn open_refuses_a_changed_slot_in_the_committed_prefix() {
     assert_eq!(std::fs::read(&path).unwrap(), slots);
 }
 
-/// A version 3 to 8 chain database opens as the current version with one logged line: version
-/// 3's finalized head is the head it committed, recorded before the store loads, and the Merkle
-/// table versions 3 and 4 kept is deleted. The upgrade writes the chain database alone and leaves
-/// the state database as it is.
+/// An earlier chain database opens at the current version with one logged line. Its upgrade
+/// leaves the state database as it is.
 #[test]
 fn an_earlier_store_opens_upgraded() {
     for version in crate::format::STORE_UPGRADED..crate::format::STORE {
         let mut chain = Signed::new();
         let directory = shukuzo_test_utils::directory::scratch();
         written(&mut chain, directory.path());
-        let (_, committed, finalized, merkle) = recorded(directory.path());
+        let (_, committed, finalized) = recorded(directory.path());
         assert!(committed.is_some());
         assert_eq!(finalized, committed);
-        assert!(!merkle);
-        let current = (Some(crate::format::STORE), committed, committed, false);
-        let earlier = finalized_at(version, committed);
+        let current = (Some(crate::format::STORE), committed, committed);
         let slots = directory.path().join("block-times");
         let fresh = std::fs::read(&slots).unwrap();
         assert_eq!(
@@ -136,17 +111,13 @@ fn an_earlier_store_opens_upgraded() {
         );
         let row = chain_row(directory.path());
         downgrade(directory.path(), version);
-        assert_eq!(recorded(directory.path()), (Some(version), committed, earlier, true));
+        assert_eq!(recorded(directory.path()), (Some(version), committed, committed));
         let state = std::fs::read(directory.path().join(view::FILE)).unwrap();
         {
             let db = redb::Database::open(directory.path().join("store.redb")).unwrap();
-            if version == crate::format::STORE_UPGRADED {
-                crate::store::finalized_recorded(&db).unwrap().commit().unwrap();
-            }
             // reason: the store's upgrade keeps its chain inputs in the same transaction.
-            let upgrade = crate::store::upgraded(&db).unwrap();
-            let _ =
-                upgrade.open_table(crate::store::CHAIN).unwrap().insert(0, row.as_slice()).unwrap();
+            let upgrade = store::upgraded(&db).unwrap();
+            let _ = upgrade.open_table(store::CHAIN).unwrap().insert(0, row.as_slice()).unwrap();
             upgrade.commit().unwrap();
         }
         assert!(
@@ -156,7 +127,7 @@ fn an_earlier_store_opens_upgraded() {
         assert_eq!(recorded(directory.path()), current);
         std::fs::write(&slots, &fresh).unwrap();
         downgrade(directory.path(), version);
-        let (store, lines) = crate::store::tests::logged(|| {
+        let (store, lines) = store::tests::logged(|| {
             chain.reopen_pruned(directory.path(), crate::pruning::Pruning::default())
         });
         assert_eq!(
@@ -191,15 +162,12 @@ fn an_upgrade_killed_before_its_commit_is_finished_by_the_next_open() {
         let mut chain = Signed::new();
         let directory = shukuzo_test_utils::directory::scratch();
         written(&mut chain, directory.path());
-        let (_, committed, _, _) = recorded(directory.path());
+        let (_, committed, _) = recorded(directory.path());
         downgrade(directory.path(), version);
-        killed(directory.path(), version);
+        killed(directory.path());
         std::fs::write(directory.path().join("block-times"), [0; 13]).unwrap();
-        assert_eq!(recorded(directory.path()), (Some(version), committed, committed, true));
+        assert_eq!(recorded(directory.path()), (Some(version), committed, committed));
         drop(chain.reopen_pruned(directory.path(), crate::pruning::Pruning::default()));
-        assert_eq!(
-            recorded(directory.path()),
-            (Some(crate::format::STORE), committed, committed, false)
-        );
+        assert_eq!(recorded(directory.path()), (Some(crate::format::STORE), committed, committed));
     }
 }

@@ -917,8 +917,7 @@ impl Statement {
             ) => crate::signers::postings(self, &blocks, signer)?,
             _ => Vec::new(),
         };
-        let plan =
-            history::read(self, entry.clone(), blocks.clone(), first, &relation, None, postings)?.1;
+        let plan = history::read(self, &entry, blocks.clone(), first, &relation, None, postings)?.1;
         let table = table::extrinsics(plan)?;
         status::table(self, table.logical_plan().clone(), Some(BTreeSet::from([entry])), blocks)
     }

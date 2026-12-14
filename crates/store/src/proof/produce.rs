@@ -202,7 +202,7 @@ fn chosen(
         }
     } else {
         let latest = catalogue.latest(entry, start);
-        let anchor = crate::state::kept::bounded(published, latest, start, None);
+        let anchor = crate::state::kept::bounded(published, latest, start);
         if let Some(crate::import::history::point::Catalogued { key: (_, origin), held: record }) =
             anchor.snapshot()
         {

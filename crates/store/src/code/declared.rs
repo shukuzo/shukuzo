@@ -243,24 +243,34 @@ type Forms<'facts> = BTreeMap<(Kind, &'facts str, &'facts str), Form<'facts>>;
 impl Declaring {
     /// The runtime of `prepared`, the facts of `code`; `None` where it has no metadata this
     /// node reads.
-    fn of(runtimes: &Cache, code: &[u8; HASH_LEN], prepared: &Prepared) -> Option<Self> {
-        let metadata = prepared.metadata()?;
+    fn of(
+        runtimes: &Cache,
+        code: &[u8; code::HASH_BYTES],
+        prepared: &Prepared,
+    ) -> Result<Option<Self>, StoreError> {
+        let Some(metadata) = prepared.metadata()? else { return Ok(None) };
         // reason: a runtime whose metadata this node cannot type still executes its blocks; its
         // states are held as unknown and their typed reads refused.
-        let facts =
-            runtimes.facts(&metadata.identity(), || Ok(Some(metadata.clone()))).ok().flatten()?;
-        if facts.pallets().is_ok() { Some(Self { code: *code, facts }) } else { None }
+        let Ok(Some(facts)) = runtimes.facts(&metadata.identity(), || Ok(Some(metadata.clone())))
+        else {
+            return Ok(None);
+        };
+        if facts.pallets().is_err() {
+            return Ok(None);
+        }
+        Ok(Some(Self { code: *code, facts }))
     }
 
     fn select(
         runtimes: &Cache,
         hash: &[u8; code::HASH_BYTES],
         prepared: &Prepared,
-    ) -> Selected<Self> {
-        match Self::of(runtimes, hash, prepared) {
+    ) -> Result<Selected<Self>, StoreError> {
+        let runtime = Self::of(runtimes, hash, prepared)?;
+        Ok(match runtime {
             Some(runtime) => Selected::Typed(runtime),
             None => Selected::Untyped(Some(*hash)),
-        }
+        })
     }
 
     /// The form of every name the runtime declares.
@@ -606,21 +616,21 @@ fn boundaries<B: AsRef<[u8]>, F: FnOnce() -> Result<Option<B>, StoreError>>(
         .filter(|(from, _)| until.is_none_or(|until| *from < until));
     let Some((from, replacement)) = replacement else {
         let prepared = runtimes.declared(write, admitted)?;
-        return Ok(vec![(block, Declaring::select(runtimes, &hash.0, &prepared))]);
+        return Ok(vec![(block, Declaring::select(runtimes, &hash.0, &prepared)?)]);
     };
     let substitute =
         runtimes.admitted(write, &replacement.hash(), || Ok(Some(replacement.blob())))?;
     let replaced = match substitute {
         Some(substitute) => {
             let prepared = runtimes.declared(write, substitute)?;
-            Declaring::select(runtimes, &replacement.hash(), &prepared)
+            Declaring::select(runtimes, &replacement.hash(), &prepared)?
         }
         None => return Err(StoreError::MissingRecord),
     };
     // reason: a code replaced from its first state declares nothing, so only its version is read.
     Ok(if from > block {
         let prepared = runtimes.declared(write, admitted)?;
-        vec![(block, Declaring::select(runtimes, &hash.0, &prepared)), (from, replaced)]
+        vec![(block, Declaring::select(runtimes, &hash.0, &prepared)?), (from, replaced)]
     } else {
         vec![(block, replaced)]
     })
@@ -638,7 +648,7 @@ fn runtime(
         return Ok(None);
     };
     let prepared = runtimes.declared(write, admitted)?;
-    Ok(Declaring::of(runtimes, code, &prepared))
+    Declaring::of(runtimes, code, &prepared)
 }
 
 /// Decides the states of the code `recorded` in `code/1`, which the next recorded code ends at

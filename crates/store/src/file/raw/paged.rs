@@ -2734,8 +2734,7 @@ impl<'file> Pages<'file> {
     /// version already chosen. Runs outside the window pass without loading their entries;
     /// whole pages outside it pass unread when their fences prove they cannot cross the bound.
     /// `bounds` belongs to one monotonic walk with the same window and `stop` predicate: it
-    /// retains whether that page holds no accepted key, until the walk leaves it. `active`, when
-    /// supplied, is checked before each page inspection, including unread pages.
+    /// retains whether that page holds no accepted key until the walk leaves it.
     pub(crate) fn pass(
         &mut self,
         decoding: &mut Decoding,
@@ -2743,21 +2742,16 @@ impl<'file> Pages<'file> {
         window: Window,
         stop: impl Fn(&[u8]) -> bool,
         bounds: &mut Option<(u32, bool)>,
-        active: Option<&dyn Fn() -> bool>,
     ) -> Result<Option<Walked>, StoreError> {
-        let result = (|| {
-            loop {
-                if active.is_some_and(|active| !active()) {
-                    return Err(StoreError::QueryClosed);
-                }
-                if let ControlFlow::Break(found) =
-                    self.pass_page(decoding, &mut at, window, &stop, bounds)?
-                {
-                    return Ok(found);
-                }
+        // Bound: each pass advances a page or stops at a match or the end of the walk.
+        loop {
+            let step = self
+                .pass_page(decoding, &mut at, window, &stop, bounds)
+                .map_err(|error| self.error(error))?;
+            if let ControlFlow::Break(found) = step {
+                return Ok(found);
             }
-        })();
-        result.map_err(|error| self.error(error))
+        }
     }
 
     /// What a pass does at the page `at` names: breaks with the run it serves or the end of the
@@ -2778,7 +2772,6 @@ impl<'file> Pages<'file> {
             Some(_) | None => None,
         };
         if known.is_none() {
-            crate::probe::count(crate::probe::Site::PassPageInspected, 1);
             match self.skip(page, window, stop) {
                 Skip::To(next) => {
                     *at = At { page: narrow(next), run: 0 };
@@ -2925,50 +2918,6 @@ impl<'file> Pages<'file> {
         })?;
         self.reads.logical_decodes += 1;
         Ok(row)
-    }
-
-    /// Resolves the arrays of the run `walked` reached: its versions, inline and in arrays, in
-    /// block order.
-    pub(crate) fn walked_versions(
-        &mut self,
-        decoding: &mut Decoding,
-        walked: &mut Walked,
-    ) -> Result<usize, StoreError> {
-        self.versions_of(decoding, &mut walked.loaded)
-    }
-
-    /// The first of the resolved versions of the run `walked` reached written at or after
-    /// `block`.
-    pub(crate) fn walked_from(&self, walked: &Walked, block: u32) -> usize {
-        let domain = self.descriptor.domain;
-        walked.loaded.from(u64::from(block.saturating_sub(domain.first)), domain)
-    }
-
-    /// The block of version `version` of the resolved versions of the run `walked` reached.
-    pub(crate) fn walked_block(&self, walked: &Walked, version: usize) -> u32 {
-        self.version_block(&walked.loaded, version).0
-    }
-
-    /// The native payload length of version `version` of the resolved versions of the run
-    /// `walked` reached.
-    pub(crate) fn walked_payload(
-        &self,
-        walked: &Walked,
-        version: usize,
-    ) -> Result<usize, StoreError> {
-        self.version_payload(&walked.loaded, version)
-    }
-
-    /// Version `version`'s row of the resolved versions of the run `walked` reached, within
-    /// `allowance`.
-    pub(crate) fn walked_version<R: crate::file::raw::StorageRow>(
-        &mut self,
-        decoding: &mut Decoding,
-        walked: &Walked,
-        version: usize,
-        allowance: usize,
-    ) -> Result<R, StoreError> {
-        self.version_row(decoding, &walked.loaded, version, allowance)
     }
 
     /// The row of the run `walked` reached, its chosen version's native payload written once

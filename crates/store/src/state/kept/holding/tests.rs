@@ -1,3 +1,4 @@
+use crate::availability::Provenance;
 use crate::state::kept::{Selection, reads};
 use crate::store::drain::tests::History;
 use redb::{ReadableDatabase as _, ReadableTable as _};
@@ -62,6 +63,34 @@ fn source_answers_match_sdk_through_close_prune_and_reopen() {
     let child_initial = vec![(key(0), Some(vec![128; 40])), (key(1), Some(vec![129; 40]))];
     let mut history =
         History::kept(32, vec![(None, initial), (Some(child.clone()), child_initial)], Some(8));
+    let check_child = |history: &History, held: bool| {
+        let store = &history.store;
+        let head = store.finalized(None).unwrap().unwrap();
+        let entry = Entry::Child(child.storage_key().to_vec().into());
+        let requested =
+            crate::import::Requested { entries: BTreeSet::from([entry.clone()]), blocks: 31..=31 };
+        let capture = store.history(&head, core::slice::from_ref(&requested), None).unwrap();
+        let kept = capture.kept(&entry, 31..=31).unwrap();
+        let point = store.require_point(&head, &entry, 31);
+        let mut charge = shukuzo_core::memory::Charge::default();
+        let (exact, _) = capture.point_row(&entry, 31, &key(1), Provenance::Applied, &mut charge);
+        let rows = capture.rows(&requested.entries, requested.blocks, None).unwrap();
+        assert_eq!(rows.as_slice().len(), 1);
+        let available = crate::availability::require(&rows, &requested.entries);
+        if held {
+            let (row, _) = point.unwrap().row(&key(1), Provenance::Applied, &mut charge);
+            let value = row.unwrap().unwrap().into_stored().unwrap().unwrap().bytes;
+            assert_eq!(value, vec![129; 40]);
+            assert_eq!(kept, core::slice::from_ref(&(31..=31)));
+            assert_eq!(exact.unwrap().unwrap().into_stored().unwrap().unwrap().bytes, value);
+            available.unwrap();
+        } else {
+            assert_eq!(kept, []);
+            assert!(matches!(point, Err(crate::StoreError::MissingHistory { block: 31 })));
+            assert!(matches!(exact, Err(crate::StoreError::MissingHistory { block: 31 })));
+            core::assert_matches!(available, Err(crate::StoreError::MissingHistory { block: 31 }));
+        }
+    };
     let mut first = 31;
     let mut checked = answers(&history, &child, first);
     for number in 32..=67 {
@@ -80,8 +109,12 @@ fn source_answers_match_sdk_through_close_prune_and_reopen() {
         let counts = answers(&history, &child, first);
         checked.0 += counts.0;
         checked.1 += counts.1;
+        if number == 39 {
+            check_child(&history, true);
+        }
         if number == 63 {
             history.store.close_all().unwrap();
+            check_child(&history, false);
             first = number + 1 - 8;
             let counts = answers(&history, &child, first);
             checked.0 += counts.0;

@@ -235,7 +235,7 @@ pub(crate) async fn receive(
 ///
 /// [`Refusal::Window`] where it starts below the block `chain`'s warp proofs begin at.
 fn window(blocks: NonZeroU32, top: u32, chain: &Chain) -> Result<u32, Refusal> {
-    let start = top.saturating_sub(blocks.get() - 1);
+    let start = shukuzo_kernel::blocks::floor(top, blocks.get(), 0);
     match chain.warp_start().1 {
         Some(fork) if start < fork.block.1 => {
             Err(Refusal::Window { blocks: blocks.get(), start, checkpoint: fork.block.1, top })

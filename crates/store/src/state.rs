@@ -524,6 +524,12 @@ impl BlockTrie {
         self.flat().merkle()
     }
 
+    /// The version of the selected runtime, including any chain substitute.
+    pub fn runtime_version(&self) -> Result<sp_version::RuntimeVersion, StoreError> {
+        let flat = self.flat();
+        code::version(&flat.chain, &flat.runtimes, flat)
+    }
+
     pub(crate) fn over(flat: FlatStorage) -> Self {
         let root = match &flat.unfinalized {
             Some(applied) => applied.header_root,

@@ -501,7 +501,7 @@ fn commits_in_one_transaction() {
             .flat_map(|(_, _, source)| source.changes())
             .find(|changes| changes.number() == header2.number)
             .and_then(|changes| {
-                let row = crate::generation::merkle_written(changes, wanted)?;
+                let row = changes.merkle_rows().find(|row| row.key == wanted)?;
                 Some((changes.number(), row.value.map(StorageBytes::into_owned)))
             });
         assert_eq!(removed, Some((header2.number, None)));

@@ -263,7 +263,7 @@ async fn bounded_open_history_survives_append_and_closing() {
     assert_eq!(files.len(), 1);
     let (_, raw) = history::read(
         &tests::statement(&session, [entry.clone()]),
-        entry.clone(),
+        &entry,
         4094..=4094,
         4094,
         &Relation::Raw,
@@ -367,7 +367,7 @@ async fn bounded_open_history_survives_append_and_closing() {
     assert_eq!(reopened_values, [21, 31]);
     let (_, changes) = history::read(
         &tests::statement(&session, [entry.clone()]),
-        entry,
+        &entry,
         4096..=4096,
         4096,
         &Relation::Raw,
@@ -585,7 +585,7 @@ async fn native_reads_partition_and_order() {
                 blocks: 4093..=4093,
             }],
         ),
-        Entry::Main(Entry::of(b"created").into_owned()),
+        &Entry::Main(Entry::of(b"created").into_owned()),
         4093..=4093,
         0,
         &Relation::Raw,
@@ -788,14 +788,9 @@ async fn history_preserves_authenticated_absence() {
     let mut after = before.clone();
     let _ = after.remove(&first);
     let _ = after.remove(&second);
-    let (directory, store, _, document) =
+    let (_directory, store, _, _) =
         closed(vec![before, after.clone(), after], Default::default(), None, &[]);
     let head = store.authority_set().head().unwrap().clone();
-    drop(store);
-    let kinds =
-        [Kind::Storage(file::Storage::Changes(Entry::Main(Entry::of(&key("Trees")).into_owned())))];
-    assert_eq!(tests::forget(directory.path(), &kinds), 1);
-    let store = tests::reopen(directory.path(), &document);
     let session = Session::new(&Head::new(store), head, 64 << 20).unwrap();
     let context = tests::context(&session);
     let (_, point) =
@@ -839,7 +834,7 @@ async fn history_preserves_authenticated_absence() {
     }
     let (_, rows) = history::read(
         &tests::statement(&session, [Entry::Main(Entry::of(&key("Trees")).into_owned())]),
-        Entry::Main(Entry::of(&key("Trees")).into_owned()),
+        &Entry::Main(Entry::of(&key("Trees")).into_owned()),
         4094..=4095,
         4094,
         &Relation::Typed(tests::fields(

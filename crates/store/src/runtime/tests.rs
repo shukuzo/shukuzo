@@ -14,7 +14,7 @@ impl Prepared {
     fn encode(&self) -> Vec<u8> {
         self.encode_responses(
             &self.responses(),
-            self.typed.get().map(|(_, bytes)| bytes.as_slice()),
+            self.selected.get().map(Vec::as_slice),
             self.aura.get(),
         )
     }
@@ -99,6 +99,133 @@ fn aura_slot_duration_persists_before_sharing() {
 }
 
 #[test]
+fn raw_calls_restore_the_metadata_index_after_pruning() {
+    let blob = crate::import::tests::kept::runtime(true);
+    for typed in [true, false] {
+        let mut history =
+            crate::store::drain::tests::History::new(crate::store::SEGMENT_BLOCKS, Vec::new());
+        let mut code = history.store.runtime(&blob).unwrap();
+        let hash = code.hash();
+        let identity = code.metadata().unwrap().identity();
+        if !typed {
+            drop(code);
+            history = history.reopened();
+            code = history.store.runtime(&blob).unwrap();
+        }
+        let facts = code.record().unwrap();
+        assert!(facts.selected.get().is_some());
+        assert_eq!(facts.typed.get().is_some(), typed);
+        let write = history.store.core().db.begin_write().unwrap();
+        crate::runtime::follow_code(&write, &history.store).unwrap();
+        write.commit().unwrap();
+
+        assert!(matches!(
+            history.store.recorded_facts(&identity),
+            Err(StoreError::UnknownMetadata)
+        ));
+        let _ = code.serialized_call(Call::parse("Core_version", &[]).unwrap()).unwrap();
+        assert_eq!(facts.typed.get().is_some(), typed);
+        {
+            let read = history.store.core().db.begin_read().unwrap();
+            let index = read.open_table(crate::runtime::METADATA_IDENTITIES).unwrap();
+            assert!(index.get((identity, hash)).unwrap().is_some(), "typed={typed}");
+        }
+        let _ = history.commit(
+            vec![(sp_storage::well_known_keys::CODE.to_vec(), Some(blob.clone()))],
+            Vec::new(),
+        );
+        let reopened = history.reopened();
+        assert_eq!(reopened.store.metadata_identity(&hash).unwrap(), identity);
+        assert_eq!(
+            reopened.store.recorded_facts(&identity).unwrap().metadata().identity(),
+            identity
+        );
+    }
+}
+
+#[test]
+fn cold_core_version_reads_one_record_without_typing_metadata() {
+    let mut history =
+        crate::store::drain::tests::History::new(crate::store::SEGMENT_BLOCKS, Vec::new());
+    let blob = crate::import::tests::kept::runtime(true);
+    let _ =
+        history.commit(vec![(sp_storage::well_known_keys::CODE.to_vec(), Some(blob))], Vec::new());
+    let history = history.reopened();
+    let state = history.store.state().unwrap();
+    let lookups = || crate::sync::testing::counts(&history.store).runtime_lookups;
+    let before = lookups();
+    let selection = state.execution_code(sp_core::traits::CallContext::Offchain).unwrap();
+    let code = selection.code();
+    let answer = code.serialized_call(Call::parse("Core_version", &[]).unwrap()).unwrap();
+    assert_eq!(answer.get(), format!(r#""0x{}""#, hex::encode(code.version().encode())));
+    assert_eq!(lookups() - before, 1);
+    let facts = code.facts.get().unwrap();
+    assert!(facts.selected.get().is_some());
+    assert!(facts.typed.get().is_none());
+}
+
+#[test]
+fn child_root_versions_reuse_the_selected_parent_code() {
+    let history =
+        crate::store::drain::tests::History::new(crate::store::SEGMENT_BLOCKS, Vec::new());
+    let state = history.store.state().unwrap();
+    let parent = state.code(sp_core::traits::CallContext::Onchain).unwrap();
+    let version = parent.code().version();
+    let before = crate::sync::testing::counts(&history.store).runtime_lookups;
+    for _ in 0..2 {
+        assert_eq!(
+            state.execution_version().unwrap(),
+            (version.state_version(), version.extrinsics_root_state_version())
+        );
+    }
+    assert_eq!(crate::sync::testing::counts(&history.store).runtime_lookups, before);
+}
+
+#[test]
+fn damaged_version_prefix_preserves_store_and_state_errors() {
+    let history =
+        crate::store::drain::tests::History::new(crate::store::SEGMENT_BLOCKS, Vec::new())
+            .reopened();
+    let store = &history.store;
+    let hash = store.chain().code().hash();
+    let write = store.core().db.begin_write().unwrap();
+    let _ = write
+        .open_table(crate::runtime::PREPARED)
+        .unwrap()
+        .insert(hash, b"damaged".as_slice())
+        .unwrap();
+    write.commit().unwrap();
+
+    let state = store.state().unwrap().runtime_version().unwrap_err();
+    assert!(
+        matches!(state, StoreError::InvalidScale(shukuzo_core::scale::ScaleError::Decode(_))),
+        "{state}"
+    );
+    let stored = store.runtime_version(&hash).unwrap_err();
+    assert!(matches!(stored, StoreError::Decode(_)), "{stored}");
+}
+
+#[test]
+fn version_and_raw_calls_do_not_decode_the_type_registry() {
+    let directory = tempfile::tempdir().unwrap();
+    let store =
+        crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let runtime = store.chain().code();
+    let calls: Responses = vec![(("Core_version".to_owned(), Vec::new()), vec![42])];
+    let row = ((runtime.version(), Some(b"".as_slice()), calls), None::<Vec<u8>>).encode();
+    let write = store.core().db.begin_write().unwrap();
+    crate::runtime::write_recording(&write, &runtime.hash(), &row, None).unwrap();
+    write.commit().unwrap();
+    store.runtimes().forget_code(runtime.hash());
+
+    let code = store.runtime(runtime.blob()).unwrap();
+    assert_eq!(code.version(), runtime.version());
+    let call = Call::parse("Core_version", &[]).unwrap();
+    assert_eq!(code.serialized_call(call).unwrap().get(), r#""0x2a""#);
+    assert!(matches!(code.metadata(), Err(StoreError::InvalidScale(_))));
+}
+
+#[test]
 fn persisted_calls_keep_one_directory_and_the_first_canonical_response() {
     let version = shukuzo_test_support::runtime::version("calls", 1, 1, &[("Core", 5)]);
     for count in [8, 32] {
@@ -173,7 +300,7 @@ fn metadata_state_call_preparation_flushes_before_sharing() {
     let durations = read.open_table(crate::runtime::DURATIONS).unwrap();
     assert!(durations.get(code.hash()).unwrap().is_none());
     let persisted = Prepared::decode(row.value()).unwrap();
-    assert!(persisted.metadata().is_some());
+    assert!(persisted.metadata().unwrap().is_some());
     let response = &persisted.core;
     assert_eq!(response.serialized(response.response.get().unwrap()).unwrap().get(), raw.get());
 }
@@ -728,7 +855,7 @@ fn pruning_one_code_keeps_metadata_of_another_code() {
         &write,
         &obsolete,
         &encoded,
-        Some(&facts.metadata().unwrap().identity()),
+        Some(&facts.metadata().unwrap().unwrap().identity()),
     )
     .unwrap();
     super::follow_code(&write, &store).unwrap();

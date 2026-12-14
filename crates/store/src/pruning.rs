@@ -109,14 +109,6 @@ impl Pruning {
             Ok(_) | Err(_) => Err(StoreError::UnsupportedPruning),
         }
     }
-
-    /// The first of the blocks through the finalized `head` whose body the declaration keeps.
-    pub(crate) fn first_body(&self, head: &crate::store::FinalHead) -> u32 {
-        match self.blocks {
-            Some(count) => head.number().saturating_sub(count.get() - 1),
-            None => 0,
-        }
-    }
 }
 
 /// The pruning as the flags that state it are spelled: `--state-pruning` and `--blocks-pruning`,

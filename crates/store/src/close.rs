@@ -1590,7 +1590,7 @@ pub(crate) fn record(
     let mut files = transaction.open_table(FILES)?;
     let mut metadata = transaction.open_table(crate::store::METADATA)?;
     let mut revisions = transaction.open_table(crate::store::CATALOGUE_REVISION)?;
-    crate::store::files_changed(&mut metadata, &mut revisions)?;
+    crate::store::catalogue_changed(&mut revisions)?;
     let mut next = store.core().facts();
     if let Some((range, view)) = applied {
         let _ = next.indexes.remove(&range);

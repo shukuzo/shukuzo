@@ -1,4 +1,5 @@
 use shukuzo_core::merkle::StorageBytes;
+use shukuzo_kernel::limits;
 
 use crate::StoreError;
 use crate::block::Key;
@@ -220,11 +221,7 @@ fn compact_size(length: usize) -> Result<u64, StoreError> {
 
 /// Adds `added` to `total`, refusing when the format-3 SCALE size exceeds `u32::MAX`.
 fn add_scale(total: &mut u64, added: u64) -> Result<(), StoreError> {
-    let Some(next) = total.checked_add(added) else { return Err(StoreError::ChangesTooLarge) };
-    if next > u64::from(u32::MAX) {
-        return Err(StoreError::ChangesTooLarge);
-    }
-    *total = next;
+    *total = limits::changes_end(*total, added).ok_or(StoreError::ChangesTooLarge)?;
     Ok(())
 }
 
@@ -433,17 +430,6 @@ impl<R: std::io::Read> Limited<R> {
         Self { inner, buf: [0; READ_BUFFER], pos: 0, filled: 0, count: 0, io_failed: false }
     }
 
-    fn check_limit(&mut self, added: u64) -> Result<(), parity_scale_codec::Error> {
-        let Some(next) = self.count.checked_add(added) else {
-            return Err(parity_scale_codec::Error::from(BEYOND_OFFSETS));
-        };
-        if next > u64::from(u32::MAX) {
-            return Err(parity_scale_codec::Error::from(BEYOND_OFFSETS));
-        }
-        self.count = next;
-        Ok(())
-    }
-
     fn refill(&mut self) -> Result<usize, parity_scale_codec::Error> {
         loop {
             match self.inner.read(&mut self.buf) {
@@ -490,7 +476,7 @@ impl<R: std::io::Read> Limited<R> {
         if remaining == 0 {
             return Ok(());
         }
-        self.check_limit(u64::from(length))?;
+        self.count = limits::changes_end(self.count, u64::from(length)).ok_or(BEYOND_OFFSETS)?;
         if dest.is_empty() && remaining <= READ_CHUNK {
             dest.reserve_exact(remaining);
         }
@@ -538,7 +524,7 @@ impl<R: std::io::Read> parity_scale_codec::Input for Limited<R> {
         let Ok(length) = u64::try_from(into.len()) else {
             return Err(parity_scale_codec::Error::from(BEYOND_OFFSETS));
         };
-        self.check_limit(length)?;
+        self.count = limits::changes_end(self.count, length).ok_or(BEYOND_OFFSETS)?;
         while !into.is_empty() {
             if self.pos == self.filled && self.refill()? == 0 {
                 return Err(parity_scale_codec::Error::from("not enough Changes input"));
@@ -1184,14 +1170,14 @@ pub(crate) mod tests {
             let expected = u64::try_from(Compact(value).encoded_size()).unwrap();
             assert_eq!(compact_size(widen(value)).unwrap(), expected, "value={value}");
         }
-        let mut at_limit = u64::from(u32::MAX) - 1;
-        add_scale(&mut at_limit, 1).unwrap();
+        let mut at_limit = u64::from(u32::MAX);
+        core::assert_matches!(add_scale(&mut at_limit, 1), Err(StoreError::ChangesTooLarge));
         assert_eq!(at_limit, u64::from(u32::MAX));
-        assert!(matches!(add_scale(&mut at_limit, 1), Err(StoreError::ChangesTooLarge)));
 
         let mut limited = Limited::new(&[][..]);
-        limited.check_limit(u64::from(u32::MAX)).unwrap();
-        assert!(limited.check_limit(1).is_err());
+        limited.count = at_limit;
+        assert_eq!(u8::decode(&mut limited), Err(BEYOND_OFFSETS.into()));
+        assert_eq!(limited.count, at_limit);
     }
 
     #[test]

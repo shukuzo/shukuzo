@@ -808,20 +808,49 @@ pub(crate) fn before_ethereum(
     crate::ethereum::api_version(Kind::new(chain, runtimes, number, code).code()).is_none()
 }
 
-pub(crate) fn original(
-    runtimes: &runtime::Cache,
-    state: &FlatStorage,
-) -> Result<((u32, H256), Arc<Code>), StoreError> {
+fn source(state: &FlatStorage) -> Result<(crate::block::Key, H256), StoreError> {
     let at = state.position()?;
     // The state root authenticated the identity persisted with its :code history row.
     let Some(hash) = state.code_hash()? else {
         return Err(StoreError::MissingCodeEntry { block: at.number });
     };
-    let code = runtimes.code(&hash.0, || {
-        let Some(value) = state.get(None, CODE)? else {
-            return Err(StoreError::MissingCode { block: at.number });
-        };
-        Ok(value.bytes)
-    })?;
+    Ok((at, hash))
+}
+
+fn blob(state: &FlatStorage, block: u32) -> Result<Vec<u8>, StoreError> {
+    let Some(value) = state.get(None, CODE)? else { return Err(StoreError::MissingCode { block }) };
+    Ok(value.bytes)
+}
+
+/// A recorded version needs neither the stored blob nor its metadata. An unrecorded change,
+/// such as a held block's upgrade, declares its version in the blob.
+pub(crate) fn version(
+    chain: &Chain,
+    runtimes: &runtime::Cache,
+    state: &FlatStorage,
+) -> Result<sp_version::RuntimeVersion, StoreError> {
+    let (at, hash) = source(state)?;
+    let version = match runtimes.version(&hash.0) {
+        Ok(Some(version)) => version,
+        Ok(None) => {
+            runtimes.code_with(&hash.0, || blob(state, at.number), || Ok(None))?.version().clone()
+        }
+        Err(StoreError::Decode(source)) => {
+            return Err(StoreError::InvalidScale(shukuzo_core::scale::ScaleError::Decode(source)));
+        }
+        Err(error) => return Err(error),
+    };
+    match replaced(chain, at.number, version.spec_version) {
+        Some((_, code)) => Ok(code.version().clone()),
+        None => Ok(version),
+    }
+}
+
+pub(crate) fn original(
+    runtimes: &runtime::Cache,
+    state: &FlatStorage,
+) -> Result<((u32, H256), Arc<Code>), StoreError> {
+    let (at, hash) = source(state)?;
+    let code = runtimes.code(&hash.0, || blob(state, at.number))?;
     Ok(((at.number, H256::from(at.hash)), code))
 }

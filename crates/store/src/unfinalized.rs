@@ -108,9 +108,6 @@ const SIBLING_BLOCKS: usize = 32;
 /// keeps the header of a displaced block.
 pub(crate) const DISPLACED: TableDefinition<'_, [u8; 32], &[u8]> =
     TableDefinition::new("displaced");
-/// The held blocks an earlier binary's archive import checked, which no SDK verifier imported, so
-/// no SDK consensus state covers them. Open reverts them and deletes the table.
-pub(crate) const STAGED: TableDefinition<'_, (u32, [u8; 32]), ()> = TableDefinition::new("staged");
 /// The best block, where it is held above the finalized head.
 pub(crate) const BEST: TableDefinition<'_, (), [u8; 32]> = TableDefinition::new("best");
 /// The SDK's leaf set, as `LeafSet::prepare_transaction` encodes it.

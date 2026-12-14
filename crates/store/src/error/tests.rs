@@ -86,10 +86,6 @@ fn messages_name_the_payload_and_not_the_cause() {
         "derived table code/0 is another version than the one this binary keeps; keep it and sync into a new base path"
     );
     assert_eq!(
-        StoreError::UnsupportedFlatRevision { found: Some(0) }.to_string(),
-        "flat row derivation version 0 is unsupported; keep it and sync into a new base path"
-    );
-    assert_eq!(
         StoreError::UnsupportedVersion {
             found: Some(crate::format::STORE + 1),
             opens: crate::format::STORE
@@ -202,10 +198,6 @@ fn kind_classifies_each_failure() {
         (StoreError::MalformedFile { file: kept_file() }, ErrorKind::Damaged),
         (StoreError::UnsupportedVersion { found: Some(0), opens: 1 }, ErrorKind::Damaged),
         (StoreError::UnsupportedVersion { found: Some(2), opens: 1 }, ErrorKind::Newer),
-        (
-            StoreError::UnsupportedFlatRevision { found: Some(crate::state::flat::VERSION + 1) },
-            ErrorKind::Newer,
-        ),
         (StoreError::StoreClosed { cause: crate::Cause::Terminate }, ErrorKind::Ended),
         (StoreError::AuthoritySetExpired { block: 2, set: 7 }, ErrorKind::Ended),
         (

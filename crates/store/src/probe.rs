@@ -60,8 +60,6 @@ pub(crate) enum Site<'at> {
     DrainPreparing,
     /// The generations a drain selected, counted in generations.
     DrainSelected,
-    /// An entry's empty ranges a history read over a window.
-    EmptyRanges,
     /// An old value read by a runtime call.
     ExecutionOldValueRead,
     /// A point of store work where a test runs its fault.
@@ -131,8 +129,6 @@ pub(crate) enum Site<'at> {
     },
     /// A region reader opened through the store's cache.
     PagesOpened(Seen<'at, crate::file::raw::paged::Pages<'at>>),
-    /// A page inspected while passing runs.
-    PassPageInspected,
     /// A pin that holds its lease and has not yet taken writing.
     PinLeased,
     /// A changes file a point read positioned directly, and so examined.

@@ -9516,6 +9516,7 @@ dependencies = [
  "serde_json",
  "shukuzo-core",
  "shukuzo-executor",
+ "shukuzo-kernel",
  "shukuzo-store",
  "shukuzo-test-support",
  "shukuzo-test-utils",

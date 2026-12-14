@@ -1,5 +1,3 @@
-pub(crate) mod latest;
-
 use core::ops::{Bound, ControlFlow};
 use core::{fmt, mem};
 use std::sync::Arc;
@@ -16,28 +14,10 @@ use crate::file::raw::StorageRow;
 use crate::file::{self, Kind, Storage};
 use crate::import::cursor::FileReads;
 use crate::state::held::{Branch, Cursor, Place, Trie};
+use crate::state::kept::HistoryAnchor;
 use crate::store::{Committed, Core, Published};
 
 pub(crate) const NATIVE_TUPLE_LENGTH_BYTES: usize = 2 * 5;
-
-/// The block after which history holds every write of a read's entry, so a key without a later
-/// version is absent there.
-#[derive(Clone, Copy)]
-pub(crate) enum Absent {
-    /// Fixed by an import capture's availability rows, which already require the entry kept.
-    Captured(Option<u32>),
-    /// The complete component's empty baseline where it has no preceding snapshot.
-    Baseline,
-}
-
-impl Absent {
-    fn at(self, published: &Published, entry: &Entry, block: u32) -> Option<u32> {
-        match self {
-            Self::Captured(at) => at,
-            Self::Baseline => crate::state::kept::baseline(published, block, entry),
-        }
-    }
-}
 
 /// The most one batch holds: its rows and their bytes.
 #[derive(Debug, Clone, Copy)]
@@ -46,6 +26,66 @@ pub(crate) struct Limit {
     pub rows: usize,
     /// The bytes of one batch's rows.
     pub bytes: usize,
+}
+
+/// The source chosen from one immutable publication. The snapshot number identifies
+/// its exact file, never a new search for a predecessor.
+#[derive(Clone, Copy)]
+pub(crate) enum Seed {
+    Flat,
+    Snapshot(u32),
+    Empty(u32),
+    Unbounded,
+}
+
+impl Seed {
+    /// A reported version needs the seed before retained writes. A later snapshot
+    /// preserves the value but loses the block that wrote it.
+    pub(crate) fn at(facts: &Published, block: u32, provenance: Provenance) -> u32 {
+        if provenance == Provenance::Reported
+            && !crate::state::kept::flat_available(facts, block)
+            && crate::state::kept::start(facts, block).is_some()
+        {
+            facts.first_write(block).saturating_sub(1).min(block)
+        } else {
+            block
+        }
+    }
+
+    pub(crate) fn files(facts: &Published, entry: &Entry, at: u32) -> Self {
+        match crate::state::kept::source(facts, &facts.catalogue, entry, at) {
+            HistoryAnchor::Snapshot(snapshot) => Self::Snapshot(snapshot.key.1),
+            HistoryAnchor::Absent(at) => Self::Empty(at),
+            HistoryAnchor::Unbounded => Self::Unbounded,
+        }
+    }
+
+    /// A State owns the publication whose components its caller already holds.
+    fn state(facts: &Published, entry: &Entry, block: u32, provenance: Provenance) -> Self {
+        if crate::state::kept::flat_available(facts, block) {
+            return Self::Flat;
+        }
+        let at = Self::at(facts, block, provenance);
+        Self::files(facts, entry, at)
+    }
+
+    fn source<'catalogue>(
+        self,
+        facts: &Published,
+        catalogue: &'catalogue crate::store::Catalogue,
+        entry: &Entry,
+    ) -> (Option<u32>, Option<Catalogued<'catalogue>>) {
+        match self {
+            Self::Flat => (Some(facts.view.applied), None),
+            Self::Snapshot(at) => {
+                let file = crate::import::history::exact_snapshot(catalogue, entry, at)
+                    .expect("the selected snapshot belongs to this publication");
+                (Some(at), Some(file))
+            }
+            Self::Empty(at) => (Some(at), None),
+            Self::Unbounded => (None, None),
+        }
+    }
 }
 
 /// What a cursor over the rows of one entry at one block reads.
@@ -58,8 +98,6 @@ pub(crate) struct Request {
     pub prefix: Vec<u8>,
     /// The most one batch holds.
     pub limit: Limit,
-    /// Where the proof of the entry's absence comes from.
-    pub absent: Absent,
     /// Whether the rows carry the block that wrote them.
     pub provenance: Provenance,
     /// The admission each batch's workspace is charged to.
@@ -78,8 +116,8 @@ pub struct Rows<R: StorageRow> {
     limit: Limit,
     /// The next batch's row limit: the row limit, or for a growing cursor one row doubling to it.
     rows: usize,
-    absent: Absent,
     provenance: Provenance,
+    seed: Seed,
     admit: shukuzo_core::memory::Charge,
     reserved: usize,
     ended: bool,
@@ -109,7 +147,7 @@ impl<R: StorageRow> fmt::Debug for Rows<R> {
 /// they were cut at and the workspace they hold.
 struct Merge {
     tables: Arc<Committed>,
-    boundary: Option<u32>,
+    boundary: u32,
     inputs: Vec<Input<'static>>,
     bytes: usize,
     /// The buffer the next handed value is read into, unless the value it last held was kept.
@@ -320,7 +358,24 @@ impl<R: StorageRow> Rows<R> {
         hold: crate::store::Hold,
         publication: Arc<crate::state::kept::Publication>,
     ) -> Self {
-        let Request { entry, block, prefix, limit, absent, provenance, admit } = request;
+        let seed = Seed::state(
+            &publication.committed().published,
+            &request.entry,
+            request.block,
+            request.provenance,
+        );
+        Self::from_seed(core, chain, request, hold, publication, seed)
+    }
+
+    pub(crate) fn from_seed(
+        core: Arc<Core>,
+        chain: &H256,
+        request: Request,
+        hold: crate::store::Hold,
+        publication: Arc<crate::state::kept::Publication>,
+        seed: Seed,
+    ) -> Self {
+        let Request { entry, block, prefix, limit, provenance, admit } = request;
         let branch = Arc::clone(publication.layers(block).branch);
         Self {
             core,
@@ -332,8 +387,8 @@ impl<R: StorageRow> Rows<R> {
             to: Bound::Unbounded,
             limit,
             rows: limit.rows,
-            absent,
             provenance,
+            seed,
             admit,
             reserved: 0,
             ended: false,
@@ -483,20 +538,10 @@ impl<R: StorageRow> Rows<R> {
         let (mut inputs, boundary, opened) = match resumed {
             Some(merge) => (merge.inputs, merge.boundary, None),
             None => {
-                // reason: the inventory answers only a block before the drained one; at a
-                // later block the flat rows hold the entry, so a closing, which reads its
-                // range there while a reader may hold the inventory's preparation, never
-                // waits for it.
-                let (boundary, mut opened) = open_view(
-                    published,
-                    &self.entry,
-                    self.block,
-                    self.absent,
-                    self.provenance,
-                    &mut |bytes| {
+                let (boundary, mut opened) =
+                    open_view(published, &self.entry, self.block, self.seed, &mut |bytes| {
                         batch_reserve(bytes, &mut used, &mut self.reserved, &mut self.admit)
-                    },
-                )?;
+                    })?;
                 opened.held = self.held_cursor.take();
                 (Vec::new(), boundary, Some(opened))
             }
@@ -575,30 +620,13 @@ struct Frame<'frame> {
     chain: H256,
     /// The blocks of one file range.
     blocks_per_file: u32,
-    boundary: Option<u32>,
+    boundary: u32,
     core: &'frame Core,
     /// Minimum raw head required to continue an existing merge without reseeking.
     continue_at: Option<&'frame [u8]>,
 }
 
 impl Frame<'_> {
-    /// What the batch's sources walk.
-    const fn scope(&self) -> Scope<'_> {
-        Scope { entry: self.entry, prefix: self.prefix, to: self.to, active: None }
-    }
-}
-
-/// What a source walks in key order: the entry, the prefix every key starts with, the upper bound
-/// and the reader's liveness.
-#[derive(Clone, Copy)]
-struct Scope<'scope> {
-    entry: &'scope Entry,
-    prefix: &'scope [u8],
-    to: Bound<&'scope [u8]>,
-    active: Option<&'scope dyn Fn() -> bool>,
-}
-
-impl Scope<'_> {
     /// Whether `key` belongs to the entry read.
     fn wanted(&self, key: &[u8]) -> bool {
         !matches!(self.entry, Entry::Main(wanted) if *wanted != Entry::of(key))
@@ -615,69 +643,25 @@ struct Opened<'catalogue> {
 
 /// The boundary above which a batch's first read merges its sources, with the sources it opens;
 /// the bounds' bytes are admitted first.
-fn open_view<'published>(
+fn open_view<'published, Reserve: FnMut(usize) -> Result<(), StoreError>>(
     published: &'published Committed,
     entry: &Entry,
     block: u32,
-    absent: Absent,
-    provenance: Provenance,
-    reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
-) -> Result<(Option<u32>, Opened<'published>), StoreError> {
+    seed: Seed,
+    reserve: &mut Reserve,
+) -> Result<(u32, Opened<'published>), StoreError> {
     let entry_bytes = crate::availability::entry_bytes(entry)?;
     let bound_bytes = entry_bytes.checked_mul(4).ok_or(StoreError::SizeOverflow)?;
     reserve(bound_bytes)?;
-    let absent = absent.at(&published.published, entry, block);
-    let flat = flat_source(&published.published, block, absent);
+    let facts = &published.published;
+    let flat = crate::state::kept::flat_available(facts, block);
     let (boundary, snapshot) = if flat {
-        (Some(published.published.view.applied), None)
+        (Some(facts.view.applied), None)
     } else {
-        let sources = version_base(
-            &published.published,
-            &published.published.catalogue,
-            entry,
-            block,
-            absent,
-            provenance,
-        );
-        let sources = if sources.boundary().is_none() {
-            crate::state::kept::source(
-                &published.published,
-                &published.published.catalogue,
-                entry,
-                block,
-                absent,
-            )
-        } else {
-            sources
-        };
-        (sources.boundary(), sources.snapshot())
+        seed.source(facts, &facts.catalogue, entry)
     };
-    require_boundary(boundary, block)?;
+    let boundary = boundary.ok_or(StoreError::MissingHistory { block })?;
     Ok((boundary, Opened { snapshot, flat, held: None }))
-}
-
-/// A read of the recorded write walks from the seed kept before those writes. Later
-/// snapshots contain the same values without their write blocks.
-fn version_base<'catalogue>(
-    published: &Published,
-    catalogue: &'catalogue crate::store::Catalogue,
-    entry: &Entry,
-    block: u32,
-    absent: Option<u32>,
-    provenance: Provenance,
-) -> crate::state::kept::HistoryAnchor<'catalogue> {
-    let at = match provenance {
-        Provenance::Reported if crate::state::kept::start(published, block).is_some() => {
-            published.first_write(block).saturating_sub(1).min(block)
-        }
-        Provenance::Applied | Provenance::Reported => block,
-    };
-    if let Some(empty) = absent
-        && empty > at
-    {
-        return crate::state::kept::HistoryAnchor::Absent(empty);
-    }
-    crate::state::kept::source(published, catalogue, entry, at, absent)
 }
 
 /// Merges a batch's sources and hands the rows they win, at most `limit`: the rows and the bytes
@@ -871,7 +855,7 @@ fn open_files<'frame>(
     lent: &mut Lent,
     reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
-    let (entry, block, from) = (frame.entry, frame.block, frame.from);
+    let (entry, block) = (frame.entry, frame.block);
     let (chain, blocks_per_file) = (frame.chain, frame.blocks_per_file);
     let (published, boundary) = (frame.published, frame.boundary);
     files(
@@ -903,8 +887,7 @@ fn open_files<'frame>(
             };
             let window = file::raw::paged::Window { lower, block };
             let opened = (held, region, opening);
-            let source =
-                file_source(opened, from, &frame.scope(), window, from_bytes, lent, reserve)?;
+            let source = file_source(opened, frame, window, from_bytes, lent, reserve)?;
             if let Some(source) = source {
                 inputs.push(Input { source, ended: false });
             }
@@ -914,18 +897,17 @@ fn open_files<'frame>(
 }
 
 /// The source of a file opened as `opened`, its hold, region and the reads finding it, walked
-/// from `from` within `scope` over the versions in `window`: fenced while the region's kept
+/// within the bounds of `frame` over the versions in `window`: fenced while the region's kept
 /// fences place its first key after `from`, none when they hold no key within the bounds.
 fn file_source(
     opened: (crate::pin::Pin<'static>, Arc<crate::pin::CheckedRegion>, file::raw::Reads),
-    from: &Bound<Vec<u8>>,
-    scope: &Scope<'_>,
+    frame: &Frame<'_>,
     window: file::raw::paged::Window,
     from_bytes: usize,
     lent: &mut Lent,
     reserve: &mut impl FnMut(usize) -> Result<(), StoreError>,
 ) -> Result<Option<Source<'static>>, StoreError> {
-    let Scope { entry: _, prefix, to, active: _ } = *scope;
+    let (from, prefix, to) = (frame.from, frame.prefix, frame.to);
     let from_key = match from {
         Bound::Unbounded => prefix,
         Bound::Included(key) | Bound::Excluded(key) => key.as_slice(),
@@ -1013,7 +995,7 @@ fn open_indexed(
     let (prefix, from) = (frame.prefix, frame.from);
     let (published, boundary) = (frame.published, frame.boundary);
     for (&first, index) in published.published.indexes.iter().rev() {
-        if first > block || index.last().is_none_or(|last| boundary.is_some_and(|at| last <= at)) {
+        if first > block || index.last().is_none_or(|last| last <= boundary) {
             continue;
         }
         let Some(keys) = index.keys(entry) else { continue };
@@ -1039,24 +1021,6 @@ fn open_indexed(
     Ok(())
 }
 
-fn source_boundary(
-    published: &Published,
-    entry: &Entry,
-    block: u32,
-    absent: Option<u32>,
-) -> (bool, Option<u32>) {
-    let flat = crate::state::kept::flat_available(published, block);
-    let snapshot =
-        crate::state::kept::source(published, &published.catalogue, entry, block, absent)
-            .snapshot();
-    let boundary = (if flat { Some(published.view.applied) } else { None })
-        .or_else(|| snapshot.map(|catalogued| catalogued.key.1))
-        .into_iter()
-        .chain(absent)
-        .max();
-    (flat, boundary)
-}
-
 /// Charges `bytes` more to a batch that has used `used`, and reserves from `admit` what its use
 /// passes beyond `reserved`.
 fn batch_reserve(
@@ -1069,13 +1033,6 @@ fn batch_reserve(
     if *used > *reserved {
         crate::finality::admission(admit, *used - *reserved)?;
         *reserved = *used;
-    }
-    Ok(())
-}
-
-fn require_boundary(boundary: Option<u32>, block: u32) -> Result<(), StoreError> {
-    if boundary.is_none() {
-        return Err(StoreError::MissingHistory { block });
     }
     Ok(())
 }
@@ -1159,7 +1116,7 @@ fn files<'published>(
     wanted: &Entry,
     block: u32,
     snapshot: Option<Catalogued<'published>>,
-    boundary: Option<u32>,
+    at: u32,
     blocks_per_file: u32,
     mut receive: impl FnMut(
         &'published Kind,
@@ -1169,7 +1126,6 @@ fn files<'published>(
         Option<&'published crate::pin::RangeFile>,
     ) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
-    let at = boundary.expect("state source boundary was checked");
     // reason: a range's files hold only its blocks, so none before the boundary's range ends
     // after the boundary.
     for file in published.catalogue.sources(wanted, at / blocks_per_file..=block / blocks_per_file)
@@ -1222,10 +1178,10 @@ impl Keys<'_> {
     /// Walks to the next run with a version this source serves.
     fn advance(
         &mut self,
-        scope: &Scope<'_>,
+        frame: &Frame<'_>,
         decoding: &mut file::raw::paged::Decoding,
     ) -> Result<(), StoreError> {
-        let Scope { entry: _, prefix, to, active } = *scope;
+        let (prefix, to) = (frame.prefix, frame.to);
         let window = self.window;
         self.head = loop {
             let Some(at) = self.next else { break None };
@@ -1238,7 +1194,6 @@ impl Keys<'_> {
                 window,
                 |key: &[u8]| past_bounds(key, prefix, &to),
                 &mut self.bounds,
-                active,
             )?
             else {
                 self.next = None;
@@ -1260,7 +1215,7 @@ impl Keys<'_> {
                 self.next = None;
                 break None;
             }
-            if !scope.wanted(key) {
+            if !frame.wanted(key) {
                 continue;
             }
             if walked.chosen().is_some_and(|(version, _)| version >= window.lower) {
@@ -1474,28 +1429,21 @@ fn projection_bytes(key: usize, row: usize) -> Result<usize, StoreError> {
 }
 
 impl Held {
-    /// Steps to the first key from the cursor whose writes `serves` accepts, given the branch
-    /// and the key's newest write.
-    fn advance(
-        &mut self,
-        scope: &Scope<'_>,
-        mut serves: impl FnMut(&Branch, Place) -> Result<bool, StoreError>,
-    ) -> Result<(), StoreError> {
-        self.stands = loop {
-            crate::import::require_active(scope.active)?;
-            let Some((key, place)) = self.cursor.write() else { break false };
-            if past_bounds(key, scope.prefix, &scope.to) {
-                break false;
+    /// Steps to the first key whose newest write follows the snapshot or interval base.
+    fn advance(&mut self, frame: &Frame<'_>) {
+        self.stands = false;
+        // Bound: each pass consumes one held key or stops at the first match or upper bound.
+        while let Some((key, place)) = self.cursor.write() {
+            if past_bounds(key, frame.prefix, &frame.to) {
+                break;
             }
-            if scope.wanted(key) && serves(&self.branch, place)? {
-                break true;
+            if frame.wanted(key) && place.number() > frame.boundary {
+                self.stands = true;
+                crate::probe::count(crate::probe::Site::MergeRowExamined, 1);
+                break;
             }
             self.cursor.advance();
-        };
-        if self.stands {
-            crate::probe::count(crate::probe::Site::MergeRowExamined, 1);
         }
-        Ok(())
     }
 
     /// The key this source stands at and its newest write.
@@ -1648,7 +1596,7 @@ impl Indexed {
                 }
             }
             let Some(place) = crate::state::index::latest(places, block)
-                .filter(|place| boundary.is_none_or(|at| place.last > at))
+                .filter(|place| place.last > boundary)
                 .copied()
             else {
                 continue;
@@ -1662,12 +1610,9 @@ impl Indexed {
                 Some(array) => pages.select_array(&mut lent.decoding, array, block)?,
                 None => pages.select_at(&mut lent.decoding, place.at, block)?,
             };
-            let Some(chosen) =
-                chosen.filter(|chosen| boundary.is_none_or(|at| chosen.block() > at))
-            else {
-                continue;
-            };
-            break Some(chosen);
+            if let Some(chosen) = chosen.filter(|chosen| chosen.block() > boundary) {
+                break Some(chosen);
+            }
         };
         if self.head.is_some() {
             crate::probe::count(crate::probe::Site::MergeRowExamined, 1);
@@ -1749,16 +1694,11 @@ impl Input<'_> {
                 frame.provenance,
                 frame.published.published.view.applied,
             )?,
-            Source::Held(held) => {
-                let boundary = frame.boundary;
-                held.advance(&frame.scope(), |_, newest| {
-                    Ok(boundary.is_none_or(|at| newest.number() > at))
-                })?;
-            }
-            Source::Keys(keys) => keys.advance(&frame.scope(), &mut lent.decoding)?,
+            Source::Held(held) => held.advance(frame),
+            Source::Keys(keys) => keys.advance(frame, &mut lent.decoding)?,
             Source::Fenced(fenced) => {
                 let mut keys = fenced.open(lent, reserve)?;
-                keys.advance(&frame.scope(), &mut lent.decoding)?;
+                keys.advance(frame, &mut lent.decoding)?;
                 self.source = Source::Keys(keys);
             }
             Source::Indexed(indexed) => indexed.advance(frame, lent, reserve)?,
@@ -1902,8 +1842,8 @@ pub(crate) enum Selected<'catalogue, 'selection> {
     /// A held file of the catalogue, the block of the version it serves and, for a changes file,
     /// the reader that read the key's Keys entry there, with the version it chose.
     File { source: Catalogued<'catalogue>, written: u32, keys: Option<Reader<'catalogue>> },
-    /// The key's flat row, whose value or deletion answers, and the block it reports.
-    Flat { row: crate::state::flat::Found, written: u32 },
+    /// A physical flat write and the snapshot it supplies, if unchanged since that snapshot.
+    Flat { row: crate::state::flat::Found, written: u32, snapshot: Option<u32> },
     /// A file a reader's selection holds, the block of the version it serves and, for a changes
     /// file, the version its open reader chose.
     Held {
@@ -1945,30 +1885,22 @@ pub(crate) struct Reader<'file> {
 /// `selection`, where it gives one, supplies the entry's sources and keeps the readers of the
 /// closed ranges' changes files it opens for the entry's later keys, which read each without
 /// opening it again; the selected file is then one it holds.
-pub(crate) fn select<'catalogue, 'selection, 'reads>(
+pub(crate) fn select<'catalogue, 'selection>(
     lookup: &Lookup<'_, 'catalogue>,
     point: &EntryKey<'_>,
     block: u32,
-    absent: Option<u32>,
     admit: &mut shukuzo_core::memory::Charge,
-    stats: impl Into<Option<&'reads mut Reads>>,
-    mut selection: Option<&'selection mut crate::state::kept::Selection>,
+    mut stats: Option<&mut Reads>,
+    input: Either<&'selection mut crate::state::kept::Selection, Seed>,
 ) -> Result<Option<Selected<'catalogue, 'selection>>, StoreError> {
-    let Lookup { core, tables, catalogue, indexes, blocks_per_file, provenance } = *lookup;
+    let Lookup { core, tables, catalogue, indexes, blocks_per_file } = *lookup;
     let entry = point.entry;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the caller passes a reader's counters or none, and `Into` is the bound that accepts both"
-    )]
-    let mut stats = stats.into();
     crate::finality::admission(admit, 2 * entry.encoded_size())?;
-    let (boundary, catalogued) = match selection.as_deref() {
-        Some(selection) => (selection.boundary(), None),
-        None => {
-            let sources =
-                version_base(&tables.published, catalogue, entry, block, absent, provenance);
-            let catalogued = sources.snapshot();
-            (sources.boundary(), catalogued)
+    let (boundary, catalogued, mut selection) = match input {
+        Either::Left(reader) => (reader.boundary(), None, Some(reader)),
+        Either::Right(seed) => {
+            let (at, snapshot) = seed.source(&tables.published, catalogue, entry);
+            (at, snapshot, None)
         }
     };
     let mut reading = Reading {
@@ -1978,7 +1910,6 @@ pub(crate) fn select<'catalogue, 'selection, 'reads>(
         indexes,
         point: *point,
         block,
-        absent,
         blocks_per_file,
         admit,
         boundary,
@@ -2015,8 +1946,6 @@ pub(crate) struct Lookup<'lookup, 'catalogue> {
     pub indexes: &'lookup crate::state::index::Indexes,
     /// The blocks of one file range.
     pub blocks_per_file: u32,
-    /// Which boundary a point needs, state at a snapshot or a last write.
-    pub provenance: Provenance,
 }
 
 /// A key of an entry, which a point read reads.
@@ -2046,7 +1975,6 @@ struct Reading<'reading, 'catalogue> {
     indexes: &'reading crate::state::index::Indexes,
     point: EntryKey<'reading>,
     block: u32,
-    absent: Option<u32>,
     blocks_per_file: u32,
     admit: &'reading mut shukuzo_core::memory::Charge,
     boundary: Option<u32>,
@@ -2276,16 +2204,13 @@ impl<'catalogue> Reading<'_, 'catalogue> {
         };
         let held = row.history();
         if held.block <= block {
-            // reason: an inventory proving the entry empty after the row's write serves the point;
-            // a snapshot at or after a deletion holds the key's absence, which needs no read.
-            if self.absent.is_some_and(|at| at > held.block) {
-                return Ok(self.selected(selection));
-            }
+            // A snapshot at or after a deletion holds the key's absence.
             let written = held.block;
             if row.value().is_none() && boundary.is_some_and(|at| at >= written) {
                 return Ok(None);
             }
-            return Ok(Some(Selected::Flat { row, written }));
+            let snapshot = self.catalogued.map(|file| file.key.1).filter(|at| *at >= written);
+            return Ok(Some(Selected::Flat { row, written, snapshot }));
         }
         let mut range = last.and_then(|last| held.latest(last));
         while let Some(at) = range {
@@ -2640,17 +2565,6 @@ fn flat_row(
     file::raw::storage(key, written, value, bytes)
 }
 
-/// Whether the flat rows are the source of an entry's values at `block`: the flat state is
-/// available there and no inventory proves the entry empty after the applied block. The point
-/// read and the scan choose their source by this one rule, so they give one answer for each key
-/// at each block; above the applied block the open ranges' key indexes and the held blocks hold
-/// the later versions, and a snapshot below it never replaces the rows, which may hold changes
-/// no catalogued file does.
-fn flat_source(published: &Published, block: u32, absent: Option<u32>) -> bool {
-    crate::state::kept::flat_available(published, block)
-        && absent.is_none_or(|at| at <= published.view.applied)
-}
-
 /// Exact logical point in the supplied immutable source view. `admit` keeps what the row holds;
 /// what the read admits for its readers is released when it returns.
 #[expect(
@@ -2664,29 +2578,21 @@ pub(crate) fn exact_in(
     entry: &Entry,
     key: &[u8],
     block: u32,
-    proof: Absent,
-    provenance: Provenance,
+    version: (Provenance, Seed),
     admit: &mut shukuzo_core::memory::Charge,
 ) -> (Result<Option<file::Row>, StoreError>, Reads) {
+    let (provenance, seed) = version;
     let mut stats = Vec::new();
     let result = (|| {
         let facts = &published.published;
-        let absent = proof.at(facts, entry, block);
         let point = EntryKey { entry, key };
         let (child, _) = storage(entry, key);
         let branch = published.branch_at(block);
-        if let Some(place) = branch.get(Trie::of(child), key)
-            && absent.is_none_or(|at| place.number() > at)
-        {
+        if let Some(place) = branch.get(Trie::of(child), key) {
             let value = crate::generation::value(branch.changes(place), place.item());
             return flat_row(key, place.number(), value.as_ref(), admit).map(Some);
         }
         if crate::state::kept::flat_available(facts, block)
-            && absent.is_some_and(|at| at > facts.drained())
-        {
-            return Ok(None);
-        }
-        if flat_source(facts, block, absent)
             && !crate::state::index::holds(&facts.indexes, entry, key, block)
         {
             return flat_answer(&published, &point, block, provenance, admit);
@@ -2700,12 +2606,9 @@ pub(crate) fn exact_in(
             published,
             &point,
             block,
-            absent,
-            proof,
-            provenance,
             &mut readers,
-            &mut stats,
-            None,
+            Some(&mut stats),
+            Either::Right(seed),
         )?;
         if let Some(row) = &row {
             admit.absorb(readers.split(row.bytes()));
@@ -2736,7 +2639,6 @@ fn flat_answer(
             &published.published.catalogue,
             entry,
             block,
-            None,
         )
         .snapshot()
         .is_some_and(|catalogued| catalogued.key.1 >= wrote)
@@ -2759,52 +2661,39 @@ fn flat_answer(
 /// collects per-file counters where the caller returns them; a value read collects none.
 #[expect(
     clippy::too_many_arguments,
-    reason = "one historical point borrows its block facts, absence proof, import and a reader's held selection"
+    reason = "one historical point borrows its block facts, import and a reader's held selection"
 )]
-pub(crate) fn select_files<'reads>(
+pub(crate) fn select_files(
     core: &Core,
     chain: &H256,
     loaded: Arc<Committed>,
     point: &EntryKey<'_>,
     block: u32,
-    absent: Option<u32>,
-    proof: Absent,
-    provenance: Provenance,
     admit: &mut shukuzo_core::memory::Charge,
-    stats: impl Into<Option<&'reads mut Reads>>,
-    selection: Option<&mut crate::state::kept::Selection>,
+    mut stats: Option<&mut Reads>,
+    input: Either<&mut crate::state::kept::Selection, Seed>,
 ) -> Result<Option<file::Row>, StoreError> {
-    let EntryKey { entry, key } = *point;
+    let key = point.key;
     let blocks_per_file = core.chain.blocks_per_file();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the caller passes a reader's counters or none, and `Into` is the bound that accepts both"
-    )]
-    let mut stats = stats.into();
     let published: &Committed = &loaded;
-    if let Some(selection) = selection {
-        let snapshot = selection.snapshot();
+    if let Either::Left(selection) = input {
+        let boundary = selection.boundary();
         let lookup = Lookup {
             core,
             tables: published,
             catalogue: &published.published.catalogue,
             indexes: &published.published.indexes,
             blocks_per_file,
-            provenance,
         };
         let selected =
-            select(&lookup, point, block, absent, admit, stats.as_deref_mut(), Some(selection))?;
-        if selected.is_none() && matches!(proof, Absent::Baseline) {
-            let boundary = (if crate::state::kept::flat_available(&published.published, block) {
-                Some(published.published.view.applied)
-            } else {
-                None
-            })
-            .or(snapshot)
-            .into_iter()
-            .chain(absent)
-            .max();
-            require_boundary(boundary, block)?;
+            select(&lookup, point, block, admit, stats.as_deref_mut(), Either::Left(selection))?;
+        // A State can ask below its history start. A captured point was admitted
+        // against the held interval before it entered the reader.
+        if selected.is_none()
+            && boundary.is_none()
+            && !crate::state::kept::flat_available(&published.published, block)
+        {
+            return Err(StoreError::MissingHistory { block });
         }
         return selected_file(core, chain, &KeyAt { key, block }, selected, admit, &mut stats);
     }
@@ -2815,12 +2704,8 @@ pub(crate) fn select_files<'reads>(
         catalogue: &catalogue,
         indexes: &published.published.indexes,
         blocks_per_file,
-        provenance,
     };
-    let selected = select(&lookup, point, block, absent, admit, stats.as_deref_mut(), None)?;
-    if selected.is_none() && matches!(proof, Absent::Baseline) {
-        require_boundary(source_boundary(&published.published, entry, block, absent).1, block)?;
-    }
+    let selected = select(&lookup, point, block, admit, stats.as_deref_mut(), input)?;
     // reason: the selected file borrows the catalogue or ranges this call keeps.
     drop(loaded);
     crate::probe::reach(crate::probe::Site::Detached(selected.as_ref().map(crate::probe::Seen)));
@@ -2860,9 +2745,11 @@ fn selected_file(
     let length = key.len();
     let (Catalogued { key: (kind, _), held: record }, written, keys) = match selected {
         Some(Selected::File { source, written, keys }) => (source, written, keys),
-        Some(Selected::Flat { row, written }) => {
+        Some(Selected::Flat { row, written, snapshot }) => {
             crate::probe::count(crate::probe::Site::FlatAnswer, 1);
-            return flat_row(key, written, row.value().as_ref(), admit).map(Some);
+            let value = row.value();
+            let answer = flat_row(key, snapshot.unwrap_or(written), value.as_ref(), admit)?;
+            return Ok(Some(if snapshot.is_some() { answer.seed() } else { answer }));
         }
         Some(Selected::Held { opened, written, chosen }) => {
             return read_held(core, opened, written, chosen, point, admit, stats);
@@ -3013,7 +2900,7 @@ pub(crate) mod tests {
     /// flat state's block or later, the key's flat row answers with the block that wrote it.
     #[expect(
         clippy::too_many_arguments,
-        reason = "one synchronous point borrows its block facts, absence proof, provenance choice and import"
+        reason = "one synchronous point borrows its block facts, provenance choice and import"
     )]
     pub(crate) fn exact(
         core: &Arc<Core>,
@@ -3022,7 +2909,6 @@ pub(crate) mod tests {
         key: &[u8],
         block: u32,
         hold: &crate::store::Hold,
-        proof: Absent,
         provenance: Provenance,
         admit: &mut shukuzo_core::memory::Charge,
     ) -> (Result<Option<file::Row>, StoreError>, Reads) {
@@ -3030,7 +2916,8 @@ pub(crate) mod tests {
         if let Err(error) = hold.check(&published.published, block) {
             return (Err(error), Vec::new());
         }
-        exact_in(core, published, chain, entry, key, block, proof, provenance, admit)
+        let seed = Seed::state(&published.published, entry, block, provenance);
+        exact_in(core, published, chain, entry, key, block, (provenance, seed), admit)
     }
 
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -3062,48 +2949,6 @@ pub(crate) mod tests {
             }
         }
         store.commit_flushed(write, published).unwrap();
-    }
-
-    #[test]
-    fn passing_irrelevant_pages_observes_cancellation_between_pages() {
-        let prefix = [0x5E; 32];
-        let value = [7; 64];
-        let rows = (0..5_000_u32)
-            .map(|index| {
-                let key = [prefix.as_slice(), &index.to_be_bytes()].concat();
-                file::raw::storage(&key, 100, Some(StorageBytes::inline(&value)), 1024).unwrap()
-            })
-            .collect::<Vec<_>>();
-        let (file, descriptor, _) =
-            file::raw::paged::tests::written(&rows, file::Domain { first: 100, last: 105 });
-        assert!(descriptor.counts.pages > 3);
-        let pages = file::raw::paged::tests::open(&file, &descriptor);
-        let identity = crate::File::import(&mut b"cancelled page walk".as_slice()).unwrap();
-        let mut keys = Keys {
-            identity,
-            snapshot: false,
-            pages,
-            next: Some(file::raw::paged::At { page: 0, run: 0 }),
-            bounds: None,
-            from: Bound::Unbounded,
-            window: file::raw::paged::Window { lower: 105, block: 105 },
-            head: None,
-            capacity: 0,
-        };
-        let entry = Entry::Main(Entry::of(&prefix).into_owned());
-        crate::probe::tests::clear(crate::probe::Site::PassPageInspected);
-        let active = || crate::probe::tests::counted(crate::probe::Site::PassPageInspected) < 2;
-        let scope =
-            Scope { entry: &entry, prefix: &prefix, to: Bound::Unbounded, active: Some(&active) };
-        let result = keys.advance(&scope, &mut file::raw::paged::Decoding::default());
-        assert!(
-            matches!(&result, Err(error) if error.kind() == crate::ErrorKind::Request),
-            "cancellation stops the sparse walk: {result:?}"
-        );
-        assert!(
-            crate::probe::tests::counted(crate::probe::Site::PassPageInspected) <= 2,
-            "cancellation bounds page inspections"
-        );
     }
 
     #[test]
@@ -3165,7 +3010,6 @@ pub(crate) mod tests {
                     block: 1,
                     prefix: vec![7; 32],
                     limit: Limit { rows: 2048, bytes: 1 << 20 },
-                    absent: Absent::Captured(None),
                     provenance: Provenance::Applied,
                     admit,
                 },
@@ -3207,7 +3051,6 @@ pub(crate) mod tests {
                     block: 1,
                     prefix: vec![7; 32],
                     limit: Limit { rows: 2048, bytes: 1 << 20 },
-                    absent: Absent::Captured(None),
                     provenance: Provenance::Applied,
                     admit: shukuzo_core::memory::Charge::default(),
                 },
@@ -3225,7 +3068,6 @@ pub(crate) mod tests {
                 block: 1,
                 prefix: vec![7; 32],
                 limit: Limit { rows: 2048, bytes: 1 << 20 },
-                absent: Absent::Captured(None),
                 provenance: Provenance::Applied,
                 admit: shukuzo_core::memory::Charge::default(),
             },
@@ -3274,7 +3116,6 @@ pub(crate) mod tests {
                 block: 1,
                 prefix: prefix.to_vec(),
                 limit: Limit { rows: 2048, bytes: 1 << 20 },
-                absent: Absent::Captured(None),
                 provenance: Provenance::Applied,
                 admit: shukuzo_core::memory::Charge::default(),
             },
@@ -3476,7 +3317,6 @@ pub(crate) mod tests {
                         key,
                         1,
                         &crate::store::Hold::Work(store.core().lease(1)),
-                        Absent::Baseline,
                         Provenance::Applied,
                         &mut shukuzo_core::memory::Charge::default(),
                     )
@@ -3652,7 +3492,6 @@ pub(crate) mod tests {
                             wanted,
                             block,
                             &crate::store::Hold::Work(store.core().lease(block)),
-                            Absent::Captured(None),
                             Provenance::Reported,
                             &mut admit,
                         );
@@ -3788,7 +3627,6 @@ pub(crate) mod tests {
                     &keys[key],
                     base + 4,
                     &crate::store::Hold::Work(store.core().lease(base + 4)),
-                    Absent::Captured(None),
                     Provenance::Reported,
                     &mut shukuzo_core::memory::Charge::default(),
                 );
@@ -3809,7 +3647,6 @@ pub(crate) mod tests {
                     &keys[0],
                     base + 2,
                     &crate::store::Hold::Work(store.core().lease(base + 2)),
-                    Absent::Captured(None),
                     Provenance::Reported,
                     &mut shukuzo_core::memory::Charge::default(),
                 )
@@ -3909,7 +3746,6 @@ pub(crate) mod tests {
                 &key,
                 block,
                 &crate::store::Hold::Work(store.core().lease(block)),
-                Absent::Captured(None),
                 Provenance::Reported,
                 &mut shukuzo_core::memory::Charge::default(),
             );
@@ -3939,7 +3775,6 @@ pub(crate) mod tests {
             &key,
             next + 2,
             &crate::store::Hold::Work(store.core().lease(next + 2)),
-            Absent::Captured(None),
             Provenance::Reported,
             &mut shukuzo_core::memory::Charge::default(),
         );
@@ -4004,7 +3839,6 @@ pub(crate) mod tests {
                 &key,
                 base + 9,
                 &crate::store::Hold::Work(store.core().lease(base + 9)),
-                Absent::Captured(None),
                 Provenance::Reported,
                 &mut shukuzo_core::memory::Charge::default(),
             )
@@ -4087,7 +3921,7 @@ pub(crate) mod tests {
             &entry,
             22,
             snapshot,
-            Some(16),
+            16,
             store.chain().blocks_per_file(),
             |kind, from, _, lower, _| {
                 sources.push((kind.clone(), from, lower));
@@ -4137,7 +3971,6 @@ pub(crate) mod tests {
             b"key",
             1,
             &crate::store::Hold::Work(store.core().lease(1)),
-            Absent::Captured(None),
             Provenance::Reported,
             &mut shukuzo_core::memory::Charge::default(),
         );
@@ -4176,7 +4009,6 @@ pub(crate) mod tests {
                 Entry::Main(Entry::of(&prefix).into_owned())
             };
             let mut expected = std::collections::BTreeMap::new();
-            let mut versions = Vec::new();
             let mut published = store.core().facts();
             let last = if overlap { 2 } else { 1 };
             for block in 1..=last {
@@ -4206,7 +4038,6 @@ pub(crate) mod tests {
                         )
                         .unwrap();
                         let _ = expected.insert(key.clone(), row.clone());
-                        versions.push(row.clone());
                         row
                     })
                     .collect::<Vec<_>>();
@@ -4257,7 +4088,6 @@ pub(crate) mod tests {
                         block: last,
                         prefix: prefix.clone(),
                         limit: Limit { rows: row_limit, bytes: byte_limit },
-                        absent: Absent::Captured(None),
                         provenance: Provenance::Reported,
                         admit,
                     },
@@ -4310,79 +4140,6 @@ pub(crate) mod tests {
                 drop(cursor);
                 assert_eq!(reserved.load(Ordering::Relaxed), 0);
             }
-            // reason: the cursor's reads leave the same files' descriptors and checksum
-            // admissions kept by the store, which the selection below reuses.
-            let retained = budget.remaining();
-            let admit = shukuzo_core::memory::Charge::default();
-            let cancelled = || false;
-            let mut sources = vec![latest::LatestSource {
-                kind: Storage::Snapshot(entry.clone()),
-                physical: 1..=1,
-                window: 1..=last,
-            }];
-            if overlap {
-                sources.push(latest::LatestSource {
-                    kind: Storage::Changes(entry.clone()),
-                    physical: 2..=last,
-                    window: 1..=last,
-                });
-            }
-            let mut selected = latest::LatestRows::new(
-                Arc::clone(store.core()),
-                &store.chain().genesis_hash(),
-                entry,
-                crate::store::Hold::Work(store.core().lease(last)),
-                prefix,
-                Limit { rows: row_limit, bytes: byte_limit },
-                admit,
-                &cancelled,
-                &sources,
-                core::iter::empty(),
-            )
-            .unwrap();
-            let mut decoded = std::collections::BTreeMap::new();
-
-            let mut selected_batches = 0_u64;
-            // reason: the selection hands every version in its window, each key's oldest first.
-            versions.sort_by(|left: &file::Row, right| {
-                (left.key(), left.block).cmp(&(right.key(), right.block))
-            });
-            let mut wanted = versions.iter();
-            for _ in 0..=versions.len() {
-                let Some((batch, reads)) = selected.next() else {
-                    break;
-                };
-                selected_batches += 1;
-                let batch = batch.unwrap();
-                assert!(batch.len() <= row_limit);
-                for row in &batch {
-                    assert_eq!(
-                        Some(row),
-                        wanted.next(),
-                        "selected pages follow the finite expected version order"
-                    );
-                }
-                assert!(
-                    batch.iter().map(|row| row.key().len() + row.payload().len()).sum::<usize>()
-                        <= byte_limit
-                );
-                for FileReads { file, bytes: _, payloads, metadata: _, cached: _ } in reads {
-                    assert!(payloads <= 1, "one shared unit per selected source in a batch");
-                    *decoded.entry(file.hash()).or_insert(0) += payloads;
-                }
-            }
-            assert!(wanted.next().is_none(), "selected cursor returned every expected version");
-            assert!(selected.next().is_none(), "selected cursor ended after its expected keys");
-            assert_eq!(decoded.len(), last as usize);
-
-            for decodes in decoded.values() {
-                assert!(
-                    (1..=selected_batches).contains(decodes),
-                    "one shared unit may reopen for a new selected run in each batch"
-                );
-            }
-            drop(selected);
-            assert_eq!(budget.remaining(), retained);
             drop(store);
             assert_eq!(budget.remaining(), budget.limit());
         }
@@ -4478,7 +4235,6 @@ pub(crate) mod tests {
                     block: last,
                     prefix,
                     limit: Limit { rows, bytes: FAN_IN_BATCH },
-                    absent: Absent::Captured(None),
                     provenance: Provenance::Reported,
                     admit: budget.charge(0).unwrap(),
                 },
@@ -4590,7 +4346,6 @@ pub(crate) mod tests {
                     block: at,
                     prefix: prefix.clone(),
                     limit,
-                    absent: Absent::Captured(None),
                     provenance: Provenance::Reported,
                     admit,
                 },
@@ -4634,7 +4389,6 @@ pub(crate) mod tests {
                 block: last,
                 prefix: prefix.clone(),
                 limit: Limit { rows: 1, bytes: 32 << 10 },
-                absent: Absent::Captured(None),
                 provenance: Provenance::Reported,
                 admit,
             },
@@ -4715,7 +4469,6 @@ pub(crate) mod tests {
                 block: 1,
                 prefix: prefix.clone(),
                 limit: Limit { rows: 16, bytes: 32 << 10 },
-                absent: Absent::Captured(None),
                 provenance: Provenance::Applied,
                 admit,
             },
@@ -4803,7 +4556,6 @@ pub(crate) mod tests {
                 block: 1,
                 prefix,
                 limit: Limit { rows: 16, bytes: 64 << 20 },
-                absent: Absent::Captured(None),
                 provenance: Provenance::Applied,
                 admit,
             },
@@ -4898,7 +4650,6 @@ pub(crate) mod tests {
                 block: 4,
                 prefix,
                 limit: Limit { rows: 73, bytes: 32 << 10 },
-                absent: Absent::Captured(None),
                 provenance: Provenance::Reported,
                 admit,
             },
@@ -4972,7 +4723,6 @@ pub(crate) mod tests {
                 block: 1,
                 prefix: prefix.to_vec(),
                 limit: Limit { rows: 1, bytes: 1024 },
-                absent: Absent::Captured(None),
                 provenance: Provenance::Reported,
                 admit: admit.split(0),
             },
@@ -4989,7 +4739,6 @@ pub(crate) mod tests {
             &keys[1],
             1,
             &crate::store::Hold::Work(store.core().lease(1)),
-            Absent::Captured(None),
             Provenance::Reported,
             &mut admit,
         );
@@ -5002,7 +4751,6 @@ pub(crate) mod tests {
             &keys[1],
             1,
             &crate::store::Hold::Work(store.core().lease(1)),
-            Absent::Captured(None),
             Provenance::Reported,
             &mut refuse,
         );
@@ -5014,7 +4762,6 @@ pub(crate) mod tests {
                 block: 1,
                 prefix: prefix.to_vec(),
                 limit: Limit { rows: 1, bytes: 1024 },
-                absent: Absent::Captured(None),
                 provenance: Provenance::Reported,
                 admit: refuse.split(0),
             },
@@ -5102,7 +4849,6 @@ pub(crate) mod tests {
             &keys[1],
             drained,
             &crate::store::Hold::Work(store.core().lease(drained)),
-            Absent::Captured(None),
             Provenance::Reported,
             &mut admit,
         );
@@ -5114,7 +4860,6 @@ pub(crate) mod tests {
                 block: drained,
                 prefix: prefix.to_vec(),
                 limit: Limit { rows: 1, bytes: 1024 },
-                absent: Absent::Captured(None),
                 provenance: Provenance::Reported,
                 admit: admit.split(0),
             },
@@ -5146,7 +4891,6 @@ pub(crate) mod tests {
                 &key,
                 block,
                 &crate::store::Hold::Work(store.core().lease(block)),
-                Absent::Captured(None),
                 Provenance::Reported,
                 &mut admit,
             )
@@ -5168,7 +4912,6 @@ pub(crate) mod tests {
                 block: head,
                 prefix: prefix.to_vec(),
                 limit: Limit { rows: 1024, bytes: 1 << 20 },
-                absent: Absent::Captured(None),
                 provenance: Provenance::Reported,
                 admit: admit.split(0),
             },
@@ -5198,7 +4941,6 @@ pub(crate) mod tests {
                         block,
                         prefix: prefix.to_vec(),
                         limit: Limit { rows: 1024, bytes: 1 << 20 },
-                        absent: Absent::Captured(None),
                         provenance: Provenance::Reported,
                         admit: admit.split(0),
                     },
@@ -5214,7 +4956,6 @@ pub(crate) mod tests {
                         row.key(),
                         block,
                         &crate::store::Hold::Work(store.core().lease(block)),
-                        Absent::Captured(None),
                         Provenance::Reported,
                         &mut admit,
                     )
@@ -5255,8 +4996,7 @@ pub(crate) mod tests {
             published.remove(key);
         }
         assert_eq!(
-            crate::state::kept::source(&published, &published.catalogue, &written, head, None)
-                .boundary(),
+            crate::state::kept::source(&published, &published.catalogue, &written, head).boundary(),
             Some(4092)
         );
         assert!(published.view.applied > 4092);
@@ -5294,7 +5034,6 @@ pub(crate) mod tests {
                 &candidate,
                 head,
                 &crate::store::Hold::Work(history.store.core().lease(head)),
-                Absent::Captured(None),
                 Provenance::Applied,
                 &mut admit,
             )
@@ -5429,7 +5168,6 @@ pub(crate) mod tests {
                 key,
                 2,
                 &crate::store::Hold::Work(store.core().lease(2)),
-                Absent::Captured(None),
                 Provenance::Reported,
                 &mut shukuzo_core::memory::Charge::default(),
             );

@@ -14,7 +14,6 @@ use shukuzo_core::storage::StorageError;
 use sp_core::H256;
 
 use crate::file::File;
-use crate::state::flat;
 
 /// The classes callers act on differently, each with one transport status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -715,16 +714,6 @@ pub enum StoreError {
         /// The version this binary opens.
         expected: u32,
     },
-    /// The state database uses another flat-row encoding.
-    UnsupportedFlatLayout {
-        /// The recorded flat-row encoding, if present.
-        found: Option<u32>,
-    },
-    /// The chain database uses another revision of the derived flat-row fields.
-    UnsupportedFlatRevision {
-        /// The recorded revision of the derived fields, if present.
-        found: Option<u32>,
-    },
     /// A derived table has an unrecognized identity.
     UnsupportedDerivedTable {
         /// The persisted table name.
@@ -791,12 +780,6 @@ impl StoreError {
             | Self::UnsupportedVersion { found, opens: newest }
                 if *found > Some(*newest) =>
             {
-                ErrorKind::Newer
-            }
-            Self::UnsupportedFlatLayout { found } if *found > Some(flat::LAYOUT) => {
-                ErrorKind::Newer
-            }
-            Self::UnsupportedFlatRevision { found } if *found > Some(flat::VERSION) => {
                 ErrorKind::Newer
             }
             Self::AccessPath { path: _, source: _ }
@@ -878,8 +861,6 @@ impl StoreError {
             | Self::UnexpectedEntry { name: _ }
             | Self::UnsupportedArtifactVersion { artifact: _, found: _, expected: _ }
             | Self::UnsupportedDerivedTable { name: _ }
-            | Self::UnsupportedFlatLayout { found: _ }
-            | Self::UnsupportedFlatRevision { found: _ }
             | Self::UnsupportedPruning
             | Self::UnsupportedVersion { found: _, opens: _ }
             | Self::ReadOnly => ErrorKind::Damaged,
@@ -1388,14 +1369,6 @@ impl StoreError {
                 out,
                 "derived table {name} is another version than the one this binary keeps"
             ),
-            Self::UnsupportedFlatLayout { found: None } => out.write_str("the state database records no flat row format version"),
-            Self::UnsupportedFlatLayout { found: Some(version) } => {
-                write!(out, "flat row format version {version} is unsupported")
-            }
-            Self::UnsupportedFlatRevision { found: None } => out.write_str("the chain database records no flat row derivation version"),
-            Self::UnsupportedFlatRevision { found: Some(version) } => {
-                write!(out, "flat row derivation version {version} is unsupported")
-            }
             Self::UnsupportedProofVersion { version } => {
                 write!(out, "proof version {version} is unsupported, expected {}", crate::proof::VERSION)
             }
@@ -1615,8 +1588,6 @@ impl error::Error for StoreError {
             | Self::UnexpectedEntry { name: _ }
             | Self::MistypedEntry { name: _ }
             | Self::UnsupportedDerivedTable { name: _ }
-            | Self::UnsupportedFlatLayout { found: _ }
-            | Self::UnsupportedFlatRevision { found: _ }
             | Self::UnsupportedVersion { found: _, opens: _ }
             | Self::FillingIndex { mark: _, block: _ }
             | Self::ReadOnly

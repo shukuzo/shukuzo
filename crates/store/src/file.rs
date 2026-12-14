@@ -364,6 +364,14 @@ impl LogicalWrites {
         self.0.iter()
     }
 
+    /// A shared file lists only the entries with a nonzero count.
+    pub(crate) fn count(&self, entry: &Entry) -> u64 {
+        match self.0.binary_search_by(|(held, _)| held.cmp(entry)) {
+            Ok(at) => self.0.get(at).expect("the search found this entry").1,
+            Err(_) => 0,
+        }
+    }
+
     pub(crate) fn into_rows(self) -> Vec<(Entry, u64)> {
         self.0
     }

@@ -1828,8 +1828,8 @@ fn gap_bodies_below_the_window_are_pruned() {
     let body = |number: u32| {
         sp_blockchain::Backend::body(&*receiver, headers[(number - 28) as usize].hash()).unwrap()
     };
-    // reason: a body below the window is not served whether or not its row is still held
-    // (`prune::kept`), so the test reads the window's own body and the headers below it.
+    // reason: a body below the window is not served whether or not its row is still held,
+    // so the test reads the window's own body and the headers below it.
     let _ = receiver.prune().unwrap();
     // reason: the block file of the first hard fork's range holds 28 through 31; 32 is in
     // the window.

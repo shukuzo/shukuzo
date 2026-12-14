@@ -150,14 +150,14 @@ pub(crate) fn history(codes: [Vec<u8>; 4]) -> (Scratch, Arc<Store>, Vec<u8>) {
     history_with_child_values(codes, [vec![0; 64], vec![1; 64]])
 }
 
-pub(crate) fn history_with_child_values(
+pub(crate) fn history_with_child_values<const N: usize>(
     codes: [Vec<u8>; 4],
-    values: [Vec<u8>; 2],
+    values: [Vec<u8>; N],
 ) -> (Scratch, Arc<Store>, Vec<u8>) {
     let child = ChildInfo::new_default(b"kept");
     let children: Vec<_> = (0..4)
         .map(|index| {
-            if index < 2 {
+            if index < N {
                 BTreeMap::from([(b"key".to_vec(), values[index].clone())])
             } else {
                 BTreeMap::new()
@@ -589,6 +589,128 @@ fn captured_history_keeps_its_original_sources() {
         .iter()
         .any(|(_, record)| record.record().file == file);
     assert_eq!(directory.path().join(file.name()).exists(), named);
+
+    // The closed range has no snapshot for this child. Only its starting ChildRoots
+    // snapshot distinguishes a never-written child from an unavailable one.
+    let child = Entry::Child(b"never".as_slice().into());
+    let requested =
+        crate::import::Requested { entries: BTreeSet::from([child.clone()]), blocks: 4092..=4094 };
+    let read_child = || {
+        let capture = store.history(&head, core::slice::from_ref(&requested), None).unwrap();
+        capture
+            .point_row(
+                &child,
+                4093,
+                b"key",
+                Provenance::Applied,
+                &mut shukuzo_core::memory::Charge::default(),
+            )
+            .0
+    };
+    assert!(read_child().unwrap().is_none());
+    let roots =
+        Kind::Storage(Storage::Snapshot(Entry::Main(shukuzo_core::merkle::Key::ChildRoots)));
+    for at in [4091, 4092] {
+        let _ = replace(&store, &roots, at, None).unwrap();
+    }
+    assert!(matches!(read_child(), Err(StoreError::MissingHistory { block: 4093 })));
+    let missing =
+        crate::import::Requested { entries: BTreeSet::from([child.clone()]), blocks: 4093..=4095 };
+    let capture = store.history(&head, core::slice::from_ref(&missing), None).unwrap();
+    assert_eq!(capture.kept(&child, missing.blocks.clone()).unwrap(), []);
+    for block in missing.blocks.clone() {
+        let (row, _) = capture.point_row(
+            &child,
+            block,
+            b"key",
+            Provenance::Applied,
+            &mut shukuzo_core::memory::Charge::default(),
+        );
+        assert!(matches!(row, Err(StoreError::MissingHistory { block: at }) if at == block));
+    }
+    let rows = capture.rows(&missing.entries, missing.blocks, None).unwrap();
+    let announced = rows.iter().any(|row| row.available.contains(&child));
+
+    let (_directory, store, _) = history_with_child_values(
+        core::array::from_fn(|_| code.clone()),
+        core::array::from_fn::<_, 4, _>(|_| vec![7; 64]),
+    );
+    {
+        let _closing = store.import_lock().upgradable_read();
+        assert_eq!(store.close().unwrap(), Some(4093..=4095));
+    }
+    let live = Entry::Child(b"kept".as_slice().into());
+    for entry in [live.clone(), Entry::Main(shukuzo_core::merkle::Key::ChildRoots)] {
+        let kind = Kind::Storage(Storage::Changes(entry));
+        assert!(
+            !store
+                .core()
+                .published
+                .load()
+                .published
+                .catalogue
+                .keys()
+                .any(|(source, _)| *source == kind)
+        );
+    }
+    let head = store.authority_set().head().unwrap().clone();
+    let requested = crate::import::Requested {
+        entries: BTreeSet::from([live.clone(), child.clone()]),
+        blocks: 4093..=4093,
+    };
+    let capture = store.history(&head, &[requested], None).unwrap();
+    let read = |entry| {
+        capture
+            .point_row(
+                entry,
+                4093,
+                b"key",
+                Provenance::Applied,
+                &mut shukuzo_core::memory::Charge::default(),
+            )
+            .0
+    };
+    let value = read(&live);
+    let empty = read(&child);
+    assert!(empty.unwrap().is_none());
+    assert_eq!(value.unwrap().unwrap().into_stored().unwrap().unwrap().bytes, vec![7; 64]);
+
+    // Asking for the never-written child alongside the live one retains the earlier
+    // ChildRoots snapshot, hiding a missing predecessor in the live child's capture.
+    let only =
+        crate::import::Requested { entries: BTreeSet::from([live.clone()]), blocks: 4093..=4093 };
+    let capture = store.history(&head, &[only], None).unwrap();
+    let mut points = Vec::new();
+    let mut cursors = Vec::new();
+    for provenance in [Provenance::Applied, Provenance::Reported] {
+        let (row, _) = capture.point_row(
+            &live,
+            4093,
+            b"key",
+            provenance,
+            &mut shukuzo_core::memory::Charge::default(),
+        );
+        let row = row.unwrap().unwrap();
+        assert_eq!(crate::file::storage(row.payload()).unwrap().unwrap().bytes, &[7; 64]);
+        points.push(vec![row]);
+        let mut scanned = Vec::new();
+        for (batch, _) in capture
+            .point_rows(
+                live.clone(),
+                4093,
+                b"key".to_vec(),
+                16,
+                1 << 20,
+                provenance,
+                shukuzo_core::memory::Charge::default(),
+            )
+            .unwrap()
+        {
+            scanned.extend(batch.unwrap());
+        }
+        cursors.push(scanned);
+    }
+    assert_eq!((announced, cursors), (false, points));
 }
 
 #[test]

@@ -173,7 +173,6 @@ impl FinalizedReimport<'_> {
                 written,
                 next,
                 &mut files,
-                &mut transaction.open_table(crate::store::METADATA)?,
                 &mut transaction.open_table(crate::store::CATALOGUE_REVISION)?,
             )?;
             if !self.proofs.is_empty() {
@@ -4092,43 +4091,6 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    /// An earlier binary's staged table goes with its version's upgrade at open: an empty one
-    /// alone, and one naming a held block with every held block, reverted to the finalized head
-    /// as the SDK reverts.
-    #[test]
-    fn open_drops_an_earlier_binarys_staged_table() {
-        for named in [false, true] {
-            let chain = Signed::new();
-            let directory = shukuzo_test_utils::directory::scratch();
-            let store = chain.open(directory.path(), None);
-            let headers = held_chain(&chain, &store, 3);
-            let last = headers.last().unwrap();
-            let write = store.core().db.begin_write().unwrap();
-            let earlier = crate::format::DECLARED - 1;
-            let _ = write.open_table(crate::store::METADATA).unwrap().insert(0, earlier).unwrap();
-            crate::testing::of_earlier_inputs(&write, &[]);
-            assert!(write.delete_table(crate::code::declared::DECLARATIONS).unwrap());
-            {
-                let mut staged = write.open_table(crate::unfinalized::STAGED).unwrap();
-                if named {
-                    let _ = staged.insert((last.number, last.hash().0), ()).unwrap();
-                }
-            }
-            write.commit().unwrap();
-            drop(store);
-            let store = reopen(&chain, &directory);
-            let read = redb::ReadableDatabase::begin_read(&*store.core().db).unwrap();
-            let staged = redb::TableHandle::name(&crate::unfinalized::STAGED);
-            assert!(
-                read.list_tables().unwrap().all(|table| redb::TableHandle::name(&table) != staged)
-            );
-            let best = if named { &chain.headers[0] } else { last };
-            let info = store.info();
-            assert_eq!((info.best_number, info.best_hash), (best.number, best.hash()));
-            assert_eq!(info.finalized_hash, chain.headers[0].hash());
-        }
-    }
-
     #[test]
     fn held_blocks_share_bounded_node_cache() {
         let rows = (0..128_u32)
@@ -4920,19 +4882,6 @@ pub(crate) mod tests {
                     .collect();
                 sources.sort_unstable_by_key(|range| *range.start());
                 assert!(sources.len() >= 2);
-                let entry = merkle::Entry::Child(child.storage_key().into());
-                let chain = store.chain().genesis_hash();
-                for range in &sources[..2] {
-                    let empty = crate::inventory::absent_ranges(
-                        &chain,
-                        &published.published.catalogue,
-                        &entry,
-                        0..=*range.end(),
-                    );
-                    assert!(!empty.map(Result::unwrap).any(|range_proof| {
-                        range_proof.continue_value().unwrap().contains(range.end())
-                    }));
-                }
             } else {
                 assert!(drained < head.number);
             }

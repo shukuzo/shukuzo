@@ -2011,9 +2011,7 @@ pub(crate) fn metadata(db: &Database) {
     let write = db.begin_write().unwrap();
     {
         let mut metadata = write.open_table(METADATA).unwrap();
-        let _ = metadata.insert(GENERATION, 0).unwrap();
         let _ = metadata.insert(OPEN, 0).unwrap();
-        let _ = metadata.insert(FLAT_ROWS, crate::state::flat::VERSION).unwrap();
         let _ = metadata.insert(FIRST_KEPT, 0).unwrap();
     }
     let _ = write.open_table(CATALOGUE_REVISION).unwrap().insert((), 0).unwrap();
@@ -4153,14 +4151,14 @@ fn a_reader_refuses_a_store_the_node_upgrades() {
     let store = open(directory.path(), &[spec::small_genesis()]);
     let chain = Arc::clone(store.chain());
     let write = store.core().db.begin_write().unwrap();
-    let _ = write.open_table(METADATA).unwrap().insert(0, crate::format::DECLARED).unwrap();
+    let _ = write.open_table(METADATA).unwrap().insert(0, crate::format::STORE_UPGRADED).unwrap();
     crate::testing::of_earlier_inputs(&write, &[]);
     store.commit_flushed(write, store.core().facts()).unwrap();
     drop(store);
     let before = tree(directory.path());
     let refused = reader(directory.path(), chain).map(drop);
     assert!(
-        matches!(refused, Err(StoreError::UpgradePending { found: crate::format::DECLARED })),
+        matches!(refused, Err(StoreError::UpgradePending { found: crate::format::STORE_UPGRADED })),
         "{refused:?}"
     );
     assert!(tree(directory.path()) == before, "the refusal changed the store");
@@ -4608,43 +4606,21 @@ fn directory_admission_refuses_incompatible_consensus_versions_before_recovery()
 }
 
 #[test]
-fn admission_refuses_a_future_flat_row_layout() {
+fn admission_refuses_an_unsupported_state_version_before_recovery() {
     let chain = Signed::new();
     let directory = shukuzo_test_utils::directory::scratch();
-    drop(chain.open(directory.path(), Some(100)));
-    let db = Database::open(directory.path().join("state.redb")).unwrap();
-    let write = db.begin_write().unwrap();
-    let versions = TableDefinition::<u8, u32>::new("state_metadata");
-    let _ = write.open_table(versions).unwrap().insert(1, 99).unwrap();
+    let store = chain.open(directory.path(), Some(100));
+    let write = store.core().state.begin_write().unwrap();
+    let _ = write.open_table(view::METADATA).unwrap().insert(0, 99).unwrap();
     write.commit().unwrap();
-    drop(db);
-    refuse_before_recovery(directory.path(), &chain);
-}
+    drop(store);
 
-#[test]
-fn admission_refuses_a_future_flat_row_derivation_revision() {
-    for revision in [None, Some(crate::state::flat::VERSION - 1), Some(99)] {
-        let chain = Signed::new();
-        let directory = shukuzo_test_utils::directory::scratch();
-        drop(chain.open(directory.path(), Some(100)));
-        let db = Database::open(directory.path().join("store.redb")).unwrap();
-        let write = db.begin_write().unwrap();
-        {
-            let mut metadata = write.open_table(METADATA).unwrap();
-            match revision {
-                Some(revision) => drop(metadata.insert(14, revision).unwrap()),
-                None => assert!(metadata.remove(14).unwrap().is_some()),
-            }
-        }
-        write.commit().unwrap();
-        drop(db);
-        let refused = Store::admit_directory(directory.path(), 64 << 20).map(drop);
-        assert!(
-            matches!(refused, Err(StoreError::UnsupportedFlatRevision { found }) if found == revision),
-            "{refused:?}"
-        );
-        refuse_before_recovery(directory.path(), &chain);
-    }
+    let refused = Store::admit_directory(directory.path(), 64 << 20).map(drop);
+    assert!(matches!(
+        refused,
+        Err(StoreError::UnsupportedVersion { found: Some(99), opens: crate::format::STATE })
+    ));
+    refuse_before_recovery(directory.path(), &chain);
 }
 
 /// A malformed head row is refused at every open. The load reads head rows after the open has
@@ -4698,13 +4674,7 @@ fn admission_refuses_an_unrecognized_versioned_table_family() {
             "{refused:?}"
         );
     }
-    for table in [
-        "unfamiliar/1",
-        crate::state::flat::upgrade::BRANCHES.name(),
-        "code/x",
-        "code/01",
-        "rebuild",
-    ] {
+    for table in ["unfamiliar/1", "branches/1", "code/x", "code/01", "rebuild"] {
         let refused = refuse_table_family(table);
         assert!(
             matches!(refused, StoreError::UnexpectedEntry { ref name } if name == table),
@@ -5170,13 +5140,12 @@ pub(crate) fn reader(
     )
 }
 
-/// Opens `table`, the files table, for writing and advances the files generation in the same
-/// transaction.
+/// Opens `table` for writing and advances the catalogue revision in the same transaction.
 pub(crate) fn advance<'write, K: redb::Key + 'static, V: redb::Value + 'static>(
     write: &'write WriteTransaction,
     table: TableDefinition<'_, K, V>,
 ) -> Result<Table<'write, K, V>, StoreError> {
-    files_changed(&mut write.open_table(METADATA)?, &mut write.open_table(CATALOGUE_REVISION)?)?;
+    catalogue_changed(&mut write.open_table(CATALOGUE_REVISION)?)?;
     Ok(write.open_table(table)?)
 }
 

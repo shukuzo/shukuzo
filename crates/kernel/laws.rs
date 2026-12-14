@@ -1,6 +1,36 @@
 //! What the kernel promises for every input.
 
-use shukuzo_kernel::blocks::advance;
+use shukuzo_kernel::blocks::{advance, floor};
+use shukuzo_kernel::limits::changes_end;
+
+/// A changes record is admitted exactly while its end fits the format's 32-bit offsets.
+pub fn a_record_is_admitted_exactly_within_its_offsets(used: u64, added: u64) {
+    let limit = u64::from(u32::MAX);
+    assert_eq!(changes_end(used, added).is_some(), used <= limit && added <= limit - used);
+}
+
+/// An admitted end counts every byte once.
+pub fn an_admitted_end_counts_every_byte_once(used: u64, added: u64) {
+    if let Some(end) = changes_end(used, added) {
+        assert_eq!(end - used, added);
+    }
+}
+
+/// A finalized block is kept exactly when it is not already gone and the count reaches it.
+pub fn a_block_is_kept_exactly_when_not_gone_and_within_the_count(head: u32, count: u32, kept: u32, block: u32) {
+    if block > head {
+        return;
+    }
+    assert_eq!(block >= floor(head, count, kept), block >= kept && (count == 0 || head - block < count));
+}
+
+/// A floor above the head stays.
+pub fn a_floor_above_the_head_stays(head: u32, count: u32, kept: u32) {
+    if kept <= head {
+        return;
+    }
+    assert_eq!(floor(head, count, kept), kept);
+}
 
 /// A window stops a cover exactly when it starts beyond the first block not covered.
 pub fn a_window_stops_a_cover_exactly_beyond_its_first_hole(next: u64, first: u32, last: u32) {

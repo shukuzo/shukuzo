@@ -86,9 +86,6 @@ pub(crate) struct WarpHistory {
     /// Each set id and the last block that set finalizes.
     pub changes: Vec<(u64, u32)>,
 }
-/// `metadata` key of the files generation, which every write transaction changing the files table
-/// advances, so each snapshot names the closed history it reads.
-const GENERATION: u8 = 1;
 /// `metadata` key of the first file range whose open-row tables readers see. The transaction
 /// recording a closing advances it past the closed file range.
 pub(crate) const OPEN: u8 = 2;
@@ -121,10 +118,6 @@ pub(crate) const VALIDATED: u8 = 11;
 /// count it captured; drains and closings never advance it, so a proof's record depends on the
 /// proofs appended before it and on nothing else.
 pub(crate) const APPENDED: u8 = 13;
-/// `metadata` key of the version of the flat rows' fields kept files derive: each row's `block`
-/// and `ranges`, and the deleted rows. A store holding another version, or none, derives them
-/// again from its kept files at open.
-pub(crate) const FLAT_ROWS: u8 = 14;
 /// `metadata` key recording the lower bound of kept states, [`Published::first_kept`]:
 /// `initialize` writes 0; pruning raises it before forgetting flat-row ranges, or with file
 /// reference removal where no rows need forgetting. An open changing the window records
@@ -297,9 +290,6 @@ pub(crate) enum Recorder {
 pub(crate) const CATALOGUE_REVISION: TableDefinition<'_, (), u64> =
     TableDefinition::new("catalogue_revision");
 pub(crate) const DRAINED: TableDefinition<'_, (), (u32, u32)> = TableDefinition::new("drained");
-/// The Merkle values at the drained block that chain database versions before 5 kept and their
-/// upgrade deletes; only its name is used.
-const MERKLE: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("merkle");
 
 /// A live generation with its ordinal and the blocks it holds.
 #[derive(Clone)]
@@ -950,20 +940,6 @@ impl Committed {
         roots.get(index).expect("the requested block lies in the captured history")
     }
 
-    /// The last held part a reader can name in this publication.
-    pub(crate) fn held_tip(&self) -> &Arc<Branch> {
-        if let Some(roots) = &self.held_roots {
-            return match roots.last() {
-                Some(root) => root,
-                None => self.published.held.drained(),
-            };
-        }
-        match self.published.committed {
-            Some(head) => self.published.branch_at(head.number()),
-            None => self.published.held.drained(),
-        }
-    }
-
     pub(crate) fn lineage(
         &self,
         generation: &Arc<crate::generation::Generation>,
@@ -1139,14 +1115,6 @@ impl Hold {
         match self {
             Self::Read(lease) => Self::Captured(lease.number),
             Self::Work(_) | Self::Captured(_) => self,
-        }
-    }
-
-    /// The first block this reader serves.
-    pub(crate) fn block(&self) -> u32 {
-        match self {
-            Self::Work(lease) | Self::Read(lease) => lease.number,
-            Self::Captured(block) => *block,
         }
     }
 
@@ -2048,18 +2016,10 @@ fn require_tables(read: &ReadTransaction) -> Result<u32, StoreError> {
     let mut inventory = Inventory { read, names: BTreeSet::new() };
     let held = &mut inventory;
     chain_tables!(held, open_required);
-    // reason: an earlier version's store holds the Merkle table, and one an earlier binary left
-    // the staged table, until its upgrade deletes them; one before the declaration history lacks
-    // it until its upgrade derives it.
-    if version < crate::format::STORE {
-        let _ = held.names.insert(String::from(MERKLE.name()));
-        let _ = held.names.insert(String::from(crate::unfinalized::STAGED.name()));
-    } else {
+    if version == crate::format::STORE {
         open_required(held, runtime::DURATIONS)?;
     }
-    if version >= crate::format::DECLARED {
-        open_required(held, code::declared::DECLARATIONS)?;
-    }
+    open_required(held, code::declared::DECLARATIONS)?;
     undeclared(
         read,
         &inventory.names,
@@ -2103,10 +2063,8 @@ fn initialize(
     chain.authority_set().write(&write, Recorder::Store)?;
     let mut metadata = write.open_table(METADATA)?;
     let _ = metadata.insert(0, crate::format::STORE)?;
-    let _ = metadata.insert(GENERATION, 0)?;
     let _ = metadata.insert(OPEN, 0)?;
     let _ = metadata.insert(APPENDED, 0)?;
-    let _ = metadata.insert(FLAT_ROWS, crate::state::flat::VERSION)?;
     let _ = metadata.insert(FIRST_KEPT, 0)?;
     drop(metadata);
     let _ = write.open_table(PRUNING)?.insert(0, pruning.encode().as_slice())?;
@@ -2258,49 +2216,15 @@ fn open_state_tables(read: &ReadTransaction) -> Result<(), StoreError> {
     let mut inventory = Inventory { read, names: BTreeSet::new() };
     let held = &mut inventory;
     state_tables!(held, open_required);
-    match view::layout(read)? {
-        Some(crate::state::flat::LAYOUT) => {
-            open_trie(held, &crate::state::flat::MAIN)?;
-            open_trie(held, &crate::state::flat::CHILDREN)?;
-        }
-        Some(crate::state::flat::upgrade::BRANCHED) => {
-            open_trie(held, &crate::state::flat::MAIN)?;
-            open_trie(held, &crate::state::flat::CHILDREN)?;
-            open_required(held, crate::state::flat::upgrade::BRANCHES)?;
-        }
-        Some(crate::state::flat::upgrade::FROM) => {
-            open_required(held, crate::state::flat::upgrade::STATE)?;
-            open_required(held, crate::state::flat::upgrade::CHILDREN)?;
-            open_required(held, crate::state::flat::upgrade::BRANCHES)?;
-        }
-        layout => return Err(StoreError::UnsupportedFlatLayout { found: layout }),
-    }
-    undeclared(read, &inventory.names, &[crate::state::flat::upgrade::BRANCHES.name()])
+    open_trie(held, &crate::state::flat::MAIN)?;
+    open_trie(held, &crate::state::flat::CHILDREN)?;
+    undeclared(read, &inventory.names, &[])
 }
 
-/// The uncommitted transaction recording the one head of a chain database of version
-/// [`crate::format::STORE_UPGRADED`], both committed and finalized, as its finalized head too.
-/// The open commits it before the store loads, which restores finality from that row; a repeat
-/// writes the same row.
-pub(crate) fn finalized_recorded(db: &Database) -> Result<WriteTransaction, StoreError> {
-    let write = db.begin_write()?;
-    {
-        let mut resume = write.open_table(RESUME)?;
-        if let Some(head) = heads(&resume)?.committed {
-            record_finalized(&mut resume, &FinalHead::at_fork(&head))?;
-        }
-    }
-    Ok(write)
-}
-
-/// The uncommitted transaction upgrading the chain database `db`: it deletes the Merkle table and
-/// the staged table, and leaves the index files of the closed history that an earlier version left
-/// to a lookup to the fill from block 0. An upgrade stopped before its commit leaves the earlier
-/// version, and the next open repeats it; the state database is not written.
+/// The uncommitted upgrade of the chain database. A stop before commit leaves the earlier
+/// version, and the next open repeats the upgrade without writing the state database.
 pub(crate) fn upgraded(db: &Database) -> Result<WriteTransaction, StoreError> {
     let write = db.begin_write()?;
-    let _ = write.delete_table(MERKLE)?;
-    let _ = write.delete_table(crate::unfinalized::STAGED)?;
     create(&write, runtime::DURATIONS)?;
     {
         let mut metadata = write.open_table(METADATA)?;
@@ -2338,14 +2262,13 @@ fn forget_index_files(write: &WriteTransaction, next: &mut Published) -> Result<
     if keys.is_empty() {
         return Ok(());
     }
-    let mut metadata = write.open_table(METADATA)?;
     let (mut files, mut replay) = (write.open_table(FILES)?, write.open_table(REPLAY_FILES)?);
     for key in &keys {
         let _ = files.remove(key)?;
         let _ = replay.remove(key)?;
         next.remove(key);
     }
-    files_changed(&mut metadata, &mut write.open_table(CATALOGUE_REVISION)?)
+    catalogue_changed(&mut write.open_table(CATALOGUE_REVISION)?)
 }
 
 /// Opens the store whose database file is `store_file`, checking it against `chain` and the
@@ -2404,9 +2327,6 @@ fn open_database(
         Some(from @ crate::format::STORE_UPGRADED..crate::format::STORE) => Some(from),
         _ => None,
     };
-    if upgrading == Some(crate::format::STORE_UPGRADED) {
-        crate::sync::commit(finalized_recorded(&db)?, writes)?;
-    }
     let state = view::open(directory, &builder(state_cache), writes)?;
     if let Some(first_kept) = changed {
         let write = db.begin_write()?;
@@ -2692,18 +2612,6 @@ fn builder(cache_bytes: u64) -> redb::Builder {
 pub(crate) fn metadata(table: &impl ReadableTable<u8, u32>, key: u8) -> Result<u32, StoreError> {
     let Some(row) = table.get(key)? else { return Err(StoreError::MissingRecord) };
     Ok(row.value())
-}
-
-/// Advances the catalogue watermarks once for the transaction's file mutations.
-pub(crate) fn files_changed(
-    table_metadata: &mut Table<'_, u8, u32>,
-    revisions: &mut Table<'_, (), u64>,
-) -> Result<(), StoreError> {
-    let generation = metadata(table_metadata, GENERATION)?;
-    // reason: a publication compares its files generation only for equality with its
-    // predecessor's, and 2^32 files-table writes separate two equal values.
-    let _ = table_metadata.insert(GENERATION, generation.wrapping_add(1))?;
-    catalogue_changed(revisions)
 }
 
 pub(crate) fn catalogue_changed(revisions: &mut Table<'_, (), u64>) -> Result<(), StoreError> {
@@ -3471,8 +3379,7 @@ impl<'open> Accepted<'open> {
         let (lock, opened) =
             open_source(&directory, source, randomness, &databases, request, requested)?;
         let Opened { db, state, chain, pruning, upgrading, files } = opened;
-        // reason: building the head's tries admits each head row, after any upgrade of an
-        // earlier flat layout.
+        // reason: building the head's tries admits each head row.
         let resumed = resume(&db.begin_read()?)?;
         let dense = match resumed.committed {
             Some(_) => Some(crate::state::tries::dense(&state.begin_read()?)?),
@@ -3629,12 +3536,8 @@ impl Store {
             intact &= db.check_integrity()?;
             if name == view::FILE {
                 let read = db.begin_read()?;
-                // reason: the open's upgrade checks each row of the earlier flat layout as it
-                // moves it.
-                if view::layout(&read)? != Some(crate::state::flat::upgrade::FROM) {
-                    crate::state::flat::check_graves(&read)?;
-                    drop(crate::state::tries::dense(&read)?);
-                }
+                crate::state::flat::check_graves(&read)?;
+                drop(crate::state::tries::dense(&read)?);
             }
         }
         Ok(Checked { intact, damaged })
@@ -5708,22 +5611,9 @@ impl Store {
 
     /// Upgrades the chain database from version `from` with [`upgraded`], forgetting in its
     /// transaction every index file the fill derives again, keeping there the chain inputs in this
-    /// version's encoding and deriving the declaration history of the codes the store records where
-    /// the inputs changed or `from` predates it. Where an earlier binary's staged table names any
-    /// block, every held block is reverted first, with the SDK's revert: that binary's node start
-    /// emptied the table, so a non-empty one means its import wrote last and no node has run since,
-    /// and no SDK consensus state covers a staged block; sync fetches them again. A stop in between
-    /// leaves the earlier version, and the next open repeats all of it.
+    /// version's encoding and deriving the declaration history of the recorded codes.
     fn upgrade(&self, from: u32) -> Result<(), StoreError> {
         crate::format::upgrading("chain database version", from, crate::format::STORE);
-        let staged = match self.core.db.begin_read()?.open_table(crate::unfinalized::STAGED) {
-            Ok(table) => !table.is_empty()?,
-            Err(redb::TableError::TableDoesNotExist(_)) => false,
-            Err(error) => return Err(StoreError::from(error)),
-        };
-        if staged {
-            let _ = sc_client_api::backend::Backend::revert(self, u32::MAX, false)?;
-        }
         let mut next = self.core.facts();
         let write = upgraded(self.core.db.writer()?)?;
         if from < crate::format::INPUTS {

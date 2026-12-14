@@ -3,15 +3,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use shukuzo_core::merkle::Entry;
 
 use crate::Store;
-use crate::availability::tests::{BLOCKS_PER_FILE, file, remove, seed_from};
+use crate::availability::tests;
 use crate::file::{Chain, Kind, Storage};
+use crate::import::history::point;
 use crate::store::tests::open;
 
 /// A seeded history over three file ranges in which `a` changes at every block, `b` is removed
 /// at block 40 and `c` is created at block 70.
 fn seeded(store: &Store) {
     let mut previous = BTreeMap::new();
-    for block in 1..3 * BLOCKS_PER_FILE {
+    for block in 1..3 * tests::BLOCKS_PER_FILE {
         let mut state = BTreeMap::from([(b"a".to_vec(), vec![u8::try_from(block % 7).unwrap()])]);
         if block < 40 {
             let _ = state.insert(b"b".to_vec(), vec![1]);
@@ -19,8 +20,13 @@ fn seeded(store: &Store) {
         if block >= 70 {
             let _ = state.insert(b"c".to_vec(), vec![2]);
         }
-        seed_from(store, block, &previous, &state);
+        tests::seed_from(store, block, &previous, &state);
         previous = state;
+    }
+    // The tests install and remove the three ranges independently. Record the empty
+    // snapshots at the sampled points even when the preceding range is missing.
+    for (key, block) in [(b'b', 40), (b'b', 69), (b'b', 70), (b'c', 39), (b'c', 40), (b'c', 69)] {
+        apply(store, &Write::Snapshot(key, block));
     }
 }
 
@@ -43,7 +49,7 @@ fn assert_seeded_inventory(store: &Store, context: &str) {
                 store,
                 &published,
                 block..=block,
-                3 * BLOCKS_PER_FILE - 1,
+                3 * tests::BLOCKS_PER_FILE - 1,
                 &BTreeSet::from([wanted.clone()]),
             )
             .unwrap();
@@ -59,7 +65,7 @@ fn assert_seeded_inventory(store: &Store, context: &str) {
 }
 
 fn blocks(range: u32) -> core::ops::RangeInclusive<u32> {
-    range * BLOCKS_PER_FILE + 1..=(range + 1) * BLOCKS_PER_FILE - 1
+    range * tests::BLOCKS_PER_FILE + 1..=(range + 1) * tests::BLOCKS_PER_FILE - 1
 }
 
 /// One writer of the scripted and randomized sequences.
@@ -78,15 +84,17 @@ fn entry(key: u8) -> Entry {
 fn apply(store: &Store, write: &Write) {
     match write {
         Write::Merkle(range) => {
-            let _ = file(store, &Kind::Chain(Chain::Merkle), blocks(*range));
+            let _ = tests::file(store, &Kind::Chain(Chain::Merkle), blocks(*range));
         }
         Write::Changes(key, range) => {
-            let _ = file(store, &Kind::Storage(Storage::Changes(entry(*key))), blocks(*range));
+            let _ =
+                tests::file(store, &Kind::Storage(Storage::Changes(entry(*key))), blocks(*range));
         }
         Write::Snapshot(key, block) => {
-            let _ = file(store, &Kind::Storage(Storage::Snapshot(entry(*key))), *block..=*block);
+            let _ =
+                tests::file(store, &Kind::Storage(Storage::Snapshot(entry(*key))), *block..=*block);
         }
-        Write::Remove(kind, from) => remove(store, kind, *from),
+        Write::Remove(kind, from) => tests::remove(store, kind, *from),
     }
 }
 
@@ -96,6 +104,35 @@ fn source_projection_follows_out_of_order_writes() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
     seeded(&store);
+    let point = |key: u8, block| {
+        let published = store.core().published.load_full();
+        point::select_files(
+            store.core(),
+            &store.chain().genesis_hash(),
+            std::sync::Arc::clone(&published),
+            &point::EntryKey { entry: &entry(key), key: &[key] },
+            block,
+            &mut shukuzo_core::memory::Charge::default(),
+            None,
+            either::Either::Right(point::Seed::files(&published.published, &entry(key), block)),
+        )
+        .unwrap()
+    };
+    let wanted = entry(b'b');
+    let published = store.core().published.load_full();
+    let rows = tests::read(
+        &store,
+        &published,
+        39..=40,
+        3 * tests::BLOCKS_PER_FILE - 1,
+        &BTreeSet::from([wanted.clone()]),
+    )
+    .unwrap();
+    assert!(!tests::has(&rows, 39, &wanted));
+    assert!(!tests::at(&rows, 39).absent.contains(&wanted));
+    assert!(tests::has(&rows, 40, &wanted));
+    assert!(tests::at(&rows, 40).absent.contains(&wanted));
+    assert_eq!(point(b'b', 40), None);
     let script = [
         Write::Merkle(0),
         Write::Changes(b'a', 0),
@@ -104,7 +141,7 @@ fn source_projection_follows_out_of_order_writes() {
         Write::Changes(b'c', 2),
         Write::Merkle(1),
         Write::Changes(b'b', 1),
-        Write::Snapshot(b'a', 2 * BLOCKS_PER_FILE),
+        Write::Snapshot(b'a', 2 * tests::BLOCKS_PER_FILE),
         Write::Changes(b'b', 0),
         Write::Remove(Kind::Chain(Chain::Merkle), *blocks(1).start()),
         Write::Merkle(1),
@@ -114,6 +151,24 @@ fn source_projection_follows_out_of_order_writes() {
         apply(&store, write);
         assert_seeded_inventory(&store, &format!("write {at}: {write:?}"));
     }
+    // The changes file for 65..=95 spans the empty snapshot at 69. Only its later
+    // writes contribute, starting with the creation at 70.
+    let created = entry(b'c');
+    let published = store.core().published.load_full();
+    let rows = tests::read(
+        &store,
+        &published,
+        69..=70,
+        3 * tests::BLOCKS_PER_FILE - 1,
+        &BTreeSet::from([created.clone()]),
+    )
+    .unwrap();
+    assert!(tests::at(&rows, 69).absent.contains(&created));
+    assert!(!tests::at(&rows, 70).absent.contains(&created));
+    assert_eq!(point(b'c', 69), None);
+    let row = point(b'c', 70).unwrap();
+    assert_eq!(row.block, 70);
+    assert_eq!(row.into_stored().unwrap().unwrap().bytes, [2]);
 }
 
 /// Including seed four, which previously observed stale membership beyond a removed file.
@@ -138,7 +193,7 @@ fn seeded_removals_preserve_authenticated_points() {
             let write = match next(5) {
                 0 | 1 => Write::Merkle(range),
                 2 => Write::Changes(key, range),
-                3 => Write::Snapshot(key, blocks(range).start() + next(BLOCKS_PER_FILE - 1)),
+                3 => Write::Snapshot(key, blocks(range).start() + next(tests::BLOCKS_PER_FILE - 1)),
                 _ => match installed.len() {
                     0 => Write::Merkle(range),
                     count => {
@@ -175,7 +230,7 @@ fn bounded_projection_answers_as_the_walk_from_the_first_block() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
     seeded(&store);
-    let end = 3 * BLOCKS_PER_FILE - 1;
+    let end = 3 * tests::BLOCKS_PER_FILE - 1;
     let requested = BTreeSet::from([entry(b'a'), entry(b'b'), entry(b'c')]);
     let script = [
         Write::Merkle(0),
@@ -220,7 +275,7 @@ fn merkle_admission_refuses_at_the_first_unheld_block() {
     seeded(&store);
     let merkle = Kind::Chain(Chain::Merkle);
     for range in [blocks(0), 8..=15, blocks(2), 70..=75] {
-        let _ = file(&store, &merkle, range);
+        let _ = tests::file(&store, &merkle, range);
     }
     let published = store.core().published.load_full();
     let catalogue = published.file_catalogue(crate::store::FileAccess::Physical);
@@ -232,7 +287,7 @@ fn merkle_admission_refuses_at_the_first_unheld_block() {
         }
         None => false,
     };
-    let end = 3 * BLOCKS_PER_FILE;
+    let end = 3 * tests::BLOCKS_PER_FILE;
     for first in 0..=end {
         for last in first..=end {
             let refused = match crate::availability::merkle(facts, &catalogue, first..=last) {

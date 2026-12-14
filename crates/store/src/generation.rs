@@ -341,19 +341,6 @@ fn merkle_point(changes: &Changes, before: impl Fn(&[u8]) -> bool) -> usize {
     low
 }
 
-/// The Merkle write, including a deletion, for this exact key.
-pub(crate) fn merkle_written<'changes>(
-    changes: &'changes Changes,
-    key: &[u8],
-) -> Option<crate::changes::MerkleRow<'changes>> {
-    let position = merkle_point(changes, |candidate| candidate < key);
-    if position == changes.merkle_len() {
-        return None;
-    }
-    let row = changes.merkle(position);
-    if row.key == key { Some(row) } else { None }
-}
-
 /// The position among `changes`' merkle rows of the row index `index`, which is not below them.
 fn merkle_position(changes: &Changes, index: u32) -> usize {
     usize::try_from(index - changes.merkle_item()).expect("a row index fits the address space")

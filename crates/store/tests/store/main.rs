@@ -19,7 +19,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use redb::{Database, ReadableDatabase as _, TableDefinition, TableHandle as _, Value as _};
+use redb::{Database, ReadableDatabase as _, TableDefinition, TableHandle as _};
 use serde_json::{Value, json};
 use shukuzo_store::chain::Request;
 use shukuzo_store::{ChainInput, Checked, ErrorKind, Store, StoreError, genesis};
@@ -702,25 +702,29 @@ fn admission_refuses_an_older_store_with_a_positive_pruning_floor() {
     let store = bootstrap(path, &input);
     store.close_all().unwrap();
     drop(store);
-    {
-        let db = Database::open(path.join("store.redb")).unwrap();
-        let write = db.begin_write().unwrap();
-        let mut metadata = write.open_table(METADATA).unwrap();
-        let _ = metadata.insert(0, 2).unwrap();
-        let _ = metadata.insert(15, 1).unwrap();
-        drop(metadata);
-        write.commit().unwrap();
-    }
     let pending = path.join("pending");
     fs::create_dir_all(&pending).unwrap();
     fs::write(pending.join("untouched"), b"unchanged").unwrap();
-    let before = store_image(path);
-    let opened = open_input(path, &input);
-    assert!(matches!(
-        opened,
-        Err(StoreError::UnsupportedVersion { found: Some(2), opens: shukuzo_store::format::STORE })
-    ));
-    assert!(store_image(path) == before, "the older store changed before refusal");
+    for version in [2, 3, 5, 6] {
+        let db = Database::open(path.join("store.redb")).unwrap();
+        let write = db.begin_write().unwrap();
+        let mut metadata = write.open_table(METADATA).unwrap();
+        let _ = metadata.insert(0, version).unwrap();
+        let _ = metadata.insert(15, 1).unwrap();
+        drop(metadata);
+        write.commit().unwrap();
+        drop(db);
+        let before = store_image(path);
+        let opened = open_input(path, &input);
+        assert!(matches!(
+            opened,
+            Err(StoreError::UnsupportedVersion {
+                found: Some(found),
+                opens: shukuzo_store::format::STORE
+            }) if found == version
+        ));
+        assert!(store_image(path) == before, "the older store changed before refusal");
+    }
 }
 
 #[test]
@@ -733,11 +737,13 @@ fn a_fresh_store_records_its_format_and_table_inventory() {
     let main = main.begin_read().unwrap();
     let state = state.begin_read().unwrap();
     let metadata = main.open_table(METADATA).unwrap();
-    let flat = metadata.get(14).unwrap().unwrap().value();
-    assert_eq!(u32::as_bytes(&flat), [1, 0, 0, 0]);
+    assert!(metadata.get(1).unwrap().is_none());
+    assert!(metadata.get(14).unwrap().is_none());
     assert_eq!(metadata.get(0).unwrap().unwrap().value(), 9);
     let versions = TableDefinition::<u8, u32>::new("state_metadata");
-    assert_eq!(state.open_table(versions).unwrap().get(0).unwrap().unwrap().value(), 3);
+    let versions = state.open_table(versions).unwrap();
+    assert_eq!(versions.get(0).unwrap().unwrap().value(), 3);
+    assert!(versions.get(1).unwrap().is_none());
     let identity = TableDefinition::<(), [u8; 32]>::new("store_identity");
     assert_eq!(
         main.open_table(identity).unwrap().get(()).unwrap().unwrap().value(),

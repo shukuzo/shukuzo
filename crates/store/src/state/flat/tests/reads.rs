@@ -190,7 +190,7 @@ fn all(store: &crate::Store) -> Vec<(Vec<u8>, Vec<u8>, Flat)> {
 
 /// The derived fields the drain and the close write survive a reopen, with the last range's
 /// segments still unclosed: each row's block and ranges and the deleted rows equal what the drain
-/// wrote, the flat rows keep their version, and every block reads as before.
+/// wrote, and every block reads as before.
 #[test]
 fn flat_rows_keep_their_derived_fields_across_reopen() {
     let child = ChildInfo::new_default(b"child");
@@ -213,15 +213,6 @@ fn flat_rows_keep_their_derived_fields_across_reopen() {
     let children = keys.map(|key| (child.clone(), Vec::from(key)));
     let history = history.reopened();
     assert_eq!(all(&history.store), expected);
-    let read = history.store.core().db.begin_read().unwrap();
-    let version = read
-        .open_table(crate::store::METADATA)
-        .unwrap()
-        .get(crate::store::FLAT_ROWS)
-        .unwrap()
-        .map(|version| version.value());
-    assert_eq!(version, Some(flat::VERSION));
-    drop(read);
     history.verify(&main, &children);
 }
 

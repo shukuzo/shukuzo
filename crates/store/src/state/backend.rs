@@ -4591,7 +4591,6 @@ pub(crate) mod tests {
                             rows: crate::file::PAGE_ROWS as usize,
                             bytes: usize::MAX,
                         },
-                        absent: crate::import::history::point::Absent::Baseline,
                         provenance: crate::import::history::point::Provenance::Reported,
                         admit: shukuzo_core::memory::Charge::default(),
                     },

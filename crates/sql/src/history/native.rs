@@ -417,10 +417,6 @@ pub(crate) fn rows(
 ) -> Result<Source> {
     let typed = input.typed.as_deref();
     match &input.read {
-        Read::Latest { history: _, entry: _, blocks: _, sources: _, absent: _, _allocation: _ } => {
-            // reason: the latest reader merges all selected metadata windows together.
-            unreachable!("latest inputs use the native selected-history fold")
-        }
         Read::File { view, kind, blocks, _allocation: _ } => {
             file_rows(&FileInput { index, view, kind, typed }, blocks, admitting, reading)
         }

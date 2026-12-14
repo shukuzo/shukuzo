@@ -113,8 +113,7 @@ impl Holding<'_> {
 pub(crate) enum HistoryAnchor<'catalogue> {
     /// The entry's latest snapshot at or before the block within the block's interval.
     Snapshot(Catalogued<'catalogue>),
-    /// The entry is empty at this block: an inventory proves it, or the base of the block's
-    /// interval, which holds every entry its interval keeps, holds no snapshot of it.
+    /// The interval starts without a snapshot of this entry.
     Absent(u32),
     /// The block's interval reaches down to the history start and nothing bounds the entry's
     /// changes within it: every version from the start answers.
@@ -140,22 +139,15 @@ impl<'catalogue> HistoryAnchor<'catalogue> {
     }
 }
 
-/// The sources of `entry`'s values at `block` that `catalogue`, `published`'s or a clone of it,
-/// holds: the entry's latest snapshot at or before the block and not before the base of the
-/// block's interval ([`base`]) or `absent`, the inventory's last block at or before it proving the
-/// entry empty. Inside an interval with a base no version below the base answers: the base holds
-/// every entry the interval keeps, so a kept entry without a snapshot from there is empty there,
-/// and [`super::baseline`] refuses an entry the interval does not keep. Every read of an entry's history
-/// at a block selects its sources here, so no read composes history across the blocks
-/// validation has not reached.
+/// The latest snapshot of the entry within the block's interval, or its empty base.
+/// No read composes history across the blocks validation has not reached.
 pub(crate) fn source<'catalogue>(
     published: &Published,
     catalogue: &'catalogue crate::store::Catalogue,
     entry: &Entry,
     block: u32,
-    absent: Option<u32>,
 ) -> HistoryAnchor<'catalogue> {
-    bounded(published, latest(catalogue, entry, block), block, absent)
+    bounded(published, latest(catalogue, entry, block), block)
 }
 
 /// The entry's latest snapshot at or before `block` that `catalogue` holds: the one catalogue
@@ -184,14 +176,15 @@ pub(crate) fn bounded<'catalogue>(
     published: &Published,
     latest: Option<Catalogued<'catalogue>>,
     block: u32,
-    absent: Option<u32>,
 ) -> HistoryAnchor<'catalogue> {
-    let after = absent.max(base(published, block));
-    let snapshot = latest.filter(|latest| after.is_none_or(|after| latest.key.1 >= after));
-    match (snapshot, after) {
-        (Some(snapshot), _) => HistoryAnchor::Snapshot(snapshot),
-        (None, Some(after)) => HistoryAnchor::Absent(after),
-        (None, None) => HistoryAnchor::Unbounded,
+    if let Some(snapshot) = latest
+        && base(published, block).is_none_or(|base| snapshot.key.1 >= base)
+    {
+        return HistoryAnchor::Snapshot(snapshot);
+    }
+    match start(published, block) {
+        Some(first) => HistoryAnchor::Absent(first),
+        None => HistoryAnchor::Unbounded,
     }
 }
 
@@ -231,7 +224,7 @@ pub(crate) fn flat_available(published: &Published, block: u32) -> bool {
 /// while validation has not reached it, else the history start, the earliest kept `:code`
 /// snapshot, which pruning keeps before every kept changes file of an entry it holds no snapshot
 /// of; `None` where it keeps none at or before `block`. A reconstruction reads an entry without a
-/// snapshot as empty from here ([`super::baseline`]) and an admission admits no earlier block, so the two
+/// snapshot as empty from here and an admission admits no earlier block, so the two
 /// cannot disagree.
 pub(crate) fn start(published: &Published, block: u32) -> Option<u32> {
     base(published, block).or_else(|| history(&published.catalogue, block))

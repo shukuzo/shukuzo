@@ -1432,7 +1432,7 @@ async fn typed_points_preserve_values() {
         .identity();
     let (_, plan) = history::read(
         &statement(&session, [Entry::Main(Entry::of(&recursive).into_owned())]),
-        Entry::Main(Entry::of(&recursive).into_owned()),
+        &Entry::Main(Entry::of(&recursive).into_owned()),
         4093..=4095,
         0,
         &Relation::Typed(fields(
@@ -2045,7 +2045,7 @@ pub(crate) fn table(
     let from = *blocks.start();
     let (_, plan) = super::read(
         statement,
-        entry.clone(),
+        &entry,
         blocks.clone(),
         from,
         &Relation::Typed(schema),

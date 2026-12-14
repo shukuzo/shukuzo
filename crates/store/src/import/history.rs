@@ -31,7 +31,6 @@ pub struct History {
     asked: u32,
     entries: Vec<Entry>,
     origin: Option<close::HistoryStart>,
-    window: RangeInclusive<u32>,
     /// The blocks through the head whose state the capture's publication keeps
     /// ([`crate::store::Published::states`]): every storage entry is kept at each of them.
     states: Vec<RangeInclusive<u32>>,
@@ -59,22 +58,6 @@ impl fmt::Debug for History {
 struct Selection {
     blocks: RangeInclusive<u32>,
     entries: Vec<Entry>,
-}
-
-impl Selection {
-    fn files(
-        &self,
-        catalogue: &crate::store::FileCatalogue<'_>,
-        charge: &mut shukuzo_core::memory::Charge,
-    ) -> Result<(availability::selection::Files, u32), StoreError> {
-        availability::selection::files(
-            catalogue,
-            &self.entries,
-            *self.blocks.start(),
-            *self.blocks.end(),
-            charge,
-        )
-    }
 }
 
 /// One block range and its execution metadata in the captured publication.
@@ -226,9 +209,13 @@ fn pin(
     let mut selection = select(head, inputs, first, charge)?;
     let end = *selection.blocks.end();
     lookup_inputs(capture, &mut selection, charge, working)?;
-    let catalogue = published.public_catalogue();
     let mut file_charge = crate::import::charge(budget, 0)?;
-    let (mut inventory, mut from) = selection.files(&catalogue, &mut file_charge)?;
+    let (mut inventory, mut from, mut physical) = availability::selection::files(
+        published,
+        &selection.entries,
+        &selection.blocks,
+        &mut file_charge,
+    )?;
     let selected = selected_indices(&selection.entries, working)?;
     let (declarations, indices, schema_charge) =
         index_schemas(capture, published, &selected, from..=end, working)?;
@@ -240,16 +227,15 @@ fn pin(
             keep_input(&mut scoped, entry, &mut scoped_charge)?;
         }
         for logical in indices.keys() {
-            let physical = Occurrence::Keys.entry(logical)?;
-            keep_input(&mut scoped, &physical, &mut scoped_charge)?;
+            let keys = Occurrence::Keys.entry(logical)?;
+            keep_input(&mut scoped, &keys, &mut scoped_charge)?;
         }
         drop((inventory, file_charge));
         file_charge = crate::import::charge(budget, 0)?;
-        (inventory, from) = availability::selection::files(
-            &catalogue,
+        (inventory, from, physical) = availability::selection::files(
+            published,
             &scoped,
-            *selection.blocks.start(),
-            end,
+            &selection.blocks,
             &mut file_charge,
         )?;
     }
@@ -258,8 +244,12 @@ fn pin(
     let Selection { entries, blocks: requested } = selection;
     let blocks = from..=end;
     let names = if scoped.is_empty() { entries.as_slice() } else { scoped.as_slice() };
-    let sources =
-        Arc::new(published.history(names, &blocks, store.chain().blocks_per_file(), budget)?);
+    let sources = Arc::new(published.history(
+        names,
+        &(physical..=end),
+        store.chain().blocks_per_file(),
+        budget,
+    )?);
     let origin = published.history_start(store.chain().blocks_per_file())?;
     Ok(Pinned {
         entries,
@@ -402,7 +392,6 @@ fn finish(
     let Pinned { entries, blocks, asked, sources, inventory, hold, origin, indices, declarations } =
         pinned;
     let metadata = published.metadata()?;
-    let window = view.window();
     let states = published.published.states(head.header().number);
     let mut writes = Vec::new();
     charge.reserve(&mut writes, states.len())?;
@@ -434,7 +423,6 @@ fn finish(
         asked,
         entries,
         origin,
-        window,
         states,
         writes,
         first: first_point,
@@ -500,116 +488,11 @@ impl History {
             &self.core,
             &self.sources,
             blocks,
-            self.head.header().number,
+            &self.states,
             requested,
-            self.origin,
+            (self.head.header().number, self.origin),
             budget,
         )
-    }
-
-    /// The first empty block of each known interval in `blocks`, from the capture's authenticated
-    /// commitment or named child root. Index and body sources have no such transitions.
-    pub fn empty_points(
-        &self,
-        entry: &Entry,
-        blocks: &RangeInclusive<u32>,
-        allocation: &mut shukuzo_core::memory::Charge,
-    ) -> Result<Vec<u32>, StoreError> {
-        let window =
-            (*blocks.start()).max(*self.blocks.start())..=(*blocks.end()).min(*self.blocks.end());
-        let mut working = crate::import::charge(self.budget.as_ref(), 0)?;
-        let empty = self.empty_ranges(entry, &window, &mut working)?;
-        let mut points = Vec::new();
-        allocation.reserve(&mut points, empty.len())?;
-        points.extend(empty.iter().map(|range| *range.start()));
-        Ok(points)
-    }
-
-    /// Authenticated absence of one named entry, bounded to this read's known states.
-    fn empty_ranges(
-        &self,
-        entry: &Entry,
-        blocks: &RangeInclusive<u32>,
-        working: &mut shukuzo_core::memory::Charge,
-    ) -> Result<Vec<RangeInclusive<u32>>, StoreError> {
-        let mut kept = Vec::new();
-        if matches!(entry, Entry::Index(_) | Entry::Extrinsics) {
-            return Ok(kept);
-        }
-        crate::probe::count(crate::probe::Site::EmptyRanges, 1);
-        let hidden = self.sources.published.unvalidated.as_ref();
-        let empty = availability::selection::empty_windows(
-            &self.core,
-            &self.sources,
-            entry,
-            blocks,
-            working,
-        )?;
-        for range in empty {
-            let from = (*range.start()).max(*blocks.start());
-            let to = (*range.end()).min(*blocks.end());
-            let parts = match hidden {
-                Some(hidden) if *hidden.start() <= to && from <= *hidden.end() => [
-                    hidden.start().checked_sub(1).map(|end| from..=end.min(to)),
-                    hidden.end().checked_add(1).map(|start| start.max(from)..=to),
-                ],
-                Some(_) | None => [Some(from..=to), None],
-            };
-            for part in parts.into_iter().flatten().filter(|part| !part.is_empty()) {
-                working.reserve(&mut kept, 1)?;
-                kept.push(part);
-            }
-        }
-        crate::prune::coalesce(&mut kept);
-        Ok(kept)
-    }
-
-    fn point_empty(&self, entry: &Entry, block: u32) -> Result<Option<u32>, StoreError> {
-        let catalogue = &self.sources.published.catalogue;
-        if exact_snapshot(catalogue, entry, block).is_some() {
-            // The snapshot completely describes this point, including keys it omits.
-            return Ok(None);
-        }
-        let mut working = crate::import::charge(self.budget.as_ref(), 0)?;
-        let empty = self.anchor_ranges(entry, &(block..=block), &mut working)?;
-        Ok(self.empty_anchor(&empty, entry, block))
-    }
-
-    /// The empty ranges [`Self::empty_anchor`] reads for the points in `points`: from the start
-    /// of the component serving the first through the last.
-    fn anchor_ranges(
-        &self,
-        entry: &Entry,
-        points: &RangeInclusive<u32>,
-        working: &mut shukuzo_core::memory::Charge,
-    ) -> Result<Vec<RangeInclusive<u32>>, StoreError> {
-        let start = *points.start();
-        let first = self
-            .states
-            .iter()
-            .find(|range| range.contains(&start))
-            .map(|range| *range.start())
-            .unwrap_or(start);
-        let window = first.max(*self.blocks.start())..=(*points.end()).min(*self.blocks.end());
-        self.empty_ranges(entry, &window, working)
-    }
-
-    /// The start of the latest empty range in the component serving this block, else the kept
-    /// baseline.
-    fn empty_anchor(
-        &self,
-        ranges: &[RangeInclusive<u32>],
-        entry: &Entry,
-        block: u32,
-    ) -> Option<u32> {
-        let component = self.states.iter().find(|range| range.contains(&block))?;
-        let empty = ranges
-            .iter()
-            .rev()
-            .find(|range| *range.end() >= *component.start() && *range.start() <= block);
-        empty
-            .map(|range| (*range.start()).max(*component.start()))
-            .or_else(|| crate::state::kept::baseline(&self.sources.published, block, entry))
     }
 
     /// Merges raw versions in key order before any caller interprets their storage types.
@@ -628,9 +511,8 @@ impl History {
         admit: shukuzo_core::memory::Charge,
     ) -> Result<point::Rows<crate::file::Row>, StoreError> {
         checked_read(&entry, &prefix, max_rows, max_bytes)?;
-        self.kept_at(&entry, &(block..=block), self.budget.as_ref())?;
-        let absent = self.point_empty(&entry, block)?;
-        Ok(point::Rows::new(
+        let seed = self.seed(&entry, &(block..=block), provenance)?;
+        Ok(point::Rows::from_seed(
             Arc::clone(&self.core),
             &self.chain.genesis_hash(),
             point::Request {
@@ -638,68 +520,16 @@ impl History {
                 block,
                 prefix,
                 limit: point::Limit { rows: max_rows, bytes: max_bytes },
-                absent: point::Absent::Captured(absent),
                 provenance,
                 admit,
             },
             self.body_source.hold(block),
             Arc::new(crate::state::kept::Publication::new(&self.core, Arc::clone(&self.sources))),
+            seed,
         ))
     }
 
-    /// Raw storage versions from captured logical windows, selected before typed decoding, with
-    /// the listed blocks at which the entry became empty.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "selected windows, absence, prefix, batch bounds and admission have distinct owners; batches keep the existing per-file read facts"
-    )]
-    pub fn storage_rows<C: Fn() -> bool + Send + Sync + 'static>(
-        &self,
-        entry: &Entry,
-        sources: &[point::latest::LatestSource],
-        prefix: Vec<u8>,
-        absent: &[u32],
-        max_rows: usize,
-        max_bytes: usize,
-        mut admit: shukuzo_core::memory::Charge,
-        cancelled: C,
-    ) -> Result<point::latest::LatestRows<C>, StoreError> {
-        checked_read(entry, &prefix, max_rows, max_bytes)?;
-        // reason: the versions this reader returns lie in its sources' windows, so it serves from
-        // their first block; with no source it reads nothing below the capture's head.
-        let mut block = self.head.header().number;
-        for point::latest::LatestSource { kind, physical: range, window } in sources {
-            let (Storage::Snapshot(source) | Storage::Changes(source)) = kind;
-            if source != entry {
-                return Err(StoreError::InvalidSource);
-            }
-            availability::requested(range, &self.head)?;
-            availability::requested(window, &self.head)?;
-            self.kept_at(entry, range, self.budget.as_ref())?;
-            if matches!(kind, Storage::Snapshot(_)) && range.start() != range.end() {
-                return Err(StoreError::InvalidRange);
-            }
-            block = block.min(*window.start());
-        }
-        admit.grow(availability::entry_bytes(entry)?)?;
-        let mut rows = point::latest::LatestRows::new(
-            Arc::clone(&self.core),
-            &self.chain.genesis_hash(),
-            entry.clone(),
-            self.body_source.hold(block),
-            prefix,
-            point::Limit { rows: max_rows, bytes: max_bytes },
-            admit,
-            cancelled,
-            sources,
-            absent.iter().copied(),
-        )?;
-        rows.capture_from(&self.sources)?;
-        Ok(rows)
-    }
-
-    /// One exact raw value, resolved and released within this call. The capture's sources keep
-    /// every write from the component's baseline, so one key needs no empty ranges.
+    /// One exact raw value, resolved and released within this call.
     pub fn point_row(
         &self,
         entry: &Entry,
@@ -709,24 +539,23 @@ impl History {
         admit: &mut shukuzo_core::memory::Charge,
     ) -> (Result<Option<crate::file::Row>, StoreError>, point::Reads) {
         let checked = (|| {
-            self.kept_at(entry, &(block..=block), self.budget.as_ref())?;
+            let seed = self.seed(entry, &(block..=block), provenance)?;
             if !matches!(entry, Entry::Child(_))
                 && !matches!(entry, Entry::Main(wanted) if *wanted == Entry::of(key))
             {
                 return Err(StoreError::InvalidPrefix);
             }
-            Ok(())
+            Ok(seed)
         })();
         match checked {
-            Ok(()) => point::exact_in(
+            Ok(seed) => point::exact_in(
                 &self.core,
                 Arc::clone(&self.sources),
                 &self.chain.genesis_hash(),
                 entry,
                 key,
                 block,
-                point::Absent::Baseline,
-                provenance,
+                (provenance, seed),
                 admit,
             ),
             Err(error) => (Err(error), Vec::new()),
@@ -761,7 +590,6 @@ impl History {
         if first <= *self.blocks.end() { Some(first..=*self.blocks.end()) } else { None }
     }
 
-    /// Whether the committed open rows keep `entry` at block `at`.
     /// The store's first history point: the first block whose snapshots a typed read starts at.
     pub fn first(&self) -> Option<u32> {
         self.first
@@ -885,10 +713,18 @@ impl History {
     ) -> Result<Rows, StoreError> {
         let budget = self.budget.as_ref();
         let through = self.file_blocks(&blocks)?;
-        let mut working = crate::import::charge(budget, 0)?;
-        let requested = availability::entries([entry], &mut working)?;
-        let rows = self.selected(&requested, through.clone(), budget)?;
-        self.kept_at(entry, &through, budget)?;
+        let rows = if matches!(entry, Entry::Extrinsics) {
+            self.body_rows(through, budget)?
+        } else {
+            availability::require_kept(&self.states, &through)?;
+            let mut working = crate::import::charge(budget, 0)?;
+            let requested = availability::entries([entry], &mut working)?;
+            let rows = self.select(&requested, through, &requested, budget)?;
+            if !matches!(entry, Entry::Index(_)) {
+                availability::require(&rows, &requested)?;
+            }
+            rows
+        };
         let facts = &self.sources.published;
         self.emit_files(entry, blocks, budget, facts, &facts.catalogue, emit)?;
         Ok(rows)
@@ -1205,7 +1041,9 @@ impl History {
             .checked_sub(1)
             .filter(|before| base.is_none_or(|base| base <= *before))
             .and_then(|before| {
-                crate::state::kept::source(facts, catalogue, entry, before, Some(lower)).snapshot()
+                crate::state::kept::source(facts, catalogue, entry, before)
+                    .snapshot()
+                    .filter(|snapshot| snapshot.key.1 >= lower)
             })
             .or_else(|| exact_snapshot(catalogue, entry, *blocks.start()));
         let first = if let Some(point::Catalogued { key: (kind, from), held: record }) = selected {
@@ -1319,7 +1157,7 @@ impl History {
         Ok(missing)
     }
 
-    /// Availability rows of `blocks` for `requested` within the pruning window.
+    /// Availability rows of `blocks` for `requested` in this publication.
     pub fn rows(
         &self,
         requested: &BTreeSet<Entry>,
@@ -1370,19 +1208,17 @@ impl History {
     ) -> Result<Vec<RangeInclusive<u32>>, StoreError> {
         availability::requested(&blocks, &self.head)?;
         if !matches!(entry, Entry::Extrinsics) {
-            return Ok(self
-                .states
-                .iter()
-                .cloned()
-                .filter_map(|kept| within(kept, &blocks))
-                .collect());
+            return self
+                .held(entry, &blocks, Provenance::Applied)
+                .map(|part| part.map(|part| part.blocks))
+                .collect();
         }
         let held = (*blocks.start()).max(*self.blocks.start())..=*blocks.end();
         if held.is_empty() {
             return Ok(Vec::new());
         }
-        let rows =
-            self.selected(&BTreeSet::from([entry.clone()]), held.clone(), self.budget.as_ref())?;
+        let requested = BTreeSet::from([Entry::Extrinsics]);
+        let rows = self.windowed(&requested, held.clone(), &requested, self.budget.as_ref())?;
         let mut kept: Vec<RangeInclusive<u32>> = Vec::new();
         for (position, availability::Row { at: from, available, absent: _ }) in
             rows.as_slice().iter().enumerate()
@@ -1405,6 +1241,23 @@ impl History {
         Ok(kept)
     }
 
+    fn held<'view>(
+        &'view self,
+        entry: &'view Entry,
+        blocks: &'view RangeInclusive<u32>,
+        provenance: Provenance,
+    ) -> impl Iterator<Item = Result<availability::selection::Part, StoreError>> {
+        availability::selection::held(
+            &self.chain,
+            &self.sources.published,
+            &self.states,
+            self.origin,
+            entry,
+            blocks,
+            provenance,
+        )
+    }
+
     /// Refuses `blocks` unless the capture keeps `entry` at each of them ([`Self::kept`]) and, for
     /// bodies, a read serves the first of them ([`Self::kept_from`]).
     fn kept_at(
@@ -1413,32 +1266,41 @@ impl History {
         blocks: &RangeInclusive<u32>,
         budget: Option<&Arc<shukuzo_core::memory::Budget>>,
     ) -> Result<(), StoreError> {
+        if matches!(entry, Entry::Extrinsics) {
+            return self.body_rows(blocks.clone(), budget).map(drop);
+        }
+        self.seed(entry, blocks, Provenance::Applied).map(drop)
+    }
+
+    fn seed(
+        &self,
+        entry: &Entry,
+        blocks: &RangeInclusive<u32>,
+        provenance: Provenance,
+    ) -> Result<point::Seed, StoreError> {
         availability::requested(blocks, &self.head)?;
         let beyond = *blocks.start() < *self.blocks.start() || *blocks.end() > *self.blocks.end();
         let outside = beyond || self.entries.binary_search(entry).is_err();
         if outside {
             return Err(StoreError::MissingHistory { block: *blocks.start() });
         }
-        if !matches!(entry, Entry::Extrinsics) {
-            return availability::require_kept(&self.states, blocks);
-        }
-        self.kept_from(*blocks.start())?;
-        let requested = BTreeSet::from([entry.clone()]);
-        availability::require(&self.selected(&requested, blocks.clone(), budget)?, &requested)
+        let first = self.held(entry, blocks, provenance).next().transpose()?;
+        Ok(availability::selection::require(first, blocks)?.seed)
     }
 
-    /// Availability rows of `blocks` for `requested` alone: a read of those entries needs no row
-    /// of the entries the capture reports beside them, whose number is the store's.
-    fn selected(
+    fn body_rows(
         &self,
-        requested: &BTreeSet<Entry>,
         blocks: RangeInclusive<u32>,
         budget: Option<&Arc<shukuzo_core::memory::Budget>>,
     ) -> Result<Rows, StoreError> {
-        self.windowed(requested, blocks, requested, budget)
+        self.kept_from(*blocks.start())?;
+        let requested = BTreeSet::from([Entry::Extrinsics]);
+        let rows = self.windowed(&requested, blocks, &requested, budget)?;
+        availability::require(&rows, &requested)?;
+        Ok(rows)
     }
 
-    /// Availability rows of `blocks` reporting `entries` within the pruning window.
+    /// Availability rows of `blocks` reporting `entries` from their respective floors.
     fn windowed(
         &self,
         requested: &BTreeSet<Entry>,
@@ -1450,7 +1312,7 @@ impl History {
         let mut rows = self.select(requested, blocks, entries, budget)?;
         availability::window(
             &mut rows,
-            *self.window.start(),
+            &self.sources.published,
             self.body_source.body_floor(),
             through,
         )?;
@@ -1593,6 +1455,7 @@ pub const fn keys_after(history: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use crate::availability::Provenance;
     use crate::file;
     use crate::file::{Kind, Storage};
     use shukuzo_core::merkle::Entry;
@@ -1641,70 +1504,48 @@ mod tests {
         drop(rows);
     }
 
-    /// The absence question over a window answers what the question over the capture's whole
-    /// span answers within it, for every window of the span: windows starting at its first block,
-    /// inside the child trie's empty interval and at its last block among them.
+    /// The last key of the child is deleted after its snapshot. Its rows still answer every
+    /// point, including the two blocks where the child holds no value.
     #[test]
     fn windowed_absence_is_the_whole_span_answer_within_the_window() {
         let code = crate::import::tests::kept::runtime(false);
         let (_directory, store, _) =
             crate::import::tests::kept::history(core::array::from_fn(|_| code.clone()));
         let head = store.authority_set().head().unwrap().clone();
-        let kept = Entry::Child(b"kept".as_slice().into());
-        let entries = [
-            kept.clone(),
-            Entry::Child(b"never".as_slice().into()),
-            Entry::Main(Entry::of(sp_core::storage::well_known_keys::CODE).into_owned()),
-        ];
-        let captured = store
-            .history(
-                &head,
-                &[crate::import::Requested {
-                    entries: BTreeSet::from(entries.clone()),
-                    blocks: 4092..=4095,
-                }],
-                None,
-            )
-            .unwrap();
-        let span = captured.blocks.clone();
-        let mut working = shukuzo_core::memory::Charge::default();
-        for entry in &entries {
-            let whole = captured.empty_ranges(entry, &span, &mut working).unwrap();
-            for start in span.clone() {
-                for end in start..=*span.end() {
-                    let window = start..=end;
-                    let within: Vec<_> = whole
-                        .iter()
-                        .map(|range| (*range.start()).max(start)..=(*range.end()).min(end))
-                        .filter(|range| !range.is_empty())
-                        .collect();
-                    let windowed = captured.empty_ranges(entry, &window, &mut working).unwrap();
-                    assert_eq!(windowed, within, "{entry:?} over {window:?}");
-                    let points = captured.empty_points(entry, &window, &mut working).unwrap();
-                    let starts: Vec<_> = within.iter().map(|range| *range.start()).collect();
-                    assert_eq!(points, starts, "{entry:?} over {window:?}");
+        let child = Entry::Child(b"kept".as_slice().into());
+        let never = Entry::Child(b"never".as_slice().into());
+        let code = Entry::Main(Entry::of(sp_core::storage::well_known_keys::CODE).into_owned());
+        let entries = BTreeSet::from([child.clone(), never.clone(), code.clone()]);
+        let blocks = 4092..=4095;
+        let requested =
+            crate::import::Requested { entries: entries.clone(), blocks: blocks.clone() };
+        let captured = store.history(&head, &[requested], None).unwrap();
+        for start in blocks.clone() {
+            for end in start..=*blocks.end() {
+                let rows = captured.rows(&entries, start..=end, None).unwrap();
+                crate::availability::require(&rows, &entries).unwrap();
+                for row in &rows {
+                    assert!(row.absent.contains(&never));
+                    assert!(!row.absent.contains(&code));
+                    // The latest snapshot is nonempty. The point read applies the later deletion.
+                    assert!(!row.absent.contains(&child));
                 }
             }
         }
-        // reason: the child trie is emptied at 4094, so a window starting inside that interval
-        // names its own first block.
-        assert_eq!(
-            captured.empty_ranges(&kept, &span, &mut working).unwrap(),
-            [core::ops::RangeInclusive::new(4094, 4095)]
-        );
-        assert_eq!(captured.empty_points(&kept, &(4095..=4095), &mut working).unwrap(), [4095]);
+        let mut admit = shukuzo_core::memory::Charge::default();
+        let expected = [Some(vec![0; 64]), Some(vec![1; 64]), None, None];
+        for (block, expected) in blocks.zip(expected) {
+            let (row, _) =
+                captured.point_row(&child, block, b"key", Provenance::Applied, &mut admit);
+            let value = row.unwrap().unwrap().into_stored().unwrap();
+            assert_eq!(value.map(|value| value.bytes), expected, "child at {block}");
+        }
     }
 
-    /// An exact read takes the store's baseline and reads no empty ranges. Over a main entry
-    /// written every block and a child trie emptied every other block, across a file boundary,
-    /// held and then drained, under both provenances, each key's raw row is the prefix cursor's,
-    /// except where the cursor's later empty anchor hides a deletion: there the exact read reports
-    /// the deletion's tombstone, written at or before that anchor. A block or an entry outside the
-    /// capture and a key outside its entry are refused.
+    /// Exact and prefix reads return the same versions, including deletion rows, before and
+    /// after draining. Keys outside the capture or entry are refused.
     #[test]
     fn an_exact_read_takes_the_baseline_and_reads_no_empty_ranges() {
-        use crate::availability::Provenance;
-        use crate::probe::{Site, tests::counted};
         let recovery = crate::store::tests::recovery::Recovery::new();
         let directory = shukuzo_test_utils::directory::scratch();
         let store = recovery.open(directory.path()).unwrap();
@@ -1715,7 +1556,6 @@ mod tests {
         let child = Entry::Child(recovery.child.storage_key().into());
         let short = Entry::Main(Entry::of(b"short").into_owned());
         let mut admit = shukuzo_core::memory::Charge::default();
-        let mut hidden = 0;
         for drained in [false, true] {
             while drained && {
                 let status = crate::metrics::Status::capture(&store);
@@ -1736,9 +1576,7 @@ mod tests {
                     .flat_map(|provenance| span.clone().map(move |block| (provenance, block)))
                 {
                     let at = format!("{entry:?} at {block}, {provenance:?}, drained {drained}");
-                    let walks = counted(Site::EmptyRanges);
                     let (exact, _) = captured.point_row(entry, block, key, provenance, &mut admit);
-                    assert_eq!(counted(Site::EmptyRanges), walks, "{at}");
                     let cursor: Vec<_> = captured
                         .point_rows(
                             entry.clone(),
@@ -1753,17 +1591,8 @@ mod tests {
                         .flat_map(|(rows, _)| rows.unwrap())
                         .filter(|row| row.key() == key)
                         .collect();
-                    match (exact.unwrap(), cursor.as_slice()) {
-                        (exact, [cursor]) => assert_eq!(exact.as_ref(), Some(cursor), "{at}"),
-                        (None, []) => {}
-                        (Some(tombstone), []) => {
-                            let anchor = captured.point_empty(entry, block).unwrap();
-                            assert_eq!(tombstone.payload(), [0], "{at}");
-                            assert!(anchor.is_some_and(|anchor| tombstone.block <= anchor), "{at}");
-                            hidden += 1;
-                        }
-                        (exact, cursor) => panic!("{at}: exact {exact:?}, cursor {cursor:?}"),
-                    }
+                    let exact = exact.unwrap();
+                    assert_eq!(exact.as_slice(), cursor.as_slice(), "{at}");
                 }
             }
             let before = *span.start() - 1;
@@ -1781,7 +1610,6 @@ mod tests {
             let (omitted, _) = narrow.point_row(&short, *span.end(), b"short", applied, &mut admit);
             assert!(matches!(omitted, Err(crate::StoreError::MissingHistory { .. })));
         }
-        assert!(hidden > 0);
     }
 
     /// Every entry's latest snapshot is the first history point's, at 4092, so a capture of every

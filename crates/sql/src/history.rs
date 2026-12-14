@@ -1,6 +1,5 @@
 mod batches;
 mod decode;
-mod latest;
 mod native;
 mod projection;
 use futures::TryStreamExt as _;
@@ -46,8 +45,6 @@ use datafusion::physical_plan::{
     SortOrderPushdownResult,
 };
 
-use datafusion::prelude::{col, lit};
-
 use core::ops::RangeInclusive;
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_core::merkle::Entry;
@@ -84,8 +81,7 @@ pub(crate) fn changes(
             crate::storage::Lookup::Missing => continue,
         };
         let relation = Relation::Changes { aligned: Arc::clone(aligned), prefix, removed };
-        // reason: the writes of a range leave no block absent.
-        let Inputs { files, open, absent: _, allocation } = capture_sources(
+        let Inputs { files, open, allocation } = capture_sources(
             &captured,
             entry,
             span.clone(),
@@ -340,7 +336,7 @@ fn entry_prefix(entry: &Entry) -> Vec<u8> {
 /// where it has none; without runs the blocks are read as one.
 pub(crate) fn read(
     statement: &Statement,
-    entry: Entry,
+    entry: &Entry,
     blocks: RangeInclusive<u32>,
     from: u32,
     relation: &Relation,
@@ -363,42 +359,12 @@ pub(crate) fn read(
         }
         // reason: a later run reads its blocks from its first.
         let first = if run.start() == blocks.start() { from } else { *run.start() };
-        let selected =
-            capture_sources(&captured, &entry, run.clone(), first, relation.input_history())?;
-        let Inputs { files, open, absent, allocation } = selected;
-        if !absent.is_empty() {
-            // reason: only a main entry has absent points, and it reads its blocks as one run.
-            let typed = typed(statement, &entry, &blocks, relation, point)?;
-            let recipes = recipes(files, &entry, &blocks, open);
-            let plan = LogicalPlanBuilder::scan(
-                "history",
-                provider_as_source(Arc::new(HistoryTable {
-                    inputs: vec![Input {
-                        typed,
-                        read: Read::Latest {
-                            history: captured,
-                            entry,
-                            blocks: 0..=*blocks.end(),
-                            sources: recipes,
-                            absent,
-                            _allocation: allocation,
-                        },
-                    }],
-                    outcomes: relation.outcomes(),
-                    schema,
-                    selection: None,
-                    pool: Arc::clone(&statement.pool),
-                })),
-                None,
-            )?
-            .filter(col("block").gt_eq(lit(from)))?
-            .build()?;
-            return Ok((blocks, plan));
-        }
-        main.extend(inputs(&captured, &entry, &run, None, files, open, &allocation));
+        let Inputs { files, open, allocation } =
+            capture_sources(&captured, entry, run.clone(), first, relation.input_history())?;
+        main.extend(inputs(&captured, entry, &run, None, files, open, &allocation));
     }
     // reason: the capture refuses blocks the store does not keep before their typing is read.
-    let typed = typed(statement, &entry, &blocks, relation, point)?;
+    let typed = typed(statement, entry, &blocks, relation, point)?;
     for input in &mut main {
         input.typed.clone_from(&typed);
     }
@@ -523,29 +489,6 @@ fn typed(
     })))
 }
 
-/// The files of each group over `blocks`, each from the first block its group contributes, then
-/// the open blocks of `entry`.
-fn recipes(
-    files: Vec<(Vec<Source>, u32)>,
-    entry: &Entry,
-    blocks: &RangeInclusive<u32>,
-    open: Option<u32>,
-) -> Vec<(file::Storage, RangeInclusive<u32>)> {
-    let mut recipes = Vec::new();
-    for (group, begin) in files {
-        for source in group {
-            recipes.push((
-                source.kind,
-                begin.max(*source.blocks.start())..=(*blocks.end()).min(*source.blocks.end()),
-            ));
-        }
-    }
-    if let Some(first) = open {
-        recipes.push((file::Storage::Changes(entry.clone()), first..=*blocks.end()));
-    }
-    recipes
-}
-
 /// The storage and the extrinsic table a runtime metadata declares for an entry.
 struct Declaration {
     storage: Option<Arc<shukuzo_store::schema::Storage>>,
@@ -621,20 +564,18 @@ fn scan(
 }
 
 /// A logical source remains valid while physical files are replaced.
-pub(crate) struct Source {
-    pub kind: file::Storage,
-    pub blocks: RangeInclusive<u32>,
+struct Source {
+    kind: file::Storage,
+    blocks: RangeInclusive<u32>,
 }
 
 /// One entry's imported inputs over `blocks`, selected once for relational plans and native folds.
-pub(crate) struct Inputs {
+struct Inputs {
     /// Snapshot then changes files, each group with the first block it contributes.
-    pub files: Vec<(Vec<Source>, u32)>,
+    files: Vec<(Vec<Source>, u32)>,
     /// The first committed open block the range reads, when the overlay reaches it.
-    pub open: Option<u32>,
-    /// Blocks at which the inventory proves the entry empty after it was not.
-    pub absent: Vec<u32>,
-    pub allocation: Arc<Charge>,
+    open: Option<u32>,
+    allocation: Arc<Charge>,
 }
 
 fn entry_bytes(entry: &Entry) -> Result<usize> {
@@ -696,7 +637,7 @@ fn capture_sources(
     allocation.grow(grown).map_err(StoreError::from).map_err(external("history"))?;
     let mut files = Vec::new();
     captured
-        .scan_sources(entry, required.clone(), |kind, span| {
+        .scan_sources(entry, required, |kind, span| {
             if history == InputHistory::Writes
                 && matches!(kind, file::Storage::Snapshot(_))
                 && *span.start() != 0
@@ -715,13 +656,8 @@ fn capture_sources(
             Ok(())
         })
         .map_err(external("history"))?;
-    let empty = if history == InputHistory::Writes || files.is_empty() {
-        Vec::new()
-    } else {
-        captured.empty_points(entry, &required, &mut allocation).map_err(external("history"))?
-    };
     let allocation = Arc::new(allocation);
-    Ok(select_sources(entry, blocks, from, files, empty, allocation, captured.open_blocks()))
+    Ok(select_sources(entry, blocks, from, files, allocation, captured.open_blocks()))
 }
 
 fn select_sources(
@@ -729,31 +665,27 @@ fn select_sources(
     blocks: RangeInclusive<u32>,
     from: u32,
     files: Vec<Source>,
-    absent: Vec<u32>,
     allocation: Arc<Charge>,
     open: Option<RangeInclusive<u32>>,
 ) -> Inputs {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "without a snapshot no change precedes one, and `first` alone bounds the changes"
-    )]
-    let after = if matches!(entry, Entry::Extrinsics) {
-        0
-    } else {
-        files
-            .iter()
-            .find(|source| matches!(&source.kind, file::Storage::Snapshot(_)))
-            .map_or(0, |file| u64::from(*file.blocks.start()) + 1)
+    let mut snapshot = Vec::new();
+    let mut changes = Vec::new();
+    for source in files {
+        match source.kind {
+            file::Storage::Snapshot(_) => snapshot.push(source),
+            file::Storage::Changes(_) => changes.push(source),
+        }
+    }
+    let after = match snapshot.first() {
+        Some(file) if !matches!(entry, Entry::Extrinsics) => u64::from(*file.blocks.start()) + 1,
+        Some(_) | None => 0,
     };
-    let first = if absent.is_empty() { from } else { 0 };
-    let (mut snapshot, mut changes): (Vec<_>, Vec<_>) =
-        files.into_iter().partition(|source| matches!(&source.kind, file::Storage::Snapshot(_)));
-    snapshot.retain(|file| *file.blocks.end() >= first);
+    snapshot.retain(|file| *file.blocks.end() >= from);
     // reason: changes after the snapshot are read only where the blocks reach past it.
-    let start = after.max(u64::from(first));
+    let start = after.max(u64::from(from));
     changes
         .retain(|file| u64::from(*file.blocks.end()) >= start && start <= u64::from(*blocks.end()));
-    let groups = [(snapshot, u64::from(first)), (changes, start)]
+    let groups = [(snapshot, u64::from(from)), (changes, start)]
         .into_iter()
         .filter(|(group, _)| !group.is_empty())
         // reason: a kept file's range is u32, so a nonempty list starts at most at its end.
@@ -765,7 +697,7 @@ fn select_sources(
         .map(|open| {
             u32::try_from(start).expect("start is within the block range").max(*open.start())
         });
-    Inputs { files: groups, open, absent, allocation }
+    Inputs { files: groups, open, allocation }
 }
 
 const HISTORY_TABLE_BYTES: usize = size_of::<HistoryTable>() + 2 * size_of::<usize>();
@@ -798,15 +730,6 @@ struct Input {
 
 #[derive(Clone)]
 enum Read {
-    Latest {
-        history: Arc<History>,
-        entry: Entry,
-        blocks: RangeInclusive<u32>,
-        sources: Vec<(file::Storage, RangeInclusive<u32>)>,
-        /// Blocks at which the inventory proves the entry empty after it was not.
-        absent: Vec<u32>,
-        _allocation: Arc<Charge>,
-    },
     Point {
         /// The statement's capture, which a scan of the entry's keys reads; none where the input
         /// reads one complete key, which the store reads as a client reads one value.
@@ -1880,14 +1803,6 @@ impl Input {
                 exact: _,
                 provenance: _,
                 _inputs: _,
-            }
-            | Read::Latest {
-                history: _,
-                entry: _,
-                blocks: _,
-                sources: _,
-                absent: _,
-                _allocation: _,
             } => None,
         }
     }

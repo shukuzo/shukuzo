@@ -594,27 +594,6 @@ fn indexed_chain() -> Signed {
     )])
 }
 
-/// Repeating an accepted backfill advances only the reader invalidation generation. Every other
-/// byte of the current-store snapshot except the store's own seed must match the fault-free
-/// history.
-fn history_snapshot(store: &Store) -> Vec<Vec<u8>> {
-    let read = store.core.db.begin_read().unwrap();
-    let metadata = read
-        .open_table(crate::store::METADATA)
-        .unwrap()
-        .iter()
-        .unwrap()
-        .map(Result::unwrap)
-        .filter(|(key, _)| key.value() != crate::store::GENERATION)
-        .map(|(key, value)| (key.value().encode(), value.value().encode()))
-        .collect::<Vec<_>>()
-        .encode();
-    let mut result = snapshot(store);
-    // The private finalization::snapshot layout places METADATA at index 10, after RESUME.
-    result[10] = metadata;
-    result
-}
-
 /// Checks the state `store` recovered at `head`: the bootstrap state with the Accounts value the
 /// head holds, 7 where its root is the bootstrap's and 8, the one other value written, otherwise.
 fn history_state(chain: &Signed, store: &Store, head: &Header) {
@@ -946,7 +925,7 @@ fn history(
     let catalogue = rows(&source);
     assert_eq!(prepared_index(&source, &index, &open), prepared);
     assert!(rows(&source) == catalogue, "the restarted preparation wrote files");
-    [history_snapshot(&source), history_snapshot(&receiver)]
+    [snapshot(&source), snapshot(&receiver)]
 }
 
 /// The rows a query's preparation of the Index `index` over the open `blocks` holds in memory,
@@ -1065,7 +1044,7 @@ fn history_sites_survive_power_loss() {
 /// A store's history rows, its catalogue revision and the key indexes its publication holds,
 /// which an open rebuilds from the catalogue's kept segments.
 fn indexed_history(store: &Store) -> (Vec<Vec<u8>>, crate::state::index::Indexes) {
-    let mut result = history_snapshot(store);
+    let mut result = snapshot(store);
     let read = store.core.db.begin_read().unwrap();
     result.push(
         read.open_table(crate::store::CATALOGUE_REVISION)
@@ -1377,7 +1356,7 @@ fn finality_and_revision_publications_are_atomic() {
             );
         };
         let project = |store: &Store| {
-            let mut result = history_snapshot(store);
+            let mut result = snapshot(store);
             let read = store.core.db.begin_read().unwrap();
             result.push(
                 read.open_table(crate::store::blockchain::AUX)
@@ -2020,7 +1999,7 @@ fn state_import_writes_the_state_database_first() {
     recovery.bootstrap(&store).unwrap();
     settle(&store).unwrap();
     drop(capturing);
-    let expected = history_snapshot(&store);
+    let expected = snapshot(&store);
     drop(store);
     drop(power);
     let images = core::mem::take(&mut *images.lock());
@@ -2058,7 +2037,7 @@ fn state_import_writes_the_state_database_first() {
             recovery.bootstrap(&recovered).unwrap();
         }
         settle(&recovered).unwrap();
-        assert_eq!(history_snapshot(&recovered), expected, "state import cut {call}");
+        assert_eq!(snapshot(&recovered), expected, "state import cut {call}");
     }
     assert!(stages.contains_key("rows without state"), "a cut between the two commits: {stages:?}");
     println!("state import cuts by recovered stage: {stages:?}");

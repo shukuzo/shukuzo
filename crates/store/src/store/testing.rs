@@ -335,9 +335,9 @@ impl Store {
             self.core(),
             &published,
             &blocks,
-            head,
+            &published.published.states(head),
             &names,
-            origin,
+            (head, origin),
             None,
         )?;
         availability::states(self, &published.published, &mut rows, *blocks.end())?;

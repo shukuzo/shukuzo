@@ -6,6 +6,7 @@ use shukuzo_core::merkle::{Entry, Key};
 
 use crate::file::Kind;
 use crate::finality::Finalized;
+use crate::import::history::point::Seed;
 use crate::store::{Core, Published};
 use crate::{Store, StoreError, file};
 use shukuzo_core::memory::{Budget, Charge};
@@ -336,7 +337,7 @@ pub struct Sources {
     core: Arc<Core>,
     chain: sp_core::H256,
     entry: Entry,
-    block: u32,
+    part: selection::Part,
     published: Arc<crate::store::Committed>,
 }
 
@@ -344,7 +345,7 @@ impl core::fmt::Debug for Sources {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Sources")
             .field("entry", &self.entry)
-            .field("block", &self.block)
+            .field("block", self.part.blocks.start())
             .finish_non_exhaustive()
     }
 }
@@ -366,12 +367,7 @@ impl Sources {
 
     /// The oldest block the point reader needs to keep for its write provenance.
     pub fn capture_start(&self) -> u32 {
-        let published = &self.published.published;
-        if crate::state::kept::flat_available(published, self.block) {
-            self.block
-        } else {
-            published.first_write(self.block).saturating_sub(1)
-        }
+        Seed::at(&self.published.published, *self.part.blocks.start(), Provenance::Reported)
     }
 
     /// The selected key's raw row, with its source reads and byte counts.
@@ -386,15 +382,18 @@ impl Sources {
         {
             return (Err(StoreError::InvalidPrefix), Vec::new());
         }
+        let seed = match selection::point(self, provenance) {
+            Ok(seed) => seed,
+            Err(error) => return (Err(error), Vec::new()),
+        };
         crate::import::history::point::exact_in(
             &self.core,
             Arc::clone(&self.published),
             &self.chain,
             &self.entry,
             key,
-            self.block,
-            crate::import::history::point::Absent::Baseline,
-            provenance,
+            *self.part.blocks.start(),
+            (provenance, seed),
             admit,
         )
     }
@@ -430,12 +429,25 @@ pub(crate) fn sources_in(
     head: &Finalized,
     published: &Arc<crate::store::Committed>,
 ) -> Result<Sources, StoreError> {
-    published.published.require_states(&(block..=block), head)?;
+    let blocks = block..=block;
+    let states = published.published.states(head.header().number);
+    let origin = published.history_start(store.chain().blocks_per_file())?;
+    let first = selection::held(
+        store.chain(),
+        &published.published,
+        &states,
+        origin,
+        entry,
+        &blocks,
+        Provenance::Applied,
+    )
+    .next()
+    .transpose()?;
     Ok(Sources {
         core: Arc::clone(store.core()),
         chain: store.chain().genesis_hash(),
         entry: entry.clone(),
-        block,
+        part: selection::require(first, &blocks)?,
         published: Arc::clone(published),
     })
 }
@@ -459,13 +471,14 @@ pub fn require(rows: &Rows, entries: &BTreeSet<Entry>) -> Result<(), StoreError>
     Ok(())
 }
 
-/// Applies the captured state and body horizons independently.
+/// State stays available until the publication records its removal. Bodies have their own floor.
 pub(crate) fn window(
     rows: &mut Rows,
-    states: u32,
+    published: &Published,
     bodies: u32,
     through: u32,
 ) -> Result<(), StoreError> {
+    let states = published.first_kept;
     for start in [states, bodies] {
         if start <= through {
             split(rows, start)?;
@@ -557,10 +570,7 @@ pub(crate) fn split(rows: &mut Rows, at: u32) -> Result<(), StoreError> {
 #[cfg(test)]
 pub(crate) mod tests;
 
-/// Keeps state in `rows` only where the store holds it:
-/// `have_state_at(n) = n in window and (start <= n <= validated or W <= n <= head)`, the window being
-/// the pruning window or every block of an archive, start the history start and W the warp
-/// target. Bodies keep their own authenticated ranges below W.
+/// Clips the projected rows to the publication's validated state and retained bodies.
 #[cfg(any(test, feature = "testing"))]
 pub(crate) fn states(
     store: &Store,
@@ -569,11 +579,8 @@ pub(crate) fn states(
     through: u32,
 ) -> Result<(), StoreError> {
     bound(rows, published, through)?;
-    if let Some(kept) = crate::prune::window(store, published) {
-        let bodies = published.first_body(store.pruning(), store.pin_floor());
-        window(rows, *kept.start(), bodies, through)?;
-    }
-    Ok(())
+    let bodies = published.first_body(store.pruning(), store.pin_floor());
+    window(rows, published, bodies, through)
 }
 
 /// Joins `range` to `previous` without moving its start, returning false on a gap.
@@ -811,7 +818,7 @@ fn floor(
     let start = crate::state::kept::start(facts, block)?;
     let Some(window) = crate::prune::window(store, facts) else { return Some(start) };
     let first = *window.start();
-    let anchor = crate::state::kept::bounded(facts, catalogue.latest(entry, first), first, None);
+    let anchor = crate::state::kept::bounded(facts, catalogue.latest(entry, first), first);
     let kept = match anchor.snapshot() {
         Some(crate::import::history::point::Catalogued { key: (_, from), held: _ }) => *from,
         None => first,

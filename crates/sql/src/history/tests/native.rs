@@ -68,7 +68,7 @@ async fn reader_preserves_pool_and_logical_lease() {
     let native = source.scan(session.state(), Some(&vec![block]), &[], None).await.unwrap();
     let (_, plan) = history::read(
         &tests::statement(&session, [entry.clone()]),
-        entry,
+        &entry,
         4093..=4093,
         4093,
         &history::Relation::Raw,

@@ -1297,7 +1297,6 @@ fn below_the_warp_target() {
         &key,
         WARP as u32,
         &crate::store::Hold::Work(store.core().lease(WARP as u32)),
-        crate::import::history::point::Absent::Baseline,
         crate::import::history::point::Provenance::Reported,
         &mut shukuzo_core::memory::Charge::default(),
     );
@@ -1586,7 +1585,6 @@ fn every_reader_at_the_warp_target_answers_its_state_or_refuses() {
                     &case.key,
                     at,
                     &crate::store::Hold::Work(store.core().lease(at)),
-                    crate::import::history::point::Absent::Baseline,
                     crate::import::history::point::Provenance::Reported,
                     &mut shukuzo_core::memory::Charge::default(),
                 );
@@ -2357,7 +2355,6 @@ fn one_record_across_a_file_range_boundary_writes_files_its_reader_reads() {
                 &key,
                 number,
                 &crate::store::Hold::Work(store.core().lease(number)),
-                crate::import::history::point::Absent::Captured(None),
                 crate::import::history::point::Provenance::Reported,
                 &mut shukuzo_core::memory::Charge::default(),
             );

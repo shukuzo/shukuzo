@@ -58,11 +58,6 @@ impl ReadView {
         self.pin_floor
     }
 
-    /// The state pruning window at capture, including the SDK pin floor.
-    pub(crate) fn window(&self) -> RangeInclusive<u32> {
-        crate::prune::kept(&self.store, &self.published.published, self.pin_floor)
-    }
-
     /// The finalized number and hash in this publication.
     pub fn head(&self) -> Option<(u32, H256)> {
         self.published.published.finalized().map(|head| (head.number(), head.hash()))

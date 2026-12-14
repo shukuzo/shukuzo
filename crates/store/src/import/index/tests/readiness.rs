@@ -703,6 +703,26 @@ fn a_later_source_error_refuses_the_open_blocks_and_keeps_the_closed_range() {
     assert!(signers.rows(&[], 0, &mut tests::admission(), &|| true).unwrap().next().is_none());
 }
 
+#[test]
+fn the_first_read_refuses_an_index_file_without_its_catalogued_region() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, index) = open_chunk_source(directory.path(), None, true);
+    let key = closed_keys(&store, &index, &[Occurrence::Events]).remove(0);
+    let missing = Entry::Index(scale_info::Path { segments: vec![String::from("Absent")] });
+    let kind = Kind::Storage(Storage::Changes(Occurrence::Events.entry(&missing).unwrap()));
+    let write = store.core().db.begin_write().unwrap();
+    let mut files = crate::store::tests::advance(&write, crate::store::FILES).unwrap();
+    let record = files.remove(&key).unwrap().unwrap().value();
+    assert!(files.insert((kind.clone(), key.1), &record).unwrap().is_none());
+    drop(files);
+    write.commit().unwrap();
+    drop(store);
+
+    let (store, _) = open_chunk_source(directory.path(), None, false);
+    let pin = store.pin(&kind, key.1).unwrap();
+    assert!(matches!(pin.region(), Err(StoreError::MalformedFile { file }) if file == record.file));
+}
+
 /// A closed range whose index file the catalogue lacks, though its derivation succeeds, is
 /// damage, and the lookup that finds it writes nothing.
 #[test]
@@ -744,7 +764,7 @@ fn a_range_closing_refused_keeps_its_refusal_through_the_upgrade() {
     refused(&store);
     assert_eq!(listing(directory.path()), files);
     assert_eq!(store.revision(), revision);
-    record_version(&store, crate::format::DECLARED);
+    record_version(&store, crate::format::STORE_UPGRADED);
     drop(store);
     let (store, index) = open_chunk_source(directory.path(), None, false);
     assert_eq!(unfilled(&store), Some(0));
@@ -756,7 +776,7 @@ fn a_range_closing_refused_keeps_its_refusal_through_the_upgrade() {
     refused(&store);
 }
 
-/// A version 6 store whose closed range lacks the index files closing writes has them once the fill
+/// A version 7 store whose closed range lacks the index files closing writes has them once the fill
 /// after its open ends, as closing wrote them, and a second open does no work.
 #[test]
 fn an_earlier_version_derives_the_index_files_of_its_closed_ranges_after_open() {
@@ -770,7 +790,7 @@ fn an_earlier_version_derives_the_index_files_of_its_closed_ranges_after_open() 
     let reopened = index_files(&store, &index);
     forget(&store, &closed_keys(&store, &index, &Occurrence::ALL));
     assert_eq!(ready_chunks(&store, &index), []);
-    record_version(&store, crate::format::DECLARED);
+    record_version(&store, crate::format::STORE_UPGRADED);
     drop(store);
     let (store, index) = open_chunk_source(directory.path(), None, false);
     assert_eq!((ready_chunks(&store, &index), unfilled(&store)), (Vec::new(), Some(0)));
@@ -966,7 +986,7 @@ fn paired() -> frame_metadata::RuntimeMetadataPrefixed {
 
 /// A store keeping the last 40 states, whose four accounts each block writes again, reads its
 /// indices from the pruning floor, above its first history point, through the Keys snapshot
-/// pruning kept below the floor. A version 6 store without its index files has the Keys snapshot
+/// pruning kept below the floor. A version 7 store without its index files has the Keys snapshot
 /// at the floor once the fill after the upgrade ends, from which an index proof of the block after
 /// it verifies against the chain's roots.
 #[test]
@@ -1005,7 +1025,7 @@ fn an_upgrade_derives_the_keys_snapshot_at_the_pruning_floor() {
     let held = index_files(&store, &index);
     assert!(held.iter().all(|(key, _, _)| *key != snapshot), "{held:?}");
     forget(&store, &held.into_iter().map(|(key, _, _)| key).collect::<Vec<_>>());
-    record_version(&store, crate::format::DECLARED);
+    record_version(&store, crate::format::STORE_UPGRADED);
     drop(store);
     let store = chain.reopen_pruned(directory.path(), pruning);
     filled(&store);
@@ -1416,7 +1436,7 @@ fn keys_at(store: &Arc<crate::Store>, index: &Entry, block: u32) -> usize {
 }
 
 /// The first close of a from-genesis store writes genesis's index files, the Keys snapshot of
-/// the state it starts from included, with no lookup; a version 6 store without them derives
+/// the state it starts from included, with no lookup; a version 7 store without them derives
 /// them in the fill after its open.
 #[test]
 fn a_from_genesis_store_holds_its_genesis_index_files_after_its_first_close() {
@@ -1432,7 +1452,7 @@ fn a_from_genesis_store_holds_its_genesis_index_files_after_its_first_close() {
     assert!(genesis.iter().all(|(_, blocks, _)| *blocks == (0, 0)), "{genesis:?}");
     assert_eq!(keys_at(&store, &index, 0), 1);
     forget(&store, &genesis.iter().map(|(key, _, _)| key.clone()).collect::<Vec<_>>());
-    record_version(&store, crate::format::DECLARED);
+    record_version(&store, crate::format::STORE_UPGRADED);
     drop(store);
     let store = genesis_open(directory.path(), &document);
     filled(&store);

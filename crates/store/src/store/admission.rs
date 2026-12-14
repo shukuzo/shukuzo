@@ -22,13 +22,7 @@ use crate::chain::Persisted;
 use crate::file::{self, Kind, Range, Storage};
 use crate::import::index::identity;
 use crate::pruning::Pruning;
-use crate::state::flat;
-use crate::store::blockchain::HASH_LEN;
-use crate::store::{
-    CHAIN, DRAINED, FLAT_ROWS, KEY_LOOKUP, Lock, METADATA, PRUNING, RAW_FILES, RAW_PENDING,
-    RAW_REPLAY_FILES, STORE_ID, Stored, builder, catalogue_record, database, lock, named,
-    open_state_tables, regular, require_tables, resume, view,
-};
+use crate::store::{self, Lock, Stored, view};
 
 pub(crate) const CREATING: &str = "creating-v3";
 
@@ -93,7 +87,7 @@ pub(crate) struct Files {
     /// The rows of the kept files' table.
     pub kept: Vec<Filed>,
     /// The retired identities, by their catalogue key.
-    pub replays: BTreeMap<(Kind, u32), [u8; HASH_LEN]>,
+    pub replays: BTreeMap<(Kind, u32), [u8; size_of::<H256>()]>,
     /// Whether a table holds a record of the legacy Index revision.
     pub legacy: bool,
 }
@@ -132,6 +126,32 @@ impl fmt::Debug for Admission {
 }
 
 impl Admission {
+    pub(crate) fn inspect(path: &Path, cache_bytes: u64, roots: Roots) -> Result<Self, StoreError> {
+        let (directory, held) = match store::lock(path) {
+            Ok(locked) => locked,
+            Err(StoreError::MissingStore { path: _ }) => {
+                return Ok(Self { directory: path.to_path_buf(), source: Source::Absent });
+            }
+            Err(error) => return Err(error),
+        };
+        let main = store::database(&directory);
+        let source = if present(&main)? {
+            Source::Existing {
+                lock: held,
+                admitted: Box::new(existing(&directory, &main, cache_bytes, roots)?),
+            }
+        } else if incomplete(&directory)? {
+            let staged = store::database(&directory.join("pending"));
+            Source::Unnamed {
+                lock: held,
+                admitted: Box::new(existing(&directory, &staged, cache_bytes, roots)?),
+            }
+        } else {
+            Source::Fresh(held)
+        };
+        Ok(Self { directory, source })
+    }
+
     /// Whether an admitted store has already published its databases.
     pub fn exists(&self) -> bool {
         matches!(self.source, Source::Existing { lock: _, admitted: _ })
@@ -174,7 +194,7 @@ impl Admission {
         chain: crate::chain::Request,
         resources: crate::Resources,
     ) -> Result<Arc<crate::Store>, StoreError> {
-        let share = crate::store::MERGE_DESCRIPTORS;
+        let share = store::MERGE_DESCRIPTORS;
         crate::Store::accepted(self, chain, resources, None, share)?.open()
     }
 
@@ -192,8 +212,8 @@ impl Admission {
         registry: Option<&'open substrate_prometheus_endpoint::Registry>,
         randomness: &'open crate::Randomness,
     ) -> Result<crate::Accepted<'open>, StoreError> {
-        let creating = crate::store::Creating { pruning, registry, randomness };
-        let share = crate::store::MERGE_DESCRIPTORS;
+        let creating = store::Creating { pruning, registry, randomness };
+        let share = store::MERGE_DESCRIPTORS;
         crate::Store::accepted(self, chain, resources, Some(&creating), share)
     }
 
@@ -250,32 +270,6 @@ impl Admission {
     pub(crate) fn into_parts(self) -> (PathBuf, Source) {
         (self.directory, self.source)
     }
-
-    pub(crate) fn inspect(path: &Path, cache_bytes: u64, roots: Roots) -> Result<Self, StoreError> {
-        let (directory, held) = match lock(path) {
-            Ok(locked) => locked,
-            Err(StoreError::MissingStore { path: _ }) => {
-                return Ok(Self { directory: path.to_path_buf(), source: Source::Absent });
-            }
-            Err(error) => return Err(error),
-        };
-        let main = database(&directory);
-        let source = if present(&main)? {
-            Source::Existing {
-                lock: held,
-                admitted: Box::new(existing(&directory, &main, cache_bytes, roots)?),
-            }
-        } else if incomplete(&directory)? {
-            let staged = database(&directory.join("pending"));
-            Source::Unnamed {
-                lock: held,
-                admitted: Box::new(existing(&directory, &staged, cache_bytes, roots)?),
-            }
-        } else {
-            Source::Fresh(held)
-        };
-        Ok(Self { directory, source })
-    }
 }
 
 /// The error a creating open reports for `error`, from inspecting the path `path` it was given:
@@ -326,15 +320,14 @@ fn existing(
     owned_directories(directory)?;
     let db = read_only(main, cache_bytes, roots)?;
     let read = db.begin_read()?;
-    let version = require_tables(&read)?;
+    let version = store::require_tables(&read)?;
     crate::finality::check_consensus_versions(&read)?;
     let chain = kept_chain(&read, version)?;
     let pruning = kept_pruning(&read)?;
     let state = read_only(&directory.join(view::FILE), cache_bytes, roots)?;
     let state_read = state.begin_read()?;
-    open_state_tables(&state_read)?;
+    store::open_state_tables(&state_read)?;
     state_identity(&read, &state_read)?;
-    flat_revision(&read)?;
     let applied = check_applied(&read, &state_read)?;
     drop(state_read);
     let files = kept_files(directory, &read, &chain, applied.unwrap_or(0))?;
@@ -355,7 +348,7 @@ fn owned_directories(directory: &Path) -> Result<(), StoreError> {
         let path = directory.join(name);
         match fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.is_dir() => {}
-            Ok(_) => return Err(StoreError::MistypedEntry { name: named(&path) }),
+            Ok(_) => return Err(StoreError::MistypedEntry { name: store::named(&path) }),
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(crate::error::access(&path)(error)),
         }
@@ -364,20 +357,20 @@ fn owned_directories(directory: &Path) -> Result<(), StoreError> {
 }
 
 fn kept_pruning(read: &ReadTransaction) -> Result<Pruning, StoreError> {
-    let table = read.open_table(PRUNING)?;
+    let table = read.open_table(store::PRUNING)?;
     let Some(row) = table.get(0)? else { return Err(StoreError::MissingRecord) };
     Pruning::decode(row.value())
 }
 
 fn kept_chain(read: &ReadTransaction, version: u32) -> Result<Persisted, StoreError> {
-    let table = read.open_table(CHAIN)?;
+    let table = read.open_table(store::CHAIN)?;
     let Some(row) = table.get(0)? else { return Err(StoreError::MissingRecord) };
     Persisted::read(row.value(), version)
 }
 
 fn state_identity(chain: &ReadTransaction, state: &ReadTransaction) -> Result<(), StoreError> {
-    let chain_id = chain.open_table(STORE_ID)?.get(())?.map(|row| row.value());
-    let state_id = state.open_table(STORE_ID)?.get(())?.map(|row| row.value());
+    let chain_id = chain.open_table(store::STORE_ID)?.get(())?.map(|row| row.value());
+    let state_id = state.open_table(store::STORE_ID)?.get(())?.map(|row| row.value());
     match (chain_id, state_id) {
         (Some(chain_id), Some(state_id)) if chain_id == state_id => Ok(()),
         (Some(_), Some(_)) => Err(StoreError::RecordMismatch),
@@ -385,24 +378,13 @@ fn state_identity(chain: &ReadTransaction, state: &ReadTransaction) -> Result<()
     }
 }
 
-/// Admits the revision of the fields kept files derive for the flat rows. The rows themselves are
-/// checked where they are read: the head rows as the load builds the head's tries, and the graves
-/// by check-store.
-fn flat_revision(chain: &ReadTransaction) -> Result<(), StoreError> {
-    let revision = chain.open_table(METADATA)?.get(FLAT_ROWS)?.map(|row| row.value());
-    if revision != Some(flat::VERSION) {
-        return Err(StoreError::UnsupportedFlatRevision { found: revision });
-    }
-    Ok(())
-}
-
 /// Before the chain has any state, its companion can hold an unrecorded state import.
 fn check_applied(
     chain: &ReadTransaction,
     state: &ReadTransaction,
 ) -> Result<Option<u32>, StoreError> {
-    let drained = chain.open_table(DRAINED)?.get(())?.map(|row| row.value().0);
-    let head = resume(chain)?.committed;
+    let drained = chain.open_table(store::DRAINED)?.get(())?.map(|row| row.value().0);
+    let head = store::resume(chain)?.committed;
     let frontier = state.open_table(view::APPLIED)?.get(())?.map(|row| row.value());
     let (Some(drained), Some(head), Some((number, hash))) = (drained, head, frontier) else {
         if drained.is_none() && head.is_none() {
@@ -416,7 +398,7 @@ fn check_applied(
     let canonical = if number == head.number() {
         head.hash().0 == hash
     } else {
-        chain.open_table(KEY_LOOKUP)?.get(hash)?.is_some_and(|row| row.value() == number)
+        chain.open_table(store::KEY_LOOKUP)?.get(hash)?.is_some_and(|row| row.value() == number)
     };
     if !canonical {
         return Err(StoreError::RecordMismatch);
@@ -450,12 +432,12 @@ fn kept_files(
     let mut files = Files::default();
     let mut packed = BTreeMap::new();
     let mut journals = BTreeMap::new();
-    let drained = match read.open_table(DRAINED)?.get(())? {
+    let drained = match read.open_table(store::DRAINED)?.get(())? {
         Some(row) => row.value().0,
         None => 0,
     };
-    for table in [RAW_FILES, RAW_PENDING] {
-        let kept = table.name() == RAW_FILES.name();
+    for table in [store::RAW_FILES, store::RAW_PENDING] {
+        let kept = table.name() == store::RAW_FILES.name();
         for row in read.open_table(table)?.iter()? {
             let (key, record) = row?;
             let (encoded, first) = key.value();
@@ -465,22 +447,14 @@ fn kept_files(
                 files.legacy = true;
                 continue;
             }
-            let file::RecordOf { file, range, crc, writes } = catalogue_record(record.value())?;
+            let file::RecordOf { file, range, crc, writes } =
+                store::catalogue_record(record.value())?;
             let writes = file::LogicalWrites::decode_all(&mut &*writes)?;
             if range.blocks().is_empty() {
                 return Err(StoreError::InvalidExtent);
             }
             let region = file::domain(&kind, &range);
-            let binding = match revision {
-                Some(_) => admit_binding(
-                    directory,
-                    &file,
-                    crc,
-                    chain,
-                    Some(&(file::packed::RegionKey::of(&kind, &range), region)),
-                )?,
-                None => packed_binding(directory, &mut packed, &file, crc, chain)?,
-            };
+            let binding = packed_binding(directory, &mut packed, &file, crc, chain)?;
             let physical = binding.domain();
             let covered = physical.first <= region.first && region.last <= physical.last;
             if binding.kind != file::packed::Kind::of(&kind)
@@ -506,7 +480,7 @@ fn kept_files(
             }
         }
     }
-    for row in read.open_table(RAW_REPLAY_FILES)?.iter()? {
+    for row in read.open_table(store::RAW_REPLAY_FILES)?.iter()? {
         let (key, hash) = row?;
         let (encoded, first) = key.value();
         let (kind, revision) = catalogue_kind(encoded)?;
@@ -538,7 +512,7 @@ fn packed_binding(
     let admitted = match packed.entry(file.hash()) {
         Entry::Occupied(entry) => entry.into_mut(),
         Entry::Vacant(entry) => {
-            let binding = admit_binding(directory, file, crc, chain, None)?;
+            let binding = admit_binding(directory, file, crc, chain)?;
             entry.insert(AdmittedBinding { file: *file, crc, binding })
         }
     };
@@ -553,9 +527,8 @@ fn admit_binding(
     file: &file::File,
     crc: u32,
     chain: &Persisted,
-    index: Option<&(file::packed::RegionKey, file::Domain)>,
 ) -> Result<file::packed::Binding, StoreError> {
-    let input = match regular(&directory.join(file.name()), OFlags::RDONLY) {
+    let input = match store::regular(&directory.join(file.name()), OFlags::RDONLY) {
         Ok(Some((input, _))) => input,
         Ok(None) => return Err(StoreError::MalformedFile { file: *file }),
         Err(StoreError::AccessPath { path: _, source }) if source.kind() == ErrorKind::NotFound => {
@@ -563,15 +536,8 @@ fn admit_binding(
         }
         Err(error) => return Err(error),
     };
-    file::packed::Directory::admit(
-        &input,
-        file,
-        crc,
-        chain.genesis(),
-        chain.blocks_per_file(),
-        index,
-    )
-    .map_err(|error| file::raw::local_error(file, None, error))
+    file::packed::Directory::admit(&input, file, crc, chain.genesis(), chain.blocks_per_file())
+        .map_err(|error| file::raw::local_error(file, None, error))
 }
 
 /// Refuses unless the recorded segments drained after the applied block each begin where the
@@ -628,14 +594,11 @@ pub(crate) fn retire_derived_records(
     writes: &crate::metrics::Writes,
 ) -> Result<(), StoreError> {
     let write = db.begin_write()?;
-    let files = retire_from(&write, RAW_FILES)?;
-    let pending = retire_from(&write, RAW_PENDING)?;
-    let replay = retire_from(&write, RAW_REPLAY_FILES)?;
+    let files = retire_from(&write, store::RAW_FILES)?;
+    let pending = retire_from(&write, store::RAW_PENDING)?;
+    let replay = retire_from(&write, store::RAW_REPLAY_FILES)?;
     if files || pending || replay {
-        crate::store::files_changed(
-            &mut write.open_table(METADATA)?,
-            &mut write.open_table(crate::store::CATALOGUE_REVISION)?,
-        )?;
+        store::catalogue_changed(&mut write.open_table(store::CATALOGUE_REVISION)?)?;
         crate::sync::commit(write, writes)?;
     }
     Ok(())
@@ -668,18 +631,18 @@ fn read_only(path: &Path, cache_bytes: u64, roots: Roots) -> Result<ReadOnlyData
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Err(StoreError::MissingEntry { name: named(path) });
+            return Err(StoreError::MissingEntry { name: store::named(path) });
         }
         Err(error) => return Err(crate::error::access(path)(error)),
     };
     if !metadata.is_file() {
-        return Err(StoreError::MistypedEntry { name: named(path) });
+        return Err(StoreError::MistypedEntry { name: store::named(path) });
     }
     if metadata.len() == 0 {
         return Err(StoreError::StoreEmpty);
     }
     let (database, _) =
-        builder(cache_bytes).open_read_only_with_recovery(path, roots == Roots::Verified)?;
+        store::builder(cache_bytes).open_read_only_with_recovery(path, roots == Roots::Verified)?;
     Ok(database)
 }
 
@@ -697,7 +660,7 @@ fn only(directory: &Path, directories: &[&str], files: &[&str]) -> Result<(), St
             &[]
         };
         if !name.to_str().is_some_and(|name| allowed.contains(&name)) {
-            let path = named(&entry_path);
+            let path = store::named(&entry_path);
             let declared = entry
                 .file_name()
                 .to_str()
@@ -726,12 +689,12 @@ fn incomplete(directory: &Path) -> Result<bool, StoreError> {
     let intent = pending.join(CREATING);
     let creating = present(&intent)?;
     if state.is_some_and(|metadata| !metadata.is_file()) {
-        return Err(StoreError::MistypedEntry { name: named(&published) });
+        return Err(StoreError::MistypedEntry { name: store::named(&published) });
     }
     // reason: a published state beside no main and no creation intent is a store that lost its
     // main database, whatever else the directory holds.
     if has_state && !creating {
-        return Err(StoreError::MissingEntry { name: named(&database(directory)) });
+        return Err(StoreError::MissingEntry { name: store::named(&store::database(directory)) });
     }
     if !creating {
         only(directory, &["pending"], &[])?;
@@ -740,19 +703,19 @@ fn incomplete(directory: &Path) -> Result<bool, StoreError> {
         }
         return Ok(false);
     }
-    only(directory, &["pending"], &[view::FILE, crate::store::block_times::FILE])?;
+    only(directory, &["pending"], &[view::FILE, store::block_times::FILE])?;
     only(&pending, &[CREATING], &["store.redb", view::FILE])?;
     only(&intent, &[], &[])?;
     if !has_state {
         return Ok(false);
     }
-    let staged = database(&pending);
+    let staged = store::database(&pending);
     if !present(&staged)? {
-        return Err(StoreError::MissingEntry { name: named(&staged) });
+        return Err(StoreError::MissingEntry { name: store::named(&staged) });
     }
     let staged_state = pending.join(view::FILE);
     if present(&staged_state)? {
-        return Err(StoreError::UnexpectedEntry { name: named(&staged_state) });
+        return Err(StoreError::UnexpectedEntry { name: store::named(&staged_state) });
     }
     Ok(true)
 }

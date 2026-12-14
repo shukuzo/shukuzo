@@ -310,19 +310,13 @@ fn closing_retirements(path: &Path, pruning: Pruning) -> (Signed, Arc<Store>, He
     (chain, store, changed, head)
 }
 
-fn catalogue_counters(store: &Store) -> (u64, u32) {
-    let published = store.core().published.load();
-    let metadata = published.metadata().unwrap();
-    (store.revision(), crate::store::metadata(metadata, crate::store::GENERATION).unwrap())
-}
-
 /// Runs the prune after a close and saves its first stable image after forgetting, before any
 /// synchronization of the chain transaction that drops the catalogue rows.
 #[track_caller]
-fn split_prune(store: &Arc<Store>, source: &Path, target: &Path) -> ((u64, u32), (u64, u32)) {
+fn split_prune(store: &Arc<Store>, source: &Path, target: &Path) -> (u64, u64) {
     // reason: the bootstrap successor at 30 already has its typed snapshot.
     assert_eq!(store.close().unwrap(), Some(31..=31));
-    let before = catalogue_counters(store);
+    let before = store.revision();
     let cut = Arc::new(Mutex::new(None));
     let mut power = PowerLoss::new(source);
     let capture: Observer = {
@@ -334,7 +328,7 @@ fn split_prune(store: &Arc<Store>, source: &Path, target: &Path) -> ((u64, u32),
         Arc::new(move |_, path, _| match path.file_name().and_then(|name| name.to_str()) {
             Some(crate::store::view::FILE) => *saw_state.lock() = true,
             Some("store.redb") if *saw_state.lock() && !target.join("store.redb").exists() => {
-                *cut.lock() = Some(catalogue_counters(&store));
+                *cut.lock() = Some(store.revision());
                 restore(&target, &disk.lock().stable());
             }
             _ => {}
@@ -362,7 +356,7 @@ fn a_changed_state_window_counts_the_same_retirement_once() {
     assert_eq!(cut, before);
 
     let recovered = chain.reopen_pruned(restored.path(), narrow.clone());
-    assert_eq!(catalogue_counters(&recovered), cut);
+    assert_eq!(recovered.revision(), cut);
     assert_eq!(recovered.core().facts().first_kept, 32);
     let kind = Kind::Storage(Storage::Changes(Entry::Main(
         Entry::of(b"retired before the cut").into_owned(),
@@ -381,14 +375,14 @@ fn a_changed_state_window_counts_the_same_retirement_once() {
     assert_eq!(expected, Some(vec![32; 40]));
     assert_eq!(recovered.value(&head.hash(), b"kept after the cut").unwrap(), expected);
     assert_eq!(recovered.core().facts().first_kept, store.core().facts().first_kept);
-    let completed = catalogue_counters(&store);
-    assert_eq!(catalogue_counters(&recovered), completed);
+    let completed = store.revision();
+    assert_eq!(recovered.revision(), completed);
     drop(recovered);
     drop(store);
     let store = chain.reopen_pruned(source.path(), narrow.clone());
     let recovered = chain.reopen_pruned(restored.path(), narrow);
-    assert_eq!(catalogue_counters(&store), completed);
-    assert_eq!(catalogue_counters(&recovered), completed);
+    assert_eq!(store.revision(), completed);
+    assert_eq!(recovered.revision(), completed);
 }
 
 #[test]
@@ -404,8 +398,8 @@ fn a_wider_body_window_cannot_restore_a_retired_file() {
     let wide = Pruning { states: NonZeroU32::new(1), blocks: NonZeroU32::new(4) };
     let completed = chain.reopen_pruned(source.path(), wide.clone());
     let recovered = chain.reopen_pruned(restored.path(), wide.clone());
-    assert_eq!(catalogue_counters(&recovered), cut);
-    assert_eq!(cut, (before.0 + 1, before.1 + 1));
+    assert_eq!(recovered.revision(), cut);
+    assert_eq!(cut, before + 1);
     let published = recovered.core().published.load_full();
     assert!(crate::availability::holds_body(&recovered, &published.published, changed.number));
     drop(published);
@@ -425,14 +419,14 @@ fn a_wider_body_window_cannot_restore_a_retired_file() {
     for image in [&completed, &recovered] {
         assert_eq!(image.prune().unwrap(), Some(32));
     }
-    let counters = catalogue_counters(&completed);
-    assert_eq!(catalogue_counters(&recovered), counters);
+    let revision = completed.revision();
+    assert_eq!(recovered.revision(), revision);
     drop(recovered);
     drop(completed);
     let completed = chain.reopen_pruned(source.path(), wide.clone());
     let recovered = chain.reopen_pruned(restored.path(), wide);
-    assert_eq!(catalogue_counters(&completed), counters);
-    assert_eq!(catalogue_counters(&recovered), counters);
+    assert_eq!(completed.revision(), revision);
+    assert_eq!(recovered.revision(), revision);
 }
 
 /// Leaves a new complete range to evict the first replay state's original sources.

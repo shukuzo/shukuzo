@@ -323,7 +323,7 @@ fn bootstrap_is_first_snapshot() {
             .unwrap();
             assert_eq!(imported.kind(), &Storage::try_from(kind.clone()).unwrap());
         }
-        // reason: a standalone proof checks each storage file; inventory stays unknown until its Merkle file is kept.
+        // The empty heap-pages snapshot stands on its own at each imported point.
         let received = remote.availability(0..=point + 1, point).unwrap();
         for block in 0..=point + 1 {
             let shukuzo_store::availability::Row { available: kept, absent, at: _ } =
@@ -334,7 +334,11 @@ fn bootstrap_is_first_snapshot() {
                 expected_kept.as_slice().iter().cloned().collect::<BTreeSet<_>>();
             let _ = expected_kept.remove(&Entry::Extrinsics);
             assert_eq!(&**kept, &expected_kept, "block {block}");
-            assert_eq!(absent.as_slice(), []);
+            if block == number || block == point {
+                assert_eq!(absent.as_slice(), [Entry::Main(Entry::of(HEAP_PAGES).into_owned())]);
+            } else {
+                assert_eq!(absent.as_slice(), []);
+            }
         }
         // reason: each region is recorded alone, so its file is not the closed file its source
         // shares with the other entries of the point; its range and rows are the same.

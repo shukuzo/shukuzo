@@ -87,30 +87,9 @@ pub(crate) fn first(
     states: Option<core::num::NonZeroU32>,
     first_kept: u32,
 ) -> u32 {
-    kept_from(head.number(), states, first_kept)
-}
-
-fn kept_from(head: u32, states: Option<core::num::NonZeroU32>, first_kept: u32) -> u32 {
     crate::probe::count(crate::probe::Site::PruneWindowCalculated, 1);
-    match states {
-        Some(count) => head.saturating_sub(count.get() - 1),
-        None => 0,
-    }
-    .max(first_kept)
-}
-
-/// The blocks whose bodies and history the store keeps in `read`, as reads see them: the
-/// [`window`], or every block before the store's first finalized head, when pruning has removed
-/// nothing.
-pub(crate) fn kept(
-    store: &Store,
-    published: &crate::store::Published,
-    pin_floor: Option<u32>,
-) -> RangeInclusive<u32> {
-    match committed(published, store.pruning().states) {
-        Some(window) => pin_window(pin_floor, window),
-        None => 0..=u32::MAX,
-    }
+    let count = states.map(core::num::NonZeroU32::get).unwrap_or(0);
+    shukuzo_kernel::blocks::floor(head.number(), count, first_kept)
 }
 
 /// Holds closing for at most two catalogue selections, each with one preparation per distinct
@@ -790,14 +769,13 @@ fn commit_removal(
     }
     let write = store.core().db.begin_write()?;
     let mut catalogue_revision = write.open_table(crate::store::CATALOGUE_REVISION)?;
-    let mut metadata = write.open_table(crate::store::METADATA)?;
-    crate::store::files_changed(&mut metadata, &mut catalogue_revision)?;
+    crate::store::catalogue_changed(&mut catalogue_revision)?;
     // reason: a pass removing only waiting records or bodies leaves the state floor in place.
     // A later pass can select below the recorded floor under a lease.
     if let Some(floor) = floor {
-        let _ = metadata.insert(crate::store::FIRST_KEPT, floor)?;
+        let _ =
+            write.open_table(crate::store::METADATA)?.insert(crate::store::FIRST_KEPT, floor)?;
     }
-    drop(metadata);
     // reason: `derived` has one entry for each selected removal.
     let remaining = remove
         .iter()
@@ -879,8 +857,7 @@ fn bound_retirements(
             let rows = match &mut body_rows {
                 Some(rows) => rows,
                 None => {
-                    crate::store::files_changed(
-                        &mut bound.open_table(crate::store::METADATA)?,
+                    crate::store::catalogue_changed(
                         &mut bound.open_table(crate::store::CATALOGUE_REVISION)?,
                     )?;
                     body_rows.insert(bound.open_table(FILES)?)

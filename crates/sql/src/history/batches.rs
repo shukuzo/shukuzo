@@ -1,9 +1,6 @@
-use crate::error::external;
-use crate::history::decode::Emptiness;
-use crate::history::native::Counters;
-use crate::history::{
-    HistoryTable, Input, Read, Scan, admitting, decode, latest, native, selected,
-};
+use crate::history::decode::{self, Emptiness};
+use crate::history::native::{self, Counters};
+use crate::history::{self, HistoryTable, Input, Read, Scan};
 use arrow::array::{RecordBatch, RecordBatchOptions, new_null_array};
 use arrow::datatypes::SchemaRef;
 use core::num::NonZeroUsize;
@@ -26,7 +23,6 @@ struct Projection {
     fields: SchemaRef,
     reverse: Direction,
     next_input: usize,
-    latest: bool,
     rows: Option<native::Source>,
     /// The input whose key the rows read so far do not hold, where its entry declares the value
     /// of an absent key.
@@ -102,14 +98,6 @@ impl Projection {
                 exact: _,
                 provenance: _,
                 _inputs: _,
-            }
-            | Read::Latest {
-                entry,
-                history: _,
-                blocks: _,
-                sources: _,
-                absent: _,
-                _allocation: _,
             } => (entry, Emptiness::Kept),
             Read::Indexed { postings: _, bodies: _, blocks: _ } => {
                 unreachable!("indexed rows decode as raw bodies")
@@ -145,10 +133,10 @@ impl Projection {
                 unreachable!("the index is below the input count")
             };
             let admitting = match &self.scan {
-                Some(scan) => admitting(&scan.pruning)?,
+                Some(scan) => history::admitting(&scan.pruning)?,
                 None => Vec::new(),
             };
-            if !selected(input, &admitting)? {
+            if !history::selected(input, &admitting)? {
                 continue;
             }
             let rows = native::rows(
@@ -248,7 +236,7 @@ impl Projection {
             let (index, native) = next?;
             let versions: core::result::Result<Vec<_>, _> =
                 native.iter().map(Row::version).collect();
-            let versions = versions.map_err(external("history"))?;
+            let versions = versions.map_err(crate::error::external("history"))?;
             self.absent = None;
             self.decoder = Some(self.decoded(index, &versions, bound)?);
             return Ok(true);
@@ -312,18 +300,6 @@ impl Projection {
                 Some(native::Source::Owned(_)) | None => {}
             }
             self.rows = None;
-            if self.latest {
-                self.latest = false;
-                self.next_input = self.source.inputs.len();
-                self.rows = Some(native::Source::Owned(latest::rows(
-                    Arc::clone(&self.source),
-                    &self.context,
-                    bound,
-                    self.counters.clone(),
-                    Arc::clone(&self.active),
-                )?));
-                continue;
-            }
             self.rows = self.next_native(bound)?;
             if self.rows.is_none() {
                 return Ok(None);
@@ -366,12 +342,6 @@ pub(crate) fn batches(
         None => Arc::clone(&source.schema),
     };
     let reverse = scan.as_ref().map(|scan| scan.reverse).unwrap_or(Direction::Forward);
-    let latest = source.inputs.iter().any(|input| {
-        matches!(
-            input.read,
-            Read::Latest { history: _, entry: _, blocks: _, sources: _, absent: _, _allocation: _ }
-        )
-    });
     Ok(Projection {
         source,
         context,
@@ -384,7 +354,6 @@ pub(crate) fn batches(
         fields,
         reverse,
         next_input: 0,
-        latest,
         rows: None,
         absent: None,
         decoder: None,

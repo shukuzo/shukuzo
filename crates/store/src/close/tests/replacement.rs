@@ -10,6 +10,7 @@ use sp_storage::well_known_keys::CODE;
 
 use crate::Store;
 use crate::file::{File, Kind, Range, Row};
+use crate::import::history::point::{self, Seed};
 use crate::store::Committed;
 
 const WORK: usize = 32 << 20;
@@ -121,18 +122,17 @@ fn resolved(
     let mut found = Vec::new();
     for (entry, key) in keys {
         for block in 1..=63 {
-            let row = crate::import::history::point::select_files(
+            let facts = &published.published;
+            let at = Seed::at(facts, block, crate::availability::Provenance::Reported);
+            let row = point::select_files(
                 store.core(),
                 &store.chain().genesis_hash(),
                 Arc::clone(captured.at(block).unwrap()),
-                &crate::import::history::point::EntryKey { entry, key },
+                &point::EntryKey { entry, key },
                 block,
-                None,
-                crate::import::history::point::Absent::Captured(None),
-                crate::availability::Provenance::Reported,
                 &mut shukuzo_core::memory::Charge::default(),
-                &mut reads,
-                None,
+                Some(&mut reads),
+                either::Either::Right(Seed::files(facts, entry, at)),
             )
             .unwrap();
             found.push(row.map(|row| {

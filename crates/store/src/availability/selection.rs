@@ -4,14 +4,15 @@ use core::ops::{ControlFlow, RangeInclusive};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use shukuzo_core::merkle::{Entry, Key};
+use shukuzo_core::merkle::Entry;
 use shukuzo_kernel::blocks;
-use sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
 
 use crate::StoreError;
-use crate::availability::{self, Rows};
+use crate::availability::{self, Provenance, Rows};
 use crate::file::{Kind, Storage};
 use crate::import::Occurrence;
+use crate::import::history::point::Seed;
+use crate::state::kept;
 use crate::store::{Committed, Core, FileCatalogue, Published};
 use shukuzo_core::memory::{Budget, Charge};
 
@@ -20,31 +21,37 @@ pub(crate) type Files = Vec<(Entry, u32)>;
 
 /// Finds the requested entries' first files and the earliest predecessor the read needs.
 pub(crate) fn files(
-    catalogue: &FileCatalogue<'_>,
+    published: &Committed,
     requested: &[Entry],
-    from: u32,
-    through: u32,
+    blocks: &RangeInclusive<u32>,
     charge: &mut Charge,
-) -> Result<(Files, u32), StoreError> {
+) -> Result<(Files, u32, u32), StoreError> {
+    let (from, through) = (*blocks.start(), *blocks.end());
+    let catalogue = published.public_catalogue();
     let mut firsts = Vec::new();
     let mut start = from;
+    let seed = Seed::at(&published.published, from, Provenance::Reported);
+    let mut physical = seed;
     for entry in requested {
-        first_file(catalogue, entry, through, &mut firsts, charge)?;
-        if let Some(snap) = anchor(catalogue, entry, from) {
-            start = start.min(snap);
+        first_file(&catalogue, entry, through, &mut firsts, charge)?;
+        // Without a snapshot the capture needs the import inventory and every later
+        // change, even if another entry has a newer snapshot.
+        if !matches!(entry, Entry::Main(_) | Entry::Child(_)) {
+            continue;
+        }
+        let facts = &published.published;
+        let anchor = kept::bounded(facts, catalogue.latest(entry, from), from);
+        let Some(at) = anchor.boundary() else { continue };
+        start = start.min(at);
+        // Keep an older write seed without widening the statement's visible range.
+        if seed < at
+            && let Some(previous) =
+                kept::bounded(facts, catalogue.latest(entry, seed), seed).boundary()
+        {
+            physical = physical.min(previous);
         }
     }
-    Ok((firsts, start))
-}
-
-/// The block of the latest snapshot at or before `from` that a read of `entry` from `from` starts
-/// at. Only state is read forward from a snapshot; bodies and an index are read over their own
-/// blocks.
-fn anchor(catalogue: &FileCatalogue<'_>, entry: &Entry, from: u32) -> Option<u32> {
-    match entry {
-        Entry::Main(_) | Entry::Child(_) => catalogue.latest(entry, from).map(|snap| snap.key.1),
-        Entry::Extrinsics | Entry::Index(_) => None,
-    }
+    Ok((firsts, start, physical.min(start)))
 }
 
 fn first_file(
@@ -71,28 +78,202 @@ fn first_file(
     Ok(())
 }
 
-/// Selects only the source windows needed by the entries the capture reports, from the state the
-/// sources hold through `head`.
+/// A contiguous part of one recorded component and the state its reads start from.
+pub(crate) struct Part {
+    pub blocks: RangeInclusive<u32>,
+    pub seed: Seed,
+    pub first: u32,
+}
+
+struct Input<'view> {
+    chain: sp_core::H256,
+    facts: &'view Published,
+    entry: &'view Entry,
+    open: Option<u32>,
+}
+
+impl Input<'_> {
+    fn anchors(
+        &self,
+        published: &Committed,
+        states: &[RangeInclusive<u32>],
+        blocks: &RangeInclusive<u32>,
+        held: &mut Ranges,
+        empty: &mut Ranges,
+        working: &mut Charge,
+    ) -> Result<u32, StoreError> {
+        let start = *blocks.start();
+        let child = matches!(self.entry, Entry::Child(_));
+        let mut floor = if contains(states, start) {
+            start
+        } else {
+            kept::floor(&self.facts.catalogue, self.entry, start)
+        };
+        for state in states {
+            let Some(part) = self.component(state, blocks, Provenance::Applied)? else { continue };
+            let last = *part.blocks.end();
+            if child {
+                append(held, part.blocks.clone(), working)?;
+            } else if let Some(at) = self.open.filter(|at| *at <= last) {
+                append(held, at.max(*part.blocks.start())..=last, working)?;
+            }
+            match part.seed {
+                Seed::Empty(base) => {
+                    // Adjacent held ranges can meet before validation reaches the warp state.
+                    let from = base.max(*state.start());
+                    floor = floor.min(from);
+                    if !child {
+                        append(held, from..=from, working)?;
+                    }
+                    let through = empty_through(published, self.entry, base, last)?;
+                    if through >= from {
+                        append(empty, from..=through, working)?;
+                    }
+                }
+                Seed::Snapshot(at) => floor = floor.min(at),
+                Seed::Flat | Seed::Unbounded => {}
+            }
+        }
+        Ok(floor)
+    }
+
+    fn component(
+        &self,
+        state: &RangeInclusive<u32>,
+        blocks: &RangeInclusive<u32>,
+        provenance: Provenance,
+    ) -> Result<Option<Part>, StoreError> {
+        let lower = *state.start();
+        let first = lower.max(*blocks.start());
+        let end = (*state.end()).min(*blocks.end());
+        if first > end {
+            return Ok(None);
+        }
+        if matches!(self.entry, Entry::Index(_)) {
+            return Ok(Some(Part { blocks: first..=end, seed: Seed::Unbounded, first: lower }));
+        }
+        let at = Seed::at(self.facts, first, provenance);
+        if let Some(seed) = self.seed(lower, at)? {
+            return Ok(Some(Part { blocks: first..=end, seed, first: lower }));
+        }
+        // A newer snapshot can seed only the suffix starting there. It cannot name
+        // the write which produced the value at an earlier point.
+        if at < first {
+            return Ok(None);
+        }
+        let snapshots = Kind::Storage(Storage::Snapshot(self.entry.clone()));
+        let next = self.facts.catalogue.range(&snapshots, first..=end).next();
+        if let Some(((_, start), _)) = next {
+            return Ok(Some(Part {
+                blocks: *start..=end,
+                seed: Seed::Snapshot(*start),
+                first: lower,
+            }));
+        }
+        // The closing frontier itself is still closed. Only its successors have
+        // open writes and a flat base of their own.
+        if let Some(open) = self.open.and_then(|frontier| frontier.checked_add(1)) {
+            let start = first.max(open).max(self.facts.drained());
+            if start <= end {
+                return Ok(Some(Part { blocks: start..=end, seed: Seed::Flat, first: lower }));
+            }
+        }
+        Ok(None)
+    }
+
+    fn seed(&self, first: u32, at: u32) -> Result<Option<Seed>, StoreError> {
+        let seed = Seed::files(self.facts, self.entry, at);
+        let admitted = match seed {
+            Seed::Snapshot(_) | Seed::Flat => true,
+            Seed::Empty(base) => {
+                let pruned = first != 0 && first == self.facts.first_kept;
+                pruned
+                    || self.open.is_some_and(|open| open <= first)
+                    || crate::inventory::excluded_at_start(
+                        &self.chain,
+                        &self.facts.catalogue,
+                        self.entry,
+                        base,
+                    )?
+            }
+            Seed::Unbounded => false,
+        };
+        Ok(if admitted { Some(seed) } else { None })
+    }
+}
+
+/// The part of each recorded state component that has a base for this entry.
+pub(crate) fn held<'view>(
+    chain: &crate::chain::Chain,
+    facts: &'view Published,
+    states: &'view [RangeInclusive<u32>],
+    origin: Option<crate::close::HistoryStart>,
+    entry: &'view Entry,
+    blocks: &'view RangeInclusive<u32>,
+    provenance: Provenance,
+) -> impl Iterator<Item = Result<Part, StoreError>> + use<'view> {
+    let input = Input {
+        chain: chain.genesis_hash(),
+        facts,
+        entry,
+        open: origin.map(crate::close::HistoryStart::flat),
+    };
+    states.iter().filter_map(move |state| input.component(state, blocks, provenance).transpose())
+}
+
+pub(crate) fn require(
+    first: Option<Part>,
+    blocks: &RangeInclusive<u32>,
+) -> Result<Part, StoreError> {
+    let part = first.ok_or(StoreError::MissingHistory { block: *blocks.start() })?;
+    availability::require_kept(core::slice::from_ref(&part.blocks), blocks)?;
+    Ok(part)
+}
+
+/// Only a snapshot newer than the requested version needs an earlier file.
+pub(crate) fn point(
+    sources: &availability::Sources,
+    provenance: Provenance,
+) -> Result<Seed, StoreError> {
+    let facts = &sources.published.published;
+    let block = *sources.part.blocks.start();
+    let at = Seed::at(facts, block, provenance);
+    if let Seed::Snapshot(snapshot) = sources.part.seed
+        && snapshot > at
+    {
+        let open = sources.published.history_start(sources.core.chain.blocks_per_file())?;
+        let input = Input {
+            chain: sources.chain,
+            facts,
+            entry: &sources.entry,
+            open: open.map(crate::close::HistoryStart::flat),
+        };
+        return input.seed(sources.part.first, at)?.ok_or(StoreError::MissingHistory { block });
+    }
+    Ok(sources.part.seed)
+}
+
+/// Projects the capture's recorded components. Its sliced catalogue can omit older
+/// code snapshots and cannot reconstruct the component starts.
 pub(crate) fn project(
     core: &Arc<Core>,
     published: &Arc<Committed>,
     blocks: &RangeInclusive<u32>,
-    head: u32,
+    states: &[RangeInclusive<u32>],
     requested: &BTreeSet<Entry>,
-    origin: Option<crate::close::HistoryStart>,
+    horizon: (u32, Option<crate::close::HistoryStart>),
     budget: Option<&Arc<Budget>>,
 ) -> Result<Rows, StoreError> {
     let mut working = crate::import::charge(budget, 0)?;
     let facts = &published.published;
     let (start, end) = (*blocks.start(), *blocks.end());
+    let (head, origin) = horizon;
     let through = end.min(head);
-    let states = open_states(facts, through, origin);
-    let open_code = origin.map(|origin| origin.flat()..=through);
+    let open = origin.map(|origin| origin.flat()..=through);
     let mut projected = BTreeMap::new();
     let mut points = BTreeSet::from([start]);
     for entry in requested {
-        let windows =
-            windows(core, published, entry, blocks, &states, open_code.as_ref(), &mut working)?;
+        let windows = windows(core, published, entry, blocks, states, open.as_ref(), &mut working)?;
         for range in windows.held.iter().chain(&windows.empty) {
             boundary(&mut points, range, blocks, &mut working)?;
         }
@@ -113,7 +294,9 @@ pub(crate) fn project(
         let absent = availability::entries(
             projected
                 .iter()
-                .filter(|(_, windows)| contains(&windows.empty, at))
+                .filter(|(entry, windows)| {
+                    contains(&windows.empty, at) && available.contains(*entry)
+                })
                 .map(|(entry, _)| *entry),
             &mut absent_charge,
         )?;
@@ -125,20 +308,6 @@ pub(crate) fn project(
     Ok(rows)
 }
 
-fn open_states(
-    published: &Published,
-    through: u32,
-    origin: Option<crate::close::HistoryStart>,
-) -> Ranges {
-    let Some(origin) = origin else { return Vec::new() };
-    let mut states = published.states(through);
-    for range in &mut states {
-        *range = (*range.start()).max(origin.flat())..=*range.end();
-    }
-    states.retain(|range| !range.is_empty());
-    states
-}
-
 type Ranges = Vec<RangeInclusive<u32>>;
 
 struct Windows {
@@ -146,55 +315,86 @@ struct Windows {
     empty: Ranges,
 }
 
+/// An index is held exactly over the blocks of its own files.
+fn index_windows(
+    facts: &Published,
+    entry: &Entry,
+    blocks: &RangeInclusive<u32>,
+    working: &mut Charge,
+) -> Result<Windows, StoreError> {
+    let keys = Occurrence::Keys.entry(entry)?;
+    let mut held = Vec::new();
+    for storage in [Storage::Snapshot(keys.clone()), Storage::Changes(keys)] {
+        for range in super::filed_ranges(&facts.catalogue, storage, blocks) {
+            append(&mut held, range, working)?;
+        }
+    }
+    crate::prune::coalesce(&mut held);
+    Ok(Windows { held, empty: Vec::new() })
+}
+
 fn windows(
     core: &Arc<Core>,
     published: &Arc<Committed>,
     entry: &Entry,
     blocks: &RangeInclusive<u32>,
-    open: &[RangeInclusive<u32>],
-    open_code: Option<&RangeInclusive<u32>>,
+    states: &[RangeInclusive<u32>],
+    open: Option<&RangeInclusive<u32>>,
     working: &mut Charge,
 ) -> Result<Windows, StoreError> {
-    let (start, end) = (*blocks.start(), *blocks.end());
+    let end = *blocks.end();
     let facts = &published.published;
     let mut held = Vec::new();
     match entry {
         Entry::Extrinsics => return Ok(Windows { held, empty: Vec::new() }),
-        Entry::Index(_) => {
-            // reason: an index is held where its own files hold the blocks; none reads an
-            // earlier one.
-            let keys = Occurrence::Keys.entry(entry)?;
-            for storage in [Storage::Snapshot(keys.clone()), Storage::Changes(keys)] {
-                for range in super::filed_ranges(&facts.catalogue, storage, blocks) {
-                    append(&mut held, range, working)?;
-                }
-            }
-            crate::prune::coalesce(&mut held);
-            return Ok(Windows { held, empty: Vec::new() });
-        }
+        Entry::Index(_) => return index_windows(facts, entry, blocks, working),
         Entry::Main(_) | Entry::Child(_) => {}
     }
-    let floor = crate::state::kept::floor(&facts.catalogue, entry, start);
-    let span = floor..=end;
-    for range in super::filed_ranges(&facts.catalogue, Storage::Snapshot(entry.clone()), &span) {
-        append(&mut held, range, working)?;
-    }
-    let empty = empty_windows(core, published, entry, blocks, working)?;
+    let mut empty = Vec::new();
     let chain = core.chain.genesis_hash();
-    for range in &empty {
-        append(&mut held, range.clone(), working)?;
+    let child = matches!(entry, Entry::Child(_));
+    let input = Input { chain, facts, entry, open: open.map(|range| *range.start()) };
+    let floor = input.anchors(published, states, blocks, &mut held, &mut empty, working)?;
+    let span = floor..=end;
+    let mut partial = Vec::new();
+    let snapshots = Kind::Storage(Storage::Snapshot(entry.clone()));
+    for ((_, at), snapshot) in facts.catalogue.overlapping(&snapshots, &span) {
+        let state = states.iter().find(|state| state.contains(at));
+        if !child {
+            append(&mut held, *at..=*at, working)?;
+        } else if state.is_none() {
+            append(&mut partial, *at..=*at, working)?;
+        }
+        if snapshot.record().writes.count(entry) == 0 {
+            let last = state.map(|range| *range.end()).unwrap_or(*at).min(end);
+            let through = empty_through(published, entry, *at, last)?;
+            append(&mut empty, *at..=through, working)?;
+        }
     }
-    for range in open {
-        append(&mut held, range.clone(), working)?;
+    // A partial child source can extend only up to the next recorded component.
+    if !partial.is_empty() {
+        for range in infer_windows(&chain, facts, entry, blocks, &span, partial, working)? {
+            let from = *range.start();
+            let through = match states.iter().find(|state| *state.end() >= from) {
+                Some(next) if next.contains(&from) => continue,
+                Some(next) => (*range.end()).min(*next.start() - 1),
+                None => *range.end(),
+            };
+            append(&mut held, from..=through, working)?;
+        }
     }
-    if open.iter().any(|range| range.contains(blocks.start()) && range.contains(blocks.end())) {
+    if child {
+        return Ok(Windows { held, empty });
+    }
+    crate::prune::coalesce(&mut held);
+    if availability::unkept_in(&held, blocks).is_none() {
         return Ok(Windows { held, empty });
     }
     if matches!(entry, Entry::Main(key) if key.bytes() == sp_storage::well_known_keys::CODE) {
         // Closing and Index decoding use runtime code at the block's parent, even just below
         // the serving floor. The captured open history still holds those runtime inputs.
-        if let Some(open_code) = open_code.filter(|range| !range.is_empty()) {
-            append(&mut held, open_code.clone(), working)?;
+        if let Some(open) = open.filter(|range| !range.is_empty()) {
+            append(&mut held, open.clone(), working)?;
         }
         for range in super::code(&core.chain, published, blocks)? {
             append(&mut held, range, working)?;
@@ -213,7 +413,7 @@ pub(crate) fn filed_covers(
     blocks: &RangeInclusive<u32>,
 ) -> Result<bool, StoreError> {
     let (first, last) = (*blocks.start(), *blocks.end());
-    let Some(snapshot) = crate::state::kept::latest(&facts.catalogue, entry, first) else {
+    let Some(snapshot) = kept::latest(&facts.catalogue, entry, first) else {
         return Ok(false);
     };
     let mut through = snapshot.key.1;
@@ -285,173 +485,38 @@ fn infer_windows(
     Ok(held)
 }
 
-pub(crate) fn empty_windows(
-    core: &Arc<Core>,
-    published: &Arc<Committed>,
+/// An empty anchor holds at its own block, even inside a changes file. After it
+/// the entry stays known empty until a source can change it.
+fn empty_through(
+    published: &Committed,
     entry: &Entry,
-    blocks: &RangeInclusive<u32>,
-    working: &mut Charge,
-) -> Result<Ranges, StoreError> {
-    let facts = &published.published;
-    let end = *blocks.end();
-    let mut empty = Vec::new();
-    let chain = core.chain.genesis_hash();
-    let flat = crate::state::kept::flat_available(facts, end)
-        && facts.complete.is_some_and(|from| from <= facts.drained());
-    let native = if flat { facts.drained().checked_sub(1) } else { Some(end) };
-    if let Some(last) = native.filter(|last| last >= blocks.start()) {
-        let span = *blocks.start()..=last;
-        native_for(&chain, &facts.catalogue, entry, &span, &mut empty, working)?;
-    }
-    if flat {
-        let mut admitted = crate::import::charge(working.budget(), 0)?;
-        flat_empty(core, published, entry, end, &mut admitted, |range| {
-            append(&mut empty, range, working)
-        })?;
-    }
-    Ok(empty)
-}
-
-fn native_for(
-    chain: &sp_core::H256,
-    catalogue: &crate::store::Catalogue,
-    entry: &Entry,
-    blocks: &RangeInclusive<u32>,
-    empty: &mut Ranges,
-    working: &mut Charge,
-) -> Result<(), StoreError> {
-    native_empty(chain, catalogue, entry, blocks, empty, working)?;
-    if matches!(entry, Entry::Child(_)) {
-        let merkle = Kind::Chain(crate::file::Chain::Merkle);
-        if let Some(((kind, _), record)) = catalogue.overlapping(&merkle, blocks).next() {
-            let first = crate::file::domain(kind, &record.record().range).first;
-            let roots = Entry::Main(Key::ChildRoots);
-            if !child_roots_cover(catalogue, &roots, first..=*blocks.end()) {
-                native_empty(chain, catalogue, &roots, blocks, empty, working)?;
-            }
+    anchor: u32,
+    mut end: u32,
+) -> Result<u32, StoreError> {
+    let catalogue = &published.published.catalogue;
+    for storage in [Storage::Snapshot(entry.clone()), Storage::Changes(entry.clone())] {
+        if anchor == end {
+            return Ok(anchor);
+        }
+        let after = anchor + 1..=end;
+        if let Some(range) = availability::filed_ranges(catalogue, storage, &after).next() {
+            end = (*range.start()).max(anchor + 1) - 1;
         }
     }
-    Ok(())
-}
-
-/// Whether the named child-root source already describes the whole native Merkle span.
-fn child_roots_cover(
-    catalogue: &crate::store::Catalogue,
-    roots: &Entry,
-    blocks: RangeInclusive<u32>,
-) -> bool {
-    let Some(snapshot) = crate::state::kept::latest(catalogue, roots, *blocks.start()) else {
-        return false;
-    };
-    let first = snapshot.key.1;
-    let end = *blocks.end();
-    let mut through = first;
-    for range in super::filed_ranges(catalogue, Storage::Changes(roots.clone()), &(first..=end)) {
-        if through >= end {
-            return true;
-        }
-        if *range.end() <= through {
-            continue;
-        }
-        // A partial source beginning before the snapshot was read before that anchor.
-        if *range.start() <= first
-            || blocks::advance(u64::from(through) + 1, *range.start(), *range.end()).is_none()
-        {
-            return false;
-        }
-        through = *range.end();
-    }
-    through >= end
-}
-
-/// Visits each absent interval proved by the flat Merkle base and its captured writes.
-fn flat_empty(
-    core: &Arc<Core>,
-    published: &Arc<Committed>,
-    entry: &Entry,
-    end: u32,
-    working: &mut Charge,
-    mut receive: impl FnMut(RangeInclusive<u32>) -> Result<(), StoreError>,
-) -> Result<(), StoreError> {
-    use crate::import::history::point;
-    let mut prefixed = Vec::new();
-    let from = published.published.drained();
-    let (key, child) = match entry {
-        Entry::Main(key) => (key.bytes(), false),
-        Entry::Child(child) => {
-            working.reserve(&mut prefixed, DEFAULT_CHILD_STORAGE_KEY_PREFIX.len() + child.len())?;
-            prefixed.extend_from_slice(DEFAULT_CHILD_STORAGE_KEY_PREFIX);
-            prefixed.extend_from_slice(child);
-            (prefixed.as_slice(), true)
-        }
-        Entry::Index(_) | Entry::Extrinsics => return Ok(()),
-    };
-    let present = if child && published.published.view.applied == from {
-        published.published.view.head()?.get(key)?.is_some()
-    } else if child {
-        let mut admission = working.split(0);
-        let (row, _) = point::exact_in(
-            core,
-            Arc::clone(published),
-            &core.chain.genesis_hash(),
-            &Entry::Main(Key::ChildRoots),
-            key,
-            from,
-            point::Absent::Baseline,
-            availability::Provenance::Applied,
-            &mut admission,
-        );
-        match row? {
-            Some(row) => crate::file::storage(row.payload())?.is_some(),
-            None => false,
-        }
-    } else {
-        published.published.drained_merkle.position(key).is_some()
-    };
-    let mut empty = if present { None } else { Some(from) };
-    let writes = published.sources.iter().flat_map(|(_, _, source)| source.changes());
-    for changes in writes {
-        let number = changes.number();
-        if number <= from {
-            continue;
-        }
-        if number > end {
-            break;
-        }
-        let written = if child {
-            crate::generation::written(changes, None, key)
-                .map(|index| crate::generation::value(changes, index).is_some())
-        } else {
-            crate::generation::merkle_written(changes, key).map(|row| row.value.is_some())
-        };
-        match (written, empty) {
-            (Some(true), Some(start)) => {
-                receive(start..=number - 1)?;
-                empty = None;
-            }
-            (Some(false), None) => empty = Some(number),
-            _ => {}
+    for (_, _, source) in &published.sources {
+        if let Some(at) = crate::generation::lineage_next(
+            source.changes(),
+            Some(entry),
+            None,
+            anchor + 1..=end,
+            None,
+            crate::generation::Direction::Forward,
+            |_, block, _| Ok(block),
+        )? {
+            return Ok(at - 1);
         }
     }
-    if let Some(start) = empty {
-        receive(start..=end)?;
-    }
-    Ok(())
-}
-
-fn native_empty(
-    chain: &sp_core::H256,
-    catalogue: &crate::store::Catalogue,
-    entry: &Entry,
-    blocks: &RangeInclusive<u32>,
-    empty: &mut Ranges,
-    working: &mut Charge,
-) -> Result<(), StoreError> {
-    for next in crate::inventory::absent_ranges(chain, catalogue, entry, blocks.clone()) {
-        let ControlFlow::Continue(range) = next? else { break };
-        append(empty, range, working)?;
-    }
-    Ok(())
+    Ok(end)
 }
 
 /// Equality across a gap does not reconnect an entry with a newer snapshot or a write there.

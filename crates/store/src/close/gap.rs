@@ -298,7 +298,7 @@ pub(crate) fn derived(store: &Store, target: u32) -> Result<(), StoreError> {
         None,
         Some(snapshots.revision),
         |_, _, _, _, metadata, catalogue_revision| {
-            crate::store::files_changed(metadata, catalogue_revision)?;
+            crate::store::catalogue_changed(catalogue_revision)?;
             snapshots.record(metadata)
         },
     )?;
@@ -403,7 +403,7 @@ pub(crate) fn record(
         }
     }
     let mut next = store.core().facts();
-    install(store, &mut written, &mut next, &mut files, &mut metadata, &mut catalogue_revision)?;
+    install(store, &mut written, &mut next, &mut files, &mut catalogue_revision)?;
     also(
         &transaction,
         &mut next,
@@ -427,12 +427,11 @@ pub(crate) fn install(
     store: &Store,
     written: &mut [Replacement],
     next: &mut crate::store::Published,
-    files: &mut super::Files<'_>,
-    metadata: &mut redb::Table<'_, u8, u32>,
+    files: &mut crate::close::Files<'_>,
     catalogue_revision: &mut redb::Table<'_, (), u64>,
 ) -> Result<(), StoreError> {
     if !written.is_empty() {
-        crate::store::files_changed(metadata, catalogue_revision)?;
+        crate::store::catalogue_changed(catalogue_revision)?;
         for file in written {
             file.install(store.core(), files, next)?;
         }

@@ -220,7 +220,9 @@ pub(crate) const METADATA_IDENTITIES: TableDefinition<'_, ([u8; 32], [u8; 32]), 
 )]
 pub(crate) struct Prepared {
     version: RuntimeVersion,
-    typed: OnceLock<(Metadata, Vec<u8>)>,
+    /// Raw calls keep the selected bytes intact. Only a typed reader needs their registry.
+    selected: OnceLock<Vec<u8>>,
+    typed: OnceLock<Metadata>,
     /// The legacy response as `state_getMetadata` serializes it, which is not kept: its hex
     /// encoding costs about 17 instructions per byte (SDK-HOTSPOTS-8).
     serialized: OnceLock<Arc<RawValue>>,
@@ -410,6 +412,23 @@ struct Preparation<'response> {
 }
 
 impl Prepared {
+    pub(crate) fn metadata(&self) -> Result<Option<&Metadata>, StoreError> {
+        let Some(selected) = self.selected.get() else { return Ok(None) };
+        if let Some(metadata) = self.typed.get() {
+            return Ok(Some(metadata));
+        }
+        let _preparing_guard = self.preparing.lock();
+        if let Some(metadata) = self.typed.get() {
+            return Ok(Some(metadata));
+        }
+        let metadata = Metadata::new(selected)?;
+        Ok(Some(self.typed.get_or_init(|| metadata)))
+    }
+
+    pub(crate) const fn version(&self) -> &RuntimeVersion {
+        &self.version
+    }
+
     #[expect(
         clippy::disallowed_types,
         reason = "each fact is derived once on first use and read by every holder of the shared value"
@@ -417,6 +436,7 @@ impl Prepared {
     fn new(version: RuntimeVersion) -> Self {
         Self {
             version,
+            selected: OnceLock::new(),
             typed: OnceLock::new(),
             serialized: OnceLock::new(),
             core: PreparedResponse::default(),
@@ -425,14 +445,6 @@ impl Prepared {
             aura: OnceLock::new(),
             preparing: Mutex::new(()),
         }
-    }
-
-    pub(crate) fn metadata(&self) -> Option<&Metadata> {
-        self.typed.get().map(|(metadata, _)| metadata)
-    }
-
-    pub(crate) const fn version(&self) -> &RuntimeVersion {
-        &self.version
     }
 
     #[inline]
@@ -493,8 +505,7 @@ impl Prepared {
             shukuzo_core::scale::decode_all(bytes)?;
         let mut facts = Self::new(runtime);
         if let Some(selected) = selected {
-            let metadata = Metadata::new(&selected)?;
-            let _ = facts.typed.get_or_init(|| (metadata, selected));
+            facts.selected = OnceLock::from(selected);
         }
         if let Some(response) = aura {
             facts.aura = OnceLock::from(Aura::decode(response)?);
@@ -543,9 +554,8 @@ impl Store {
         &self,
         hash: &[u8; DIGEST_BYTES],
     ) -> Result<Option<(RuntimeVersion, [u8; DIGEST_BYTES])>, StoreError> {
-        Ok(stored(self, hash)?.and_then(|prepared| {
-            prepared.metadata().map(|metadata| (prepared.version.clone(), metadata.identity()))
-        }))
+        let Some(prepared) = stored(self, hash)? else { return Ok(None) };
+        Ok(prepared.metadata()?.map(|metadata| (prepared.version.clone(), metadata.identity())))
     }
 
     /// The metadata identity and spec version of the code `hash` names, which the declaration
@@ -1128,22 +1138,17 @@ impl Cache {
         let Some(code) = code else { return Ok(held) };
         let outcome = code.duration().encode();
         let _ = write.open_table(DURATIONS)?.insert(code.hash, outcome.as_slice())?;
-        if held.metadata().is_some() {
+        if held.selected.get().is_some() {
             return Ok(held);
         }
         // reason: a runtime without readable metadata still declares its consensus duration.
         let typed = code.prepared(|| Ok(OFFCHAIN)).ok().and_then(|_| held.typed.get());
         let encoded = held.encode_responses(
             &held.responses(),
-            typed.map(|(_, selected)| selected.as_slice()),
+            held.selected.get().map(Vec::as_slice),
             held.aura.get(),
         );
-        write_recording(
-            write,
-            &code.hash,
-            &encoded,
-            typed.map(|(metadata, _)| &metadata.original.1),
-        )?;
+        write_recording(write, &code.hash, &encoded, typed.map(|metadata| &metadata.original.1))?;
         let mut preparations = self.preparations.lock();
         trim(&mut preparations, 0, idle_preparation);
         let _ = preparations.insert(code.hash, Arc::clone(&held));
@@ -1338,7 +1343,7 @@ impl Code {
     pub fn metadata(&self) -> Result<Metadata, StoreError> {
         let facts = self.prepared(|| Ok(OFFCHAIN))?;
         // reason: prepared succeeds only after a selected typed metadata value is present.
-        Ok(facts.metadata().expect("prepared facts hold typed metadata").clone())
+        Ok(facts.metadata()?.expect("prepared facts hold typed metadata").clone())
     }
 
     /// [`Self::metadata`], derived where `runtimes/2` lacks it on the instance that executed a block
@@ -1353,7 +1358,7 @@ impl Code {
             Ok(Instance { context: CallContext::Onchain, heap_pages: heap_pages()? })
         })?;
         // reason: prepared succeeds only after a selected typed metadata value is present.
-        Ok(facts.metadata().expect("prepared facts hold typed metadata").clone())
+        Ok(facts.metadata()?.expect("prepared facts hold typed metadata").clone())
     }
 
     /// The SDK's `state_getMetadata` result for this code: its `Metadata_metadata` return value,
@@ -1495,16 +1500,23 @@ impl Code {
                     .iter()
                     .map(|(call, _, response)| (*call, Arc::clone(response))),
             );
-            let typed = facts.typed.get().or(preparation.typed.as_ref());
+            let (selected, typed) = match &preparation.typed {
+                Some((metadata, bytes)) => (Some(bytes.as_slice()), Some(metadata)),
+                None => (facts.selected.get().map(Vec::as_slice), facts.typed.get()),
+            };
+            let identity = selected.map(|bytes| match typed {
+                Some(metadata) => metadata.identity(),
+                None => sp_crypto_hashing::blake2_256(bytes),
+            });
             persist(
                 &store,
                 &self.hash,
                 &facts.encode_responses(
                     &responses,
-                    typed.map(|(_, bytes)| bytes.as_slice()),
+                    selected,
                     facts.aura.get().or(preparation.aura.as_ref()),
                 ),
-                typed.map(|(metadata, _)| &metadata.original.1),
+                identity.as_ref(),
             )?;
         }
         for (_, selected, response) in preparation.responses {
@@ -1513,8 +1525,9 @@ impl Code {
         if let Some(versions) = preparation.versions {
             let _ = facts.versions.calls.get_or_init(|| versions);
         }
-        if let Some(typed) = preparation.typed {
-            let _ = facts.typed.get_or_init(|| typed);
+        if let Some((metadata, selected)) = preparation.typed {
+            let _ = facts.typed.get_or_init(|| metadata);
+            let _ = facts.selected.get_or_init(|| selected);
         }
         if let Some(aura) = preparation.aura {
             let _ = facts.aura.get_or_init(|| aura);
@@ -1579,12 +1592,12 @@ impl Code {
         instance: impl FnOnce() -> Result<Instance, StoreError>,
     ) -> Result<Arc<Prepared>, StoreError> {
         let facts = self.record()?;
-        if facts.typed.get().is_some() {
+        if facts.selected.get().is_some() {
             return Ok(facts);
         }
         let instance = instance()?;
         let _preparing_guard = facts.preparing.lock();
-        if facts.typed.get().is_some() {
+        if facts.selected.get().is_some() {
             return Ok(Arc::clone(&facts));
         }
         let mut preparation = Preparation::default();

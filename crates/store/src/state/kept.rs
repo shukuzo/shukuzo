@@ -4,7 +4,7 @@ use crate::file::{self, Kind};
 use crate::import::history::point::handout::Handout as _;
 use crate::import::history::point::{Catalogued, FlatPosition, Handed, NATIVE_TUPLE_LENGTH_BYTES};
 use crate::state::held::{Branch, Cursor, Place, Trie};
-use crate::store::{Committed, Core, Published, Stored};
+use crate::store::{Committed, Core, Stored};
 use core::ops::Bound;
 use redb::TableHandle as _;
 use shukuzo_core::memory::{Budget, Charge};
@@ -702,7 +702,6 @@ impl<R: StorageRow> HistoryRows<R> {
                     rows: AHEAD,
                     bytes: file::PAGE_BYTES,
                 },
-                absent: crate::import::history::point::Absent::Baseline,
                 provenance: crate::import::history::point::Provenance::Applied,
                 admit,
             },
@@ -893,7 +892,7 @@ pub(crate) fn child_held(
 
 /// The value at `key` after `block`, which the caller holds leased. Held `merkle` values answer an
 /// absent main entry without a read; otherwise `value` answers it from the flat tables or from
-/// history, whose absences `proof` proves.
+/// history.
 pub(crate) fn get(
     publication: &Publication,
     chain: &H256,
@@ -1040,12 +1039,9 @@ pub(crate) fn value_of<T>(
                         Arc::clone(published),
                         &crate::import::history::point::EntryKey { entry: selected, key },
                         block,
-                        selection.baseline(),
-                        crate::import::history::point::Absent::Baseline,
-                        crate::availability::Provenance::Applied,
                         admit,
                         None,
-                        Some(selection),
+                        either::Either::Left(selection),
                     )
                 })
         } else {
@@ -1112,26 +1108,6 @@ fn indexes_hold(
     let (entry, _) =
         Selections::of(&mut selections, published, block, target, publication.budget.as_ref())?;
     Ok(crate::state::index::holds(&published.published.indexes, entry, key, block))
-}
-
-/// The block after which history holds every write of `entry` at `block`. The store keeps every
-/// block's whole change set from the start of the interval holding `block`, [`start`], where every
-/// entry is snapshotted, so an entry without a snapshot at or before `block` was empty there; its
-/// kept history records each key a child trie's deletion removes.
-pub(crate) fn baseline(published: &Published, block: u32, entry: &Entry) -> Option<u32> {
-    if block >= published.drained() {
-        return None;
-    }
-    proven(published, block, latest(&published.catalogue, entry, block))
-}
-
-/// [`baseline`], given the entry's latest snapshot at or before `block`.
-fn proven(published: &Published, block: u32, latest: Option<Catalogued<'_>>) -> Option<u32> {
-    if block >= published.drained() || bounded(published, latest, block, None).snapshot().is_some()
-    {
-        return None;
-    }
-    start(published, block)
 }
 
 /// The file selections one reader derived at one block from one publication: each entry's,
@@ -1230,11 +1206,8 @@ fn child_table<V: redb::Value + 'static>(
     Ok(published.published.view.read.open_table(table)?)
 }
 
-/// One entry's sources at a block: the inventory's proof of its absence, its boundary and
-/// snapshot, and its changes files of each file range a read selected from, each with the reader
-/// a read opened, kept open for the entry's next key.
+/// The snapshot, boundary and changes files a reader keeps for an entry's later keys.
 pub(crate) struct Selection {
-    absent: Option<u32>,
     boundary: Option<u32>,
     /// The snapshot and the block it holds the entry's values at.
     snapshot: Option<(u32, Opened)>,
@@ -1255,8 +1228,7 @@ impl Selection {
         budget: Option<&Arc<Budget>>,
     ) -> Result<Self, StoreError> {
         let latest = latest(&published.published.catalogue, entry, block);
-        let absent = proven(&published.published, block, latest);
-        let sources = bounded(&published.published, latest, block, absent);
+        let sources = bounded(&published.published, latest, block);
         let mut charge = crate::import::charge(budget, 0)?;
         let snapshot = match sources.snapshot() {
             Some(Catalogued { key: row, held: kept }) => {
@@ -1303,14 +1275,7 @@ impl Selection {
             }
             Entry::Main(_) | Entry::Extrinsics | Entry::Index(_) => None,
         };
-        Ok(Self {
-            absent,
-            boundary: sources.boundary(),
-            snapshot,
-            ranges: Vec::new(),
-            child,
-            charge,
-        })
+        Ok(Self { boundary: sources.boundary(), snapshot, ranges: Vec::new(), child, charge })
     }
 
     /// `key`'s flat state in the entry: its live row, or else its grave.
@@ -1352,19 +1317,9 @@ impl Selection {
         }
     }
 
-    /// The empty baseline from the component with no preceding snapshot.
-    pub(crate) fn baseline(&self) -> Option<u32> {
-        self.absent
-    }
-
     /// [`holding::HistoryAnchor::boundary`] of the selection's sources.
     pub(crate) fn boundary(&self) -> Option<u32> {
         self.boundary
-    }
-
-    /// The block the entry's snapshot holds its values at, where it has one.
-    pub(crate) fn snapshot(&self) -> Option<u32> {
-        self.snapshot.as_ref().map(|(from, _)| *from)
     }
 
     /// The entry's snapshot and the block it holds the values at.
@@ -3675,7 +3630,6 @@ pub(crate) mod tests {
                 &key,
                 block,
                 &crate::store::Hold::Work(store.core().lease(block)),
-                crate::import::history::point::Absent::Captured(None),
                 crate::import::history::point::Provenance::Reported,
                 &mut charge,
             );
@@ -3948,7 +3902,6 @@ pub(crate) mod tests {
             &key,
             block,
             &crate::store::Hold::Work(store.core().lease(block)),
-            crate::import::history::point::Absent::Captured(None),
             crate::import::history::point::Provenance::Reported,
             &mut Charge::default(),
         );

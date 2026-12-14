@@ -16,11 +16,9 @@ use sc_rpc_api::state::Error;
 use serde::Deserialize;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_store::Store;
-use shukuzo_store::code::Selection;
 use sp_blockchain::HeaderBackend as _;
 use sp_core::H256;
 use sp_core::storage::StorageKey;
-use sp_core::traits::CallContext;
 use sp_rpc::list::ListOrValue;
 use sp_rpc::number::NumberOrHex;
 use sp_runtime::generic::DigestItem;
@@ -47,26 +45,20 @@ pub(crate) fn entries(
     ]
 }
 
+/// The version of the code selected as in the SDK's code provider (`code_provider.rs:96-133`).
 fn runtime_version(client: Arc<Client>) -> Point {
-    Arc::new(move |params: Params<'_>, out: &mut Vec<u8>, _limit: usize| -> Result<(), RpcError> {
-        let selection = code(&client, hash(&params)?.as_ref())?;
-        serde_json::to_writer(&mut *out, selection.code().version()).map_err(|error| {
+    Arc::new(move |params, output, _| {
+        let hash = match hash(&params)? {
+            Some(hash) => hash,
+            None => client.info().best_hash,
+        };
+        // reason: the SDK renders its runtime API's unknown-block error (`client.rs:1678-1680`).
+        let state = client.state_at(hash).map_err(client_error)?;
+        let version = state.runtime_version().map_err(|fault| client_error(code_error(fault)))?;
+        serde_json::to_writer(output, &version).map_err(|error| {
             client_error(sp_blockchain::Error::Backend(shukuzo_core::error::report(&error)))
-        })?;
-        Ok(())
+        })
     })
-}
-
-/// Runtime-version answers select substitutes as the SDK's code provider does
-/// (`code_provider.rs:96-133`), without compiling code whose embedded section holds its version.
-pub(crate) fn code(client: &Client, hash: Option<&H256>) -> Result<Selection, RpcError> {
-    let hash = match hash {
-        Some(&hash) => hash,
-        None => client.info().best_hash,
-    };
-    // reason: the SDK renders its runtime API's unknown-block error (`client.rs:1678-1680`).
-    let state = client.state_at(hash).map_err(client_error)?;
-    state.code(CallContext::Offchain).map_err(|fault| client_error(code_error(fault)))
 }
 
 /// `chain_getHeader` over `chain`.
