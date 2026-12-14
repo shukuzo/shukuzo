@@ -218,8 +218,7 @@ impl Binding<'_> {
     fn variant(&mut self, expr: &mut Expr) -> Result<()> {
         let Some(written) = arguments::variant_function(expr) else { return Ok(()) };
         let Some(usage) = self.variants.take(written.name.span().start) else { return Ok(()) };
-        let Expr::Function(function) = expr else { unreachable!("a variant is a scalar call") };
-        let FunctionArguments::List(arguments) = &mut function.args else { return Ok(()) };
+        let FunctionArguments::List(arguments) = &written.args else { return Ok(()) };
         let [FunctionArg::Unnamed(FunctionArgExpr::Expr(input)), pallet, name] =
             arguments.args.as_slice()
         else {
@@ -242,15 +241,19 @@ impl Binding<'_> {
             && let Some(name) = arguments::literal_argument(name)
         {
             [
-                Arc::from(self.statement.variant_runs(Kind::Call, pallet, name, &blocks)?),
-                Arc::from(self.statement.variant_runs(Kind::Event, pallet, name, &blocks)?),
+                self.statement.variant_runs(Kind::Call, pallet, name, &blocks, written)?,
+                self.statement.variant_runs(Kind::Event, pallet, name, &blocks, written)?,
             ]
         } else {
-            [Arc::from([]), Arc::from([])]
+            [Ok(Vec::new()), Ok(Vec::new())]
         };
         let position = self.inputs.len();
         self.inputs.push(super::Input { runs, path: usage.path });
         let position = Expr::Value(Value::Number(format!("{position}"), false).with_empty_span());
+        let Expr::Function(function) = expr else { unreachable!("a variant is a scalar call") };
+        let FunctionArguments::List(arguments) = &mut function.args else {
+            unreachable!("the arguments were a list")
+        };
         arguments.args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(position)));
         Ok(())
     }

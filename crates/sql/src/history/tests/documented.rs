@@ -53,8 +53,7 @@ async fn metagraph_discovery_distinguishes_bootstrap_from_typed_history(built: &
                 "{error}"
             );
         } else {
-            let metadata = &session.tables().code.as_ref().unwrap().metadata.original().1;
-            let pallets = shukuzo_store::schema::pallets(metadata).unwrap().unwrap();
+            let pallets = session.tables().code.as_ref().unwrap().facts.pallets();
             let mut names = discovery.split('\'').skip(1).step_by(2);
             let schema = names.next().unwrap();
             let pallet = pallets.iter().find(|pallet| pallet.name() == schema).unwrap();

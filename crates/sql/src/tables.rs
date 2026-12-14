@@ -141,7 +141,7 @@ enum Call {
         columns: arguments::Columns,
     },
     Lookup {
-        occurrence: shukuzo_store::import::Occurrence,
+        events: Option<Box<str>>,
         entry: Entry,
         value: ScalarValue,
         blocks: RangeInclusive<u32>,
@@ -390,7 +390,7 @@ impl Tables {
                 }
                 (runs.iter().map(|run| run.declared.entry.clone()).collect(), blocks.clone())
             }
-            Call::Lookup { entry, blocks, occurrence: _, value: _ } => {
+            Call::Lookup { entry, blocks, events: _, value: _ } => {
                 if blocks.is_empty() {
                     return Ok(None);
                 }
@@ -459,7 +459,7 @@ pub(crate) fn declare(
     // an entry it declares twice.
     let mut head = BTreeSet::from(reserved.clone());
     let pallets = match code {
-        Some(code) => code.facts.pallets().map_err(external("tables"))?,
+        Some(code) => code.facts.pallets(),
         None => &[],
     };
     for pallet in pallets {
@@ -583,7 +583,7 @@ impl Bounds {
 fn request(
     statement: &Statement,
     state: &SessionState,
-    name: &str,
+    function: (&str, Option<Box<str>>),
     values: &[ScalarValue],
     keys: &[(usize, ScalarValue)],
     columns: arguments::Columns,
@@ -591,6 +591,7 @@ fn request(
 ) -> Result<Call> {
     let last = statement.tables.head.header().number;
     let store = &statement.tables.store;
+    let (name, events) = function;
     Ok(match (name, values) {
         ("table_changes", [reference, from, rest @ ..]) if rest.len() <= 1 => {
             let entry_name = source(state, reference)?;
@@ -608,7 +609,7 @@ fn request(
                 )));
             }
             let declared = storage::Declared::read(&statement.view, store, &entry_name, last)?;
-            let (chain, latest) = declared.chain(&entry_name)?;
+            let (chain, latest) = declared.chain(&entry_name, &(from..=to))?;
             bounds.storage(&columns, &latest)?;
             let blocks = bounds.select(statement, from..=to, "block")?;
             let held = statement.view.write_ranges(&statement.tables.head);
@@ -619,7 +620,7 @@ fn request(
         ("table_versions", [reference]) => {
             let entry_name = source(state, reference)?;
             let declared = storage::Declared::read(&statement.view, store, &entry_name, last)?;
-            let (chain, latest) = declared.chain(&entry_name)?;
+            let (chain, latest) = declared.chain(&entry_name, &(0..=last))?;
             bounds.storage(&columns, &latest)?;
             Call::Versions { name: entry_name, declared, chain, keys: Vec::from(keys), columns }
         }
@@ -634,13 +635,8 @@ fn request(
                     "invalid {name} range {start}..={end} at block {last}"
                 )));
             }
-            let occurrence = if name == "events" {
-                shukuzo_store::import::Occurrence::Events
-            } else {
-                shukuzo_store::import::Occurrence::Keys
-            };
             Call::Lookup {
-                occurrence,
+                events,
                 entry: Entry::Index(path),
                 value: value.clone(),
                 blocks: bounds.select(statement, start..=end, "block")?,
@@ -729,7 +725,7 @@ impl SchemaProvider for PalletSchema {
             let entry = TableReference::partial(self.pallet.as_str(), name);
             let (store, head) = (&self.source.store, self.source.declared_at);
             let declared = storage::Declared::read(&store.read_view(), store, &entry, head)?;
-            let (chain, last) = declared.chain(&entry)?;
+            let (chain, last) = declared.chain(&entry, &(head..=head))?;
             let fields = point_fields(None, &entry, &chain, &last, head)?;
             let table: Arc<dyn TableProvider> = Arc::new(EmptyTable::new(fields));
             let table = Arc::clone(self.fields.lock().entry(String::from(name)).or_insert(table));
@@ -784,17 +780,8 @@ impl Statement {
             )));
         }
         let declared = storage::Declared::read(&self.view, &self.tables.store, name, last)?;
-        let own = match declared.at(name, block) {
-            Ok(own) => own,
-            // reason: the head's code says itself why it has no metadata.
-            Err(refusal) => {
-                return Err(match &self.tables.code_error {
-                    Some(error) if block == last => DataFusionError::from(error),
-                    Some(_) | None => refusal,
-                });
-            }
-        };
-        let (chain, latest) = declared.chain(name)?;
+        let own = declared.at(name, block)?;
+        let (chain, latest) = declared.chain(name, &(block..=block))?;
         // reason: a block whose runtime declares no such name has no rows of it; the name's last
         // declaration gives the relation its keys.
         let lookup = match &own {
@@ -816,17 +803,34 @@ impl Statement {
         pallet: &str,
         name: &str,
         requested: &BTreeSet<(u32, u32)>,
-    ) -> Result<Vec<crate::variant::Run>> {
+        written: &impl fmt::Display,
+    ) -> Result<crate::variant::Runs> {
         if requested.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Ok(Vec::new()));
         }
         let head = self.tables.head.header().number;
         let rows = storage::Rows::read(&self.view, kind, pallet, name, head)?;
         let mut declared = BTreeMap::new();
         for &(first, last) in requested {
             for (index, span, held) in rows.typed(&(first..=last)) {
-                let Held::Typed { declared: Some((_, code)), retained: _ } = held else {
-                    continue;
+                let code = match held {
+                    Held::Typed { declared: Some((_, code)), retained: _ } => code,
+                    Held::Typed { declared: None, retained: _ } => continue,
+                    Held::Unread(_) | Held::Untyped(Some(_)) => {
+                        let failure = crate::error::declared::failed(
+                            &self.view,
+                            *span.start(),
+                            &written.to_string(),
+                            "a variant",
+                            held.reason(),
+                        )?;
+                        return Ok(Err(Arc::new(failure)));
+                    }
+                    Held::Untyped(None) => {
+                        return Err(external("variant")(
+                            shukuzo_store::StoreError::MissingMetadata { block: *span.start() },
+                        ));
+                    }
                 };
                 if declared.contains_key(&index) {
                     continue;
@@ -842,7 +846,7 @@ impl Statement {
                 let _ = declared.insert(index, run);
             }
         }
-        Ok(declared.into_values().collect())
+        Ok(Ok(declared.into_values().collect()))
     }
 
     pub(crate) fn field_owners(&self) -> Vec<FieldOwner> {
@@ -895,10 +899,29 @@ impl Statement {
             captured.kept(&entry, visible).map_err(external("extrinsics"))?
         };
         availability::require_kept(&held, &blocks).map_err(external("extrinsics"))?;
-        let aligned = if reads_body_layout(columns) || columns.alias_count() > FIXED_COLUMNS {
-            Some(self.extrinsic_shape(&blocks, columns)?)
+        let (aligned, postings) = if signer.is_some()
+            || reads_body_layout(columns)
+            || columns.alias_count() > FIXED_COLUMNS
+        {
+            let _ = crate::error::declared::Rule::Call.read(&self.view, &blocks, "extrinsics")?;
+            let signed = if signer.is_some() || columns.uses("signed_account") {
+                crate::error::declared::Rule::Address.read(&self.view, &blocks, "signed_account")?
+            } else {
+                Vec::new()
+            };
+            let selected = self.body_declarations(&blocks)?;
+            let aligned = storage::bodies(self, &blocks, &selected, columns)?;
+            let postings = match signer {
+                Some(literal) => {
+                    let declaration =
+                        selected.last().expect("alignment requires a body declaration");
+                    crate::signers::postings(self, &blocks, literal, &signed, &declaration.table)?
+                }
+                None => Vec::new(),
+            };
+            (Some(Arc::new(aligned)), postings)
         } else {
-            None
+            (None, Vec::new())
         };
         let relation = match (aligned, outcomes) {
             (aligned, Some(outcomes)) => history::Relation::Outcomes {
@@ -909,24 +932,15 @@ impl Statement {
             (None, None) => history::Relation::BodyPositions,
         };
         let first = *blocks.start();
-        let postings = match (signer, &relation) {
-            (
-                Some(signer),
-                history::Relation::AlignedBodies(_)
-                | history::Relation::Outcomes { aligned: Some(_), plan: _ },
-            ) => crate::signers::postings(self, &blocks, signer)?,
-            _ => Vec::new(),
-        };
         let plan = history::read(self, &entry, blocks.clone(), first, &relation, None, postings)?.1;
         let table = table::extrinsics(plan)?;
         status::table(self, table.logical_plan().clone(), Some(BTreeSet::from([entry])), blocks)
     }
 
-    fn extrinsic_shape(
+    fn body_declarations(
         &self,
         blocks: &RangeInclusive<u32>,
-        columns: &arguments::Columns,
-    ) -> Result<Arc<storage::Aligned>> {
+    ) -> Result<Vec<storage::BodyDeclaration>> {
         let head = self.tables.head.header().number;
         let rows = storage::Rows::read(&self.view, Kind::Extension, "", "", head)?;
         // reason: genesis has no body.
@@ -941,7 +955,16 @@ impl Statement {
                         "the runtime has no portable extrinsics declaration at block {first}"
                     )));
                 }
-                Held::Untyped(_) => {
+                Held::Unread(_) | Held::Untyped(Some(_)) => {
+                    return Err(crate::error::declared::failed(
+                        &self.view,
+                        first,
+                        "extrinsics",
+                        "an envelope",
+                        held.reason(),
+                    )?);
+                }
+                Held::Untyped(None) => {
                     return Err(DataFusionError::Plan(format!(
                         "extrinsic metadata is unavailable at block {first}"
                     )));
@@ -957,8 +980,7 @@ impl Statement {
             };
             selected.push(storage::BodyDeclaration { first, spec, table });
         }
-        let aligned = storage::bodies(self, blocks, &selected, columns)?;
-        Ok(Arc::new(aligned))
+        Ok(selected)
     }
 
     fn prepare(
@@ -989,16 +1011,9 @@ impl Statement {
             Call::Versions { name, declared, chain, keys, columns } => {
                 Arc::new(crate::versions::table(self, &name, declared, &chain, &keys, &columns)?)
             }
-            Call::Lookup { occurrence, entry, value, blocks } => Arc::new(match occurrence {
-                shukuzo_store::import::Occurrence::Events => {
-                    events::indexed(self, entry, &value, blocks)?
-                }
-                shukuzo_store::import::Occurrence::Keys => {
-                    index::table(self, entry, &value, blocks)?
-                }
-                shukuzo_store::import::Occurrence::Signers => {
-                    return Err(DataFusionError::Internal(String::from("signer table function")));
-                }
+            Call::Lookup { events, entry, value, blocks } => Arc::new(match events {
+                Some(written) => events::indexed(self, entry, &value, blocks, &written)?,
+                None => index::table(self, entry, &value, blocks)?,
             }),
             Call::Runtime { executor, call: requested, columns, layout_block } => {
                 Arc::new(call::table(self, executor, &requested, &columns, layout_block)?)
@@ -1212,13 +1227,7 @@ fn collect_lookups(call: &Call, blocks: &RangeInclusive<u32>, lookups: &mut Vec<
     if outcome
         || matches!(
             call,
-            Call::Events(_)
-                | Call::Lookup {
-                    occurrence: shukuzo_store::import::Occurrence::Events,
-                    entry: _,
-                    value: _,
-                    blocks: _,
-                }
+            Call::Events(_) | Call::Lookup { events: Some(_), entry: _, value: _, blocks: _ }
         )
     {
         lookups.push(LookupSource::Events(blocks.clone()));
@@ -1237,7 +1246,9 @@ fn requested_relations(
 ) -> Result<Vec<RequestedRelation>> {
     let mut requested = Vec::new();
     let head = statement.tables.head.header().number;
-    for arguments::Call { locations, source, keys, signer, columns, block_bounds, times } in calls {
+    for arguments::Call { locations, source, events, keys, signer, columns, block_bounds, times } in
+        calls
+    {
         let mut bounds =
             Bounds { blocks: block_bounds, times, projected: columns.uses_root("timestamp") };
         let relation = match source {
@@ -1248,7 +1259,15 @@ fn requested_relations(
                 {
                     Some(runtime_request(statement, executor, &name, &values, columns, &bounds)?)
                 } else if arguments::functions(None).any(|function| function.name == name) {
-                    Some(request(statement, state, &name, &values, &keys, columns, &mut bounds)?)
+                    Some(request(
+                        statement,
+                        state,
+                        (&name, events),
+                        &values,
+                        &keys,
+                        columns,
+                        &mut bounds,
+                    )?)
                 } else {
                     None
                 };
@@ -1263,35 +1282,24 @@ fn requested_relations(
                 }
             }
             arguments::Source::Bodies { name, end } => {
-                let events = name.table() == "events";
-                if events {
+                let is_events = name.table() == "events";
+                if is_events {
                     bounds.projected = columns.uses_time(1);
                 }
                 let blocks =
-                    coordinate_blocks(bounds.blocks.clone(), end, u32::from(!events), head);
+                    coordinate_blocks(bounds.blocks.clone(), end, u32::from(!is_events), head);
                 let blocks = bounds.select(statement, blocks, "block")?;
-                let call = if events {
+                let call = Some(if is_events {
                     Call::Events(blocks)
                 } else {
                     Call::Extrinsics { blocks, columns, signer }
-                };
-                RequestedRelation {
-                    locations,
-                    name,
-                    args: Vec::new(),
-                    call: Some(call),
-                    writes: None,
-                }
+                });
+                RequestedRelation { locations, name, args: Vec::new(), call, writes: None }
             }
             arguments::Source::Blocks { name, end: _ } => {
                 let blocks = bounds.select(statement, 0..=head, "number")?;
-                RequestedRelation {
-                    locations,
-                    name,
-                    args: Vec::new(),
-                    call: Some(Call::Blocks { blocks, columns }),
-                    writes: None,
-                }
+                let call = Some(Call::Blocks { blocks, columns });
+                RequestedRelation { locations, name, args: Vec::new(), call, writes: None }
             }
             arguments::Source::Point { name, block } => {
                 let call = statement.point(&name, block, &keys)?;
@@ -1440,17 +1448,12 @@ fn variant_range(call: &Call) -> Option<RangeInclusive<u32>> {
         }
         Call::Changes { blocks, name: _, chain: _, runs: _, keys: _, columns: _ }
         | Call::Events(blocks)
-        | Call::Lookup {
-            occurrence: shukuzo_store::import::Occurrence::Events,
-            blocks,
-            entry: _,
-            value: _,
-        } => Some(blocks.clone()),
+        | Call::Lookup { events: Some(_), blocks, entry: _, value: _ } => Some(blocks.clone()),
         Call::Extrinsics { blocks: _, columns: _, signer: _ }
         | Call::Blocks { blocks: _, columns: _ }
         | Call::Fixed(_)
         | Call::Versions { name: _, declared: _, chain: _, keys: _, columns: _ }
-        | Call::Lookup { occurrence: _, entry: _, value: _, blocks: _ }
+        | Call::Lookup { events: _, entry: _, value: _, blocks: _ }
         | Call::Runtime { executor: _, call: _, columns: _, layout_block: _ } => None,
     }
     .filter(|range| !range.is_empty())

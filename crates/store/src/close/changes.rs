@@ -717,7 +717,7 @@ pub(crate) fn schemas(
 }
 
 /// The schemas typing `blocks`: genesis by its own code, and each block by the code that executed
-/// it, whose metadata is derived where `runtimes/2` lacks it on the instance that executed the
+/// it, whose metadata is derived where `runtimes/3` lacks it on the instance that executed the
 /// run's last block in `blocks`, under the `:heappages` that `heap_pages` reads at its parent.
 pub(crate) fn prepared(
     store: &Store,
@@ -921,7 +921,16 @@ fn declared(
         let mut current_charge = crate::import::charge(budget, 0)?;
         let mut current = match (prepared, indexed) {
             (Some(described), true) => {
-                index::schemas(store.runtimes(), described, selected, &mut current_charge)?
+                match index::schemas(store.runtimes(), described, selected, &mut current_charge)
+                    .map_err(|cause| cause.index_sources(&range))
+                {
+                    Ok(schemas) => schemas,
+                    // Closing cannot certify any index when a source is unknown.
+                    Err(StoreError::IndexSources { blocks: _, cause: _ }) if selected.is_none() => {
+                        BTreeMap::new()
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             (None, _) | (Some(_), false) => BTreeMap::new(),
         };

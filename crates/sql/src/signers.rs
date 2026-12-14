@@ -7,8 +7,7 @@ use datafusion::common::{DataFusionError, Result, ScalarValue};
 use shukuzo_core::extrinsic::table::Table;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
-use shukuzo_store::StoreError;
-use shukuzo_store::import::{LookupMetadata, Occurrence};
+use shukuzo_store::import::Occurrence;
 
 /// A signer's runs over `blocks`, one per runtime: the postings of its index where the index
 /// covers the run and the signer is representable there, and none otherwise.
@@ -16,39 +15,32 @@ pub(crate) fn postings(
     statement: &Statement,
     blocks: &RangeInclusive<u32>,
     literal: &ScalarValue,
+    runs: &[shukuzo_store::code::declared::Run],
+    declaration: &Table,
 ) -> Result<Vec<(RangeInclusive<u32>, Option<Prepared>)>> {
     let history = statement.captured();
-    let (runs, _allocation) = history
-        .lookup_metadata(&statement.tables.store, blocks.clone())
-        .map_err(external("signed_account"))?;
+    let entry = Entry::Index(shukuzo_core::schema::declaration::account_path());
     let mut signed = Vec::new();
     let mut charge = history::charge(&history, 0).map_err(external("signed_account"))?;
     charge.reserve(&mut signed, runs.len()).map_err(lookup::memory)?;
-    for LookupMetadata { blocks: span, identity } in runs {
-        let block = *span.start();
-        let declaration = identity
-            .map(|identity| statement.tables.store.recorded_table(&identity))
-            .transpose()
-            .map_err(external("signed_account"))?
-            .flatten();
-        let Some(declaration) = declaration else {
-            return Err(external("signed_account")(StoreError::MissingMetadata { block }));
-        };
-        let entry = declaration
-            .account()
-            .filter(|(_, path)| !path.segments.is_empty())
-            .map(|(_, path)| Entry::Index(path.clone()));
-        let indexed = entry.as_ref().is_some_and(|entry| {
-            history
-                .lookup_runs(entry, span.clone())
-                .next()
-                .is_some_and(|(range, indexed)| indexed && range == span)
-        });
-        let postings = match entry {
-            Some(entry) if indexed && representable(&declaration, literal, &mut charge)? => {
-                Some(Prepared::new(statement, entry, Occurrence::Signers, literal, span.clone())?)
-            }
-            Some(_) | None => None,
+    for run in runs {
+        let span =
+            (*blocks.start()).max(*run.blocks.start())..=(*blocks.end()).min(*run.blocks.end());
+        let indexed = history
+            .lookup_runs(&entry, span.clone())
+            .next()
+            .is_some_and(|(range, indexed)| indexed && range == span);
+        // Every selected address holds the same SDK account type.
+        let postings = if indexed && representable(declaration, literal, &mut charge)? {
+            Some(Prepared::new(
+                statement,
+                entry.clone(),
+                Occurrence::Signers,
+                literal,
+                span.clone(),
+            )?)
+        } else {
+            None
         };
         signed.push((span, postings));
     }

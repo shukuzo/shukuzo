@@ -529,7 +529,7 @@ async fn version_predicates_preserve_canonical_key_domains() {
             )
         };
         let code = metadata_code(1, 1, declaration());
-        let metadata = shukuzo_store::runtime::Metadata::new(&declaration().encode()).unwrap();
+        let metadata = shukuzo_store::runtime::Metadata::try_new(&declaration().encode()).unwrap();
         let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Map");
         let state: BTreeMap<_, _> = core::iter::once((CODE.to_vec(), code))
             .chain(present.iter().enumerate().map(|(index, encoded)| {

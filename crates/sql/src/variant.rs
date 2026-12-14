@@ -32,14 +32,16 @@ pub(crate) struct Run {
 
 const _: () = assert!(size_of::<Run>() == 136);
 
+pub(crate) type Runs = Result<Vec<Run>, Arc<DataFusionError>>;
+
 /// Declarations and projected payload members of one bound argument.
 pub(crate) struct Input {
     /// The declarations of the named variant as a call's, then as an event's.
-    runs: [Arc<[Run]>; 2],
+    runs: [Runs; 2],
     path: Option<Vec<String>>,
 }
 
-const _: () = assert!(size_of::<Input>() == 56);
+const _: () = assert!(size_of::<Input>() == 72);
 
 #[derive(PartialEq, Eq, Hash)]
 struct OutputKey {
@@ -184,7 +186,10 @@ impl Variant {
         }
         let mut declarations = Vec::new();
         let source = scope.inputs.get(input);
-        let declared = source.and_then(|source| source.runs.get(usize::from(named.event)));
+        let declared = source
+            .and_then(|source| source.runs.get(usize::from(named.event)))
+            .map(|runs| runs.as_ref().map_err(|error| DataFusionError::Shared(Arc::clone(error))))
+            .transpose()?;
         for run in declared.into_iter().flat_map(|runs| runs.iter()) {
             let selected =
                 self.selection(&run.schema.identity(), || Ok(run.schema.clone()), named)?;

@@ -4,8 +4,11 @@ use std::sync::Arc;
 use arrow::error::ArrowError;
 use datafusion::common::{self, Column, DataFusionError, Diagnostic, TableReference};
 use datafusion::sql::sqlparser::parser::ParserError;
+use shukuzo_core::schema::declaration::{Address, Outer};
 use shukuzo_store::StoreError;
+use shukuzo_store::code::declared::{Event, Outcomes, Run, Unread};
 
+use crate::error::declared::Rule;
 use crate::error::{self, SqlError};
 
 #[test]
@@ -128,5 +131,130 @@ async fn no_refusal_carries_engine_rust_or_arrow_spelling() {
         for spelling in ["DataFusion", "Arrow", "Error during", "internal error:", "::"] {
             assert!(!text.contains(spelling), "{failure:?} reads {text}");
         }
+    }
+}
+
+#[test]
+fn declaration_refusals_name_the_runtime_interval_and_the_next_read() {
+    let missing = Outcomes {
+        identity: [0; 32],
+        outer: Outer { calls: Vec::new(), events: Vec::new() },
+        events: Ok(Vec::new()),
+        accounts: Vec::new(),
+        address: Ok(Address::None),
+    };
+    let mut several = missing.clone();
+    let mut unread = missing.clone();
+    unread.address = Err(Unread::Invalid("metadata type 4 does not exist".into()));
+    several.address = Ok(Address::Several(vec!["address.Id".into(), "address.Raw".into()]));
+    several.outer.calls = vec![1, 2];
+    several.outer.events = vec![3, 4];
+    let mut events = missing.clone();
+    events.outer.events.push(3);
+    let mut entries = events.clone();
+    for pallet in ["System", "Foo"] {
+        entries.events.as_mut().unwrap().push(Event {
+            pallet: pallet.into(),
+            name: "Events".into(),
+            prefix: [0; 32],
+        });
+    }
+    for (rule, resolution, next, written, expected) in [
+        (
+            Rule::Address,
+            Ok(unread),
+            Some(10),
+            "signed_account",
+            "signed_account over blocks 4 to 9: the address the runtime of these blocks (spec 7) declares cannot be read (metadata type 4 does not exist). Read blocks from 10 on.",
+        ),
+        (
+            Rule::Address,
+            Ok(missing.clone()),
+            Some(10),
+            "signed_account",
+            "signed_account over blocks 4 to 9: the address the runtime of these blocks (spec 7) declares holds no sp_core::crypto::AccountId32. Select address instead.",
+        ),
+        (
+            Rule::Address,
+            Ok(several.clone()),
+            Some(10),
+            "signed_account",
+            "signed_account over blocks 4 to 9: the address the runtime of these blocks (spec 7) declares holds sp_core::crypto::AccountId32 at 2 places, address.Id and address.Raw. Select address.Id or address.Raw.",
+        ),
+        (
+            Rule::Account,
+            Ok(missing.clone()),
+            Some(10),
+            "events('5F\u{2026}')",
+            "events('5F\u{2026}') over blocks 4 to 9: the runtime of these blocks (spec 7) declares no sp_core::crypto::AccountId32, so no account appears in them. Start at block 10, where its runtime declares one.",
+        ),
+        (
+            Rule::Account,
+            Ok(missing.clone()),
+            None,
+            "events('5F\u{2026}')",
+            "events('5F\u{2026}') over blocks 4 to 9: the runtime of these blocks (spec 7) declares no sp_core::crypto::AccountId32, so no account appears in them. No later runtime of this chain supplies the required declaration.",
+        ),
+        (
+            Rule::Events,
+            Ok(events.clone()),
+            Some(10),
+            "events",
+            "events over blocks 4 to 9: the runtime of these blocks (spec 7) declares no storage entry whose value is a list of records holding its event type. Read blocks from 10 on.",
+        ),
+        (
+            Rule::Events,
+            Ok(entries.clone()),
+            Some(10),
+            "events",
+            "events over blocks 4 to 9: the runtime of these blocks (spec 7) declares 2 storage entries holding its event records, System.Events and Foo.Events. Read them as the tables System.Events and Foo.Events.",
+        ),
+        (
+            Rule::Events,
+            Ok(missing.clone()),
+            Some(10),
+            "events",
+            "events over blocks 4 to 9: the runtime of these blocks (spec 7) declares no type wrapping every pallet's events. Read blocks from 10 on.",
+        ),
+        (
+            Rule::Events,
+            Ok(several.clone()),
+            Some(10),
+            "events",
+            "events over blocks 4 to 9: the runtime of these blocks (spec 7) declares 2 types wrapping every pallet's events. Read blocks from 10 on.",
+        ),
+        (
+            Rule::Call,
+            Ok(missing.clone()),
+            Some(10),
+            "extrinsics",
+            "extrinsics over blocks 4 to 9: the runtime of these blocks (spec 7) declares no type wrapping every pallet's calls. Read blocks from 10 on.",
+        ),
+        (
+            Rule::Call,
+            Ok(several.clone()),
+            Some(10),
+            "extrinsics",
+            "extrinsics over blocks 4 to 9: the runtime of these blocks (spec 7) declares 2 types wrapping every pallet's calls. Read blocks from 10 on.",
+        ),
+        (
+            Rule::Events,
+            Err(Unread::Version(13)),
+            None,
+            "events",
+            "events over blocks 4 to 9: the runtime of these blocks (spec 7) declares metadata this node does not read (metadata version 13). No later runtime of this chain supplies the required declaration.",
+        ),
+        (
+            Rule::Events,
+            Err(Unread::Version(13)),
+            Some(10),
+            "events",
+            "events over blocks 4 to 9: the runtime of these blocks (spec 7) declares metadata this node does not read (metadata version 13). Read blocks from 10 on.",
+        ),
+    ] {
+        let run = Run { blocks: 4..=9, spec: 7, resolution };
+        let refused = error::wording(&error::converted(rule.refusal(&run, written, next)));
+        assert_eq!(refused.to_string(), expected);
+        assert_eq!(tonic::Status::from(refused).code(), tonic::Code::InvalidArgument);
     }
 }

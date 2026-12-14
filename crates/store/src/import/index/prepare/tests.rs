@@ -578,7 +578,7 @@ fn lookups_over_unvalidated_blocks_refuse_as_unavailable() {
         crate::import::index::tests::lookup_outcomes(&store, &head, &index, &lookups),
         [
             "Keys 4093..=4095: 6 rows",
-            "Events 4093..=4095: Source InvalidIndexInput { block: 4093, input: Event(None), cause: MissingEventDeclaration }",
+            "Events 4093..=4095: Source InvalidIndexInput { block: 4093, input: Event(None), cause: UnsupportedMetadata }",
             "Signers 4093..=4095: 2 rows",
             "Keys 4092..=4095: Unavailable MissingParentState { block: 4092 }",
             "Keys 4091..=4095: Unavailable MissingParentState { block: 4091 }",

@@ -506,6 +506,25 @@ pub fn of_earlier_inputs(
         groups.encode_to(&mut earlier);
     }
     earlier.extend_from_slice(rest);
+    earlier_runtimes(write);
     assert!(write.delete_table(runtime::DURATIONS).unwrap());
     let _ = table.insert(0, earlier.as_slice()).expect("the chain row writes");
+}
+
+/// The prepared codes before their structural outcomes were recorded.
+pub(crate) fn earlier_runtimes(write: &redb::WriteTransaction) {
+    {
+        let prepared = write.open_table(runtime::PREPARED).unwrap();
+        let mut previous = write.open_table(runtime::PREVIOUS).unwrap();
+        for row in prepared.iter().unwrap() {
+            let (hash, value) = row.unwrap();
+            let mut bytes = value.value();
+            let (version, choice) =
+                runtime::head::<code::declared::Resolution, _>(&mut bytes).unwrap();
+            let mut encoded = (version, choice.and_then(Result::ok).map(|_| ())).encode();
+            encoded.extend_from_slice(bytes);
+            let _ = previous.insert(hash.value(), encoded.as_slice()).unwrap();
+        }
+    }
+    let _ = write.delete_table(runtime::PREPARED).unwrap();
 }

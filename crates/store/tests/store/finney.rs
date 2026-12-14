@@ -278,7 +278,7 @@ fn finney_finalizes_forward_from_genesis_across_its_set_changes() {
     assert_eq!(heads[0], heads[1]);
 }
 
-/// Finney's own events hold the account Shukuzo reads from a `Raw` signer's address: block
+/// Finney's own events hold the account at the start of a `Raw` address. Block
 /// 9,495,815's `System.Events`, proven under its state root, name the account of extrinsic 9's
 /// address, its first 32 bytes, as that extrinsic's payer and sender.
 #[test]
@@ -338,16 +338,16 @@ fn finney_events_name_the_raw_signers_account() {
         .unwrap()
         .unwrap();
     let encoded = &extrinsics[raw_signer::RAW];
-    let account = table
-        .signed_account(encoded, &mut shukuzo_core::memory::Charge::default())
-        .unwrap()
-        .unwrap();
+    assert_eq!(
+        table.signed_account(encoded, &mut shukuzo_core::memory::Charge::default()).unwrap(),
+        None
+    );
     let mut input = &encoded[..];
     let _ = Compact::<u32>::decode(&mut input).unwrap();
     assert_eq!(input[..2], [0x84, 2]);
     input = &input[2..];
     assert_eq!(Compact::<u32>::decode(&mut input).unwrap().0, 3_179);
-    assert_eq!(account, &input[..32]);
+    let account = &input[..32];
     assert_eq!(account, raw_signer::ACCOUNT);
 
     let schema =

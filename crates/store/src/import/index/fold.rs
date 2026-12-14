@@ -835,9 +835,9 @@ impl<'wanted> Fold<'wanted> {
                     TypeDomain,
                 )>(1)?;
                 compilation.grow(node)?;
-                let (_, path) = table.account().expect("an extracted signer has its account path");
+                let path = shukuzo_core::schema::declaration::account_path();
                 slot.insert(
-                    TypeDomain::new(table.types(), path, compilation).map_err(alignment_error)?,
+                    TypeDomain::new(table.types(), &path, compilation).map_err(alignment_error)?,
                 )
             }
             std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
@@ -874,7 +874,7 @@ impl<'wanted> Fold<'wanted> {
                 let error = extract::at_input(
                     block,
                     IndexInput::Event(None),
-                    StoreError::MissingEventDeclaration,
+                    StoreError::UnsupportedMetadata,
                 );
                 if !refuse(output, at, error, emit)? {
                     return Ok(false);

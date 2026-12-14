@@ -122,6 +122,23 @@ fn event_entry_moves_with_runtime_metadata() {
         scale_info::meta_type::<Vec<crate::code::EventRecord<u32>>>(),
     );
     let executor = executor();
+    let metadata = Code::new(&old, &executor).unwrap().metadata().unwrap();
+    let mut declared =
+        <frame_metadata::RuntimeMetadataPrefixed as parity_scale_codec::DecodeAll>::decode_all(
+            &mut metadata.original().encode().as_slice(),
+        )
+        .unwrap();
+    let RuntimeMetadata::V14(portable) = &mut declared.1 else { unreachable!() };
+    let inner = portable
+        .types
+        .types
+        .iter()
+        .find(|ty| ty.ty.path.segments.last().is_some_and(|name| name == "Emitted"))
+        .unwrap()
+        .id;
+    portable.pallets[0].name = "Emitted".into();
+    portable.pallets[0].event = Some(frame_metadata::v14::PalletEventMetadata { ty: inner.into() });
+    let old = crate::code::metadata_code(1, 1, declared);
     let original = Code::new(&old, &executor).unwrap().metadata().unwrap();
     let mut updated =
         <frame_metadata::RuntimeMetadataPrefixed as parity_scale_codec::DecodeAll>::decode_all(
@@ -134,8 +151,14 @@ fn event_entry_moves_with_runtime_metadata() {
     let current = Code::new(&new, &executor).unwrap().metadata().unwrap();
     let old_key = encode_storage_key_prefix("Physical", "Stable");
     let new_key = encode_storage_key_prefix("Moved", "Stable");
-    assert_eq!(original.events(), Some(&Entry::Main(Entry::of(&old_key).into_owned())));
-    assert_eq!(current.events(), Some(&Entry::Main(Entry::of(&new_key).into_owned())));
+    assert_eq!(
+        original.resolution().as_ref().unwrap().event().as_ref(),
+        Some(&Entry::Main(Entry::of(&old_key).into_owned()))
+    );
+    assert_eq!(
+        current.resolution().as_ref().unwrap().event().as_ref(),
+        Some(&Entry::Main(Entry::of(&new_key).into_owned()))
+    );
     let states = [
         BTreeMap::from([
             (CODE.to_vec(), old),

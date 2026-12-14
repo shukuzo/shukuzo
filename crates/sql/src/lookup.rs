@@ -1,11 +1,8 @@
-use crate::error::external;
-use crate::session::control::StatementControl;
-use crate::table::Reserved;
-use crate::tables::Statement;
-use crate::{arguments, history};
+use core::ops::RangeInclusive;
+use std::collections::BTreeSet;
+
 use arrow::array::{Array as _, ArrayRef, RecordBatch};
 use arrow::datatypes::{Field, SchemaRef};
-use core::ops::RangeInclusive;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
@@ -15,8 +12,12 @@ use shukuzo_core::memory::{Charge, MemoryError};
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::import::{History, Index, Occurrence, keys_after};
 use shukuzo_store::{Store, StoreError, file};
-use std::collections::BTreeSet;
-use std::sync::Arc;
+
+use crate::error::external;
+use crate::session::control::StatementControl;
+use crate::table::Reserved;
+use crate::tables::Statement;
+use crate::{arguments, history};
 
 pub(crate) struct Prepared {
     index: Index,
@@ -260,12 +261,13 @@ fn unindexed(statement: &Statement, entry: &Entry, block: u32) -> Result<DataFus
             start = None;
             continue;
         };
-        if is_indexed(store, &identity, &selected, &query)? {
-            if start.is_none() {
-                start = Some(*run.start());
-            }
-        } else {
+        let facts = store.recorded_facts(&identity).map_err(external("lookup"))?;
+        let (indices, _charge) = Store::indices(&facts, Some(&selected), Some(&query))
+            .map_err(|cause| external("lookup")(cause.index_sources(&run)))?;
+        if indices.is_empty() {
             start = None;
+        } else if start.is_none() {
+            start = Some(*run.start());
         }
     }
     Ok(DataFusionError::Plan(match start {
@@ -276,18 +278,6 @@ fn unindexed(statement: &Statement, entry: &Entry, block: u32) -> Result<DataFus
             "{entry:?} is not indexed at block {block}; no indexed interval extends through the session block"
         ),
     }))
-}
-
-pub(crate) fn is_indexed(
-    store: &Store,
-    identity: &[u8; crate::tables::IDENTITY_LEN],
-    selected: &BTreeSet<Entry>,
-    query: &Arc<shukuzo_core::memory::Budget>,
-) -> Result<bool> {
-    let facts = store.recorded_facts(identity).map_err(external("lookup"))?;
-    let (indices, _charge) =
-        Store::indices(&facts, Some(selected), Some(query)).map_err(external("lookup"))?;
-    Ok(indices.iter().next().is_some())
 }
 
 /// Runs a borrowed candidate cursor with a bounded channel of reservation-owned Arrow results.

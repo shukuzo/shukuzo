@@ -13,6 +13,8 @@ use tonic::{Code, Status};
 #[cfg(test)]
 mod tests;
 
+pub(crate) mod declared;
+
 /// Reasons a relation of the crate fails on its own rather than in the store. Each reaches
 /// `DataFusion` as an external error, which the Flight server answers by its [`SqlError::kind`].
 #[derive(Debug)]
@@ -79,6 +81,15 @@ pub(crate) enum SqlError {
         /// The statement's tokens, whitespace and comments aside.
         tokens: usize,
     },
+    /// The runtime does not supply the one declaration the read needs.
+    Undeclared {
+        written: Box<str>,
+        first: u32,
+        last: u32,
+        spec: u32,
+        subject: declared::Subject,
+        outcome: Box<str>,
+    },
     /// A `VERSION AS OF` block lies past the session's block.
     VersionTooLarge {
         /// The relation as the statement named it.
@@ -113,6 +124,7 @@ impl SqlError {
             Self::MalformedTime { written: _ }
             | Self::TimeRange { written: _, span: _, head: _ }
             | Self::TimeBound { written: _, column: _, from: _, first: _, last: _ }
+            | Self::Undeclared { written: _, first: _, last: _, spec: _, subject: _, outcome: _ }
             | Self::VersionTooLarge { relation: _, block: _, head: _ } => ErrorKind::Request,
             Self::InvalidSchema(source) => core_kind(source.kind()),
             Self::MissingHistory { head: _ } => ErrorKind::Unavailable,
@@ -171,6 +183,13 @@ impl fmt::Display for SqlError {
                 f,
                 "the statement has {tokens} tokens; a statement has at most {MAX_STATEMENT_TOKENS}."
             ),
+            Self::Undeclared { written, first, last, spec, subject, outcome } => {
+                let subject = subject.words();
+                write!(
+                    f,
+                    "{written} over blocks {first} to {last}: {subject} of these blocks (spec {spec}) declares {outcome}"
+                )
+            }
             Self::VersionTooLarge { relation, block, head } => write!(
                 f,
                 "{relation} VERSION AS OF {block}: this session reads up to block {head}."
@@ -198,6 +217,7 @@ impl error::Error for SqlError {
             | Self::TooManyTokens { tokens: _ }
             | Self::TimeRange { written: _, span: _, head: _ }
             | Self::TimeBound { written: _, column: _, from: _, first: _, last: _ }
+            | Self::Undeclared { written: _, first: _, last: _, spec: _, subject: _, outcome: _ }
             | Self::VersionTooLarge { relation: _, block: _, head: _ } => None,
         }
     }

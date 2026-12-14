@@ -95,9 +95,12 @@ fn variant(runtimes: &[&Runtime]) -> Variant {
 }
 
 fn scope(variant: &mut Variant, runs: Vec<super::Run>) {
-    let runs: Arc<[super::Run]> = Arc::from(runs);
+    let calls = runs
+        .iter()
+        .map(|run| super::Run { start: run.start, spec: run.spec, schema: run.schema.clone() })
+        .collect();
     variant.scope(
-        vec![super::Input { runs: [Arc::clone(&runs), runs], path: None }],
+        vec![super::Input { runs: [Ok(calls), Ok(runs)], path: None }],
         crate::tables::FieldOwners::default(),
     );
 }

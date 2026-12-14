@@ -22,3 +22,20 @@ pub(crate) enum Phase {
     Finalization,
     Initialization,
 }
+
+#[derive(Encode, TypeInfo)]
+pub(crate) enum Outer {
+    Balances(Transfer),
+}
+
+#[derive(Encode, TypeInfo)]
+pub(crate) enum Transfer {
+    Empty,
+    Paid(AccountId32),
+}
+
+#[derive(Encode, TypeInfo)]
+pub(crate) enum Nested {
+    #[codec(index = 1)]
+    B(Outer),
+}

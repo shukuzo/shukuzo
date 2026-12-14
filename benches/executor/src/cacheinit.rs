@@ -29,7 +29,7 @@ pub(crate) fn run() {
             {
                 let temporary = tempfile::Builder::new()
                     .prefix("cacheinit-")
-                    .tempdir_in(shukuzo_test_utils::directory::build().0)
+                    .tempdir_in(shukuzo_test_utils::directory::build())
                     .unwrap();
                 let mut parent = temporary.path().to_path_buf();
                 for _ in 0..depth {

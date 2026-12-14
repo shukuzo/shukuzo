@@ -827,8 +827,11 @@ impl HeldBlocks {
     pub(crate) fn drain(&self, head: &block::Key, through: u32) -> Self {
         let branch =
             self.extendable(head).expect("a drain follows the base or a block of the tree");
-        let drained = branch.path.newest_shared(&branch.path, through);
-        assert_eq!(drained.number, through, "a drain ends between the base and the head");
+        let drained = if through == branch.path.base.number {
+            &branch.path.base
+        } else {
+            &branch.path.get(through).expect("a drain ends between the base and the head").at
+        };
         let mut sweeps = BTreeMap::new();
         let (mut tree, mut displaced) = (ByBlock::new_sync(), self.displaced.clone());
         for (at, held) in &self.tree {

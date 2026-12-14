@@ -107,7 +107,7 @@ fn metadata<E: TypeInfo + 'static>(
     payment: Option<MetaType>,
     record: bool,
 ) -> v15::RuntimeMetadataV15 {
-    declaration_with::<E>(payment, record, meta_type::<()>(), Vec::new())
+    declaration_with::<E>(payment, record, meta_type::<AccountId32>(), Vec::new())
 }
 
 fn declaration_with<E: TypeInfo + 'static>(
@@ -214,6 +214,217 @@ async fn refusal(session: &Session, sql: &str, fragments: &[&str]) {
     for fragment in fragments {
         assert!(message.contains(fragment), "{sql}: {message}");
     }
+}
+
+#[derive(TypeInfo)]
+#[expect(dead_code, reason = "only the address declaration is read")]
+enum Address {
+    Id(AccountId32),
+    Raw(AccountId32),
+}
+
+#[tokio::test]
+async fn a_list_of_accounts_does_not_declare_one_signer() {
+    for address in [meta_type::<[AccountId32; 2]>(), meta_type::<Vec<AccountId32>>()] {
+        let declared = declaration_with::<Event>(None, true, address, Vec::new());
+        let original = RuntimeMetadataPrefixed::from(declared);
+        let metadata = shukuzo_store::runtime::Metadata::try_new(&original.encode()).unwrap();
+        let outcomes = metadata.resolution().as_ref().unwrap();
+        assert_eq!(
+            outcomes.address,
+            Ok(shukuzo_core::schema::declaration::Address::Several(vec!["address[]".into()]))
+        );
+        assert_eq!(outcomes.signer(), None);
+        let (_directory, session) = open(metadata_code(1, 1, original), None, 1).await;
+        refusal(
+            &session,
+            "SELECT signed_account FROM extrinsics WHERE block = 4094",
+            &["signed_account over blocks 4093 to 4095: the address the runtime of these blocks (spec 1) declares holds a list of sp_core::crypto::AccountId32 values at address[]. Select address instead."],
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn only_signed_account_requires_one_declared_account_in_the_address() {
+    let none = declaration_with::<Event>(None, true, meta_type::<[u8; 20]>(), Vec::new());
+    let several = declaration_with::<Event>(None, true, meta_type::<Address>(), Vec::new());
+    let mut twin = several.clone();
+    let types = &mut twin.types.types;
+    let mut account = types
+        .iter()
+        .find(|ty| ty.ty.path == shukuzo_core::schema::declaration::account_path())
+        .unwrap()
+        .clone();
+    account.id = u32::try_from(types.len()).unwrap();
+    types.push(account);
+    let ambiguous = "sp_core::crypto::AccountId32 at 2 places, address.Id and address.Raw. Select address.Id or address.Raw.";
+    for (declared, detail) in [
+        (none, "no sp_core::crypto::AccountId32. Select address instead."),
+        (several, ambiguous),
+        (twin, ambiguous),
+    ] {
+        let (_directory, mut session) = open(metadata_code(1, 1, declared.into()), None, 1).await;
+        let error = session
+            .prepare(
+                "SELECT signed_account FROM extrinsics WHERE block = 4094",
+                ParamValues::List(Vec::new()),
+                false,
+            )
+            .await
+            .map(|(plan, _)| plan)
+            .unwrap_err();
+        assert_eq!(
+            crate::error::wording(&error).to_string(),
+            format!(
+                "signed_account over blocks 4093 to 4095: the address the runtime of these blocks (spec 1) declares holds {detail}"
+            )
+        );
+        let rows =
+            tests::rows(&mut session, "SELECT address FROM extrinsics WHERE block = 4094").await;
+        assert_eq!(rows.num_rows(), 1);
+        assert!(rows.column(0).is_null(0));
+    }
+}
+
+#[tokio::test]
+async fn the_call_rule_precedes_the_body_table_at_the_head_and_in_history() {
+    for count in [0, 2] {
+        let mut metadata = shukuzo_test_support::runtime::empty_metadata();
+        let frame_metadata::RuntimeMetadata::V14(native) = &mut metadata.1 else { unreachable!() };
+        let params = &mut native.types.types[native.extrinsic.ty.id as usize].ty.type_params;
+        let call = params.iter().find(|param| param.name == "Call").unwrap().clone();
+        params.retain(|param| param.name != "Call");
+        params.extend(core::iter::repeat_n(call, count));
+        let bad = BTreeMap::from([(CODE.to_vec(), metadata_code(7, 1, metadata))]);
+        let good = BTreeMap::from([(CODE.to_vec(), tests::code(Vec::new()))]);
+        for (head, last) in [(&bad, 4095), (&good, 4094)] {
+            let (_directory, store, _, _) = tests::imported(
+                vec![bad.clone(), head.clone(), head.clone()],
+                [Vec::new(), vec![body()], Vec::new()],
+                None,
+                &[],
+                false,
+            );
+            let mut session = tests::session(&store, 64 << 20).await;
+            for (query, expected) in [
+                ("SELECT index FROM extrinsics WHERE block = 4094", 0),
+                ("SELECT number FROM blocks WHERE number = 4094", 4094),
+            ] {
+                let rows = tests::rows(&mut session, query).await;
+                assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[expected]);
+            }
+            let reason = match count {
+                0 => "no type wrapping every pallet's calls.",
+                2 => "2 types wrapping every pallet's calls.",
+                _ => unreachable!(),
+            };
+            for query in [
+                "SELECT call FROM extrinsics WHERE block = 4094",
+                "SELECT signed_account FROM extrinsics WHERE block = 4094",
+            ] {
+                let message = format!(
+                    "extrinsics over blocks 4093 to {last}: the runtime of these blocks (spec 7) declares {reason}"
+                );
+                refusal(&session, query, &[&message]).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn variant_refuses_only_the_selected_family() {
+    for call in [false, true] {
+        let mut native = metadata::<Event>(None, true);
+        if call {
+            native.pallets[0].calls.as_mut().unwrap().ty = u32::MAX.into();
+        } else {
+            native.pallets[0].event = Some(v15::PalletEventMetadata { ty: u32::MAX.into() });
+        }
+        let runtime = metadata_code(1, 1, native.into());
+        let (_directory, mut session) = open(runtime, Some(records(vec![passed(0)])), 1).await;
+        let sql = "SELECT variant(call, 'Ledger', 'Empty') FROM extrinsics WHERE block = 4094";
+        if call {
+            refusal(&session,sql,&["variant(call, 'Ledger', 'Empty') over blocks 4093 to 4095: the runtime of these blocks (spec 1) declares a variant this node does not read (Ledger: metadata type 4294967295 does not exist)."]).await;
+        } else {
+            assert_eq!(tests::rows(&mut session, sql).await.num_rows(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_equal_failure_names_the_runtime_of_the_requested_block() {
+    let mut native = metadata::<Event>(None, true);
+    let storage = native.pallets[0].storage.as_mut().unwrap();
+    let mut invalid = storage.entries[0].clone();
+    invalid.name = "Invalid".into();
+    invalid.ty = v15::StorageEntryType::Map {
+        hashers: vec![v15::StorageHasher::Identity],
+        key: u32::MAX.into(),
+        value: native.ty,
+    };
+    storage.entries.push(invalid);
+    let states = [7, 8, 8].map(|spec| {
+        BTreeMap::from([(CODE.to_vec(), metadata_code(spec, 1, native.clone().into()))])
+    });
+    let (_directory, store, _, _) =
+        tests::imported(Vec::from(states), Default::default(), None, &[], false);
+    let session = tests::session(&store, 64 << 20).await;
+    let error = session
+        .prepare(
+            r#"SELECT * FROM "Ledger"."Invalid" WHERE block = 4095"#,
+            ParamValues::List(Vec::new()),
+            false,
+        )
+        .await
+        .map(|(plan, _)| plan)
+        .unwrap_err();
+    assert_eq!(
+        crate::error::wording(&error).to_string(),
+        "Ledger.Invalid over blocks 4095 to 4095: the runtime of these blocks (spec 8) declares a storage entry this node does not read (runtime metadata does not describe its storage: Cannot find type ID 4294967295 for Ledger.Invalid)."
+    );
+}
+
+#[tokio::test]
+async fn one_invalid_entry_does_not_hide_other_declarations() {
+    let mut declared = metadata::<Event>(None, true);
+    let storage = declared.pallets[0].storage.as_mut().unwrap();
+    let mut invalid = storage.entries[0].clone();
+    invalid.name = String::from("Invalid");
+    invalid.ty = v15::StorageEntryType::Map {
+        hashers: vec![v15::StorageHasher::Identity],
+        key: u32::MAX.into(),
+        value: declared.ty,
+    };
+    storage.entries.push(invalid);
+    let runtime = metadata_code(1, 1, declared.into());
+    let (_directory, mut session) = open(runtime, Some(records(vec![passed(0)])), 1).await;
+    let rows =
+        tests::rows(&mut session, r#"SELECT block FROM "Ledger"."Journal" WHERE block = 4094"#)
+            .await;
+    assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094]);
+    let error = session
+        .prepare(
+            r#"SELECT * FROM "Ledger"."Invalid" WHERE block = 4094"#,
+            ParamValues::List(Vec::new()),
+            false,
+        )
+        .await
+        .map(|(plan, _)| plan)
+        .unwrap_err();
+    assert_eq!(
+        crate::error::wording(&error).to_string(),
+        "Ledger.Invalid over blocks 4093 to 4095: the runtime of these blocks (spec 1) declares a storage entry this node does not read (runtime metadata does not describe its storage: Cannot find type ID 4294967295 for Ledger.Invalid)."
+    );
+    refusal(
+        &session,
+        "SELECT * FROM index('sp_core::crypto::AccountId32', X'00', 4094, 4094)",
+        &[
+            "cannot determine index sources over blocks 4093 to 4094",
+            "Cannot find type ID 4294967295 for Ledger.Invalid",
+        ],
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -597,7 +808,7 @@ async fn a_read_drops_the_markers_of_empty_bodies() {
     let data = records(vec![passed(0), passed(1)]);
     let (_directory, session) =
         open(declaration::<Event>(Some(meta_type::<Payment>()), true), Some(data), 2).await;
-    let events = session.tables().code.as_ref().unwrap().metadata.events().unwrap().clone();
+    let events = session.tables().code.as_ref().unwrap().facts.outcomes().event().unwrap();
     let statement = tests::statement(&session, [Entry::Extrinsics, events]);
     let request = crate::outcome::Requested::read(&crate::arguments::Columns::default()).unwrap();
     let outcomes = crate::outcome::Plan::new(&statement, 4093..=4095, &request).unwrap();

@@ -53,18 +53,29 @@ pub(crate) fn declared(
     metadata: Option<&Metadata>,
     body: &SchemaRef,
 ) -> Result<SchemaRef> {
-    let value = if let Some(metadata) = metadata { declared_error(store, metadata)? } else { None };
+    let value = if let Some(metadata) = metadata
+        && let Ok(outcomes) = metadata.resolution()
+        && let Some(entry) = outcomes.event()
+    {
+        declared_error(store, metadata, &entry)?
+    } else {
+        None
+    };
     let request = Requested::read(&Columns::default()).expect("a wildcard includes all outcomes");
     Ok(append_fields(body, &request.fields(value)))
 }
 
-fn declared_error(store: &Store, metadata: &Metadata) -> Result<Option<FieldRef>> {
-    let Some(entry) = metadata.events() else { return Ok(None) };
-    let storage = store.storage(metadata, entry).map_err(external("events"))?;
-    let Some(storage) = storage else {
-        return Err(external("events")(shukuzo_store::StoreError::MissingEventDeclaration));
+fn declared_error(
+    store: &Store,
+    metadata: &Metadata,
+    entry: &shukuzo_core::merkle::Entry,
+) -> Result<Option<FieldRef>> {
+    let Some(storage) = store.storage(metadata, entry).map_err(external("events"))? else {
+        return Err(external("events")(shukuzo_store::StoreError::RecordMismatch));
     };
-    let outer = Reader::outer(&storage).map_err(external("events"))?;
+    let [_, Some(outer)] = storage.types().outer() else {
+        return Err(external("events")(shukuzo_store::StoreError::RecordMismatch));
+    };
     let types = storage.types();
     let registry = types.registry();
     let Some((_, fields)) = declaration::event(registry, outer, "System", "ExtrinsicFailed") else {
@@ -184,7 +195,7 @@ impl Plan {
         blocks: RangeInclusive<u32>,
         request: &Requested,
     ) -> Result<Self> {
-        let reader = Reader::new(statement, blocks.clone())?;
+        let reader = Reader::new(statement, blocks.clone(), "events")?;
         let mut charge = crate::history::charge(&statement.captured(), size_of::<Self>())
             .map_err(external("extrinsic outcomes"))?;
         let mut runs = Vec::new();

@@ -74,7 +74,7 @@ impl Evented {
     fn new() -> Self {
         let index = Entry::Index(path(AccountId32::type_info()));
         let metadata = evented::<RuntimeEvent>(false, true, false);
-        let source = metadata.events().unwrap().clone();
+        let source = metadata.resolution().as_ref().unwrap().event().unwrap();
         let declarations = [(10..=10, schema(&metadata, &index).unwrap())];
         Self { index, source, declarations }
     }
@@ -88,7 +88,7 @@ impl Evented {
 fn event_variant_wrapping_no_single_variant_type_refuses_its_region() {
     let index = Entry::Index(path(AccountId32::type_info()));
     let metadata = evented::<UnkeyedRuntimeEvent>(false, true, false);
-    let source = metadata.events().unwrap().clone();
+    let source = metadata.resolution().as_ref().unwrap().event().unwrap();
     let declaration = schema(&metadata, &index).unwrap();
     assert!(declaration.as_ref().unwrap().contains_key(&source));
     let declarations = [(10..=12, declaration)];
@@ -396,7 +396,7 @@ impl Paired {
             [Entry::Index(path(AccountId32::type_info())), Entry::Index(path(Alias::type_info()))];
         // reason: the upgraded `First` map is keyed by `Alias`, a second source of its index.
         let metadata = evented::<PairedRuntimeEvent>(true, true, false);
-        let source = metadata.events().unwrap().clone();
+        let source = metadata.resolution().as_ref().unwrap().event().unwrap();
         let declarations =
             indices.each_ref().map(|index| [(10..=10, schema(&metadata, index).unwrap())]);
         Self { indices, source, declarations }

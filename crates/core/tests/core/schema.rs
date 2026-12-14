@@ -329,7 +329,7 @@ fn schema_errors_are_exact() {
         &crate::support::schema::IDENTITY,
         &[("value", id)],
     );
-    assert_eq!(indexed.unwrap().columns()[0].0, id);
+    assert_eq!(indexed.unwrap_err(), SchemaError::MisplacedType { ty: 42, position: id as usize });
     let (registry, _) = crate::schema::registry::<u8>();
 
     assert_eq!(

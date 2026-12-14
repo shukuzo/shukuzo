@@ -14,7 +14,7 @@ use sp_consensus_aura::sr25519::AuthoritySignature;
 use sp_consensus_babe::digests::CompatibleDigestItem as _;
 use sp_runtime::DigestItem;
 
-use crate::code::declared::{self, Duration, Held};
+use crate::code::declared::{self, Duration};
 use crate::finality::{Finalized, HeaderWalk};
 use crate::store::{self, Db, ReadView};
 use crate::{Store, StoreError};
@@ -77,7 +77,7 @@ impl Slots {
     ) -> Result<Self, StoreError> {
         let path = directory.join(FILE);
         let rows = read.open_table(store::METADATA)?;
-        let upgrading = store::metadata(&rows, 0)? < crate::format::STORE;
+        let upgrading = store::metadata(&rows, 0)? < crate::format::SLOTS;
         let head = store::resume(read)?.committed;
         let writer = matches!(db, Db::Writer(_));
         let access = match (writer, upgrading) {
@@ -247,12 +247,7 @@ impl Clock {
                     runs.push(Run { blocks: low..=state, code });
                 }
                 low = from.max(state + 1);
-                let hash = match held {
-                    Held::Typed { declared, retained: _ } => {
-                        Some(declared.ok_or(StoreError::MissingRecord)?.1)
-                    }
-                    Held::Untyped(hash) => hash,
-                };
+                let hash = held.code();
                 code = if let Some(hash) = hash {
                     let row = table
                         .get(hash)?

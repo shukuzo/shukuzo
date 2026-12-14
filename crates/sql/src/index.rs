@@ -101,10 +101,10 @@ impl PartitionStream for Relation {
                 if retained.as_ref().is_none_or(|(held, _)| *held != identity) {
                     let facts =
                         store.recorded_facts(&identity).map_err(external("index key name"))?;
-                    retained = Some((identity, Sorted::new(facts, admit.split(0))?));
+                    retained = Some((identity, Sorted::try_new(facts, admit.split(0))?));
                 }
                 let (_, sorted) = retained.as_ref().expect("the candidate has a declaration");
-                let Some((pallet, name)) = sorted.name(&source)? else {
+                let Some((pallet, name)) = sorted.name(&source) else {
                     return Err(DataFusionError::Execution(format!(
                         "index source {source:?} has no storage name at block {}",
                         row.block
@@ -145,8 +145,8 @@ struct Sorted {
 }
 
 impl Sorted {
-    fn new(facts: Arc<Facts>, mut charge: Charge) -> Result<Self> {
-        let pallets = facts.pallets().map_err(external("index key name"))?;
+    fn try_new(facts: Arc<Facts>, mut charge: Charge) -> Result<Self> {
+        let pallets = facts.pallets();
         let count = pallets.iter().map(|pallet| pallet.entries().count()).sum();
         let mut order = Vec::new();
         charge.reserve(&mut order, count).map_err(lookup::memory)?;
@@ -160,14 +160,14 @@ impl Sorted {
     }
 
     /// The pallet and entry names of `source`, if this runtime declares it.
-    fn name(&self, source: &Entry) -> Result<Option<(&str, &str)>> {
-        let pallets = self.facts.pallets().map_err(external("index key name"))?;
+    fn name(&self, source: &Entry) -> Option<(&str, &str)> {
+        let pallets = self.facts.pallets();
         let found =
             self.order.binary_search_by(|&ordinal| declared(pallets, ordinal).2.cmp(source));
-        let Ok(at) = found else { return Ok(None) };
+        let Ok(at) = found else { return None };
         let ordinal = self.order.get(at).copied().expect("a found position lies in the order");
         let (pallet, name, _) = declared(pallets, ordinal);
-        Ok(Some((pallet, name)))
+        Some((pallet, name))
     }
 }
 

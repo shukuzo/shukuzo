@@ -134,10 +134,17 @@ pub(crate) fn candidates(
     selected: Option<&BTreeSet<Entry>>,
     charge: &mut shukuzo_core::memory::Charge,
 ) -> Result<BTreeMap<Entry, BTreeMap<Entry, Vec<usize>>>, StoreError> {
-    let mut indices = indices(facts.registry(), facts.pallets()?, selected, charge)?;
-    if let Some(events) = facts.metadata().events()
-        && !indices.is_empty()
-    {
+    use crate::code::declared::Unread;
+    if let Err(reason) = &facts.outcomes().events {
+        return Err(match reason {
+            Unread::UnknownType { id, entry: _ } => StoreError::UnknownType { id: *id },
+            Unread::Version(_) | Unread::Invalid(_) => {
+                StoreError::UnreadDeclaration(Box::new(reason.clone()))
+            }
+        });
+    }
+    let mut indices = indices(facts.registry(), facts.pallets(), selected, charge)?;
+    if let Some(events) = facts.outcomes().event().as_ref() {
         for sources in indices.values_mut() {
             if !sources.contains_key(events) {
                 charge.grow(with_entry(
@@ -185,6 +192,7 @@ pub(crate) fn indices(
     let scope = Scope { types, selected };
     for pallet in pallets {
         for (_, entry, info) in pallet.entries() {
+            let info = info.map_err(|error| StoreError::from(error.clone()))?;
             add_entry(scope, &mut charge, &mut indices, entry, info)?;
         }
     }

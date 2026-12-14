@@ -10,7 +10,7 @@ use shukuzo_core::decode::program::{Program, ScannedMember};
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::availability::Provenance;
-use shukuzo_store::import::{History, LookupMetadata};
+use shukuzo_store::import::History;
 use shukuzo_store::schema::Storage;
 use shukuzo_store::{ErrorKind, StoreError};
 use std::collections::BTreeSet;
@@ -82,20 +82,24 @@ const _: () = assert!(
 );
 
 impl Reader {
-    pub(crate) fn new(statement: &Statement, blocks: RangeInclusive<u32>) -> Result<Self> {
+    pub(crate) fn new(
+        statement: &Statement,
+        blocks: RangeInclusive<u32>,
+        written: &str,
+    ) -> Result<Self> {
         let history = statement.captured();
         let mut allocation =
             history::charge(&history, size_of::<Self>()).map_err(external("events"))?;
         let mut runs = Vec::new();
         if !blocks.is_empty() {
-            let (typed, _typed_charge) = history
-                .lookup_metadata(&statement.tables.store, blocks.clone())
-                .map_err(external("events"))?;
-            for LookupMetadata { blocks: span, identity } in typed {
-                let first = *span.start();
-                let Some(identity) = identity else {
-                    return Err(external("events")(StoreError::MissingMetadata { block: first }));
-                };
+            let declared =
+                crate::error::declared::Rule::Events.read(&statement.view, &blocks, written)?;
+            for selected in declared {
+                let first = (*selected.blocks.start()).max(*blocks.start());
+                let span = first..=(*selected.blocks.end()).min(*blocks.end());
+                let outcomes =
+                    selected.resolution.expect("the read requires a declared event source");
+                let identity = outcomes.identity;
                 if let Some(run) = runs.last_mut().filter(|run: &&mut Run| {
                     run.identity == identity && run.blocks.end().checked_add(1) == Some(first)
                 }) {
@@ -103,25 +107,26 @@ impl Reader {
                     continue;
                 }
                 let store = &statement.tables.store;
-                let facts = store.recorded_facts(&identity).map_err(at_block(first))?;
-                let Some(source) = facts.metadata().events() else {
-                    return Err(at_block(first)(StoreError::MissingEventDeclaration));
+                let source = outcomes.event().expect("the read requires one event entry");
+                let Some(storage) =
+                    store.recorded_storage(&identity, &source).map_err(at_block(first))?
+                else {
+                    return Err(at_block(first)(StoreError::RecordMismatch));
                 };
-                let storage = store.recorded_storage(&identity, source).map_err(at_block(first))?;
-                let Some(storage) = storage else {
-                    return Err(at_block(first)(StoreError::MissingEventDeclaration));
-                };
-                let source = source.clone();
-                let run = Run::new(span, &identity, source, storage, &mut allocation)
-                    .map_err(at_block(first))?;
+                let last = *span.end();
+                let run = Run::new(span, &identity, source, storage, &mut allocation).map_err(
+                    |error| {
+                        if first == last {
+                            at_block(first)(error)
+                        } else {
+                            contextual(error, format!("events over blocks {first} to {last}"))
+                        }
+                    },
+                )?;
                 keep(&mut runs, run, &mut allocation).map_err(at_block(first))?;
             }
-            let mut next = Some(*blocks.start());
             for run in &runs {
                 let first = *run.blocks.start();
-                if next != Some(first) {
-                    return Err(missing(next.unwrap_or(first)));
-                }
                 let mut scratch = allocation.split(0);
                 scratch
                     .grow(12 * (size_of::<Entry>() + 2 * size_of::<usize>()))
@@ -130,18 +135,9 @@ impl Reader {
                 history
                     .require(&BTreeSet::from([run.source.clone()]), run.blocks.clone(), None)
                     .map_err(external("events"))?;
-                next = run.blocks.end().checked_add(1);
-            }
-            if let Some(block) = next.filter(|next| next <= blocks.end()) {
-                return Err(missing(block));
             }
         }
         Ok(Self { history, runs, _allocation: allocation })
-    }
-
-    /// The outer event enum in a declared record layout.
-    pub(crate) fn outer(storage: &Storage) -> Result<u32, StoreError> {
-        Ok(layout(storage.types())?.outer)
     }
 
     /// Declarations are exposed without loading event records.
@@ -279,31 +275,6 @@ impl Reader {
     }
 }
 
-struct Layout {
-    phase: u32,
-    outer: u32,
-    topics: u32,
-}
-
-fn layout(types: &shukuzo_core::schema::Schema) -> Result<Layout, StoreError> {
-    let registry = types.registry();
-    let Some((root, _)) = types.columns().first() else {
-        return Err(StoreError::UnsupportedEventShape);
-    };
-    let Some(TypeDef::Sequence(items)) = registry.resolve(*root).map(|item| &item.type_def) else {
-        return Err(StoreError::UnsupportedEventShape);
-    };
-    let Some(TypeDef::Composite(record)) =
-        registry.resolve(items.type_param.id).map(|item| &item.type_def)
-    else {
-        return Err(StoreError::UnsupportedEventShape);
-    };
-    let [phase, event, topics] = record.fields.as_slice() else {
-        return Err(StoreError::UnsupportedEventShape);
-    };
-    Ok(Layout { phase: phase.ty.id, outer: event.ty.id, topics: topics.ty.id })
-}
-
 impl Run {
     fn new(
         blocks: RangeInclusive<u32>,
@@ -313,7 +284,7 @@ impl Run {
         charge: &mut Charge,
     ) -> Result<Self, StoreError> {
         let types = storage.types();
-        let Layout { phase, outer, topics } = layout(types)?;
+        let [phase, outer, topics] = storage.event_layout()?;
         let mut work = charge.split(0);
         work.grow(12 * (size_of::<u32>() + 2 * size_of::<usize>()))?;
         let scan = Program::scanner_item(types, 0, &BTreeSet::from([outer, topics]), &mut work)?;

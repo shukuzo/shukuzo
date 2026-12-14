@@ -66,7 +66,7 @@ pub(crate) fn ordinary(statement: &Statement, blocks: RangeInclusive<u32>) -> Re
     if blocks.is_empty() {
         return Ok(ViewTable::new(table::empty(fields())?, None));
     }
-    let reader = Reader::new(statement, blocks.clone())?;
+    let reader = Reader::new(statement, blocks.clone(), "events")?;
     relation(statement, reader, blocks, None)
 }
 
@@ -75,11 +75,16 @@ pub(crate) fn indexed(
     entry: Entry,
     value: &ScalarValue,
     blocks: RangeInclusive<u32>,
+    written: &str,
 ) -> Result<ViewTable> {
     if blocks.is_empty() {
         return Ok(ViewTable::new(table::empty(fields())?, None));
     }
-    let reader = Reader::new(statement, blocks.clone())?;
+    if matches!(&entry, Entry::Index(path) if *path == shukuzo_core::schema::declaration::account_path())
+    {
+        let _ = crate::error::declared::Rule::Account.read(&statement.view, &blocks, written)?;
+    }
+    let reader = Reader::new(statement, blocks.clone(), written)?;
     let prepared = Prepared::new(statement, entry, Occurrence::Events, value, blocks.clone())?;
     relation(statement, reader, blocks, Some(prepared))
 }

@@ -2,9 +2,12 @@ use std::sync::{Arc, Barrier};
 
 use frame_decode::storage::StorageTypeInfo as _;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
+use parity_scale_codec::Encode as _;
 use scale_info::{Registry, TypeDef, TypeInfo};
+use sp_core::crypto::AccountId32;
 
 use crate::error::ErrorKind;
+use crate::schema::declaration::Tree;
 use crate::schema::{Schema, SchemaError};
 
 /// The identity of metadata whose outer enum values no assertion reads.
@@ -129,14 +132,15 @@ fn finney_declarations_and_extrinsics_share_one_mapping_owner() {
         assert!(Arc::ptr_eq(&owner.mappings, &selected.mappings));
         assert_eq!(hashers, info.keys.iter().map(|key| key.hasher).collect::<Vec<_>>());
     }
-    let table = crate::extrinsic::table::Table::try_from_schema(&owner).unwrap();
+    let [account] = owner.accounts()[..] else { panic!("one account") };
+    let table = crate::extrinsic::table::Table::try_from_schema(&owner, Some(account)).unwrap();
     assert!(Arc::ptr_eq(&owner.mappings, &table.types().mappings));
     let mapped = || owner.mappings.iter().filter(|slot| slot.get().is_some()).count();
     let first = mapped();
     for info in &declarations {
         let _ = owner.clone().storage(info).unwrap();
     }
-    let _ = crate::extrinsic::table::Table::try_from_schema(&owner).unwrap();
+    let _ = crate::extrinsic::table::Table::try_from_schema(&owner, Some(account)).unwrap();
     assert_eq!(mapped(), first);
     println!("Finney declarations={} mapped_types={first}", declarations.len());
 }
@@ -251,4 +255,51 @@ fn finney_fixed_point_fields_state_the_fractional_bits() {
         assert_eq!(bits.metadata().get("signed").map(String::as_str), Some("true"));
         assert_eq!(bits.metadata()["fractional_bits"], fraction);
     }
+}
+
+#[test]
+fn trees_have_no_registry_numbers() {
+    let compile = |padding: scale_info::MetaType| {
+        let mut registry = Registry::new();
+        let _ = registry.register_type(&padding);
+        let root = registry
+            .register_type(&scale_info::meta_type::<(
+                Option<AccountId32>,
+                sp_runtime::ModuleError,
+                Left,
+            )>())
+            .id;
+        let schema = Schema::try_new(metadata(registry.into()), &IDENTITY, &[]).unwrap();
+        let tree = schema.tree(root).unwrap();
+        let Tree::Record(fields) = &tree else { panic!("tuple") };
+        assert_eq!(fields[0].1, Tree::Option(Box::new(Tree::Account)));
+        assert_eq!(fields[1].1, Tree::ModuleError);
+        assert!(matches!(&fields[2].1, Tree::Recursive(path) if path.ends_with("::Left")));
+        assert_eq!(
+            schema.address(root).unwrap().1,
+            crate::schema::declaration::Address::One {
+                path: "address._0".into(),
+                id: schema.accounts()[0]
+            }
+        );
+        let bytes = tree.encode();
+        assert_eq!(crate::scale::decode_all::<Tree>(&bytes).unwrap(), tree);
+        (root, bytes)
+    };
+    let left = compile(scale_info::meta_type::<u32>());
+    let right = compile(scale_info::meta_type::<(bool, u64)>());
+    assert_ne!(left.0, right.0);
+    assert_eq!(left.1, right.1);
+}
+
+#[test]
+fn outer_trees_reference_the_runtime() {
+    let metadata = crate::scale::decode_all::<RuntimeMetadataPrefixed>(
+        &shukuzo_test_utils::vectors::protected("shapes/finney/metadata.scale"),
+    )
+    .unwrap();
+    let schema = Schema::try_new(Arc::new(metadata), &IDENTITY, &[]).unwrap();
+    let [Some(call), Some(event)] = schema.outer() else { panic!("both outer types") };
+    assert_eq!(schema.tree(call).unwrap(), Tree::OuterCall);
+    assert_eq!(schema.tree(event).unwrap(), Tree::OuterEvent);
 }

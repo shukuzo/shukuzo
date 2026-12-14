@@ -15,10 +15,10 @@ use scale_info::PortableRegistry;
 use sp_runtime::generic::UncheckedExtrinsic;
 use sp_version::RuntimeVersion;
 
-/// The SDK's on-disk cache of compiled runtimes under the build directory, which every test process
-/// of the build reads, so a runtime compiles once per build directory.
+/// The `executor` directory beside the running test binary. Wasmtime caches compiled modules
+/// in its `wasmtime` subdirectory.
 pub fn executor_cache() -> PathBuf {
-    shukuzo_test_utils::directory::build().0.join("executor")
+    shukuzo_test_utils::directory::build().join("executor")
 }
 
 static EXECUTOR: LazyLock<shukuzo_executor::Executor> = LazyLock::new(|| {
@@ -31,10 +31,9 @@ static EXECUTOR: LazyLock<shukuzo_executor::Executor> = LazyLock::new(|| {
     .expect("the test executor's engine")
 });
 
-/// The process's executor at `DEFAULT_HEAP_ALLOC_PAGES`, whose clones share its runtime cache and
-/// whose compiled runtimes persist in `executor_cache`. It runs the SDK's 64 calls at once and
-/// keeps the SDK builder's 4 runtimes (`sc-executor` `executor.rs:109-110`,
-/// `sc-executor-wasmtime` `MAX_INSTANCE_COUNT`).
+/// The process's executor at `DEFAULT_HEAP_ALLOC_PAGES`. Its clones share the runtime cache.
+/// It runs the SDK's 64 calls at once and keeps the SDK builder's 4 runtimes (`sc-executor`
+/// `executor.rs:109-110`, `sc-executor-wasmtime` `MAX_INSTANCE_COUNT`).
 pub fn executor() -> shukuzo_executor::Executor {
     EXECUTOR.clone()
 }

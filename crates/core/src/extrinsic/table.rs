@@ -1,7 +1,7 @@
 //! The Arrow table of a block's extrinsics and the selection of its columns.
 
-use core::ops::Range;
-use std::collections::BTreeMap;
+use core::ops::{ControlFlow, Range};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use arrow::array::{
@@ -12,7 +12,7 @@ use arrow::buffer::NullBuffer;
 use arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use frame_decode::extrinsics::ExtrinsicTypeInfo as _;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
-use parity_scale_codec::{Compact, Decode as _};
+use parity_scale_codec::Decode as _;
 use scale_info::Path;
 use scale_info::form::PortableForm;
 use sp_runtime::generic::Preamble;
@@ -20,12 +20,12 @@ use sp_runtime::generic::Preamble;
 use crate::decode::program::{Decoder, Program};
 use crate::decode::{Column, Depth, admission};
 use crate::extrinsic::ExtrinsicError;
-use crate::extrinsic::account::{self, Encoding};
 use crate::memory::Charge;
 use crate::schema::Schema;
 
 /// The address, signature and call roots, which come before the extension roots.
 const COMPONENT_ROOTS: usize = 3;
+const ACCOUNT_BYTES: i32 = 32;
 
 /// Each version with the name and type id of the extensions it declares.
 type Declared<'metadata> = Vec<(u8, Vec<(&'metadata String, u32)>)>;
@@ -37,7 +37,7 @@ pub struct Table {
     /// One whole program per root.
     programs: Vec<Program>,
     extensions: BTreeMap<u8, Range<usize>>,
-    account: Option<account::Account>,
+    account: Option<u32>,
     field: FieldRef,
     fields: Fields,
     /// Each declared extension version's member fields, in version order.
@@ -52,7 +52,6 @@ pub struct Selection {
     /// The selected root, the table's own field when every path selects it whole.
     field: FieldRef,
     selected: Fields,
-    account: bool,
     /// The program compiled for each selected root that the table's complete program does not
     /// decode, by the root's place in the decode order.
     compiled: Vec<Option<Program>>,
@@ -64,9 +63,6 @@ struct Root {
     field: FieldRef,
     /// The selected members of the root.
     selected: Fields,
-    /// Whether the selection reads a signed account of no fixed width, whose address the
-    /// complete program decodes whole.
-    account: bool,
 }
 
 impl Selection {
@@ -83,8 +79,8 @@ impl Selection {
     }
 
     fn new(root: Root, compiled: Vec<Option<Program>>) -> Self {
-        let Root { field, selected, account } = root;
-        Self { field, selected, account, compiled }
+        let Root { field, selected } = root;
+        Self { field, selected, compiled }
     }
 }
 
@@ -104,12 +100,15 @@ impl Table {
         if crate::schema::registry(&metadata.1).is_none() {
             return Ok(None);
         }
-        Self::try_from_schema(&Schema::try_new(metadata, identity, &[])?).map(Some)
+        let runtime = Schema::try_new(metadata, identity, &[])?;
+        let (_, [address, _, _], _) = envelope(&runtime)?;
+        let account = runtime.address(address)?.1.signer();
+        Self::try_from_schema(&runtime, account).map(Some)
     }
 
     /// The table of the extrinsic components that `runtime`'s metadata declares.
-    pub fn try_from_schema(runtime: &Schema) -> Result<Self, ExtrinsicError> {
-        let (general, components, versions) = declarations(runtime)?;
+    pub fn try_from_schema(runtime: &Schema, account: Option<u32>) -> Result<Self, ExtrinsicError> {
+        let (general, components, versions) = envelope(runtime)?;
         let roots = roots(components, &versions);
         let mut extensions = BTreeMap::new();
         let mut members = BTreeMap::new();
@@ -127,7 +126,13 @@ impl Table {
         let [address_root, signature_root, call_root, ..] = types.columns() else {
             unreachable!("select keeps the three component roots")
         };
-        let (account, signed_account) = signed_account_field(&types, address_root);
+        let signed_account = match account {
+            Some(id) => {
+                let selected = runtime.select(&[("signed_account", id)])?;
+                Some(selected.column(0)?.1.as_ref().clone().with_nullable(true))
+            }
+            None => None,
+        };
         let (variants, variant_fields) = extension_variants(&types, &extensions, &members);
         let extension_fields = envelope_extensions(&variants);
         let fields = value_fields(
@@ -137,9 +142,14 @@ impl Table {
         );
         let field = Arc::new(Field::new("value", DataType::Struct(fields.clone()), false));
 
-        let programs: Result<Vec<_>, _> =
-            (0..types.columns().len()).map(|root| Program::try_new(&types, root)).collect();
-        let programs = programs?;
+        let mut programs = Vec::with_capacity(types.columns().len());
+        let reported = BTreeSet::from_iter(account);
+        let address = Program::build(&types, address_root, Arc::clone(&address_root.1), &reported)
+            .map_err(crate::decode::program::CompileError::decode)?;
+        programs.push(address);
+        for root in 1..types.columns().len() {
+            programs.push(Program::try_new(&types, root)?);
+        }
         Ok(Self {
             types,
             programs,
@@ -167,18 +177,17 @@ impl Table {
     pub fn account(&self) -> Option<(&FieldRef, &Path<PortableForm>)> {
         let account = self.account.as_ref()?;
         let field = self.fields.get(5).expect("the value struct ends with the signed account");
-        Some((field, &account.path))
+        Some((field, &self.types.registry().resolve(*account)?.path))
     }
 
     /// The account's exact portable type, when the address declares one.
     pub fn account_type(&self) -> Option<u32> {
-        self.account.as_ref().map(|account| account.id)
+        self.account
     }
 
     /// Whether rows of both tables share one Arrow mapping and envelope.
     pub fn compatible(&self, other: &Self) -> bool {
-        let same_account = self.account.as_ref().map(|account| &account.fields)
-            == other.account.as_ref().map(|account| &account.fields);
+        let same_account = self.account.is_some() == other.account.is_some();
         let same_envelope = self.general == other.general && same_account;
         same_envelope && self.extensions == other.extensions && self.types.compatible(&other.types)
     }
@@ -202,10 +211,7 @@ impl Table {
             &paths.iter().map(Vec::as_slice).collect::<Vec<_>>(),
         )?;
         if Arc::ptr_eq(&field, &self.field) {
-            return Ok(Selection::new(
-                Root { field, selected: Fields::empty(), account: false },
-                Vec::new(),
-            ));
+            return Ok(Selection::new(Root { field, selected: Fields::empty() }, Vec::new()));
         }
         #[expect(
             clippy::wildcard_enum_match_arm,
@@ -216,11 +222,6 @@ impl Table {
             DataType::Null => Fields::empty(),
             _ => unreachable!("extrinsic selection root"),
         };
-        let account = selected.iter().any(|member| member.name() == "signed_account")
-            && self
-                .account
-                .as_ref()
-                .is_some_and(|account| matches!(account.encoding, Encoding::Walked(_)));
         let mut roots = vec![None; self.types.columns().len()];
         // reason: the three component fields bound the loop; roots holds a slot for each of them.
         for (slot, source) in roots.iter_mut().zip(self.fields.iter().skip(1).take(COMPONENT_ROOTS))
@@ -253,13 +254,11 @@ impl Table {
         for root in decode_order(roots.len()) {
             let slot = roots.get_mut(root).expect("every root has a slot");
             compiled.push(match slot.take() {
-                Some(chosen) if !account || root != 0 => {
-                    Some(Program::compile(&self.types, root, chosen)?)
-                }
-                Some(_) | None => None,
+                Some(chosen) => Some(Program::compile(&self.types, root, chosen)?),
+                None => None,
             });
         }
-        Ok(Selection::new(Root { field, selected, account }, compiled))
+        Ok(Selection::new(Root { field, selected }, compiled))
     }
 
     /// Decodes `encoded` into the Struct of `selection`, which [`Table::selection`] made from
@@ -274,12 +273,8 @@ impl Table {
         self.decoded(encoded, part, admit)
     }
 
-    /// The account a Signed extrinsic's address names, by the SCALE index of its SDK
-    /// `MultiAddress` variant and the account's fixed byte width: `Id` is the account; a byte
-    /// payload names the account its leading account-width bytes spell, `Raw` when it holds at
-    /// least that many and `Address32` or `Address20` when its width is the account's. Without a
-    /// fixed width only `Id` names one, and an address that is the account type itself reads as
-    /// `Id`. An address that names no account is refused; a bare or general envelope has none.
+    /// The account carried by the active arm of the declared address, absent on a bare or
+    /// general extrinsic and on a signed address whose active arm carries no account.
     pub fn signed_account<'encoded>(
         &self,
         encoded: &'encoded [u8],
@@ -298,12 +293,25 @@ impl Table {
                 if !self.extensions.contains_key(&0) {
                     return Err(ExtrinsicError::UnknownVersion { version: 0 });
                 }
-                if let Some(account) = self.account_bytes(input, admit)? {
-                    return Ok(Some(account));
-                }
+                let Some(_) = self.account else {
+                    return Err(ExtrinsicError::UnsupportedSignedAddress);
+                };
                 let program = self.programs.first().expect("the first root is the address");
-                program.pass_checked(&mut input, admit)?;
-                Err(ExtrinsicError::UnsupportedSignedAddress)
+                let result = program.scan_members(&mut input, 1, admit, |_, value, found| {
+                    ControlFlow::Break(match found {
+                        [] => Ok(None),
+                        [member] => Ok(Some(
+                            value
+                                .get(member.range().clone())
+                                .expect("a member is part of the scanned address"),
+                        )),
+                        [_, _, ..] => Err(ExtrinsicError::UnsupportedSignedAddress),
+                    })
+                })?;
+                let ControlFlow::Break(account) = result else {
+                    unreachable!("one address was scanned")
+                };
+                account
             }
         }
     }
@@ -412,10 +420,8 @@ impl Table {
         let mut builders = Vec::with_capacity(self.types.columns().len());
         for (place, root) in decode_order(self.types.columns().len()).enumerate() {
             let program = match selection {
-                Some(selection) if !selection.account || root != 0 => {
-                    selection.compiled.get(place).and_then(Option::as_ref)
-                }
-                Some(_) | None => self.programs.get(root),
+                Some(selection) => selection.compiled.get(place).and_then(Option::as_ref),
+                None => self.programs.get(root),
             };
             builders.push((
                 root,
@@ -436,9 +442,7 @@ impl Table {
             } else if member.name() == "extensions" {
                 values.push(self.selected_extensions(&versions, &rows, member, admit)?);
             } else if member.name() == "signed_account" {
-                let address = rows.first().and_then(Option::as_ref).map(Column::value);
-                let array = self.signed_accounts(encoded, address, admit)?;
-                values.push(selected_column(&array, member, admit, Depth::ROOT)?);
+                values.push(self.signed_accounts(encoded, admit)?);
             } else {
                 // reason: select accepted only fields in this Table's finite value tree.
                 let root = self
@@ -558,93 +562,14 @@ impl Table {
         ))
     }
 
-    fn account_bytes<'input>(
-        &self,
-        mut input: &'input [u8],
-        admit: &mut Charge,
-    ) -> Result<Option<&'input [u8]>, ExtrinsicError> {
-        let Some(declared) = &self.account else { return Ok(None) };
-        let width = match &declared.encoding {
-            Encoding::Fixed(width) => Some(*width),
-            Encoding::Walked(_) => None,
-        };
-        let variant = if declared.fields.is_empty() { 0 } else { u8::decode(&mut input)? };
-        // `Id` is tested before the other variants because nearly every signer uses it.
-        if variant == 0 {
-            let account = match &declared.encoding {
-                Encoding::Fixed(fixed) => {
-                    input.split_at_checked(*fixed).map(|(account, _)| account)
-                }
-                Encoding::Walked(program) => {
-                    let start = input;
-                    program.pass_checked(&mut input, admit)?;
-                    // reason: the pass consumed a prefix of the account's input.
-                    start.get(..start.len() - input.len())
-                }
-            };
-            return account.map(Some).ok_or(ExtrinsicError::UnexpectedEnd);
-        }
-        match (variant, width) {
-            (3, Some(width @ 32)) | (4, Some(width @ 20)) => {
-                let split = input.split_at_checked(width);
-                let Some((account, _)) = split else { return Err(ExtrinsicError::UnexpectedEnd) };
-                Ok(Some(account))
-            }
-            (2, Some(width)) => {
-                let Compact(length) = Compact::<u32>::decode(&mut input)?;
-                let Ok(length) = usize::try_from(length) else {
-                    return Err(ExtrinsicError::UnexpectedEnd);
-                };
-                let Some(bytes) = input.get(..length) else {
-                    return Err(ExtrinsicError::UnexpectedEnd);
-                };
-                Ok(bytes.get(..width))
-            }
-            (0..=u8::MAX, _) => Ok(None),
-        }
-    }
-
-    /// Each row's signed account: read from its bytes by [`Table::signed_account`] when the
-    /// account has a fixed width, otherwise the decoded `address`'s `Id` value, the only form
-    /// that names such an account. A Signed row whose address names no account is refused; a
-    /// runtime without an account type has a Null column.
     fn signed_accounts(
         &self,
         encoded: &[Option<&[u8]>],
-        address: Option<&ArrayRef>,
         admit: &mut Charge,
     ) -> Result<ArrayRef, ExtrinsicError> {
-        let Some(declared) = &self.account else {
-            return Ok(Arc::new(NullArray::new(encoded.len())));
-        };
-        let field = self.fields.get(5).expect("the value struct ends with the signed account");
+        let field = self.fields.get(5).expect("a selected account has its field");
         admission::rows(admit, field.data_type(), encoded.len())?;
-        let Encoding::Fixed(width) = declared.encoding else {
-            // reason: a decode builds the complete address whenever this account is selected.
-            let mut array = Arc::clone(address.expect("an unfixed account has a decoded address"));
-            let signed = array.logical_nulls();
-            let mut nulls = signed.clone();
-            for &index in &declared.fields {
-                array = Arc::clone(array.as_struct().column(index));
-                nulls = NullBuffer::union(nulls.as_ref(), array.logical_nulls().as_ref());
-            }
-            // The account's nulls contain the address's, so a count above it is a Signed row
-            // whose address is not `Id`.
-            let unnamed = nulls.as_ref().map(NullBuffer::null_count).unwrap_or(0);
-            if unnamed != signed.as_ref().map(NullBuffer::null_count).unwrap_or(0) {
-                return Err(ExtrinsicError::UnsupportedSignedAddress);
-            }
-            if nulls == array.logical_nulls() {
-                return Ok(array);
-            }
-            let data = array.into_data().into_builder().nulls(nulls).build();
-            return Ok(arrow::array::make_array(
-                data.expect("a union of nulls keeps an account's data valid"),
-            ));
-        };
-        // reason: the schema refuses arrays longer than `i32`, so a fixed account width fits it.
-        let byte_width = i32::try_from(width).expect("a validated account width fits i32");
-        let mut accounts = FixedSizeBinaryBuilder::with_capacity(encoded.len(), byte_width);
+        let mut accounts = FixedSizeBinaryBuilder::with_capacity(encoded.len(), ACCOUNT_BYTES);
         for bytes in encoded {
             match bytes.map(|bytes| self.signed_account(bytes, admit)).transpose()? {
                 Some(Some(account)) => accounts
@@ -663,13 +588,6 @@ fn decode_order(roots: usize) -> impl Iterator<Item = usize> {
     [0, 1].into_iter().chain(COMPONENT_ROOTS..roots).chain([2])
 }
 
-/// Whether the envelope `runtime` declares is general, and the name and type of each of its
-/// roots as [`Table::try_from_schema`] lays them out, without preparing any of them.
-pub fn envelope(runtime: &Schema) -> Result<(bool, Vec<(String, u32)>), ExtrinsicError> {
-    let (general, components, versions) = declarations(runtime)?;
-    Ok((general, roots(components, &versions)))
-}
-
 /// The roots of an envelope: its three components, then each version's extensions.
 fn roots(components: [u32; COMPONENT_ROOTS], versions: &Declared<'_>) -> Vec<(String, u32)> {
     // reason: `components` is an array of three roots, one for each of the three names.
@@ -686,7 +604,8 @@ fn roots(components: [u32; COMPONENT_ROOTS], versions: &Declared<'_>) -> Vec<(St
     roots
 }
 
-fn declarations(
+/// The general flag, address, signature and call, and each extension version with its members.
+pub fn envelope(
     runtime: &Schema,
 ) -> Result<(bool, [u32; COMPONENT_ROOTS], Declared<'_>), ExtrinsicError> {
     let metadata = runtime.metadata();
@@ -741,19 +660,6 @@ fn declarations(
     }
 }
 
-fn signed_account_field(
-    types: &Schema,
-    address_root: &(u32, FieldRef),
-) -> (Option<account::Account>, Field) {
-    let (id, root) = address_root;
-    match account::path(types, *id, root) {
-        Some((account, field)) => {
-            (Some(account), field.as_ref().clone().with_name("signed_account").with_nullable(true))
-        }
-        None => (None, Field::new("signed_account", DataType::Null, true)),
-    }
-}
-
 fn extension_variants(
     types: &Schema,
     extensions: &BTreeMap<u8, Range<usize>>,
@@ -799,7 +705,7 @@ fn envelope_extensions(variants: &Fields) -> Fields {
 
 fn value_fields(
     components: &[&(u32, FieldRef); COMPONENT_ROOTS],
-    signed_account: Field,
+    signed_account: Option<Field>,
     extension_fields: &Fields,
 ) -> Fields {
     let [address_root, signature_root, call_root] = components;
@@ -808,14 +714,17 @@ fn value_fields(
     } else {
         DataType::Struct(extension_fields.clone())
     };
-    Fields::from(vec![
+    let mut fields = vec![
         Arc::new(Field::new("preamble", DataType::UInt8, true)),
         Arc::new(address_root.1.as_ref().clone().with_nullable(true)),
         Arc::new(signature_root.1.as_ref().clone().with_nullable(true)),
         Arc::new(call_root.1.as_ref().clone().with_nullable(true)),
         Arc::new(Field::new("extensions", extension_type, true)),
-        Arc::new(signed_account),
-    ])
+    ];
+    if let Some(field) = signed_account {
+        fields.push(Arc::new(field));
+    }
+    Fields::from(fields)
 }
 
 fn selected_column(

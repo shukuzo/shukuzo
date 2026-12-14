@@ -1585,6 +1585,7 @@ fn a_substitute_added_past_the_head_is_read_once_reached() {
         .map(|(state, held)| match held {
             code::declared::Held::Typed { declared: Some((_, code)), .. } => (state, code),
             code::declared::Held::Typed { declared: None, .. }
+            | code::declared::Held::Unread(_)
             | code::declared::Held::Untyped(_) => {
                 panic!("state {state} declares no type: {held:?}")
             }

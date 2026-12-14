@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 use petgraph::graph::{DiGraph, NodeIndex};
 use scale_bits::scale::format::Format;
 use scale_info::form::PortableForm;
-use scale_info::{PortableRegistry, Type, TypeDef, TypeDefPrimitive, TypeInfo as _};
+use scale_info::{PortableRegistry, Type, TypeDef, TypeDefPrimitive};
 use scale_type_resolver::portable_registry;
 
 use crate::decode::program::{CompileError, Program};
@@ -20,6 +20,7 @@ use crate::error::ErrorKind;
 use crate::memory::{Budget, Charge, MemoryError};
 
 pub mod alignment;
+pub mod declaration;
 
 /// Arrow field metadata key for a portable type's path.
 pub(crate) const TYPE_PATH: &str = "scale_path";
@@ -72,6 +73,13 @@ pub enum SchemaError {
         /// The portable `Option` type.
         ty: u32,
     },
+    /// An entry is not at its declared position in the registry.
+    MisplacedType {
+        /// Declared type id.
+        ty: u32,
+        /// Position of this entry.
+        position: usize,
+    },
     /// The metadata version has no portable registry.
     MissingRegistry,
     /// An Arrow field would nest deeper than `MAX_DEPTH`.
@@ -99,6 +107,7 @@ impl SchemaError {
             | Self::InvalidBitSequence { ty: _, source: _ }
             | Self::InvalidCompact { ty: _ }
             | Self::InvalidOption { ty: _ }
+            | Self::MisplacedType { ty: _, position: _ }
             | Self::MissingRegistry
             | Self::UnknownColumn
             | Self::UnknownType { ty: _ } => ErrorKind::Source,
@@ -128,6 +137,9 @@ impl fmt::Display for SchemaError {
             ),
             Self::InvalidOption { ty } => {
                 write!(f, "portable Option {ty} differs from the declared None/Some encoding")
+            }
+            Self::MisplacedType { ty, position } => {
+                write!(f, "portable type {ty} is at position {position} in the registry")
             }
             Self::MissingRegistry => f.write_str("metadata has no portable registry"),
             Self::NestingTooDeep { ty } => write!(
@@ -286,7 +298,18 @@ impl Schema {
         let Some(registry) = registry(&metadata.1) else {
             return Err(SchemaError::MissingRegistry);
         };
-        let outer = outer(&metadata.1, registry);
+        let outer = declaration::Outer::read(&metadata.1, registry)?;
+        Self::try_from_outer(metadata, identity, &outer)?.select(roots)
+    }
+
+    /// Builds the decoder mappings using the outer types chosen at admission.
+    pub fn try_from_outer(
+        metadata: Arc<RuntimeMetadataPrefixed>,
+        identity: &[u8; IDENTITY_BYTES],
+        selected: &declaration::Outer,
+    ) -> Result<Self, SchemaError> {
+        let registry = registry(&metadata.1).ok_or(SchemaError::MissingRegistry)?;
+        let outer = selected.types();
         let mut graph = DiGraph::<(), (), usize>::with_capacity(registry.types.len(), 0);
         for _ in &registry.types {
             let _ = graph.add_node(());
@@ -319,7 +342,7 @@ impl Schema {
             }
         }
         let mappings = slots(registry.types.len());
-        Self {
+        Ok(Self {
             metadata,
             identity: *identity,
             outer,
@@ -328,8 +351,7 @@ impl Schema {
             recursive: Arc::from(recursive),
             columns: Vec::new(),
             programs: Arc::new(Programs::new(0, None)),
-        }
-        .select(roots)
+        })
     }
 
     /// Select roots while sharing the runtime's derived portable mappings and recursive groups.
@@ -379,6 +401,38 @@ impl Schema {
         registry(&self.metadata.1).expect("accepted metadata has a portable registry")
     }
 
+    /// The SDK account types in this registry.
+    pub fn accounts(&self) -> Vec<u32> {
+        let mut accounts = Vec::new();
+        for ty in &self.registry().types {
+            if self.account(ty.id) {
+                accounts.push(ty.id);
+            }
+        }
+        accounts
+    }
+
+    /// Compiles a declaration root without projecting it into an Arrow field.
+    pub fn tree(&self, id: u32) -> Result<declaration::Tree, SchemaError> {
+        declaration::Compiler::new(self).node(id, COLUMN)
+    }
+
+    /// Compiles one pallet arm's payload.
+    pub fn payload_tree(
+        &self,
+        fields: &[scale_info::Field<PortableForm>],
+    ) -> Result<declaration::Fields, SchemaError> {
+        declaration::Compiler::new(self).fields_tree(fields, COLUMN)
+    }
+
+    /// Keeps the account node of the address itself, independently of unrelated registry ids.
+    pub fn address(
+        &self,
+        id: u32,
+    ) -> Result<(declaration::Tree, declaration::Address), SchemaError> {
+        declaration::Compiler::new(self).address(id)
+    }
+
     pub(crate) fn wide_limbs(&self, id: u32) -> Option<u32> {
         let registry = self.registry();
         unsigned_256(registry, registry.resolve(id)?)
@@ -393,14 +447,7 @@ impl Schema {
     /// Whether `id` is the linked SDK's `AccountId32`: a newtype of 32 bytes at its path, with no
     /// type parameters.
     pub(crate) fn account(&self, id: u32) -> bool {
-        let Mapping::Newtype(target) = self.mapping(id) else { return false };
-        let Mapping::Bytes { element: _, length: Some(32) } = self.mapping(*target) else {
-            return false;
-        };
-        let Some(ty) = self.registry().resolve(id) else { return false };
-        let sdk = sp_core::crypto::AccountId32::type_info();
-        ty.type_params.is_empty()
-            && ty.path.segments.iter().map(String::as_str).eq(sdk.path.segments)
+        declaration::account(self.registry(), id)
     }
 
     /// Each root's portable type and Arrow field, in root order.
@@ -613,38 +660,6 @@ impl Schema {
         self.alike(other, vec![(id, other_id)])
     }
 
-    /// Whether the type `id` and `other`'s `other_id` are one declaration: the same paths, names,
-    /// indices and shapes through every type either reaches, opaque values included, so one
-    /// decoder and one Arrow type serve the values of both. `same` holds the pairs earlier
-    /// calls proved and gains this call's.
-    pub fn identical(
-        &self,
-        id: u32,
-        other: &Self,
-        other_id: u32,
-        same: &mut BTreeSet<(u32, u32)>,
-    ) -> bool {
-        let mut seen = BTreeSet::new();
-        let mut pending = vec![(id, other_id)];
-        // Bound: pop one pair until empty. Only unseen pairs enqueue their members.
-        while let Some(pair) = pending.pop() {
-            if same.contains(&pair) || !seen.insert(pair) {
-                continue;
-            }
-            let (Some(own), Some(peer)) =
-                (self.registry().resolve(pair.0), other.registry().resolve(pair.1))
-            else {
-                return false;
-            };
-            if own.path != peer.path || !defined_alike(&own.type_def, &peer.type_def, &mut pending)
-            {
-                return false;
-            }
-        }
-        same.append(&mut seen);
-        true
-    }
-
     /// The members of the variant `name` of the enum at root `column`, none where that root is no
     /// enum or declares no such variant.
     pub fn variant_members(&self, column: usize, name: &str) -> Option<&[(String, u32)]> {
@@ -823,67 +838,6 @@ fn members(left: &[(String, u32)], right: &[(String, u32)], pending: &mut Vec<(u
     true
 }
 
-/// Whether two portable definitions have one shape, with the pairs of types their members name.
-fn defined_alike(
-    own: &TypeDef<PortableForm>,
-    peer: &TypeDef<PortableForm>,
-    pending: &mut Vec<(u32, u32)>,
-) -> bool {
-    match (own, peer) {
-        (TypeDef::Primitive(left), TypeDef::Primitive(right)) => left == right,
-        (TypeDef::Composite(left), TypeDef::Composite(right)) => {
-            fields_alike(&left.fields, &right.fields, pending)
-        }
-        (TypeDef::Variant(left), TypeDef::Variant(right)) => {
-            // reason: the length test before the `zip` returns unless both enums have the same
-            // number of variants.
-            left.variants.len() == right.variants.len()
-                && left.variants.iter().zip(&right.variants).all(|(left, right)| {
-                    left.name == right.name
-                        && left.index == right.index
-                        && fields_alike(&left.fields, &right.fields, pending)
-                })
-        }
-        (TypeDef::Sequence(left), TypeDef::Sequence(right)) => {
-            pending.push((left.type_param.id, right.type_param.id));
-            true
-        }
-        (TypeDef::Array(left), TypeDef::Array(right)) => {
-            pending.push((left.type_param.id, right.type_param.id));
-            left.len == right.len
-        }
-        (TypeDef::Tuple(left), TypeDef::Tuple(right)) => {
-            // reason: the length test returns unless both tuples have the same number of members.
-            pending.extend(
-                left.fields.iter().zip(&right.fields).map(|(one, other)| (one.id, other.id)),
-            );
-            left.fields.len() == right.fields.len()
-        }
-        (TypeDef::Compact(left), TypeDef::Compact(right)) => {
-            pending.push((left.type_param.id, right.type_param.id));
-            true
-        }
-        (TypeDef::BitSequence(left), TypeDef::BitSequence(right)) => {
-            pending.push((left.bit_store_type.id, right.bit_store_type.id));
-            pending.push((left.bit_order_type.id, right.bit_order_type.id));
-            true
-        }
-        _ => false,
-    }
-}
-
-/// Pairs the members of two field lists that name and order them alike.
-fn fields_alike(
-    left: &[scale_info::Field<PortableForm>],
-    right: &[scale_info::Field<PortableForm>],
-    pending: &mut Vec<(u32, u32)>,
-) -> bool {
-    // reason: the length test returns unless both lists have the same number of fields.
-    pending.extend(left.iter().zip(right).map(|(own, peer)| (own.ty.id, peer.ty.id)));
-    // reason: of one length, so each field meets its peer.
-    left.len() == right.len() && left.iter().zip(right).all(|(own, peer)| own.name == peer.name)
-}
-
 const fn absent(id: u32) -> SchemaError {
     SchemaError::UnknownType { ty: id }
 }
@@ -1051,47 +1005,6 @@ fn variants(
         | TypeDef::Primitive(_)
         | TypeDef::Compact(_)
         | TypeDef::BitSequence(_) => None,
-    }
-}
-
-/// The call enum and the event enum. V15 and V16 declare both; in V14 the call enum is the
-/// extrinsic's `Call` parameter and the event enum is the one variant type wrapping each pallet's
-/// declared event at that pallet's index and name.
-fn outer(metadata: &RuntimeMetadata, registry: &PortableRegistry) -> [Option<u32>; 2] {
-    #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
-    match metadata {
-        RuntimeMetadata::V14(metadata) => {
-            // reason: frame-decode 0.18.1 reads only the Address and Signature parameters of
-            // V14's UncheckedExtrinsic, because it decodes calls per pallet; the Call parameter it
-            // leaves is the outer call type V15 declares as `call_enum_ty`.
-            let call = registry
-                .resolve(metadata.extrinsic.ty.id)
-                .and_then(|ty| ty.type_params.iter().find(|param| param.name == "Call"))
-                .and_then(|param| param.ty)
-                .map(|ty| ty.id);
-            let mut events = Vec::new();
-            for pallet in &metadata.pallets {
-                if let Some(event) = pallet.event.as_ref() {
-                    events.push((pallet.index, pallet.name.as_str(), event.ty.id));
-                }
-            }
-            // Two types wrapping every pallet's event leave the event enum undeclared, and
-            // event values map like every other type.
-            let mut found =
-                registry.types.iter().filter(|ty| wraps_events(&ty.ty, &events)).map(|ty| ty.id);
-            let event = found.next().filter(|_| found.next().is_none());
-            [call, event]
-        }
-        RuntimeMetadata::V15(metadata) => [
-            Some(metadata.outer_enums.call_enum_ty.id),
-            Some(metadata.outer_enums.event_enum_ty.id),
-        ],
-        RuntimeMetadata::V16(metadata) => [
-            Some(metadata.outer_enums.call_enum_ty.id),
-            Some(metadata.outer_enums.event_enum_ty.id),
-        ],
-        // reason: the schema requires a portable registry, present in V14 to V16.
-        _ => unreachable!("portable metadata version"),
     }
 }
 
@@ -1285,28 +1198,29 @@ fn variant_mapping(
         let slot = positions.get_mut(usize::from(*index)).expect("a variant index is below 256");
         *slot = u16::try_from(position).expect("at most 256 variants exist");
     }
-    let option = if ty.path.segments == ["Option"] {
-        let none = value.variants.iter().any(|variant| {
-            variant.index == 0 && variant.name == "None" && variant.fields.is_empty()
-        });
-        let some = value
-            .variants
-            .iter()
-            .filter_map(|variant| match &variant.fields[..] {
-                [field] if variant.index == 1 && variant.name == "Some" && field.name.is_none() => {
-                    Some(field.ty.id)
-                }
-                _ => None,
-            })
-            .next();
-        match (value.variants.len(), none, some) {
-            (2, true, Some(some)) => Some(some),
-            _ => return Err(SchemaError::InvalidOption { ty: id }),
-        }
-    } else {
-        None
-    };
+    let option = if ty.path.segments == ["Option"] { Some(option(id, value)?) } else { None };
     Ok(Mapping::Variant { variants, option, positions })
+}
+
+fn option(id: u32, value: &scale_info::TypeDefVariant<PortableForm>) -> Result<u32, SchemaError> {
+    let none = value
+        .variants
+        .iter()
+        .any(|variant| variant.index == 0 && variant.name == "None" && variant.fields.is_empty());
+    let some = value
+        .variants
+        .iter()
+        .filter_map(|variant| match &variant.fields[..] {
+            [field] if variant.index == 1 && variant.name == "Some" && field.name.is_none() => {
+                Some(field.ty.id)
+            }
+            _ => None,
+        })
+        .next();
+    match (value.variants.len(), none, some) {
+        (2, true, Some(some)) => Ok(some),
+        _ => Err(SchemaError::InvalidOption { ty: id }),
+    }
 }
 
 /// Whether the compact type `id` over `target` wraps unit, `false` where it wraps an unsigned

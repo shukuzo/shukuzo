@@ -10,13 +10,9 @@ use crate::runtime::{
 };
 
 impl Prepared {
-    /// The row these facts encode to in `runtimes/2`.
+    /// The row these facts encode to in `runtimes/3`.
     fn encode(&self) -> Vec<u8> {
-        self.encode_responses(
-            &self.responses(),
-            self.selected.get().map(Vec::as_slice),
-            self.aura.get(),
-        )
+        self.encode_responses(&self.responses(), self.selected.get(), self.aura.get())
     }
 }
 
@@ -38,7 +34,23 @@ fn aura_slot_duration_keeps_exact_bytes_and_counts_warm_allocations() {
     let code = crate::runtime::Code::new(&blob, &executor).unwrap();
     assert_eq!(code.aura_slot_duration().unwrap().as_millis(), 6000);
     let encoded = code.record().unwrap().encode();
-    assert_eq!(encoded, ((&version, None::<Vec<u8>>, Responses::new()), Some(duration)).encode());
+    assert_eq!(
+        encoded,
+        (
+            (
+                &version,
+                None::<
+                    Result<
+                        (crate::code::declared::Resolution, Vec<u8>),
+                        crate::code::declared::Unread,
+                    >,
+                >,
+                Responses::new()
+            ),
+            Some(duration)
+        )
+            .encode()
+    );
     let restored = crate::runtime::Code::authenticated(
         &blob,
         &code.hash(),
@@ -212,7 +224,10 @@ fn version_and_raw_calls_do_not_decode_the_type_registry() {
         crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
     let runtime = store.chain().code();
     let calls: Responses = vec![(("Core_version".to_owned(), Vec::new()), vec![42])];
-    let row = ((runtime.version(), Some(b"".as_slice()), calls), None::<Vec<u8>>).encode();
+    let outcome: crate::code::declared::Resolution =
+        Err(crate::code::declared::Unread::Version(13));
+    let selected: crate::runtime::Choice<_> = Some(Ok((outcome, b"".as_slice())));
+    let row = ((runtime.version(), selected, calls), None::<Vec<u8>>).encode();
     let write = store.core().db.begin_write().unwrap();
     crate::runtime::write_recording(&write, &runtime.hash(), &row, None).unwrap();
     write.commit().unwrap();
@@ -232,7 +247,20 @@ fn persisted_calls_keep_one_directory_and_the_first_canonical_response() {
         let calls: Responses = (0..count)
             .map(|index| (("Core_version".to_owned(), Vec::new()), vec![index as u8; 3]))
             .collect();
-        let encoded = ((&version, None::<Vec<u8>>, &calls), None::<Vec<u8>>).encode();
+        let encoded = (
+            (
+                &version,
+                None::<
+                    Result<
+                        (crate::code::declared::Resolution, Vec<u8>),
+                        crate::code::declared::Unread,
+                    >,
+                >,
+                &calls,
+            ),
+            None::<Vec<u8>>,
+        )
+            .encode();
         let sizes = [count * size_of::<((String, Vec<u8>), Vec<u8>)>()];
         let (_, decoded_allocations) = crate::tests::allocations_of_each(sizes, || {
             shukuzo_core::scale::decode_all::<RuntimeRow>(&encoded).unwrap()
@@ -250,7 +278,20 @@ fn persisted_calls_keep_one_directory_and_the_first_canonical_response() {
 fn persisted_aura_responses_are_validated_at_load() {
     let version = shukuzo_test_support::runtime::version("aura", 1, 1, &[("Core", 5)]);
     for (bytes, valid) in [(6000_u64.encode(), true), (vec![1], false), (vec![0; 9], false)] {
-        let encoded = ((&version, None::<Vec<u8>>, Responses::new()), Some(bytes)).encode();
+        let encoded = (
+            (
+                &version,
+                None::<
+                    Result<
+                        (crate::code::declared::Resolution, Vec<u8>),
+                        crate::code::declared::Unread,
+                    >,
+                >,
+                Responses::new(),
+            ),
+            Some(bytes),
+        )
+            .encode();
         let loaded = Prepared::decode(&encoded);
         assert_eq!(loaded.is_ok(), valid, "{:?}", loaded.as_ref().err());
         if let Ok(loaded) = loaded {
@@ -259,6 +300,81 @@ fn persisted_aura_responses_are_validated_at_load() {
             assert_eq!(aura.duration.as_millis(), 6000);
         }
     }
+}
+
+#[test]
+fn a_response_only_row_records_the_first_selection_failure() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let open = || {
+        crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()])
+    };
+    let version = shukuzo_test_support::runtime::version("calls", 1, 1, &[("Core", 5)]);
+    let blob = shukuzo_test_support::runtime::module(&[("Core_version", version.encode())]);
+    let hash = {
+        let store = open();
+        let code = store.runtime(&blob).unwrap();
+        let _ = code.serialized_call(Call::parse("Core_version", &[]).unwrap()).unwrap();
+        code.hash()
+    };
+    {
+        let store = open();
+        let facts = stored(&store, &hash).unwrap().unwrap();
+        assert_eq!(facts.core.response.get().unwrap().as_ref(), version.encode());
+        assert!(facts.metadata().unwrap().is_none());
+        let write = store.core().db.begin_write().unwrap();
+        let cache = store.runtimes();
+        let admitted = cache.admitted(&write, &hash, None, || Ok(Some(&blob))).unwrap().unwrap();
+        let _ = cache.declared(&write, admitted).unwrap();
+        write.commit().unwrap();
+    }
+    let store = open();
+    let read = store.core().db.begin_read().unwrap();
+    let table = read.open_table(crate::runtime::PREPARED).unwrap();
+    let row = table.get(hash).unwrap().unwrap();
+    let (_, resolution) =
+        crate::runtime::head::<crate::code::declared::Resolution, _>(&mut row.value()).unwrap();
+    assert_eq!(
+        resolution.unwrap(),
+        Err(crate::code::declared::Unread::Invalid(StoreError::UnsupportedMetadata.to_string()))
+    );
+}
+
+#[test]
+fn a_live_caller_keeps_the_selection_and_responses_recorded_at_admission() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let open = || {
+        crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()])
+    };
+    let metadata = shukuzo_test_support::runtime::empty_metadata();
+    let bytes = metadata.encode();
+    let blob = shukuzo_test_support::runtime::metadata_code(1, 1, metadata);
+    let (hash, version, admitted) = {
+        let store = open();
+        let code = store.runtime(&blob).unwrap();
+        let hash = code.hash();
+        let _ = code.serialized_call(Call::CORE).unwrap();
+        let write = store.core().db.begin_write().unwrap();
+        let cache = store.runtimes();
+        let selection = cache.admitted(&write, &hash, None, || Ok(Some(&blob))).unwrap().unwrap();
+        let _ = cache.declared(&write, selection).unwrap();
+        write.commit().unwrap();
+        let admitted = stored(&store, &hash).unwrap().unwrap();
+        assert_eq!(admitted.selected.get().unwrap().as_ref().unwrap().1, bytes);
+        let recorded = admitted.encode();
+        let _ = code.serialized_call(Call::METADATA).unwrap();
+        (hash, code.version().encode(), recorded)
+    };
+    let store = open();
+    let held = stored(&store, &hash).unwrap().unwrap();
+    assert_eq!(held.core.response.get().unwrap().as_ref(), version);
+    assert_eq!(held.legacy.response.get().unwrap().as_ref(), bytes.encode());
+    assert_eq!(held.selected.get().unwrap().as_ref().unwrap().1, bytes);
+    assert_eq!(held.aura.get().unwrap().response, 1000_u64.encode());
+    let read = store.core().db.begin_read().unwrap();
+    assert_eq!(
+        read.open_table(crate::runtime::PREPARED).unwrap().get(hash).unwrap().unwrap().value(),
+        admitted
+    );
 }
 
 #[test]
@@ -570,7 +686,7 @@ fn concurrent_storage_entries_share_one_schema_owner() {
             entry
         })
         .collect();
-    let metadata = Metadata::new(&parity_scale_codec::Encode::encode(&input)).unwrap();
+    let metadata = Metadata::try_new(&parity_scale_codec::Encode::encode(&input)).unwrap();
     let starts = std::sync::Barrier::new(8);
     #[expect(
         clippy::disallowed_methods,
@@ -590,7 +706,7 @@ fn concurrent_storage_entries_share_one_schema_owner() {
                     .unwrap()
                     .unwrap();
                 let mut selected = 0;
-                for (index, (_, entry, _)) in facts.pallets().unwrap()[0].entries().enumerate() {
+                for (index, (_, entry, _)) in facts.pallets()[0].entries().enumerate() {
                     if index % 8 != worker {
                         continue;
                     }
@@ -627,7 +743,7 @@ fn named_metadata(number: u32) -> Metadata {
         panic!("V14 metadata");
     };
     runtime.pallets[0].name = format!("Example{number}");
-    Metadata::new(&parity_scale_codec::Encode::encode(&input)).unwrap()
+    Metadata::try_new(&parity_scale_codec::Encode::encode(&input)).unwrap()
 }
 
 #[test]
@@ -733,7 +849,7 @@ fn blocked_preparation_survives_owner_pressure_and_idle_contraction() {
 }
 
 #[test]
-fn schema_owner_does_not_validate_unrequested_storage() {
+fn invalid_storage_is_unread_only_at_its_own_entry() {
     let chain = crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]);
     let cache = Cache::new(&chain, std::sync::Weak::new());
     let mut input = shukuzo_test_support::runtime::storage_metadata(
@@ -759,17 +875,21 @@ fn schema_owner_does_not_validate_unrequested_storage() {
         value,
     };
     runtime.pallets[0].storage.as_mut().unwrap().entries.push(clock);
-    let metadata = Metadata::new(&parity_scale_codec::Encode::encode(&input)).unwrap();
+    let metadata = Metadata::try_new(&parity_scale_codec::Encode::encode(&input)).unwrap();
     let facts = cache.facts(&metadata.identity(), || Ok(Some(metadata.clone()))).unwrap().unwrap();
     let _ = facts.types().select(&[("value", value_id)]).unwrap();
-    assert_eq!(metadata.events(), None);
+    assert_eq!(metadata.resolution().as_ref().unwrap().event(), None);
     for _ in 0..2 {
-        let error = facts.pallets().err().unwrap();
+        let pallet = &facts.pallets()[0];
+        let (_, invalid) = pallet.entry(0).unwrap();
+        let (_, clock) = pallet.entry(1).unwrap();
+        let error = pallet.schema(invalid, facts.types()).unwrap().err().unwrap();
+        assert_eq!(pallet.schema(clock, facts.types()).unwrap().unwrap().info().value_id, value_id);
         assert!(
             matches!(&error, StoreError::ReadMetadata(source) if matches!(**source, frame_decode::storage::StorageInfoError::StorageTypeNotFound { id, .. } if id == u32::MAX)),
             "{error}"
         );
-        assert_eq!(facts.metadata().events(), None);
+        assert_eq!(facts.metadata().resolution().as_ref().unwrap().event(), None);
     }
     let _ = facts.types().select(&[("value", value_id)]).unwrap();
 }
@@ -778,7 +898,7 @@ fn schema_owner_does_not_validate_unrequested_storage() {
 fn schema_owner_failure_is_retryable() {
     let chain = crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]);
     let cache = Cache::new(&chain, std::sync::Weak::new());
-    let metadata = Metadata::new(&parity_scale_codec::Encode::encode(
+    let metadata = Metadata::try_new(&parity_scale_codec::Encode::encode(
         &shukuzo_test_support::runtime::empty_metadata(),
     ))
     .unwrap();
@@ -828,7 +948,8 @@ fn recorded_metadata_ignores_unrelated_rows_and_observes_later_writes() {
         "Value",
         frame_metadata::v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
     );
-    let identity = sp_crypto_hashing::blake2_256(&metadata.encode());
+    let selected = metadata.encode();
+    let identity = sp_crypto_hashing::blake2_256(&selected);
     let write = store.core().db.begin_write().unwrap();
     let _ =
         write.open_table(super::PREPARED).unwrap().insert([0; 32], b"damaged".as_slice()).unwrap();
@@ -837,6 +958,11 @@ fn recorded_metadata_ignores_unrelated_rows_and_observes_later_writes() {
     let code =
         store.runtime(&shukuzo_test_support::runtime::metadata_code(99, 1, metadata)).unwrap();
     assert_eq!(code.metadata().unwrap().identity(), identity);
+    let (declared, allocations) = crate::tests::allocations_of_each([selected.len()], || {
+        store.declaring(&code.hash()).unwrap()
+    });
+    assert_eq!(declared, (identity, 99));
+    assert_eq!(allocations, [0]);
     assert_eq!(store.recorded_facts(&identity).unwrap().metadata().identity(), identity);
 }
 

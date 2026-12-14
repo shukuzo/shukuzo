@@ -29,7 +29,7 @@ fn typed_rows_follow_arrow_shape() {
         hex::encode(sp_crypto_hashing::blake2_256(&bytes)),
         "f606ffa18a8255a267acc5b1c5c5d7dcced8c74d35844fb8814400257a9ba6ae"
     );
-    let metadata = Metadata::new(&bytes).unwrap();
+    let metadata = Metadata::try_new(&bytes).unwrap();
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(
         directory.path(),
@@ -54,7 +54,6 @@ fn typed_rows_follow_arrow_shape() {
         let entry = Entry::Main(Entry::of(&key).into_owned());
         let name = facts
             .pallets()
-            .unwrap()
             .iter()
             .find_map(|pallet| {
                 pallet
@@ -71,7 +70,7 @@ fn typed_rows_follow_arrow_shape() {
         );
     }
     assert_eq!(values.len(), 2);
-    assert!(values.contains_key(metadata.events().unwrap()));
+    assert!(values.contains_key(&metadata.resolution().as_ref().unwrap().event().unwrap()));
     segment_rows(
         &store,
         values
@@ -125,7 +124,7 @@ fn typed_rows_follow_arrow_shape() {
         );
         let actual = typed.column_by_name("value").unwrap();
         assert!(actual.is_valid(0));
-        if metadata.events() != Some(&entry) {
+        if metadata.resolution().as_ref().unwrap().event().as_ref() != Some(&entry) {
             let keys = Vec::<u8>::decode_all(&mut &value[..]).unwrap();
             assert_eq!(actual.as_binary::<i32>().value(0), keys);
             continue;

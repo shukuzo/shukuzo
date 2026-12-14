@@ -30,7 +30,7 @@ use crate::{StoreError, availability, file, import, pruning, runtime};
 const COMPACT_LEN: usize = 5;
 
 /// Bytes of a keyed event's key suffix: its pallet index, its variant index and its position.
-const EVENT_SUFFIX_LEN: usize = 2 + COMPACT_LEN;
+const EVENT_SUFFIX_BYTES: usize = 2 + COMPACT_LEN;
 
 /// Pallet indices a byte names.
 const PALLET_COUNT: usize = 256;
@@ -646,24 +646,18 @@ fn events<'declarations>(
 /// The key suffix of a keyed event, its pallet index, variant index and event position, with
 /// the bytes it uses; `None` for an event no index keys.
 fn event_suffix(
-    record: &[u8],
+    event: &[u8],
     keyed: &[bool; PALLET_COUNT],
     position: u32,
-) -> Option<([u8; EVENT_SUFFIX_LEN], usize)> {
-    // reason: schema::events selects records whose phase is `ApplyExtrinsic(u32)` at
-    // index 0 or a unit variant, and a keyed event variant wraps one variant type, so
-    // a keyed event's first two bytes are its pallet and variant indices.
-    let skip = if record.first() == Some(&0) { 5 } else { 1 };
-    let event = record.get(skip..).expect("a record holds its phase and event");
-    let (&pallet, rest) = event.split_first().expect("a record holds its event");
+) -> Option<([u8; EVENT_SUFFIX_BYTES], usize)> {
+    let &[pallet, variant] = event.first_chunk()?;
     if keyed.get(usize::from(pallet)) != Some(&true) {
         return None;
     }
-    let (&variant, _) = rest.split_first().expect("a keyed event holds its variant index");
-    let mut suffix = [0_u8; EVENT_SUFFIX_LEN];
+    let mut suffix = [0_u8; EVENT_SUFFIX_BYTES];
     let mut cursor = suffix.as_mut_slice();
     (pallet, variant, Compact(position)).encode_to(&mut cursor);
-    let used = EVENT_SUFFIX_LEN - cursor.len();
+    let used = EVENT_SUFFIX_BYTES - cursor.len();
     Some((suffix, used))
 }
 

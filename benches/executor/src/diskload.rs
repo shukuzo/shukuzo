@@ -21,7 +21,7 @@ pub(crate) fn run() {
     for recorded in historical::codes() {
         let temporary = tempfile::Builder::new()
             .prefix("diskload-")
-            .tempdir_in(shukuzo_test_utils::directory::build().0)
+            .tempdir_in(shukuzo_test_utils::directory::build())
             .unwrap();
         let cache = temporary.path();
         let mut blob = RuntimeBlob::uncompress_if_needed(&recorded.bytes).unwrap();

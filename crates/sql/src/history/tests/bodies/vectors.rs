@@ -84,7 +84,7 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
         );
         let session = tests::session(&store, 64 << 20).await;
         let context = tests::context(&session);
-        let records = session.tables().code.as_ref().unwrap().metadata.events().unwrap().clone();
+        let records = session.tables().code.as_ref().unwrap().facts.outcomes().event().unwrap();
         let (_, source) = tests::table(
             &tests::statement(&session, [records.clone()]),
             records.clone(),

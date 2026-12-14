@@ -269,8 +269,6 @@ pub enum StoreError {
         /// The failed check.
         cause: Arc<Self>,
     },
-    /// The executing runtime does not declare a unique block event record.
-    MissingEventDeclaration,
     /// The body of `block` has the extrinsics root `found`, another than its header's.
     ExtrinsicsRootMismatch {
         /// The block number.
@@ -377,6 +375,13 @@ pub enum StoreError {
     InvalidValue(DecodeError),
     /// A key exceeds the length its encoding holds.
     KeyTooLong,
+    /// An index's complete set of sources cannot be determined for the interval.
+    IndexSources {
+        /// The blocks typed by this declaration.
+        blocks: core::ops::RangeInclusive<u32>,
+        /// The discovery failure.
+        cause: Arc<Self>,
+    },
     /// The input of a derived index cannot be read.
     InvalidIndexInput {
         /// The block of the failed derivation.
@@ -689,6 +694,8 @@ pub enum StoreError {
         /// The type id.
         id: u32,
     },
+    /// The recorded reason a runtime declaration could not be read.
+    UnreadDeclaration(Box<crate::code::declared::Unread>),
     /// This binary cannot prepare the runtime code a call needs.
     Unpreparable(Arc<shukuzo_executor::Unpreparable>),
     /// This binary cannot prepare the code a state the store holds runs.
@@ -759,6 +766,17 @@ impl StoreError {
         ))) = self
         {
             Self::from(source)
+        } else {
+            self
+        }
+    }
+
+    /// Names the interval whose index sources the declaration cannot establish.
+    pub fn index_sources(self, blocks: &core::ops::RangeInclusive<u32>) -> Self {
+        if let Self::ReadMetadata(_) | Self::UnknownType { id: _ } | Self::UnreadDeclaration(_) =
+            self
+        {
+            Self::IndexSources { blocks: blocks.clone(), cause: Arc::new(self) }
         } else {
             self
         }
@@ -881,7 +899,6 @@ impl StoreError {
             | Self::DuplicateCheckpoint
             | Self::DuplicateCodeSubstitute { block: _ }
             | Self::DuplicateSpecVersion { version: _ }
-            | Self::MissingEventDeclaration
             | Self::ExtrinsicsRootMismatch { block: _, found: _ }
             | Self::GenesisMismatch { found: _ }
             | Self::InexactBlock { block: _ }
@@ -922,6 +939,7 @@ impl StoreError {
             | Self::UnexpectedEnd
             | Self::UnexpectedKey
             | Self::UnknownType { id: _ }
+            | Self::UnreadDeclaration(_)
             | Self::UnsupportedChange
             | Self::UnsupportedGenesis
             | Self::UnsupportedHardFork
@@ -977,6 +995,7 @@ impl StoreError {
             Self::InvalidStorageKey(source) => kind(source.kind()),
             Self::InvalidValue(source) => kind(source.kind()),
             Self::ExecutionEntry { path: _, cause: _ }
+            | Self::IndexSources { blocks: _, cause: _ }
             | Self::InvalidIndexInput { block: _, input: _, cause: _ }
             | Self::ProgressClosed(_) => {
                 unreachable!("innermost() returns a failure that wraps no other")
@@ -1004,7 +1023,9 @@ impl StoreError {
     /// The failure inside a contextual error, or this failure if it wraps no other.
     pub(crate) fn innermost(&self) -> &Self {
         let mut error = self;
+        // Bound: each pass removes one context until the original failure remains.
         while let Self::ExecutionEntry { path: _, cause: inner }
+        | Self::IndexSources { blocks: _, cause: inner }
         | Self::InvalidIndexInput { block: _, input: _, cause: inner }
         | Self::ProgressClosed(inner) = error
         {
@@ -1108,7 +1129,6 @@ impl StoreError {
             Self::DuplicateSpecVersion { version } => {
                 write!(out, "more than one runtime has spec_version {version}")
             }
-            Self::MissingEventDeclaration => out.write_str("the runtime does not declare a unique event record"),
             Self::ExecutionEntry { path, cause: _ } => {
                 write!(out, "execution entry {} is refused", path.display())
             }
@@ -1168,6 +1188,9 @@ impl StoreError {
             Self::InvalidStorageKey(_) => out.write_str("storage key does not encode"),
             Self::InvalidTag => out.write_str("tag names no kind this release reads"),
             Self::InvalidValue(_) => out.write_str("SCALE value does not decode into Arrow"),
+            Self::IndexSources { blocks, cause: _ } => write!(
+                out, "cannot determine index sources over blocks {} to {}", blocks.start(), blocks.end()
+            ),
             Self::InvalidIndexInput { block, input, cause } => {
                 write!(out, "{input} at block {block} cannot be indexed because {cause}")?;
                 let mut source = error::Error::source(cause.as_ref());
@@ -1346,6 +1369,7 @@ impl StoreError {
                 write!(out, "no justification of block {block} is kept")
             }
             Self::UnknownMetadata => out.write_str("metadata is not recorded with portable types"),
+            Self::UnreadDeclaration(reason) => write!(out, "{reason}"),
             Self::UnknownType { id } => write!(out, "metadata type {id} does not exist"),
             Self::Unpreparable(code) => crate::store::lacking(out, code),
             Self::Unsupported(unsupported) => fmt::Display::fmt(unsupported, out),
@@ -1438,6 +1462,7 @@ impl error::Error for StoreError {
             Self::ParseChainSpec(source) => Some(source),
             Self::MemoryAdmission(source) => Some(source.as_ref()),
             Self::ExecutionEntry { path: _, cause: source }
+            | Self::IndexSources { blocks: _, cause: source }
             | Self::InvalidIndexInput { block: _, input: _, cause: source }
             | Self::ProgressClosed(source) => Some(source.as_ref()),
             Self::ReadMetadata(source) => Some(source),
@@ -1474,7 +1499,6 @@ impl error::Error for StoreError {
             | Self::DuplicateCodeSubstitute { block: _ }
             | Self::DuplicateScratch { block: _ }
             | Self::DuplicateSpecVersion { version: _ }
-            | Self::MissingEventDeclaration
             | Self::ExtrinsicsRootMismatch { block: _, found: _ }
             | Self::FileLengthMismatch { file: _ }
             | Self::GenesisMismatch { found: _ }
@@ -1573,6 +1597,7 @@ impl error::Error for StoreError {
             | Self::UnknownJustification { block: _ }
             | Self::UnknownMetadata
             | Self::UnknownType { id: _ }
+            | Self::UnreadDeclaration(_)
             | Self::UnsupportedChange
             | Self::UnsupportedEntry
             | Self::UnsupportedGenesis

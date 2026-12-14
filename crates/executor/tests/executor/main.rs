@@ -33,9 +33,7 @@ const RUNTIMES: u8 = 2;
 const LIVE: NonZeroU32 = NonZeroU32::new(64).expect("64 is not zero");
 const KEPT: NonZeroU32 = NonZeroU32::new(RUNTIMES as u32).expect("runtimes are kept");
 
-/// The node's SDK executor (`shukuzo_node::service::executor`) with sc-cli's defaults. Compiled
-/// modules persist in the SDK's cache under the build directory, as
-/// `shukuzo_test_support::runtime::executor` keeps them, so each runtime compiles once per build directory.
+/// The node's SDK executor (`shukuzo_node::service::executor`) with sc-cli's defaults.
 fn sdk() -> WasmExecutor<HostFunctions> {
     let heap = HeapAllocStrategy::Static { extra_pages: HEAP_PAGES };
     WasmExecutor::builder()
@@ -52,7 +50,7 @@ fn ours() -> Executor {
     Executor::try_new(HEAP_PAGES, LIVE, KEPT, Some(&cache())).expect("executor")
 }
 
-/// The build directory's executor cache, shared with every test binary of the workspace.
+/// Both executors cache compiled modules in `executor/wasmtime` beside this test binary.
 fn cache() -> PathBuf {
-    shukuzo_test_utils::directory::build().0.join("executor")
+    shukuzo_test_utils::directory::build().join("executor")
 }

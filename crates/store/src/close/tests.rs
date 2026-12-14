@@ -2441,7 +2441,7 @@ pub(crate) fn kept_event_runtime(name: &'static str) -> Vec<u8> {
             name: "Kept",
             storage: Some(v14::PalletStorageMetadata { prefix: "Kept", entries }),
             calls: None,
-            event: None,
+            event: Some(v14::PalletEventMetadata { ty: meta_type::<KeptEvent>() }),
             constants: Vec::new(),
             error: None,
             index: 0,

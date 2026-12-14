@@ -365,17 +365,11 @@ pub(crate) fn retain(
 }
 
 /// The full kept payload, before either an address-sized budget or a cache admits it.
-#[expect(
-    clippy::disallowed_types,
-    reason = "the charge is the size of the merkle node's own once-initialized cells"
-)]
 pub(crate) fn retained_bytes(values: &[shukuzo_core::merkle::Element]) -> u128 {
     let arc = wide(2 * size_of::<usize>() + align_of::<usize>() - 1);
-    let derived =
-        wide(size_of::<(usize, std::sync::OnceLock<(bool, trie_db::ChildReference<H256>)>)>());
-    wide(values.len()) * (wide(size_of::<shukuzo_core::merkle::Element>()) + derived)
+    wide(values.len()) * wide(MerkleValues::ELEMENT_BYTES)
         + 4 * arc
-        + wide(size_of::<std::sync::OnceLock<H256>>())
+        + wide(MerkleValues::ROOT_BYTES)
         + wide(size_of::<shukuzo_core::memory::Charge>())
         + values
             .iter()
@@ -397,19 +391,13 @@ fn wide(size: usize) -> u128 {
     u128::try_from(size).expect("a usize fits in u128")
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "the charge is the size of the merkle node's own once-initialized cells"
-)]
 fn merkle_structure(count: usize) -> Result<usize, StoreError> {
-    let element = size_of::<shukuzo_core::merkle::Element>();
-    let derived = size_of::<(usize, std::sync::OnceLock<(bool, trie_db::ChildReference<H256>)>)>();
     let Some(bytes) =
-        count.checked_mul(2 * (element + derived) + size_of::<usize>()).and_then(|bytes| {
+        count.checked_mul(2 * MerkleValues::ELEMENT_BYTES + size_of::<usize>()).and_then(|bytes| {
             bytes.checked_add(
                 size_of::<[usize; STRUCTURE_WORDS]>()
                     + 4 * (align_of::<usize>() - 1)
-                    + size_of::<std::sync::OnceLock<H256>>()
+                    + MerkleValues::ROOT_BYTES
                     + size_of::<shukuzo_core::memory::Charge>(),
             )
         })

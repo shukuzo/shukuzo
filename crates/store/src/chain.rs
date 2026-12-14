@@ -273,7 +273,7 @@ impl Persisted {
     /// The inputs a chain database of `version` keeps as `bytes`; [`Chain::write`] keeps them in
     /// this binary's encoding once the node's open upgrades the store.
     pub(crate) fn read(bytes: &[u8], version: u32) -> Result<Self, StoreError> {
-        let stored = if version < crate::format::STORE {
+        let stored = if version < crate::format::SLOTS {
             let mut rest = bytes;
             let (blocks_per_file, genesis, inputs) = Decode::decode(&mut rest)?;
             let _ = Option::<(shukuzo_core::merkle::Entry, TypeDefPrimitive)>::decode(&mut rest)?;

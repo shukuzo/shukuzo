@@ -44,9 +44,13 @@ fn downgrade(path: &Path, version: u32) {
     let db = redb::Database::open(path.join("store.redb")).unwrap();
     let write = db.begin_write().unwrap();
     let _ = write.open_table(store::METADATA).unwrap().insert(0, version).unwrap();
-    crate::testing::of_earlier_inputs(&write, &[]);
-    let _ = write.open_table(store::METADATA).unwrap().insert(16, 3).unwrap();
-    std::fs::remove_file(path.join("block-times")).unwrap();
+    if version < crate::format::SLOTS {
+        crate::testing::of_earlier_inputs(&write, &[]);
+        let _ = write.open_table(store::METADATA).unwrap().insert(16, 3).unwrap();
+        std::fs::remove_file(path.join("block-times")).unwrap();
+    } else {
+        store::testing::earlier_runtimes(&write);
+    }
     write.commit().unwrap();
 }
 
@@ -165,7 +169,9 @@ fn an_upgrade_killed_before_its_commit_is_finished_by_the_next_open() {
         let (_, committed, _) = recorded(directory.path());
         downgrade(directory.path(), version);
         killed(directory.path());
-        std::fs::write(directory.path().join("block-times"), [0; 13]).unwrap();
+        if version < crate::format::SLOTS {
+            std::fs::write(directory.path().join("block-times"), [0; 13]).unwrap();
+        }
         assert_eq!(recorded(directory.path()), (Some(version), committed, committed));
         drop(chain.reopen_pruned(directory.path(), crate::pruning::Pruning::default()));
         assert_eq!(recorded(directory.path()), (Some(crate::format::STORE), committed, committed));

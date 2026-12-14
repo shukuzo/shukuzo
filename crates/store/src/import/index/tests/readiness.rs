@@ -32,12 +32,12 @@ fn event_rows(
     bytes: &[u8],
 ) -> Result<Vec<Row>, StoreError> {
     let Entry::Index(path) = index else { unreachable!("an index path") };
-    let source = metadata.events().ok_or_else(|| {
-        extraction::at_input(10, IndexInput::Event(None), StoreError::MissingEventDeclaration)
+    let source = metadata.resolution().as_ref().unwrap().event().ok_or_else(|| {
+        extraction::at_input(10, IndexInput::Event(None), StoreError::UnsupportedMetadata)
     })?;
     let declarations =
         tests::schema(metadata, index)?.ok_or(StoreError::UnknownIndex { block: 10 })?;
-    let (storage, _) = declarations.get(source).unwrap();
+    let (storage, _) = declarations.get(&source).unwrap();
     let types = storage
         .types()
         .registry()
@@ -49,7 +49,7 @@ fn event_rows(
     let mut admit = tests::admission();
     let events = extraction::Events::new(storage, &types, &mut admit)?;
     let mut rows = Vec::new();
-    assert!(events.values(&types, source, 10, bytes, &mut admit, |row| {
+    assert!(events.values(&types, &source, 10, bytes, &mut admit, |row| {
         let presence = if row.value.is_some() { Presence::Present } else { Presence::Absent };
         rows.push(crate::file::raw::presence(row.key, row.block, presence));
         Ok(true)
@@ -121,7 +121,7 @@ fn an_ambiguous_event_source_refuses_derivation() {
     assert!(matches!(
         event_rows(&metadata, &index, &[0]),
         Err(StoreError::InvalidIndexInput { block: 10, input: IndexInput::Event(None), cause })
-            if matches!(cause.as_ref(), StoreError::MissingEventDeclaration)
+            if matches!(cause.as_ref(), StoreError::UnsupportedMetadata)
     ));
 }
 
@@ -809,6 +809,33 @@ fn an_earlier_version_derives_the_index_files_of_its_closed_ranges_after_open() 
     assert!(listing(directory.path()).is_subset(&files));
 }
 
+fn version_nine(store: &crate::Store) {
+    let write = store.core().db.begin_write().unwrap();
+    let _ = write.open_table(crate::store::METADATA).unwrap().insert(0, 9).unwrap();
+    crate::store::testing::earlier_runtimes(&write);
+    store.commit_flushed(write, store.core().facts()).unwrap();
+}
+
+#[test]
+fn version_nine_replaces_prepared_rows_and_rederives_every_index() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, index) = open_chunk_source(directory.path(), None, true);
+    let closed = index_files(&store, &index);
+    assert_ne!(closed, []);
+    let kept = chain_row(&store);
+    version_nine(&store);
+    drop(store);
+
+    let (store, index) = open_chunk_source(directory.path(), None, false);
+    assert_eq!(chain_row(&store), kept);
+    assert_eq!((index_files(&store, &index), unfilled(&store)), (Vec::new(), Some(0)));
+    let runs = store.read_view().runtime_runs(&(2..=31)).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].resolution.as_ref().unwrap().event(), Some(tests::entry("Events")));
+    filled(&store);
+    assert_eq!(index_files(&store, &index), closed);
+}
+
 /// A version 7 store, whose chain row holds index alias groups, keeps its row in this binary's
 /// form and forgets on open every index file the fill derives again, and once the fill after the
 /// open ends holds byte for byte the files closing writes: genesis's in its own file, then one
@@ -984,28 +1011,25 @@ fn paired() -> frame_metadata::RuntimeMetadataPrefixed {
     metadata
 }
 
-/// A store keeping the last 40 states, whose four accounts each block writes again, reads its
-/// indices from the pruning floor, above its first history point, through the Keys snapshot
-/// pruning kept below the floor. A version 7 store without its index files has the Keys snapshot
-/// at the floor once the fill after the upgrade ends, from which an index proof of the block after
-/// it verifies against the chain's roots.
-#[test]
-fn an_upgrade_derives_the_keys_snapshot_at_the_pruning_floor() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let code = shukuzo_test_support::runtime::metadata_code(1, 1, paired());
+fn pruned(
+    directory: &Path,
+    metadata: frame_metadata::RuntimeMetadataPrefixed,
+    body: &[sp_runtime::OpaqueExtrinsic],
+) -> (crate::store::tests::Signed, Arc<crate::Store>, crate::pruning::Pruning) {
+    let code = shukuzo_test_support::runtime::metadata_code(1, 1, metadata);
     let mut chain =
         crate::store::tests::Signed::bootstrapped(vec![(None, vec![(CODE.to_vec(), Some(code))])]);
     chain.headers[0].number = 1;
     let window = core::num::NonZeroU32::new(40);
     let pruning = crate::pruning::Pruning { states: window, blocks: window };
-    let store = chain.open_pruned(directory.path(), pruning.clone());
+    let store = chain.open_pruned(directory, pruning.clone());
     let mut parent = chain.headers[0].clone();
     let mut held = Vec::new();
     for number in 2_u8..=95 {
         let key = tests::storage_key(&tests::entry("First"), &[number % 4; 32]);
         let change = (key.as_slice(), u32::from(number).encode());
-        let (header, changed) = chain.child(&store, &parent, change, &[]);
-        crate::store::tests::import(&store, &header, changed, Vec::new(), NewBlockState::Best)
+        let (header, changed) = chain.child(&store, &parent, change, body);
+        crate::store::tests::import(&store, &header, changed, body.to_vec(), NewBlockState::Best)
             .unwrap();
         parent = header.clone();
         held.push(header);
@@ -1017,6 +1041,75 @@ fn an_upgrade_derives_the_keys_snapshot_at_the_pruning_floor() {
             store.close_all().unwrap();
         }
     }
+    (chain, store, pruning)
+}
+
+#[test]
+fn upgrading_a_pruned_pack_retires_its_signer_postings() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let metadata =
+        tests::prefixed::<RuntimeEvent, MultiAddress<AccountId32, u32>>(false, true, false);
+    let account = [31; 32];
+    let signed =
+        tests::body(Preamble::Signed(MultiAddress::Id(AccountId32::new(account)), [37; 64], ()));
+    let body = [shukuzo_core::scale::decode_all(&signed).unwrap()];
+    let (chain, store, pruning) = pruned(directory.path(), metadata, &body);
+    let prefix = account.as_slice().encode();
+    let floor = store.core().facts().first_kept;
+    assert!((33..=63).contains(&floor), "{floor}");
+    let index = Entry::Index(tests::path(AccountId32::type_info()));
+    let signers = |store: &Arc<crate::Store>| {
+        let request =
+            crate::import::Requested { entries: BTreeSet::from([index.clone()]), blocks: 63..=63 };
+        let head = store.finalized(None).unwrap().unwrap();
+        let history = store.history(&head, &[request], None).unwrap();
+        store.prepare_lookup(
+            Arc::new(history),
+            index.clone(),
+            Occurrence::Signers,
+            63..=63,
+            &[&prefix],
+            &crate::store::tests::budget(),
+            &|| true,
+        )
+    };
+    let posted = signers(&store).unwrap();
+    let rows = posted
+        .rows(&prefix, 1, &mut tests::admission(), &|| true)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].key(),
+        (account.as_slice(), Entry::Extrinsics, Compact(0_u32).encode()).encode()
+    );
+    drop(posted);
+    version_nine(&store);
+    drop(store);
+    let store = chain.reopen_pruned(directory.path(), pruning);
+    let refused = || {
+        let error = signers(&store).unwrap_err();
+        assert!(matches!(error, StoreError::MissingHistory { block: 63 }), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "no history is kept at block 63; `shukuzo status` names the history this store keeps"
+        );
+    };
+    refused();
+    filled(&store);
+    refused();
+}
+
+/// A store keeping the last 40 states, whose four accounts each block writes again, reads its
+/// indices from the pruning floor, above its first history point, through the Keys snapshot
+/// pruning kept below the floor. A version 7 store without its index files has the Keys snapshot
+/// at the floor once the fill after the upgrade ends, from which an index proof of the block after
+/// it verifies against the chain's roots.
+#[test]
+fn an_upgrade_derives_the_keys_snapshot_at_the_pruning_floor() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (chain, store, pruning) = pruned(directory.path(), paired(), &[]);
     let floor = store.core().facts().first_kept;
     assert!(floor > store.first_history_point().unwrap(), "{floor}");
     let index = Entry::Index(tests::path(AccountId32::type_info()));

@@ -777,7 +777,7 @@ fn queued_upgrade_executes_new_code_and_keeps_both_facts() {
                 let db = redb::Database::open(database).unwrap();
                 let read = db.begin_read().unwrap();
                 let rows = read
-                    .open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("runtimes/2"))
+                    .open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("runtimes/3"))
                     .unwrap();
                 assert_eq!(
                     rows.len().unwrap(),
@@ -792,8 +792,15 @@ fn queued_upgrade_executes_new_code_and_keeps_both_facts() {
                 for ((hash, spec_version), outcome) in hashes.into_iter().zip([1, 2]).zip(outcomes) {
                     let row = rows.get(hash).unwrap().unwrap();
                     assert_eq!(durations.get(hash).unwrap().unwrap().value(), outcome);
-                    let ((version, selected, calls), duration) = <(
-                        (sp_version::RuntimeVersion, Option<Vec<u8>>, Vec<((String, Vec<u8>), Vec<u8>)>),
+                    let ((version, selected), calls, duration) = <(
+                        (
+                            sp_version::RuntimeVersion,
+                            Option<Result<
+                                (shukuzo_store::code::declared::Resolution, Vec<u8>),
+                                shukuzo_store::code::declared::Unread,
+                            >>,
+                        ),
+                        Vec<((String, Vec<u8>), Vec<u8>)>,
                         Option<Vec<u8>>,
                     )>::decode_all(&mut row.value())
                     .unwrap();
@@ -809,10 +816,10 @@ fn queued_upgrade_executes_new_code_and_keeps_both_facts() {
                         .iter()
                         .find(|((method, input), _)| method == "Metadata_metadata" && input.is_empty())
                         .unwrap();
-                    assert_eq!(
-                        *original,
-                        sp_core::OpaqueMetadata::new(selected.unwrap()).encode()
-                    );
+                    let (resolution, selected) = selected.unwrap().unwrap();
+                    let metadata = shukuzo_store::runtime::Metadata::try_new(&selected).unwrap();
+                    assert_eq!(&resolution, metadata.resolution());
+                    assert_eq!(*original, sp_core::OpaqueMetadata::new(selected).encode());
                 }
             })
     })

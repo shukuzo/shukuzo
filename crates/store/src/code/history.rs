@@ -538,7 +538,7 @@ pub(crate) fn runtime(
 }
 
 /// The metadata identities typing post-states `blocks` (see `code::typing`), reading code only
-/// where `runtimes/2` lacks its metadata; `None` where this store keeps no code.
+/// where `runtimes/3` lacks its metadata; `None` where this store keeps no code.
 #[expect(
     clippy::type_complexity,
     reason = "each typed interval carries its metadata identity and execution context"

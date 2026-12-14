@@ -22,68 +22,48 @@ use sp_state_machine::BasicExternalities;
 use sp_version::RuntimeVersion;
 
 use crate::chain::Spec;
-use crate::code::declared::Duration;
+use crate::code::declared::compile::{self, Names};
+use crate::code::declared::{Duration, Outcomes, Resolution, Unread};
 use crate::schema::{Pallet, Storage};
 use crate::{Store, StoreError};
 
 /// The length of a BLAKE2-256 digest in bytes: a code hash and a metadata identity.
 pub(crate) const DIGEST_BYTES: usize = 32;
 
-/// A runtime's decoded metadata, identified by the hash of its encoding, with its event entry and
+/// A runtime's decoded metadata, identified by the hash of its encoding, with its admission outcomes and
 /// storage declarations.
 #[derive(Debug, Clone)]
 pub struct Metadata {
     original: (Arc<RuntimeMetadataPrefixed>, [u8; DIGEST_BYTES]),
-    events: Option<Entry>,
+    resolution: Arc<Resolution>,
     declarations: Option<Arc<crate::schema::Declarations>>,
 }
 
 impl Metadata {
-    /// Keeps the original metadata and its derived event selection together.
+    /// Keeps the original metadata and its structural outcomes together.
     ///
-    /// ```compile_fail,E0594
+    /// ```compile_fail,E0616
     /// use shukuzo_store::runtime::Metadata;
     /// use frame_metadata::RuntimeMetadataPrefixed;
     /// use std::sync::Arc;
     /// fn replace(metadata: &mut Metadata, other: Arc<RuntimeMetadataPrefixed>) {
-    ///     metadata.0 = other;
+    ///     metadata.original.0 = other;
     /// }
     /// ```
     ///
     /// Its identity is the hash of `bytes`, the encoded metadata a runtime returned, so no
     /// metadata is encoded again to identify it.
-    pub fn new(bytes: &[u8]) -> Result<Self, StoreError> {
-        let metadata: Arc<RuntimeMetadataPrefixed> =
-            Arc::new(shukuzo_core::scale::decode_all(bytes)?);
-        let identity = sp_crypto_hashing::blake2_256(bytes);
-        if metadata.0 != frame_metadata::META_RESERVED {
-            return Err(StoreError::from(parity_scale_codec::Error::from(
-                "invalid metadata prefix",
-            )));
-        }
-        let declarations = crate::schema::declarations(&metadata.1).map(Arc::new);
-        let events = match &declarations {
-            Some(declared) => {
-                // reason: declarations exist only for portable metadata.
-                let types = shukuzo_core::schema::registry(&metadata.1)
-                    .expect("portable metadata has a registry");
-                crate::schema::events::entry(
-                    types,
-                    declared
-                        .entries()
-                        .iter()
-                        .filter_map(|(entry, plain)| plain.map(|id| (entry, id))),
-                    declared.outer_event(),
-                )?
-            }
-            None => None,
-        };
-        Ok(Self { original: (metadata, identity), events, declarations })
+    pub fn try_new(bytes: &[u8]) -> Result<Self, StoreError> {
+        Self::decode(bytes, None, None)
     }
 
-    /// The storage entry holding the runtime's events, where its metadata declares one.
-    pub fn events(&self) -> Option<&Entry> {
-        self.events.as_ref()
+    /// The structural outcome recorded with this metadata.
+    pub fn resolution(&self) -> &Resolution {
+        &self.resolution
+    }
+
+    pub(crate) fn pallets(&self) -> &[Arc<Pallet>] {
+        self.declarations.as_ref().expect("read metadata has a portable registry")
     }
 
     /// The metadata the runtime declared.
@@ -94,6 +74,33 @@ impl Metadata {
     /// The identity of the declared metadata.
     pub fn identity(&self) -> [u8; DIGEST_BYTES] {
         self.original.1
+    }
+
+    fn decode(
+        bytes: &[u8],
+        known: Option<Arc<Resolution>>,
+        names: Option<&mut Names>,
+    ) -> Result<Self, StoreError> {
+        let metadata: Arc<RuntimeMetadataPrefixed> =
+            Arc::new(shukuzo_core::scale::decode_all(bytes)?);
+        let identity = sp_crypto_hashing::blake2_256(bytes);
+        if metadata.0 != frame_metadata::META_RESERVED {
+            return Err(StoreError::from(parity_scale_codec::Error::from(
+                "invalid metadata prefix",
+            )));
+        }
+        let declarations = crate::schema::pallets(&metadata.1).map(Arc::new);
+        let resolution = match (known, declarations.as_deref()) {
+            (Some(held), _) if names.is_none() || held.is_err() => held,
+            (_, None) => Arc::new(Err(Unread::Version(metadata.1.version()))),
+            (held, Some(pallets)) => {
+                match compile::resolve(&metadata, &identity, pallets, held, names) {
+                    Ok(outcome) => outcome,
+                    Err(error) => Arc::new(Err(compile::unread(error))),
+                }
+            }
+        };
+        Ok(Self { original: (metadata, identity), resolution, declarations })
     }
 }
 
@@ -201,6 +208,9 @@ const RUNTIMES: u32 = 16;
 /// Successful runtime preparations, keyed by the executed code hash. Raw code discovery never
 /// promises a metadata API. Bump the table suffix whenever its row encoding changes.
 pub(crate) const PREPARED: TableDefinition<'_, [u8; 32], &[u8]> =
+    TableDefinition::new("runtimes/3");
+
+pub(crate) const PREVIOUS: TableDefinition<'_, [u8; 32], &[u8]> =
     TableDefinition::new("runtimes/2");
 
 /// Admission records the consensus outcome by executed code hash, even for untyped code.
@@ -220,8 +230,7 @@ pub(crate) const METADATA_IDENTITIES: TableDefinition<'_, ([u8; 32], [u8; 32]), 
 )]
 pub(crate) struct Prepared {
     version: RuntimeVersion,
-    /// Raw calls keep the selected bytes intact. Only a typed reader needs their registry.
-    selected: OnceLock<Vec<u8>>,
+    selected: OnceLock<Selection>,
     typed: OnceLock<Metadata>,
     /// The legacy response as `state_getMetadata` serializes it, which is not kept: its hex
     /// encoding costs about 17 instructions per byte (SDK-HOTSPOTS-8).
@@ -358,11 +367,12 @@ impl Aura {
 
 type Responses = Vec<((String, Vec<u8>), Vec<u8>)>;
 
-/// The facts `runtimes/2` holds of a code being recorded, and the code where they lack its
+/// The facts `runtimes/3` holds of a code being recorded, and the code where they lack its
 /// metadata.
 pub(crate) struct Admitted {
     facts: Arc<Prepared>,
     code: Option<Code>,
+    names: Names,
 }
 
 impl Admitted {
@@ -372,9 +382,12 @@ impl Admitted {
     }
 }
 
+type Selection = Result<(Arc<Resolution>, Vec<u8>), Unread>;
+type Choice<T> = Option<Result<T, Unread>>;
+
 struct RuntimeRow {
     version: RuntimeVersion,
-    selected: Option<Vec<u8>>,
+    selected: Option<Selection>,
     calls: Responses,
     aura: Option<Vec<u8>>,
 }
@@ -393,27 +406,64 @@ impl Decode for RuntimeRow {
     }
 }
 
-/// The version and the selected metadata a `runtimes/2` row starts with.
-fn head<I: parity_scale_codec::Input>(
+/// The version and structural outcome a `runtimes/3` row starts with.
+pub(crate) fn head<T: Decode, I: parity_scale_codec::Input>(
     input: &mut I,
-) -> Result<(RuntimeVersion, Option<Vec<u8>>), parity_scale_codec::Error> {
+) -> Result<(RuntimeVersion, Choice<T>), parity_scale_codec::Error> {
     // reason: a row holds every field of its version, and a version decodes by itself only
     // the fields its own `Core` API declares.
     let version = RuntimeVersion::decode_with_version_hint(input, Some(COMPLETE))?;
     Ok((version, Decode::decode(input)?))
 }
 
+pub(crate) type Previous<'write> = redb::Table<'write, [u8; DIGEST_BYTES], &'static [u8]>;
+
+/// The fold consumes the selected rows. Convert the remaining raw responses in place.
+pub(crate) fn upgrade(write: &redb::WriteTransaction, store: &Store) -> Result<(), StoreError> {
+    let mut previous = write.open_table(PREVIOUS)?;
+    crate::code::declared::fold(write, store, Some(&mut previous))?;
+    for row in previous.iter()? {
+        let (hash, value) = row?;
+        let _ = convert(write, &hash.value(), value.value(), None)?;
+    }
+    drop(previous);
+    let _ = write.delete_table(PREVIOUS)?;
+    Ok(())
+}
+
+fn convert(
+    write: &redb::WriteTransaction,
+    hash: &[u8; DIGEST_BYTES],
+    mut bytes: &[u8],
+    names: Option<&mut Names>,
+) -> Result<RuntimeRow, StoreError> {
+    let version = RuntimeVersion::decode_with_version_hint(&mut bytes, Some(COMPLETE))?;
+    let selected = match Option::<Vec<u8>>::decode(&mut bytes)? {
+        Some(raw) => Some(Ok((Metadata::decode(&raw, None, names)?.resolution, raw))),
+        None => None,
+    };
+    let mut encoded = (&version, &selected).encode();
+    encoded.extend_from_slice(bytes);
+    let _ = write.open_table(PREPARED)?.insert(*hash, encoded.as_slice())?;
+    let (calls, aura) = shukuzo_core::scale::decode_all(bytes)?;
+    Ok(RuntimeRow { version, selected, calls, aura })
+}
+
 #[derive(Default)]
 struct Preparation<'response> {
     responses: Vec<(Call, &'response PreparedResponse, Arc<[u8]>)>,
     versions: Option<Result<Versioned, shukuzo_core::scale::ScaleError>>,
-    typed: Option<(Metadata, Vec<u8>)>,
+    typed: Choice<(Metadata, Vec<u8>)>,
     aura: Option<Aura>,
 }
 
 impl Prepared {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, StoreError> {
+        Self::restore(shukuzo_core::scale::decode_all(bytes)?)
+    }
+
     pub(crate) fn metadata(&self) -> Result<Option<&Metadata>, StoreError> {
-        let Some(selected) = self.selected.get() else { return Ok(None) };
+        let Some(Ok((outcome, bytes))) = self.selected.get() else { return Ok(None) };
         if let Some(metadata) = self.typed.get() {
             return Ok(Some(metadata));
         }
@@ -421,7 +471,7 @@ impl Prepared {
         if let Some(metadata) = self.typed.get() {
             return Ok(Some(metadata));
         }
-        let metadata = Metadata::new(selected)?;
+        let metadata = Metadata::decode(bytes, Some(Arc::clone(outcome)), None)?;
         Ok(Some(self.typed.get_or_init(|| metadata)))
     }
 
@@ -429,22 +479,56 @@ impl Prepared {
         &self.version
     }
 
+    fn current(
+        write: &redb::WriteTransaction,
+        hash: &[u8; DIGEST_BYTES],
+    ) -> Result<Option<Self>, StoreError> {
+        let table = write.open_table(PREPARED)?;
+        table.get(*hash)?.map(|row| Self::decode(row.value())).transpose()
+    }
+
     #[expect(
         clippy::disallowed_types,
         reason = "each fact is derived once on first use and read by every holder of the shared value"
     )]
-    fn new(version: RuntimeVersion) -> Self {
-        Self {
-            version,
-            selected: OnceLock::new(),
-            typed: OnceLock::new(),
-            serialized: OnceLock::new(),
-            core: PreparedResponse::default(),
-            legacy: PreparedResponse::default(),
-            versions: Versions::default(),
-            aura: OnceLock::new(),
-            preparing: Mutex::new(()),
+    fn restore(row: RuntimeRow) -> Result<Self, StoreError> {
+        let RuntimeRow { version, selected, calls, aura } = row;
+        let mut facts = Self::new(version);
+        if let Some(choice) = selected {
+            facts.selected = OnceLock::from(choice);
         }
+        if let Some(response) = aura {
+            facts.aura = OnceLock::from(Aura::decode(response)?);
+        }
+        let mut versioned = Vec::new();
+        for ((method, input), body) in calls {
+            let Some(Call(selector)) = Call::parse(&method, &input) else {
+                return Err(StoreError::UnsupportedMetadata);
+            };
+            let response = Arc::<[u8]>::from(body);
+            match selector {
+                Selector::Core => {
+                    let _ = facts.core.response.get_or_init(|| response);
+                }
+                Selector::Metadata => {
+                    let _ = facts.legacy.response.get_or_init(|| response);
+                }
+                Selector::Versions => {
+                    let versions = Versions::decode(&response);
+                    let _ = facts.versions.calls.get_or_init(|| versions);
+                    let _ = facts.versions.response.response.get_or_init(|| response);
+                }
+                Selector::Version(number) => versioned.push((number, response)),
+            }
+        }
+        if let Some(versions) = facts.versions.calls.get() {
+            for (number, response) in versioned {
+                if let Some(prepared) = Versions::requested(versions, number) {
+                    let _ = prepared.response.get_or_init(|| response);
+                }
+            }
+        }
+        Ok(facts)
     }
 
     #[inline]
@@ -486,59 +570,32 @@ impl Prepared {
     fn encode_responses(
         &self,
         responses: &[(Call, Arc<[u8]>)],
-        selected: Option<&[u8]>,
+        selected: Option<&Selection>,
         aura: Option<&Aura>,
     ) -> Vec<u8> {
         let calls: Vec<_> = responses
             .iter()
             .map(|(call, response)| ((call.method(), call.input()), response.as_ref()))
             .collect();
-        ((&self.version, selected, calls), aura.map(|aura| aura.response.as_slice())).encode()
+        ((&self.version, selected), calls, aura.map(|aura| aura.response.as_slice())).encode()
     }
 
     #[expect(
         clippy::disallowed_types,
         reason = "each fact is derived once on first use and read by every holder of the shared value"
     )]
-    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, StoreError> {
-        let RuntimeRow { version: runtime, selected, calls, aura } =
-            shukuzo_core::scale::decode_all(bytes)?;
-        let mut facts = Self::new(runtime);
-        if let Some(selected) = selected {
-            facts.selected = OnceLock::from(selected);
+    fn new(version: RuntimeVersion) -> Self {
+        Self {
+            version,
+            selected: OnceLock::new(),
+            typed: OnceLock::new(),
+            serialized: OnceLock::new(),
+            core: PreparedResponse::default(),
+            legacy: PreparedResponse::default(),
+            versions: Versions::default(),
+            aura: OnceLock::new(),
+            preparing: Mutex::new(()),
         }
-        if let Some(response) = aura {
-            facts.aura = OnceLock::from(Aura::decode(response)?);
-        }
-        let mut versioned = Vec::new();
-        for ((method, input), body) in calls {
-            let Some(Call(selector)) = Call::parse(&method, &input) else {
-                return Err(StoreError::UnsupportedMetadata);
-            };
-            let response = Arc::<[u8]>::from(body);
-            match selector {
-                Selector::Core => {
-                    let _ = facts.core.response.get_or_init(|| response);
-                }
-                Selector::Metadata => {
-                    let _ = facts.legacy.response.get_or_init(|| response);
-                }
-                Selector::Versions => {
-                    let versions = Versions::decode(&response);
-                    let _ = facts.versions.calls.get_or_init(|| versions);
-                    let _ = facts.versions.response.response.get_or_init(|| response);
-                }
-                Selector::Version(version) => versioned.push((version, response)),
-            }
-        }
-        if let Some(versions) = facts.versions.calls.get() {
-            for (version, response) in versioned {
-                if let Some(prepared) = Versions::requested(versions, version) {
-                    let _ = prepared.response.get_or_init(|| response);
-                }
-            }
-        }
-        Ok(facts)
     }
 }
 
@@ -547,7 +604,7 @@ impl Prepared {
     reason = "the runtime reads of the store live with the runtime facts they serve"
 )]
 impl Store {
-    /// The version and metadata identity `runtimes/2` keeps for executed code `hash`, read without
+    /// The version and metadata identity `runtimes/3` keeps for executed code `hash`, read without
     /// the code's bytes; `None` until a typed reader prepared that code.
     #[cfg(any(test, feature = "testing"))]
     pub fn prepared(
@@ -559,12 +616,13 @@ impl Store {
     }
 
     /// The metadata identity and spec version of the code `hash` names, which the declaration
-    /// history records with every declaration it holds; refused where `runtimes/2` holds none.
+    /// history records with every declaration it holds; refused where `runtimes/3` holds none.
     pub fn declaring(
         &self,
         hash: &[u8; DIGEST_BYTES],
     ) -> Result<([u8; DIGEST_BYTES], u32), StoreError> {
-        self.runtimes().declarer(hash)?.ok_or(StoreError::UnknownMetadata)
+        let held = self.runtimes().declarer(hash)?.ok_or(StoreError::UnknownMetadata)?;
+        Ok((held.identity.ok_or(StoreError::UnsupportedMetadata)?, held.spec))
     }
 
     /// The schema the code `hash` names declares for `entry`, with the code's spec version;
@@ -595,7 +653,7 @@ impl Store {
     ) -> Result<[u8; DIGEST_BYTES], StoreError> {
         let found =
             match self.runtimes().declarer_or(hash, |row| Prepared::decode(row).map(Arc::new))? {
-                Ok(declared) => return Ok(declared.identity),
+                Ok(declared) => return declared.identity.ok_or(StoreError::UnsupportedMetadata),
                 Err(found) => found,
             };
         let code = crate::code::history::runtime(self, hash, found.clone())?;
@@ -604,7 +662,7 @@ impl Store {
     }
 
     /// The facts of the metadata `identity` names, as a typed reader recorded it with its code in
-    /// `runtimes/2`; refused naming the identity where no recorded code returned that metadata.
+    /// `runtimes/3`; refused naming the identity where no recorded code returned that metadata.
     pub fn recorded_facts(&self, identity: &[u8; DIGEST_BYTES]) -> Result<Arc<Facts>, StoreError> {
         self.runtimes().recorded_facts(identity)?.ok_or(StoreError::UnknownMetadata)
     }
@@ -631,7 +689,7 @@ impl Store {
     }
 }
 
-/// The metadata `identity` names among the runtimes `runtimes/2` records; refused where no
+/// The metadata `identity` names among the runtimes `runtimes/3` records; refused where no
 /// recorded code returned it.
 fn recorded(store: &Store, identity: &[u8; DIGEST_BYTES]) -> Result<Metadata, StoreError> {
     let read = store.core().db.begin_read()?;
@@ -650,9 +708,12 @@ fn recorded(store: &Store, identity: &[u8; DIGEST_BYTES]) -> Result<Metadata, St
     let (_, hash) = key.value();
     let table = read.open_table(PREPARED)?;
     let Some(row) = table.get(hash)? else { return Err(StoreError::UnsupportedMetadata) };
-    let (_, selected) = head(&mut row.value())?;
-    let Some(selected) = selected else { return Err(StoreError::UnsupportedMetadata) };
-    let metadata = Metadata::new(&selected)?;
+    let mut bytes = row.value();
+    let (_, Some(Ok(resolution))) = head::<Arc<Resolution>, _>(&mut bytes)? else {
+        return Err(StoreError::UnsupportedMetadata);
+    };
+    let selected = Vec::<u8>::decode(&mut bytes)?;
+    let metadata = Metadata::decode(&selected, Some(resolution), None)?;
     if metadata.identity() != *identity {
         return Err(StoreError::UnsupportedMetadata);
     }
@@ -680,7 +741,7 @@ fn stored(store: &Store, hash: &[u8; DIGEST_BYTES]) -> Result<Option<Arc<Prepare
     Ok(None)
 }
 
-/// The row `runtimes/2` records for `hash`, decoded by `decode`.
+/// The row `runtimes/3` records for `hash`, decoded by `decode`.
 fn row<T>(
     store: &Store,
     hash: &[u8; DIGEST_BYTES],
@@ -713,20 +774,6 @@ pub(crate) fn follow_code(write: &redb::WriteTransaction, store: &Store) -> Resu
     }
     write.open_table(METADATA_IDENTITIES)?.retain(|(_, hash), ()| kept.contains(&hash))?;
     Ok(())
-}
-
-/// Commits `hash`'s facts without a flush: they derive again from their code, so a crash that
-/// loses them loses nothing recovery needs, and the next flushed commit carries them.
-fn persist(
-    store: &Store,
-    hash: &[u8; DIGEST_BYTES],
-    encoded: &[u8],
-    identity: Option<&[u8; DIGEST_BYTES]>,
-) -> Result<(), StoreError> {
-    let _writing_guard = store.core().writing.lock();
-    let write = store.core().db.begin_write()?;
-    write_recording(&write, hash, encoded, identity)?;
-    store.core().publish(write, store.core().facts(), crate::store::Durability::Unflushed)
 }
 
 fn write_recording(
@@ -810,12 +857,14 @@ impl Facts {
         &self.types
     }
 
-    /// The pallets' storage and event declarations, or the error that refused them.
-    pub fn pallets(&self) -> Result<&[Arc<Pallet>], StoreError> {
-        // reason: Facts exists only for portable metadata, which has declarations.
-        let declared =
-            self.metadata.declarations.as_ref().expect("portable metadata has declarations");
-        declared.pallets().as_deref().map_err(|error| StoreError::from(error.clone()))
+    /// The pallets' storage declarations, with each entry's own typing result.
+    pub fn pallets(&self) -> &[Arc<Pallet>] {
+        self.metadata.pallets()
+    }
+
+    /// The structural outcomes recorded at metadata admission.
+    pub fn outcomes(&self) -> &Outcomes {
+        self.metadata.resolution().as_ref().expect("facts require readable metadata")
     }
 
     /// The metadata's portable type registry.
@@ -826,11 +875,11 @@ impl Facts {
     }
 }
 
-/// A code's metadata identity and its spec version.
+/// Substitution needs the spec even when the code has no Metadata API.
 #[derive(Clone, Copy)]
-struct Declarer {
-    identity: [u8; DIGEST_BYTES],
-    spec: u32,
+pub(crate) struct Declarer {
+    pub identity: Option<[u8; DIGEST_BYTES]>,
+    pub spec: u32,
 }
 
 /// Executable runtimes, derived once per content hash, sharing their `Code`. What
@@ -920,14 +969,13 @@ impl Cache {
         if let Some(facts) = facts.get(identity) {
             return Ok(facts.clone());
         }
-        let derived = match metadata
-            .filter(|metadata| shukuzo_core::schema::registry(&metadata.original().1).is_some())
-        {
+        let derived = match metadata {
             Some(metadata) => {
-                let types = shukuzo_core::schema::Schema::try_new(
+                let Ok(outcomes) = metadata.resolution() else { return Ok(None) };
+                let types = shukuzo_core::schema::Schema::try_from_outer(
                     Arc::clone(metadata.original()),
                     &metadata.identity(),
-                    &[],
+                    &outcomes.outer,
                 )?;
                 Some(Arc::new(Facts { metadata, types }))
             }
@@ -938,7 +986,7 @@ impl Cache {
         Ok(derived)
     }
 
-    /// The facts of the metadata `identity` names, read from `runtimes/2` on a miss; refused
+    /// The facts of the metadata `identity` names, read from `runtimes/3` on a miss; refused
     /// where no recorded code returned it, so no absence is kept and a later recording finds it.
     pub(crate) fn recorded_facts(
         &self,
@@ -950,16 +998,13 @@ impl Cache {
         })
     }
 
-    /// The metadata identity and spec version of the code `hash` names, from the head of the row
-    /// `runtimes/2` records, whose metadata is hashed as [`Metadata::new`] identifies it and not
-    /// decoded; `None` where the row records no metadata. Only a found identity is kept, so a
-    /// later recording is found; only a read of the row counts as a lookup.
+    /// The settled declaration at the head of the row for `hash`. Only a selected
+    /// metadata format this node cannot read needs its bytes hashed.
     pub(crate) fn declarer(
         &self,
         hash: &[u8; DIGEST_BYTES],
-    ) -> Result<Option<([u8; DIGEST_BYTES], u32)>, StoreError> {
-        let found = self.declarer_or(hash, |_| Ok(()))?;
-        Ok(found.ok().map(|declared| (declared.identity, declared.spec)))
+    ) -> Result<Option<Declarer>, StoreError> {
+        Ok(self.declarer_or(hash, |_| Ok(()))?.ok())
     }
 
     /// What [`Self::declarer`] finds for the code `hash`, or else what `undeclared` decodes from
@@ -976,14 +1021,17 @@ impl Cache {
         store.core().report(&crate::sync::Event::RuntimeLookup);
         let found = row(&store, hash, |bytes| {
             let mut rest = bytes;
-            let (version, selected) = head(&mut rest)?;
-            match selected {
-                Some(selected) => Ok(Ok(Declarer {
-                    identity: sp_crypto_hashing::blake2_256(&selected),
-                    spec: version.spec_version,
-                })),
-                None => undeclared(bytes).map(|facts| Err(Some(facts))),
-            }
+            let (version, selection) = head::<Resolution, _>(&mut rest)?;
+            let identity = match selection {
+                Some(Ok(Ok(held))) => Some(held.identity),
+                Some(Ok(Err(_))) => {
+                    Some(sp_crypto_hashing::blake2_256(&Vec::<u8>::decode(&mut rest)?))
+                }
+                Some(Err(_)) if version.api_version(&METADATA_API).is_none() => None,
+                Some(Err(reason)) => return Err(StoreError::UnreadDeclaration(Box::new(reason))),
+                None => return undeclared(bytes).map(|facts| Err(Some(facts))),
+            };
+            Ok(Ok(Declarer { identity, spec: version.spec_version }))
         })?;
         let Some(found) = found else { return Ok(Err(None)) };
         if let Ok(declared) = found {
@@ -992,8 +1040,8 @@ impl Cache {
         Ok(found)
     }
 
-    /// The extrinsic table metadata `identity` declares, from `facts` on a miss; `None` without
-    /// portable metadata, before V14, whose bodies stay raw.
+    /// The extrinsic table metadata `identity` declares, from `facts` on a miss. Without a
+    /// readable envelope the block positions remain available.
     pub(crate) fn table(
         &self,
         identity: &[u8; DIGEST_BYTES],
@@ -1001,7 +1049,10 @@ impl Cache {
     ) -> Result<Option<Arc<Table>>, StoreError> {
         shared(&self.tables, *identity, || {
             let Some(facts) = facts()? else { return Ok(None) };
-            Ok(Some(Arc::new(Table::try_from_schema(facts.types())?)))
+            if facts.outcomes().address.is_err() {
+                return Ok(None);
+            }
+            Ok(Some(Arc::new(Table::try_from_schema(facts.types(), facts.outcomes().signer())?)))
         })
     }
 
@@ -1017,7 +1068,7 @@ impl Cache {
         shared(&self.schemas, (*identity, entry.encode()), || {
             let Some(facts) = facts()? else { return Ok(None) };
             Ok(facts
-                .pallets()?
+                .pallets()
                 .iter()
                 .find_map(|pallet| pallet.schema(entry, facts.types()))
                 .transpose()?
@@ -1054,7 +1105,7 @@ impl Cache {
         self.code_with(hash, blob, || self.stored(hash))
     }
 
-    /// What `runtimes/2` records for the code `hash` names.
+    /// What `runtimes/3` records for the code `hash` names.
     pub(crate) fn stored(
         &self,
         hash: &[u8; DIGEST_BYTES],
@@ -1062,7 +1113,7 @@ impl Cache {
         self.store.upgrade().map(|store| stored(&store, hash)).transpose().map(Option::flatten)
     }
 
-    /// The version of the code `hash` names, from its prepared facts or the row `runtimes/2`
+    /// The version of the code `hash` names, from its prepared facts or the row `runtimes/3`
     /// records, decoding none of the row's other facts.
     pub(crate) fn version(
         &self,
@@ -1102,7 +1153,7 @@ impl Cache {
         )?))
     }
 
-    /// The facts `runtimes/2` holds of the code `hash` in `write`, and beside them the code
+    /// The facts `runtimes/3` holds of the code `hash` in `write`, and beside them the code
     /// itself, read from `blob` until admission records its duration. `None` without a row or blob.
     #[expect(
         clippy::disallowed_types,
@@ -1112,47 +1163,68 @@ impl Cache {
         &self,
         write: &redb::WriteTransaction,
         hash: &[u8; DIGEST_BYTES],
+        previous: Option<&mut Previous<'_>>,
         blob: impl FnOnce() -> Result<Option<B>, StoreError>,
     ) -> Result<Option<Admitted>, StoreError> {
         let recorded = write.open_table(DURATIONS)?.get(*hash)?.is_some();
-        let held = {
-            let table = write.open_table(PREPARED)?;
-            let row = table.get(*hash)?;
-            row.map(|row| Prepared::decode(row.value())).transpose()?.map(Arc::new)
+        let mut names = Names::new();
+        let held = if let Some(previous) = previous
+            && let Some(row) = previous.remove(*hash)?
+        {
+            Some(Prepared::restore(convert(write, hash, row.value(), Some(&mut names))?)?)
+        } else {
+            Prepared::current(write, hash)?
+        }
+        .map(Arc::new);
+        let settled = held.as_ref().is_some_and(|facts| facts.selected.get().is_some());
+        let blob = if recorded && settled { None } else { blob()? };
+        let Some(blob) = blob else {
+            return Ok(held.map(|facts| Admitted { facts, code: None, names }));
         };
-        let blob = if recorded { None } else { blob()? };
-        let Some(blob) = blob else { return Ok(held.map(|facts| Admitted { facts, code: None })) };
         let code = Code::authenticated(blob.as_ref(), hash, held, &self.executor, Weak::new())?;
-        Ok(Some(Admitted { facts: code.record()?, code: Some(code) }))
+        Ok(Some(Admitted { facts: code.record()?, code: Some(code), names }))
     }
 
-    /// The facts of `admitted` with the code's metadata wherever it answers for it: metadata
-    /// the row lacked is derived and written in `write`, so the transaction that records a code
-    /// records what its runtime declares.
+    /// Collects a selected code's names, recording a first selection in the same transaction.
     pub(crate) fn declared(
         &self,
         write: &redb::WriteTransaction,
         admitted: Admitted,
-    ) -> Result<Arc<Prepared>, StoreError> {
-        let Admitted { facts: held, code } = admitted;
-        let Some(code) = code else { return Ok(held) };
-        let outcome = code.duration().encode();
-        let _ = write.open_table(DURATIONS)?.insert(code.hash, outcome.as_slice())?;
-        if held.selected.get().is_some() {
-            return Ok(held);
+    ) -> Result<Names, StoreError> {
+        let Admitted { facts: held, code, mut names } = admitted;
+        if let Some(code) = &code {
+            let _ = write
+                .open_table(DURATIONS)?
+                .insert(code.hash, code.duration().encode().as_slice())?;
         }
-        // reason: a runtime without readable metadata still declares its consensus duration.
-        let typed = code.prepared(|| Ok(OFFCHAIN)).ok().and_then(|_| held.typed.get());
-        let encoded = held.encode_responses(
-            &held.responses(),
-            held.selected.get().map(Vec::as_slice),
-            held.aura.get(),
-        );
-        write_recording(write, &code.hash, &encoded, typed.map(|metadata| &metadata.original.1))?;
+        if let Some(selection) = held.selected.get() {
+            if let Ok((outcome, bytes)) = selection
+                && names.is_empty()
+                && outcome.is_ok()
+            {
+                let _ = Metadata::decode(bytes, Some(Arc::clone(outcome)), Some(&mut names))?;
+            }
+            return Ok(names);
+        }
+        let Some(code) = code else { return Ok(names) };
+        if let Err(error) = code.prepared(|| Ok(OFFCHAIN), Some(&mut names)) {
+            if held.selected.get().is_none() {
+                return Err(error);
+            }
+            names.clear();
+        }
+        let encoded =
+            held.encode_responses(&held.responses(), held.selected.get(), held.aura.get());
+        write_recording(
+            write,
+            &code.hash,
+            &encoded,
+            held.typed.get().map(|metadata| &metadata.original.1),
+        )?;
         let mut preparations = self.preparations.lock();
         trim(&mut preparations, 0, idle_preparation);
         let _ = preparations.insert(code.hash, Arc::clone(&held));
-        Ok(held)
+        Ok(names)
     }
 
     /// Prepares the runtime `blob`, named `identity`, under `heap_pages`, as every call of it
@@ -1194,6 +1266,48 @@ impl Code {
     #[expect(clippy::disallowed_types, reason = "code made here is attached to no store")]
     pub fn new(blob: &[u8], executor: &Executor) -> Result<Self, StoreError> {
         Self::authenticated(blob, &crate::code::history::hash(blob).0, None, executor, Weak::new())
+    }
+
+    /// The runtime's metadata, derived on first use and kept.
+    pub fn metadata(&self) -> Result<Metadata, StoreError> {
+        let facts = self.prepared(|| Ok(OFFCHAIN), None)?;
+        // reason: prepared succeeds only after a selected typed metadata value is present.
+        Ok(facts.metadata()?.expect("prepared facts hold typed metadata").clone())
+    }
+
+    /// The SDK's `state_getMetadata` result for this code: its `Metadata_metadata` return value,
+    /// decoded as `OpaqueMetadata` and converted to RPC `Bytes`, as `sc-rpc`'s `FullState`
+    /// answers (`substrate/client/rpc/src/state/state_full.rs:315-323`). It is kept in
+    /// `runtimes/3` with the code's facts and serialized once while they are held.
+    pub fn serialized_metadata(&self) -> Result<Arc<RawValue>, StoreError> {
+        let facts = self.prepared(|| Ok(OFFCHAIN), None)?;
+        if let Some(serialized) = facts.serialized.get() {
+            return Ok(Arc::clone(serialized));
+        }
+        let _preparing_guard = facts.preparing.lock();
+        if let Some(serialized) = facts.serialized.get() {
+            return Ok(Arc::clone(serialized));
+        }
+        let metadata: OpaqueMetadata = match facts.legacy.response.get() {
+            Some(response) => shukuzo_core::scale::decode_all(response)?,
+            None => {
+                // reason: API 2 typing negotiates its export; the legacy RPC calls this export.
+                let bytes = self.call(&OFFCHAIN, "Metadata_metadata", &[])?;
+                let metadata: OpaqueMetadata = shukuzo_core::scale::decode_all(&bytes)?;
+                let response = Arc::<[u8]>::from(bytes);
+                self.publish(
+                    &facts,
+                    Preparation {
+                        responses: vec![(Call::METADATA, &facts.legacy, response)],
+                        ..Preparation::default()
+                    },
+                )?;
+                metadata
+            }
+        };
+        let serialized =
+            Arc::from(serde_json::value::to_raw_value(&sp_core::Bytes::from(metadata))?);
+        Ok(Arc::clone(facts.serialized.get_or_init(|| serialized)))
     }
 
     #[expect(
@@ -1339,14 +1453,7 @@ impl Code {
         Ok(())
     }
 
-    /// The runtime's metadata, derived on first use and kept.
-    pub fn metadata(&self) -> Result<Metadata, StoreError> {
-        let facts = self.prepared(|| Ok(OFFCHAIN))?;
-        // reason: prepared succeeds only after a selected typed metadata value is present.
-        Ok(facts.metadata()?.expect("prepared facts hold typed metadata").clone())
-    }
-
-    /// [`Self::metadata`], derived where `runtimes/2` lacks it on the instance that executed a block
+    /// [`Self::metadata`], derived where `runtimes/3` lacks it on the instance that executed a block
     /// whose parent state holds `heap_pages`: the SDK keys an instance by code and heap strategy
     /// (`substrate/client/executor/src/wasm_runtime.rs:235-237`), which an Onchain call takes
     /// from `:heappages` (`executor.rs:511-523`). `heap_pages` is read only for a derivation.
@@ -1354,46 +1461,12 @@ impl Code {
         &self,
         heap_pages: impl FnOnce() -> Result<Option<u64>, StoreError>,
     ) -> Result<Metadata, StoreError> {
-        let facts = self.prepared(|| {
-            Ok(Instance { context: CallContext::Onchain, heap_pages: heap_pages()? })
-        })?;
+        let facts = self.prepared(
+            || Ok(Instance { context: CallContext::Onchain, heap_pages: heap_pages()? }),
+            None,
+        )?;
         // reason: prepared succeeds only after a selected typed metadata value is present.
         Ok(facts.metadata()?.expect("prepared facts hold typed metadata").clone())
-    }
-
-    /// The SDK's `state_getMetadata` result for this code: its `Metadata_metadata` return value,
-    /// decoded as `OpaqueMetadata` and converted to RPC `Bytes`, as `sc-rpc`'s `FullState`
-    /// answers (`substrate/client/rpc/src/state/state_full.rs:315-323`). It is kept in
-    /// `runtimes/2` with the code's facts and serialized once while they are held.
-    pub fn serialized_metadata(&self) -> Result<Arc<RawValue>, StoreError> {
-        let facts = self.prepared(|| Ok(OFFCHAIN))?;
-        if let Some(serialized) = facts.serialized.get() {
-            return Ok(Arc::clone(serialized));
-        }
-        let _preparing_guard = facts.preparing.lock();
-        if let Some(serialized) = facts.serialized.get() {
-            return Ok(Arc::clone(serialized));
-        }
-        let metadata: OpaqueMetadata = match facts.legacy.response.get() {
-            Some(response) => shukuzo_core::scale::decode_all(response)?,
-            None => {
-                // reason: API 2 typing negotiates its export; the legacy RPC calls this export.
-                let bytes = self.call(&OFFCHAIN, "Metadata_metadata", &[])?;
-                let metadata: OpaqueMetadata = shukuzo_core::scale::decode_all(&bytes)?;
-                let response = Arc::<[u8]>::from(bytes);
-                self.publish(
-                    &facts,
-                    Preparation {
-                        responses: vec![(Call::METADATA, &facts.legacy, response)],
-                        ..Preparation::default()
-                    },
-                )?;
-                metadata
-            }
-        };
-        let serialized =
-            Arc::from(serde_json::value::to_raw_value(&sp_core::Bytes::from(metadata))?);
-        Ok(Arc::clone(facts.serialized.get_or_init(|| serialized)))
     }
 
     /// Exact successful SDK `state_call` responses of this code's storage-free metadata APIs.
@@ -1492,41 +1565,66 @@ impl Code {
     }
 
     fn publish(&self, facts: &Prepared, preparation: Preparation<'_>) -> Result<(), StoreError> {
+        let (typed, selected) = match preparation.typed {
+            Some(Ok((metadata, bytes))) => {
+                let selected = Ok((Arc::clone(&metadata.resolution), bytes));
+                (Some(metadata), Some(selected))
+            }
+            Some(Err(reason)) => (None, Some(Err(reason))),
+            None => (None, None),
+        };
         if let Some(store) = self.store.upgrade() {
-            let mut responses = facts.responses();
-            responses.extend(
-                preparation
-                    .responses
-                    .iter()
-                    .map(|(call, _, response)| (*call, Arc::clone(response))),
-            );
-            let (selected, typed) = match &preparation.typed {
-                Some((metadata, bytes)) => (Some(bytes.as_slice()), Some(metadata)),
-                None => (facts.selected.get().map(Vec::as_slice), facts.typed.get()),
+            // Admission can settle the code while this caller still holds its earlier answers.
+            let _writing_guard = store.core().writing.lock();
+            let write = store.core().db.begin_write()?;
+            let current = Prepared::current(&write, &self.hash)?;
+            let held = match &current {
+                Some(recorded) => recorded,
+                None => facts,
             };
-            let identity = selected.map(|bytes| match typed {
-                Some(metadata) => metadata.identity(),
-                None => sp_crypto_hashing::blake2_256(bytes),
-            });
-            persist(
-                &store,
+            let mut responses = held.responses();
+            for (call, _, response) in &preparation.responses {
+                if !responses.iter().any(|(recorded, _)| recorded == call) {
+                    responses.push((*call, Arc::clone(response)));
+                }
+            }
+            let selection = match held.selected.get() {
+                Some(recorded) => Some(recorded),
+                None => selected.as_ref(),
+            };
+            let aura = match held.aura.get() {
+                Some(recorded) => Some(recorded),
+                None => preparation.aura.as_ref(),
+            };
+            let identity = match selection {
+                Some(Ok((_, bytes))) => Some(match (&typed, facts.typed.get()) {
+                    (Some(metadata), _) | (None, Some(metadata)) => metadata.identity(),
+                    (None, None) => sp_crypto_hashing::blake2_256(bytes),
+                }),
+                Some(Err(_)) | None => None,
+            };
+            write_recording(
+                &write,
                 &self.hash,
-                &facts.encode_responses(
-                    &responses,
-                    selected,
-                    facts.aura.get().or(preparation.aura.as_ref()),
-                ),
+                &held.encode_responses(&responses, selection, aura),
                 identity.as_ref(),
             )?;
+            store.core().publish(
+                write,
+                store.core().facts(),
+                crate::store::Durability::Unflushed,
+            )?;
         }
-        for (_, selected, response) in preparation.responses {
-            let _ = selected.response.get_or_init(|| response);
+        for (_, slot, response) in preparation.responses {
+            let _ = slot.response.get_or_init(|| response);
         }
         if let Some(versions) = preparation.versions {
             let _ = facts.versions.calls.get_or_init(|| versions);
         }
-        if let Some((metadata, selected)) = preparation.typed {
-            let _ = facts.typed.get_or_init(|| metadata);
+        if let Some(typed) = typed {
+            let _ = facts.typed.get_or_init(|| typed);
+        }
+        if let Some(selected) = selected {
             let _ = facts.selected.get_or_init(|| selected);
         }
         if let Some(aura) = preparation.aura {
@@ -1558,7 +1656,7 @@ impl Code {
         Ok(self.recorded(found))
     }
 
-    /// The facts of this code given what `runtimes/2` holds for its hash.
+    /// The facts of this code given what `runtimes/3` holds for its hash.
     fn recorded(&self, found: Option<Arc<Prepared>>) -> Arc<Prepared> {
         if let Some(facts) = self.facts.get() {
             return Arc::clone(facts);
@@ -1587,97 +1685,93 @@ impl Code {
     /// The owned facts remain usable after the Store drops; their weak persistence owner keeps no
     /// database open. A derivation calls the instance `instance` selects, read before the
     /// preparation lock.
-    fn prepared(
+    fn prepared<F: FnOnce() -> Result<Instance, StoreError>>(
         &self,
-        instance: impl FnOnce() -> Result<Instance, StoreError>,
+        instance: F,
+        names: Option<&mut Names>,
     ) -> Result<Arc<Prepared>, StoreError> {
         let facts = self.record()?;
-        if facts.selected.get().is_some() {
-            return Ok(facts);
-        }
-        let instance = instance()?;
-        let _preparing_guard = facts.preparing.lock();
-        if facts.selected.get().is_some() {
-            return Ok(Arc::clone(&facts));
-        }
-        let mut preparation = Preparation::default();
-        let api = self.version.apis.iter().find(|(id, _)| *id == METADATA_API);
-        let metadata: OpaqueMetadata = match api.map(|(_, version)| *version) {
-            Some(1) => {
-                let selected = &facts.legacy;
-                let raw = match selected.response.get() {
-                    Some(response) => Arc::clone(response),
-                    None => {
-                        let response = Arc::<[u8]>::from(self.call(
-                            &instance,
-                            Call::METADATA.method(),
-                            &[],
-                        )?);
-                        preparation.responses.push((
-                            Call::METADATA,
-                            selected,
-                            Arc::clone(&response),
-                        ));
-                        response
+        if facts.selected.get().is_none() {
+            let instance = instance()?;
+            let _preparing_guard = facts.preparing.lock();
+            if facts.selected.get().is_none() {
+                let mut versions = None;
+                let mut preparation = Preparation::default();
+                let selected =
+                    self.select(&facts, &instance, &mut preparation, &mut versions, names);
+                let (choice, failure) = match selected {
+                    Ok(value) => (Ok(value), None),
+                    Err(error) => {
+                        (Err(Unread::Invalid(shukuzo_core::error::report(&error))), Some(error))
                     }
                 };
-                shukuzo_core::scale::decode_all(&raw)?
+                preparation.typed = Some(choice);
+                self.publish(&facts, preparation)?;
+                if let Some(error) = failure {
+                    return Err(error);
+                }
             }
-            Some(2) => {
-                self.prepare_listed(&facts, &instance)?;
-                return Ok(Arc::clone(&facts));
-            }
-            Some(_) | None => {
-                return Err(StoreError::UnsupportedMetadata);
-            }
-        };
-        preparation.typed = Some((Metadata::new(&metadata)?, Vec::from(&metadata[..])));
-        self.publish(&facts, preparation)?;
-        Ok(Arc::clone(&facts))
+        }
+        if let Some(Err(reason)) = facts.selected.get() {
+            return Err(StoreError::UnreadDeclaration(Box::new(reason.clone())));
+        }
+        Ok(facts)
     }
 
-    /// Prepares the typed metadata of a runtime whose Metadata API lists its versions: the
-    /// newest supported version's response, read on `instance`.
-    fn prepare_listed(&self, facts: &Prepared, instance: &Instance) -> Result<(), StoreError> {
-        let (versions, supplied) = match facts.versions.calls.get() {
-            Some(held) => (held.clone(), None),
-            None => {
-                let supplied =
-                    Arc::<[u8]>::from(self.call(instance, Call::VERSIONS.method(), &[])?);
-                (Versions::decode(&supplied), Some(supplied))
+    fn select<'facts>(
+        &self,
+        facts: &'facts Prepared,
+        instance: &Instance,
+        preparation: &mut Preparation<'facts>,
+        supplied: &'facts mut Option<Result<Versioned, shukuzo_core::scale::ScaleError>>,
+        names: Option<&mut Names>,
+    ) -> Result<(Metadata, Vec<u8>), StoreError> {
+        let api = self.version.apis.iter().find(|(id, _)| *id == METADATA_API);
+        let (call, selected, expected) = match api.map(|(_, version)| *version) {
+            Some(1) => (Call::METADATA, &facts.legacy, None),
+            Some(2) => {
+                let versions = match facts.versions.calls.get() {
+                    Some(held) => held,
+                    None => {
+                        let raw =
+                            Arc::<[u8]>::from(self.call(instance, Call::VERSIONS.method(), &[])?);
+                        let listed = supplied.insert(Versions::decode(&raw));
+                        preparation.responses.push((Call::VERSIONS, &facts.versions.response, raw));
+                        preparation.versions = Some(listed.clone());
+                        listed
+                    }
+                };
+                let listed = versions.as_ref().map_err(Clone::clone)?;
+                let newest = listed
+                    .iter()
+                    .filter(|(version, _)| (14..=16).contains(version))
+                    .max_by_key(|(version, _)| *version);
+                let Some((version, selected)) = newest else {
+                    return Err(StoreError::UnsupportedMetadata);
+                };
+                (Call::version(version), selected, Some(version))
             }
-        };
-        let mut preparation = Preparation::default();
-        if let Some(supplied) = supplied {
-            preparation.responses.push((Call::VERSIONS, &facts.versions.response, supplied));
-            preparation.versions = Some(versions.clone());
-        }
-        let listed = versions.as_ref().map_err(Clone::clone)?;
-        let newest = listed
-            .iter()
-            .filter(|(version, _)| (14..=16).contains(version))
-            .max_by_key(|(version, _)| *version);
-        let Some((version, selected)) = newest else {
-            return Err(StoreError::UnsupportedMetadata);
+            Some(_) | None => return Err(StoreError::UnsupportedMetadata),
         };
         let raw = match selected.response.get() {
             Some(response) => Arc::clone(response),
             None => {
-                let call = Call::version(version);
                 let response =
                     Arc::<[u8]>::from(self.call(instance, call.method(), &call.input())?);
                 preparation.responses.push((call, selected, Arc::clone(&response)));
                 response
             }
         };
-        let returned: Option<OpaqueMetadata> = shukuzo_core::scale::decode_all(&raw)?;
-        let Some(metadata) = returned else { return Err(StoreError::UnsupportedMetadata) };
-        let typed = Metadata::new(&metadata)?;
-        if typed.original().1.version() != version {
+        let metadata: OpaqueMetadata = match expected {
+            None => shukuzo_core::scale::decode_all(&raw)?,
+            Some(_) => shukuzo_core::scale::decode_all::<Option<_>>(&raw)?
+                .ok_or(StoreError::UnsupportedMetadata)?,
+        };
+        let typed = Metadata::decode(&metadata, None, names)?;
+        if expected.is_some_and(|version| typed.original().1.version() != version) {
             return Err(StoreError::UnsupportedMetadata);
         }
-        preparation.typed = Some((typed, Vec::from(&metadata[..])));
-        self.publish(facts, preparation)
+        Ok((typed, Vec::from(&metadata[..])))
     }
 
     fn call(&self, instance: &Instance, method: &str, input: &[u8]) -> Result<Vec<u8>, StoreError> {

@@ -208,7 +208,7 @@ fn pin(
     let published = view.committed();
     let mut selection = select(head, inputs, first, charge)?;
     let end = *selection.blocks.end();
-    lookup_inputs(capture, &mut selection, charge, working)?;
+    lookup_inputs(capture, &mut selection, charge)?;
     let mut file_charge = crate::import::charge(budget, 0)?;
     let (mut inventory, mut from, mut physical) = availability::selection::files(
         published,
@@ -268,9 +268,8 @@ fn lookup_inputs(
     capture: &Capture<'_>,
     selection: &mut Selection,
     charge: &mut shukuzo_core::memory::Charge,
-    working: &mut shukuzo_core::memory::Charge,
 ) -> Result<(), StoreError> {
-    let Capture { view, head, budget, lookups } = *capture;
+    let Capture { view, head, budget: _, lookups } = *capture;
     if lookups.is_empty() {
         return Ok(());
     }
@@ -283,42 +282,21 @@ fn lookup_inputs(
         let Some(blocks) = within(range.clone(), &(first..=last.min(head.header().number))) else {
             continue;
         };
-        let (runs, _run_charge) =
-            crate::code::history::typed_in(view.store(), view.committed(), blocks, None, budget)?;
-        for (_, identity, _) in runs {
-            let Some(identity) = identity else { continue };
-            let mut workspace = working.split(0);
-            if let Some(entry) = lookup_input(view.store(), &identity, lookup, &mut workspace)? {
+        for run in view.runtime_runs(&blocks)? {
+            let Ok(outcomes) = run.resolution else { continue };
+            let entry = match lookup {
+                LookupSource::Events(_) => outcomes.event(),
+                LookupSource::Signers(_) => outcomes
+                    .signer()
+                    .map(|_| Entry::Index(shukuzo_core::schema::declaration::account_path())),
+            };
+            if let Some(entry) = entry {
                 keep_input(&mut selection.entries, &entry, charge)?;
             }
         }
     }
     selection.blocks = first.saturating_sub(1)..=last;
     Ok(())
-}
-
-fn lookup_input(
-    store: &Store,
-    identity: &[u8; crate::runtime::DIGEST_BYTES],
-    lookup: &LookupSource,
-    charge: &mut shukuzo_core::memory::Charge,
-) -> Result<Option<Entry>, StoreError> {
-    if matches!(lookup, LookupSource::Events(_)) {
-        let facts = store.runtimes().recorded_facts(identity)?;
-        return Ok(facts.and_then(|facts| facts.metadata().events().cloned()));
-    }
-    let Some(table) = store.recorded_table(identity)? else { return Ok(None) };
-    let Some((_, path)) = table.account().filter(|(_, path)| !path.segments.is_empty()) else {
-        return Ok(None);
-    };
-    let mut bytes = 0_usize;
-    for segment in &path.segments {
-        bytes = bytes
-            .checked_add(segment.len() + size_of::<String>())
-            .ok_or(StoreError::SizeOverflow)?;
-    }
-    charge.grow(bytes)?;
-    Ok(Some(Entry::Index(path.clone())))
 }
 
 fn index_schemas(
@@ -849,7 +827,7 @@ impl History {
                 .flatten()
                 .find(|(_, (_, positions))| positions.is_empty())
                 .map(|(_, (storage, _))| storage.types())
-                .ok_or(StoreError::MissingEventDeclaration)?;
+                .ok_or(StoreError::UnsupportedMetadata)?;
             return Ok((storage, None));
         }
         let current = crate::import::index::domain::key_schema(sources.as_ref())

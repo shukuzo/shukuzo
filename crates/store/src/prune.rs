@@ -924,7 +924,7 @@ fn prune_code_history(
     // reason: facts of code run before a block recorded it go unused with no identity deleted.
     crate::runtime::follow_code(write, store)?;
     if forgotten {
-        code::declared::fold(write, store)?;
+        code::declared::fold(write, store, None)?;
     }
     let _ = code::history::prune::<code::history::HeapPages>(
         &mut write.open_table(<code::history::HeapPages as code::history::Family>::TABLE)?,

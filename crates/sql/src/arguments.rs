@@ -224,6 +224,7 @@ impl Variants {
 pub(crate) struct Call {
     pub locations: Vec<Location>,
     pub source: Source,
+    pub events: Option<Box<str>>,
     pub keys: Vec<(usize, ScalarValue)>,
     pub signer: Option<ScalarValue>,
     pub columns: Columns,
@@ -647,6 +648,7 @@ impl<'call> Arguments<'call> {
         self.calls.push(Call {
             locations: vec![location],
             source,
+            events: None,
             keys: Vec::new(),
             signer: None,
             columns: Columns::default(),
@@ -720,6 +722,7 @@ impl<'call> Arguments<'call> {
                     self.calls.push(Call {
                         locations: vec![location],
                         source,
+                        events: None,
                         keys: Vec::new(),
                         signer: None,
                         columns: Columns::default(),
@@ -750,9 +753,12 @@ impl<'call> Arguments<'call> {
             return Ok(());
         }
         let values = self.values(&bound, function, arguments)?;
+        let events =
+            if bound == "events" { Some(format!("{relation}").into_boxed_str()) } else { None };
         self.calls.push(Call {
             locations: vec![location],
             source: Source::Function { name: bound, values },
+            events,
             keys: Vec::new(),
             signer: None,
             columns: Columns::default(),

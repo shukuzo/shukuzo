@@ -2678,7 +2678,7 @@ fn a_code_deletion_refuses_only_the_blocks_it_executes() {
                 .unwrap();
         }
     }
-    code::declared::fold(&write, &store).unwrap();
+    code::declared::fold(&write, &store, None).unwrap();
     store.commit_flushed(write, store.core().facts()).unwrap();
     let clock = store.read_view().clock().unwrap();
     assert_eq!(clock.at(4073).unwrap(), 4_073_000);

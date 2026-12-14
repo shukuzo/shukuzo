@@ -9,7 +9,6 @@ use crate::decode::DecodeError;
 use crate::error::ErrorKind;
 use crate::schema::SchemaError;
 
-mod account;
 pub mod table;
 
 /// Reasons extrinsics or their metadata are refused.
@@ -32,8 +31,6 @@ pub enum ExtrinsicError {
     MissingCall,
     /// The metadata's extrinsic signature is not read; the boxed error says why.
     ReadSignature(Box<ExtrinsicInfoError<'static>>),
-    /// The input ends inside a signed account.
-    UnexpectedEnd,
     /// An extension version refers to a declaration the metadata does not hold.
     UnknownExtension {
         /// The extension version.
@@ -58,7 +55,6 @@ impl ExtrinsicError {
             | Self::LengthMismatch { declared: _, available: _ }
             | Self::MissingCall
             | Self::ReadSignature(_)
-            | Self::UnexpectedEnd
             | Self::UnsupportedSignedAddress
             | Self::UnknownExtension { version: _, index: _ }
             | Self::UnknownVersion { version: _ } => ErrorKind::Source,
@@ -97,7 +93,6 @@ impl fmt::Display for ExtrinsicError {
             }
             Self::MissingCall => f.write_str("the extrinsic type declares no Call parameter"),
             Self::ReadSignature(_) => f.write_str("extrinsic signature metadata is not read"),
-            Self::UnexpectedEnd => f.write_str("input ends inside a signed account"),
             Self::UnsupportedSignedAddress => {
                 f.write_str("the signed address does not name an account")
             }
@@ -120,7 +115,6 @@ impl error::Error for ExtrinsicError {
             Self::ReadSignature(source) => Some(source.as_ref()),
             Self::LengthMismatch { declared: _, available: _ }
             | Self::MissingCall
-            | Self::UnexpectedEnd
             | Self::UnsupportedSignedAddress
             | Self::UnknownExtension { version: _, index: _ }
             | Self::UnknownVersion { version: _ } => None,

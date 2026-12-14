@@ -84,8 +84,9 @@ fn measure(
         _ => unreachable!("V14 and V16 extrinsic declarations"),
     };
     let source = Schema::try_new(Arc::clone(&metadata), &identity, &[]).unwrap();
-    let expected = Table::try_from_schema(&source).unwrap();
     let (signature, extensions) = extract();
+    let signer = source.address(signature.address_id).unwrap().1.signer();
+    let expected = Table::try_from_schema(&source, signer).unwrap();
     let columns = expected.types().columns();
     assert_eq!(columns[0].0, signature.address_id);
     assert_eq!(columns[1].0, signature.signature_id);
@@ -111,7 +112,7 @@ fn measure(
     assert_eq!(fields[5].name(), "signed_account");
     assert_eq!(view_cases::construct(expected.field()), **expected.field());
     let cold = || Table::try_new(Arc::clone(&metadata), &identity).unwrap().unwrap();
-    let shared = || Table::try_from_schema(&source).unwrap();
+    let shared = || Table::try_from_schema(&source, signer).unwrap();
     for table in [cold(), shared()] {
         assert_eq!(table.field(), expected.field());
         assert_eq!(table.types().columns(), columns);

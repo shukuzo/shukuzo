@@ -4,7 +4,6 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use parity_scale_codec::{Compact, Decode as _, Encode as _};
-use scale_info::TypeDef;
 use shukuzo_core::decode::program::{Program, ScannedMember};
 use shukuzo_core::extrinsic::table::Table;
 use shukuzo_core::memory::Charge;
@@ -109,21 +108,8 @@ impl Events {
         admit: &mut Charge,
     ) -> Result<Self, StoreError> {
         let registry = storage.types().registry();
-        let records = storage.info().value_id;
-        let Some(TypeDef::Sequence(sequence)) = registry.resolve(records).map(|ty| &ty.type_def)
-        else {
-            return Err(StoreError::UnsupportedMetadata);
-        };
-        let Some(TypeDef::Composite(record)) =
-            registry.resolve(sequence.type_param.id).map(|ty| &ty.type_def)
-        else {
-            return Err(StoreError::UnsupportedMetadata);
-        };
-        let [_, event, _] = record.fields.as_slice() else {
-            return Err(StoreError::UnsupportedMetadata);
-        };
-        let outer = event.ty.id;
-        let keyed = crate::schema::events::keyed(registry, records)?;
+        let [_, outer, _] = storage.event_layout()?;
+        let keyed = crate::schema::events::keyed(registry, outer)?;
         let mut work = admit.split(0);
         let ids = domains.iter().map(|(_, domain)| domain.len()).sum::<usize>();
         work.grow(crate::availability::tree_bytes::<u32>(ids + 1)?)?;
@@ -190,26 +176,17 @@ impl Events {
         emit: &mut impl FnMut(usize, Result<crate::file::Row, StoreError>) -> Result<bool, StoreError>,
     ) -> Result<bool, StoreError> {
         let Record { entry, block, position, bytes: record } = *source;
-        let Some((suffix, used)) = event_suffix(record, &self.keyed, position) else {
-            return Err(at_input(
-                block,
-                IndexInput::Event(Some(position)),
-                StoreError::UnsupportedEventShape,
-            ));
+        let invalid = || {
+            at_input(block, IndexInput::Event(Some(position)), StoreError::UnsupportedEventShape)
         };
-        let suffix = suffix.get(..used).expect("a compact position fits its suffix");
         let start = if record.first() == Some(&0) { 5 } else { 1 };
-        let Some(event) = found.iter().find(|member| {
-            member.ty() == self.outer
-                && member.range().start == start
-                && member.range().end >= start + 2
-        }) else {
-            return Err(at_input(
-                block,
-                IndexInput::Event(Some(position)),
-                StoreError::UnsupportedEventShape,
-            ));
-        };
+        let event = found
+            .iter()
+            .find(|member| member.ty() == self.outer && member.range().start == start)
+            .ok_or_else(invalid)?;
+        let encoded = record.get(event.range().clone()).ok_or_else(invalid)?;
+        let (suffix, used) = event_suffix(encoded, &self.keyed, position).ok_or_else(invalid)?;
+        let suffix = suffix.get(..used).expect("a compact position fits its suffix");
         let payload = start + 2..event.range().end;
         for (at, domain) in self.domains.iter().filter(|(at, _)| takers.contains(at)) {
             let mut scratch = admit.split(0);
@@ -258,7 +235,9 @@ fn occurrences<'record>(
         {
             continue;
         }
-        let raw = record.get(range.clone()).expect("a scanner report is within the record");
+        let raw = record.get(range.clone()).ok_or_else(|| {
+            at_input(block, IndexInput::Event(Some(position)), StoreError::UnsupportedEventShape)
+        })?;
         let mut integer = [0; size_of::<u128>()];
         let plain = member.plain(record, &mut integer).map_err(|error| {
             at_input(block, IndexInput::Event(Some(position)), StoreError::from(error))

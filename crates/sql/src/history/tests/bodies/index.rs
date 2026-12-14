@@ -379,6 +379,15 @@ fn events_code() -> Vec<u8> {
 
 /// [`events_code`] at `version` with its events under `event_entry`, which declares `default`.
 fn events_runtime(version: u32, event_entry: &'static str, default: Option<Vec<u8>>) -> Vec<u8> {
+    records_runtime::<AccountRecord, RuntimeEvent, Transfers>(version, event_entry, default, 9)
+}
+
+fn records_runtime<R: TypeInfo + 'static, E: TypeInfo + 'static, T: TypeInfo + 'static>(
+    version: u32,
+    event_entry: &'static str,
+    default: Option<Vec<u8>>,
+    index: u8,
+) -> Vec<u8> {
     let modifier = match default {
         Some(_) => v15::StorageEntryModifier::Default,
         None => v15::StorageEntryModifier::Optional,
@@ -386,7 +395,7 @@ fn events_runtime(version: u32, event_entry: &'static str, default: Option<Vec<u
     let mut entries = vec![v15::StorageEntryMetadata {
         name: event_entry,
         modifier,
-        ty: v15::StorageEntryType::Plain(meta_type::<Vec<AccountRecord>>()),
+        ty: v15::StorageEntryType::Plain(meta_type::<Vec<R>>()),
         default: default.unwrap_or_default(),
         docs: Vec::new(),
     }];
@@ -411,10 +420,10 @@ fn events_runtime(version: u32, event_entry: &'static str, default: Option<Vec<u
                 name: "Balances",
                 storage: Some(v15::PalletStorageMetadata { prefix: "System", entries }),
                 calls: None,
-                event: Some(v15::PalletEventMetadata { ty: meta_type::<Transfers>() }),
+                event: Some(v15::PalletEventMetadata { ty: meta_type::<T>() }),
                 constants: Vec::new(),
                 error: None,
-                index: 9,
+                index,
                 docs: Vec::new(),
             }],
             v15::ExtrinsicMetadata {
@@ -429,13 +438,88 @@ fn events_runtime(version: u32, event_entry: &'static str, default: Option<Vec<u
             Vec::new(),
             v15::OuterEnums {
                 call_enum_ty: meta_type::<Call>(),
-                event_enum_ty: meta_type::<RuntimeEvent>(),
+                event_enum_ty: meta_type::<E>(),
                 error_enum_ty: meta_type::<()>(),
             },
             v15::CustomMetadata { map: BTreeMap::new() },
         )
         .into(),
     )
+}
+
+#[tokio::test]
+async fn the_event_before_the_phase_is_not_an_event_record_layout() {
+    let record = (accounts::Outer::Balances(accounts::Transfer::Empty), false);
+    assert_eq!(record.encode(), [0, 0, 0]);
+    refused_layout(record).await;
+}
+
+#[derive(Encode, TypeInfo)]
+struct Moved {
+    phase: accounts::Nested,
+    other: u8,
+    event: accounts::Outer,
+}
+
+#[tokio::test]
+async fn an_event_in_the_phase_cannot_supply_the_index() {
+    let paid = accounts::Transfer::Paid(AccountId32::new([3; 32]));
+    refused_layout(Moved {
+        phase: accounts::Nested::B(accounts::Outer::Balances(paid)),
+        other: 0,
+        event: accounts::Outer::Balances(accounts::Transfer::Empty),
+    })
+    .await;
+}
+
+async fn refused_layout<R: TypeInfo + Encode + 'static>(record: R) {
+    let code =
+        records_runtime::<R, accounts::Outer, accounts::Transfer>(1, "Events", Some(vec![0]), 0);
+    let key = frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();
+    let before = BTreeMap::from([(CODE.to_vec(), code)]);
+    let mut after = before.clone();
+    let _ = after.insert(key, vec![record].encode());
+    let (_directory, store, _, _) =
+        tests::imported(vec![before, after.clone(), after], Default::default(), None, &[], false);
+    let session = tests::session(&store, 64 << 20).await;
+    let facts = &session.tables().code.as_ref().unwrap().facts;
+    assert!(facts.outcomes().event().is_some());
+    let refusal = session
+        .prepare("SELECT * FROM events WHERE block = 4094", ParamValues::List(Vec::new()), false)
+        .await
+        .map(|(plan, _)| plan)
+        .unwrap_err();
+    let text = shukuzo_core::error::report(&refusal);
+    assert!(
+        text.contains("4094")
+            && text.contains(&shukuzo_store::StoreError::UnsupportedEventShape.to_string()),
+        "{text}"
+    );
+
+    let entry = Entry::Index(path(AccountId32::type_info()));
+    let head = store.finalized(None).unwrap().unwrap();
+    let budget = Arc::new(Budget::new(64 << 20).unwrap());
+    let request = shukuzo_store::import::Requested {
+        entries: BTreeSet::from([entry.clone()]),
+        blocks: 4094..=4094,
+    };
+    let history = store.history(&head, &[request], Some(&budget)).unwrap();
+    let error = store
+        .prepare_lookup(
+            Arc::new(history),
+            entry,
+            Occurrence::Events,
+            4094..=4094,
+            &[&[]],
+            &budget,
+            &|| true,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&error, shukuzo_store::StoreError::InvalidIndexInput { block: 4094, cause, .. }
+        if matches!(cause.as_ref(), shukuzo_store::StoreError::UnsupportedEventShape)),
+        "{error}"
+    );
 }
 
 #[tokio::test]
@@ -606,7 +690,7 @@ async fn an_answer_passes_once_over_a_block_and_reads_the_events_the_walk_reads(
     assert_eq!(arrow::compute::filter_record_batch(&walked, &mask).unwrap(), keyed);
 
     let statement = events_statement(&session);
-    let reader = crate::events::Reader::new(&statement, 4093..=4095).unwrap();
+    let reader = crate::events::Reader::new(&statement, 4093..=4095, "events").unwrap();
     let budget = Arc::new(Budget::new(256 << 20).unwrap());
     let mut charge = budget.charge(0).unwrap();
     for (block, records) in (4093..).zip(&values) {
@@ -668,7 +752,7 @@ async fn a_posted_event_needs_a_stored_value() {
         let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
         let session = tests::session(&store, 64 << 20).await;
         let statement = events_statement(&session);
-        let reader = crate::events::Reader::new(&statement, 4093..=4095).unwrap();
+        let reader = crate::events::Reader::new(&statement, 4093..=4095, "events").unwrap();
         let mut charge = Arc::new(Budget::new(64 << 20).unwrap()).charge(0).unwrap();
         let mut walk = Vec::new();
         reader.visit(4094, None, &mut charge, read(&mut walk)).unwrap();
@@ -705,7 +789,7 @@ async fn a_last_posted_event_checks_the_end_of_its_value() {
         tests::imported(vec![valid, junk.clone(), junk], Default::default(), None, &[], false);
     let session = tests::session(&store, 64 << 20).await;
     let statement = events_statement(&session);
-    let reader = crate::events::Reader::new(&statement, 4093..=4094).unwrap();
+    let reader = crate::events::Reader::new(&statement, 4093..=4094, "events").unwrap();
     let mut charge = Arc::new(Budget::new(64 << 20).unwrap()).charge(0).unwrap();
     let mut walk = Vec::new();
     reader.visit(4093, None, &mut charge, read(&mut walk)).unwrap();
@@ -1246,28 +1330,14 @@ async fn signer_equality_reads_an_index_then_falls_back_to_a_strict_run() {
         let query = "SELECT block, index FROM extrinsics WHERE block BETWEEN 4094 AND 4095
             AND signed_account = X'0303030303030303030303030303030303030303030303030303030303030303'
             ORDER BY block, index";
-        if malformed {
-            let (plan, _statement) =
-                session.prepare(query, ParamValues::List(Vec::new()), false).await.unwrap();
-            let error = datafusion::dataframe::DataFrame::new(session.state().clone(), plan)
-                .collect()
-                .await
-                .unwrap_err();
-            assert_eq!(
-                crate::error::wording(&error).to_string(),
-                "history: extrinsic does not decode: the signed address does not name an account"
-            );
-            let positions = tests::rows(
-                &mut session,
-                "SELECT block, index FROM extrinsics WHERE block BETWEEN 4094 AND 4095",
-            )
-            .await;
-            assert_eq!(positions.num_rows(), 2);
-        } else {
-            let rows = tests::rows(&mut session, query).await;
-            assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4095]);
-            assert_eq!(rows.column(1).as_primitive::<UInt32Type>().values(), &[0, 0]);
-        }
+        let rows = tests::rows(&mut session, query).await;
+        assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094]);
+        assert_eq!(rows.column(1).as_primitive::<UInt32Type>().values(), &[0]);
+        let positions = tests::rows(&mut session,
+            "SELECT block, index, signed_account FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY block",
+        ).await;
+        assert_eq!(positions.num_rows(), 2);
+        assert!(positions.column(2).is_null(1));
     }
 }
 
@@ -1549,19 +1619,28 @@ async fn events_refuse_a_missing_or_ambiguous_declared_source() {
             false,
         );
         let session = tests::session(&store, 64 << 20).await;
-        for sql in [
-            "SELECT * FROM events WHERE block = 4094 LIMIT 0",
-            "SELECT * FROM events('sp_core::crypto::AccountId32', X'00', 4094, 4094) LIMIT 0",
+        for (written, sql) in [
+            ("events", "SELECT * FROM events WHERE block = 4094 LIMIT 0"),
+            (
+                "events('sp_core::crypto::AccountId32', X'00', 4094, 4094)",
+                "SELECT * FROM events('sp_core::crypto::AccountId32', X'00', 4094, 4094) LIMIT 0",
+            ),
         ] {
             let error = session
                 .prepare(sql, ParamValues::List(Vec::new()), false)
                 .await
                 .map(|(plan, _)| plan)
                 .unwrap_err();
-            let message = shukuzo_core::error::report(&error);
-            assert!(
-                message.contains("block 4094") && message.contains("unique event record"),
-                "{message}"
+            let detail = if duplicate {
+                "2 storage entries holding its event records, Ledger.Events and Ledger.Different. Read them as the tables Ledger.Events and Ledger.Different."
+            } else {
+                "no storage entry whose value is a list of records holding its event type. No later runtime of this chain supplies the required declaration."
+            };
+            assert_eq!(
+                crate::error::wording(&error).to_string(),
+                format!(
+                    "{written} over blocks 4093 to 4095: the runtime of these blocks (spec 1) declares {detail}"
+                )
             );
         }
         let _ = session
@@ -1577,6 +1656,6 @@ async fn events_refuse_a_missing_or_ambiguous_declared_source() {
 
 /// A statement capturing the events entry, which an events reader reads.
 fn events_statement(session: &Session) -> crate::tables::Statement {
-    let events = session.tables().code.as_ref().unwrap().metadata.events().unwrap().clone();
+    let events = session.tables().code.as_ref().unwrap().facts.outcomes().event().unwrap();
     tests::statement(session, [events])
 }

@@ -865,7 +865,7 @@ mod tests {
                 ("shukuzo_cache_entries{cache=identities}", identities),
             ]
         };
-        reads(&registry, &entries(1, 1, 1, 0, 0, 0));
+        reads(&registry, &entries(1, 1, 0, 0, 0, 0));
         let code = sp_crypto_hashing::blake2_256(
             &store.state().unwrap().storage(sp_storage::well_known_keys::CODE).unwrap().unwrap(),
         );
@@ -880,7 +880,7 @@ mod tests {
                 .storage(&identity, &shukuzo_core::merkle::Entry::Extrinsics, || Ok(None))
                 .unwrap();
         }
-        reads(&registry, &entries(1, 1, 2, 2, 4, 1));
+        reads(&registry, &entries(1, 1, 1, 2, 4, 1));
         // reason: a schema the code declares is found by the code's identity, kept once.
         for _ in 0..2 {
             let _ = store.declared(&code, &shukuzo_core::merkle::Entry::Extrinsics).unwrap();

@@ -1246,7 +1246,16 @@ mod tests {
         assert!(durations.get(hash).unwrap().is_none());
         #[expect(clippy::type_complexity, reason = "the persisted exact runtime call facts")]
         let ((version, selected, calls), _aura): (
-            (sp_version::RuntimeVersion, Option<Vec<u8>>, Vec<((String, Vec<u8>), Vec<u8>)>),
+            (
+                sp_version::RuntimeVersion,
+                Option<
+                    Result<
+                        (crate::code::declared::Resolution, Vec<u8>),
+                        crate::code::declared::Unread,
+                    >,
+                >,
+                Vec<((String, Vec<u8>), Vec<u8>)>,
+            ),
             Option<Vec<u8>>,
         ) = shukuzo_core::scale::decode_all(row.value()).unwrap();
         assert_eq!(version.spec_version, 99);
@@ -1254,9 +1263,13 @@ mod tests {
             && input.is_empty()
             && !bytes.is_empty()));
         if point == "runtime-preparation" {
-            let identity = sp_core::blake2_256(&selected.unwrap());
+            let (resolution, bytes) = selected.unwrap().unwrap();
+            let identity = sp_core::blake2_256(&bytes);
+            assert_eq!(resolution.unwrap().identity, identity);
             let index = read.open_table(crate::runtime::METADATA_IDENTITIES).unwrap();
             assert!(index.get((identity, hash)).unwrap().is_some());
+        } else {
+            assert_eq!(selected, None);
         }
     }
 

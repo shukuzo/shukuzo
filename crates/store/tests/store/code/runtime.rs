@@ -128,7 +128,7 @@ fn prepared_runtime_survives_reopen_and_store_drop() {
     assert_eq!(logged_calls(TARGET), 1, "reopen reads successful persisted facts");
 }
 
-/// The version and metadata identity of code named by its hash come from one call: `runtimes/2`
+/// The version and metadata identity of code named by its hash come from one call: `runtimes/3`
 /// answers without reading bytes for the code a store records, whose metadata the recording
 /// derived.
 #[test]
@@ -182,7 +182,7 @@ fn executed_substitute_owns_persisted_facts() {
     let db = redb::Database::open(directory.path().join("store.redb")).unwrap();
     let read = db.begin_read().unwrap();
     let table =
-        read.open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("runtimes/2")).unwrap();
+        read.open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("runtimes/3")).unwrap();
     assert!(table.get(sp_crypto_hashing::blake2_256(&original)).unwrap().is_none());
     let row = table.get(selected.code().hash()).unwrap().unwrap();
     let durations =
@@ -190,16 +190,27 @@ fn executed_substitute_owns_persisted_facts() {
     assert!(durations.get(sp_crypto_hashing::blake2_256(&original)).unwrap().is_none());
     assert_eq!(durations.get(selected.code().hash()).unwrap().unwrap().value(), [1]);
     #[expect(clippy::type_complexity, reason = "the persisted runtime fact inventory")]
-    let ((_, typed, responses), aura): (
-        (sp_version::RuntimeVersion, Option<Vec<u8>>, Vec<((String, Vec<u8>), Vec<u8>)>),
+    let ((_, selected, responses), aura): (
+        (
+            sp_version::RuntimeVersion,
+            Option<
+                Result<
+                    (shukuzo_store::code::declared::Resolution, Vec<u8>),
+                    shukuzo_store::code::declared::Unread,
+                >,
+            >,
+            Vec<((String, Vec<u8>), Vec<u8>)>,
+        ),
         Option<Vec<u8>>,
     ) = shukuzo_core::scale::decode_all(row.value()).unwrap();
+    let (resolution, typed) = selected.unwrap().unwrap();
+    assert_eq!(resolution.unwrap().identity, sp_core::blake2_256(&typed));
     assert!(aura.is_none());
     assert_eq!(responses.len(), 1);
     let ((method, input), original_response) = &responses[0];
     assert_eq!(method, "Metadata_metadata");
     assert_eq!(input, b"");
-    assert_eq!(*original_response, sp_core::OpaqueMetadata::new(typed.unwrap()).encode());
+    assert_eq!(*original_response, sp_core::OpaqueMetadata::new(typed).encode());
     assert_eq!((logged_calls(ORIGINAL), logged_calls(EXECUTED)), (0, 1));
 }
 
@@ -215,7 +226,7 @@ fn aborted_runtime_row_keeps_successful_facts() {
     let db = redb::Database::open(directory.path().join("store.redb")).unwrap();
     let write = db.begin_write().unwrap();
     let _ = write
-        .open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("runtimes/2"))
+        .open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("runtimes/3"))
         .unwrap()
         .insert(sp_crypto_hashing::blake2_256(&blob), b"partial runtime fact".as_slice())
         .unwrap();

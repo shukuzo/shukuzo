@@ -2440,7 +2440,7 @@ async fn metadata_state_call() {
         .unwrap();
     let read = db.begin_read().unwrap();
     let table =
-        read.open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("runtimes/2")).unwrap();
+        read.open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("runtimes/3")).unwrap();
     assert!(table.get(code).unwrap().is_some(), "state_call must persist its raw facts");
     drop(table);
     drop(read);
@@ -2456,7 +2456,7 @@ async fn metadata_state_call() {
 }
 
 /// `state_getMetadata` answers a fault of the store's record as an error, and the SDK's call does
-/// not execute the runtime in its place: a record of the runtime in `runtimes/2` that no longer
+/// not execute the runtime in its place: a record of the runtime in `runtimes/3` that no longer
 /// decodes fails the call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metadata_surfaces_store_errors() {
@@ -2511,7 +2511,7 @@ async fn metadata_surfaces_store_errors() {
         .unwrap();
     let write = db.begin_write().unwrap();
     let _ = write
-        .open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("runtimes/2"))
+        .open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("runtimes/3"))
         .unwrap()
         .insert(code, b"damaged".as_slice())
         .unwrap();
@@ -3133,7 +3133,7 @@ fn executed_runtime_facts_match_sdk_and_reopen() {
                     let db = redb::Database::open(database).unwrap();
                     let read = db.begin_read().unwrap();
                     let rows = read
-                        .open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("runtimes/2"))
+                        .open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("runtimes/3"))
                         .unwrap();
                     for hash in &prepared {
                         table.push(json!({"phase":phase,"persisted_hash":hex::encode(hash),"pass":rows.get(hash).unwrap().is_some()}));

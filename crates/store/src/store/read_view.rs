@@ -13,7 +13,7 @@ use sp_runtime::generic::BlockId;
 
 use crate::finality::{self, Finalized};
 use crate::store::{self, Clock, Committed, Hold, Store};
-use crate::{StoreError, availability, code, import};
+use crate::{StoreError, availability, import};
 
 /// A publication shared by the captures of a statement. Drop it after selecting those captures;
 /// the resulting readers keep the specific sources they use.
@@ -152,42 +152,106 @@ impl ReadView {
         states: RangeInclusive<u32>,
         context: CallContext,
         budget: Option<&Arc<Budget>>,
-    ) -> Result<code::Capture, StoreError> {
-        code::capture(&self.store, head, states, context, budget)?.check_in(
+    ) -> Result<crate::code::Capture, StoreError> {
+        crate::code::capture(&self.store, head, states, context, budget)?.check_in(
             &self.store,
             &self.published,
-            code::Headers::Captured,
+            crate::code::Headers::Captured,
         )
     }
 
     /// How often the declaration history's rows have changed: what is declared from them is
     /// good for one value of it.
     pub fn declarations_revision(&self) -> Result<u64, StoreError> {
-        let table = self.published.read.open_table(code::declared::DECLARATIONS)?;
-        code::declared::revision(&table)
+        let table = self.published.read.open_table(crate::code::declared::DECLARATIONS)?;
+        crate::code::declared::revision(&table)
+    }
+
+    /// The full runtime intervals meeting `blocks`, from this publication. A gap has no code.
+    pub fn runtime_runs(
+        &self,
+        blocks: &RangeInclusive<u32>,
+    ) -> Result<Vec<crate::code::declared::Run>, StoreError> {
+        let mut runs = Vec::new();
+        self.visit_runtimes(blocks, |run| {
+            runs.push(run);
+            true
+        })?;
+        Ok(runs)
+    }
+
+    /// Visits complete runtime intervals in block order until the reader returns false.
+    pub fn visit_runtimes<F: FnMut(crate::code::declared::Run) -> bool>(
+        &self,
+        blocks: &RangeInclusive<u32>,
+        mut visit: F,
+    ) -> Result<(), StoreError> {
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        let (head, _) = self.head().ok_or(StoreError::MissingHead)?;
+        let selected = self.published.read.open_table(crate::code::declared::DECLARATIONS)?;
+        let prepared = self.published.read.open_table(crate::runtime::PREPARED)?;
+        let mut selections = crate::code::declared::selections(&selected)?;
+        let mut current = selections.next().transpose()?;
+        // Bound: each pass consumes one selection, through the requested last block.
+        while let Some((state, runtime)) = current {
+            let first = if state == 0 { 0 } else { state.saturating_add(1) };
+            if first > *blocks.end() || first > head {
+                break;
+            }
+            current = selections.next().transpose()?;
+            let last = match &current {
+                Some((next, _)) => head.min(*next),
+                None => head,
+            };
+            if last < *blocks.start() {
+                continue;
+            }
+            if let Some(code) = runtime.code() {
+                let row = prepared.get(code)?.ok_or(StoreError::MissingRecord)?;
+                let (version, Some(choice)) =
+                    crate::runtime::head::<crate::code::declared::Resolution, _>(&mut row.value())?
+                else {
+                    return Err(StoreError::RecordMismatch);
+                };
+                let resolution = match choice {
+                    Ok(outcome) => outcome,
+                    Err(reason) => Err(reason),
+                };
+                if !visit(crate::code::declared::Run {
+                    blocks: first..=last,
+                    spec: version.spec_version,
+                    resolution,
+                }) {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// What the chain's runtimes declare as `pallet`.`member`: a row at each source state from
-    /// which that changes, ascending, typing blocks as `code::typing` maps source states.
+    /// which that changes, ascending, typing blocks as `crate::code::typing` maps source states.
     pub fn declarations(
         &self,
-        kind: code::declared::Kind,
+        kind: crate::code::declared::Kind,
         pallet: &str,
         member: &str,
-    ) -> Result<Vec<(u32, code::declared::Held)>, StoreError> {
-        let table = self.published.read.open_table(code::declared::DECLARATIONS)?;
-        code::declared::read(&table, kind, pallet, member)
+    ) -> Result<Vec<(u32, crate::code::declared::Held)>, StoreError> {
+        let table = self.published.read.open_table(crate::code::declared::DECLARATIONS)?;
+        crate::code::declared::read(&table, kind, pallet, member)
     }
 
     /// Every name of `kind` that a runtime selected at or below state `through` declares, each
     /// pallet with its members.
     pub fn declared_names(
         &self,
-        kind: code::declared::Kind,
+        kind: crate::code::declared::Kind,
         through: u32,
     ) -> Result<BTreeMap<String, BTreeSet<String>>, StoreError> {
-        let table = self.published.read.open_table(code::declared::DECLARATIONS)?;
-        code::declared::names(&table, kind, through)
+        let table = self.published.read.open_table(crate::code::declared::DECLARATIONS)?;
+        crate::code::declared::names(&table, kind, through)
     }
 
     /// Selects history from this publication.

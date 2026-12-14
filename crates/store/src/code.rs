@@ -126,7 +126,7 @@ impl Source {
 
     /// The hash of the code this source selects under any context, with the block from which a
     /// substitute replaces the stored code, where one does; none where a substitute may apply and
-    /// the stored code's version is neither recorded nor held. `runtimes/2` answers that version,
+    /// the stored code's version is neither recorded nor held. `runtimes/3` answers that version,
     /// so the code's bytes are read only where it records none, and no metadata is decoded.
     pub fn identity(&self) -> Result<Option<Identity>, StoreError> {
         let stored = self.value.hash();
@@ -178,7 +178,7 @@ impl Source {
     /// The metadata identity and spec version of the code this source selects, as `prepare`
     /// selects it under any context, without its header; none where its code is absent or has no
     /// Metadata API.
-    /// `runtimes/2` answers by the stored code's hash, so code is read only where it records too
+    /// `runtimes/3` answers by the stored code's hash, so code is read only where it records too
     /// little, and no recorded metadata is decoded.
     pub fn declared(&self) -> Result<Option<([u8; HASH_BYTES], u32)>, StoreError> {
         let Reader { core, runtimes, charge, _lease: _ } = &*self.reader;
@@ -190,7 +190,7 @@ impl Source {
 
 /// The metadata identity and spec version of the code selected for stored code `hash` at source
 /// state `number` under any context; none where `content` is absent or the code has no Metadata
-/// API. `runtimes/2` answers by the hash, so `content` is read only where it records no metadata,
+/// API. `runtimes/3` answers by the hash, so `content` is read only where it records no metadata,
 /// and only code read for it derives its metadata.
 fn selected_declaration(
     chain: &Chain,
@@ -199,10 +199,10 @@ fn selected_declaration(
     hash: &H256,
     content: impl FnOnce() -> Result<Option<history::Content>, StoreError>,
 ) -> Result<Option<([u8; HASH_BYTES], u32)>, StoreError> {
-    if let Some((identity, spec)) = runtimes.declarer(&hash.0)? {
-        return match replaced(chain, number, spec) {
+    if let Some(held) = runtimes.declarer(&hash.0)? {
+        return match replaced(chain, number, held.spec) {
             Some((_, code)) => declaration(&runtimes.attach(code)),
-            None => Ok(Some((identity, spec))),
+            None => Ok(held.identity.map(|identity| (identity, held.spec))),
         };
     }
     let Some(content) = content()? else { return Ok(None) };

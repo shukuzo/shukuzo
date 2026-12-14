@@ -1846,7 +1846,6 @@ macro_rules! chain_tables {
             $transaction,
             <crate::code::history::HeapPages as crate::code::history::Family>::TABLE,
         )?;
-        $required($transaction, crate::runtime::PREPARED)?;
         $required($transaction, crate::runtime::METADATA_IDENTITIES)?;
     };
 }
@@ -2016,7 +2015,10 @@ fn require_tables(read: &ReadTransaction) -> Result<u32, StoreError> {
     let mut inventory = Inventory { read, names: BTreeSet::new() };
     let held = &mut inventory;
     chain_tables!(held, open_required);
-    if version == crate::format::STORE {
+    let prepared =
+        if version < crate::format::STORE { runtime::PREVIOUS } else { runtime::PREPARED };
+    open_required(held, prepared)?;
+    if version >= crate::format::SLOTS {
         open_required(held, runtime::DURATIONS)?;
     }
     open_required(held, code::declared::DECLARATIONS)?;
@@ -2026,7 +2028,7 @@ fn require_tables(read: &ReadTransaction) -> Result<u32, StoreError> {
         &[
             code::history::IDENTITIES.name(),
             HeapPages::TABLE.name(),
-            runtime::PREPARED.name(),
+            prepared.name(),
             runtime::DURATIONS.name(),
             runtime::METADATA_IDENTITIES.name(),
             crate::ethereum::OCCURRENCES.name(),
@@ -2054,6 +2056,7 @@ fn initialize(
     let write = db.begin_write()?;
     let created = &write;
     chain_tables!(created, create);
+    create(created, runtime::PREPARED)?;
     create(created, runtime::DURATIONS)?;
     create(created, code::declared::DECLARATIONS)?;
     let _ = write.open_table(STORE_ID)?.insert((), *identity)?;
@@ -2228,35 +2231,33 @@ pub(crate) fn upgraded(db: &Database) -> Result<WriteTransaction, StoreError> {
     create(&write, runtime::DURATIONS)?;
     {
         let mut metadata = write.open_table(METADATA)?;
-        if self::metadata(&metadata, 0)? < crate::format::INPUTS {
-            let _ = metadata.insert(UNFILLED, 0)?;
-        }
+        let _ = metadata.insert(UNFILLED, 0)?;
         let _ = metadata.insert(0, crate::format::STORE)?;
     }
     Ok(write)
 }
 
-/// Forgets in the upgrade `write` and in `next` the records of every index file whose blocks the
-/// fill derives again, each of whose regions starts on a block whose parent the store keeps, so
-/// the fill writes them as closing now does: versions before 8 also wrote an index snapshot
-/// wherever the changes since the last one grew large, which no read needs.
+/// Only key membership is unchanged across the upgrade. Keep its anchors where pruning
+/// removed the parent state, even if their pack also holds obsolete events or signers.
 fn forget_index_files(write: &WriteTransaction, next: &mut Published) -> Result<(), StoreError> {
-    let mut rederived = BTreeMap::new();
-    // The index files are the only derived kinds.
-    for kind in next.catalogue.kinds().filter(|kind| kind.derived().is_some()) {
-        for (_, row) in next.catalogue.range(kind, ..) {
-            let record = row.record();
-            let parent = record.range.blocks().start().checked_sub(1);
-            *rederived.entry(record.file.hash()).or_insert(true) &=
-                parent.is_none_or(|parent| parent >= next.first_kept);
-        }
-    }
     let mut keys = Vec::new();
-    for kind in next.catalogue.kinds().filter(|kind| kind.derived().is_some()) {
+    for kind in next.catalogue.kinds() {
+        let Kind::Storage(
+            file::Storage::Changes(entry @ Entry::Index(_))
+            | file::Storage::Snapshot(entry @ Entry::Index(_)),
+        ) = kind
+        else {
+            continue;
+        };
+        let (occurrence, _) = import::index::identity::decode(entry)?;
         for (key, row) in next.catalogue.range(kind, ..) {
-            if rederived.get(&row.record().file.hash()) == Some(&true) {
-                keys.push(key.clone());
+            if occurrence == import::Occurrence::Keys
+                && let Some(parent) = row.record().range.blocks().start().checked_sub(1)
+                && parent < next.first_kept
+            {
+                continue;
             }
+            keys.push(key.clone());
         }
     }
     if keys.is_empty() {
@@ -4093,7 +4094,7 @@ impl Store {
         }
         let write = self.core.db.begin_write()?;
         if self.chain().write(&write)? {
-            code::declared::fold(&write, self)?;
+            code::declared::fold(&write, self, None)?;
             self.commit_flushed(write, self.core.facts())?;
         }
         // reason: an open refused before this point leaves its registry as it found it, so a
@@ -5445,7 +5446,7 @@ impl Store {
     }
 
     /// The extrinsic table `metadata` declares, derived once per metadata identity; `None`
-    /// without portable metadata, before V14.
+    /// without a readable envelope.
     pub fn extrinsic_table(
         &self,
         metadata: &runtime::Metadata,
@@ -5616,12 +5617,13 @@ impl Store {
         crate::format::upgrading("chain database version", from, crate::format::STORE);
         let mut next = self.core.facts();
         let write = upgraded(self.core.db.writer()?)?;
-        if from < crate::format::INPUTS {
-            forget_index_files(&write, &mut next)?;
+        forget_index_files(&write, &mut next)?;
+        if from < crate::format::SLOTS {
+            block_times::upgrade(self, &write)?;
+            let _ = self.chain().write(&write)?;
         }
-        block_times::upgrade(self, &write)?;
-        let _ = self.chain().write(&write)?;
-        code::declared::fold(&write, self)?;
+        let _ = write.delete_table(code::declared::DECLARATIONS)?;
+        runtime::upgrade(&write, self)?;
         self.commit_flushed(write, next)
     }
 

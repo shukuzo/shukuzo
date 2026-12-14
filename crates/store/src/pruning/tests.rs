@@ -222,7 +222,7 @@ fn metadata() -> [RuntimeMetadata; 3] {
 type Sources = BTreeMap<Entry, BTreeMap<Entry, Vec<usize>>>;
 
 fn sources(metadata: &RuntimeMetadata) -> Result<Sources, StoreError> {
-    let pallets = schema::pallets(metadata)?.expect("portable metadata");
+    let pallets = schema::pallets(metadata).expect("portable metadata");
     let types = shukuzo_core::schema::registry(metadata).expect("portable metadata");
     let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(1 << 24).unwrap());
     indices(types, &pallets, None, &mut budget.charge(0)?)
@@ -286,24 +286,31 @@ fn index_sources_refuse_invalid_metadata() {
         }
     }
     let [RuntimeMetadata::V14(mut invalid), _, _] = metadata() else { unreachable!() };
+    let refused = |metadata| {
+        let pallets = schema::pallets(&metadata).unwrap();
+        let (name, _, info) = pallets[0].entries().next().unwrap();
+        assert_eq!(name, "First");
+        let error = StoreError::from(info.unwrap_err().clone());
+        assert!(matches!(error, StoreError::ReadMetadata(_)));
+        assert_eq!(error.kind(), ErrorKind::Source);
+        assert!(
+            matches!(sources(&metadata), Err(ref error @ StoreError::ReadMetadata(_)) if error.kind() == ErrorKind::Source)
+        );
+    };
     let storage = invalid.pallets[0].storage.as_mut().unwrap();
     storage.entries[0].ty = v14::StorageEntryType::Map {
         hashers: vec![v14::StorageHasher::Identity],
         key: u32::MAX.into(),
         value: invalid.ty,
     };
-    assert!(
-        matches!(sources(&RuntimeMetadata::V14(invalid.clone())), Err(ref error @ StoreError::ReadMetadata(_)) if error.kind() == ErrorKind::Source)
-    );
+    refused(RuntimeMetadata::V14(invalid.clone()));
     let storage = invalid.pallets[0].storage.as_mut().unwrap();
     storage.entries[0].ty = v14::StorageEntryType::Map {
         hashers: vec![v14::StorageHasher::Identity; 2],
         key: invalid.ty,
         value: invalid.ty,
     };
-    assert!(
-        matches!(sources(&RuntimeMetadata::V14(invalid)), Err(ref error @ StoreError::ReadMetadata(_)) if error.kind() == ErrorKind::Source)
-    );
+    refused(RuntimeMetadata::V14(invalid));
     let [RuntimeMetadata::V14(mut invalid), _, _] = metadata() else { unreachable!() };
     let tuple = invalid
         .types
@@ -331,7 +338,7 @@ fn index_sources_refuse_invalid_metadata() {
 fn index_candidates_release_discarded_sources() {
     let selected = BTreeSet::from([Entry::Index(type_path::<OtherKey>())]);
     for metadata in metadata() {
-        let pallets = schema::pallets(&metadata).unwrap().unwrap();
+        let pallets = schema::pallets(&metadata).unwrap();
         let registry = shukuzo_core::schema::registry(&metadata).unwrap();
         let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(1 << 20).unwrap());
         let before = budget.remaining();
@@ -361,7 +368,7 @@ fn index_candidates_refuse_and_release_query_admission() {
     use std::sync::Arc;
 
     for metadata in metadata() {
-        let pallets = schema::pallets(&metadata).unwrap().unwrap();
+        let pallets = schema::pallets(&metadata).unwrap();
         let registry = shukuzo_core::schema::registry(&metadata).unwrap();
         let limit = Arc::new(AtomicUsize::new(usize::MAX));
         let current = Arc::new(AtomicUsize::new(0));

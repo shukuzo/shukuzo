@@ -454,8 +454,8 @@ fn event_type_change_keeps_written_membership() {
     let index = Entry::Index(path(AccountId32::type_info()));
     let before = evented::<RuntimeEvent>(false, true, false);
     let after = evented::<UpgradedRuntimeEvent>(false, true, false);
-    let events = before.events().unwrap().clone();
-    assert_eq!(after.events(), Some(&events));
+    let events = before.resolution().as_ref().unwrap().event().unwrap();
+    assert_eq!(after.resolution().as_ref().unwrap().event(), Some(events.clone()));
     let schemas = vec![
         (10..=11, schema(&before, &index).unwrap()),
         (12..=13, schema(&after, &index).unwrap()),
@@ -569,28 +569,16 @@ fn index_membership_is_derived_from_signers() {
     );
     let unsigned = body(Preamble::Bare(4));
     assert!(body_row(&index, Some(&table), &unsigned, 19, 0).unwrap().is_none());
-    // A byte payload holding the account's width names the account its leading bytes spell, with
-    // the key of an `Id` signer; an address that names no account refuses the region.
-    for (address, account) in [
-        (MultiAddress::Raw(vec![31; 32]), Some([31_u8; 32])),
-        (MultiAddress::Raw([[31; 32], [41; 32]].concat()), Some([31; 32])),
-        (MultiAddress::Address32([31; 32]), Some([31; 32])),
-        (MultiAddress::Raw(vec![31; 31]), None),
-        (MultiAddress::Address20([31; 20]), None),
-        (MultiAddress::Index(5), None),
+    for address in [
+        MultiAddress::Raw(vec![31; 32]),
+        MultiAddress::Raw([[31; 32], [41; 32]].concat()),
+        MultiAddress::Address32([31; 32]),
+        MultiAddress::Raw(vec![31; 31]),
+        MultiAddress::Address20([31; 20]),
+        MultiAddress::Index(5),
     ] {
         let signed = body(Preamble::Signed(address, [37; 64], ()));
-        let derived = body_row(&index, Some(&table), &signed, 19, 4);
-        match account {
-            Some(account) => {
-                let key = (account.to_vec(), Entry::Extrinsics, Compact(4_u32).encode()).encode();
-                assert_eq!(derived.unwrap(), Some(presence(key, 19, Presence::Present)));
-            }
-            None => assert!(matches!(
-                derived,
-                Err(StoreError::InvalidIndexInput { block: 19, input: IndexInput::Signer(4), .. })
-            )),
-        }
+        assert_eq!(body_row(&index, Some(&table), &signed, 19, 4).unwrap(), None);
     }
     for raw in [&unsigned, &signed] {
         assert!(matches!(
@@ -642,7 +630,7 @@ fn undecodable_signer_refuses_only_its_account_index() {
     let table = Arc::new(Table::try_new(Arc::clone(&metadata), &identity).unwrap().unwrap());
     let index = Entry::Index(path(AccountId32::type_info()));
     let other = Entry::Index(path(Alias::type_info()));
-    let signed = body(Preamble::Signed(MultiAddress::Index(5), [37; 64], ()));
+    let signed = vec![0x84_u8, 0, 31].encode();
     for (table, refused) in [(Some(&table), vec![0]), (None, vec![0, 1])] {
         let mut refusals = Vec::new();
         let folded = fold_body(&[&index, &other], table, &signed, 19, 3, &mut |at, batch| {
@@ -662,18 +650,13 @@ fn undecodable_signer_refuses_only_its_account_index() {
 }
 
 #[test]
-fn walked_signer_preserves_its_decoder_reservation_error() {
-    #[derive(Encode, TypeInfo)]
-    struct Signer(Vec<Self>);
-    let metadata = prefixed::<(), MultiAddress<Signer, u32>>(false, false, false);
+fn signer_preserves_its_decoder_reservation_error() {
+    let metadata = prefixed::<(), MultiAddress<AccountId32, u32>>(false, false, false);
     let table = Arc::new(Table::try_new(Arc::new(metadata), &[0; 32]).unwrap().unwrap());
-    let index = Entry::Index(path(Signer::type_info()));
-    let signer = Signer(vec![Signer(Vec::new())]);
+    let index = Entry::Index(path(AccountId32::type_info()));
+    let signer = AccountId32::new([17; 32]);
     let expected = signer.encode();
-    let mut payload =
-        Preamble::Signed(MultiAddress::<_, u32>::Id(signer), [37_u8; 64], ()).encode();
-    payload.extend(Call::Keys(KeysCall::Read(7)).encode());
-    let encoded = payload.encode();
+    let encoded = body(Preamble::Signed(MultiAddress::Id(signer), [37; 64], ()));
     let row = body_row(&index, Some(&table), &encoded, 19, 3).unwrap().unwrap();
     assert_eq!(row.key(), (expected, Entry::Extrinsics, Compact(3_u32).encode()).encode());
 
@@ -724,11 +707,9 @@ fn signer_the_declaration_does_not_decode_refuses_its_region() {
     }
 }
 
-/// Finney block 9,495,815's extrinsic 9 is signed with a `MultiAddress::Raw` address: the account
-/// index has its row under the account its first 32 bytes spell, keyed as every other signed
-/// extrinsic of the block is under its `Id` account.
+/// Finney block 9,495,815 has Id signers and one Raw address, which has no signer posting.
 #[test]
-fn finalized_raw_address_signer_has_its_index_row() {
+fn finalized_raw_address_has_no_signer_posting() {
     use shukuzo_test_support::raw_signer;
     let (_, extrinsics, metadata) = raw_signer::block();
     let table = Arc::new(Table::try_new(Arc::new(metadata), &[0; 32]).unwrap().unwrap());
@@ -739,15 +720,27 @@ fn finalized_raw_address_signer_has_its_index_row() {
             body_row(&index, Some(&table), encoded, raw_signer::NUMBER, position as u32).unwrap();
         let mut payload = &encoded[..];
         let _ = <Compact<u32> as parity_scale_codec::Decode>::decode(&mut payload).unwrap();
-        assert_eq!(row.is_some(), payload[0] == 0x84, "extrinsic {position}");
+        assert_eq!(row.is_some(), payload[..2] == [0x84, 0], "extrinsic {position}");
         if position == raw_signer::RAW {
             assert_eq!(payload[..2], [0x84, 2]);
+            assert_eq!(table.signed_account(encoded, &mut admission()).unwrap(), None);
+            assert_eq!(
+                extraction::signer(
+                    Some(&table),
+                    encoded,
+                    raw_signer::NUMBER,
+                    position as u32,
+                    &mut admission()
+                )
+                .unwrap(),
+                None
+            );
         }
         rows.extend(row.map(|row| (position, row)));
     }
     assert_eq!(
         rows.iter().map(|(position, _)| *position).collect::<Vec<_>>(),
-        [3, 4, 5, 6, 7, 8, 9, 10, 11]
+        [3, 4, 5, 6, 7, 8, 10, 11]
     );
     for (position, row) in rows {
         let encoded = &extrinsics[position];
@@ -763,9 +756,9 @@ fn finalized_raw_address_signer_has_its_index_row() {
             .unwrap(),
             Some(account)
         );
-        if position == raw_signer::RAW {
-            assert_eq!(account, raw_signer::ACCOUNT);
-        }
+        let mut payload = &encoded[..];
+        let _ = <Compact<u32> as parity_scale_codec::Decode>::decode(&mut payload).unwrap();
+        assert_eq!(&payload[2..34], account);
         let key = (account, Entry::Extrinsics, Compact(position as u32).encode()).encode();
         assert_eq!(row, presence(key, raw_signer::NUMBER, Presence::Present));
     }
@@ -1195,7 +1188,7 @@ fn v14_bodies_resolve_their_signers() {
         )
         .read_to_end(&mut bytes)
         .unwrap();
-        let metadata = crate::runtime::Metadata::new(&bytes).unwrap();
+        let metadata = crate::runtime::Metadata::try_new(&bytes).unwrap();
         let RuntimeMetadata::V14(declared) = &metadata.original().1 else { panic!("V14 metadata") };
         let identity = metadata.identity();
         let table = cache

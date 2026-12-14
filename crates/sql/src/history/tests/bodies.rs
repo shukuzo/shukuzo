@@ -7,10 +7,11 @@ use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Int64Type, UInt8Type, UInt32Type};
 use datafusion::common::ScalarValue;
 use frame_metadata::v15;
-use parity_scale_codec::Encode;
+use parity_scale_codec::{Compact, Decode as _, Encode};
 use scale_info::{TypeInfo, meta_type};
 use shukuzo_core::extrinsic::table::Table;
 use shukuzo_core::merkle::Entry;
+use shukuzo_test_support::raw_signer;
 use shukuzo_test_support::runtime::metadata_code;
 use sp_core::crypto::AccountId32;
 use sp_runtime::generic::Preamble;
@@ -437,7 +438,7 @@ async fn events_and_extrinsics_preserve_values() {
         3
     );
     drop(files);
-    let events = session.tables().code.as_ref().unwrap().metadata.events().unwrap().clone();
+    let events = session.tables().code.as_ref().unwrap().facts.outcomes().event().unwrap();
     let (_, source) = tests::table(
         &tests::statement(&session, [events.clone()]),
         events.clone(),
@@ -505,7 +506,7 @@ async fn events_and_extrinsics_preserve_values() {
     assert_eq!(rows.num_rows(), 4);
     assert_eq!(rows.schema().field(2).data_type(), &DataType::FixedSizeBinary(32));
     assert_eq!(rows.schema().field(2).metadata(), types.account().unwrap().0.metadata());
-    // reason: the middle rows have `Id` and `Raw` signers.
+    // Only the Id arm carries the declared account.
     for row in 0..4 {
         for (column, expected) in [
             ScalarValue::UInt32(Some(4094)),
@@ -514,7 +515,6 @@ async fn events_and_extrinsics_preserve_values() {
                 32,
                 match row {
                     1 => Some(vec![3; 32]),
-                    2 => Some(vec![5; 32]),
                     _ => None,
                 },
             ),
@@ -551,7 +551,6 @@ async fn events_and_extrinsics_preserve_values() {
                 ScalarValue::try_from_array(limited.column(2), row).unwrap(),
                 ScalarValue::Utf8(match index {
                     1 => Some(hex::encode([3; 32])),
-                    2 => Some(hex::encode([5; 32])),
                     _ => None,
                 })
             );
@@ -764,9 +763,9 @@ async fn events_and_extrinsics_preserve_values() {
     for (sql, expected) in [
         ("SELECT count(*) FROM items", 4),
         ("SELECT count(*) FROM items WHERE block = 4095", 0),
-        ("SELECT count(signed_account) FROM items", 2),
-        ("SELECT count(*) FROM items a JOIN items b USING (signed_account)", 2),
-        ("SELECT count(*) FROM items WHERE signed_account IS NULL", 2),
+        ("SELECT count(signed_account) FROM items", 1),
+        ("SELECT count(*) FROM items a JOIN items b USING (signed_account)", 1),
+        ("SELECT count(*) FROM items WHERE signed_account IS NULL", 3),
         ("SELECT count(*) FROM items WHERE address.variants.\"Id\"._0 = signed_account", 1),
         ("SELECT count(extensions) FROM items", 2),
         ("SELECT count(address) FROM items", 2),
@@ -1118,18 +1117,16 @@ async fn extrinsics_block_filter_decodes_only_the_located_units() {
     }
 }
 
-/// Finney block 9,495,815's extrinsic 9 is signed with a `MultiAddress::Raw` address: its
-/// `signed_account` is the account the address's first 32 bytes spell, as each other signed
-/// extrinsic's is its `Id` account, and selecting that account returns it.
-#[tokio::test]
-async fn finalized_raw_address_signer_is_its_signed_account() {
-    use shukuzo_test_support::raw_signer;
-    let (_, extrinsics, metadata) = raw_signer::block();
-    let types = Table::try_new(Arc::new(metadata), &[0; 32]).unwrap().unwrap();
+async fn address_query(
+    types: &Table,
+    block: u32,
+    extrinsics: &[Vec<u8>],
+    sql: &str,
+) -> RecordBatch {
     let encoded: Vec<Option<&[u8]>> =
         extrinsics.iter().map(|extrinsic| Some(extrinsic.as_slice())).collect();
     let count = u32::try_from(extrinsics.len()).unwrap();
-    let blocks: ArrayRef = Arc::new(UInt32Array::from(vec![raw_signer::NUMBER; extrinsics.len()]));
+    let blocks: ArrayRef = Arc::new(UInt32Array::from(vec![block; extrinsics.len()]));
     let batch = RecordBatch::try_from_iter([
         ("block", blocks),
         ("index", Arc::new(UInt32Array::from_iter_values(0..count))),
@@ -1141,19 +1138,59 @@ async fn finalized_raw_address_signer_is_its_signed_account() {
     let plan = context.table("bodies").await.unwrap().logical_plan().clone();
     let view = table::extrinsics(plan).unwrap();
     let _ = context.register_table("items", Arc::new(view)).unwrap();
-    let signed_accounts = async |sql: &str| {
-        let rows = tests::runtimes::collect(&context, sql).await;
-        let accounts = rows.column(1).as_fixed_size_binary();
-        (0..rows.num_rows())
-            .map(|row| {
-                (
-                    rows.column(0).as_primitive::<UInt32Type>().value(row),
-                    if accounts.is_valid(row) { Some(accounts.value(row).to_vec()) } else { None },
-                )
-            })
-            .collect::<Vec<_>>()
-    };
-    let actual = signed_accounts("SELECT index, signed_account FROM items ORDER BY index").await;
+    tests::runtimes::collect(&context, sql).await
+}
+
+async fn signed_accounts(
+    types: &Table,
+    block: u32,
+    extrinsics: &[Vec<u8>],
+    sql: &str,
+) -> Vec<(u32, Option<Vec<u8>>)> {
+    let batch = address_query(types, block, extrinsics, sql).await;
+    assert_eq!(batch.column(1).data_type(), &DataType::FixedSizeBinary(32));
+    let accounts = batch.column(1).as_fixed_size_binary();
+    (0..batch.num_rows())
+        .map(|row| {
+            let index = batch.column(0).as_primitive::<UInt32Type>().value(row);
+            let bytes = accounts.is_valid(row).then(|| accounts.value(row).to_vec());
+            (index, bytes)
+        })
+        .collect()
+}
+
+async fn address_filter(
+    types: &Table,
+    block: u32,
+    extrinsics: &[Vec<u8>],
+    arm: &str,
+    at: u32,
+    bytes: &[u8],
+) {
+    let field = format!(r#"address.variants."{arm}"._0"#);
+    let sql = format!("SELECT index, {field} FROM items WHERE {field} = X'{}'", hex::encode(bytes));
+    let batch = address_query(types, block, extrinsics, &sql).await;
+    assert_eq!(batch.num_rows(), 1);
+    assert_eq!(batch.column(0).as_primitive::<UInt32Type>().value(0), at);
+    match (arm, ScalarValue::try_from_array(batch.column(1), 0).unwrap()) {
+        ("Raw", ScalarValue::Binary(Some(value)) | ScalarValue::BinaryView(Some(value)))
+        | ("Address32", ScalarValue::FixedSizeBinary(32, Some(value))) => assert_eq!(value, bytes),
+        other => panic!("expected address bytes, got {other:?}"),
+    }
+}
+
+/// Finney's extrinsic 9 carries a Raw address. The complete payload is queryable.
+#[tokio::test]
+async fn finalized_raw_address_is_not_a_signed_account() {
+    let (_, extrinsics, metadata) = raw_signer::block();
+    let types = Table::try_new(Arc::new(metadata), &[0; 32]).unwrap().unwrap();
+    let actual = signed_accounts(
+        &types,
+        raw_signer::NUMBER,
+        &extrinsics,
+        "SELECT index, signed_account FROM items ORDER BY index",
+    )
+    .await;
     let expected: Vec<_> = (0..)
         .zip(&extrinsics)
         .map(|(index, encoded)| {
@@ -1166,21 +1203,101 @@ async fn finalized_raw_address_signer_is_its_signed_account() {
     assert_eq!(actual, expected);
     assert_eq!(
         actual.iter().map(|(_, account)| account.is_some()).collect::<Vec<_>>(),
-        [[false; 3].as_slice(), &[true; 9]].concat()
+        [[false; 3].as_slice(), &[true; 6], &[false, true, true]].concat()
     );
-    assert_eq!(actual[raw_signer::RAW].1.as_deref(), Some(&raw_signer::ACCOUNT[..]));
-    let selected = signed_accounts(&format!(
-        "SELECT index, signed_account FROM items WHERE signed_account = X'{}'",
-        hex::encode(raw_signer::ACCOUNT)
-    ))
+    assert_eq!(actual[raw_signer::RAW].1, None);
+    let selected = signed_accounts(
+        &types,
+        raw_signer::NUMBER,
+        &extrinsics,
+        &format!(
+            "SELECT index, signed_account FROM items WHERE signed_account = X'{}'",
+            hex::encode(raw_signer::ACCOUNT)
+        ),
+    )
     .await;
-    assert_eq!(selected, [(raw_signer::RAW as u32, Some(raw_signer::ACCOUNT.to_vec()))]);
+    assert_eq!(selected, []);
+    let mut bytes = &extrinsics[raw_signer::RAW][..];
+    let _ = Compact::<u32>::decode(&mut bytes).unwrap();
+    assert_eq!(bytes[..2], [0x84, 2]);
+    let raw = Vec::<u8>::decode(&mut &bytes[2..]).unwrap();
+    assert_eq!(raw.len(), 3179);
+    assert_eq!(raw[..32], raw_signer::ACCOUNT);
+    address_filter(&types, raw_signer::NUMBER, &extrinsics, "Raw", raw_signer::RAW as u32, &raw)
+        .await;
 }
 
-/// A selected `signed_account` over an address that names no account refuses once; a query that
-/// leaves the column out answers.
+/// Only an active Id carries the account. Other address payloads retain their exact bytes.
 #[tokio::test]
-async fn selected_signed_account_refuses_an_index_address() {
+async fn signed_account_reads_each_address_form() {
+    let types = Table::try_new(
+        Arc::new(metadata(meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new()).into()),
+        &[0; 32],
+    )
+    .unwrap()
+    .unwrap();
+    let account = [[5; 16], [6; 16]].concat();
+    let encode = |preamble: Preamble<MultiAddress<AccountId32, u32>, [u8; 64], ()>| {
+        let mut payload = preamble.encode();
+        payload.extend(Call::Ledger(Ledger::Empty).encode());
+        payload.encode()
+    };
+    let extrinsics: Vec<Vec<u8>> = [
+        Preamble::Signed(MultiAddress::Id(AccountId32::new([5; 32])), [9; 64], ()),
+        Preamble::Signed(MultiAddress::Raw(account.clone()), [9; 64], ()),
+        Preamble::Signed(MultiAddress::Raw([&account[..], &[7; 9]].concat()), [9; 64], ()),
+        Preamble::Signed(MultiAddress::Address32([6; 32]), [9; 64], ()),
+        Preamble::Bare(4),
+    ]
+    .into_iter()
+    .map(encode)
+    .collect();
+    let actual = signed_accounts(
+        &types,
+        4094,
+        &extrinsics,
+        "SELECT index, signed_account FROM items ORDER BY index",
+    )
+    .await;
+    let expected: Vec<_> = (0..).zip([Some(vec![5; 32]), None, None, None, None]).collect();
+    for (position, arm, payload) in [
+        (1, "Raw", account.clone()),
+        (2, "Raw", [&account[..], &[7; 9]].concat()),
+        (3, "Address32", vec![6; 32]),
+    ] {
+        address_filter(&types, 4094, &extrinsics, arm, position, &payload).await;
+        let sql = format!(
+            "SELECT index, signed_account FROM items WHERE signed_account = X'{}'",
+            hex::encode(&payload[..32])
+        );
+        assert_eq!(signed_accounts(&types, 4094, &extrinsics, &sql).await, []);
+    }
+    assert_eq!(actual, expected);
+    for (encoded, (_, account)) in extrinsics.iter().zip(&expected) {
+        assert_eq!(
+            types.signed_account(encoded, &mut shukuzo_core::memory::Charge::default()).unwrap(),
+            account.as_deref()
+        );
+    }
+    for preamble in [
+        Preamble::Signed(MultiAddress::Raw(account[..31].to_vec()), [9; 64], ()),
+        Preamble::Signed(MultiAddress::Raw(Vec::new()), [9; 64], ()),
+        Preamble::Signed(MultiAddress::Address20([6; 20]), [9; 64], ()),
+        Preamble::Signed(MultiAddress::Index(5), [9; 64], ()),
+    ] {
+        let encoded = encode(preamble);
+        let rows =
+            types.rows(&[Some(&encoded)], &mut shukuzo_core::memory::Charge::default()).unwrap();
+        assert!(rows.as_struct().column_by_name("signed_account").unwrap().is_null(0));
+        assert_eq!(
+            types.signed_account(&encoded, &mut shukuzo_core::memory::Charge::default()).unwrap(),
+            None
+        );
+    }
+}
+
+#[tokio::test]
+async fn selected_signed_account_is_null_for_an_index_address() {
     let metadata = metadata(meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new());
     let blob = metadata_code(
         1,
@@ -1215,19 +1332,15 @@ async fn selected_signed_account_refuses_an_index_address() {
     )
     .await;
     assert_eq!(answered.column(0).as_primitive::<UInt32Type>().values(), &[0, 1]);
-    let sql = "SELECT signed_account FROM extrinsics WHERE block BETWEEN 4094 AND 4095";
-    let parameters = datafusion::common::ParamValues::List(Vec::new());
-    let error = match session.prepare(sql, parameters, false).await {
-        Ok((plan, _)) => datafusion::dataframe::DataFrame::new(session.state().clone(), plan)
-            .collect()
-            .await
-            .unwrap_err(),
-        Err(error) => error,
-    };
-    assert_eq!(
-        crate::error::wording(&error).to_string(),
-        "history: extrinsic does not decode: the signed address does not name an account"
-    );
+    let rows = tests::rows(
+        &mut session,
+        "SELECT signed_account FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY index",
+    )
+    .await;
+    let accounts = rows.column(0).as_fixed_size_binary();
+    assert_eq!(accounts.len(), 2);
+    assert_eq!(accounts.value(0), [3; 32]);
+    assert!(accounts.is_null(1));
 }
 
 async fn assert_body_ordering(runtime: &[u8], key: &[u8]) {

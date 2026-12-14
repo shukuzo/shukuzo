@@ -73,7 +73,7 @@ struct Declared {
     entry: Entry,
     modifier: StorageEntryModifier,
     default: Vec<u8>,
-    info: StorageInfo<'static, u32>,
+    info: Result<StorageInfo<'static, u32>, StorageInfoError<'static>>,
 }
 
 const _: () = assert!(
@@ -111,7 +111,10 @@ impl Pallet {
         types: &schema::Schema,
     ) -> Option<Result<Storage, StoreError>> {
         let declaration = self.storage.iter().find(|declaration| &declaration.entry == entry)?;
-        Some(Storage::prepared(types, &declaration.info, Some(declaration)))
+        Some(match &declaration.info {
+            Ok(info) => Storage::prepared(types, info, Some(declaration)),
+            Err(error) => Err(StoreError::from(error.clone())),
+        })
     }
 }
 
@@ -120,102 +123,57 @@ impl Pallet {
 pub struct Entries<'pallet>(core::slice::Iter<'pallet, Declared>);
 
 impl<'pallet> Iterator for Entries<'pallet> {
-    type Item = (&'pallet str, &'pallet Entry, &'pallet StorageInfo<'static, u32>);
+    type Item = (
+        &'pallet str,
+        &'pallet Entry,
+        Result<&'pallet StorageInfo<'static, u32>, &'pallet StorageInfoError<'static>>,
+    );
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.0
-            .next()
-            .map(|declaration| (declaration.name.as_str(), &declaration.entry, &declaration.info))
+        self.0.next().map(|declaration| {
+            (declaration.name.as_str(), &declaration.entry, declaration.info.as_ref())
+        })
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct Declarations {
-    entries: Vec<([u8; IDENTITY_BYTES], Option<u32>)>,
-    pallets: Result<Vec<Arc<Pallet>>, StorageInfoError<'static>>,
-    outer_event: Option<u32>,
-}
+pub(crate) type Declarations = Vec<Arc<Pallet>>;
 
-impl Declarations {
-    /// Each entry's key prefix and, for a plain entry, its value type.
-    pub(crate) fn entries(&self) -> &[([u8; IDENTITY_BYTES], Option<u32>)] {
-        &self.entries
-    }
-
-    /// The pallets' storage declarations, or the error that refused them.
-    pub(crate) const fn pallets(&self) -> &Result<Vec<Arc<Pallet>>, StorageInfoError<'static>> {
-        &self.pallets
-    }
-
-    /// The type of the outer event enum, where the metadata names one.
-    pub(crate) const fn outer_event(&self) -> Option<u32> {
-        self.outer_event
-    }
-}
-
-pub(crate) fn declarations(metadata: &RuntimeMetadata) -> Option<Declarations> {
+/// The pallets `metadata` declares, when its version has portable types.
+pub(crate) fn pallets(metadata: &RuntimeMetadata) -> Option<Vec<Arc<Pallet>>> {
     // The three metadata versions are distinct types with no shared trait over their pallets.
     macro_rules! prepare {
         ($metadata:ident) => {{
-            let mut entries = Vec::new();
-            let mut pallets = Ok(Vec::new());
+            let mut pallets = Vec::with_capacity($metadata.pallets.len());
             for pallet in &$metadata.pallets {
                 let mut declared = Vec::new();
-                for storage in &pallet.storage {
+                if let Some(storage) = &pallet.storage {
                     for raw in &storage.entries {
                         let prefix = encode_storage_key_prefix(&storage.prefix, &raw.name);
-                        let entry = Entry::Main(Entry::of(&prefix).into_owned());
-                        let plain = match &raw.ty {
-                            frame_metadata::v14::StorageEntryType::Plain(value) => Some(value.id),
-                            frame_metadata::v14::StorageEntryType::Map {
-                                hashers: _,
-                                key: _,
-                                value: _,
-                            } => None,
-                        };
-                        entries.push((prefix, plain));
-                        if pallets.is_err() {
-                            continue;
-                        }
-                        match $metadata.storage_info(&pallet.name, &raw.name) {
-                            Ok(info) => declared.push(Declared {
-                                name: raw.name.clone(),
-                                entry,
-                                modifier: raw.modifier.clone(),
-                                default: raw.default.clone(),
-                                info: info.clone().into_owned(),
-                            }),
-                            Err(error) => pallets = Err(error.into_owned()),
-                        }
+                        let info = $metadata
+                            .storage_info(&pallet.name, &raw.name)
+                            .map(|info| info.into_owned())
+                            .map_err(StorageInfoError::into_owned);
+                        declared.push(Declared {
+                            name: raw.name.clone(),
+                            entry: Entry::Main(Entry::of(&prefix).into_owned()),
+                            modifier: raw.modifier.clone(),
+                            default: raw.default.clone(),
+                            info,
+                        });
                     }
                 }
-                if let Ok(pallets) = &mut pallets {
-                    pallets.push(Arc::new(Pallet { name: pallet.name.clone(), storage: declared }));
-                }
+                pallets.push(Arc::new(Pallet { name: pallet.name.clone(), storage: declared }));
             }
-            Declarations { entries, pallets, outer_event: None }
+            pallets
         }};
     }
     #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
     match metadata {
         RuntimeMetadata::V14(metadata) => Some(prepare!(metadata)),
-        RuntimeMetadata::V15(metadata) => {
-            let mut declarations = prepare!(metadata);
-            declarations.outer_event = Some(metadata.outer_enums.event_enum_ty.id);
-            Some(declarations)
-        }
-        RuntimeMetadata::V16(metadata) => {
-            let mut declarations = prepare!(metadata);
-            declarations.outer_event = Some(metadata.outer_enums.event_enum_ty.id);
-            Some(declarations)
-        }
+        RuntimeMetadata::V15(metadata) => Some(prepare!(metadata)),
+        RuntimeMetadata::V16(metadata) => Some(prepare!(metadata)),
         _ => None,
     }
-}
-/// The pallets `metadata` declares; `None` when its version has no portable types.
-#[cfg(any(test, feature = "testing"))]
-pub fn pallets(metadata: &RuntimeMetadata) -> Result<Option<Vec<Arc<Pallet>>>, StoreError> {
-    declarations(metadata).map(|declared| declared.pallets.map_err(StoreError::from)).transpose()
 }
 
 /// The fields of raw storage rows: `key`, block, whether hashed, and `value`.

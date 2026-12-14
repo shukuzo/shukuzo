@@ -87,7 +87,7 @@ fn typed_views_share_payload_buffers() {
 }
 
 fn decoded(metadata: RuntimeMetadataPrefixed) -> shukuzo_store::runtime::Metadata {
-    shukuzo_store::runtime::Metadata::new(&metadata.encode()).unwrap()
+    shukuzo_store::runtime::Metadata::try_new(&metadata.encode()).unwrap()
 }
 
 fn constant(value: &ScalarValue) -> String {
@@ -1899,7 +1899,7 @@ async fn typed_output_releases_finished_decoder_workspace() {
     let mut registry = scale_info::Registry::new();
     let value_id = registry.register_type(&meta_type::<Vec<Wide>>()).id;
     let metadata = shukuzo_test_support::runtime::registry_metadata(registry.into());
-    let metadata = shukuzo_store::runtime::Metadata::new(&metadata.encode()).unwrap();
+    let metadata = shukuzo_store::runtime::Metadata::try_new(&metadata.encode()).unwrap();
     let storage = Arc::new(
         shukuzo_store::schema::Storage::new(
             (metadata.identity(), Arc::clone(metadata.original())),

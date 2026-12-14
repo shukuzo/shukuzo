@@ -3,14 +3,15 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use frame_metadata::{v14, v15};
+use frame_metadata::{v14, v15, v16};
 use parity_scale_codec::Encode as _;
 use redb::ReadableDatabase as _;
-use scale_info::{MetaType, TypeInfo, meta_type};
+use scale_info::{MetaType, TypeInfo};
+use shukuzo_core::schema::declaration::{Address, Tree};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 
 use crate::Store;
-use crate::code::declared::{self, Held};
+use crate::code::declared::{self, Declaration, Runtime};
 use crate::code::tests::{self, Input};
 
 /// A row of the declaration history as the database holds it.
@@ -89,34 +90,87 @@ pub(crate) fn row(
     declared: Option<(&str, &[u8])>,
     retained: &[&str],
 ) -> Row {
-    let held = Held::Typed {
-        declared: declared
-            .map(|(pallet, code)| (prefix(pallet, member), BlakeTwo256::hash(code).0)),
-        retained: retained.iter().map(|pallet| prefix(pallet, member)).collect(),
-    };
-    ((0, String::from("Generated"), String::from(member), block), held.encode())
+    let held = declared.map(|(pallet, code)| {
+        let metadata = metadata(code);
+        let info = metadata.pallets()[0]
+            .entries()
+            .find(|(name, _, _)| *name == member)
+            .unwrap()
+            .2
+            .unwrap();
+        let tree = types(&metadata).tree(info.value_id).unwrap();
+        let bytes = (
+            Vec::<u8>::new(),
+            v14::StorageEntryModifier::Optional,
+            Vec::<u8>::new(),
+            Vec::<u8>::new(),
+            tree,
+            Vec::<u8>::new(),
+        )
+            .encode();
+        Declaration { prefix: Some(prefix(pallet, member)), data: Ok(bytes) }
+    });
+    let retained: Vec<_> = retained.iter().map(|pallet| prefix(pallet, member)).collect();
+    ((0, String::from("Generated"), String::from(member), block), (held, retained).encode())
 }
 
-/// The row of the `kind` name `Generated`.`member` from state `block`, first declared by
-/// `code`: a call under 1 and an event under 2.
+fn metadata(code: &[u8]) -> crate::runtime::Metadata {
+    crate::runtime::Code::new(code, &shukuzo_test_support::runtime::executor())
+        .unwrap()
+        .metadata()
+        .unwrap()
+}
+
+fn types(metadata: &crate::runtime::Metadata) -> shukuzo_core::schema::Schema {
+    shukuzo_core::schema::Schema::try_from_outer(
+        Arc::clone(metadata.original()),
+        &metadata.identity(),
+        &metadata.resolution().as_ref().unwrap().outer,
+    )
+    .unwrap()
+}
+
+fn payload(bytes: Vec<u8>) -> Vec<u8> {
+    (Some(Declaration { prefix: None, data: Ok(bytes) }), Vec::<[u8; 32]>::new()).encode()
+}
+
 fn variant(kind: u8, member: &str, block: u32, code: &[u8]) -> Row {
-    let declared = Some(([0; 32], BlakeTwo256::hash(code).0));
-    let held = Held::Typed { declared, retained: Vec::new() };
-    ((kind, String::from("Generated"), String::from(member), block), held.encode())
+    let metadata = metadata(code);
+    let index = match member {
+        "Kept" => 0_u8,
+        "Changed" => 1,
+        "Nested" => 2,
+        _ => unreachable!(),
+    };
+    let tree = match member {
+        "Nested" => Tree::OuterCall,
+        "Changed"
+            if types(&metadata).registry().types.iter().any(|ty| {
+                ty.ty.type_def == scale_info::TypeDef::Primitive(scale_info::TypeDefPrimitive::U64)
+            }) =>
+        {
+            Tree::Primitive(scale_info::TypeDefPrimitive::U64)
+        }
+        _ => Tree::Primitive(scale_info::TypeDefPrimitive::U32),
+    };
+    let bytes = (0_u8, index, [(None::<String>, tree)].as_slice(), Vec::<u8>::new()).encode();
+    ((kind, String::from("Generated"), String::from(member), block), payload(bytes))
 }
 
-/// The row of the extrinsic envelope from state `block`, first declared by `code`.
 pub(crate) fn envelope(block: u32, code: &[u8]) -> Row {
-    let declared = Some(([0; 32], BlakeTwo256::hash(code).0));
-    let held = Held::Typed { declared, retained: Vec::new() };
-    ((3, String::new(), String::new(), block), held.encode())
+    let types = types(&metadata(code));
+    let (general, roots, versions) = shukuzo_core::extrinsic::table::envelope(&types).unwrap();
+    let components = roots.map(|id| types.tree(id).unwrap());
+    assert_eq!(versions, [(0, Vec::new())]);
+    let directory = [(0_u8, Vec::<u8>::new())];
+    (
+        (3, String::new(), String::new(), block),
+        payload((general, components, directory.as_slice()).encode()),
+    )
 }
 
-/// The row of `code`, selected from state `block`.
 pub(crate) fn selected(block: u32, code: &[u8]) -> Row {
-    let declared = Some(([0; 32], BlakeTwo256::hash(code).0));
-    let held = Held::Typed { declared, retained: Vec::new() };
-    ((0, String::new(), String::new(), block), held.encode())
+    ((0, String::new(), String::new(), block), Runtime::Read(BlakeTwo256::hash(code).0).encode())
 }
 
 /// The state import and each finalized block write, with the code they record, a row for
@@ -125,7 +179,7 @@ pub(crate) fn selected(block: u32, code: &[u8]) -> Row {
 /// more retained.
 #[test]
 fn recorded_codes_write_their_declarations() {
-    let (narrow, wide) = (meta_type::<u32>(), meta_type::<u64>());
+    let (narrow, wide) = (scale_info::meta_type::<u32>(), scale_info::meta_type::<u64>());
     let input = Input {
         first: 0,
         codes: [
@@ -203,8 +257,8 @@ fn acting<T: TypeInfo + 'static>(spec: u32) -> Vec<u8> {
         vec![v15::PalletMetadata {
             name: "Generated",
             storage: None,
-            calls: Some(v15::PalletCallMetadata { ty: meta_type::<Acts<T>>() }),
-            event: Some(v15::PalletEventMetadata { ty: meta_type::<Seen<T>>() }),
+            calls: Some(v15::PalletCallMetadata { ty: scale_info::meta_type::<Acts<T>>() }),
+            event: Some(v15::PalletEventMetadata { ty: scale_info::meta_type::<Seen<T>>() }),
             constants: Vec::new(),
             error: None,
             index: 0,
@@ -212,18 +266,18 @@ fn acting<T: TypeInfo + 'static>(spec: u32) -> Vec<u8> {
         }],
         v15::ExtrinsicMetadata {
             version: 4,
-            address_ty: meta_type::<()>(),
-            call_ty: meta_type::<Calls<T>>(),
-            signature_ty: meta_type::<()>(),
-            extra_ty: meta_type::<()>(),
+            address_ty: scale_info::meta_type::<()>(),
+            call_ty: scale_info::meta_type::<Calls<T>>(),
+            signature_ty: scale_info::meta_type::<()>(),
+            extra_ty: scale_info::meta_type::<()>(),
             signed_extensions: Vec::new(),
         },
-        meta_type::<()>(),
+        scale_info::meta_type::<()>(),
         Vec::new(),
         v15::OuterEnums {
-            call_enum_ty: meta_type::<Calls<T>>(),
-            event_enum_ty: meta_type::<Events<T>>(),
-            error_enum_ty: meta_type::<()>(),
+            call_enum_ty: scale_info::meta_type::<Calls<T>>(),
+            event_enum_ty: scale_info::meta_type::<Events<T>>(),
+            error_enum_ty: scale_info::meta_type::<()>(),
         },
         v15::CustomMetadata { map: BTreeMap::new() },
     );
@@ -258,13 +312,85 @@ fn calls_events_and_the_envelope_are_names_of_their_own_kind() {
             envelope(0, first),
         ]
     );
+
+    let read = store.core().db.begin_read().unwrap();
+    let names = read.open_table(declared::DECLARATIONS).unwrap();
+    let selected = |code: &[u8]| declared::Held::Typed {
+        declared: Some((None, BlakeTwo256::hash(code).0)),
+        retained: Vec::new(),
+    };
+    for (kind, pallet, member) in
+        [(declared::Kind::Call, "Generated", "Nested"), (declared::Kind::Extension, "", "")]
+    {
+        let bound = declared::read(&names, kind, pallet, member).unwrap();
+        assert_eq!(bound, [(0, selected(first)), (8, selected(second))]);
+        let declared::Held::Typed { declared: Some((None, code)), .. } = &bound[1].1 else {
+            unreachable!()
+        };
+        let (identity, spec) = store.declaring(code).unwrap();
+        assert_eq!(spec, 2);
+        let table = store.recorded_table(&identity).unwrap().unwrap();
+        // Generated.Nested(Generated.Changed(u64::MAX)) needs the second registry.
+        let encoded = [vec![0, 2, 0, 1], u64::MAX.encode()].concat();
+        let call = shukuzo_core::decode::program::Program::try_new(table.types(), 2).unwrap();
+        let mut input = encoded.as_slice();
+        call.pass_checked(&mut input, &mut shukuzo_core::memory::Charge::default()).unwrap();
+        assert_eq!(input, b"");
+    }
+}
+
+fn names(metadata: frame_metadata::RuntimeMetadataPrefixed) -> declared::compile::Names {
+    let identity = sp_core::blake2_256(&metadata.encode());
+    let pallets = crate::schema::pallets(&metadata.1).unwrap();
+    let mut names = declared::compile::Names::new();
+    let resolved = declared::compile::resolve(
+        &Arc::new(metadata),
+        &identity,
+        &pallets,
+        None,
+        Some(&mut names),
+    )
+    .unwrap();
+    assert!(resolved.is_ok(), "{resolved:?}");
+    names
+}
+
+#[test]
+fn the_envelope_distinguishes_an_empty_extension_version() {
+    let unit = scale_info::meta_type::<()>();
+    let call = scale_info::meta_type::<Calls<u32>>();
+    let mut native = v16::RuntimeMetadataV16::new(
+        Vec::new(),
+        v16::ExtrinsicMetadata {
+            versions: vec![4, 5],
+            address_ty: unit,
+            signature_ty: unit,
+            call_ty: call,
+            transaction_extensions_by_version: BTreeMap::from([(0, Vec::new())]),
+            transaction_extensions: Vec::new(),
+        },
+        Vec::new(),
+        v15::OuterEnums { call_enum_ty: call, event_enum_ty: unit, error_enum_ty: unit },
+        v15::CustomMetadata { map: BTreeMap::new() },
+    );
+    let row = |native| {
+        names(frame_metadata::RuntimeMetadataPrefixed::from(native))
+            .into_values()
+            .next()
+            .unwrap()
+            .data
+            .unwrap()
+    };
+    let first = row(native.clone());
+    let _ = native.extrinsic.transaction_extensions_by_version.insert(7, Vec::new());
+    assert_ne!(first, row(native));
 }
 
 /// A name's row starts at the state its selected runtime changes from: the recorded code's
 /// state, and the state the chain substitutes it from.
 #[test]
 fn replaced_codes_declare_from_the_state_they_are_selected_at() {
-    let narrow = meta_type::<u32>();
+    let narrow = scale_info::meta_type::<u32>();
     let substitute = runtime(3, "Old", &[("Substitute", narrow)]);
     let input = Input {
         first: 0,
@@ -332,7 +458,7 @@ fn forgetting(
 /// the store forgot. The change is a revision of the history.
 #[test]
 fn pruning_leaves_the_declarations_of_the_kept_codes() {
-    let (narrow, wide) = (meta_type::<u32>(), meta_type::<u64>());
+    let (narrow, wide) = (scale_info::meta_type::<u32>(), scale_info::meta_type::<u64>());
     let input = Input {
         first: 0,
         codes: [
@@ -350,20 +476,239 @@ fn pruning_leaves_the_declarations_of_the_kept_codes() {
     assert!(revision(&store) > admitted);
     let forgotten = BlakeTwo256::hash(&codes[0]).0;
     for (key, value) in &pruned {
-        let held: Held = shukuzo_core::scale::decode_all(value).unwrap();
-        let names = matches!(
-            held,
-            Held::Typed { declared: Some((_, code)), retained: _ } if code == forgotten
-        );
+        let names = if key.1.is_empty() && key.0 == 0 {
+            let runtime: Runtime = shukuzo_core::scale::decode_all(value).unwrap();
+            runtime.code() == Some(forgotten)
+        } else {
+            let _: (Option<Declaration>, Vec<[u8; 32]>) =
+                shukuzo_core::scale::decode_all(value).unwrap();
+            value.windows(forgotten.len()).any(|bytes| bytes == forgotten)
+        };
         assert!(!names, "{key:?}");
     }
     let write = store.core().db.begin_write().unwrap();
     assert!(write.delete_table(declared::DECLARATIONS).unwrap());
-    declared::fold(&write, &store).unwrap();
+    declared::fold(&write, &store, None).unwrap();
     assert_eq!(table_rows(&write.open_table(declared::DECLARATIONS).unwrap()), pruned);
     write.abort().unwrap();
 }
 
 fn revision(store: &Arc<Store>) -> u64 {
     store.read_view().declarations_revision().unwrap()
+}
+
+#[derive(TypeInfo)]
+#[expect(dead_code, reason = "the test declares an address by its type information")]
+enum Double {
+    Id(sp_core::crypto::AccountId32),
+    Raw(sp_core::crypto::AccountId32),
+}
+
+#[derive(TypeInfo)]
+#[expect(dead_code, reason = "the test declares a twenty-byte address by its type information")]
+struct AccountId20([u8; 20]);
+
+type Extrinsic<A> = sp_runtime::generic::UncheckedExtrinsic<A, Calls<u32>, (), ()>;
+
+type Multi = sp_runtime::MultiAddress<sp_core::crypto::AccountId32, u32>;
+
+fn registry<A: TypeInfo + 'static>() -> v14::RuntimeMetadataV14 {
+    v14::RuntimeMetadataV14::new(
+        vec![v14::PalletMetadata {
+            name: "Generated",
+            storage: Some(v14::PalletStorageMetadata {
+                prefix: "Physical",
+                entries: vec![v14::StorageEntryMetadata {
+                    name: "Records",
+                    modifier: v14::StorageEntryModifier::Optional,
+                    ty: v14::StorageEntryType::Plain(scale_info::meta_type::<
+                        Vec<(Events<u32>, bool)>,
+                    >()),
+                    default: Vec::new(),
+                    docs: Vec::new(),
+                }],
+            }),
+            calls: Some(v14::PalletCallMetadata { ty: scale_info::meta_type::<Acts<u32>>() }),
+            event: Some(v14::PalletEventMetadata { ty: scale_info::meta_type::<Seen<u32>>() }),
+            constants: Vec::new(),
+            error: None,
+            index: 0,
+        }],
+        v14::ExtrinsicMetadata {
+            ty: scale_info::meta_type::<Extrinsic<A>>(),
+            version: 4,
+            signed_extensions: Vec::new(),
+        },
+        scale_info::meta_type::<()>(),
+    )
+}
+
+fn admitted(registry: v14::RuntimeMetadataV14) -> declared::Resolution {
+    let metadata = frame_metadata::RuntimeMetadataPrefixed::from(registry);
+    crate::runtime::Metadata::try_new(&metadata.encode()).unwrap().resolution().clone()
+}
+
+#[test]
+fn storage_resolves_the_same_event_reference_in_each_runtime() {
+    let records = |registry| {
+        names(frame_metadata::RuntimeMetadataPrefixed::from(registry))
+            .into_values()
+            .find(|name| name.prefix.is_some())
+            .unwrap()
+    };
+    let mut next = registry::<Multi>();
+    let first = records(next.clone());
+    let id = admitted(next.clone()).unwrap().outer.events[0];
+    let mut pallet = next.pallets[0].clone();
+    pallet.name = "Added".into();
+    pallet.index = 15;
+    pallet.calls = None;
+    pallet.storage = None;
+    let scale_info::TypeDef::Variant(events) = &mut next.types.types[id as usize].ty.type_def
+    else {
+        unreachable!()
+    };
+    let mut added = events.variants[0].clone();
+    added.name.clone_from(&pallet.name);
+    added.index = pallet.index;
+    events.variants.push(added);
+    next.pallets.push(pallet);
+    assert_eq!(first, records(next));
+
+    let db = redb::Database::builder()
+        .create_with_backend(redb::backends::InMemoryBackend::new())
+        .unwrap();
+    let write = db.begin_write().unwrap();
+    let mut table = write.open_table(declared::DECLARATIONS).unwrap();
+    for (at, code) in [(0, [1; 32]), (10, [2; 32])] {
+        let _ = table.insert(((0, ""), ("", at)), Runtime::Read(code).encode().as_slice()).unwrap();
+    }
+    let bytes = (Some(first), Vec::<[u8; 32]>::new()).encode();
+    let _ = table.insert(((0, "Generated"), ("Records", 0)), bytes.as_slice()).unwrap();
+    let rows = declared::read(&table, declared::Kind::Storage, "Generated", "Records").unwrap();
+    let held = |code| declared::Held::Typed {
+        declared: Some((Some(prefix("Physical", "Records")), code)),
+        retained: Vec::new(),
+    };
+    assert_eq!(rows, [(0, held([1; 32])), (10, held([2; 32]))]);
+}
+
+#[test]
+fn a_failed_classification_cannot_certify_a_unique_event_source() {
+    let mut native = registry::<Multi>();
+    let entries = &mut native.pallets[0].storage.as_mut().unwrap().entries;
+    let mut unknown = entries[0].clone();
+    unknown.name = "Unknown".into();
+    unknown.ty = v14::StorageEntryType::Plain(u32::MAX.into());
+    entries.push(unknown);
+    let outcomes = admitted(native).unwrap();
+    assert_eq!(outcomes.event(), None);
+    assert_eq!(
+        outcomes.events.as_ref().unwrap_err().to_string(),
+        "Generated.Unknown: metadata type 4294967295 does not exist"
+    );
+    assert_eq!(outcomes.signer(), Some(outcomes.accounts[0]));
+}
+
+#[test]
+fn an_invalid_call_family_is_not_an_absent_arm() {
+    for id in [u32::MAX, registry::<Multi>().ty.id] {
+        let mut native = registry::<Multi>();
+        native.pallets[0].calls.as_mut().unwrap().ty = id.into();
+        let code = shukuzo_test_support::runtime::metadata_code(1, 1, native.into());
+        let input =
+            Input { first: 0, codes: [code, acting::<u32>(2)], substitutes: serde_json::json!({}) };
+        let (_directory, store, _) =
+            tests::coded(input, |number| usize::from(number >= 8), &[], |_| None, 16, None, 1024);
+        let read = store.core().db.begin_read().unwrap();
+        let names = read.open_table(declared::DECLARATIONS).unwrap();
+        let rows = declared::read(&names, declared::Kind::Call, "Generated", "Kept").unwrap();
+        assert_eq!(rows[0].0, 0);
+        let declared::Held::Unread(reason) = &rows[0].1 else { panic!("{rows:?}") };
+        assert!(matches!(rows[1], (8, declared::Held::Typed { declared: Some(_), .. })));
+        let error = reason.to_string();
+        assert!(error.contains("Generated") && error.contains(&id.to_string()), "{error}");
+    }
+}
+
+#[test]
+fn each_structural_rule_keeps_all_its_matches() {
+    let mut registry = registry::<Multi>();
+    let one = admitted(registry.clone()).unwrap();
+    assert_eq!(one.outer.calls.len(), 1);
+    assert_eq!(one.outer.events.len(), 1);
+    let events = one.events.as_ref().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].name, "Records");
+    assert_eq!(events[0].prefix, prefix("Physical", "Records"));
+    assert_eq!(one.accounts.len(), 1);
+    assert_eq!(one.signer(), Some(one.accounts[0]));
+    let expected = Address::One { path: "address.Id".into(), id: one.accounts[0] };
+    assert_eq!(one.address.unwrap(), expected);
+
+    let entries = &mut registry.pallets[0].storage.as_mut().unwrap().entries;
+    let mut duplicate = entries[0].clone();
+    duplicate.name = "AlsoRecords".into();
+    entries.push(duplicate);
+    let two = admitted(registry.clone()).unwrap();
+    assert_eq!(
+        two.events.as_ref().unwrap().iter().map(|entry| entry.name.as_str()).collect::<Vec<_>>(),
+        ["Records", "AlsoRecords"]
+    );
+    assert_eq!(two.event(), None);
+
+    let types = &mut registry.types.types;
+    for id in [one.outer.events[0], one.accounts[0]] {
+        let mut item = types[id as usize].clone();
+        item.id = types.len() as u32;
+        types.push(item);
+    }
+    let duplicate = admitted(registry.clone()).unwrap();
+    assert_eq!(duplicate.accounts, [one.accounts[0], registry.types.types.len() as u32 - 1]);
+    assert_eq!(duplicate.signer(), Some(one.accounts[0]));
+    assert_eq!(duplicate.address.unwrap(), expected);
+
+    let params = &mut registry.types.types[registry.extrinsic.ty.id as usize].ty.type_params;
+    let call = params.iter().find(|param| param.name == "Call").unwrap().clone();
+    params.push(call);
+    let two = admitted(registry.clone()).unwrap();
+    assert_eq!(two.outer.calls, [one.outer.calls[0]; 2]);
+    assert_eq!(two.outer.events, [one.outer.events[0], registry.types.types.len() as u32 - 2]);
+    assert_eq!(two.accounts, [one.accounts[0], registry.types.types.len() as u32 - 1]);
+    assert_eq!(two.events.unwrap(), []);
+    registry.types.types[registry.extrinsic.ty.id as usize]
+        .ty
+        .type_params
+        .retain(|param| param.name != "Call");
+    registry.pallets[0].event = None;
+    let none = admitted(registry).unwrap();
+    assert_eq!(none.outer.calls, Vec::<u32>::new());
+    assert_eq!(none.outer.events, Vec::<u32>::new());
+    assert_eq!(none.events.unwrap(), []);
+    let _ = none.address.unwrap_err();
+}
+
+#[test]
+fn an_address_holds_only_its_declared_accounts() {
+    let none = admitted(registry::<AccountId20>()).unwrap();
+    assert_eq!(none.accounts, Vec::<u32>::new());
+    assert_eq!(none.signer(), None);
+    assert_eq!(none.address.unwrap(), Address::None);
+    let several = admitted(registry::<Double>()).unwrap();
+    assert_eq!(several.signer(), None);
+    assert_eq!(
+        several.address,
+        Ok(Address::Several(vec!["address.Id".into(), "address.Raw".into()]))
+    );
+    let mut broken = registry::<Double>();
+    let mut copy = broken.types.types[several.accounts[0] as usize].clone();
+    copy.id = u32::try_from(broken.types.types.len()).unwrap();
+    broken.types.types.push(copy);
+    let twin = admitted(broken.clone()).unwrap();
+    assert_eq!(twin.accounts.len(), 2);
+    assert_eq!(twin.signer(), None);
+    assert_eq!(twin.address, several.address);
+    broken.types.types[0].id = 99;
+    let reason = admitted(broken).unwrap_err().to_string();
+    assert!(reason.ends_with("portable type 99 is at position 0 in the registry"), "{reason}");
 }

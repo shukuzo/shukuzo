@@ -410,20 +410,18 @@ impl Decode for Entry {
     }
 }
 
+#[expect(clippy::disallowed_types, reason = "each element caches its own flagged child reference")]
+type Memo = OnceLock<(bool, ChildReference<H256>)>;
+
+#[expect(clippy::disallowed_types, reason = "each block caches its own root")]
+type Root = OnceLock<H256>;
+
 /// One block's merkle values; the root is folded at most once and travels with every clone.
-#[expect(
-    clippy::disallowed_types,
-    reason = "each memo is computed once per value and shared by its clones, not process-wide state"
-)]
 #[derive(Clone)]
 pub struct MerkleValues {
     elements: Arc<[Element]>,
-    #[expect(
-        clippy::type_complexity,
-        reason = "each element memo keeps its descendant depth and native flagged child reference together"
-    )]
-    derived: Arc<[(usize, OnceLock<(bool, ChildReference<H256>)>)]>,
-    root: Arc<OnceLock<H256>>,
+    derived: Arc<[(usize, Memo)]>,
+    root: Arc<Root>,
 }
 
 impl fmt::Debug for MerkleValues {
@@ -634,7 +632,7 @@ fn boundary_node(value: StorageBytes<Vec<u8>>) -> Result<Arc<OwnedNode<Vec<u8>>>
 /// For a prefix or child-root node, supply a depth no greater than its entry key's nibble length.
 /// Short values require no positioning. A prefix or child-root node must be a leaf or nibbled
 /// branch consuming its entry prefix at that depth; a mismatch is a source error.
-pub fn validate_depth(element: &Element, depth: usize) -> Result<(), MerkleError> {
+fn validate_depth(element: &Element, depth: usize) -> Result<(), MerkleError> {
     if let Element::Prefix { node, id: _ } | Element::ChildRoots { node } = element {
         let partial = match node.node() {
             Node::Leaf(partial, _) | Node::NibbledBranch(partial, _, _) => partial,
@@ -658,26 +656,25 @@ pub struct Row {
     pub value: StorageBytes<Vec<u8>>,
 }
 
-/// A row as `MerkleValues::encode` writes it. It decodes field by field, as the tuple it replaced
-/// did, because a derived `Decode` prefixes every codec error with the name of the field that
-/// failed.
-struct Stored {
-    entry: Key<Box<[u8]>>,
-    hashed: bool,
-    value: Vec<u8>,
-}
+impl DecodeWithMemTracking for Row {}
 
-impl Decode for Stored {
+// A derived decoder would prefix key errors with the field name.
+impl Decode for Row {
     fn decode<I: Input>(input: &mut I) -> Result<Self, parity_scale_codec::Error> {
         Ok(Self {
             entry: Key::decode(input)?,
-            hashed: bool::decode(input)?,
-            value: Vec::decode(input)?,
+            value: StorageBytes { hashed: bool::decode(input)?, bytes: Vec::decode(input)? },
         })
     }
 }
 
 impl MerkleValues {
+    /// Bytes per element, including its descendant depth and cached child reference.
+    pub const ELEMENT_BYTES: usize = size_of::<Element>() + size_of::<(usize, Memo)>();
+
+    /// Bytes in the cell that caches the block's root.
+    pub const ROOT_BYTES: usize = size_of::<Root>();
+
     /// ```compile_fail,E0308
     /// use shukuzo_core::merkle::{Entry, MerkleValues, Row, StorageBytes};
     /// MerkleValues::new(vec![Row { entry: Entry::Extrinsics, value: StorageBytes { hashed: false, bytes: Vec::new() } }]);
@@ -690,7 +687,6 @@ impl MerkleValues {
 
     /// Orders decoded elements and positions each at its descendant depth, refusing duplicate keys
     /// and nodes that do not continue their entry's path.
-    #[expect(clippy::disallowed_types, reason = "the memo cells belong to the value being built")]
     pub fn try_from_elements(mut elements: Vec<Element>) -> Result<Self, MerkleError> {
         elements.sort_unstable_by(|left, right| left.key().cmp(right.key()));
         // reason: `Entry::of` makes every key that prefixes another entry's key a short key,
@@ -700,7 +696,7 @@ impl MerkleValues {
         }
         let derived: Vec<_> = descendant_depths(elements.iter().map(Element::key))
             .into_iter()
-            .map(|depth| (depth, OnceLock::new()))
+            .map(|depth| (depth, Memo::new()))
             .collect();
         // reason: `descendant_depths` gives one depth for each element, so `derived` and `elements`
         // have one length.
@@ -710,18 +706,13 @@ impl MerkleValues {
         Ok(Self {
             elements: Arc::from(elements),
             derived: Arc::from(derived),
-            root: Arc::new(OnceLock::new()),
+            root: Arc::new(Root::new()),
         })
     }
 
     /// Verifies and decodes rows that `encode` wrote.
     pub fn decode(bytes: &[u8]) -> Result<Self, MerkleError> {
-        let rows: Vec<Stored> = crate::scale::decode_all(bytes)?;
-        let mut values = Vec::with_capacity(rows.len());
-        for Stored { entry, hashed, value } in rows {
-            values.push(Element::decoded(entry, StorageBytes { hashed, bytes: value })?);
-        }
-        Self::try_from_elements(values)
+        Self::new(crate::scale::decode_all(bytes)?)
     }
 
     /// Derives a successor from strictly byte-key-ordered, unique changes. `source_depth`
@@ -732,7 +723,6 @@ impl MerkleValues {
         clippy::type_complexity,
         reason = "ordered changes keep the native key and optional flagged raw value in one owned batch"
     )]
-    #[expect(clippy::disallowed_types, reason = "the memo cells belong to the value being built")]
     pub fn apply<F: Fn(&[u8], usize) -> usize>(
         &self,
         rows: Vec<(Key<Box<[u8]>>, Option<StorageBytes<Vec<u8>>>)>,
@@ -790,7 +780,7 @@ impl MerkleValues {
                 derived.push(self.derived_at(old).clone());
             } else {
                 element = self.repositioned(element, origin, depth, &source_depth)?;
-                derived.push((depth, OnceLock::new()));
+                derived.push((depth, Memo::new()));
             }
             elements.push(element);
             left = origin;
@@ -798,7 +788,7 @@ impl MerkleValues {
         Ok(Self {
             elements: Arc::from(elements),
             derived: Arc::from(derived),
-            root: Arc::new(OnceLock::new()),
+            root: Arc::new(Root::new()),
         })
     }
 
@@ -945,8 +935,7 @@ impl MerkleValues {
         Ok(element)
     }
 
-    #[expect(clippy::disallowed_types, reason = "the memo cell belongs to the value that holds it")]
-    fn derived_at(&self, index: usize) -> &(usize, OnceLock<(bool, ChildReference<H256>)>) {
+    fn derived_at(&self, index: usize) -> &(usize, Memo) {
         self.derived.get(index).expect("derived holds one entry for each element")
     }
 

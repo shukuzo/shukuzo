@@ -700,11 +700,14 @@ fn derived_changes_skip_bodies_without_a_signed_account() {
             let signers = Kind::Storage(Storage::Changes(indexed(Occurrence::Signers)));
             let keys = Kind::Storage(Storage::Changes(indexed(Occurrence::Keys)));
             assert_eq!(closed.unwrap(), Some(31..=31), "by index {by_index}");
-            if by_index {
-                assert_matches!(store.pin(&signers, 30), Err(ref error)
-                    if error.kind() == ErrorKind::Unavailable);
+            if raw && by_index {
+                assert_matches!(
+                    store.pin(&signers, 30),
+                    Err(StoreError::MissingHistory { block: 30 })
+                );
             } else {
                 assert_eq!(store.changes(&signers, 30).unwrap().range(), 30..=31);
+                assert_eq!(rows(&store, &pinned(&store, &signers, 30), 30, 32), []);
             }
             assert_eq!(store.changes(&keys, 31).unwrap().range(), 31..=31);
             assert_eq!(rows(&store, &pinned(&store, &keys, 31), 31, 32), []);
@@ -1293,7 +1296,7 @@ fn index_closing_uses_its_sources_with_empty_bodies_or_no_signed_account() {
 /// index: each signed extrinsic has its signed account's row at its position, extrinsic 9's under
 /// the account its `MultiAddress::Raw` address names.
 #[test]
-fn finalized_raw_address_signer_closes_with_its_index_row() {
+fn finalized_raw_address_closes_without_a_signer_posting() {
     use shukuzo_test_support::raw_signer;
     let (_, extrinsics, metadata) = raw_signer::block();
     // reason: decoded metadata is not Clone; the code below serves its own decoding.
@@ -1338,9 +1341,9 @@ fn finalized_raw_address_signer_closes_with_its_index_row() {
         .collect();
     assert_eq!(
         expected.iter().map(|row| row.2[0] >> 2).collect::<Vec<_>>(),
-        [3, 4, 5, 6, 7, 8, 9, 10, 11]
+        [3, 4, 5, 6, 7, 8, 10, 11]
     );
-    assert_eq!(expected[6].0, raw_signer::ACCOUNT);
+    assert!(expected.iter().all(|row| row.0 != raw_signer::ACCOUNT));
     let mut actual = rows(&store, &bytes, 30, 32);
     actual.retain(|row| row.1 == Entry::Extrinsics);
     let mut expected = expected;
@@ -1610,11 +1613,11 @@ fn index_membership_is_derived_with_raw_bodies() {
             let bytes = pinned(&store, &keys, first + 2);
             assert_eq!(rows(&store, &bytes, u64::from(first) + 2, 32), []);
             let signers = Kind::Storage(Storage::Changes(indexed(Occurrence::Signers)));
-            let signer = store.pin(&signers, first + 1);
-            if signed {
-                assert_matches!(signer, Err(ref error) if error.kind() == ErrorKind::Unavailable, "{raw} {signed}");
+            if raw && signed {
+                assert_matches!(store.pin(&signers, first + 1), Err(StoreError::MissingHistory { block }) if block == first + 1);
             } else {
-                assert!(signer.is_ok(), "{raw} {signed}");
+                let bytes = pinned(&store, &signers, first + 1);
+                assert_eq!(rows(&store, &bytes, u64::from(first) + 1, 32), []);
             }
         }
     }
@@ -1931,6 +1934,9 @@ fn overlapping_event_index_preparations_survive_reopen() {
     let account = [7_u8; 32];
     let key = encode_storage_key_prefix("Keys", "Events");
     let mut pallet = keys_pallet(false);
+    pallet.name = "Emitted";
+    pallet.event =
+        Some(v14::PalletEventMetadata { ty: meta_type::<crate::code::Emitted<AccountId32>>() });
     pallet.storage.as_mut().unwrap().entries.push(v14::StorageEntryMetadata {
         name: "Events",
         modifier: v14::StorageEntryModifier::Default,

@@ -702,7 +702,7 @@ async fn sql_relations_use_configured_batch_size() {
 }
 
 /// The `runtimes` functions name prepared code by its row's hash: the version and metadata
-/// identity `runtimes/2` keeps for it are read without reading, hashing or deriving its bytes.
+/// identity `runtimes/3` keeps for it are read without reading, hashing or deriving its bytes.
 #[tokio::test]
 async fn functions_read_prepared_code_by_hash() {
     let original = tests::code(Vec::new());
