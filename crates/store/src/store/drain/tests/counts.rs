@@ -17,7 +17,8 @@ use crate::store::backend::tests::{self, Signed};
 struct Held {
     store: Arc<Store>,
     states: Vec<(Header, InMemoryBackend<BlakeTwo256>)>,
-    _directory: shukuzo_test_utils::directory::Scratch,
+    #[expect(dead_code, reason = "keeps the store directory until the held states drop")]
+    directory: shukuzo_test_utils::directory::Scratch,
 }
 
 fn key(index: u8) -> Vec<u8> {
@@ -66,7 +67,7 @@ fn held_with(
         parent = header.clone();
         states.push((header, sdk.clone()));
     }
-    let held = Held { store, states, _directory: directory };
+    let held = Held { store, states, directory };
     verify(&held);
     let commit = held.store.core.published.load().commit;
     let route: Vec<_> = held.states.iter().map(|(header, _)| header).collect();
@@ -106,13 +107,13 @@ fn workspace_measurement(entries: u32) -> Workspace {
         .chain((1..entries).map(padded_write))
         .collect();
     let held = held_with(crate::store::SEGMENT_BLOCKS, 31, 4096, 64 << 20, writes);
-    let parent = super::merkle::inventory(&held.store);
+    let parent = crate::store::drain::tests::merkle::inventory(&held.store);
     let inventory_rows = parent.len();
     assert_eq!(inventory_rows, usize::try_from(entries).unwrap() + 1);
     let crate::store::LiveGeneration { ordinal: _, blocks: _, generation } =
         held.store.overlay.read().frozen().next().unwrap();
     let payloads = generation.payloads().unwrap();
-    let expected = super::merkle::successor(&parent, &payloads);
+    let expected = crate::store::drain::tests::merkle::successor(&parent, &payloads);
     let changes = payloads
         .iter()
         .flat_map(|changes| changes.merkle_rows())
@@ -128,7 +129,7 @@ fn workspace_measurement(entries: u32) -> Workspace {
         crate::store::SEGMENT_BLOCKS,
     ).unwrap();
     assert!(drained);
-    assert_eq!(super::merkle::inventory(&held.store), expected);
+    assert_eq!(crate::store::drain::tests::merkle::inventory(&held.store), expected);
     assert_eq!(held.store.core.published.load().published.drained(), 63);
     assert_eq!(
         held.store.core.published.load().published.drained_merkle.elements().len(),
@@ -261,9 +262,12 @@ fn a_finality_jump_drains_in_one_record() {
     let store = &held.store;
     let frozen: Vec<_> = store.overlay.read().frozen().collect();
     assert_eq!(frozen.len(), 3);
-    let mut expected = super::merkle::inventory(store);
+    let mut expected = crate::store::drain::tests::merkle::inventory(store);
     for live in &frozen {
-        expected = super::merkle::successor(&expected, &live.generation.payloads().unwrap());
+        expected = crate::store::drain::tests::merkle::successor(
+            &expected,
+            &live.generation.payloads().unwrap(),
+        );
     }
     let crate::store::LiveGeneration { ordinal, blocks, generation: _ } = frozen.last().unwrap();
     let commit = store.core.published.load().commit;
@@ -275,7 +279,7 @@ fn a_finality_jump_drains_in_one_record() {
     assert_eq!(drained, (*blocks.end(), ordinal + 1));
     assert!(store.overlay.read().generations.is_empty());
     assert!(store.core.published.load().published.generations.is_empty());
-    assert_eq!(super::merkle::inventory(store), expected);
+    assert_eq!(crate::store::drain::tests::merkle::inventory(store), expected);
     assert!(!store.drain(&closing, None).unwrap());
     drop(closing);
     verify(&held);

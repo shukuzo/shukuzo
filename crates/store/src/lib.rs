@@ -128,6 +128,8 @@ pub mod sync;
 pub mod testing;
 mod unfinalized;
 
+pub use foldhash::quality::SeedableRandomState;
+
 pub use crate::file::File;
 pub use crate::pin::{Identity, Pin};
 #[cfg(any(test, feature = "testing"))]
@@ -135,7 +137,6 @@ pub use crate::state::RowSource;
 pub use crate::state::backend::RawIter;
 pub use crate::state::diff::TransitionKeys;
 pub use crate::state::versions::Versions;
-// plainstyle-allow(imports): `RowSource` is gated behind `testing` while these sibling re-exports stay unconditional.
 pub use crate::state::{BlockTrie, FlatStorage, Rows};
 pub use crate::store::gap::{Ancestry, Settlement, Window};
 pub use crate::store::{
@@ -144,7 +145,6 @@ pub use crate::store::{
     Resources, Row, SEGMENT_BLOCKS, Settling, Store, Unsupported, Work,
 };
 pub use crate::unfinalized::{Materialized, UNFINALIZED_BLOCKS, Unfinalized};
-pub use foldhash::quality::SeedableRandomState;
 
 /// Verification of SDK storage proofs at finalized states.
 pub mod verify;

@@ -146,18 +146,6 @@ impl Source {
         )))
     }
 
-    /// The metadata identity and spec version of the code this source selects, as `prepare`
-    /// selects it under any context, without its header; none where its code is absent or has no
-    /// Metadata API.
-    /// `runtimes/3` answers by the stored code's hash, so code is read only where it records too
-    /// little, and no recorded metadata is decoded.
-    pub fn declared(&self) -> Result<Option<([u8; HASH_BYTES], u32)>, StoreError> {
-        let Reader { core, runtimes, charge, _lease: _ } = &*self.reader;
-        selected_declaration(&core.chain, runtimes, self.state, &self.hash, || {
-            self.content(charge.budget())
-        })
-    }
-
     fn content(
         &self,
         budget: Option<&Arc<Budget>>,
@@ -168,37 +156,6 @@ impl Source {
                 .charged(budget);
         history::read(&publication, &reader.runtimes, self.state, &self.hash, budget)
     }
-}
-
-/// The metadata identity and spec version of the code selected for stored code `hash` at source
-/// state `number` under any context; none where `content` is absent or the code has no Metadata
-/// API. `runtimes/3` answers by the hash, so `content` is read only where it records no metadata,
-/// and only code read for it derives its metadata.
-fn selected_declaration<F: FnOnce() -> Result<Option<history::Content>, StoreError>>(
-    chain: &Chain,
-    runtimes: &runtime::Cache,
-    number: u32,
-    hash: &H256,
-    content: F,
-) -> Result<Option<([u8; HASH_BYTES], u32)>, StoreError> {
-    if let Some(held) = runtimes.declarer(&hash.0)? {
-        return match replaced(chain, number, held.spec) {
-            Some((_, code)) => declaration(&runtimes.attach(code)),
-            None => Ok(held.identity.map(|identity| (identity, held.spec))),
-        };
-    }
-    let Some(content) = content()? else { return Ok(None) };
-    let code = content.code(hash, runtimes)?;
-    declaration(Kind::new(chain, runtimes, number, code).code())
-}
-
-/// The metadata identity and spec version `code` declares; none where it has no Metadata API, so
-/// it declares nothing.
-fn declaration(code: &Code) -> Result<Option<([u8; HASH_BYTES], u32)>, StoreError> {
-    if code.version().api_version(&sp_crypto_hashing::blake2_64(b"Metadata")).is_none() {
-        return Ok(None);
-    }
-    Ok(Some((code.metadata()?.identity(), code.version().spec_version)))
 }
 
 /// Prepares all source intervals, coalescing equal selected runtimes after substitution; each run's

@@ -1,17 +1,14 @@
-use shukuzo_test_support::runtime::executor;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use frame_metadata::RuntimeMetadataPrefixed;
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use scale_info::MetaType;
-
 use shukuzo_store::runtime::Code;
 use shukuzo_store::{ErrorKind, StoreError};
-use shukuzo_test_utils::vectors::protected;
+use shukuzo_test_utils::vectors;
 use sp_core::OpaqueMetadata;
-use sp_runtime_interface::pack_ptr_and_len;
 use sp_version::RuntimeVersion;
-use std::borrow::Cow;
-use std::collections::BTreeMap;
 
 fn bytes(data: &[u8]) -> String {
     data.iter().map(|byte| format!("\\{byte:02x}")).collect()
@@ -50,13 +47,13 @@ pub(crate) fn module(
             {body}
             local.get 0 i32.load i32.const 16 i32.ne if unreachable end
             i64.const {})"#,
-            pack_ptr_and_len(4_096, versions.len() as u32),
-            pack_ptr_and_len(8_192, metadata.len() as u32)
+            sp_runtime_interface::pack_ptr_and_len(4_096, versions.len() as u32),
+            sp_runtime_interface::pack_ptr_and_len(8_192, metadata.len() as u32)
         )
     } else {
         format!(
             r#"(func (export "Metadata_metadata") (param i32 i32) (result i64) {body} i64.const {})"#,
-            pack_ptr_and_len(8_192, metadata.len() as u32)
+            sp_runtime_interface::pack_ptr_and_len(8_192, metadata.len() as u32)
         )
     };
     wat::parse_str(format!(
@@ -73,7 +70,7 @@ pub(crate) fn module(
         bytes(&version),
         bytes(&versions),
         bytes(&metadata),
-        pack_ptr_and_len(0, version.len() as u32)
+        sp_runtime_interface::pack_ptr_and_len(0, version.len() as u32)
     ))
     .unwrap()
 }
@@ -103,7 +100,7 @@ fn metadata_negotiation_uses_the_declared_api() {
     for api in [1, 2] {
         let wasm = module(api, &[14, u32::MAX, 16, 15], &metadata, "", "");
 
-        let code = Code::new(&wasm, &executor()).unwrap();
+        let code = Code::new(&wasm, &shukuzo_test_support::runtime::executor()).unwrap();
         assert_eq!(code.version().spec_version, 17);
 
         assert_eq!(code.metadata().unwrap().original().encode(), metadata);
@@ -111,14 +108,14 @@ fn metadata_negotiation_uses_the_declared_api() {
     for api in [0, 3] {
         let wasm = module(api, &[16], &metadata, "", "");
 
-        let code = Code::new(&wasm, &executor()).unwrap();
+        let code = Code::new(&wasm, &shukuzo_test_support::runtime::executor()).unwrap();
         assert!(
             matches!(code.metadata(), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::UnsupportedMetadata))
         );
     }
     let wasm = module(2, &[13, 17, u32::MAX], &metadata, "", "");
 
-    let code = Code::new(&wasm, &executor()).unwrap();
+    let code = Code::new(&wasm, &shukuzo_test_support::runtime::executor()).unwrap();
     assert!(
         matches!(code.metadata(), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::UnsupportedMetadata))
     );
@@ -126,7 +123,7 @@ fn metadata_negotiation_uses_the_declared_api() {
     trailing.push(1);
     let wasm = module(1, &[], &trailing, "", "");
 
-    let code = Code::new(&wasm, &executor()).unwrap();
+    let code = Code::new(&wasm, &shukuzo_test_support::runtime::executor()).unwrap();
     let error = code.metadata().err().unwrap();
     assert_eq!(error.kind(), ErrorKind::Source);
     assert!(
@@ -148,12 +145,18 @@ fn metadata_negotiation_uses_the_declared_api() {
     .encode();
     let decoded = RuntimeMetadataPrefixed::decode_all(&mut returned.as_slice()).unwrap();
     assert_eq!(decoded.1.version(), 14);
-    let legacy = Code::new(&module(1, &[], &returned, "", ""), &executor()).unwrap();
+    let legacy =
+        Code::new(&module(1, &[], &returned, "", ""), &shukuzo_test_support::runtime::executor())
+            .unwrap();
     assert_eq!(legacy.metadata().unwrap().original().encode(), returned);
 
-    let code = Code::new(&module(2, &[16], &metadata, "", ""), &executor()).unwrap();
+    let code =
+        Code::new(&module(2, &[16], &metadata, "", ""), &shukuzo_test_support::runtime::executor())
+            .unwrap();
     assert_eq!(code.metadata().unwrap().original().encode(), metadata);
-    let code = Code::new(&module(2, &[16], &returned, "", ""), &executor()).unwrap();
+    let code =
+        Code::new(&module(2, &[16], &returned, "", ""), &shukuzo_test_support::runtime::executor())
+            .unwrap();
     let error = code.metadata().unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Source);
     assert!(matches!(error, StoreError::UnsupportedMetadata), "{error:?}");
@@ -161,7 +164,7 @@ fn metadata_negotiation_uses_the_declared_api() {
     invalid[0] = 0;
     let wasm = module(1, &[], &invalid, "", "");
 
-    let code = Code::new(&wasm, &executor()).unwrap();
+    let code = Code::new(&wasm, &shukuzo_test_support::runtime::executor()).unwrap();
     assert!(
         matches!(code.metadata(), Err(error) if error.kind() == ErrorKind::Source && matches!(error, StoreError::Decode(_)))
     );
@@ -169,21 +172,21 @@ fn metadata_negotiation_uses_the_declared_api() {
 
 #[test]
 fn metadata_call_is_stateless() {
-    let manifest_bytes = protected("runtime/metadata.json");
+    let manifest_bytes = vectors::protected("runtime/metadata.json");
     let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes).unwrap();
-    let version_bytes = protected("runtime/version.json");
+    let version_bytes = vectors::protected("runtime/version.json");
     let versions: serde_json::Value = serde_json::from_slice(&version_bytes).unwrap();
     for record in manifest["records"].as_array().unwrap() {
         let hash = record["code_hash"].as_str().unwrap();
-        let blob = protected(format!("runtime/{hash}.blob"));
-        let expected = protected(format!("runtime/{hash}.metadata"));
+        let blob = vectors::protected(format!("runtime/{hash}.blob"));
+        let expected = vectors::protected(format!("runtime/{hash}.metadata"));
         assert_eq!(hex::encode(sp_crypto_hashing::blake2_256(&blob)), hash);
         assert_eq!(
             hex::encode(sp_crypto_hashing::blake2_256(&expected)),
             record["hash"].as_str().unwrap()
         );
 
-        let code = Code::new(&blob, &executor()).unwrap();
+        let code = Code::new(&blob, &shukuzo_test_support::runtime::executor()).unwrap();
         let version = versions["records"]
             .as_array()
             .unwrap()
@@ -205,39 +208,39 @@ fn metadata_call_is_stateless() {
         assert_eq!(result.original().encode(), expected);
         assert_eq!(result.identity(), sp_crypto_hashing::blake2_256(&expected));
     }
-    let relay_bytes = protected("chain/polkadot/relay.json");
+    let relay_bytes = vectors::protected("chain/polkadot/relay.json");
     let relay: serde_json::Value = serde_json::from_slice(&relay_bytes).unwrap();
     let relay_hash = relay["code_hash"].as_str().unwrap();
-    let blob = protected(format!("runtime/{relay_hash}.blob"));
-    let expected = protected(format!("runtime/{relay_hash}.metadata"));
+    let blob = vectors::protected(format!("runtime/{relay_hash}.blob"));
+    let expected = vectors::protected(format!("runtime/{relay_hash}.metadata"));
     assert_eq!(hex::encode(sp_crypto_hashing::blake2_256(&blob)), relay_hash);
     assert_eq!(
         hex::encode(sp_crypto_hashing::blake2_256(&expected)),
         relay["metadata_hash"].as_str().unwrap()
     );
 
-    let code = Code::new(&blob, &executor()).unwrap();
+    let code = Code::new(&blob, &shukuzo_test_support::runtime::executor()).unwrap();
     assert_eq!(u64::from(code.version().spec_version), relay["spec_version"].as_u64().unwrap());
     assert_eq!(code.metadata().unwrap().original().encode(), expected);
 
-    let genesis_bytes = protected("chain/asset-hub/runtimes.json");
+    let genesis_bytes = vectors::protected("chain/asset-hub/runtimes.json");
     let genesis: serde_json::Value = serde_json::from_slice(&genesis_bytes).unwrap();
     for runtime in genesis.as_array().unwrap() {
         let hash = runtime["code_hash"].as_str().unwrap();
-        let blob = protected(format!("runtime/{hash}.blob"));
+        let blob = vectors::protected(format!("runtime/{hash}.blob"));
         assert_eq!(hex::encode(sp_crypto_hashing::blake2_256(&blob)), hash);
         assert_eq!(
             hex::encode(sp_crypto_hashing::sha2_256(&blob)),
             runtime["sha256"].as_str().unwrap()
         );
 
-        let code = Code::new(&blob, &executor()).unwrap();
+        let code = Code::new(&blob, &shukuzo_test_support::runtime::executor()).unwrap();
         assert_ne!(code.metadata().unwrap().original().encode(), Vec::<u8>::new());
     }
-    let blob = protected("shapes/finney/runtime.code");
-    let expected = protected("shapes/finney/metadata.scale");
+    let blob = vectors::protected("shapes/finney/runtime.code");
+    let expected = vectors::protected("shapes/finney/metadata.scale");
 
-    let code = Code::new(&blob, &executor()).unwrap();
+    let code = Code::new(&blob, &shukuzo_test_support::runtime::executor()).unwrap();
     assert_eq!(
         hex::encode(code.hash()),
         "2cd343bec81ad88125ebc68a76e176fb566da800dabc0c2421a10bd6ff90f189"

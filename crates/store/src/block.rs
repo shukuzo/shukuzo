@@ -179,11 +179,6 @@ pub(crate) struct Extrinsics<'row> {
 }
 
 impl<'row> Extrinsics<'row> {
-    /// The offset of the next extrinsic in the body.
-    pub(crate) fn offset(&self) -> usize {
-        self.at
-    }
-
     /// The extrinsics the walk has left to yield.
     pub(crate) fn left(&self) -> u32 {
         self.left

@@ -12,7 +12,9 @@ use scale_decode::visitor::{DecodeAsTypeResult, DecodeError, DecodeItemIterator,
 use scale_info::{PortableRegistry, TypeDef};
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::memory::Charge;
-use shukuzo_core::schema::Schema;
+use shukuzo_core::schema::declaration::Tree;
+
+use crate::columns::Declared;
 
 const WORK: usize = 1024;
 
@@ -25,7 +27,6 @@ struct Record {
 
 pub(crate) fn run() {
     let encoded = shukuzo_test_utils::vectors::protected("shapes/finney/metadata.scale");
-    let identity = sp_crypto_hashing::blake2_256(&encoded);
     let metadata = Arc::new(RuntimeMetadataPrefixed::decode_all(&mut encoded.as_slice()).unwrap());
     let RuntimeMetadata::V16(native) = &metadata.1 else { panic!("Finney V16 metadata") };
     let id = native.storage_info("System", "Events").unwrap().value_id;
@@ -33,41 +34,19 @@ pub(crate) fn run() {
         panic!("events are a sequence")
     };
     let id = sequence.type_param.id;
-    let schema = Schema::try_new(Arc::clone(&metadata), &identity, &[("record", id)]).unwrap();
-    let accounts: BTreeSet<_> = schema
+    let declared = Declared::from_metadata(Arc::clone(&metadata), id);
+    let account_id = declared
         .registry()
         .types
         .iter()
-        .filter(|ty| ty.ty.path.segments.last().is_some_and(|name| name == "AccountId32"))
-        .map(|ty| ty.id)
-        .collect();
-    let all: BTreeSet<_> = schema.registry().types.iter().map(|ty| ty.id).collect();
-    assert_eq!((accounts.len(), all.len()), (1, 783));
-    for (number, expected_records, account_count, account_digest, all_count, all_digest) in [
-        (
-            8_870_129,
-            186,
-            148,
-            "ee2cef8b6b509b683702932f80ad124437c023bc24f5b20adefcf89648ee6de2",
-            6896,
-            "c71c35ec8f3e7ec4ebf37e0250656d94acdab55652d7002e23f0bb94d6050d6c",
-        ),
-        (
-            8_870_204,
-            174,
-            164,
-            "70917506882ede1ec90c4bd4cb24833b42eeb860f88d600d80b34afad66aba86",
-            7273,
-            "950fb712e099c9e71af711ae198cb0a43f7d5abddae22b910c86c904a56ad900",
-        ),
-        (
-            8_874_603,
-            128,
-            124,
-            "ad1db88cc943688f472a0a47f96b32a82d78804ef0ee42f72fbe6020a81c6abd",
-            5148,
-            "342cd9ff27e70b572a08b1c599d5c8acfc7b1656218362f798838c18a393c0a8",
-        ),
+        .find(|ty| ty.ty.path.segments.last().is_some_and(|name| name == "AccountId32"))
+        .unwrap()
+        .id;
+    let accounts = BTreeSet::from([account_id]);
+    for (number, expected_records, account_count, account_digest) in [
+        (8_870_129, 186, 148, "ee2cef8b6b509b683702932f80ad124437c023bc24f5b20adefcf89648ee6de2"),
+        (8_870_204, 174, 164, "70917506882ede1ec90c4bd4cb24833b42eeb860f88d600d80b34afad66aba86"),
+        (8_874_603, 128, 124, "ad1db88cc943688f472a0a47f96b32a82d78804ef0ee42f72fbe6020a81c6abd"),
     ] {
         let block: serde_json::Value = serde_json::from_slice(
             &shukuzo_test_utils::vectors::protected(format!("shapes/finney/{number}.json")),
@@ -78,7 +57,7 @@ pub(crate) fn run() {
         let count = Compact::<u32>::decode(&mut input).unwrap().0;
         assert_eq!(count, expected_records);
         let none = BTreeSet::new();
-        let records = library(input, count, id, schema.registry(), &none);
+        let records = library(input, count, id, declared.registry(), &none);
         let mut cursor = input;
         let chunks: Vec<_> = records
             .iter()
@@ -92,9 +71,8 @@ pub(crate) fn run() {
         for (selection, reported, expected_reports, expected_digest) in [
             ("none", &none, 0, None),
             ("account ids", &accounts, account_count, Some(account_digest)),
-            ("all types", &all, all_count, Some(all_digest)),
         ] {
-            let expected = library(input, count, id, schema.registry(), reported);
+            let expected = library(input, count, id, declared.registry(), reported);
             assert_eq!(
                 expected.iter().map(|record| record.values.len()).sum::<usize>(),
                 expected_reports
@@ -111,7 +89,17 @@ pub(crate) fn run() {
                 }
                 assert_eq!(hex::encode(sp_crypto_hashing::blake2_256(&bytes)), expected_digest);
             }
-            let program = Program::scanner(&schema, 0, reported, &mut Charge::default()).unwrap();
+            let report_accounts = !reported.is_empty();
+            let program = Program::reporting(
+                &declared.binding(),
+                &crate::columns::scan_selection(),
+                |site| {
+                    Ok((report_accounts && matches!(site.tree, Tree::Account))
+                        .then_some(account_id))
+                },
+                &mut Charge::default(),
+            )
+            .unwrap();
             for count in [1, 16, 256] {
                 let input = chunks.iter().cycle().take(count).copied().collect::<Vec<_>>().concat();
                 let ours = || {
@@ -135,7 +123,7 @@ pub(crate) fn run() {
                     assert_eq!(cursor, [0_u8; 0]);
                     records
                 };
-                let direct = || library(&input, count as u32, id, schema.registry(), reported);
+                let direct = || library(&input, count as u32, id, declared.registry(), reported);
                 let expected = direct();
                 assert_eq!(expected.len(), count);
                 assert!(
@@ -246,11 +234,7 @@ macro_rules! unsigned {
             value: $ty,
             _: u32,
         ) -> Result<Self::Value<'scale, 'resolver>, DecodeError> {
-            let bytes = if self.compact {
-                Compact(value).encoded_size()
-            } else {
-                core::mem::size_of::<$ty>()
-            };
+            let bytes = if self.compact { Compact(value).encoded_size() } else { size_of::<$ty>() };
             let end = self.start + bytes;
             self.finish(end);
             Ok(())

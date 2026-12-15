@@ -69,14 +69,6 @@ fn direct(store: &Arc<Store>, at: &Finalized, count: usize, selection: &str) -> 
         let specifications: ArrayRef = Arc::new(specifications.finish());
         columns.extend([specifications, Arc::new(names.finish()), Arc::new(systems.finish())]);
     }
-    if selection == "metadata" {
-        let mut identities = FixedSizeBinaryBuilder::with_capacity(count, 32);
-        for hash in &held {
-            identities.append_value(store.metadata_identity(hash).unwrap()).unwrap();
-        }
-        fields.push(Field::new("metadata_identity", DataType::FixedSizeBinary(32), true));
-        columns.push(Arc::new(identities.finish()));
-    }
     RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
 }
 
@@ -108,7 +100,6 @@ pub(crate) fn run() {
             for (selection, columns) in [
                 ("hashes", "code_hash"),
                 ("versions", "code_hash, spec_version, spec_name, system_version"),
-                ("metadata", "code_hash, metadata_identity"),
             ] {
                 let sql =
                     format!("SELECT {columns} FROM runtimes ORDER BY code_hash LIMIT {count}");

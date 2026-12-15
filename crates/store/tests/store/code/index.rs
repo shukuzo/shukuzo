@@ -1306,11 +1306,26 @@ fn index_closing_uses_its_sources_with_empty_bodies_or_no_signed_account() {
 fn finalized_raw_address_closes_without_a_signer_posting() {
     use shukuzo_test_support::raw_signer;
     let (_, extrinsics, metadata) = raw_signer::block();
-    // reason: decoded metadata is not Clone; the code below serves its own decoding.
-    let table =
-        shukuzo_core::extrinsic::table::Table::try_new(Arc::new(raw_signer::block().2), &[0; 32])
-            .unwrap()
-            .unwrap();
+    let runtime = shukuzo_core::schema::declaration::Runtime::read(&metadata.1).unwrap();
+    let envelope = shukuzo_core::extrinsic::table::envelope(&runtime).unwrap();
+    let mut compiler = shukuzo_core::schema::declaration::Compiler::new(&runtime);
+    let (address_tree, address) = compiler.address(envelope.components[0]).unwrap();
+    let address_wire = compiler.finish(address_tree).unwrap();
+    let address_binding = shukuzo_core::decode::program::Binding::from(&address_wire);
+    let table = shukuzo_core::extrinsic::table::Signer::new(
+        &shukuzo_core::extrinsic::Envelope {
+            general: envelope.general,
+            components: [
+                address_wire.root.clone(),
+                shukuzo_core::schema::declaration::Tree::Bytes(None),
+                shukuzo_core::schema::declaration::Tree::OuterCall,
+            ],
+            versions: envelope.versions.iter().map(|(version, _)| (*version, Vec::new())).collect(),
+        },
+        address.signer().map(|_| &address_binding),
+        &mut shukuzo_core::memory::Charge::default(),
+    )
+    .unwrap();
     let state = BTreeMap::from([(CODE.to_vec(), metadata_code(490, 1, metadata))]);
     let states = [state.clone(), state.clone(), state];
     let body =

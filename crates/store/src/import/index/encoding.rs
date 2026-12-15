@@ -64,20 +64,30 @@ impl LookupEncoding {
         }
     }
 
+    /// Whether the current run's root value is an SDK account.
+    pub fn is_account(&self) -> bool {
+        match &self.encoding {
+            Encoding::Run(domain) => domain.is_account(),
+            Encoding::Boundary(boundary) => boundary.is_account(),
+        }
+    }
+
     /// Prefixes for the same literal on the two sides. The second slot is the ordinary prefix
     /// outside a representation boundary. An unrepresentable side has no prefix.
     pub fn prefixes(
         &self,
         value: &dyn Array,
         row: usize,
+        format: Option<shukuzo_core::ss58::Format>,
         charge: &mut Charge,
     ) -> Result<[Option<Vec<u8>>; 2], StoreError> {
         match &self.encoding {
-            Encoding::Run(domain) => {
-                Ok([None, domain.seek(value, row, charge).map_err(extract::alignment_error)?])
-            }
+            Encoding::Run(domain) => Ok([
+                None,
+                domain.seek(value, row, format, charge).map_err(extract::alignment_error)?,
+            ]),
             Encoding::Boundary(boundary) => {
-                boundary.seeks(value, row, charge).map_err(extract::alignment_error)
+                boundary.seeks(value, row, format, charge).map_err(extract::alignment_error)
             }
         }
     }

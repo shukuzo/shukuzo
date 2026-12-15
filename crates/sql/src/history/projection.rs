@@ -184,6 +184,8 @@ fn narrow(
         schema: fields,
         selection: Some(Selection { _memory: memory, paths: Arc::from(paths) }),
         pool: Arc::clone(&raw.pool),
+        ss58: raw.ss58,
+        view: raw.view.clone(),
     }))
 }
 

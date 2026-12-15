@@ -4,32 +4,15 @@ use core::ops::RangeInclusive;
 
 use datafusion::common::{DataFusionError, Result, TableReference};
 use shukuzo_core::memory::Charge;
-use shukuzo_core::schema::declaration::Address;
 use shukuzo_store::code::declared::{Held, Kind, Outcomes, Run, Unread};
 use shukuzo_store::{ReadView, StoreError, code};
 
 use crate::error::{self, SqlError};
 
-#[derive(Debug)]
-pub(crate) enum Subject {
-    Address,
-    Runtime,
-}
-
-impl Subject {
-    pub(crate) fn words(&self) -> &'static str {
-        match self {
-            Self::Address => "the address the runtime",
-            Self::Runtime => "the runtime",
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum Rule {
     Events,
     Account,
-    Address,
     Call,
 }
 
@@ -74,21 +57,17 @@ impl Rule {
     }
 
     pub(crate) fn refusal(self, run: &Run, written: &str, next: Option<u32>) -> SqlError {
-        let (subject, outcome) = match &run.resolution {
-            Ok(outcomes) if matches!(self, Self::Address) => {
-                (Subject::Address, self.reason(outcomes, next))
-            }
-            Ok(outcomes) => (Subject::Runtime, self.reason(outcomes, next)),
-            Err(reason) => (Subject::Runtime, unread(reason, next)),
+        let outcome = match &run.resolution {
+            Ok(outcomes) => self.reason(outcomes, next),
+            Err(reason) => unread(reason, next),
         };
-        undeclared(run, written, subject, outcome)
+        undeclared(run, written, outcome)
     }
 
     fn accepts(self, outcomes: &Outcomes) -> bool {
         match self {
             Self::Events => outcomes.outer.events.len() == 1 && outcomes.event().is_some(),
             Self::Account => outcomes.accounts.len() == 1,
-            Self::Address => outcomes.signer().is_some(),
             Self::Call => outcomes.outer.calls.len() == 1,
         }
     }
@@ -130,24 +109,6 @@ impl Rule {
                     count => format!("{count} sp_core::crypto::AccountId32 types. {later}"),
                 }
             }
-            Self::Address => match &outcomes.address {
-                Err(reason) => format!("cannot be read ({reason}). {later}"),
-                Ok(Address::None) => {
-                    String::from("holds no sp_core::crypto::AccountId32. Select address instead.")
-                }
-                Ok(Address::One { path: _, id: _ }) => unreachable!("a unique signer was accepted"),
-                Ok(Address::Several(paths)) => match paths.as_slice() {
-                    [path] => format!(
-                        "holds a list of sp_core::crypto::AccountId32 values at {path}. Select address instead."
-                    ),
-                    _ => format!(
-                        "holds sp_core::crypto::AccountId32 at {} places, {}. Select {}.",
-                        paths.len(),
-                        join(paths, "and"),
-                        join(paths, "or")
-                    ),
-                },
-            },
             Self::Call => outer(outcomes.outer.calls.len(), "calls", &later),
         }
     }
@@ -155,7 +116,6 @@ impl Rule {
     fn missing(self, view: &ReadView, block: u32) -> DataFusionError {
         let operation = match self {
             Self::Events | Self::Account => "events",
-            Self::Address => "signed_account",
             Self::Call => "extrinsics",
         };
         error::external(operation)(if view.head().is_some_and(|(head, _)| block <= head) {
@@ -166,13 +126,12 @@ impl Rule {
     }
 }
 
-fn undeclared(run: &Run, written: &str, subject: Subject, outcome: String) -> SqlError {
+fn undeclared(run: &Run, written: &str, outcome: String) -> SqlError {
     SqlError::Undeclared {
         written: Box::from(written),
         first: *run.blocks.start(),
         last: *run.blocks.end(),
         spec: run.spec,
-        subject,
         outcome: outcome.into_boxed_str(),
     }
 }
@@ -205,12 +164,11 @@ pub(crate) fn absent(
     ))
 }
 
-/// Reads the runtime runs of an `extrinsics` query, checking Call, Extension (envelope), and
-/// (when `signer` is set) Address in that order, with successor advice matching every required check.
+/// Reads the runtime runs of an `extrinsics` query, checking Call and Extension (envelope) in
+/// that order, with successor advice matching both checks.
 pub(crate) fn read_extrinsics(
     view: &ReadView,
     blocks: &RangeInclusive<u32>,
-    signer: bool,
     charge: &mut Charge,
 ) -> Result<Vec<Run>> {
     let runs = view.runtime_runs(blocks, charge).map_err(error::external("declarations"))?;
@@ -220,14 +178,14 @@ pub(crate) fn read_extrinsics(
             return Err(Rule::Call.missing(view, start));
         }
         start = run.blocks.end().saturating_add(1);
-        let failure = extrinsics_failure(view, run, signer, charge)?;
+        let failure = extrinsics_failure(view, run, charge)?;
         let Some(failure) = failure else { continue };
         let mut next = None;
         let mut visit = charge.split(0);
         let mut step = charge.split(0);
         view.visit_runtimes(&(start..=u32::MAX), &mut visit, |later, _owner| {
             let mut inner = step.split(0);
-            if extrinsics_accepts(view, &later, signer, &mut inner)? {
+            if extrinsics_accepts(view, &later, &mut inner)? {
                 next = Some(*later.blocks.start());
                 return Ok(false);
             }
@@ -245,9 +203,8 @@ pub(crate) fn read_extrinsics(
                     ),
                     None => format!("no portable extrinsics declaration. {}", advice(next)),
                 };
-                undeclared(run, "extrinsics", Subject::Runtime, outcome)
+                undeclared(run, "extrinsics", outcome)
             }
-            ExtrinsicsFailure::Address => Rule::Address.refusal(run, "signed_account", next),
         };
         return Err(error::converted(refusal));
     }
@@ -260,7 +217,6 @@ pub(crate) fn read_extrinsics(
 enum ExtrinsicsFailure {
     Call,
     Envelope(Option<Unread>),
-    Address,
 }
 
 fn extension_at(
@@ -273,29 +229,20 @@ fn extension_at(
     Ok(rows.pop().map(|(_, held)| held))
 }
 
-fn extrinsics_accepts(
-    view: &ReadView,
-    run: &Run,
-    signer: bool,
-    charge: &mut Charge,
-) -> Result<bool, StoreError> {
+fn extrinsics_accepts(view: &ReadView, run: &Run, charge: &mut Charge) -> Result<bool, StoreError> {
     let Ok(outcomes) = &run.resolution else { return Ok(false) };
     if !Rule::Call.accepts(outcomes) {
         return Ok(false);
     }
-    if !matches!(
+    Ok(matches!(
         extension_at(view, *run.blocks.start(), charge)?,
         Some(Held::Typed { declared: Some(_), retained: _ })
-    ) {
-        return Ok(false);
-    }
-    Ok(!signer || Rule::Address.accepts(outcomes))
+    ))
 }
 
 fn extrinsics_failure(
     view: &ReadView,
     run: &Run,
-    signer: bool,
     charge: &mut Charge,
 ) -> Result<Option<ExtrinsicsFailure>> {
     let Ok(outcomes) = &run.resolution else {
@@ -315,9 +262,6 @@ fn extrinsics_failure(
         Some(Held::Typed { declared: None, retained: _ } | Held::Untyped(None)) | None => {
             return Ok(Some(ExtrinsicsFailure::Envelope(None)));
         }
-    }
-    if signer && !Rule::Address.accepts(outcomes) {
-        return Ok(Some(ExtrinsicsFailure::Address));
     }
     Ok(None)
 }
@@ -363,9 +307,10 @@ fn failed_run(run: &Run, written: &str, what: &str, reason: Option<&Unread>) -> 
             ("metadata", run.resolution.as_ref().expect_err("an unread runtime records its reason"))
         }
     };
+    let reason_text = format!("{reason}");
     let outcome =
-        format!("{what} this node does not read ({}).", reason.to_string().trim_end_matches('.'));
-    error::converted(undeclared(run, written, Subject::Runtime, outcome))
+        format!("{what} this node does not read ({}).", reason_text.trim_end_matches('.'));
+    error::converted(undeclared(run, written, outcome))
 }
 
 fn outer(count: usize, what: &str, later: &str) -> String {

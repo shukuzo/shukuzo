@@ -3,19 +3,18 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, BinaryArray, BooleanArray, FixedSizeBinaryBuilder, ListArray, StringViewArray,
-    StructArray, UInt8Array, UInt32Array,
+    ArrayRef, BinaryViewArray, FixedSizeBinaryBuilder, ListArray, StringViewArray, StructArray,
+    UInt32Array,
 };
-use arrow::buffer::{NullBuffer, OffsetBuffer};
+use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{DataType, Field, Fields};
 use frame_decode::storage::StorageTypeInfo as _;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use parity_scale_codec::{Compact, Decode as _, DecodeAll as _, Encode as _};
 use scale_decode::visitor::IgnoreVisitor;
 use scale_info::{PortableRegistry, TypeDef};
-use shukuzo_core::decode::program::Program;
-use shukuzo_core::encode;
-use shukuzo_core::schema::Schema;
+
+use crate::columns::Declared;
 
 const WORK: usize = 1024;
 
@@ -35,7 +34,6 @@ pub(crate) struct Record<'a> {
 
 pub(crate) fn run() {
     let bytes = shukuzo_test_utils::vectors::protected("shapes/finney/metadata.scale");
-    let identity = sp_crypto_hashing::blake2_256(&bytes);
     let metadata = Arc::new(RuntimeMetadataPrefixed::decode_all(&mut bytes.as_slice()).unwrap());
     let RuntimeMetadata::V16(native) = &metadata.1 else { panic!("Finney V16 metadata") };
     let value_id = native.storage_info("System", "Events").unwrap().value_id;
@@ -68,10 +66,8 @@ pub(crate) fn run() {
         native.types.resolve(phase.variants[0].fields[0].ty.id).unwrap().type_def,
         TypeDef::Primitive(scale_info::TypeDefPrimitive::U32)
     ));
-    let records_schema =
-        Schema::try_new(Arc::clone(&metadata), &identity, &[("record", record_id)]).unwrap();
-    let values_schema =
-        Schema::try_new(Arc::clone(&metadata), &identity, &[("events", value_id)]).unwrap();
+    let records_declared = Declared::from_metadata(Arc::clone(&metadata), record_id);
+    let values_declared = Declared::from_metadata(Arc::clone(&metadata), value_id);
     for (number, expected_count) in [(8_870_129, 186), (8_870_204, 174), (8_874_603, 128)] {
         let block: serde_json::Value = serde_json::from_slice(
             &shukuzo_test_utils::vectors::protected(format!("shapes/finney/{number}.json")),
@@ -95,8 +91,8 @@ pub(crate) fn run() {
             let mut whole = Compact(count as u32).encode();
             whole.extend(chunks.iter().flat_map(|chunk| chunk.iter()).copied());
             for is_whole in [false, true] {
-                let schema = if is_whole { &values_schema } else { &records_schema };
-                let program = Program::try_new(schema, 0).unwrap();
+                let declared = if is_whole { &values_declared } else { &records_declared };
+                let program = declared.program();
                 let field = program.field();
                 let record_field = if is_whole {
                     let DataType::List(item) = field.data_type() else {
@@ -114,15 +110,10 @@ pub(crate) fn run() {
                     ["phase", "event", "topics"]
                 );
                 let inputs: Vec<_> = if is_whole { vec![whole.as_slice()] } else { chunks.clone() };
-                let bytes = inputs.iter().map(|input| input.len()).sum();
+                let bytes: usize = inputs.iter().map(|input| input.len()).sum();
                 let mut cursors = inputs.clone();
                 let mut ours = || {
-                    crate::columns::finish(crate::columns::fill(
-                        &program,
-                        &inputs,
-                        &mut cursors,
-                        bytes,
-                    ))
+                    crate::columns::finish(crate::columns::fill(&program, &inputs, &mut cursors))
                 };
                 let library = || {
                     let decoded = if is_whole {
@@ -142,14 +133,13 @@ pub(crate) fn run() {
                             })
                             .collect::<Vec<_>>()
                     };
-                    array(&decoded, field, identity, is_whole)
+                    array(&decoded, field, is_whole)
                 };
                 let expected = library();
                 let actual = ours();
                 assert_eq!(actual.value().as_ref(), expected.as_ref());
-                let bound = encode::rows(schema, 0, actual.value().as_ref()).unwrap();
                 for (index, input) in inputs.iter().enumerate() {
-                    assert_eq!(bound.row(index).unwrap(), *input);
+                    assert_eq!(declared.encode(actual.value().as_ref(), index), *input);
                 }
                 let form = if is_whole {
                     "one System.Events value"
@@ -221,12 +211,7 @@ pub(crate) fn fields(field: &Field) -> &Fields {
     fields
 }
 
-pub(crate) fn array(
-    records: &[Record<'_>],
-    field: &Field,
-    identity: [u8; 32],
-    whole: bool,
-) -> ArrayRef {
+pub(crate) fn array(records: &[Record<'_>], field: &Field, whole: bool) -> ArrayRef {
     if whole {
         let DataType::List(item) = field.data_type() else {
             panic!("System.Events is an Arrow list")
@@ -234,17 +219,16 @@ pub(crate) fn array(
         return Arc::new(ListArray::new(
             Arc::clone(item),
             OffsetBuffer::new(vec![0, records.len() as i32].into()),
-            record_array(records, item, identity),
+            record_array(records, item),
             None,
         ));
     }
-    record_array(records, field, identity)
+    record_array(records, field)
 }
 
-fn record_array(records: &[Record<'_>], field: &Field, identity: [u8; 32]) -> ArrayRef {
+fn record_array(records: &[Record<'_>], field: &Field) -> ArrayRef {
     let root = fields(field);
     let phase = fields(&root[0]);
-    let variants = fields(&phase[1]);
     let applied: Vec<_> = records
         .iter()
         .map(|record| match record.phase {
@@ -252,42 +236,20 @@ fn record_array(records: &[Record<'_>], field: &Field, identity: [u8; 32]) -> Ar
             Phase::Finalization | Phase::Initialization => None,
         })
         .collect();
-    let valid = NullBuffer::from(applied.iter().map(Option::is_some).collect::<Vec<_>>());
-    let applied = Arc::new(StructArray::new(
-        fields(&variants[0]).clone(),
-        vec![Arc::new(UInt32Array::from(applied))],
-        Some(valid),
-    ));
-    let arms: Vec<ArrayRef> = vec![
-        applied,
-        Arc::new(BooleanArray::from(
-            records
-                .iter()
-                .map(|record| matches!(record.phase, Phase::Finalization).then_some(true))
-                .collect::<Vec<_>>(),
-        )),
-        Arc::new(BooleanArray::from(
-            records
-                .iter()
-                .map(|record| matches!(record.phase, Phase::Initialization).then_some(true))
-                .collect::<Vec<_>>(),
-        )),
-    ];
     let phases = Arc::new(StructArray::new(
         phase.clone(),
         vec![
-            Arc::new(UInt8Array::from_iter_values(records.iter().map(
-                |record| match record.phase {
-                    Phase::ApplyExtrinsic(_) => 0,
-                    Phase::Finalization => 1,
-                    Phase::Initialization => 2,
-                },
-            ))),
-            Arc::new(StructArray::new(variants.clone(), arms, None)),
+            Arc::new(StringViewArray::from_iter_values(records.iter().map(|record| {
+                match record.phase {
+                    Phase::ApplyExtrinsic(_) => "ApplyExtrinsic",
+                    Phase::Finalization => "Finalization",
+                    Phase::Initialization => "Initialization",
+                }
+            }))),
+            Arc::new(UInt32Array::from(applied)),
         ],
         None,
     ));
-    let mut identities = FixedSizeBinaryBuilder::with_capacity(records.len(), 32);
     let mut topics = FixedSizeBinaryBuilder::with_capacity(
         records.iter().map(|record| record.topics.len()).sum(),
         32,
@@ -296,7 +258,6 @@ fn record_array(records: &[Record<'_>], field: &Field, identity: [u8; 32]) -> Ar
     offsets.push(0);
     let mut length = 0;
     for record in records {
-        identities.append_value(identity).unwrap();
         for topic in &record.topics {
             topics.append_value(topic).unwrap();
         }
@@ -308,8 +269,7 @@ fn record_array(records: &[Record<'_>], field: &Field, identity: [u8; 32]) -> Ar
         vec![
             Arc::new(StringViewArray::from_iter_values(records.iter().map(|record| record.pallet))),
             Arc::new(StringViewArray::from_iter_values(records.iter().map(|record| record.name))),
-            Arc::new(BinaryArray::from_iter_values(records.iter().map(|record| record.event))),
-            Arc::new(identities.finish()),
+            Arc::new(BinaryViewArray::from_iter_values(records.iter().map(|record| record.event))),
         ],
         None,
     ));

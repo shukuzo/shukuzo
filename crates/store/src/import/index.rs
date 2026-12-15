@@ -39,9 +39,9 @@ const PALLET_COUNT: usize = 256;
 /// One index's resolved declaration, compiled value domain, and posting sources for a runtime run.
 #[derive(Clone)]
 pub(crate) struct IndexRun {
-    pub(crate) index: Resolved,
-    pub(crate) domain: Result<Arc<domain::TypeDomain>, Arc<AlignmentError>>,
-    pub(crate) sources: BTreeMap<Entry, Source>,
+    pub index: Resolved,
+    pub domain: Result<Arc<domain::TypeDomain>, Arc<AlignmentError>>,
+    pub sources: BTreeMap<Entry, Source>,
 }
 
 impl IndexRun {
@@ -330,7 +330,7 @@ fn compile_key_programs(
     charge.reserve(&mut programs, entry_decl.root.keys.len())?;
     for key_tree in &entry_decl.root.keys {
         let site = storage.bind(key_tree, &entry_decl.definitions)?;
-        programs.push(Program::skip_declared(site, charge).map_err(extract::alignment_error)?);
+        programs.push(Program::skip_declared(&site, charge).map_err(extract::alignment_error)?);
     }
     Ok(Arc::from(programs))
 }

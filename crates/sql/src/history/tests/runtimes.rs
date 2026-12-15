@@ -272,32 +272,27 @@ async fn runtime_columns_are_lazy_and_captured() {
         expected
     );
     assert_eq!(tests::count(&context, "SELECT count(*) FROM runtimes").await, 2);
-    let rows = collect(
-        &context,
-        &format!(
-            "SELECT metadata_identity FROM runtimes WHERE code_hash = X'{}'",
-            hex::encode(BlakeTwo256::hash(&old))
-        ),
-    )
-    .await;
-    assert_eq!(
-        rows.column(0).as_fixed_size_binary().value(0),
-        store.runtime(&old).unwrap().metadata().unwrap().identity()
-    );
-    // reason: each version comes from its code's embedded section, so only the metadata call
-    // reaches the failing code.
+    // reason: each version comes from its code's embedded section, without invoking the runtime.
     let rows = collect(&context, "SELECT spec_version FROM runtimes ORDER BY spec_version").await;
     assert_eq!(rows.column(0).as_primitive::<arrow::datatypes::UInt32Type>().values(), &[1, 2]);
     let rows = collect(&context, "SELECT code_hash FROM runtimes WHERE spec_version=1").await;
     assert_eq!(rows.num_rows(), 1);
     assert_eq!(rows.column(0).as_fixed_size_binary().value(0), BlakeTwo256::hash(&old).as_bytes());
-    for sql in [
-        "SELECT metadata_identity FROM runtimes",
-        "SELECT code_hash FROM runtimes WHERE metadata_identity IS NULL",
-    ] {
-        let error = context.sql(sql).await.unwrap().collect().await.unwrap_err();
-        assert!(error.to_string().contains("runtime call failed"), "{sql}: {error}");
-    }
+    let rows = collect(
+        &context,
+        &format!(
+            "SELECT spec_version, spec_name, system_version FROM runtimes WHERE code_hash = X'{}'",
+            hex::encode(BlakeTwo256::hash(&old))
+        ),
+    )
+    .await;
+    assert_eq!(rows.column(0).as_primitive::<arrow::datatypes::UInt32Type>().value(0), 1);
+    assert_eq!(rows.column(1).as_string::<i32>().value(0), "generated");
+    assert_eq!(rows.column(2).as_primitive::<arrow::datatypes::UInt8Type>().value(0), 1);
+    assert!(
+        context.sql("SELECT metadata_identity FROM runtimes").await.is_err(),
+        "metadata_identity is no longer a column of runtimes"
+    );
     for sql in [
         "SELECT * FROM runtimes LIMIT 0",
         "SELECT * FROM runtimes WHERE false",
@@ -710,7 +705,6 @@ async fn functions_read_prepared_code_by_hash() {
     let (_directory, store, _headers, _authority, _document) =
         setup(&states, json!({}), json!({}), 0);
     let prepared = store.runtime(&original).unwrap();
-    let identity = prepared.metadata().unwrap().identity();
     let session = tests::session(&store, 64 << 20).await;
     let schema = Arc::new(runtime::fields().project(&[0]).unwrap());
     let rows = RecordBatch::try_new(
@@ -734,12 +728,15 @@ async fn functions_read_prepared_code_by_hash() {
         .register_table("runtimes", Arc::new(runtime::columns(&store, plan).unwrap()))
         .unwrap();
     let rows =
-        collect(&context, "SELECT spec_version, spec_name, metadata_identity FROM runtimes").await;
+        collect(&context, "SELECT spec_version, spec_name, system_version FROM runtimes").await;
     let version = prepared.version();
     assert_eq!(
         rows.column(0).as_primitive::<arrow::datatypes::UInt32Type>().value(0),
         version.spec_version
     );
     assert_eq!(rows.column(1).as_string::<i32>().value(0), &*version.spec_name);
-    assert_eq!(rows.column(2).as_fixed_size_binary().value(0), identity);
+    assert_eq!(
+        rows.column(2).as_primitive::<arrow::datatypes::UInt8Type>().value(0),
+        version.system_version
+    );
 }

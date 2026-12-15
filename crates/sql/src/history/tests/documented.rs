@@ -53,13 +53,13 @@ async fn metagraph_discovery_distinguishes_bootstrap_from_typed_history(built: &
                 "{error}"
             );
         } else {
-            let pallets = session.tables().code.as_ref().unwrap().facts.pallets();
+            let pallets = &session.tables().code.as_ref().unwrap().pallets;
             let mut names = discovery.split('\'').skip(1).step_by(2);
             let schema = names.next().unwrap();
-            let pallet = pallets.iter().find(|pallet| pallet.name() == schema).unwrap();
+            let (_, entries) = pallets.iter().find(|(pallet, _)| pallet == schema).unwrap();
             let mut expected: Vec<_> = names
                 .map(|name| {
-                    assert!(pallet.entries().any(|(member, _, _)| member == name), "{name}");
+                    assert!(entries.iter().any(|member| member == name), "{name}");
                     serde_json::json!({"table_name": name}).to_string()
                 })
                 .collect();
@@ -225,12 +225,13 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
             let key_domain =
                 shukuzo_core::schema::alignment::Domain::new_charged(&[key_decl], &mut charge)
                     .unwrap();
-            let array = crate::arguments::key_array(
+            let array = crate::arguments::array(
                 &datafusion::common::ScalarValue::UInt32(Some(id)),
                 key_domain.field(),
             )
             .unwrap();
-            let encoded_key = key_domain.literal(array.as_ref(), 0, &mut charge).unwrap().unwrap();
+            let encoded_key =
+                key_domain.literal(array.as_ref(), 0, None, &mut charge).unwrap().unwrap();
             let mut suffix = Vec::new();
             shukuzo_core::storage::append_reversible_key(
                 declaration.hashers()[0],
@@ -239,9 +240,9 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
             )
             .unwrap();
             let key = [prefix.bytes(), suffix.as_slice()].concat();
-            let val_decl = shukuzo_core::schema::alignment::Declaration::bound(
+            let val_decl = shukuzo_core::schema::alignment::Declaration::bound_reserved(
                 "value",
-                declaration.binding(&storage.value).unwrap(),
+                &declaration.binding(&storage.value).unwrap(),
                 &mut charge,
             )
             .unwrap();
@@ -249,7 +250,7 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
                 shukuzo_core::schema::alignment::Domain::new_charged(&[val_decl], &mut charge)
                     .unwrap();
             let val_program = shukuzo_core::decode::program::Program::declared(
-                declaration.binding(&storage.value).unwrap(),
+                &declaration.binding(&storage.value).unwrap(),
                 &val_domain.selection(),
                 &mut charge,
             )
@@ -263,7 +264,7 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
                         if let Some(value) = value {
                             let mut charge = shukuzo_core::memory::Charge::default();
                             let (decoder, rest) = val_program
-                                .decoder(1, value.len(), &mut charge)
+                                .decoder(1, &mut charge)
                                 .unwrap()
                                 .append(value, &mut charge)
                                 .unwrap();
@@ -530,7 +531,7 @@ async fn extrinsic_bounds_follow_written_columns_and_occurrences(built: &slice::
     assert_eq!(answer(&session, control).await.0, expected);
     let mut failures = Vec::new();
     for sql in [
-        "SELECT count(*) AS n FROM extrinsics AS e(height, instant, block, p, a, s, c, x, signer) WHERE e.height = 8870600 AND e.block = 0",
+        "SELECT count(*) AS n FROM extrinsics AS e(height, instant, block, p, a, s, c, x) WHERE e.height = 8870600 AND e.block = 0",
         "SELECT count(*) AS n FROM extrinsics a CROSS JOIN extrinsics b WHERE a.block = 8870600 AND b.block = 8870600 AND a.index = 0 AND b.index = 0",
         "SELECT count(*) AS n FROM extrinsics a CROSS JOIN (extrinsics b CROSS JOIN (SELECT 1 AS pad) k) WHERE a.block = 8870600 AND b.block = 8870600 AND a.index = 0 AND b.index = 0",
         "WITH x AS (SELECT block AS height, index FROM extrinsics) SELECT count(*) AS n FROM x WHERE height = 8870600 AND index = 0",

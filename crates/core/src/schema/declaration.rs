@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use frame_metadata::RuntimeMetadata;
 use parity_scale_codec::{Decode, Encode, Input, Output};
+use petgraph::graph::{DiGraph, NodeIndex};
 use scale_bits::scale::format::{Format, OrderFormat, StoreFormat};
 use scale_info::form::PortableForm;
 use scale_info::{
@@ -21,7 +22,7 @@ use scale_info::{
 };
 
 use crate::decode::Depth;
-use crate::schema::{self, Schema, SchemaError};
+use crate::schema::{self, SchemaError};
 
 /// Matches of the outer rules in one registry. Only a singleton selects a type for decoding.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
@@ -271,19 +272,142 @@ impl Address {
     }
 }
 
+/// One runtime's portable metadata, outer-enum selection, and recursive type set.
+#[derive(Debug)]
+pub struct Runtime<'meta> {
+    metadata: &'meta RuntimeMetadata,
+    registry: &'meta PortableRegistry,
+    outer: [Option<u32>; 2],
+    recursive: Box<[bool]>,
+}
+
+impl<'meta> Runtime<'meta> {
+    /// Prepares a runtime using the outer enums already resolved at admission.
+    pub fn try_new(
+        metadata: &'meta RuntimeMetadata,
+        selected: &Outer,
+    ) -> Result<Self, SchemaError> {
+        let registry = schema::registry(metadata).ok_or(SchemaError::MissingRegistry)?;
+        let outer = selected.types();
+        let mut graph = DiGraph::<(), (), usize>::with_capacity(registry.types.len(), 0);
+        for _ in &registry.types {
+            let _ = graph.add_node(());
+        }
+        let mut children = Vec::new();
+        for (id, ty) in registry.types.iter().enumerate() {
+            // An outer enum's value is opaque, so a call nesting calls is no recursion.
+            if outer.contains(&Some(ty.id)) {
+                continue;
+            }
+            schema::targets(&ty.ty, &mut children);
+            for &target in &children {
+                let target = schema::as_index(target);
+                if target < registry.types.len() {
+                    let _ = graph.add_edge(NodeIndex::new(id), NodeIndex::new(target), ());
+                }
+            }
+        }
+        let mut recursive = vec![false; registry.types.len()];
+        for component in petgraph::algo::kosaraju_scc(&graph) {
+            if let [node] = component[..]
+                && !graph.contains_edge(node, node)
+            {
+                continue;
+            }
+            for node in component {
+                let slot =
+                    recursive.get_mut(node.index()).expect("a graph node is a registry type");
+                *slot = true;
+            }
+        }
+        Ok(Self { metadata, registry, outer, recursive: recursive.into_boxed_slice() })
+    }
+
+    /// Resolves outer enums and prepares the runtime from its metadata.
+    pub fn read(metadata: &'meta RuntimeMetadata) -> Result<Self, SchemaError> {
+        let registry = schema::registry(metadata).ok_or(SchemaError::MissingRegistry)?;
+        let outer = Outer::read(metadata, registry)?;
+        Self::try_new(metadata, &outer)
+    }
+
+    /// The runtime's metadata.
+    pub const fn metadata(&self) -> &'meta RuntimeMetadata {
+        self.metadata
+    }
+
+    /// The portable type registry.
+    pub const fn registry(&self) -> &'meta PortableRegistry {
+        self.registry
+    }
+
+    /// The resolved outer call and outer event type ids.
+    pub const fn outer(&self) -> [Option<u32>; 2] {
+        self.outer
+    }
+
+    /// The SDK account types in this registry.
+    pub fn accounts(&self) -> Vec<u32> {
+        self.registry
+            .types
+            .iter()
+            .filter(|ty| account(self.registry, ty.id))
+            .map(|ty| ty.id)
+            .collect()
+    }
+
+    /// Compiles a declaration root into a registry-independent tree.
+    pub fn tree(&self, id: u32) -> Result<Wire<Tree>, SchemaError> {
+        let mut compiler = Compiler::new(self);
+        let tree = compiler.tree(id)?;
+        compiler.finish(tree)
+    }
+
+    /// Compiles a designated outer type itself, keeping nested occurrences symbolic.
+    pub fn outer_tree(&self, id: u32) -> Result<Wire<Tree>, SchemaError> {
+        let mut compiler = Compiler::new(self);
+        let tree = compiler.definition(id)?;
+        compiler.finish(tree)
+    }
+
+    /// Compiles one pallet arm's payload.
+    pub fn payload_tree(
+        &self,
+        id: u32,
+        fields: &[Field<PortableForm>],
+    ) -> Result<Wire<Fields>, SchemaError> {
+        let mut compiler = Compiler::new(self);
+        let payload = compiler.fields_tree(id, fields, schema::COLUMN)?;
+        compiler.finish(payload)
+    }
+
+    /// Keeps the account node of the address itself, independently of unrelated registry ids.
+    pub fn address(&self, id: u32) -> Result<Address, SchemaError> {
+        let (_, address) = Compiler::new(self).address(id)?;
+        Ok(address)
+    }
+
+    /// Whether `id` belongs to a recursive type group.
+    fn recursive(&self, id: u32) -> bool {
+        self.recursive
+            .get(schema::as_index(id))
+            .copied()
+            .expect("a portable type is in the registry")
+    }
+}
+
 /// Compiles the roots of one declaration with a single directory of recursive types.
 #[derive(Debug)]
-pub struct Compiler<'schema> {
-    schema: &'schema Schema,
+pub struct Compiler<'runtime> {
+    runtime: &'runtime Runtime<'runtime>,
     account: Option<u32>,
     positions: BTreeMap<u32, u32>,
     pending: Vec<u32>,
 }
 
-impl<'schema> Compiler<'schema> {
+impl<'runtime> Compiler<'runtime> {
     /// Starts a declaration in this runtime.
-    pub fn new(schema: &'schema Schema) -> Self {
-        Self { schema, account: None, positions: BTreeMap::new(), pending: Vec::new() }
+    pub fn new(runtime: &'runtime Runtime<'runtime>) -> Self {
+        Self { runtime, account: None, positions: BTreeMap::new(), pending: Vec::new() }
     }
 
     /// Compiles one root in the declaration.
@@ -291,14 +415,11 @@ impl<'schema> Compiler<'schema> {
         self.node(id, schema::COLUMN)
     }
 
-    /// Closes cycles after compiling the roots. A back edge always names an existing slot.
-    pub fn finish<T>(mut self, root: T) -> Result<Wire<T>, SchemaError> {
-        let mut definitions = Vec::with_capacity(self.pending.len());
-        // Each distinct recursive type enters pending once.
-        while let Some(&id) = self.pending.get(definitions.len()) {
-            definitions.push(self.definition(id)?);
-        }
-        Ok(Wire { root, definitions })
+    /// Compiles the address before the signature and the extension roots.
+    pub fn address(&mut self, id: u32) -> Result<(Tree, Address), SchemaError> {
+        let tree = self.node(id, schema::COLUMN)?;
+        let account = tree.address(self.account);
+        Ok((tree, account))
     }
 
     pub(crate) fn fields_tree(
@@ -315,16 +436,31 @@ impl<'schema> Compiler<'schema> {
         Ok(members)
     }
 
+    pub(crate) fn definition(&mut self, id: u32) -> Result<Tree, SchemaError> {
+        let Some(ty) = self.runtime.registry().resolve(id) else { return Err(schema::absent(id)) };
+        self.body(id, ty, schema::COLUMN)
+    }
+
+    /// Closes cycles after compiling the roots. A back edge always names an existing slot.
+    pub fn finish<T>(mut self, root: T) -> Result<Wire<T>, SchemaError> {
+        let mut definitions = Vec::with_capacity(self.pending.len());
+        // Each distinct recursive type enters pending once.
+        while let Some(&id) = self.pending.get(definitions.len()) {
+            definitions.push(self.definition(id)?);
+        }
+        Ok(Wire { root, definitions })
+    }
+
     fn node(&mut self, id: u32, depth: Depth) -> Result<Tree, SchemaError> {
-        let Some(ty) = self.schema.registry().resolve(id) else { return Err(schema::absent(id)) };
-        let [call, event] = self.schema.outer;
+        let Some(ty) = self.runtime.registry().resolve(id) else { return Err(schema::absent(id)) };
+        let [call, event] = self.runtime.outer;
         if Some(id) == call {
             return Ok(Tree::OuterCall);
         }
         if Some(id) == event {
             return Ok(Tree::OuterEvent);
         }
-        if self.schema.recursive(id) {
+        if self.runtime.recursive(id) {
             let at = self.positions.entry(id).or_insert_with(|| {
                 let position =
                     u32::try_from(self.pending.len()).expect("one slot per portable type");
@@ -336,18 +472,13 @@ impl<'schema> Compiler<'schema> {
         self.body(id, ty, depth)
     }
 
-    pub(crate) fn definition(&mut self, id: u32) -> Result<Tree, SchemaError> {
-        let Some(ty) = self.schema.registry().resolve(id) else { return Err(schema::absent(id)) };
-        self.body(id, ty, schema::COLUMN)
-    }
-
     fn body(
         &mut self,
         id: u32,
         ty: &Type<PortableForm>,
         depth: Depth,
     ) -> Result<Tree, SchemaError> {
-        let registry = self.schema.registry();
+        let registry = self.runtime.registry();
         let below = schema::deeper(id, depth)?;
         let named = |tree| {
             if ty.path.segments.is_empty() {
@@ -359,7 +490,7 @@ impl<'schema> Compiler<'schema> {
         match &ty.type_def {
             TypeDef::Primitive(value) => Ok(Tree::Primitive(value.clone())),
             TypeDef::Composite(record) => {
-                if self.schema.account(id) {
+                if account(registry, id) {
                     self.account = Some(id);
                     return Ok(Tree::Account);
                 }
@@ -413,20 +544,13 @@ impl<'schema> Compiler<'schema> {
         }
     }
 
-    /// Compiles the address before the signature and the extension roots.
-    pub fn address(&mut self, id: u32) -> Result<(Tree, Address), SchemaError> {
-        let tree = self.node(id, schema::COLUMN)?;
-        let account = tree.address(self.account);
-        Ok((tree, account))
-    }
-
     fn list_tree(
         &mut self,
         id: u32,
         length: Option<u32>,
         depth: Depth,
     ) -> Result<Tree, SchemaError> {
-        if schema::is_bytes(self.schema.registry(), id)? {
+        if schema::is_bytes(self.runtime.registry(), id)? {
             return Ok(Tree::Bytes(length));
         }
         Ok(Tree::List { length, element: Box::new(self.node(id, depth)?) })
@@ -493,8 +617,8 @@ impl<'tree> Payload<'tree> {
     fn of(arm: &'tree Arm) -> Self {
         match arm.fields.as_slice() {
             [] => Self::Unit,
-            [(_, inner)] => Self::Single(inner),
-            [_, _, ..] => Self::Record(&arm.fields),
+            [(None, inner)] => Self::Single(inner),
+            [_, ..] => Self::Record(&arm.fields),
         }
     }
 }

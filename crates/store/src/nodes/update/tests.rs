@@ -1,11 +1,17 @@
-use crate::nodes::head::Payload;
-use crate::nodes::head::tests::Table;
-use crate::nodes::update::{Key, PriorRows, TrieUpdate, normalized, transition};
 use core::assert_matches;
+
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use sp_state_machine::{Backend as _, backend::AsTrieBackend as _};
+use sp_state_machine::Backend as _;
+use sp_state_machine::backend::AsTrieBackend as _;
 use sp_storage::{ChildInfo, StateVersion};
+use sp_trie::{LayoutV1, MemoryDB, TrieDBMutBuilder, TrieMut as _};
+use trie_db::node::Node;
+use trie_db::triedbmut::Value;
+
+use crate::nodes::head::Payload;
+use crate::nodes::head::tests::Table;
+use crate::nodes::update::{Key, PriorRows, TrieUpdate};
 
 impl TrieUpdate {
     /// The update's merkle delta over the state `parent`: from its tries where it computed them
@@ -38,7 +44,7 @@ fn root_result_key_binds_parent_version_main_and_children() {
     update.children = children.clone();
     assert!(!update.requested(&[(b"key".to_vec(), Some(vec![4]))], &children));
     assert!(!update.requested(&main, &Vec::new()));
-    let (main, children) = normalized(
+    let (main, children) = crate::nodes::update::normalized(
         vec![(b"key".to_vec(), None), main[0].clone()],
         vec![(b"child".to_vec(), Vec::new()), children[0].clone()],
     );
@@ -69,7 +75,7 @@ fn updates_preserve_sdk_records_and_old_value_forms() {
             child.storage_key().to_vec(),
             vec![(b"old".to_vec(), Some(vec![4; 64])), (b"new".to_vec(), Some(vec![7; 64]))],
         )];
-        let (main, children) = normalized(main, children);
+        let (main, children) = crate::nodes::update::normalized(main, children);
         let (expected, mut records) = parent.full_storage_root(
             main.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
             children.iter().map(|(_, delta)| {
@@ -102,7 +108,7 @@ fn updates_preserve_sdk_records_and_old_value_forms() {
 fn unchanged_writes_leave_no_rows_and_the_sdk_records() {
     let mut parent = sp_state_machine::new_in_mem::<BlakeTwo256>();
     parent.insert(vec![(None, vec![(b"key".to_vec(), Some(vec![3; 64]))])], StateVersion::V1);
-    let (main, children) = normalized(
+    let (main, children) = crate::nodes::update::normalized(
         vec![(b"key".to_vec(), Some(vec![3; 64])), (b"absent".to_vec(), None)],
         Vec::new(),
     );
@@ -129,7 +135,7 @@ fn unchanged_writes_leave_no_rows_and_the_sdk_records() {
 fn missing_old_capture_is_not_authenticated_absence() {
     let mut rows = vec![(b"missing".to_vec(), None)];
     assert!(
-        transition(
+        crate::nodes::update::transition(
             &mut rows,
             PriorRows { old: Vec::new(), taken: Vec::new() },
             StateVersion::V1,
@@ -138,7 +144,7 @@ fn missing_old_capture_is_not_authenticated_absence() {
         .is_err_and(|error| matches!(error, crate::StoreError::MissingRecord))
     );
     assert_eq!(rows.len(), 1);
-    let rewritten = transition(
+    let rewritten = crate::nodes::update::transition(
         &mut rows,
         PriorRows { old: vec![None], taken: Vec::new() },
         StateVersion::V1,
@@ -151,7 +157,6 @@ fn missing_old_capture_is_not_authenticated_absence() {
 
 #[test]
 fn transition_drops_rows_that_write_the_held_form_again() {
-    use trie_db::triedbmut::Value;
     let rows = vec![
         (b"absent".to_vec(), None),
         (b"changed".to_vec(), Some(vec![2; 40])),
@@ -168,7 +173,7 @@ fn transition_drops_rows_that_write_the_held_form_again() {
     ];
     let mut kept = rows.clone();
     let mut changes = Vec::new();
-    let rewritten = transition(
+    let rewritten = crate::nodes::update::transition(
         &mut kept,
         PriorRows { old, taken: Vec::new() },
         StateVersion::V1,
@@ -205,7 +210,7 @@ fn continued(
     let mut previous: Option<TrieUpdate> = None;
     let mut previous_over: Option<TrieUpdate> = None;
     for (main, children) in deltas {
-        let (main, children) = normalized(main.clone(), children.clone());
+        let (main, children) = crate::nodes::update::normalized(main.clone(), children.clone());
         let infos =
             children.iter().map(|(child, _)| ChildInfo::new_default(child)).collect::<Vec<_>>();
         let (expected, mut records) = parent.full_storage_root(
@@ -340,7 +345,6 @@ fn table(
     root: &H256,
     child: Option<&ChildInfo>,
 ) -> Table {
-    use trie_db::node::{Node, Value};
     let storage = parent.backend_storage();
     let spaced;
     let db: &dyn hash_db::HashDBRef<BlakeTwo256, Vec<u8>> = match child {
@@ -350,7 +354,7 @@ fn table(
             &spaced
         }
     };
-    let trie = sp_trie::TrieDBBuilder::<sp_trie::LayoutV1<BlakeTwo256>>::new(db, root).build();
+    let trie = sp_trie::TrieDBBuilder::<LayoutV1<BlakeTwo256>>::new(db, root).build();
     let mut rows = std::collections::BTreeMap::new();
     for item in trie_db::TrieDBNodeIterator::new(&trie).unwrap() {
         let (mut key, _, node) = item.unwrap();
@@ -367,8 +371,8 @@ fn table(
             Some(info) => parent.child_storage(info, &key),
         };
         let stored = match value {
-            Value::Inline(bytes) => Payload::Inline(Box::from(bytes)),
-            Value::Node(hash) => Payload::Hashed(H256::from_slice(hash)),
+            trie_db::node::Value::Inline(bytes) => Payload::Inline(Box::from(bytes)),
+            trie_db::node::Value::Node(hash) => Payload::Hashed(H256::from_slice(hash)),
         };
         let _ = rows.insert(key, (bytes.unwrap().expect("a trie's value is stored"), stored));
     }
@@ -477,10 +481,10 @@ fn continued_updates_equal_direct_updates() {
             [std::collections::BTreeMap::new(), std::collections::BTreeMap::new()];
         let mut parent = sp_state_machine::new_in_mem::<BlakeTwo256>();
         for version in [StateVersion::V0, StateVersion::V1] {
-            let (main, _) = normalized(random.rows(12, &held), Vec::new());
+            let (main, _) = crate::nodes::update::normalized(random.rows(12, &held), Vec::new());
             let rows = [
-                normalized(random.rows(4, &held_children[0]), Vec::new()).0,
-                normalized(random.rows(4, &held_children[1]), Vec::new()).0,
+                crate::nodes::update::normalized(random.rows(4, &held_children[0]), Vec::new()).0,
+                crate::nodes::update::normalized(random.rows(4, &held_children[1]), Vec::new()).0,
             ];
             let mut changes = vec![(None, main.clone())];
             for ((child, rows), held) in children.iter().zip(rows).zip(&mut held_children) {
@@ -705,7 +709,6 @@ fn continued_updates_delete_no_absent_key_above_a_written_branch() {
 /// removal unguarded, so this is the SDK's root for such a delta.
 #[test]
 fn trie_db_takes_a_branch_value_for_an_absent_key_at_its_slot() {
-    use sp_trie::{LayoutV1, MemoryDB, TrieDBMutBuilder, TrieMut as _};
     let build = |keys: &[&[u8]]| {
         let mut db = MemoryDB::<BlakeTwo256>::default();
         let mut root = H256::default();
@@ -767,7 +770,7 @@ fn trie_db_takes_a_branch_value_for_an_absent_key_at_its_slot() {
     backend.insert(
         vec![(
             None,
-            [&[0x12u8, 0x34][..], &[0x12, 0x34, 0x56], &[0x15, 0x00]]
+            [&[0x12_u8, 0x34][..], &[0x12, 0x34, 0x56], &[0x15, 0x00]]
                 .iter()
                 .map(|key| (key.to_vec(), Some(vec![1; 4])))
                 .collect(),
@@ -776,7 +779,7 @@ fn trie_db_takes_a_branch_value_for_an_absent_key_at_its_slot() {
     );
     assert!(
         std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-            backend.storage_root([(&[0x12u8][..], None)].into_iter(), StateVersion::V1)
+            backend.storage_root([(&[0x12_u8][..], None)].into_iter(), StateVersion::V1)
         }))
         .is_err()
     );
@@ -810,6 +813,7 @@ fn shared_rows(random: &mut Random, size: usize) -> sp_state_machine::StorageCol
         .collect()
 }
 
+type Pairs = std::collections::BTreeMap<(Option<Vec<u8>>, Vec<u8>), Vec<u8>>;
 /// Chains of generated blocks over a main trie and children whose root rows share prefixes: after
 /// each block, the parent's pairs with the rows the update reports applied equal the pairs of the
 /// SDK's trie after the SDK's update of the same delta, main and every child's, and the roots
@@ -826,7 +830,6 @@ fn shared_rows(random: &mut Random, size: usize) -> sp_state_machine::StorageCol
 /// `fix` of a taken branch value with one child left) is refused as the sender's fault.
 #[test]
 fn update_rows_follow_the_sdk_trie() {
-    type Pairs = std::collections::BTreeMap<(Option<Vec<u8>>, Vec<u8>), Vec<u8>>;
     let mut random = Random(0x7A3E_11D0_5EED_0001);
     let names = [b"a".to_vec(), b"a0".to_vec(), b"ap".to_vec()];
     let infos: Vec<_> = names.iter().map(|name| ChildInfo::new_default(name)).collect();
@@ -877,7 +880,7 @@ fn update_rows_follow_the_sdk_trie() {
                         },
                     }
                 }
-                let (main, children) = normalized(main, generated);
+                let (main, children) = crate::nodes::update::normalized(main, generated);
                 let expected = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
                     sdk.full_storage_root(
                         borrowed(&main).into_iter(),
@@ -924,7 +927,7 @@ fn update_rows_follow_the_sdk_trie() {
                     .map(|(name, rows)| (name.clone(), part(rows, &mut random)))
                     .collect();
                 let (previous_main, previous_children) =
-                    normalized(part(&main, &mut random), parts);
+                    crate::nodes::update::normalized(part(&main, &mut random), parts);
                 let previous = TrieUpdate::compute(
                     &parent,
                     None,
@@ -1093,7 +1096,7 @@ fn keyed(
 fn a_panicking_reader_unwinds_through_the_update() {
     let mut sdk = sp_state_machine::new_in_mem::<BlakeTwo256>();
     let rows: Vec<(Vec<u8>, Option<Vec<u8>>)> =
-        (0u8..16).map(|byte| (vec![byte; 3], Some(vec![byte; 40]))).collect();
+        (0_u8..16).map(|byte| (vec![byte; 3], Some(vec![byte; 40]))).collect();
     let (root, transaction) = sdk.storage_root(
         rows.iter().map(|(key, value)| (key.as_slice(), value.as_deref())),
         StateVersion::V1,
@@ -1124,7 +1127,7 @@ fn a_removal_the_previous_writes_extend_is_updated_directly() {
     let key = |suffix: &[u8]| [&[0x42; 32][..], suffix].concat();
     let mut sdk = sp_state_machine::new_in_mem::<BlakeTwo256>();
     let (root, transaction) = sdk.storage_root(
-        [(key(&[0x15, 0x00]).as_slice(), Some(&[4u8; 4][..]))].into_iter(),
+        [(key(&[0x15, 0x00]).as_slice(), Some(&[4_u8; 4][..]))].into_iter(),
         StateVersion::V1,
     );
     sdk.apply_transaction(root, transaction);
@@ -1206,13 +1209,9 @@ fn copied(old: &crate::nodes::delta::Values) -> crate::nodes::delta::Values {
     old.iter()
         .map(|old| {
             old.as_ref().map(|old| match old {
-                trie_db::triedbmut::Value::Inline(bytes) => {
-                    trie_db::triedbmut::Value::Inline(bytes.clone())
-                }
-                trie_db::triedbmut::Value::Node(hash) => trie_db::triedbmut::Value::Node(*hash),
-                trie_db::triedbmut::Value::NewNode(hash, bytes) => {
-                    trie_db::triedbmut::Value::NewNode(*hash, bytes.clone())
-                }
+                Value::Inline(bytes) => Value::Inline(bytes.clone()),
+                Value::Node(hash) => Value::Node(*hash),
+                Value::NewNode(hash, bytes) => Value::NewNode(*hash, bytes.clone()),
             })
         })
         .collect()

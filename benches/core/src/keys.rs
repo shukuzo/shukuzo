@@ -3,15 +3,15 @@
 
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, AsArray as _, BinaryArray, FixedSizeBinaryArray};
+use arrow::array::{ArrayRef, AsArray as _, BinaryViewArray, FixedSizeBinaryArray};
 use arrow::datatypes::{DataType, FieldRef};
 use frame_decode::storage::{StorageHasher, StorageInfo, StorageKeyInfo};
 use parity_scale_codec::{Compact, Decode as _, Encode as _};
 use scale_info::{PortableRegistry, Registry};
-use shukuzo_core::decode::program::Program;
 use shukuzo_core::memory::Charge;
-use shukuzo_core::schema::Schema;
-use shukuzo_core::storage::{KeyBatch, key};
+use shukuzo_core::storage::{self, KeyBatch};
+
+use crate::columns::Declared;
 
 const COUNT: usize = 256;
 const ROWS: usize = 4096;
@@ -19,9 +19,8 @@ const ROWS: usize = 4096;
 pub(crate) fn run() {
     let mut registry = Registry::new();
     let id = registry.register_type(&scale_info::meta_type::<Vec<u8>>()).id;
-    let metadata = crate::columns::metadata(registry.into());
-    let schema = Schema::try_new(Arc::new(metadata), &[0; 32], &[("key", id)]).unwrap();
-    let programs = [Program::try_new(&schema, 0).unwrap()];
+    let declared = crate::columns::portable(registry.into(), id);
+    let programs = [declared.program()];
     let prefix = frame_decode::storage::encode_storage_key_prefix("Pallet", "Map");
     for hasher in [
         StorageHasher::Identity,
@@ -65,12 +64,25 @@ pub(crate) fn run() {
                 };
                 let batch = decode();
                 let (field, column) = batch.columns().next().unwrap();
-                let (expected_field, expected) = library(keys, &info, &schema);
+                let (expected_field, expected) = library(keys, &info, &declared);
                 assert_eq!(field.as_ref(), expected_field.as_ref(), "{name}");
                 assert_eq!(column.as_ref(), expected.as_ref(), "{name}");
                 let encode = || {
-                    let bound = key(hasher, &schema, 0, column.as_ref()).unwrap();
-                    (0..count).map(|index| bound.row(index).unwrap()).collect::<Vec<_>>()
+                    if hasher.ends_with_key() {
+                        (0..count)
+                            .map(|index| {
+                                let encoded = declared.encode(column.as_ref(), index);
+                                let mut output =
+                                    Vec::with_capacity(hasher.len_excluding_key() + encoded.len());
+                                storage::append_reversible_key(hasher, &encoded, &mut output)
+                                    .unwrap();
+                                output
+                            })
+                            .collect::<Vec<_>>()
+                    } else {
+                        let hashes = column.as_fixed_size_binary();
+                        (0..count).map(|row| hashes.value(row).to_vec()).collect::<Vec<_>>()
+                    }
                 };
                 assert!(encode().iter().map(Vec::as_slice).eq(suffixes.iter().copied()), "{name}");
                 let iterations = (ROWS / count) as u32;
@@ -78,7 +90,7 @@ pub(crate) fn run() {
                 shukuzo_test_utils::bench::bench(
                     &format!("parse {name} with frame-decode and Arrow"),
                     iterations,
-                    || library(keys, &info, &schema),
+                    || library(keys, &info, &declared),
                 );
                 shukuzo_test_utils::bench::bench(&format!("encode {name}"), iterations, encode);
                 let floor = if hasher.ends_with_key() {
@@ -88,7 +100,7 @@ pub(crate) fn run() {
                 };
                 shukuzo_test_utils::bench::bench(&floor, iterations, || {
                     if hasher.ends_with_key() {
-                        let values = column.as_binary::<i32>();
+                        let values = column.as_binary_view();
                         (0..count).map(|row| suffix(hasher, values.value(row))).collect::<Vec<_>>()
                     } else {
                         let hashes = column.as_fixed_size_binary();
@@ -100,12 +112,16 @@ pub(crate) fn run() {
     }
 }
 
-fn library(keys: &[Vec<u8>], info: &StorageInfo<'_, u32>, schema: &Schema) -> (FieldRef, ArrayRef) {
+fn library(
+    keys: &[Vec<u8>],
+    info: &StorageInfo<'_, u32>,
+    declared: &Declared,
+) -> (FieldRef, ArrayRef) {
     let hasher = info.keys[0].hasher;
-    let values = keys.iter().map(|key| part(key, info, schema.registry()));
-    let field = &schema.columns()[0].1;
+    let values = keys.iter().map(|key| part(key, info, declared.registry()));
+    let field = &declared.field;
     if hasher.ends_with_key() {
-        (Arc::clone(field), Arc::new(BinaryArray::from_iter_values(values)))
+        (Arc::clone(field), Arc::new(BinaryViewArray::from_iter_values(values)))
     } else {
         (
             Arc::new(

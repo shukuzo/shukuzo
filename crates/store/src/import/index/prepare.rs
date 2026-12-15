@@ -7,9 +7,9 @@ use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::Entry;
 
 use crate::file::{self, Storage};
+use crate::import::History;
 use crate::import::index::identity::Occurrence;
 use crate::import::index::{RunBuilder, Runs, fill};
-use crate::import::History;
 use crate::{Store, StoreError, availability};
 
 // The single-row batch's Vec reserves four slots for this row type.
@@ -167,6 +167,15 @@ impl Index {
         Files(Covered::new(self, self.blocks(), None))
     }
 
+    /// The pallet and entry name of a posting source prefix at `block`, when declared.
+    pub fn source_name(
+        &self,
+        block: u32,
+        prefix: &[u8],
+    ) -> Result<Option<(&str, &str)>, StoreError> {
+        self.history.lookup_source_name(&self.entry, block, prefix)
+    }
+
     /// A logical file scan through the identities this Index preparation captured.
     pub fn scan(
         self: &Arc<Self>,
@@ -220,11 +229,6 @@ impl Index {
         Ok(Workspace { output, prepared })
     }
 
-    /// The pallet and entry name of a posting source prefix at `block`, when declared.
-    pub fn source_name(&self, block: u32, prefix: &[u8]) -> Result<Option<(&str, &str)>, StoreError> {
-        self.history.lookup_source_name(&self.entry, block, prefix)
-    }
-
     /// Encodes a typed value for the declared domain at `block`.
     ///
     /// A representation change has a removal prefix and an addition prefix. Otherwise the
@@ -245,7 +249,7 @@ impl Index {
         let mut compilation = crate::import::charge(self.charge.budget(), 0)?;
         self.history
             .lookup_encoding(&self.entry, occurrence, block, &mut compilation)?
-            .prefixes(value, row, admit)
+            .prefixes(value, row, None, admit)
     }
 
     /// Every prepared row whose key starts with `prefix`, preserving its block and payload.
@@ -606,12 +610,7 @@ fn tail(
 }
 
 /// The last block before the next key representation cut after `from`, or `through`.
-fn key_end(
-    history: &History,
-    entry: &Entry,
-    from: u32,
-    through: u32,
-) -> Result<u32, StoreError> {
+fn key_end(history: &History, entry: &Entry, from: u32, through: u32) -> Result<u32, StoreError> {
     let declarations =
         history.indices().get(entry).ok_or(StoreError::UnknownIndex { block: from })?;
     let first = declarations.partition_point(|(run, _)| *run.end() < from.saturating_sub(1));

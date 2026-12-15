@@ -37,7 +37,7 @@ pub(crate) const RELATIONS: [(&str, &str); 6] = [
     ),
     (
         "extrinsics",
-        "One row per extrinsic: block, timestamp, index, preamble, address, signature, call, extensions and signed_account. History; bounds on block are inclusive and default to block 1 through the session block, and a statement reads every block of its range or is refused.",
+        "One row per extrinsic: block, timestamp, index, preamble, address, signature, call and extensions. History; bounds on block are inclusive and default to block 1 through the session block, and a statement reads every block of its range or is refused.",
     ),
     (
         "runtime_history",
@@ -45,7 +45,7 @@ pub(crate) const RELATIONS: [(&str, &str); 6] = [
     ),
     (
         "runtimes",
-        "One row per runtime the chain has executed through the session block: code_hash, the version fields and metadata_identity. Its code is JSON-RPC's `state_getStorage` of `:code`, or the chain spec's for a code substitute.",
+        "One row per runtime the chain has executed through the session block: code_hash and the version fields. Its code is JSON-RPC's `state_getStorage` of `:code`, or the chain spec's for a code substitute.",
     ),
 ];
 

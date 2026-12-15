@@ -6,28 +6,29 @@
 //! typed by Finney's metadata, which have no Rust type here.
 
 use core::ops::ControlFlow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, BinaryArray, Decimal256Array, FixedSizeBinaryArray, Int8Array, ListArray,
-    StructArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    ArrayRef, BinaryViewArray, Decimal256Array, FixedSizeBinaryArray, Int8Array, ListArray,
+    StringViewArray, StructArray, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::datatypes::{DataType, Field, Fields, i256};
 use frame_decode::storage::StorageTypeInfo as _;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use parity_scale_codec::{Compact, Decode, DecodeAll as _, Encode};
-use scale_info::{Registry, TypeInfo};
+use scale_info::{TypeDef, TypeInfo};
 use shukuzo_core::block::Header;
 use shukuzo_core::decode::program::Program;
-use shukuzo_core::encode;
-use shukuzo_core::extrinsic::table::Table;
 use shukuzo_core::memory::Charge;
-use shukuzo_core::schema::Schema;
+use shukuzo_core::ss58::Format;
 use shukuzo_test_utils::vectors;
 use sp_core::crypto::AccountId32;
 use sp_runtime::OpaqueExtrinsic;
+
+use crate::columns::Declared;
+use crate::envelope::Extrinsics;
 
 /// The values each line decodes over all its calls, so that every line takes about as long.
 const VALUES: usize = 10_000;
@@ -96,18 +97,15 @@ fn items(count: usize, item: &str) -> String {
 
 /// The lines of values of type `T`, the `i`th `value(i)`.
 fn synthetic<T: Encode + Decode + TypeInfo + Arrow + 'static>(shape: &str, value: fn(usize) -> T) {
-    let mut registry = Registry::new();
-    let id = registry.register_type(&scale_info::meta_type::<T>()).id;
-    let metadata = crate::columns::metadata(registry.into());
-    let schema = Schema::try_new(Arc::new(metadata), &[0; 32], &[("value", id)]).unwrap();
-    let field = Arc::clone(&schema.columns()[0].1);
+    let declared = crate::columns::schema::<T>();
+    let field = Arc::clone(&declared.field);
     let values: Vec<T> = (0..VALUES).map(value).collect();
     let encoded: Vec<Vec<u8>> = values.iter().map(Encode::encode).collect();
     for count in SIZES {
         let (values, iterations) = (&values[..count], iterations(count));
         let inputs: Vec<&[u8]> = encoded[..count].iter().map(Vec::as_slice).collect();
         let items = items(count, &format!("{shape} value"));
-        let column = ours(&schema, &items, &inputs);
+        let column = ours(&declared, &items, &inputs);
         shukuzo_test_utils::bench::bench(
             &format!("decode {items} with parity-scale-codec"),
             iterations,
@@ -132,14 +130,13 @@ fn synthetic<T: Encode + Decode + TypeInfo + Arrow + 'static>(shape: &str, value
     }
 }
 
-/// The lines of the product's own operations over `inputs`, values of `schema`'s first column,
+/// The lines of the product's own operations over `inputs`, values of `declared`,
 /// and of scale-decode skipping them; the column they decode to.
-fn ours(schema: &Schema, items: &str, inputs: &[&[u8]]) -> ArrayRef {
-    let program = Program::try_new(schema, 0).unwrap();
+fn ours(declared: &Declared, items: &str, inputs: &[&[u8]]) -> ArrayRef {
+    let program = declared.program();
     let iterations = iterations(inputs.len());
-    let bytes = inputs.iter().map(|input| input.len()).sum();
     let mut rest = inputs.to_vec();
-    let mut filled = || crate::columns::fill(&program, inputs, &mut rest, bytes);
+    let mut filled = || crate::columns::fill(&program, inputs, &mut rest);
     shukuzo_test_utils::bench::bench(&format!("decode {items}"), iterations, || {
         crate::columns::finish(filled())
     });
@@ -153,12 +150,11 @@ fn ours(schema: &Schema, items: &str, inputs: &[&[u8]]) -> ArrayRef {
     );
     let column = Arc::clone(crate::columns::finish(filled()).value());
     let rows = || {
-        let bound = encode::rows(schema, 0, column.as_ref()).unwrap();
-        (0..inputs.len()).map(|index| bound.row(index).unwrap()).collect::<Vec<_>>()
+        (0..inputs.len()).map(|index| declared.encode(column.as_ref(), index)).collect::<Vec<_>>()
     };
     assert!(rows().iter().zip(inputs).all(|(row, input)| row == input));
     shukuzo_test_utils::bench::bench(&format!("encode {items}"), iterations, rows);
-    crate::columns::measure_pass(schema, &program, inputs, items, iterations);
+    crate::columns::measure_pass(declared, &program, inputs, items, iterations);
     column
 }
 
@@ -166,15 +162,13 @@ fn ours(schema: &Schema, items: &str, inputs: &[&[u8]]) -> ArrayRef {
 /// count, and its first signed extrinsic at one, a hundred and the block's extrinsic count.
 fn finney() {
     let encoded = vectors::protected("shapes/finney/metadata.scale");
-    let identity = sp_crypto_hashing::blake2_256(&encoded);
     let metadata = Arc::new(RuntimeMetadataPrefixed::decode_all(&mut encoded.as_slice()).unwrap());
     let RuntimeMetadata::V16(native) = &metadata.1 else { panic!("Finney's metadata is V16") };
     let info = native.storage_info("System", "Events").unwrap();
-    let records = Schema::try_new(Arc::clone(&metadata), &identity, &[])
-        .unwrap()
-        .storage(&info)
-        .unwrap()
-        .schema;
+    let TypeDef::Sequence(sequence) = &native.types.resolve(info.value_id).unwrap().type_def else {
+        panic!("System.Events is a sequence")
+    };
+    let records = Declared::from_metadata(Arc::clone(&metadata), sequence.type_param.id);
     let changes =
         zstd::decode_all(vectors::protected("slice/changes.scale.zst").as_slice()).unwrap();
     let changes = Vec::<Changes>::decode_all(&mut changes.as_slice()).unwrap();
@@ -183,26 +177,30 @@ fn finney() {
     let mut input = events.as_deref().unwrap();
     let count = Compact::<u32>::decode(&mut input).unwrap().0;
     let mut split = Vec::new();
-    let _ = Program::scanner(&records, 0, &BTreeSet::new(), &mut Charge::default())
-        .unwrap()
-        .scan::<(), _>(&mut input, count, &mut Charge::default(), |_, record, _| {
-            split.push(record);
-            ControlFlow::Continue(())
-        })
-        .unwrap();
+    let _ = Program::reporting(
+        &records.binding(),
+        &crate::columns::scan_selection(),
+        |_| Ok(None),
+        &mut Charge::default(),
+    )
+    .unwrap()
+    .scan::<(), _>(&mut input, count, &mut Charge::default(), |_, record, _| {
+        split.push(record);
+        ControlFlow::Continue(())
+    })
+    .unwrap();
     for size in [1, 100, split.len()] {
         let inputs: Vec<&[u8]> = split.iter().copied().cycle().take(size).collect();
         let _ = ours(&records, &items(size, "System.Events record"), &inputs);
     }
 
-    let table = Table::try_new(Arc::clone(&metadata), &identity).unwrap().unwrap();
+    let decoded_extrinsics = Extrinsics::from_metadata(&metadata.1);
     let blocks = zstd::decode_all(vectors::protected("slice/blocks.scale.zst").as_slice()).unwrap();
     let blocks = Vec::<Block>::decode_all(&mut blocks.as_slice()).unwrap();
     let extrinsics: Vec<Vec<u8>> = blocks[0].1.iter().map(Encode::encode).collect();
     let signed = extrinsics
         .iter()
         .find(|encoded| {
-            // After the compact length, the version byte's top bit marks a signed extrinsic.
             let mut payload = encoded.as_slice();
             let _ = Compact::<u32>::decode(&mut payload).unwrap();
             payload[0] & 0b1000_0000 != 0
@@ -213,7 +211,7 @@ fn finney() {
         shukuzo_test_utils::bench::bench(
             &format!("decode {}", items(size, "signed extrinsic")),
             iterations(size),
-            || table.rows(&inputs, &mut Charge::default()).unwrap(),
+            || decoded_extrinsics.body.decode(&inputs, &mut Charge::default()).unwrap(),
         );
     }
 }
@@ -237,13 +235,13 @@ impl Arrow for Compact<u128> {
 
 impl Arrow for AccountId32 {
     fn array(values: &[Self], _: &Field) -> ArrayRef {
-        accounts(values.iter().map(AsRef::as_ref))
+        ss58_accounts(values.iter().map(AsRef::as_ref))
     }
 }
 
 impl Arrow for Vec<u8> {
     fn array(values: &[Self], _: &Field) -> ArrayRef {
-        Arc::new(BinaryArray::from_iter_values(values))
+        Arc::new(BinaryViewArray::from_iter_values(values))
     }
 }
 
@@ -269,7 +267,7 @@ impl Arrow for Record {
             vec![
                 Arc::new(UInt32Array::from_iter_values(values.iter().map(|record| record.block))),
                 Arc::new(UInt64Array::from_iter_values(values.iter().map(|record| record.balance))),
-                accounts(values.iter().map(|record| &record.account[..])),
+                raw_accounts(values.iter().map(|record| &record.account[..])),
                 pair,
             ],
             None,
@@ -300,52 +298,54 @@ impl Arrow for BTreeMap<u32, u64> {
 
 impl Arrow for Call {
     fn array(values: &[Self], field: &Field) -> ArrayRef {
-        let tags = values.iter().map(|call| match call {
-            Self::System(_) => 0,
-            Self::Balances(_) => 1,
-        });
-        variants(field, tags.collect(), |arm, payload| {
-            let inner = &members(payload)[0];
-            match arm {
-                0 => {
-                    let calls: Vec<(u8, &[u8])> = values
-                        .iter()
-                        .map(|call| match call {
-                            Self::System(SystemCall::Remark { remark }) => (0, &remark[..]),
-                            Self::System(SystemCall::RemarkWithEvent { remark }) => {
-                                (1, &remark[..])
-                            }
-                            Self::Balances(_) => (0, &[][..]),
-                        })
-                        .collect();
-                    let remarks: ArrayRef =
-                        Arc::new(BinaryArray::from_iter_values(calls.iter().map(|call| call.1)));
-                    let tags = calls.iter().map(|call| call.0).collect();
-                    vec![variants(inner, tags, |_, _| vec![Arc::clone(&remarks)])]
-                }
-                _ => {
-                    let none = (0, &[0; 32][..], 0);
-                    let calls: Vec<(u8, &[u8], u128)> = values
-                        .iter()
-                        .map(|call| match call {
-                            Self::Balances(BalancesCall::TransferAllowDeath {
-                                dest: destination,
-                                value,
-                            }) => (0, destination.as_ref(), *value),
-                            Self::Balances(BalancesCall::TransferKeepAlive {
-                                dest: destination,
-                                value,
-                            }) => (1, destination.as_ref(), *value),
-                            Self::System(_) => none,
-                        })
-                        .collect();
-                    let destinations = accounts(calls.iter().map(|call| call.1));
-                    let amounts = decimals(calls.iter().map(|call| call.2));
-                    let tags = calls.iter().map(|call| call.0).collect();
-                    vec![variants(inner, tags, |_, _| {
-                        vec![Arc::clone(&destinations), Arc::clone(&amounts)]
-                    })]
-                }
+        let tags: Vec<&str> = values
+            .iter()
+            .map(|call| match call {
+                Self::System(_) => "System",
+                Self::Balances(_) => "Balances",
+            })
+            .collect();
+        flat_variants(field, &tags, |arm, arm_field| match arm {
+            "System" => {
+                let calls: Vec<(&str, &[u8])> = values
+                    .iter()
+                    .map(|call| match call {
+                        Self::System(SystemCall::Remark { remark }) => ("Remark", &remark[..]),
+                        Self::System(SystemCall::RemarkWithEvent { remark }) => {
+                            ("RemarkWithEvent", &remark[..])
+                        }
+                        Self::Balances(_) => ("Remark", &[][..]),
+                    })
+                    .collect();
+                let remarks: ArrayRef =
+                    Arc::new(BinaryViewArray::from_iter_values(calls.iter().map(|call| call.1)));
+                let inner_tags: Vec<&str> = calls.iter().map(|call| call.0).collect();
+                flat_variants(arm_field, &inner_tags, |_, inner| {
+                    structure(inner, vec![Arc::clone(&remarks)], None)
+                })
+            }
+            _ => {
+                let none = ("TransferAllowDeath", &[0; 32][..], 0);
+                let calls: Vec<(&str, &[u8], u128)> = values
+                    .iter()
+                    .map(|call| match call {
+                        Self::Balances(BalancesCall::TransferAllowDeath {
+                            dest: destination,
+                            value,
+                        }) => ("TransferAllowDeath", destination.as_ref(), *value),
+                        Self::Balances(BalancesCall::TransferKeepAlive {
+                            dest: destination,
+                            value,
+                        }) => ("TransferKeepAlive", destination.as_ref(), *value),
+                        Self::System(_) => none,
+                    })
+                    .collect();
+                let destinations = ss58_accounts(calls.iter().map(|call| call.1));
+                let amounts = decimals(calls.iter().map(|call| call.2));
+                let inner_tags: Vec<&str> = calls.iter().map(|call| call.0).collect();
+                flat_variants(arm_field, &inner_tags, |_, inner| {
+                    structure(inner, vec![Arc::clone(&destinations), Arc::clone(&amounts)], None)
+                })
             }
         })
     }
@@ -360,28 +360,35 @@ fn structure(field: &Field, columns: Vec<ArrayRef>, nulls: Option<NullBuffer>) -
     Arc::new(StructArray::new(members(field).clone(), columns, nulls))
 }
 
-/// An enum's column as the decoder lays it out: each row's variant index, and each variant's
-/// payload, `payload(arm, its field)`, null in the rows that chose another.
-fn variants<F: Fn(usize, &Field) -> Vec<ArrayRef>>(
+fn flat_variants<F: Fn(&str, &Field) -> ArrayRef>(
     field: &Field,
-    tags: Vec<u8>,
+    tags: &[&str],
     payload: F,
 ) -> ArrayRef {
-    let arms = &members(field)[1];
-    let payloads = members(arms)
-        .iter()
-        .enumerate()
-        .map(|(arm, field)| {
-            let chosen = NullBuffer::from_iter(tags.iter().map(|tag| usize::from(*tag) == arm));
-            structure(field, payload(arm, field), Some(chosen))
-        })
-        .collect();
-    let tags: ArrayRef = Arc::new(UInt8Array::from(tags));
-    structure(field, vec![tags, structure(arms, payloads, None)], None)
+    let cols = members(field);
+    let mut arrays: Vec<ArrayRef> = Vec::with_capacity(cols.len());
+    arrays.push(Arc::new(StringViewArray::from_iter_values(tags.iter().copied())));
+    for arm_field in cols.iter().skip(1) {
+        let name = arm_field.name().as_str();
+        let built = payload(name, arm_field);
+        let chosen = NullBuffer::from_iter(tags.iter().map(|&tag| tag == name));
+        let data = built.to_data().into_builder().nulls(Some(chosen)).build().unwrap();
+        arrays.push(arrow::array::make_array(data));
+    }
+    structure(field, arrays, None)
 }
 
-fn accounts<'a>(accounts: impl Iterator<Item = &'a [u8]>) -> ArrayRef {
+fn raw_accounts<'a>(accounts: impl Iterator<Item = &'a [u8]>) -> ArrayRef {
     Arc::new(FixedSizeBinaryArray::try_from_iter(accounts).unwrap())
+}
+
+fn ss58_accounts<'a>(accounts: impl Iterator<Item = &'a [u8]>) -> ArrayRef {
+    let format = Format::bind(42).unwrap();
+    Arc::new(StringViewArray::from_iter_values(accounts.map(|raw| {
+        let bytes: [u8; 32] = raw.try_into().unwrap();
+        let mut buffer = [0; shukuzo_core::ss58::MAX_TEXT];
+        format.encode(&bytes, &mut buffer).to_owned()
+    })))
 }
 
 fn decimals(values: impl Iterator<Item = u128>) -> ArrayRef {

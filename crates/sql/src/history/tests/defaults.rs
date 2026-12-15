@@ -1,20 +1,17 @@
-use crate::history::tests;
-use crate::history::tests::{Tree, closed, code};
-use crate::session::Session;
+use std::collections::BTreeMap;
+
 use arrow::array::{Array as _, AsArray as _};
 use datafusion::common::{ParamValues, ScalarValue};
 use frame_metadata::v14;
 use parity_scale_codec::Encode as _;
+use sp_storage::well_known_keys;
 
-use shukuzo_core::merkle::Entry;
-use sp_storage::well_known_keys::CODE;
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use crate::history::tests::{self, Tree};
 
 #[tokio::test]
 async fn value_metadata_comes_from_the_version_read() {
     let runtime = |ty, default: Vec<u8>, modifier| {
-        code(vec![v14::PalletMetadata {
+        tests::code(vec![v14::PalletMetadata {
             name: "Visible",
             storage: Some(v14::PalletStorageMetadata {
                 prefix: "Physical",
@@ -43,7 +40,7 @@ async fn value_metadata_comes_from_the_version_read() {
     let states = [
         BTreeMap::from([
             (
-                CODE.to_vec(),
+                well_known_keys::CODE.to_vec(),
                 runtime(
                     scale_info::meta_type::<Option<u32>>(),
                     Some(2_u32).encode(),
@@ -52,26 +49,37 @@ async fn value_metadata_comes_from_the_version_read() {
             ),
             (key.to_vec(), None::<u32>.encode()),
         ]),
-        BTreeMap::from([(CODE.to_vec(), optional.clone())]),
-        BTreeMap::from([(CODE.to_vec(), optional)]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), optional.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), optional)]),
     ];
     let (_directory, store, _, _document) =
         tests::imported(states.into(), Default::default(), None, &[], true);
     let mut session = tests::session(&store, 64 << 20).await;
     // The key holds an empty option at 4093 and is absent after it, where the first runtime
     // declares the value of an absent key and the second declares none.
-    for (block, rows, unwritten, empty, modifier, default) in [
-        (4093, 1, 0, 1, "Default", "0x0102000000"),
-        (4094, 1, 1, 0, "Default", "0x0102000000"),
-        (4095, 0, 0, 0, "Optional", "0x013412"),
+    for (block, rows, unwritten, expected) in [
+        (4093, 1, 0, Some(("None", None))),
+        (4094, 1, 1, Some(("Some", Some(2_u32)))),
+        (4095, 0, 0, None),
     ] {
         let sql = format!("SELECT hashed, value FROM Visible.Value VERSION AS OF {block}");
         let batch = tests::rows(&mut session, &sql).await;
         assert_eq!(batch.num_rows(), rows, "{sql}");
-        assert_eq!(batch.column(1).null_count(), empty, "{sql}");
+        if let Some((tag, some)) = expected {
+            let value = batch.column(1).as_struct();
+            assert_eq!(
+                value.column_by_name("tag").unwrap().as_string_view().value(0),
+                tag,
+                "{sql}"
+            );
+            let payload = value
+                .column_by_name("Some")
+                .unwrap()
+                .as_primitive::<arrow::datatypes::UInt32Type>();
+            assert_eq!(payload.is_valid(0).then(|| payload.value(0)), some, "{sql}");
+        }
         assert_eq!(batch.column(0).null_count(), unwritten, "{sql}");
-        assert_eq!(batch.schema().field(1).metadata()["modifier"], modifier, "{sql}");
-        assert_eq!(batch.schema().field(1).metadata()["default"], default, "{sql}");
+        assert!(batch.schema().field(1).metadata().is_empty(), "{sql}");
     }
 
     let code = runtime(
@@ -79,8 +87,8 @@ async fn value_metadata_comes_from_the_version_read() {
         0xFE_u32.encode(),
         v14::StorageEntryModifier::Default,
     );
-    let state = BTreeMap::from([(CODE.to_vec(), code)]);
-    let (_directory, store, _, _) = closed(vec![state; 3], Default::default(), None, &[]);
+    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
+    let (_directory, store, _, _) = tests::closed(vec![state; 3], Default::default(), None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     for (suffix, rows) in [("", 1), (" LIMIT 0", 0)] {
         let sql =
@@ -89,35 +97,13 @@ async fn value_metadata_comes_from_the_version_read() {
         assert_eq!(batch.num_rows(), rows);
         let schema = batch.schema();
         let field = schema.field_with_name("value").unwrap();
-        assert_eq!(field.metadata()["modifier"], "Default");
-        assert_eq!(field.metadata()["default"], "0xfe000000");
+        assert!(field.metadata().is_empty());
     }
-}
-
-fn mapping(session: &Session, entry: &str) -> Arc<shukuzo_store::schema::Storage> {
-    let code = session
-        .tables()
-        .store
-        .code_at(&session.tables().head, sp_core::traits::CallContext::Offchain)
-        .unwrap();
-    let metadata = code.code().metadata().unwrap();
-    session
-        .tables()
-        .store
-        .storage(
-            &metadata,
-            &Entry::Main(
-                Entry::of(&frame_decode::storage::encode_storage_key_prefix("Physical", entry))
-                    .into_owned(),
-            ),
-        )
-        .unwrap()
-        .unwrap()
 }
 
 #[tokio::test]
 async fn keyed_reads_keep_whole_values_and_digests() {
-    let runtime = code(vec![v14::PalletMetadata {
+    let runtime = tests::code(vec![v14::PalletMetadata {
         name: "Visible",
         storage: Some(v14::PalletStorageMetadata {
             prefix: "Physical",
@@ -180,7 +166,7 @@ async fn keyed_reads_keep_whole_values_and_digests() {
     let states = (0..3)
         .map(|block| {
             let mut state = BTreeMap::from([
-                (CODE.to_vec(), runtime.clone()),
+                (well_known_keys::CODE.to_vec(), runtime.clone()),
                 (map(1, 2), Some(17_u32).encode()),
                 (map(9, 2), None::<u32>.encode()),
                 ([prefix("Recursive"), recursive.encode()].concat(), Some(77_u32).encode()),
@@ -195,9 +181,8 @@ async fn keyed_reads_keep_whole_values_and_digests() {
             state
         })
         .collect();
-    let (_directory, store, _, _document) = closed(states, Default::default(), None, &[]);
+    let (_directory, store, _, _document) = tests::closed(states, Default::default(), None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
-    let fields = mapping(&session, "Map").fields();
     for (left, right, expected, present) in
         [(1, 2, Some(17), true), (9, 2, None, true), (1, 3, None, false)]
     {
@@ -207,16 +192,18 @@ async fn keyed_reads_keep_whole_values_and_digests() {
         let batch = tests::rows(&mut session, &sql).await;
         assert_eq!(batch.num_rows(), usize::from(present), "{sql}");
         for root in 0..2 {
-            assert_eq!(
-                batch.schema().field(root).metadata(),
-                fields.field(root).metadata(),
-                "{sql}"
-            );
+            assert!(batch.schema().field(root).metadata().is_empty(), "{sql}");
         }
-        assert_eq!(batch.schema().field(3).metadata()["default"], "0xfd07");
+        assert!(batch.schema().field(3).metadata().is_empty(), "{sql}");
         if present {
-            let values = batch.column(3).as_primitive::<arrow::datatypes::UInt32Type>();
-            assert_eq!(values.is_valid(0).then(|| values.value(0)), expected);
+            let value = batch.column(3).as_struct();
+            let tag = value.column_by_name("tag").unwrap().as_string_view().value(0);
+            let payload = value
+                .column_by_name("Some")
+                .unwrap()
+                .as_primitive::<arrow::datatypes::UInt32Type>();
+            assert_eq!(tag, if expected.is_some() { "Some" } else { "None" });
+            assert_eq!(payload.is_valid(0).then(|| payload.value(0)), expected);
             assert!(batch.column(2).is_valid(0));
         }
     }
@@ -240,7 +227,16 @@ async fn keyed_reads_keep_whole_values_and_digests() {
         format!("SELECT key_0, value FROM Visible.Hash WHERE key_0 = X'{}'", hex::encode(hash));
     let batch = tests::rows(&mut session, &sql).await;
     assert_eq!(batch.column(0).as_fixed_size_binary().value(0), hash);
-    assert_eq!(batch.column(1).as_primitive::<arrow::datatypes::UInt32Type>().value(0), 19);
+    assert_eq!(
+        batch
+            .column(1)
+            .as_struct()
+            .column_by_name("Some")
+            .unwrap()
+            .as_primitive::<arrow::datatypes::UInt32Type>()
+            .value(0),
+        19
+    );
     let error = session
         .prepare(
             "SELECT value FROM Visible.Hash WHERE key_0 = 9",
@@ -275,7 +271,13 @@ async fn keyed_reads_keep_whole_values_and_digests() {
         );
         if present {
             assert_eq!(
-                batches[0].column(0).as_primitive::<arrow::datatypes::UInt32Type>().value(0),
+                batches[0]
+                    .column(0)
+                    .as_struct()
+                    .column_by_name("Some")
+                    .unwrap()
+                    .as_primitive::<arrow::datatypes::UInt32Type>()
+                    .value(0),
                 77
             );
         }

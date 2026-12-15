@@ -1,18 +1,19 @@
 mod successors;
 
-use crate::StoreError;
-use crate::nodes::delta::Delta;
-use crate::nodes::head::{Head, Rows as _, Source, Write};
-use crate::nodes::stored::Form;
-use crate::unfinalized::normalize;
 use hash_db::{HashDB as _, Prefix};
-use shukuzo_core::merkle::{self, EMPTY_TRIE_ROOT, Entry, StorageBytes};
+use shukuzo_core::merkle::{self, Entry, StorageBytes};
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{BackendTransaction, ChildStorageCollection, StorageCollection};
 use sp_storage::{ChildInfo, StateVersion};
 use sp_trie::{LayoutV0, LayoutV1};
-use trie_db::{Trie as _, node, triedbmut::Value};
+use trie_db::triedbmut::Value;
+use trie_db::{Trie as _, node};
+
+use crate::StoreError;
+use crate::nodes::delta::Delta;
+use crate::nodes::head::{Head, Rows as _, Source, Write};
+use crate::nodes::stored::Form;
 
 /// The parent and state version an update is computed over. An update continues another of the
 /// same key; [`TrieUpdate::requested`] tells the rows it was computed for.
@@ -82,96 +83,6 @@ pub(crate) fn normalized(
 }
 
 impl TrieUpdate {
-    /// The update's effective change over the parent `read` serves: its rows are the parent's
-    /// state difference. A write of the value and form the parent holds, and a removal of a key it
-    /// lacks, change no state and leave no row.
-    pub(crate) fn canonicalized<
-        F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send + Sync + ?Sized,
-    >(
-        self,
-        version: StateVersion,
-        read: &F,
-    ) -> Result<Self, StoreError> {
-        self.canonicalized_with(version, read, |_, _, _, _| {})
-    }
-
-    /// [`Self::canonicalized`], reporting each changed row to `changed`; each lost child's rows are
-    /// derived.
-    pub(crate) fn canonicalized_with<
-        F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send + Sync + ?Sized,
-    >(
-        mut self,
-        version: StateVersion,
-        read: &F,
-        mut changed: impl FnMut(Option<&[u8]>, &[u8], bool, Option<&[u8]>),
-    ) -> Result<Self, StoreError> {
-        let (main, children) = core::mem::take(&mut self.old);
-        let (taken, children_taken) = core::mem::take(&mut self.taken);
-        assert!(
-            children.len() == self.children.len() && children_taken.len() == self.children.len(),
-            "the capture holds one old value set for every child it updates"
-        );
-        // reason: the assertion above holds both captures to one entry per child.
-        for (((child, rows), old), child_taken) in
-            self.children.iter_mut().zip(children).zip(children_taken)
-        {
-            self.rewritten |= transition(
-                rows,
-                PriorRows { old, taken: child_taken },
-                version,
-                &mut |key, was, value| changed(Some(child), key, was, value),
-            )?;
-        }
-        self.children.retain(|(_, rows)| !rows.is_empty());
-        self.rewritten |= !self.lost.is_empty();
-        for (child, root) in &self.lost {
-            let rows = lost(read, &ChildInfo::new_default(child), root, &mut self.transaction)?;
-            let mut removed = Vec::with_capacity(rows.len());
-            for key in rows {
-                changed(Some(child), &key, true, None);
-                removed.push((key, None));
-            }
-            self.children.push((child.clone(), removed));
-        }
-        self.children.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        self.rewritten |= transition(
-            &mut self.main,
-            PriorRows { old: main, taken },
-            version,
-            &mut |key, was, value| changed(None, key, was, value),
-        )?;
-        Ok(self)
-    }
-
-    pub(crate) fn merkle<
-        F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send + Sync + ?Sized,
-    >(
-        &self,
-        version: StateVersion,
-        read: &F,
-    ) -> Result<crate::unfinalized::MerkleDelta, StoreError> {
-        let mut rows = Vec::new();
-        for group in self.main.chunk_by(|row, next| Entry::of(&row.0) == Entry::of(&next.0)) {
-            let (Some(first), Some(last)) = (group.first(), group.last()) else {
-                unreachable!("chunk_by yields only nonempty groups");
-            };
-            let entry = Entry::of(&first.0).into_owned();
-            let value = if matches!(entry, merkle::Key::Short(_)) {
-                last.1.as_deref().map(|value| short_value(version, value))
-            } else {
-                crate::state::FlatStorage::closest_merkle_value::<LayoutV1<BlakeTwo256>, F>(
-                    &self.transaction,
-                    read,
-                    &self.root,
-                    entry.bytes(),
-                )?
-                .map(StorageBytes::inline)
-            };
-            rows.push((entry, value));
-        }
-        Ok(rows)
-    }
-
     /// The update of `parent` by `main` and `children`. A `previous` update, of the same parent
     /// under the same version, is continued: its trie and records take only the difference of the
     /// two deltas, as the runtime's second root request of a block extends its first.
@@ -226,6 +137,35 @@ impl TrieUpdate {
             Some(_) | None => Self::unchanged(parent.main.root(), Some(parent.clone())),
         };
         previous.extend_over(source, main, children, version)
+    }
+
+    pub(crate) fn merkle<
+        F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send + Sync + ?Sized,
+    >(
+        &self,
+        version: StateVersion,
+        read: &F,
+    ) -> Result<crate::unfinalized::MerkleDelta, StoreError> {
+        let mut rows = Vec::new();
+        for group in self.main.chunk_by(|row, next| Entry::of(&row.0) == Entry::of(&next.0)) {
+            let (Some(first), Some(last)) = (group.first(), group.last()) else {
+                unreachable!("chunk_by yields only nonempty groups");
+            };
+            let entry = Entry::of(&first.0).into_owned();
+            let value = if matches!(entry, merkle::Key::Short(_)) {
+                last.1.as_deref().map(|value| short_value(version, value))
+            } else {
+                crate::state::FlatStorage::closest_merkle_value::<LayoutV1<BlakeTwo256>, F>(
+                    &self.transaction,
+                    read,
+                    &self.root,
+                    entry.bytes(),
+                )?
+                .map(StorageBytes::inline)
+            };
+            rows.push((entry, value));
+        }
+        Ok(rows)
     }
 
     /// The merkle delta of an update computed in memory, whose parent's rows `source` reads.
@@ -298,6 +238,68 @@ impl TrieUpdate {
         asked.next().is_none()
     }
 
+    /// The update's effective change over the parent `read` serves: its rows are the parent's
+    /// state difference. A write of the value and form the parent holds, and a removal of a key it
+    /// lacks, change no state and leave no row.
+    pub(crate) fn canonicalized<
+        F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send + Sync + ?Sized,
+    >(
+        self,
+        version: StateVersion,
+        read: &F,
+    ) -> Result<Self, StoreError> {
+        self.canonicalized_with(version, read, |_, _, _, _| {})
+    }
+
+    /// [`Self::canonicalized`], reporting each changed row to `changed`; each lost child's rows are
+    /// derived.
+    pub(crate) fn canonicalized_with<
+        F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send + Sync + ?Sized,
+        C: FnMut(Option<&[u8]>, &[u8], bool, Option<&[u8]>),
+    >(
+        mut self,
+        version: StateVersion,
+        read: &F,
+        mut changed: C,
+    ) -> Result<Self, StoreError> {
+        let (main, children) = core::mem::take(&mut self.old);
+        let (taken, children_taken) = core::mem::take(&mut self.taken);
+        assert!(
+            children.len() == self.children.len() && children_taken.len() == self.children.len(),
+            "the capture holds one old value set for every child it updates"
+        );
+        // reason: the assertion above holds both captures to one entry per child.
+        for (((child, rows), old), child_taken) in
+            self.children.iter_mut().zip(children).zip(children_taken)
+        {
+            self.rewritten |= transition(
+                rows,
+                PriorRows { old, taken: child_taken },
+                version,
+                &mut |key, was, value| changed(Some(child), key, was, value),
+            )?;
+        }
+        self.children.retain(|(_, rows)| !rows.is_empty());
+        self.rewritten |= !self.lost.is_empty();
+        for (child, root) in &self.lost {
+            let rows = lost(read, &ChildInfo::new_default(child), root, &mut self.transaction)?;
+            let mut removed = Vec::with_capacity(rows.len());
+            for key in rows {
+                changed(Some(child), &key, true, None);
+                removed.push((key, None));
+            }
+            self.children.push((child.clone(), removed));
+        }
+        self.children.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        self.rewritten |= transition(
+            &mut self.main,
+            PriorRows { old: main, taken },
+            version,
+            &mut |key, was, value| changed(None, key, was, value),
+        )?;
+        Ok(self)
+    }
+
     /// The update of no key over `parent`, whose tries in memory are `head` where it has them.
     fn unchanged(parent: &H256, head: Option<Head>) -> Self {
         Self {
@@ -320,11 +322,11 @@ impl TrieUpdate {
     /// the parent holds, or neither this update's delta nor the new one holds a key extending it,
     /// nor the parent while it lacks the key (`extends_absent`); each child it changes, and each
     /// key it removes there, the parent holds, as this update's old values show.
-    fn continued_by(
+    fn continued_by<F: FnMut(&[u8]) -> Result<bool, StoreError>>(
         &self,
         main: &StorageCollection,
         children: &ChildStorageCollection,
-        mut extends_absent: impl FnMut(&[u8]) -> Result<bool, StoreError>,
+        mut extends_absent: F,
     ) -> Result<bool, StoreError> {
         if !self.taken.0.is_empty() || !self.taken.1.iter().all(Vec::is_empty) {
             return Ok(false);
@@ -414,10 +416,10 @@ impl TrieUpdate {
                 captured.push(old);
                 captured_taken.push(taken);
                 kept_children.push((child, rows));
-                roots.push((
-                    info.prefixed_storage_key().into_inner(),
-                    if root != EMPTY_TRIE_ROOT { Some(Vec::from(root.as_bytes())) } else { None },
-                ));
+                let key = info.prefixed_storage_key().into_inner();
+                let present = root != merkle::EMPTY_TRIE_ROOT;
+                let value = if present { Some(Vec::from(root.as_bytes())) } else { None };
+                roots.push((key, value));
             }
         }
         let rewritten = rooted(&mut main, roots);
@@ -540,7 +542,7 @@ fn stored_root<F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> +
     );
     match nodes.result(stored)? {
         Some(bytes) => child_root(&bytes),
-        None => Ok(EMPTY_TRIE_ROOT),
+        None => Ok(merkle::EMPTY_TRIE_ROOT),
     }
 }
 
@@ -553,7 +555,7 @@ fn rooted(main: &mut StorageCollection, roots: StorageCollection) -> bool {
             .is_none_or(|(_, value)| value != root)
     });
     main.extend(roots);
-    normalize(main, core::mem::swap);
+    crate::unfinalized::normalize(main, core::mem::swap);
     rewritten
 }
 
@@ -571,7 +573,7 @@ fn check_child_roots(
         let named = old_root(was.as_ref())?;
         let expected = match value {
             Some(value) => value.as_slice(),
-            None => EMPTY_TRIE_ROOT.as_bytes(),
+            None => merkle::EMPTY_TRIE_ROOT.as_bytes(),
         };
         if named.as_bytes() != expected {
             return Err(StoreError::ChildRootMismatch);
@@ -652,7 +654,7 @@ fn continued_child<S: Source>(
     let (next, old, taken) =
         continued(&trie, previous, previous_old, rows, version, &source.rows(Some(info)))?;
     let root = *next.root();
-    let stored = if root == EMPTY_TRIE_ROOT {
+    let stored = if root == merkle::EMPTY_TRIE_ROOT {
         None
     } else {
         let _ = tries.insert(Vec::from(child), next);
@@ -774,7 +776,7 @@ fn old_root(old: Option<&Value<LayoutV1<BlakeTwo256>>>) -> Result<H256, StoreErr
     match old {
         Some(Value::Inline(bytes)) => child_root(bytes),
         Some(Value::Node(_) | Value::NewNode(..)) => Err(StoreError::InvalidChildRoot),
-        None => Ok(EMPTY_TRIE_ROOT),
+        None => Ok(merkle::EMPTY_TRIE_ROOT),
     }
 }
 
@@ -995,10 +997,10 @@ fn lost<F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send +
 
 /// Walks the trie at `root` in `db`, retiring each node and value node in `retired` and pushing
 /// each key to `rows`.
-fn walk(
+fn walk<Retired: hash_db::HashDB<BlakeTwo256, Vec<u8>>>(
     db: &dyn hash_db::HashDBRef<BlakeTwo256, Vec<u8>>,
     root: &H256,
-    retired: &mut impl hash_db::HashDB<BlakeTwo256, Vec<u8>>,
+    retired: &mut Retired,
     rows: &mut Lost,
 ) -> Result<(), Box<sp_trie::TrieError<LayoutV1<BlakeTwo256>>>> {
     let trie = sp_trie::TrieDBBuilder::<LayoutV1<BlakeTwo256>>::new(db, root).build();
@@ -1051,9 +1053,9 @@ enum Joined<K, X, Y> {
     Both { key: K, before: X, after: Y },
 }
 
-fn joined<K: Ord, X, Y>(
-    before: impl IntoIterator<Item = (K, X)>,
-    after: impl IntoIterator<Item = (K, Y)>,
+fn joined<K: Ord, X, Y, B: IntoIterator<Item = (K, X)>, A: IntoIterator<Item = (K, Y)>>(
+    before: B,
+    after: A,
 ) -> impl Iterator<Item = Joined<K, X, Y>> {
     let (mut before, mut after) = (before.into_iter().peekable(), after.into_iter().peekable());
     core::iter::from_fn(move || {
@@ -1072,11 +1074,10 @@ fn joined<K: Ord, X, Y>(
             }
             core::cmp::Ordering::Equal => {
                 // reason: the order is `Equal` only when both sides peeked a key, so both yield.
-                before.next().zip(after.next()).map(|((key, was), (_, now))| Joined::Both {
-                    key,
-                    before: was,
-                    after: now,
-                })
+                let (Some((key, before)), Some((_, after))) = (before.next(), after.next()) else {
+                    return None;
+                };
+                Some(Joined::Both { key, before, after })
             }
         }
     })
@@ -1132,11 +1133,11 @@ struct PriorRows {
 /// removed absent key is unchanged.
 /// A captured absence is an element; a missing capture refuses before any changes are written.
 /// Returns whether a requested row was dropped or a removal derived.
-fn transition(
+fn transition<F: FnMut(&[u8], bool, Option<&[u8]>)>(
     rows: &mut StorageCollection,
     captured: PriorRows,
     version: StateVersion,
-    changed: &mut impl FnMut(&[u8], bool, Option<&[u8]>),
+    changed: &mut F,
 ) -> Result<bool, StoreError> {
     let PriorRows { old, taken } = captured;
     if old.len() != rows.len() {

@@ -94,7 +94,11 @@ impl Prepared {
         self.index.entry()
     }
 
-    pub(crate) fn source_name(&self, block: u32, prefix: &[u8]) -> Result<Option<(&str, &str)>, StoreError> {
+    pub(crate) fn source_name(
+        &self,
+        block: u32,
+        prefix: &[u8],
+    ) -> Result<Option<(&str, &str)>, StoreError> {
         self.index.source_name(block, prefix)
     }
 
@@ -194,9 +198,12 @@ fn encode(
         .lookup_encoding(entry, occurrence, block, &mut scratch)
         .map_err(external("lookup"))?;
     let field = encoding.field();
-    let typed = literal(value, field, format, &mut scratch)
+    let shape = if encoding.is_account() { LookupShape::Account } else { LookupShape::Ordinary };
+    let typed = literal(value, field, shape, &mut scratch)
         .map_err(|error| error.context(format!("invalid lookup value at block {block}")))?;
-    let prefixes = encoding.prefixes(typed.as_ref(), 0, charge).map_err(external("lookup"))?;
+    let ss58 = crate::ss58::format(format);
+    let prefixes =
+        encoding.prefixes(typed.as_ref(), 0, ss58, charge).map_err(external("lookup"))?;
     if prefixes[1].is_none() {
         return Err(DataFusionError::Plan(format!(
             "lookup value cannot be represented at block {block}"
@@ -205,20 +212,34 @@ fn encode(
     Ok((encoding.is_boundary(), prefixes))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LookupShape {
+    Ordinary,
+    Account,
+}
+
 pub(crate) fn literal(
     value: &ScalarValue,
     field: &Field,
-    format: Option<sp_core::crypto::Ss58AddressFormat>,
+    shape: LookupShape,
     charge: &mut Charge,
 ) -> Result<ArrayRef> {
     if value.is_null() {
         return Err(DataFusionError::Plan(String::from("a lookup value must be non-null")));
     }
     charge.grow(4 * value.size() + 4 * size_of::<ScalarValue>()).map_err(memory)?;
-    let array = if let Some(Some(text)) = value.try_as_str()
-        && field.metadata().contains_key(shukuzo_core::schema::ACCOUNT)
+    let array = if shape == LookupShape::Account && arguments::is_binary(&value.data_type()) {
+        let fixed =
+            Field::new(field.name(), arrow::datatypes::DataType::FixedSizeBinary(32), false);
+        arguments::array(value, &fixed)?
+    } else if let Some(Some(text)) = value.try_as_str()
+        && let arrow::datatypes::DataType::FixedSizeBinary(width) = field.data_type()
     {
-        crate::ss58::literal(text, format)?.to_array()?
+        let bytes = crate::ss58::fixed_hex(
+            text,
+            usize::try_from(*width).expect("fixed binary width is non-negative"),
+        )?;
+        ScalarValue::FixedSizeBinary(*width, Some(bytes)).to_array()?
     } else {
         arguments::array(value, field)?
     };

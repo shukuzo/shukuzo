@@ -36,7 +36,10 @@ const SIGNERS: [(u8, &[u32]); 3] = [(3, &[4110]), (5, &[4095, 4105, 4120]), (7, 
 
 fn statement(account: u8) -> String {
     let last = FIRST + BLOCKS - 1;
-    let account = hex::encode([account; 32]);
+    let address = sp_core::crypto::Ss58Codec::to_ss58check_with_version(
+        &AccountId32::new([account; 32]),
+        42_u16.into(),
+    );
     format!(
         r#"SELECT block, index, count(*) AS events
            FROM (
@@ -44,7 +47,7 @@ fn statement(account: u8) -> String {
                FROM extrinsics x
                JOIN table_changes('Ledger.Events', {FIRST}, {last}) e ON e.block = x.block
                WHERE x.block BETWEEN {FIRST} AND {last}
-                 AND x.signed_account = X'{account}'
+                 AND x.address."Id" = '{address}'
 
            )
            WHERE event.phase."ApplyExtrinsic" = index
@@ -176,7 +179,7 @@ fn store() -> (Scratch, Arc<Store>) {
         runtime,
         states,
         bodies,
-        &tests::Setup { format: None, snapshots: &[], close: false },
+        &tests::Setup { format: Some(42), snapshots: &[], close: false },
     );
     while tests::close(&store).is_some() {}
     (directory, store)

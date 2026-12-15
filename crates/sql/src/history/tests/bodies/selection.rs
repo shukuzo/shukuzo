@@ -47,7 +47,7 @@ async fn generated_extrinsic_selections_build_only_requested_fields() {
             encoded.iter().map(|bytes| OpaqueExtrinsic::from_bytes(bytes).unwrap()).collect(),
             Vec::new(),
         ],
-        None,
+        Some(42),
         &[],
         false,
     );
@@ -66,16 +66,16 @@ async fn generated_extrinsic_selections_build_only_requested_fields() {
         let mut session = tests::session(&store, 64 << 20).await;
         let full = tests::rows(
             &mut session,
-            "SELECT block, index, preamble, address, signature, call, extensions, signed_account FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY block, index",
+            "SELECT block, index, preamble, address, signature, call, extensions FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY block, index",
         )
         .await;
         let context = tests::context(&session);
         let _ = context.register_batch("complete", full).unwrap();
         for (columns, calls) in [
-            ("block, index, signed_account", false),
+            ("block, index, address.\"Id\" AS signer", false),
             ("index, block", false),
-            ("call.name AS amount, signed_account, index", true),
-            ("block, index, preamble, address, signature, call, extensions, signed_account", true),
+            ("call.name AS amount, address.\"Id\" AS signer, index", true),
+            ("block, index, preamble, address, signature, call, extensions", true),
         ] {
             let suffix = "WHERE block BETWEEN 4094 AND 4095 ORDER BY block, index";
             let sql = format!("SELECT {columns} FROM extrinsics {suffix}");
@@ -183,7 +183,7 @@ fn ledger<const N: usize>(
         parent,
         states,
         bodies,
-        &tests::Setup { format: None, snapshots: &[], close: false },
+        &tests::Setup { format: Some(42), snapshots: &[], close: false },
     );
     // reason: every complete file range closes, so the scans read closed files and open blocks.
     while tests::close(&store).is_some() {}
@@ -214,7 +214,7 @@ async fn wide_body_buffers_keep_their_statement_after_cancellation() {
     let right = tests::session(&store, 64 << 20).await;
     let left_pool = Arc::clone(&left.state().runtime_env().memory_pool);
     let right_pool = Arc::clone(&right.state().runtime_env().memory_pool);
-    let sql = "SELECT block, index, preamble, address, signature, call, extensions, signed_account
+    let sql = "SELECT block, index, preamble, address, signature, call, extensions
                FROM extrinsics WHERE block BETWEEN 4094 AND 4097 ORDER BY block";
     let (left, right) = futures::try_join!(
         left.execute(sql, ParamValues::List(Vec::new())),

@@ -40,14 +40,16 @@ pub(crate) struct Reader {
     _allocation: Charge,
 }
 
+/// One byte-indexed flag per possible pallet index.
+const PALLET_COUNT: usize = 256;
+
 pub(crate) struct Run {
     blocks: RangeInclusive<u32>,
     identity: [u8; IDENTITY_LEN],
     storage: Resolved,
     source: Entry,
     scan: Program,
-    keyed: [bool; 256],
-    event_member: usize,
+    keyed: [bool; PALLET_COUNT],
 }
 
 impl Reader {
@@ -187,10 +189,6 @@ impl<'input> Records<'input> {
         }
     }
 
-    pub(crate) const fn bytes(&self) -> usize {
-        self.input.len()
-    }
-
     pub(crate) fn walk(mut self, mut each: impl FnMut(Record<'input>) -> Result<()>) -> Result<()> {
         let mut next = 0;
         let walked = self.run.scan.scan_members(
@@ -254,25 +252,21 @@ impl Run {
         storage: Resolved,
         charge: &mut Charge,
     ) -> Result<Self, StoreError> {
-        let (record, direct, event_member) = storage.event_record()?;
+        let (record, direct, _) = storage.event_record()?;
         let keyed = storage.event_keyed()?;
         let field = Arc::new(Field::new("record", DataType::Null, true));
         let scan = Program::reporting(
-            record,
+            &record,
             &Selection::new(field),
             |site| Ok(core::ptr::eq(site.tree, direct).then_some(0)),
             charge,
         )
         .map_err(alignment_error)?;
-        Ok(Self { blocks, identity: *identity, storage, source, scan, keyed, event_member })
+        Ok(Self { blocks, identity: *identity, storage, source, scan, keyed })
     }
 
     pub(crate) const fn blocks(&self) -> &RangeInclusive<u32> {
         &self.blocks
-    }
-
-    pub(crate) const fn identity(&self) -> &[u8; IDENTITY_LEN] {
-        &self.identity
     }
 
     pub(crate) const fn storage(&self) -> &Resolved {
@@ -281,10 +275,6 @@ impl Run {
 
     pub(crate) const fn source(&self) -> &Entry {
         &self.source
-    }
-
-    pub(crate) fn event_column_name(&self) -> String {
-        event_column_name(&self.storage, self.event_member)
     }
 }
 
@@ -346,12 +336,13 @@ fn alignment_error(error: AlignmentError) -> StoreError {
         AlignmentError::Memory(error) => StoreError::from(error),
         AlignmentError::Decode(error) => StoreError::from(error).reservation(),
         AlignmentError::Schema(error) => StoreError::from(error),
-        AlignmentError::Encode(error) => StoreError::from(error),
         AlignmentError::Arrow(error) => StoreError::from(*error),
         AlignmentError::Nesting => StoreError::from(SchemaError::NestingTooDeep { ty: 0 }),
         AlignmentError::Empty
         | AlignmentError::Incompatible
         | AlignmentError::IncompatibleMember(_)
+        | AlignmentError::InvalidAccount { text: _, error: _, format: _ }
+        | AlignmentError::MissingSs58Format
         | AlignmentError::OutsideDomain
         | AlignmentError::UnexpectedTrailingBytes
         | AlignmentError::UnknownDeclaration => StoreError::UnsupportedEventShape,

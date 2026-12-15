@@ -95,7 +95,7 @@ fn empty(
 /// The handler over `store` and the queue its requests arrive on.
 fn handler(store: &Arc<Store>) -> async_channel::Sender<IncomingRequest> {
     let (queue, requests) = async_channel::bounded(4);
-    drop(tokio::spawn(super::serve(Arc::clone(store), requests)));
+    drop(tokio::spawn(crate::history::serve(Arc::clone(store), requests)));
     queue
 }
 
@@ -133,11 +133,11 @@ fn length(answer: &[u8]) -> u32 {
 fn protocol_names_the_chain() {
     let genesis = H256::repeat_byte(0xAB);
     let hex = "ab".repeat(32);
-    assert_eq!(&*super::protocol(&genesis, None), format!("/{hex}/shukuzo/history/1"));
-    let forked = super::protocol(&genesis, Some("fork"));
+    assert_eq!(&*crate::history::protocol(&genesis, None), format!("/{hex}/shukuzo/history/1"));
+    let forked = crate::history::protocol(&genesis, Some("fork"));
     assert_eq!(&*forked, format!("/{hex}/fork/shukuzo/history/1"));
     assert_eq!(
-        super::key(&forked),
+        crate::history::key(&forked),
         sc_network::KademliaKey::new(&sp_core::hashing::blake2_256(forked.as_bytes()))
     );
 }

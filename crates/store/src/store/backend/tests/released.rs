@@ -3,13 +3,15 @@
 
 use core::ops::{Bound, ControlFlow};
 use core::time::Duration;
-use shukuzo_core::merkle::{Entry, StorageBytes};
 use std::sync::{Arc, Weak};
 
 use parity_scale_codec::Encode as _;
 use sc_client_api::backend::{Backend, NewBlockState, TrieCacheContext};
+use scale_info::TypeInfo as _;
 use shukuzo_core::block::Header;
 use shukuzo_core::memory::Charge;
+use shukuzo_core::merkle::{Entry, StorageBytes};
+use sp_core::crypto::AccountId32;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, StorageCollection};
 use sp_storage::StateVersion;
@@ -44,7 +46,7 @@ fn child(store: &Store, parent: &Header, main: StorageCollection, leaf: NewBlock
         extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V0),
         digest: shukuzo_test_support::history::digest(u64::from(parent.number) + 1),
     };
-    super::import(store, &header, main, Vec::new(), leaf).unwrap();
+    crate::store::backend::tests::import(store, &header, main, Vec::new(), leaf).unwrap();
     header
 }
 
@@ -79,7 +81,8 @@ fn finalize_reimporting(store: &Store, chain: &Signed, headers: &[Header]) {
     let (last, route) = headers.split_last().unwrap();
     finalize(store, chain, route);
     let [.., changes] = writes();
-    super::import(store, last, changes, Vec::new(), NewBlockState::Final).unwrap();
+    crate::store::backend::tests::import(store, last, changes, Vec::new(), NewBlockState::Final)
+        .unwrap();
 }
 
 /// Every key the held blocks touch, and one none writes.
@@ -93,7 +96,7 @@ fn values(state: &BlockTrie) -> Vec<Option<Vec<u8>>> {
     keys().iter().map(|key| state.storage(key).unwrap()).collect()
 }
 
-fn pairs(rows: impl Iterator<Item = crate::state::StoragePair>) -> Pairs {
+fn pairs<Rows: Iterator<Item = crate::state::StoragePair>>(rows: Rows) -> Pairs {
     let mut collected = Vec::new();
     for row in rows {
         let (key, StorageBytes { hashed: _, bytes: value }) = row.unwrap();
@@ -140,12 +143,18 @@ fn live(observed: &[Weak<crate::changes::Changes>]) -> Vec<bool> {
 
 fn finalize(store: &Store, chain: &Signed, headers: &[Header]) {
     let last = headers.last().unwrap();
-    super::finalize(store, &headers.iter().collect::<Vec<_>>(), chain.justify(last), Vec::new())
-        .unwrap();
+    crate::store::backend::tests::finalize(
+        store,
+        &headers.iter().collect::<Vec<_>>(),
+        chain.justify(last),
+        Vec::new(),
+    )
+    .unwrap();
 }
 
 /// Drains every generation at or below `block`.
 fn drain_through(store: &Store, block: u32) {
+    // Bound: each drain advances the oldest generation until it covers block.
     while store.core.published.load().published.drained() < block {
         crate::store::tests::drain(store);
     }
@@ -458,6 +467,7 @@ fn observe(state: &BlockTrie, canonical: &BlockTrie, headers: &[Header]) -> Obse
     };
     let mut changed = Vec::new();
     let mut after = None;
+    // Bound: each key becomes the exclusive lower bound until the prefix ends.
     while let ControlFlow::Continue(Some(key)) =
         transitions.next(None, &[0x51], after.as_deref(), &|| false).unwrap()
     {
@@ -506,6 +516,7 @@ fn transition_keys(
 
 fn read_keys(keys: &crate::TransitionKeys<'_>) -> Result<Vec<Vec<u8>>, crate::StoreError> {
     let mut read = Vec::new();
+    // Bound: each key becomes the exclusive lower bound until the prefix ends.
     loop {
         match keys.next(None, &[0x51], read.last().map(Vec::as_slice), &|| false)? {
             ControlFlow::Continue(Some(key)) => read.push(key),
@@ -654,6 +665,7 @@ fn transition_keys_move_past_generations_a_drain_clears() {
         panic!("both endpoints' transitions are known")
     };
     let mut undisturbed = Vec::new();
+    // Bound: each key becomes the exclusive lower bound until the prefix ends.
     while let Some(key) = next_key(&keys, undisturbed.last().map(Vec::as_slice)) {
         undisturbed.push(key);
     }
@@ -674,6 +686,7 @@ fn transition_keys_move_past_generations_a_drain_clears() {
     );
     let mut read = vec![next_key(&keys, None).unwrap()];
     drain_through(&store, top);
+    // Bound: each key becomes the exclusive lower bound until the prefix ends.
     while let Some(key) = next_key(&keys, read.last().map(Vec::as_slice)) {
         read.push(key);
     }
@@ -743,20 +756,16 @@ fn refuse(store: &Store, block: &Header) {
 /// falls on a deletion. A narrow capture keeps those inputs across drain.
 #[test]
 fn pruned_typed_history_holds_only_its_lookup_sources() {
-    use crate::import::index::tests::{entry, metadata, path};
-    use scale_info::TypeInfo as _;
-    use sp_core::crypto::AccountId32;
-
-    let declared = metadata(false);
+    let declared = crate::import::index::tests::metadata(false);
     let chain = typed_lookup_chain(&declared);
     let directory = shukuzo_test_utils::directory::scratch();
     let pruning = crate::pruning::Pruning { states: core::num::NonZeroU32::new(4), blocks: None };
     let store = chain.open_pruned(directory.path(), pruning);
     let alice = [3_u8; 32];
-    let source = entry("First");
+    let source = crate::import::index::tests::entry("First");
     let Entry::Main(prefix) = &source else { panic!("main storage source") };
     let member = [prefix.bytes(), &alice].concat();
-    let index = Entry::Index(path(AccountId32::type_info()));
+    let index = Entry::Index(crate::import::index::tests::path(AccountId32::type_info()));
 
     let parent = child(
         &store,
@@ -838,14 +847,15 @@ fn check_pruned_tail_lookups(store: &Arc<Store>, head: &crate::finality::Finaliz
 
 /// A signed scratch chain with a runtime declaring the typed key index.
 fn typed_lookup_chain(declared: &crate::runtime::Metadata) -> Signed {
-    use sp_storage::well_known_keys::CODE;
-
     let code = shukuzo_test_support::runtime::metadata_code(
         1,
         1,
         shukuzo_core::scale::decode_all(&declared.original().encode()).unwrap(),
     );
-    Signed::bootstrapped(vec![(None, vec![(Vec::from(CODE), Some(code))])])
+    Signed::bootstrapped(vec![(
+        None,
+        vec![(Vec::from(sp_storage::well_known_keys::CODE), Some(code))],
+    )])
 }
 
 /// The public floor discards the ordinary State and keeps the authenticated replay parent.

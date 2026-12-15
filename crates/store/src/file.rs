@@ -207,11 +207,6 @@ impl fmt::Debug for Extrinsics<'_> {
 }
 
 impl Extrinsics<'_> {
-    /// Where the next extrinsic starts in its body.
-    pub(crate) fn offset(&self) -> usize {
-        self.walk.offset()
-    }
-
     /// The extrinsics the walk has left to yield, the empty body's one item counted.
     pub(crate) fn left(&self) -> u32 {
         self.walk.left() + u32::from(self.empty)

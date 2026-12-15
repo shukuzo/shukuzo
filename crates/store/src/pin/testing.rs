@@ -1,6 +1,7 @@
 //! File identities held independently by cross-crate tests.
 
 use std::io;
+use std::os::unix::fs::FileExt as _;
 use std::sync::Arc;
 
 use crate::StoreError;
@@ -28,7 +29,6 @@ impl core::fmt::Debug for Reader {
 
 impl io::Read for Reader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        use std::os::unix::fs::FileExt as _;
         let remaining = self.length.saturating_sub(self.position);
         let length = match usize::try_from(remaining) {
             Ok(left) => left.min(buf.len()),

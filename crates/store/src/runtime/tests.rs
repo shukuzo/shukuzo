@@ -5,8 +5,7 @@ use redb::{ReadableDatabase as _, TableHandle as _};
 
 use crate::StoreError;
 use crate::runtime::{
-    Cache, Call, Metadata, Prepared, RUNTIMES, Responses, RuntimeRow, idle_facts, idle_preparation,
-    stored,
+    self, Cache, Call, Prepared, Responses, RuntimeRow, idle_preparation, stored,
 };
 
 impl Prepared {
@@ -31,7 +30,7 @@ fn aura_slot_duration_keeps_exact_bytes_and_counts_warm_allocations() {
         ("AuraApi_slot_duration", duration.clone()),
     ]);
     let executor = shukuzo_test_support::runtime::executor();
-    let code = crate::runtime::Code::new(&blob, &executor).unwrap();
+    let code = runtime::Code::new(&blob, &executor).unwrap();
     assert_eq!(code.aura_slot_duration().unwrap().as_millis(), 6000);
     let encoded = code.record().unwrap().encode();
     assert_eq!(
@@ -51,7 +50,7 @@ fn aura_slot_duration_keeps_exact_bytes_and_counts_warm_allocations() {
         )
             .encode()
     );
-    let restored = crate::runtime::Code::authenticated(
+    let restored = runtime::Code::authenticated(
         &blob,
         &code.hash(),
         Some(Arc::new(Prepared::decode(&encoded).unwrap())),
@@ -84,7 +83,7 @@ fn aura_slot_duration_persists_before_sharing() {
     let before = facts.encode();
     let wrong = redb::TableDefinition::<u8, u8>::new(super::PREPARED.name());
     let write = store.core().db.begin_write().unwrap();
-    let _ = write.delete_table(crate::runtime::PREPARED).unwrap();
+    let _ = write.delete_table(runtime::PREPARED).unwrap();
     let _ = write.open_table(wrong).unwrap();
     write.commit().unwrap();
     for _ in 0..2 {
@@ -98,13 +97,13 @@ fn aura_slot_duration_persists_before_sharing() {
     }
     let write = store.core().db.begin_write().unwrap();
     let _ = write.delete_table(wrong).unwrap();
-    let _ = write.open_table(crate::runtime::PREPARED).unwrap();
+    let _ = write.open_table(runtime::PREPARED).unwrap();
     write.commit().unwrap();
     assert_eq!(code.aura_slot_duration().unwrap().as_millis(), 6000);
     let read = store.core().db.begin_read().unwrap();
-    let table = read.open_table(crate::runtime::PREPARED).unwrap();
+    let table = read.open_table(runtime::PREPARED).unwrap();
     let row = table.get(code.hash()).unwrap().unwrap();
-    let durations = read.open_table(crate::runtime::DURATIONS).unwrap();
+    let durations = read.open_table(runtime::DURATIONS).unwrap();
     assert!(durations.get(code.hash()).unwrap().is_none());
     assert_eq!(row.value(), facts.encode());
     assert_ne!(row.value(), before);
@@ -128,19 +127,19 @@ fn raw_calls_restore_the_metadata_index_after_pruning() {
         assert!(facts.selected.get().is_some());
         assert_eq!(facts.typed.get().is_some(), typed);
         let write = history.store.core().db.begin_write().unwrap();
-        crate::runtime::follow_code(&write, &history.store).unwrap();
+        runtime::follow_code(&write, &history.store).unwrap();
         write.commit().unwrap();
 
         {
             let read = history.store.core().db.begin_read().unwrap();
-            assert!(read.open_table(crate::runtime::PREPARED).unwrap().get(hash).unwrap().is_none());
+            assert!(read.open_table(runtime::PREPARED).unwrap().get(hash).unwrap().is_none());
         }
         let _ = code.serialized_call(Call::parse("Core_version", &[]).unwrap()).unwrap();
         assert_eq!(facts.typed.get().is_some(), typed);
         {
             let read = history.store.core().db.begin_read().unwrap();
             assert!(
-                read.open_table(crate::runtime::PREPARED).unwrap().get(hash).unwrap().is_some(),
+                read.open_table(runtime::PREPARED).unwrap().get(hash).unwrap().is_some(),
                 "typed={typed}"
             );
         }
@@ -149,8 +148,7 @@ fn raw_calls_restore_the_metadata_index_after_pruning() {
             Vec::new(),
         );
         let reopened = history.reopened();
-        assert_eq!(reopened.store.metadata_identity(&hash).unwrap(), identity);
-        assert_eq!(reopened.store.declaring(&hash).unwrap().0, identity);
+        assert_eq!(reopened.store.prepared(&hash).unwrap().unwrap().1, identity);
     }
 }
 
@@ -200,11 +198,8 @@ fn damaged_version_prefix_preserves_store_and_state_errors() {
     let store = &history.store;
     let hash = store.chain().code().hash();
     let write = store.core().db.begin_write().unwrap();
-    let _ = write
-        .open_table(crate::runtime::PREPARED)
-        .unwrap()
-        .insert(hash, b"damaged".as_slice())
-        .unwrap();
+    let _ =
+        write.open_table(runtime::PREPARED).unwrap().insert(hash, b"damaged".as_slice()).unwrap();
     write.commit().unwrap();
 
     let state = store.state().unwrap().runtime_version().unwrap_err();
@@ -225,10 +220,10 @@ fn version_and_raw_calls_do_not_decode_the_type_registry() {
     let calls: Responses = vec![(("Core_version".to_owned(), Vec::new()), vec![42])];
     let outcome: crate::code::declared::Resolution =
         Err(crate::code::declared::Unread::Version(13));
-    let selected: crate::runtime::Choice<_> = Some(Ok((outcome, b"".as_slice())));
+    let selected: runtime::Choice<_> = Some(Ok((outcome, b"".as_slice())));
     let row = ((runtime.version(), selected, calls), None::<Vec<u8>>).encode();
     let write = store.core().db.begin_write().unwrap();
-    crate::runtime::write_recording(&write, &runtime.hash(), &row).unwrap();
+    runtime::write_recording(&write, &runtime.hash(), &row).unwrap();
     write.commit().unwrap();
     store.runtimes().forget_code(runtime.hash());
 
@@ -328,10 +323,10 @@ fn a_response_only_row_records_the_first_selection_failure() {
     }
     let store = open();
     let read = store.core().db.begin_read().unwrap();
-    let table = read.open_table(crate::runtime::PREPARED).unwrap();
+    let table = read.open_table(runtime::PREPARED).unwrap();
     let row = table.get(hash).unwrap().unwrap();
     let (_, resolution) =
-        crate::runtime::head::<crate::code::declared::Resolution, _>(&mut row.value()).unwrap();
+        runtime::head::<crate::code::declared::Resolution, _>(&mut row.value()).unwrap();
     assert_eq!(
         resolution.unwrap(),
         Err(crate::code::declared::Unread::Invalid(StoreError::UnsupportedMetadata.to_string()))
@@ -371,7 +366,7 @@ fn a_live_caller_keeps_the_selection_and_responses_recorded_at_admission() {
     assert_eq!(held.aura.get().unwrap().response, 1000_u64.encode());
     let read = store.core().db.begin_read().unwrap();
     assert_eq!(
-        read.open_table(crate::runtime::PREPARED).unwrap().get(hash).unwrap().unwrap().value(),
+        read.open_table(runtime::PREPARED).unwrap().get(hash).unwrap().unwrap().value(),
         admitted
     );
 }
@@ -412,7 +407,7 @@ fn metadata_state_call_preparation_flushes_before_sharing() {
     let read = store.core().db.begin_read().unwrap();
     let table = read.open_table(super::PREPARED).unwrap();
     let row = table.get(code.hash()).unwrap().unwrap();
-    let durations = read.open_table(crate::runtime::DURATIONS).unwrap();
+    let durations = read.open_table(runtime::DURATIONS).unwrap();
     assert!(durations.get(code.hash()).unwrap().is_none());
     let persisted = Prepared::decode(row.value()).unwrap();
     assert!(persisted.metadata().unwrap().is_some());
@@ -438,14 +433,14 @@ fn metadata_state_call_serializes_only_on_rpc() {
         shukuzo_test_support::runtime::empty_metadata(),
     );
     let executor = shukuzo_test_support::runtime::executor();
-    let code = crate::runtime::Code::new(&blob, &executor).unwrap();
+    let code = runtime::Code::new(&blob, &executor).unwrap();
     let _ = code.metadata().unwrap();
     let facts = code.record().unwrap();
     assert!(unserialized(&facts));
     let encoded = facts.encode();
     let restored = Arc::new(Prepared::decode(&encoded).unwrap());
     assert!(unserialized(&restored));
-    let reopened = crate::runtime::Code::authenticated(
+    let reopened = runtime::Code::authenticated(
         &blob,
         &code.hash(),
         Some(restored),
@@ -467,7 +462,7 @@ fn metadata_state_call_serializes_only_on_rpc() {
     assert_eq!((crate::tests::calls(), warm_bytes), (0, 0), "a warm answer is shared, not built");
     assert_eq!(facts.encode(), encoded);
 
-    let raw_first = crate::runtime::Code::new(&blob, &executor).unwrap();
+    let raw_first = runtime::Code::new(&blob, &executor).unwrap();
     let first = raw_first.serialized_call(Call::parse("Metadata_metadata", &[]).unwrap()).unwrap();
     let _ = raw_first.metadata().unwrap();
     let second = raw_first.serialized_call(Call::parse("Metadata_metadata", &[]).unwrap()).unwrap();
@@ -508,7 +503,7 @@ fn metadata_state_call_retains_the_codes_list() {
     let versions: Vec<u32> = (100..132).chain([u32::MAX, 0, u32::MAX]).collect();
     let blob = metadata_calls(Some(&versions.encode()));
     let executor = shukuzo_test_support::runtime::executor();
-    let code = crate::runtime::Code::new(&blob, &executor).unwrap();
+    let code = runtime::Code::new(&blob, &executor).unwrap();
     let responses: Vec<_> = versions
         .iter()
         .map(|version| {
@@ -522,7 +517,7 @@ fn metadata_state_call_retains_the_codes_list() {
     assert!(facts.aura.get().is_none(), "metadata belongs only to its response owners");
     let encoded = facts.encode();
     let restored = Arc::new(Prepared::decode(&encoded).unwrap());
-    let reopened = crate::runtime::Code::authenticated(
+    let reopened = runtime::Code::authenticated(
         &blob,
         &code.hash(),
         Some(restored),
@@ -586,7 +581,7 @@ fn metadata_state_call_keys_and_errors() {
     let code = store.runtime(&metadata_calls(Some(&vec![14_u32, 15, 17].encode()))).unwrap();
     let row = || {
         let read = store.core().db.begin_read().unwrap();
-        let table = read.open_table(crate::runtime::PREPARED).unwrap();
+        let table = read.open_table(runtime::PREPARED).unwrap();
         table.get(code.hash()).unwrap().map(|row| row.value().to_vec())
     };
     assert_eq!(
@@ -658,124 +653,9 @@ fn metadata_state_call_keys_and_errors() {
             "\"0x0e000000\""
         );
         let read = store.core().db.begin_read().unwrap();
-        let table = read.open_table(crate::runtime::PREPARED).unwrap();
+        let table = read.open_table(runtime::PREPARED).unwrap();
         assert!(table.get(uncached.hash()).unwrap().is_none());
     }
-}
-
-#[test]
-fn concurrent_storage_entries_share_one_schema_owner() {
-    let chain = crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]);
-    let cache = Cache::new(&chain, std::sync::Weak::new());
-    let mut input = shukuzo_test_support::runtime::storage_metadata(
-        ("Example", 0),
-        "Physical",
-        "Value",
-        frame_metadata::v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
-    );
-    let frame_metadata::RuntimeMetadata::V14(runtime) = &mut input.1 else {
-        panic!("V14 metadata");
-    };
-    let entries = &mut runtime.pallets[0].storage.as_mut().unwrap().entries;
-    let entry = entries[0].clone();
-    *entries = (0..374)
-        .map(|index| {
-            let mut entry = entry.clone();
-            entry.name = format!("Value{index}");
-            entry
-        })
-        .collect();
-    let metadata = Metadata::try_new(&parity_scale_codec::Encode::encode(&input)).unwrap();
-    let starts = std::sync::Barrier::new(8);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the test owns concurrent callers and joins them before returning"
-    )]
-    std::thread::scope(|scope| {
-        let mut threads = Vec::new();
-        for worker in 0..8 {
-            let cache = &cache;
-            let metadata = &metadata;
-            let starts = &starts;
-            threads.push(scope.spawn(move || {
-                let _ = starts.wait();
-
-                let facts = cache
-                    .facts(&metadata.identity(), || Ok(Some(metadata.clone())))
-                    .unwrap()
-                    .unwrap();
-                let mut selected = 0;
-                for (index, (_, entry, _)) in facts.pallets()[0].entries().enumerate() {
-                    if index % 8 != worker {
-                        continue;
-                    }
-                    let storage = cache
-                        .storage(&metadata.identity(), entry, || Ok(Some(Arc::clone(&facts))))
-                        .unwrap()
-                        .unwrap();
-                    assert_eq!(
-                        storage.types().columns()[0].1.data_type(),
-                        &arrow::datatypes::DataType::UInt32
-                    );
-                    selected += 1;
-                }
-                (selected, facts)
-            }));
-        }
-        let observed: Vec<_> = threads.into_iter().map(|thread| thread.join().unwrap()).collect();
-        assert_eq!(observed.iter().map(|(selected, _)| selected).sum::<usize>(), 374);
-        assert!(
-            observed.iter().all(|(_, facts)| Arc::ptr_eq(facts, &observed[0].1)),
-            "all callers share the same returned schema owner"
-        );
-    });
-}
-
-fn named_metadata(number: u32) -> Metadata {
-    let mut input = shukuzo_test_support::runtime::storage_metadata(
-        ("Example", 0),
-        "Physical",
-        "Value",
-        frame_metadata::v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
-    );
-    let frame_metadata::RuntimeMetadata::V14(runtime) = &mut input.1 else {
-        panic!("V14 metadata");
-    };
-    runtime.pallets[0].name = format!("Example{number}");
-    Metadata::try_new(&parity_scale_codec::Encode::encode(&input)).unwrap()
-}
-
-#[test]
-fn projected_schema_survives_owner_pressure_and_idle_contraction() {
-    let chain = crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]);
-    let cache = Cache::new(&chain, std::sync::Weak::new());
-    let metadata = named_metadata(0);
-    let facts = cache.facts(&metadata.identity(), || Ok(Some(metadata.clone()))).unwrap().unwrap();
-    let projection = facts.types().select(&[("value", 0)]).unwrap();
-    assert!(facts.types().is_shared());
-    drop(facts);
-    let mut live = Vec::new();
-    for number in 1..=RUNTIMES * 4 {
-        let other = named_metadata(number);
-        let key = other.identity();
-        live.push(cache.facts(&key, || Ok(Some(other))).unwrap().unwrap());
-    }
-
-    let facts = cache.facts(&metadata.identity(), || Ok(Some(metadata.clone()))).unwrap().unwrap();
-    assert!(projection.compatible(&facts.types().select(&[("value", 0)]).unwrap()));
-    assert!(cache.facts.lock().len() > RUNTIMES as usize, "live owners follow consumer lifetime");
-    drop((facts, projection, live));
-    let other = named_metadata(1000);
-    let key = other.identity();
-    let touched = cache.facts(&key, || Ok(Some(other))).unwrap().unwrap();
-    let owners = cache.facts.lock();
-    assert!(owners.values().filter(|value| idle_facts(value)).count() <= RUNTIMES as usize);
-    assert!(owners.len() <= RUNTIMES as usize + 1);
-    assert!(
-        owners.capacity() <= RUNTIMES as usize * 4,
-        "contraction releases peak bucket capacity"
-    );
-    drop((owners, touched));
 }
 
 #[test]
@@ -808,7 +688,7 @@ fn blocked_preparation_survives_owner_pressure_and_idle_contraction() {
         });
         let readiness = entered.recv_timeout(core::time::Duration::from_secs(30));
         let mut live = Vec::new();
-        for number in 2..=RUNTIMES * 4 {
+        for number in 2..=runtime::RUNTIMES * 4 {
             let blob = shukuzo_test_support::runtime::metadata_code(
                 number,
                 1,
@@ -833,72 +713,13 @@ fn blocked_preparation_survives_owner_pressure_and_idle_contraction() {
     let owners = store.runtimes().preparations.lock();
     assert_eq!(owners.values().filter(|value| idle_preparation(value)).count(), 0);
     assert!(
-        owners.len() <= RUNTIMES as usize + 1,
+        owners.len() <= runtime::RUNTIMES as usize + 1,
         "only code-cache and current consumer ownership remains"
     );
-    assert!(owners.capacity() <= owners.len().saturating_mul(4).max(RUNTIMES as usize * 4));
-    drop((owners, touched));
-}
-
-#[test]
-fn invalid_storage_is_unread_only_at_its_own_entry() {
-    let chain = crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]);
-    let cache = Cache::new(&chain, std::sync::Weak::new());
-    let mut input = shukuzo_test_support::runtime::storage_metadata(
-        ("Example", 0),
-        "Physical",
-        "InvalidMap",
-        frame_metadata::v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
+    assert!(
+        owners.capacity() <= owners.len().saturating_mul(4).max(runtime::RUNTIMES as usize * 4)
     );
-    let frame_metadata::RuntimeMetadata::V14(runtime) = &mut input.1 else {
-        panic!("V14 metadata");
-    };
-    let entry = &mut runtime.pallets[0].storage.as_mut().unwrap().entries[0];
-    let frame_metadata::v14::StorageEntryType::Plain(value) = entry.ty.clone() else {
-        panic!("plain entry");
-    };
-    let value_id = value.id;
-    let mut clock = entry.clone();
-    clock.name = "Clock".into();
-    clock.ty = frame_metadata::v14::StorageEntryType::Plain(value);
-    entry.ty = frame_metadata::v14::StorageEntryType::Map {
-        hashers: vec![frame_metadata::v14::StorageHasher::Identity],
-        key: u32::MAX.into(),
-        value,
-    };
-    runtime.pallets[0].storage.as_mut().unwrap().entries.push(clock);
-    let metadata = Metadata::try_new(&parity_scale_codec::Encode::encode(&input)).unwrap();
-    let facts = cache.facts(&metadata.identity(), || Ok(Some(metadata.clone()))).unwrap().unwrap();
-    let _ = facts.types().select(&[("value", value_id)]).unwrap();
-    assert_eq!(metadata.resolution().as_ref().unwrap().event(), None);
-    for _ in 0..2 {
-        let pallet = &facts.pallets()[0];
-        let (_, invalid) = pallet.entry(0).unwrap();
-        let (_, clock) = pallet.entry(1).unwrap();
-        let error = pallet.schema(invalid, facts.types()).unwrap().err().unwrap();
-        assert_eq!(pallet.entries().nth(1).unwrap().2.as_ref().unwrap().value_id, value_id);
-        let _ = pallet.schema(clock, facts.types()).unwrap().unwrap();
-        assert!(
-            matches!(&error, StoreError::ReadMetadata(source) if matches!(**source, frame_decode::storage::StorageInfoError::StorageTypeNotFound { id, .. } if id == u32::MAX)),
-            "{error}"
-        );
-        assert_eq!(facts.metadata().resolution().as_ref().unwrap().event(), None);
-    }
-    let _ = facts.types().select(&[("value", value_id)]).unwrap();
-}
-
-#[test]
-fn schema_owner_failure_is_retryable() {
-    let chain = crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]);
-    let cache = Cache::new(&chain, std::sync::Weak::new());
-    let metadata = Metadata::try_new(&parity_scale_codec::Encode::encode(
-        &shukuzo_test_support::runtime::empty_metadata(),
-    ))
-    .unwrap();
-    let error =
-        cache.facts(&metadata.identity(), || Err(StoreError::UnsupportedMetadata)).err().unwrap();
-    assert!(matches!(error, StoreError::UnsupportedMetadata), "{error}");
-    assert!(cache.facts(&metadata.identity(), || Ok(Some(metadata.clone()))).unwrap().is_some());
+    drop((owners, touched));
 }
 
 #[test]
@@ -931,29 +752,6 @@ fn runtime_calls_refuse_noncanonical_method_arguments() {
 }
 
 #[test]
-fn declaring_observes_recorded_metadata_without_allocating() {
-    let directory = tempfile::tempdir().unwrap();
-    let store =
-        crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
-    let metadata = shukuzo_test_support::runtime::storage_metadata(
-        ("IndexTest", 0),
-        "IndexTest",
-        "Value",
-        frame_metadata::v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
-    );
-    let selected = metadata.encode();
-    let identity = sp_crypto_hashing::blake2_256(&selected);
-    let code =
-        store.runtime(&shukuzo_test_support::runtime::metadata_code(99, 1, metadata)).unwrap();
-    assert_eq!(code.metadata().unwrap().identity(), identity);
-    let (declared, allocations) = crate::tests::allocations_of_each([selected.len()], || {
-        store.declaring(&code.hash()).unwrap()
-    });
-    assert_eq!(declared, (identity, 99));
-    assert_eq!(allocations, [0]);
-}
-
-#[test]
 fn pruning_one_code_keeps_metadata_of_another_code() {
     let directory = tempfile::tempdir().unwrap();
     let store =
@@ -972,7 +770,7 @@ fn pruning_one_code_keeps_metadata_of_another_code() {
     let prepared = read.open_table(super::PREPARED).unwrap();
     assert!(prepared.get(obsolete).unwrap().is_none());
     assert!(prepared.get(code.hash()).unwrap().is_some());
-    assert_eq!(store.declaring(&code.hash()).unwrap().0, identity);
+    assert_eq!(store.prepared(&code.hash()).unwrap().unwrap().1, identity);
 }
 
 /// Code this binary cannot prepare is refused at every runtime call the store makes, its version
@@ -985,14 +783,14 @@ fn code_this_binary_cannot_prepare_is_refused_typed_at_every_call() {
     )
     .unwrap();
     let executor = shukuzo_test_support::runtime::executor();
-    let refused = crate::runtime::Code::new(&blob, &executor).err();
+    let refused = runtime::Code::new(&blob, &executor).err();
     let Some(StoreError::Unpreparable(code)) = refused else { panic!("{refused:?}") };
     assert_eq!(code.imports(), ["env:ext_probe_missing_version_1"]);
     assert_eq!(
         format!("{}", StoreError::Unpreparable(Arc::clone(&code))),
         "code that needs host function env:ext_probe_missing_version_1, which this Shukuzo lacks; a newer Shukuzo runs it"
     );
-    let called = crate::runtime::call(
+    let called = runtime::call(
         &executor,
         &mut sp_state_machine::BasicExternalities::new_empty(),
         &sp_core::traits::RuntimeCode {

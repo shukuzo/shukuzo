@@ -66,7 +66,7 @@ impl Unfinalized {
 /// `rows` in key order with one row per key, `merge` folding each later row of a key into the
 /// first: last write wins, as the SDK's `delta_trie_root` applies a delta. Rows already in strict
 /// key order, as every SDK change set is, stay in place.
-pub(crate) fn normalize<K: Ord, V>(rows: &mut Vec<(K, V)>, mut merge: impl FnMut(&mut V, &mut V)) {
+pub(crate) fn normalize<K: Ord, V, F: FnMut(&mut V, &mut V)>(rows: &mut Vec<(K, V)>, mut merge: F) {
     if rows.is_sorted_by(|left, right| left.0 < right.0) {
         return;
     }
@@ -79,10 +79,10 @@ pub(crate) fn normalize<K: Ord, V>(rows: &mut Vec<(K, V)>, mut merge: impl FnMut
 }
 
 /// Whether `later` is a row of `earlier`'s key, which `merge` then folds into `earlier`.
-fn folded<K: PartialEq, V>(
+fn folded<K: PartialEq, V, F: FnMut(&mut V, &mut V)>(
     later: &mut (K, V),
     earlier: &mut (K, V),
-    merge: &mut impl FnMut(&mut V, &mut V),
+    merge: &mut F,
 ) -> bool {
     let same = later.0 == earlier.0;
     if same {
@@ -286,13 +286,11 @@ impl Materialized {
         let hash = header.hash();
         // reason: the rows are the store's own record, so a root other than the header's is the
         // record's fault, not the block's.
-        Self::build(parent, header, &hash, changes.version(), update).map_err(|error| {
-            if matches!(error, StoreError::StateRootMismatch { block: _, found: _ }) {
-                StoreError::RecordMismatch
-            } else {
-                error
-            }
-        })
+        let result = Self::build(parent, header, &hash, changes.version(), update);
+        let Err(StoreError::StateRootMismatch { block: _, found: _ }) = result else {
+            return result;
+        };
+        Err(StoreError::RecordMismatch)
     }
 
     /// The block's `:code`: its own write, else the one its `parent`, the state it was
@@ -410,25 +408,6 @@ pub(crate) struct TreeUpdate {
 }
 
 impl TreeUpdate {
-    /// Removes the leaves a finality displaces from the leaf set afterwards.
-    pub(crate) fn displace_leaves(&mut self, displaced: Vec<(u32, H256)>) {
-        self.leaves.remove_displaced_leaves(FinalizationOutcome::new(displaced.into_iter()));
-    }
-
-    /// The update to `leaves` and `best` that changes no block.
-    fn new(leaves: Leaves, best: Option<&H256>) -> Self {
-        Self {
-            removed: Vec::new(),
-            imported: None,
-            changes: None,
-            finalized: Vec::new(),
-            reverted: Vec::new(),
-            displaced: Vec::new(),
-            best: best.copied(),
-            leaves,
-        }
-    }
-
     /// The leaf set afterwards.
     pub(crate) fn leaves(&self) -> &Leaves {
         &self.leaves
@@ -442,6 +421,11 @@ impl TreeUpdate {
             return None;
         }
         block.state.as_ref().map(|(held, _)| &**held)
+    }
+
+    /// Removes the leaves a finality displaces from the leaf set afterwards.
+    pub(crate) fn displace_leaves(&mut self, displaced: Vec<(u32, H256)>) {
+        self.leaves.remove_displaced_leaves(FinalizationOutcome::new(displaced.into_iter()));
     }
 
     /// Writes the update through `write` and its open `rows` and `changes` tables.
@@ -509,6 +493,20 @@ impl TreeUpdate {
         };
         write_leaves(write, &mut self.leaves)
     }
+
+    /// The update to `leaves` and `best` that changes no block.
+    fn new(leaves: Leaves, best: Option<&H256>) -> Self {
+        Self {
+            removed: Vec::new(),
+            imported: None,
+            changes: None,
+            finalized: Vec::new(),
+            reverted: Vec::new(),
+            displaced: Vec::new(),
+            best: best.copied(),
+            leaves,
+        }
+    }
 }
 
 /// The unfinalized blocks keyed by hash, the best block among them, the SDK's leaf set, and the
@@ -537,18 +535,6 @@ pub(crate) struct Tree {
 }
 
 impl Tree {
-    /// The bound of the lowest pinned block, which pruning threads read.
-    #[expect(clippy::disallowed_types, reason = "the counter that the `lowest` field declares")]
-    pub(crate) const fn lowest_bound(&self) -> &Arc<core::sync::atomic::AtomicU64> {
-        &self.lowest
-    }
-
-    /// Shares `lowest` as the bound that this tree's pins write.
-    #[expect(clippy::disallowed_types, reason = "the counter that the `lowest` field declares")]
-    pub(crate) fn share_lowest(&mut self, lowest: Arc<core::sync::atomic::AtomicU64>) {
-        self.lowest = lowest;
-    }
-
     /// The blocks a store holds after opening, with the leaf set and best block it kept.
     pub(crate) fn new(
         leaves: Leaves,
@@ -571,12 +557,14 @@ impl Tree {
         }
     }
 
-    pub(crate) fn best_head_sender(&self) -> Option<&broadcast::Sender<(u32, H256)>> {
-        self.best_heads.as_ref()
+    /// The bound of the lowest pinned block, which pruning threads read.
+    #[expect(clippy::disallowed_types, reason = "the counter that the `lowest` field declares")]
+    pub(crate) const fn lowest_bound(&self) -> &Arc<core::sync::atomic::AtomicU64> {
+        &self.lowest
     }
 
-    pub(crate) fn subscribe_best_heads(&mut self) -> broadcast::Receiver<(u32, H256)> {
-        self.best_heads.get_or_insert_with(|| broadcast::Sender::new(16)).subscribe()
+    pub(crate) fn best_head_sender(&self) -> Option<&broadcast::Sender<(u32, H256)>> {
+        self.best_heads.as_ref()
     }
 
     /// The update an operation makes over the finalized `head`: `imported` held under the next
@@ -618,7 +606,11 @@ impl Tree {
             }
         }
         // reason: an operation that marks no head keeps the best block, as `sc-client-db` does.
-        let best = match requested.or(self.best) {
+        let candidate = match (requested, self.best) {
+            (Some(hash), _) => Some(hash),
+            (None, best) => best,
+        };
+        let best = match candidate {
             Some(best)
                 if self.kept(&best, &gone)
                     || (extending && imported.as_ref().is_some_and(|block| block.hash == best)) =>
@@ -643,6 +635,243 @@ impl Tree {
         update.finalized = finalized;
         update.displaced = displaced;
         Ok(update)
+    }
+
+    /// The update reverting up to `count` unfinalized blocks as `sc-client-db` counts them, with the
+    /// blocks it removes: from the highest leaf down to the best block's number, then down the
+    /// best chain, stopping below a block without state. The leaf set reverts to the new best
+    /// block; only blocks above its new height lose their states.
+    #[expect(
+        clippy::iter_over_hash_type,
+        reason = "the reverted blocks form a set that the update consumes without regard to order"
+    )]
+    pub(crate) fn revert(
+        &self,
+        count: u32,
+        head: &(u32, H256),
+    ) -> Result<(u32, TreeUpdate), StoreError> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "with no held best block the best is the tree's base, the head `sc-client-db`'s revert counts from"
+        )]
+        let best = self.best().map_or(*head, |best| (best.header.number, best.hash));
+        // reason: the leaf set of a store with a finalized head holds the head or a block above
+        // it; a leaf a bound commit cut has no held block to revert, so the highest leaf held or
+        // at the head counts, the last of its height as `LeafSet::highest_leaf` takes it.
+        let Some(highest) = self
+            .leaves
+            .hashes()
+            .into_iter()
+            .filter_map(|hash| match self.unfinalized(&hash) {
+                Some(block) => Some((block.header.number, hash)),
+                None if hash == head.1 => Some(*head),
+                None => None,
+            })
+            .max_by_key(|(number, _)| *number)
+        else {
+            return Err(StoreError::MissingRecord);
+        };
+        let mut at = highest;
+        let mut removed = Vec::new();
+        for _ in 0..count + (highest.0 - best.0) {
+            let (Some(block), Some(number)) = (self.unfinalized(&at.1), at.0.checked_sub(1)) else {
+                break;
+            };
+            let parent = if number == best.0 { best.1 } else { block.header.parent_hash };
+            if self.unfinalized(&parent).is_some_and(|parent| parent.state.is_none()) {
+                break;
+            }
+            removed.push(Arc::clone(block));
+            at = (number, parent);
+        }
+        let mut leaves = self.leaves.clone();
+        leaves.revert(at.1, at.0);
+        let mut reverted = Vec::new();
+        for block in self.blocks.values() {
+            // reason: removed descends one height per entry from highest through at + 1.
+            if block.header.number > at.0
+                && block.header.number <= highest.0
+                && removed
+                    .get(
+                        usize::try_from(highest.0 - block.header.number)
+                            .expect("a height difference fits usize"),
+                    )
+                    .expect("removed holds a block at each height above at")
+                    .hash
+                    != block.hash
+            {
+                reverted.push(Arc::clone(block));
+            }
+        }
+        let mut update = TreeUpdate::new(leaves, if at.1 != head.1 { Some(&at.1) } else { None });
+        update.removed = removed;
+        update.reverted = reverted;
+        Ok((
+            u32::try_from(update.removed.len()).expect("removed holds held blocks, at most u32"),
+            update,
+        ))
+    }
+
+    /// The update removing leaf `hash`, whose parent becomes a leaf again when it was its last
+    /// child, as `sc-client-db` updates its leaf set; `None` where `hash` is not a held leaf.
+    pub(crate) fn remove(&self, hash: &H256) -> Option<TreeUpdate> {
+        let block = self.unfinalized(hash)?;
+        let (number, parent) = (block.header.number, block.header.parent_hash);
+        if !self.leaves.contains(number, *hash) {
+            return None;
+        }
+        let mut leaves = self.leaves.clone();
+        let _ = leaves.remove(
+            *hash,
+            number,
+            if self.children(&parent) == [*hash] { Some(parent) } else { None },
+        );
+        let mut update = TreeUpdate::new(leaves, self.best.as_ref());
+        update.removed = vec![Arc::clone(block)];
+        Some(update)
+    }
+
+    /// Whether the chain's genesis is the finalized head of a store not yet bootstrapped.
+    pub(crate) fn genesis(&self) -> bool {
+        self.genesis
+    }
+
+    /// The unfinalized block `hash`.
+    pub(crate) fn unfinalized(&self, hash: &H256) -> Option<&Arc<Imported>> {
+        self.blocks.get(hash)
+    }
+
+    /// The blocks held above the finalized head.
+    pub(crate) fn len(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// The unfinalized block `hash`, or a displaced one still pinned.
+    pub(crate) fn get(&self, hash: &H256) -> Option<&Arc<Imported>> {
+        // reason: the two maps are disjoint, so this reads their union.
+        match self.blocks.get(hash) {
+            Some(block) => Some(block),
+            None => self.displaced.get(hash),
+        }
+    }
+
+    /// The unfinalized children of `parent`, in import order.
+    pub(crate) fn children(&self, parent: &H256) -> Vec<H256> {
+        let mut children: Vec<_> = self
+            .blocks
+            .values()
+            .filter(|block| block.header.parent_hash == *parent)
+            .map(|block| (block.order, block.hash))
+            .collect();
+        children.sort_unstable();
+        children.into_iter().map(|(_, hash)| hash).collect()
+    }
+
+    /// The SDK's leaf set.
+    pub(crate) fn leaves(&self) -> &Leaves {
+        &self.leaves
+    }
+
+    /// The best block, `None` where the finalized head is best.
+    pub(crate) fn best(&self) -> Option<&Arc<Imported>> {
+        self.best.and_then(|hash| self.blocks.get(&hash))
+    }
+
+    pub(crate) fn blocks(&self) -> impl Iterator<Item = &Arc<Imported>> {
+        self.blocks.values()
+    }
+
+    /// Whether the best block is more than `UNFINALIZED_BLOCKS` above the committed head
+    /// `committed`.
+    pub(crate) fn over_bound(&self, committed: &crate::store::CommittedHead) -> bool {
+        self.best().is_some_and(|best| {
+            usize::try_from(best.header.number - committed.number())
+                .is_ok_and(|depth| depth > UNFINALIZED_BLOCKS)
+        })
+    }
+
+    pub(crate) fn canonical_blocks(&self) -> impl Iterator<Item = &Arc<Imported>> {
+        core::iter::successors(self.best(), |block| self.blocks.get(&block.header.parent_hash))
+    }
+
+    /// The block at `number` on the chain from the best block down to the finalized head.
+    pub(crate) fn canonical(&self, number: u32) -> Option<H256> {
+        self.canonical_blocks().find(|block| block.header.number == number).map(|block| block.hash)
+    }
+
+    /// The lowest pinned block, below which pruning may remove history.
+    pub(crate) fn lowest_pin(&self) -> Option<u32> {
+        self.pins.values().map(|(number, _, _)| *number).min()
+    }
+
+    /// Shares `lowest` as the bound that this tree's pins write.
+    #[expect(clippy::disallowed_types, reason = "the counter that the `lowest` field declares")]
+    pub(crate) fn share_lowest(&mut self, lowest: Arc<core::sync::atomic::AtomicU64>) {
+        self.lowest = lowest;
+    }
+
+    pub(crate) fn subscribe_best_heads(&mut self) -> broadcast::Receiver<(u32, H256)> {
+        self.best_heads.get_or_insert_with(|| broadcast::Sender::new(16)).subscribe()
+    }
+
+    /// Applies `update`, whose rows are committed, and returns the blocks that left the tree
+    /// unfinalized: removed, reverted or displaced. The caller retires them once it releases the
+    /// tree's write guard; a finalized block's generation releases it at its drain instead.
+    pub(crate) fn apply(&mut self, update: TreeUpdate) -> Vec<Arc<Imported>> {
+        let mut left = Vec::new();
+        for block in update.removed.into_iter().chain(update.reverted) {
+            let _ = self.blocks.remove(&block.hash);
+            left.push(block);
+        }
+        if let Some(block) = update.imported {
+            self.insert(block);
+        }
+        for block in &update.finalized {
+            let _ = self.blocks.remove(&block.hash);
+        }
+        left.extend(update.displaced.iter().cloned());
+        self.discard(update.displaced);
+        self.leaves = update.leaves;
+        self.best = update.best;
+        left
+    }
+
+    /// Holds `block`, as its row records it.
+    pub(crate) fn insert(&mut self, block: Arc<Imported>) {
+        let hash = block.hash;
+        self.imported = self.imported.max(block.order);
+        let _ = self.blocks.insert(hash, block);
+    }
+
+    /// Holds the chain's genesis, which the SDK client wrote, as the finalized head of a store
+    /// not yet bootstrapped: a leaf unless a unfinalized block extends it.
+    pub(crate) fn hold_genesis(&mut self, hash: &H256, genesis: &Header) {
+        if !self.leaves.contains(0, *hash) && self.children(hash).is_empty() {
+            let _ = self.leaves.import(*hash, 0, genesis.parent_hash);
+        }
+        self.genesis = true;
+    }
+
+    /// Counts one pin of block `hash` at `number` under `lease`, which the caller took before
+    /// any other guard; a block already pinned keeps its first lease.
+    pub(crate) fn pin(&mut self, hash: &H256, number: u32, lease: crate::store::Lease) {
+        self.pins.entry(*hash).or_insert((number, 0, lease)).1 += 1;
+        self.update_lowest();
+    }
+
+    /// Releases one pin of `hash`. Its last releases a displaced block; returns the blocks it
+    /// released.
+    pub(crate) fn unpin(&mut self, hash: &H256) -> Vec<Arc<Imported>> {
+        let mut released = Vec::new();
+        if let Some((_, count, _)) = self.pins.get_mut(hash) {
+            *count -= 1;
+            if *count == 0 {
+                let _ = self.pins.remove(hash);
+                self.release(*hash, &mut released);
+            }
+        }
+        self.update_lowest();
+        released
     }
 
     /// The imported block and the block with new or upgraded state as the tree holds them
@@ -752,123 +981,6 @@ impl Tree {
         self.blocks.contains_key(hash) && !gone.contains(hash)
     }
 
-    /// The update reverting up to `count` unfinalized blocks as `sc-client-db` counts them, with the
-    /// blocks it removes: from the highest leaf down to the best block's number, then down the
-    /// best chain, stopping below a block without state. The leaf set reverts to the new best
-    /// block; only blocks above its new height lose their states.
-    #[expect(
-        clippy::iter_over_hash_type,
-        reason = "the reverted blocks form a set that the update consumes without regard to order"
-    )]
-    pub(crate) fn revert(
-        &self,
-        count: u32,
-        head: &(u32, H256),
-    ) -> Result<(u32, TreeUpdate), StoreError> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "with no held best block the best is the tree's base, the head `sc-client-db`'s revert counts from"
-        )]
-        let best = self.best().map_or(*head, |best| (best.header.number, best.hash));
-        // reason: the leaf set of a store with a finalized head holds the head or a block above
-        // it; a leaf a bound commit cut has no held block to revert, so the highest leaf held or
-        // at the head counts, the last of its height as `LeafSet::highest_leaf` takes it.
-        let Some(highest) = self
-            .leaves
-            .hashes()
-            .into_iter()
-            .filter_map(|hash| match self.unfinalized(&hash) {
-                Some(block) => Some((block.header.number, hash)),
-                None if hash == head.1 => Some(*head),
-                None => None,
-            })
-            .max_by_key(|(number, _)| *number)
-        else {
-            return Err(StoreError::MissingRecord);
-        };
-        let mut at = highest;
-        let mut removed = Vec::new();
-        for _ in 0..count + (highest.0 - best.0) {
-            let (Some(block), Some(number)) = (self.unfinalized(&at.1), at.0.checked_sub(1)) else {
-                break;
-            };
-            let parent = if number == best.0 { best.1 } else { block.header.parent_hash };
-            if self.unfinalized(&parent).is_some_and(|parent| parent.state.is_none()) {
-                break;
-            }
-            removed.push(Arc::clone(block));
-            at = (number, parent);
-        }
-        let mut leaves = self.leaves.clone();
-        leaves.revert(at.1, at.0);
-        let mut reverted = Vec::new();
-        for block in self.blocks.values() {
-            // reason: removed descends one height per entry from highest through at + 1.
-            if block.header.number > at.0
-                && block.header.number <= highest.0
-                && removed
-                    .get(
-                        usize::try_from(highest.0 - block.header.number)
-                            .expect("a height difference fits usize"),
-                    )
-                    .expect("removed holds a block at each height above at")
-                    .hash
-                    != block.hash
-            {
-                reverted.push(Arc::clone(block));
-            }
-        }
-        let mut update = TreeUpdate::new(leaves, if at.1 != head.1 { Some(&at.1) } else { None });
-        update.removed = removed;
-        update.reverted = reverted;
-        Ok((
-            u32::try_from(update.removed.len()).expect("removed holds held blocks, at most u32"),
-            update,
-        ))
-    }
-
-    /// The update removing leaf `hash`, whose parent becomes a leaf again when it was its last
-    /// child, as `sc-client-db` updates its leaf set; `None` where `hash` is not a held leaf.
-    pub(crate) fn remove(&self, hash: &H256) -> Option<TreeUpdate> {
-        let block = self.unfinalized(hash)?;
-        let (number, parent) = (block.header.number, block.header.parent_hash);
-        if !self.leaves.contains(number, *hash) {
-            return None;
-        }
-        let mut leaves = self.leaves.clone();
-        let _ = leaves.remove(
-            *hash,
-            number,
-            if self.children(&parent) == [*hash] { Some(parent) } else { None },
-        );
-        let mut update = TreeUpdate::new(leaves, self.best.as_ref());
-        update.removed = vec![Arc::clone(block)];
-        Some(update)
-    }
-
-    /// Applies `update`, whose rows are committed, and returns the blocks that left the tree
-    /// unfinalized: removed, reverted or displaced. The caller retires them once it releases the
-    /// tree's write guard; a finalized block's generation releases it at its drain instead.
-    #[must_use = "the blocks that left the tree unfinalized must be retired"]
-    pub(crate) fn apply(&mut self, update: TreeUpdate) -> Vec<Arc<Imported>> {
-        let mut left = Vec::new();
-        for block in update.removed.into_iter().chain(update.reverted) {
-            let _ = self.blocks.remove(&block.hash);
-            left.push(block);
-        }
-        if let Some(block) = update.imported {
-            self.insert(block);
-        }
-        for block in &update.finalized {
-            let _ = self.blocks.remove(&block.hash);
-        }
-        left.extend(update.displaced.iter().cloned());
-        self.discard(update.displaced);
-        self.leaves = update.leaves;
-        self.best = update.best;
-        left
-    }
-
     fn discard(&mut self, mut blocks: Vec<Arc<Imported>>) {
         // reason: SDK state-db noncanonical.rs:121-167 keeps a pinned descendant's ancestors.
         blocks.sort_unstable_by_key(|block| core::cmp::Reverse(block.header.number));
@@ -880,69 +992,6 @@ impl Tree {
                 let _ = self.displaced.insert(block.hash, block);
             }
         }
-    }
-
-    /// Holds `block`, as its row records it.
-    pub(crate) fn insert(&mut self, block: Arc<Imported>) {
-        let hash = block.hash;
-        self.imported = self.imported.max(block.order);
-        let _ = self.blocks.insert(hash, block);
-    }
-
-    /// Holds the chain's genesis, which the SDK client wrote, as the finalized head of a store
-    /// not yet bootstrapped: a leaf unless a unfinalized block extends it.
-    pub(crate) fn hold_genesis(&mut self, hash: &H256, genesis: &Header) {
-        if !self.leaves.contains(0, *hash) && self.children(hash).is_empty() {
-            let _ = self.leaves.import(*hash, 0, genesis.parent_hash);
-        }
-        self.genesis = true;
-    }
-
-    /// Whether the chain's genesis is the finalized head of a store not yet bootstrapped.
-    pub(crate) fn genesis(&self) -> bool {
-        self.genesis
-    }
-
-    /// The unfinalized block `hash`.
-    pub(crate) fn unfinalized(&self, hash: &H256) -> Option<&Arc<Imported>> {
-        self.blocks.get(hash)
-    }
-
-    /// The blocks held above the finalized head.
-    pub(crate) fn len(&self) -> usize {
-        self.blocks.len()
-    }
-
-    /// The unfinalized block `hash`, or a displaced one still pinned.
-    pub(crate) fn get(&self, hash: &H256) -> Option<&Arc<Imported>> {
-        // reason: the two maps are disjoint, so this reads their union.
-        self.blocks.get(hash).or_else(|| self.displaced.get(hash))
-    }
-
-    /// The unfinalized children of `parent`, in import order.
-    pub(crate) fn children(&self, parent: &H256) -> Vec<H256> {
-        let mut children: Vec<_> = self
-            .blocks
-            .values()
-            .filter(|block| block.header.parent_hash == *parent)
-            .map(|block| (block.order, block.hash))
-            .collect();
-        children.sort_unstable();
-        children.into_iter().map(|(_, hash)| hash).collect()
-    }
-
-    /// The SDK's leaf set.
-    pub(crate) fn leaves(&self) -> &Leaves {
-        &self.leaves
-    }
-
-    /// The best block, `None` where the finalized head is best.
-    pub(crate) fn best(&self) -> Option<&Arc<Imported>> {
-        self.best.and_then(|hash| self.blocks.get(&hash))
-    }
-
-    pub(crate) fn blocks(&self) -> impl Iterator<Item = &Arc<Imported>> {
-        self.blocks.values()
     }
 
     /// Refuses a block gaining state at `number` where `SIBLING_BLOCKS` held blocks have state.
@@ -958,50 +1007,10 @@ impl Tree {
         Ok(())
     }
 
-    /// Whether the best block is more than `UNFINALIZED_BLOCKS` above the committed head
-    /// `committed`.
-    pub(crate) fn over_bound(&self, committed: &crate::store::CommittedHead) -> bool {
-        self.best().is_some_and(|best| {
-            usize::try_from(best.header.number - committed.number())
-                .is_ok_and(|depth| depth > UNFINALIZED_BLOCKS)
-        })
-    }
-
-    pub(crate) fn canonical_blocks(&self) -> impl Iterator<Item = &Arc<Imported>> {
-        core::iter::successors(self.best(), |block| self.blocks.get(&block.header.parent_hash))
-    }
-
-    /// The block at `number` on the chain from the best block down to the finalized head.
-    pub(crate) fn canonical(&self, number: u32) -> Option<H256> {
-        self.canonical_blocks().find(|block| block.header.number == number).map(|block| block.hash)
-    }
-
-    /// Counts one pin of block `hash` at `number` under `lease`, which the caller took before
-    /// any other guard; a block already pinned keeps its first lease.
-    pub(crate) fn pin(&mut self, hash: &H256, number: u32, lease: crate::store::Lease) {
-        self.pins.entry(*hash).or_insert((number, 0, lease)).1 += 1;
-        self.update_lowest();
-    }
-
-    /// Releases one pin of `hash`. Its last releases a displaced block; returns the blocks it
-    /// released.
-    #[must_use = "the publication holds no block that the tree released"]
-    pub(crate) fn unpin(&mut self, hash: &H256) -> Vec<Arc<Imported>> {
-        let mut released = Vec::new();
-        if let Some((_, count, _)) = self.pins.get_mut(hash) {
-            *count -= 1;
-            if *count == 0 {
-                let _ = self.pins.remove(hash);
-                self.release(*hash, &mut released);
-            }
-        }
-        self.update_lowest();
-        released
-    }
-
     /// Moves the displaced block `hash` and then its displaced ancestors to `released`, up to one
     /// that is pinned or that a displaced block descends from.
     fn release(&mut self, mut hash: H256, released: &mut Vec<Arc<Imported>>) {
+        // Bound: each pass removes one displaced block or stops at a child, gap or pin.
         while !self.displaced.values().any(|child| child.header.parent_hash == hash) {
             let Some(block) = self.displaced.remove(&hash) else { return };
             hash = block.header.parent_hash;
@@ -1022,11 +1031,6 @@ impl Tree {
             core::sync::atomic::Ordering::Release,
         );
     }
-
-    /// The lowest pinned block, below which pruning may remove history.
-    pub(crate) fn lowest_pin(&self) -> Option<u32> {
-        self.pins.values().map(|(number, _, _)| *number).min()
-    }
 }
 
 #[cfg(test)]
@@ -1034,12 +1038,10 @@ mod tests {
     mod received;
     mod root_payload;
 
-    use crate::state::tests::above;
-    use crate::state::{BlockTrie, hashed};
     impl crate::unfinalized::Tree {
         /// The handles of the blocks the tree keeps, unfinalized or displaced, each owning the
         /// tries of its state.
-        pub(crate) fn handles(&self) -> Vec<crate::state::BlockOverlay> {
+        pub(crate) fn handles(&self) -> Vec<state::BlockOverlay> {
             self.blocks
                 .values()
                 .chain(self.displaced.values())
@@ -1049,27 +1051,26 @@ mod tests {
         }
     }
 
-    use crate::chain::tests::chain;
-    use crate::nodes::delta::Delta;
-    use crate::state::backend::tests::{bytes, choice, value};
-    use crate::unfinalized::Materialized;
-    use crate::{StoreError, Unfinalized};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
     use hash_db::{HashDB, Prefix};
     use sc_client_api::backend::TrieCacheContext;
     use shukuzo_core::block::Header;
-    use shukuzo_core::merkle::{EMPTY_TRIE_ROOT, StorageBytes};
+    use shukuzo_core::merkle::StorageBytes;
     use shukuzo_test_support::spec;
-
     use sp_core::H256;
     use sp_runtime::traits::BlakeTwo256;
     use sp_state_machine::{
         Backend as _, ChildStorageCollection, InMemoryBackend, IterArgs, StorageCollection,
     };
-    use sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
     use sp_storage::{ChildInfo, StateVersion};
     use sp_trie::LayoutV1;
-    use std::collections::{BTreeMap, BTreeSet};
-    use std::sync::Arc;
+
+    use crate::nodes::delta::Delta;
+    use crate::state::{self, BlockTrie};
+    use crate::unfinalized::Materialized;
+    use crate::{StoreError, Unfinalized};
 
     /// `block`'s merkle values: its merkle delta over `state`, its parent, applied to the parent's.
     fn values(block: &mut Unfinalized, state: &BlockTrie) -> shukuzo_core::merkle::MerkleValues {
@@ -1077,7 +1078,7 @@ mod tests {
         let updated = Materialized::canonical(state, block).unwrap();
         let delta = updated.delta(version, state.flat()).unwrap();
         (block.changes, block.children) = (updated.main, updated.children);
-        crate::state::successor(state.merkle().unwrap(), delta).unwrap()
+        state::successor(state.merkle().unwrap(), delta).unwrap()
     }
 
     /// Each flat row of a state, keyed by its child's storage key, `None` for the main trie, and
@@ -1104,9 +1105,9 @@ mod tests {
         let versions = [StateVersion::V0, StateVersion::V1];
         let children = [&b"kept"[..], b"doomed", b"reborn", b"absent"].map(ChildInfo::new_default);
         let prefixed = |child: &ChildInfo| child.prefixed_storage_key().into_inner();
-        let main_keys: Vec<Vec<u8>> = (0u8..12)
+        let main_keys: Vec<Vec<u8>> = (0_u8..12)
             .map(|index| {
-                let suffix = bytes(&[index], usize::from(index % 4) * 8);
+                let suffix = state::backend::tests::bytes(&[index], usize::from(index % 4) * 8);
                 [&[0x10 + index % 3; 32][..], &suffix].concat()
             })
             .chain([b":code".to_vec(), b"short".to_vec()])
@@ -1114,9 +1115,10 @@ mod tests {
         // reason: a state holds as `:code` only code this binary prepares, a module per salt.
         let main_value = |key: &[u8], salt: &[u8]| {
             if key != b":code" {
-                return value(key, salt);
+                return state::backend::tests::value(key, salt);
             }
-            let spec_version = u32::from_le_bytes(bytes(salt, 4).try_into().unwrap());
+            let spec_version =
+                u32::from_le_bytes(state::backend::tests::bytes(salt, 4).try_into().unwrap());
             shukuzo_test_support::runtime::module(&[(
                 "Core_version",
                 parity_scale_codec::Encode::encode(&shukuzo_test_support::runtime::version(
@@ -1127,16 +1129,16 @@ mod tests {
                 )),
             )])
         };
-        let child_keys: Vec<Vec<u8>> = (0u8..6).map(|index| vec![b'k', index]).collect();
+        let child_keys: Vec<Vec<u8>> = (0_u8..6).map(|index| vec![b'k', index]).collect();
         let child_value = |child: &ChildInfo, key: &[u8], salt: &[u8]| {
-            value(&[child.storage_key(), key].concat(), salt)
+            state::backend::tests::value(&[child.storage_key(), key].concat(), salt)
         };
         let pairs = |sdk: &InMemoryBackend<BlakeTwo256>, child: &ChildInfo| {
             let mut args = IterArgs::default();
             args.child_info = Some(child.clone());
             sdk.pairs(args).unwrap().map(Result::unwrap).collect::<Vec<_>>()
         };
-        let [kept, falling, rising] = [0x50u8, 0x60, 0x70].map(|byte| [byte; 32]);
+        let [kept, falling, rising] = [0x50_u8, 0x60, 0x70].map(|byte| [byte; 32]);
         let big = |entry: &[u8; 32], index: u32| [&entry[..], &index.to_be_bytes()].concat();
         let big_value =
             |index: u32, salt: u8| vec![(index % 251) as u8 ^ salt; 8 + (index % 48) as usize];
@@ -1165,7 +1167,7 @@ mod tests {
                                 Some(value) => model.insert(
                                     row,
                                     StorageBytes {
-                                        hashed: hashed(version, value.len()),
+                                        hashed: state::hashed(version, value.len()),
                                         bytes: value.clone(),
                                     },
                                 ),
@@ -1246,7 +1248,7 @@ mod tests {
                         None,
                         main_keys
                             .iter()
-                            .map(|key| match choice(key, b"parent", 3) {
+                            .map(|key| match state::backend::tests::choice(key, b"parent", 3) {
                                 0 => (key.clone(), None),
                                 1 => (key.clone(), Some(main_value(key, b"base"))),
                                 _ => (key.clone(), Some(main_value(key, b"parent"))),
@@ -1276,7 +1278,7 @@ mod tests {
                             (big(&kept, 5), None),
                             (big(&kept, 100_000), Some(big_value(7, 1))),
                         ])
-                        .chain((0u8..4).map(|index| {
+                        .chain((0_u8..4).map(|index| {
                             (
                                 [&[0x80 + index; 32][..], &[0]].concat(),
                                 Some(big_value(u32::from(index), 1)),
@@ -1312,13 +1314,13 @@ mod tests {
                 .unwrap();
                 assert_eq!(*held.overlay.head().unwrap().main.root(), second.state_root);
 
-                for seed in 0u8..32 {
+                for seed in 0_u8..32 {
                     for requested in versions {
                         let salt = [b"case".as_slice(), &[seed]].concat();
                         let mut main = StorageCollection::new();
                         for key in &main_keys {
                             let current = sdk.storage(key).unwrap();
-                            match choice(key, &salt, 6) {
+                            match state::backend::tests::choice(key, &salt, 6) {
                                 0 => {
                                     let _ = seen.insert("no-op main write");
                                     main.push((key.clone(), current));
@@ -1360,11 +1362,14 @@ mod tests {
                             (b":absent".to_vec(), None),
                             (b":again".to_vec(), Some(vec![seed; 64])),
                             (b":again".to_vec(), None),
-                            ([&[0x77; 32][..], &[seed]].concat(), Some(value(&[seed], &salt))),
+                            (
+                                [&[0x77; 32][..], &[seed]].concat(),
+                                Some(state::backend::tests::value(&[seed], &salt)),
+                            ),
                         ]);
                         // reason: the reordering is stable, so each key keeps its writes' order.
                         main.sort_by_cached_key(|(key, _)| {
-                            bytes(&[key.as_slice(), &salt].concat(), 8)
+                            state::backend::tests::bytes(&[key.as_slice(), &salt].concat(), 8)
                         });
 
                         let mut groups = ChildStorageCollection::new();
@@ -1372,7 +1377,7 @@ mod tests {
                         let mut uncomputed_mismatch = false;
                         for child in &children {
                             let current = pairs(&sdk, child);
-                            let mode = choice(child.storage_key(), &salt, 6);
+                            let mode = state::backend::tests::choice(child.storage_key(), &salt, 6);
                             let delta: Option<StorageCollection> = match mode {
                                 0 => None,
                                 1 => Some(Vec::new()),
@@ -1386,13 +1391,15 @@ mod tests {
                                 3 | 5 => Some(
                                     child_keys
                                         .iter()
-                                        .filter_map(|key| match choice(key, &salt, 3) {
-                                            0 => Some((key.clone(), None)),
-                                            1 => Some((
-                                                key.clone(),
-                                                Some(child_value(child, key, &salt)),
-                                            )),
-                                            _ => None,
+                                        .filter_map(|key| {
+                                            match state::backend::tests::choice(key, &salt, 3) {
+                                                0 => Some((key.clone(), None)),
+                                                1 => Some((
+                                                    key.clone(),
+                                                    Some(child_value(child, key, &salt)),
+                                                )),
+                                                _ => None,
+                                            }
                                         })
                                         .chain([
                                             (b"new".to_vec(), Some(vec![seed; 36])),
@@ -1420,14 +1427,16 @@ mod tests {
                                 }
                                 None => sdk.storage(&prefixed(child)).unwrap(),
                             };
-                            let explicit =
-                                match choice(child.storage_key(), &[&salt[..], b"row"].concat(), 8)
-                                {
-                                    5 => Some(row.clone()),
-                                    6 => Some(Some(vec![0x55; 32])),
-                                    7 => Some(None),
-                                    _ => None,
-                                };
+                            let explicit = match state::backend::tests::choice(
+                                child.storage_key(),
+                                &[&salt[..], b"row"].concat(),
+                                8,
+                            ) {
+                                5 => Some(row.clone()),
+                                6 => Some(Some(vec![0x55; 32])),
+                                7 => Some(None),
+                                _ => None,
+                            };
                             if let Some(explicit) = explicit {
                                 if explicit != row && delta.is_none() {
                                     uncomputed_mismatch = true;
@@ -1469,7 +1478,7 @@ mod tests {
                             extrinsics_root: H256::zero(),
                             digest: Default::default(),
                         };
-                        let parent = above(store.state().unwrap(), &[&held]).unwrap();
+                        let parent = state::tests::above(store.state().unwrap(), &[&held]).unwrap();
                         let context = format!("{base:?} {block:?} {requested:?} seed {seed}");
                         let result = Materialized::new(
                             &parent,
@@ -1502,7 +1511,7 @@ mod tests {
                                 (Some(stored), Some(value)) => {
                                     *stored
                                         == StorageBytes {
-                                            hashed: hashed(requested, value.len()),
+                                            hashed: state::hashed(requested, value.len()),
                                             bytes: value.clone(),
                                         }
                                 }
@@ -1592,7 +1601,7 @@ mod tests {
                                 Some(value) => child_model.insert(
                                     row,
                                     StorageBytes {
-                                        hashed: hashed(requested, value.len()),
+                                        hashed: state::hashed(requested, value.len()),
                                         bytes: value.clone(),
                                     },
                                 ),
@@ -1612,16 +1621,16 @@ mod tests {
                         assert_eq!(reloaded.changes.encoded(), case.changes.encoded(), "{context}");
                         assert_eq!(reloaded.header.state_root, expected, "{context}");
 
-                        let after = sdk.update(
-                            core::iter::once((None, main.clone()))
-                                .chain(computed.iter().map(|(child, delta, _, _)| {
-                                    (Some(child.clone()), delta.clone())
-                                }))
-                                .collect::<Vec<_>>(),
-                            requested,
-                        );
+                        let after =
+                            sdk.update(
+                                core::iter::once((None, main.clone())).chain(computed.iter().map(
+                                    |(child, delta, _, _)| (Some(child.clone()), delta.clone()),
+                                )),
+                                requested,
+                            );
                         assert_eq!(*after.root(), expected, "{context}");
-                        let state = above(store.state().unwrap(), &[&held, &case]).unwrap();
+                        let state =
+                            state::tests::above(store.state().unwrap(), &[&held, &case]).unwrap();
                         assert_eq!(state.merkle().unwrap().root(), expected, "{context}");
                         for (key, _) in &main {
                             assert_eq!(state.storage(key).unwrap(), after.storage(key).unwrap());
@@ -1673,7 +1682,7 @@ mod tests {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = crate::testing::open(
             directory.path(),
-            chain(&[spec::small_genesis()]),
+            crate::chain::tests::chain(&[spec::small_genesis()]),
             Some(crate::pruning::Pruning::default()),
             crate::sync::testing::observed,
         );
@@ -1776,7 +1785,7 @@ mod tests {
             assert_eq!(root.0, key);
             assert_eq!(root.1.as_ref().unwrap().len(), 32);
         }
-        assert_eq!(state.merkle().unwrap().root(), EMPTY_TRIE_ROOT);
+        assert_eq!(state.merkle().unwrap().root(), shukuzo_core::merkle::EMPTY_TRIE_ROOT);
     }
 
     /// Entry and child roots are computed on the calling thread: every node a child update reads
@@ -1784,10 +1793,10 @@ mod tests {
     #[test]
     fn child_roots_are_computed_on_the_calling_thread() {
         let children: Vec<_> =
-            (0..4u8).map(|index| ChildInfo::new_default(&[b'c', index])).collect();
-        let main: Vec<_> = (0..3u8)
+            (0..4_u8).map(|index| ChildInfo::new_default(&[b'c', index])).collect();
+        let main: Vec<_> = (0..3_u8)
             .flat_map(|entry| {
-                (0..24u8).map(move |key| {
+                (0..24_u8).map(move |key| {
                     (
                         [[entry; 32].as_slice(), &[key; 3]].concat(),
                         vec![key; 8 + 8 * usize::from(key % 6)],
@@ -1797,7 +1806,7 @@ mod tests {
             .chain([(b"short".to_vec(), vec![5; 40])])
             .collect();
         let child = |index: u8| -> Vec<_> {
-            (0..24u8)
+            (0..24_u8)
                 .map(|key| (vec![index, key], vec![key; 8 + 8 * usize::from(key % 6)]))
                 .collect()
         };
@@ -1836,7 +1845,7 @@ mod tests {
             let mut after = sdk(Vec::new(), version);
             let mut rows = vec![(None, present(main.clone()))];
             rows[0].1.extend(main_delta.iter().cloned());
-            for index in 0..4u8 {
+            for index in 0..4_u8 {
                 let mut child_rows = present(child(index));
                 child_rows.extend(child_delta(index));
                 rows.push((Some(children[usize::from(index)].clone()), child_rows));
@@ -1851,7 +1860,10 @@ mod tests {
                     crate::Row {
                         child: info.clone(),
                         key,
-                        value: StorageBytes { hashed: hashed(version, value.len()), bytes: value },
+                        value: StorageBytes {
+                            hashed: state::hashed(version, value.len()),
+                            bytes: value,
+                        },
                     }
                 }));
             }
@@ -1865,7 +1877,7 @@ mod tests {
             let directory = shukuzo_test_utils::directory::scratch();
             let store = crate::testing::open(
                 directory.path(),
-                chain(&[spec::fork(0, (first.hash(), first.number))]),
+                crate::chain::tests::chain(&[spec::fork(0, (first.hash(), first.number))]),
                 Some(crate::pruning::Pruning::default()),
                 crate::sync::testing::observed,
             );
@@ -1890,7 +1902,7 @@ mod tests {
                     digest: Default::default(),
                 },
                 main_delta.clone(),
-                (0..4u8)
+                (0..4_u8)
                     .map(|index| {
                         (children[usize::from(index)].storage_key().to_vec(), child_delta(index))
                     })
@@ -1899,7 +1911,7 @@ mod tests {
             );
             let updated = Materialized::canonical(&state, &mut block).unwrap();
             let delta = updated.delta(version, state.flat()).unwrap();
-            let merkle = crate::state::successor(state.merkle().unwrap(), delta).unwrap();
+            let merkle = state::successor(state.merkle().unwrap(), delta).unwrap();
             assert_eq!(merkle.root(), *after.root(), "{version:?}");
             let caller = std::thread::current().id();
             let elsewhere = core::sync::atomic::AtomicUsize::new(0);
@@ -1911,7 +1923,7 @@ mod tests {
                 }
                 state.flat().node(None, hash, &prefix)
             };
-            let deltas: Vec<_> = (0..4u8).map(child_delta).collect();
+            let deltas: Vec<_> = (0..4_u8).map(child_delta).collect();
             let updates = children
                 .iter()
                 .zip(&deltas)
@@ -1996,7 +2008,7 @@ mod tests {
             );
             let state = store.state().unwrap();
             let held = Materialized::new(&state, block).unwrap();
-            let executed = above(state, &[&held]).unwrap();
+            let executed = state::tests::above(state, &[&held]).unwrap();
             assert_eq!(executed.merkle().unwrap().root(), *sdk.root());
             let read = |hash: &H256, prefix: Prefix<'_>| executed.flat().node(None, hash, &prefix);
             let overlay = Delta::over(read, crate::SeedableRandomState::fixed());
@@ -2066,7 +2078,7 @@ mod tests {
             let block =
                 Unfinalized::new(header.clone(), changes.clone(), Vec::new(), StateVersion::V1);
             let held = Materialized::new(&state, block).unwrap();
-            state = above(state, &[&held]).unwrap();
+            state = state::tests::above(state, &[&held]).unwrap();
             sdk.insert(vec![(None, changes)], StateVersion::V1);
             parent = header;
         }
@@ -2140,7 +2152,11 @@ mod tests {
                         None,
                         pairs(&sdk, None)
                             .into_iter()
-                            .filter(|(key, _)| !key.starts_with(DEFAULT_CHILD_STORAGE_KEY_PREFIX))
+                            .filter(|(key, _)| {
+                                !key.starts_with(
+                                    sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX,
+                                )
+                            })
                             .map(|(key, value)| (key, Some(value)))
                             .collect(),
                     ),
@@ -2233,7 +2249,10 @@ mod tests {
             StateVersion::V1,
         );
         let held = Materialized::new(&state, block).unwrap();
-        assert_eq!(above(state, &[&held]).unwrap().merkle().unwrap().root(), *sdk.root());
+        assert_eq!(
+            state::tests::above(state, &[&held]).unwrap().merkle().unwrap().root(),
+            *sdk.root()
+        );
         assert!(held.changes.main().is_empty());
         assert_eq!(held.changes.children_len(), 0);
     }
@@ -2374,8 +2393,8 @@ mod tests {
             before_ethereum: false,
             header: header(1, 0),
             hash: header(1, 0).hash(),
-            overlay: crate::state::BlockOverlay::new(
-                Arc::new(crate::state::NonCanonicalOverlay::default()),
+            overlay: state::BlockOverlay::new(
+                Arc::new(state::NonCanonicalOverlay::default()),
                 Arc::clone(&changes),
                 Some(crate::nodes::head::Head::default()),
             ),

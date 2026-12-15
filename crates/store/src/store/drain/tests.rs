@@ -8,18 +8,14 @@ use redb::{ReadableDatabase as _, TableHandle as _};
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::Backend as _;
-use sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
 use sp_storage::{ChildInfo, StateVersion};
 
 use crate::file::{Chain, Kind, Range, Storage};
 use crate::import::history::point::Selected;
-use crate::import::history::point::tests::exact;
 
 #[test]
 fn segment_rows_drop_sdk_records_at_drain() {
-    use crate::store::backend::tests::Signed;
-    use crate::unfinalized::Materialized;
-    let chain = Signed::new();
+    let chain = crate::store::backend::tests::Signed::new();
     let directory = shukuzo_test_utils::directory::scratch();
     let store = chain.open(directory.path(), None);
     let writes: sp_state_machine::StorageCollection = [0x10, 0x20]
@@ -35,7 +31,7 @@ fn segment_rows_drop_sdk_records_at_drain() {
             StateVersion::V1,
         )
         .0;
-    let block = Materialized::new(
+    let block = crate::unfinalized::Materialized::new(
         &state,
         crate::Unfinalized::new(header, writes, Vec::new(), StateVersion::V1),
     )
@@ -92,7 +88,7 @@ fn drain_preserves_every_main_and_child_native_version() {
         drop(published);
         for block in 4093..=4095 {
             let mut allocated = shukuzo_core::memory::Charge::default();
-            let (row, reads) = exact(
+            let (row, reads) = crate::import::history::point::tests::exact(
                 &store.core,
                 &store.chain().genesis_hash(),
                 entry,
@@ -154,7 +150,11 @@ fn unmerged_segments_preserve_selected_history() {
                     .storage()
                     .top
                     .into_iter()
-                    .filter(|(key, _)| !key.starts_with(DEFAULT_CHILD_STORAGE_KEY_PREFIX))
+                    .filter(|(key, _)| {
+                        !key.starts_with(
+                            sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX,
+                        )
+                    })
                     .map(|(key, value)| (key, Some(value)))
                     .collect(),
             ),
@@ -398,7 +398,9 @@ impl History {
             .storage()
             .top
             .into_iter()
-            .filter(|(key, _)| !key.starts_with(DEFAULT_CHILD_STORAGE_KEY_PREFIX))
+            .filter(|(key, _)| {
+                !key.starts_with(sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
+            })
             .map(|(key, value)| (key, Some(value)))
             .collect();
         sdk.insert(
@@ -413,6 +415,49 @@ impl History {
         let authorities = store.authority_set();
         let states = vec![(chain.headers[0].clone(), sdk.clone())];
         Self { store, states, chain, sdk, authorities, _directory: directory }
+    }
+
+    /// The Merkle values at the committed drained block.
+    pub(crate) fn merkle(&self) -> BTreeMap<Vec<u8>, StorageBytes<Vec<u8>>> {
+        self.store
+            .core
+            .published
+            .load()
+            .published
+            .drained_merkle
+            .elements()
+            .iter()
+            .map(|element| (element.key().to_vec(), element.value().into_owned()))
+            .collect()
+    }
+
+    /// Reads every committed block's `main` keys and `children` keys as the SDK state holds
+    /// them.
+    pub(crate) fn verify(&self, main: &[Vec<u8>], children: &[(ChildInfo, Vec<u8>)]) {
+        for (header, expected) in &self.states {
+            let actual = sc_client_api::backend::Backend::state_at(
+                &*self.store,
+                header.hash(),
+                sc_client_api::backend::TrieCacheContext::Untrusted,
+            )
+            .unwrap();
+            for key in main {
+                assert_eq!(
+                    actual.storage(key).unwrap(),
+                    expected.storage(key).unwrap(),
+                    "block {} key {key:?}",
+                    header.number
+                );
+            }
+            for (child, key) in children {
+                assert_eq!(
+                    actual.child_storage(child, key).unwrap(),
+                    expected.child_storage(child, key).unwrap(),
+                    "block {} child key {key:?}",
+                    header.number
+                );
+            }
+        }
     }
 
     /// Commits the next block writing `main` and `children`, finalized by its justification.
@@ -460,6 +505,19 @@ impl History {
         for ((main, _), finalized) in blocks.into_iter().zip(finalized.iter().rev()) {
             self.commit_finalized(main, Vec::new(), finalized);
         }
+    }
+
+    /// This history with its store closed and opened again over its directory.
+    pub(crate) fn reopened(self) -> Self {
+        let Self { store, states, chain, sdk, authorities, _directory } = self;
+        drop(store);
+        let store = crate::testing::open(
+            _directory.path(),
+            chain.chain(),
+            None,
+            crate::sync::testing::observed,
+        );
+        Self { store, states, chain, sdk, authorities, _directory }
     }
 
     /// The next header, writing `main` and `children` over the last state and carrying `logs`,
@@ -514,62 +572,6 @@ impl History {
                 finalized.justification(),
             )
             .unwrap();
-    }
-
-    /// This history with its store closed and opened again over its directory.
-    pub(crate) fn reopened(self) -> Self {
-        let Self { store, states, chain, sdk, authorities, _directory } = self;
-        drop(store);
-        let store = crate::testing::open(
-            _directory.path(),
-            chain.chain(),
-            None,
-            crate::sync::testing::observed,
-        );
-        Self { store, states, chain, sdk, authorities, _directory }
-    }
-
-    /// The Merkle values at the committed drained block.
-    pub(crate) fn merkle(&self) -> BTreeMap<Vec<u8>, StorageBytes<Vec<u8>>> {
-        self.store
-            .core
-            .published
-            .load()
-            .published
-            .drained_merkle
-            .elements()
-            .iter()
-            .map(|element| (element.key().to_vec(), element.value().into_owned()))
-            .collect()
-    }
-
-    /// Reads every committed block's `main` keys and `children` keys as the SDK state holds
-    /// them.
-    pub(crate) fn verify(&self, main: &[Vec<u8>], children: &[(ChildInfo, Vec<u8>)]) {
-        for (header, expected) in &self.states {
-            let actual = sc_client_api::backend::Backend::state_at(
-                &*self.store,
-                header.hash(),
-                sc_client_api::backend::TrieCacheContext::Untrusted,
-            )
-            .unwrap();
-            for key in main {
-                assert_eq!(
-                    actual.storage(key).unwrap(),
-                    expected.storage(key).unwrap(),
-                    "block {} key {key:?}",
-                    header.number
-                );
-            }
-            for (child, key) in children {
-                assert_eq!(
-                    actual.child_storage(child, key).unwrap(),
-                    expected.child_storage(child, key).unwrap(),
-                    "block {} child key {key:?}",
-                    header.number
-                );
-            }
-        }
     }
 }
 
@@ -744,7 +746,6 @@ fn drain_writes_only_its_segment() {
 /// The heap a small close's segment writer holds beyond the outputs it returns, with `keys`
 /// distinct keys written over four blocks in one main and one child entry.
 fn segment_scratch(keys: u32) -> usize {
-    use crate::changes::Changes;
     let directory = shukuzo_test_utils::directory::scratch();
     let store =
         crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
@@ -757,7 +758,7 @@ fn segment_scratch(keys: u32) -> usize {
     let blocks = (1..=4)
         .map(|number| {
             std::sync::Arc::new(
-                Changes::new(
+                crate::changes::Changes::new(
                     number,
                     StateVersion::V1,
                     rows(number),
@@ -886,7 +887,7 @@ fn selected(store: &crate::Store, key: &[u8], block: u32) -> Option<(Option<u32>
             keys: _,
         } => (Some(*from), written),
         Selected::Flat { row: _, written, snapshot: _ } => (None, written),
-        Selected::Held { .. } => unreachable!("no selection is held"),
+        Selected::Held { opened: _, written: _, chosen: _ } => unreachable!("no selection is held"),
     })
 }
 
@@ -942,7 +943,7 @@ fn indexed_points_select_the_greatest_place_at_or_before_their_block() {
     // Provenance: a key written in the open range takes its version and write block from the
     // index, for a point and for a scan.
     let entry = Entry::Main(Entry::of(&flat).into_owned());
-    let (row, _) = exact(
+    let (row, _) = crate::import::history::point::tests::exact(
         &store.core,
         &store.chain().genesis_hash(),
         &entry,
@@ -979,9 +980,10 @@ fn indexed_misses_fall_to_the_row() {
     let other = [[0x66; 32].as_slice(), b"k"].concat();
     let mut history = History::new(blocks_per_file, Vec::new());
     for number in blocks_per_file..2 * blocks_per_file {
-        let main = match number == blocks_per_file + 5 {
-            true => vec![(key.clone(), Some(vec![5; 16]))],
-            false => Vec::new(),
+        let main = if number == blocks_per_file + 5 {
+            vec![(key.clone(), Some(vec![5; 16]))]
+        } else {
+            Vec::new()
         };
         let _ = history.commit(main, Vec::new());
         if (number + 1).is_multiple_of(crate::store::SEGMENT_BLOCKS) {
@@ -1104,7 +1106,7 @@ fn captured_states_read_their_versions_across_index_changes() {
     history.verify(&[key], &[]);
 }
 
-/// The Array pages and ArrayIndex of each held Changes file of `key`'s entry from block
+/// The Array pages and `ArrayIndex` of each held Changes file of `key`'s entry from block
 /// `from`, with its range.
 fn array_sections(store: &crate::Store, key: &[u8], from: u32) -> Vec<(Range, Vec<u8>, Vec<u8>)> {
     let kind = Kind::Storage(Storage::Changes(Entry::Main(Entry::of(key).into_owned())));
@@ -1137,9 +1139,10 @@ fn oversized_eligible_runs_stay_inline_with_1_mib_values() {
     // reason: the SDK's in-memory reference copies its trie for every committed block, so
     // the large versions are the range's last sixteen blocks.
     for number in blocks_per_file..2 * blocks_per_file {
-        let main = match number >= blocks_per_file + 48 {
-            true => vec![(key.clone(), Some(vec![number as u8; 1 << 20]))],
-            false => Vec::new(),
+        let main = if number >= blocks_per_file + 48 {
+            vec![(key.clone(), Some(vec![number as u8; 1 << 20]))]
+        } else {
+            Vec::new()
         };
         let _ = history.commit(main, Vec::new());
         if (number + 1).is_multiple_of(crate::store::SEGMENT_BLOCKS) {
@@ -1193,9 +1196,10 @@ fn closed_range_reads_skip_an_array_starting_after_their_block() {
     let mut history = History::new(blocks_per_file, Vec::new());
     for number in blocks_per_file..2 * blocks_per_file {
         let offset = number - blocks_per_file;
-        let main = match !(32..48).contains(&offset) {
-            true => vec![(key.clone(), Some(number.to_le_bytes().repeat(2)))],
-            false => Vec::new(),
+        let main = if !(32..48).contains(&offset) {
+            vec![(key.clone(), Some(number.to_le_bytes().repeat(2)))]
+        } else {
+            Vec::new()
         };
         let _ = history.commit(main, Vec::new());
         if (number + 1).is_multiple_of(crate::store::SEGMENT_BLOCKS) {
@@ -1245,13 +1249,14 @@ pub(crate) fn drain_frozen(store: &crate::Store) {
     while store.drain(&closing, None).unwrap() {}
 }
 
+// An ArrayIndex row: length, decoded length, CRC32C, segment, first slot.
+const ROW: usize = 4 + 2 + 4 + 4 + 4;
+
 /// A file range's Changes file copies its kept segments' array pages byte for byte in
-/// segment order, and their ArrayIndex rows with only each row's segment moved to its
+/// segment order, and their `ArrayIndex` rows with only each row's segment moved to its
 /// segment in the range.
 #[test]
 fn range_file_copies_segment_array_pages() {
-    // An ArrayIndex row: length, decoded length, CRC32C, segment, first slot.
-    const ROW: usize = 4 + 2 + 4 + 4 + 4;
     let interval = crate::store::SEGMENT_BLOCKS;
     let blocks_per_file = 4 * interval;
     let hot = [[0x3A_u8; 32].as_slice(), b"hot"].concat();
@@ -1362,11 +1367,10 @@ fn closing_twice_writes_equal_identities() {
             _ => {}
         }
         main.sort();
-        let children = match number.is_multiple_of(5) {
-            true => {
-                vec![(child.clone(), vec![(b"k".to_vec(), Some(number.to_le_bytes().repeat(10)))])]
-            }
-            false => Vec::new(),
+        let children = if number.is_multiple_of(5) {
+            vec![(child.clone(), vec![(b"k".to_vec(), Some(number.to_le_bytes().repeat(10)))])]
+        } else {
+            Vec::new()
         };
         (main, children)
     };

@@ -7,7 +7,7 @@ use arrow::buffer::{Buffer, ScalarBuffer};
 use arrow::datatypes::DataType;
 use parity_scale_codec::{Compact, Decode as _};
 
-use crate::decode::program::{self, Leaf, Padded, Values};
+use crate::decode::program::{self, Leaf, Padded};
 use crate::decode::{DecodeError, admission};
 use crate::memory::Charge;
 
@@ -46,19 +46,7 @@ pub(super) struct Views {
     blocks: Vec<Buffer>,
 }
 
-impl Values {
-    pub(super) fn output(data: &DataType, rows: usize, bytes: usize) -> Self {
-        if matches!(data, DataType::Utf8View | DataType::BinaryView) {
-            return Self::Views(Box::new(Views {
-                rows: Vec::with_capacity(rows),
-                valid: NullBufferBuilder::new(rows),
-                bytes: Vec::new(),
-                blocks: Vec::new(),
-            }));
-        }
-        Self::new(data, rows, bytes)
-    }
-}
+const MAX_UTF8_CHAR_BYTES: usize = 4;
 
 impl Padded for Views {
     fn written(&self) -> usize {
@@ -72,18 +60,34 @@ impl Padded for Views {
 }
 
 impl Views {
-    pub(super) fn write(
+    pub(crate) fn new(rows: usize) -> Self {
+        Self {
+            rows: Vec::with_capacity(rows),
+            valid: NullBufferBuilder::new(rows),
+            bytes: Vec::new(),
+            blocks: Vec::new(),
+        }
+    }
+
+    pub(crate) fn write(
         &mut self,
         leaf: Leaf,
         input: &mut &[u8],
         admit: &mut Charge,
     ) -> Result<(), DecodeError> {
-        let mut buffer = [0; program::CHAR_UTF8_BYTES];
+        let mut buffer = [0; MAX_UTF8_CHAR_BYTES];
+        let mut account_buffer = [0; crate::ss58::MAX_TEXT];
         let bytes = match leaf {
             Leaf::Char => {
                 let code = u32::decode(input)?;
                 let value = char::from_u32(code).ok_or(DecodeError::InvalidChar { code })?;
                 value.encode_utf8(&mut buffer).as_bytes()
+            }
+            Leaf::Account(format) => {
+                let raw = program::take(input, crate::ss58::ACCOUNT_BYTES)?;
+                let account = <&[u8; crate::ss58::ACCOUNT_BYTES]>::try_from(raw)
+                    .expect("an account leaf reads 32 bytes");
+                format.encode(account, &mut account_buffer).as_bytes()
             }
             Leaf::Bytes(Some(0)) => &[],
             Leaf::Str | Leaf::Bytes(None) => {
@@ -105,7 +109,7 @@ impl Views {
             | Leaf::I32
             | Leaf::I64
             | Leaf::I128
-            | Leaf::Wide { codec: _ }
+            | Leaf::Wide
             | Leaf::Compact(_)
             | Leaf::Bytes(Some(1..)) => {
                 unreachable!("only text and variable bytes write views")
@@ -166,7 +170,7 @@ impl Views {
 fn view(bytes: &mut Vec<u8>, value: &[u8]) -> Result<u128, DecodeError> {
     let offset = u32::try_from(bytes.len()).map_err(|_| DecodeError::LengthOverflow)?;
     if value.len() > program::INLINE_NAME_BYTES {
-        program::extent(None, bytes.len(), program::to_u64(value.len()))?;
+        program::extent(bytes.len(), program::to_u64(value.len()))?;
         bytes.extend_from_slice(value);
     }
     Ok(arrow::array::make_view(value, 0, offset))

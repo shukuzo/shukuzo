@@ -45,7 +45,7 @@ use sp_trie::{LayoutV1, TrieConfiguration as _};
 
 use crate::history::tests::tree::Tree;
 use crate::history::tests::wide::Wide;
-use crate::history::{self, Relation, tests};
+use crate::history::{self, tests};
 use crate::session::{Head, Session};
 
 pub(crate) const FILES: redb::TableDefinition<'_, (Kind, u32), file::Record> =
@@ -374,9 +374,12 @@ fn fields(
             shukuzo_store::schema::raw("suffix", "value")
         }
         Entry::Main(_) => shukuzo_store::schema::raw("suffix", "value"),
-        Entry::Extrinsics => {
-            crate::storage::body_fields(&view, *blocks.end(), &mut shukuzo_core::memory::Charge::default()).unwrap()
-        }
+        Entry::Extrinsics => crate::storage::body_fields(
+            &view,
+            *blocks.end(),
+            &mut shukuzo_core::memory::Charge::default(),
+        )
+        .unwrap(),
         Entry::Child(_) | Entry::Index(_) => shukuzo_store::schema::raw("key", "value"),
     }
 }
@@ -808,6 +811,8 @@ async fn dropped_stream_stops_producer() {
         schema,
         selection: None,
         pool: Arc::clone(&pool),
+        ss58: None,
+        view: None,
     };
     let mut stream = PartitionStream::execute(&source, context.task_ctx());
     drop(source);
@@ -1435,7 +1440,7 @@ async fn typed_points_preserve_values() {
     );
     let session = session(&store, 64 << 20).await;
     let context = context(&session);
-    for (block, rows, nulls) in [(4093, 1, 0), (4094, 1, 1), (4095, 0, 0)] {
+    for (block, rows, is_none) in [(4093, 1, 0), (4094, 1, 1), (4095, 0, 0)] {
         let (_, table) =
             typed_point(&session, Entry::Main(Entry::of(&optional).into_owned()), block)
                 .await
@@ -1443,13 +1448,16 @@ async fn typed_points_preserve_values() {
         let _ = context.deregister_table("point").unwrap();
         let _ = context.register_table("point", Arc::new(table)).unwrap();
         assert_eq!(count(&context, "SELECT count(*) FROM point").await, rows);
-        assert_eq!(count(&context, "SELECT count(*) FROM point WHERE value IS NULL").await, nulls);
+        assert_eq!(
+            count(&context, "SELECT count(*) FROM point WHERE value.tag = 'None'").await,
+            is_none
+        );
     }
     let (_, table) =
         typed_point(&session, Entry::Main(Entry::of(&map).into_owned()), 4095).await.unwrap();
     let _ = context.register_table("map", Arc::new(table)).unwrap();
     let batches = context
-        .sql("SELECT key_0, value FROM map ORDER BY key_0")
+        .sql("SELECT key_0, value.tag, value.\"Some\" FROM map ORDER BY key_0")
         .await
         .unwrap()
         .collect()
@@ -1458,7 +1466,11 @@ async fn typed_points_preserve_values() {
     let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
     assert_eq!(batch.column(0).as_primitive::<UInt32Type>().values(), &[0, 1]);
     assert_eq!(
-        batch.column(1).as_primitive::<UInt32Type>().iter().collect::<Vec<_>>(),
+        batch.column(1).as_string_view().iter().collect::<Vec<_>>(),
+        vec![Some("Some"), Some("None")]
+    );
+    assert_eq!(
+        batch.column(2).as_primitive::<UInt32Type>().iter().collect::<Vec<_>>(),
         vec![Some(2), None]
     );
     let (_, latest) =
@@ -1478,18 +1490,12 @@ async fn typed_points_preserve_values() {
     assert_eq!(values.value_length(0), 2);
     assert_eq!(values.value_length(1), 0);
     assert_eq!(values.null_count(), 0);
-    let (_, plan) = history::read(
+    let (_, plan) = typed_read(
         &statement(&session, [Entry::Main(Entry::of(&recursive).into_owned())]),
         &Entry::Main(Entry::of(&recursive).into_owned()),
         4093..=4095,
         0,
-        &Relation::Typed(fields(
-            session.tables(),
-            Entry::Main(Entry::of(&recursive).into_owned()),
-            4093..=4095,
-        )),
-        None,
-        Vec::new(),
+        fields(session.tables(), Entry::Main(Entry::of(&recursive).into_owned()), 4093..=4095),
     )
     .unwrap();
     let _ =
@@ -1741,13 +1747,20 @@ async fn typed_extremes_survive_native_sql() {
             .unwrap();
         let _ = context.register_table("choices", Arc::new(table)).unwrap();
         assert_eq!(count(&context, "SELECT count(*) FROM choices").await, i64::from(variants + 2));
-        assert_eq!(count(&context, "SELECT count(*) FROM choices WHERE value IS NULL").await, 1);
         assert_eq!(
             count(&context, "SELECT count(*) FROM choices WHERE value.tag = 'None'").await,
             1
         );
+        assert_eq!(
+            count(
+                &context,
+                "SELECT count(*) FROM choices WHERE value.tag = 'Some' AND value.\"Some\".tag = 'None'"
+            )
+            .await,
+            1
+        );
         let batches = context
-            .sql("SELECT value.\"Some\".tag AS tag FROM choices WHERE value.tag = 'Some' ORDER BY key_0")
+            .sql("SELECT value.\"Some\".\"Some\".tag AS tag FROM choices WHERE value.\"Some\".tag = 'Some' ORDER BY key_0")
             .await
             .unwrap()
             .collect()
@@ -1761,11 +1774,19 @@ async fn typed_extremes_survive_native_sql() {
             .collect();
         assert_eq!(tags, (0..variants).map(|tag| format!("V{tag}")).collect::<Vec<_>>());
         assert_eq!(
-            count(&context, "SELECT count(*) FROM choices WHERE value.\"Some\".tag = 'V0'").await,
+            count(
+                &context,
+                "SELECT count(*) FROM choices WHERE value.\"Some\".\"Some\".tag = 'V0'"
+            )
+            .await,
             1
         );
         assert_eq!(
-            count(&context, "SELECT count(*) FROM choices WHERE value.\"Some\".\"V1\" = 1").await,
+            count(
+                &context,
+                "SELECT count(*) FROM choices WHERE value.\"Some\".\"Some\".\"V1\" = 1"
+            )
+            .await,
             1
         );
         let (_, table) = tests::table(
@@ -1963,6 +1984,9 @@ fn slices_of_one_raw_history_batch_keep_one_reservation() {
             decoded: crate::table::charge(memory).unwrap(),
             batch_size: core::num::NonZeroUsize::MIN,
             empty: history::decode::Emptiness::Kept,
+            ss58: None,
+            errors: None,
+            point_block: None,
         },
     )
     .unwrap();
@@ -2039,6 +2063,9 @@ async fn typed_output_releases_finished_decoder_workspace() {
                     decoded: crate::table::charge(Arc::clone(output))?,
                     batch_size: core::num::NonZeroUsize::new(1).unwrap(),
                     empty: history::decode::Emptiness::Kept,
+                    ss58: None,
+                    errors: None,
+                    point_block: None,
                 },
             )?;
             let mut exported = 0;
@@ -2120,6 +2147,191 @@ fn storage_rows(batch: &RecordBatch) -> Vec<(String, u32, Option<bool>, Option<S
         .collect()
 }
 
+pub(crate) fn raw_read(
+    statement: &crate::tables::Statement,
+    entry: &Entry,
+    blocks: core::ops::RangeInclusive<u32>,
+    from: u32,
+) -> datafusion::common::Result<(
+    core::ops::RangeInclusive<u32>,
+    datafusion::logical_expr::LogicalPlan,
+)> {
+    history::read_with_typed(
+        statement,
+        history::ScanRange {
+            entry,
+            blocks,
+            from,
+            schema: shukuzo_store::schema::raw("key", "value"),
+            input_history: history::InputHistory::All,
+        },
+        Vec::new(),
+        |_| Ok(None),
+    )
+}
+
+pub(crate) fn typed_read(
+    statement: &crate::tables::Statement,
+    entry: &Entry,
+    blocks: core::ops::RangeInclusive<u32>,
+    from: u32,
+    fields: arrow::datatypes::SchemaRef,
+) -> datafusion::common::Result<(
+    core::ops::RangeInclusive<u32>,
+    datafusion::logical_expr::LogicalPlan,
+)> {
+    let schema = crate::table::views(&fields);
+    history::read_with_typed(
+        statement,
+        history::ScanRange {
+            entry,
+            blocks,
+            from,
+            schema,
+            input_history: history::InputHistory::All,
+        },
+        Vec::new(),
+        |blocks| {
+            if matches!(entry, Entry::Index(_)) {
+                return Ok(None);
+            }
+            test_typed(statement, entry, blocks, &fields)
+        },
+    )
+}
+
+fn test_typed(
+    statement: &crate::tables::Statement,
+    entry: &Entry,
+    blocks: &core::ops::RangeInclusive<u32>,
+    fields: &arrow::datatypes::SchemaRef,
+) -> datafusion::common::Result<Option<Arc<history::Typed>>> {
+    match entry {
+        Entry::Main(shukuzo_core::merkle::Key::Prefix(target_prefix)) => {
+            let mut charge = shukuzo_core::memory::Charge::default();
+            let (through, _) = shukuzo_store::code::state(*blocks.end());
+            let names = statement
+                .view
+                .declared_names(shukuzo_store::code::declared::Kind::Storage, through)
+                .map_err(crate::error::external("history"))?;
+            for (pallet, members) in names {
+                for member in members {
+                    let rows = statement
+                        .view
+                        .declarations(
+                            shukuzo_store::code::declared::Kind::Storage,
+                            &pallet,
+                            &member,
+                            through,
+                            &mut charge,
+                        )
+                        .map_err(crate::error::external("history"))?;
+                    let matching = rows.iter().any(|(_, held)| {
+                        matches!(
+                            held,
+                            shukuzo_store::code::declared::Held::Typed {
+                                declared: Some((resolved, _)),
+                                ..
+                            } if matches!(
+                                resolved.definition.as_ref(),
+                                shukuzo_store::code::declared::Definition::Storage { prefix, .. }
+                                    if prefix == target_prefix
+                            )
+                        )
+                    });
+                    if matching {
+                        let name = datafusion::common::TableReference::partial(
+                            pallet.as_str(),
+                            member.as_str(),
+                        );
+                        let declared = crate::storage::Declared::read(
+                            &statement.view,
+                            &name,
+                            *blocks.end(),
+                            shukuzo_core::memory::Charge::default(),
+                        )?;
+                        let runs_found = declared.runs(&name, blocks, &mut charge)?;
+                        let Some(last) = runs_found.last() else { return Ok(None) };
+                        let mut runs: Vec<history::Run> = runs_found
+                            .iter()
+                            .map(|run| history::Run {
+                                blocks: run.span.clone(),
+                                declared: history::Declared {
+                                    storage: Some(Arc::clone(&run.declared)),
+                                    extrinsics: None,
+                                    projection: None,
+                                },
+                            })
+                            .collect();
+                        if runs.len() == 1 {
+                            runs.clear();
+                        }
+                        return Ok(Some(Arc::new(history::Typed {
+                            declared: history::Declared {
+                                storage: Some(Arc::clone(&last.declared)),
+                                extrinsics: None,
+                                projection: None,
+                            },
+                            prefix: Vec::new(),
+                            aligned: None,
+                            removed: None,
+                            columns: None,
+                            runs: Arc::from(runs),
+                        })));
+                    }
+                }
+            }
+            Ok(None)
+        }
+        Entry::Extrinsics => {
+            if !fields.field_with_name("value").is_ok_and(|field| {
+                matches!(field.data_type(), arrow::datatypes::DataType::Struct(_))
+            }) {
+                return Ok(None);
+            }
+            let declarations = statement.body_declarations(blocks)?;
+            if declarations.is_empty() {
+                return Ok(None);
+            }
+            let declarations: Vec<_> = declarations.into_iter().map(Arc::new).collect();
+            let last = Arc::clone(declarations.last().unwrap());
+            let mut runs: Vec<history::Run> = Vec::new();
+            for (index, declaration) in declarations.iter().enumerate() {
+                let end = declarations
+                    .get(index + 1)
+                    .map_or(*blocks.end(), |next| next.first.saturating_sub(1).min(*blocks.end()));
+                let span = declaration.first.max(*blocks.start())..=end;
+                if !span.is_empty() {
+                    runs.push(history::Run {
+                        blocks: span,
+                        declared: history::Declared {
+                            storage: None,
+                            extrinsics: Some(Arc::clone(declaration)),
+                            projection: None,
+                        },
+                    });
+                }
+            }
+            if runs.len() == 1 {
+                runs.clear();
+            }
+            Ok(Some(Arc::new(history::Typed {
+                declared: history::Declared {
+                    storage: None,
+                    extrinsics: Some(last),
+                    projection: None,
+                },
+                prefix: Vec::new(),
+                aligned: None,
+                removed: None,
+                columns: None,
+                runs: Arc::from(runs),
+            })))
+        }
+        Entry::Main(_) | Entry::Child(_) | Entry::Index(_) => Ok(None),
+    }
+}
+
 pub(crate) fn table(
     statement: &crate::tables::Statement,
     entry: Entry,
@@ -2127,15 +2339,7 @@ pub(crate) fn table(
     schema: arrow::datatypes::SchemaRef,
 ) -> datafusion::common::Result<(core::ops::RangeInclusive<u32>, ViewTable)> {
     let from = *blocks.start();
-    let (_, plan) = super::read(
-        statement,
-        &entry,
-        blocks.clone(),
-        from,
-        &Relation::Typed(schema),
-        None,
-        Vec::new(),
-    )?;
+    let (_, plan) = typed_read(statement, &entry, blocks.clone(), from, schema)?;
     let table =
         crate::status::table(statement, plan, Some(BTreeSet::from([entry])), blocks.clone())?;
     Ok((blocks, table))

@@ -384,7 +384,7 @@ pub(crate) fn template(store: &Store) -> SessionStateBuilder {
     let format = store.chain().ss58_format();
     let encode = Arc::new(ss58::encode(format));
     let decode = Arc::new(ss58::decode(format));
-    let comparisons = Arc::new(ss58::Comparisons::new(Arc::clone(&decode), format));
+    let comparisons = Arc::new(ss58::Comparisons);
     let first: Arc<dyn ExprPlanner> = Arc::<ss58::Comparisons>::clone(&comparisons);
     let mut existing_planners = SessionStateDefaults::default_expr_planners();
     let mut planners = Vec::with_capacity(existing_planners.len() + 2);
@@ -449,9 +449,6 @@ fn bounded_scalars(encode: Arc<ScalarUDF>, decode: Arc<ScalarUDF>) -> Vec<Arc<Sc
     for function in core::functions() {
         match function.name() {
             "arrow_cast" | "arrow_try_cast" => {}
-            "with_metadata" => scalars.push(Arc::new(ScalarUDF::new_from_impl(ss58::Metadata(
-                core::with_metadata::WithMetadataFunc::new(),
-            )))),
             _ => scalars.push(function),
         }
     }
@@ -675,7 +672,7 @@ impl Session {
         let output = MemoryConsumer::new("SQL output").register(context.memory_pool());
         let status = status::value(&self.tables, &inputs);
         let schema = physical.schema();
-        let schema = status::attach(&schema, &status, self.tables.store.chain().ss58_format());
+        let schema = status::attach(&schema, &status);
         // reason: CoalescePartitionsExec starts its partition tasks when execute creates the stream.
         let cancellation = control::Cancellation::new(self.control());
         let stream = execution::stream(physical, context);
@@ -873,7 +870,6 @@ async fn physical_plan(
     let optimized = state.optimize(plan)?;
     control.check(&optimized)?;
     let physical = state.query_planner().create_physical_plan(&optimized, state).await?;
-    let physical = requirements::preserve_join_lists(physical, state.config_options())?;
     control.authority().check()?;
     Ok(physical)
 }
@@ -883,7 +879,7 @@ fn scoped_variant(
     inputs: Vec<crate::variant::Input>,
 ) -> Arc<ScalarUDF> {
     let mut implementation = variant_impl(&statement.tables, &statement.pool);
-    implementation.scope(inputs, Arc::clone(&statement.fields));
+    implementation.scope(inputs, Arc::clone(&statement.fields), Some(statement.view.clone()));
     Arc::new(ScalarUDF::new_from_impl(implementation))
 }
 
@@ -892,7 +888,11 @@ fn variant(tables: &Tables, pool: &Arc<dyn MemoryPool>) -> Arc<ScalarUDF> {
 }
 
 fn variant_impl(tables: &Tables, pool: &Arc<dyn MemoryPool>) -> crate::variant::Variant {
-    crate::variant::Variant::new(Arc::clone(pool), *tables.store.hasher())
+    crate::variant::Variant::new(
+        Arc::clone(pool),
+        *tables.store.hasher(),
+        ss58::format(tables.store.chain().ss58_format()),
+    )
 }
 
 /// Whether `statement` is `DESCRIBE` or `DESC` of a table or of a statement.

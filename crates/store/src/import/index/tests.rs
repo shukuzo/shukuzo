@@ -1,3 +1,4 @@
+use shukuzo_test_support::raw_signer;
 const BLOCKS_PER_FILE: u32 = 32;
 
 use core::ops::RangeInclusive;
@@ -5,12 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read as _};
 use std::sync::Arc;
 
-use frame_decode::storage::encode_storage_key_prefix;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v15};
 use parity_scale_codec::{Compact, Encode};
 use redb::ReadableDatabase as _;
 use scale_info::form::PortableForm;
-use scale_info::{Path, TypeInfo, meta_type};
+use scale_info::{Path, TypeInfo};
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_core::crypto::AccountId32;
@@ -18,6 +18,7 @@ use sp_runtime::generic::Preamble;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_runtime::{MultiAddress, OpaqueExtrinsic};
 use sp_storage::StateVersion;
+use sp_trie::TrieConfiguration as _;
 
 use crate::file::raw::{Presence, presence};
 use crate::file::{Row, Storage};
@@ -40,7 +41,7 @@ pub(crate) fn builders(
 ) -> Vec<parking_lot::Mutex<index::RunBuilder>> {
     wanted
         .iter()
-        .map(|index::Wanted { blocks, .. }| {
+        .map(|index::Wanted { blocks, index: _, occurrence: _, declarations: _, prefixes: _ }| {
             let lease = Arc::new({
                 let _files = store.core().files.read();
                 store.core().lease(*blocks.start())
@@ -254,7 +255,7 @@ pub(crate) fn lookup_outcomes(
         let outcome = match prepared {
             Ok(prepared) => match prepared
                 .rows(&[], usize::MAX, &mut admission, &active)
-                .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+                .and_then(Iterator::collect::<Result<Vec<_>, _>>)
             {
                 Ok(rows) => format!("{} rows", rows.len()),
                 Err(error) => refusal(error),
@@ -271,7 +272,9 @@ pub(crate) fn path(ty: scale_info::Type) -> Path<PortableForm> {
 }
 
 pub(crate) fn entry(name: &str) -> Entry {
-    Entry::Main(Entry::of(&encode_storage_key_prefix("Keys", name)).into_owned())
+    Entry::Main(
+        Entry::of(&frame_decode::storage::encode_storage_key_prefix("Keys", name)).into_owned(),
+    )
 }
 
 #[derive(TypeInfo)]
@@ -350,35 +353,39 @@ fn prefixed<E: TypeInfo + 'static, Address: TypeInfo + 'static>(
         (
             "First",
             if padded {
-                meta_type::<Blob>()
+                scale_info::meta_type::<Blob>()
             } else if upgraded {
-                meta_type::<Alias>()
+                scale_info::meta_type::<Alias>()
             } else {
-                meta_type::<AccountId32>()
+                scale_info::meta_type::<AccountId32>()
             },
             vec![v15::StorageHasher::Identity],
         ),
         (
             "Second",
-            if padded { meta_type::<Blob>() } else { meta_type::<AccountId32>() },
+            if padded {
+                scale_info::meta_type::<Blob>()
+            } else {
+                scale_info::meta_type::<AccountId32>()
+            },
             vec![v15::StorageHasher::Twox64Concat],
         ),
         (
             "Repeated",
             if padded {
-                meta_type::<(Blob, Blob, Vec<u8>)>()
+                scale_info::meta_type::<(Blob, Blob, Vec<u8>)>()
             } else {
-                meta_type::<(AccountId32, AccountId32)>()
+                scale_info::meta_type::<(AccountId32, AccountId32)>()
             },
             vec![v15::StorageHasher::Identity; if padded { 3 } else { 2 }],
         ),
-        ("Alias", meta_type::<Alias>(), vec![v15::StorageHasher::Identity]),
+        ("Alias", scale_info::meta_type::<Alias>(), vec![v15::StorageHasher::Identity]),
     ]
     .into_iter()
     .map(|(name, key, hashers)| v15::StorageEntryMetadata {
         name,
         modifier: v15::StorageEntryModifier::Default,
-        ty: v15::StorageEntryType::Map { hashers, key, value: meta_type::<u32>() },
+        ty: v15::StorageEntryType::Map { hashers, key, value: scale_info::meta_type::<u32>() },
         default: 0_u32.encode(),
         docs: Vec::new(),
     })
@@ -387,7 +394,7 @@ fn prefixed<E: TypeInfo + 'static, Address: TypeInfo + 'static>(
         entries.push(v15::StorageEntryMetadata {
             name: "Events",
             modifier: v15::StorageEntryModifier::Default,
-            ty: v15::StorageEntryType::Plain(meta_type::<Vec<EventRecord<E>>>()),
+            ty: v15::StorageEntryType::Plain(scale_info::meta_type::<Vec<EventRecord<E>>>()),
             default: vec![0],
             docs: Vec::new(),
         });
@@ -405,18 +412,18 @@ fn prefixed<E: TypeInfo + 'static, Address: TypeInfo + 'static>(
         }],
         v15::ExtrinsicMetadata {
             version: 4,
-            address_ty: meta_type::<Address>(),
-            call_ty: meta_type::<Call>(),
-            signature_ty: meta_type::<[u8; 64]>(),
-            extra_ty: meta_type::<()>(),
+            address_ty: scale_info::meta_type::<Address>(),
+            call_ty: scale_info::meta_type::<Call>(),
+            signature_ty: scale_info::meta_type::<[u8; 64]>(),
+            extra_ty: scale_info::meta_type::<()>(),
             signed_extensions: Vec::new(),
         },
-        meta_type::<()>(),
+        scale_info::meta_type::<()>(),
         Vec::new(),
         v15::OuterEnums {
-            call_enum_ty: meta_type::<Call>(),
-            event_enum_ty: meta_type::<E>(),
-            error_enum_ty: meta_type::<()>(),
+            call_enum_ty: scale_info::meta_type::<Call>(),
+            event_enum_ty: scale_info::meta_type::<E>(),
+            error_enum_ty: scale_info::meta_type::<()>(),
         },
         v15::CustomMetadata { map: BTreeMap::new() },
     )
@@ -578,7 +585,7 @@ fn index_membership_is_derived_from_signers() {
     for raw in [&unsigned, &signed] {
         assert!(matches!(
             body_row(&index, None, raw, 19, 4),
-            Err(StoreError::InvalidIndexInput { block: 19, .. })
+            Err(StoreError::InvalidIndexInput { block: 19, input: _, cause: _ })
         ));
     }
     assert!(
@@ -638,7 +645,7 @@ fn undecodable_signer_refuses_only_its_account_index() {
         assert_eq!(refusals.iter().map(|(at, _)| *at).collect::<Vec<_>>(), refused);
         assert!(refusals.iter().all(|(_, error)| matches!(
             error,
-            StoreError::InvalidIndexInput { block: 19, input: IndexInput::Signer(_), .. }
+            StoreError::InvalidIndexInput { block: 19, input: IndexInput::Signer(_), cause: _ }
         )));
     }
 }
@@ -698,7 +705,11 @@ fn signer_the_declaration_does_not_decode_refuses_its_region() {
     ] {
         assert!(matches!(
             body_row(&index, Some(&table), &payload.encode(), 19, 3),
-            Err(StoreError::InvalidIndexInput { block: 19, input: IndexInput::Signer(3), .. })
+            Err(StoreError::InvalidIndexInput {
+                block: 19,
+                input: IndexInput::Signer(3),
+                cause: _
+            })
         ));
     }
 }
@@ -706,7 +717,6 @@ fn signer_the_declaration_does_not_decode_refuses_its_region() {
 /// Finney block 9,495,815 has Id signers and one Raw address, which has no signer posting.
 #[test]
 fn finalized_raw_address_has_no_signer_posting() {
-    use shukuzo_test_support::raw_signer;
     let (_, extrinsics, metadata) = raw_signer::block();
     let metadata = crate::runtime::Metadata::try_new(&metadata.encode()).unwrap();
     let table = signer_of(&metadata).unwrap();
@@ -793,7 +803,11 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
                 ("Second", [sp_crypto_hashing::twox_64(&account).as_slice(), &account].concat()),
                 ("Repeated", [account.as_slice(), &other].concat()),
             ] {
-                let key = [encode_storage_key_prefix("Keys", name).as_slice(), &suffix].concat();
+                let key = [
+                    frame_decode::storage::encode_storage_key_prefix("Keys", name).as_slice(),
+                    &suffix,
+                ]
+                .concat();
                 crate::state::flat::tests::set(
                     &mut flat,
                     &key.as_slice(),
@@ -955,8 +969,10 @@ fn index_closing_source_rows(with_events: bool, key_count: u32, birth: bool, car
     {
         let directory = shukuzo_test_utils::directory::scratch();
         let source = entry(if with_events { "Events" } else { "First" });
-        let source_key =
-            encode_storage_key_prefix("Keys", if with_events { "Events" } else { "First" });
+        let source_key = frame_decode::storage::encode_storage_key_prefix(
+            "Keys",
+            if with_events { "Events" } else { "First" },
+        );
         let account = [7_u8; 32];
         let (initial_key, initial_value) = if carried {
             (
@@ -1166,10 +1182,9 @@ fn index_closing_source_rows(with_events: bool, key_count: u32, birth: bool, car
 
 #[test]
 fn v14_bodies_resolve_their_signers() {
-    use shukuzo_test_utils::vectors::protected;
-
     let vector: serde_json::Value =
-        serde_json::from_slice(&protected("v14-bodies/bodies.json")).unwrap();
+        serde_json::from_slice(&shukuzo_test_utils::vectors::protected("v14-bodies/bodies.json"))
+            .unwrap();
     let runtimes = vector["runtimes"].as_array().unwrap();
     assert_eq!(runtimes.len(), 43);
     let index = Entry::Index(path(AccountId32::type_info()));
@@ -1177,7 +1192,8 @@ fn v14_bodies_resolve_their_signers() {
         let spec = runtime["spec_version"].as_u64().unwrap();
         let mut bytes = Vec::new();
         let _ = flate2::read::GzDecoder::new(
-            &protected(format!("v14-bodies/metadata/{spec}.scale.gz"))[..],
+            &shukuzo_test_utils::vectors::protected(format!("v14-bodies/metadata/{spec}.scale.gz"))
+                [..],
         )
         .read_to_end(&mut bytes)
         .unwrap();
@@ -1264,7 +1280,11 @@ fn earlier_declaration_change_rederives_snapshot() {
         vec![(
             None,
             vec![(
-                [encode_storage_key_prefix("Keys", "First").as_slice(), &account].concat(),
+                [
+                    frame_decode::storage::encode_storage_key_prefix("Keys", "First").as_slice(),
+                    &account,
+                ]
+                .concat(),
                 Some(0_u32.encode()),
             )],
         )],
@@ -1312,10 +1332,7 @@ fn earlier_declaration_change_rederives_snapshot() {
 /// Every derived Index file is deleted, so neither path can read one.
 #[test]
 fn closing_and_kept_file_index_rows_are_equal() {
-    use sp_storage::well_known_keys::CODE;
-    use sp_trie::{LayoutV1, TrieConfiguration as _};
-
-    let prefix = |name| encode_storage_key_prefix("Keys", name).to_vec();
+    let prefix = |name| frame_decode::storage::encode_storage_key_prefix("Keys", name).to_vec();
     let first = |account: u8| [prefix("First"), vec![account; 32]].concat();
     let second = |account: u8| {
         let account = [account; 32];
@@ -1331,7 +1348,7 @@ fn closing_and_kept_file_index_rows_are_equal() {
         prefixed::<RuntimeEvent, MultiAddress<AccountId32, u32>>(false, true, false),
     );
     let bootstrap = BTreeMap::from([
-        (CODE.to_vec(), code.clone()),
+        (sp_storage::well_known_keys::CODE.to_vec(), code.clone()),
         (first(1), 0_u32.encode()),
         (first(2), 0_u32.encode()),
         (second(3), 0_u32.encode()),
@@ -1379,7 +1396,7 @@ fn closing_and_kept_file_index_rows_are_equal() {
         sp_core::H256::zero(),
         states.iter().zip(&bodies).map(|(state, bodies)| {
             (
-                LayoutV1::<BlakeTwo256>::trie_root(state),
+                sp_trie::LayoutV1::<BlakeTwo256>::trie_root(state),
                 BlakeTwo256::ordered_trie_root(
                     bodies.iter().map(Encode::encode).collect(),
                     StateVersion::V0,
@@ -1396,7 +1413,7 @@ fn closing_and_kept_file_index_rows_are_equal() {
         .collect();
     let document = serde_json::to_vec(&shukuzo_test_support::spec::document(
         "generated",
-        [(CODE.to_vec(), code)],
+        [(sp_storage::well_known_keys::CODE.to_vec(), code)],
         &forks,
     ))
     .unwrap();
@@ -1676,8 +1693,8 @@ fn a_trailing_unit_outside_the_event_arm_is_not_posted() {
                         modifier: v15::StorageEntryModifier::Default,
                         ty: v15::StorageEntryType::Map {
                             hashers: vec![v15::StorageHasher::Identity],
-                            key: meta_type::<TrailingUnit>(),
-                            value: meta_type::<u32>(),
+                            key: scale_info::meta_type::<TrailingUnit>(),
+                            value: scale_info::meta_type::<u32>(),
                         },
                         default: 0_u32.encode(),
                         docs: Vec::new(),
@@ -1687,8 +1704,8 @@ fn a_trailing_unit_outside_the_event_arm_is_not_posted() {
                         modifier: v15::StorageEntryModifier::Default,
                         ty: v15::StorageEntryType::Map {
                             hashers: vec![v15::StorageHasher::Identity],
-                            key: meta_type::<TrailingUnit>(),
-                            value: meta_type::<u32>(),
+                            key: scale_info::meta_type::<TrailingUnit>(),
+                            value: scale_info::meta_type::<u32>(),
                         },
                         default: 0_u32.encode(),
                         docs: Vec::new(),
@@ -1696,7 +1713,9 @@ fn a_trailing_unit_outside_the_event_arm_is_not_posted() {
                     v15::StorageEntryMetadata {
                         name: "Events",
                         modifier: v15::StorageEntryModifier::Default,
-                        ty: v15::StorageEntryType::Plain(meta_type::<Vec<TrailingRecord>>()),
+                        ty: v15::StorageEntryType::Plain(scale_info::meta_type::<
+                            Vec<TrailingRecord>,
+                        >()),
                         default: vec![0],
                         docs: Vec::new(),
                     },
@@ -1711,24 +1730,24 @@ fn a_trailing_unit_outside_the_event_arm_is_not_posted() {
         }],
         v15::ExtrinsicMetadata {
             version: 4,
-            address_ty: meta_type::<MultiAddress<AccountId32, u32>>(),
-            call_ty: meta_type::<Call>(),
-            signature_ty: meta_type::<[u8; 64]>(),
-            extra_ty: meta_type::<()>(),
+            address_ty: scale_info::meta_type::<MultiAddress<AccountId32, u32>>(),
+            call_ty: scale_info::meta_type::<Call>(),
+            signature_ty: scale_info::meta_type::<[u8; 64]>(),
+            extra_ty: scale_info::meta_type::<()>(),
             signed_extensions: Vec::new(),
         },
-        meta_type::<()>(),
+        scale_info::meta_type::<()>(),
         Vec::new(),
         v15::OuterEnums {
-            call_enum_ty: meta_type::<Call>(),
-            event_enum_ty: meta_type::<UnitOuter>(),
-            error_enum_ty: meta_type::<()>(),
+            call_enum_ty: scale_info::meta_type::<Call>(),
+            event_enum_ty: scale_info::meta_type::<UnitOuter>(),
+            error_enum_ty: scale_info::meta_type::<()>(),
         },
         v15::CustomMetadata { map: BTreeMap::new() },
     )
     .into();
     let code = shukuzo_test_support::runtime::metadata_code(1, 1, metadata);
-    let events_key = encode_storage_key_prefix("Keys", "Events").to_vec();
+    let events_key = frame_decode::storage::encode_storage_key_prefix("Keys", "Events").to_vec();
     let encoded_events = vec![
         TrailingRecord {
             phase: UnitPhase::ApplyExtrinsic(0),
@@ -1776,7 +1795,10 @@ fn a_trailing_unit_outside_the_event_arm_is_not_posted() {
     let history = store
         .history(
             &head,
-            &[crate::import::Requested { entries: BTreeSet::from([index.clone()]), blocks: block..=block }],
+            &[crate::import::Requested {
+                entries: BTreeSet::from([index.clone()]),
+                blocks: block..=block,
+            }],
             Some(&budget),
         )
         .unwrap();

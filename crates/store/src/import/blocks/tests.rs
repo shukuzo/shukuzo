@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use parity_scale_codec::Encode;
+use sc_client_api::backend::NewBlockState;
 use shukuzo_core::block::Header;
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_test_support::spec;
@@ -13,7 +14,6 @@ use crate::chain::tests::chain;
 use crate::finality::Finalized;
 use crate::import::{Direction, HeaderProof};
 use crate::pruning::Pruning;
-use crate::store::RESUME;
 use crate::{ErrorKind, Store, StoreError};
 
 fn setup(end: u32) -> (Scratch, Arc<Store>, Finalized) {
@@ -53,7 +53,8 @@ fn setup(end: u32) -> (Scratch, Arc<Store>, Finalized) {
             )
             .unwrap();
     }
-    let _ = write.open_table(RESUME).unwrap().insert(0, (end, header.hash().0)).unwrap();
+    let _ =
+        write.open_table(crate::store::RESUME).unwrap().insert(0, (end, header.hash().0)).unwrap();
     write.commit().unwrap();
     let mut published = store.core().facts();
     published.committed = Some(crate::store::CommittedHead::new(end, &header.hash()));
@@ -78,7 +79,7 @@ fn captured_headers_decode_after_releasing_catalogue() {
     });
     let captured = store.blocks(&head, 1..=1, charge.budget()).unwrap();
     let captures = admissions.load(core::sync::atomic::Ordering::Relaxed);
-    let (crate::finality::Row { header, .. }, held) = captured
+    let (crate::finality::Row { header, proof: _, encoded: _ }, held) = captured
         .headers(1..=1, Direction::Forward, HeaderProof::Held, None)
         .next()
         .unwrap()
@@ -304,17 +305,14 @@ fn body_batch_reads_bodies_in_either_order() {
 
 #[test]
 fn body_output_admission_refusals_preserve_their_cause() {
-    use crate::store::tests::{Signed, finalize, import};
-    use sc_client_api::backend::NewBlockState;
-
-    let chain = Signed::new();
+    let chain = crate::store::tests::Signed::new();
     let directory = directory::scratch();
     let store = chain.open(directory.path(), None);
     let body = vec![OpaqueExtrinsic::from_bytes(&vec![7_u8; 17].encode()).unwrap()];
     let expected = body.iter().map(Encode::encode).collect::<Vec<_>>();
     let (header, changes) = chain.child(&store, &chain.headers[0], (b"key", vec![1; 4]), &body);
-    import(&store, &header, changes, body, NewBlockState::Best).unwrap();
-    finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
+    crate::store::tests::import(&store, &header, changes, body, NewBlockState::Best).unwrap();
+    crate::store::tests::finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
     crate::store::tests::freeze(&store);
     crate::store::drain::tests::drain_frozen(&store);
     let head = store.finalized(None).unwrap().unwrap();

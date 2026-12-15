@@ -1,23 +1,20 @@
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray as _, FixedSizeBinaryBuilder, StringBuilder};
-use arrow::compute::cast;
-use arrow::datatypes::{DataType, FieldRef};
+use arrow::compute;
+use arrow::datatypes::DataType;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::metadata::{FieldMetadata, ScalarAndMetadata};
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
-use datafusion::functions::core::with_metadata::WithMetadataFunc;
 use datafusion::logical_expr::expr::{BinaryExpr, InList, ScalarFunction};
 use datafusion::logical_expr::expr_fn::SimpleScalarUDF;
 use datafusion::logical_expr::expr_rewriter::FunctionRewrite;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
 use datafusion::logical_expr::{
-    ColumnarValue, Documentation, Expr, ExprSchemable as _, Operator, ReturnFieldArgs,
-    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility,
+    ColumnarValue, Expr, ExprSchemable as _, Operator, ScalarUDF, Signature, TypeSignature,
+    Volatility,
 };
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator};
-use shukuzo_core::schema;
 use shukuzo_core::ss58::{self, DecodeError, Format};
 use sp_core::crypto::Ss58AddressFormat;
 
@@ -42,7 +39,7 @@ fn argument(arguments: &[ColumnarValue], kind: &DataType) -> Result<(ArrayRef, S
         ColumnarValue::Scalar(_) => Shape::Scalar,
         ColumnarValue::Array(_) => Shape::Array,
     };
-    Ok((cast(&argument.to_array(1)?, kind)?, shape))
+    Ok((compute::cast(&argument.to_array(1)?, kind)?, shape))
 }
 
 /// `output` in the shape of the argument it was computed from.
@@ -53,13 +50,17 @@ fn shaped(output: ArrayRef, shape: Shape) -> Result<ColumnarValue> {
     })
 }
 
-fn required(format: Option<Ss58AddressFormat>) -> Result<Format> {
-    let Some(format) = format else {
+pub(crate) fn format(format: Option<Ss58AddressFormat>) -> Option<Format> {
+    format.map(|format| Format::bind(format.prefix()).expect("the chain validates its SS58 format"))
+}
+
+fn required(value: Option<Ss58AddressFormat>) -> Result<Format> {
+    let Some(format) = format(value) else {
         return Err(DataFusionError::Plan(String::from(
             "ss58 requires properties.ss58Format in the chain specification",
         )));
     };
-    Ok(Format::bind(format.prefix()).expect("the chain validates its SS58 format"))
+    Ok(format)
 }
 
 pub(crate) fn encode(format: Option<Ss58AddressFormat>) -> ScalarUDF {
@@ -134,42 +135,51 @@ fn decode_text(input: &dyn Array, format: Option<Ss58AddressFormat>) -> Result<A
     Ok(Arc::new(output.finish()))
 }
 
-pub(crate) fn literal(text: &str, format: Option<Ss58AddressFormat>) -> Result<ScalarValue> {
-    let bytes = account(text, None, required(format)?)?;
-    Ok(ScalarValue::FixedSizeBinary(ACCOUNT_LEN, Some(Vec::from(bytes))))
-}
-
 fn account(text: &str, row: Option<usize>, format: Format) -> Result<[u8; ss58::ACCOUNT_BYTES]> {
-    let reason = match format.decode(text) {
+    let error = match format.decode(text) {
         Ok(bytes) => return Ok(bytes),
-        Err(DecodeError::ChecksumMismatch) => String::from("invalid checksum"),
-        Err(DecodeError::InvalidDigit) => String::from("invalid base58 character"),
-        Err(DecodeError::InvalidLength) => String::from("invalid length or leading zeroes"),
-        Err(DecodeError::PrefixMismatch) => format!("expected SS58 prefix {}", format.number()),
-        Err(DecodeError::TextTooLong) => {
-            return Err(match row {
-                Some(row) => DataFusionError::Execution(format!(
-                    "from_ss58 AccountId32 exceeds {} characters at batch row {row}",
-                    ss58::MAX_TEXT
-                )),
-                None => DataFusionError::Plan(format!(
-                    "SS58 account exceeds {} characters",
-                    ss58::MAX_TEXT
-                )),
-            });
-        }
+        Err(error) => error,
     };
+    if error == DecodeError::TextTooLong {
+        return Err(match row {
+            Some(row) => DataFusionError::Execution(format!(
+                "from_ss58 AccountId32 exceeds {} characters at batch row {row}",
+                ss58::MAX_TEXT
+            )),
+            None => DataFusionError::Plan(error.reason(format.number())),
+        });
+    }
+    let reason = error.reason(format.number());
     Err(DataFusionError::Plan(match row {
         Some(row) => format!("from_ss58 at batch row {row}: '{text}': {reason}"),
         None => format!("from_ss58: '{text}': {reason}"),
     }))
 }
 
-#[derive(Debug)]
-pub(crate) struct Comparisons {
-    decode: Arc<ScalarUDF>,
-    bound: Arc<ScalarUDF>,
+/// Parses exact `0x`-prefixed hexadecimal of `width` bytes.
+pub(crate) fn fixed_hex(text: &str, width: usize) -> Result<Vec<u8>> {
+    let Some(digits) = text.strip_prefix("0x") else {
+        return Err(DataFusionError::Plan(format!(
+            "fixed binary of {width} bytes requires 0x followed by {} hex digits, got '{text}'",
+            width * 2
+        )));
+    };
+    if digits.len() != width * 2 {
+        return Err(DataFusionError::Plan(format!(
+            "fixed binary of {width} bytes requires 0x followed by {} hex digits, got '{text}'",
+            width * 2
+        )));
+    }
+    hex::decode(digits).map_err(|error| {
+        DataFusionError::Plan(format!(
+            "invalid hex literal '{text}' for {width}-byte fixed binary: {error}"
+        ))
+    })
 }
+
+/// Rewrites text literals and parameters compared against `FixedSizeBinary(n)` using exact `0x` hex.
+#[derive(Debug)]
+pub(crate) struct Comparisons;
 
 const DISTINCT: &str = "IS DISTINCT FROM";
 const NOT_DISTINCT: &str = "IS NOT DISTINCT FROM";
@@ -206,7 +216,7 @@ impl ExprPlanner for Comparisons {
     ) -> Result<PlannerResult<RawBinaryExpr>> {
         #[expect(
             clippy::wildcard_enum_match_arm,
-            reason = "only equality and inequality use SS58 spellings"
+            reason = "only equality and inequality rewrite fixed-binary hex spellings"
         )]
         let op = match &expr.op {
             BinaryOperator::Eq => Operator::Eq,
@@ -218,14 +228,15 @@ impl ExprPlanner for Comparisons {
         };
         let left = conversion(&expr.left, &expr.right, schema)?;
         let right = conversion(&expr.right, &expr.left, schema)?;
-        if left == Conversion::Keep
-            && right == Conversion::Keep
-            && !matches!(expr.op, BinaryOperator::Custom(_))
-        {
+        if left.is_none() && right.is_none() && !matches!(expr.op, BinaryOperator::Custom(_)) {
             return Ok(PlannerResult::Original(expr));
         }
-        expr.left = self.convert(expr.left, left);
-        expr.right = self.convert(expr.right, right);
+        if let Some(width) = left {
+            expr.left = convert(expr.left, width)?;
+        }
+        if let Some(width) = right {
+            expr.right = convert(expr.right, width)?;
+        }
         Ok(PlannerResult::Planned(Expr::BinaryExpr(BinaryExpr::new(
             Box::new(expr.left),
             op,
@@ -236,7 +247,7 @@ impl ExprPlanner for Comparisons {
 
 impl FunctionRewrite for Comparisons {
     fn name(&self) -> &str {
-        "account_comparisons"
+        "fixed_binary_comparisons"
     }
 
     fn rewrite(
@@ -250,7 +261,7 @@ impl FunctionRewrite for Comparisons {
             reason = "the other upstream expressions are unchanged"
         )]
         match expr {
-            Expr::InList(list) => self.list(list, schema),
+            Expr::InList(list) => list_rewrite(list, schema),
             other => Ok(Transformed::no(other)),
         }
     }
@@ -260,154 +271,115 @@ impl Comparisons {
     pub(crate) fn needed(expression: &Expr) -> bool {
         matches!(expression, Expr::InList(_))
     }
+}
 
-    pub(crate) fn new(decode: Arc<ScalarUDF>, format: Option<Ss58AddressFormat>) -> Self {
-        let bound = Arc::new(ScalarUDF::from(SimpleScalarUDF::new_with_signature(
-            "account_comparison_operand",
-            Signature::any(1, Volatility::Immutable),
-            DataType::BinaryView,
-            Arc::new(move |arguments| bound_operand(arguments, format)),
-        )));
-        Self { decode, bound }
-    }
-
-    fn convert(&self, expr: Expr, turn: Conversion) -> Expr {
-        let function = match turn {
-            Conversion::Keep => return expr,
-            Conversion::Address => &self.decode,
-            Conversion::Parameter => &self.bound,
-        };
-        Expr::ScalarFunction(ScalarFunction::new_udf(Arc::clone(function), vec![expr]))
-    }
-
-    fn list(&self, mut input: InList, schema: &DFSchema) -> Result<Transformed<Expr>> {
-        let mut changed = false;
-        if input.expr.get_type(schema)?.is_string() {
-            for value in &input.list {
-                let turn = conversion(&input.expr, value, schema)?;
-                if turn != Conversion::Keep {
-                    input.expr = Box::new(self.convert(*input.expr, turn));
-                    changed = true;
-                    break;
-                }
-            }
-        } else {
-            for value in &mut input.list {
-                let turn = conversion(value, &input.expr, schema)?;
-                if turn != Conversion::Keep {
-                    let text = core::mem::replace(value, Expr::Literal(ScalarValue::Null, None));
-                    *value = self.convert(text, turn);
-                    changed = true;
-                }
+fn list_rewrite(mut input: InList, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    let mut changed = false;
+    if matches!(input.expr.as_ref(), Expr::Placeholder(_))
+        || input.expr.get_type(schema)?.is_string()
+    {
+        for value in &input.list {
+            if let Some(width) = conversion(&input.expr, value, schema)? {
+                input.expr = Box::new(convert(*input.expr, width)?);
+                changed = true;
+                break;
             }
         }
-        Ok(Transformed::new(
-            Expr::InList(input),
-            changed,
-            datafusion::common::tree_node::TreeNodeRecursion::Continue,
-        ))
+    } else {
+        for value in &mut input.list {
+            if let Some(width) = conversion(value, &input.expr, schema)? {
+                let text = core::mem::replace(value, Expr::Literal(ScalarValue::Null, None));
+                *value = convert(text, width)?;
+                changed = true;
+            }
+        }
     }
+    Ok(Transformed::new(
+        Expr::InList(input),
+        changed,
+        datafusion::common::tree_node::TreeNodeRecursion::Continue,
+    ))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Conversion {
-    Keep,
-    Address,
-    Parameter,
-}
-
-fn conversion(text: &Expr, other: &Expr, schema: &DFSchema) -> Result<Conversion> {
+fn conversion(text: &Expr, other: &Expr, schema: &DFSchema) -> Result<Option<i32>> {
     let parameter = matches!(text, Expr::Placeholder(_));
-    if !parameter && !text.get_type(schema).is_ok_and(|kind| kind.is_string()) {
-        return Ok(Conversion::Keep);
+    if !parameter && !text.get_type(schema)?.is_string() {
+        return Ok(None);
     }
     if matches!(other, Expr::Placeholder(_)) {
-        return Ok(Conversion::Keep);
+        return Ok(None);
     }
-    let Ok(data) = other.get_type(schema) else { return Ok(Conversion::Keep) };
-    if !crate::arguments::is_binary(&data) {
-        return Ok(Conversion::Keep);
-    }
-    let metadata = other.metadata(schema)?;
-    if let Some(hasher) = metadata.inner().get("hasher")
-        && !parameter
+    if let DataType::FixedSizeBinary(width) = other.get_type(schema)?
+        && width >= 0_i32
     {
-        return Err(DataFusionError::Plan(format!("cannot compare {hasher} digest with text")));
+        return Ok(Some(width));
     }
-    if data != DataType::FixedSizeBinary(ACCOUNT_LEN)
-        || !metadata.inner().contains_key(schema::ACCOUNT)
-    {
-        return Ok(Conversion::Keep);
-    }
-    Ok(if parameter { Conversion::Parameter } else { Conversion::Address })
+    Ok(None)
 }
 
-fn bound_operand(
-    arguments: &[ColumnarValue],
-    format: Option<Ss58AddressFormat>,
-) -> Result<ColumnarValue> {
+fn convert(expr: Expr, width: i32) -> Result<Expr> {
+    let byte_len = usize::try_from(width).expect("fixed binary width is non-negative");
+    if let Expr::Literal(value, _) = &expr {
+        if let Some(Some(text)) = value.try_as_str() {
+            let bytes = fixed_hex(text, byte_len)?;
+            return Ok(Expr::Literal(ScalarValue::FixedSizeBinary(width, Some(bytes)), None));
+        }
+        if value.is_null() {
+            return Ok(Expr::Literal(ScalarValue::FixedSizeBinary(width, None), None));
+        }
+    }
+    let function = Arc::new(ScalarUDF::from(SimpleScalarUDF::new_with_signature(
+        "fixed_binary_hex_operand",
+        Signature::any(1, Volatility::Immutable),
+        DataType::FixedSizeBinary(width),
+        Arc::new(move |arguments| fixed_hex_operand(arguments, width)),
+    )));
+    Ok(Expr::ScalarFunction(ScalarFunction::new_udf(function, vec![expr])))
+}
+
+fn fixed_hex_operand(arguments: &[ColumnarValue], width: i32) -> Result<ColumnarValue> {
     let [value] = arguments else {
-        return Err(DataFusionError::Internal(String::from("account comparison has one operand")));
+        return Err(DataFusionError::Internal(String::from(
+            "fixed binary comparison has one operand",
+        )));
     };
+    let byte_len = usize::try_from(width).expect("fixed binary width is non-negative");
     if value.data_type().is_string() {
         let (input, shape) = argument(arguments, &DataType::Utf8View)?;
-        let output = decode_text(input.as_ref(), format)?;
-        return shaped(cast(&output, &DataType::BinaryView)?, shape);
+        let input = input.as_string_view();
+        let mut output = FixedSizeBinaryBuilder::with_capacity(input.len(), width);
+        for text in input.iter() {
+            match text {
+                Some(text) => output.append_value(fixed_hex(text, byte_len)?)?,
+                None => output.append_null(),
+            }
+        }
+        return shaped(Arc::new(output.finish()), shape);
     }
-    if !crate::arguments::is_binary(&value.data_type()) && value.data_type() != DataType::Null {
-        return Err(DataFusionError::Execution(format!(
-            "account comparison requires text or bytes, got {}",
+    if value.data_type() == DataType::Null {
+        let (input, shape) = argument(arguments, &DataType::FixedSizeBinary(width))?;
+        return shaped(input, shape);
+    }
+    if !crate::arguments::is_binary(&value.data_type()) {
+        return Err(DataFusionError::Plan(format!(
+            "fixed binary comparison requires 0x hex text or bytes, got {}",
             value.data_type()
         )));
     }
-    let (output, shape) = argument(arguments, &DataType::BinaryView)?;
-    shaped(output, shape)
-}
-
-pub(crate) fn parameter(value: ScalarAndMetadata) -> ScalarAndMetadata {
-    let (value, metadata) = value.into_inner();
-    let Some(metadata) = metadata else { return ScalarAndMetadata::new(value, None) };
-    if !metadata.inner().contains_key(schema::ACCOUNT) {
-        return ScalarAndMetadata::new(value, Some(metadata));
-    }
-    let mut fields = metadata.inner().clone();
-    let _ = fields.remove(schema::ACCOUNT);
-    ScalarAndMetadata::new(value, Some(FieldMetadata::new(fields)))
-}
-
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Metadata(pub WithMetadataFunc);
-
-impl ScalarUDFImpl for Metadata {
-    fn name(&self) -> &str {
-        self.0.name()
-    }
-
-    fn signature(&self) -> &Signature {
-        self.0.signature()
-    }
-
-    fn documentation(&self) -> Option<&Documentation> {
-        self.0.documentation()
-    }
-
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        self.0.return_type(arg_types)
-    }
-
-    fn return_field_from_args(&self, args: ReturnFieldArgs<'_>) -> Result<FieldRef> {
-        for key in args.scalar_arguments.iter().skip(1).step_by(2) {
-            if matches!(key.and_then(ScalarValue::try_as_str), Some(Some(schema::ACCOUNT))) {
+    let (input, shape) = argument(arguments, &DataType::BinaryView)?;
+    let input = input.as_binary_view();
+    let mut output = FixedSizeBinaryBuilder::with_capacity(input.len(), width);
+    for bytes in input.iter() {
+        match bytes {
+            Some(bytes) if bytes.len() == byte_len => output.append_value(bytes)?,
+            Some(bytes) => {
                 return Err(DataFusionError::Plan(format!(
-                    "with_metadata cannot set {}",
-                    schema::ACCOUNT
+                    "expected {byte_len} bytes for fixed binary comparison, got {}",
+                    bytes.len()
                 )));
             }
+            None => output.append_null(),
         }
-        self.0.return_field_from_args(args)
     }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        self.0.invoke_with_args(args)
-    }
+    shaped(Arc::new(output.finish()), shape)
 }

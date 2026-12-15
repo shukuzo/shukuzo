@@ -15,8 +15,9 @@ pub(crate) mod compile;
 mod definition;
 pub(crate) mod reader;
 
-pub(crate) use reader::read;
-pub use reader::{Resolved, Retained};
+pub use reader::{
+    ErrorArm, ErrorDeclarations, ErrorEntry, ErrorsAt, Resolved, Retained, UnreadError,
+};
 
 pub use definition::{Arm, Constant, Definition, Domain, Method, Storage};
 pub use shukuzo_core::extrinsic::Envelope;

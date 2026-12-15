@@ -5,19 +5,21 @@
 //! option that takes values reads every following argument up to the next option. `--` ends the
 //! options. Anything else that starts with `-` is an unknown option.
 
-use crate::cli::{
-    Chain, Cli, Command, Cors, Directory, Format, Interfaces, Keystore, Location, Log, Metrics,
-    NodeKey, Password, Peers, RateLimit, Run, proof, pruning, query, status,
-};
 use core::fmt;
 use core::num::NonZeroU32;
 use core::str::FromStr;
+use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
+
 use sc_network::config::{MultiaddrWithPeerId, SyncMode};
 use sc_service::config::{IpNetwork, Multiaddr, RpcMethods};
 use sp_core::crypto::SecretString;
-use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
 use tracing_subscriber::filter::Directive;
+
+use crate::cli::{
+    Chain, Cli, Command, Cors, Directory, Format, Interfaces, Keystore, Location, Log, Metrics,
+    NodeKey, Password, Peers, RateLimit, Run, pruning, query, status,
+};
 
 /// How many values a Substrate node option takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,8 +313,10 @@ pub enum Misuse {
     Refused { option: String, answer: &'static str },
 }
 
-// A usage error holds its misuse boxed; the largest case is a refusal's option and answer.
-const _: () = assert!(size_of::<Misuse>() == 5 * size_of::<usize>());
+const _: () = assert!(
+    size_of::<Misuse>() == 5 * size_of::<usize>(),
+    "a misuse occupies five words for a refusal's option and answer",
+);
 
 /// A value an option does not read.
 #[derive(Debug, PartialEq, Eq)]
@@ -380,6 +384,12 @@ pub(crate) struct Reader<'arguments> {
 }
 
 impl<'arguments> Reader<'arguments> {
+    /// Whether `argument` is an option, which ends the values before it.
+    pub(crate) fn option(argument: &OsStr) -> bool {
+        let bytes = argument.as_encoded_bytes();
+        bytes.len() > 1 && bytes.first() == Some(&b'-')
+    }
+
     pub(crate) fn misuse(&self, misuse: Misuse) -> UsageError {
         UsageError { misuse: Box::new(misuse), usage: self.usage }
     }
@@ -398,10 +408,47 @@ impl<'arguments> Reader<'arguments> {
         })))
     }
 
-    /// Whether `argument` is an option, which ends the values before it.
-    pub(crate) fn option(argument: &OsStr) -> bool {
-        let bytes = argument.as_encoded_bytes();
-        bytes.len() > 1 && bytes.first() == Some(&b'-')
+    pub(crate) fn flag(&self, option: &str, inline: Option<&str>) -> Result<(), UsageError> {
+        match inline {
+            Some(_) => Err(self.misuse(Misuse::UnexpectedValue(String::from(option)))),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn text(
+        &self,
+        option: &str,
+        value: &'arguments OsStr,
+    ) -> Result<&'arguments str, UsageError> {
+        let Some(text) = value.to_str() else {
+            return Err(self.invalid(option, value, "UTF-8 text"));
+        };
+        Ok(text)
+    }
+
+    pub(crate) fn parsed<T: FromStr>(
+        &self,
+        option: &str,
+        value: &'arguments OsStr,
+        expected: &'static str,
+    ) -> Result<T, UsageError> {
+        let Ok(parsed) = self.text(option, value)?.parse() else {
+            return Err(self.invalid(option, value, expected));
+        };
+        Ok(parsed)
+    }
+
+    /// Sets `slot` to `value`, refusing an option given twice.
+    pub(crate) fn once<T>(
+        &self,
+        slot: &mut Option<T>,
+        option: &str,
+        value: T,
+    ) -> Result<(), UsageError> {
+        if slot.replace(value).is_some() {
+            return Err(self.misuse(Misuse::Duplicate(String::from(option))));
+        }
+        Ok(())
     }
 
     pub(crate) fn token(&mut self) -> Result<Option<Token<'arguments>>, UsageError> {
@@ -466,6 +513,7 @@ impl<'arguments> Reader<'arguments> {
             return Ok(vec![OsStr::new(value)]);
         }
         let mut values = vec![self.value(option, None)?];
+        // Bound: Each pass takes one argument until the next option or the end of the list.
         while let Some(next) = self.arguments.get(self.next)
             && (self.ended || !Self::option(next))
         {
@@ -485,24 +533,6 @@ impl<'arguments> Reader<'arguments> {
         }
     }
 
-    pub(crate) fn flag(&self, option: &str, inline: Option<&str>) -> Result<(), UsageError> {
-        match inline {
-            Some(_) => Err(self.misuse(Misuse::UnexpectedValue(String::from(option)))),
-            None => Ok(()),
-        }
-    }
-
-    pub(crate) fn text(
-        &self,
-        option: &str,
-        value: &'arguments OsStr,
-    ) -> Result<&'arguments str, UsageError> {
-        let Some(text) = value.to_str() else {
-            return Err(self.invalid(option, value, "UTF-8 text"));
-        };
-        Ok(text)
-    }
-
     /// The value of `option` as UTF-8 text.
     pub(crate) fn string(
         &mut self,
@@ -511,31 +541,6 @@ impl<'arguments> Reader<'arguments> {
     ) -> Result<&'arguments str, UsageError> {
         let value = self.value(option, inline)?;
         self.text(option, value)
-    }
-
-    pub(crate) fn parsed<T: FromStr>(
-        &self,
-        option: &str,
-        value: &'arguments OsStr,
-        expected: &'static str,
-    ) -> Result<T, UsageError> {
-        let Ok(parsed) = self.text(option, value)?.parse() else {
-            return Err(self.invalid(option, value, expected));
-        };
-        Ok(parsed)
-    }
-
-    /// Sets `slot` to `value`, refusing an option given twice.
-    pub(crate) fn once<T>(
-        &self,
-        slot: &mut Option<T>,
-        option: &str,
-        value: T,
-    ) -> Result<(), UsageError> {
-        if slot.replace(value).is_some() {
-            return Err(self.misuse(Misuse::Duplicate(String::from(option))));
-        }
-        Ok(())
     }
 }
 
@@ -623,6 +628,7 @@ pub fn parse(arguments: &[OsString]) -> Result<Cli, UsageError> {
     let mut log = Log { directives: Vec::new(), colored: true };
     let mut root = Root::default();
     let mut decided = Vec::new();
+    // Bound: Each pass reads a token until the first positional argument or the end of input.
     while let Some(token) = reader.token()? {
         match common(&mut reader, &token, &mut log)? {
             Some(Common::Help) => return Ok(cli(Command::Help(ROOT), log, decided)),
@@ -1100,6 +1106,7 @@ fn subcommand(reader: &mut Reader<'_>, name: &OsStr, mut log: Log) -> Result<Cli
     };
     reader.usage = kind.usage();
     let mut command = Subcommand::new(kind);
+    // Bound: Each pass consumes a token until the subcommand runs out of arguments.
     while let Some(token) = reader.token()? {
         match common(reader, &token, &mut log)? {
             Some(Common::Help) => return Ok(cli(Command::Help(kind.usage()), log, Vec::new())),
@@ -1122,7 +1129,7 @@ struct Subcommand {
     connect: Option<url::Url>,
     format: Option<Format>,
     output: Option<PathBuf>,
-    scope: proof::Arguments,
+    scope: crate::cli::proof::Arguments,
 }
 
 impl Subcommand {
@@ -1134,7 +1141,7 @@ impl Subcommand {
             connect: None,
             format: None,
             output: None,
-            scope: proof::Arguments::default(),
+            scope: crate::cli::proof::Arguments::default(),
         }
     }
 
@@ -1205,13 +1212,17 @@ impl Subcommand {
                     return Err(reader.misuse(Misuse::Missing("--output")));
                 };
                 let scope = self.scope.scope().map_err(|misuse| reader.misuse(misuse))?;
-                Command::Prove(proof::Prove { location: self.store.location(), scope, output })
+                Command::Prove(crate::cli::proof::Prove {
+                    location: self.store.location(),
+                    scope,
+                    output,
+                })
             }
             Kind::Verify => {
                 let Some(proof) = self.positional.pop() else {
                     return Err(reader.misuse(Misuse::Missing("<PROOF>")));
                 };
-                Command::Verify(proof::Verify {
+                Command::Verify(crate::cli::proof::Verify {
                     chain: self.store.chain.unwrap_or(Chain::Finney),
                     proof: PathBuf::from(proof),
                 })

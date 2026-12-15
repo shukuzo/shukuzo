@@ -4,7 +4,6 @@
 use parity_scale_codec::Encode as _;
 use scale_info::Path;
 use shukuzo_core::merkle::{Entry, Key, StorageBytes};
-use sp_core::H256;
 
 use crate::File;
 use crate::file::packed::{self, RegionKey, RegionRole};
@@ -107,7 +106,7 @@ fn region_codecs_keep_their_bytes() {
         (
             "index binding",
             packed::Binding {
-                chain: H256::repeat_byte(3),
+                chain: sp_core::H256::repeat_byte(3),
                 kind: packed::Kind::Index,
                 range: Range::Changes(32..=63),
             }
@@ -117,7 +116,7 @@ fn region_codecs_keep_their_bytes() {
         (
             "segment binding",
             packed::Binding {
-                chain: H256::repeat_byte(3),
+                chain: sp_core::H256::repeat_byte(3),
                 kind: packed::Kind::Merkle,
                 range: Range::Segment(32..=47),
             }
@@ -127,7 +126,7 @@ fn region_codecs_keep_their_bytes() {
         (
             "snapshot binding",
             packed::Binding {
-                chain: H256::repeat_byte(3),
+                chain: sp_core::H256::repeat_byte(3),
                 kind: packed::Kind::Bodies,
                 range: Range::Snapshot(7),
             }
@@ -155,7 +154,7 @@ fn catalogue_values_keep_their_redb_bytes_and_names() {
     let cases = [
         (
             "file",
-            <File as redb::Value>::as_bytes(&file).to_vec(),
+            <File as redb::Value>::as_bytes(&file).clone(),
             "39b1e5118543e4c6f7730390d8cf0ebc7c916238ca720ba3f4890892189f20570f00000000000000",
         ),
         (
@@ -314,7 +313,7 @@ fn written(kind: &Kind, range: &Range, rows: &[crate::file::Row]) -> Vec<u8> {
         &mut output,
         tempfile::tempdir().unwrap().path(),
         &crate::file::testing::Declared {
-            chain: H256::repeat_byte(3),
+            chain: sp_core::H256::repeat_byte(3),
             kind,
             range,
             blocks_per_file: 32,
@@ -345,7 +344,7 @@ fn read_all(
     let (reader, (_, range, _)) = crate::file::testing::native_at(
         scratch.try_clone().unwrap(),
         &identity,
-        &H256::repeat_byte(3),
+        &sp_core::H256::repeat_byte(3),
         &mut charge,
         32,
         Some((kind, from)),

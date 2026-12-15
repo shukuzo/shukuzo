@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use shukuzo_core::decode::DecodeError;
-use shukuzo_core::encode::EncodeError;
 use shukuzo_core::extrinsic::ExtrinsicError;
 use shukuzo_core::memory::MemoryError;
 use shukuzo_core::merkle::MerkleError;
@@ -294,8 +293,6 @@ pub enum StoreError {
     },
     /// A memory budget refused the request.
     InsufficientMemory,
-    /// Arrow values do not encode as SCALE; the inner error says why.
-    InvalidArrays(EncodeError),
     /// An authority list is empty, has zero weight or overflows its total, or is absent.
     InvalidAuthorities,
     /// Authority set changes overlap.
@@ -945,7 +942,6 @@ impl StoreError {
                     ErrorKind::Source
                 }
             }
-            Self::InvalidArrays(source) => kind(source.kind()),
             Self::InvalidExtrinsic(source) => kind(source.kind()),
             Self::InvalidMerkle(source) => kind(source.kind()),
             Self::InvalidScale(source) => kind(source.kind()),
@@ -1104,7 +1100,6 @@ impl StoreError {
             }
             Self::InsufficientMemory => out.write_str("memory budget refused the request"),
             Self::MemoryAdmission(_) => out.write_str("caller refused a memory reservation"),
-            Self::InvalidArrays(_) => out.write_str("Arrow values do not encode as SCALE"),
             Self::InvalidAuthorities => out.write_str("authority list is absent, empty or invalid"),
             Self::InvalidAuthorityChanges => out.write_str("authority set changes overlap"),
             Self::InvalidBlock { hash } => {
@@ -1386,7 +1381,6 @@ impl error::Error for StoreError {
             Self::CreateRuntime(source) => Some(source),
             Self::Decode(source) => Some(source),
             Self::Decompress(source) => Some(source),
-            Self::InvalidArrays(source) => Some(source),
             Self::InvalidExtrinsic(source) => Some(source),
             Self::InvalidIndexDomain(source) => Some(source.as_ref()),
             Self::InvalidMerkle(source) => Some(source),
@@ -1553,12 +1547,6 @@ impl error::Error for StoreError {
 impl From<DecodeError> for StoreError {
     fn from(source: DecodeError) -> Self {
         Self::InvalidValue(source)
-    }
-}
-
-impl From<EncodeError> for StoreError {
-    fn from(source: EncodeError) -> Self {
-        Self::InvalidArrays(source)
     }
 }
 

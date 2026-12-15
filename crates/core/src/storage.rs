@@ -3,16 +3,14 @@
 use core::{error, fmt};
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray as _, FixedSizeBinaryArray};
+use arrow::array::{ArrayRef, FixedSizeBinaryArray};
 use arrow::datatypes::{DataType, FieldRef};
 use frame_decode::storage::StorageHasher;
 
 use crate::decode::program::Program;
 use crate::decode::{Column, DecodeError, admission};
-use crate::encode::{self, EncodeError};
 use crate::error::ErrorKind;
 use crate::memory::{Charge, MemoryError};
-use crate::schema::Schema;
 
 /// Reasons storage keys are not decoded or encoded.
 #[derive(Debug)]
@@ -24,8 +22,6 @@ pub enum StorageError {
     },
     /// A key part's values do not decode; the inner error says why.
     InvalidKey(DecodeError),
-    /// A key part's values do not encode; the inner error says why.
-    InvalidValue(EncodeError),
     /// A hashed key part has no hash at a row, or its column is not the hash column of its
     /// hasher.
     MissingHash,
@@ -58,7 +54,6 @@ impl StorageError {
             | Self::UnexpectedBytes { count: _ }
             | Self::UnexpectedEnd { part: _, available: _ } => ErrorKind::Source,
             Self::InvalidKey(source) => source.kind(),
-            Self::InvalidValue(source) => source.kind(),
         }
     }
 }
@@ -69,12 +64,6 @@ impl From<DecodeError> for StorageError {
     }
 }
 
-impl From<EncodeError> for StorageError {
-    fn from(source: EncodeError) -> Self {
-        Self::InvalidValue(source)
-    }
-}
-
 impl fmt::Display for StorageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -82,7 +71,6 @@ impl fmt::Display for StorageError {
                 write!(f, "key part {part} does not match its reversible hash prefix")
             }
             Self::InvalidKey(_) => f.write_str("storage key part does not decode"),
-            Self::InvalidValue(_) => f.write_str("storage key part does not encode"),
             Self::MissingHash => f.write_str("storage key part has no hash of its hasher"),
             Self::MissingProgram { part } => {
                 write!(f, "storage key part {part} does not match its schema root")
@@ -101,7 +89,6 @@ impl error::Error for StorageError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::InvalidKey(source) => Some(source),
-            Self::InvalidValue(source) => Some(source),
             Self::HashMismatch { part: _ }
             | Self::MissingHash
             | Self::MissingProgram { part: _ }
@@ -144,6 +131,18 @@ impl<'programs> KeyBatch<'programs> {
         keep: Option<&[bool]>,
         admit: &mut Charge,
     ) -> Result<Self, StorageError> {
+        Self::selected_with(keys, hashers, suffixes, keep, None, admit)
+    }
+
+    /// Like [`Self::selected`], supplying block-bound error resolution when a key selects `ModuleError`.
+    pub fn selected_with(
+        keys: &'programs [Program],
+        hashers: &[StorageHasher],
+        suffixes: &[&[u8]],
+        keep: Option<&[bool]>,
+        mut errors: Option<(&[u32], &mut dyn crate::decode::program::ErrorResolver)>,
+        admit: &mut Charge,
+    ) -> Result<Self, StorageError> {
         if hashers.is_empty() {
             return match suffixes.iter().find(|suffix| !suffix.is_empty()) {
                 Some(suffix) => Err(StorageError::UnexpectedBytes { count: suffix.len() }),
@@ -177,14 +176,16 @@ impl<'programs> KeyBatch<'programs> {
                 *cursor = rest;
             }
             let selected = keep.is_none_or(|mask| mask.get(index) == Some(&true));
+            let selection = if selected { KeySelection::Decode } else { KeySelection::Skip };
             let part = match reversible(hasher) {
                 Some(reversible) => {
-                    let decoded = if selected {
-                        Some(reversible_part(program, cursors, admit)?)
-                    } else {
-                        skip_part(program, cursors, admit)?;
-                        None
-                    };
+                    let decoded = decode_reversible_part(
+                        program,
+                        selection,
+                        cursors,
+                        errors.as_mut(),
+                        admit,
+                    )?;
                     if width != 0 {
                         check_prefixes(reversible, width, index, starts, cursors)?;
                     }
@@ -217,14 +218,50 @@ impl<'programs> KeyBatch<'programs> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeySelection {
+    Skip,
+    Decode,
+}
+
+fn decode_reversible_part<'program>(
+    program: &'program Program,
+    selection: KeySelection,
+    cursors: &mut [&[u8]],
+    errors: Option<&mut (&[u32], &mut dyn crate::decode::program::ErrorResolver)>,
+    admit: &mut Charge,
+) -> Result<Option<Part<'program>>, StorageError> {
+    if selection == KeySelection::Skip {
+        skip_part(program, cursors, admit)?;
+        return Ok(None);
+    }
+    let resolver = if program.uses_errors() {
+        errors.map(|(blocks, resolver)| (*blocks, &mut **resolver))
+    } else {
+        None
+    };
+    Ok(Some(reversible_part(program, cursors, resolver, admit)?))
+}
+
 fn reversible_part<'program>(
     program: &'program Program,
     cursors: &mut [&[u8]],
+    errors: Option<(&[u32], &mut dyn crate::decode::program::ErrorResolver)>,
     admit: &mut Charge,
 ) -> Result<Part<'program>, StorageError> {
-    let bytes = cursors.iter().map(|cursor| cursor.len()).sum();
-    let column =
-        program.decoder(cursors.len(), bytes, admit)?.extend(cursors, admit)?.finish(admit)?;
+    let column = match errors {
+        Some((blocks, resolver)) => {
+            let mut decoder = program.decoder(cursors.len(), admit)?;
+            // reason: `blocks` carries one execution block for each key cursor in the batch.
+            for (cursor, &block) in cursors.iter_mut().zip(blocks) {
+                let (next, rest) = decoder.append_with(cursor, Some((block, resolver)), admit)?;
+                *cursor = rest;
+                decoder = next;
+            }
+            decoder.finish(admit)?
+        }
+        None => program.decoder(cursors.len(), admit)?.extend(cursors, admit)?.finish(admit)?,
+    };
     Ok(Part::Value { column })
 }
 
@@ -234,7 +271,7 @@ fn skip_part(
     admit: &mut Charge,
 ) -> Result<(), StorageError> {
     for cursor in cursors {
-        program.pass_checked(cursor, &mut admit.split(0))?;
+        program.pass(cursor, &mut admit.split(0))?;
     }
     Ok(())
 }
@@ -302,7 +339,11 @@ fn hash_bytes<const WIDTH: usize>(starts: &[&[u8]]) -> Vec<u8> {
 
 /// Validates one storage suffix, visiting the SCALE bytes of each reversible part in order.
 /// The caller accepts the visited values only after the whole suffix has been checked.
-pub fn key_parts<'key, Hashers: IntoIterator<Item = StorageHasher>, Each: FnMut(usize, &'key [u8])>(
+pub fn key_parts<
+    'key,
+    Hashers: IntoIterator<Item = StorageHasher>,
+    Each: FnMut(usize, &'key [u8]),
+>(
     keys: &[Program],
     hashers: Hashers,
     mut suffix: &'key [u8],
@@ -321,7 +362,7 @@ pub fn key_parts<'key, Hashers: IntoIterator<Item = StorageHasher>, Each: FnMut(
         suffix = rest;
         if let Some(reversible) = reversible(hasher) {
             let mut scratch = admit.split(0);
-            program.pass_checked(&mut suffix, &mut scratch)?;
+            program.pass(&mut suffix, &mut scratch)?;
             let value = hash_value(reversible, width, part, start, suffix)?;
             each(part, value);
         }
@@ -404,86 +445,4 @@ pub fn append_reversible_key(
     }
     key.extend_from_slice(encoded);
     Ok(())
-}
-
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a key part is bound once per column and read by reference for each row, and a box would allocate at each bind"
-)]
-enum Encoder<'input> {
-    Reversible(encode::Rows<'input>),
-    Hash(&'input FixedSizeBinaryArray),
-}
-
-/// Bind one declared storage-key part to its immutable Arrow values.
-pub fn key<'input>(
-    hasher: StorageHasher,
-    schema: &'input Schema,
-    column: usize,
-    value: &'input dyn Array,
-) -> Result<Key<'input>, StorageError> {
-    let width = hasher.len_excluding_key();
-    let encoder = if hasher.ends_with_key() {
-        Encoder::Reversible(encode::prefixed(schema, column, value, width)?)
-    } else {
-        let Some(hashes) = value.as_fixed_size_binary_opt() else {
-            return Err(StorageError::MissingHash);
-        };
-        if column >= schema.columns().len() || usize::try_from(hashes.value_length()) != Ok(width) {
-            return Err(StorageError::MissingHash);
-        }
-        Encoder::Hash(hashes)
-    };
-    Ok(Key { hasher, encoder })
-}
-
-/// One storage-key part bound to its Arrow values, returned by [`key`]: it builds the part of any row.
-pub struct Key<'input> {
-    /// The hasher the part is declared with.
-    hasher: StorageHasher,
-    /// Where the part's bytes come from: the encoded value or a column of hashes.
-    encoder: Encoder<'input>,
-}
-
-impl fmt::Debug for Key<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Key").field("hasher", &self.hasher).finish_non_exhaustive()
-    }
-}
-
-impl Key<'_> {
-    /// The key part of row `row`: the hash prefix followed by the encoded value, or the stored hash.
-    pub fn row(&self, row: usize) -> Result<Vec<u8>, StorageError> {
-        match &self.encoder {
-            Encoder::Reversible(encode) => {
-                let mut key = encode.row(row)?;
-                match self.hasher {
-                    StorageHasher::Identity => {}
-                    StorageHasher::Twox64Concat => {
-                        hash_prefix(&mut key, sp_crypto_hashing::twox_64);
-                    }
-                    StorageHasher::Blake2_128Concat => {
-                        hash_prefix(&mut key, sp_crypto_hashing::blake2_128);
-                    }
-                    StorageHasher::Blake2_128
-                    | StorageHasher::Blake2_256
-                    | StorageHasher::Twox128
-                    | StorageHasher::Twox256 => unreachable!("the hasher keeps the key's bytes"),
-                }
-                Ok(key)
-            }
-            Encoder::Hash(hashes) => {
-                if row >= hashes.len() || hashes.is_null(row) {
-                    return Err(StorageError::MissingHash);
-                }
-                Ok(Vec::from(hashes.value(row)))
-            }
-        }
-    }
-}
-
-/// Writes the hash of a reversible key's SCALE bytes into its reserved prefix.
-fn hash_prefix<const WIDTH: usize, F: FnOnce(&[u8]) -> [u8; WIDTH]>(key: &mut [u8], hash: F) {
-    let (prefix, value) = key.split_first_chunk_mut::<WIDTH>().expect("a key has its prefix");
-    *prefix = hash(value);
 }

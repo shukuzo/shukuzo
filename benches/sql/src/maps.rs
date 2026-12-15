@@ -20,14 +20,13 @@ use shukuzo_store::Store;
 use shukuzo_store::availability::Provenance;
 use shukuzo_store::chain::Request;
 use shukuzo_store::finality::Finalized;
-use shukuzo_store::schema::Storage;
 use shukuzo_test_support::spec;
 use shukuzo_test_utils::directory::Scratch;
-use sp_core::traits::CallContext;
 use sp_runtime::traits::BlakeTwo256;
 use sp_trie::{LayoutV1, TrieConfiguration as _};
 
-use crate::{memory, query, small};
+use crate::small::{self, DeclaredStorage};
+use crate::{memory, query};
 
 const BLOCKS_PER_FILE: u32 = 32;
 const AT: u32 = 47;
@@ -166,7 +165,7 @@ fn build<F: Fn(u32) -> Vec<u8>>(
     (directory, store, expected)
 }
 
-fn fields(storage: &Storage, columns: &[usize]) -> SchemaRef {
+fn fields(storage: &DeclaredStorage, columns: &[usize]) -> SchemaRef {
     let selected = storage.fields().project(columns).unwrap();
     Arc::new(Schema::new(
         selected.fields().iter().map(|field| shukuzo_core::schema::view(field)).collect::<Vec<_>>(),
@@ -221,7 +220,7 @@ fn verify(
 }
 
 fn expected(
-    storage: &Storage,
+    storage: &DeclaredStorage,
     input: &BTreeMap<Vec<u8>, Vec<u8>>,
     columns: &[usize],
 ) -> RecordBatch {
@@ -263,7 +262,7 @@ fn expected(
 fn direct(
     store: &Arc<Store>,
     head: &Finalized,
-    storage: &Arc<Storage>,
+    storage: &DeclaredStorage,
     columns: &Arc<[usize]>,
     batch_rows: usize,
 ) -> RecordBatch {
@@ -299,24 +298,18 @@ fn direct(
         let mut rows = read.unwrap();
         rows.retain(|row| row.payload() != [0]);
         let versions: Vec<_> = rows.iter().map(|row| row.version().unwrap()).collect();
-        for batch in storage
-            .decode_versions(&versions, &entry, Some(&columns[..]), None, None, decoding.split(0))
-            .unwrap()
-        {
-            let batch = batch.unwrap();
-            let columns = batch
-                .columns()
-                .iter()
-                .zip(schema.fields())
-                .map(|(column, field)| {
-                    decoding
-                        .grow(shukuzo_store::schema::view_bytes(column.as_ref()).unwrap())
-                        .unwrap();
-                    arrow::compute::cast(column, field.data_type()).unwrap()
-                })
-                .collect();
-            batches.push(RecordBatch::try_new(Arc::clone(&schema), columns).unwrap());
-        }
+        let mut batch_admit = decoding.split(0);
+        let batch = storage.decode_versions(&versions, columns, &mut batch_admit);
+        let cols = batch
+            .columns()
+            .iter()
+            .zip(schema.fields())
+            .map(|(column, field)| {
+                decoding.grow(shukuzo_store::schema::view_bytes(column.as_ref()).unwrap()).unwrap();
+                arrow::compute::cast(column, field.data_type()).unwrap()
+            })
+            .collect();
+        batches.push(RecordBatch::try_new(Arc::clone(&schema), cols).unwrap());
     }
     let combined = arrow::compute::concat_batches(&schema, &batches).unwrap();
     decoding.grow(combined.get_array_memory_size() * 2 + combined.num_rows() * 8).unwrap();
@@ -340,10 +333,7 @@ pub(crate) fn run() {
         let range = store.unclosed().unwrap().unwrap();
         assert_eq!(range, BLOCKS_PER_FILE..=last);
         assert!(range.contains(&AT));
-        let metadata = small::metadata(&store, &head, CallContext::Offchain);
-        let prefix = frame_decode::storage::encode_storage_key_prefix("Measure", "Map");
-        let entry = Entry::Main(Entry::of(&prefix).into_owned());
-        let typed = store.storage(&metadata, &entry).unwrap().unwrap();
+        let typed = DeclaredStorage::load(&store, "Measure", "Map", AT);
         let complete = verify(&store, &head, &input, batch_rows);
         let owner = Head::new(Arc::clone(&store));
         let answer = |sql: &str| query::batch(&runtime, &owner, &head, sql);

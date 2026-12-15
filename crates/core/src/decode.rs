@@ -73,22 +73,13 @@ pub enum DecodeError {
         /// The refusal at this position.
         source: Box<Self>,
     },
+    /// The codec refused the bytes of a value.
+    Decode(parity_scale_codec::Error),
     /// A declared list or byte column exceeds the range of its offsets.
     Extent {
         /// The number of items the column would need.
         items: u64,
     },
-    /// A declared bit sequence sets unused bits in its last word.
-    NonzeroPadding,
-    /// A column would hold more items than an Arrow list addresses.
-    ColumnTooLong {
-        /// Portable type of the column's values.
-        ty: u32,
-        /// Items the column would hold.
-        items: u64,
-    },
-    /// The codec refused the bytes of a value.
-    Decode(parity_scale_codec::Error),
     /// The byte limit refused an allocation.
     InsufficientMemory {
         /// Bytes the refused allocation requested.
@@ -99,15 +90,12 @@ pub enum DecodeError {
         /// The code the bytes encode.
         code: u32,
     },
-    /// A compact type wraps neither unit nor an unsigned integer through single fields.
-    InvalidCompact {
-        /// The compact portable type.
-        ty: u32,
-    },
-    /// A bit sequence sets bits in the padding of its last store word.
-    InvalidPadding {
-        /// Portable type of the bit sequence.
-        ty: u32,
+    /// A `sp_runtime::ModuleError` could not be resolved at its execution block.
+    InvalidModule {
+        /// The execution block of the row.
+        block: u32,
+        /// Why the error pair or its payload was refused.
+        reason: Box<str>,
     },
     /// A selected field path descends through a leaf.
     InvalidPath {
@@ -122,22 +110,19 @@ pub enum DecodeError {
     MalformedText(Utf8Error),
     /// An external reservation or the allocator refused the operation.
     Memory(crate::memory::MemoryError),
-    /// Portable types nest deeper than the runtime's call depth.
-    NestingTooDeep {
-        /// The type met beyond the bound.
-        ty: u32,
+    /// A member needs a declaration that was not bound.
+    MissingDeclaration {
+        /// The path within the declared root.
+        path: String,
     },
+    /// A declared bit sequence sets unused bits in its last word.
+    NonzeroPadding,
     /// A recursive value nests deeper than the runtime's call depth.
     RecursionTooDeep,
     /// The input ends inside a value.
     UnexpectedEnd,
     /// Bytes remain after a delimited value.
     UnexpectedTrailingBytes,
-    /// A member needs a declaration that was not bound.
-    MissingDeclaration {
-        /// The path within the declared root.
-        path: String,
-    },
     /// A selected field path names a position outside its field.
     UnknownField {
         /// Depth of the path step that names the position.
@@ -147,11 +132,6 @@ pub enum DecodeError {
     UnknownVariant {
         /// The index byte.
         index: u8,
-    },
-    /// An outer type is a bit sequence, which no runtime declares.
-    UnsupportedBitSequence {
-        /// The outer portable type.
-        ty: u32,
     },
     /// A value nests more values of recursive types, all of them together, than a walk enters.
     ValueTooDeep,
@@ -164,24 +144,20 @@ impl DecodeError {
             Self::Column { source, field: _, position: _ } => source.kind(),
             Self::Memory(_)
             | Self::Extent { items: _ }
-            | Self::ColumnTooLong { ty: _, items: _ }
             | Self::InsufficientMemory { requested: _ }
             | Self::LengthOverflow => ErrorKind::Exhausted,
             Self::Decode(_)
             | Self::InvalidChar { code: _ }
-            | Self::InvalidCompact { ty: _ }
             | Self::NonzeroPadding
-            | Self::InvalidPadding { ty: _ }
             | Self::InvalidPath { depth: _ }
             | Self::MalformedText(_)
-            | Self::NestingTooDeep { ty: _ }
+            | Self::InvalidModule { block: _, reason: _ }
             | Self::RecursionTooDeep
             | Self::UnexpectedEnd
             | Self::UnexpectedTrailingBytes
             | Self::MissingDeclaration { path: _ }
             | Self::UnknownField { depth: _ }
             | Self::UnknownVariant { index: _ }
-            | Self::UnsupportedBitSequence { ty: _ }
             | Self::ValueTooDeep => ErrorKind::Source,
             Self::InvalidSchema(source) => source.kind(),
         }
@@ -217,34 +193,19 @@ impl fmt::Display for DecodeError {
             }
             Self::NonzeroPadding => f.write_str("bit sequence has nonzero padding"),
             Self::Memory(source) => source.fmt(f),
-            Self::ColumnTooLong { ty, items } => write!(
-                f,
-                "column for portable type {ty} needs {items} items, beyond Arrow's i32 extent"
-            ),
             Self::Decode(_) => f.write_str("SCALE value does not decode"),
             Self::InsufficientMemory { requested } => {
                 write!(f, "decoding was refused {requested} bytes")
             }
             Self::InvalidChar { code } => write!(f, "{code} is not a valid char"),
-            Self::InvalidCompact { ty } => write!(
-                f,
-                "compact type {ty} does not contain unit or an unsigned integer through single fields"
-            ),
-            Self::InvalidPadding { ty } => {
-                write!(f, "bit sequence of portable type {ty} has nonzero padding")
-            }
             Self::InvalidPath { depth } => {
                 write!(f, "field path descends through a leaf at depth {depth}")
             }
             Self::InvalidSchema(_) => f.write_str("schema root is not decoded"),
             Self::LengthOverflow => f.write_str("sequence length exceeds usize"),
             Self::MalformedText(_) => f.write_str("string is not UTF-8"),
-            Self::NestingTooDeep { ty } => {
-                write!(
-                    f,
-                    "portable type {ty} nests more than {} types deep",
-                    crate::scale::MAX_RECURSION
-                )
+            Self::InvalidModule { block, reason } => {
+                write!(f, "module error at block {block}: {reason}")
             }
             Self::RecursionTooDeep => {
                 f.write_str("decoding exceeds the runtime's nested call depth")
@@ -256,9 +217,6 @@ impl fmt::Display for DecodeError {
                 write!(f, "field position at depth {depth} is outside the schema")
             }
             Self::UnknownVariant { index } => write!(f, "no variant has index {index}"),
-            Self::UnsupportedBitSequence { ty } => {
-                write!(f, "the outer type {ty} is a bit sequence, which no runtime declares")
-            }
             Self::ValueTooDeep => {
                 write!(f, "a value nests more than {MAX_NESTED_TYPES} values of recursive types")
             }
@@ -275,22 +233,18 @@ impl error::Error for DecodeError {
             Self::InvalidSchema(source) => Some(source),
             Self::MalformedText(source) => Some(source),
             Self::Extent { items: _ }
-            | Self::ColumnTooLong { ty: _, items: _ }
             | Self::InsufficientMemory { requested: _ }
             | Self::InvalidChar { code: _ }
-            | Self::InvalidCompact { ty: _ }
             | Self::NonzeroPadding
-            | Self::InvalidPadding { ty: _ }
             | Self::InvalidPath { depth: _ }
             | Self::LengthOverflow
-            | Self::NestingTooDeep { ty: _ }
+            | Self::InvalidModule { block: _, reason: _ }
             | Self::RecursionTooDeep
             | Self::UnexpectedEnd
             | Self::UnexpectedTrailingBytes
             | Self::MissingDeclaration { path: _ }
             | Self::UnknownField { depth: _ }
             | Self::UnknownVariant { index: _ }
-            | Self::UnsupportedBitSequence { ty: _ }
             | Self::ValueTooDeep => None,
         }
     }
@@ -328,8 +282,7 @@ pub fn null_column(
     Ok(arrow::array::new_null_array(data, rows))
 }
 
-/// `field` narrowed to the Arrow field `paths` select, as
-/// [`program::Program::selected`] selects them.
+/// `field` narrowed to the Arrow field `paths` select.
 pub fn select(field: &FieldRef, paths: &[&[usize]]) -> Result<FieldRef, DecodeError> {
     if paths.iter().any(|path| path.is_empty()) {
         return Ok(Arc::clone(field));

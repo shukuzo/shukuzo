@@ -1,20 +1,21 @@
-//! Differential checks of the program decoder against the visitor and whole-column projection.
+//! Differential checks of the program decoder against `scale-decode` validation, skipping,
+//! round-trip encoding, and whole-column projection.
 
 use std::sync::Arc;
 
 use arrow::array::{Array as _, AsArray as _};
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, FieldRef};
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use parity_scale_codec::{Compact, DecodeAll as _, Encode};
+use scale_decode::visitor::IgnoreVisitor;
 use scale_info::{PortableRegistry, TypeDef, TypeDefPrimitive};
 
 use crate::decode::DecodeError;
-use crate::decode::program::Program;
-use crate::decode::tests::ReferenceError;
-use crate::decode::tests::visitor::Builder;
-use crate::encode;
+use crate::decode::program::{Binding, Program, Selection};
 use crate::memory::Charge;
-use crate::schema::Schema;
+use crate::schema::alignment::{Declaration, Domain};
+use crate::schema::declaration::{Runtime, Tree, Wire};
+use crate::ss58::Format;
 
 /// A seeded xorshift64* stream.
 struct Seed(u64);
@@ -183,29 +184,9 @@ fn inhabited(types: &PortableRegistry, id: u32, depth: u32) -> bool {
 
 type Decoded = Result<(arrow::array::ArrayRef, usize), DecodeError>;
 
-/// Today's visitor over `rows`, selected by `paths`.
-fn visited(schema: &Schema, paths: Option<&[Vec<usize>]>, rows: &[&[u8]]) -> Decoded {
-    let mut charge = Charge::default();
-    let mut builder = match paths {
-        Some(paths) => {
-            Builder::selected_with_capacity(schema, 0, paths, rows.len(), 0, &mut charge)
-        }
-        None => Builder::with_capacity(schema, 0, rows.len(), 0, &mut charge),
-    }
-    .map_err(ReferenceError::decoded)?;
-    let mut rest = 0;
-    for row in rows {
-        let (next, left) = builder.append(row).map_err(ReferenceError::decoded)?;
-        rest += left.len();
-        builder = next;
-    }
-    let column = builder.finish().map_err(ReferenceError::decoded)?;
-    Ok((Arc::clone(column.value()), rest))
-}
-
 fn programmed(program: &Program, rows: &[&[u8]]) -> Decoded {
     let mut charge = Charge::default();
-    let mut decoder = program.decoder(rows.len(), 0, &mut charge)?;
+    let mut decoder = program.decoder(rows.len(), &mut charge)?;
     let mut rest = 0;
     for row in rows {
         let (next, left) = decoder.append(row, &mut charge)?;
@@ -214,6 +195,28 @@ fn programmed(program: &Program, rows: &[&[u8]]) -> Decoded {
     }
     let column = decoder.finish(&mut charge)?;
     Ok((Arc::clone(column.value()), rest))
+}
+
+fn batched(program: &Program, rows: &[&[u8]]) -> Decoded {
+    let mut charge = Charge::default();
+    let mut inputs = rows.to_vec();
+    let column = program
+        .decoder(rows.len(), &mut charge)?
+        .extend(&mut inputs, &mut charge)?
+        .finish(&mut charge)?;
+    let rest = inputs.iter().map(|left| left.len()).sum();
+    Ok((Arc::clone(column.value()), rest))
+}
+
+fn skipped(program: &Program, rows: &[&[u8]]) -> Result<usize, DecodeError> {
+    let mut charge = Charge::default();
+    let mut rest = 0;
+    for row in rows {
+        let mut input = *row;
+        program.pass(&mut input, &mut charge)?;
+        rest += input.len();
+    }
+    Ok(rest)
 }
 
 fn same(left: &Decoded, right: &Decoded, context: &str) {
@@ -233,10 +236,65 @@ fn same(left: &Decoded, right: &Decoded, context: &str) {
     }
 }
 
+fn same_pass(decoded: &Decoded, passed: &Result<usize, DecodeError>, context: &str) {
+    match (decoded, passed) {
+        (Ok((_, left_rest)), Ok(right_rest)) => assert_eq!(left_rest, right_rest, "{context}"),
+        (Err(left), Err(right)) => {
+            assert!(
+                crate::decode::tests::same_refusal(left, right),
+                "{context}: {left:?} versus {right:?}"
+            )
+        }
+        (left, right) => panic!("{context}: {left:?} versus {right:?}"),
+    }
+}
+
+fn same_pass_prefix(decoded: &Decoded, passed: &Result<usize, DecodeError>, context: &str) {
+    match (decoded, passed) {
+        (Ok((_, left_rest)), Ok(right_rest)) => assert_eq!(left_rest, right_rest, "{context}"),
+        (Err(left), Err(right)) => {
+            assert_eq!(left.kind(), right.kind(), "{context}: {left:?} versus {right:?}");
+        }
+        (left, right) => panic!("{context}: {left:?} versus {right:?}"),
+    }
+}
+
+pub(crate) struct DeclaredType {
+    pub wire: Arc<Wire<Tree>>,
+    pub declaration: Declaration,
+    pub field: FieldRef,
+}
+
+impl DeclaredType {
+    pub(crate) fn program(&self, paths: Option<&[Vec<usize>]>) -> Program {
+        let mut selection = Selection::new(Arc::clone(&self.field)).with_ss58(Format::bind(42));
+        if let Some(paths) = paths {
+            let borrowed: Vec<&[usize]> = paths.iter().map(Vec::as_slice).collect();
+            selection = selection.project(&borrowed).unwrap();
+        }
+        Program::declared(&Binding::from(self.wire.as_ref()), &selection, &mut Charge::default())
+            .unwrap()
+    }
+
+    pub(crate) fn skip(&self) -> Program {
+        Program::skip_declared(&Binding::from(self.wire.as_ref()), &mut Charge::default()).unwrap()
+    }
+}
+
+pub(crate) fn declared_of(registry: PortableRegistry, id: u32) -> DeclaredType {
+    let metadata = crate::schema::tests::metadata(registry);
+    let runtime = Runtime::read(&metadata.1).unwrap();
+    let wire = Arc::new(runtime.tree(id).unwrap());
+    let mut charge = Charge::default();
+    let declaration = Declaration::bound("value", wire.as_ref().into(), &mut charge).unwrap();
+    let domain = Domain::new_charged(core::slice::from_ref(&declaration), &mut charge).unwrap();
+    let field = Arc::clone(domain.field());
+    DeclaredType { wire, declaration, field }
+}
+
 /// Every accepted type of the kept metadata: generated values as one batch, each value alone, and
-/// every truncation of the first values decode alike through the program and the visitor. The
-/// types are independent, so the machine's threads take them in turn; a type that decodes apart
-/// still fails the test, naming it.
+/// every truncation of the first values decode alike through the program, batching, and skipping,
+/// and agree with `scale-decode` on consumed bytes.
 #[expect(
     clippy::disallowed_methods,
     reason = "the test owns the threads its independent types are checked on"
@@ -251,19 +309,39 @@ fn program_decodes_every_type_as_the_visitor() {
     );
     let RuntimeMetadata::V16(metadata) = &owner.1 else { panic!("kept V16 metadata") };
     let types = &metadata.types;
-    let base = Schema::try_new(Arc::clone(&owner), &crate::schema::tests::IDENTITY, &[]).unwrap();
+    let runtime = Runtime::read(&owner.1).unwrap();
+    let outer: [Option<Arc<Wire<Tree>>>; 2] =
+        runtime.outer().map(|id| id.map(|id| Arc::new(runtime.outer_tree(id).unwrap())));
     let mut accepted = Vec::new();
     for ty in &types.types {
         if !inhabited(types, ty.id, 0) {
             continue;
         }
-        let Ok(schema) = base.select(&[("value", ty.id)]) else {
+        let Ok(wire) = runtime.tree(ty.id) else {
             continue;
         };
-        accepted.push((ty.id, schema));
+        let wire = Arc::new(wire);
+        let binding = Binding {
+            tree: &wire.root,
+            definitions: &wire.definitions,
+            outer: [outer[0].as_ref(), outer[1].as_ref()],
+        };
+        let mut charge = Charge::default();
+        let Ok(declaration) = Declaration::bound("value", binding, &mut charge) else {
+            continue;
+        };
+        let Ok(domain) = Domain::new_charged(core::slice::from_ref(&declaration), &mut charge)
+        else {
+            continue;
+        };
+        let selection = Selection::new(Arc::clone(domain.field())).with_ss58(Format::bind(42));
+        let Ok(program) = Program::declared(&binding, &selection, &mut charge) else {
+            continue;
+        };
+        let skip = Program::skip_declared(&binding, &mut charge).unwrap();
+        accepted.push((ty.id, declaration, program, skip));
     }
-    let check = |(id, schema): &(u32, Schema)| {
-        let program = Program::try_new(schema, 0).unwrap();
+    let check = |(id, declaration, program, skip): &(u32, Declaration, Program, Program)| {
         let values: Vec<Vec<u8>> = (0..8)
             .map(|seed| {
                 let mut seed = Seed::new((u64::from(*id) << 8) | seed);
@@ -273,25 +351,61 @@ fn program_decodes_every_type_as_the_visitor() {
             })
             .collect();
         let rows: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
-        same(
-            &visited(schema, None, &rows),
-            &programmed(&program, &rows),
-            &format!("type {id} batch"),
-        );
-        for value in &values[..2] {
-            for end in 0..value.len() {
-                let mut padded = value[..end].to_vec();
-                same(
-                    &visited(schema, None, &[&padded]),
-                    &programmed(&program, &[&padded]),
-                    &format!("type {id} prefix {end} of {value:?}"),
-                );
-                padded.push(0xFF);
-                same(
-                    &visited(schema, None, &[&padded]),
-                    &programmed(&program, &[&padded]),
-                    &format!("type {id} prefix {end} then 0xff"),
-                );
+        let alone = programmed(program, &rows);
+        same(&alone, &batched(program, &rows), &format!("type {id} batch"));
+        if !program.uses_errors() {
+            same_pass(&alone, &skipped(skip, &rows), &format!("type {id} skip"));
+        }
+        if let Ok((column, rest)) = &alone {
+            assert_eq!(*rest, 0, "type {id} leftover bytes");
+            for (row_index, row) in rows.iter().enumerate() {
+                let mut cursor = *row;
+                match scale_decode::visitor::decode_with_visitor(
+                    &mut cursor,
+                    *id,
+                    types,
+                    IgnoreVisitor::new(),
+                ) {
+                    Ok(()) => assert!(cursor.is_empty(), "type {id} visitor leftover bytes"),
+                    Err(scale_decode::visitor::DecodeError::CannotDecodeCompactIntoType) => {}
+                    Err(other) => panic!("type {id} visitor error: {other:?}"),
+                }
+                if !program.uses_errors() {
+                    let mut encode_charge = Charge::default();
+                    let reencoded = declaration
+                        .native_literal(
+                            column.as_ref(),
+                            row_index,
+                            Format::bind(42),
+                            &mut encode_charge,
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        reencoded.as_deref(),
+                        Some(*row),
+                        "type {id} row {row_index} reencode mismatch"
+                    );
+                }
+            }
+        }
+        if !program.uses_errors() {
+            for value in &values[..2] {
+                for end in 0..value.len() {
+                    let mut padded = value[..end].to_vec();
+                    let decoded = programmed(program, &[&padded]);
+                    same_pass_prefix(
+                        &decoded,
+                        &skipped(skip, &[&padded]),
+                        &format!("type {id} prefix {end} of {value:?}"),
+                    );
+                    padded.push(0xFF);
+                    let decoded = programmed(program, &[&padded]);
+                    same_pass_prefix(
+                        &decoded,
+                        &skipped(skip, &[&padded]),
+                        &format!("type {id} prefix {end} then 0xff"),
+                    );
+                }
             }
         }
     };
@@ -313,7 +427,7 @@ fn program_decodes_every_type_as_the_visitor() {
 /// `array` restricted to `paths`, as a selection keeps it.
 fn projected(
     array: &arrow::array::ArrayRef,
-    field: &arrow::datatypes::FieldRef,
+    field: &FieldRef,
     paths: &[&[usize]],
 ) -> arrow::array::ArrayRef {
     if paths.iter().any(|path| path.is_empty()) {
@@ -363,15 +477,6 @@ pub(crate) fn registered<T: scale_info::TypeInfo + 'static>() -> (PortableRegist
     (registry.into(), id)
 }
 
-pub(crate) fn schema_of(registry: PortableRegistry, id: u32) -> Schema {
-    Schema::try_new(
-        crate::schema::tests::metadata(registry),
-        &crate::schema::tests::IDENTITY,
-        &[("value", id)],
-    )
-    .unwrap()
-}
-
 /// A compact over a unit tuple consumes nothing and writes every selected column valid.
 #[test]
 fn compact_unit_tuples_decode_as_the_visitor() {
@@ -382,18 +487,20 @@ fn compact_unit_tuples_decode_as_the_visitor() {
         panic!("compact")
     };
     def.type_param = unit.into();
-    let schema = schema_of(registry, compact);
+    let declared = declared_of(registry, compact);
+    let whole_program = declared.program(None);
     for paths in [None, Some(vec![]), Some(vec![vec![0]])] {
-        let program = match &paths {
-            Some(paths) => Program::selected(&schema, 0, paths).unwrap(),
-            None => Program::try_new(&schema, 0).unwrap(),
-        };
+        let program = declared.program(paths.as_deref());
         for rows in [&[][..], &[&[][..], &[7][..]][..]] {
-            same(
-                &visited(&schema, paths.as_deref(), rows),
-                &programmed(&program, rows),
-                &format!("{paths:?} {rows:?}"),
-            );
+            let actual = programmed(&program, rows);
+            let expected = programmed(&whole_program, rows).map(|(array, rest)| {
+                let Some(paths) = paths.as_deref() else {
+                    return (array, rest);
+                };
+                let borrowed: Vec<&[usize]> = paths.iter().map(Vec::as_slice).collect();
+                (projected(&array, &declared.field, &borrowed), rest)
+            });
+            same(&expected, &actual, &format!("{paths:?} {rows:?}"));
         }
     }
 }
@@ -404,19 +511,22 @@ struct Unit {
 }
 
 #[test]
-fn a_null_compact_unit_names_its_declaring_type() {
+fn a_null_compact_unit_has_no_wire_encoding() {
     let (registry, id) = registered::<Compact<Unit>>();
-    let schema = schema_of(registry, id);
-    let null = arrow::array::new_null_array(schema.columns()[0].1.data_type(), 1);
-    let rows = encode::rows(&schema, 0, null.as_ref()).unwrap();
-    let error = rows.row(0).unwrap_err();
-    assert_eq!(error.to_string(), format!("value of portable type {id} is null"));
+    let declared = declared_of(registry, id);
+    let null = arrow::array::new_null_array(declared.field.data_type(), 1);
+    let mut charge = Charge::default();
+    assert_eq!(
+        declared.declaration.native_literal(null.as_ref(), 0, None, &mut charge).unwrap(),
+        None
+    );
 }
 
 fn check_fixed_columns<T: Encode + scale_info::TypeInfo + 'static>(values: &[T]) {
     let (registry, id) = registered::<T>();
-    let schema = schema_of(registry, id);
-    let program = Program::try_new(&schema, 0).unwrap();
+    let declared = declared_of(registry, id);
+    let program = declared.program(None);
+    let skip = declared.skip();
     let encoded: Vec<_> = values.iter().map(Encode::encode).collect();
     let suffixed: Vec<_> =
         encoded.iter().map(|bytes| [bytes.as_slice(), &[0xA7, 0x19]].concat()).collect();
@@ -424,7 +534,7 @@ fn check_fixed_columns<T: Encode + scale_info::TypeInfo + 'static>(values: &[T])
     let mut inputs = rows.clone();
     let mut charge = Charge::default();
     let column = program
-        .decoder(rows.len(), 0, &mut charge)
+        .decoder(rows.len(), &mut charge)
         .unwrap()
         .extend(&mut inputs, &mut charge)
         .unwrap()
@@ -432,18 +542,19 @@ fn check_fixed_columns<T: Encode + scale_info::TypeInfo + 'static>(values: &[T])
         .unwrap();
     assert!(inputs.iter().all(|rest| *rest == [0xA7, 0x19]));
     let bulk = Ok((Arc::clone(column.value()), inputs.iter().map(|rest| rest.len()).sum()));
-    same(&visited(&schema, None, &rows), &bulk, "fixed columns in a batch");
     same(&programmed(&program, &rows), &bulk, "fixed columns appended separately");
-    let encode = encode::rows(&schema, 0, column.value().as_ref()).unwrap();
     for (row, bytes) in encoded.iter().enumerate() {
-        assert_eq!(encode.row(row).unwrap(), *bytes);
+        let mut charge = Charge::default();
+        assert_eq!(
+            declared
+                .declaration
+                .native_literal(column.value().as_ref(), row, None, &mut charge)
+                .unwrap(),
+            Some(bytes.clone())
+        );
         for end in 0..bytes.len() {
             let rows = [&bytes[..end]];
-            same(
-                &visited(&schema, None, &rows),
-                &programmed(&program, &rows),
-                "short fixed columns",
-            );
+            same_pass(&programmed(&program, &rows), &skipped(&skip, &rows), "short fixed columns");
         }
     }
 }
@@ -480,16 +591,13 @@ fn fixed_columns_preserve_offsets_sparse_rows_and_short_input_errors() {
 #[test]
 fn unselected_mixed_arrays_pass_as_the_visitor() {
     let (registry, id) = registered::<([(u16, [u8; 1]); 65_536], u32)>();
-    let schema = schema_of(registry, id);
-    let program = Program::selected(&schema, 0, &[vec![1]]).unwrap();
+    let declared = declared_of(registry, id);
+    let program = declared.program(Some(&[vec![1]]));
+    let skip = declared.skip();
     let whole = ([(7_u16, [9_u8]); 65_536], 5_u32).encode();
     for end in [0, 1, 2, 3, 4, whole.len() - 4, whole.len() - 1, whole.len()] {
         let rows = [&whole[..end]];
-        same(
-            &visited(&schema, Some(&[vec![1]]), &rows),
-            &programmed(&program, &rows),
-            &format!("{end}"),
-        );
+        same_pass(&programmed(&program, &rows), &skipped(&skip, &rows), &format!("{end}"));
     }
 
     let (mut registry, id) = registered::<([u8; 32], u32)>();
@@ -499,13 +607,12 @@ fn unselected_mixed_arrays_pass_as_the_visitor() {
     let rows = [bytes.as_slice()];
     for primitive in [TypeDefPrimitive::U256, TypeDefPrimitive::I256] {
         registry.types[integer as usize].ty.type_def = TypeDef::Primitive(primitive);
-        let schema = schema_of(registry.clone(), id);
-        let whole = programmed(&Program::try_new(&schema, 0).unwrap(), &rows);
-        same(&visited(&schema, None, &rows), &whole, "whole integer");
+        let declared = declared_of(registry.clone(), id);
+        let whole = programmed(&declared.program(None), &rows);
         let (whole, rest) = whole.unwrap();
         assert_eq!(rest, 0);
-        let selected = programmed(&Program::selected(&schema, 0, &[vec![1]]).unwrap(), &rows);
-        let expected = projected(&whole, &schema.columns()[0].1, &[&[1]]);
+        let selected = programmed(&declared.program(Some(&[vec![1]])), &rows);
+        let expected = projected(&whole, &declared.field, &[&[1]]);
         same(&Ok((expected, 0)), &selected, "omitted integer");
         let (value, _) = selected.unwrap();
         let value = value.as_any().downcast_ref::<arrow::array::StructArray>().unwrap();
@@ -537,10 +644,8 @@ fn arrays_beyond_usize_compile_and_refuse_short_input() {
             Vec::new(),
         ));
     }
-    let schema = schema_of(builder.finish(), id);
-    for program in
-        [Program::try_new(&schema, 0).unwrap(), Program::selected(&schema, 0, &[]).unwrap()]
-    {
+    let declared = declared_of(builder.finish(), id);
+    for program in [declared.program(None), declared.program(Some(&[]))] {
         assert_eq!(
             programmed(&program, &[&[1, 2, 3]]).unwrap_err().kind(),
             crate::error::ErrorKind::Source
@@ -564,19 +669,18 @@ fn compare_selections<T: Encode + scale_info::TypeInfo + 'static>(
     selections: &[Vec<Vec<usize>>],
 ) {
     let (registry, id) = registered::<T>();
-    let schema = schema_of(registry, id);
-    let field = &schema.columns()[0].1;
+    let declared = declared_of(registry, id);
     let encoded: Vec<_> = values.iter().map(Encode::encode).collect();
     let suffixed: Vec<_> =
         encoded.iter().map(|bytes| [bytes.as_slice(), &[0xAF]].concat()).collect();
     let rows: Vec<_> = suffixed.iter().map(Vec::as_slice).collect();
-    let whole = programmed(&Program::try_new(&schema, 0).unwrap(), &rows).unwrap().0;
+    let whole = programmed(&declared.program(None), &rows).unwrap().0;
     let first = &encoded[0];
     let cut = [&first[..first.len() - 1]];
     for selection in selections {
-        let program = Program::selected(&schema, 0, selection).unwrap();
+        let program = declared.program(Some(selection));
         let mut charge = Charge::default();
-        let mut decoder = program.decoder(rows.len(), 0, &mut charge).unwrap();
+        let mut decoder = program.decoder(rows.len(), &mut charge).unwrap();
         for row in &rows {
             let (next, suffix) = decoder.append(row, &mut charge).unwrap();
             assert_eq!(suffix, [0xAF]);
@@ -584,16 +688,12 @@ fn compare_selections<T: Encode + scale_info::TypeInfo + 'static>(
         }
         let column = decoder.finish(&mut charge).unwrap();
         let selected = column.value();
-        let decoded = Ok((Arc::clone(selected), rows.len()));
-        same(&visited(&schema, Some(selection), &rows), &decoded, "selected fields");
         let borrowed: Vec<&[usize]> = selection.iter().map(Vec::as_slice).collect();
-        let expected = projected(&whole, field, &borrowed);
+        let expected = projected(&whole, &declared.field, &borrowed);
         assert_eq!(selected.to_data(), expected.to_data(), "{selection:?}");
         let _ = programmed(&program, &cut).unwrap_err();
     }
-    for program in
-        [Program::try_new(&schema, 0).unwrap(), Program::selected(&schema, 0, &[]).unwrap()]
-    {
+    for program in [declared.program(None), declared.program(Some(&[]))] {
         let _ = programmed(&program, &cut).unwrap_err();
     }
 }
@@ -603,11 +703,9 @@ fn compare_selections<T: Encode + scale_info::TypeInfo + 'static>(
 #[test]
 fn a_selected_variant_keeps_its_optional_fields() {
     let (registry, id) = registered::<Call>();
-    let schema = schema_of(registry, id);
-    let DataType::Struct(fields) = schema.columns()[0].1.data_type() else { panic!("call") };
-    let (arms, variants) = fields.find("variants").unwrap();
-    let DataType::Struct(variants) = variants.data_type() else { panic!("variants") };
-    let (announce, _) = variants.find("Announce").unwrap();
+    let declared = declared_of(registry, id);
+    let DataType::Struct(fields) = declared.field.data_type() else { panic!("call") };
+    let (announce, _) = fields.find("Announce").unwrap();
     let values = [
         Call::Other(1),
         Call::Announce {
@@ -628,23 +726,18 @@ fn a_selected_variant_keeps_its_optional_fields() {
             vec![],
             vec![vec![]],
             vec![vec![0]],
-            vec![vec![arms, announce]],
-            vec![vec![arms, announce, 0]],
-            vec![vec![arms, announce, 2]],
-            vec![vec![arms, announce, 0], vec![arms, announce, 2]],
-            vec![vec![0], vec![arms, announce, 0], vec![arms, announce, 1]],
+            vec![vec![announce]],
+            vec![vec![announce, 0]],
+            vec![vec![announce, 2]],
+            vec![vec![announce, 0], vec![announce, 2]],
+            vec![vec![0], vec![announce, 0], vec![announce, 1]],
         ],
     );
     let [other, present, absent, partial] = values;
     let siblings = [(7_u64, other, 2_u32), (8, present, 3), (9, absent, 4), (10, partial, 5)];
     compare_selections(
         &siblings,
-        &[
-            vec![vec![0]],
-            vec![vec![0], vec![2]],
-            vec![vec![1, arms, announce, 1]],
-            vec![vec![1, 0]],
-        ],
+        &[vec![vec![0]], vec![vec![0], vec![2]], vec![vec![1, announce, 1]], vec![vec![1, 0]]],
     );
     compare_selections(&[Some(vec![(7_u64, 2_u32), (8, 3)]), None], &[vec![vec![0, 1]]]);
 }

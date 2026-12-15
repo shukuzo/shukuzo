@@ -1,6 +1,7 @@
+use std::fs;
+
 use crate::cli::Command;
 use crate::tests::chain;
-use std::fs;
 
 #[test]
 fn verify_reports_a_future_proof_version_before_decoding_its_body() {
@@ -62,16 +63,16 @@ async fn proof_error_does_not_repeat_its_source() {
     let join = handle.await.unwrap_err();
     let serialized = serde_json::from_str::<u8>("bad").unwrap_err();
     let errors = [
-        super::ProofError::Join(join),
-        super::ProofError::Write(std::io::Error::other("broken pipe")),
-        super::ProofError::Output(crate::cli::output::OutputError::Create {
+        crate::cli::proof::ProofError::Join(join),
+        crate::cli::proof::ProofError::Write(std::io::Error::other("broken pipe")),
+        crate::cli::proof::ProofError::Output(crate::cli::output::OutputError::Create {
             directory: std::path::PathBuf::from("/x"),
             source: std::io::Error::other("denied"),
         }),
-        super::ProofError::Serialize(serialized),
-        super::ProofError::Store(Box::new(shukuzo_store::StoreError::Read(std::io::Error::other(
-            "disk",
-        )))),
+        crate::cli::proof::ProofError::Serialize(serialized),
+        crate::cli::proof::ProofError::Store(Box::new(shukuzo_store::StoreError::Read(
+            std::io::Error::other("disk"),
+        ))),
     ];
     for error in &errors {
         let mut current: &(dyn core::error::Error + 'static) = error;

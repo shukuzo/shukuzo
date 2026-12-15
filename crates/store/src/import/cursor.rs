@@ -11,7 +11,6 @@ use crate::StoreError;
 use crate::file::raw::paged::rows::BATCH_BYTES;
 use crate::file::{Kind, Storage};
 use crate::import::Direction;
-use crate::schema::FileSchema;
 
 /// The counters a file read adds up: bytes, payloads, metadata units and cache hits.
 const COUNTERS: usize = 4;
@@ -32,32 +31,6 @@ fn follows<T: Ord + ?Sized>(next: &T, previous: &T, direction: Direction) -> boo
             Direction::Reverse => core::cmp::Ordering::Less,
             Direction::Forward => core::cmp::Ordering::Greater,
         }
-}
-
-pub(crate) fn declared(
-    runtimes: &crate::runtime::Cache,
-    read: &ReadTransaction,
-    entry: &Entry,
-    identity: &[u8; crate::runtime::DIGEST_BYTES],
-    blocks: &RangeInclusive<u32>,
-) -> Result<Option<FileSchema>, StoreError> {
-    let facts =
-        || runtimes.facts(identity, || crate::runtime::metadata_for_identity(read, identity));
-    let selected = match entry {
-        Entry::Main(Key::Prefix(_)) => {
-            runtimes.storage(identity, entry, facts)?.map(FileSchema::Storage)
-        }
-        Entry::Extrinsics => {
-            runtimes.table(identity, facts)?.map(|table| FileSchema::Extrinsics { table })
-        }
-        Entry::Main(Key::Short(_) | Key::ChildRoots) | Entry::Child(_) | Entry::Index(_) => {
-            return Err(StoreError::UnsupportedEntry);
-        }
-    };
-    let Some(selected) = selected else {
-        return Err(StoreError::UnknownEntry { block: *blocks.start() });
-    };
-    Ok(Some(selected))
 }
 
 /// What one file has served a cursor so far.

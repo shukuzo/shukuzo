@@ -6,17 +6,19 @@ use std::sync::Arc;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use parity_scale_codec::Compact;
 use scale_info::{TypeDef, TypeDefPrimitive};
-use shukuzo_core::extrinsic::table::Table;
 use shukuzo_core::memory::Charge;
+use shukuzo_core::schema::declaration::Runtime;
 
-use crate::envelope;
+use crate::envelope::{self, Extrinsics};
 
 const CALLS: u32 = 1024;
 
 pub(crate) fn run() {
     for count in [0, 1, 16, 64] {
         for versions in [1, 4] {
-            let left = Table::try_new(metadata(count, versions), &[0xA5; 32]).unwrap().unwrap();
+            let left_meta = metadata(count, versions);
+            let left = Extrinsics::from_metadata(&left_meta.1);
+            let left_runtime = Runtime::read(&left_meta.1).unwrap();
             for difference in [
                 "the same table",
                 "separate metadata identities",
@@ -87,55 +89,49 @@ pub(crate) fn run() {
                     "the same table" | "separate metadata identities" => {}
                     _ => unreachable!("ten extrinsic comparisons"),
                 }
+                let right_meta = Arc::new(other);
                 let separate = if difference == "the same table" {
                     None
                 } else {
-                    Some(Table::try_new(Arc::new(other), &[0x5A; 32]).unwrap().unwrap())
+                    Some((
+                        Extrinsics::from_metadata(&right_meta.1),
+                        Runtime::read(&right_meta.1).unwrap(),
+                    ))
                 };
-                let right = match &separate {
-                    Some(table) => table,
-                    None => &left,
+                let (right, right_runtime) = match &separate {
+                    Some((table, runtime)) => (table, runtime),
+                    None => (&left, &left_runtime),
                 };
                 let expected =
                     matches!(difference, "the same table" | "separate metadata identities");
                 let direct = || {
-                    left.field() == right.field()
-                        && left.types().registry().types.len()
-                            == right.types().registry().types.len()
-                        && left
-                            .types()
+                    left.body.field() == right.body.field()
+                        && left_runtime.registry().types.len()
+                            == right_runtime.registry().types.len()
+                        && left_runtime
                             .registry()
                             .types
                             .iter()
-                            .zip(&right.types().registry().types)
+                            .zip(&right_runtime.registry().types)
                             .all(|(ours, theirs)| {
                                 ours.id == theirs.id && ours.ty.type_def == theirs.ty.type_def
                             })
                 };
-                assert_eq!(left.compatible(right), expected, "{difference}");
-                assert_eq!(right.compatible(&left), expected, "reverse {difference}");
+                assert_eq!(left.wire == right.wire, expected, "{difference}");
+                assert_eq!(right.wire == left.wire, expected, "reverse {difference}");
                 assert_eq!(direct(), expected, "library declarations: {difference}");
                 for table in [&left, right] {
-                    let rows = table.rows(&[None], &mut Charge::default()).unwrap();
+                    let rows = table.body.decode(&[None], &mut Charge::default()).unwrap();
                     assert_eq!(
                         rows.as_ref(),
-                        arrow::array::new_null_array(table.field().data_type(), 1).as_ref()
-                    );
-                    assert!(
-                        table
-                            .types()
-                            .registry()
-                            .types
-                            .iter()
-                            .enumerate()
-                            .all(|(index, ty)| index == ty.id as usize)
+                        arrow::array::new_null_array(table.body.field().data_type(), 1).as_ref()
                     );
                 }
                 let name = format!(
                     "extrinsic tables of {count} extensions in {versions} versions with {difference}"
                 );
                 shukuzo_test_utils::bench::bench(&format!("compare {name}"), CALLS, || {
-                    left.compatible(right)
+                    left.wire == right.wire
                 });
                 shukuzo_test_utils::bench::bench(
                     &format!("compare {name} with Arrow and scale-info"),

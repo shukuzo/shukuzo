@@ -1,16 +1,17 @@
-use crate::error::external;
-use crate::tables::Statement;
-use crate::{arguments, history, status};
-use arrow::array::{Array as _, AsArray as _};
-use arrow::datatypes::{DataType, Field};
 use core::ops::RangeInclusive;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use arrow::array::AsArray as _;
+use arrow::datatypes::{DataType, Field};
 use datafusion::catalog::view::ViewTable;
 use datafusion::common::{DataFusionError, Result, ScalarValue, TableReference};
 use shukuzo_core::merkle::Entry;
-use shukuzo_core::schema::ACCOUNT;
-use shukuzo_core::schema::alignment::{Declaration as AlignmentDeclaration, Domain};
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use shukuzo_core::schema::alignment::Domain;
+
+use crate::error::external;
+use crate::tables::Statement;
+use crate::{arguments, history, status};
 
 mod alignment;
 mod declared;
@@ -51,6 +52,7 @@ pub(crate) fn lookup(
             && !hasher.ends_with_key()
             && !value.is_null()
             && !arguments::is_binary(&value.data_type())
+            && !value.data_type().is_string()
         {
             return Err(DataFusionError::Plan(format!(
                 "{name}.key_{root} requires the {hasher:?} digest"
@@ -65,6 +67,7 @@ pub(crate) fn lookup(
     let allocation = datafusion::execution::memory_pool::MemoryConsumer::new("storage key literal")
         .register(&statement.pool);
     let mut charge = crate::table::charge(Arc::new(allocation))?;
+    let ss58 = crate::ss58::format(statement.tables.store.chain().ss58_format());
     let mut key = Vec::new();
     for (root, &hasher) in hashers.iter().take(included).enumerate() {
         let (_, value) = parts
@@ -76,13 +79,14 @@ pub(crate) fn lookup(
         }
         let col_name = format!("key_{root}");
         if !hasher.ends_with_key() {
-            let width = i32::try_from(hasher.len_excluding_key())
-                .expect("a hasher's digest length fits in i32");
-            let field = Field::new(&col_name, DataType::FixedSizeBinary(width), false);
-            let array = arguments::key_array(value, &field)?;
-            if array.is_null(0) {
-                return Ok(Lookup::Missing);
+            let width = hasher.len_excluding_key();
+            if let Some(Some(text)) = value.try_as_str() {
+                key.extend_from_slice(&crate::ss58::fixed_hex(text, width)?);
+                continue;
             }
+            let width = i32::try_from(width).expect("a hasher's digest length fits in i32");
+            let field = Field::new(&col_name, DataType::FixedSizeBinary(width), false);
+            let array = arguments::array(value, &field)?;
             key.extend_from_slice(array.as_fixed_size_binary().value(0));
             continue;
         }
@@ -92,25 +96,30 @@ pub(crate) fn lookup(
             )));
         };
         let binding = declared.binding(tree)?;
-        let key_decl = AlignmentDeclaration::bound(&col_name, binding, &mut charge)
-            .map_err(external("storage key declaration"))?;
+        let key_decl =
+            shukuzo_core::schema::alignment::Declaration::bound(&col_name, binding, &mut charge)
+                .map_err(external("storage key declaration"))?;
         let domain = Domain::new_charged(core::slice::from_ref(&key_decl), &mut charge)
             .map_err(external("storage key declaration"))?;
         let field = domain.field();
-        let array = if value.data_type().is_nested() {
+        let array = if value.data_type().is_nested()
+            || (arguments::is_integer(&value.data_type())
+                && arguments::is_integer(field.data_type()))
+        {
             value.to_array()?
         } else if let Some(Some(text)) = value.try_as_str()
-            && field.metadata().contains_key(ACCOUNT)
+            && let DataType::FixedSizeBinary(width) = field.data_type()
         {
-            crate::ss58::literal(text, statement.tables.store.chain().ss58_format())?.to_array()?
+            let bytes = crate::ss58::fixed_hex(
+                text,
+                usize::try_from(*width).expect("fixed binary width is non-negative"),
+            )?;
+            ScalarValue::FixedSizeBinary(*width, Some(bytes)).to_array()?
         } else {
-            arguments::key_array(value, field)?
+            arguments::array(value, field)?
         };
-        if array.is_null(0) {
-            return Ok(Lookup::Missing);
-        }
         let Some(encoded) = key_decl
-            .native_literal(array.as_ref(), 0, &mut charge)
+            .native_literal(array.as_ref(), 0, ss58, &mut charge)
             .map_err(external("storage key literal"))?
         else {
             return Ok(Lookup::Missing);

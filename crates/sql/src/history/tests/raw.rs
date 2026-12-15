@@ -1,5 +1,5 @@
-use crate::history::tests::{Tree, closed, code};
-use crate::history::{self, Relation, tests};
+use crate::history;
+use crate::history::tests::{self, Tree};
 use crate::session::{Head, Session};
 use arrow::array::{Array as _, AsArray as _};
 use arrow::datatypes::SchemaRef;
@@ -87,7 +87,7 @@ async fn open_index_batches_refuse_and_release_query_memory() {
         .await
         .unwrap();
     }
-    let runtime = code(vec![v14::PalletMetadata {
+    let runtime = tests::code(vec![v14::PalletMetadata {
         name: "Ledger",
         storage: Some(v14::PalletStorageMetadata {
             prefix: "Storage",
@@ -191,7 +191,7 @@ async fn open_index_batches_refuse_and_release_query_memory() {
 
 #[tokio::test]
 async fn bounded_open_history_survives_append_and_closing() {
-    let runtime = code(vec![v14::PalletMetadata {
+    let runtime = tests::code(vec![v14::PalletMetadata {
         name: "Ledger",
         storage: Some(v14::PalletStorageMetadata {
             prefix: "Storage",
@@ -261,16 +261,9 @@ async fn bounded_open_history_survives_append_and_closing() {
         })
         .unwrap();
     assert_eq!(files.len(), 1);
-    let (_, raw) = history::read(
-        &tests::statement(&session, [entry.clone()]),
-        &entry,
-        4094..=4094,
-        4094,
-        &Relation::Raw,
-        None,
-        Vec::new(),
-    )
-    .unwrap();
+    let (_, raw) =
+        tests::raw_read(&tests::statement(&session, [entry.clone()]), &entry, 4094..=4094, 4094)
+            .unwrap();
     let index = scale_info::Path {
         segments: AccountId32::type_info().path.segments.into_iter().map(str::to_owned).collect(),
     };
@@ -365,16 +358,9 @@ async fn bounded_open_history_survives_append_and_closing() {
         })
         .collect();
     assert_eq!(reopened_values, [21, 31]);
-    let (_, changes) = history::read(
-        &tests::statement(&session, [entry.clone()]),
-        &entry,
-        4096..=4096,
-        4096,
-        &Relation::Raw,
-        None,
-        Vec::new(),
-    )
-    .unwrap();
+    let (_, changes) =
+        tests::raw_read(&tests::statement(&session, [entry.clone()]), &entry, 4096..=4096, 4096)
+            .unwrap();
     let change_rows = DataFrame::new(session.state().clone(), changes).collect().await.unwrap();
     assert_eq!(change_rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
     let change_values: Vec<_> = change_rows
@@ -413,7 +399,7 @@ async fn run_after(
 /// A runtime declaring `Ledger.Map`, a map of u32 to an optional u32, and `Ledger.Items`, a plain
 /// vector of optional u32.
 fn ledger() -> Vec<u8> {
-    code(vec![v14::PalletMetadata {
+    tests::code(vec![v14::PalletMetadata {
         name: "Ledger",
         storage: Some(v14::PalletStorageMetadata {
             prefix: "Storage",
@@ -536,7 +522,7 @@ async fn native_reads_partition_and_order() {
     let _ = after.insert(b"empty".to_vec(), vec![]);
     let _ = after.insert(b"revert".to_vec(), vec![1]);
     let (_directory, store, proven, _document) =
-        closed(vec![before.clone(), middle, after.clone()], Default::default(), None, &[]);
+        tests::closed(vec![before.clone(), middle, after.clone()], Default::default(), None, &[]);
     let session = tests::session(&store, 64 << 20).await;
     let context = tests::context(&session);
     // reason: the oracle's entries over the window; a point read answers the keyed ones.
@@ -576,7 +562,7 @@ async fn native_reads_partition_and_order() {
 
     let initial =
         Session::new(&Head::new(Arc::clone(&store)), proven.blocks()[1].clone(), 64 << 20).unwrap();
-    let (_, plan) = history::read(
+    let (_, plan) = tests::raw_read(
         &crate::tables::Statement::capture(
             initial.tables(),
             &initial.state().runtime_env().memory_pool,
@@ -588,9 +574,6 @@ async fn native_reads_partition_and_order() {
         &Entry::Main(Entry::of(b"created").into_owned()),
         4093..=4093,
         0,
-        &Relation::Raw,
-        None,
-        Vec::new(),
     )
     .unwrap();
     executions.lock().clear();
@@ -698,6 +681,8 @@ async fn native_reads_partition_and_order() {
                     schema: Arc::clone(&schema),
                     selection: None,
                     pool: Arc::clone(&session.state().runtime_env().memory_pool),
+                    ss58: None,
+                    view: None,
                 })
             })
             .collect();
@@ -749,7 +734,7 @@ async fn native_reads_partition_and_order() {
 
 #[tokio::test]
 async fn history_preserves_authenticated_absence() {
-    let runtime = code(vec![v14::PalletMetadata {
+    let runtime = tests::code(vec![v14::PalletMetadata {
         name: "Ledger",
         storage: Some(v14::PalletStorageMetadata {
             prefix: "Storage",
@@ -782,7 +767,7 @@ async fn history_preserves_authenticated_absence() {
     let _ = after.remove(&first);
     let _ = after.remove(&second);
     let (_directory, store, _, _) =
-        closed(vec![before, after.clone(), after], Default::default(), None, &[]);
+        tests::closed(vec![before, after.clone(), after], Default::default(), None, &[]);
     let head = store.authority_set().head().unwrap().clone();
     let session = Session::new(&Head::new(store), head, 64 << 20).unwrap();
     let context = tests::context(&session);
@@ -825,18 +810,16 @@ async fn history_preserves_authenticated_absence() {
             }
         }
     }
-    let (_, rows) = history::read(
+    let (_, rows) = tests::typed_read(
         &tests::statement(&session, [Entry::Main(Entry::of(&key("Trees")).into_owned())]),
         &Entry::Main(Entry::of(&key("Trees")).into_owned()),
         4094..=4095,
         4094,
-        &Relation::Typed(tests::fields(
+        tests::fields(
             session.tables(),
             Entry::Main(Entry::of(&key("Trees")).into_owned()),
             4094..=4095,
-        )),
-        None,
-        Vec::new(),
+        ),
     )
     .unwrap();
     let _ = context
@@ -854,7 +837,7 @@ async fn history_preserves_authenticated_absence() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relations_match_sdk_trie_reads() {
-    let runtime = code(Vec::new());
+    let runtime = tests::code(Vec::new());
     let main = |prefix: u8, key: u8| [[prefix; 32].as_slice(), &[key]].concat();
     let state = |rows: &[(Vec<u8>, &[u8])]| {
         let mut state = BTreeMap::from([(CODE.to_vec(), runtime.clone())]);

@@ -4,6 +4,7 @@ use core::time::Duration;
 use std::collections::BTreeSet;
 use std::fs;
 use std::net::TcpStream;
+#[cfg(target_os = "linux")]
 use std::path::Path;
 use std::process::{Command, ExitStatus};
 use std::sync::mpsc;
@@ -443,9 +444,6 @@ fn status(rpc: &str, prometheus: &str) {
         "shukuzo_cache_bytes{cache=\"files\"",
         "shukuzo_cache_bytes{cache=\"call_memo\"",
         "shukuzo_cache_entries{cache=\"preparations\"",
-        "shukuzo_cache_entries{cache=\"facts\"",
-        "shukuzo_cache_entries{cache=\"tables\"",
-        "shukuzo_cache_entries{cache=\"schemas\"",
     ] {
         assert!(sample(series) >= 0.0, "{series}: {phases}");
     }

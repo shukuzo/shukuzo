@@ -1,12 +1,13 @@
-use super::array;
-use arrow::array::AsArray as _;
 use datafusion::common::{DataFusionError, ScalarValue};
 use scale_info::build::Fields;
-use scale_info::{Path, Registry, Type, TypeInfo, meta_type};
-use shukuzo_core::schema::Schema;
-use shukuzo_test_support::runtime::registry_metadata;
+use scale_info::{Path, Registry, Type, TypeInfo};
+use shukuzo_core::memory::Charge;
+use shukuzo_core::schema::alignment::{Declaration, Domain};
+use shukuzo_core::ss58::Format;
+use shukuzo_test_support::runtime;
 use sp_core::crypto::{AccountId32, Ss58Codec as _};
-use std::sync::Arc;
+
+use crate::call::declared::{self, InputShape};
 
 /// A chain's own type at the SDK account's path, of another shape.
 struct Foreign;
@@ -24,30 +25,40 @@ impl TypeInfo for Foreign {
 #[test]
 fn only_the_sdk_account_takes_ss58_text() {
     let mut registry = Registry::new();
-    let sdk = registry.register_type(&meta_type::<AccountId32>()).id;
-    let foreign = registry.register_type(&meta_type::<Foreign>()).id;
-    let metadata = Arc::new(registry_metadata(registry.into()));
-    let schema =
-        Schema::try_new(metadata, &[0; 32], &[("sdk", sdk), ("foreign", foreign)]).unwrap();
-    let [(_, sdk), (_, foreign)] = schema.columns() else { panic!("two roots") };
+    let sdk_id = registry.register_type(&scale_info::meta_type::<AccountId32>()).id;
+    let foreign_id = registry.register_type(&scale_info::meta_type::<Foreign>()).id;
+    let metadata = runtime::registry_metadata(registry.into());
+    let runtime = shukuzo_core::schema::declaration::Runtime::read(&metadata.1).unwrap();
+    let sdk_tree = runtime.tree(sdk_id).unwrap();
+    let foreign_tree = runtime.tree(foreign_id).unwrap();
+    let mut charge = Charge::default();
+    let sdk_decl = Declaration::bound("sdk", (&sdk_tree).into(), &mut charge).unwrap();
+    let foreign_decl = Declaration::bound("foreign", (&foreign_tree).into(), &mut charge).unwrap();
+    let sdk_domain = Domain::new_charged(core::slice::from_ref(&sdk_decl), &mut charge).unwrap();
+    let foreign_domain =
+        Domain::new_charged(core::slice::from_ref(&foreign_decl), &mut charge).unwrap();
     let account = AccountId32::new([7; 32]);
-    let format = 42_u16.into();
-    let address = account.to_ss58check_with_version(format);
+    let format = Format::bind(42).unwrap();
+    let address = account.to_ss58check_with_version(42_u16.into());
     let text = ScalarValue::Utf8(Some(address.clone()));
 
-    let encoded = array(&text, sdk, Some(format)).unwrap();
-    assert_eq!(encoded.as_fixed_size_binary().value(0), AsRef::<[u8]>::as_ref(&account));
-    let missing = array(&text, sdk, None).unwrap_err();
+    let encoded =
+        declared::encode_argument(&sdk_decl, &sdk_domain, &text, Some(format), &mut charge)
+            .unwrap();
+    assert_eq!(encoded.as_slice(), AsRef::<[u8]>::as_ref(&account));
+    let missing =
+        declared::encode_argument(&sdk_decl, &sdk_domain, &text, None, &mut charge).unwrap_err();
+    assert!(matches!(missing.find_root(), DataFusionError::Plan(_)));
     assert_eq!(
-        crate::wording(&missing).to_string(),
+        format!("{}", crate::wording(&missing)),
         "argument sdk: ss58 requires properties.ss58Format in the chain specification"
     );
-    assert!(matches!(missing.find_root(), DataFusionError::Plan(_)));
     let long = ScalarValue::Utf8(Some("1".repeat(51)));
-    let error = array(&long, sdk, Some(format)).unwrap_err();
+    let error = declared::encode_argument(&sdk_decl, &sdk_domain, &long, Some(format), &mut charge)
+        .unwrap_err();
     assert!(matches!(error.find_root(), DataFusionError::Plan(_)), "{error}");
     assert_eq!(
-        crate::wording(&error).to_string(),
+        format!("{}", crate::wording(&error)),
         "argument sdk: SS58 account exceeds 50 characters"
     );
     for (number, invalid, reason) in [
@@ -57,15 +68,22 @@ fn only_the_sdk_account_takes_ss58_text() {
         (42, "5CDvHBym6RLoxTdX9MS1acpaDbNxaFagqM5LpBiFGjWT6o1m", "invalid checksum"),
     ] {
         let value = ScalarValue::Utf8(Some(invalid.into()));
-        let error = array(&value, sdk, Some(number.into())).unwrap_err();
+        let error = declared::encode_argument(
+            &sdk_decl,
+            &sdk_domain,
+            &value,
+            Some(Format::bind(number).unwrap()),
+            &mut charge,
+        )
+        .unwrap_err();
         assert!(matches!(error.find_root(), DataFusionError::Plan(_)), "{error}");
         assert_eq!(
-            crate::wording(&error).to_string(),
+            format!("{}", crate::wording(&error)),
             format!("argument sdk: from_ss58: '{invalid}': {reason}")
         );
     }
     assert!(matches!(
-        array(&text, foreign, Some(format)),
-        Err(DataFusionError::Plan(message)) if message == "argument cannot convert Utf8 to Binary"
+        declared::array(&text, foreign_domain.field(), InputShape::Ordinary),
+        Err(DataFusionError::Plan(message)) if message == "argument cannot convert Utf8 to BinaryView"
     ));
 }

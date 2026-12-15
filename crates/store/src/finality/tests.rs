@@ -1,5 +1,4 @@
 use core::num::NonZeroU32;
-use shukuzo_core::merkle::StorageBytes;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -10,18 +9,19 @@ use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockSt
 use sc_consensus_grandpa::AuthoritySetHardFork;
 use shukuzo_core::block::Header;
 use shukuzo_core::memory::Charge;
+use shukuzo_core::merkle::StorageBytes;
 use shukuzo_test_support::{generated, justification};
 use sp_blockchain::{Backend as _, HeaderBackend as _};
-use sp_consensus_grandpa::{ConsensusLog, GRANDPA_ENGINE_ID, ScheduledChange};
+use sp_consensus_grandpa::{ConsensusLog, ScheduledChange};
 use sp_core::{H256, Pair as _};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_runtime::{Digest, DigestItem};
 use sp_storage::StateVersion;
 
-use crate::chain::tests::chain;
-use crate::finality::{AuthoritySet, Finalized, WarpSyncFragment, check_consensus_versions};
+use crate::chain::tests;
+use crate::error::VersionedArtifact;
+use crate::finality::{AuthoritySet, Finalized, WarpSyncFragment, record};
 use crate::pruning::Pruning;
-use crate::store::FILES;
 use crate::{ErrorKind, Store, StoreError};
 
 /// The authority set for the SDK's hard forks, the type the test chain documents carry.
@@ -131,8 +131,13 @@ fn block_row_allocation_slope() {
             let headers = rows
                 .into_iter()
                 .map(|row| {
-                    super::decoded_row_at(row.block, row.into_payload(), Some(0), &mut charge)
-                        .unwrap()
+                    crate::finality::decoded_row_at(
+                        row.block,
+                        row.into_payload(),
+                        Some(0),
+                        &mut charge,
+                    )
+                    .unwrap()
                 })
                 .collect::<Vec<_>>();
             (headers, native_calls)
@@ -143,9 +148,9 @@ fn block_row_allocation_slope() {
     );
 }
 
+const BYTES: usize = 32 << 20;
 #[test]
 fn selected_header_rows_keep_checks() {
-    const BYTES: usize = 32 << 20;
     for (first, variant) in [(10, 0), (10, 1), (10, 2), (10, 3), (10, 4), (u32::MAX - 2, 0)] {
         let end = first + 2;
         let headers: Vec<_> = (first..=end)
@@ -228,8 +233,8 @@ fn selected_header_rows_keep_checks() {
             selected
                 .map(|number| {
                     let (payload, _working) =
-                        super::pinned_header_payload(&pin, number, Some(&budget))?;
-                    super::decoded_row_at(number, payload, Some(0), &mut charge)
+                        crate::finality::pinned_header_payload(&pin, number, Some(&budget))?;
+                    crate::finality::decoded_row_at(number, payload, Some(0), &mut charge)
                 })
                 .collect::<Result<Vec<_>, _>>()
         };
@@ -270,7 +275,7 @@ pub(crate) fn open(
 ) -> Arc<Store> {
     crate::testing::open(
         path,
-        chain(forks),
+        tests::chain(forks),
         Some(Pruning {
             states: Some(NonZeroU32::new(1).unwrap()),
             blocks: Some(NonZeroU32::new(1).unwrap()),
@@ -312,7 +317,9 @@ pub(crate) fn history(
             _ => None,
         };
         if let Some(log) = log {
-            header.digest.push(DigestItem::Consensus(GRANDPA_ENGINE_ID, log.encode()));
+            header
+                .digest
+                .push(DigestItem::Consensus(sp_consensus_grandpa::GRANDPA_ENGINE_ID, log.encode()));
         }
         headers.push(header);
     }
@@ -399,7 +406,7 @@ fn state() -> BTreeMap<Vec<u8>, Vec<u8>> {
     BTreeMap::from([
         (
             sp_storage::well_known_keys::CODE.to_vec(),
-            chain(&[shukuzo_test_support::spec::small_genesis()]).code().blob().to_vec(),
+            tests::chain(&[shukuzo_test_support::spec::small_genesis()]).code().blob().to_vec(),
         ),
         (b"a".to_vec(), b"value".to_vec()),
     ])
@@ -432,7 +439,7 @@ pub(crate) fn append(store: &Store, states: &[Finalized]) {
 }
 
 fn count(store: &Store) -> u64 {
-    store.core().db.begin_read().unwrap().open_table(FILES).unwrap().len().unwrap()
+    store.core().db.begin_read().unwrap().open_table(crate::store::FILES).unwrap().len().unwrap()
 }
 
 /// A chain file may end inside its file range but cannot cross its boundary.
@@ -477,11 +484,12 @@ fn authority_set_persists_across_open() {
     let mut store = open(directory.path(), &forks);
     bootstrap(&store, &states, 0);
     let aux = |store: &Store| {
-        use crate::finality::record::{
-            BABE_EPOCH_CHANGES, BABE_EPOCH_CHANGES_VERSION, GRANDPA_AUTHORITY_SET,
-        };
-        [GRANDPA_AUTHORITY_SET, BABE_EPOCH_CHANGES, BABE_EPOCH_CHANGES_VERSION]
-            .map(|key| sc_client_api::backend::AuxStore::get_aux(store, key).unwrap())
+        [
+            record::GRANDPA_AUTHORITY_SET,
+            record::BABE_EPOCH_CHANGES,
+            record::BABE_EPOCH_CHANGES_VERSION,
+        ]
+        .map(|key| sc_client_api::backend::AuxStore::get_aux(store, key).unwrap())
     };
     let bootstrapped = aux(&store);
     assert!(bootstrapped[0].is_some());
@@ -571,7 +579,7 @@ fn authority_set_persists_across_open() {
         drop(store);
         let result = Store::open(
             directory.path(),
-            chain(&forks),
+            tests::chain(&forks),
             None,
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
@@ -619,7 +627,7 @@ fn hard_fork_waits_for_the_first_pending_enactment() {
                 shukuzo_test_support::history::child(headers.last().unwrap(), H256::zero());
             if number == 1 {
                 header.digest.push(DigestItem::Consensus(
-                    GRANDPA_ENGINE_ID,
+                    sp_consensus_grandpa::GRANDPA_ENGINE_ID,
                     ConsensusLog::ScheduledChange(ScheduledChange {
                         next_authorities: vec![(next.public(), 1)],
                         delay,
@@ -716,7 +724,7 @@ fn hard_fork_block_schedules_change() {
             header.digest = Digest::default();
             if number == 3 {
                 header.digest.push(DigestItem::Consensus(
-                    GRANDPA_ENGINE_ID,
+                    sp_consensus_grandpa::GRANDPA_ENGINE_ID,
                     ConsensusLog::ScheduledChange(ScheduledChange {
                         next_authorities: vec![(keys[1].public(), 1)],
                         delay,
@@ -837,7 +845,7 @@ fn chain_with_change(
         header.digest = shukuzo_test_support::history::digest(u64::from(number));
         if number == 3 {
             header.digest.push(DigestItem::Consensus(
-                GRANDPA_ENGINE_ID,
+                sp_consensus_grandpa::GRANDPA_ENGINE_ID,
                 ConsensusLog::ScheduledChange(ScheduledChange {
                     next_authorities: vec![(key.public(), 1)],
                     delay,
@@ -1055,7 +1063,7 @@ fn authority_resume_is_bound_to_its_header() {
     drop(store);
     let result = Store::open(
         directory.path(),
-        chain(&forks),
+        tests::chain(&forks),
         None,
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -1118,12 +1126,17 @@ fn captured_finalized_reads_keep_their_head_and_justification() {
     assert!(expected.justification().is_none());
     let key = sp_consensus_grandpa::AuthorityPair::from_seed(&[1; 32]);
     let proof = justification::justification(expected.header(), &[key], 1, 0).encode();
-    store.append_justification(expected.hash(), (GRANDPA_ENGINE_ID, proof.clone())).unwrap();
+    store
+        .append_justification(
+            expected.hash(),
+            (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.clone()),
+        )
+        .unwrap();
     assert_eq!(store.authority_set().head().unwrap().justification(), Some(proof.as_slice()),);
     let committed = captured.published.committed.map(|head| head.number());
     let head = committed.expect("the capture has a committed head");
     for observed in [
-        super::at(
+        crate::finality::at(
             &store,
             crate::finality::HeaderTables { blocks: &blocks, published: &captured.published },
             head,
@@ -1131,7 +1144,7 @@ fn captured_finalized_reads_keep_their_head_and_justification() {
         )
         .unwrap()
         .unwrap(),
-        super::at(
+        crate::finality::at(
             &store,
             crate::finality::HeaderTables { blocks: &blocks, published: &captured.published },
             expected.header().number,
@@ -1143,7 +1156,7 @@ fn captured_finalized_reads_keep_their_head_and_justification() {
         assert_eq!(observed, *expected, "the captured proof belongs to its publication");
     }
     append(&store, &states[1..=10]);
-    let observed = super::at(
+    let observed = crate::finality::at(
         &store,
         crate::finality::HeaderTables { blocks: &blocks, published: &captured.published },
         head,
@@ -1161,7 +1174,12 @@ fn backfill_restores_its_lowest_authenticated_row() {
     let (forks, states) = history(4096);
     let directory = shukuzo_test_utils::directory::scratch();
     let open = || {
-        crate::testing::open(directory.path(), chain(&forks), None, crate::sync::testing::observed)
+        crate::testing::open(
+            directory.path(),
+            tests::chain(&forks),
+            None,
+            crate::sync::testing::observed,
+        )
     };
     let store = open();
     let mut authorities = store.chain().authority_set();
@@ -1194,9 +1212,12 @@ fn backfill_restores_its_lowest_authenticated_row() {
     let proof = |state: &Finalized| {
         (
             state.header().hash(),
-            state
-                .justification()
-                .map(|proof| sp_runtime::Justifications::from((GRANDPA_ENGINE_ID, proof.to_vec()))),
+            state.justification().map(|proof| {
+                sp_runtime::Justifications::from((
+                    sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+                    proof.to_vec(),
+                ))
+            }),
         )
     };
     let _ =
@@ -1410,17 +1431,25 @@ fn consensus_log_changes_match_the_sdk_complete_decoder() {
                 parent_hash: H256::zero(),
                 state_root: H256::zero(),
                 extrinsics_root: H256::zero(),
-                digest: Digest { logs: vec![DigestItem::Consensus(GRANDPA_ENGINE_ID, bytes)] },
+                digest: Digest {
+                    logs: vec![DigestItem::Consensus(
+                        sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+                        bytes,
+                    )],
+                },
             };
             if later {
-                header.digest.logs.push(DigestItem::Consensus(GRANDPA_ENGINE_ID, log(5).encode()));
+                header.digest.logs.push(DigestItem::Consensus(
+                    sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+                    log(5).encode(),
+                ));
             }
             let scheduled =
                 sc_consensus_grandpa::find_scheduled_change::<shukuzo_core::block::Block>(&header);
             let expected_forced =
                 sc_consensus_grandpa::find_forced_change::<shukuzo_core::block::Block>(&header);
             assert_eq!(
-                super::signalled(&header, super::Tracking::Forced),
+                crate::finality::signalled(&header, crate::finality::Tracking::Forced),
                 (scheduled.clone(), expected_forced.clone())
             );
             let write = db.begin_write().unwrap();
@@ -1444,7 +1473,7 @@ fn consensus_log_changes_match_the_sdk_complete_decoder() {
             assert_eq!(recorded, (!signals.is_empty()).then(|| signals.encode()));
             write.abort().unwrap();
             let mut fold = authority_set(&forks).unwrap();
-            let actual_forced = fold.schedule(&header, super::Tracking::Forced).unwrap();
+            let actual_forced = fold.schedule(&header, crate::finality::Tracking::Forced).unwrap();
             assert_eq!(actual_forced, expected_forced);
             assert_eq!(
                 fold.pending.as_ref().map(|(at, ..)| *at),
@@ -1485,7 +1514,7 @@ fn signals_record_both_changes_of_one_header_as_the_sdk_finds_them() {
         digest: Digest {
             logs: logs
                 .into_iter()
-                .map(|log| DigestItem::Consensus(GRANDPA_ENGINE_ID, log))
+                .map(|log| DigestItem::Consensus(sp_consensus_grandpa::GRANDPA_ENGINE_ID, log))
                 .collect(),
         },
     };
@@ -1523,16 +1552,16 @@ fn decoded_parts_select_the_first_grandpa_proof_the_read_holds() {
     };
     let encoded = header.encode();
     let proofs: crate::block::Proofs = vec![
-        (5, (GRANDPA_ENGINE_ID, vec![1])),
+        (5, (sp_consensus_grandpa::GRANDPA_ENGINE_ID, vec![1])),
         (2, (*b"BABE", vec![2])),
-        (3, (GRANDPA_ENGINE_ID, vec![3])),
+        (3, (sp_consensus_grandpa::GRANDPA_ENGINE_ID, vec![3])),
     ];
     let mut bytes = proofs.encode();
     let mut admit = Charge::default();
-    let selected = super::decoded_parts(&encoded, 4, Some(&bytes), &mut admit).unwrap();
+    let selected = crate::finality::decoded_parts(&encoded, 4, Some(&bytes), &mut admit).unwrap();
     assert_eq!(selected, (header, Some(vec![3])));
     bytes.push(0);
-    let error = super::decoded_parts(&encoded, 4, Some(&bytes), &mut admit).unwrap_err();
+    let error = crate::finality::decoded_parts(&encoded, 4, Some(&bytes), &mut admit).unwrap_err();
     assert!(matches!(error, StoreError::Decode(_)), "{error:?}");
 }
 
@@ -1566,7 +1595,8 @@ fn parent_retains_only_owned_header_bytes() {
     };
     let finalized = Finalized::retained(&child, &child.hash(), None, Some(&budget)).unwrap();
     let remaining = budget.remaining();
-    let expected = retained + size_of::<super::FinalizedHeader>() + 2 * size_of::<usize>();
+    let expected =
+        retained + size_of::<crate::finality::FinalizedHeader>() + 2 * size_of::<usize>();
     let peak = expected + header.encoded_size();
     let held = budget.charge(remaining - (peak - 1)).unwrap();
     let error = finalized.parent(header).unwrap_err();
@@ -1600,9 +1630,9 @@ fn closed_point_headers_read_their_payloads() {
     let expected = states.iter().find(|state| state.header().number == 4090).unwrap();
     let published = store.core().published.load_full();
     let committed = published.published.committed.map(|head| head.number());
-    let super::Row { header, proof, encoded } = super::header_from_at(
+    let crate::finality::Row { header, proof, encoded } = crate::finality::header_from_at(
         &store.chain().genesis_hash(),
-        super::HeaderTables {
+        crate::finality::HeaderTables {
             blocks: published.blocks().unwrap(),
             published: &published.published,
         },
@@ -1630,14 +1660,14 @@ fn closed_header_workspace_is_released_between_reads() {
     let mut charge = budget.charge(0).unwrap();
     let published = store.core().published.load_full();
     let committed = published.published.committed.map(|head| head.number());
-    let tables = super::HeaderTables {
+    let tables = crate::finality::HeaderTables {
         blocks: published.blocks().unwrap(),
         published: &published.published,
     };
     let appended = u64::from(published.published.appended);
     let refused = Arc::new(shukuzo_core::memory::Budget::new(1).unwrap());
     assert_eq!(
-        super::header_from_at(
+        crate::finality::header_from_at(
             &store.chain().genesis_hash(),
             tables,
             expected.header().number,
@@ -1652,11 +1682,11 @@ fn closed_header_workspace_is_released_between_reads() {
     );
     assert_eq!(refused.remaining(), refused.limit());
     assert_eq!(charge.bytes(), 0);
-    charge.grow(512 * size_of::<super::Row>()).unwrap();
+    charge.grow(512 * size_of::<crate::finality::Row>()).unwrap();
     let mut rows = Vec::with_capacity(512);
     assert!(expected.justification().is_some());
     for _ in 0..512 {
-        let super::Row { header, proof, encoded } = super::header_from_at(
+        let crate::finality::Row { header, proof, encoded } = crate::finality::header_from_at(
             &store.chain().genesis_hash(),
             tables,
             expected.header().number,
@@ -1673,7 +1703,10 @@ fn closed_header_workspace_is_released_between_reads() {
         rows.push((header, proof, encoded));
     }
     assert_eq!(rows.len(), 512);
-    assert!(charge.bytes() > 512 * (size_of::<super::Row>() + expected.header().encoded_size()));
+    assert!(
+        charge.bytes()
+            > 512 * (size_of::<crate::finality::Row>() + expected.header().encoded_size())
+    );
     drop(rows);
     drop(charge);
     assert_eq!(budget.remaining(), budget.limit());
@@ -1689,7 +1722,7 @@ fn change_detection_reads_as_the_fold_does() {
     let with = |logs: Vec<Vec<u8>>| {
         let mut header = shukuzo_test_support::history::child(&parent, parent.state_root);
         for log in logs {
-            header.digest.push(DigestItem::Consensus(GRANDPA_ENGINE_ID, log));
+            header.digest.push(DigestItem::Consensus(sp_consensus_grandpa::GRANDPA_ENGINE_ID, log));
         }
         header
     };
@@ -1747,7 +1780,7 @@ fn archive_import_refuses_tampered_checkpoint() {
             .collect();
         let mut headers = chain_with_change(5, &keys[1], 0);
         headers[4].digest.push(DigestItem::Consensus(
-            GRANDPA_ENGINE_ID,
+            sp_consensus_grandpa::GRANDPA_ENGINE_ID,
             ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
                 next_authorities: vec![(keys[2].public(), 1)],
                 delay: 0,
@@ -1764,7 +1797,7 @@ fn archive_import_refuses_tampered_checkpoint() {
         for altered in [0, 1, 2] {
             let forks = [
                 fork(1, 0, 0),
-                fork(5, if altered == 1 { 0 } else { 1 }, if altered == 2 { 2 } else { 1 }),
+                fork(5, usize::from(altered != 1), if altered == 2 { 2 } else { 1 }),
             ];
             let mut authority = authority_set_at(&forks, Some(forks[1].block)).unwrap();
             for header in &headers[..4] {
@@ -1830,7 +1863,7 @@ fn sparse_checkpoint_settles_successive_enactments() {
         (1..=3).map(|byte| sp_consensus_grandpa::AuthorityPair::from_seed(&[byte; 32])).collect();
     let mut headers = chain_with_change(5, &keys[1], 0);
     headers[4].digest.push(DigestItem::Consensus(
-        GRANDPA_ENGINE_ID,
+        sp_consensus_grandpa::GRANDPA_ENGINE_ID,
         ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
             next_authorities: vec![(keys[2].public(), 1)],
             delay: 0,
@@ -1869,7 +1902,7 @@ fn warp_before_checkpoint_preserves_live_checkpoint_check() {
         let mut header = shukuzo_test_support::history::child(parent, parent.state_root);
         if header.number == 2 || header.number == 4 {
             header.digest.push(DigestItem::Consensus(
-                GRANDPA_ENGINE_ID,
+                sp_consensus_grandpa::GRANDPA_ENGINE_ID,
                 ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
                     next_authorities: vec![(
                         keys[if header.number == 2 { 1 } else { 2 }].public(),
@@ -1923,12 +1956,12 @@ fn warp_before_checkpoint_preserves_live_checkpoint_check() {
     let _ = operation.reset_storage(storage, StateVersion::V1).unwrap();
     operation
         .insert_aux([(
-            crate::finality::record::GRANDPA_AUTHORITY_SET.to_vec(),
+            record::GRANDPA_AUTHORITY_SET.to_vec(),
             Some(
-                crate::finality::record::Record {
+                record::Record {
                     current_authorities: vec![(keys[1].public(), 1)],
                     set_id: 1,
-                    pending_standard_changes: crate::finality::record::ForkTree::default(),
+                    pending_standard_changes: record::ForkTree::default(),
                     pending_forced_changes: Vec::new(),
                     authority_set_changes: Vec::new(),
                 }
@@ -1965,7 +1998,9 @@ fn checkpoint_preserves_forced_change_refusals() {
         ConsensusLog::<u32>::ScheduledChange(change.clone()),
         ConsensusLog::ForcedChange(0, change),
     ] {
-        headers[4].digest.push(DigestItem::Consensus(GRANDPA_ENGINE_ID, log.encode()));
+        headers[4]
+            .digest
+            .push(DigestItem::Consensus(sp_consensus_grandpa::GRANDPA_ENGINE_ID, log.encode()));
     }
     let forks = [(1, 0, 0), (5, 1, 1)].map(|(number, key, set_id)| AuthoritySetHardFork::<
         shukuzo_core::block::Block,
@@ -1998,7 +2033,7 @@ fn proofless_checkpoint_waits_after_six_enactments() {
         let mut header =
             shukuzo_test_support::history::child(headers.last().unwrap(), headers[0].state_root);
         header.digest.push(DigestItem::Consensus(
-            GRANDPA_ENGINE_ID,
+            sp_consensus_grandpa::GRANDPA_ENGINE_ID,
             ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
                 next_authorities: vec![(key.public(), 1)],
                 delay: 0,
@@ -2137,15 +2172,13 @@ fn babe_epochs_refuse_an_incomplete_epoch() {
             .encode()
     };
     let (parent, hash) = (H256::repeat_byte(1), H256::repeat_byte(2));
-    let _ = crate::finality::record::babe_epochs(&parent, &hash, 2, &epoch(1), &epoch(2)).unwrap();
+    let _ = record::babe_epochs(&parent, &hash, 2, &epoch(1), &epoch(2)).unwrap();
     let slots = (1_u64, 100_u64, 100_u64).encode();
     let mut trailing = epoch(2);
     trailing.push(0);
     for (current, next) in [(&slots, &epoch(2)), (&epoch(1), &trailing)] {
         assert_eq!(
-            crate::finality::record::babe_epochs(&parent, &hash, 2, current, next)
-                .unwrap_err()
-                .kind(),
+            record::babe_epochs(&parent, &hash, 2, current, next).unwrap_err().kind(),
             ErrorKind::Source
         );
     }
@@ -2153,8 +2186,6 @@ fn babe_epochs_refuse_an_incomplete_epoch() {
 
 #[test]
 fn consensus_admission_refuses_incompatible_sdk_aux_versions() {
-    use crate::error::VersionedArtifact;
-
     let directory = shukuzo_test_utils::directory::scratch();
     let db = redb::Database::create(directory.path().join("aux.redb")).unwrap();
     let grandpa_key = b"grandpa_schema_version".as_slice();
@@ -2166,7 +2197,7 @@ fn consensus_admission_refuses_incompatible_sdk_aux_versions() {
         let _ = aux.insert(grandpa_key, [3, 0, 0, 0].as_slice()).unwrap();
     }
     initial.commit().unwrap();
-    check_consensus_versions(&db.begin_read().unwrap()).unwrap();
+    crate::finality::check_consensus_versions(&db.begin_read().unwrap()).unwrap();
 
     for key in [grandpa_key, babe_key] {
         for (bytes, expected) in [
@@ -2194,7 +2225,7 @@ fn consensus_admission_refuses_incompatible_sdk_aux_versions() {
             }
             write.commit().unwrap();
             let read = db.begin_read().unwrap();
-            let error = check_consensus_versions(&read).unwrap_err();
+            let error = crate::finality::check_consensus_versions(&read).unwrap_err();
             match (expected, error) {
                 (
                     Ok(expected),
@@ -2220,7 +2251,7 @@ fn consensus_admission_refuses_incompatible_sdk_aux_versions() {
             .insert(key, [3, 0, 0, 0].as_slice())
             .unwrap();
         write.commit().unwrap();
-        check_consensus_versions(&db.begin_read().unwrap()).unwrap();
+        crate::finality::check_consensus_versions(&db.begin_read().unwrap()).unwrap();
     }
 }
 
@@ -2249,7 +2280,7 @@ fn windowed() -> (
             _ => None,
         } {
             header.digest.push(DigestItem::Consensus(
-                GRANDPA_ENGINE_ID,
+                sp_consensus_grandpa::GRANDPA_ENGINE_ID,
                 ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
                     next_authorities: vec![(key.public(), 1)],
                     delay: 0,
@@ -2357,7 +2388,10 @@ fn window_bootstrap_folds_the_warp_fragments_at_or_below_its_block() {
     assert_eq!(folded.head().unwrap().header(), &headers[3]);
     assert_eq!(store.import_head().unwrap(), Some(3));
     let kept = store.justifications(headers[2].hash()).unwrap().unwrap();
-    assert_eq!(kept.get(GRANDPA_ENGINE_ID), Some(&justified(&headers[2], &keys[0], 0)));
+    assert_eq!(
+        kept.get(sp_consensus_grandpa::GRANDPA_ENGINE_ID),
+        Some(&justified(&headers[2], &keys[0], 0))
+    );
 }
 
 /// Without a held warp a bootstrap above genesis has only the published fold, which takes the
@@ -2480,7 +2514,7 @@ fn target_state_import_under_another_set_is_refused() {
     let code = storage.top[sp_core::storage::well_known_keys::CODE].clone();
     let mut forged = shukuzo_test_support::history::child(&headers[4], H256::repeat_byte(5));
     forged.digest.push(DigestItem::Consensus(
-        GRANDPA_ENGINE_ID,
+        sp_consensus_grandpa::GRANDPA_ENGINE_ID,
         ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
             next_authorities: vec![(keys[1].public(), 3), (keys[2].public(), 1)],
             delay: 0,

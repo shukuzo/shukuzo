@@ -5,7 +5,6 @@ use crate::session::{Depth, MAX_STATEMENT_BYTES, MAX_STATEMENT_TOKENS};
 use arrow::error::ArrowError;
 use datafusion::common::{self, DataFusionError, Diagnostic};
 use datafusion::sql::sqlparser::parser::ParserError;
-use shukuzo_core::encode::EncodeError;
 use shukuzo_core::schema::SchemaError;
 use shukuzo_store::{ErrorKind, StoreError};
 use tonic::{Code, Status};
@@ -23,8 +22,6 @@ pub(crate) enum SqlError {
     BuildBatch(ArrowError),
     /// A count of runtime runs does not fit its type.
     CountOverflow,
-    /// Call inputs do not encode as SCALE; the inner error says why.
-    InvalidArrays(EncodeError),
     /// Call inputs do not select a schema; the inner error says why.
     InvalidSchema(SchemaError),
     /// A `TIMESTAMP AS OF` argument is not a time.
@@ -75,14 +72,7 @@ pub(crate) enum SqlError {
         tokens: usize,
     },
     /// The runtime does not supply the one declaration the read needs.
-    Undeclared {
-        written: Box<str>,
-        first: u32,
-        last: u32,
-        spec: u32,
-        subject: declared::Subject,
-        outcome: Box<str>,
-    },
+    Undeclared { written: Box<str>, first: u32, last: u32, spec: u32, outcome: Box<str> },
     /// A `VERSION AS OF` block lies past the session's block.
     VersionTooLarge {
         /// The relation as the statement named it.
@@ -112,11 +102,10 @@ impl SqlError {
             | Self::SizeOverflow
             | Self::StatementTooLong { bytes: _ }
             | Self::TooManyTokens { tokens: _ } => ErrorKind::Exhausted,
-            Self::InvalidArrays(source) => core_kind(source.kind()),
             Self::MalformedTime { written: _ }
             | Self::TimeRange { written: _, span: _, head: _ }
             | Self::TimeBound { written: _, column: _, from: _, first: _, last: _ }
-            | Self::Undeclared { written: _, first: _, last: _, spec: _, subject: _, outcome: _ }
+            | Self::Undeclared { written: _, first: _, last: _, spec: _, outcome: _ }
             | Self::VersionTooLarge { relation: _, block: _, head: _ } => ErrorKind::Request,
             Self::InvalidSchema(source) => core_kind(source.kind()),
             Self::PinBlock(source) => {
@@ -136,7 +125,6 @@ impl fmt::Display for SqlError {
         match self {
             Self::BuildBatch(_) => f.write_str("a batch of the answer does not build"),
             Self::CountOverflow => f.write_str("run count overflows"),
-            Self::InvalidArrays(_) => f.write_str("call inputs do not encode"),
             Self::InvalidSchema(_) => f.write_str("call inputs do not select a schema"),
             Self::MalformedTime { written } => write!(
                 f,
@@ -170,11 +158,10 @@ impl fmt::Display for SqlError {
                 f,
                 "the statement has {tokens} tokens; a statement has at most {MAX_STATEMENT_TOKENS}."
             ),
-            Self::Undeclared { written, first, last, spec, subject, outcome } => {
-                let subject = subject.words();
+            Self::Undeclared { written, first, last, spec, outcome } => {
                 write!(
                     f,
-                    "{written} over blocks {first} to {last}: {subject} of these blocks (spec {spec}) declares {outcome}"
+                    "{written} over blocks {first} to {last}: the runtime of these blocks (spec {spec}) declares {outcome}"
                 )
             }
             Self::VersionTooLarge { relation, block, head } => write!(
@@ -189,7 +176,6 @@ impl error::Error for SqlError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::BuildBatch(source) => Some(source),
-            Self::InvalidArrays(source) => Some(source),
             Self::InvalidSchema(source) => Some(source),
             Self::PinBlock(source) => Some(source.as_ref()),
             Self::Read(source) => Some(source),
@@ -202,7 +188,7 @@ impl error::Error for SqlError {
             | Self::TooManyTokens { tokens: _ }
             | Self::TimeRange { written: _, span: _, head: _ }
             | Self::TimeBound { written: _, column: _, from: _, first: _, last: _ }
-            | Self::Undeclared { written: _, first: _, last: _, spec: _, subject: _, outcome: _ }
+            | Self::Undeclared { written: _, first: _, last: _, spec: _, outcome: _ }
             | Self::VersionTooLarge { relation: _, block: _, head: _ } => None,
         }
     }

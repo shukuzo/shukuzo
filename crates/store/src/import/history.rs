@@ -14,7 +14,7 @@ use crate::file::{Kind, Storage};
 use crate::finality::Finalized;
 use crate::import::cursor;
 use crate::import::index::identity::Occurrence;
-use crate::{Store, StoreError, close, schema};
+use crate::{Store, StoreError, close};
 
 /// Captured availability and the imported files that preserve it.
 ///
@@ -22,7 +22,6 @@ pub struct History {
     core: Arc<crate::store::Core>,
     sources: Arc<crate::store::Committed>,
     chain: Arc<crate::chain::Chain>,
-    runtimes: Arc<crate::runtime::Cache>,
     budget: Option<Arc<shukuzo_core::memory::Budget>>,
     head: Finalized,
     blocks: RangeInclusive<u32>,
@@ -386,7 +385,6 @@ fn finish(
         core: Arc::clone(store.core()),
         sources,
         chain: Arc::clone(store.chain()),
-        runtimes: Arc::clone(store.runtimes()),
         budget: budget.cloned(),
         head: head.clone(),
         blocks,
@@ -568,16 +566,6 @@ impl History {
     /// The store's first history point: the first block whose snapshots a typed read starts at.
     pub fn first(&self) -> Option<u32> {
         self.first
-    }
-
-    /// The declaration used to decode native rows; checked before any payload decode.
-    pub fn declaration(
-        &self,
-        entry: &Entry,
-        identity: &[u8; crate::runtime::DIGEST_BYTES],
-        blocks: &RangeInclusive<u32>,
-    ) -> Result<Option<schema::FileSchema>, StoreError> {
-        cursor::declared(&self.runtimes, &self.sources.read, entry, identity, blocks)
     }
 
     /// Streams derived native index rows; their charges keep the caller's allocation owner.

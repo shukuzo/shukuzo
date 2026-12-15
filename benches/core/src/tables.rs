@@ -1,14 +1,14 @@
 //! Extrinsic tables from cold metadata and shared mappings beside their library components.
 
-use crate::{envelope, view_cases};
+use crate::envelope::{self, Extrinsics};
+use crate::view_cases;
 use arrow::array::new_null_array;
 use arrow::datatypes::DataType;
 use frame_decode::extrinsics::{ExtrinsicExtensionInfo, ExtrinsicSignatureInfo, ExtrinsicTypeInfo};
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use parity_scale_codec::{Compact, DecodeAll as _};
-use shukuzo_core::extrinsic::table::Table;
 use shukuzo_core::memory::Charge;
-use shukuzo_core::schema::Schema;
+use shukuzo_core::schema::declaration::Runtime;
 use shukuzo_test_utils::bench::bench;
 use shukuzo_test_utils::vectors::protected;
 use std::collections::BTreeMap;
@@ -70,7 +70,7 @@ pub(crate) fn run() {
 
 fn measure(
     metadata: Arc<RuntimeMetadataPrefixed>,
-    identity: [u8; 32],
+    _identity: [u8; 32],
     name: &str,
     versions: &[u8],
 ) {
@@ -83,58 +83,48 @@ fn measure(
         RuntimeMetadata::V16(native) => declarations(native, versions),
         _ => unreachable!("V14 and V16 extrinsic declarations"),
     };
-    let source = Schema::try_new(Arc::clone(&metadata), &identity, &[]).unwrap();
-    let (signature, extensions) = extract();
-    let signer = source.address(signature.address_id).unwrap().signer();
-    let expected = Table::try_from_schema(&source, signer).unwrap();
-    let columns = expected.types().columns();
-    assert_eq!(columns[0].0, signature.address_id);
-    assert_eq!(columns[1].0, signature.signature_id);
-    let declared: Vec<_> = extensions
-        .iter()
-        .flat_map(|(version, info)| {
-            info.extension_ids
-                .iter()
-                .map(move |extension| (format!("{version}::{}", extension.name), extension.id))
-        })
-        .collect();
-    assert_eq!(columns.len(), 3 + declared.len());
-    for ((id, field), (name, declared)) in columns[3..].iter().zip(&declared) {
-        assert_eq!(id, declared);
-        assert_eq!(field.name(), name);
+    let runtime = Runtime::read(&metadata.1).unwrap();
+    let (_, extensions) = extract();
+    let expected = Extrinsics::from_runtime(&runtime);
+    assert_eq!(expected.wire.root.versions.len(), extensions.len());
+    for ((version, members), (expected_version, info)) in
+        expected.wire.root.versions.iter().zip(&extensions)
+    {
+        assert_eq!(version, expected_version);
+        assert_eq!(members.len(), info.extension_ids.len());
+        for ((name, _), extension) in members.iter().zip(&info.extension_ids) {
+            assert_eq!(name.as_str(), extension.name.as_ref());
+        }
     }
-    let DataType::Struct(fields) = expected.field().data_type() else {
+    let DataType::Struct(fields) = expected.body.field().data_type() else {
         panic!("extrinsics have one struct field")
     };
-    assert_eq!(fields.len(), 6);
+    assert_eq!(fields.len(), 5);
     assert_eq!(fields[0].name(), "preamble");
     assert_eq!(fields[4].name(), "extensions");
-    assert_eq!(fields[5].name(), "signed_account");
-    assert_eq!(view_cases::construct(expected.field()), **expected.field());
-    let cold = || Table::try_new(Arc::clone(&metadata), &identity).unwrap().unwrap();
-    let shared = || Table::try_from_schema(&source, signer).unwrap();
+    assert_eq!(view_cases::construct(expected.body.field()), **expected.body.field());
+    let cold = || Extrinsics::from_metadata(&metadata.1);
+    let shared = || Extrinsics::from_runtime(&runtime);
     for table in [cold(), shared()] {
-        assert_eq!(table.field(), expected.field());
-        assert_eq!(table.types().columns(), columns);
-        assert_eq!(table.types().identity(), identity);
-        assert_eq!(table.account(), expected.account());
-        assert!(table.compatible(&expected));
+        assert_eq!(table.body.field(), expected.body.field());
+        assert_eq!(table.wire, expected.wire);
+        assert_eq!(table.signer.unique(), expected.signer.unique());
         for count in [0, 1, 16] {
             let inputs = vec![None; count];
-            let decoded = table.rows(&inputs, &mut Charge::default()).unwrap();
-            let expected = new_null_array(table.field().data_type(), count);
+            let decoded = table.body.decode(&inputs, &mut Charge::default()).unwrap();
+            let expected = new_null_array(table.body.field().data_type(), count);
             assert_eq!(decoded.as_ref(), expected.as_ref());
         }
     }
     bench(&format!("prepare the {name} extrinsic table from metadata"), CALLS, cold);
-    bench(&format!("prepare the {name} extrinsic table from a shared schema"), CALLS, shared);
+    bench(&format!("prepare the {name} extrinsic table from a shared runtime"), CALLS, shared);
     bench(
         &format!("extract the {name} signature and extension declarations with frame-decode"),
         CALLS,
         extract,
     );
     bench(&format!("assemble the {name} extrinsic field with arrow"), CALLS, || {
-        view_cases::construct(expected.field())
+        view_cases::construct(expected.body.field())
     });
 }
 

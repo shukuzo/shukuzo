@@ -1,13 +1,14 @@
-use crate::Store;
-use crate::file::{Kind, Storage};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use shukuzo_core::merkle::testing::RawRow;
 use shukuzo_core::merkle::{Entry, StorageBytes};
-use shukuzo_test_utils::directory::scratch;
 use sp_runtime::traits::BlakeTwo256;
 use sp_storage::ChildInfo;
 use sp_trie::MemoryDB;
-use std::collections::BTreeMap;
-use std::sync::Arc;
+
+use crate::Store;
+use crate::file::{Kind, Storage};
 
 type Contents = BTreeMap<Vec<u8>, StorageBytes<Vec<u8>>>;
 const WORK: usize = 32 << 20;
@@ -46,7 +47,7 @@ pub(crate) fn record(
 #[test]
 fn accepted_points_choose_native_predecessors_before_one_file_search() {
     for child in [false, true] {
-        let directory = scratch();
+        let directory = shukuzo_test_utils::directory::scratch();
         let keys = [0, 1, 2, 3, 4].map(|suffix| [&[0x10; 32][..], &[suffix]].concat());
         let child_info = ChildInfo::new_default(b"snapshot-point");
         let entry = if child {
@@ -257,7 +258,7 @@ fn accepted_points_choose_native_predecessors_before_one_file_search() {
 
 #[test]
 fn accepted_overlapping_changes_select_latest_native_point_once() {
-    let directory = scratch();
+    let directory = shukuzo_test_utils::directory::scratch();
     let key = [0x10; 32];
     let entry = Entry::Main(Entry::of(&key).into_owned());
     let receiver = crate::store::tests::warped(
@@ -339,7 +340,7 @@ fn accepted_overlapping_changes_select_latest_native_point_once() {
 
 #[test]
 fn overlapping_locations_select_the_exact_predecessor() {
-    let directory = scratch();
+    let directory = shukuzo_test_utils::directory::scratch();
     let key = [0x11; 32];
     let entry = Entry::Main(Entry::of(&key).into_owned());
     let receiver = crate::store::tests::warped(
@@ -403,7 +404,7 @@ fn overlapping_locations_select_the_exact_predecessor() {
 /// before allocating it, and counts the page it reads.
 #[test]
 fn ranged_reads_are_admitted_and_counted() {
-    let directory = scratch();
+    let directory = shukuzo_test_utils::directory::scratch();
     let keys = [b"a", b"b"].map(|suffix| [&[0x12; 32][..], suffix].concat());
     let entry = Entry::Main(Entry::of(&keys[0]).into_owned());
     let receiver = crate::store::tests::warped(
@@ -479,7 +480,7 @@ fn ranged_reads_are_admitted_and_counted() {
 #[test]
 fn repair_excludes_an_open_of_the_replaced_inode() {
     for hold_descriptor in [false, true] {
-        let directory = scratch();
+        let directory = shukuzo_test_utils::directory::scratch();
         let store = crate::store::tests::open(
             directory.path(),
             &[shukuzo_test_support::spec::small_genesis()],
@@ -544,7 +545,7 @@ enum Read {
 
 #[test]
 fn a_detached_catalogue_lives_only_for_its_call() {
-    let directory = scratch();
+    let directory = shukuzo_test_utils::directory::scratch();
     let store =
         crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
     let key = [0x10; 32];
@@ -643,7 +644,7 @@ fn a_detached_catalogue_lives_only_for_its_call() {
 /// and in key order.
 #[test]
 fn key_pages_resume_after_a_range_merge_replaces_segments() {
-    let directory = scratch();
+    let directory = shukuzo_test_utils::directory::scratch();
     let store =
         crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
     let prefix = [73_u8; 32];
@@ -716,7 +717,7 @@ fn key_pages_resume_after_a_range_merge_replaces_segments() {
 /// version at or before the read's block, while the range is open and after it closes.
 #[test]
 fn point_reads_below_the_finalized_head_stay_at_their_block() {
-    let directory = scratch();
+    let directory = shukuzo_test_utils::directory::scratch();
     let key = [0x10; 32];
     let entry = Entry::Main(Entry::of(&key).into_owned());
     let store = crate::store::tests::keyed_through(directory.path(), 0);

@@ -51,34 +51,6 @@ impl Boundary {
         })
     }
 
-    fn members<'bytes>(
-        &self,
-        side: Presence,
-        members: &[Member<'bytes>],
-        admit: &mut Charge,
-    ) -> Result<Vec<Aligned<'bytes>>, AlignmentError> {
-        let (domain, offset, identical) = if matches!(side, Presence::Present) {
-            (&self.newer.domain, self.newer_at, self.newer_matches_common)
-        } else {
-            (&self.older.domain, 0, self.older_matches_common)
-        };
-        let mut aligned = Vec::new();
-        admit.reserve(&mut aligned, members.len())?;
-        for member in members {
-            let logical =
-                self.common.occurrence(offset + member.declaration, member.bytes, admit)?;
-            let local = if identical {
-                None
-            } else {
-                Some(domain.occurrence(member.declaration, member.bytes, admit)?)
-            };
-            aligned.push(Aligned { logical, local });
-        }
-        aligned.sort_unstable_by(|left, right| left.logical.cmp(&right.logical));
-        aligned.dedup_by(|left, right| left.logical == right.logical);
-        Ok(aligned)
-    }
-
     /// Writes exactly the storage membership difference, using the local encoder on each side.
     pub(crate) fn changes(
         &self,
@@ -112,6 +84,10 @@ impl Boundary {
         Ok(changes)
     }
 
+    pub(crate) fn is_account(&self) -> bool {
+        self.newer.is_account()
+    }
+
     pub(crate) fn current_field(&self) -> &arrow::datatypes::FieldRef {
         self.newer.field()
     }
@@ -121,16 +97,17 @@ impl Boundary {
         &self,
         literal: &dyn Array,
         row: usize,
+        format: Option<shukuzo_core::ss58::Format>,
         admit: &mut Charge,
     ) -> Result<[Option<Vec<u8>>; 2], AlignmentError> {
         let mut scratch = admit.split(0);
         if !self.side_framed {
-            let value = self.newer.domain.literal(literal, row, &mut scratch)?;
+            let value = self.newer.domain.literal(literal, row, format, &mut scratch)?;
             let seek = value.as_deref().map(|bytes| prefix(bytes, None, admit)).transpose()?;
             return Ok([None, seek]);
         }
-        let older = self.older.domain.literal(literal, row, &mut scratch)?;
-        let newer = self.newer.domain.literal(literal, row, &mut scratch)?;
+        let older = self.older.domain.literal(literal, row, format, &mut scratch)?;
+        let newer = self.newer.domain.literal(literal, row, format, &mut scratch)?;
         let mut prefixes = admit.split(0);
         let seeks = [
             older.as_deref().map(|bytes| prefix(bytes, Some(false), &mut prefixes)).transpose()?,
@@ -138,6 +115,34 @@ impl Boundary {
         ];
         admit.absorb(prefixes);
         Ok(seeks)
+    }
+
+    fn members<'bytes>(
+        &self,
+        side: Presence,
+        members: &[Member<'bytes>],
+        admit: &mut Charge,
+    ) -> Result<Vec<Aligned<'bytes>>, AlignmentError> {
+        let (domain, offset, identical) = if matches!(side, Presence::Present) {
+            (&self.newer.domain, self.newer_at, self.newer_matches_common)
+        } else {
+            (&self.older.domain, 0, self.older_matches_common)
+        };
+        let mut aligned = Vec::new();
+        admit.reserve(&mut aligned, members.len())?;
+        for member in members {
+            let logical =
+                self.common.occurrence(offset + member.declaration, member.bytes, admit)?;
+            let local = if identical {
+                None
+            } else {
+                Some(domain.occurrence(member.declaration, member.bytes, admit)?)
+            };
+            aligned.push(Aligned { logical, local });
+        }
+        aligned.sort_unstable_by(|left, right| left.logical.cmp(&right.logical));
+        aligned.dedup_by(|left, right| left.logical == right.logical);
+        Ok(aligned)
     }
 }
 

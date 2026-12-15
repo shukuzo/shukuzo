@@ -10,17 +10,12 @@ pub(crate) struct Fixed {
 }
 
 pub(crate) struct Column {
-    path: Box<[usize]>,
     op: u32,
     offset: usize,
     size: usize,
 }
 
 impl Column {
-    pub(crate) const fn path(&self) -> &[usize] {
-        &self.path
-    }
-
     pub(crate) const fn op(&self) -> u32 {
         self.op
     }
@@ -39,7 +34,6 @@ impl Fixed {
         size_of::<Self>()
             + size_of_val(self.columns.as_ref())
             + self.validity.as_deref().map(size_of_val).unwrap_or(0)
-            + self.columns.iter().map(|column| size_of_val(column.path.as_ref())).sum::<usize>()
     }
 
     pub(crate) const fn validate(&self) -> bool {
@@ -62,8 +56,7 @@ impl Fixed {
 pub(crate) fn fixed(ops: &[Op], nodes: &[Node], at: u32, node: u32) -> Option<Box<Fixed>> {
     let mut columns = Vec::new();
     let mut validity = Vec::new();
-    let (size, validate, flat) =
-        columns_of(ops, nodes, at, node, &mut Vec::new(), &mut columns, &mut validity)?;
+    let (size, validate, flat) = columns_of(ops, nodes, at, node, &mut columns, &mut validity)?;
     Some(Box::new(Fixed {
         size,
         validate,
@@ -77,19 +70,18 @@ fn columns_of(
     nodes: &[Node],
     at: u32,
     node: u32,
-    path: &mut Vec<usize>,
     columns: &mut Vec<Column>,
     validity: &mut Vec<u32>,
 ) -> Option<(usize, bool, bool)> {
     let mut flat = true;
     let (size, validate) = match item(ops, at) {
-        Op::Leaf { leaf, node: _, ty: _ } => leaf_width(*leaf)?,
-        Op::Unit { node: _, ty: _ } => {
+        Op::Leaf { leaf, node: _ } => leaf_width(*leaf)?,
+        Op::Unit { node: _ } => {
             validity.push(node);
             (0, true)
         }
-        Op::Struct { members, node: _, ty: _ } => {
-            return members_of(ops, nodes, members, node, path, columns, validity);
+        Op::Struct { members, node: _ } => {
+            return members_of(ops, nodes, members, node, columns, validity);
         }
         Op::List(sequence) => {
             flat = false;
@@ -102,14 +94,14 @@ fn columns_of(
             }
         }
         Op::Skip(_)
-        | Op::Null { .. }
-        | Op::Bits { node: _, ty: _, format: _ }
+        | Op::Null { node: _, skip: _ }
+        | Op::Bits { node: _, format: _ }
         | Op::Option { some: _, scratch: _ }
         | Op::Variant(_)
         | Op::Encoded(_)
-        | Op::Outer(_) => return None,
+        | Op::ModuleError { node: _, pallet: _, name: _, value: _ } => return None,
     };
-    columns.push(Column { path: path.clone().into_boxed_slice(), op: at, offset: 0, size });
+    columns.push(Column { op: at, offset: 0, size });
     Some((size, validate, flat))
 }
 
@@ -121,10 +113,10 @@ pub(crate) fn leaf_width(leaf: Leaf) -> Option<(usize, bool)> {
         Leaf::U32 | Leaf::I32 => (4, false),
         Leaf::U64 | Leaf::I64 => (8, false),
         Leaf::U128 | Leaf::I128 => (16, true),
-        Leaf::Wide { codec: _ } => (32, false),
+        Leaf::Wide => (32, false),
         Leaf::Char => (4, true),
         Leaf::Bytes(Some(size)) => (usize::try_from(size).ok()?, size == 0),
-        Leaf::Str | Leaf::Bytes(None) | Leaf::Compact(_) => return None,
+        Leaf::Str | Leaf::Account(_) | Leaf::Bytes(None) | Leaf::Compact(_) => return None,
     })
 }
 
@@ -133,7 +125,6 @@ fn members_of(
     nodes: &[Node],
     members: &[u32],
     node: u32,
-    path: &mut Vec<usize>,
     columns: &mut Vec<Column>,
     validity: &mut Vec<u32>,
 ) -> Option<(usize, bool, bool)> {
@@ -146,12 +137,9 @@ fn members_of(
     let mut size: usize = 0;
     let mut validate = false;
     // reason: the guard above returns unless members and children have one length.
-    for (index, (&op, &child)) in members.iter().zip(item(nodes, node).children()).enumerate() {
-        path.push(index);
+    for (&op, &child) in members.iter().zip(item(nodes, node).children()) {
         let first = columns.len();
-        let (width, checks, child_flat) =
-            columns_of(ops, nodes, op, child, path, columns, validity)?;
-        let _ = path.pop();
+        let (width, checks, child_flat) = columns_of(ops, nodes, op, child, columns, validity)?;
         for column in columns.iter_mut().skip(first) {
             column.offset = column.offset.checked_add(size)?;
         }

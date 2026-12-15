@@ -16,23 +16,19 @@ pub(crate) mod write;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub(crate) use rows::BlockScan;
-pub(crate) use write::{Compression, Copying, Merging, Sample, Sink, Source, write};
-
 use core::num::NonZero;
 use core::ops::{Bound, ControlFlow, RangeInclusive};
 use std::os::unix::fs::FileExt as _;
 use std::sync::Arc;
 
 use parity_scale_codec::{Decode, Encode};
+pub(crate) use rows::BlockScan;
+pub(crate) use write::{Compression, Copying, Merging, Sample, Sink, Source, write};
 
 use crate::StoreError;
 use crate::cache::{Cache, Frame, Role};
 use crate::file::Domain;
-use crate::file::raw::{
-    PayloadKind, Reads, Workspace, add, bound, checksum, field, frame_bytes, frame_header,
-    local_error, read_compact, read_shared, shared_bytes, size,
-};
+use crate::file::raw::{PayloadKind, Reads, Workspace, add, bound};
 
 /// A `u32` position or count as an index.
 fn widen(value: u32) -> usize {
@@ -86,12 +82,14 @@ pub(crate) const ARRAY_VERSIONS: usize = 16;
 /// The width in bytes of a run's value ends when they exceed 32 bits; otherwise it is 4.
 const WIDE_END: usize = 8;
 
-// reason: the window holds one page after the largest dictionary.
-const _: () = assert!(1 << WINDOW_LOG >= DICTIONARY + PAGE);
-// reason: an array's versions are bits of a u32, and its offsets fit a u8.
-const _: () = assert!(SEGMENT == u32::BITS);
-// reason: an array page's offsets and decoded length are u16.
-const _: () = assert!(ARRAY_PAGE <= 1 << u16::BITS);
+const _: () = assert!(
+    1 << WINDOW_LOG >= DICTIONARY + PAGE,
+    "the window holds one page after the largest dictionary"
+);
+const _: () =
+    assert!(SEGMENT == u32::BITS, "each block in a segment has one bit in the array bitmap");
+const _: () =
+    assert!(ARRAY_PAGE <= 1 << u16::BITS, "every byte offset in an array page fits in a u16");
 
 /// A zstd 1.5.7 decoder dictionary prepared from a Keys dictionary of `dictionary` bytes: its
 /// copy and the entropy tables built from it, which every reader of a region binding it shares
@@ -121,11 +119,15 @@ const ARRAY_ROW: usize = 4 + 2 + 4 + 4 + 4;
 /// The part tag bit of a page stored as its decoded bytes.
 const RAW: u8 = 0x80;
 
-// reason: zstd trains from at least 5 samples, and every sampled page holds at most PAGE bytes.
-const _: () = assert!(DICTIONARY_FROM / PAGE >= 5);
-const _: () = assert!(DICTIONARY_FROM <= SAMPLE && DICTIONARY == SAMPLE / SAMPLES_PER_BYTE);
-// reason: run table offsets are u16.
-const _: () = assert!(PAGE <= 1 << u16::BITS);
+const _: () = assert!(
+    DICTIONARY_FROM / PAGE >= 5,
+    "the training threshold provides at least five page samples"
+);
+const _: () = assert!(
+    DICTIONARY_FROM <= SAMPLE && DICTIONARY == SAMPLE / SAMPLES_PER_BYTE,
+    "the sample meets the training threshold and sets the dictionary size"
+);
+const _: () = assert!(PAGE <= 1 << u16::BITS, "every run offset in a page fits in a u16");
 
 /// What a page holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,14 +225,6 @@ fn assembled(bytes: u64) -> u64 {
 }
 
 impl Descriptor {
-    pub(crate) fn encode_to(&self, out: &mut Vec<u8>) {
-        self.domain.encode_to(out);
-        self.counts.encode_to(out);
-        self.maxima.encode_to(out);
-        self.dictionary.encode_to(out);
-        self.sections.encode_to(out);
-    }
-
     /// The descriptor of a region whose key's role names `kind`.
     pub(crate) fn read(input: &mut &[u8], kind: PayloadKind) -> Result<Self, StoreError> {
         Ok(Self {
@@ -243,13 +237,21 @@ impl Descriptor {
         })
     }
 
+    pub(crate) fn encode_to(&self, output: &mut Vec<u8>) {
+        self.domain.encode_to(output);
+        self.counts.encode_to(output);
+        self.maxima.encode_to(output);
+        self.dictionary.encode_to(output);
+        self.sections.encode_to(output);
+    }
+
     /// Checks the declaration of a region of `length` bytes.
     pub(crate) fn validate(&self, length: u64) -> Result<(), StoreError> {
         let Self { kind: _, domain, counts, maxima, dictionary, sections } = self;
         if domain.first > domain.last {
             return Err(StoreError::MalformedPage);
         }
-        let mut end = 0_u64;
+        let mut end: u64 = 0;
         for section in sections {
             end = add(end, section.0)?;
         }
@@ -290,16 +292,6 @@ impl Descriptor {
         self.domain
     }
 
-    /// The region-relative start of `section`.
-    fn start(&self, section: usize) -> u64 {
-        self.sections.iter().take(section).map(|section| section.0).sum()
-    }
-
-    /// Block offsets take two bytes in regions spanning at most 65,536 blocks, else four.
-    fn block_width(&self) -> usize {
-        if u16::try_from(self.domain.last - self.domain.first).is_ok() { 2 } else { 4 }
-    }
-
     /// The workspace of a read that assembles a value: a row read's, and a value spanning
     /// pages, which it assembles from them.
     pub(crate) fn workspace(&self) -> Result<u64, StoreError> {
@@ -309,7 +301,7 @@ impl Descriptor {
     /// What the region's Keys dictionary holds, its bytes and its prepared form, which every
     /// region of the file binding it shares.
     pub(crate) fn dictionary_bytes(&self) -> Result<u64, StoreError> {
-        add(shared_bytes(self.dictionary.0)?, prepared_bytes(self.dictionary.0))
+        add(crate::file::raw::shared_bytes(self.dictionary.0)?, prepared_bytes(self.dictionary.0))
     }
 
     /// The workspace of a read that copies a value into the row it fills, page by page: what its
@@ -325,14 +317,14 @@ impl Descriptor {
     /// page or an array's assembled value beside them.
     pub(crate) fn held_workspace(&self) -> Result<u64, StoreError> {
         let page = wide(PAGE);
-        let runs = shared_bytes(
+        let runs = crate::file::raw::shared_bytes(
             self.counts.runs.min(page / RUN_BYTES).saturating_mul(wide(size_of::<Header>())),
         )?;
         let arrays = match self.counts.arrays {
             0 => 0,
             _ => add(
                 add(
-                    shared_bytes(self.sections[ARRAY_INDEX].0)?,
+                    crate::file::raw::shared_bytes(self.sections[ARRAY_INDEX].0)?,
                     self.counts.array_pages.saturating_mul(8),
                 )?,
                 add(
@@ -345,7 +337,10 @@ impl Descriptor {
             )?,
         };
         add(
-            add(prepared_bytes(self.dictionary.0), shared_bytes(self.sections[INDEX].0)?)?,
+            add(
+                prepared_bytes(self.dictionary.0),
+                crate::file::raw::shared_bytes(self.sections[INDEX].0)?,
+            )?,
             add(add(add(page, runs)?, arrays)?, assembled(self.maxima.header))?,
         )
     }
@@ -357,12 +352,25 @@ impl Descriptor {
     pub(crate) fn decoding_workspace(&self) -> Result<u64, StoreError> {
         let arrays = match self.counts.arrays {
             0 => 0,
-            _ => frame_bytes(wide(ARRAY_PAGE))?,
+            _ => crate::file::raw::frame_bytes(wide(ARRAY_PAGE))?,
         };
         add(
-            add(shared_bytes(self.dictionary.0)?, frame_bytes(wide(PAGE))?)?,
+            add(
+                crate::file::raw::shared_bytes(self.dictionary.0)?,
+                crate::file::raw::frame_bytes(wide(PAGE))?,
+            )?,
             add(wide(crate::file::raw::DECODE_BYTES), arrays)?,
         )
+    }
+
+    /// The region-relative start of `section`.
+    fn start(&self, section: usize) -> u64 {
+        self.sections.iter().take(section).map(|section| section.0).sum()
+    }
+
+    /// Block offsets take two bytes in regions spanning at most 65,536 blocks, else four.
+    fn block_width(&self) -> usize {
+        if u16::try_from(self.domain.last - self.domain.first).is_ok() { 2 } else { 4 }
     }
 }
 
@@ -443,6 +451,35 @@ impl PageIndex {
         self.bytes.get(start..).expect("the last key lies inside the index")
     }
 
+    pub(crate) fn part(&self, page: usize) -> Part {
+        // reason: parsing checked every part tag.
+        Part::of(self.tag(page)).expect("parsing checked every part tag").0
+    }
+
+    /// The ordinal of the first entry starting on page `page`, or of the entry owning it.
+    pub(crate) fn ordinal(&self, page: usize) -> u32 {
+        self.word(page, 37)
+    }
+
+    /// The first key starting on page `page`; none on a long run's later header or value pages.
+    pub(crate) fn fence(&self, page: usize) -> Option<&[u8]> {
+        if self.part(page).fenced() { Some(self.owned_fence(page)) } else { None }
+    }
+
+    /// The first and last block of the versions on page `page`.
+    pub(crate) fn blocks(&self, page: usize) -> (u32, u32) {
+        (self.first + self.word(page, 20), self.first + self.word(page, 24))
+    }
+
+    /// The region's key bounds, copied out of the index; `None` for a region with no row.
+    pub(crate) fn bounds(&self) -> Option<Bounds> {
+        if self.count == 0 {
+            None
+        } else {
+            Some(Bounds { first: Box::from(self.owned_fence(0)), last: Box::from(self.last()) })
+        }
+    }
+
     fn row(&self, page: usize) -> &[u8] {
         self.bytes.get(page * ROW..(page + 1) * ROW).expect("the page row lies inside the index")
     }
@@ -472,11 +509,6 @@ impl PageIndex {
         self.word(page, 16)
     }
 
-    pub(crate) fn part(&self, page: usize) -> Part {
-        // reason: parsing checked every part tag.
-        Part::of(self.tag(page)).expect("parsing checked every part tag").0
-    }
-
     /// Whether page `page` is stored as its decoded bytes.
     fn raw(&self, page: usize) -> bool {
         self.tag(page) & RAW != 0
@@ -488,22 +520,12 @@ impl PageIndex {
         if self.raw(page) { Coding::Raw } else { Coding::Keyed }
     }
 
-    /// The ordinal of the first entry starting on page `page`, or of the entry owning it.
-    pub(crate) fn ordinal(&self, page: usize) -> u32 {
-        self.word(page, 37)
-    }
-
     fn owner(&self, page: usize) -> usize {
         widen(self.word(page, 29))
     }
 
     fn fence_end(&self, page: usize) -> usize {
         widen(self.word(page, 33))
-    }
-
-    /// The first key starting on page `page`; none on a long run's later header or value pages.
-    pub(crate) fn fence(&self, page: usize) -> Option<&[u8]> {
-        if self.part(page).fenced() { Some(self.owned_fence(page)) } else { None }
     }
 
     fn owned_fence(&self, page: usize) -> &[u8] {
@@ -518,29 +540,28 @@ impl PageIndex {
             .expect("a fence lies inside the index")
     }
 
-    /// The first and last block of the versions on page `page`.
-    pub(crate) fn blocks(&self, page: usize) -> (u32, u32) {
-        (self.first + self.word(page, 20), self.first + self.word(page, 24))
-    }
-
     /// One row of the `PageIndex` encoding the writer emits.
-    fn encode_row(out: &mut Vec<u8>, page: &PageRow) {
-        out.extend(page.at.to_le_bytes());
-        out.extend(page.len.to_le_bytes());
-        out.extend(page.decoded.to_le_bytes());
-        out.extend(page.crc.to_le_bytes());
-        out.extend(page.first.to_le_bytes());
-        out.extend(page.last.to_le_bytes());
-        out.push(page.part.tag() | if page.raw { RAW } else { 0 });
-        out.extend(page.owner.to_le_bytes());
-        out.extend(page.fence_end.to_le_bytes());
-        out.extend(page.ordinal.to_le_bytes());
+    fn encode_row(index: &mut Vec<u8>, page: &PageRow) {
+        index.extend(page.at.to_le_bytes());
+        index.extend(page.len.to_le_bytes());
+        index.extend(page.decoded.to_le_bytes());
+        index.extend(page.crc.to_le_bytes());
+        index.extend(page.first.to_le_bytes());
+        index.extend(page.last.to_le_bytes());
+        index.push(page.part.tag() | if page.raw { RAW } else { 0 });
+        index.extend(page.owner.to_le_bytes());
+        index.extend(page.fence_end.to_le_bytes());
+        index.extend(page.ordinal.to_le_bytes());
     }
 
     /// The `PageIndex` of the region `descriptor` declares, from bytes [`PageIndex::check`]
     /// accepted.
     fn checked(bytes: Arc<[u8]>, descriptor: &Descriptor) -> Result<Self, StoreError> {
-        Ok(Self { first: descriptor.domain.first, count: size(descriptor.counts.pages)?, bytes })
+        Ok(Self {
+            first: descriptor.domain.first,
+            count: crate::file::raw::size(descriptor.counts.pages)?,
+            bytes,
+        })
     }
 
     /// Checks the frame, which starts at offset `at`, and the block span of page `page`, and
@@ -599,7 +620,7 @@ impl PageIndex {
         let count = index.count;
         let fences = index.bytes.len() - count * ROW;
         let span = descriptor.domain.last - descriptor.domain.first;
-        let mut at = 0_u64;
+        let mut at: u64 = 0;
         let mut previous: Option<Part> = None;
         let mut short_values = false;
         let mut header = 0;
@@ -665,6 +686,7 @@ impl PageIndex {
     /// Checks that the value pages before header page `page` are its own, with its ordinal.
     fn check_values(&self, page: usize, ordinal: u32) -> Result<(), StoreError> {
         let mut values = page;
+        // Bound: step back one value page until another tag or the start of the file.
         while let Some(before) = values.checked_sub(1)
             && self.tag(before) == Part::Values.tag()
         {
@@ -677,15 +699,6 @@ impl PageIndex {
             values = before;
         }
         Ok(())
-    }
-
-    /// The region's key bounds, copied out of the index; `None` for a region with no row.
-    pub(crate) fn bounds(&self) -> Option<Bounds> {
-        if self.count == 0 {
-            None
-        } else {
-            Some(Bounds { first: Box::from(self.owned_fence(0)), last: Box::from(self.last()) })
-        }
     }
 
     /// The first fenced page: the first, unless it holds the values of a long run.
@@ -706,6 +719,7 @@ impl PageIndex {
     /// The first fenced page after `page`'s run.
     fn next_fenced(&self, page: usize) -> Option<usize> {
         let mut next = page + 1;
+        // Bound: skip one continuation page until the next run or the end of the index.
         while next < self.count {
             match self.part(next) {
                 Part::Runs => return Some(next),
@@ -824,10 +838,10 @@ pub(crate) fn stored<'payload>(
 }
 
 /// Appends the native payload of `kind` an empty stored value stands for.
-fn empty(kind: PayloadKind, out: &mut Vec<u8>) -> Result<(), StoreError> {
+fn empty(kind: PayloadKind, output: &mut Vec<u8>) -> Result<(), StoreError> {
     match kind {
         PayloadKind::Storage | PayloadKind::Merkle | PayloadKind::Index => {
-            out.push(0);
+            output.push(0);
             Ok(())
         }
         PayloadKind::Block | PayloadKind::Extrinsic => Err(StoreError::InvalidTag),
@@ -836,13 +850,13 @@ fn empty(kind: PayloadKind, out: &mut Vec<u8>) -> Result<(), StoreError> {
 
 /// Appends what precedes the bytes of a stored value of `kind` with `tag` and `len` bytes after
 /// it in its native payload.
-fn head(kind: PayloadKind, tag: u8, len: usize, out: &mut Vec<u8>) -> Result<(), StoreError> {
+fn head(kind: PayloadKind, tag: u8, len: usize, output: &mut Vec<u8>) -> Result<(), StoreError> {
     match (kind, tag) {
         (PayloadKind::Storage | PayloadKind::Merkle | PayloadKind::Index, 1 | 2) => {
-            out.push(tag);
-            out.extend(crate::file::raw::length(len)?.to_le_bytes());
+            output.push(tag);
+            output.extend(crate::file::raw::length(len)?.to_le_bytes());
         }
-        (PayloadKind::Extrinsic, 1 | 2) => out.push(tag),
+        (PayloadKind::Extrinsic, 1 | 2) => output.push(tag),
         (PayloadKind::Block, 1) => {}
         (_, _) => return Err(StoreError::InvalidTag),
     }
@@ -917,7 +931,7 @@ fn consumed(bytes: &[u8], input: &[u8]) -> u32 {
 
 /// The next byte of `input`.
 fn take_byte(input: &mut &[u8]) -> Result<u8, StoreError> {
-    let &[byte] = field(input, 1)? else { return Err(StoreError::UnexpectedEnd) };
+    let &[byte] = crate::file::raw::field(input, 1)? else { return Err(StoreError::UnexpectedEnd) };
     Ok(byte)
 }
 
@@ -954,12 +968,12 @@ impl Header {
             return Err(StoreError::MalformedPage);
         }
         let Some(mut input) = bytes.get(at..) else { return Err(StoreError::MalformedPage) };
-        let length = size(read_compact(&mut input)?)?;
+        let length = crate::file::raw::size(crate::file::raw::read_compact(&mut input)?)?;
         if length > widen(descriptor.maxima.key) {
             return Err(StoreError::MalformedPage);
         }
         let key = consumed(bytes, input);
-        let _ = field(&mut input, length)?;
+        let _ = crate::file::raw::field(&mut input, length)?;
         let flags = take_byte(&mut input)?;
         if flags & !1 != 0 {
             return Err(StoreError::InvalidTag);
@@ -970,13 +984,13 @@ impl Header {
             0 => None,
             _ => {
                 let bitmap_at = consumed(bytes, input);
-                let bitmap = field(&mut input, widen(segments.div_ceil(8)))?;
+                let bitmap = crate::file::raw::field(&mut input, widen(segments.div_ceil(8)))?;
                 if (segments..narrow(bitmap.len()) * 8).any(|past| bit(bitmap, past)) {
                     return Err(StoreError::InvalidExtent);
                 }
                 let mut count = 0;
                 for segment in (0..segments).filter(|&segment| bit(bitmap, segment)) {
-                    let word = read_compact(&mut input)?;
+                    let word = crate::file::raw::read_compact(&mut input)?;
                     let start = segment_start(domain, segment);
                     let (first, last) = array_window(&mut input, word, start)?;
                     if u32::try_from(word >> 1_u32).is_err()
@@ -993,7 +1007,7 @@ impl Header {
                 Some((bitmap_at, count))
             }
         };
-        let count = size(read_compact(&mut input)?)?;
+        let count = crate::file::raw::size(crate::file::raw::read_compact(&mut input)?)?;
         let block_width = descriptor.block_width();
         let mut header = Self {
             key: (key, key + narrow(length)),
@@ -1028,7 +1042,7 @@ impl Header {
         self.blocks = consumed(bytes, input);
         let versions_len = count.checked_mul(block_width + end_width);
         let Some(total) = versions_len else { return Err(StoreError::MalformedPage) };
-        let encoded = field(input, total)?;
+        let encoded = crate::file::raw::field(input, total)?;
         if u64::try_from(count).is_ok_and(|count| count > descriptor.counts.rows) {
             return Err(StoreError::MalformedPage);
         }
@@ -1101,7 +1115,8 @@ impl Header {
         let mut arrays = Vec::with_capacity(count);
         for segment in (0..segments).filter(|&segment| bit(bitmap, segment)) {
             // reason: parsing checked every array word and its offsets.
-            let word = read_compact(&mut input).expect("parsing checked every array word");
+            let word = crate::file::raw::read_compact(&mut input)
+                .expect("parsing checked every array word");
             let (first, last) = match word & 1 {
                 0 => (0, u8::try_from(SEGMENT - 1).expect("a segment's last offset fits u8")),
                 _ => {
@@ -1165,8 +1180,9 @@ impl Header {
 
 /// The first index below `len` at which `before` fails, `before` holding on a prefix of the
 /// indices: a binary search.
-fn partition(len: usize, before: impl Fn(usize) -> bool) -> usize {
+fn partition<F: Fn(usize) -> bool>(len: usize, before: F) -> usize {
     let (mut low, mut high) = (0, len);
+    // Bound: discard the middle index and one side until low meets high.
     while low < high {
         let middle = low + (high - low) / 2;
         if before(middle) {
@@ -1279,23 +1295,23 @@ impl Layout {
     }
 
     /// Appends version `index`'s value bytes, without its tag, from the array `bytes`.
-    pub(crate) fn value(&self, bytes: &[u8], index: u32, out: &mut Vec<u8>) {
+    pub(crate) fn value(&self, bytes: &[u8], index: u32, output: &mut Vec<u8>) {
         let (len, low, width) = (widen(self.len), widen(self.low), widen(self.width));
         let base =
             bytes.get(self.head..self.head + len).expect("a checked array holds its first value");
         match index.checked_sub(1) {
-            None => out.extend_from_slice(base),
+            None => output.extend_from_slice(base),
             Some(later) => {
                 let window = self.head + len + widen(later) * width;
                 let (before, rest) =
                     base.split_at_checked(low).expect("the window starts inside the value");
                 let (_, after) =
                     rest.split_at_checked(width).expect("the window ends inside the value");
-                out.extend_from_slice(before);
-                out.extend_from_slice(
+                output.extend_from_slice(before);
+                output.extend_from_slice(
                     bytes.get(window..window + width).expect("a checked array holds its windows"),
                 );
-                out.extend_from_slice(after);
+                output.extend_from_slice(after);
             }
         }
     }
@@ -1311,7 +1327,7 @@ pub(crate) struct ArrayIndex {
 
 /// The next compact word of an array's header `input` as a `u32`.
 fn window_word(input: &mut &[u8]) -> Result<u32, StoreError> {
-    let Ok(word) = u32::try_from(read_compact(input)?) else {
+    let Ok(word) = u32::try_from(crate::file::raw::read_compact(input)?) else {
         return Err(StoreError::InvalidExtent);
     };
     Ok(word)
@@ -1326,10 +1342,32 @@ fn array_word(bytes: &[u8], page: usize, at: usize) -> u32 {
 }
 
 impl ArrayIndex {
+    /// One row of the `ArrayIndex` encoding the writer emits.
+    pub(crate) fn encode_row(index: &mut Vec<u8>, page: &ArrayPageRow) {
+        let ArrayPageRow { len, decoded, crc, segment, first } = *page;
+        index.extend(len.to_le_bytes());
+        index.extend(decoded.to_le_bytes());
+        index.extend(crc.to_le_bytes());
+        index.extend(segment.to_le_bytes());
+        index.extend(first.to_le_bytes());
+    }
+
     /// Both shared allocations retained by a cached `ArrayIndex`.
     pub(crate) fn allocated(&self) -> usize {
         crate::cache::shared(self.bytes.len())
             .saturating_add(crate::cache::shared(size_of_val(&*self.offsets)))
+    }
+
+    pub(crate) fn segment(&self, page: usize) -> u32 {
+        self.word(page, 10)
+    }
+
+    pub(crate) fn first(&self, page: usize) -> u32 {
+        self.word(page, 14)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.offsets.len()
     }
 
     fn word(&self, page: usize, at: usize) -> u32 {
@@ -1349,37 +1387,15 @@ impl ArrayIndex {
         self.word(page, 6)
     }
 
-    pub(crate) fn segment(&self, page: usize) -> u32 {
-        self.word(page, 10)
-    }
-
-    pub(crate) fn first(&self, page: usize) -> u32 {
-        self.word(page, 14)
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.offsets.len()
-    }
-
-    /// One row of the `ArrayIndex` encoding the writer emits.
-    pub(crate) fn encode_row(out: &mut Vec<u8>, page: &ArrayPageRow) {
-        let ArrayPageRow { len, decoded, crc, segment, first } = *page;
-        out.extend(len.to_le_bytes());
-        out.extend(decoded.to_le_bytes());
-        out.extend(crc.to_le_bytes());
-        out.extend(segment.to_le_bytes());
-        out.extend(first.to_le_bytes());
-    }
-
     /// The `ArrayIndex` of the region `descriptor` declares, refusing rows that do not tile Array
     /// pages, a page above [`ARRAY_PAGE`], a segment past the region's and slots that do not start
     /// at 0 and increase in each segment.
     fn parse(bytes: Arc<[u8]>, descriptor: &Descriptor) -> Result<Self, StoreError> {
-        let count = size(descriptor.counts.array_pages)?;
+        let count = crate::file::raw::size(descriptor.counts.array_pages)?;
         let mut offsets: Arc<[u64]> = core::iter::repeat_n(0, count).collect();
         // reason: the offsets were just allocated and have one owner.
         let starts = Arc::get_mut(&mut offsets).expect("the offsets have one owner");
-        let mut at = 0_u64;
+        let mut at: u64 = 0;
         for (page, start) in starts.iter_mut().enumerate() {
             *start = at;
             at = add(at, u64::from(array_word(&bytes, page, 0)))?;
@@ -1433,8 +1449,8 @@ pub(crate) struct Array {
     resolved: Option<Resolved>,
 }
 
-// reason: arrays are stored in bulk by loaded entries; the bound catches a field that grows one past a cache's worth.
-const _: () = assert!(size_of::<Array>() <= 128);
+const _: () =
+    assert!(size_of::<Array>() <= 128, "each array in a loaded entry occupies at most 128 bytes");
 
 #[derive(Debug, Clone, Copy)]
 struct Resolved {
@@ -1466,7 +1482,8 @@ pub(crate) fn choose(
     let array = arrays
         .iter()
         .enumerate()
-        .rfind(|(_, array)| array_start(domain, array.place) <= block)
+        .rev()
+        .find(|(_, array)| array_start(domain, array.place) <= block)
         .map(|(position, array)| (position, segment_start(domain, array.place.segment)));
     match (array, inline) {
         (Some((_, start)), Some(inline)) if inline >= start + SEGMENT => Some(Choice::Inline),
@@ -1566,8 +1583,10 @@ fn read_dictionary(
     reading: Reading<'_>,
 ) -> Result<Arc<zstd::zstd_safe::DDict<'static>>, StoreError> {
     let Section { at, length, crc } = *dictionary;
-    let length32 = crate::file::raw::length(size(length)?)?;
-    reading.charge.hold(size(shared_bytes(prepared_bytes(length))?)?)?;
+    let length32 = crate::file::raw::length(crate::file::raw::size(length)?)?;
+    reading
+        .charge
+        .hold(crate::file::raw::size(crate::file::raw::shared_bytes(prepared_bytes(length))?)?)?;
     let held = cached
         .and_then(|cached| cached.cache.get(&cached.file, Role::Dictionary, at, length32, crc));
     let frame = match held {
@@ -1596,11 +1615,11 @@ fn initialize_dictionary(
 ) -> Result<Frame, StoreError> {
     let Section { at, length, crc } = *dictionary;
     let Reading { charge, reads } = reading;
-    charge.hold(size(shared_bytes(length)?)?)?;
-    let bytes = read_shared(file.file()?, at, size(length)?)?;
+    charge.hold(crate::file::raw::size(crate::file::raw::shared_bytes(length)?)?)?;
+    let bytes = crate::file::raw::read_shared(file.file()?, at, crate::file::raw::size(length)?)?;
     reads.span_requests += 1;
     reads.requested_bytes += length;
-    if checksum(&bytes) != crc {
+    if crate::file::raw::checksum(&bytes) != crc {
         return Err(StoreError::ChecksumMismatch);
     }
     Ok(Frame::Dictionary(Arc::new(prepare(&bytes)?)))
@@ -1616,8 +1635,8 @@ fn read_array_index(
     reading: Reading<'_>,
 ) -> Result<ArrayIndex, StoreError> {
     let Reading { charge, reads } = reading;
-    let length32 = crate::file::raw::length(size(section.length)?)?;
-    charge.hold(size(shared_bytes(section.length)?)?)?;
+    let length32 = crate::file::raw::length(crate::file::raw::size(section.length)?)?;
+    charge.hold(crate::file::raw::size(crate::file::raw::shared_bytes(section.length)?)?)?;
     let frame = match cached {
         Some(cached) => cached.cache.or_insert(
             &cached.file,
@@ -1643,10 +1662,10 @@ fn initialize_array_index(
     descriptor: &Descriptor,
 ) -> Result<Frame, StoreError> {
     let Section { at, length, crc } = *section;
-    let bytes = read_shared(file.file()?, at, size(length)?)?;
+    let bytes = crate::file::raw::read_shared(file.file()?, at, crate::file::raw::size(length)?)?;
     reads.span_requests += 1;
     reads.requested_bytes += length;
-    if checksum(&bytes) != crc {
+    if crate::file::raw::checksum(&bytes) != crc {
         return Err(StoreError::ChecksumMismatch);
     }
     Ok(Frame::ArrayIndex(ArrayIndex::parse(bytes, descriptor)?))
@@ -1671,18 +1690,18 @@ fn read_page_index(
     let role = Role::PageIndex;
     let Section { at, length, crc } = *section;
     let Reading { charge, reads } = reading;
-    let length32 = crate::file::raw::length(size(length)?)?;
+    let length32 = crate::file::raw::length(crate::file::raw::size(length)?)?;
     // The reader holds the section, shared with the cache, whether or not it hit.
-    charge.hold(size(shared_bytes(length)?)?)?;
+    charge.hold(crate::file::raw::size(crate::file::raw::shared_bytes(length)?)?)?;
     if let Some(cached) = cached
         && let Some(frame) = cached.cache.get(&cached.file, role, at, length32, crc)
     {
         return Ok(frame.payload().0);
     }
-    let bytes = read_shared(file.file()?, at, size(length)?)?;
+    let bytes = crate::file::raw::read_shared(file.file()?, at, crate::file::raw::size(length)?)?;
     reads.span_requests += 1;
     reads.requested_bytes += length;
-    if checksum(&bytes) != crc {
+    if crate::file::raw::checksum(&bytes) != crc {
         return Err(StoreError::ChecksumMismatch);
     }
     PageIndex::check(Arc::clone(&bytes), descriptor).map(drop)?;
@@ -1724,10 +1743,460 @@ impl<'file> Pages<'file> {
         budget: usize,
         cached: Option<Cached>,
     ) -> Result<Self, StoreError> {
-        if size(descriptor.row_workspace()?)? > budget {
+        if crate::file::raw::size(descriptor.row_workspace()?)? > budget {
             return Err(StoreError::InsufficientMemory);
         }
         Self::opened(file, base, descriptor, dictionary, budget, cached, None)
+    }
+
+    /// The reader of `region`, a descriptor the checked directory of `identity`'s file holds,
+    /// whose file's Keys dictionary starts at `dictionary` when the region binds one.
+    pub(crate) fn from_region(
+        file: crate::file::Input<'file>,
+        identity: &crate::File,
+        region: &crate::pin::CheckedRegion,
+        dictionary: Option<u64>,
+        budget: usize,
+        cache: Arc<Cache>,
+        checked: Arc<parking_lot::Mutex<crate::pin::Checked>>,
+    ) -> Result<Self, StoreError> {
+        Self::opened(
+            file,
+            region.region().base(),
+            region.region().descriptor()?.clone(),
+            dictionary.map(Keys::At),
+            budget,
+            Some(Cached { file: *identity, cache, checked: Some(checked) }),
+            Some(region),
+        )
+    }
+
+    /// The read counters of this reader.
+    pub(crate) const fn reads(&self) -> &Reads {
+        &self.reads
+    }
+
+    /// The file offset of the Keys page holding `key`'s entry, found from the `PageIndex` alone.
+    #[cfg(feature = "testing")]
+    pub(crate) fn page_of(&self, key: &[u8]) -> Result<Option<u64>, StoreError> {
+        self.index.seek(key).map(|page| self.frame_at(page)).transpose()
+    }
+
+    /// The byte range of the region's Pages in the file, for tests that alter a region's own
+    /// bytes.
+    #[cfg(feature = "testing")]
+    pub(crate) fn payloads(&self) -> core::ops::Range<u64> {
+        self.sections().into_iter().nth(PAGES).expect("every region descriptor has a Pages section")
+    }
+
+    /// Each section's byte range in the file, Pages, `PageIndex`, Array pages then `ArrayIndex`;
+    /// tests alter a region's own bytes through these.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn sections(&self) -> Vec<core::ops::Range<u64>> {
+        let mut ranges = Vec::with_capacity(self.descriptor.sections.len());
+        for (section, bytes) in self.descriptor.sections.iter().enumerate() {
+            let start = self.base + self.descriptor.start(section);
+            ranges.push(start..start + bytes.0);
+        }
+        ranges
+    }
+
+    /// The file's Keys dictionary as this reader prepared it, for readers of the file's other
+    /// regions.
+    pub(crate) fn keys(&self) -> Option<Keys> {
+        let prepared = self.dictionary.as_ref()?;
+        Some(Keys::Prepared { bound: self.descriptor.dictionary, prepared: Arc::clone(prepared) })
+    }
+
+    pub(crate) fn descriptor(&self) -> &Descriptor {
+        &self.descriptor
+    }
+
+    pub(crate) fn index(&self) -> &PageIndex {
+        &self.index
+    }
+
+    /// The workspace one read of this region that fills rows holds.
+    pub(crate) fn row_required(&self) -> Result<usize, StoreError> {
+        crate::file::raw::size(self.descriptor.row_workspace()?)
+    }
+
+    /// A kept file's decoded-content failure marks the file damaged and becomes Backend.
+    pub(crate) fn error(&self, error: StoreError) -> StoreError {
+        match &self.cached {
+            Some(cached) => {
+                crate::file::raw::local_error(&cached.file, cached.checked.as_deref(), error)
+            }
+            None => error,
+        }
+    }
+
+    /// Whether no key of the region is at or after `from`: it is past the region's last key.
+    pub(crate) fn past(&self, from: &Bound<&[u8]>) -> bool {
+        match *from {
+            Bound::Unbounded => false,
+            Bound::Included(key) => key > self.index.last(),
+            Bound::Excluded(key) => key >= self.index.last(),
+        }
+    }
+
+    /// The read counters of this reader, for a caller that takes or adds to them.
+    pub(crate) const fn reads_mut(&mut self) -> &mut Reads {
+        &mut self.reads
+    }
+
+    /// Adds the directory reads that found this region.
+    pub(crate) fn add_reads(&mut self, reads: &Reads) {
+        self.reads.span_requests += reads.span_requests;
+        self.reads.requested_bytes += reads.requested_bytes;
+    }
+
+    /// The run at walk position `at`: run `run` of page `page`'s run table, or the long run whose
+    /// header starts on `page` when `run` is 0. Coordinates naming no run refuse as Backend
+    /// before any page is parsed, without marking the file damaged.
+    pub(crate) fn run_at<'pages>(
+        &'pages mut self,
+        decoding: &'pages mut Decoding,
+        at: At,
+    ) -> Result<Run<'pages, 'file>, StoreError> {
+        let loaded = self.placed(decoding, at)?;
+        Ok(Run { pages: self, decoding, loaded })
+    }
+
+    /// The run of `key`, found through the `PageIndex` as [`Pages::select`] finds it.
+    pub(crate) fn run_of<'pages>(
+        &'pages mut self,
+        decoding: &'pages mut Decoding,
+        key: &[u8],
+    ) -> Result<Option<Run<'pages, 'file>>, StoreError> {
+        let loaded = match self.find(decoding, key) {
+            Ok(loaded) => loaded,
+            Err(error) => return Err(self.error(error)),
+        };
+        Ok(loaded.map(|loaded| Run { pages: self, decoding, loaded }))
+    }
+
+    /// The version of `key` at or before `block`: its entry, block and native payload length.
+    /// Decodes one Runs page, or a long run's header pages, and the chosen array's page.
+    pub(crate) fn select(
+        &mut self,
+        decoding: &mut Decoding,
+        key: &[u8],
+        block: u32,
+    ) -> Result<Option<Selected>, StoreError> {
+        let result = (|| {
+            let Some(loaded) = self.find(decoding, key)? else { return Ok(None) };
+            self.selected(decoding, loaded, block)
+        })();
+        result.map_err(|error| self.error(error))
+    }
+
+    /// The version at or before `block` of the entry a key index names at `at`: [`Pages::select`]
+    /// without the key search. Decodes the entry's page, and an array's page if it chooses one.
+    pub(crate) fn select_at(
+        &mut self,
+        decoding: &mut Decoding,
+        at: At,
+        block: u32,
+    ) -> Result<Option<Selected>, StoreError> {
+        let loaded = self.placed(decoding, at)?;
+        let result = self.selected(decoding, loaded, block);
+        result.map_err(|error| self.error(error))
+    }
+
+    /// The version at or before `block` of the array at `place`, from its array page alone: a key
+    /// index holds the array's place, so no Keys page is read. `None` before the array's first
+    /// block.
+    pub(crate) fn select_array(
+        &mut self,
+        decoding: &mut Decoding,
+        place: Place,
+        block: u32,
+    ) -> Result<Option<Selected>, StoreError> {
+        let result = (|| {
+            let start = segment_start(self.descriptor.domain, place.segment);
+            let Some(offset) = block.checked_sub(start) else { return Ok(None) };
+            let (page, (from, to), layout) = self.direct(decoding, place)?;
+            let Some(index) = layout.latest(offset.min(SEGMENT - 1)) else { return Ok(None) };
+            Ok(Some(Selected {
+                chosen: Chosen::Array(Direct {
+                    page: narrow(page),
+                    bytes: (
+                        u16::try_from(from).expect("an array offset fits an array page"),
+                        u16::try_from(to).expect("an array offset fits an array page"),
+                    ),
+                    layout,
+                    index,
+                }),
+                block: start + layout.offset(index),
+                payload: crate::file::raw::size(native_len(
+                    self.descriptor.kind,
+                    u64::from(layout.len) + 1,
+                ))?,
+            }))
+        })();
+        result.map_err(|error| self.error(error))
+    }
+
+    /// The blocks the array at `place` holds versions at, a bitmap over its segment, from its
+    /// array page alone.
+    pub(crate) fn array_blocks(
+        &mut self,
+        decoding: &mut Decoding,
+        place: Place,
+    ) -> Result<u32, StoreError> {
+        let result = self.direct(decoding, place).map(|(_, _, layout)| layout.bitmap);
+        result.map_err(|error| self.error(error))
+    }
+
+    /// The row of `key` holding the version [`Pages::select`] chose, its native payload written
+    /// once into the row's own buffer within `allowance`.
+    pub(crate) fn row<R: crate::file::raw::StorageRow>(
+        &mut self,
+        decoding: &mut Decoding,
+        key: &[u8],
+        selected: &Selected,
+        allowance: usize,
+    ) -> Result<R, StoreError> {
+        let row =
+            R::filled(key, selected.block, selected.payload, allowance, |output| match &selected
+                .chosen
+            {
+                Chosen::Entry { loaded, version } => {
+                    self.native_into(decoding, loaded, *version, output)
+                }
+                Chosen::Array(direct) => {
+                    let result = self.array_native(decoding, direct, output);
+                    result.map_err(|error| self.error(error))
+                }
+            })?;
+        self.reads.logical_decodes += 1;
+        Ok(row)
+    }
+
+    /// Where a key-order walk from `from` starts: the fenced page its `PageIndex` names, then the
+    /// first run of that page's run table at or after `from`; none past the region's last key.
+    pub(crate) fn walk_from(
+        &mut self,
+        decoding: &mut Decoding,
+        from: &Bound<&[u8]>,
+    ) -> Result<Option<At>, StoreError> {
+        if self.index.len() == 0 || self.past(from) {
+            return Ok(None);
+        }
+        let first = At { page: narrow(self.index.first_fenced()), run: 0 };
+        let (key, page) = match *from {
+            Bound::Included(key) | Bound::Excluded(key) => (key, self.index.seek(key)),
+            Bound::Unbounded => return Ok(Some(first)),
+        };
+        // reason: a bound before the first fence starts at the first fenced page.
+        let Some(page) = page else { return Ok(Some(first)) };
+        if self.index.part(page) != Part::Runs {
+            return Ok(Some(At { page: narrow(page), run: 0 }));
+        }
+        let result = (|| {
+            let (bytes, runs) = self.page(decoding, page)?.payload();
+            // reason: a Runs page's decode kept its runs' headers.
+            let runs = runs.expect("a Runs page's headers");
+            let count = runs.len();
+            let low = partition(count, |middle| {
+                let run = runs.get(middle).expect("the middle run exists").key_in(&bytes);
+                match from {
+                    Bound::Excluded(_) => run <= key,
+                    Bound::Included(_) | Bound::Unbounded => run < key,
+                }
+            });
+            // reason: a page whose every run is before `from` starts the walk at its last run,
+            // which the walk passes to the next fenced page.
+            let Some(last) = count.checked_sub(1) else { return Err(StoreError::MalformedPage) };
+            Ok(Some(At { page: narrow(page), run: narrow(low.min(last)) }))
+        })();
+        result.map_err(|error| self.error(error))
+    }
+
+    /// The first run at or after `at` serving `lower..=block` or accepted by `stop`, with its
+    /// version already chosen. Runs outside the window pass without loading their entries;
+    /// whole pages outside it pass unread when their fences prove they cannot cross the bound.
+    /// `bounds` belongs to one monotonic walk with the same window and `stop` predicate: it
+    /// retains whether that page holds no accepted key until the walk leaves it.
+    pub(crate) fn pass<F: Fn(&[u8]) -> bool>(
+        &mut self,
+        decoding: &mut Decoding,
+        mut at: At,
+        window: Window,
+        stop: F,
+        bounds: &mut Option<(u32, bool)>,
+    ) -> Result<Option<Walked>, StoreError> {
+        // Bound: each pass advances a page or stops at a match or the end of the walk.
+        loop {
+            let step = self
+                .pass_page(decoding, &mut at, window, &stop, bounds)
+                .map_err(|error| self.error(error))?;
+            if let ControlFlow::Break(found) = step {
+                return Ok(found);
+            }
+        }
+    }
+
+    /// The run at walk position `at` with its version at or before `block`, chosen from its entry
+    /// and array places without decoding a value, and the walk's next position.
+    pub(crate) fn walk(
+        &mut self,
+        decoding: &mut Decoding,
+        at: At,
+        block: u32,
+    ) -> Result<Walked, StoreError> {
+        let result = (|| {
+            let found = self.load(decoding, widen(at.page), widen(at.run))?;
+            let Some(mut loaded) = found else { return Err(StoreError::MalformedPage) };
+            let chosen = self.pick(decoding, &mut loaded, block)?;
+            let chosen = self.with_payload(&loaded, chosen.as_ref())?;
+            let next = loaded.next;
+            Ok(Walked { loaded, chosen, next })
+        })();
+        result.map_err(|error| self.error(error))
+    }
+
+    /// The row of the run `walked` reached, its chosen version's native payload written once
+    /// into the row's own buffer within `allowance`.
+    pub(crate) fn walked_row<R: crate::file::raw::StorageRow>(
+        &mut self,
+        decoding: &mut Decoding,
+        walked: &Walked,
+        allowance: usize,
+    ) -> Result<R, StoreError> {
+        // reason: a walked run's row is asked only for a run that chose a version.
+        let (version, block, payload) = walked.chosen.expect("a walked run's version");
+        let row = R::filled(walked.key(), block, payload, allowance, |output| {
+            self.native_into(decoding, &walked.loaded, version, output)
+        })?;
+        self.reads.logical_decodes += 1;
+        Ok(row)
+    }
+
+    /// The version at this position, sharing one decoded page where it contains the value.
+    /// An array or a value spanning pages uses the reader's spare bytes and the normal decoder.
+    pub(crate) fn walked_position(
+        &mut self,
+        decoding: &mut Decoding,
+        walked: &Walked,
+        spare: &mut Vec<u8>,
+    ) -> Result<Option<WalkedBytes>, StoreError> {
+        let (version, _, payload) = walked.chosen.expect("a walked run's version");
+        if walked.loaded.len(version) == 0 {
+            self.reads.logical_decodes += 1;
+            return Ok(None);
+        }
+        if let Some(value) = self.shared_value(decoding, &walked.loaded, version)? {
+            self.reads.logical_decodes += 1;
+            return Ok(Some(value));
+        }
+        spare.clear();
+        let Ok(()) = spare.try_reserve_exact(payload.saturating_sub(5)) else {
+            return Err(StoreError::OutOfMemory);
+        };
+        Ok(self
+            .walked_value(decoding, walked, spare)?
+            .map(|hashed| WalkedBytes { bytes: Held::Owned(core::mem::take(spare)), hashed }))
+    }
+
+    /// The stored value of the version `walked` chose, written once into `output` after its
+    /// existing bytes: whether it is hashed, `None` for a deletion.
+    pub(crate) fn walked_value(
+        &mut self,
+        decoding: &mut Decoding,
+        walked: &Walked,
+        output: &mut Vec<u8>,
+    ) -> Result<Option<bool>, StoreError> {
+        // reason: a walked run's value is asked only for a run that chose a version.
+        let (version, _, _) = walked.chosen.expect("a walked run's version");
+        let mut hashed = false;
+        let present = self.stored(
+            decoding,
+            &walked.loaded,
+            version,
+            |tag, _, _| {
+                hashed = match tag {
+                    1 => false,
+                    2 => true,
+                    _ => return Err(StoreError::InvalidTag),
+                };
+                Ok(())
+            },
+            output,
+        )?;
+        self.reads.logical_decodes += 1;
+        Ok(if present { Some(hashed) } else { None })
+    }
+
+    /// The stored value of `key`'s one version, written at `block`, its tag first, passed to
+    /// `read` borrowed from its decoded Runs page, or assembled when a long run's value spans
+    /// value pages; `None` where the region holds no run of `key`. A run holding another version
+    /// is refused: a key written in one block, as a block's body, holds one.
+    pub(crate) fn written<T, F: FnOnce(&[u8]) -> Result<T, StoreError>>(
+        &mut self,
+        decoding: &mut Decoding,
+        key: &[u8],
+        block: u32,
+        read: F,
+    ) -> Result<Option<T>, StoreError> {
+        let held = (|| {
+            let Some(loaded) = self.find(decoding, key)? else { return Ok(None) };
+            self.once(&loaded.header, loaded.held.bytes(), block)?;
+            let held = self.held(decoding, &loaded, Version::Inline(0))?;
+            if !matches!(held.bytes().first(), Some(1 | 2)) {
+                return Err(StoreError::InvalidTag);
+            }
+            Ok(Some(held))
+        })()
+        .map_err(|error| self.error(error))?;
+        let Some(held) = held else { return Ok(None) };
+        self.reads.logical_decodes += 1;
+        read(held.bytes()).map(Some).map_err(|error| self.error(error))
+    }
+
+    pub(crate) fn runs(&mut self, from: &Bound<&[u8]>) -> RunCursor<'_, 'file> {
+        let start = match *from {
+            Bound::Unbounded => None,
+            Bound::Included(key) | Bound::Excluded(key) => self.index.seek(key),
+        };
+        let past = self.past(from);
+        let from = match *from {
+            Bound::Unbounded => Bound::Unbounded,
+            Bound::Included(key) => Bound::Included(Vec::from(key)),
+            Bound::Excluded(key) => Bound::Excluded(Vec::from(key)),
+        };
+        let next = if self.index.len() != 0 && !past {
+            let page = match start {
+                Some(page) => page,
+                None => self.index.first_fenced(),
+            };
+            Some(At { page: narrow(page), run: 0 })
+        } else {
+            None
+        };
+        RunCursor { pages: self, decoding: Decoding::default(), next, from }
+    }
+
+    /// Calls `add(block, 1)` per version, from entry headers and array pages.
+    pub(crate) fn logical_counts<F: FnMut(u32, u32) -> Result<(), StoreError>>(
+        &mut self,
+        mut add: F,
+    ) -> Result<(), StoreError> {
+        let mut runs = self.runs(&Bound::Unbounded);
+        // Bound: consume one run at a time until the cursor exhausts the file.
+        while let Some(mut run) = runs.next()? {
+            for version in 0..run.versions()? {
+                add(run.block(version).0, 1)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release_workspace(mut self) -> Self {
+        self.last = None;
+        self.last_array = Vec::new();
+        self
     }
 
     /// What opening the region at `base` that `descriptor` declares reads, keeping the region's
@@ -1746,7 +2215,9 @@ impl<'file> Pages<'file> {
         // The `ArrayIndex` offsets, cached or computed below, take a word per array page.
         let offsets = match descriptor.counts.array_pages {
             0 => 0,
-            pages => size(shared_bytes(pages.saturating_mul(8))?)?,
+            pages => {
+                crate::file::raw::size(crate::file::raw::shared_bytes(pages.saturating_mul(8))?)?
+            }
         };
         charge.hold(offsets)?;
         if descriptor.counts.rows == 0 {
@@ -1829,106 +2300,11 @@ impl<'file> Pages<'file> {
                 Ok(pages)
             }
             Err(error) => Err(match &cached {
-                Some(cached) => local_error(&cached.file, cached.checked.as_deref(), error),
+                Some(cached) => {
+                    crate::file::raw::local_error(&cached.file, cached.checked.as_deref(), error)
+                }
                 None => error,
             }),
-        }
-    }
-
-    /// The reader of `region`, a descriptor the checked directory of `identity`'s file holds,
-    /// whose file's Keys dictionary starts at `dictionary` when the region binds one.
-    pub(crate) fn from_region(
-        file: crate::file::Input<'file>,
-        identity: &crate::File,
-        region: &crate::pin::CheckedRegion,
-        dictionary: Option<u64>,
-        budget: usize,
-        cache: Arc<Cache>,
-        checked: Arc<parking_lot::Mutex<crate::pin::Checked>>,
-    ) -> Result<Self, StoreError> {
-        Self::opened(
-            file,
-            region.region().base(),
-            region.region().descriptor()?.clone(),
-            dictionary.map(Keys::At),
-            budget,
-            Some(Cached { file: *identity, cache, checked: Some(checked) }),
-            Some(region),
-        )
-    }
-
-    /// The read counters of this reader.
-    pub(crate) const fn reads(&self) -> &Reads {
-        &self.reads
-    }
-
-    /// The read counters of this reader, for a caller that takes or adds to them.
-    pub(crate) const fn reads_mut(&mut self) -> &mut Reads {
-        &mut self.reads
-    }
-
-    /// Adds the directory reads that found this region.
-    pub(crate) fn add_reads(&mut self, reads: &Reads) {
-        self.reads.span_requests += reads.span_requests;
-        self.reads.requested_bytes += reads.requested_bytes;
-    }
-
-    /// The file offset of the Keys page holding `key`'s entry, found from the `PageIndex` alone.
-    #[cfg(feature = "testing")]
-    pub(crate) fn page_of(&self, key: &[u8]) -> Result<Option<u64>, StoreError> {
-        self.index.seek(key).map(|page| self.frame_at(page)).transpose()
-    }
-
-    /// The byte range of the region's Pages in the file, for tests that alter a region's own
-    /// bytes.
-    #[cfg(feature = "testing")]
-    pub(crate) fn payloads(&self) -> core::ops::Range<u64> {
-        self.sections().into_iter().nth(PAGES).expect("every region descriptor has a Pages section")
-    }
-
-    /// Each section's byte range in the file, Pages, `PageIndex`, Array pages then `ArrayIndex`;
-    /// tests alter a region's own bytes through these.
-    #[cfg(any(test, feature = "testing"))]
-    pub(crate) fn sections(&self) -> Vec<core::ops::Range<u64>> {
-        let mut ranges = Vec::with_capacity(self.descriptor.sections.len());
-        for (section, bytes) in self.descriptor.sections.iter().enumerate() {
-            let start = self.base + self.descriptor.start(section);
-            ranges.push(start..start + bytes.0);
-        }
-        ranges
-    }
-
-    /// The file's Keys dictionary as this reader prepared it, for readers of the file's other
-    /// regions.
-    pub(crate) fn keys(&self) -> Option<Keys> {
-        let prepared = self.dictionary.as_ref()?;
-        Some(Keys::Prepared { bound: self.descriptor.dictionary, prepared: Arc::clone(prepared) })
-    }
-
-    pub(crate) fn descriptor(&self) -> &Descriptor {
-        &self.descriptor
-    }
-
-    pub(crate) fn index(&self) -> &PageIndex {
-        &self.index
-    }
-
-    pub(crate) fn release_workspace(mut self) -> Self {
-        self.last = None;
-        self.last_array = Vec::new();
-        self
-    }
-
-    /// The workspace one read of this region that fills rows holds.
-    pub(crate) fn row_required(&self) -> Result<usize, StoreError> {
-        size(self.descriptor.row_workspace()?)
-    }
-
-    /// A kept file's decoded-content failure marks the file damaged and becomes Backend.
-    pub(crate) fn error(&self, error: StoreError) -> StoreError {
-        match &self.cached {
-            Some(cached) => local_error(&cached.file, cached.checked.as_deref(), error),
-            None => error,
         }
     }
 
@@ -1971,7 +2347,7 @@ impl<'file> Pages<'file> {
             self.decompress(decoding, decoded, coding, compressed, buffer)?;
             output
         };
-        if checksum(&output) != crc {
+        if crate::file::raw::checksum(&output) != crc {
             return Err(StoreError::ChecksumMismatch);
         }
         Ok(output)
@@ -1987,7 +2363,7 @@ impl<'file> Pages<'file> {
         compressed: &[u8],
         buffer: &mut [u8],
     ) -> Result<(), StoreError> {
-        frame_header(compressed, decoded)?;
+        crate::file::raw::frame_header(compressed, decoded)?;
         let decoder = match &mut decoding.context {
             Some(context) => context,
             empty @ None => {
@@ -2021,23 +2397,23 @@ impl<'file> Pages<'file> {
     }
 
     /// Runs `decode` over page `page`'s stored frame.
-    fn compressed<T>(
+    fn compressed<T, F: FnOnce(&Self, &mut Decoding, &[u8]) -> Result<T, StoreError>>(
         &mut self,
         decoding: &mut Decoding,
         page: usize,
-        decode: impl FnOnce(&Self, &mut Decoding, &[u8]) -> Result<T, StoreError>,
+        decode: F,
     ) -> Result<T, StoreError> {
         let at = self.frame_at(page)?;
         self.read_frame(decoding, at, widen(self.index.len_of(page)), decode)
     }
 
     /// Runs `decode` over the `length` stored bytes at `at`, read into `decoding`'s frame buffer.
-    fn read_frame<T>(
+    fn read_frame<T, F: FnOnce(&Self, &mut Decoding, &[u8]) -> Result<T, StoreError>>(
         &mut self,
         decoding: &mut Decoding,
         at: u64,
         length: usize,
-        decode: impl FnOnce(&Self, &mut Decoding, &[u8]) -> Result<T, StoreError>,
+        decode: F,
     ) -> Result<T, StoreError> {
         Workspace::bounded(self.budget).hold(length)?;
         let mut frame = core::mem::take(&mut decoding.frame);
@@ -2106,7 +2482,8 @@ impl<'file> Pages<'file> {
         if total > self.descriptor.maxima.header {
             return Err(StoreError::MalformedPage);
         }
-        let mut header: Arc<[u8]> = core::iter::repeat_n(0, size(total)?).collect();
+        let mut header: Arc<[u8]> =
+            core::iter::repeat_n(0, crate::file::raw::size(total)?).collect();
         // reason: the bytes were just allocated and have one owner.
         let mut rest = Arc::get_mut(&mut header).expect("the bytes have one owner");
         for part in parts {
@@ -2119,7 +2496,7 @@ impl<'file> Pages<'file> {
             self.compressed(decoding, part, |pages, decoding, compressed| {
                 pages.decompress(decoding, decoded, coding, compressed, &mut *buffer)
             })?;
-            if checksum(buffer) != crc {
+            if crate::file::raw::checksum(buffer) != crc {
                 return Err(StoreError::ChecksumMismatch);
             }
             self.count_decoded(Some(part));
@@ -2243,38 +2620,13 @@ impl<'file> Pages<'file> {
                 - self.descriptor.domain.first;
             let inline_before = loaded.header.from(loaded.held.bytes(), start);
             let slot = loaded.arrays.get_mut(array).expect("the entry names the array");
-            // reason: resolved above.
+            // reason: resolve_one fills the slot unless it was already resolved.
             let resolved = slot.resolved.as_mut().expect("the array was resolved above");
             resolved.inline_before = inline_before;
             resolved.before = inline_before + before;
             before += widen(resolved.layout.versions());
         }
         Ok(())
-    }
-
-    /// The run at walk position `at`: run `run` of page `page`'s run table, or the long run whose
-    /// header starts on `page` when `run` is 0. Coordinates naming no run refuse as Backend
-    /// before any page is parsed, without marking the file damaged.
-    pub(crate) fn run_at<'pages>(
-        &'pages mut self,
-        decoding: &'pages mut Decoding,
-        at: At,
-    ) -> Result<Run<'pages, 'file>, StoreError> {
-        let loaded = self.placed(decoding, at)?;
-        Ok(Run { pages: self, decoding, loaded })
-    }
-
-    /// The run of `key`, found through the `PageIndex` as [`Pages::select`] finds it.
-    pub(crate) fn run_of<'pages>(
-        &'pages mut self,
-        decoding: &'pages mut Decoding,
-        key: &[u8],
-    ) -> Result<Option<Run<'pages, 'file>>, StoreError> {
-        let loaded = match self.find(decoding, key) {
-            Ok(loaded) => loaded,
-            Err(error) => return Err(self.error(error)),
-        };
-        Ok(loaded.map(|loaded| Run { pages: self, decoding, loaded }))
     }
 
     /// The run [`Pages::run_at`] names, its arrays unresolved.
@@ -2419,7 +2771,7 @@ impl<'file> Pages<'file> {
         let first = widen(crate::file::raw::u32le(&mut tail)?);
         let values = header.values(bytes);
         let page_bytes = NonZero::new(wide(PAGE)).expect("a page holds bytes");
-        let count = size(values.div_ceil(page_bytes.get()))?;
+        let count = crate::file::raw::size(values.div_ceil(page_bytes.get()))?;
         let key = header.key_in(bytes);
         let values_bad = first.checked_add(count) != Some(page) || self.index.owner(first) != page;
         if !tail.is_empty() || values_bad {
@@ -2477,6 +2829,7 @@ impl<'file> Pages<'file> {
                 // reason: a Runs page's decode kept its runs' headers.
                 let runs = runs.expect("a Runs page's headers");
                 let (mut low, mut high) = (0, runs.len());
+                // Bound: discard the middle run and one side until a match or an empty range.
                 while low < high {
                     let middle = low + (high - low) / 2;
                     let header = runs.get(middle).expect("the middle run exists");
@@ -2529,34 +2882,6 @@ impl<'file> Pages<'file> {
         }
     }
 
-    /// The version of `key` at or before `block`: its entry, block and native payload length.
-    /// Decodes one Runs page, or a long run's header pages, and the chosen array's page.
-    pub(crate) fn select(
-        &mut self,
-        decoding: &mut Decoding,
-        key: &[u8],
-        block: u32,
-    ) -> Result<Option<Selected>, StoreError> {
-        let result = (|| {
-            let Some(loaded) = self.find(decoding, key)? else { return Ok(None) };
-            self.selected(decoding, loaded, block)
-        })();
-        result.map_err(|error| self.error(error))
-    }
-
-    /// The version at or before `block` of the entry a key index names at `at`: [`Pages::select`]
-    /// without the key search. Decodes the entry's page, and an array's page if it chooses one.
-    pub(crate) fn select_at(
-        &mut self,
-        decoding: &mut Decoding,
-        at: At,
-        block: u32,
-    ) -> Result<Option<Selected>, StoreError> {
-        let loaded = self.placed(decoding, at)?;
-        let result = self.selected(decoding, loaded, block);
-        result.map_err(|error| self.error(error))
-    }
-
     /// The version of `loaded` at or before `block`, chosen from its entry.
     fn selected(
         &mut self,
@@ -2566,50 +2891,9 @@ impl<'file> Pages<'file> {
     ) -> Result<Option<Selected>, StoreError> {
         let chosen = self.pick(decoding, &mut loaded, block)?;
         let Some((version, written)) = chosen else { return Ok(None) };
-        let payload = size(native_len(self.descriptor.kind, loaded.len(version)))?;
+        let payload =
+            crate::file::raw::size(native_len(self.descriptor.kind, loaded.len(version)))?;
         Ok(Some(Selected { chosen: Chosen::Entry { loaded, version }, block: written, payload }))
-    }
-
-    /// The version at or before `block` of the array at `place`, from its array page alone: a key
-    /// index holds the array's place, so no Keys page is read. `None` before the array's first
-    /// block.
-    pub(crate) fn select_array(
-        &mut self,
-        decoding: &mut Decoding,
-        place: Place,
-        block: u32,
-    ) -> Result<Option<Selected>, StoreError> {
-        let result = (|| {
-            let start = segment_start(self.descriptor.domain, place.segment);
-            let Some(offset) = block.checked_sub(start) else { return Ok(None) };
-            let (page, (from, to), layout) = self.direct(decoding, place)?;
-            let Some(index) = layout.latest(offset.min(SEGMENT - 1)) else { return Ok(None) };
-            Ok(Some(Selected {
-                chosen: Chosen::Array(Direct {
-                    page: narrow(page),
-                    bytes: (
-                        u16::try_from(from).expect("an array offset fits an array page"),
-                        u16::try_from(to).expect("an array offset fits an array page"),
-                    ),
-                    layout,
-                    index,
-                }),
-                block: start + layout.offset(index),
-                payload: size(native_len(self.descriptor.kind, u64::from(layout.len) + 1))?,
-            }))
-        })();
-        result.map_err(|error| self.error(error))
-    }
-
-    /// The blocks the array at `place` holds versions at, a bitmap over its segment, from its
-    /// array page alone.
-    pub(crate) fn array_blocks(
-        &mut self,
-        decoding: &mut Decoding,
-        place: Place,
-    ) -> Result<u32, StoreError> {
-        let result = self.direct(decoding, place).map(|(_, _, layout)| layout.bitmap);
-        result.map_err(|error| self.error(error))
     }
 
     /// The array at `place`: its array page, its bytes there and its layout.
@@ -2620,7 +2904,7 @@ impl<'file> Pages<'file> {
     ) -> Result<(usize, (usize, usize), Layout), StoreError> {
         let Some(arrays) = self.arrays.as_ref() else { return Err(slot_error()) };
         let page = arrays.page(place)?;
-        let slot = size(u64::from(place.slot - arrays.first(page)))?;
+        let slot = crate::file::raw::size(u64::from(place.slot - arrays.first(page)))?;
         let bytes = self.array_page(decoding, page)?;
         let (from, to) = array_range(&bytes, slot)?;
         let range = bytes.get(from..to).expect("an array range lies inside its page");
@@ -2631,112 +2915,14 @@ impl<'file> Pages<'file> {
         Ok((page, (from, to), layout))
     }
 
-    /// The row of `key` holding the version [`Pages::select`] chose, its native payload written
-    /// once into the row's own buffer within `allowance`.
-    pub(crate) fn row<R: crate::file::raw::StorageRow>(
-        &mut self,
-        decoding: &mut Decoding,
-        key: &[u8],
-        selected: &Selected,
-        allowance: usize,
-    ) -> Result<R, StoreError> {
-        let row =
-            R::filled(key, selected.block, selected.payload, allowance, |out| {
-                match &selected.chosen {
-                    Chosen::Entry { loaded, version } => {
-                        self.native_into(decoding, loaded, *version, out)
-                    }
-                    Chosen::Array(direct) => {
-                        let result = self.array_native(decoding, direct, out);
-                        result.map_err(|error| self.error(error))
-                    }
-                }
-            })?;
-        self.reads.logical_decodes += 1;
-        Ok(row)
-    }
-
-    /// Whether no key of the region is at or after `from`: it is past the region's last key.
-    pub(crate) fn past(&self, from: &Bound<&[u8]>) -> bool {
-        match *from {
-            Bound::Unbounded => false,
-            Bound::Included(key) => key > self.index.last(),
-            Bound::Excluded(key) => key >= self.index.last(),
-        }
-    }
-
-    /// Where a key-order walk from `from` starts: the fenced page its `PageIndex` names, then the
-    /// first run of that page's run table at or after `from`; none past the region's last key.
-    pub(crate) fn walk_from(
-        &mut self,
-        decoding: &mut Decoding,
-        from: &Bound<&[u8]>,
-    ) -> Result<Option<At>, StoreError> {
-        if self.index.len() == 0 || self.past(from) {
-            return Ok(None);
-        }
-        let first = At { page: narrow(self.index.first_fenced()), run: 0 };
-        let (key, page) = match *from {
-            Bound::Included(key) | Bound::Excluded(key) => (key, self.index.seek(key)),
-            Bound::Unbounded => return Ok(Some(first)),
-        };
-        // reason: a bound before the first fence starts at the first fenced page.
-        let Some(page) = page else { return Ok(Some(first)) };
-        if self.index.part(page) != Part::Runs {
-            return Ok(Some(At { page: narrow(page), run: 0 }));
-        }
-        let result = (|| {
-            let (bytes, runs) = self.page(decoding, page)?.payload();
-            // reason: a Runs page's decode kept its runs' headers.
-            let runs = runs.expect("a Runs page's headers");
-            let count = runs.len();
-            let low = partition(count, |middle| {
-                let run = runs.get(middle).expect("the middle run exists").key_in(&bytes);
-                match from {
-                    Bound::Excluded(_) => run <= key,
-                    Bound::Included(_) | Bound::Unbounded => run < key,
-                }
-            });
-            // reason: a page whose every run is before `from` starts the walk at its last run,
-            // which the walk passes to the next fenced page.
-            let Some(last) = count.checked_sub(1) else { return Err(StoreError::MalformedPage) };
-            Ok(Some(At { page: narrow(page), run: narrow(low.min(last)) }))
-        })();
-        result.map_err(|error| self.error(error))
-    }
-
-    /// The first run at or after `at` serving `lower..=block` or accepted by `stop`, with its
-    /// version already chosen. Runs outside the window pass without loading their entries;
-    /// whole pages outside it pass unread when their fences prove they cannot cross the bound.
-    /// `bounds` belongs to one monotonic walk with the same window and `stop` predicate: it
-    /// retains whether that page holds no accepted key until the walk leaves it.
-    pub(crate) fn pass(
-        &mut self,
-        decoding: &mut Decoding,
-        mut at: At,
-        window: Window,
-        stop: impl Fn(&[u8]) -> bool,
-        bounds: &mut Option<(u32, bool)>,
-    ) -> Result<Option<Walked>, StoreError> {
-        // Bound: each pass advances a page or stops at a match or the end of the walk.
-        loop {
-            let step = self
-                .pass_page(decoding, &mut at, window, &stop, bounds)
-                .map_err(|error| self.error(error))?;
-            if let ControlFlow::Break(found) = step {
-                return Ok(found);
-            }
-        }
-    }
-
     /// What a pass does at the page `at` names: breaks with the run it serves or the end of the
     /// walk, or moves `at` to the next fenced page.
-    fn pass_page(
+    fn pass_page<F: Fn(&[u8]) -> bool>(
         &mut self,
         decoding: &mut Decoding,
         at: &mut At,
         window: Window,
-        stop: &impl Fn(&[u8]) -> bool,
+        stop: &F,
         bounds: &mut Option<(u32, bool)>,
     ) -> Result<ControlFlow<Option<Walked>>, StoreError> {
         let Window { lower, block } = window;
@@ -2807,7 +2993,7 @@ impl<'file> Pages<'file> {
     /// Whether a pass skips the unread page `page`: the following fence, or the region's last key
     /// on the final page, proves that passing a page outside the window cannot cross the key
     /// bound.
-    fn skip(&self, page: usize, window: Window, stop: &impl Fn(&[u8]) -> bool) -> Skip {
+    fn skip<F: Fn(&[u8]) -> bool>(&self, page: usize, window: Window, stop: &F) -> Skip {
         let Window { lower, block } = window;
         let (first_block, last_block) = self.index.blocks(page);
         if first_block <= block && last_block >= lower {
@@ -2829,27 +3015,9 @@ impl<'file> Pages<'file> {
         chosen: Option<&(Version, u32)>,
     ) -> Result<Option<(Version, u32, usize)>, StoreError> {
         let Some(&(version, written)) = chosen else { return Ok(None) };
-        let payload = size(native_len(self.descriptor.kind, loaded.len(version)))?;
+        let payload =
+            crate::file::raw::size(native_len(self.descriptor.kind, loaded.len(version)))?;
         Ok(Some((version, written, payload)))
-    }
-
-    /// The run at walk position `at` with its version at or before `block`, chosen from its entry
-    /// and array places without decoding a value, and the walk's next position.
-    pub(crate) fn walk(
-        &mut self,
-        decoding: &mut Decoding,
-        at: At,
-        block: u32,
-    ) -> Result<Walked, StoreError> {
-        let result = (|| {
-            let found = self.load(decoding, widen(at.page), widen(at.run))?;
-            let Some(mut loaded) = found else { return Err(StoreError::MalformedPage) };
-            let chosen = self.pick(decoding, &mut loaded, block)?;
-            let chosen = self.with_payload(&loaded, chosen.as_ref())?;
-            let next = loaded.next;
-            Ok(Walked { loaded, chosen, next })
-        })();
-        result.map_err(|error| self.error(error))
     }
 
     /// Resolves the arrays of `loaded`: its versions, inline and in arrays, in block order.
@@ -2873,7 +3041,7 @@ impl<'file> Pages<'file> {
 
     /// Version `version`'s native payload length of `loaded`'s resolved versions.
     fn version_payload(&self, loaded: &Loaded, version: usize) -> Result<usize, StoreError> {
-        size(native_len(self.descriptor.kind, loaded.len(loaded.at(version))))
+        crate::file::raw::size(native_len(self.descriptor.kind, loaded.len(loaded.at(version))))
     }
 
     /// Version `version`'s row of `loaded`'s resolved versions within `allowance`, its native
@@ -2888,54 +3056,11 @@ impl<'file> Pages<'file> {
         let (block, _) = self.version_block(loaded, version);
         let payload = self.version_payload(loaded, version)?;
         let at = loaded.at(version);
-        let row = R::filled(loaded.key(), block, payload, allowance, |out| {
-            self.native_into(decoding, loaded, at, out)
+        let row = R::filled(loaded.key(), block, payload, allowance, |output| {
+            self.native_into(decoding, loaded, at, output)
         })?;
         self.reads.logical_decodes += 1;
         Ok(row)
-    }
-
-    /// The row of the run `walked` reached, its chosen version's native payload written once
-    /// into the row's own buffer within `allowance`.
-    pub(crate) fn walked_row<R: crate::file::raw::StorageRow>(
-        &mut self,
-        decoding: &mut Decoding,
-        walked: &Walked,
-        allowance: usize,
-    ) -> Result<R, StoreError> {
-        // reason: a walked run's row is asked only for a run that chose a version.
-        let (version, block, payload) = walked.chosen.expect("a walked run's version");
-        let row = R::filled(walked.key(), block, payload, allowance, |out| {
-            self.native_into(decoding, &walked.loaded, version, out)
-        })?;
-        self.reads.logical_decodes += 1;
-        Ok(row)
-    }
-
-    /// The version at this position, sharing one decoded page where it contains the value.
-    /// An array or a value spanning pages uses the reader's spare bytes and the normal decoder.
-    pub(crate) fn walked_position(
-        &mut self,
-        decoding: &mut Decoding,
-        walked: &Walked,
-        spare: &mut Vec<u8>,
-    ) -> Result<Option<WalkedBytes>, StoreError> {
-        let (version, _, payload) = walked.chosen.expect("a walked run's version");
-        if walked.loaded.len(version) == 0 {
-            self.reads.logical_decodes += 1;
-            return Ok(None);
-        }
-        if let Some(value) = self.shared_value(decoding, &walked.loaded, version)? {
-            self.reads.logical_decodes += 1;
-            return Ok(Some(value));
-        }
-        spare.clear();
-        let Ok(()) = spare.try_reserve_exact(payload.saturating_sub(5)) else {
-            return Err(StoreError::OutOfMemory);
-        };
-        Ok(self
-            .walked_value(decoding, walked, spare)?
-            .map(|hashed| WalkedBytes { bytes: Held::Owned(core::mem::take(spare)), hashed }))
     }
 
     /// The selected version borrowed from its current page, if its layout permits that.
@@ -2960,55 +3085,6 @@ impl<'file> Pages<'file> {
         Ok(Some(WalkedBytes { bytes: Held::Page { page, range }, hashed: tag == 2 }))
     }
 
-    /// The stored value of the version `walked` chose, written once into `out` after its
-    /// existing bytes: whether it is hashed, `None` for a deletion.
-    pub(crate) fn walked_value(
-        &mut self,
-        decoding: &mut Decoding,
-        walked: &Walked,
-        out: &mut Vec<u8>,
-    ) -> Result<Option<bool>, StoreError> {
-        // reason: a walked run's value is asked only for a run that chose a version.
-        let (version, _, _) = walked.chosen.expect("a walked run's version");
-        let mut hashed = false;
-        let present = self.stored(decoding, &walked.loaded, version, out, |tag, _, _| {
-            hashed = match tag {
-                1 => false,
-                2 => true,
-                _ => return Err(StoreError::InvalidTag),
-            };
-            Ok(())
-        })?;
-        self.reads.logical_decodes += 1;
-        Ok(if present { Some(hashed) } else { None })
-    }
-
-    /// The stored value of `key`'s one version, written at `block`, its tag first, passed to
-    /// `read` borrowed from its decoded Runs page, or assembled when a long run's value spans
-    /// value pages; `None` where the region holds no run of `key`. A run holding another version
-    /// is refused: a key written in one block, as a block's body, holds one.
-    pub(crate) fn written<T>(
-        &mut self,
-        decoding: &mut Decoding,
-        key: &[u8],
-        block: u32,
-        read: impl FnOnce(&[u8]) -> Result<T, StoreError>,
-    ) -> Result<Option<T>, StoreError> {
-        let held = (|| {
-            let Some(loaded) = self.find(decoding, key)? else { return Ok(None) };
-            self.once(&loaded.header, loaded.held.bytes(), block)?;
-            let held = self.held(decoding, &loaded, Version::Inline(0))?;
-            if !matches!(held.bytes().first(), Some(1 | 2)) {
-                return Err(StoreError::InvalidTag);
-            }
-            Ok(Some(held))
-        })()
-        .map_err(|error| self.error(error))?;
-        let Some(held) = held else { return Ok(None) };
-        self.reads.logical_decodes += 1;
-        read(held.bytes()).map(Some).map_err(|error| self.error(error))
-    }
-
     /// Refuses a run whose versions are not one inline version written at `block`.
     fn once(&self, header: &Header, bytes: &[u8], block: u32) -> Result<(), StoreError> {
         let domain = self.descriptor.domain;
@@ -3018,43 +3094,6 @@ impl<'file> Pages<'file> {
         } else {
             Err(StoreError::MalformedPage)
         }
-    }
-
-    pub(crate) fn runs(&mut self, from: &Bound<&[u8]>) -> RunCursor<'_, 'file> {
-        let start = match *from {
-            Bound::Unbounded => None,
-            Bound::Included(key) | Bound::Excluded(key) => self.index.seek(key),
-        };
-        let past = self.past(from);
-        let from = match *from {
-            Bound::Unbounded => Bound::Unbounded,
-            Bound::Included(key) => Bound::Included(Vec::from(key)),
-            Bound::Excluded(key) => Bound::Excluded(Vec::from(key)),
-        };
-        let next = if self.index.len() != 0 && !past {
-            let page = match start {
-                Some(page) => page,
-                None => self.index.first_fenced(),
-            };
-            Some(At { page: narrow(page), run: 0 })
-        } else {
-            None
-        };
-        RunCursor { pages: self, decoding: Decoding::default(), next, from }
-    }
-
-    /// Calls `add(block, 1)` per version, from entry headers and array pages.
-    pub(crate) fn logical_counts(
-        &mut self,
-        mut add: impl FnMut(u32, u32) -> Result<(), StoreError>,
-    ) -> Result<(), StoreError> {
-        let mut runs = self.runs(&Bound::Unbounded);
-        while let Some(mut run) = runs.next()? {
-            for version in 0..run.versions()? {
-                add(run.block(version).0, 1)?;
-            }
-        }
-        Ok(())
     }
 
     /// Part `part` of the stored value `span` of a long run whose value pages start at `first`.
@@ -3100,15 +3139,15 @@ impl<'file> Pages<'file> {
             }
             return Ok(Held::Page { page, range: skip..skip + end - start });
         }
-        let mut out = Vec::new();
-        let Ok(()) = out.try_reserve_exact(end - start) else {
+        let mut output = Vec::new();
+        let Ok(()) = output.try_reserve_exact(end - start) else {
             return Err(StoreError::OutOfMemory);
         };
         self.copy_value(decoding, pages, start, end, |part| {
-            out.extend_from_slice(part);
+            output.extend_from_slice(part);
             Ok(())
         })?;
-        Ok(Held::Owned(out))
+        Ok(Held::Owned(output))
     }
 
     /// Version `version`'s value bytes in the entry `loaded`.
@@ -3126,13 +3165,13 @@ impl<'file> Pages<'file> {
                     let page = self.array_page(decoding, widen(resolved.page))?;
                     let (start, end) = resolved.bytes;
                     let bytes = array_in(&page, start, end);
-                    let mut out = Vec::new();
-                    let Ok(()) = out.try_reserve_exact(widen(resolved.layout.len) + 1) else {
+                    let mut output = Vec::new();
+                    let Ok(()) = output.try_reserve_exact(widen(resolved.layout.len) + 1) else {
                         return Err(StoreError::OutOfMemory);
                     };
-                    out.push(resolved.layout.tag);
-                    resolved.layout.value(bytes, index, &mut out);
-                    return Ok(Held::Owned(out));
+                    output.push(resolved.layout.tag);
+                    resolved.layout.value(bytes, index, &mut output);
+                    return Ok(Held::Owned(output));
                 }
             };
             let core::ops::Range { start, end } = loaded.inline_span(version)?;
@@ -3159,13 +3198,13 @@ impl<'file> Pages<'file> {
     /// Passes the parts of a long run's value bytes `start..end` on value pages `pages` to
     /// `copy` in order, reading and decoding each page only as its part is copied, so beside
     /// what `copy` fills only one page's frame and decoded bytes are live.
-    fn copy_value(
+    fn copy_value<F: FnMut(&[u8]) -> Result<(), StoreError>>(
         &mut self,
         decoding: &mut Decoding,
         pages: core::ops::Range<usize>,
         start: usize,
         end: usize,
-        mut copy: impl FnMut(&[u8]) -> Result<(), StoreError>,
+        mut copy: F,
     ) -> Result<(), StoreError> {
         let mut at = start;
         for page in pages {
@@ -3182,7 +3221,7 @@ impl<'file> Pages<'file> {
         Ok(())
     }
 
-    /// Appends `version`'s native storage payload in the entry `loaded` to `out`, whose capacity
+    /// Appends `version`'s native storage payload in the entry `loaded` to `output`, whose capacity
     /// the caller reserved for it: a long run's value is copied from each of its pages as that
     /// page decodes, so the read holds the payload and one page, and an array's version is
     /// assembled from its array page.
@@ -3191,26 +3230,30 @@ impl<'file> Pages<'file> {
         decoding: &mut Decoding,
         loaded: &Loaded,
         version: Version,
-        out: &mut Vec<u8>,
+        output: &mut Vec<u8>,
     ) -> Result<(), StoreError> {
         let kind = self.descriptor.kind;
-        if !self
-            .stored(decoding, loaded, version, out, |tag, len, out| head(kind, tag, len, out))?
-        {
-            empty(kind, out).map_err(|error| self.error(error))?;
+        if !self.stored(
+            decoding,
+            loaded,
+            version,
+            |tag, len, bytes| head(kind, tag, len, bytes),
+            output,
+        )? {
+            empty(kind, output).map_err(|error| self.error(error))?;
         }
         Ok(())
     }
 
-    /// Appends `version`'s stored value bytes to `out`, preceded by what `head` writes from its
+    /// Appends `version`'s stored value bytes to `output`, preceded by what `head` writes from its
     /// tag and length; false for an empty stored value, a deletion, which appends nothing.
-    fn stored(
+    fn stored<F: FnOnce(u8, usize, &mut Vec<u8>) -> Result<(), StoreError>>(
         &mut self,
         decoding: &mut Decoding,
         loaded: &Loaded,
         version: Version,
-        out: &mut Vec<u8>,
-        head: impl FnOnce(u8, usize, &mut Vec<u8>) -> Result<(), StoreError>,
+        head: F,
+        output: &mut Vec<u8>,
     ) -> Result<bool, StoreError> {
         let result = (|| {
             let version = match version {
@@ -3221,8 +3264,8 @@ impl<'file> Pages<'file> {
                     let (start, end) = resolved.bytes;
                     let bytes = array_in(&page, start, end);
                     let layout = resolved.layout;
-                    head(layout.tag, widen(layout.len), out)?;
-                    layout.value(bytes, index, out);
+                    head(layout.tag, widen(layout.len), output)?;
+                    layout.value(bytes, index, output);
                     return Ok(true);
                 }
             };
@@ -3238,11 +3281,11 @@ impl<'file> Pages<'file> {
                         .expect("a checked run's value lies inside its page");
                     let split = value.split_first();
                     let Some((&tag, rest)) = split else { return Err(StoreError::InvalidTag) };
-                    head(tag, rest.len(), out)?;
-                    out.extend_from_slice(rest);
+                    head(tag, rest.len(), output)?;
+                    output.extend_from_slice(rest);
                 }
                 Values::Paged(first) => {
-                    self.paged_stored(decoding, first, start..end, head, out)?
+                    self.paged_stored(decoding, first, start..end, head, output)?
                 }
             }
             Ok(true)
@@ -3251,14 +3294,14 @@ impl<'file> Pages<'file> {
     }
 
     /// Appends the stored value `span` of a long run whose value pages start at `first` to
-    /// `out`, preceded by what `head` writes from its tag and length.
-    fn paged_stored(
+    /// `output`, preceded by what `head` writes from its tag and length.
+    fn paged_stored<F: FnOnce(u8, usize, &mut Vec<u8>) -> Result<(), StoreError>>(
         &mut self,
         decoding: &mut Decoding,
         first: u32,
         span: core::ops::Range<usize>,
-        head: impl FnOnce(u8, usize, &mut Vec<u8>) -> Result<(), StoreError>,
-        out: &mut Vec<u8>,
+        head: F,
+        output: &mut Vec<u8>,
     ) -> Result<(), StoreError> {
         let core::ops::Range { start, end } = span;
         let mut head = Some(head);
@@ -3268,28 +3311,28 @@ impl<'file> Pages<'file> {
                 Some(head) => {
                     let split = part.split_first();
                     let Some((&tag, rest)) = split else { return Err(StoreError::MalformedPage) };
-                    head(tag, end - start - 1, out)?;
+                    head(tag, end - start - 1, output)?;
                     rest
                 }
             };
-            out.extend_from_slice(part);
+            output.extend_from_slice(part);
             Ok(())
         })
     }
 
-    /// Appends an array version's native storage payload to `out`.
+    /// Appends an array version's native storage payload to `output`.
     fn array_native(
         &mut self,
         decoding: &mut Decoding,
         direct: &Direct,
-        out: &mut Vec<u8>,
+        output: &mut Vec<u8>,
     ) -> Result<(), StoreError> {
         let page = self.array_page(decoding, widen(direct.page))?;
         let (start, end) = direct.bytes;
         let bytes = array_in(&page, start, end);
         let layout = direct.layout;
-        head(self.descriptor.kind, layout.tag, widen(layout.len), out)?;
-        layout.value(bytes, direct.index, out);
+        head(self.descriptor.kind, layout.tag, widen(layout.len), output)?;
+        layout.value(bytes, direct.index, output);
         Ok(())
     }
 }
@@ -3387,11 +3430,6 @@ impl Walked {
         self.loaded.key()
     }
 
-    /// Gives the position the key without retaining the run's version selectors.
-    pub(crate) fn into_key(self) -> WalkedKey {
-        WalkedKey { header: self.loaded.held, range: self.loaded.header.key() }
-    }
-
     /// The block and native payload length of the version the walk chose, if any.
     pub(crate) fn chosen(&self) -> Option<(u32, usize)> {
         self.chosen.map(|(_, block, payload)| (block, payload))
@@ -3408,6 +3446,11 @@ impl Walked {
         };
         let held = if shared { 0 } else { self.loaded.held.len() };
         self.loaded.arrays.capacity() * size_of::<Array>() + held
+    }
+
+    /// Gives the position the key without retaining the run's version selectors.
+    pub(crate) fn into_key(self) -> WalkedKey {
+        WalkedKey { header: self.loaded.held, range: self.loaded.header.key() }
     }
 }
 
@@ -3462,15 +3505,14 @@ struct Loaded {
     next: Option<At>,
 }
 
-// reason: loaded entries are stored in bulk; the bound catches a field that grows one past a cache's worth.
-const _: () = assert!(size_of::<Loaded>() <= 512);
+const _: () = assert!(size_of::<Loaded>() <= 512, "each loaded entry occupies at most 512 bytes");
 
 impl Loaded {
     /// The inline version's byte range in the run's value area, including its tag.
     fn inline_span(&self, version: usize) -> Result<core::ops::Range<usize>, StoreError> {
         let bytes = self.held.bytes();
-        let start = size(self.header.start(bytes, version))?;
-        let end = size(self.header.end(bytes, version))?;
+        let start = crate::file::raw::size(self.header.start(bytes, version))?;
+        let end = crate::file::raw::size(self.header.end(bytes, version))?;
         Ok(start..end)
     }
 
@@ -3625,12 +3667,6 @@ impl Run<'_, '_> {
         self.loaded.key()
     }
 
-    /// The entry's versions, inline and in arrays. Key work reads a run without its arrays, so
-    /// this first resolves them, decoding their pages.
-    pub(crate) fn versions(&mut self) -> Result<usize, StoreError> {
-        self.pages.versions_of(self.decoding, &mut self.loaded)
-    }
-
     /// The entry's arrays in segment order and the first and last block of its inline run, from
     /// its Keys entry alone: what a key index records of it.
     pub(crate) fn places(&self) -> (impl Iterator<Item = (Place, u32, u32)>, Option<(u32, u32)>) {
@@ -3642,16 +3678,6 @@ impl Run<'_, '_> {
         });
         let arrays = self.loaded.arrays.iter().map(move |array| array_span(domain, array));
         (arrays, inline)
-    }
-
-    /// Version `version`'s row within `allowance`, its native payload written once into the
-    /// row's own buffer, once [`Run::versions`] resolved the entry's arrays.
-    pub(crate) fn row<R: crate::file::raw::StorageRow>(
-        &mut self,
-        version: usize,
-        allowance: usize,
-    ) -> Result<R, StoreError> {
-        self.pages.version_row(self.decoding, &self.loaded, version, allowance)
     }
 
     /// Version `version`'s native payload length, once [`Run::versions`] resolved the entry's
@@ -3687,6 +3713,22 @@ impl Run<'_, '_> {
         )
     }
 
+    /// The entry's versions, inline and in arrays. Key work reads a run without its arrays, so
+    /// this first resolves them, decoding their pages.
+    pub(crate) fn versions(&mut self) -> Result<usize, StoreError> {
+        self.pages.versions_of(self.decoding, &mut self.loaded)
+    }
+
+    /// Version `version`'s row within `allowance`, its native payload written once into the
+    /// row's own buffer, once [`Run::versions`] resolved the entry's arrays.
+    pub(crate) fn row<R: crate::file::raw::StorageRow>(
+        &mut self,
+        version: usize,
+        allowance: usize,
+    ) -> Result<R, StoreError> {
+        self.pages.version_row(self.decoding, &self.loaded, version, allowance)
+    }
+
     /// Part `part` of inline version `version`'s stored value, its tag first: the share of one
     /// page, so a value spanning value pages is read one page at a time; `None` past its last.
     pub(crate) fn inline_part(
@@ -3697,8 +3739,10 @@ impl Run<'_, '_> {
         let result = (|| {
             let bytes = self.loaded.held.bytes();
             let header = &self.loaded.header;
-            let (start, end) =
-                (size(header.start(bytes, version))?, size(header.end(bytes, version))?);
+            let (start, end) = (
+                crate::file::raw::size(header.start(bytes, version))?,
+                crate::file::raw::size(header.end(bytes, version))?,
+            );
             let found = match self.loaded.values {
                 Values::Inline(_) if part > 0 => None,
                 Values::Inline(values) => match &self.loaded.held {
@@ -3747,6 +3791,7 @@ pub(crate) struct RunCursor<'pages, 'file> {
 impl<'file> RunCursor<'_, 'file> {
     /// The next run: key, version blocks with deletions, and value access.
     pub(crate) fn next(&mut self) -> Result<Option<Run<'_, 'file>>, StoreError> {
+        // Bound: skip one run before the lower bound until a match or the end of the file.
         loop {
             let Some(at) = self.next else { return Ok(None) };
             let loaded = match self.pages.load(&mut self.decoding, widen(at.page), widen(at.run)) {

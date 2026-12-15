@@ -10,12 +10,13 @@ use arrow::datatypes::{
     DataType, Field, Int8Type, IntervalUnit, Schema, TimeUnit, UnionFields, UnionMode, i256,
 };
 use arrow::record_batch::{RecordBatch, RecordBatchWriter as _};
-use frame_decode::storage::StorageInfo;
 use parity_scale_codec::Encode as _;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use scale_info::meta_type;
+use shukuzo_core::decode::program::{Binding, Program};
+use shukuzo_core::memory::Charge;
+use shukuzo_core::schema::alignment::{Declaration, Domain};
 use shukuzo_sql::export::{Format, Text, Writer};
-use shukuzo_store::schema::Storage;
+use sp_core::crypto::{AccountId32, Ss58AddressFormat, Ss58Codec as _};
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::sync::Arc;
@@ -28,39 +29,42 @@ use shapes::{Choice, Tree};
 fn encoded(ty: scale_info::MetaType, values: Vec<Vec<u8>>) -> RecordBatch {
     let mut registry = scale_info::Registry::new();
     let value_id = registry.register_type(&ty).id;
-    let storage = Arc::new(
-        Storage::new(
-            ([1; 32], Arc::new(shukuzo_test_support::runtime::registry_metadata(registry.into()))),
-            &StorageInfo {
-                keys: Vec::new().into(),
-                value_id,
-                default_value: None,
-                use_old_v9_storage_hashers: false,
-            },
-        )
-        .unwrap(),
-    );
+    let metadata = shukuzo_test_support::runtime::registry_metadata(registry.into());
+    let runtime = shukuzo_core::schema::declaration::Runtime::read(&metadata.1).unwrap();
+    let wire = runtime.tree(value_id).unwrap();
+    let binding = Binding { tree: &wire.root, definitions: &wire.definitions, outer: [None, None] };
+    let mut charge = Charge::default();
+    let decl = Declaration::bound("value", binding, &mut charge).unwrap();
+    let domain = Domain::new_charged(&[decl], &mut charge).unwrap();
+    let program = Program::declared(&binding, &domain.selection(), &mut charge).unwrap();
     let rows = values.len();
-    let raw = RecordBatch::try_new(
-        shukuzo_store::schema::raw("suffix", "value"),
+    let mut decoder = program.decoder(rows, &mut charge).unwrap();
+    for value in &values {
+        let (next, rest) = decoder.append(value, &mut charge).unwrap();
+        assert_eq!(rest, [0_u8; 0]);
+        decoder = next;
+    }
+    let decoded = decoder.finish(&mut charge).unwrap();
+    let schema = Arc::new(
+        Schema::new(vec![
+            Field::new("block", DataType::UInt32, false),
+            Field::new("hashed", DataType::Boolean, true),
+            domain.field().as_ref().clone().with_nullable(true),
+        ])
+        .with_metadata(std::collections::HashMap::from([(
+            "shukuzo.status".into(),
+            "{\"inputs\":[],\"generated\":true}".into(),
+        )])),
+    );
+    RecordBatch::try_new(
+        schema,
         vec![
-            Arc::new(BinaryArray::from_iter_values((0..rows).map(|_| -> &[u8] { &[] }))),
             Arc::new(UInt32Array::from_iter_values(0..u32::try_from(rows).unwrap())),
             Arc::new(BooleanArray::from(vec![false; rows])),
-            Arc::new(BinaryArray::from_iter_values(values)),
+            Arc::clone(decoded.value()),
         ],
     )
-    .unwrap();
-    let schema = storage.fields();
-    let batches = storage
-        .decode_batches(raw, shukuzo_core::memory::Charge::default())
-        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
-        .unwrap();
-    let batch = concat_batches(&schema, &batches).unwrap();
-    let schema = Arc::new(schema.as_ref().clone().with_metadata(std::collections::HashMap::from(
-        [("shukuzo.status".into(), "{\"inputs\":[],\"generated\":true}".into())],
-    )));
-    batch.with_schema(schema).unwrap()
+    .unwrap()
 }
 
 fn write(batch: &RecordBatch, format: Format) -> File {
@@ -163,12 +167,6 @@ fn export_refuses_unsupported_fields_before_writing() {
 
 #[test]
 fn text_forms_print_one_text_for_each_value() {
-    use shukuzo_core::schema::ACCOUNT;
-    use shukuzo_sql::status::SS58_FORMAT;
-    use sp_core::crypto::{AccountId32, Ss58AddressFormat, Ss58Codec as _};
-    use std::collections::HashMap;
-
-    let account = || HashMap::from([(String::from(ACCOUNT), String::from("true"))]);
     let valid = || Some(NullBuffer::from(vec![true, false]));
     let fixed = |size, value: &[u8]| -> ArrayRef {
         Arc::new(
@@ -180,9 +178,16 @@ fn text_forms_print_one_text_for_each_value() {
         )
     };
     let zero = [0_u8; 32];
-    let who = Field::new("who", DataType::FixedSizeBinary(32), true).with_metadata(account());
-    let nested_account: ArrayRef =
-        Arc::new(StructArray::try_new(vec![who].into(), vec![fixed(32, &zero)], valid()).unwrap());
+    let address = AccountId32::new(zero).to_ss58check_with_version(Ss58AddressFormat::from(42_u16));
+    let who = Field::new("who", DataType::Utf8View, true);
+    let nested_account: ArrayRef = Arc::new(
+        StructArray::try_new(
+            vec![who].into(),
+            vec![Arc::new(StringViewArray::from_iter([Some(address.as_str()), None]))],
+            valid(),
+        )
+        .unwrap(),
+    );
     let list: ArrayRef = Arc::new(
         ListArray::try_new(
             Arc::new(Field::new("item", DataType::Binary, true)),
@@ -244,7 +249,7 @@ fn text_forms_print_one_text_for_each_value() {
         ("view_bytes", Arc::new(BinaryViewArray::from_iter([Some(&b""[..]), None]))),
         ("fixed", fixed(2, b"ab")),
         ("hash", fixed(32, &[0x11; 32])),
-        ("account", fixed(32, &zero)),
+        ("account", Arc::new(StringViewArray::from_iter([Some(address.as_str()), None]))),
         ("nested_account", nested_account),
         ("list", list),
         ("array", array),
@@ -254,20 +259,14 @@ fn text_forms_print_one_text_for_each_value() {
     let names = columns.each_ref().map(|(name, _)| *name);
     let fields: Vec<_> = columns
         .iter()
-        .map(|(name, array)| {
-            let field = Field::new(*name, array.data_type().clone(), true);
-            if *name == "account" { field.with_metadata(account()) } else { field }
-        })
+        .map(|(name, array)| Field::new(*name, array.data_type().clone(), true))
         .collect();
-    let schema = Schema::new(fields)
-        .with_metadata(HashMap::from([(String::from(SS58_FORMAT), String::from("42"))]));
+    let schema = Schema::new(fields);
     let batch =
         RecordBatch::try_new(Arc::new(schema), columns.map(|(_, array)| array).to_vec()).unwrap();
 
-    let address = AccountId32::new(zero).to_ss58check_with_version(Ss58AddressFormat::from(42_u16));
     let hash = format!("0x{}", "11".repeat(32));
-    let raw = format!("0x{}", "00".repeat(32));
-    let nested = format!("{{who: {raw}}}");
+    let nested = format!("{{who: {address}}}");
     let (large, max) = (u64::MAX, u128::MAX);
     let (large_text, max_text) = (large.to_string(), max.to_string());
     assert_eq!(
@@ -307,7 +306,7 @@ fn text_forms_print_one_text_for_each_value() {
     assert_eq!(
         String::from_utf8(bytes(write(&batch, Format::Json))).unwrap(),
         format!(
-            r#"[{{"flag":true,"text":"","view":"a,\"b\"","small":-1,"large":{large},"amount":{max},"time":"1970-01-01T00:00:00.020Z","bytes":"0x00ff","view_bytes":"0x","fixed":"0x6162","hash":"{hash}","account":"{address}","nested_account":{{"who":"{raw}"}},"list":["0x01",null],"array":[1,2],"choice":{{"tag":0,"variants":{{"some":7,"none":null}}}},"unit":null}},{{{nulls}}}]"#
+            r#"[{{"flag":true,"text":"","view":"a,\"b\"","small":-1,"large":{large},"amount":{max},"time":"1970-01-01T00:00:00.020Z","bytes":"0x00ff","view_bytes":"0x","fixed":"0x6162","hash":"{hash}","account":"{address}","nested_account":{{"who":"{address}"}},"list":["0x01",null],"array":[1,2],"choice":{{"tag":0,"variants":{{"some":7,"none":null}}}},"unit":null}},{{{nulls}}}]"#
         )
     );
     let amount: ArrayRef = Arc::new(
@@ -382,13 +381,13 @@ fn text_export_prints_decimals_and_times_as_the_table_does() {
 /// The table's text of each value of `batch`, row by row.
 fn texts<const COLUMNS: usize>(batch: &RecordBatch) -> Vec<[String; COLUMNS]> {
     let schema = batch.schema();
-    let text = Text::new(&schema).unwrap();
+    let text = Text::try_new(&schema).unwrap();
     let columns = text.columns(batch).unwrap();
     let formatters: Vec<_> = schema
         .fields()
         .iter()
         .zip(&columns)
-        .map(|(field, array)| text.formatter(array.as_ref(), field).unwrap())
+        .map(|(field, array)| Text::formatter(array.as_ref(), field).unwrap())
         .collect();
     (0..batch.num_rows())
         .map(|row| {
@@ -662,11 +661,11 @@ fn export_parquet_preserves_accepted_types() {
     assert_eq!(json, serde_json::json!([{}, {}, {}]));
     let cases = [
         encoded(
-            meta_type::<Option<Option<()>>>(),
+            scale_info::meta_type::<Option<Option<()>>>(),
             vec![None::<Option<()>>.encode(), Some(None::<()>).encode(), Some(Some(())).encode()],
         ),
         encoded(
-            meta_type::<Choice>(),
+            scale_info::meta_type::<Choice>(),
             vec![
                 Choice::Empty.encode(),
                 Choice::Optional(None).encode(),
@@ -677,7 +676,7 @@ fn export_parquet_preserves_accepted_types() {
             ],
         ),
         encoded(
-            meta_type::<Tree>(),
+            scale_info::meta_type::<Tree>(),
             vec![
                 Tree::End(7).encode(),
                 Tree::Next(Box::new(Tree::End(9))).encode(),

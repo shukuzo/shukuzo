@@ -28,6 +28,7 @@ struct Projection {
     /// of an absent key.
     absent: Option<usize>,
     decoder: Option<decode::Batches>,
+    errors: Option<crate::errors::Errors>,
 }
 
 /// `batch` as rows that no block wrote and no trie node holds: `block` and `hashed` are null.
@@ -79,7 +80,7 @@ impl Projection {
         let Some(input) = self.source.inputs.get(index) else {
             unreachable!("native rows are tagged with an input of the source")
         };
-        let (entry, empty) = match &input.read {
+        let (entry, empty, point_block) = match &input.read {
             Read::File {
                 kind: Storage::Changes(entry) | Storage::Snapshot(entry),
                 view: _,
@@ -87,18 +88,18 @@ impl Projection {
                 _allocation: _,
             } => {
                 let excluded = self.scan.as_ref().is_some_and(|scan| scan.exclude_empty);
-                (entry, if excluded { Emptiness::Excluded } else { Emptiness::Kept })
+                (entry, if excluded { Emptiness::Excluded } else { Emptiness::Kept }, None)
             }
             Read::Point {
                 entry,
                 history: _,
                 sources: _,
-                block: _,
+                block,
                 prefix: _,
                 exact: _,
                 provenance: _,
                 _inputs: _,
-            } => (entry, Emptiness::Kept),
+            } => (entry, Emptiness::Kept, Some(*block)),
             Read::Indexed { postings: _, bodies: _, blocks: _ } => {
                 unreachable!("indexed rows decode as raw bodies")
             }
@@ -112,6 +113,9 @@ impl Projection {
                 decoded: self.output.split(0),
                 batch_size: bound,
                 empty,
+                ss58: self.source.ss58,
+                errors: self.errors.as_mut(),
+                point_block,
             },
         )
     }
@@ -160,7 +164,8 @@ impl Projection {
         source: &HistoryTable,
         scan: Option<&Scan>,
         bound: NonZeroUsize,
-        output: &mut Charge,
+        admit: &mut Charge,
+        mut errors: Option<&mut crate::errors::Errors>,
     ) -> Result<Option<decode::Batches>> {
         let Some(input) = source.inputs.get(rows.index()) else {
             unreachable!("the cursor indexes a source input")
@@ -185,9 +190,12 @@ impl Projection {
                 input.typed.as_deref(),
                 decode::Decoding {
                     fields: &source.schema,
-                    decoded: output.split(0),
+                    decoded: admit.split(0),
                     batch_size: bound,
                     empty,
+                    ss58: source.ss58,
+                    errors: errors.as_deref_mut(),
+                    point_block: None,
                 },
             )
             .map(Some)
@@ -200,7 +208,8 @@ impl Projection {
         rows: &mut native::IndexedRows,
         source: &HistoryTable,
         bound: NonZeroUsize,
-        output: &mut Charge,
+        admit: &mut Charge,
+        errors: Option<&mut crate::errors::Errors>,
     ) -> Result<Option<decode::Batches>> {
         let Some(input) = source.inputs.get(rows.index()) else {
             unreachable!("the postings index a source input")
@@ -212,15 +221,18 @@ impl Projection {
             let count = rows.count(bound);
             return Ok(count.map(|count| decode::counted(count, Arc::clone(&source.schema), bound)));
         }
-        let mut raw = output.split(0);
+        let mut raw = admit.split(0);
         let Some(batch) = rows.bodies(bound, &mut raw)? else { return Ok(None) };
-        let decoding = decode::Decoding {
+        let mut decoding = decode::Decoding {
             fields: &source.schema,
-            decoded: output.split(0),
+            decoded: admit.split(0),
             batch_size: bound,
             empty: Emptiness::Kept,
+            ss58: source.ss58,
+            errors,
+            point_block: None,
         };
-        decode::bodies(batch, raw, typed, &decoding).map(Some)
+        decode::bodies(batch, raw, typed, &mut decoding).map(Some)
     }
 
     /// Opens the decoder of the next rows that were read whole, or of the declared value of the
@@ -275,17 +287,26 @@ impl Projection {
                 }
                 Some(native::Source::File(rows)) => {
                     let scan = self.scan.as_ref();
-                    if let Some(batches) =
-                        Self::file(rows, &self.source, scan, bound, &mut self.output)?
-                    {
+                    if let Some(batches) = Self::file(
+                        rows,
+                        &self.source,
+                        scan,
+                        bound,
+                        &mut self.output,
+                        self.errors.as_mut(),
+                    )? {
                         self.decoder = Some(batches);
                         continue;
                     }
                 }
                 Some(native::Source::Indexed(rows)) => {
-                    if let Some(batches) =
-                        Self::indexed(rows, &self.source, bound, &mut self.output)?
-                    {
+                    if let Some(batches) = Self::indexed(
+                        rows,
+                        &self.source,
+                        bound,
+                        &mut self.output,
+                        self.errors.as_mut(),
+                    )? {
                         self.decoder = Some(batches);
                         continue;
                     }
@@ -318,13 +339,21 @@ pub(crate) fn batches(
     context: Arc<TaskContext>,
     scan: Option<Scan>,
     counters: Option<Counters>,
-    output: Charge,
+    mut output: Charge,
     active: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Result<impl Iterator<Item = Result<RecordBatch>> + Send> {
     let configured = NonZeroUsize::new(context.session_config().batch_size());
     let Some(batch_size) = configured else { return Err(empty_batch_size()) };
     let remaining = scan.as_ref().and_then(|scan| scan.fetch);
     let reverse = scan.as_ref().map(|scan| scan.reverse).unwrap_or(Direction::Forward);
+    let errors = source.view.as_ref().map(|view| {
+        crate::errors::Errors::new(
+            view.clone(),
+            source.ss58,
+            crate::errors::ResolutionPoint::Execution,
+            output.split(0),
+        )
+    });
     Ok(Projection {
         source,
         context,
@@ -339,5 +368,6 @@ pub(crate) fn batches(
         rows: None,
         absent: None,
         decoder: None,
+        errors,
     })
 }

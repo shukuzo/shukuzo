@@ -144,8 +144,6 @@ fn declaration_refusals_name_the_runtime_interval_and_the_next_read() {
         address: Ok(Address::None),
     };
     let mut several = missing.clone();
-    let mut unread = missing.clone();
-    unread.address = Err(Unread::Invalid("metadata type 4 does not exist".into()));
     several.address = Ok(Address::Several(vec!["address.Id".into(), "address.Raw".into()]));
     several.outer.calls = vec![1, 2];
     several.outer.events = vec![3, 4];
@@ -160,27 +158,6 @@ fn declaration_refusals_name_the_runtime_interval_and_the_next_read() {
         });
     }
     for (rule, resolution, next, written, expected) in [
-        (
-            Rule::Address,
-            Ok(unread),
-            Some(10),
-            "signed_account",
-            "signed_account over blocks 4 to 9: the address the runtime of these blocks (spec 7) declares cannot be read (metadata type 4 does not exist). Read blocks from 10 on.",
-        ),
-        (
-            Rule::Address,
-            Ok(missing.clone()),
-            Some(10),
-            "signed_account",
-            "signed_account over blocks 4 to 9: the address the runtime of these blocks (spec 7) declares holds no sp_core::crypto::AccountId32. Select address instead.",
-        ),
-        (
-            Rule::Address,
-            Ok(several.clone()),
-            Some(10),
-            "signed_account",
-            "signed_account over blocks 4 to 9: the address the runtime of these blocks (spec 7) declares holds sp_core::crypto::AccountId32 at 2 places, address.Id and address.Raw. Select address.Id or address.Raw.",
-        ),
         (
             Rule::Account,
             Ok(missing.clone()),

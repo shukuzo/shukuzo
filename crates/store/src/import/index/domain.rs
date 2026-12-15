@@ -62,14 +62,19 @@ impl TypeDomain {
         self.domain.field()
     }
 
+    pub(crate) const fn is_account(&self) -> bool {
+        self.domain.is_account()
+    }
+
     pub(crate) fn seek(
         &self,
         value: &dyn Array,
         row: usize,
+        format: Option<shukuzo_core::ss58::Format>,
         admit: &mut Charge,
     ) -> Result<Option<Vec<u8>>, AlignmentError> {
         let mut scratch = admit.split(0);
-        let encoded = self.domain.literal(value, row, &mut scratch)?;
+        let encoded = self.domain.literal(value, row, format, &mut scratch)?;
         encoded
             .as_deref()
             .map(|bytes| crate::import::index::boundary::prefix(bytes, None, admit))

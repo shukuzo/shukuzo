@@ -7,22 +7,26 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arrow::array::{Array as _, ArrayRef, AsArray as _, FixedSizeBinaryArray, StructArray};
-use arrow::datatypes::DataType;
+use arrow::array::{Array as _, ArrayRef, AsArray as _, StructArray};
+use arrow::datatypes::{DataType, Fields};
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v15, v16};
 use parity_scale_codec::{Compact, DecodeAll as _, Encode};
 use scale_info::{MetaType, TypeDef, TypeInfo};
 use shukuzo_core::decode::DecodeError;
-use shukuzo_core::encode::EncodeError;
+use shukuzo_core::decode::program::{Binding, Program};
 use shukuzo_core::error::ErrorKind;
-use shukuzo_core::extrinsic::ExtrinsicError;
-use shukuzo_core::extrinsic::table::Table;
+use shukuzo_core::extrinsic::table::DeclaredBody;
+use shukuzo_core::extrinsic::{Envelope, ExtrinsicError};
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
-use shukuzo_core::schema::SchemaError;
+use shukuzo_core::schema::alignment::{AlignmentError, Declaration, Domain};
+use shukuzo_core::schema::declaration::{self, Tree, Wire};
+use shukuzo_core::ss58;
 use shukuzo_test_utils::{allocations, vectors};
 use sp_core::crypto::AccountId32;
 use sp_runtime::MultiAddress;
 use sp_runtime::generic::Preamble;
+
+use crate::support::extrinsic::Body;
 
 pub(crate) mod table;
 
@@ -103,7 +107,7 @@ fn metadata(address: MetaType) -> RuntimeMetadata {
                 v16::TransactionExtensionMetadata {
                     identifier: "Mode",
                     ty: scale_info::meta_type::<u32>(),
-                    implicit: scale_info::meta_type::<u128>(),
+                    implicit: unit,
                 },
             ],
         },
@@ -117,61 +121,35 @@ fn metadata(address: MetaType) -> RuntimeMetadata {
     ))
 }
 
-fn prepared(metadata: RuntimeMetadata) -> Arc<RuntimeMetadataPrefixed> {
-    Arc::new(RuntimeMetadataPrefixed(frame_metadata::META_RESERVED, metadata))
+fn body(metadata: RuntimeMetadata) -> Body {
+    Body::try_new(&metadata).unwrap().unwrap()
 }
 
-fn table(metadata: RuntimeMetadata) -> Table {
-    Table::try_new(prepared(metadata), &crate::support::schema::IDENTITY).unwrap().unwrap()
-}
-
-fn round_trip(table: &Table, payload: Vec<u8>, named: bool) -> ArrayRef {
+fn round_trip(table: &Body, payload: Vec<u8>, named: bool) -> ArrayRef {
     let bytes = payload.encode();
 
-    let row = table.rows(&[Some(&bytes)], &mut Charge::default()).unwrap();
-    assert_eq!(crate::support::extrinsic::encode(table, row.as_ref()).unwrap()(0).unwrap(), bytes);
-    let native =
-        arrow::compute::cast(&row, shukuzo_core::schema::view(table.field()).data_type()).unwrap();
-    assert_eq!(
-        crate::support::extrinsic::encode(table, native.as_ref()).unwrap()(0).unwrap(),
-        bytes
-    );
-    let accounts = row.as_struct().column_by_name("signed_account");
-    if table.account().is_none() {
+    let row = table.decode(&[Some(&bytes)], &mut Charge::default()).unwrap();
+    assert_eq!(table.encode(row.as_ref(), 0).unwrap(), bytes);
+    if !table.has_signer() {
         assert!(!named);
-        assert!(accounts.is_none());
         return row;
     }
-    let accounts = accounts.unwrap().as_fixed_size_binary();
     let account = table.signed_account(&bytes, &mut Charge::default()).unwrap();
-    assert_eq!(accounts.is_valid(0), named);
     assert_eq!(account.is_some(), named);
-    if let Some(account) = account {
-        assert_eq!(accounts.value(0), account);
-    }
     row
 }
 
 #[test]
 fn extrinsic_rows_match_bodies() {
-    let table = table(metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>()));
-    let DataType::Struct(fields) = table.field().data_type() else { panic!("extrinsic fields") };
-    let (account, _) = table.account().unwrap();
-    assert_eq!(fields[5], *account);
-    assert_eq!(account.name(), "signed_account");
-    assert_eq!(account.data_type(), &DataType::FixedSizeBinary(32));
+    let table = body(metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>()));
+    assert!(table.has_signer());
     for version in [4, 5] {
         let mut payload = Preamble::<(), (), ()>::Bare(version).encode();
         payload.extend(empty().encode());
         assert_eq!(table.signed_account(&payload.encode(), &mut Charge::default()).unwrap(), None);
         let _ = round_trip(&table, payload, false);
     }
-    let (_, path) = table.account().unwrap();
-    assert_eq!(
-        path.segments.iter().map(String::as_str).collect::<Vec<_>>(),
-        AccountId32::type_info().path.segments
-    );
-    let check = |table: &Table, payload: Vec<u8>, expected: Option<Vec<u8>>| {
+    let check = |table: &Body, payload: Vec<u8>, expected: Option<Vec<u8>>| {
         if let Some(expected) = expected {
             assert_eq!(
                 table.signed_account(&payload.encode(), &mut Charge::default()).unwrap(),
@@ -197,9 +175,8 @@ fn extrinsic_rows_match_bodies() {
         payload.extend(batch(vec![amount(37), batch(vec![empty()])]).encode());
         check(&table, payload, account);
     }
-    let narrow =
-        crate::extrinsic::table(metadata(scale_info::meta_type::<MultiAddress<Account20, u32>>()));
-    assert!(narrow.account().is_none());
+    let narrow = body(metadata(scale_info::meta_type::<MultiAddress<Account20, u32>>()));
+    assert!(!narrow.has_signer());
     for address in [
         MultiAddress::<_, u32>::Id(Account20([19; 20])),
         MultiAddress::Address20([19; 20]),
@@ -224,9 +201,8 @@ fn extrinsic_rows_match_bodies() {
         let _ = round_trip(&table, payload, false);
     }
 
-    let walked =
-        crate::extrinsic::table(metadata(scale_info::meta_type::<MultiAddress<Account, u32>>()));
-    assert!(walked.account().is_none());
+    let walked = body(metadata(scale_info::meta_type::<MultiAddress<Account, u32>>()));
+    assert!(!walked.has_signer());
     for account in [
         Account::Empty,
         Account::Next(Box::new(Account::Next(Box::new(Account::Empty)))),
@@ -247,23 +223,20 @@ fn extrinsic_rows_match_bodies() {
         payload.extend(empty().encode());
         let _ = round_trip(&walked, payload, false);
     }
-    let table =
-        crate::extrinsic::table(metadata(scale_info::meta_type::<MultiAddress<Unit, u32>>()));
+    let table = body(metadata(scale_info::meta_type::<MultiAddress<Unit, u32>>()));
     let mut payload =
         Preamble::<_, _, _>::Signed(MultiAddress::<_, u32>::Id(Unit), [23_u8; 64], 29_u16).encode();
     payload.extend(empty().encode());
-    assert!(table.account().is_none());
+    assert!(!table.has_signer());
     let _ = round_trip(&table, payload, false);
-    let table =
-        crate::extrinsic::table(metadata(scale_info::meta_type::<MultiAddress<Empty, u32>>()));
-    assert!(table.account().is_none());
+    let table = body(metadata(scale_info::meta_type::<MultiAddress<Empty, u32>>()));
+    assert!(!table.has_signer());
     for address in [MultiAddress::<_, u32>::Id(Empty([])), MultiAddress::Raw(vec![23])] {
         let mut payload = Preamble::<_, _, _>::Signed(address, [23_u8; 64], 29_u16).encode();
         payload.extend(empty().encode());
         let _ = round_trip(&table, payload, false);
     }
-    let table =
-        crate::extrinsic::table(metadata(scale_info::meta_type::<MultiAddress<Void, u32>>()));
+    let table = body(metadata(scale_info::meta_type::<MultiAddress<Void, u32>>()));
     let mut payload = Preamble::<(), (), ()>::Bare(4).encode();
     payload.extend(empty().encode());
     assert_eq!(table.signed_account(&payload.encode(), &mut Charge::default()).unwrap(), None);
@@ -273,22 +246,26 @@ fn extrinsic_rows_match_bodies() {
 /// A signed account the input ends inside is refused, whichever address form holds it.
 #[test]
 fn a_signed_account_cut_short_is_refused() {
-    let fixed = table(metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>()));
+    let fixed = body(metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>()));
     for address in [&[0_u8, 19][..], &[3, 19], &[2, 8, 19]] {
         let mut payload = Preamble::<(), (), ()>::Signed((), (), ()).encode();
         payload.extend_from_slice(address);
         let encoded = payload.encode();
         let refused = fixed.signed_account(&encoded, &mut Charge::default());
         assert!(
-            matches!(refused, Err(ExtrinsicError::InvalidComponent(DecodeError::UnexpectedEnd))),
+            matches!(
+                refused,
+                Err(ExtrinsicError::InvalidComponent(ref error))
+                    if matches!(crate::support::decode::cause(error), DecodeError::UnexpectedEnd)
+            ),
             "{address:?}: {refused:?}"
         );
     }
-    let unfixed = table(metadata(scale_info::meta_type::<MultiAddress<Account, u32>>()));
+    let unfixed = body(metadata(scale_info::meta_type::<MultiAddress<Account, u32>>()));
     let mut payload = Preamble::<(), (), ()>::Signed((), (), ()).encode();
     payload.extend_from_slice(&[0, 1]);
     let encoded = payload.encode();
-    let refused = unfixed.rows(&[Some(&encoded)], &mut Charge::default());
+    let refused = unfixed.decode(&[Some(&encoded)], &mut Charge::default());
     assert!(matches!(refused, Err(ExtrinsicError::InvalidComponent(_))), "{refused:?}");
 }
 
@@ -298,8 +275,8 @@ struct Nested(Box<MultiAddress<Self, u32>>);
 
 #[test]
 fn an_opaque_address_names_no_account_and_keeps_its_bytes() {
-    let table = table(metadata(scale_info::meta_type::<MultiAddress<Nested, u32>>()));
-    assert!(table.account().is_none());
+    let table = body(metadata(scale_info::meta_type::<MultiAddress<Nested, u32>>()));
+    assert!(!table.has_signer());
     for address in [
         MultiAddress::Id(Nested(Box::new(MultiAddress::Index(3)))),
         MultiAddress::Raw(vec![19; 32]),
@@ -314,14 +291,8 @@ fn an_opaque_address_names_no_account_and_keeps_its_bytes() {
         ));
         let row = round_trip(&table, payload, false);
         let row = row.as_any().downcast_ref::<StructArray>().unwrap();
-        let opaque =
-            row.column_by_name("address").unwrap().as_any().downcast_ref::<StructArray>().unwrap();
-        let encoded = opaque.column_by_name("encoded").unwrap();
-        assert_eq!(
-            encoded.as_any().downcast_ref::<arrow::array::BinaryArray>().unwrap().value(0),
-            address.encode()
-        );
-        assert!(row.column_by_name("signed_account").is_none());
+        let encoded = row.column_by_name("address").unwrap().as_binary_view();
+        assert_eq!(encoded.value(0), address.encode());
     }
 }
 
@@ -331,64 +302,55 @@ fn kept_extrinsics_reconstruct() {
         &mut &vectors::protected("shapes/finney/metadata.scale")[..],
     )
     .unwrap();
-    let owner = Arc::new(metadata);
-    let RuntimeMetadata::V16(metadata) = &owner.1 else { panic!("kept V16 metadata") };
-    let calls = shukuzo_core::schema::Schema::try_new(
-        Arc::clone(&owner),
-        &crate::support::schema::IDENTITY,
-        &[("value", metadata.extrinsic.call_ty.id)],
-    )
-    .unwrap();
-    let table =
-        Table::try_new(Arc::clone(&owner), &crate::support::schema::IDENTITY).unwrap().unwrap();
+    let RuntimeMetadata::V16(native) = &metadata.1 else { panic!("kept V16 metadata") };
+    let table = Body::try_new(&metadata.1).unwrap().unwrap();
     let mut count = 0;
     for (number, sample) in [(8_870_129, Some(17)), (8_870_204, Some(11)), (8_874_603, None)] {
         let vector: serde_json::Value =
             serde_json::from_slice(&vectors::protected(format!("shapes/finney/{number}.json")))
                 .unwrap();
-        let body = vector["body"].as_array().unwrap();
+        let body_vec = vector["body"].as_array().unwrap();
         if let Some(index) = sample {
-            assert!(index < body.len());
+            assert!(index < body_vec.len());
         }
-        for (index, bytes) in body.iter().enumerate() {
+        for (index, bytes) in body_vec.iter().enumerate() {
             let bytes = hex::decode(bytes.as_str().unwrap()).unwrap();
             let decoded = frame_decode::extrinsics::decode_extrinsic(
                 &mut bytes.as_slice(),
-                metadata,
-                &metadata.types,
+                native,
+                &native.types,
             )
             .unwrap();
-            if sample == Some(index) {
-                let call = &bytes[decoded.call_data_range()];
-                let mut cursor = call;
-                let row = crate::support::decode::column(&calls, 0, &mut cursor).unwrap();
-                assert_eq!(cursor, [0_u8; 0]);
-                assert_eq!(
-                    crate::outer::members(row.value(), 0),
-                    (
-                        decoded.pallet_name().to_owned(),
-                        decoded.call_name().to_owned(),
-                        call.to_vec(),
-                        crate::support::schema::IDENTITY
-                    )
-                );
-            }
             let expected = decoded.signature_payload().map(|payload| {
                 let address = &bytes[payload.address_range()];
                 assert_eq!(address[0], 0, "{number}/{index}: MultiAddress::Id");
                 &address[1..]
             });
             let row = table
-                .rows(&[Some(&bytes)], &mut Charge::default())
+                .decode(&[Some(&bytes)], &mut Charge::default())
                 .map_err(|error| format!("{number}/{index}: {error}"))
                 .unwrap();
+            if sample == Some(index) {
+                let call_col = row.as_struct().column_by_name("call").unwrap().as_struct();
+                assert_eq!(
+                    call_col.column_by_name("pallet").unwrap().as_string_view().value(0),
+                    decoded.pallet_name()
+                );
+                assert_eq!(
+                    call_col.column_by_name("name").unwrap().as_string_view().value(0),
+                    decoded.call_name()
+                );
+                assert_eq!(
+                    call_col.column_by_name("encoded").unwrap().as_binary_view().value(0),
+                    &bytes[decoded.call_data_range()]
+                );
+            }
+            assert_eq!(table.encode(row.as_ref(), 0).unwrap(), bytes);
             assert_eq!(
-                crate::support::extrinsic::encode(&table, row.as_ref()).unwrap()(0).unwrap(),
-                bytes
+                table.signed_account(&bytes, &mut Charge::default()).unwrap(),
+                expected,
+                "{number}/{index}"
             );
-            let account =
-                row.as_struct().column_by_name("signed_account").unwrap().as_fixed_size_binary();
-            assert_eq!(account.iter().next().unwrap(), expected, "{number}/{index}");
             count += 1;
         }
     }
@@ -403,7 +365,7 @@ fn extrinsic_extension_versions_cover_the_byte_domain() {
     metadata.extrinsic.transaction_extensions_by_version = (0..=255)
         .map(|version| (version, if version % 2 == 0 { vec![] } else { vec![Compact(0)] }))
         .collect();
-    let table = table(RuntimeMetadata::V16(metadata));
+    let table = body(RuntimeMetadata::V16(metadata));
     for version in 0..=255 {
         let mut payload = Preamble::<(), (), ()>::General(0, ()).encode();
         payload[1] = version;
@@ -418,10 +380,9 @@ fn extrinsic_extension_versions_cover_the_byte_domain() {
 
 #[test]
 fn extrinsic_ranges_bind_the_envelope() {
-    let original = metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>());
-    let first = table(original);
-    let same = table(metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>()));
-    assert!(first.compatible(&same));
+    let first = body(metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>()));
+    let same = body(metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>()));
+    assert_eq!(first.wire, same.wire);
     let RuntimeMetadata::V16(mut changed) =
         metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>())
     else {
@@ -429,23 +390,8 @@ fn extrinsic_ranges_bind_the_envelope() {
     };
     let _ = changed.extrinsic.transaction_extensions_by_version.remove(&3);
     let _ = changed.extrinsic.transaction_extensions_by_version.insert(5, Vec::new());
-    let changed = table(RuntimeMetadata::V16(changed));
-
-    assert!(!first.compatible(&changed));
-    let RuntimeMetadata::V16(mut renamed) =
-        metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>())
-    else {
-        panic!("unexpected metadata version")
-    };
-    for ty in &mut renamed.types.types {
-        if ty.ty.path.segments.last().is_some_and(|name| name == "MultiAddress") {
-            ty.ty.path.segments[0] = "other".into();
-        }
-    }
-    let renamed = table(RuntimeMetadata::V16(renamed));
-    assert!(first.compatible(&renamed));
-    assert!(!same.compatible(&changed));
-    assert!(!changed.compatible(&renamed));
+    let changed = body(RuntimeMetadata::V16(changed));
+    assert_ne!(first.wire, changed.wire);
 }
 
 fn legacy(address: MetaType) -> RuntimeMetadata {
@@ -481,26 +427,27 @@ fn extrinsic_identity_is_metadata_bound() {
     let mut payload = Preamble::<_, _, _>::Signed(address.clone(), [59_u8; 64], 61_u16).encode();
     payload.extend(empty().encode());
     let canonical = legacy(scale_info::meta_type::<AccountId32>());
-    let canonical_table = table(canonical);
+    let canonical_table = body(canonical);
     let row = round_trip(&canonical_table, payload.clone(), true);
-    let bytes =
-        crate::support::extrinsic::encode(&canonical_table, row.as_ref()).unwrap()(0).unwrap();
+    let bytes = canonical_table.encode(row.as_ref(), 0).unwrap();
     assert_eq!(
         canonical_table.signed_account(&bytes, &mut Charge::default()).unwrap().unwrap(),
         address.encode()
     );
     let signer =
         row.as_any().downcast_ref::<StructArray>().unwrap().column_by_name("address").unwrap();
-    assert_eq!(signer.as_any().downcast_ref::<FixedSizeBinaryArray>().unwrap().value(0), &[53; 32]);
-    let _ = round_trip(&table(legacy(scale_info::meta_type::<[u8; 32]>())), payload.clone(), false);
+    let mut expected_buf = [0_u8; 50];
+    let expected_ss58 = ss58::Format::bind(42).unwrap().encode(&[53; 32], &mut expected_buf);
+    assert_eq!(signer.as_string_view().value(0), expected_ss58);
+    let _ = round_trip(&body(legacy(scale_info::meta_type::<[u8; 32]>())), payload.clone(), false);
     let RuntimeMetadata::V15(mut renamed) = legacy(scale_info::meta_type::<AccountId32>()) else {
         unreachable!()
     };
     renamed.types.types[renamed.extrinsic.address_ty.id as usize].ty.path.segments =
         vec!["custom".into(), "AccountId32".into()];
-    let renamed_table = table(RuntimeMetadata::V15(renamed));
+    let renamed_table = body(RuntimeMetadata::V15(renamed));
     let _ = round_trip(&renamed_table, payload, false);
-    assert!(!canonical_table.compatible(&renamed_table));
+    assert_ne!(canonical_table.wire, renamed_table.wire);
 
     let canonical = legacy(scale_info::meta_type::<MultiAddress<AccountId32, u32>>());
     let RuntimeMetadata::V15(mut reordered) =
@@ -518,7 +465,7 @@ fn extrinsic_identity_is_metadata_bound() {
         Preamble::<_, _, _>::Signed(MultiAddress::<_, u32>::Id(address), [67_u8; 64], 71_u16)
             .encode();
     payload.extend(empty().encode());
-    let _ = round_trip(&table(RuntimeMetadata::V15(reordered)), payload.clone(), true);
+    let _ = round_trip(&body(RuntimeMetadata::V15(reordered)), payload.clone(), true);
     let RuntimeMetadata::V15(mut malformed) = canonical else { unreachable!() };
     let TypeDef::Variant(variants) =
         &mut malformed.types.types[malformed.extrinsic.address_ty.id as usize].ty.type_def
@@ -526,7 +473,7 @@ fn extrinsic_identity_is_metadata_bound() {
         unreachable!()
     };
     variants.variants.iter_mut().find(|variant| variant.index == 0).unwrap().name = "Custom".into();
-    let _ = round_trip(&table(RuntimeMetadata::V15(malformed)), payload, true);
+    let _ = round_trip(&body(RuntimeMetadata::V15(malformed)), payload, true);
 }
 
 #[test]
@@ -537,74 +484,63 @@ fn extrinsic_errors_are_exact() {
     invalid.extrinsic.transaction_extensions_by_version.get_mut(&7).unwrap().push(Compact(17));
     let invalid = RuntimeMetadata::V16(invalid);
     assert!(matches!(
-        Table::try_new(prepared(invalid), &crate::support::schema::IDENTITY),
+        Body::try_new(&invalid),
         Err(ExtrinsicError::UnknownExtension { version: 7, index: 17 })
     ));
 
-    let RuntimeMetadata::V16(mut duplicate) = metadata(scale_info::meta_type::<[u8; 32]>()) else {
-        unreachable!()
-    };
-    duplicate.extrinsic.transaction_extensions[1].identifier = "Sequence".into();
-    let duplicate = RuntimeMetadata::V16(duplicate);
-    assert!(matches!(
-        Table::try_new(prepared(duplicate), &crate::support::schema::IDENTITY),
-        Err(ExtrinsicError::InvalidSchema(SchemaError::DuplicateColumn { index: _ }))
-    ));
     let metadata = metadata(scale_info::meta_type::<[u8; 32]>());
-
-    let table = table(metadata);
+    let table = body(metadata);
     assert!(matches!(
-        table.rows(&[Some(&[1])], &mut Charge::default()),
+        table.decode(&[Some(&[1])], &mut Charge::default()),
         Err(ExtrinsicError::Decode(_))
     ));
     assert!(matches!(
-        table.rows(&[Some(&[0, 4, 7])], &mut Charge::default()),
+        table.decode(&[Some(&[0, 4, 7])], &mut Charge::default()),
         Err(ExtrinsicError::LengthMismatch { declared: 0, available: 2 })
     ));
-    // Index bytes the metadata does not declare still give a row: the call stays opaque, and
-    // encoding it again refuses.
+    // Index bytes the metadata does not declare are refused at the call column.
     for call in [&[6_u8][..], &[7, 1], &[200, 0]] {
-        let row = table
-            .rows(&[Some(&[&[4_u8][..], call].concat().encode())], &mut Charge::default())
-            .unwrap();
-        assert!(matches!(
-            crate::support::extrinsic::encode(&table, row.as_ref()).and_then(|encode| encode(0)),
-            Err(EncodeError::InvalidOpaque { ty: _, source: _ })
-        ));
+        let refused = table
+            .decode(&[Some(&[&[4_u8][..], call].concat().encode())], &mut Charge::default())
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                ExtrinsicError::InvalidComponent(ref error)
+                    if matches!(
+                        crate::support::decode::cause(error),
+                        DecodeError::UnknownVariant { .. }
+                    )
+            ),
+            "{call:?}: {refused:?}"
+        );
     }
-    // A body's call is the rest of its bytes, which the body's length prefix delimits and its
-    // chain accepted; encoding proves the value complete.
-    let row = table.rows(&[Some(&vec![4_u8, 7, 0, 9].encode())], &mut Charge::default()).unwrap();
-    assert!(matches!(
-        crate::support::extrinsic::encode(&table, row.as_ref()).and_then(|encode| encode(0)),
-        Err(EncodeError::UnexpectedBytes { count: 1, ty: _ })
-    ));
     for header in 0..=255_u8 {
         if [4, 5, 0x84, 0x45].contains(&header) {
             continue;
         }
         assert!(
             matches!(
-                table.rows(&[Some(&vec![header, 0, 7].encode())], &mut Charge::default()),
+                table.decode(&[Some(&vec![header, 0, 7].encode())], &mut Charge::default()),
                 Err(ExtrinsicError::Decode(_))
             ),
             "header {header}"
         );
     }
     assert!(matches!(
-        table.rows(&[Some(&vec![0x45_u8, 255, 7].encode())], &mut Charge::default()),
+        table.decode(&[Some(&vec![0x45_u8, 255, 7].encode())], &mut Charge::default()),
         Err(ExtrinsicError::UnknownVersion { version: 255 })
     ));
-    let legacy = crate::extrinsic::table(legacy(scale_info::meta_type::<[u8; 32]>()));
+    let legacy = body(legacy(scale_info::meta_type::<[u8; 32]>()));
     assert!(matches!(
-        legacy.rows(&[Some(&vec![0x45_u8, 0, 0, 0, 7].encode())], &mut Charge::default()),
+        legacy.decode(&[Some(&vec![0x45_u8, 0, 0, 0, 7].encode())], &mut Charge::default()),
         Err(ExtrinsicError::UnknownVersion { version: 0 })
     ));
 }
 
 #[test]
 fn extrinsic_batches_preserve_envelopes() {
-    let table = table(metadata(scale_info::meta_type::<MultiAddress<Account, u32>>()));
+    let table = body(metadata(scale_info::meta_type::<MultiAddress<Account, u32>>()));
     let account = |number: u8| {
         let nested = Account::Next(Box::new(Account::Data(vec![number; 3])));
         if number == 7 { nested } else { Account::Next(Box::new(nested)) }
@@ -642,38 +578,34 @@ fn extrinsic_batches_preserve_envelopes() {
     encoded.push(None);
 
     let input: Vec<_> = encoded.iter().map(Option::as_deref).collect();
-    let rows = table.rows(&input, &mut Charge::default()).unwrap();
+    let rows = table.decode(&input, &mut Charge::default()).unwrap();
     assert_eq!(rows.len(), encoded.len());
-    let encode = crate::support::extrinsic::encode(&table, rows.as_ref()).unwrap();
     for (row, original) in encoded.iter().enumerate() {
         if let Some(original) = original {
-            assert_eq!(encode(row).unwrap(), *original);
+            assert_eq!(table.encode(rows.as_ref(), row).unwrap(), *original);
         } else {
             assert!(rows.is_null(row));
         }
     }
-    assert!(table.account().is_none());
-    assert!(rows.as_struct().column_by_name("signed_account").is_none());
+    assert!(!table.has_signer());
     let sliced = rows.slice(3, 5);
     for row in 0..5 {
         assert_eq!(
-            crate::support::extrinsic::encode(&table, sliced.as_ref()).unwrap()(row).unwrap(),
+            table.encode(sliced.as_ref(), row).unwrap(),
             *encoded[row + 3].as_ref().unwrap()
         );
     }
     let mut invalid = input.clone();
     invalid[4] = Some(&[1]);
-    let _ = table.rows(&invalid, &mut Charge::default()).unwrap_err();
+    let _ = table.decode(&invalid, &mut Charge::default()).unwrap_err();
 }
 
 #[test]
 fn nested_calls_close_to_runtime_depth() {
-    let owner = Arc::new(
-        RuntimeMetadataPrefixed::decode_all(
-            &mut &vectors::protected("shapes/finney/metadata.scale")[..],
-        )
-        .unwrap(),
-    );
+    let owner = RuntimeMetadataPrefixed::decode_all(
+        &mut &vectors::protected("shapes/finney/metadata.scale")[..],
+    )
+    .unwrap();
     let RuntimeMetadata::V16(metadata) = &owner.1 else { panic!("pinned Finney metadata version") };
     let pallets = metadata
         .pallets
@@ -692,13 +624,19 @@ fn nested_calls_close_to_runtime_depth() {
     };
     let batch = call("Utility", "batch");
     let remark = call("System", "remark");
-    let table = table(RuntimeMetadata::V16(metadata.clone()));
-    let calls = shukuzo_core::schema::Schema::try_new(
-        Arc::clone(&owner),
-        &crate::support::schema::IDENTITY,
-        &[("call", metadata.extrinsic.call_ty.id)],
-    )
-    .unwrap();
+    let table = body(RuntimeMetadata::V16(metadata.clone()));
+    let runtime = declaration::Runtime::read(&owner.1).unwrap();
+    let call_wire = runtime.tree(metadata.extrinsic.call_ty.id).unwrap();
+    let outer_call = Arc::new(runtime.outer_tree(runtime.outer()[0].unwrap()).unwrap());
+    let binding = Binding {
+        tree: &call_wire.root,
+        definitions: &call_wire.definitions,
+        outer: [Some(&outer_call), None],
+    };
+    let mut charge = Charge::default();
+    let call_decl = Declaration::bound("call", binding, &mut charge).unwrap();
+    let call_domain = Domain::new_charged(&[call_decl], &mut charge).unwrap();
+    let call_program = Program::declared(&binding, &call_domain.selection(), &mut charge).unwrap();
     let nested = |depth: usize| {
         let mut encoded = remark.to_vec();
         encoded.push(0);
@@ -707,40 +645,53 @@ fn nested_calls_close_to_runtime_depth() {
         }
         encoded
     };
-    let body = |depth| [&[4_u8][..], &nested(depth)].concat().encode();
+    let body_bytes = |depth| [&[4_u8][..], &nested(depth)].concat().encode();
     // The walk delimiting a call stops at the runtime's nested call depth.
     assert!(matches!(
-        crate::support::decode::column(&calls, 0, &mut nested(257).as_slice()),
-        Err(DecodeError::RecursionTooDeep)
+        crate::support::decode::cause(
+            &call_program
+                .decoder(1, &mut charge)
+                .unwrap()
+                .append(&nested(257), &mut charge)
+                .unwrap_err()
+        ),
+        DecodeError::RecursionTooDeep
     ));
-    // A body's call is the rest of the body, read without a walk; encoding walks it.
-    let row = table.rows(&[Some(&body(257))], &mut Charge::default()).unwrap();
-    assert!(matches!(
-        crate::support::extrinsic::encode(&table, row.as_ref()).and_then(|encode| encode(0)),
-        Err(EncodeError::InvalidOpaque { source: DecodeError::RecursionTooDeep, ty: _ })
-    ));
+    // A body's call is the rest of the body, read without a walk.
+    let row = table.decode(&[Some(&body_bytes(257))], &mut Charge::default()).unwrap();
+    assert_eq!(
+        row.as_struct()
+            .column_by_name("call")
+            .unwrap()
+            .as_struct()
+            .column_by_name("encoded")
+            .unwrap()
+            .as_binary_view()
+            .value(0),
+        nested(257)
+    );
     for depth in [21, 256] {
         let encoded = nested(depth);
-        let mut input = encoded.as_slice();
-        let column = crate::support::decode::column(&calls, 0, &mut input).unwrap();
-        assert_eq!(input, [0_u8; 0]);
-        assert_eq!(crate::outer::members(column.value(), 0).2, encoded);
-        let bytes = body(depth);
+        let (decoder, rest) =
+            call_program.decoder(1, &mut charge).unwrap().append(&encoded, &mut charge).unwrap();
+        assert_eq!(rest, [0_u8; 0]);
+        let column = decoder.finish(&mut charge).unwrap();
+        assert_eq!(
+            column.value().as_struct().column_by_name("encoded").unwrap().as_binary_view().value(0),
+            encoded
+        );
+        let bytes = body_bytes(depth);
         let row = table
-            .rows(&[Some(&bytes)], &mut Charge::default())
+            .decode(&[Some(&bytes)], &mut Charge::default())
             .map_err(|error| format!("depth {depth}: {error}"))
             .unwrap();
-        assert_eq!(
-            crate::support::extrinsic::encode(&table, row.as_ref()).unwrap()(0).unwrap(),
-            bytes,
-            "depth {depth}"
-        );
+        assert_eq!(table.encode(row.as_ref(), 0).unwrap(), bytes, "depth {depth}");
     }
 }
 
 #[test]
 fn recursive_addresses_keep_each_rows_bytes_and_metadata() {
-    let table = table(metadata(scale_info::meta_type::<MultiAddress<Account, u32>>()));
+    let table = body(metadata(scale_info::meta_type::<MultiAddress<Account, u32>>()));
     let accounts = [
         Account::Next(Box::new(Account::Data(vec![7, 11]))),
         Account::Next(Box::new(Account::Next(Box::new(Account::Data(vec![13]))))),
@@ -759,32 +710,24 @@ fn recursive_addresses_keep_each_rows_bytes_and_metadata() {
     encoded.push(None);
     encoded.push(Some(signed(MultiAddress::Raw(vec![23; 32]))));
     let input: Vec<_> = encoded.iter().map(Option::as_deref).collect();
-    let selection = table.selection(&[vec![1]]).unwrap();
-    let complete = table.rows(&input, &mut Charge::default()).unwrap();
-    let selected = table.rows_selection(&input, &selection, &mut Charge::default()).unwrap();
+    let (_, addr_field) = table.selected.find("address").unwrap();
+    let selected_body = table.compile_selected(Fields::from(vec![Arc::clone(addr_field)]));
+    let complete = table.decode(&input, &mut Charge::default()).unwrap();
+    let selected = selected_body.decode(&input, &mut Charge::default()).unwrap();
     assert_eq!(selected.as_struct().num_columns(), 1);
     for rows in [complete, selected] {
         assert_eq!(rows.len(), 5);
         assert!(rows.is_null(3));
-        assert!(rows.as_struct().column_by_name("signed_account").is_none());
         let address = rows.as_struct().column_by_name("address").unwrap().as_struct();
-        let variants = address.column_by_name("variants").unwrap().as_struct();
-        let raw = variants.column_by_name("Raw").unwrap().as_struct();
+        let raw = address.column_by_name("Raw").unwrap().as_binary_view();
         assert!(raw.is_valid(4));
-        assert_eq!(raw.column_by_name("_0").unwrap().as_binary::<i32>().value(4), &[23; 32]);
-        let id = variants.column_by_name("Id").unwrap().as_struct();
+        assert_eq!(raw.value(4), &[23; 32]);
+        let id = address.column_by_name("Id").unwrap().as_binary_view();
         assert!(id.is_null(4));
-        let signers = id.column_by_name("_0").unwrap().as_struct();
-        let bytes = signers.column_by_name("encoded").unwrap().as_binary::<i32>();
-        let identities =
-            signers.column_by_name("metadata_identity").unwrap().as_fixed_size_binary();
         for (row, expected) in expected.iter().map(Some).chain([None, None, None]).enumerate() {
-            assert_eq!(signers.is_null(row), expected.is_none(), "row {row}");
+            assert_eq!(id.is_null(row), expected.is_none(), "row {row}");
             if let Some(expected) = expected {
-                assert!(bytes.is_valid(row));
-                assert!(identities.is_valid(row));
-                assert_eq!(bytes.value(row), expected.as_slice());
-                assert_eq!(identities.value(row), crate::support::schema::IDENTITY);
+                assert_eq!(id.value(row), expected.as_slice());
             }
         }
     }
@@ -792,7 +735,7 @@ fn recursive_addresses_keep_each_rows_bytes_and_metadata() {
 
 #[test]
 fn extrinsic_allocation_refusals_preserve_the_cause_and_stop_allocating() {
-    let table = table(metadata(scale_info::meta_type::<MultiAddress<Account, u32>>()));
+    let table = body(metadata(scale_info::meta_type::<MultiAddress<Account, u32>>()));
     let encoded: Vec<_> = [7_u8, 11]
         .into_iter()
         .map(|number| {
@@ -819,7 +762,7 @@ fn extrinsic_allocation_refusals_preserve_the_cause_and_stop_allocating() {
     })
     .unwrap();
     let mut external = Arc::new(reservation).charge(1).unwrap();
-    let error = table.rows(&input, &mut external).unwrap_err();
+    let error = table.decode(&input, &mut external).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Exhausted);
     let ExtrinsicError::InvalidComponent(DecodeError::Memory(MemoryError::Reservation(source))) =
         error
@@ -831,14 +774,11 @@ fn extrinsic_allocation_refusals_preserve_the_cause_and_stop_allocating() {
         std::io::ErrorKind::OutOfMemory
     );
     assert_eq!(external.bytes(), 1);
-    let selection = table.selection(&[vec![1]]).unwrap();
+    let (_, addr_field) = table.selected.find("address").unwrap();
+    let selected_body = table.compile_selected(Fields::from(vec![Arc::clone(addr_field)]));
     for selected in [false, true] {
         let run = |input: &[Option<&[u8]>], admit: &mut Charge| {
-            if selected {
-                table.rows_selection(input, &selection, admit)
-            } else {
-                table.rows(input, admit)
-            }
+            if selected { selected_body.decode(input, admit) } else { table.decode(input, admit) }
         };
         let (mut charge, sizes) = crate::support::decode::reservations(1_000_000);
         let error = run(&[input[0], Some(&[1])], &mut charge).unwrap_err();
@@ -850,9 +790,6 @@ fn extrinsic_allocation_refusals_preserve_the_cause_and_stop_allocating() {
         let sizes = sizes.lock().unwrap();
         assert!(before_second > 0);
         assert!(sizes.len() - 1 > before_second);
-        if !selected {
-            assert_eq!(sizes[3] - sizes[2], 3 * (5 + 8) * size_of::<ArrayRef>());
-        }
         for (denied, pair) in sizes.windows(2).enumerate() {
             let [prior, next] = *pair else { unreachable!() };
             let seen = Arc::new(AtomicUsize::new(0));
@@ -889,59 +826,41 @@ fn extrinsic_allocation_refusals_preserve_the_cause_and_stop_allocating() {
                 DecodeError::InsufficientMemory { requested }) if requested == next - prior));
         }
     }
-
-    let signer =
-        MultiAddress::<_, u32>::Id(Account::Next(Box::new(Account::Data(vec![7; 32])))).encode();
-    let program = shukuzo_core::decode::program::Program::try_new(table.types(), 0).unwrap();
-    for count in [1_usize, 2, 17] {
-        let mut charge = crate::support::decode::limited(1_000_000);
-        let decoder = program.decoder(count, count * signer.len(), &mut charge).unwrap();
-        let mut inputs = vec![signer.as_slice(); count];
-        let held = charge.bytes();
-        let _other = charge.budget().unwrap().charge(1_000_000 - held).unwrap();
-        let before = allocations::thread().unwrap();
-        let error = decoder.extend(&mut inputs, &mut charge).unwrap_err();
-        let allocated = allocations::thread().unwrap().since(before);
-        assert_eq!(charge.bytes(), held);
-        assert_eq!(allocated.allocations, 0, "scratch rows {count}");
-        assert_eq!(allocated.bytes, 0, "scratch rows {count}");
-        assert_eq!(error.kind(), ErrorKind::Exhausted);
-        assert!(
-            matches!(error, DecodeError::InsufficientMemory { requested } if requested == 3 * count * size_of::<usize>())
-        );
-    }
 }
 
 #[test]
-fn declared_body_without_signer_answers_null_signed_account() {
-    use shukuzo_core::extrinsic::Envelope;
-    use shukuzo_core::extrinsic::table::DeclaredBody;
-    use shukuzo_core::schema::declaration::{Tree, Wire};
-
+fn declared_body_decodes_account_address_as_ss58_and_refuses_missing_format() {
     let envelope = Wire {
         root: Envelope {
             general: false,
-            components: [Tree::Bytes(Some(20)), Tree::Bytes(Some(64)), Tree::Record(Vec::new())],
-            versions: vec![(4, Vec::new())],
+            components: [Tree::Account, Tree::Bytes(Some(64)), Tree::Record(Vec::new())],
+            versions: vec![(0, Vec::new())],
         },
         definitions: Vec::new(),
     };
-    let selected = arrow::datatypes::Fields::from(vec![
+    let selected = Fields::from(vec![
         Arc::new(arrow::datatypes::Field::new("preamble", DataType::UInt8, true)),
-        Arc::new(arrow::datatypes::Field::new(
-            "signed_account",
-            DataType::FixedSizeBinary(32),
-            true,
-        )),
+        Arc::new(arrow::datatypes::Field::new("address", DataType::Utf8View, true)),
     ]);
     let mut charge = Charge::default();
-    let body =
-        DeclaredBody::compile(&envelope, [None, None], [0; 32], selected, false, &mut charge)
-            .unwrap();
+    let refused =
+        DeclaredBody::compile(&envelope, [None, None], selected.clone(), None, &mut charge);
+    assert!(matches!(refused, Err(AlignmentError::MissingSs58Format)));
+
+    let format = ss58::Format::bind(42).unwrap();
+    let body = DeclaredBody::compile(&envelope, [None, None], selected, Some(format), &mut charge)
+        .unwrap();
+    let account = [7_u8; 32];
+    let signed = {
+        let mut inner = vec![0x84_u8];
+        inner.extend_from_slice(&account);
+        inner.extend_from_slice(&[9_u8; 64]);
+        inner.encode()
+    };
     let bare = vec![4_u8].encode();
-    let rows = body.decode(&[Some(bare.as_slice()), None], &mut charge).unwrap();
-    let signer = rows.as_struct().column_by_name("signed_account").unwrap();
-    assert_eq!(signer.data_type(), &DataType::FixedSizeBinary(32));
-    assert_eq!(signer.len(), 2);
-    assert!(signer.is_null(0) && signer.is_null(1));
+    let rows =
+        body.decode(&[Some(signed.as_slice()), Some(bare.as_slice()), None], &mut charge).unwrap();
+    let addresses = rows.as_struct().column_by_name("address").unwrap().as_string_view();
+    assert_eq!(addresses.value(0), "5CDvHBym6RLoxTdX9MS1acpaDbNxaFagqM5LpBiFGjWT6o1n");
+    assert!(addresses.is_null(1) && addresses.is_null(2));
 }

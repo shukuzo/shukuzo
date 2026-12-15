@@ -11,6 +11,7 @@ use shukuzo_core::block::Header;
 use shukuzo_store::chain::Request;
 use shukuzo_test_support::raw_signer;
 use sp_consensus_grandpa::AuthorityList;
+use sp_core::crypto::{AccountId32, Ss58Codec as _};
 use sp_runtime::generic::DigestItem;
 use sp_runtime::traits::Header as _;
 
@@ -298,14 +299,60 @@ fn accounts(
         }
         if let DataType::Struct(_) = column.data_type() {
             accounts(column.as_struct(), row, names, found);
-        } else if field.metadata().contains_key(shukuzo_core::schema::ACCOUNT) {
-            let value = column.as_fixed_size_binary().value(row).to_vec();
-            found.push((names.clone(), value));
+        } else if column.data_type() == &DataType::Utf8View
+            && let Ok((decoded, version)) =
+                AccountId32::from_ss58check_with_version(column.as_string_view().value(row))
+            && version == 42_u16.into()
+        {
+            found.push((names.clone(), AsRef::<[u8]>::as_ref(&decoded).to_vec()));
         }
         if named {
             let _ = names.pop();
         }
     }
+}
+
+fn raw_signer_decoder(
+    runtime: &shukuzo_core::schema::declaration::Runtime<'_>,
+    charge: &mut shukuzo_core::memory::Charge,
+) -> shukuzo_core::extrinsic::table::Signer {
+    let envelope = shukuzo_core::extrinsic::table::envelope(runtime).unwrap();
+    let mut compiler = shukuzo_core::schema::declaration::Compiler::new(runtime);
+    let (address_tree, address) = compiler.address(envelope.components[0]).unwrap();
+    let address_wire = compiler.finish(address_tree).unwrap();
+    let declared = shukuzo_core::extrinsic::Envelope {
+        general: envelope.general,
+        components: [
+            address_wire.root.clone(),
+            shukuzo_core::schema::declaration::Tree::Bytes(None),
+            shukuzo_core::schema::declaration::Tree::OuterCall,
+        ],
+        versions: envelope.versions.iter().map(|(version, _)| (*version, Vec::new())).collect(),
+    };
+    let address_binding = shukuzo_core::decode::program::Binding::from(&address_wire);
+    shukuzo_core::extrinsic::table::Signer::new(
+        &declared,
+        address.signer().map(|_| &address_binding),
+        charge,
+    )
+    .unwrap()
+}
+
+fn decode_one(
+    binding: shukuzo_core::decode::program::Binding<'_>,
+    bytes: &[u8],
+    format: Option<shukuzo_core::ss58::Format>,
+    charge: &mut shukuzo_core::memory::Charge,
+) -> arrow::array::ArrayRef {
+    let declared =
+        shukuzo_core::schema::alignment::Declaration::bound("value", binding, charge).unwrap();
+    let domain = shukuzo_core::schema::alignment::Domain::new_charged(&[declared], charge).unwrap();
+    let selection = domain.selection().with_ss58(format);
+    let program =
+        shukuzo_core::decode::program::Program::declared(&binding, &selection, charge).unwrap();
+    let (builder, rest) = program.decoder(1, charge).unwrap().append(bytes, charge).unwrap();
+    assert_eq!(rest, b"");
+    Arc::clone(builder.finish(charge).unwrap().value())
 }
 
 /// Finney's own events hold the account at the start of a `Raw` address. Block
@@ -330,19 +377,11 @@ fn finney_events_name_the_raw_signers_account() {
     let entries = &system.unwrap().storage.as_ref().unwrap().entries;
     let entry = entries.iter().find(|entry| entry.name == "Events").unwrap();
     let StorageEntryType::Plain(ty) = &entry.ty else { panic!("System.Events is a value") };
-    let id = ty.id;
-    let metadata = Arc::new(metadata);
-    let RuntimeMetadata::V14(declared) = &metadata.1 else {
-        panic!("Finney spec 490 serves metadata V14")
-    };
-    let table = shukuzo_core::extrinsic::table::Table::try_new(Arc::clone(&metadata), &[0; 32])
-        .unwrap()
-        .unwrap();
+    let runtime = shukuzo_core::schema::declaration::Runtime::read(&metadata.1).unwrap();
+    let mut charge = shukuzo_core::memory::Charge::default();
+    let signer = raw_signer_decoder(&runtime, &mut charge);
     let encoded = &extrinsics[raw_signer::RAW];
-    assert_eq!(
-        table.signed_account(encoded, &mut shukuzo_core::memory::Charge::default()).unwrap(),
-        None
-    );
+    assert_eq!(signer.signed_account(encoded, &mut charge).unwrap(), None);
     let mut input = &encoded[..];
     let _ = Compact::<u32>::decode(&mut input).unwrap();
     assert_eq!(input[..2], [0x84, 2]);
@@ -351,32 +390,27 @@ fn finney_events_name_the_raw_signers_account() {
     let account = &input[..32];
     assert_eq!(account, raw_signer::ACCOUNT);
 
-    let schema =
-        shukuzo_core::schema::Schema::try_new(Arc::clone(&metadata), &[0; 32], &[("events", id)])
-            .unwrap();
-    let mut charge = shukuzo_core::memory::Charge::default();
-    let program = shukuzo_core::decode::program::Program::try_new(&schema, 0).unwrap();
-    let (builder, rest) = program
-        .decoder(1, events.len(), &mut charge)
-        .unwrap()
-        .append(&events, &mut charge)
-        .unwrap();
-    assert_eq!(rest, b"");
-    let column = builder.finish(&mut charge).unwrap();
-    let records = column.value().as_list::<i32>().value(0);
+    let wire = runtime.tree(ty.id).unwrap();
+    let outer_event = Arc::new(runtime.outer_tree(runtime.outer()[1].unwrap()).unwrap());
+    let binding = shukuzo_core::decode::program::Binding {
+        tree: &wire.root,
+        definitions: &wire.definitions,
+        outer: [None, Some(&outer_event)],
+    };
+    let column = decode_one(binding, &events, None, &mut charge);
+    let records = column.as_list::<i32>().value(0);
     let records = records.as_struct();
     let phase = records.column_by_name("phase").unwrap().as_struct();
-    let applied = phase.column_by_name("variants").unwrap().as_struct();
-    let applied = applied.column_by_name("ApplyExtrinsic").unwrap().as_struct();
-    let positions = applied.column(0).as_primitive::<UInt32Type>();
+    let positions = phase.column_by_name("ApplyExtrinsic").unwrap().as_primitive::<UInt32Type>();
     // Each event is an opaque value: its bytes after the pallet index decode as that pallet's
     // event enum, which the metadata declares beside the pallet.
     let event = records.column_by_name("event").unwrap().as_struct();
     let pallets = event.column_by_name("pallet").unwrap().as_string_view();
-    let encoded = event.column_by_name("encoded").unwrap().as_binary::<i32>();
+    let encoded = event.column_by_name("encoded").unwrap().as_binary_view();
     let mut named = Vec::new();
+    let format = shukuzo_core::ss58::Format::bind(42).unwrap();
     for record in 0..records.len() {
-        if applied.is_valid(record) && positions.value(record) == raw_signer::RAW as u32 {
+        if positions.is_valid(record) && positions.value(record) == raw_signer::RAW as u32 {
             let pallet = pallets.value(record);
             let wrapped = declared
                 .pallets
@@ -386,17 +420,10 @@ fn finney_events_name_the_raw_signers_account() {
                 .unwrap()
                 .ty
                 .id;
-            let selected = schema.select(&[("event", wrapped)]).unwrap();
-            let bytes = &encoded.value(record)[1..];
-            let program = shukuzo_core::decode::program::Program::try_new(&selected, 0).unwrap();
-            let (builder, rest) = program
-                .decoder(1, bytes.len(), &mut charge)
-                .unwrap()
-                .append(bytes, &mut charge)
-                .unwrap();
-            assert_eq!(rest, b"");
-            let column = builder.finish(&mut charge).unwrap();
-            accounts(column.value().as_struct(), 0, &mut vec![pallet.to_owned()], &mut named);
+            let wire = runtime.tree(wrapped).unwrap();
+            let column =
+                decode_one((&wire).into(), &encoded.value(record)[1..], Some(format), &mut charge);
+            accounts(column.as_struct(), 0, &mut vec![pallet.to_owned()], &mut named);
         }
     }
     let named: Vec<_> = named

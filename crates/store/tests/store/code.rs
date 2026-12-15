@@ -1,26 +1,31 @@
-const BLOCKS_PER_FILE: u32 = 32;
-const FILES: redb::TableDefinition<'_, (Kind, u32), shukuzo_store::file::Record> =
-    redb::TableDefinition::new("files");
-use crate::support::gap;
-use arrow::array::{Array as _, AsArray as _, RecordBatch};
 use core::assert_matches;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read as _, Seek as _, Write as _};
+use std::path::Path;
+use std::sync::Arc;
+
+use arrow::array::{Array as _, ArrayRef, AsArray as _, FixedSizeBinaryBuilder, RecordBatch};
+use arrow::datatypes::{DataType, Field, Fields};
 use frame_metadata::{RuntimeMetadataPrefixed, v14};
 use parity_scale_codec::{Compact, Encode, Output};
 use scale_info::meta_type;
 use serde_json::{Value, json};
 use shukuzo_core::block::Header;
-use shukuzo_test_support::spec;
-use shukuzo_test_utils::directory::Scratch;
-use shukuzo_test_utils::vectors::protected;
-
+use shukuzo_core::decode::program::Program;
 use shukuzo_core::merkle::{Entry, StorageBytes};
+use shukuzo_core::schema::alignment::{Declaration, Domain};
+use shukuzo_core::schema::{OuterEnum, declaration};
 use shukuzo_store::chain::Request;
+use shukuzo_store::code::declared::Held;
 use shukuzo_store::file::{Kind, Storage};
 use shukuzo_store::finality::AuthoritySet;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::runtime::Code;
 use shukuzo_store::{ErrorKind, Materialized, Store, StoreError, code, verify};
-use shukuzo_test_support::runtime::{executor, metadata_code, module, version};
+use shukuzo_test_support::runtime::{executor, version};
+use shukuzo_test_support::spec;
+use shukuzo_test_utils::directory::Scratch;
+use shukuzo_test_utils::vectors;
 use sp_core::traits::CallContext;
 use sp_core::{H256, Pair as _};
 use sp_crypto_hashing::twox_128;
@@ -32,10 +37,12 @@ use sp_state_machine::backend::BackendRuntimeCode;
 use sp_storage::StateVersion;
 use sp_storage::well_known_keys::{CODE, HEAP_PAGES};
 use sp_trie::{LayoutV1, TrieConfiguration as _};
-use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read as _, Seek as _, Write as _};
-use std::path::Path;
-use std::sync::Arc;
+
+use crate::support::gap;
+
+const BLOCKS_PER_FILE: u32 = 32;
+const FILES: redb::TableDefinition<'_, (Kind, u32), shukuzo_store::file::Record> =
+    redb::TableDefinition::new("files");
 
 mod extrinsics;
 
@@ -126,7 +133,10 @@ fn hashes(capture: &code::Capture) -> Vec<(core::ops::RangeInclusive<u32>, Optio
 }
 
 fn runtime(spec: u32, name: &'static str) -> Vec<u8> {
-    module(&[("Core_version", version(name, spec, 1, &[("Core", 4)]).encode())])
+    shukuzo_test_support::runtime::module(&[(
+        "Core_version",
+        version(name, spec, 1, &[("Core", 4)]).encode(),
+    )])
 }
 
 fn metadata_runtime(
@@ -189,7 +199,15 @@ fn storage_runtime(
     metadata_code(spec, 1, RuntimeMetadataPrefixed::from(metadata))
 }
 
-fn history(
+fn metadata_code(
+    spec_version: u32,
+    system_version: u8,
+    metadata: RuntimeMetadataPrefixed,
+) -> Vec<u8> {
+    shukuzo_test_support::runtime::metadata_code(spec_version, system_version, metadata)
+}
+
+pub(crate) fn history(
     states: &[BTreeMap<Vec<u8>, Vec<u8>>],
     first: u32,
     substitutes: Value,
@@ -339,39 +357,37 @@ struct RecordedStates {
     body: H256,
 }
 
+static RECORDED_STATES: std::sync::LazyLock<RecordedStates> = std::sync::LazyLock::new(|| {
+    let old = vectors::protected(
+        "runtime/47f71ceaefa492ccd4aa4f795a4b6f612c37377ba9abd064d74602035ef1229f.blob",
+    );
+    let new = vectors::protected(
+        "runtime/739c4e2fd73553e1f28e3eb3559111ffc78b19067d371af24a28d036460c8c77.blob",
+    );
+    assert_eq!(
+        hex::encode(sp_crypto_hashing::blake2_256(&old)),
+        "47f71ceaefa492ccd4aa4f795a4b6f612c37377ba9abd064d74602035ef1229f"
+    );
+    assert_eq!(
+        hex::encode(sp_crypto_hashing::blake2_256(&new)),
+        "739c4e2fd73553e1f28e3eb3559111ffc78b19067d371af24a28d036460c8c77"
+    );
+    let states = [
+        BTreeMap::from([(CODE.to_vec(), old.clone())]),
+        BTreeMap::from([(CODE.to_vec(), old.clone()), (HEAP_PAGES.to_vec(), 8192_u64.encode())]),
+        BTreeMap::from([(CODE.to_vec(), old), (HEAP_PAGES.to_vec(), 4096_u64.encode())]),
+        BTreeMap::from([(CODE.to_vec(), new)]),
+    ];
+    let roots = states.each_ref().map(LayoutV1::<BlakeTwo256>::trie_root);
+    RecordedStates {
+        states,
+        roots,
+        body: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V1),
+    }
+});
+
 fn recorded_states() -> &'static RecordedStates {
-    static STATES: std::sync::LazyLock<RecordedStates> = std::sync::LazyLock::new(|| {
-        let old = protected(
-            "runtime/47f71ceaefa492ccd4aa4f795a4b6f612c37377ba9abd064d74602035ef1229f.blob",
-        );
-        let new = protected(
-            "runtime/739c4e2fd73553e1f28e3eb3559111ffc78b19067d371af24a28d036460c8c77.blob",
-        );
-        assert_eq!(
-            hex::encode(sp_crypto_hashing::blake2_256(&old)),
-            "47f71ceaefa492ccd4aa4f795a4b6f612c37377ba9abd064d74602035ef1229f"
-        );
-        assert_eq!(
-            hex::encode(sp_crypto_hashing::blake2_256(&new)),
-            "739c4e2fd73553e1f28e3eb3559111ffc78b19067d371af24a28d036460c8c77"
-        );
-        let states = [
-            BTreeMap::from([(CODE.to_vec(), old.clone())]),
-            BTreeMap::from([
-                (CODE.to_vec(), old.clone()),
-                (HEAP_PAGES.to_vec(), 8192_u64.encode()),
-            ]),
-            BTreeMap::from([(CODE.to_vec(), old), (HEAP_PAGES.to_vec(), 4096_u64.encode())]),
-            BTreeMap::from([(CODE.to_vec(), new)]),
-        ];
-        let roots = states.each_ref().map(LayoutV1::<BlakeTwo256>::trie_root);
-        RecordedStates {
-            states,
-            roots,
-            body: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V1),
-        }
-    });
-    &STATES
+    &RECORDED_STATES
 }
 
 fn recorded_history(
@@ -693,7 +709,7 @@ fn closed_file(
     file(&store, kind, from).unwrap()
 }
 
-fn close(store: &Store) -> Result<Option<core::ops::RangeInclusive<u32>>, StoreError> {
+pub(crate) fn close(store: &Store) -> Result<Option<core::ops::RangeInclusive<u32>>, StoreError> {
     let _closing = store.import_lock().upgradable_read();
     store.close()
 }
@@ -864,6 +880,220 @@ fn typed_batches(
     typed_rows(store, entry, native_rows(changes)?)
 }
 
+fn find_storage_in_pallets<F: scale_info::form::Form>(
+    pallets: &[v14::PalletMetadata<F>],
+    prefix: &[u8; 32],
+) -> Option<(String, String)>
+where
+    F::String: AsRef<str>,
+{
+    for pallet in pallets {
+        if let Some(storage) = &pallet.storage {
+            for entry in &storage.entries {
+                if frame_decode::storage::encode_storage_key_prefix(
+                    storage.prefix.as_ref(),
+                    entry.name.as_ref(),
+                ) == *prefix
+                {
+                    return Some((
+                        String::from(pallet.name.as_ref()),
+                        String::from(entry.name.as_ref()),
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+macro_rules! find_storage_in {
+    ($meta:ident, $prefix:ident) => {{
+        let mut found = None;
+        for pallet in &$meta.pallets {
+            if let Some(storage) = &pallet.storage {
+                for entry in &storage.entries {
+                    if frame_decode::storage::encode_storage_key_prefix(
+                        &storage.prefix,
+                        &entry.name,
+                    ) == *$prefix
+                    {
+                        found = Some((pallet.name.clone(), entry.name.clone()));
+                        break;
+                    }
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        found
+    }};
+}
+
+fn storage_name(
+    metadata: &frame_metadata::RuntimeMetadata,
+    prefix: &[u8; 32],
+) -> Option<(String, String)> {
+    #[expect(clippy::wildcard_enum_match_arm, reason = "only V14 to V16 have portable pallets")]
+    match metadata {
+        frame_metadata::RuntimeMetadata::V14(meta) => {
+            find_storage_in_pallets(&meta.pallets, prefix)
+        }
+        frame_metadata::RuntimeMetadata::V15(meta) => find_storage_in!(meta, prefix),
+        frame_metadata::RuntimeMetadata::V16(meta) => find_storage_in!(meta, prefix),
+        _ => None,
+    }
+}
+
+fn compile_body(
+    resolved: &code::declared::Resolved,
+    charge: &mut shukuzo_core::memory::Charge,
+) -> Result<shukuzo_core::extrinsic::table::DeclaredBody, StoreError> {
+    let envelope = resolved.envelope();
+    let align_tree = |name: &str,
+                      tree: &declaration::Tree,
+                      charge: &mut shukuzo_core::memory::Charge| {
+        let binding = resolved.bind(tree, &envelope.definitions)?;
+        let decl = Declaration::bound(name, binding, charge).unwrap();
+        Ok::<_, StoreError>(Domain::new_charged(&[decl], charge).unwrap().field().as_ref().clone())
+    };
+    let address = align_tree("address", &envelope.root.components[0], charge)?.with_nullable(true);
+    let signature =
+        align_tree("signature", &envelope.root.components[1], charge)?.with_nullable(true);
+    let call = align_tree("call", &envelope.root.components[2], charge)?;
+    let extensions = if envelope.root.versions.is_empty() {
+        Field::new("extensions", DataType::Null, true)
+    } else {
+        let mut fields = vec![Field::new("tag", DataType::Utf8View, false)];
+        for (version, declared) in &envelope.root.versions {
+            let record = declaration::Tree::Record(
+                declared.iter().map(|(name, ty)| (Some(name.clone()), ty.clone())).collect(),
+            );
+            fields.push(align_tree(&version.to_string(), &record, charge)?.with_nullable(true));
+        }
+        Field::new("extensions", DataType::Struct(Fields::from(fields)), true)
+    };
+    let selected = Fields::from(vec![
+        Field::new("preamble", DataType::UInt8, false),
+        address,
+        signature,
+        call,
+        extensions,
+    ]);
+    let outer = [resolved.outer(OuterEnum::Call).ok(), resolved.outer(OuterEnum::Event).ok()];
+    Ok(shukuzo_core::extrinsic::table::DeclaredBody::compile(
+        envelope,
+        outer,
+        selected,
+        shukuzo_core::ss58::Format::bind(42),
+        charge,
+    )
+    .unwrap())
+}
+
+fn decode_declared_storage(
+    resolved: &code::declared::Resolved,
+    batch: &RecordBatch,
+    charge: &mut shukuzo_core::memory::Charge,
+) -> Result<RecordBatch, StoreError> {
+    let storage = resolved.storage();
+    let rows = batch.num_rows();
+    let suffixes = batch.column(0).as_binary::<i32>();
+    let mut slices: Vec<&[u8]> = (0..rows).map(|row| suffixes.value(row)).collect();
+    let mut fields = Vec::new();
+    let mut columns: Vec<ArrayRef> = Vec::new();
+
+    for (position, hasher) in storage.root.hashers.iter().enumerate() {
+        let name = format!("key_{position}");
+        let (hash_len, reversible) = match hasher {
+            v14::StorageHasher::Identity => (0_usize, true),
+            v14::StorageHasher::Twox64Concat => (8, true),
+            v14::StorageHasher::Blake2_128Concat => (16, true),
+            v14::StorageHasher::Blake2_128 | v14::StorageHasher::Twox128 => (16, false),
+            v14::StorageHasher::Blake2_256 | v14::StorageHasher::Twox256 => (32, false),
+        };
+        if reversible {
+            let binding = resolved.bind(&storage.root.keys[position], &storage.definitions)?;
+            let decl = Declaration::bound(&name, binding, charge).unwrap();
+            let domain = Domain::new_charged(&[decl], charge).unwrap();
+            let program = Program::declared(&binding, &domain.selection(), charge).unwrap();
+            let mut decoder = program.decoder(rows, charge)?;
+            for slice in &mut slices {
+                let (_, tail) =
+                    slice.split_at_checked(hash_len).ok_or(StoreError::InvalidStorageKey(
+                        shukuzo_core::storage::StorageError::UnexpectedEnd {
+                            part: position,
+                            available: slice.len(),
+                        },
+                    ))?;
+                let (next, rest) = decoder.append(tail, charge)?;
+                *slice = rest;
+                decoder = next;
+            }
+            let column = decoder.finish(charge)?;
+            fields.push(domain.field().as_ref().clone());
+            columns.push(Arc::clone(column.value()));
+        } else {
+            let mut builder = FixedSizeBinaryBuilder::with_capacity(
+                rows,
+                i32::try_from(hash_len).expect("hash length fits i32"),
+            );
+            for slice in &mut slices {
+                let (head, tail) =
+                    slice.split_at_checked(hash_len).ok_or(StoreError::InvalidStorageKey(
+                        shukuzo_core::storage::StorageError::UnexpectedEnd {
+                            part: position,
+                            available: slice.len(),
+                        },
+                    ))?;
+                builder.append_value(head).expect("hash length matches");
+                *slice = tail;
+            }
+            fields.push(Field::new(
+                name,
+                DataType::FixedSizeBinary(i32::try_from(hash_len).expect("hash length fits i32")),
+                false,
+            ));
+            columns.push(Arc::new(builder.finish()));
+        }
+    }
+    for rest in slices {
+        if !rest.is_empty() {
+            return Err(StoreError::InvalidStorageKey(
+                shukuzo_core::storage::StorageError::UnexpectedBytes { count: rest.len() },
+            ));
+        }
+    }
+
+    fields.push(Field::new("block", DataType::UInt32, false));
+    columns.push(Arc::clone(batch.column(1)));
+    fields.push(Field::new("hashed", DataType::Boolean, true));
+    columns.push(Arc::clone(batch.column(2)));
+
+    let binding = resolved.bind(&storage.root.value, &storage.definitions)?;
+    let decl = Declaration::bound("value", binding, charge).unwrap();
+    let domain = Domain::new_charged(&[decl], charge).unwrap();
+    let program = Program::declared(&binding, &domain.selection(), charge).unwrap();
+    let raw_values = batch.column(3).as_binary::<i32>();
+    let mut decoder = program.decoder(rows, charge)?;
+    for row in 0..rows {
+        if raw_values.is_valid(row) {
+            let (next, rest) = decoder.append(raw_values.value(row), charge)?;
+            if !rest.is_empty() {
+                return Err(StoreError::UnexpectedBytes);
+            }
+            decoder = next;
+        } else {
+            decoder.append_null(charge)?;
+        }
+    }
+    let decoded = decoder.finish(charge)?;
+    fields.push(domain.field().as_ref().clone().with_nullable(true));
+    columns.push(Arc::clone(decoded.value()));
+
+    Ok(RecordBatch::try_new(Arc::new(arrow::datatypes::Schema::new(fields)), columns)?)
+}
+
 fn typed_rows(
     store: &Arc<Store>,
     entry: &Entry,
@@ -874,6 +1104,7 @@ fn typed_rows(
         blocks.entry(row.block).or_default().push(row);
     }
     let mut output = Vec::new();
+    let mut charge = shukuzo_core::memory::Charge::default();
     for (block, rows) in blocks {
         let batch = shukuzo_store::import::batch(
             entry,
@@ -881,27 +1112,46 @@ fn typed_rows(
             shukuzo_store::import::Keys::Suffix,
             shukuzo_store::import::Empty::Include,
         )?;
-        if let Some(metadata) = declaration(store, block)? {
-            if *entry == Entry::Extrinsics {
-                if let Some(table) = store.extrinsic_table(&metadata)? {
-                    output.extend(
-                        shukuzo_store::schema::decode_extrinsics_selected(
-                            batch,
-                            &table,
-                            None,
-                            None,
-                            crate::admission(),
-                        )?
-                        .collect::<Result<Vec<_>, _>>()?,
-                    );
-                    continue;
-                }
-            } else if let Some(storage) = store.storage(&metadata, entry)? {
-                output.extend(
-                    storage
-                        .decode_batches(batch, crate::admission())
-                        .and_then(Iterator::collect::<Result<Vec<_>, _>>)?,
-                );
+        let state = code::state(block).0;
+        if *entry == Entry::Extrinsics {
+            let found = store.read_view().declarations(
+                code::declared::Kind::Extension,
+                "",
+                "",
+                state,
+                &mut charge,
+            )?;
+            if let Some((_, Held::Typed { declared: Some((resolved, _)), .. })) = found.last() {
+                let body = compile_body(resolved, &mut charge)?;
+                let raw = batch.column(3).as_binary::<i32>();
+                let values: Vec<Option<&[u8]>> = (0..batch.num_rows())
+                    .map(|row| raw.is_valid(row).then(|| raw.value(row)))
+                    .collect();
+                let decoded = body.decode(&values, &mut charge)?;
+                output.push(RecordBatch::try_new(
+                    shukuzo_store::schema::extrinsics(body.field()),
+                    vec![
+                        Arc::clone(batch.column(0)),
+                        Arc::clone(batch.column(1)),
+                        Arc::clone(batch.column(2)),
+                        decoded,
+                    ],
+                )?);
+                continue;
+            }
+        } else if let Entry::Main(shukuzo_core::merkle::Key::Prefix(prefix)) = entry
+            && let Some(metadata) = declaration(store, block)?
+            && let Some((pallet, name)) = storage_name(&metadata.original().1, prefix)
+        {
+            let found = store.read_view().declarations(
+                code::declared::Kind::Storage,
+                &pallet,
+                &name,
+                state,
+                &mut charge,
+            )?;
+            if let Some((_, Held::Typed { declared: Some((resolved, _)), .. })) = found.last() {
+                output.push(decode_declared_storage(resolved, &batch, &mut charge)?);
                 continue;
             }
         }
@@ -1009,7 +1259,8 @@ fn code_selection_pinned() {
         // reason: `runtimes.json` records the chain's one code substitute by block and hash, whose
         // blob is the protected runtime, so the chain's whole source document is not parsed.
         let recorded: Value =
-            serde_json::from_slice(&protected(format!("chain/{name}/runtimes.json"))).unwrap();
+            serde_json::from_slice(&vectors::protected(format!("chain/{name}/runtimes.json")))
+                .unwrap();
         let recorded = recorded
             .as_array()
             .unwrap()
@@ -1019,7 +1270,7 @@ fn code_selection_pinned() {
         let number = recorded["location"].as_str().unwrap();
         let from: u32 = number.parse().unwrap();
         let hash = recorded["code_hash"].as_str().unwrap();
-        let bytes = protected(format!("runtime/{hash}.blob"));
+        let bytes = vectors::protected(format!("runtime/{hash}.blob"));
         assert_eq!(hex::encode(sp_crypto_hashing::blake2_256(&bytes)), hash);
         let declarations = json!({ number: format!("0x{}", hex::encode(&bytes)) });
         let substitute = Code::new(&bytes, &executor()).unwrap();
@@ -1573,10 +1824,8 @@ fn a_substitute_added_past_the_head_is_read_once_reached() {
         .unwrap()
         .into_iter()
         .map(|(state, held)| match held {
-            code::declared::Held::Typed { declared: Some((_, code)), .. } => (state, code),
-            code::declared::Held::Typed { declared: None, .. }
-            | code::declared::Held::Unread(_)
-            | code::declared::Held::Untyped(_) => {
+            Held::Typed { declared: Some((_, code)), .. } => (state, code),
+            Held::Typed { declared: None, .. } | Held::Unread(_) | Held::Untyped(_) => {
                 panic!("state {state} declares no type: {held:?}")
             }
         })
@@ -1611,16 +1860,13 @@ fn a_substitute_added_past_the_head_is_read_once_reached() {
         let mut values = Vec::new();
         for batch in typed_batches(&store, &changes).unwrap() {
             let value = batch.column_by_name("value").unwrap();
-            let widened = arrow::compute::cast(value, &arrow::datatypes::DataType::UInt64).unwrap();
+            let widened = arrow::compute::cast(value, &DataType::UInt64).unwrap();
             values.push((
                 value.data_type().clone(),
                 widened.as_primitive::<arrow::datatypes::UInt64Type>().value(0),
             ));
         }
-        assert_eq!(
-            values,
-            [(arrow::datatypes::DataType::UInt32, 8), (arrow::datatypes::DataType::UInt64, wide)]
-        );
+        assert_eq!(values, [(DataType::UInt32, 8), (DataType::UInt64, wide)]);
     }
     drop(store);
     spec["codeSubstitutes"] = json!({"5": format!("0x{}", hex::encode(&substitute))});
@@ -1934,55 +2180,42 @@ fn schema_range_partitions_by_entry() {
     let (_directory, store, headers, mut authority, _document) = history(&states, first, json!({}));
     advance_through(&store, &mut authority, &headers, &states);
     settle(&store).unwrap();
-    for context in [CallContext::Offchain, CallContext::Onchain] {
-        let history = store
-            .code_history(
-                authority.head().unwrap(),
-                first..=first + 4,
-                context,
-                Some(&crate::budget()),
+    let runs = store
+        .read_view()
+        .runtime_runs(&(first + 1..=first + 5), &mut shukuzo_core::memory::Charge::default())
+        .unwrap();
+    let identities: BTreeSet<_> =
+        runs.iter().map(|run| run.resolution.as_ref().unwrap().identity).collect();
+    assert_eq!(identities.len(), 3);
+    // Whether each block's declaration equals the next block's.
+    let compatible = |name| {
+        let rows = store
+            .read_view()
+            .declarations(
+                code::declared::Kind::Storage,
+                "Example",
+                name,
+                first + 4,
+                &mut shukuzo_core::memory::Charge::default(),
             )
             .unwrap();
-        let selected =
-            code::prepare(history.sources(), context, &mut history.charge().unwrap()).unwrap();
-        let offset = u32::from(matches!(context, CallContext::Onchain));
-        let mut sources = BTreeMap::<_, Vec<_>>::new();
-        let mut identities = BTreeSet::new();
-        for code::Run { states: range, selection } in selected {
-            let metadata = selection.unwrap().code().metadata().unwrap();
-            let _ = identities.insert(metadata.identity());
-            for name in ["Stable", "Encoded", "Hashed"] {
-                let prefix = [twox_128(b"Physical"), twox_128(name.as_bytes())].concat();
-                let storage =
-                    store.storage(&metadata, &Entry::Main(Entry::of(&prefix).into_owned()));
-                sources.entry(name).or_default().push((
-                    *range.start() + offset..=*range.end() + offset,
-                    Some(storage.unwrap().unwrap()),
-                ));
-            }
-        }
-        assert_eq!(identities.len(), 3);
-        let at = first + offset;
-        // Whether each block's declaration is compatible with the next block's.
-        let compatible = |name| {
-            let blocks: Vec<(u32, &Arc<shukuzo_store::schema::Storage>)> = sources[name]
-                .iter()
-                .flat_map(|(range, storage)| {
-                    range.clone().map(move |block| (block, storage.as_ref().unwrap()))
-                })
-                .collect();
-            assert_eq!(
-                blocks.iter().map(|(block, _)| *block).collect::<Vec<_>>(),
-                (at..=4 + at).collect::<Vec<_>>()
-            );
-            blocks.windows(2).map(|pair| pair[0].1.compatible(pair[1].1)).collect::<Vec<_>>()
-        };
-        assert_eq!(compatible("Stable"), [true; 4]);
-        // reason: execution at block n uses the code stored at its parent, so its
-        // changes are the state's shifted by one block.
-        assert_eq!(compatible("Encoded"), [true, false, true, true]);
-        assert_eq!(compatible("Hashed"), [true, true, true, false]);
-    }
+        let blocks: Vec<(u32, Arc<code::declared::Definition>)> = (first + 1..=first + 5)
+            .map(|block| {
+                let state = code::state(block).0;
+                let (_, held) = rows.iter().rev().find(|(at, _)| *at <= state).unwrap();
+                let Held::Typed { declared: Some((resolved, _)), .. } = held else {
+                    panic!("expected typed storage run")
+                };
+                (block, Arc::clone(&resolved.definition))
+            })
+            .collect();
+        blocks.windows(2).map(|pair| pair[0].1 == pair[1].1).collect::<Vec<_>>()
+    };
+    assert_eq!(compatible("Stable"), [true; 4]);
+    // reason: execution at block n uses the code stored at its parent, so its
+    // changes are the state's shifted by one block.
+    assert_eq!(compatible("Encoded"), [true, false, true, true]);
+    assert_eq!(compatible("Hashed"), [true, true, true, false]);
 }
 
 #[test]
@@ -2133,7 +2366,6 @@ fn typed_files_keep_recursive_values_opaque() {
     let states = through_file_range(&states, first);
     let (_directory, store, headers, mut authority, _document) = history(&states, first, json!({}));
     advance_through(&store, &mut authority, &headers, &states);
-    let identity = Code::new(&code, &executor()).unwrap().metadata().unwrap().identity();
     settle(&store).unwrap();
     let changes = store
         .changes(
@@ -2144,13 +2376,9 @@ fn typed_files_keep_recursive_values_opaque() {
     let batches = typed_batches(&store, &changes).unwrap();
     let batch = &batches[0];
     assert_eq!(batch.num_rows(), 2);
-    let value = batch.column_by_name("value").unwrap().as_struct();
-    assert_eq!(value.num_columns(), 2);
-    let encoded = value.column_by_name("encoded").unwrap().as_binary::<i32>();
-    let identities = value.column_by_name("metadata_identity").unwrap().as_fixed_size_binary();
+    let encoded = batch.column_by_name("value").unwrap().as_binary_view();
     for (index, original) in values.iter().enumerate() {
         assert_eq!(encoded.value(index), original.as_slice());
-        assert_eq!(identities.value(index), identity.as_slice());
     }
     let code = metadata_runtime(1, meta_type::<Deep>(), v14::StorageHasher::Identity);
     let states = [
@@ -2692,7 +2920,7 @@ fn typed_declaration_errors_are_exact() {
                 assert!(
                     matches!(
                         rows.last(),
-                        Some(&(at, code::declared::Held::Untyped(Some(hash))))
+                        Some(&(at, Held::Untyped(Some(hash))))
                             if at == state && hash == sp_core::hashing::blake2_256(&code)
                     ),
                     "{rows:?}"
@@ -2701,9 +2929,7 @@ fn typed_declaration_errors_are_exact() {
                 assert!(error.kind() == ErrorKind::Source, "{error}");
             }
             "schema" => {
-                let Some(&(at, code::declared::Held::Unread(ref reason))) =
-                    rows.last()
-                else {
+                let Some(&(at, Held::Unread(ref reason))) = rows.last() else {
                     panic!("expected unread nesting error: {rows:?}");
                 };
                 assert_eq!(at, state);
@@ -2713,9 +2939,7 @@ fn typed_declaration_errors_are_exact() {
                 );
             }
             "storage" => {
-                let Some(&(at, code::declared::Held::Unread(ref reason))) =
-                    rows.last()
-                else {
+                let Some(&(at, Held::Unread(ref reason))) = rows.last() else {
                     panic!("expected unread storage metadata error: {rows:?}");
                 };
                 assert_eq!(at, state);
@@ -2862,7 +3086,7 @@ fn code_pruning_is_required() {
 #[test]
 fn vector_code_run_is_unchanged() {
     let hash = "2cd343bec81ad88125ebc68a76e176fb566da800dabc0c2421a10bd6ff90f189";
-    let blob = protected("shapes/finney/runtime.code");
+    let blob = vectors::protected("shapes/finney/runtime.code");
     assert_eq!(hex::encode(sp_crypto_hashing::blake2_256(&blob)), hash);
     let states = [BTreeMap::from([(CODE.to_vec(), blob)])];
     let source = spec::finney_source();

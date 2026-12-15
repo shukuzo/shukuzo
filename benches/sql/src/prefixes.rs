@@ -14,24 +14,22 @@ use arrow::compute::SortColumn;
 use arrow::datatypes::{Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use datafusion::prelude::SessionConfig;
-use parity_scale_codec::{Decode as _, DecodeAll as _};
+use parity_scale_codec::{Decode as _, DecodeAll as _, Encode as _};
 use shukuzo_core::merkle::Entry;
 use shukuzo_sql::session::Head;
 use shukuzo_store::Store;
 use shukuzo_store::availability::Provenance;
 use shukuzo_store::file::Row;
 use shukuzo_store::finality::Finalized;
-use shukuzo_store::runtime::Metadata;
-use shukuzo_store::schema::Storage;
-use sp_core::traits::CallContext;
 
-use crate::{maps, memory, query, small};
+use crate::small::{self, DeclaredStorage};
+use crate::{maps, memory, query};
 
 const AT: u32 = 47;
 const WIDTH: u32 = 32;
 const ITERATIONS: u32 = 8;
 
-fn fields(storage: &Storage) -> SchemaRef {
+fn fields(storage: &DeclaredStorage) -> SchemaRef {
     let fields = storage.fields();
     Arc::new(Schema::new(
         ["key_0", "key_1", "value"]
@@ -57,7 +55,7 @@ impl Selected {
 }
 
 fn expected(
-    storage: &Storage,
+    storage: &DeclaredStorage,
     input: &BTreeMap<Vec<u8>, Vec<u8>>,
     concat: bool,
     selected: Selected,
@@ -133,8 +131,7 @@ fn verify(store: &Arc<Store>, head: &Finalized, input: &BTreeMap<Vec<u8>, Vec<u8
 fn direct(
     store: &Arc<Store>,
     head: &Finalized,
-    storage: &Arc<Storage>,
-    metadata: &Metadata,
+    storage: &DeclaredStorage,
     selected: Selected,
     full: bool,
 ) -> RecordBatch {
@@ -152,18 +149,12 @@ fn direct(
             Some(&memory::budget(&pool)),
         )
         .unwrap();
-    let _ = captured.declaration(&entry, &metadata.identity(), &(AT..=AT)).unwrap();
     admit.grow(base.len() + 128).unwrap();
     let mut prefix = base.to_vec();
     if !full {
         for (root, value) in [selected.left, selected.right].into_iter().enumerate() {
             let Some(value) = value else { break };
-            let value = UInt32Array::from(vec![value]);
-            let suffix =
-                shukuzo_core::storage::key(storage.hashers()[root], storage.types(), root, &value)
-                    .unwrap()
-                    .row(0)
-                    .unwrap();
+            let suffix = small::hash_suffix(&storage.hashers()[root], &value.encode());
             prefix.extend_from_slice(&suffix);
         }
     }
@@ -197,12 +188,8 @@ fn direct(
     let columns = ["key_0", "key_1", "value"].map(|name| native.index_of(name).unwrap());
     let schema = fields(storage);
     let versions: Vec<_> = rows.iter().map(|row| row.version().unwrap()).collect();
-    let batches = storage
-        .decode_versions(&versions, &entry, Some(&columns[..]), None, None, decoding.split(0))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect::<Vec<_>>();
-    let combined = arrow::compute::concat_batches(&schema, &batches).unwrap();
+    let mut batch_admit = decoding.split(0);
+    let combined = storage.decode_versions(&versions, &columns, &mut batch_admit);
     decoding.grow(combined.get_array_memory_size() * 4 + combined.num_rows() * 8 + 1024).unwrap();
     let left = combined.column(0).as_any().downcast_ref::<UInt32Array>().unwrap();
     let right = combined.column(1).as_any().downcast_ref::<UInt32Array>().unwrap();
@@ -237,12 +224,7 @@ pub(crate) fn run() {
             assert_eq!(last, 2 * WIDTH - 1);
             let range = store.unclosed().unwrap().unwrap();
             assert_eq!(range, WIDTH..=last);
-            let metadata = small::metadata(&store, &head, CallContext::Offchain);
-            let prefix = frame_decode::storage::encode_storage_key_prefix("Measure", "Map");
-            let storage = store
-                .storage(&metadata, &Entry::Main(Entry::of(&prefix).into_owned()))
-                .unwrap()
-                .unwrap();
+            let storage = DeclaredStorage::load(&store, "Measure", "Map", AT);
             assert_eq!(storage.hashers().len(), 2);
             let complete = verify(&store, &head, &input);
             let anchor = AT % (side * side);
@@ -277,8 +259,8 @@ pub(crate) fn run() {
                 assert_eq!(store.head(), Some((last, head.hash())));
                 assert_eq!(verify(&store, &head, &input), complete);
                 for (name, selected, sql, expected) in &cases {
-                    let prefixed = || direct(&store, &head, &storage, &metadata, *selected, false);
-                    let scanned = || direct(&store, &head, &storage, &metadata, *selected, true);
+                    let prefixed = || direct(&store, &head, &storage, *selected, false);
+                    let scanned = || direct(&store, &head, &storage, *selected, true);
                     for actual in [answer(sql), prefixed(), scanned()] {
                         assert_eq!(actual.num_rows(), expected.num_rows());
                         assert_eq!(actual.columns(), expected.columns());

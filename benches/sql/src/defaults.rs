@@ -14,14 +14,13 @@ use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_sql::session::Head;
 use shukuzo_store::Store;
 use shukuzo_store::finality::Finalized;
-use shukuzo_store::schema::Storage;
 use shukuzo_test_support::spec;
 use shukuzo_test_utils::directory::Scratch;
-use sp_core::traits::CallContext;
 use sp_runtime::traits::BlakeTwo256;
 use sp_trie::{LayoutV1, TrieConfiguration as _};
 
-use crate::{memory, query, small};
+use crate::small::{self, DeclaredStorage};
+use crate::{memory, query};
 
 const WIDTH: u32 = 32;
 const AT: u32 = 47;
@@ -180,24 +179,11 @@ fn build() -> (Scratch, Arc<Store>, BTreeMap<Vec<u8>, Vec<u8>>) {
     (directory, store, expected)
 }
 
-fn fields(name: &str) -> SchemaRef {
-    let (modifier, default) = declaration(name);
-    let modifier = match modifier {
-        v14::StorageEntryModifier::Optional => "Optional",
-        v14::StorageEntryModifier::Default => "Default",
-    };
-    let value = Field::new("value", DataType::UInt32, true).with_metadata(
-        [
-            (String::from("modifier"), String::from(modifier)),
-            (String::from("default"), format!("0x{}", hex::encode(default))),
-        ]
-        .into_iter()
-        .collect(),
-    );
+fn fields() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("point", DataType::Int64, false),
         Field::new("key_0", DataType::UInt32, false),
-        value,
+        Field::new("value", DataType::UInt32, true),
     ]))
 }
 
@@ -217,7 +203,7 @@ fn expected(name: &str, ids: &[u32], state: &BTreeMap<Vec<u8>, Vec<u8>>) -> Reco
         Arc::new(UInt32Array::from(keys)),
         Arc::new(UInt32Array::from(values)),
     ];
-    RecordBatch::try_new(fields(name), columns).unwrap()
+    RecordBatch::try_new(fields(), columns).unwrap()
 }
 
 fn verify(
@@ -254,7 +240,7 @@ fn verify(
 fn direct(
     store: &Store,
     head: &Finalized,
-    storage: &Arc<Storage>,
+    storage: &DeclaredStorage,
     name: &str,
     ids: &[u32],
 ) -> RecordBatch {
@@ -267,15 +253,10 @@ fn direct(
     let native_fields = storage.fields();
     let columns =
         [native_fields.index_of("key_0").unwrap(), native_fields.index_of("value").unwrap()];
-    let schema = fields(name);
+    let schema = fields();
     let mut batches = Vec::new();
     for (point, id) in ids.iter().enumerate() {
-        let key_array = UInt32Array::from(vec![*id]);
-        let suffix =
-            shukuzo_core::storage::key(storage.hashers()[0], storage.types(), 0, &key_array)
-                .unwrap()
-                .row(0)
-                .unwrap();
+        let suffix = small::hash_suffix(&storage.hashers()[0], &id.encode());
         let key = [prefix.as_slice(), &suffix].concat();
         let mut reading = admit.split(0);
         let row = store
@@ -287,12 +268,9 @@ fn direct(
             .filter(|row| row.payload() != [0]);
         let Some(row) = row else { continue };
         let version = [row.version().unwrap()];
-        let mut decoded = storage
-            .decode_versions(&version, &entry, Some(&columns[..]), None, None, admit.split(0))
-            .unwrap();
-        let batch = decoded.next().unwrap().unwrap();
+        let mut batch_admit = admit.split(0);
+        let batch = storage.decode_versions(&version, &columns, &mut batch_admit);
         assert_eq!(batch.num_rows(), 1);
-        assert!(decoded.next().is_none());
         admit.grow(1024).unwrap();
         let output: Vec<ArrayRef> = vec![
             Arc::new(Int64Array::from(vec![i64::try_from(point).unwrap()])),
@@ -311,15 +289,12 @@ pub(crate) fn run() {
     assert_eq!(head.header().number, LAST);
     let range = store.unclosed().unwrap().unwrap();
     assert_eq!(range, WIDTH..=LAST);
-    let metadata = small::metadata(&store, &head, CallContext::Offchain);
     let runtime = query::runtime();
     let owner = Head::new(Arc::clone(&store));
     let answer = |sql: &str| query::batch(&runtime, &owner, &head, sql);
     let mut cases = Vec::new();
     for name in ["Optional", "Default"] {
-        let prefix = frame_decode::storage::encode_storage_key_prefix("Measure", name);
-        let entry = Entry::Main(Entry::of(&prefix).into_owned());
-        let storage = store.storage(&metadata, &entry).unwrap().unwrap();
+        let storage = Arc::new(DeclaredStorage::load(&store, "Measure", name, AT));
         for (presence, start) in
             [("stored", 0), ("null", KEYS), ("deleted", 2 * KEYS), ("unwritten", 3 * KEYS)]
         {

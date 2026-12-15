@@ -1,5 +1,6 @@
-use crate::error::external;
 use core::ops::RangeInclusive;
+use std::sync::Arc;
+
 use datafusion::common::{DataFusionError, Result, TableReference};
 use frame_decode::storage::StorageHasher;
 use shukuzo_core::decode::program::Binding;
@@ -7,20 +8,33 @@ use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, Key};
 use shukuzo_core::schema::declaration::Tree;
 use shukuzo_store::code::declared::{Definition, Held, Kind, Resolved, Storage, Unread};
-use shukuzo_store::{ReadView, code};
-use std::sync::Arc;
+use shukuzo_store::{ReadView, Store, code};
+
+use crate::error;
+
+/// The length of a runtime code hash, in bytes.
+const CODE_HASH_BYTES: usize = 32;
 
 /// One declaration of a name: every runtime from its first block to the name's next declaration
 /// decodes and types the rows as its storage declaration does.
 pub(crate) struct Declaration {
     /// The first block whose rows it types.
     pub first: u32,
-    pub spec: u32,
+    pub code: [u8; CODE_HASH_BYTES],
+    pub store: Arc<Store>,
     pub entry: Entry,
     pub resolved: Arc<Resolved>,
 }
 
 impl Declaration {
+    pub(crate) fn spec(&self) -> Result<u32> {
+        Ok(self
+            .store
+            .runtime_version(&self.code)
+            .map_err(error::external("declarations"))?
+            .spec_version)
+    }
+
     pub(crate) fn storage(&self) -> &Storage {
         &self.resolved.storage().root
     }
@@ -36,7 +50,7 @@ impl Declaration {
     pub(crate) fn binding<'tree>(&'tree self, tree: &'tree Tree) -> Result<Binding<'tree>> {
         self.resolved
             .bind(tree, &self.resolved.storage().definitions)
-            .map_err(external("declarations"))
+            .map_err(error::external("declarations"))
     }
 }
 
@@ -78,7 +92,7 @@ impl Rows<Held> {
         let (through, _) = code::state(head);
         view.declarations(kind, pallet, member, through, charge)
             .map(Self)
-            .map_err(external("declarations"))
+            .map_err(error::external("declarations"))
     }
 }
 
@@ -153,10 +167,10 @@ impl Declared {
                         unreachable!("a storage name holds a storage declaration")
                     };
                     let entry = Entry::Main(Key::Prefix(*prefix));
-                    let (_, spec) = store.declaring(&code).map_err(external("declarations"))?;
                     Some(Arc::new(Declaration {
                         first: first(state),
-                        spec,
+                        code,
+                        store: Arc::clone(store),
                         entry,
                         resolved: Arc::new(definition),
                     }))
@@ -190,7 +204,7 @@ impl Declared {
             let spans = self.rows.typed(&through).filter_map(|(_, span, row)| {
                 matches!(row, Row::Typed { declared: Some(_), .. }).then_some(span)
             });
-            return Err(crate::error::declared::absent(name, block, spans));
+            return Err(error::declared::absent(name, block, spans));
         };
         Ok((self.declarations(), own))
     }
@@ -222,7 +236,7 @@ impl Declared {
                 return Err(self.unread(name, *span.start(), reason.as_ref(), charge)?);
             }
         }
-        Err(crate::error::declared::unknown_storage(name))
+        Err(error::declared::unknown_storage(name))
     }
 
     /// The declaration typing `name` at `block`; none where its runtime declares no such name.
@@ -283,7 +297,7 @@ impl Declared {
         reason: Option<&Unread>,
         charge: &mut Charge,
     ) -> Result<DataFusionError> {
-        crate::error::declared::failed(
+        error::declared::failed(
             &self.view,
             block,
             &name.to_string(),

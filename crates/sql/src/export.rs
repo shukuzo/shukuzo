@@ -1,5 +1,4 @@
 use crate::session::Depth;
-use crate::status::SS58_FORMAT;
 use arrow::array::{
     Array, ArrayAccessor, ArrayRef, AsArray as _, BinaryArray, BinaryViewArray,
     FixedSizeBinaryArray, LargeBinaryArray,
@@ -20,7 +19,7 @@ use core::fmt;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
-use shukuzo_core::{scale, schema, ss58};
+use shukuzo_core::scale;
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::sync::Arc;
@@ -110,7 +109,7 @@ impl<W: Write + Send> Writer<W> {
                         "JSON has duplicate object key {name:?} at row; use unique field names"
                     )));
                 }
-                let text = Text::new(&schema)?;
+                let text = Text::try_new(&schema)?;
                 Kind::Json(Json {
                     output: file,
                     text,
@@ -119,7 +118,7 @@ impl<W: Write + Send> Writer<W> {
                 })
             }
             Format::Csv => {
-                let text = Text::new(&schema)?;
+                let text = Text::try_new(&schema)?;
                 file.write_all(header(schema.fields()).as_bytes())?;
                 Kind::Csv(Csv { output: file, text })
             }
@@ -154,29 +153,16 @@ impl<W: Write + Send> RecordBatchWriter for Writer<W> {
 }
 
 /// The text of a result's values, which the table, CSV and JSON print: each column is read in its
-/// plain type, and a top-level account column is written in SS58.
+/// plain type.
 #[derive(Debug)]
 pub struct Text {
     /// Each column's type with every dictionary and run-end encoding replaced by its values' type.
     kinds: Vec<DataType>,
-    /// The chain's SS58 format, which a result schema with an account column carries.
-    format: Option<u16>,
 }
 
 impl Text {
     /// The text of the columns of `schema`.
-    pub fn new(schema: &Schema) -> Result<Self, ArrowError> {
-        let format = match schema.metadata().get(SS58_FORMAT) {
-            Some(number) => match number.parse::<u16>() {
-                Ok(format) => Some(format),
-                Err(error) => {
-                    return Err(ArrowError::SchemaError(format!(
-                        "the result's SS58 format {number:?} is not a 16-bit number: {error}"
-                    )));
-                }
-            },
-            None => None,
-        };
+    pub fn try_new(schema: &Schema) -> Result<Self, ArrowError> {
         let mut kinds = Vec::with_capacity(schema.fields().len());
         for field in schema.fields() {
             let Some(kind) = plain(field.data_type(), Depth::ROOT) else {
@@ -187,7 +173,19 @@ impl Text {
             };
             kinds.push(kind);
         }
-        Ok(Self { kinds, format })
+        Ok(Self { kinds })
+    }
+
+    /// The text of each value of the top-level column `array`, read by [`Self::columns`], under
+    /// `field`.
+    pub fn formatter<'array>(
+        array: &'array dyn Array,
+        _field: &Field,
+    ) -> Result<ArrayFormatter<'array>, ArrowError> {
+        if let Some(bytes) = Bytes::of(array) {
+            return Ok(ArrayFormatter::new(Box::new(bytes), OPTIONS.safe()));
+        }
+        ArrayFormatter::try_new(array, &OPTIONS)
     }
 
     /// The columns of `batch` in their plain types, so that no text sees a dictionary.
@@ -200,46 +198,16 @@ impl Text {
             .map(|(array, kind)| cast(array.as_ref(), kind))
             .collect()
     }
+}
 
-    /// The text of each value of the top-level column `array`, read by [`Self::columns`], under
-    /// `field`.
-    pub fn formatter<'array>(
-        &self,
-        array: &'array dyn Array,
-        field: &Field,
-    ) -> Result<ArrayFormatter<'array>, ArrowError> {
-        let display: Box<dyn DisplayIndex + 'array> =
-            if let Some(address) = self.address(array, field)? {
-                Box::new(address)
-            } else if let Some(bytes) = Bytes::of(array) {
-                Box::new(bytes)
-            } else {
-                return ArrayFormatter::try_new(array, &OPTIONS);
-            };
-        Ok(ArrayFormatter::new(display, OPTIONS.safe()))
-    }
-
-    /// The SS58 text of the top-level column `array` when `field` is an account.
-    fn address<'array>(
-        &self,
-        array: &'array dyn Array,
-        field: &Field,
-    ) -> Result<Option<Address<'array>>, ArrowError> {
-        if field.data_type() != &DataType::FixedSizeBinary(32)
-            || !field.metadata().contains_key(schema::ACCOUNT)
-        {
-            return Ok(None);
-        }
-        let Some(format) = self.format else {
-            return Err(ArrowError::SchemaError(String::from(
-                "account display requires properties.ss58Format in the chain specification",
-            )));
-        };
-        let Some(format) = ss58::Format::bind(format) else {
-            return Err(ArrowError::SchemaError(format!("invalid SS58 format {format}")));
-        };
-        Ok(Some(Address { values: array.as_fixed_size_binary(), format }))
-    }
+/// Formats one row of `array` using the same text formatter as table, CSV, and JSON exports.
+pub(crate) fn value_text(array: &dyn Array, row: usize) -> Result<String, ArrowError> {
+    let formatter = if let Some(bytes) = Bytes::of(array) {
+        ArrayFormatter::new(Box::new(bytes), OPTIONS.safe())
+    } else {
+        ArrayFormatter::try_new(array, &OPTIONS)?
+    };
+    Ok(format!("{}", formatter.value(row)))
 }
 
 /// `kind` with every dictionary and run-end encoding replaced by its values' type, at any depth,
@@ -438,46 +406,6 @@ fn hex<E>(bytes: &[u8], mut write: impl FnMut(&[u8]) -> Result<(), E>) -> Result
     write(digits)
 }
 
-/// A top-level account column, written in SS58 in the chain's format.
-#[derive(Clone, Copy)]
-struct Address<'array> {
-    values: &'array FixedSizeBinaryArray,
-    format: ss58::Format,
-}
-
-impl Address<'_> {
-    /// The SS58 text of the value at `row`, or None when it is null.
-    fn text(self, row: usize, output: &mut [u8; ss58::MAX_TEXT]) -> Option<&str> {
-        let bytes = valid(self.values, row)?;
-        let account = <&[u8; ss58::ACCOUNT_BYTES]>::try_from(bytes)
-            .expect("an account column holds 32-byte values");
-        Some(self.format.encode(account, output))
-    }
-}
-
-impl DisplayIndex for Address<'_> {
-    fn write(&self, idx: usize, f: &mut dyn fmt::Write) -> FormatResult {
-        match self.text(idx, &mut [0; ss58::MAX_TEXT]) {
-            Some(text) => f.write_str(text)?,
-            None => f.write_str(NULL)?,
-        }
-        Ok(())
-    }
-}
-
-impl Encoder for Address<'_> {
-    fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
-        match self.text(idx, &mut [0; ss58::MAX_TEXT]) {
-            Some(text) => {
-                out.push(b'"');
-                out.extend_from_slice(text.as_bytes());
-                out.push(b'"');
-            }
-            None => out.extend_from_slice(b"null"),
-        }
-    }
-}
-
 /// A JSON array of one object for each row, written as the batches arrive.
 struct Json<W> {
     output: W,
@@ -496,10 +424,7 @@ impl<W: Write> Json<W> {
         let mut encoders = Vec::with_capacity(columns.len());
         // reason: a batch holds one column for each field of its schema.
         for (field, array) in fields.iter().zip(&columns) {
-            encoders.push(match self.text.address(array.as_ref(), field)? {
-                Some(address) => NullableEncoder::new(Box::new(address), array.nulls().cloned()),
-                None => make_encoder(field, array.as_ref(), &options)?,
-            });
+            encoders.push(make_encoder(field, array.as_ref(), &options)?);
         }
         let mut buffer = Vec::with_capacity(BUFFER_BYTES);
         for row in 0..batch.num_rows() {
@@ -564,11 +489,7 @@ impl<W: Write> Csv<W> {
         for (field, array) in fields.iter().zip(&columns) {
             let kind = array.data_type();
             let quoted = !(kind.is_numeric() || kind == &DataType::Boolean);
-            cells.push((
-                self.text.formatter(array.as_ref(), field)?,
-                array.logical_nulls(),
-                quoted,
-            ));
+            cells.push((Text::formatter(array.as_ref(), field)?, array.logical_nulls(), quoted));
         }
         let mut buffer = String::with_capacity(BUFFER_BYTES);
         for row in 0..batch.num_rows() {

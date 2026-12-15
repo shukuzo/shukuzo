@@ -50,14 +50,6 @@ pub fn array<G: Grant>(value: &ArrayRef, grant: G) -> Result<ArrayRef, StoreErro
     Ok(Arc::clone(value))
 }
 
-/// Charges a store decoder's finished batch, where its charge has a budget.
-pub(crate) fn export(batch: RecordBatch, charge: Charge) -> Result<RecordBatch, StoreError> {
-    if charge.budget().is_none() {
-        return Ok(batch);
-    }
-    owned(batch, charge)
-}
-
 /// Admits `bytes`, the result's memory size, then lets `claim` give each allocation its share.
 ///
 /// Arrow's memory size adds every buffer's capacity, the null buffers' and the children's, which

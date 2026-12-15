@@ -9,12 +9,12 @@ mod write;
 pub(crate) use directory::{
     Directory, FIND_BYTES, Footer, Format, Location, Region, RegionKey, RegionRole, find_region,
 };
+use parity_scale_codec::{Decode, Encode, EncodeLike, Input, Output};
+use sp_core::H256;
 pub(crate) use write::{Arrays, Facts, Finished, Packed, Sampling};
 
 use crate::StoreError;
 use crate::file::{self, Range};
-use parity_scale_codec::{Decode, Encode, EncodeLike, Input, Output};
-use sp_core::H256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Kind {
@@ -86,13 +86,6 @@ pub(crate) struct Binding {
 }
 
 impl Binding {
-    pub(crate) fn bytes(&self, blocks_per_file: u32) -> Vec<u8> {
-        let mut bytes = (self.chain, self.kind).encode();
-        self.range.file().encode_to(&mut bytes);
-        blocks_per_file.encode_to(&mut bytes);
-        bytes
-    }
-
     pub(crate) fn read(
         mut bytes: &[u8],
         chain: &H256,
@@ -126,6 +119,13 @@ impl Binding {
             return Err(StoreError::BindingMismatch);
         }
         Ok(Self { chain: found, kind, range })
+    }
+
+    pub(crate) fn bytes(&self, blocks_per_file: u32) -> Vec<u8> {
+        let mut bytes = (self.chain, self.kind).encode();
+        self.range.file().encode_to(&mut bytes);
+        blocks_per_file.encode_to(&mut bytes);
+        bytes
     }
 
     pub(crate) fn domain(&self) -> file::Domain {

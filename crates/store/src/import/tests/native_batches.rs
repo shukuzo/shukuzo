@@ -1,9 +1,10 @@
+use arrow::array::{Array as _, AsArray as _};
+use shukuzo_core::merkle::Entry;
+
 use crate::StoreError;
 use crate::file::Row;
 use crate::import::{Empty, Keys, batch};
-use crate::tests::{bodies, versions};
-use arrow::array::{Array as _, AsArray as _};
-use shukuzo_core::merkle::Entry;
+use crate::tests::versions;
 
 impl crate::import::Changes {
     /// The latest native version of `key` at or before `block` in this captured file, read
@@ -62,7 +63,7 @@ fn stored(key: &[u8]) -> Row {
 #[test]
 fn empty_body_preserves_its_false_hash_flag() {
     let body = [Row::new(&4_u32.to_be_bytes(), 4, &[2, 0], 1024).unwrap()];
-    let versions = bodies(&body);
+    let versions = crate::tests::bodies(&body);
     let read = |empty| batch(&Entry::Extrinsics, &versions, Keys::Suffix, empty).unwrap();
     assert_eq!(read(Empty::Exclude).num_rows(), 0);
     let batch = read(Empty::Include);

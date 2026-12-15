@@ -2,10 +2,12 @@
 //! transaction is the store database's oldest, and redb frees pages only behind the oldest live
 //! read. Once the State drops, the next flushed commit frees them and later commits reuse them.
 
-use crate::Store;
+use std::collections::BTreeSet;
+
 use sc_client_api::backend::{Backend, TrieCacheContext};
 use shukuzo_core::merkle::Entry;
-use std::collections::BTreeSet;
+
+use crate::Store;
 
 /// Finalized blocks imported in each phase, each a flushed commit.
 const BLOCKS: u8 = 96;
@@ -25,14 +27,14 @@ fn pages(store: &Store) -> (u64, u64, u64) {
 /// Imports and finalizes the next block, then drains and closes as the node's closing task does:
 /// a block ending a file range finalizes only once the range before it closed.
 fn step(
-    chain: &super::Signed,
+    chain: &crate::store::backend::tests::Signed,
     store: &Store,
     headers: &mut Vec<shukuzo_core::block::Header>,
     index: u8,
 ) {
-    super::extend(chain, store, headers, index);
+    crate::store::backend::tests::extend(chain, store, headers, index);
     crate::store::tests::drain(store);
-    super::settle(store).unwrap();
+    crate::store::backend::tests::settle(store).unwrap();
 }
 
 /// The bytes allocated per block between the page counts `from` and `to`.
@@ -45,7 +47,8 @@ fn per_block(from: u64, to: u64) -> u64 {
 /// reused, so allocation grows less and the fragmented bytes the release freed shrink.
 #[test]
 fn held_state_reclamation() {
-    let (_directory, chain, store, mut headers) = super::finalized_chain(None, 1);
+    let (_directory, chain, store, mut headers) =
+        crate::store::backend::tests::finalized_chain(None, 1);
     let held = Backend::state_at(&*store, headers[1].hash(), TrieCacheContext::Untrusted).unwrap();
     let start = pages(&store);
     for index in 2..2 + BLOCKS {
@@ -98,7 +101,7 @@ fn captured_history_preserves_answers_without_holding_the_floor() {
         crate::store::backend::tests::finalized_chain(Some(4), 2);
     for store in [&held, &control] {
         crate::store::tests::drain(store);
-        super::settle(store).unwrap();
+        crate::store::backend::tests::settle(store).unwrap();
     }
     let old = held_headers.last().unwrap().number;
     let head = held.finalized(None).unwrap().unwrap();

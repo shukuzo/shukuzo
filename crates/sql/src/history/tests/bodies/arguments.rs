@@ -1,22 +1,19 @@
-use crate::arguments;
-use crate::history::tests;
-use crate::history::tests::{bodies, closed};
+use std::collections::BTreeMap;
+
 use arrow::array::{Array as _, AsArray as _};
 use datafusion::common::ScalarValue;
-use frame_decode::storage::encode_storage_key_prefix;
+use frame_decode::storage;
 use frame_metadata::v15;
 use parity_scale_codec::Encode;
-use scale_info::{TypeInfo, meta_type};
-use shukuzo_test_support::runtime::metadata_code;
-
+use scale_info::{self, TypeInfo};
 use shukuzo_core::memory::Charge;
-use shukuzo_core::schema::Schema;
 use shukuzo_core::schema::alignment::{Declaration, Domain};
-use shukuzo_core::schema::declaration::Compiler;
+use shukuzo_test_support::runtime;
 use sp_runtime::{MultiAddress, OpaqueExtrinsic};
-use sp_storage::well_known_keys::CODE;
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use sp_storage::well_known_keys;
+
+use crate::arguments;
+use crate::history::tests::{self, bodies};
 
 #[derive(Encode, TypeInfo)]
 struct Key(u32);
@@ -37,9 +34,9 @@ async fn query_arguments_reencode_exactly() {
         let path = if recursive { Account::type_info().path } else { Key::type_info().path };
         let mut metadata = bodies::metadata(
             if recursive {
-                meta_type::<MultiAddress<Account, u32>>()
+                scale_info::meta_type::<MultiAddress<Account, u32>>()
             } else {
-                meta_type::<MultiAddress<Key, u32>>()
+                scale_info::meta_type::<MultiAddress<Key, u32>>()
             },
             ["Keys", "OtherKeys"]
                 .into_iter()
@@ -48,8 +45,12 @@ async fn query_arguments_reencode_exactly() {
                     modifier: v15::StorageEntryModifier::Optional,
                     ty: v15::StorageEntryType::Map {
                         hashers: vec![v15::StorageHasher::Identity],
-                        key: if recursive { meta_type::<Account>() } else { meta_type::<Key>() },
-                        value: meta_type::<u32>(),
+                        key: if recursive {
+                            scale_info::meta_type::<Account>()
+                        } else {
+                            scale_info::meta_type::<Key>()
+                        },
+                        value: scale_info::meta_type::<u32>(),
                     },
                     default: Vec::new(),
                     docs: Vec::new(),
@@ -68,32 +69,22 @@ async fn query_arguments_reencode_exactly() {
             })
             .unwrap()
             .id;
-        let code = metadata_code(1, 1, metadata.into());
-        let identity =
-            shukuzo_store::runtime::Code::new(&code, &shukuzo_test_support::runtime::executor())
-                .unwrap()
-                .metadata()
-                .unwrap()
-                .identity();
-        let index_types = Schema::try_new(
-            Arc::new(shukuzo_test_support::runtime::registry_metadata(registry)),
-            &identity,
-            &[("value", id)],
-        )
-        .unwrap();
-        let mut compiler = Compiler::new(&index_types);
-        let root = compiler.tree(id).unwrap();
-        let wire = compiler.finish(root).unwrap();
+        let code = runtime::metadata_code(1, 1, metadata.into());
+        let metadata_prefixed = runtime::registry_metadata(registry);
+        let runtime =
+            shukuzo_core::schema::declaration::Runtime::read(&metadata_prefixed.1).unwrap();
+        let wire = runtime.tree(id).unwrap();
         let mut charge = Charge::default();
         let index_decl = Declaration::bound("value", (&wire).into(), &mut charge).unwrap();
         let index_domain = Domain::new_charged(&[index_decl], &mut charge).unwrap();
-        let prefix = encode_storage_key_prefix("Storage", "Keys").to_vec();
-        let mut state = BTreeMap::from([(CODE.to_vec(), code)]);
+        let prefix = storage::encode_storage_key_prefix("Storage", "Keys").to_vec();
+        let mut state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
         for value in [3, 5] {
             let _ = state.insert([prefix.clone(), encoded(value)].concat(), value.encode());
         }
         let _ = state.insert(
-            [encode_storage_key_prefix("Storage", "OtherKeys").to_vec(), encoded(9)].concat(),
+            [storage::encode_storage_key_prefix("Storage", "OtherKeys").to_vec(), encoded(9)]
+                .concat(),
             9_u32.encode(),
         );
         let body = |value| {
@@ -115,7 +106,7 @@ async fn query_arguments_reencode_exactly() {
         );
         genesis.close_all().unwrap();
         let mut index_session = tests::session(&genesis, 64 << 20).await;
-        let (_directory, store, _, _document) = closed(
+        let (_directory, store, _, _document) = tests::closed(
             vec![state.clone(), state.clone(), state],
             [Vec::new(), vec![body(3), body(5)], Vec::new()],
             None,
@@ -165,7 +156,8 @@ async fn query_arguments_reencode_exactly() {
                 );
                 let field = index_domain.field();
                 let array = arguments::array(&parameter, field).unwrap();
-                let bytes = index_domain.literal(array.as_ref(), 0, &mut charge).unwrap().unwrap();
+                let bytes =
+                    index_domain.literal(array.as_ref(), 0, None, &mut charge).unwrap().unwrap();
                 assert_eq!(bytes, encoded([3, 5][row]), "index");
             }
         }
@@ -177,28 +169,42 @@ async fn a_fixed_width_key_accepts_only_values_in_its_domain() {
     use datafusion::dataframe::DataFrame;
 
     let metadata = bodies::metadata(
-        meta_type::<MultiAddress<sp_core::crypto::AccountId32, u32>>(),
-        vec![v15::StorageEntryMetadata {
-            name: "Bytes",
-            modifier: v15::StorageEntryModifier::Optional,
-            ty: v15::StorageEntryType::Map {
-                hashers: vec![v15::StorageHasher::Identity],
-                key: meta_type::<[u8; 32]>(),
-                value: meta_type::<u32>(),
+        scale_info::meta_type::<MultiAddress<sp_core::crypto::AccountId32, u32>>(),
+        vec![
+            v15::StorageEntryMetadata {
+                name: "Bytes",
+                modifier: v15::StorageEntryModifier::Optional,
+                ty: v15::StorageEntryType::Map {
+                    hashers: vec![v15::StorageHasher::Identity],
+                    key: scale_info::meta_type::<[u8; 32]>(),
+                    value: scale_info::meta_type::<u32>(),
+                },
+                default: Vec::new(),
+                docs: Vec::new(),
             },
-            default: Vec::new(),
-            docs: Vec::new(),
-        }],
+            v15::StorageEntryMetadata {
+                name: "Accounts",
+                modifier: v15::StorageEntryModifier::Optional,
+                ty: v15::StorageEntryType::Map {
+                    hashers: vec![v15::StorageHasher::Identity],
+                    key: scale_info::meta_type::<sp_core::crypto::AccountId32>(),
+                    value: scale_info::meta_type::<u32>(),
+                },
+                default: Vec::new(),
+                docs: Vec::new(),
+            },
+        ],
     );
-    let key = [encode_storage_key_prefix("Storage", "Bytes").as_slice(), &[7; 32]].concat();
+    let key =
+        [storage::encode_storage_key_prefix("Storage", "Bytes").as_slice(), &[7; 32]].concat();
     let state = BTreeMap::from([
-        (CODE.to_vec(), metadata_code(1, 1, metadata.into())),
+        (well_known_keys::CODE.to_vec(), runtime::metadata_code(1, 1, metadata.into())),
         (key, 23_u32.encode()),
     ]);
-    let (_directory, store, _, _) = closed(
+    let (_directory, store, _, _) = tests::closed(
         vec![state.clone(), state.clone(), state],
         [Vec::new(), Vec::new(), Vec::new()],
-        None,
+        Some(42),
         &[],
     );
     let session = tests::session(&store, 64 << 20).await;
@@ -207,7 +213,6 @@ async fn a_fixed_width_key_accepts_only_values_in_its_domain() {
         (ScalarValue::Binary(Some(vec![7; 32])), 1),
         (ScalarValue::LargeBinary(Some(vec![7; 32])), 1),
         (ScalarValue::FixedSizeBinary(32, Some(vec![7; 32])), 1),
-        (ScalarValue::Binary(Some(vec![7; 31])), 0),
         (ScalarValue::Null, 0),
     ] {
         let written = if matches!(key, ScalarValue::LargeBinary(_)) {
@@ -224,9 +229,25 @@ async fn a_fixed_width_key_accepts_only_values_in_its_domain() {
             assert_eq!(value.value(0), 23);
         }
     }
+    let short =
+        session.prepare(sql, vec![ScalarValue::Binary(Some(vec![7; 31]))].into(), false).await;
+    let error = short.err().expect("a wrong-width binary key must be refused");
+    assert_eq!(
+        crate::wording(&error).to_string(),
+        "Byte slice does not have the same length as FixedSizeBinaryBuilder value lengths"
+    );
+    let account_binary = session
+        .prepare(
+            "SELECT value FROM Ledger.Accounts WHERE key_0 = X'0707'",
+            Vec::<ScalarValue>::new().into(),
+            false,
+        )
+        .await;
+    let error = account_binary.err().expect("raw binary must not bind an account key");
+    assert_eq!(crate::wording(&error).to_string(), "argument cannot convert Binary to Utf8View");
     let text = session
         .prepare(sql, vec![ScalarValue::Utf8(Some(String::from("text")))].into(), false)
         .await;
     let error = text.err().expect("a text value does not bind a binary key");
-    assert!(error.to_string().contains("argument"), "{error}");
+    assert!(error.to_string().contains("fixed binary of 32 bytes requires 0x"), "{error}");
 }

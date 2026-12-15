@@ -17,14 +17,6 @@ pub enum Occurrence {
 impl Occurrence {
     pub(crate) const ALL: [Self; 3] = [Self::Events, Self::Keys, Self::Signers];
 
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Events => "events",
-            Self::Keys => "keys",
-            Self::Signers => "signers",
-        }
-    }
-
     /// The stored region holding these occurrences of the logical Index entry `logical`.
     pub(crate) fn entry(self, logical: &Entry) -> Result<Entry, StoreError> {
         let Entry::Index(path) = logical else { return Err(StoreError::UnsupportedEntry) };
@@ -32,6 +24,14 @@ impl Occurrence {
         segments.push(String::from(self.name()));
         segments.extend(path.segments.iter().cloned());
         Ok(Entry::Index(Path { segments }))
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Events => "events",
+            Self::Keys => "keys",
+            Self::Signers => "signers",
+        }
     }
 }
 

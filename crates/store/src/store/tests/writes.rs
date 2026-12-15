@@ -8,7 +8,7 @@ use redb::{ReadableDatabase as _, StorageBackend as _};
 use sc_client_api::backend::{AuxStore as _, NewBlockState};
 use substrate_prometheus_endpoint::Registry;
 
-use crate::store::backend::tests::{Signed, finalize, import, settle};
+use crate::store::backend::tests::Signed;
 use crate::sync::testing::Observer;
 
 /// Each count of `registry`'s written bytes and synchronizations, by its metric and file.
@@ -45,7 +45,8 @@ fn drained(store: &crate::Store) -> f64 {
 /// What `crate::sync` observes under a directory while installed: each synchronization by the file it
 /// synchronizes, each history file's bytes as it is synchronized, and each directory.
 struct Observed {
-    _observing: crate::sync::testing::Observing,
+    #[expect(dead_code, reason = "keeps the synchronization observer registered")]
+    registration: crate::sync::testing::Observing,
     counts: Arc<parking_lot::Mutex<Counts>>,
     directories: Arc<parking_lot::Mutex<Vec<PathBuf>>>,
 }
@@ -75,7 +76,7 @@ impl Observed {
                 *seen.entry(("bytes", file.to_owned())).or_default() += metadata.len();
             }
         });
-        Self { _observing: crate::sync::testing::observe(root, observer), counts, directories }
+        Self { registration: crate::sync::testing::observe(root, observer), counts, directories }
     }
 
     /// The observed counts, each file's synchronizations and the history bytes present.
@@ -140,9 +141,22 @@ fn are_counted_where_their_files_are_written() {
     while !store.chain().is_file_range_end(parent.number) {
         let (header, changes) =
             chain.child(&store, &parent, (&[b'k', headers.len() as u8][..], vec![1; 40]), &[]);
-        import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
+        crate::store::backend::tests::import(
+            &store,
+            &header,
+            changes,
+            Vec::new(),
+            NewBlockState::Best,
+        )
+        .unwrap();
         let _import = store.import_lock().write();
-        finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
+        crate::store::backend::tests::finalize(
+            &store,
+            &[&header],
+            chain.justify(&header),
+            Vec::new(),
+        )
+        .unwrap();
         headers.push(header.clone());
         parent = header;
     }
@@ -193,7 +207,7 @@ fn are_counted_where_their_files_are_written() {
     assert_eq!(store.core.published.load().published.drained(), parent.number);
     assert_eq!(drained(&store), f64::from(parent.number));
 
-    settle(&store).unwrap();
+    crate::store::backend::tests::settle(&store).unwrap();
     let closed = counted(&registry);
     assert_eq!(synchronized(closed.clone()), observed.counts());
     let grew = |key: (&'static str, &str)| {
@@ -437,8 +451,21 @@ fn database_growth_does_not_flush_held_blocks() {
     // Close the first point and range, so the next block has no closing to flush it.
     for value in [1, 2] {
         let (header, changes) = chain.child(&store, &parent, (b"key", vec![value]), &[]);
-        import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
-        finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
+        crate::store::backend::tests::import(
+            &store,
+            &header,
+            changes,
+            Vec::new(),
+            NewBlockState::Best,
+        )
+        .unwrap();
+        crate::store::backend::tests::finalize(
+            &store,
+            &[&header],
+            chain.justify(&header),
+            Vec::new(),
+        )
+        .unwrap();
         store.close_all().unwrap();
         parent = header;
     }
@@ -459,7 +486,8 @@ fn database_growth_does_not_flush_held_blocks() {
     };
     let observing = crate::sync::testing::observe(directory.path(), observer);
     let (header, changes) = chain.child(&store, &parent, (b"key", vec![3]), &[]);
-    import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
+    crate::store::backend::tests::import(&store, &header, changes, Vec::new(), NewBlockState::Best)
+        .unwrap();
     store
         .insert_aux(
             &[(b"grow".as_slice(), vec![0; usize::try_from(before).unwrap() + 4096].as_slice())],
@@ -476,7 +504,8 @@ fn database_growth_does_not_flush_held_blocks() {
     let finalized = store.finalized(None).unwrap().unwrap();
     assert_eq!(finalized.header(), &parent);
     assert!(store.core.unflushed.load(Ordering::SeqCst), "growth is not a flushed commit");
-    finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
+    crate::store::backend::tests::finalize(&store, &[&header], chain.justify(&header), Vec::new())
+        .unwrap();
     let finalized = store.finalized(None).unwrap().unwrap();
     assert_eq!(finalized.header(), &header);
     assert!(!store.core.unflushed.load(Ordering::SeqCst), "the finality batch is flushed");

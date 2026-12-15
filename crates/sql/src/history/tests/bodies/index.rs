@@ -285,7 +285,7 @@ async fn needs_its_sources() {
     let keys = tests::rows(&mut session, &format!("SELECT * FROM {QUERY}")).await;
     assert_eq!(keys.num_rows(), 2);
     let error = session.prepare(
-        "SELECT index FROM extrinsics WHERE block = 4094 AND signed_account = X'0303030303030303030303030303030303030303030303030303030303030303'",
+        "SELECT index FROM extrinsics WHERE block = 4094 AND address.\"Id\" = '5C7C2Z5sWbytvHpuLTvzKunJpfgokjk1expression'",
         ParamValues::List(Vec::new()), false,
     ).await.map(|(plan, _)| plan).unwrap_err();
     assert_eq!(
@@ -485,7 +485,7 @@ struct Moved {
 }
 
 #[tokio::test]
-async fn an_event_in_the_phase_cannot_supply_the_index() {
+async fn an_event_in_the_phase_is_not_the_direct_event() {
     let rows = layout(
         [
             Moved { phase: accounts::Nested::Contains(paid()), other: 73, event: empty() },
@@ -1384,19 +1384,25 @@ async fn signer_equality_reads_an_index_then_falls_back_to_a_strict_run() {
                 vec![body(account.clone())],
                 vec![body(if malformed { invalid.clone() } else { raw.clone() })],
             ],
-            None,
+            Some(42),
             &[],
             false,
         );
         let mut session = tests::session(&store, 64 << 20).await;
-        let query = "SELECT block, index FROM extrinsics WHERE block BETWEEN 4094 AND 4095
-            AND signed_account = X'0303030303030303030303030303030303030303030303030303030303030303'
-            ORDER BY block, index";
-        let rows = tests::rows(&mut session, query).await;
+        let addr = sp_core::crypto::Ss58Codec::to_ss58check_with_version(
+            &AccountId32::new([3; 32]),
+            42_u16.into(),
+        );
+        let query = format!(
+            "SELECT block, index FROM extrinsics WHERE block BETWEEN 4094 AND 4095
+            AND address.\"Id\" = '{addr}'
+            ORDER BY block, index"
+        );
+        let rows = tests::rows(&mut session, &query).await;
         assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094]);
         assert_eq!(rows.column(1).as_primitive::<UInt32Type>().values(), &[0]);
         let positions = tests::rows(&mut session,
-            "SELECT block, index, signed_account FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY block",
+            "SELECT block, index, address.\"Id\" FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY block",
         ).await;
         assert_eq!(positions.num_rows(), 2);
         assert!(positions.column(2).is_null(1));
@@ -1451,16 +1457,22 @@ async fn a_signer_reads_across_runtimes_whose_signatures_differ() {
             vec![body(Narrow { first: [9; 32], second: [9; 32] })],
             vec![body(Wide { first: [9; 32], second: [9; 16], third: [9; 16] })],
         ],
-        None,
+        Some(42),
         &[],
         false,
     );
     let mut session = tests::session(&store, 64 << 20).await;
+    let addr = sp_core::crypto::Ss58Codec::to_ss58check_with_version(
+        &AccountId32::new([3; 32]),
+        42_u16.into(),
+    );
     let rows = tests::rows(
         &mut session,
-        "SELECT block, index, call.pallet FROM extrinsics WHERE block BETWEEN 4094 AND 4095
-            AND signed_account = X'0303030303030303030303030303030303030303030303030303030303030303'
-            ORDER BY block, index",
+        &format!(
+            "SELECT block, index, call.pallet FROM extrinsics WHERE block BETWEEN 4094 AND 4095
+            AND address.\"Id\" = '{addr}'
+            ORDER BY block, index"
+        ),
     )
     .await;
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4095]);
@@ -1518,12 +1530,16 @@ async fn a_signer_reads_its_runtimes_in_one_scan_of_the_read_components() {
     let states: Vec<_> = [0, 1, 2, 2]
         .map(|runtime| BTreeMap::from([(CODE.to_vec(), codes[runtime].clone())]))
         .into();
-    let setup = tests::Setup { format: None, snapshots: &[], close: false };
+    let setup = tests::Setup { format: Some(42), snapshots: &[], close: false };
     let bodies = [Vec::new(), vec![body(5), body(3)], vec![body(3), body(5)], vec![body(3)]];
     let (_directory, store, _, _) = tests::bootstrapped(codes[0].clone(), states, bodies, &setup);
     let mut session = tests::session(&store, 64 << 20).await;
-    let signed = "FROM extrinsics WHERE block BETWEEN 4094 AND 4096
-        AND signed_account = X'0303030303030303030303030303030303030303030303030303030303030303'";
+    let addr = sp_core::crypto::Ss58Codec::to_ss58check_with_version(
+        &AccountId32::new([3; 32]),
+        42_u16.into(),
+    );
+    let signed =
+        format!("FROM extrinsics WHERE block BETWEEN 4094 AND 4096 AND address.\"Id\" = '{addr}'");
     let rows = tests::rows(
         &mut session,
         &format!("SELECT block, index, call.pallet {signed} ORDER BY block, index"),
@@ -1585,8 +1601,8 @@ async fn a_signer_reads_its_runtimes_in_one_scan_of_the_read_components() {
         Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
     })
     .unwrap();
-    // reason: the signer filter above the scan reads `signed_account` too.
-    let read = ["call", "signed_account"].map(String::from);
+    // reason: the signer filter above the scan reads `address` too.
+    let read = ["address", "call"].map(String::from);
     assert_eq!(components, vec![read; 3]);
 }
 
@@ -1654,12 +1670,15 @@ async fn signer_lookup_over_declarations_whose_unread_signature_differs() {
             vec![body(Signature { point: [1; 32], scalar: [2; 32] }.encode())],
             vec![body(Recoverable { point: [1; 32], scalar: [2; 32], recovery: 7 }.encode())],
         ],
-        None,
+        Some(42),
         &[],
     );
     let mut session = tests::session(&store, 64 << 20).await;
-    let signer = "block BETWEEN 4094 AND 4095
-        AND signed_account = X'0303030303030303030303030303030303030303030303030303030303030303'";
+    let addr = sp_core::crypto::Ss58Codec::to_ss58check_with_version(
+        &AccountId32::new([3; 32]),
+        42_u16.into(),
+    );
+    let signer = format!("block BETWEEN 4094 AND 4095 AND address.\"Id\" = '{addr}'");
     let calls = tests::rows(
         &mut session,
         &format!("SELECT call.pallet, count(*) FROM extrinsics WHERE {signer} GROUP BY 1"),
@@ -1739,6 +1758,7 @@ async fn events_refuse_a_missing_or_ambiguous_declared_source() {
 
 /// A statement capturing the events entry, which an events reader reads.
 fn events_statement(session: &Session) -> crate::tables::Statement {
-    let events = session.tables().code.as_ref().unwrap().facts.outcomes().event().unwrap();
+    let key = frame_decode::storage::encode_storage_key_prefix("System", "Events");
+    let events = Entry::Main(Entry::of(&key).into_owned());
     tests::statement(session, [events])
 }

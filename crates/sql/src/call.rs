@@ -236,8 +236,20 @@ impl Series {
             None => output.bytes(),
         };
         let value = match &self.domain {
-            Some(_) => decode(&run.program, raw, charge)
-                .map_err(|error| result_size(error, encoded, limit))?,
+            Some(_) => {
+                let mut errors = if run.program.uses_errors() {
+                    Some(crate::errors::Errors::new(
+                        self.pin.store.read_view(),
+                        crate::ss58::format(self.pin.store.chain().ss58_format()),
+                        crate::errors::ResolutionPoint::Post,
+                        charge.split(0),
+                    ))
+                } else {
+                    None
+                };
+                decode(&run.program, raw, block, errors.as_mut(), charge)
+                    .map_err(|error| result_size(error, encoded, limit))?
+            }
             None => {
                 let mut rest = raw;
                 run.program
@@ -299,10 +311,17 @@ fn unwrap_view<'output>(name: &str, mut output: &'output [u8]) -> Result<&'outpu
     }
 }
 
-fn decode(program: &Program, output: &[u8], charge: &mut Charge) -> Result<ArrayRef> {
+fn decode(
+    program: &Program,
+    output: &[u8],
+    block: u32,
+    errors: Option<&mut crate::errors::Errors>,
+    charge: &mut Charge,
+) -> Result<ArrayRef> {
+    let resolver = errors.map(|errors| (block, errors.as_resolver()));
     let (builder, rest) = program
-        .decoder(1, output.len(), charge)
-        .and_then(|builder| builder.append(output, charge))
+        .decoder(1, charge)
+        .and_then(|builder| builder.append_with(output, resolver, charge))
         .map_err(invalid_result)?;
     if !rest.is_empty() {
         return Err(DataFusionError::Execution(format!(

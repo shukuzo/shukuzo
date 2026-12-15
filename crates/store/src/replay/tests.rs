@@ -7,10 +7,10 @@ use shukuzo_core::merkle::{Entry, StorageBytes};
 
 use crate::file::packed::{self, Packed, RegionKey, RegionRole};
 use crate::file::raw::paged::{Descriptor, Source};
-use crate::file::raw::{PayloadKind, Row, storage};
+use crate::file::raw::{PayloadKind, Row};
 use crate::file::{Domain, Kind, Range, Storage};
-use crate::replay::{BLOCK_BYTES, REPLAY_BYTES, Received};
-use crate::store::drain::tests::{History, drain_frozen};
+use crate::replay::{self, Received};
+use crate::store::drain::tests::History;
 use crate::store::tests::Signed;
 use crate::{Store, StoreError};
 
@@ -50,7 +50,7 @@ fn received_open_bounds_its_readers_before_reading() {
         );
         Received::open(file, &identity, BLOCKS, chain)
     };
-    let past = open(REPLAY_BYTES as u64 + 1);
+    let past = open(replay::REPLAY_BYTES as u64 + 1);
     assert!(matches!(past, Err(StoreError::InsufficientMemory)), "{past:?}");
     let within = open(4);
     assert!(matches!(within, Err(StoreError::ChecksumMismatch)), "{within:?}");
@@ -175,7 +175,7 @@ fn a_replay_decodes_each_page_once() {
         for number in range.clone() {
             let main = main(number);
             let _ = history.commit(main.clone(), Vec::new());
-            drain_frozen(&history.store);
+            crate::store::drain::tests::drain_frozen(&history.store);
             committed.push((number, main));
         }
         let store = &history.store;
@@ -204,7 +204,7 @@ fn a_replay_decodes_each_page_once() {
             counts.pages + counts.array_pages,
             "{counts:?}"
         );
-        assert!(received.workspace() < REPLAY_BYTES, "{}", received.workspace());
+        assert!(received.workspace() < replay::REPLAY_BYTES, "{}", received.workspace());
         counts
     };
 
@@ -260,24 +260,30 @@ fn received_multi_child_file_decodes_with_trained_keys_dictionary() {
         .iter()
         .map(|rows| {
             let row = |(key, value): &(Vec<u8>, Vec<u8>)| {
-                storage(key, 1, Some(StorageBytes::inline(value)), REPLAY_BYTES)
+                crate::file::raw::storage(
+                    key,
+                    1,
+                    Some(StorageBytes::inline(value)),
+                    replay::REPLAY_BYTES,
+                )
             };
             rows.iter().map(row).collect::<Result<_, _>>().unwrap()
         })
         .collect();
     let mut output = tempfile::tempfile().unwrap();
     let bound = binding.bytes(chain.blocks_per_file());
-    let mut writer = Packed::new(&mut output, directory.path(), &bound, domain, REPLAY_BYTES)
-        .unwrap()
-        .train_keys(|sampling| {
-            for rows in &rows {
-                let source =
-                    Source::Rows(&mut |sink| rows.iter().cloned().try_for_each(&mut *sink));
-                sampling.region(PayloadKind::Storage, domain, source)?;
-            }
-            Ok(())
-        })
-        .unwrap();
+    let mut writer =
+        Packed::new(&mut output, directory.path(), &bound, domain, replay::REPLAY_BYTES)
+            .unwrap()
+            .train_keys(|sampling| {
+                for rows in &rows {
+                    let source =
+                        Source::Rows(&mut |sink| rows.iter().cloned().try_for_each(&mut *sink));
+                    sampling.region(PayloadKind::Storage, domain, source)?;
+                }
+                Ok(())
+            })
+            .unwrap();
     for (child, rows) in (0_u8..).zip(&rows) {
         let entry = Some(Entry::Child(vec![child].into()));
         let key = RegionKey { entry, role: RegionRole::Changes, from: domain.first };
@@ -295,7 +301,7 @@ fn received_multi_child_file_decodes_with_trained_keys_dictionary() {
     assert_eq!(received.rows(1).unwrap(), (Vec::new(), expected));
 }
 
-/// A received block whose rows pass [`BLOCK_BYTES`] is refused by its number and the bound.
+/// A received block whose rows pass [`replay::BLOCK_BYTES`] is refused by its number and the bound.
 #[test]
 fn a_received_block_past_the_bound_is_refused() {
     let directory = shukuzo_test_utils::directory::scratch();
@@ -308,8 +314,15 @@ fn a_received_block_past_the_bound_is_refused() {
     };
     let domain = Domain { first: *BLOCKS.start(), last: *BLOCKS.end() };
     let value = vec![0xA5; 1 << 20];
-    let rows: Vec<Row> = (0..=u32::try_from(BLOCK_BYTES / value.len()).unwrap())
-        .map(|key| storage(&key.to_be_bytes(), 1, Some(StorageBytes::inline(&value)), REPLAY_BYTES))
+    let rows: Vec<Row> = (0..=u32::try_from(replay::BLOCK_BYTES / value.len()).unwrap())
+        .map(|key| {
+            crate::file::raw::storage(
+                &key.to_be_bytes(),
+                1,
+                Some(StorageBytes::inline(&value)),
+                replay::REPLAY_BYTES,
+            )
+        })
         .collect::<Result<_, _>>()
         .unwrap();
     let key = RegionKey {
@@ -319,18 +332,19 @@ fn a_received_block_past_the_bound_is_refused() {
     };
     let mut output = tempfile::tempfile().unwrap();
     let bound = binding.bytes(chain.blocks_per_file());
-    let (claim, _, _) = Packed::new(&mut output, directory.path(), &bound, domain, REPLAY_BYTES)
-        .unwrap()
-        .push(key, domain, &rows)
-        .unwrap()
-        .finish()
-        .unwrap();
+    let (claim, _, _) =
+        Packed::new(&mut output, directory.path(), &bound, domain, replay::REPLAY_BYTES)
+            .unwrap()
+            .push(key, domain, &rows)
+            .unwrap()
+            .finish()
+            .unwrap();
     drop(rows);
     let mut received = Received::open(output, &claim.file, BLOCKS, chain).unwrap();
     assert_eq!(received.rows(0).unwrap(), (Vec::new(), Vec::new()));
     let refused = received.rows(1).map(|(main, children)| (main.len(), children.len()));
     assert!(
-        matches!(refused, Err(StoreError::BlockTooLarge { block: 1, bound: BLOCK_BYTES })),
+        matches!(refused, Err(StoreError::BlockTooLarge { block: 1, bound: replay::BLOCK_BYTES })),
         "{refused:?}"
     );
 }

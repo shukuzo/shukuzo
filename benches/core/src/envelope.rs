@@ -5,14 +5,18 @@ use core::hint;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, FixedSizeBinaryBuilder, StructArray, UInt8Array};
+use arrow::array::{ArrayRef, StructArray, UInt8Array};
 use arrow::buffer::NullBuffer;
-use arrow::datatypes::{DataType, Fields};
+use arrow::datatypes::{DataType, Field, Fields};
 use frame_decode::extrinsics::ExtrinsicType;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v16};
 use parity_scale_codec::{Compact, Decode as _, Encode as _};
-use shukuzo_core::extrinsic::table::Table;
+use shukuzo_core::decode::program::Binding;
+use shukuzo_core::extrinsic;
+use shukuzo_core::extrinsic::table::{self, DeclaredBody, Signer};
 use shukuzo_core::memory::Charge;
+use shukuzo_core::schema::alignment::{Declaration, Domain};
+use shukuzo_core::schema::declaration::{Compiler, Runtime, Tree, Wire};
 use sp_core::crypto::AccountId32;
 use sp_runtime::MultiAddress;
 use sp_runtime::generic::Preamble;
@@ -27,23 +31,110 @@ mod calls;
 
 use calls::{Call, SystemCall};
 
+pub(crate) struct Extrinsics {
+    pub wire: Wire<extrinsic::Envelope>,
+    pub outer: [Option<Arc<Wire<Tree>>>; 2],
+    pub selected: Fields,
+    pub body: DeclaredBody,
+    pub signer: Signer,
+}
+
+impl Extrinsics {
+    pub(crate) fn from_metadata(metadata: &RuntimeMetadata) -> Self {
+        let runtime = Runtime::read(metadata).unwrap();
+        Self::from_runtime(&runtime)
+    }
+
+    pub(crate) fn from_runtime(runtime: &Runtime<'_>) -> Self {
+        let raw = table::envelope(runtime).unwrap();
+        let mut compiler = Compiler::new(runtime);
+        let (address_tree, address_info) = compiler.address(raw.components[0]).unwrap();
+        let sig_tree = compiler.tree(raw.components[1]).unwrap();
+        let call_tree = compiler.tree(raw.components[2]).unwrap();
+        let mut versions = Vec::with_capacity(raw.versions.len());
+        for (version, members) in &raw.versions {
+            let mut trees = Vec::with_capacity(members.len());
+            for (name, id) in members {
+                trees.push((name.clone(), compiler.tree(*id).unwrap()));
+            }
+            versions.push((*version, trees));
+        }
+        let wire = compiler
+            .finish(extrinsic::Envelope {
+                general: raw.general,
+                components: [address_tree, sig_tree, call_tree],
+                versions,
+            })
+            .unwrap();
+        let outer = [
+            runtime.outer()[0].map(|id| Arc::new(runtime.outer_tree(id).unwrap())),
+            runtime.outer()[1].map(|id| Arc::new(runtime.outer_tree(id).unwrap())),
+        ];
+        let outer_refs = [outer[0].as_ref(), outer[1].as_ref()];
+        let mut charge = Charge::default();
+        let field_for = |name: &str, tree: &Tree, nullable: bool, charge: &mut Charge| {
+            let decl = Declaration::bound(
+                name,
+                Binding { tree, definitions: &wire.definitions, outer: outer_refs },
+                charge,
+            )
+            .unwrap();
+            let field = Domain::new_charged(core::slice::from_ref(&decl), charge)
+                .unwrap()
+                .field()
+                .as_ref()
+                .clone();
+            if nullable { field.with_nullable(true) } else { field }
+        };
+        let address_field = field_for("address", &wire.root.components[0], true, &mut charge);
+        let signature_field = field_for("signature", &wire.root.components[1], true, &mut charge);
+        let call_field = field_for("call", &wire.root.components[2], false, &mut charge);
+        let extensions_field = if wire.root.versions.is_empty() {
+            Field::new("extensions", DataType::Null, true)
+        } else {
+            let mut fields = vec![Field::new("tag", DataType::Utf8View, false)];
+            for (version, declared) in &wire.root.versions {
+                let record = Tree::Record(
+                    declared.iter().map(|(name, ty)| (Some(name.clone()), ty.clone())).collect(),
+                );
+                let label = version.to_string();
+                fields.push(field_for(&label, &record, true, &mut charge));
+            }
+            Field::new("extensions", DataType::Struct(Fields::from(fields)), true)
+        };
+        let selected = Fields::from(vec![
+            Field::new("preamble", DataType::UInt8, false),
+            address_field,
+            signature_field,
+            call_field,
+            extensions_field,
+        ]);
+        let body =
+            DeclaredBody::compile(&wire, outer_refs, selected.clone(), None, &mut charge).unwrap();
+        let address_binding = Binding {
+            tree: &wire.root.components[0],
+            definitions: &wire.definitions,
+            outer: outer_refs,
+        };
+        let signer =
+            Signer::new(&wire.root, address_info.signer().map(|_| &address_binding), &mut charge)
+                .unwrap();
+        Self { wire, outer, selected, body, signer }
+    }
+
+    pub(crate) fn select(&self, selected: Fields) -> DeclaredBody {
+        let outer_refs = [self.outer[0].as_ref(), self.outer[1].as_ref()];
+        DeclaredBody::compile(&self.wire, outer_refs, selected, None, &mut Charge::default())
+            .unwrap()
+    }
+}
+
 pub(crate) fn run() {
     let metadata = metadata();
-    let identity = sp_crypto_hashing::blake2_256(&metadata.encode());
-    let table = Table::try_new(Arc::clone(&metadata), &identity).unwrap().unwrap();
+    let extrinsics = Extrinsics::from_metadata(&metadata.1);
     let RuntimeMetadata::V16(native) = &metadata.1 else { panic!("portable V16 metadata") };
-    let DataType::Struct(fields) = table.field().data_type() else {
-        panic!("extrinsics form a struct")
-    };
-    let selections: Vec<_> = [(0, "preamble"), (5, "signed account")]
-        .into_iter()
-        .map(|(index, member)| {
-            let paths = [vec![index]];
-            let selection = table.selection(&paths).unwrap();
-            let fields: Fields = vec![Arc::clone(&fields[index])].into();
-            (index, member, paths, selection, fields)
-        })
-        .collect();
+    let preamble_fields: Fields = vec![Arc::clone(&extrinsics.selected[0])].into();
+    let preamble_body = extrinsics.select(preamble_fields.clone());
     for bytes in [0, 32, 4096] {
         let call = call(bytes);
         let encode = |envelope: Envelope| {
@@ -76,11 +167,11 @@ pub(crate) fn run() {
                 let inputs: Vec<_> = samples.iter().copied().cycle().take(count).collect();
                 for &input in inputs.iter().flatten() {
                     assert_eq!(
-                        table.signed_account(input, &mut Charge::default()).unwrap(),
+                        extrinsics.signer.signed_account(input, &mut Charge::default()).unwrap(),
                         codec_account(input)
                     );
                     assert_eq!(
-                        table.signed_account(input, &mut Charge::default()).unwrap(),
+                        extrinsics.signer.signed_account(input, &mut Charge::default()).unwrap(),
                         frame_account(input, native)
                     );
                 }
@@ -93,7 +184,10 @@ pub(crate) fn run() {
                         let mut found = 0;
                         for &input in inputs.iter().flatten() {
                             if let Some(account) = hint::black_box(
-                                table.signed_account(input, &mut Charge::default()).unwrap(),
+                                extrinsics
+                                    .signer
+                                    .signed_account(input, &mut Charge::default())
+                                    .unwrap(),
                             ) {
                                 found += account.len();
                             }
@@ -127,38 +221,32 @@ pub(crate) fn run() {
                         found
                     },
                 );
-                for (index, member, paths, selection, fields) in &selections {
-                    let library = || library(&inputs, native, fields, *index == 5);
-                    let expected = library();
-                    let prepared = || {
-                        table.rows_selection(&inputs, selection, &mut Charge::default()).unwrap()
-                    };
-                    let selected = || {
-                        table
-                            .selection(paths)
-                            .and_then(|selection| {
-                                table.rows_selection(&inputs, &selection, &mut Charge::default())
-                            })
-                            .unwrap()
-                    };
-                    assert_eq!(prepared().as_ref(), expected.as_ref());
-                    assert_eq!(selected().as_ref(), expected.as_ref());
-                    shukuzo_test_utils::bench::bench(
-                        &format!("decode {name} selecting {member}"),
-                        iterations,
-                        prepared,
-                    );
-                    shukuzo_test_utils::bench::bench(
-                        &format!("select and decode {member} from {name}"),
-                        iterations,
-                        selected,
-                    );
-                    shukuzo_test_utils::bench::bench(
-                        &format!("parse {name} selecting {member} with frame-decode and Arrow"),
-                        iterations,
-                        library,
-                    );
-                }
+                let library = || library(&inputs, native, &preamble_fields);
+                let expected = library();
+                let prepared = || preamble_body.decode(&inputs, &mut Charge::default()).unwrap();
+                let selected = || {
+                    extrinsics
+                        .select(preamble_fields.clone())
+                        .decode(&inputs, &mut Charge::default())
+                        .unwrap()
+                };
+                assert_eq!(prepared().as_ref(), expected.as_ref());
+                assert_eq!(selected().as_ref(), expected.as_ref());
+                shukuzo_test_utils::bench::bench(
+                    &format!("decode {name} selecting preamble"),
+                    iterations,
+                    prepared,
+                );
+                shukuzo_test_utils::bench::bench(
+                    &format!("select and decode preamble from {name}"),
+                    iterations,
+                    selected,
+                );
+                shukuzo_test_utils::bench::bench(
+                    &format!("parse {name} selecting preamble with frame-decode and Arrow"),
+                    iterations,
+                    library,
+                );
             }
         }
     }
@@ -196,60 +284,25 @@ fn library(
     inputs: &[Option<&[u8]>],
     metadata: &v16::RuntimeMetadataV16,
     fields: &Fields,
-    signer: bool,
 ) -> ArrayRef {
-    let mut values = if signer {
-        Values::Accounts(Box::new(FixedSizeBinaryBuilder::with_capacity(inputs.len(), 32)))
-    } else {
-        Values::Preamble(Vec::with_capacity(inputs.len()))
-    };
+    let mut headers = Vec::with_capacity(inputs.len());
     for &input in inputs {
         let parsed = input.map(|bytes| {
-            (
-                bytes,
-                frame_decode::extrinsics::decode_extrinsic(
-                    &mut &bytes[..],
-                    metadata,
-                    &metadata.types,
-                )
-                .unwrap(),
-            )
+            frame_decode::extrinsics::decode_extrinsic(&mut &bytes[..], metadata, &metadata.types)
+                .unwrap()
         });
-        match &mut values {
-            Values::Preamble(headers) => {
-                headers.push(parsed.map(|(_, parsed)| {
-                    let tag = match parsed.ty() {
-                        ExtrinsicType::Bare => 0,
-                        ExtrinsicType::Signed => 0x80,
-                        ExtrinsicType::General => 0x40,
-                    };
-                    parsed.version() | tag
-                }));
-            }
-            Values::Accounts(accounts) => {
-                let account = parsed.as_ref().and_then(|(bytes, parsed)| {
-                    parsed
-                        .signature_payload()
-                        .and_then(|signature| account(&bytes[signature.address_range()]))
-                });
-                match account {
-                    Some(account) => accounts.append_value(account).unwrap(),
-                    None => accounts.append_null(),
-                }
-            }
-        }
+        headers.push(parsed.map(|parsed| {
+            let tag = match parsed.ty() {
+                ExtrinsicType::Bare => 0,
+                ExtrinsicType::Signed => 0x80,
+                ExtrinsicType::General => 0x40,
+            };
+            parsed.version() | tag
+        }));
     }
     let present = NullBuffer::from(inputs.iter().map(Option::is_some).collect::<Vec<_>>());
-    let column: ArrayRef = match values {
-        Values::Accounts(mut accounts) => Arc::new(accounts.finish()),
-        Values::Preamble(headers) => Arc::new(UInt8Array::from(headers)),
-    };
+    let column: ArrayRef = Arc::new(UInt8Array::from(headers));
     Arc::new(StructArray::new(fields.clone(), vec![column], Some(present)))
-}
-
-enum Values {
-    Preamble(Vec<Option<u8>>),
-    Accounts(Box<FixedSizeBinaryBuilder>),
 }
 
 pub(crate) fn call(bytes: usize) -> Vec<u8> {

@@ -1,15 +1,14 @@
 use core::ops::Bound;
-use shukuzo_core::merkle::StorageBytes;
 use std::collections::BTreeMap;
 
 use shukuzo_core::block::Header;
+use shukuzo_core::merkle::StorageBytes;
 use shukuzo_test_support::spec;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::Backend as _;
 use sp_storage::{ChildInfo, StateVersion};
 
 use crate::Unfinalized;
-use crate::store::tests::open;
 
 #[test]
 fn head_read_merges_pending_writes() {
@@ -102,7 +101,7 @@ fn head_read_merges_pending_writes() {
         .map(|(index, header)| spec::fork(index as u64, (header.hash(), header.number)))
         .collect::<Vec<_>>();
 
-    let store = open(directory.path(), &hard_forks);
+    let store = crate::store::tests::open(directory.path(), &hard_forks);
     let mut authority = store.chain().authority_set();
     let finalized = authority.advance(core::slice::from_ref(&headers[0]), None).unwrap().unwrap();
     let _ = {
@@ -212,7 +211,7 @@ fn head_read_merges_pending_writes() {
     let head = store.head();
     drop(store);
 
-    let reopened = open(directory.path(), &hard_forks);
+    let reopened = crate::store::tests::open(directory.path(), &hard_forks);
     assert_eq!(reopened.head(), head);
     let state = reopened.state().unwrap();
     assert_eq!(state.merkle().unwrap().root(), headers[2].state_root);

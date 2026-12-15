@@ -6,13 +6,13 @@ use std::sync::Arc;
 use arrow::array::{Array as _, ArrayRef, AsArray as _, StructArray};
 use arrow::datatypes::{DataType, FieldRef};
 use parity_scale_codec::Encode as _;
-use shukuzo_core::extrinsic::table::Table;
 use shukuzo_core::memory::Charge;
 use sp_core::crypto::AccountId32;
 use sp_runtime::MultiAddress;
 use sp_runtime::generic::Preamble;
 
-use crate::{agreements, envelope};
+use crate::agreements;
+use crate::envelope::{self, Extrinsics};
 
 type Envelope = Preamble<MultiAddress<AccountId32, u32>, [u8; 64], ()>;
 
@@ -21,9 +21,8 @@ const CALLS: u32 = 64;
 pub(crate) fn run() {
     for count in [0, 1, 16, 64] {
         for versions in [1, 4] {
-            let table = Table::try_new(agreements::metadata(count, versions), &[0xA5; 32])
-                .unwrap()
-                .unwrap();
+            let metadata = agreements::metadata(count, versions);
+            let extrinsics = Extrinsics::from_metadata(&metadata.1);
             let call = envelope::call(32);
             let mut bodies = Vec::new();
             let mut bare = Envelope::Bare(4).encode();
@@ -47,26 +46,24 @@ pub(crate) fn run() {
             bodies.push(signed.encode());
             let inputs: Vec<_> =
                 bodies.iter().map(|body| Some(body.as_slice())).chain([None]).collect();
-            let full = table.rows(&inputs, &mut Charge::default()).unwrap();
+            let full = extrinsics.body.decode(&inputs, &mut Charge::default()).unwrap();
             assert_eq!(full.len(), versions as usize + 3);
             let mut selections = vec![
                 ("whole", vec![Vec::new()]),
-                ("none", Vec::new()),
                 ("preamble", vec![vec![0]]),
                 ("address tag", vec![vec![1, 0]]),
                 ("signature", vec![vec![2]]),
                 ("call pallet", vec![vec![3, 0]]),
-                ("signed account", vec![vec![5]]),
                 ("all extensions", vec![vec![4]]),
             ];
             if count > 0 {
                 selections.push((
                     "first extension in the last version",
-                    vec![vec![4, 1, versions as usize - 1, 0]],
+                    vec![vec![4, versions as usize, 0]],
                 ));
                 let alternating: Vec<_> = (0..versions as usize)
                     .flat_map(|version| {
-                        (0..count as usize).step_by(2).map(move |index| vec![4, 1, version, index])
+                        (0..count as usize).step_by(2).map(move |index| vec![4, version + 1, index])
                     })
                     .collect();
                 if alternating.len() > 1 {
@@ -79,27 +76,19 @@ pub(crate) fn run() {
             }
             for (name, paths) in selections {
                 let borrowed: Vec<_> = paths.iter().map(Vec::as_slice).collect();
-                let field = project(table.field(), &borrowed);
-                assert_eq!(shukuzo_core::decode::select(table.field(), &borrowed).unwrap(), field);
-                let expected = values(&full, &field);
-                let prepare = || table.selection(&paths).unwrap();
-                let selected = prepare();
-                assert!(selected.retained_bytes() > 0);
-                let actual =
-                    table.rows_selection(&inputs, &selected, &mut Charge::default()).unwrap();
-                assert_eq!(actual.as_ref(), expected.as_ref(), "{name}");
+                let field = project(extrinsics.body.field(), &borrowed);
                 assert_eq!(
-                    table
-                        .selection(&paths)
-                        .and_then(|selection| table.rows_selection(
-                            &inputs,
-                            &selection,
-                            &mut Charge::default()
-                        ))
-                        .unwrap()
-                        .as_ref(),
-                    expected.as_ref()
+                    shukuzo_core::decode::select(extrinsics.body.field(), &borrowed).unwrap(),
+                    field
                 );
+                let DataType::Struct(selected_fields) = field.data_type() else {
+                    panic!("selected extrinsic is a struct")
+                };
+                let expected = values(&full, &field);
+                let prepare = || extrinsics.select(selected_fields.clone());
+                let selected = prepare();
+                let actual = selected.decode(&inputs, &mut Charge::default()).unwrap();
+                assert_eq!(actual.as_ref(), expected.as_ref(), "{name}");
                 let name = format!(
                     "{name} from {count} extensions in {versions} versions through {} paths",
                     paths.len()
@@ -112,12 +101,12 @@ pub(crate) fn run() {
                 shukuzo_test_utils::bench::bench(
                     &format!("select the fields of {name} with decode::select"),
                     CALLS,
-                    || shukuzo_core::decode::select(table.field(), &borrowed).unwrap(),
+                    || shukuzo_core::decode::select(extrinsics.body.field(), &borrowed).unwrap(),
                 );
                 shukuzo_test_utils::bench::bench(
                     &format!("select the fields of {name} with Arrow"),
                     CALLS,
-                    || project(table.field(), &borrowed),
+                    || project(extrinsics.body.field(), &borrowed),
                 );
             }
         }

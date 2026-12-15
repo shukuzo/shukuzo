@@ -12,13 +12,12 @@ use redb::{ReadOnlyTable, ReadableDatabase as _, ReadableTable as _, TableHandle
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::Entry;
 use sp_core::traits::CallContext;
-use sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
 
 use crate::code::declared::Resolution;
 use crate::file::{self, Kind, Record};
 use crate::finality::{self, Finalized};
 pub use crate::pin::testing::Reader;
-use crate::store::{Catalogue, Committed, Core, FILES, FIRST_KEPT, METADATA, Published, Store};
+use crate::store::{Catalogue, Committed, Core, Published, Store};
 use crate::{StoreError, availability, close, code, import, pin, runtime};
 
 /// Compares every version-10 runtime's recorded event discovery with fresh admission.
@@ -29,8 +28,8 @@ pub fn compare_events(
     let database = redb::ReadOnlyDatabase::open(crate::store::database(directory))?;
     let read = database.begin_read()?;
     let found = read
-        .open_table(METADATA)
-        .map_err(|error| crate::store::required(METADATA.name(), error))?
+        .open_table(crate::store::METADATA)
+        .map_err(|error| crate::store::required(crate::store::METADATA.name(), error))?
         .get(0)?
         .map(|row| row.value());
     if found != Some(10) {
@@ -62,7 +61,8 @@ pub fn compare_events(
 /// A call's capture of the store, as `Store::capture` takes it.
 pub struct Snapshot {
     published: Arc<Committed>,
-    _core: Arc<Core>,
+    #[expect(dead_code, reason = "keeps the store open for the captured publication")]
+    core: Arc<Core>,
 }
 
 /// A kept file as a peer lists it: its kind, its first block and its identity.
@@ -271,7 +271,7 @@ impl Store {
     /// for closing; the publisher still authenticates and records the actual range.
     pub fn has_block_file(&self, blocks: RangeInclusive<u32>) -> Result<bool, StoreError> {
         close::holds(
-            &self.core.db.begin_read()?.open_table(FILES)?,
+            &self.core.db.begin_read()?.open_table(crate::store::FILES)?,
             &Kind::Chain(file::Chain::Block),
             &file::Range::Changes(blocks),
         )
@@ -284,7 +284,7 @@ impl Store {
         reason = "the tests of several crates take the capture with `?` beside every other store read, and no caller needs a second form"
     )]
     pub fn capture(&self) -> Result<Snapshot, StoreError> {
-        Ok(Snapshot { published: self.core.published.load_full(), _core: Arc::clone(&self.core) })
+        Ok(Snapshot { published: self.core.published.load_full(), core: Arc::clone(&self.core) })
     }
 
     /// Drops the checked footer, binding and region descriptors this process keeps for `file`,
@@ -298,7 +298,8 @@ impl Store {
     /// removal writes, and installs the publication carrying it; no file is removed.
     pub fn record_first_kept_test(&self, block: u32) -> Result<(), StoreError> {
         let write = self.core.db.begin_write()?;
-        let _ = write.open_table(METADATA)?.insert(FIRST_KEPT, block)?;
+        let _ =
+            write.open_table(crate::store::METADATA)?.insert(crate::store::FIRST_KEPT, block)?;
         write.commit()?;
         let published = self.core.facts();
         self.core.install(self.core.opened(published)?);
@@ -388,7 +389,7 @@ impl Store {
         to: u32,
     ) -> Result<Vec<KeptFile>, StoreError> {
         let read = self.core.db.begin_read()?;
-        let table = read.open_table(FILES)?;
+        let table = read.open_table(crate::store::FILES)?;
         // reason: no file crosses a file boundary, so a row ending at or after `from` starts at or
         // after its file range; each kind is read as one key range.
         let low = from - from % self.chain().blocks_per_file();
@@ -506,7 +507,9 @@ fn written(
             let _ = names.insert(Entry::Child(Box::from(child)));
         }
         for (key, _) in changes.main().iter() {
-            if let Some(child) = key.strip_prefix(DEFAULT_CHILD_STORAGE_KEY_PREFIX) {
+            if let Some(child) =
+                key.strip_prefix(sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
+            {
                 let _ = names.insert(Entry::Child(Box::from(child)));
             }
         }

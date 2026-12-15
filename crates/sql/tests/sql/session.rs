@@ -1,21 +1,22 @@
-use crate::support::chain;
+use std::path::Path;
+use std::sync::Arc;
+
 use arrow::array::RecordBatchReader as _;
 use arrow::error::ArrowError;
 use datafusion::common::metadata::{FieldMetadata, ScalarAndMetadata};
 use datafusion::common::{DataFusionError, ParamValues, ScalarValue};
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::StorageBytes;
-use shukuzo_test_support::spec;
-
 use shukuzo_sql::session::{Head, Session};
 use shukuzo_store::Store;
 use shukuzo_store::pruning::Pruning;
-use std::path::Path;
-use std::sync::Arc;
+use shukuzo_test_support::spec;
+
+use crate::support;
 
 /// The generated chain's genesis storage, which also serves as the bootstrap's parent post-state.
 fn top() -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
-    let input = chain(&[spec::small_genesis()]);
+    let input = support::chain(&[spec::small_genesis()]);
     shukuzo_store::chain::Request::new(
         &spec::small(&[spec::small_genesis()]),
         input.executor(),
@@ -28,7 +29,7 @@ fn top() -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
 }
 
 fn store(path: &Path) -> (Arc<Store>, [Header; 2]) {
-    let input = chain(&[spec::small_genesis()]);
+    let input = support::chain(&[spec::small_genesis()]);
     let first = Header {
         number: 100,
         parent_hash: sp_core::H256::zero(),
@@ -44,7 +45,7 @@ fn store(path: &Path) -> (Arc<Store>, [Header; 2]) {
         .collect();
     let store = shukuzo_store::testing::open(
         path,
-        chain(&forks),
+        support::chain(&forks),
         Some(Pruning::default()),
         shukuzo_store::sync::testing::observed,
     );

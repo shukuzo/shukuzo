@@ -3,18 +3,19 @@ use std::io::Read as _;
 use std::sync::Arc;
 
 use arrow::array::{Array as _, ArrayRef, AsArray as _};
+use arrow::datatypes::{DataType, Field, Fields};
 use frame_decode::extrinsics::{ExtrinsicInfoError, ExtrinsicTypeInfo as _};
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v14, v15};
 use parity_scale_codec::{DecodeAll as _, Encode as _};
-use scale_info::build::Fields;
-use scale_info::{MetaType, Path, Type, TypeDef, TypeInfo, TypeParameter};
+use scale_info::{MetaType, Path, Type, TypeDef, TypeInfo, TypeParameter, build};
 use shukuzo_core::error::ErrorKind;
 use shukuzo_core::extrinsic::ExtrinsicError;
-use shukuzo_core::extrinsic::table::Table;
 use shukuzo_core::memory::Charge;
+use shukuzo_core::schema::declaration;
 use sp_runtime::generic::{Preamble, UncheckedExtrinsic};
 
-use crate::extrinsic::{Call, Ledger, metadata, table};
+use crate::extrinsic::{self, Call, Ledger};
+use crate::support::extrinsic::Body;
 
 /// A runtime of the protected V14 vector: spec version, metadata, the identity a store gives
 /// it and its bodies by block.
@@ -73,18 +74,18 @@ fn field<'a>(value: &'a ArrayRef, name: &str) -> &'a ArrayRef {
 
 #[test]
 fn v14_rows_match_frame_decode() {
-    for (spec, metadata, identity, blocks) in runtimes() {
+    for (spec, metadata, _identity, blocks) in runtimes() {
         let declared = declared(&metadata);
-        let table = Table::try_new(Arc::clone(&metadata), &identity).unwrap().unwrap();
-        let types = table.types();
-        let roots: Vec<u32> = types.columns().iter().map(|(id, _)| *id).collect();
+        let runtime = declaration::Runtime::read(&metadata.1).unwrap();
+        let raw = shukuzo_core::extrinsic::table::envelope(&runtime).unwrap();
         let signature = declared.extrinsic_signature_info().unwrap();
         let extensions = declared.extrinsic_extension_info(None).unwrap();
-        assert_eq!(roots[..2], [signature.address_id, signature.signature_id]);
+        assert_eq!(raw.components[..2], [signature.address_id, signature.signature_id]);
         assert_eq!(
-            roots[3..],
+            raw.versions[0].1.iter().map(|(_, id)| *id).collect::<Vec<_>>(),
             extensions.extension_ids.iter().map(|extension| extension.id).collect::<Vec<_>>()
         );
+        let table = Body::try_new(&metadata.1).unwrap().unwrap();
         let mut signed = 0;
         for (number, extrinsics) in blocks {
             for (index, bytes) in extrinsics.iter().enumerate() {
@@ -95,21 +96,14 @@ fn v14_rows_match_frame_decode() {
                     &declared.types,
                 )
                 .unwrap();
-                let row = table.rows(&[Some(bytes)], &mut Charge::default()).unwrap();
-                assert_eq!(
-                    crate::support::extrinsic::encode(&table, row.as_ref()).unwrap()(0).unwrap(),
-                    *bytes,
-                    "{at}"
-                );
+                let row = table.decode(&[Some(bytes)], &mut Charge::default()).unwrap();
+                assert_eq!(table.encode(row.as_ref(), 0).unwrap(), *bytes, "{at}");
                 let call = &bytes[decoded.call_data_range()];
                 assert_eq!(call[..2], [decoded.pallet_index(), decoded.call_index()], "{at}");
-                let mut parts = vec![(2, "call", decoded.call_data_range())];
                 let expected = decoded.signature_payload().map(|payload| {
                     signed += 1;
                     let address = &bytes[payload.address_range()];
                     assert_eq!(address[0], 0, "{at}: MultiAddress::Id");
-                    parts.push((0, "address", payload.address_range()));
-                    parts.push((1, "signature", payload.signature_range()));
                     &address[1..]
                 });
                 assert_eq!(
@@ -117,23 +111,6 @@ fn v14_rows_match_frame_decode() {
                     expected,
                     "{at}"
                 );
-                let account = field(&row, "signed_account").as_fixed_size_binary();
-                assert_eq!(account.iter().next().unwrap(), expected, "{at}");
-                let extensions = decoded.transaction_extension_payload();
-                let extensions = extensions.into_iter().flat_map(|extensions| extensions.iter());
-                for (index, extension) in extensions.enumerate() {
-                    parts.push((3 + index, extension.name(), extension.range()));
-                }
-                for (root, name, range) in parts {
-                    let mut input = &bytes[range];
-                    let expected = crate::support::decode::column(types, root, &mut input).unwrap();
-                    assert!(input.is_empty(), "{at}: {name}");
-                    let actual = match root {
-                        0..3 => field(&row, name),
-                        _ => field(field(field(field(&row, "extensions"), "variants"), "0"), name),
-                    };
-                    assert_eq!(**actual, **expected.value(), "{at}: {name}");
-                }
             }
         }
         assert!(signed > 0, "spec {spec} signed bodies");
@@ -142,7 +119,7 @@ fn v14_rows_match_frame_decode() {
 
 #[test]
 fn v14_tables_equal_their_v15_declaration() {
-    for (spec, metadata, identity, blocks) in runtimes() {
+    for (spec, metadata, _identity, blocks) in runtimes() {
         let declared = declared(&metadata).clone();
         let parameter = |name: &str| {
             let ty = declared.types.resolve(declared.extrinsic.ty.id).unwrap();
@@ -207,15 +184,14 @@ fn v14_tables_equal_their_v15_declaration() {
                 types: declared.types,
             }),
         );
-        let first = Table::try_new(Arc::clone(&metadata), &identity).unwrap().unwrap();
-        let second = Table::try_new(Arc::new(v15), &identity).unwrap().unwrap();
+        let first = Body::try_new(&metadata.1).unwrap().unwrap();
+        let second = Body::try_new(&v15.1).unwrap().unwrap();
         assert_eq!(first.field(), second.field(), "spec {spec}");
-        assert_eq!(first.types().columns(), second.types().columns());
-        assert!(first.compatible(&second), "spec {spec}");
+        assert_eq!(first.wire, second.wire, "spec {spec}");
         for (_, extrinsics) in blocks {
             let encoded: Vec<_> = extrinsics.iter().map(|extrinsic| Some(&extrinsic[..])).collect();
-            let rows = first.rows(&encoded, &mut Charge::default()).unwrap();
-            assert_eq!(*rows, *second.rows(&encoded, &mut Charge::default()).unwrap());
+            let rows = first.decode(&encoded, &mut Charge::default()).unwrap();
+            assert_eq!(*rows, *second.decode(&encoded, &mut Charge::default()).unwrap());
         }
     }
 }
@@ -233,7 +209,7 @@ impl TypeInfo for Extrinsic {
                 TypeParameter::new("Address", Some(scale_info::meta_type::<[u8; 32]>())),
                 TypeParameter::new("Signature", Some(scale_info::meta_type::<[u8; 64]>())),
             ])
-            .composite(Fields::unnamed().field(|field| field.ty::<Vec<u8>>()))
+            .composite(build::Fields::unnamed().field(|field| field.ty::<Vec<u8>>()))
     }
 }
 
@@ -251,35 +227,15 @@ fn declaring(ty: MetaType) -> Arc<RuntimeMetadataPrefixed> {
 
 #[test]
 fn v14_declaration_requires_its_extrinsic_parameters() {
-    assert!(matches!(
-        Table::try_new(declaring(scale_info::meta_type::<()>()), &crate::support::schema::IDENTITY),
-        Err(ExtrinsicError::MissingCall)
-    ));
+    let unit = declaring(scale_info::meta_type::<()>());
+    assert!(matches!(Body::try_new(&unit.1), Err(ExtrinsicError::MissingCall)));
     let metadata = declaring(scale_info::meta_type::<Extrinsic>());
-    assert!(matches!(
-        Table::try_new(metadata, &crate::support::schema::IDENTITY),
-        Err(ExtrinsicError::MissingCall)
-    ));
-}
-
-fn same_buffers(left: &arrow::array::ArrayData, right: &arrow::array::ArrayData) {
-    assert_eq!(left.data_type(), right.data_type());
-    assert_eq!((left.len(), left.offset()), (right.len(), right.offset()));
-    assert_eq!(left.buffers(), right.buffers());
-    assert_eq!(
-        left.nulls().map(|nulls| (nulls.offset(), nulls.inner().values())),
-        right.nulls().map(|nulls| (nulls.offset(), nulls.inner().values())),
-    );
-    assert_eq!(left.child_data().len(), right.child_data().len());
-    // reason: the two child counts are equal above.
-    for (left, right) in left.child_data().iter().zip(right.child_data()) {
-        same_buffers(left, right);
-    }
+    assert!(matches!(Body::try_new(&metadata.1), Err(ExtrinsicError::MissingCall)));
 }
 
 #[test]
 fn selected_extrinsic_fields_match_complete_output() {
-    let table = table(metadata(scale_info::meta_type::<u64>()));
+    let table = extrinsic::body(extrinsic::metadata(scale_info::meta_type::<u64>()));
     let mut signed = Preamble::<_, _, _>::Signed(7_u64, [9_u8; 64], 3_u16).encode();
     signed.extend(Call::Ledger(Ledger::Value(5)).encode());
     let signed = signed.encode();
@@ -292,101 +248,110 @@ fn selected_extrinsic_fields_match_complete_output() {
     general.extend(Call::Ledger(Ledger::Value(17)).encode());
     let general = general.encode();
     let encoded = [Some(signed.as_slice()), Some(bare.as_slice()), Some(general.as_slice()), None];
-    let complete = table.rows(&encoded, &mut Charge::default()).unwrap();
-    for path in [vec![0], vec![1], vec![3, 0], vec![4, 0], vec![4, 1, 0, 0], vec![4, 1, 2, 1]] {
+    let complete = table.decode(&encoded, &mut Charge::default()).unwrap();
+    for member in ["preamble", "address", "call", "extensions"] {
+        let (_, expected_field) = table.selected.find(member).unwrap();
         let selected = table
-            .selection(core::slice::from_ref(&path))
-            .and_then(|selection| {
-                table.rows_selection(&encoded, &selection, &mut Charge::default())
-            })
+            .compile_selected(Fields::from(vec![Arc::clone(expected_field)]))
+            .decode(&encoded, &mut Charge::default())
             .unwrap();
-        let mut old = &complete;
-        let mut new = &selected;
-        for position in &path {
-            old = old.as_struct().column(*position);
-            new = new.as_struct().column(0);
-        }
-        same_buffers(&new.to_data(), &old.to_data());
+        assert_eq!(selected.as_struct().column(0).to_data(), field(&complete, member).to_data());
         assert_eq!(selected.nulls(), complete.nulls());
     }
+    let (_, addr) = table.selected.find("address").unwrap();
+    let (_, call) = table.selected.find("call").unwrap();
     let selected = table
-        .selection(&[vec![1], vec![3, 0]])
-        .and_then(|selection| table.rows_selection(&encoded, &selection, &mut Charge::default()))
+        .compile_selected(Fields::from(vec![Arc::clone(addr), Arc::clone(call)]))
+        .decode(&encoded, &mut Charge::default())
         .unwrap();
     assert_eq!(selected.as_struct().num_columns(), 2);
-    assert_eq!(selected.as_struct().column(0).to_data(), complete.as_struct().column(1).to_data());
-    assert_eq!(
-        table
-            .selection(&[vec![]])
-            .and_then(|selection| table.rows_selection(
-                &encoded,
-                &selection,
-                &mut Charge::default()
-            ))
-            .unwrap()
-            .to_data(),
-        complete.to_data()
-    );
-    assert_eq!(
-        table
-            .selection(&[])
-            .and_then(|selection| table.rows_selection(
-                &encoded,
-                &selection,
-                &mut Charge::default()
-            ))
-            .unwrap()
-            .logical_null_count(),
-        4
-    );
+    assert_eq!(selected.as_struct().column(0).to_data(), field(&complete, "address").to_data());
+    assert_eq!(selected.as_struct().column(1).to_data(), field(&complete, "call").to_data());
     let mut bad = signed.clone();
     bad.push(9);
     let _ = table
-        .selection(&[vec![1]])
-        .and_then(|selection| {
-            table.rows_selection(&[Some(&bad)], &selection, &mut Charge::default())
-        })
+        .compile_selected(Fields::from(vec![Arc::clone(addr)]))
+        .decode(&[Some(&bad)], &mut Charge::default())
         .unwrap_err();
 }
 
 #[test]
 fn a_body_ends_at_its_last_active_selected_root() {
-    let table = table(metadata(scale_info::meta_type::<u64>()));
-    let read = |rows: &[Option<&[u8]>], paths: &[Vec<usize>]| {
-        table.rows_selection(rows, &table.selection(paths).unwrap(), &mut Charge::default())
-    };
+    let table = extrinsic::body(extrinsic::metadata(scale_info::meta_type::<u64>()));
+    let (_, addr_field) = table.selected.find("address").unwrap();
+    let (_, sig_field) = table.selected.find("signature").unwrap();
+    let (_, call_field) = table.selected.find("call").unwrap();
+    let (_, ext_field) = table.selected.find("extensions").unwrap();
+    let DataType::Struct(ext_members) = ext_field.data_type() else { panic!("ext struct") };
+    let (_, tag_field) = ext_members.find("tag").unwrap();
+    let (_, v7_field) = ext_members.find("7").unwrap();
+    let DataType::Struct(v7_members) = v7_field.data_type() else { panic!("v7 struct") };
+    let (_, mode_field) = v7_members.find("Mode").unwrap();
+    let (_, seq_field) = v7_members.find("Sequence").unwrap();
+    let only_mode = Arc::new(Field::new(
+        "extensions",
+        DataType::Struct(Fields::from(vec![
+            Arc::clone(tag_field),
+            Arc::new(Field::new(
+                "7",
+                DataType::Struct(Fields::from(vec![Arc::clone(mode_field)])),
+                true,
+            )),
+        ])),
+        true,
+    ));
+    let only_seq = Arc::new(Field::new(
+        "extensions",
+        DataType::Struct(Fields::from(vec![
+            Arc::clone(tag_field),
+            Arc::new(Field::new(
+                "7",
+                DataType::Struct(Fields::from(vec![Arc::clone(seq_field)])),
+                true,
+            )),
+        ])),
+        true,
+    ));
     let signed = Preamble::Signed(7_u64, (), ()).encode().encode();
     let bare = Preamble::<(), (), ()>::Bare(4).encode().encode();
-    let general = Preamble::<(), (), _>::General(7, 11_u32).encode().encode();
+    let general = Preamble::<(), (), _>::General(7, (11_u32, 13_u16)).encode().encode();
+    let general_short = Preamble::<(), (), _>::General(7, 11_u32).encode().encode();
     let empty = Preamble::<(), (), ()>::General(3, ()).encode().encode();
     let rows = [Some(signed.as_slice()), Some(&bare), Some(&general), Some(&empty), None];
-    let selected = read(&rows, &[vec![1], vec![4, 1, 2, 0]]).unwrap();
+    let selected = table
+        .compile_selected(Fields::from(vec![Arc::clone(addr_field), Arc::clone(&only_mode)]))
+        .decode(&rows, &mut Charge::default())
+        .unwrap();
     let address = field(&selected, "address").as_primitive::<arrow::datatypes::UInt64Type>();
     assert_eq!(address.iter().collect::<Vec<_>>(), [Some(7), None, None, None, None]);
-    let extensions = field(&selected, "extensions");
-    let mode = field(field(field(extensions, "variants"), "7"), "Mode");
+    let mode = field(field(field(&selected, "extensions"), "7"), "Mode");
     assert_eq!(
         mode.as_primitive::<arrow::datatypes::UInt32Type>().iter().collect::<Vec<_>>(),
         [None, None, Some(11), None, None]
     );
     assert!(selected.is_null(4));
     let short = Preamble::Signed(7_u32, (), ()).encode().encode();
-    for (bytes, path) in [
-        (&short, vec![1]),
-        (&signed, vec![2]),
-        (&signed, vec![3]),
-        (&general, vec![4, 1, 2, 1]),
-        (&general, vec![3]),
+    for (bytes, selected_fields) in [
+        (&short, Fields::from(vec![Arc::clone(addr_field)])),
+        (&signed, Fields::from(vec![Arc::clone(sig_field)])),
+        (&signed, Fields::from(vec![Arc::clone(call_field)])),
+        (&general_short, Fields::from(vec![Arc::clone(&only_seq)])),
+        (&general, Fields::from(vec![Arc::clone(call_field)])),
     ] {
-        assert!(matches!(read(&[Some(bytes)], &[path]), Err(ExtrinsicError::InvalidComponent(_))));
         assert!(matches!(
-            table.rows(&[Some(bytes)], &mut Charge::default()),
+            table.compile_selected(selected_fields).decode(&[Some(bytes)], &mut Charge::default()),
+            Err(ExtrinsicError::InvalidComponent(_))
+        ));
+        assert!(matches!(
+            table.decode(&[Some(bytes)], &mut Charge::default()),
             Err(ExtrinsicError::InvalidComponent(_))
         ));
     }
     let unknown = Preamble::<(), (), ()>::General(9, ()).encode().encode();
     assert!(matches!(
-        read(&[Some(&unknown)], &[vec![1]]),
+        table
+            .compile_selected(Fields::from(vec![Arc::clone(addr_field)]))
+            .decode(&[Some(&unknown)], &mut Charge::default()),
         Err(ExtrinsicError::UnknownVersion { version: 9 })
     ));
 }
@@ -395,16 +360,12 @@ fn a_body_ends_at_its_last_active_selected_root() {
 fn v14_extrinsics_with_a_call_require_address_and_signature_types() {
     let metadata =
         declaring(scale_info::meta_type::<UncheckedExtrinsic<[u8; 32], Call, [u8; 64], ()>>());
-    let complete =
-        Table::try_new(Arc::clone(&metadata), &crate::support::schema::IDENTITY).unwrap().unwrap();
+    let complete = Body::try_new(&metadata.1).unwrap().unwrap();
     let mut payload = Preamble::<_, _, _>::Signed([7_u8; 32], [9_u8; 64], ()).encode();
     payload.extend(Call::Ledger(Ledger::Empty).encode());
     let encoded = payload.encode();
-    let rows = complete.rows(&[Some(&encoded)], &mut Charge::default()).unwrap();
-    assert_eq!(
-        crate::support::extrinsic::encode(&complete, rows.as_ref()).unwrap()(0).unwrap(),
-        encoded
-    );
+    let rows = complete.decode(&[Some(&encoded)], &mut Charge::default()).unwrap();
+    assert_eq!(complete.encode(rows.as_ref(), 0).unwrap(), encoded);
     let RuntimeMetadata::V14(declared) = &metadata.1 else {
         panic!("V14 metadata");
     };
@@ -417,11 +378,8 @@ fn v14_extrinsics_with_a_call_require_address_and_signature_types() {
             .ty
             .type_params
             .retain(|parameter| parameter.name != missing);
-        let metadata = Arc::new(RuntimeMetadataPrefixed(
-            frame_metadata::META_RESERVED,
-            RuntimeMetadata::V14(damaged),
-        ));
-        let error = Table::try_new(metadata, &crate::support::schema::IDENTITY).unwrap_err();
+        let damaged = RuntimeMetadata::V14(damaged);
+        let error = Body::try_new(&damaged).err().unwrap();
         assert_eq!(error.kind(), ErrorKind::Source);
         assert!(matches!(error, ExtrinsicError::ReadSignature(actual) if *actual == expected));
     }

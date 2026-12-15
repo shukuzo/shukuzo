@@ -1,6 +1,6 @@
 //! Compiles a declaration in wire order against the selected result fields in column order.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, FieldRef};
@@ -27,6 +27,7 @@ mod outer;
 pub struct Selection {
     field: FieldRef,
     nulls: Nulls,
+    ss58: Option<crate::ss58::Format>,
 }
 
 #[derive(Debug, Default)]
@@ -38,7 +39,12 @@ struct Nulls {
 impl Selection {
     /// Selects the whole field.
     pub fn new(field: FieldRef) -> Self {
-        Self { field, nulls: Nulls::default() }
+        Self { field, nulls: Nulls::default(), ss58: None }
+    }
+
+    /// The field shared by every declaration in this selection.
+    pub const fn field(&self) -> &FieldRef {
+        &self.field
     }
 
     /// Reserves NULL for absence at a member path, empty for the root.
@@ -50,15 +56,16 @@ impl Selection {
         nulls.absent = true;
     }
 
+    /// Sets the chain's SS58 format for decoding `Tree::Account` leaves to text.
+    pub const fn with_ss58(mut self, format: Option<crate::ss58::Format>) -> Self {
+        self.ss58 = format;
+        self
+    }
+
     /// Narrows the selection to the given Arrow field paths.
     pub fn project(mut self, paths: &[&[usize]]) -> Result<Self, DecodeError> {
         self.field = decode::select(&self.field, paths)?;
         Ok(self)
-    }
-
-    /// The field shared by every declaration in this selection.
-    pub const fn field(&self) -> &FieldRef {
-        &self.field
     }
 }
 
@@ -93,16 +100,18 @@ enum Scope {
     Event,
 }
 
-type MemberReport<'a> = dyn FnMut(Binding<'_>) -> Result<Option<u32>, AlignmentError> + 'a;
+type MemberReport<'report> =
+    dyn FnMut(Binding<'_>) -> Result<Option<u32>, AlignmentError> + 'report;
 
-enum Report<'a> {
+pub(crate) enum Report<'report> {
     Account,
-    Members(&'a mut MemberReport<'a>),
+    Members(&'report mut MemberReport<'report>),
 }
 
-struct Target<'tree> {
+pub(crate) struct Target<'tree> {
     report: Option<Report<'tree>>,
     source: Binding<'tree>,
+    ss58: Option<crate::ss58::Format>,
     scope: Scope,
     slots: BTreeMap<(Scope, Option<u32>), u32>,
     pending: Vec<(Scope, &'tree Tree)>,
@@ -112,7 +121,7 @@ struct Target<'tree> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Place {
+pub(crate) enum Place {
     Ordinary,
     Reserved,
     Compact,
@@ -126,126 +135,102 @@ struct Part {
     direct: bool,
 }
 
-impl Program {
-    /// Compiles a wire declaration into the selected column.
-    pub fn declared<'tree, Source: Into<Binding<'tree>>>(
-        source: Source,
-        selection: &Selection,
-        charge: &mut Charge,
-    ) -> Result<Self, AlignmentError> {
-        let source = source.into();
-        Self::from_payload(
-            source,
-            Payload::Single(source.tree),
-            Place::Ordinary,
-            selection,
-            None,
-            charge,
-        )
-    }
+pub(crate) fn compile(
+    source: &Binding<'_>,
+    selection: &Selection,
+    charge: &mut Charge,
+) -> Result<Program, AlignmentError> {
+    compile_payload(*source, Payload::Single(source.tree), Place::Ordinary, selection, None, charge)
+}
 
-    /// Compiles a wire walk that reports each occurrence of the SDK account type.
-    pub fn address<'tree, Source: Into<Binding<'tree>>>(
-        source: Source,
-        charge: &mut Charge,
-    ) -> Result<Self, AlignmentError> {
-        let source = source.into();
-        let field = Arc::new(arrow::datatypes::Field::new("address", DataType::Null, true));
-        Self::from_payload(
-            source,
-            Payload::Single(source.tree),
-            Place::Ordinary,
-            &Selection::new(field),
-            Some(Report::Account),
-            charge,
-        )
-    }
+pub(crate) fn compile_address(
+    source: &Binding<'_>,
+    charge: &mut Charge,
+) -> Result<Program, AlignmentError> {
+    let field = Arc::new(arrow::datatypes::Field::new("address", DataType::Null, true));
+    compile_payload(
+        *source,
+        Payload::Single(source.tree),
+        Place::Ordinary,
+        &Selection::new(field),
+        Some(Report::Account),
+        charge,
+    )
+}
 
-    /// Compiles a wire walk that validates one value without writing output columns.
-    pub fn skip_declared<'tree, Source: Into<Binding<'tree>>>(
-        source: Source,
-        charge: &mut Charge,
-    ) -> Result<Self, AlignmentError> {
-        let source = source.into();
-        let field = Arc::new(arrow::datatypes::Field::new("skip", DataType::Null, true));
-        Self::from_payload(
-            source,
-            Payload::Single(source.tree),
-            Place::Ordinary,
-            &Selection::new(field),
-            None,
-            charge,
-        )
-    }
+pub(crate) fn compile_skip(
+    source: &Binding<'_>,
+    charge: &mut Charge,
+) -> Result<Program, AlignmentError> {
+    let field = Arc::new(arrow::datatypes::Field::new("skip", DataType::Null, true));
+    compile_payload(
+        *source,
+        Payload::Single(source.tree),
+        Place::Ordinary,
+        &Selection::new(field),
+        None,
+        charge,
+    )
+}
 
-    /// Compiles the same wire walk with local member numbers for scans. A binding is chosen
-    /// once for each declaration site, including sites inside a recursive body.
-    pub fn reporting<
-        'tree,
-        Source: Into<Binding<'tree>>,
-        Bind: FnMut(Binding<'_>) -> Result<Option<u32>, AlignmentError>,
-    >(
-        source: Source,
-        selection: &Selection,
-        mut report: Bind,
-        charge: &mut Charge,
-    ) -> Result<Self, AlignmentError> {
-        let source = source.into();
-        Self::from_payload(
-            source,
-            Payload::Single(source.tree),
-            Place::Ordinary,
-            selection,
-            Some(Report::Members(&mut report)),
-            charge,
-        )
-    }
+pub(crate) fn compile_reporting<Bind: FnMut(Binding<'_>) -> Result<Option<u32>, AlignmentError>>(
+    source: &Binding<'_>,
+    selection: &Selection,
+    mut report: Bind,
+    charge: &mut Charge,
+) -> Result<Program, AlignmentError> {
+    compile_payload(
+        *source,
+        Payload::Single(source.tree),
+        Place::Ordinary,
+        selection,
+        Some(Report::Members(&mut report)),
+        charge,
+    )
+}
 
-    fn from_payload<'tree>(
-        source: Binding<'tree>,
-        payload: Payload<'_>,
-        place: Place,
-        selection: &Selection,
-        report: Option<Report<'tree>>,
-        charge: &mut Charge,
-    ) -> Result<Self, AlignmentError> {
-        let field = selection.field();
-        let target = Target {
-            report,
-            source,
-            scope: Scope::Member,
-            slots: BTreeMap::new(),
-            pending: Vec::new(),
-            references: Vec::new(),
-            reserved: Vec::new(),
-            allocation: charge.split(0),
-        };
-        let reported = BTreeSet::new();
-        let mut compiler = Compiler::new(target, &reported);
-        admission::reserve(
-            &mut compiler.schema.allocation,
-            size_of::<Layout>() + 2 * size_of::<usize>(),
-        )?;
-        let root = compiler.output(None, field, Some(&selection.nulls), Some(1), Depth::ROOT)?;
-        let part = match payload {
-            Payload::Single(tree) => compiler.part(tree, Some(root), place, Depth::ROOT)?,
-            Payload::Record(fields) => compiler.record(
-                fields,
-                Some(root),
-                place,
-                Depth::ROOT.descend().ok_or(AlignmentError::Nesting)?,
-            )?,
-            Payload::Unit => {
-                compiler.part(&Tree::Record(Vec::new()), Some(root), place, Depth::ROOT)?
-            }
-        };
-        let recursive = compiler.resolve()?;
-        let op = part.write.expect("a selected root has an operation");
-        let allocation = core::mem::take(&mut compiler.schema.allocation);
-        Ok(compiler
-            .finish(Arc::clone(field), op, part.pass, None, true, recursive)
-            .own_build(allocation))
-    }
+pub(crate) fn compile_payload<'tree>(
+    source: Binding<'tree>,
+    payload: Payload<'_>,
+    place: Place,
+    selection: &Selection,
+    report: Option<Report<'tree>>,
+    charge: &mut Charge,
+) -> Result<Program, AlignmentError> {
+    let field = selection.field();
+    let target = Target {
+        report,
+        source,
+        ss58: selection.ss58,
+        scope: Scope::Member,
+        slots: BTreeMap::new(),
+        pending: Vec::new(),
+        references: Vec::new(),
+        reserved: Vec::new(),
+        allocation: charge.split(0),
+    };
+    let mut compiler = Compiler::new(target);
+    admission::reserve(
+        &mut compiler.schema.allocation,
+        size_of::<Layout>() + 2 * size_of::<usize>(),
+    )?;
+    let root = compiler.output(None, field, Some(&selection.nulls), Some(1), Depth::ROOT)?;
+    let part = match payload {
+        Payload::Single(tree) => compiler.part(tree, Some(root), place, Depth::ROOT)?,
+        Payload::Record(fields) => compiler.record(
+            fields,
+            Some(root),
+            place,
+            Depth::ROOT.descend().ok_or(AlignmentError::Nesting)?,
+        )?,
+        Payload::Unit => {
+            compiler.part(&Tree::Record(Vec::new()), Some(root), place, Depth::ROOT)?
+        }
+    };
+    let recursive = compiler.resolve()?;
+    let op = part.write.expect("a selected root has an operation");
+    let allocation = core::mem::take(&mut compiler.schema.allocation);
+    Ok(compiler.finish(Arc::clone(field), op, part.pass, recursive).own_build(allocation))
 }
 
 fn member_error(error: AlignmentError, member: &str) -> AlignmentError {
@@ -259,7 +244,7 @@ fn member_error(error: AlignmentError, member: &str) -> AlignmentError {
     DecodeError::MissingDeclaration { path }.into()
 }
 
-impl Compiler<'_, Target<'_>> {
+impl Compiler<Target<'_>> {
     fn reference(&mut self, scope: Scope, local: Option<u32>) -> Result<Skip, AlignmentError> {
         let recursive = self.slot(scope, local)?;
         // Each occurrence belongs to its own selected field. Only the body is shared.
@@ -419,7 +404,7 @@ impl Compiler<'_, Target<'_>> {
             && *self.data(node) == DataType::Null
         {
             let pass = self.lower(tree, None, place, depth)?.pass;
-            let write = Some(self.push(Op::Null { node, skip: pass, ty: None }));
+            let write = Some(self.push(Op::Null { node, skip: pass }));
             return Ok(Part { pass, write, direct: false });
         }
         let tree = tree.body();
@@ -452,15 +437,43 @@ impl Compiler<'_, Target<'_>> {
             Tree::Bits(bits) => self.bits(bits.0, output),
             Tree::Enum(arms) => self.choices(Variants::Enum(arms).choices(), output, below),
             Tree::Option(inner) => self.optional(inner, output, place, below),
-            Tree::Account | Tree::ModuleError => {
-                let size = if matches!(tree, Tree::Account) { 32 } else { 5 };
-                let pass = self.fixed(program::to_usize(size));
-                if let Some(node) = output
-                    && !byte_field(Some(size), self.data(node))
-                {
-                    return Err(AlignmentError::Incompatible);
+            Tree::Account => {
+                let pass = self.fixed(crate::ss58::ACCOUNT_BYTES);
+                let leaf = match output {
+                    Some(node) if *self.data(node) == DataType::Utf8View => {
+                        let Some(format) = self.schema.ss58 else {
+                            return Err(AlignmentError::MissingSs58Format);
+                        };
+                        Leaf::Account(format)
+                    }
+                    Some(node) if byte_field(Some(32), self.data(node)) => Leaf::Bytes(Some(32)),
+                    Some(_) => return Err(AlignmentError::Incompatible),
+                    None => Leaf::Bytes(Some(32)),
+                };
+                Ok(self.leaf_part(pass, output, leaf))
+            }
+            Tree::ModuleError => {
+                let pass = self.fixed(5);
+                let Some(node) = output else {
+                    return Ok(self.leaf_part(pass, None, Leaf::Bytes(Some(5))));
+                };
+                if byte_field(Some(5), self.data(node)) {
+                    return Ok(self.leaf_part(pass, Some(node), Leaf::Bytes(Some(5))));
                 }
-                Ok(self.leaf_part(pass, output, Leaf::Bytes(Some(size))))
+                let DataType::Struct(fields) = self.data(node) else {
+                    return Err(AlignmentError::Incompatible);
+                };
+                for field in fields {
+                    match (field.name().as_str(), field.data_type()) {
+                        ("pallet" | "name" | "value", DataType::Utf8View) => {}
+                        _ => return Err(AlignmentError::IncompatibleMember(field.name().clone())),
+                    }
+                }
+                let pallet = self.child(node, "pallet");
+                let name = self.child(node, "name");
+                let value = self.child(node, "value");
+                let write = Some(self.push(Op::ModuleError { node, pallet, name, value }));
+                Ok(Part { pass, write, direct: false })
             }
             Tree::Recursive(index) => {
                 let pass = self.reference(self.schema.scope, Some(*index))?;
@@ -495,7 +508,7 @@ impl Compiler<'_, Target<'_>> {
     }
 
     fn leaf_part(&mut self, pass: Skip, output: Option<u32>, leaf: Leaf) -> Part {
-        let write = output.map(|node| self.push(Op::Leaf { node, leaf, ty: None }));
+        let write = output.map(|node| self.push(Op::Leaf { node, leaf }));
         let direct = match (pass, output) {
             (Skip::Bytes { size: size @ 1.., exact: _ }, Some(node)) => {
                 let data = self.data(node);
@@ -541,7 +554,7 @@ impl Compiler<'_, Target<'_>> {
             {
                 return Err(AlignmentError::Incompatible);
             }
-            let write = output.map(|node| self.push(Op::Unit { node, ty: None }));
+            let write = output.map(|node| self.push(Op::Unit { node }));
             return Ok(Part { pass: self.fixed(0), write, direct: output.is_some() });
         }
         if let Some(node) = output
@@ -575,7 +588,7 @@ impl Compiler<'_, Target<'_>> {
         let pass = self.end_fields(region, skips);
         let write = if let Some(node) = output {
             let members = self.folded(ops);
-            Some(self.push(Op::Struct { node, ty: None, members }))
+            Some(self.push(Op::Struct { node, members }))
         } else {
             None
         };
@@ -620,7 +633,6 @@ impl Compiler<'_, Target<'_>> {
         let scratch = self.scratch();
         let write = self.push(Op::List(Sequence {
             node,
-            ty: None,
             item,
             length,
             cut: part.pass,
@@ -732,7 +744,7 @@ impl Compiler<'_, Target<'_>> {
             Some(target) => {
                 let names =
                     Tags::new(choices.map(|choice| choice.name), &mut self.schema.allocation)?;
-                Some(Tag::Name { node: target, names })
+                Some(Tag { node: target, names })
             }
             None => None,
         };
@@ -740,10 +752,10 @@ impl Compiler<'_, Target<'_>> {
         let scratch = self.scratch();
         let write = self.push(Op::Variant(Box::new(Variant {
             node,
-            dispatch: program::Dispatch::Walk { walk, arms: arms.into_boxed_slice() },
+            walk,
+            arms: arms.into_boxed_slice(),
             scratch,
             tag,
-            variants: None,
             flat,
         })));
         Ok(Part { pass, write: Some(write), direct: false })
@@ -756,7 +768,7 @@ impl Compiler<'_, Target<'_>> {
             return Err(AlignmentError::Incompatible);
         }
         let pass = self.walk(Walk::Bits(format));
-        let write = output.map(|node| self.push(Op::Bits { node, ty: None, format }));
+        let write = output.map(|node| self.push(Op::Bits { node, format }));
         Ok(Part { pass, write, direct: false })
     }
 }

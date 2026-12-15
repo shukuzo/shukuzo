@@ -1469,7 +1469,7 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
         let reader = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20)
             .unwrap()
             .execute(
-                "SELECT spec_version, metadata_identity FROM runtimes ORDER BY spec_version",
+                "SELECT spec_version, spec_name FROM runtimes ORDER BY spec_version",
                 ParamValues::List(Vec::new()),
             )
             .await
@@ -2844,4 +2844,157 @@ async fn a_root_mismatch_refuses_the_block_without_recording_changes() {
     );
     assert_eq!(store.head(), head);
     assert!(store.capture().unwrap().records().eq(captured.records()));
+}
+
+#[derive(scale_info::TypeInfo)]
+#[expect(dead_code, reason = "only the declared error enum shape is read")]
+enum ErrorV1 {
+    #[codec(index = 9)]
+    Denied,
+}
+
+#[derive(scale_info::TypeInfo)]
+#[expect(dead_code, reason = "only the declared error enum shape is read")]
+enum ErrorV2 {
+    #[codec(index = 9)]
+    Frozen,
+}
+
+#[tokio::test]
+async fn runtime_call_resolves_module_error_against_post_state() {
+    let make_code = |spec: u32, error_ty: scale_info::MetaType| -> Vec<u8> {
+        let returned =
+            sp_runtime::ModuleError { index: 7, error: [9, 0, 0, 0], message: None }.encode();
+        let pallet = v15::PalletMetadata {
+            name: "Ledger",
+            storage: None,
+            calls: None,
+            event: None,
+            constants: Vec::new(),
+            error: Some(v15::PalletErrorMetadata { ty: error_ty }),
+            index: 7,
+            docs: Vec::new(),
+        };
+        let metadata: frame_metadata::RuntimeMetadataPrefixed = v15::RuntimeMetadataV15::new(
+            vec![pallet],
+            v15::ExtrinsicMetadata {
+                version: 4,
+                address_ty: scale_info::meta_type::<()>(),
+                call_ty: scale_info::meta_type::<()>(),
+                signature_ty: scale_info::meta_type::<()>(),
+                extra_ty: scale_info::meta_type::<()>(),
+                signed_extensions: Vec::new(),
+            },
+            scale_info::meta_type::<()>(),
+            vec![v15::RuntimeApiMetadata {
+                name: "Example",
+                methods: vec![v15::RuntimeApiMethodMetadata {
+                    name: "read",
+                    inputs: Vec::new(),
+                    output: scale_info::meta_type::<sp_runtime::ModuleError>(),
+                    docs: Vec::new(),
+                }],
+                docs: Vec::new(),
+            }],
+            v15::OuterEnums {
+                call_enum_ty: scale_info::meta_type::<()>(),
+                event_enum_ty: scale_info::meta_type::<()>(),
+                error_enum_ty: scale_info::meta_type::<()>(),
+            },
+            v15::CustomMetadata { map: BTreeMap::new() },
+        )
+        .into();
+        runtime::checking(
+            &[
+                (
+                    "Core_version",
+                    runtime::version(
+                        "generated",
+                        spec,
+                        1,
+                        &[("Core", 4), ("Metadata", 1), ("Example", 1), ("AuraApi", 1)],
+                    )
+                    .encode(),
+                ),
+                ("Metadata_metadata", metadata.encode().encode()),
+                ("AuraApi_slot_duration", 1000_u64.encode()),
+            ],
+            &[("Example_read", Vec::new(), returned)],
+        )
+    };
+
+    let codes = [
+        make_code(1, scale_info::meta_type::<ErrorV1>()),
+        make_code(2, scale_info::meta_type::<ErrorV2>()),
+    ];
+    let states = codes.map(|code| BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]));
+    let headers = history::headers(
+        4093,
+        H256::zero(),
+        states.iter().map(|state| {
+            (
+                BlakeTwo256::trie_root(state.clone().into_iter().collect(), StateVersion::V1),
+                BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V1),
+            )
+        }),
+    );
+    let forks: Vec<_> = headers
+        .iter()
+        .enumerate()
+        .map(|(index, header)| spec::fork(index as u64, (header.hash(), header.number)))
+        .collect();
+    let document =
+        serde_json::to_vec(&spec::document("call-error-post", states[0].clone(), &forks)).unwrap();
+    let directory = shukuzo_test_utils::directory::scratch();
+    let store = crate::setup::store(directory.path(), &document, 32);
+    let mut authority = store.authority_set();
+    for (index, (header, state)) in headers.iter().zip(states).enumerate() {
+        let at = authority.advance(core::slice::from_ref(header), None).unwrap().unwrap();
+        if index == 0 {
+            let rows = state.into_iter().map(|(key, value)| shukuzo_store::Row {
+                child: None,
+                key,
+                value: StorageBytes::hashed(value),
+            });
+            shukuzo_store::testing::bootstrap(&store, rows, &at);
+        } else {
+            let main = state.into_iter().map(|(key, value)| (key, Some(value))).collect();
+            let body = history::empty_body();
+            shukuzo_store::testing::commit(&store, header.clone(), main, Vec::new(), body, &at)
+                .unwrap();
+        }
+    }
+    let wasm = runtime::executor();
+    let executor = Arc::new(
+        sc_service::LocalCallExecutor::new(
+            Arc::clone(&store),
+            wasm.clone(),
+            sc_service::ClientConfig::default(),
+            sc_client_api::execution_extensions::ExecutionExtensions::new(None, Arc::new(wasm)),
+        )
+        .unwrap(),
+    );
+    let head = Head::new(Arc::clone(&store));
+    let at_upgrade =
+        store.finalized(Some(&sp_runtime::generic::BlockId::Number(4094))).unwrap().unwrap();
+    let session = Session::new(&head, at_upgrade, 64 << 20).unwrap().with_executor(executor);
+    let reader = session
+        .execute(
+            "SELECT value.pallet, value.name FROM runtime_call('Example', 'read', block => 4094)",
+            ParamValues::List(Vec::new()),
+        )
+        .await
+        .unwrap();
+    let schema = reader.schema();
+    let batches = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
+        .await
+        .unwrap()
+        .unwrap();
+    let rows = arrow::compute::concat_batches(&schema, &batches).unwrap();
+    assert_eq!(rows.num_rows(), 1);
+    let pallet =
+        rows.column(0).as_any().downcast_ref::<arrow::array::StringViewArray>().unwrap().value(0);
+    let name =
+        rows.column(1).as_any().downcast_ref::<arrow::array::StringViewArray>().unwrap().value(0);
+    assert_eq!((pallet, name), ("Ledger", "Frozen"));
 }

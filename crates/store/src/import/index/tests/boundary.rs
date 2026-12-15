@@ -1,15 +1,14 @@
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, BooleanArray, StringArray, StructArray, UInt8Array, UInt32Array};
+use arrow::array::{StringArray, StringViewArray, StructArray, UInt8Array, UInt32Array};
 use arrow::datatypes::DataType;
 use frame_decode::storage::StorageHasher;
 use frame_metadata::RuntimeMetadata;
-use parity_scale_codec::Encode as _;
 use scale_info::TypeInfo;
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::memory::{Budget, MemoryError};
-use shukuzo_core::schema::Schema;
-use shukuzo_core::schema::alignment::{AlignmentError, Declaration};
+use shukuzo_core::schema::alignment::{AlignmentError, Declaration, Domain};
+use shukuzo_core::schema::declaration::Runtime;
 
 use super::super::boundary::{Boundary, Member};
 use super::super::domain::TypeDomain;
@@ -27,9 +26,13 @@ fn declaration_with_registry<T: TypeInfo + 'static>(extra: bool) -> (Program, De
     let metadata = prefixed::<(), T>(false, false, extra);
     let RuntimeMetadata::V15(version) = &metadata.1 else { unreachable!() };
     let id = version.extrinsic.address_ty.id;
-    let identity = sp_crypto_hashing::blake2_256(&metadata.encode());
-    let schema = Schema::try_new(Arc::new(metadata), &identity, &[("key", id)]).unwrap();
-    (Program::try_new(&schema, 0).unwrap(), Declaration::try_new(&schema, 0).unwrap())
+    let runtime = Runtime::read(&metadata.1).unwrap();
+    let wire = runtime.tree(id).unwrap();
+    let mut charge = admission();
+    let declaration = Declaration::bound("key", (&wire).into(), &mut charge).unwrap();
+    let domain = Domain::new_charged(core::slice::from_ref(&declaration), &mut charge).unwrap();
+    let program = Program::declared(&(&wire).into(), &domain.selection(), &mut charge).unwrap();
+    (program, declaration)
 }
 
 fn members<'key>(key: &'key [u8], parts: &[Program], selected: &[usize]) -> Vec<Member<'key>> {
@@ -60,7 +63,7 @@ fn a_key_keeps_its_membership_when_the_declared_integer_widens() {
     let mut charge = admission();
     assert_eq!(boundary.changes(&old_members, &new_members, &mut charge).unwrap(), []);
     assert_eq!(
-        boundary.seeks(&UInt32Array::from(vec![65_536]), 0, &mut charge).unwrap(),
+        boundary.seeks(&UInt32Array::from(vec![65_536]), 0, None, &mut charge).unwrap(),
         [None, Some(vec![20, 1, 0, 0, 1, 0])]
     );
 }
@@ -89,7 +92,7 @@ fn a_refused_second_prefix_refunds_the_first_prefix() {
             .unwrap(),
         );
         let mut charge = budget.charge(0).unwrap();
-        let result = boundary.seeks(&literal, 0, &mut charge);
+        let result = boundary.seeks(&literal, 0, None, &mut charge);
         let admissions = state.lock().1;
         (result, admissions, charge.bytes(), budget.remaining(), budget.limit())
     };
@@ -138,23 +141,18 @@ fn an_untouched_key_uses_distinct_prefixes_for_retagged_members() {
     let after = members(&stable, &[new_key], &[0]);
     assert_eq!(boundary.changes(&before, &after, &mut charge).unwrap(), []);
     let DataType::Struct(fields) = boundary.field().data_type() else { unreachable!() };
-    let DataType::Struct(arms) = fields[1].data_type() else { unreachable!() };
-    let arms_array = StructArray::new(
-        arms.clone(),
-        arms.iter()
-            .map(|arm| -> ArrayRef {
-                Arc::new(BooleanArray::from(vec![(arm.name() == "First").then_some(true)]))
-            })
-            .collect(),
-        None,
-    );
     let literal = StructArray::new(
         fields.clone(),
-        vec![Arc::new(StringArray::from(vec!["First"])), Arc::new(arms_array)],
+        vec![Arc::new(StringViewArray::from(vec!["First"]))],
         None,
     );
     assert_eq!(
-        boundary.seeks(&literal, 0, &mut charge).unwrap(),
+        boundary.seeks(&literal, 0, None, &mut charge).unwrap(),
+        [Some(vec![8, 0, 0]), Some(vec![8, 1, 1])]
+    );
+    let text = StringArray::from(vec!["First"]);
+    assert_eq!(
+        boundary.seeks(&text, 0, None, &mut charge).unwrap(),
         [Some(vec![8, 0, 0]), Some(vec![8, 1, 1])]
     );
 }
@@ -194,9 +192,12 @@ fn a_missing_named_field_and_zero_are_different_key_members() {
         ],
         None,
     );
-    assert_eq!(boundary.seeks(&literals, 0, &mut charge).unwrap(), [Some(vec![12, 0, 7, 0]), None]);
     assert_eq!(
-        boundary.seeks(&literals, 1, &mut charge).unwrap(),
+        boundary.seeks(&literals, 0, None, &mut charge).unwrap(),
+        [Some(vec![12, 0, 7, 0]), None]
+    );
+    assert_eq!(
+        boundary.seeks(&literals, 1, None, &mut charge).unwrap(),
         [None, Some(vec![24, 1, 0, 7, 0, 0, 0])]
     );
 }
@@ -211,7 +212,7 @@ fn equivalent_declarations_share_one_unframed_seek() {
     let mut charge = admission();
     assert_eq!(boundary.changes(&before, &[], &mut charge).unwrap(), [(vec![8, 7, 0], false)]);
     assert_eq!(
-        boundary.seeks(&UInt32Array::from(vec![7]), 0, &mut charge).unwrap(),
+        boundary.seeks(&UInt32Array::from(vec![7]), 0, None, &mut charge).unwrap(),
         [None, Some(vec![8, 7, 0])]
     );
 }

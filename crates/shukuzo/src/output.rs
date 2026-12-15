@@ -49,7 +49,7 @@ async fn render<W: Write + Send + 'static>(
     let mut writer = match format {
         Format::Table => Sink::Table {
             output,
-            text: Text::new(&schema).map_err(CommandError::Write)?,
+            text: Text::try_new(&schema).map_err(CommandError::Write)?,
             widths: None,
         },
         Format::Json => file(output, &schema, export::Format::Json)?,
@@ -153,7 +153,7 @@ fn values(
     let mut values = Vec::with_capacity(columns.len());
     // reason: the batch and its reader share the same columns.
     for (field, array) in schema.fields().iter().zip(&columns) {
-        let formatter = text.formatter(array.as_ref(), field)?;
+        let formatter = Text::formatter(array.as_ref(), field)?;
         let mut column = Vec::with_capacity(array.len());
         for row in 0..array.len() {
             let cell = formatter.value(row).try_to_string()?;

@@ -5,12 +5,13 @@ use std::sync::Arc;
 use frame_decode::storage::{StorageHasher, StorageInfo, StorageKeyInfo};
 use parity_scale_codec::Encode;
 use scale_info::{PortableRegistry, Registry, TypeDef, TypeDefPrimitive, TypeInfo};
-use shukuzo_core::schema::Schema;
+use shukuzo_core::memory::Charge;
+use shukuzo_core::schema::alignment::{Declaration, Domain};
+use shukuzo_core::schema::declaration::Runtime;
 
 use crate::view_cases;
 
 const CALLS: u32 = 256;
-const IDENTITY: [u8; 32] = [0xA5; 32];
 
 #[derive(Encode, TypeInfo)]
 struct Wrapped<T>(T);
@@ -43,18 +44,7 @@ fn measure<T: TypeInfo + 'static, E: TypeInfo + 'static>(shape: &str, sequence: 
     let value_id = registry.register_type(&scale_info::meta_type::<T>()).id;
     let element_id = registry.register_type(&scale_info::meta_type::<E>()).id;
     let metadata = crate::columns::metadata(registry.into());
-    let owner = Schema::try_new(
-        Arc::new(metadata),
-        &IDENTITY,
-        &[
-            ("integer", key_ids[0]),
-            ("binary", key_ids[1]),
-            ("record", key_ids[2]),
-            ("stored", value_id),
-            ("element", element_id),
-        ],
-    )
-    .unwrap();
+    let runtime = Runtime::read(&metadata.1).unwrap();
     for count in [0, 1, 4, 16] {
         for mode in ["identity", "concatenated", "mixed"] {
             if count == 0 && mode != "identity" {
@@ -87,39 +77,40 @@ fn measure<T: TypeInfo + 'static, E: TypeInfo + 'static>(shape: &str, sequence: 
                 default_value: None,
                 use_old_v9_storage_hashers: false,
             };
-            let names: Vec<_> = (0..count).map(|index| format!("key_{index}")).collect();
-            let mut roots: Vec<_> = names
-                .iter()
-                .enumerate()
-                .map(|(index, name)| (name.as_str(), key_ids[index % key_ids.len()]))
-                .collect();
-            roots.push(("value", value_id));
-            let declared = owner.select(&roots).unwrap();
+            let compile = || {
+                let mut charge = Charge::default();
+                let mut fields = Vec::with_capacity(info.keys.len() + 1);
+                for (index, key) in info.keys.iter().enumerate() {
+                    let wire = runtime.tree(key.key_id).unwrap();
+                    let decl =
+                        Declaration::bound(&format!("key_{index}"), (&wire).into(), &mut charge)
+                            .unwrap();
+                    let domain = Domain::new_charged(&[decl], &mut charge).unwrap();
+                    fields.push(Arc::clone(domain.field()));
+                }
+                let wire = runtime.tree(info.value_id).unwrap();
+                let decl = Declaration::bound("value", (&wire).into(), &mut charge).unwrap();
+                let domain = Domain::new_charged(&[decl], &mut charge).unwrap();
+                fields.push(Arc::clone(domain.field()));
+                (fields, hashers.clone())
+            };
+            let selected = compile();
             let direct = || {
-                let _source = owner.clone();
-                let fields = declared
-                    .columns()
+                let fields = selected
+                    .0
                     .iter()
-                    .map(|(id, field)| (*id, Arc::new(view_cases::construct(field))))
+                    .map(|field| Arc::new(view_cases::construct(field)))
                     .collect::<Vec<_>>();
                 (fields, hashers.clone())
             };
-            let selected = owner.clone().storage(&info).unwrap();
-            let expected = direct();
-            assert_eq!(selected.schema.columns(), expected.0);
-            assert_eq!(selected.hashers, expected.1, "ordered storage hashers");
+            assert_eq!(selected, direct());
             assert_eq!(
-                sequence_shape(selected.schema.registry(), info.value_id),
+                sequence_shape(runtime.registry(), info.value_id),
                 sequence.map(|depth| (element_id, depth)),
                 "value sequence element and newtype depth"
             );
-            assert_eq!(selected.schema.identity(), IDENTITY);
-            assert!(selected.schema.is_shared());
-            assert!(core::ptr::eq(selected.schema.registry(), owner.registry()));
             let name = format!("a {shape} storage declaration with {count} {mode} keys");
-            shukuzo_test_utils::bench::bench(&format!("select {name}"), CALLS, || {
-                owner.clone().storage(&info).unwrap()
-            });
+            shukuzo_test_utils::bench::bench(&format!("select {name}"), CALLS, compile);
             shukuzo_test_utils::bench::bench(&format!("assemble {name} with arrow"), CALLS, direct);
         }
     }

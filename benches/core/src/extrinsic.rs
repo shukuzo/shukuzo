@@ -1,23 +1,21 @@
 //! Decoding an extrinsic into its typed row: the first signed extrinsic of the committed Finney
 //! slice's first block, typed by Finney's metadata.
 
-use std::sync::Arc;
-
 use frame_metadata::RuntimeMetadataPrefixed;
 use parity_scale_codec::{Compact, Decode as _, DecodeAll as _, Encode};
 use shukuzo_core::block::Header;
-use shukuzo_core::extrinsic::table::Table;
 use shukuzo_core::memory::Charge;
 use sp_runtime::OpaqueExtrinsic;
+
+use crate::envelope::Extrinsics;
 
 /// One slice block: its header, body and justification.
 type Block = (Header, Vec<OpaqueExtrinsic>, Option<Vec<u8>>);
 
 pub(crate) fn run() {
     let encoded = shukuzo_test_utils::vectors::protected("shapes/finney/metadata.scale");
-    let identity = sp_crypto_hashing::blake2_256(&encoded);
     let metadata = RuntimeMetadataPrefixed::decode_all(&mut encoded.as_slice()).unwrap();
-    let table = Table::try_new(Arc::new(metadata), &identity).unwrap().unwrap();
+    let extrinsics = Extrinsics::from_metadata(&metadata.1);
     let blocks = zstd::decode_all(
         shukuzo_test_utils::vectors::protected("slice/blocks.scale.zst").as_slice(),
     )
@@ -36,6 +34,6 @@ pub(crate) fn run() {
         .unwrap();
 
     shukuzo_test_utils::bench::bench("decode a signed extrinsic", 1_000, || {
-        table.rows(&[Some(&extrinsic)], &mut Charge::default()).unwrap()
+        extrinsics.body.decode(&[Some(&extrinsic)], &mut Charge::default()).unwrap()
     });
 }

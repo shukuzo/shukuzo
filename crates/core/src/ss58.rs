@@ -16,7 +16,7 @@ const WORDS: usize = FRAME / size_of::<u32>();
 const DOMAIN: &[u8; 7] = b"SS58PRE";
 
 /// The chain's non-reserved 14-bit network number.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Format(u16);
 
 /// The check that rejected an SS58 account.
@@ -32,6 +32,19 @@ pub enum DecodeError {
     PrefixMismatch,
     /// The input exceeds the maximum encoded length.
     TextTooLong,
+}
+
+impl DecodeError {
+    /// Human-readable reason naming `format` when the prefix differs.
+    pub fn reason(self, format: u16) -> String {
+        match self {
+            Self::ChecksumMismatch => String::from("invalid checksum"),
+            Self::InvalidDigit => String::from("invalid base58 character"),
+            Self::InvalidLength => String::from("invalid length or leading zeroes"),
+            Self::PrefixMismatch => format!("expected SS58 prefix {format}"),
+            Self::TextTooLong => format!("SS58 account exceeds {MAX_TEXT} characters"),
+        }
+    }
 }
 
 impl Format {

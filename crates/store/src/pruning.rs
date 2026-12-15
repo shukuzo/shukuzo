@@ -1,5 +1,5 @@
+use crate::StoreError;
 use crate::schema::Pallet;
-use crate::{StoreError, runtime};
 use frame_decode::storage::StorageInfo;
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use scale_info::PortableRegistry;
@@ -117,38 +117,6 @@ impl fmt::Display for Pruning {
             None => f.write_str(" --blocks-pruning archive-canonical"),
         }
     }
-}
-
-/// The index candidates `facts` declare: each index's source entries and key positions. The
-/// event entry their metadata selects is a source of every index with no key position, because
-/// its values, not its keys, hold occurrences.
-pub(crate) fn candidates(
-    facts: &runtime::Facts,
-    selected: Option<&BTreeSet<Entry>>,
-    charge: &mut shukuzo_core::memory::Charge,
-) -> Result<BTreeMap<Entry, BTreeMap<Entry, Vec<usize>>>, StoreError> {
-    use crate::code::declared::Unread;
-    if let Err(reason) = &facts.outcomes().events {
-        return Err(match reason {
-            Unread::UnknownType { id, entry: _ } => StoreError::UnknownType { id: *id },
-            Unread::Version(_) | Unread::Invalid(_) => {
-                StoreError::UnreadDeclaration(Box::new(reason.clone()))
-            }
-        });
-    }
-    let mut indices = indices(facts.registry(), facts.pallets(), selected, charge)?;
-    if let Some(events) = facts.outcomes().event().as_ref() {
-        for sources in indices.values_mut() {
-            if !sources.contains_key(events) {
-                charge.grow(with_entry(
-                    crate::availability::tree_bytes::<(Entry, Vec<usize>)>(1)?,
-                    events,
-                )?)?;
-                let _ = sources.insert(events.clone(), Vec::new());
-            }
-        }
-    }
-    Ok(indices)
 }
 
 /// `node` bytes of tree and the bytes of `entry`.

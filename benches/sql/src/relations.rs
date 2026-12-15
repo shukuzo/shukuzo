@@ -142,13 +142,13 @@ pub(crate) fn run() {
         (
             "answer extrinsics newest 200",
             format!(
-                "SELECT block, index, preamble, address, signature, call, extensions, signed_account FROM extrinsics WHERE block BETWEEN {start} AND {last} ORDER BY block DESC, index DESC LIMIT 200"
+                "SELECT block, index, preamble, address, signature, call, extensions FROM extrinsics WHERE block BETWEEN {start} AND {last} ORDER BY block DESC, index DESC LIMIT 200"
             ),
         ),
         (
             "answer extrinsics of one signer",
             format!(
-                "SELECT block, index, preamble, address, signature, call, extensions, signed_account FROM extrinsics WHERE block BETWEEN {start} AND {last} AND signed_account = X'{signer}'"
+                "SELECT block, index, preamble, address, signature, call, extensions FROM extrinsics WHERE block BETWEEN {start} AND {last} AND address.\"Id\" = ss58(X'{signer}')"
             ),
         ),
         (

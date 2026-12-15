@@ -837,63 +837,19 @@ mod tests {
             ],
         );
 
-        // reason: bootstrap derived the chain's one code and, recording it, prepared it and read
-        // its facts for what it declares. The facts, table and schema maps keep one entry for
-        // each identity they are asked for, `None` where it has no metadata; a table or schema
-        // derives from the facts its caller supplies, and one without metadata asks for none.
-        // The code's identity is kept once it is asked for.
-        let entries = |codes, preparations, facts, tables, schemas, identities| {
+        // reason: bootstrap derived the chain's one code and, recording it, prepared it.
+        let entries = |codes, preparations| {
             [
                 ("shukuzo_cache_entries{cache=codes}", codes),
                 ("shukuzo_cache_entries{cache=preparations}", preparations),
-                ("shukuzo_cache_entries{cache=facts}", facts),
-                ("shukuzo_cache_entries{cache=tables}", tables),
-                ("shukuzo_cache_entries{cache=schemas}", schemas),
-                ("shukuzo_cache_entries{cache=identities}", identities),
             ]
         };
-        reads(&registry, &entries(1, 1, 0, 0, 0, 0));
+        reads(&registry, &entries(1, 1));
         let code = sp_crypto_hashing::blake2_256(
             &store.state().unwrap().storage(sp_storage::well_known_keys::CODE).unwrap().unwrap(),
         );
-        let _ = store.metadata_identity(&code).unwrap();
-        let _ = store.runtimes().facts(&[1; 32], || Ok(None)).unwrap();
-        for identity in [[2; 32], [3; 32]] {
-            let _ = store.runtimes().table(&identity, || Ok(None)).unwrap();
-        }
-        for identity in [[4; 32], [5; 32], [6; 32], [7; 32]] {
-            let _ = store
-                .runtimes()
-                .storage(&identity, &shukuzo_core::merkle::Entry::Extrinsics, || Ok(None))
-                .unwrap();
-        }
-        reads(&registry, &entries(1, 1, 1, 2, 4, 1));
-        let metadata = store
-            .runtime(
-                &store
-                    .state()
-                    .unwrap()
-                    .storage(sp_storage::well_known_keys::CODE)
-                    .unwrap()
-                    .unwrap(),
-            )
-            .unwrap()
-            .metadata()
-            .unwrap();
-        let identity = metadata.identity();
-        let facts = store.facts(&metadata).unwrap().unwrap();
-        // reason: a schema the code declares is found by the code's identity, kept once.
-        for _ in 0..2 {
-            let _ = store
-                .runtimes()
-                .storage(&identity, &shukuzo_core::merkle::Entry::Extrinsics, || {
-                    Ok(Some(std::sync::Arc::clone(&facts)))
-                })
-                .unwrap();
-        }
-        reads(&registry, &entries(1, 1, 2, 2, 5, 1));
         store.runtimes().forget_code(code);
-        reads(&registry, &entries(0, 1, 2, 2, 5, 1));
+        reads(&registry, &entries(0, 1));
         drop(store);
         assert!(occupancy(&registry).is_empty());
     }

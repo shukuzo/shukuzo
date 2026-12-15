@@ -1,46 +1,52 @@
-use crate::history::tests;
-use crate::history::tests::bodies::{Call, Ledger};
+use std::collections::BTreeMap;
+
 use arrow::array::AsArray as _;
 use arrow::datatypes::UInt32Type;
 use datafusion::common::ParamValues;
 use frame_metadata::v16;
 use parity_scale_codec::{Compact, Encode};
-use scale_info::{MetaType, TypeInfo, meta_type};
-use shukuzo_test_support::runtime::metadata_code;
+use scale_info::{MetaType, TypeInfo};
 use sp_core::crypto::AccountId32;
 use sp_runtime::generic::Preamble;
 use sp_runtime::{MultiAddress, OpaqueExtrinsic};
-use sp_storage::well_known_keys::CODE;
-use std::collections::BTreeMap;
+
+use crate::history::tests;
+use crate::history::tests::bodies::{Call, Ledger};
 
 fn runtime(spec: u32, payload: MetaType) -> BTreeMap<Vec<u8>, Vec<u8>> {
     let extension = |ty| v16::TransactionExtensionMetadata {
         identifier: "Probe",
         ty,
-        implicit: meta_type::<()>(),
+        implicit: scale_info::meta_type::<()>(),
     };
     let native = v16::RuntimeMetadataV16::new(
         Vec::new(),
         v16::ExtrinsicMetadata {
             versions: vec![4, 5],
-            address_ty: meta_type::<MultiAddress<AccountId32, u32>>(),
-            call_ty: meta_type::<Call>(),
-            signature_ty: meta_type::<[u8; 64]>(),
+            address_ty: scale_info::meta_type::<MultiAddress<AccountId32, u32>>(),
+            call_ty: scale_info::meta_type::<Call>(),
+            signature_ty: scale_info::meta_type::<[u8; 64]>(),
             transaction_extensions_by_version: BTreeMap::from([
                 (0, vec![Compact(0)]),
                 (1, vec![Compact(1)]),
             ]),
-            transaction_extensions: vec![extension(payload), extension(meta_type::<bool>())],
+            transaction_extensions: vec![
+                extension(payload),
+                extension(scale_info::meta_type::<bool>()),
+            ],
         },
         Vec::new(),
         v16::OuterEnums {
-            call_enum_ty: meta_type::<Call>(),
-            event_enum_ty: meta_type::<()>(),
-            error_enum_ty: meta_type::<()>(),
+            call_enum_ty: scale_info::meta_type::<Call>(),
+            event_enum_ty: scale_info::meta_type::<()>(),
+            error_enum_ty: scale_info::meta_type::<()>(),
         },
         v16::CustomMetadata { map: BTreeMap::new() },
     );
-    BTreeMap::from([(CODE.to_vec(), metadata_code(spec, 1, native.into()))])
+    BTreeMap::from([(
+        sp_storage::well_known_keys::CODE.to_vec(),
+        shukuzo_test_support::runtime::metadata_code(spec, 1, native.into()),
+    )])
 }
 
 fn body<T: Encode>(payload: T) -> Vec<OpaqueExtrinsic> {
@@ -69,11 +75,11 @@ struct Different {
 
 #[tokio::test]
 async fn extension_alignment_follows_the_version_and_projected_member() {
-    let first = runtime(1, meta_type::<Before>());
-    let latest = runtime(3, meta_type::<Different>());
+    let first = runtime(1, scale_info::meta_type::<Before>());
+    let latest = runtime(3, scale_info::meta_type::<Different>());
     let (_directory, store, _, _) = tests::bootstrapped(
-        first[CODE].clone(),
-        vec![first, runtime(2, meta_type::<Wider>()), latest.clone(), latest],
+        first[sp_storage::well_known_keys::CODE].clone(),
+        vec![first, runtime(2, scale_info::meta_type::<Wider>()), latest.clone(), latest],
         [
             Vec::new(),
             body(Before { amount: 11, unused: 7 }),

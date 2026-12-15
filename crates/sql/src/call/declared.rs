@@ -9,12 +9,10 @@ use datafusion::common::{DataFusionError, Result, ScalarValue};
 use parity_scale_codec::{Compact, Encode as _};
 use shukuzo_core::decode::program::{Binding, Program};
 use shukuzo_core::memory::{Charge, MemoryError};
-use shukuzo_core::schema::ACCOUNT;
 use shukuzo_core::schema::alignment::{AlignmentError, Declaration, Domain};
 use shukuzo_core::schema::declaration::Tree;
 use shukuzo_store::code::declared::{Definition, Held, Kind, Method, Resolved};
 use shukuzo_store::{ReadView, StoreError};
-use sp_core::crypto::Ss58AddressFormat;
 use std::sync::Arc;
 
 /// Width in bytes of a view function identifier.
@@ -120,7 +118,7 @@ pub(crate) fn compile(
                 )));
             }
         };
-        let (_, spec) = store.declaring(code).map_err(external("call declarations"))?;
+        let spec = store.runtime_version(code).map_err(external("call declarations"))?.spec_version;
         let view_id = match resolved.definition.as_ref() {
             Definition::Api(_) => None,
             Definition::View(wire) => Some(wire.root.1),
@@ -174,7 +172,7 @@ pub(crate) fn compile(
     } else {
         None
     };
-    let format = store.chain().ss58_format();
+    let format = crate::ss58::format(store.chain().ss58_format());
     let mut calls = Vec::new();
     charge.reserve(&mut calls, declarations.len()).map_err(memory_error)?;
     for run in &declarations {
@@ -184,9 +182,11 @@ pub(crate) fn compile(
         })?;
         let binding = run.output_binding()?;
         let program = match &result {
-            Some(domain) => Program::declared(binding, &domain.selection(), charge)
-                .map_err(declaration_error)?,
-            None => Program::skip_declared(binding, charge).map_err(declaration_error)?,
+            Some(domain) => {
+                Program::declared(&binding, &domain.selection().with_ss58(format), charge)
+                    .map_err(declaration_error)?
+            }
+            None => Program::skip_declared(&binding, charge).map_err(declaration_error)?,
         };
         calls.push(Call { blocks: run.blocks.clone(), input, program });
     }
@@ -279,7 +279,7 @@ fn encode(
     run: &Signature,
     last: &Signature,
     values: &[ScalarValue],
-    format: Option<Ss58AddressFormat>,
+    format: Option<shukuzo_core::ss58::Format>,
     charge: &mut Charge,
 ) -> Result<Vec<u8>> {
     let mut input = Vec::new();
@@ -300,17 +300,7 @@ fn encode(
             Declaration::bound(name, binding, &mut workspace).map_err(declaration_error)?;
         let domain = Domain::new_charged(core::slice::from_ref(&declaration), &mut workspace)
             .map_err(declaration_error)?;
-        let field = domain.field();
-        let value = array(value, field, format)?;
-        let Some(bytes) = declaration
-            .native_literal(value.as_ref(), 0, &mut workspace)
-            .map_err(declaration_error)?
-        else {
-            return Err(DataFusionError::Plan(format!(
-                "argument {name} cannot be encoded as {}",
-                field.data_type()
-            )));
-        };
+        let bytes = encode_argument(&declaration, &domain, value, format, &mut workspace)?;
         allocation.reserve(&mut input, bytes.len()).map_err(memory_error)?;
         input.extend_from_slice(&bytes);
     }
@@ -335,17 +325,52 @@ fn encode(
     }
 }
 
-fn array(
+fn encode_argument(
+    declaration: &Declaration,
+    domain: &Domain,
     value: &ScalarValue,
-    field: &Field,
-    format: Option<Ss58AddressFormat>,
-) -> Result<ArrayRef> {
-    if field.metadata().contains_key(ACCOUNT)
-        && let Some(Some(text)) = value.try_as_str()
+    format: Option<shukuzo_core::ss58::Format>,
+    charge: &mut Charge,
+) -> Result<Vec<u8>> {
+    let field = domain.field();
+    let name = field.name();
+    let value = array(
+        value,
+        field,
+        if domain.is_account() { InputShape::Account } else { InputShape::Ordinary },
+    )?;
+    let Some(bytes) = declaration
+        .native_literal(value.as_ref(), 0, format, charge)
+        .map_err(|error| declaration_error(error).context(format!("argument {name}")))?
+    else {
+        return Err(DataFusionError::Plan(format!(
+            "argument {name} cannot be encoded as {}",
+            field.data_type()
+        )));
+    };
+    Ok(bytes)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputShape {
+    Ordinary,
+    Account,
+}
+
+fn array(value: &ScalarValue, field: &Field, shape: InputShape) -> Result<ArrayRef> {
+    if shape == InputShape::Account && arguments::is_binary(&value.data_type()) {
+        let fixed =
+            Field::new(field.name(), arrow::datatypes::DataType::FixedSizeBinary(32), false);
+        return arguments::array(value, &fixed);
+    }
+    if let Some(Some(text)) = value.try_as_str()
+        && let arrow::datatypes::DataType::FixedSizeBinary(width) = field.data_type()
     {
-        let account = crate::ss58::literal(text, format)
-            .map_err(|error| error.context(format!("argument {}", field.name())))?;
-        return arguments::array(&account, field);
+        let bytes = crate::ss58::fixed_hex(
+            text,
+            usize::try_from(*width).expect("fixed binary width is non-negative"),
+        )?;
+        return ScalarValue::FixedSizeBinary(*width, Some(bytes)).to_array();
     }
     arguments::call_array(value, field)
 }
@@ -360,9 +385,8 @@ fn declaration_error(error: AlignmentError) -> DataFusionError {
         AlignmentError::Schema(error) => {
             external("runtime call input")(SqlError::InvalidSchema(error))
         }
-        AlignmentError::Encode(error) => {
-            external("runtime call input")(SqlError::InvalidArrays(error))
-        }
+        AlignmentError::InvalidAccount { text: _, error: _, format: _ }
+        | AlignmentError::MissingSs58Format => DataFusionError::Plan(format!("{error}")),
         AlignmentError::Empty
         | AlignmentError::Incompatible
         | AlignmentError::IncompatibleMember(_)

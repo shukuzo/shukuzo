@@ -39,6 +39,13 @@ pub(crate) struct Decoding<'shape> {
     pub batch_size: NonZeroUsize,
     /// Whether the vectors that hold no value are decoded.
     pub empty: Emptiness,
+    /// The chain's SS58 prefix when formatting declared accounts as text.
+    pub ss58: Option<shukuzo_core::ss58::Format>,
+    /// Block-bound resolver for selected `sp_runtime::ModuleError` values.
+    pub errors: Option<&'shape mut crate::errors::Errors>,
+    /// For point reads (`VERSION AS OF block`), the requested point block whose declaration types
+    /// the rows; `None` for history reads where each row resolves at its own `row.block`.
+    pub point_block: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -109,11 +116,15 @@ pub(crate) struct Shapes {
     shapes: Vec<Shape>,
     memory: Arc<MemoryReservation>,
     charge: Option<Charge>,
+    ss58: Option<shukuzo_core::ss58::Format>,
 }
 
 impl Shapes {
-    pub(crate) const fn new(memory: Arc<MemoryReservation>) -> Self {
-        Self { shapes: Vec::new(), memory, charge: None }
+    pub(crate) const fn new(
+        memory: Arc<MemoryReservation>,
+        ss58: Option<shukuzo_core::ss58::Format>,
+    ) -> Self {
+        Self { shapes: Vec::new(), memory, charge: None, ss58 }
     }
 
     pub(crate) fn recipe(
@@ -144,10 +155,11 @@ impl Shapes {
                 aligned,
                 value_paths,
                 removed,
+                self.ss58,
                 charge.split(0),
             )?)),
             Declaration::Body(declared) => {
-                Recipe::Body(Arc::new(compile_body(declared, target, charge.split(0))?))
+                Recipe::Body(Arc::new(compile_body(declared, target, self.ss58, charge.split(0))?))
             }
         };
         charge
@@ -170,6 +182,7 @@ fn compile_storage(
     aligned: Option<&storage::Aligned>,
     value_paths: Option<&[Vec<usize>]>,
     removed: bool,
+    ss58: Option<shukuzo_core::ss58::Format>,
     mut charge: Charge,
 ) -> Result<DeclaredStorage> {
     let hashers = declared.hashers();
@@ -209,11 +222,12 @@ fn compile_storage(
             let selection = match aligned.and_then(|aligned| aligned.domain(&col_name)) {
                 Some(domain) => domain.selection(),
                 None => Selection::new(Arc::new(target.field_with_name(&col_name)?.clone())),
-            };
-            Program::declared(binding, &selection, &mut charge)
+            }
+            .with_ss58(ss58);
+            Program::declared(&binding, &selection, &mut charge)
                 .map_err(external("history projection"))?
         } else {
-            Program::skip_declared(binding, &mut charge).map_err(external("history projection"))?
+            Program::skip_declared(&binding, &mut charge).map_err(external("history projection"))?
         };
         keys.push(program);
     }
@@ -230,12 +244,18 @@ fn compile_storage(
                     None => selection,
                 }
             }
-            None => Selection::new(Arc::new(target.field_with_name("value")?.clone())),
-        };
-        Program::declared(value_binding, &base_selection, &mut charge)
+            None => {
+                let mut selection =
+                    Selection::new(Arc::new(target.field_with_name("value")?.clone()));
+                selection.reserve(&[]);
+                selection
+            }
+        }
+        .with_ss58(ss58);
+        Program::declared(&value_binding, &base_selection, &mut charge)
             .map_err(external("history projection"))?
     } else {
-        Program::skip_declared(value_binding, &mut charge)
+        Program::skip_declared(&value_binding, &mut charge)
             .map_err(external("history projection"))?
     };
     let limit = schema::batch_rows(target);
@@ -255,6 +275,7 @@ fn compile_storage(
 fn compile_body(
     declared: &storage::BodyDeclaration,
     target: &SchemaRef,
+    ss58: Option<shukuzo_core::ss58::Format>,
     mut charge: Charge,
 ) -> Result<DeclaredBodyProjection> {
     let mut columns = Vec::with_capacity(target.fields().len());
@@ -286,9 +307,8 @@ fn compile_body(
                     DeclaredBody::compile(
                         declared.envelope(),
                         outer,
-                        declared.identity,
                         members.clone(),
-                        declared.has_signer,
+                        ss58,
                         &mut charge,
                     )
                     .map_err(external("history projection"))?,
@@ -312,15 +332,15 @@ impl DeclaredStorage {
         &self,
         rows: &[Version<'_>],
         entry: &Entry,
-        batch_size: NonZeroUsize,
-        admit: &mut Charge,
+        decoding: &mut Decoding<'_>,
         out: &mut Vec<RecordBatch>,
     ) -> Result<()> {
         let prefix = entry_prefix(entry);
         if rows.iter().any(|row| !row.key.starts_with(prefix)) {
             return Err(external("history")(StoreError::UnexpectedKey));
         }
-        let step = self.limit.min(batch_size.get());
+        let step = self.limit.min(decoding.batch_size.get());
+        let mut admit = decoding.decoded.split(0);
         let mut at = 0;
         while at < rows.len() {
             let end = (at + step).min(rows.len());
@@ -331,14 +351,7 @@ impl DeclaredStorage {
                 .map_err(StoreError::from)
                 .map_err(external("history"))?;
             let mut value = if self.decode_value {
-                let bytes = slice.iter().fold(0_usize, |acc, row| {
-                    acc.saturating_add(row.value.map_or(0, |v| v.bytes.len()))
-                });
-                Some(
-                    self.value
-                        .decoder(slice.len(), bytes, &mut window)
-                        .map_err(external("history"))?,
-                )
+                Some(self.value.decoder(slice.len(), &mut window).map_err(external("history"))?)
             } else {
                 None
             };
@@ -346,30 +359,13 @@ impl DeclaredStorage {
             let mut blocks = Vec::with_capacity(slice.len());
             let mut hashed_flags = Vec::with_capacity(slice.len());
             for row in slice {
-                let hashed = match row.value {
-                    Some(StorageBytes { hashed, mut bytes }) => {
-                        if let Some(decoder) = value.take() {
-                            let (next, rest) =
-                                decoder.append(bytes, &mut window).map_err(external("history"))?;
-                            bytes = rest;
-                            value = Some(next);
-                        } else {
-                            self.value
-                                .pass(&mut bytes, &mut window.split(0))
-                                .map_err(external("history"))?;
-                        }
-                        if !bytes.is_empty() {
-                            return Err(external("history")(StoreError::UnexpectedBytes));
-                        }
-                        Some(hashed)
-                    }
-                    None => {
-                        if let Some(decoder) = &mut value {
-                            decoder.append_null(&mut window).map_err(external("history"))?;
-                        }
-                        None
-                    }
-                };
+                let hashed = self.decode_row(
+                    row,
+                    &mut value,
+                    decoding.errors.as_deref_mut(),
+                    decoding.point_block,
+                    &mut window,
+                )?;
                 suffixes.push(row.key.get(prefix.len()..).expect("checked entry prefix"));
                 blocks.push(row.block);
                 hashed_flags.push(hashed);
@@ -378,11 +374,26 @@ impl DeclaredStorage {
                 .map(|dec| dec.finish(&mut window))
                 .transpose()
                 .map_err(external("history"))?;
-            let keys = KeyBatch::selected(
+            let error_blocks: Vec<u32>;
+            let key_errors = match decoding.errors.as_deref_mut() {
+                Some(errors) => {
+                    let error_slice = match decoding.point_block {
+                        Some(block) => {
+                            error_blocks = vec![block; blocks.len()];
+                            error_blocks.as_slice()
+                        }
+                        None => blocks.as_slice(),
+                    };
+                    Some((error_slice, errors.as_resolver()))
+                }
+                None => None,
+            };
+            let keys = KeyBatch::selected_with(
                 &self.keys,
                 &self.hashers,
                 &suffixes,
                 Some(&self.key_mask),
+                key_errors,
                 &mut window,
             )
             .map_err(external("history"))?;
@@ -420,6 +431,36 @@ impl DeclaredStorage {
         }
         Ok(())
     }
+
+    fn decode_row<'program, 'input>(
+        &'program self,
+        row: &Version<'input>,
+        value: &mut Option<shukuzo_core::decode::program::Decoder<'program, 'input>>,
+        errors: Option<&mut crate::errors::Errors>,
+        point_block: Option<u32>,
+        window: &mut Charge,
+    ) -> Result<Option<bool>> {
+        let Some(StorageBytes { hashed, mut bytes }) = row.value else {
+            if let Some(decoder) = value {
+                decoder.append_null(window).map_err(external("history"))?;
+            }
+            return Ok(None);
+        };
+        if let Some(decoder) = value.take() {
+            let error_block = point_block.unwrap_or(row.block);
+            let resolver = errors.map(|errors| (error_block, errors.as_resolver()));
+            let (next, rest) =
+                decoder.append_with(bytes, resolver, window).map_err(external("history"))?;
+            bytes = rest;
+            *value = Some(next);
+        } else {
+            self.value.pass(&mut bytes, &mut window.split(0)).map_err(external("history"))?;
+        }
+        if !bytes.is_empty() {
+            return Err(external("history")(StoreError::UnexpectedBytes));
+        }
+        Ok(Some(hashed))
+    }
 }
 
 struct BodyRow<'input> {
@@ -435,6 +476,7 @@ impl DeclaredBodyProjection {
         versions: &[Version<'_>],
         empty: Emptiness,
         batch_size: NonZeroUsize,
+        errors: Option<&mut crate::errors::Errors>,
         admit: &mut Charge,
         out: &mut Vec<RecordBatch>,
     ) -> Result<()> {
@@ -453,13 +495,14 @@ impl DeclaredBodyProjection {
                 }
             }
         }
-        self.emit_parts(&parts, batch_size, admit, out)
+        self.emit_parts(&parts, batch_size, errors, admit, out)
     }
 
     fn decode_batch(
         &self,
         batch: &RecordBatch,
         batch_size: NonZeroUsize,
+        errors: Option<&mut crate::errors::Errors>,
         admit: &mut Charge,
         out: &mut Vec<RecordBatch>,
     ) -> Result<()> {
@@ -476,13 +519,14 @@ impl DeclaredBodyProjection {
                 bytes: (!raw_values.is_null(row)).then(|| raw_values.value(row)),
             });
         }
-        self.emit_parts(&parts, batch_size, admit, out)
+        self.emit_parts(&parts, batch_size, errors, admit, out)
     }
 
     fn emit_parts(
         &self,
         parts: &[BodyRow<'_>],
         batch_size: NonZeroUsize,
+        mut errors: Option<&mut crate::errors::Errors>,
         admit: &mut Charge,
         out: &mut Vec<RecordBatch>,
     ) -> Result<()> {
@@ -493,9 +537,12 @@ impl DeclaredBodyProjection {
             let slice = &parts[at..end];
             let mut window = admit.split(0);
             let encoded: Vec<Option<&[u8]>> = slice.iter().map(|row| row.bytes).collect();
+            let blocks: Vec<u32> = slice.iter().map(|row| row.block).collect();
+            let body_errors =
+                errors.as_deref_mut().map(|errors| (blocks.as_slice(), errors.as_resolver()));
             let decoded_value = match &self.body {
                 Some(body) => Some(
-                    body.decode(&encoded, &mut window)
+                    body.decode_with(&encoded, body_errors, &mut window)
                         .map_err(StoreError::from)
                         .map_err(external("history"))?,
                 ),
@@ -603,7 +650,7 @@ pub(crate) fn bodies(
     batch: RecordBatch,
     mut raw: Charge,
     typed: Option<&Typed>,
-    decoding: &Decoding<'_>,
+    decoding: &mut Decoding<'_>,
 ) -> Result<Batches> {
     let mut batches = Vec::new();
     match typed {
@@ -683,19 +730,20 @@ fn stored(
     if typed.columns.as_ref().is_some_and(|columns| columns.is_empty()) {
         return push_counted(rows.len(), decoding, out);
     }
-    let mut charge = decoding.decoded.split(0);
     if let Some(Recipe::Storage(projection)) = &declared.projection {
-        return projection.decode_versions(rows, entry, decoding.batch_size, &mut charge, out);
+        return projection.decode_versions(rows, entry, decoding, out);
     }
+    let charge = decoding.decoded.split(0);
     let projection = compile_storage(
         storage,
         decoding.fields,
         typed.aligned.as_deref(),
         None,
         typed.removed.is_some(),
-        charge.split(0),
+        decoding.ss58,
+        charge,
     )?;
-    projection.decode_versions(rows, entry, decoding.batch_size, &mut charge, out)
+    projection.decode_versions(rows, entry, decoding, out)
 }
 
 fn imported(
@@ -723,6 +771,7 @@ fn imported(
             rows,
             decoding.empty,
             decoding.batch_size,
+            decoding.errors.as_deref_mut(),
             &mut raw,
             out,
         );
@@ -730,11 +779,12 @@ fn imported(
     if let Some((_, declared)) = typed
         && let Some(extrinsics) = declared.extrinsics.as_ref()
     {
-        let projection = compile_body(extrinsics, decoding.fields, raw.split(0))?;
+        let projection = compile_body(extrinsics, decoding.fields, decoding.ss58, raw.split(0))?;
         return projection.decode_versions(
             rows,
             decoding.empty,
             decoding.batch_size,
+            decoding.errors.as_deref_mut(),
             &mut raw,
             out,
         );
@@ -757,17 +807,29 @@ fn raw_batch(
     batch: RecordBatch,
     mut raw: Charge,
     typed: Option<(&Typed, &Declared)>,
-    decoding: &Decoding<'_>,
+    decoding: &mut Decoding<'_>,
     out: &mut Vec<RecordBatch>,
 ) -> Result<()> {
     if let Some((_, declared)) = typed
         && let Some(extrinsics) = declared.extrinsics.as_ref()
     {
         if let Some(Recipe::Body(projection)) = &declared.projection {
-            return projection.decode_batch(&batch, decoding.batch_size, &mut raw, out);
+            return projection.decode_batch(
+                &batch,
+                decoding.batch_size,
+                decoding.errors.as_deref_mut(),
+                &mut raw,
+                out,
+            );
         }
-        let projection = compile_body(extrinsics, decoding.fields, raw.split(0))?;
-        return projection.decode_batch(&batch, decoding.batch_size, &mut raw, out);
+        let projection = compile_body(extrinsics, decoding.fields, decoding.ss58, raw.split(0))?;
+        return projection.decode_batch(
+            &batch,
+            decoding.batch_size,
+            decoding.errors.as_deref_mut(),
+            &mut raw,
+            out,
+        );
     }
     push_sliced(&view(batch, decoding.fields, &mut raw)?, decoding.batch_size, out);
     Ok(())

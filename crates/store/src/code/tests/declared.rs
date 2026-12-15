@@ -95,12 +95,8 @@ pub(crate) fn row(
 ) -> Row {
     let held = declared.map(|(pallet, code)| {
         let metadata = metadata(code);
-        let info = metadata.pallets()[0]
-            .entries()
-            .find(|(name, _, _)| *name == member)
-            .unwrap()
-            .2
-            .unwrap();
+        let pallets = crate::schema::pallets(&metadata.original().1).unwrap();
+        let info = pallets[0].entries().find(|(name, _, _)| *name == member).unwrap().2.unwrap();
         let tree = types(&metadata).tree(info.value_id).unwrap();
         let bytes = (
             Vec::<u8>::new(),
@@ -125,10 +121,9 @@ fn metadata(code: &[u8]) -> crate::runtime::Metadata {
         .unwrap()
 }
 
-fn types(metadata: &crate::runtime::Metadata) -> shukuzo_core::schema::Schema {
-    shukuzo_core::schema::Schema::try_from_outer(
-        Arc::clone(metadata.original()),
-        &metadata.identity(),
+fn types(metadata: &crate::runtime::Metadata) -> shukuzo_core::schema::declaration::Runtime<'_> {
+    shukuzo_core::schema::declaration::Runtime::try_new(
+        &metadata.original().1,
         &metadata.resolution().as_ref().unwrap().outer,
     )
     .unwrap()
@@ -164,7 +159,8 @@ fn variant(kind: u8, member: &str, block: u32, code: &[u8]) -> Row {
 }
 
 pub(crate) fn envelope(block: u32, code: &[u8]) -> Row {
-    let types = types(&metadata(code));
+    let meta = metadata(code);
+    let types = types(&meta);
     let shukuzo_core::extrinsic::Envelope { general, components: roots, versions } =
         shukuzo_core::extrinsic::table::envelope(&types).unwrap();
     let mut compiler = Compiler::new(&types);
@@ -179,7 +175,8 @@ pub(crate) fn envelope(block: u32, code: &[u8]) -> Row {
 }
 
 pub(crate) fn outer(kind: u8, block: u32, code: &[u8]) -> Row {
-    let schema = types(&metadata(code));
+    let meta = metadata(code);
+    let schema = types(&meta);
     let [call, event] = schema.outer();
     let id = match kind {
         8 => call.unwrap(),
@@ -382,7 +379,8 @@ fn calls_events_and_the_envelope_are_names_of_their_own_kind() {
             assert_eq!(*hash, BlakeTwo256::hash(bytes).0);
             assert!(retained.is_empty());
             assert!(Arc::ptr_eq(&resolved.definition, &definition.definition));
-            let schema = types(&metadata(bytes));
+            let meta = metadata(bytes);
+            let schema = types(&meta);
             assert_eq!(
                 resolved.outer(OuterEnum::Call).unwrap().as_ref(),
                 &schema.outer_tree(schema.outer()[0].unwrap()).unwrap()
@@ -392,16 +390,16 @@ fn calls_events_and_the_envelope_are_names_of_their_own_kind() {
         let declared::Held::Typed { declared: Some((resolved, code)), .. } = &bound[1].1 else {
             unreachable!()
         };
-        let (_, spec) = store.declaring(code).unwrap();
+        let spec = store.prepared(code).unwrap().unwrap().0.spec_version;
         assert_eq!(spec, 2);
         let binding = resolved.bind(&Tree::OuterCall, &[]).unwrap();
         // Generated.Nested(Generated.Changed(u64::MAX)) needs the second registry.
         let encoded = [vec![0, 2, 0, 1], u64::MAX.encode()].concat();
         let call =
-            shukuzo_core::decode::program::Program::skip_declared(binding, &mut Charge::default())
+            shukuzo_core::decode::program::Program::skip_declared(&binding, &mut Charge::default())
                 .unwrap();
         let mut input = encoded.as_slice();
-        call.pass_checked(&mut input, &mut Charge::default()).unwrap();
+        call.pass(&mut input, &mut Charge::default()).unwrap();
         assert_eq!(input, b"");
     }
 }
@@ -842,7 +840,8 @@ fn admission_and_the_reader_have_the_same_nesting_boundary() {
         }
     }
     let code = shukuzo_test_support::runtime::metadata_code(1, 1, native.into());
-    let schema = types(&metadata(&code));
+    let meta = metadata(&code);
+    let schema = types(&meta);
     let input = Input { first: 0, codes: [code], substitutes: serde_json::json!({}) };
     let (_directory, store, _) = tests::coded(input, |_| 0, &[], |_| None, 8, None, 1024);
     let view = store.read_view();
@@ -1341,4 +1340,17 @@ fn absent_metadata_api_names_the_executing_block() {
         selected_metadata(&store, 5).unwrap_err().to_string(),
         "the runtime at block 5 has no Metadata API"
     );
+}
+
+#[test]
+fn errors_at_above_head_is_untyped_and_caps_interval_at_head() {
+    let (_directory, store, _) = tests::coded(Input::kept(0), |_| 0, &[], |_| None, 8, None, 1024);
+    let view = store.read_view();
+    let head = view.head().unwrap().0;
+    assert_eq!(head, 8);
+    let at_head = view.errors_at(head, &mut Charge::default()).unwrap();
+    assert_eq!(*at_head.states.end(), head);
+    assert!(matches!(at_head.state, declared::ErrorDeclarations::Typed { .. }));
+    let above = view.errors_at(head + 1, &mut Charge::default()).unwrap();
+    assert!(matches!(above.state, declared::ErrorDeclarations::Untyped));
 }

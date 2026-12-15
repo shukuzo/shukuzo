@@ -9,16 +9,14 @@ use parity_scale_codec::{Decode as _, Encode as _};
 use shukuzo_core::merkle::{Entry, StorageBytes};
 
 pub(crate) use crate::file::packed::directory::PACKED_FOOTER;
-use crate::file::packed::directory::{DIRECTORY_CHILD_BYTES, DIRECTORY_PAGE_HEADER};
 use crate::file::packed::{
     Arrays, Binding, Directory, Format, Kind, Packed, Region, RegionKey, RegionRole,
 };
 use crate::file::raw::paged::rows::KeyRows;
 use crate::file::raw::paged::{Keys, Sink, Source};
-use crate::file::raw::{Claim, Pages, PayloadKind, Reads, Row, body, checksum, storage, u32le};
+use crate::file::raw::{self, Claim, Pages, PayloadKind, Reads, Row};
 use crate::file::{Domain, Input, Range};
-use crate::tests::{allocated, read_rows};
-use crate::{ErrorKind, StoreError};
+use crate::{ErrorKind, StoreError, tests};
 
 type Result<T> = core::result::Result<T, StoreError>;
 
@@ -100,16 +98,16 @@ fn one_leaf(domain: Domain, records: &[Vec<u8>]) -> Vec<u8> {
 /// Rewrites the CRC32C of the footer `bytes` end with, after an edit to its fields.
 fn rewrite_footer_crc(bytes: &mut [u8]) {
     let end = bytes.len();
-    let crc = checksum(&bytes[end - PACKED_FOOTER..end - 4]);
+    let crc = raw::checksum(&bytes[end - PACKED_FOOTER..end - 4]);
     bytes[end - 4..].copy_from_slice(&crc.to_le_bytes());
 }
 
 /// A packed file over `domain` of `regions`, each pushed from its rows in order: the file, its
 /// claim and the writer's directory.
-fn pushed(
+fn pushed<Regions: IntoIterator<Item = (RegionKey, Vec<Row>)>>(
     pending: &Path,
     domain: Domain,
-    regions: impl IntoIterator<Item = (RegionKey, Vec<Row>)>,
+    regions: Regions,
 ) -> (std::fs::File, Claim, Directory) {
     let mut output = tempfile::tempfile().unwrap();
     let mut writer = Packed::new(&mut output, pending, BINDING, domain, BUDGET).unwrap();
@@ -267,7 +265,7 @@ fn packed_directory_walk_is_bounded_by_pages() {
             page.extend(largest.to_le_bytes());
             page.extend(encoded);
         }
-        (directory.len() as u64, page.len() as u32, checksum(&page)).encode_to(&mut children);
+        (directory.len() as u64, page.len() as u32, raw::checksum(&page)).encode_to(&mut children);
         let fence = child(leaf * 8).encode();
         children.extend((fence.len() as u32).to_le_bytes());
         children.extend(fence);
@@ -281,9 +279,9 @@ fn packed_directory_walk_is_bounded_by_pages() {
     let mut bytes = BINDING.to_vec();
     bytes.extend(&directory);
     bytes.extend(crate::testing::footer((
-        ((1_u32, 2_u32), (base, checksum(BINDING))),
+        ((1_u32, 2_u32), (base, raw::checksum(BINDING))),
         (0_u64, directory.len() as u64, 1024_u64, largest),
-        (root_at, top.len() as u32, checksum(&top), 2_u8),
+        (root_at, top.len() as u32, raw::checksum(&top), 2_u8),
     )));
     assert!(directory.len() > 64 << 10);
     let mut file = tempfile::tempfile().unwrap();
@@ -332,7 +330,7 @@ fn packed_index_directory_bounds_decoded_path_owners() {
 
     let encoded = record(&key, BINDING.len() as u64, 0, Domain { first: 1, last: 2 });
     let (decoded, bytes_allocated) =
-        crate::tests::allocated_bytes(|| Region::read(&mut encoded.as_slice()).unwrap());
+        tests::allocated_bytes(|| Region::read(&mut encoded.as_slice()).unwrap());
     assert_eq!(decoded.key(), &key);
     let owners = 128 * (size_of::<String>() + 1);
     assert!(bytes_allocated <= owners, "decoded path allocated {bytes_allocated}");
@@ -349,7 +347,7 @@ fn packed_index_directory_bounds_decoded_path_owners() {
     for count in [u32::from(u16::MAX), u32::MAX] {
         let mut claimed = prefix[..prefix.len() - 1].to_vec();
         parity_scale_codec::Compact(count).encode_to(&mut claimed);
-        let (result, peak) = allocated(|| Region::read(&mut claimed.as_slice()));
+        let (result, peak) = tests::allocated(|| Region::read(&mut claimed.as_slice()));
         let error = result.err().unwrap();
         assert_eq!(error.kind(), ErrorKind::Source);
         assert!(
@@ -445,9 +443,9 @@ fn packed_writer_streams_each_source_and_returns_exact_rows() {
     for entry in 0_u8..3 {
         let value = vec![entry; 100_000];
         let rows = vec![
-            storage(b"a", 1, Some(StorageBytes::inline(&value)), BUDGET).unwrap(),
-            storage(b"a", 2, None, BUDGET).unwrap(),
-            storage(b"b", 1, Some(StorageBytes::hashed(&[entry; 32])), BUDGET).unwrap(),
+            raw::storage(b"a", 1, Some(StorageBytes::inline(&value)), BUDGET).unwrap(),
+            raw::storage(b"a", 2, None, BUDGET).unwrap(),
+            raw::storage(b"b", 1, Some(StorageBytes::hashed(&[entry; 32])), BUDGET).unwrap(),
         ];
         let key = RegionKey {
             entry: Some(Entry::Child(vec![entry].into())),
@@ -498,7 +496,7 @@ fn packed_writer_streams_each_source_and_returns_exact_rows() {
             "a written region's reader reads only its PageIndex"
         );
         let read = KeyRows::new(reader, 1..=2, None);
-        assert_eq!(read_rows(read).unwrap(), rows);
+        assert_eq!(tests::read_rows(read).unwrap(), rows);
     }
 }
 
@@ -510,7 +508,7 @@ fn packed_region_and_directory_counts_do_not_hold_payloads_or_pages() {
         let counts: [u32; 2] = if payload == 0 { [32, 4096] } else { [8, 128] };
         let peaks = counts.map(|regions| {
             let mut output = tempfile::tempfile().unwrap();
-            let (result, peak) = allocated(|| -> Result<_> {
+            let (result, peak) = tests::allocated(|| -> Result<_> {
                 let mut writer = Packed::new(
                     &mut output,
                     pending.path(),
@@ -528,7 +526,9 @@ fn packed_region_and_directory_counts_do_not_hold_payloads_or_pages() {
                     };
                     let rows = match payload {
                         0 => Vec::new(),
-                        _ => vec![storage(b"k", 1, Some(StorageBytes::inline(&value)), BUDGET)?],
+                        _ => {
+                            vec![raw::storage(b"k", 1, Some(StorageBytes::inline(&value)), BUDGET)?]
+                        }
                     };
                     writer = writer.push(key, Domain { first: 1, last: 1 }, &rows)?;
                 }
@@ -545,24 +545,25 @@ fn packed_region_and_directory_counts_do_not_hold_payloads_or_pages() {
     }
 }
 
+const ROWS: u32 = 1025;
+const VALUE: usize = 256 << 10;
+const WORKSPACE: usize = (24 << 20) + 4 * VALUE;
+
 /// A packed file eight times the writer's workspace bound keeps every row while the writer stays
 /// within that bound: a writer that held a region's rows or compressed pages in memory exceeds it,
 /// and its 1,025 rows cross a 1,024-row read.
 #[test]
 fn packed_large_file_preserves_rows_with_bounded_workspace() {
-    const ROWS: u32 = 1025;
-    const VALUE: usize = 256 << 10;
-    const WORKSPACE: usize = (24 << 20) + 4 * VALUE;
     // Distinct random values keep every page incompressible, so the file holds every value's bytes.
     let value = |key: u32| Random(41 + u64::from(key)).bytes(VALUE);
     let pending = shukuzo_test_utils::directory::scratch();
     let mut output = tempfile::tempfile().unwrap();
     let mut consumed = 0;
-    let (result, peak) = allocated(|| -> Result<_> {
+    let (result, peak) = tests::allocated(|| -> Result<_> {
         let mut source = |sink: &mut Sink<'_>| {
             (0..ROWS).try_for_each(|key| {
                 consumed += 1;
-                sink(storage(
+                sink(raw::storage(
                     &key.to_be_bytes(),
                     1,
                     Some(StorageBytes::inline(&value(key))),
@@ -605,8 +606,9 @@ fn packed_large_file_preserves_rows_with_bounded_workspace() {
     println!("large file={} peak={peak} largest_value={VALUE}", claim.file.bytes());
     output.rewind().unwrap();
     assert_eq!(crate::File::import(&mut output).unwrap(), claim.file);
-    let (opened, peak) =
-        allocated(|| Directory::open(&output, claim.file, claim.footer_crc, BINDING, 1 << 20));
+    let (opened, peak) = tests::allocated(|| {
+        Directory::open(&output, claim.file, claim.footer_crc, BINDING, 1 << 20)
+    });
     let mut directory = opened.unwrap();
     // The file's Keys dictionary region precedes the storage region.
     assert_eq!(directory.len(), 2);
@@ -614,8 +616,9 @@ fn packed_large_file_preserves_rows_with_bounded_workspace() {
     for length in [claim.file.bytes() - 1, claim.file.bytes() + 1, u64::MAX] {
         let changed =
             crate::File::decode(&mut (claim.file.hash(), length).encode().as_slice()).unwrap();
-        let (result, peak) =
-            allocated(|| Directory::open(&output, changed, claim.footer_crc, BINDING, 1 << 20));
+        let (result, peak) = tests::allocated(|| {
+            Directory::open(&output, changed, claim.footer_crc, BINDING, 1 << 20)
+        });
         assert!(matches!(result.err().unwrap(), StoreError::InvalidExtent));
         assert!(peak < 1 << 20, "false length allocation={peak}");
     }
@@ -635,7 +638,7 @@ fn packed_large_file_preserves_rows_with_bounded_workspace() {
             assert_eq!(row.key(), ordinal.to_be_bytes());
             assert_eq!(
                 row,
-                storage(
+                raw::storage(
                     &ordinal.to_be_bytes(),
                     1,
                     Some(StorageBytes::inline(&value(ordinal))),
@@ -702,12 +705,13 @@ fn packed_directory_refuses_incorrect_first_keys() {
         let mut bytes = bytes_of(&mut output);
         let at = (footer.binding.0 + footer.payload + footer.root.at) as usize;
         let page = &mut bytes[at..at + footer.root.len as usize];
-        let fence_at = DIRECTORY_PAGE_HEADER + DIRECTORY_CHILD_BYTES;
-        let length = u32le(&mut &page[fence_at..]).unwrap() as usize;
+        let fence_at = crate::file::packed::directory::DIRECTORY_PAGE_HEADER
+            + crate::file::packed::directory::DIRECTORY_CHILD_BYTES;
+        let length = raw::u32le(&mut &page[fence_at..]).unwrap() as usize;
         let wrong = child(u32::MAX).encode();
         assert_eq!(wrong.len(), length);
         page[fence_at + 4..fence_at + 4 + length].copy_from_slice(&wrong);
-        footer.root.crc = checksum(page);
+        footer.root.crc = raw::checksum(page);
         let at = bytes.len() - PACKED_FOOTER;
         bytes[at..].copy_from_slice(&footer.encode().0);
         let error = packed_open(&bytes, BINDING, BUDGET).err().unwrap();
@@ -749,8 +753,8 @@ fn packed_staging_empty_regions() {
 fn truncated_packed_files_make_no_claim() {
     let pending = shukuzo_test_utils::directory::scratch();
     let rows = [
-        storage(b"k", 1, Some(StorageBytes::inline(b"value")), BUDGET).unwrap(),
-        storage(b"k", 2, None, BUDGET).unwrap(),
+        raw::storage(b"k", 1, Some(StorageBytes::inline(b"value")), BUDGET).unwrap(),
+        raw::storage(b"k", 2, None, BUDGET).unwrap(),
     ];
     let (mut output, claim, directory) = pushed(
         pending.path(),
@@ -803,7 +807,7 @@ fn writer_counts_logical_writes_as_a_kept_file_does() {
         {
             let value = [key, block as u8];
             changes.push(
-                storage(
+                raw::storage(
                     &[key],
                     block,
                     if version % 4 != 3 { Some(StorageBytes::inline(&value[..])) } else { None },
@@ -818,7 +822,7 @@ fn writer_counts_logical_writes_as_a_kept_file_does() {
     for block in 32_u32..52 {
         let value = [7_u8; 4];
         segment.push(
-            storage(
+            raw::storage(
                 b"deleted",
                 block,
                 if block != 39 { Some(StorageBytes::inline(&value[..])) } else { None },
@@ -830,14 +834,15 @@ fn writer_counts_logical_writes_as_a_kept_file_does() {
     for block in 32_u32..=63 {
         let mut value = [7_u8; 40];
         value[10..14].copy_from_slice(&block.to_le_bytes());
-        segment
-            .push(storage(b"full", block, Some(StorageBytes::inline(&value[..])), BUDGET).unwrap());
+        segment.push(
+            raw::storage(b"full", block, Some(StorageBytes::inline(&value[..])), BUDGET).unwrap(),
+        );
     }
     let mut bodies = Vec::new();
     for number in 10_u32..=70 {
         let extrinsics = vec![[8_u8; 9].to_vec().encode(); number as usize % 3];
         let encoded = crate::block::tests::encode(extrinsics.iter()).unwrap();
-        bodies.push(body(number, sp_storage::StateVersion::V0, &[&encoded], BUDGET).unwrap());
+        bodies.push(raw::body(number, sp_storage::StateVersion::V0, &[&encoded], BUDGET).unwrap());
     }
     let entry = Some(Entry::Child(b"child".as_slice().into()));
     let pending = shukuzo_test_utils::directory::scratch();
@@ -915,7 +920,7 @@ fn packed_writer_keeps_a_bounded_heap() {
         for block in 1..=40 {
             let value = random.letters(24);
             rows.push(
-                storage(&key.to_be_bytes(), block, Some(StorageBytes::inline(&value)), BUDGET)
+                raw::storage(&key.to_be_bytes(), block, Some(StorageBytes::inline(&value)), BUDGET)
                     .unwrap(),
             );
         }
@@ -923,15 +928,13 @@ fn packed_writer_keeps_a_bounded_heap() {
     let long: Vec<Row> = (1..=3)
         .map(|block| {
             let value = random.letters(200_000);
-            storage(b"long", block, Some(StorageBytes::inline(&value)), BUDGET).unwrap()
+            raw::storage(b"long", block, Some(StorageBytes::inline(&value)), BUDGET).unwrap()
         })
         .collect();
-    let fixed = crate::file::raw::tests::ENCODE_BYTES
-        + 2 * crate::file::packed::write::OUTPUT
-        + PACKED_FOOTER;
+    let fixed = raw::tests::ENCODE_BYTES + 2 * crate::file::packed::write::OUTPUT + PACKED_FOOTER;
     let pending = shukuzo_test_utils::directory::scratch();
     let mut output = tempfile::tempfile().unwrap();
-    let (written, peak) = allocated(|| {
+    let (written, peak) = tests::allocated(|| {
         Packed::new(&mut output, pending.path(), BINDING, Domain { first: 1, last: 64 }, fixed)?
             .push(child(0), Domain { first: 1, last: 64 }, &rows)?
             .push(child(1), Domain { first: 1, last: 64 }, &long)?
@@ -943,9 +946,9 @@ fn packed_writer_keeps_a_bounded_heap() {
     assert!(peak <= ceiling, "writer heap peak {peak} exceeds {ceiling}");
 }
 
+type Edit = fn(&mut Vec<u8>);
 #[test]
 fn packed_directory_refuses_invalid_tree_structure() {
-    type Edit = fn(&mut Vec<u8>);
     let base = BINDING.len() as u64;
     let records = [
         record(&child(0), base, 0, Domain { first: 1, last: 2 }),
@@ -965,7 +968,7 @@ fn packed_directory_refuses_invalid_tree_structure() {
         let mut top = vec![1];
         top.extend(2_u32.to_le_bytes());
         for (ordinal, leaf) in leaves.iter().enumerate() {
-            (directory.len() as u64, leaf.len() as u32, checksum(leaf)).encode_to(&mut top);
+            (directory.len() as u64, leaf.len() as u32, raw::checksum(leaf)).encode_to(&mut top);
             let fence = child(ordinal as u32).encode();
             top.extend((fence.len() as u32).to_le_bytes());
             top.extend(fence);
@@ -977,9 +980,9 @@ fn packed_directory_refuses_invalid_tree_structure() {
         let mut bytes = BINDING.to_vec();
         bytes.extend(&directory);
         bytes.extend(crate::testing::footer((
-            ((1_u32, 2_u32), (base, checksum(BINDING))),
+            ((1_u32, 2_u32), (base, raw::checksum(BINDING))),
             (0_u64, directory.len() as u64, count, largest),
-            (root_at, top.len() as u32, checksum(&top), 2_u8),
+            (root_at, top.len() as u32, raw::checksum(&top), 2_u8),
         )));
         bytes
     };
@@ -1056,7 +1059,7 @@ fn packed_dictionary_compresses_every_region_with_one_context() {
             (0_u32..512)
                 .map(|key| {
                     let value = random.letters(2_048);
-                    storage(&key.to_be_bytes(), 1, Some(StorageBytes::inline(&value)), BUDGET)
+                    raw::storage(&key.to_be_bytes(), 1, Some(StorageBytes::inline(&value)), BUDGET)
                         .unwrap()
                 })
                 .collect()
@@ -1109,6 +1112,6 @@ fn packed_dictionary_compresses_every_region_with_one_context() {
             None,
         )
         .unwrap();
-        assert_eq!(read_rows(KeyRows::new(reader, 1..=1, None)).unwrap(), *expected);
+        assert_eq!(tests::read_rows(KeyRows::new(reader, 1..=1, None)).unwrap(), *expected);
     }
 }

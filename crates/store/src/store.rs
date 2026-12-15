@@ -41,25 +41,22 @@ use sp_core::traits::CallContext;
 use sp_state_machine::{StorageKey, StorageValue};
 use sp_storage::{ChildInfo, StateVersion};
 use substrate_prometheus_endpoint::prometheus::HistogramTimer;
-use substrate_prometheus_endpoint::{Counter, Gauge, Histogram, Registry, U64, register};
+use substrate_prometheus_endpoint::{self, Counter, Gauge, Histogram, Registry, U64};
 
 use crate::chain::Chain;
 use crate::code::history::{Family as _, HeapPages};
-use crate::file::{Kind, Record};
-use crate::finality::{AuthoritySet, Finalized};
+use crate::file::{self, Kind, Record};
+use crate::finality::{self, AuthoritySet, Finalized};
 #[cfg(any(test, feature = "testing"))]
 use crate::import::Changes;
 use crate::metrics::Metrics;
 use crate::nodes::SharedCache;
-use crate::pruning::Pruning;
+use crate::pruning::{self, Pruning};
 use crate::state::BlockTrie;
 use crate::state::held::{Branch, HeldBlocks};
 use crate::unfinalized::{Finality, FinalityDisposition, Imported, Materialized, Tree};
 use crate::verify::Proven;
-use crate::{
-    StoreError, availability, close, code, file, finality, import, pin, prune, pruning, runtime,
-    schema,
-};
+use crate::{StoreError, availability, close, code, import, pin, prune};
 
 pub(crate) const VERSION: TableDefinition<'_, (), u32> = TableDefinition::new("version");
 pub(crate) const METADATA: TableDefinition<'_, u8, u32> = TableDefinition::new("metadata");
@@ -1141,9 +1138,6 @@ impl Drop for Claim {
 )]
 pub(crate) type Pins = BTreeMap<H256, Weak<pin::Identity>>;
 
-/// Each index entry's candidate entries and their key positions.
-type Candidates = BTreeMap<Entry, BTreeMap<Entry, Vec<usize>>>;
-
 #[expect(
     clippy::disallowed_types,
     reason = "the table opens on the first read that needs it and stays open for the publication's life"
@@ -1706,7 +1700,7 @@ pub struct Store {
     /// Leaf node-cache shards; their guards never span I/O or callbacks.
     nodes: Arc<SharedCache>,
     /// Leaf runtime-cache maps, keyed by content. Their guards end before preparation or I/O.
-    runtimes: Arc<runtime::Cache>,
+    runtimes: Arc<crate::runtime::Cache>,
     /// Leaf. The authority set folded through the warp proofs the
     /// SDK verified, whose head the state import of the proofs' target finalizes, with each
     /// fragment it finalized and each set change it enacted, which that import keeps.
@@ -1956,8 +1950,8 @@ fn require_tables(read: &ReadTransaction) -> Result<(), StoreError> {
     let mut inventory = Inventory { read, names: BTreeSet::new() };
     let held = &mut inventory;
     chain_tables!(held, open_required);
-    open_required(held, runtime::PREPARED)?;
-    open_required(held, runtime::DURATIONS)?;
+    open_required(held, crate::runtime::PREPARED)?;
+    open_required(held, crate::runtime::DURATIONS)?;
     open_required(held, code::declared::DECLARATIONS)?;
     undeclared(read, &inventory.names)
 }
@@ -1981,8 +1975,8 @@ fn initialize(
     let write = db.begin_write()?;
     let created = &write;
     chain_tables!(created, create);
-    create(created, runtime::PREPARED)?;
-    create(created, runtime::DURATIONS)?;
+    create(created, crate::runtime::PREPARED)?;
+    create(created, crate::runtime::DURATIONS)?;
     create(created, code::declared::DECLARATIONS)?;
     let _ = write.open_table(STORE_ID)?.insert((), *identity)?;
     let _ = write.open_table(CATALOGUE_REVISION)?.insert((), 0)?;
@@ -3449,6 +3443,11 @@ impl Store {
         }
     }
 
+    /// The runtime cache.
+    pub(crate) const fn runtimes(&self) -> &Arc<crate::runtime::Cache> {
+        &self.runtimes
+    }
+
     /// [`Self::bootstrap`] at the block whose state `completed` received, with its `body`.
     pub fn bootstrap_received(
         &self,
@@ -3626,7 +3625,7 @@ impl Store {
         let headers = Mutex::new(LruMap::with_hasher(ByLength::new(CACHE_HEADERS), core.hasher));
         let lowest_pin = Arc::clone(tree.lowest_bound());
         Arc::new_cyclic(|this| {
-            let runtimes = Arc::new(runtime::Cache::new(&chain, Weak::<Self>::clone(this)));
+            let runtimes = Arc::new(crate::runtime::Cache::new(&chain, Weak::<Self>::clone(this)));
             Self {
                 core,
                 import_lock: RwLock::new(()),
@@ -3887,7 +3886,8 @@ impl Store {
             }
             self.core.writes.register(registry)?;
             crate::metrics::descriptors(registry, &self.core.open_files)?;
-            let _ = register(self.core.import_waits.clone(), registry)?;
+            let _ =
+                substrate_prometheus_endpoint::register(self.core.import_waits.clone(), registry)?;
             crate::metrics::occupancy(registry, self)?;
         }
         Ok(Opening::Ready(Arc::clone(self)))
@@ -4670,13 +4670,13 @@ impl Store {
     fn call_babe(
         &self,
         state: &BlockTrie,
-        code: &runtime::Code,
+        code: &crate::runtime::Code,
         heap_pages: Option<u64>,
         method: &str,
     ) -> Result<Vec<u8>, StoreError> {
         let mut overlay = sp_state_machine::OverlayedChanges::default();
         let mut ext = sp_state_machine::Ext::new(&mut overlay, state, None);
-        runtime::call(
+        crate::runtime::call(
             self.chain().executor(),
             &mut ext,
             &sp_core::traits::RuntimeCode {
@@ -5215,46 +5215,6 @@ impl Store {
         )
     }
 
-    /// What `metadata` declares independent of any state, derived once per metadata identity;
-    /// `None` without a portable registry.
-    pub fn facts(
-        &self,
-        metadata: &runtime::Metadata,
-    ) -> Result<Option<Arc<runtime::Facts>>, StoreError> {
-        self.runtimes.facts(&metadata.identity(), || Ok(Some(metadata.clone())))
-    }
-
-    /// The extrinsic table `metadata` declares, derived once per metadata identity; `None`
-    /// without a readable envelope.
-    pub fn extrinsic_table(
-        &self,
-        metadata: &runtime::Metadata,
-    ) -> Result<Option<Arc<shukuzo_core::extrinsic::table::Table>>, StoreError> {
-        self.runtimes.table(&metadata.identity(), || self.facts(metadata))
-    }
-
-    /// The schema `metadata` declares for `entry`, derived once per metadata identity; `None`
-    /// where the entry is undeclared.
-    pub fn storage(
-        &self,
-        metadata: &runtime::Metadata,
-        entry: &Entry,
-    ) -> Result<Option<Arc<schema::Storage>>, StoreError> {
-        self.runtimes.storage(&metadata.identity(), entry, || self.facts(metadata))
-    }
-
-    /// The index candidates `facts` declare, restricted to `selected` when supplied. The returned
-    /// charge follows the kept candidates.
-    pub fn indices(
-        facts: &runtime::Facts,
-        selected: Option<&BTreeSet<Entry>>,
-        query: Option<&Arc<shukuzo_core::memory::Budget>>,
-    ) -> Result<(Candidates, shukuzo_core::memory::Charge), StoreError> {
-        let mut charge = import::charge(query, 0)?;
-        let candidates = pruning::candidates(facts, selected, &mut charge)?;
-        Ok((candidates, charge))
-    }
-
     /// Import callers hold the write side; commit, bootstrap and closing never take it, as the
     /// SDK Backend contract requires, and neither do readers and the other writers of files.
     pub fn import_lock(&self) -> &RwLock<()> {
@@ -5294,11 +5254,6 @@ impl Store {
     /// The node cache.
     pub(crate) const fn nodes(&self) -> &Arc<SharedCache> {
         &self.nodes
-    }
-
-    /// The runtime cache.
-    pub(crate) const fn runtimes(&self) -> &Arc<runtime::Cache> {
-        &self.runtimes
     }
 
     /// The lowest block a pin holds.

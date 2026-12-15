@@ -392,13 +392,41 @@ impl Input<'_> {
     }
 }
 
+/// Cached shared outer-enum layouts for one point read.
+#[derive(Default)]
+struct OuterCache {
+    calls: Option<(Outer, References)>,
+    events: Option<(Outer, References)>,
+}
+
+impl OuterCache {
+    fn load(
+        &mut self,
+        input: &mut Input<'_>,
+        kind: Kind,
+        charge: &mut Charge,
+    ) -> Result<(Outer, References), StoreError> {
+        let slot = match kind {
+            Kind::OuterCall => &mut self.calls,
+            Kind::OuterEvent => &mut self.events,
+            _ => unreachable!("outer kind"),
+        };
+        if let Some((layout, refs)) = slot {
+            return Ok((layout.clone(), *refs));
+        }
+        let loaded = input.load(kind, "", "", charge)?;
+        let pair = layout(loaded.as_ref());
+        *slot = Some(pair.clone());
+        Ok(pair)
+    }
+}
+
 /// One selected runtime's declarations, reading each requested name and shared outer once.
 pub(crate) struct Point<'read> {
     input: Input<'read>,
-    pub(crate) outcomes: Outcomes,
-    _charge: Charge,
-    calls: Option<(Outer, References)>,
-    events: Option<(Outer, References)>,
+    outcomes: Outcomes,
+    charge: Charge,
+    outers: OuterCache,
     storages: BTreeMap<[u8; code::HASH_BYTES], Resolved>,
 }
 
@@ -418,9 +446,8 @@ impl<'read> Point<'read> {
         Ok(Self {
             input: Input::Recorded { table, state },
             outcomes,
-            _charge: charge,
-            calls: None,
-            events: None,
+            charge,
+            outers: OuterCache::default(),
             storages: BTreeMap::new(),
         })
     }
@@ -435,9 +462,8 @@ impl<'read> Point<'read> {
         Ok(Self {
             input,
             outcomes,
-            _charge: Charge::default(),
-            calls: None,
-            events: None,
+            charge: Charge::default(),
+            outers: OuterCache::default(),
             storages: BTreeMap::new(),
         })
     }
@@ -526,7 +552,7 @@ impl<'read> Point<'read> {
         ) {
             return Err(StoreError::RecordMismatch);
         }
-        self._charge
+        self.charge
             .grow(crate::availability::tree_bytes::<([u8; code::HASH_BYTES], Resolved)>(1)?)?;
         let _ = self.storages.insert(name.prefix, resolved.clone());
         Ok(resolved)
@@ -575,7 +601,7 @@ impl<'read> Point<'read> {
         } else {
             None
         };
-        let signer = Signer::new(&envelope.root, selected, charge)
+        let signer = Signer::new(&envelope.root, selected.as_ref(), charge)
             .map_err(crate::import::index::extract::alignment_error)?;
         charge.grow(history::arc_bytes::<Signer>())?;
         Ok(Some(Arc::new(signer)))
@@ -605,23 +631,7 @@ impl<'read> Point<'read> {
         kind: Kind,
         charge: &mut Charge,
     ) -> Result<(Outer, References), StoreError> {
-        let cached = match kind {
-            Kind::OuterCall => &self.calls,
-            Kind::OuterEvent => &self.events,
-            _ => unreachable!("outer kind"),
-        };
-        if let Some((layout, refs)) = cached {
-            return Ok((layout.clone(), *refs));
-        }
-        let loaded = self.input.load(kind, "", "", charge)?;
-        let (outer, refs) = layout(loaded.as_ref());
-        let slot = match kind {
-            Kind::OuterCall => &mut self.calls,
-            Kind::OuterEvent => &mut self.events,
-            _ => unreachable!("outer kind"),
-        };
-        *slot = Some((outer.clone(), refs));
-        Ok((outer, refs))
+        self.outers.load(&mut self.input, kind, charge)
     }
 }
 
@@ -840,4 +850,225 @@ pub(crate) fn identities(
         Ok(true)
     })?;
     Ok(runs)
+}
+
+/// One declared pallet error arm active at a source state.
+#[derive(Debug, Clone)]
+pub struct ErrorArm {
+    /// The declaring pallet's name.
+    pub pallet: String,
+    /// The declared error variant's name.
+    pub name: String,
+    /// The resolved `Definition::Error` with any required outer declarations.
+    pub resolved: Resolved,
+}
+
+/// The lookup result for one `(pallet_index, error_index)` pair at a source state.
+#[derive(Debug, Clone)]
+pub enum ErrorEntry {
+    /// A unique declared error arm for this index pair.
+    One(ErrorArm),
+    /// More than one active error arm claims this index pair.
+    Ambiguous(Vec<String>),
+}
+
+/// An unread `Kind::Error` declaration retained for a source-state interval.
+#[derive(Debug)]
+pub struct UnreadError {
+    /// The pallet name of the unread error declaration.
+    pub pallet: String,
+    /// The error variant name of the unread error declaration.
+    pub member: String,
+    /// Why the error declaration could not be read.
+    pub reason: Arc<Unread>,
+}
+
+const _: () = assert!(size_of::<UnreadError>() <= 64, "unread error stays within one cache line");
+
+/// The error declarations active across one unchanged source-state interval.
+#[derive(Debug)]
+pub enum ErrorDeclarations {
+    /// The runtime at this interval is typed; each active `Kind::Error` arm is indexed by
+    /// `[pallet_index, error_index]`, and any unread error declarations are retained.
+    Typed {
+        /// Active error arms keyed by `[pallet_index, error_index]`.
+        entries: BTreeMap<[u8; 2], ErrorEntry>,
+        /// Any unread error declarations at this state.
+        unread: Vec<UnreadError>,
+    },
+    /// No readable runtime metadata is selected at this interval.
+    Untyped,
+}
+
+/// All `Kind::Error` declarations holding at a source state, together with the exact source-state
+/// interval over which both the selected runtime and every error row remain unchanged.
+#[derive(Debug)]
+pub struct ErrorsAt {
+    /// The source-state interval over which `state` holds unchanged.
+    pub states: RangeInclusive<u32>,
+    /// The active error declarations or untyped state.
+    pub state: ErrorDeclarations,
+}
+
+type DeclarationsTable =
+    redb::ReadOnlyTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>;
+
+struct ErrorCollector<'read> {
+    input: Input<'read>,
+    outers: OuterCache,
+    entries: BTreeMap<[u8; 2], ErrorEntry>,
+    unread: Vec<UnreadError>,
+}
+
+impl ErrorCollector<'_> {
+    fn finish_group(
+        &mut self,
+        pallet: &str,
+        member: &str,
+        latest: Option<(u32, Vec<u8>)>,
+        charge: &mut Charge,
+    ) -> Result<(), StoreError> {
+        let Some((at, bytes)) = latest else { return Ok(()) };
+        let mut scratch = charge.split(0);
+        let row = stored(Kind::Error, at, &bytes, charge, &mut scratch)?;
+        match row.definition {
+            Err(reason) => {
+                charge.grow(size_of::<UnreadError>() + pallet.len() + member.len())?;
+                self.unread.push(UnreadError {
+                    pallet: String::from(pallet),
+                    member: String::from(member),
+                    reason,
+                });
+            }
+            Ok(None) => {}
+            Ok(Some(definition)) => {
+                let Definition::Error(arm) = definition.as_ref() else {
+                    return Err(StoreError::RecordMismatch);
+                };
+                let indices = arm.root.indices;
+                let outer = dependencies(row.references, |kind| {
+                    self.outers.load(&mut self.input, kind, charge)
+                })?;
+                let resolved = Resolved { definition, outer };
+                self.insert_entry(indices, pallet, member, resolved, charge)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn insert_entry(
+        &mut self,
+        indices: [u8; 2],
+        pallet: &str,
+        member: &str,
+        resolved: Resolved,
+        charge: &mut Charge,
+    ) -> Result<(), StoreError> {
+        match self.entries.entry(indices) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                charge.grow(
+                    crate::availability::tree_bytes::<([u8; 2], ErrorEntry)>(1)?
+                        + pallet.len()
+                        + member.len(),
+                )?;
+                let _ = slot.insert(ErrorEntry::One(ErrorArm {
+                    pallet: String::from(pallet),
+                    name: String::from(member),
+                    resolved,
+                }));
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                let label = format!("{pallet}.{member}");
+                charge.grow(size_of::<String>() + label.len())?;
+                match slot.get_mut() {
+                    ErrorEntry::One(existing) => {
+                        let first = format!("{}.{}", existing.pallet, existing.name);
+                        charge.grow(2 * size_of::<String>() + first.len())?;
+                        *slot.get_mut() = ErrorEntry::Ambiguous(vec![first, label]);
+                    }
+                    ErrorEntry::Ambiguous(names) => {
+                        names.push(label);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reads all active `Kind::Error` declarations holding at source state `state`.
+pub(crate) fn errors_at(
+    table: &DeclarationsTable,
+    state: u32,
+    head: Option<u32>,
+    charge: &mut Charge,
+) -> Result<ErrorsAt, StoreError> {
+    let Some(head) = head else {
+        return Ok(ErrorsAt { states: 0..=u32::MAX, state: ErrorDeclarations::Untyped });
+    };
+    if state > head {
+        return Ok(ErrorsAt {
+            states: head.saturating_add(1)..=u32::MAX,
+            state: ErrorDeclarations::Untyped,
+        });
+    }
+    let mut valid_from = 0;
+    let mut valid_until = head;
+    let mut active = None;
+    for row in selections(table, head)? {
+        let (at, runtime) = row?;
+        if at <= state {
+            valid_from = at;
+            active = Some(runtime);
+        } else {
+            valid_until = at - 1;
+            break;
+        }
+    }
+    if !matches!(active, Some(Runtime::Read(_))) {
+        return Ok(ErrorsAt {
+            states: valid_from..=valid_until,
+            state: ErrorDeclarations::Untyped,
+        });
+    }
+
+    let mut collector = ErrorCollector {
+        input: Input::Recorded { table, state },
+        outers: OuterCache::default(),
+        entries: BTreeMap::new(),
+        unread: Vec::new(),
+    };
+
+    let start = (Kind::Error.tag(), "");
+    let end = (Kind::Error.tag() + 1, "");
+    let mut current: Option<(String, String)> = None;
+    let mut latest: Option<(u32, Vec<u8>)> = None;
+    for item in redb::ReadableTable::range(table, (start, ("", 0))..(end, ("", 0)))? {
+        let (key, value) = item?;
+        let ((_, pallet), (member, at)) = key.value();
+        if current
+            .as_ref()
+            .is_none_or(|(prev_pallet, prev_member)| prev_pallet != pallet || prev_member != member)
+        {
+            if let Some((prev_pallet, prev_member)) = current.take() {
+                collector.finish_group(&prev_pallet, &prev_member, latest.take(), charge)?;
+            }
+            current = Some((String::from(pallet), String::from(member)));
+            latest = None;
+        }
+        if at <= state {
+            valid_from = valid_from.max(at);
+            latest = Some((at, value.value().to_vec()));
+        } else {
+            valid_until = valid_until.min(at - 1);
+        }
+    }
+    if let Some((prev_pallet, prev_member)) = current.take() {
+        collector.finish_group(&prev_pallet, &prev_member, latest.take(), charge)?;
+    }
+
+    Ok(ErrorsAt {
+        states: valid_from..=valid_until,
+        state: ErrorDeclarations::Typed { entries: collector.entries, unread: collector.unread },
+    })
 }

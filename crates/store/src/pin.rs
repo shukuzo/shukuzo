@@ -9,14 +9,14 @@ use std::{fs, io};
 
 use parity_scale_codec::Encode as _;
 use parking_lot::Mutex;
+use shukuzo_core::memory::Budget;
 use sp_core::H256;
 use substrate_prometheus_endpoint::{Gauge, U64};
 
-use crate::file::raw::local_error;
+use crate::file::packed::Format;
 use crate::file::{File, Kind};
-use crate::store::{Core, Lock, Pins, named, regular};
+use crate::store::{Core, Lock, Pins};
 use crate::{Store, StoreError};
-use shukuzo_core::memory::Budget;
 
 #[cfg(any(test, feature = "testing"))]
 pub(crate) mod testing;
@@ -30,16 +30,16 @@ pub(crate) struct CheckedFile {
 }
 
 impl CheckedFile {
-    /// Drops what was found in the file before its damage changed.
-    fn forget(&mut self) {
-        self.directory = None;
-        dropped(core::mem::take(&mut self.regions).into_values());
-    }
-
     /// Whether this process found the file damaged, for the tests that check a fault was recorded.
     #[cfg(any(test, feature = "testing"))]
     pub(crate) const fn damaged(&self) -> bool {
         self.damaged
+    }
+
+    /// Drops what was found in the file before its damage changed.
+    fn forget(&mut self) {
+        self.directory = None;
+        dropped(core::mem::take(&mut self.regions).into_values());
     }
 }
 
@@ -102,18 +102,18 @@ impl CheckedRegion {
         &self.bounds
     }
 
-    fn kept(&self) -> bool {
-        // reason: the load pairs with the Release stores of the flag: a reader that sees it kept
-        // sees the region the row recorded.
-        self.kept.load(Ordering::Acquire)
-    }
-
     /// Whether the kept bounds place `key` on no page of this region; false until a reader has
     /// read its `PageIndex`.
     pub(crate) fn excludes(&self, key: &[u8]) -> bool {
         self.bounds
             .get()
             .is_some_and(|held| held.as_ref().is_none_or(|bounds| bounds.excludes(key)))
+    }
+
+    fn kept(&self) -> bool {
+        // reason: the load pairs with the Release stores of the flag: a reader that sees it kept
+        // sees the region the row recorded.
+        self.kept.load(Ordering::Acquire)
     }
 }
 
@@ -124,6 +124,11 @@ pub(crate) struct Checked {
 }
 
 impl Checked {
+    /// The checked files, by identity hash.
+    pub(crate) fn rows(&self) -> &BTreeMap<H256, CheckedFile> {
+        &self.rows
+    }
+
     pub(crate) fn insert(&mut self, hash: &H256) {
         let row = self.row(hash);
         if row.damaged {
@@ -138,14 +143,6 @@ impl Checked {
             row.forget();
             row.damaged = true;
         }
-    }
-
-    fn row(&mut self, hash: &H256) -> &mut CheckedFile {
-        self.rows.entry(*hash).or_insert(CheckedFile {
-            damaged: false,
-            directory: None,
-            regions: BTreeMap::new(),
-        })
     }
 
     pub(crate) fn record_directory(
@@ -180,6 +177,20 @@ impl Checked {
         Arc::clone(kept)
     }
 
+    pub(crate) fn remove(&mut self, hash: &H256) {
+        if let Some(row) = self.rows.remove(hash) {
+            dropped(row.regions.into_values());
+        }
+    }
+
+    fn row(&mut self, hash: &H256) -> &mut CheckedFile {
+        self.rows.entry(*hash).or_insert(CheckedFile {
+            damaged: false,
+            directory: None,
+            regions: BTreeMap::new(),
+        })
+    }
+
     /// The kept descriptor of `key`'s region in the file `hash` names; a damaged file keeps none.
     fn region(
         &self,
@@ -188,21 +199,10 @@ impl Checked {
     ) -> Option<Arc<CheckedRegion>> {
         self.rows.get(hash)?.regions.get(key).cloned()
     }
-
-    pub(crate) fn remove(&mut self, hash: &H256) {
-        if let Some(row) = self.rows.remove(hash) {
-            dropped(row.regions.into_values());
-        }
-    }
-
-    /// The checked files, by identity hash.
-    pub(crate) fn rows(&self) -> &BTreeMap<H256, CheckedFile> {
-        &self.rows
-    }
 }
 
 /// Marks `regions`, which their file's row no longer keeps, as not kept.
-fn dropped(regions: impl IntoIterator<Item = Arc<CheckedRegion>>) {
+fn dropped<Regions: IntoIterator<Item = Arc<CheckedRegion>>>(regions: Regions) {
     for region in regions {
         // reason: publishes the removal of the row to a reader that loads the flag.
         region.kept.store(false, Ordering::Release);
@@ -234,7 +234,7 @@ impl Retired {
     }
 
     /// Queues `rows` again.
-    pub(crate) fn extend(&mut self, rows: impl IntoIterator<Item = RetiredRow>) {
+    pub(crate) fn extend<Rows: IntoIterator<Item = RetiredRow>>(&mut self, rows: Rows) {
         self.0.extend(rows);
     }
 }
@@ -256,7 +256,8 @@ pub struct Identity {
     open_files: Gauge<U64>,
     directory: PathBuf,
     owner: Option<(Kind, u32)>,
-    _lock: Arc<Lock>,
+    #[expect(dead_code, reason = "keeps the store locked while the file identity lives")]
+    lock_guard: Arc<Lock>,
     pins: Arc<Mutex<Pins>>,
     retired: Arc<Mutex<Retired>>,
     #[expect(
@@ -286,9 +287,9 @@ impl Identity {
             return Ok(input);
         }
         let path = self.directory.join(self.file.name());
-        let (input, metadata) = match regular(&path, rustix::fs::OFlags::RDONLY) {
+        let (input, metadata) = match crate::store::regular(&path, rustix::fs::OFlags::RDONLY) {
             Ok(Some(opened)) => opened,
-            Ok(None) => return Err(StoreError::MistypedEntry { name: named(&path) }),
+            Ok(None) => return Err(StoreError::MistypedEntry { name: crate::store::named(&path) }),
             Err(StoreError::AccessPath { path: _, source })
                 if source.kind() == io::ErrorKind::NotFound =>
             {
@@ -381,23 +382,6 @@ impl<'publication> Pin<'publication> {
         self.identity.input()?.read_exact_at(into, at).map_err(StoreError::Read)
     }
 
-    /// Keeps the file beyond the publication this pin may borrow.
-    pub(crate) fn owned(self) -> Pin<'static> {
-        let identity = match self.identity {
-            Cow::Borrowed(identity) => identity.share(),
-            Cow::Owned(identity) => identity,
-        };
-        Pin { identity: Cow::Owned(identity), binding: Cow::Owned(self.binding.into_owned()) }
-    }
-
-    /// Borrows both the file hold and the declaration for a reader within this pin's lifetime.
-    fn borrowed(&self) -> Pin<'_> {
-        Pin {
-            identity: Cow::Borrowed(self.identity.as_ref()),
-            binding: Cow::Borrowed(self.binding.as_ref()),
-        }
-    }
-
     /// Verifies the file exists at capture time for callers that return without reading it.
     #[cfg(any(test, feature = "testing"))]
     pub(crate) fn validate_file(&self) -> Result<(), StoreError> {
@@ -412,16 +396,6 @@ impl<'publication> Pin<'publication> {
         prefix: Option<Vec<u8>>,
     ) -> Result<crate::file::raw::paged::rows::KeyRows<'_>, StoreError> {
         Ok(crate::file::raw::paged::rows::KeyRows::new(self.raw(budget)?, blocks, prefix))
-    }
-
-    /// A key cursor taking this pin's hold, for a cursor outliving the pin.
-    pub(crate) fn into_scan_keys(
-        self,
-        budget: usize,
-        blocks: RangeInclusive<u32>,
-        prefix: Option<Vec<u8>>,
-    ) -> Result<crate::file::raw::paged::rows::KeyRows<'publication>, StoreError> {
-        Ok(crate::file::raw::paged::rows::KeyRows::new(self.into_raw(budget)?, blocks, prefix))
     }
 
     pub(crate) fn scan_blocks(
@@ -501,17 +475,36 @@ impl<'publication> Pin<'publication> {
         self.borrowed().into_sized()
     }
 
+    /// A native reader within this pin's borrow; a borrowed or shared identity alike is borrowed.
+    pub(crate) fn raw(&self, budget: usize) -> Result<crate::file::raw::Pages<'_>, StoreError> {
+        self.borrowed().into_raw(budget)
+    }
+
+    /// Keeps the file beyond the publication this pin may borrow.
+    pub(crate) fn owned(self) -> Pin<'static> {
+        let identity = match self.identity {
+            Cow::Borrowed(identity) => identity.share(),
+            Cow::Owned(identity) => identity,
+        };
+        Pin { identity: Cow::Owned(identity), binding: Cow::Owned(self.binding.into_owned()) }
+    }
+
+    /// A key cursor taking this pin's hold, for a cursor outliving the pin.
+    pub(crate) fn into_scan_keys(
+        self,
+        budget: usize,
+        blocks: RangeInclusive<u32>,
+        prefix: Option<Vec<u8>>,
+    ) -> Result<crate::file::raw::paged::rows::KeyRows<'publication>, StoreError> {
+        Ok(crate::file::raw::paged::rows::KeyRows::new(self.into_raw(budget)?, blocks, prefix))
+    }
+
     /// A native reader taking this pin's hold, within its region's own workspace, the region
     /// found once.
     pub(crate) fn into_sized(self) -> Result<crate::file::raw::Pages<'publication>, StoreError> {
         let (region, opening) = self.region()?;
         let bytes = self.region_bytes(&region)?;
         self.into_region(&region, opening, bytes)
-    }
-
-    /// A native reader within this pin's borrow; a borrowed or shared identity alike is borrowed.
-    pub(crate) fn raw(&self, budget: usize) -> Result<crate::file::raw::Pages<'_>, StoreError> {
-        self.borrowed().into_raw(budget)
     }
 
     /// A native reader taking this pin's hold, for a reader outliving the pin; nothing is cloned.
@@ -554,6 +547,14 @@ impl<'publication> Pin<'publication> {
         )?;
         reader.add_reads(&opening);
         Ok(reader)
+    }
+
+    /// Borrows both the file hold and the declaration for a reader within this pin's lifetime.
+    fn borrowed(&self) -> Pin<'_> {
+        Pin {
+            identity: Cow::Borrowed(self.identity.as_ref()),
+            binding: Cow::Borrowed(self.binding.as_ref()),
+        }
     }
 }
 
@@ -614,7 +615,7 @@ fn checked_region(
     let key = crate::file::packed::RegionKey::of(kind, range);
     let (region, opening) = keyed(identity, binding, budget, &key)?;
     if region.region.domain() != crate::file::domain(kind, range) {
-        return Err(local_error(
+        return Err(crate::file::raw::local_error(
             &identity.file,
             Some(&identity.checked),
             StoreError::BindingMismatch,
@@ -631,7 +632,6 @@ fn dictionary(
     binding: &Binding,
     checked: &CheckedRegion,
 ) -> Result<(Option<u64>, crate::file::raw::Reads), StoreError> {
-    use crate::file::packed::Format;
     let Binding { kind, range, footer_crc: _, chain } = binding;
     if let Some(start) = checked.dictionary.get() {
         return Ok((*start, crate::file::raw::Reads::default()));
@@ -655,7 +655,11 @@ fn dictionary(
             Ok((*checked.dictionary.get_or_init(|| Some(found.region.base())), reads))
         }
         Format::Dictionary { domain: _, sections: _ } | Format::Paged { descriptor: _ } => {
-            Err(local_error(&identity.file, Some(&identity.checked), StoreError::BindingMismatch))
+            Err(crate::file::raw::local_error(
+                &identity.file,
+                Some(&identity.checked),
+                StoreError::BindingMismatch,
+            ))
         }
     }
 }
@@ -692,7 +696,7 @@ fn keyed(
                 .and_then(|input| {
                     crate::file::packed::Directory::declared(input, &file, *footer_crc, budget)
                 })
-                .map_err(|error| local_error(&file, Some(&checked), error))?;
+                .map_err(|error| crate::file::raw::local_error(&file, Some(&checked), error))?;
             opening = read_directory.reads;
             let declaration: Arc<[u8]> = Arc::from(bytes);
             checked.lock().record_directory(
@@ -704,9 +708,13 @@ fn keyed(
         }
     };
     let declared = crate::file::packed::Binding::read(&declaration, chain, blocks_per_file)
-        .map_err(|error| local_error(&file, Some(&checked), error))?;
+        .map_err(|error| crate::file::raw::local_error(&file, Some(&checked), error))?;
     if declared.kind != crate::file::packed::Kind::of(kind) {
-        return Err(local_error(&file, Some(&checked), StoreError::BindingMismatch));
+        return Err(crate::file::raw::local_error(
+            &file,
+            Some(&checked),
+            StoreError::BindingMismatch,
+        ));
     }
     let (region, reads) = crate::file::packed::find_region(
         &input,
@@ -716,7 +724,11 @@ fn keyed(
         &checked,
     )?;
     let Some(region) = region else {
-        return Err(local_error(&file, Some(&checked), StoreError::MissingRegion));
+        return Err(crate::file::raw::local_error(
+            &file,
+            Some(&checked),
+            StoreError::MissingRegion,
+        ));
     };
     opening.span_requests += reads.span_requests;
     opening.requested_bytes += reads.requested_bytes;
@@ -877,7 +889,7 @@ pub(crate) fn identity(
         open_files: core.open_files.clone(),
         directory: core.directory.clone(),
         owner: Some(owner.clone()),
-        _lock: Arc::clone(&core.lock_guard),
+        lock_guard: Arc::clone(&core.lock_guard),
         pins: Arc::clone(&core.pins),
         retired: Arc::clone(&core.retired),
         retiring: AtomicBool::new(false),
@@ -926,6 +938,7 @@ pub(crate) mod tests {
         }
     }
 
+    use core::time::Duration;
     use std::io::{Read as _, Seek as _, SeekFrom};
 
     use shukuzo_core::merkle::{Entry, StorageBytes};
@@ -940,12 +953,12 @@ pub(crate) mod tests {
     }
 
     impl Checked {
-        pub(crate) fn clear(&mut self) {
-            self.rows.clear();
-        }
-
         pub(crate) fn is_damaged(&self, hash: &H256) -> bool {
             self.rows.get(hash).is_some_and(|row| row.damaged)
+        }
+
+        pub(crate) fn clear(&mut self) {
+            self.rows.clear();
         }
     }
 
@@ -986,7 +999,7 @@ pub(crate) mod tests {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
         let file = record(&store, b"catalogued length");
-        let pin = super::open(&store, &Kind::Chain(crate::file::Chain::Block), 1).unwrap();
+        let pin = crate::pin::open(&store, &Kind::Chain(crate::file::Chain::Block), 1).unwrap();
         fs::write(store.core().directory.join(file.name()), b"other length").unwrap();
         for _ in 0..2 {
             let error = pin.reader().err().unwrap();
@@ -1260,8 +1273,6 @@ pub(crate) mod tests {
         reason = "bounded test channels order the reader and retirement worker"
     )]
     fn last_identity_drop_under_file_reader_preserves_a_new_live_owner() {
-        use core::time::Duration;
-
         let directory = shukuzo_test_utils::directory::scratch();
         let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
         let file = record(&store, b"reader-held identity");
@@ -1347,17 +1358,18 @@ pub(crate) mod tests {
         assert_eq!(store.core().retired.lock().as_slice(), []);
     }
 
+    #[derive(Debug, PartialEq)]
+    enum Step {
+        Unlinking,
+        Retired,
+    }
+
     #[test]
     #[expect(
         clippy::disallowed_methods,
         reason = "the test owns the retiring thread and pauses it at its unlink fault site"
     )]
     fn retirement_excludes_publication_between_owner_lookup_and_unlink() {
-        #[derive(Debug, PartialEq)]
-        enum Step {
-            Unlinking,
-            Retired,
-        }
         let directory = shukuzo_test_utils::directory::scratch();
         let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
         let bytes = b"republished after retirement";
@@ -1543,7 +1555,7 @@ pub(crate) mod tests {
         let kind = Kind::Chain(crate::file::Chain::Block);
         let pin = {
             let _files = store.core().files.read();
-            super::open(&store, &kind, 1).unwrap()
+            crate::pin::open(&store, &kind, 1).unwrap()
         };
         fs::remove_file(directory.path().join(file.name())).unwrap();
         assert!(matches!(
@@ -1552,24 +1564,25 @@ pub(crate) mod tests {
         ));
     }
 
+    const KEPT_CHILD: &str = "SHUKUZO_TEST_KEPT_DESCRIPTOR_CHILD";
+    const KEPT_TEST: &str = "pin::tests::repeated_readers_reuse_one_descriptor_under_native_limit";
+
     /// More readers of one file than the open-file limit allows descriptors share its identity's
     /// one descriptor.
     #[test]
     fn repeated_readers_reuse_one_descriptor_under_native_limit() {
-        const CHILD: &str = "SHUKUZO_TEST_KEPT_DESCRIPTOR_CHILD";
-        const TEST: &str = "pin::tests::repeated_readers_reuse_one_descriptor_under_native_limit";
         #[expect(
             clippy::disallowed_methods,
             reason = "the test re-runs itself under a lower descriptor limit and the variable tells the child"
         )]
-        let parent = std::env::var_os(CHILD).is_none();
+        let parent = std::env::var_os(KEPT_CHILD).is_none();
         let limit = crate::store::DESCRIPTORS_BESIDE_FILES + 128;
         if parent {
             let output = std::process::Command::new("/bin/sh")
                 .args(["-c", &format!("ulimit -n {limit} && exec \"$0\" \"$@\"")])
                 .arg(std::env::current_exe().unwrap())
-                .args(["--exact", TEST, "--nocapture"])
-                .env(CHILD, "bounded")
+                .args(["--exact", KEPT_TEST, "--nocapture"])
+                .env(KEPT_CHILD, "bounded")
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -1660,27 +1673,28 @@ pub(crate) mod tests {
         assert_eq!(measured().0, 0.0, "the descriptor closes with its identity");
     }
 
+    const HARD_CHILD: &str = "SHUKUZO_TEST_HARD_DESCRIPTOR_CHILD";
+    const HARD_TEST: &str =
+        "pin::tests::open_refuses_more_kept_files_than_the_hard_descriptor_limit_holds";
+    const FILES: u64 = 128;
+
     /// A store whose kept files the hard open-file limit cannot hold beside the node's other
     /// descriptors refuses to open, naming the figures; a lower soft limit, which the node raises
     /// to the hard one at start, refuses nothing.
     #[test]
     fn open_refuses_more_kept_files_than_the_hard_descriptor_limit_holds() {
-        const CHILD: &str = "SHUKUZO_TEST_HARD_DESCRIPTOR_CHILD";
-        const TEST: &str =
-            "pin::tests::open_refuses_more_kept_files_than_the_hard_descriptor_limit_holds";
-        const FILES: u64 = 128;
         let hard = crate::store::DESCRIPTORS_BESIDE_FILES + FILES;
         #[expect(
             clippy::disallowed_methods,
             reason = "the test re-runs itself under lower descriptor limits and the variable tells the child"
         )]
-        let parent = std::env::var_os(CHILD).is_none();
+        let parent = std::env::var_os(HARD_CHILD).is_none();
         if parent {
             let output = std::process::Command::new("/bin/sh")
                 .args(["-c", &format!("ulimit -Sn 1024; ulimit -Hn {hard}; exec \"$0\" \"$@\"")])
                 .arg(std::env::current_exe().unwrap())
-                .args(["--exact", TEST, "--nocapture"])
-                .env(CHILD, "bounded")
+                .args(["--exact", HARD_TEST, "--nocapture"])
+                .env(HARD_CHILD, "bounded")
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));

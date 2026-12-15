@@ -1,24 +1,31 @@
-use crate::history::tests;
-use crate::history::tests::{closed, count};
-use crate::session::Session;
-use crate::{history, table};
-use arrow::array::{Array as _, ArrayRef, AsArray as _, RecordBatch, UInt32Array};
-use arrow::compute::concat_batches;
-use arrow::datatypes::{DataType, Int64Type, UInt32Type};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use arrow::array::{
+    Array as _, ArrayRef, AsArray as _, FixedSizeBinaryBuilder, RecordBatch, StructArray,
+    UInt32Array,
+};
+use arrow::compute;
+use arrow::datatypes::{DataType, Field, Fields, Int64Type, UInt32Type};
 use datafusion::common::ScalarValue;
 use frame_metadata::v15;
 use parity_scale_codec::{Compact, Decode as _, Encode};
-use scale_info::{TypeInfo, meta_type};
-use shukuzo_core::extrinsic::table::Table;
+use scale_info::TypeInfo;
+use shukuzo_core::extrinsic::Envelope;
+use shukuzo_core::extrinsic::table::{DeclaredBody, Signer};
 use shukuzo_core::merkle::Entry;
+use shukuzo_core::schema::alignment::{Declaration, Domain};
+use shukuzo_core::schema::declaration::{Compiler, Runtime, Tree};
 use shukuzo_test_support::raw_signer;
 use shukuzo_test_support::runtime::metadata_code;
 use sp_core::crypto::AccountId32;
 use sp_runtime::generic::Preamble;
 use sp_runtime::{MultiAddress, OpaqueExtrinsic};
-use sp_storage::well_known_keys::CODE;
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use sp_storage::well_known_keys;
+
+use crate::history::{self, tests};
+use crate::session::Session;
+use crate::table;
 
 mod admission;
 mod arguments;
@@ -55,7 +62,7 @@ pub(crate) fn calling<L: TypeInfo + 'static, C: TypeInfo + 'static>(
     address: scale_info::MetaType,
     storage: Vec<v15::StorageEntryMetadata>,
 ) -> v15::RuntimeMetadataV15 {
-    signing::<L, C>(address, meta_type::<[u8; 64]>(), storage)
+    signing::<L, C>(address, scale_info::meta_type::<[u8; 64]>(), storage)
 }
 
 /// [`calling`] whose extrinsics are signed by `signature`.
@@ -67,7 +74,7 @@ pub(crate) fn signing<L: TypeInfo + 'static, C: TypeInfo + 'static>(
     let mut entries = vec![v15::StorageEntryMetadata {
         name: "Events",
         modifier: v15::StorageEntryModifier::Default,
-        ty: v15::StorageEntryType::Plain(meta_type::<Vec<EventRecord>>()),
+        ty: v15::StorageEntryType::Plain(scale_info::meta_type::<Vec<EventRecord>>()),
         default: Vec::<EventRecord>::new().encode(),
         docs: Vec::new(),
     }];
@@ -77,8 +84,10 @@ pub(crate) fn signing<L: TypeInfo + 'static, C: TypeInfo + 'static>(
             v15::PalletMetadata {
                 name: "Ledger",
                 storage: Some(v15::PalletStorageMetadata { prefix: "Storage", entries }),
-                calls: Some(v15::PalletCallMetadata { ty: meta_type::<L>() }),
-                event: Some(v15::PalletEventMetadata { ty: meta_type::<LedgerEvent>() }),
+                calls: Some(v15::PalletCallMetadata { ty: scale_info::meta_type::<L>() }),
+                event: Some(v15::PalletEventMetadata {
+                    ty: scale_info::meta_type::<LedgerEvent>(),
+                }),
                 constants: Vec::new(),
                 error: None,
                 index: 7,
@@ -88,7 +97,9 @@ pub(crate) fn signing<L: TypeInfo + 'static, C: TypeInfo + 'static>(
                 name: "Other",
                 storage: None,
                 calls: None,
-                event: Some(v15::PalletEventMetadata { ty: meta_type::<LedgerEvent>() }),
+                event: Some(v15::PalletEventMetadata {
+                    ty: scale_info::meta_type::<LedgerEvent>(),
+                }),
                 constants: Vec::new(),
                 error: None,
                 index: 11,
@@ -98,17 +109,17 @@ pub(crate) fn signing<L: TypeInfo + 'static, C: TypeInfo + 'static>(
         v15::ExtrinsicMetadata {
             version: 4,
             address_ty: address,
-            call_ty: meta_type::<C>(),
+            call_ty: scale_info::meta_type::<C>(),
             signature_ty: signature,
-            extra_ty: meta_type::<()>(),
+            extra_ty: scale_info::meta_type::<()>(),
             signed_extensions: Vec::new(),
         },
-        meta_type::<()>(),
+        scale_info::meta_type::<()>(),
         Vec::new(),
         v15::OuterEnums {
-            call_enum_ty: meta_type::<C>(),
-            event_enum_ty: meta_type::<Event>(),
-            error_enum_ty: meta_type::<()>(),
+            call_enum_ty: scale_info::meta_type::<C>(),
+            event_enum_ty: scale_info::meta_type::<Event>(),
+            error_enum_ty: scale_info::meta_type::<()>(),
         },
         v15::CustomMetadata { map: BTreeMap::new() },
     )
@@ -132,15 +143,15 @@ async fn raw_extrinsics_preserve_sql_bytes() {
             }),
         ),
     );
-    let state = BTreeMap::from([(CODE.to_vec(), raw)]);
-    let head = BTreeMap::from([(CODE.to_vec(), tests::code(Vec::new()))]);
+    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), raw)]);
+    let head = BTreeMap::from([(well_known_keys::CODE.to_vec(), tests::code(Vec::new()))]);
     let bodies = vec![
         OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&vec![0x04, 0, 1])).unwrap(),
         OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&vec![0x84, 2, 3])).unwrap(),
     ];
     let expected: Vec<_> = bodies.iter().map(Encode::encode).collect();
     let (_directory, store, _, _document) =
-        closed(vec![state, head.clone(), head], [Vec::new(), bodies, Vec::new()], None, &[]);
+        tests::closed(vec![state, head.clone(), head], [Vec::new(), bodies, Vec::new()], None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     let found = tests::rows(
         &mut session,
@@ -181,14 +192,14 @@ async fn raw_extrinsics_preserve_sql_bytes() {
         })
         .collect();
     assert_eq!(actual, expected);
-    assert_eq!(count(&context, "SELECT count(*) FROM items WHERE block = 4093").await, 0);
+    assert_eq!(tests::count(&context, "SELECT count(*) FROM items WHERE block = 4093").await, 0);
     let query = context.sql("SELECT block, index FROM items WHERE block BETWEEN 4093 AND 4094 ORDER BY block LIMIT 1").await.unwrap();
     let plan = query.clone().create_physical_plan().await.unwrap();
     let display = datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();
     assert!(!display.contains("FilterExec"), "{display}");
     assert!(!display.contains("SortExec"), "{display}");
     let limited = query.collect().await.unwrap();
-    let limited = concat_batches(&limited[0].schema(), &limited).unwrap();
+    let limited = compute::concat_batches(&limited[0].schema(), &limited).unwrap();
     assert_eq!(limited.num_rows(), 1);
     assert_eq!(limited.column(0).as_primitive::<UInt32Type>().value(0), 4094);
     assert_eq!(limited.column(1).as_primitive::<UInt32Type>().value(0), 0);
@@ -197,10 +208,7 @@ async fn raw_extrinsics_preserve_sql_bytes() {
 #[tokio::test]
 async fn events_and_extrinsics_preserve_values() {
     let key = frame_decode::storage::encode_storage_key_prefix("Storage", "Events").to_vec();
-    let metadata = metadata(meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new());
-    let prefixed: frame_metadata::RuntimeMetadataPrefixed = metadata.clone().into();
-    let identity = sp_crypto_hashing::blake2_256(&Encode::encode(&prefixed));
-    let types = Table::try_new(Arc::new(prefixed), &identity).unwrap().unwrap();
+    let metadata = metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new());
     let metadata = frame_metadata::RuntimeMetadata::V15(metadata);
     let blob = metadata_code(
         1,
@@ -230,7 +238,9 @@ async fn events_and_extrinsics_preserve_values() {
         Vec::<EventRecord>::new().encode(),
     ]
     .into_iter()
-    .map(|records| BTreeMap::from([(CODE.to_vec(), blob.clone()), (key.clone(), records)]))
+    .map(|records| {
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), blob.clone()), (key.clone(), records)])
+    })
     .collect();
     let mut bodies: Vec<_> = [
         Preamble::<MultiAddress<AccountId32, u32>, [u8; 64], ()>::Bare(4),
@@ -248,13 +258,19 @@ async fn events_and_extrinsics_preserve_values() {
     payload.extend(Call::Ledger(Ledger::Empty).encode());
     bodies.push(OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&payload)).unwrap());
     let (_directory, store, _, _document) =
-        tests::imported(states, [Vec::new(), bodies, Vec::new()], None, &[], false);
+        tests::imported(states, [Vec::new(), bodies, Vec::new()], Some(42), &[], false);
     let mut opened = tests::session(&store, 64 << 20).await;
     let events = tests::rows(
         &mut opened,
-        "SELECT block, index, phase.\"ApplyExtrinsic\", event.pallet, event.name FROM events          WHERE block BETWEEN 4094 AND 4095 ORDER BY block, index",
+        "SELECT block, index, phase.\"ApplyExtrinsic\", event.pallet, event.name, event FROM events WHERE block BETWEEN 4094 AND 4095 ORDER BY block, index",
     )
     .await;
+    let events_schema = events.schema();
+    let DataType::Struct(event_fields) = events_schema.field(5).data_type() else {
+        panic!("event column is a struct")
+    };
+    let event_names: Vec<_> = event_fields.iter().map(|field| field.name().as_str()).collect();
+    assert_eq!(event_names, ["pallet", "name", "encoded"]);
     assert_eq!(events.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4094, 4094]);
     assert_eq!(events.column(1).as_primitive::<UInt32Type>().values(), &[0, 1, 2]);
     assert_eq!(
@@ -307,7 +323,7 @@ async fn events_and_extrinsics_preserve_values() {
     for (sql, crosses) in [
         ("SELECT * FROM table_changes('Ledger.Events', 4094, 4095)", false),
         (
-            "SELECT block, index, preamble, address, signature, call, extensions, signed_account FROM extrinsics WHERE block BETWEEN 4094 AND 4095",
+            "SELECT block, index, preamble, address, signature, call, extensions FROM extrinsics WHERE block BETWEEN 4094 AND 4095",
             true,
         ),
         ("SELECT 1 FROM table_changes('Ledger.Events', 4094, 4095)", false),
@@ -331,12 +347,12 @@ async fn events_and_extrinsics_preserve_values() {
         let bounded = collect(2).await.unwrap();
         assert!(bounded.iter().all(|batch| batch.num_rows() <= 2), "{sql}");
         let schema = Arc::new(plan.schema().as_arrow().clone());
-        let bounded = concat_batches(&schema, &bounded).unwrap();
-        let unbounded = concat_batches(&schema, &unbounded).unwrap();
+        let bounded = compute::concat_batches(&schema, &bounded).unwrap();
+        let unbounded = compute::concat_batches(&schema, &unbounded).unwrap();
         assert_eq!(bounded, unbounded, "{sql}");
     }
     let mut queries = vec![
-        ("SELECT block, index, preamble, address, signature, call, extensions, signed_account FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY block, index".into(), None),
+        ("SELECT block, index, preamble, address, signature, call, extensions FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY block, index".into(), None),
         ("SELECT * FROM (SELECT block, CAST(row_number() OVER (PARTITION BY block ORDER BY block) - 1 AS INT UNSIGNED) AS index, value FROM (SELECT block, unnest(value) AS value FROM table_changes('Ledger.Events', 4094, 4095))) ORDER BY block, index".into(), None),
     ];
     for (table, rows) in [
@@ -378,7 +394,7 @@ async fn events_and_extrinsics_preserve_values() {
             .collect()
             .await
             .unwrap();
-        let before = concat_batches(&schema, &before).unwrap();
+        let before = compute::concat_batches(&schema, &before).unwrap();
         let plan = closed_session
             .prepare(&sql, datafusion::common::ParamValues::List(Vec::new()), false)
             .await
@@ -388,7 +404,7 @@ async fn events_and_extrinsics_preserve_values() {
             .collect()
             .await
             .unwrap();
-        let after = concat_batches(&schema, &after).unwrap();
+        let after = compute::concat_batches(&schema, &after).unwrap();
         if let Some(expected) = expected {
             assert_eq!(
                 ScalarValue::try_from_array(before.column(0), 0).unwrap(),
@@ -438,7 +454,7 @@ async fn events_and_extrinsics_preserve_values() {
         3
     );
     drop(files);
-    let events = session.tables().code.as_ref().unwrap().facts.outcomes().event().unwrap();
+    let events = Entry::Main(Entry::of(&key).into_owned());
     let (_, source) = tests::table(
         &tests::statement(&session, [events.clone()]),
         events.clone(),
@@ -454,7 +470,10 @@ async fn events_and_extrinsics_preserve_values() {
             Arc::new(datafusion::catalog::view::ViewTable::new(view.logical_plan().clone(), None)),
         )
         .unwrap();
-    assert_eq!(count(&context, "SELECT count(*) FROM ledger_events WHERE block = 4095").await, 0);
+    assert_eq!(
+        tests::count(&context, "SELECT count(*) FROM ledger_events WHERE block = 4095").await,
+        0
+    );
     let rows = context
         .sql("SELECT index, phase.tag FROM ledger_events ORDER BY index")
         .await
@@ -462,7 +481,7 @@ async fn events_and_extrinsics_preserve_values() {
         .collect()
         .await
         .unwrap();
-    let rows = concat_batches(&rows[0].schema(), &rows).unwrap();
+    let rows = compute::concat_batches(&rows[0].schema(), &rows).unwrap();
     assert_eq!(
         rows.column(1).as_string_view().iter().collect::<Vec<_>>(),
         [Some("ApplyExtrinsic"), Some("Initialization")]
@@ -474,7 +493,7 @@ async fn events_and_extrinsics_preserve_values() {
         .collect()
         .await
         .unwrap();
-    let rows = concat_batches(&rows[0].schema(), &rows).unwrap();
+    let rows = compute::concat_batches(&rows[0].schema(), &rows).unwrap();
     let names: Vec<_> = rows.column(0).as_string_view().iter().collect();
     assert_eq!(names, [Some("Stored"), Some("Nested")]);
     let encoded: Vec<_> = rows.column(1).as_binary_view().iter().collect();
@@ -498,29 +517,30 @@ async fn events_and_extrinsics_preserve_values() {
     .unwrap();
     let view = table::extrinsics(history.logical_plan().clone()).unwrap();
     let _ = context.register_table("items", Arc::new(view)).unwrap();
+    let addr_03 = sp_core::crypto::Ss58Codec::to_ss58check_with_version(
+        &AccountId32::new([3; 32]),
+        42_u16.into(),
+    );
     let rows = context
-        .sql("SELECT block, index, signed_account FROM items ORDER BY block, index")
+        .sql("SELECT block, index, address.\"Id\" FROM items ORDER BY block, index")
         .await
         .unwrap()
         .collect()
         .await
         .unwrap();
-    let rows = concat_batches(&rows[0].schema(), &rows).unwrap();
+    let rows = compute::concat_batches(&rows[0].schema(), &rows).unwrap();
     assert_eq!(rows.num_rows(), 4);
-    assert_eq!(rows.schema().field(2).data_type(), &DataType::FixedSizeBinary(32));
-    assert_eq!(rows.schema().field(2).metadata(), types.account().unwrap().0.metadata());
+    assert_eq!(rows.schema().field(2).data_type(), &DataType::Utf8View);
+    assert!(rows.schema().field(2).metadata().is_empty());
     // Only the Id arm carries the declared account.
     for row in 0..4 {
         for (column, expected) in [
             ScalarValue::UInt32(Some(4094)),
             ScalarValue::UInt32(Some(row as u32)),
-            ScalarValue::FixedSizeBinary(
-                32,
-                match row {
-                    1 => Some(vec![3; 32]),
-                    _ => None,
-                },
-            ),
+            ScalarValue::Utf8View(match row {
+                1 => Some(addr_03.clone()),
+                _ => None,
+            }),
         ]
         .into_iter()
         .enumerate()
@@ -530,7 +550,7 @@ async fn events_and_extrinsics_preserve_values() {
     }
     for direction in ["ASC", "DESC"] {
         let sql = format!(
-            "SELECT block, index, encode(signed_account, 'hex') AS signer FROM extrinsics WHERE block BETWEEN 4093 AND 4095 ORDER BY block {direction} LIMIT 200"
+            "SELECT block, index, address.\"Id\" AS signer FROM extrinsics WHERE block BETWEEN 4093 AND 4095 ORDER BY block {direction} LIMIT 200"
         );
         let (plan, _statement) = session
             .prepare(&sql, datafusion::common::ParamValues::List(Vec::new()), false)
@@ -545,15 +565,15 @@ async fn events_and_extrinsics_preserve_values() {
             "{sql}: {display}"
         );
         let limited = frame.collect().await.unwrap();
-        let limited = concat_batches(&limited[0].schema(), &limited).unwrap();
+        let limited = compute::concat_batches(&limited[0].schema(), &limited).unwrap();
         assert_eq!(limited.num_rows(), rows.num_rows());
         for row in 0..limited.num_rows() {
             let index = limited.column(1).as_primitive::<UInt32Type>().value(row);
             assert_eq!(limited.column(0).as_primitive::<UInt32Type>().value(row), 4094);
             assert_eq!(
                 ScalarValue::try_from_array(limited.column(2), row).unwrap(),
-                ScalarValue::Utf8(match index {
-                    1 => Some(hex::encode([3; 32])),
+                ScalarValue::Utf8View(match index {
+                    1 => Some(addr_03.clone()),
                     _ => None,
                 })
             );
@@ -572,7 +592,7 @@ async fn events_and_extrinsics_preserve_values() {
         let actual = tests::rows(session, sql).await;
         let expected =
             reference.sql(&sql.replace(events, "events")).await.unwrap().collect().await.unwrap();
-        let expected = concat_batches(&actual.schema(), &expected).unwrap();
+        let expected = compute::concat_batches(&actual.schema(), &expected).unwrap();
         if rows_only {
             assert_eq!(actual.num_rows(), expected.num_rows(), "{sql}");
         } else {
@@ -646,7 +666,7 @@ async fn events_and_extrinsics_preserve_values() {
     // is narrowed only where a projection directly above the scan reads it by path, never where
     // it is read whole or read by an operator between them, and each side of a join apart.
     let extrinsics =
-        tests::rows(&mut session, "SELECT block, index, preamble, address, signature, call, extensions, signed_account FROM extrinsics WHERE block BETWEEN 4094 AND 4095")
+        tests::rows(&mut session, "SELECT block, index, preamble, address, signature, call, extensions FROM extrinsics WHERE block BETWEEN 4094 AND 4095")
             .await;
     let _ = reference.register_batch("extrinsics", extrinsics).unwrap();
     let amount = "call.name";
@@ -672,7 +692,7 @@ async fn events_and_extrinsics_preserve_values() {
             vec![false],
         ),
         (
-            "SELECT block, index, preamble, address, signature, call, extensions, signed_account FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY block, index"
+            "SELECT block, index, preamble, address, signature, call, extensions FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY block, index"
                 .into(),
             // reason: selecting every column reads the whole value struct without narrowing.
             vec![false],
@@ -698,7 +718,7 @@ async fn events_and_extrinsics_preserve_values() {
         ),
         (
             format!(
-                "SELECT signed_account, count(*) AS calls, max({amount}) AS amount FROM extrinsics WHERE block BETWEEN 4094 AND 4095 GROUP BY signed_account ORDER BY signed_account"
+                "SELECT address.\"Id\" AS signer, count(*) AS calls, max({amount}) AS amount FROM extrinsics WHERE block BETWEEN 4094 AND 4095 GROUP BY address.\"Id\" ORDER BY signer"
             ),
             vec![true],
         ),
@@ -724,20 +744,20 @@ async fn events_and_extrinsics_preserve_values() {
     }
     assert!(narrowings.iter().all(|(_, matches, _)| *matches), "{narrowings:#?}");
     let plan = session
-        .prepare("SELECT block, index, signed_account, encode(signed_account, 'hex') AS signer, encode(address.\"Id\", 'hex') AS address, call.encoded AS amount FROM extrinsics WHERE block BETWEEN 4094 AND 4095 AND signed_account IS NOT NULL AND address.\"Id\" IS NOT NULL AND call.name = 'Store' ORDER BY amount DESC LIMIT 10", datafusion::common::ParamValues::List(Vec::new()), false)
+        .prepare("SELECT block, index, address.\"Id\" AS signer, encode(from_ss58(address.\"Id\"), 'hex') AS signer_hex, address.\"Id\" AS address, call.encoded AS amount FROM extrinsics WHERE block BETWEEN 4094 AND 4095 AND address.\"Id\" IS NOT NULL AND call.name = 'Store' ORDER BY amount DESC LIMIT 10", datafusion::common::ParamValues::List(Vec::new()), false)
         .await.map(|(plan, _)| plan)
         .unwrap();
     let selected = datafusion::dataframe::DataFrame::new(session.state().clone(), plan)
         .collect()
         .await
         .unwrap();
-    let selected = concat_batches(&selected[0].schema(), &selected).unwrap();
+    let selected = compute::concat_batches(&selected[0].schema(), &selected).unwrap();
     assert_eq!(selected.num_rows(), 1);
-    assert_eq!(selected.schema().field(2).metadata(), types.account().unwrap().0.metadata());
+    assert!(selected.schema().field(2).metadata().is_empty());
     assert!(selected.schema().field(2).is_nullable());
     assert_eq!(
         ScalarValue::try_from_array(selected.column(2), 0).unwrap(),
-        ScalarValue::FixedSizeBinary(32, Some(vec![3; 32]))
+        ScalarValue::Utf8View(Some(addr_03.clone()))
     );
     assert_eq!(
         ScalarValue::try_from_array(selected.column(3), 0).unwrap(),
@@ -748,33 +768,37 @@ async fn events_and_extrinsics_preserve_values() {
         ScalarValue::BinaryView(Some(Call::Ledger(Ledger::Store(u64::MAX)).encode()))
     );
     let rows = context
-        .sql("SELECT call.pallet, call.name, call.encoded, call.metadata_identity IS NOT NULL FROM items WHERE call.name = 'Store' ORDER BY index")
+        .sql("SELECT call, call.pallet, call.name, call.encoded FROM items WHERE call.name = 'Store' ORDER BY index")
         .await
         .unwrap()
         .collect()
         .await
         .unwrap();
-    let rows = concat_batches(&rows[0].schema(), &rows).unwrap();
+    let rows = compute::concat_batches(&rows[0].schema(), &rows).unwrap();
     assert_eq!(rows.num_rows(), 3);
+    let rows_schema = rows.schema();
+    let DataType::Struct(call_fields) = rows_schema.field(0).data_type() else {
+        panic!("call column is a struct")
+    };
+    let call_names: Vec<_> = call_fields.iter().map(|field| field.name().as_str()).collect();
+    assert_eq!(call_names, ["pallet", "name", "encoded"]);
     let call = Call::Ledger(Ledger::Store(u64::MAX)).encode();
     for row in 0..3 {
-        assert_eq!(rows.column(0).as_string_view().value(row), "Ledger");
-        assert_eq!(rows.column(1).as_string_view().value(row), "Store");
-        assert_eq!(rows.column(2).as_binary_view().value(row), call);
-        assert!(rows.column(3).as_boolean().value(row));
+        assert_eq!(rows.column(1).as_string_view().value(row), "Ledger");
+        assert_eq!(rows.column(2).as_string_view().value(row), "Store");
+        assert_eq!(rows.column(3).as_binary_view().value(row), call);
     }
     for (sql, expected) in [
         ("SELECT count(*) FROM items", 4),
         ("SELECT count(*) FROM items WHERE block = 4095", 0),
-        ("SELECT count(signed_account) FROM items", 1),
-        ("SELECT count(*) FROM items a JOIN items b USING (signed_account)", 1),
-        ("SELECT count(*) FROM items WHERE signed_account IS NULL", 3),
-        ("SELECT count(*) FROM items WHERE address.\"Id\" = signed_account", 1),
+        ("SELECT count(address.\"Id\") FROM items", 1),
+        ("SELECT count(*) FROM items a JOIN items b ON a.address.\"Id\" = b.address.\"Id\"", 1),
+        ("SELECT count(*) FROM items WHERE address.\"Id\" IS NULL", 3),
         ("SELECT count(extensions) FROM items", 2),
         ("SELECT count(address) FROM items", 2),
         ("SELECT count(*) FROM items WHERE call.name = 'Empty'", 1),
     ] {
-        assert_eq!(count(&context, sql).await, expected, "{sql}");
+        assert_eq!(tests::count(&context, sql).await, expected, "{sql}");
     }
     for (sql, expected) in [
         (
@@ -823,7 +847,8 @@ async fn genesis(
 #[tokio::test]
 async fn events_use_parent_runtime_at_genesis_and_upgrade() {
     let key = frame_decode::storage::encode_storage_key_prefix("Storage", "Events").to_vec();
-    let declaration = metadata(meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new());
+    let declaration =
+        metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new());
     let [old, new] = narrowed(declaration);
     {
         let mut states: Vec<_> = [0, 17, 19]
@@ -838,17 +863,20 @@ async fn events_use_parent_runtime_at_genesis_and_upgrade() {
                         topics: Vec::new(),
                     }]
                 };
-                BTreeMap::from([(CODE.to_vec(), old.clone()), (key.clone(), records.encode())])
+                BTreeMap::from([
+                    (well_known_keys::CODE.to_vec(), old.clone()),
+                    (key.clone(), records.encode()),
+                ])
             })
             .collect();
-        let _ = states[2].insert(CODE.to_vec(), new.clone());
+        let _ = states[2].insert(well_known_keys::CODE.to_vec(), new.clone());
         let body = |value| {
             let mut bytes = Preamble::<(), (), ()>::Bare(4).encode();
             bytes.extend(Call::Ledger(Ledger::Store(value)).encode());
             vec![OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&bytes)).unwrap()]
         };
         let (_directory, store, _, _document) =
-            closed(states, [Vec::new(), body(17), body(19)], None, &[]);
+            tests::closed(states, [Vec::new(), body(17), body(19)], None, &[]);
         let mut session = tests::session(&store, 64 << 20).await;
         // reason: the upgrade is written at the head, so the head still executes the old code.
         let expected = 2;
@@ -939,7 +967,10 @@ async fn events_use_parent_runtime_at_genesis_and_upgrade() {
             );
         }
     }
-    let state = BTreeMap::from([(CODE.to_vec(), old), (key, Vec::<EventRecord>::new().encode())]);
+    let state = BTreeMap::from([
+        (well_known_keys::CODE.to_vec(), old),
+        (key, Vec::<EventRecord>::new().encode()),
+    ]);
     let (_directory, mut session) = genesis(state).await;
     for (sql, expected) in [
         (
@@ -966,7 +997,7 @@ async fn events_use_parent_runtime_at_genesis_and_upgrade() {
 async fn historical_events_follow_the_selected_prefix() {
     let old_key = frame_decode::storage::encode_storage_key_prefix("Storage", "Events").to_vec();
     let new_key = frame_decode::storage::encode_storage_key_prefix("Moved", "Events").to_vec();
-    let old = metadata(meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new());
+    let old = metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new());
     let mut new = old.clone();
     new.pallets[0].storage.as_mut().unwrap().prefix = "Moved".into();
     let old = metadata_code(1, 1, old.into());
@@ -980,11 +1011,11 @@ async fn historical_events_follow_the_selected_prefix() {
         .encode()
     };
     let states = vec![
-        BTreeMap::from([(CODE.to_vec(), old), (old_key.clone(), records(1))]),
-        BTreeMap::from([(CODE.to_vec(), new.clone()), (old_key, records(2))]),
-        BTreeMap::from([(CODE.to_vec(), new), (new_key, records(3))]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), old), (old_key.clone(), records(1))]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), new.clone()), (old_key, records(2))]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), new), (new_key, records(3))]),
     ];
-    let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
+    let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     for (block, expected) in [(4094, 2), (4095, 3)] {
         let sql = format!(
@@ -1014,9 +1045,9 @@ async fn extrinsics_block_filter_decodes_only_the_located_units() {
     let runtime = metadata_code(
         1,
         1,
-        metadata(meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new()).into(),
+        metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new()).into(),
     );
-    let states = vec![BTreeMap::from([(CODE.to_vec(), runtime.clone())]); 4];
+    let states = vec![BTreeMap::from([(well_known_keys::CODE.to_vec(), runtime.clone())]); 4];
     let (_directory, store, proven, _document) = tests::bootstrapped(
         runtime,
         states,
@@ -1135,8 +1166,125 @@ async fn extrinsics_block_filter_decodes_only_the_located_units() {
     }
 }
 
+struct TestBody {
+    body: DeclaredBody,
+    signer: Signer,
+}
+
+impl TestBody {
+    fn new(metadata: &frame_metadata::RuntimeMetadata) -> Self {
+        let runtime = Runtime::read(metadata).unwrap();
+        let raw = shukuzo_core::extrinsic::table::envelope(&runtime).unwrap();
+        let mut compiler = Compiler::new(&runtime);
+        let (address_tree, address_info) = compiler.address(raw.components[0]).unwrap();
+        let sig_tree = compiler.tree(raw.components[1]).unwrap();
+        let call_tree = compiler.tree(raw.components[2]).unwrap();
+        let mut versions = Vec::with_capacity(raw.versions.len());
+        for (version, members) in &raw.versions {
+            let mut trees = Vec::with_capacity(members.len());
+            for (name, id) in members {
+                trees.push((name.clone(), compiler.tree(*id).unwrap()));
+            }
+            versions.push((*version, trees));
+        }
+        let wire = compiler
+            .finish(Envelope {
+                general: raw.general,
+                components: [address_tree, sig_tree, call_tree],
+                versions,
+            })
+            .unwrap();
+        let outer = [
+            runtime.outer()[0].map(|id| Arc::new(runtime.outer_tree(id).unwrap())),
+            runtime.outer()[1].map(|id| Arc::new(runtime.outer_tree(id).unwrap())),
+        ];
+        let outer_refs = [outer[0].as_ref(), outer[1].as_ref()];
+        let mut charge = shukuzo_core::memory::Charge::default();
+        let align = |name: &str, tree: &Tree, charge: &mut shukuzo_core::memory::Charge| {
+            let binding = shukuzo_core::decode::program::Binding {
+                tree,
+                definitions: &wire.definitions,
+                outer: outer_refs,
+            };
+            let decl = Declaration::bound(name, binding, charge).unwrap();
+            Domain::new_charged(&[decl], charge).unwrap().field().as_ref().clone()
+        };
+        let address = align("address", &wire.root.components[0], &mut charge).with_nullable(true);
+        let signature =
+            align("signature", &wire.root.components[1], &mut charge).with_nullable(true);
+        let call = align("call", &wire.root.components[2], &mut charge);
+        let extensions = if wire.root.versions.is_empty() {
+            Field::new("extensions", DataType::Null, true)
+        } else {
+            let mut fields = vec![Field::new("tag", DataType::Utf8View, false)];
+            for (version, declared) in &wire.root.versions {
+                let record = Tree::Record(
+                    declared.iter().map(|(name, ty)| (Some(name.clone()), ty.clone())).collect(),
+                );
+                fields.push(align(&version.to_string(), &record, &mut charge).with_nullable(true));
+            }
+            Field::new("extensions", DataType::Struct(Fields::from(fields)), true)
+        };
+        let selected = Fields::from(vec![
+            Field::new("preamble", DataType::UInt8, false),
+            address,
+            signature,
+            call,
+            extensions,
+        ]);
+        let body = DeclaredBody::compile(
+            &wire,
+            outer_refs,
+            selected,
+            shukuzo_core::ss58::Format::bind(42),
+            &mut charge,
+        )
+        .unwrap();
+        let address_binding = shukuzo_core::decode::program::Binding {
+            tree: &wire.root.components[0],
+            definitions: &wire.definitions,
+            outer: outer_refs,
+        };
+        let signer =
+            Signer::new(&wire.root, address_info.signer().map(|_| &address_binding), &mut charge)
+                .unwrap();
+        Self { body, signer }
+    }
+
+    fn signed_account<'a>(
+        &self,
+        encoded: &'a [u8],
+        charge: &mut shukuzo_core::memory::Charge,
+    ) -> Result<Option<&'a [u8]>, shukuzo_core::extrinsic::ExtrinsicError> {
+        self.signer.signed_account(encoded, charge)
+    }
+
+    fn rows(
+        &self,
+        encoded: &[Option<&[u8]>],
+        charge: &mut shukuzo_core::memory::Charge,
+    ) -> ArrayRef {
+        let decoded = self.body.decode(encoded, charge).unwrap();
+        let base = decoded.as_struct();
+        let mut accounts = FixedSizeBinaryBuilder::with_capacity(encoded.len(), 32);
+        for item in encoded {
+            match item.and_then(|bytes| self.signer.signed_account(bytes, charge).unwrap()) {
+                Some(bytes) => accounts.append_value(bytes).unwrap(),
+                None => accounts.append_null(),
+            }
+        }
+        let mut fields: Vec<_> = base.fields().iter().cloned().collect();
+        fields.push(Arc::new(Field::new("signed_account", DataType::FixedSizeBinary(32), true)));
+        let mut columns = base.columns().to_vec();
+        columns.push(Arc::new(accounts.finish()));
+        Arc::new(
+            StructArray::try_new(Fields::from(fields), columns, base.nulls().cloned()).unwrap(),
+        )
+    }
+}
+
 async fn address_query(
-    types: &Table,
+    types: &TestBody,
     block: u32,
     extrinsics: &[Vec<u8>],
     sql: &str,
@@ -1148,7 +1296,7 @@ async fn address_query(
     let batch = RecordBatch::try_from_iter([
         ("block", blocks),
         ("index", Arc::new(UInt32Array::from_iter_values(0..count))),
-        ("value", types.rows(&encoded, &mut shukuzo_core::memory::Charge::default()).unwrap()),
+        ("value", types.rows(&encoded, &mut shukuzo_core::memory::Charge::default())),
     ])
     .unwrap();
     let context = datafusion::prelude::SessionContext::new();
@@ -1160,7 +1308,7 @@ async fn address_query(
 }
 
 async fn signed_accounts(
-    types: &Table,
+    types: &TestBody,
     block: u32,
     extrinsics: &[Vec<u8>],
     sql: &str,
@@ -1178,14 +1326,14 @@ async fn signed_accounts(
 }
 
 async fn address_filter(
-    types: &Table,
+    types: &TestBody,
     block: u32,
     extrinsics: &[Vec<u8>],
     arm: &str,
     at: u32,
     bytes: &[u8],
 ) {
-    let field = format!(r#"address.variants."{arm}"._0"#);
+    let field = format!(r#"address."{arm}""#);
     let sql = format!("SELECT index, {field} FROM items WHERE {field} = X'{}'", hex::encode(bytes));
     let batch = address_query(types, block, extrinsics, &sql).await;
     assert_eq!(batch.num_rows(), 1);
@@ -1201,7 +1349,7 @@ async fn address_filter(
 #[tokio::test]
 async fn finalized_raw_address_is_not_a_signed_account() {
     let (_, extrinsics, metadata) = raw_signer::block();
-    let types = Table::try_new(Arc::new(metadata), &[0; 32]).unwrap().unwrap();
+    let types = TestBody::new(&metadata.1);
     let actual = signed_accounts(
         &types,
         raw_signer::NUMBER,
@@ -1248,12 +1396,9 @@ async fn finalized_raw_address_is_not_a_signed_account() {
 /// Only an active Id carries the account. Other address payloads retain their exact bytes.
 #[tokio::test]
 async fn signed_account_reads_each_address_form() {
-    let types = Table::try_new(
-        Arc::new(metadata(meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new()).into()),
-        &[0; 32],
-    )
-    .unwrap()
-    .unwrap();
+    let declared: frame_metadata::RuntimeMetadataPrefixed =
+        metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new()).into();
+    let types = TestBody::new(&declared.1);
     let account = [[5; 16], [6; 16]].concat();
     let encode = |preamble: Preamble<MultiAddress<AccountId32, u32>, [u8; 64], ()>| {
         let mut payload = preamble.encode();
@@ -1304,8 +1449,7 @@ async fn signed_account_reads_each_address_form() {
         Preamble::Signed(MultiAddress::Index(5), [9; 64], ()),
     ] {
         let encoded = encode(preamble);
-        let rows =
-            types.rows(&[Some(&encoded)], &mut shukuzo_core::memory::Charge::default()).unwrap();
+        let rows = types.rows(&[Some(&encoded)], &mut shukuzo_core::memory::Charge::default());
         assert!(rows.as_struct().column_by_name("signed_account").unwrap().is_null(0));
         assert_eq!(
             types.signed_account(&encoded, &mut shukuzo_core::memory::Charge::default()).unwrap(),
@@ -1316,7 +1460,7 @@ async fn signed_account_reads_each_address_form() {
 
 #[tokio::test]
 async fn selected_signed_account_is_null_for_an_index_address() {
-    let metadata = metadata(meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new());
+    let metadata = metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new());
     let blob = metadata_code(
         1,
         1,
@@ -1325,7 +1469,8 @@ async fn selected_signed_account_is_null_for_an_index_address() {
             frame_metadata::RuntimeMetadata::V15(metadata),
         ),
     );
-    let states = (0..3).map(|_| BTreeMap::from([(CODE.to_vec(), blob.clone())])).collect();
+    let states =
+        (0..3).map(|_| BTreeMap::from([(well_known_keys::CODE.to_vec(), blob.clone())])).collect();
     let bodies = [
         Preamble::<MultiAddress<AccountId32, u32>, [u8; 64], ()>::Signed(
             MultiAddress::Id(AccountId32::new([3; 32])),
@@ -1342,7 +1487,7 @@ async fn selected_signed_account_is_null_for_an_index_address() {
     })
     .collect();
     let (_directory, store, _, _document) =
-        tests::imported(states, [Vec::new(), bodies, Vec::new()], None, &[], false);
+        tests::imported(states, [Vec::new(), bodies, Vec::new()], Some(42), &[], false);
     let mut session = tests::session(&store, 64 << 20).await;
     let answered = tests::rows(
         &mut session,
@@ -1352,12 +1497,18 @@ async fn selected_signed_account_is_null_for_an_index_address() {
     assert_eq!(answered.column(0).as_primitive::<UInt32Type>().values(), &[0, 1]);
     let rows = tests::rows(
         &mut session,
-        "SELECT signed_account FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY index",
+        "SELECT address.\"Id\" FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY index",
     )
     .await;
-    let accounts = rows.column(0).as_fixed_size_binary();
+    let accounts = rows.column(0).as_string_view();
     assert_eq!(accounts.len(), 2);
-    assert_eq!(accounts.value(0), [3; 32]);
+    assert_eq!(
+        accounts.value(0),
+        sp_core::crypto::Ss58Codec::to_ss58check_with_version(
+            &AccountId32::new([3; 32]),
+            42_u16.into(),
+        )
+    );
     assert!(accounts.is_null(1));
 }
 
@@ -1376,7 +1527,10 @@ async fn assert_body_ordering(runtime: &[u8], key: &[u8]) {
                     topics: Vec::new(),
                 })
                 .collect();
-            BTreeMap::from([(CODE.to_vec(), runtime.to_vec()), (key.to_vec(), records.encode())])
+            BTreeMap::from([
+                (well_known_keys::CODE.to_vec(), runtime.to_vec()),
+                (key.to_vec(), records.encode()),
+            ])
         })
         .collect();
     let bodies = values.map(|value| {
@@ -1429,7 +1583,7 @@ async fn assert_body_ordering(runtime: &[u8], key: &[u8]) {
             .unwrap();
         assert!(batches.iter().all(|batch| batch.num_rows() <= 3));
         // reason: source batches may end at a block, while downstream batches can combine blocks.
-        let mut coalescer = arrow::compute::BatchCoalescer::new(Arc::clone(&schema), 3);
+        let mut coalescer = compute::BatchCoalescer::new(Arc::clone(&schema), 3);
         for batch in batches {
             coalescer.push_batch(batch).unwrap();
         }
@@ -1442,7 +1596,7 @@ async fn assert_body_ordering(runtime: &[u8], key: &[u8]) {
             }),
             "{relation}: no batch crossed the empty block"
         );
-        let all = concat_batches(&schema, &batches).unwrap();
+        let all = compute::concat_batches(&schema, &batches).unwrap();
         assert_eq!(all.num_rows(), 2);
         assert_eq!(all.column(0).as_primitive::<UInt32Type>().values().as_ref(), &[4096, 4098]);
         assert_eq!(all.column(1).as_primitive::<UInt32Type>().values().as_ref(), &[0, 0]);
@@ -1468,7 +1622,7 @@ async fn assert_body_ordering(runtime: &[u8], key: &[u8]) {
             let ordered = if direction == "ASC" {
                 all.clone()
             } else {
-                arrow::compute::take_record_batch(&all, &UInt32Array::from(vec![1, 0])).unwrap()
+                compute::take_record_batch(&all, &UInt32Array::from(vec![1, 0])).unwrap()
             };
             for (limit, offset) in [(0, 0_usize), (1, 0), (1, 1), (2, 0), (2, 1), (3, 0), (1, 2)] {
                 let sql =
@@ -1489,7 +1643,7 @@ async fn assert_body_ordering(runtime: &[u8], key: &[u8]) {
                     datafusion::physical_plan::collect(physical, session.state().task_ctx())
                         .await
                         .unwrap();
-                let actual = concat_batches(&schema, &batches).unwrap();
+                let actual = compute::concat_batches(&schema, &batches).unwrap();
                 let start = offset.min(ordered.num_rows());
                 let length = limit.min(ordered.num_rows() - start);
                 assert_eq!(actual.columns(), ordered.slice(start, length).columns(), "{sql}");

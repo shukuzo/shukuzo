@@ -1,7 +1,8 @@
 //! The selected runtime's opaque values and the payload of a named outer arm.
 
-use arrow::datatypes::DataType;
 use std::sync::Arc;
+
+use arrow::datatypes::DataType;
 
 use crate::decode::program::declared::{Binding, Place, Selection, Target};
 use crate::decode::program::{self, At, Compiler, Program, Run, Skip, Tags, Values};
@@ -47,8 +48,14 @@ impl SelectedArm {
             definitions: &selected.definitions,
             outer: outer.each_ref().map(Option::as_ref),
         };
-        let payload =
-            Program::from_payload(source, arm.payload, Place::Reserved, selection, None, charge)?;
+        let payload = program::declared::compile_payload(
+            source,
+            arm.payload,
+            Place::Reserved,
+            selection,
+            None,
+            charge,
+        )?;
         Ok(Self { outer: Arc::clone(selected), positions: (first, second), payload })
     }
 
@@ -56,10 +63,9 @@ impl SelectedArm {
     pub fn decoder<'program, 'input>(
         &'program self,
         rows: usize,
-        bytes: usize,
         charge: &mut Charge,
     ) -> Result<program::Decoder<'program, 'input>, DecodeError> {
-        self.payload.decoder(rows, bytes, charge)
+        self.payload.decoder(rows, charge)
     }
 
     /// Tests both declared indices of a delimited value before opening the payload columns.
@@ -71,17 +77,21 @@ impl SelectedArm {
     ) -> Result<program::Decoder<'program, 'input>, AlignmentError> {
         let mut rows = rows.bind(&self.payload, charge)?;
         let at = rows.rows;
-        let refuse = |error| self.payload.layout.refusal(None, at, error);
         let (pallet, arm) = self.positions;
-        if header(&self.outer, &mut value).map_err(refuse)? != [Some(pallet), Some(arm)] {
-            rows.append_null(charge).map_err(refuse)?;
+        let selected = header(&self.outer, &mut value).map_err(|error| self.refuse(at, error))?;
+        if selected != [Some(pallet), Some(arm)] {
+            rows.append_null(charge).map_err(|error| self.refuse(at, error))?;
             return Ok(rows);
         }
-        let (rows, rest) = rows.append(value, charge).map_err(refuse)?;
+        let (rows, rest) = rows.append(value, charge).map_err(|error| self.refuse(at, error))?;
         if !rest.is_empty() {
-            return Err(refuse(DecodeError::UnexpectedTrailingBytes).into());
+            return Err(self.refuse(at, DecodeError::UnexpectedTrailingBytes));
         }
         Ok(rows)
+    }
+
+    fn refuse(&self, at: usize, error: DecodeError) -> AlignmentError {
+        AlignmentError::Decode(self.payload.layout.refusal(None, at, error))
     }
 }
 
@@ -125,12 +135,12 @@ fn tags(arms: Variants<'_>, charge: &mut Charge) -> Result<Tags, DecodeError> {
 }
 
 impl Encoded {
-    pub(super) const fn recursive(node: u32, pass: Skip) -> Self {
+    pub(crate) const fn recursive(node: u32, pass: Skip) -> Self {
         Self { node, pass, columns: None }
     }
 
-    pub(super) fn outer(
-        compiler: &mut Compiler<'_, Target<'_>>,
+    pub(crate) fn outer(
+        compiler: &mut Compiler<Target<'_>>,
         node: u32,
         pass: Skip,
         outer: &Arc<Wire<Tree>>,
@@ -138,7 +148,7 @@ impl Encoded {
         let DataType::Struct(fields) = compiler.data(node) else {
             return Err(AlignmentError::Incompatible);
         };
-        for field in fields {
+        for field in fields.iter() {
             match (field.name().as_str(), field.data_type()) {
                 ("pallet" | "name", DataType::Utf8View) | ("encoded", DataType::BinaryView) => {}
                 _ => return Err(AlignmentError::IncompatibleMember(field.name().clone())),
@@ -150,29 +160,29 @@ impl Encoded {
         let allocation = &mut compiler.schema.allocation;
         admission::reserve(allocation, size_of::<Columns>())?;
         let pallets = outer.pallets();
-        let pallet = match pallet.zip(pallets) {
-            Some((target, arms)) => Some((target, tags(arms, allocation)?)),
-            None => None,
+        let pallet = match (pallet, pallets) {
+            (Some(target), Some(arms)) => Some((target, tags(arms, allocation)?)),
+            (None, _) | (Some(_), None) => None,
         };
-        let name = match name.zip(pallets) {
-            Some((target, pallets)) => {
-                let pallets = pallets.choices();
-                admission::vector::<Option<Tags>>(allocation, pallets.len())?;
-                let mut names = Vec::with_capacity(pallets.len());
-                for pallet in pallets {
+        let name = match (name, pallets) {
+            (Some(target), Some(variants)) => {
+                let choices = variants.choices();
+                admission::vector::<Option<Tags>>(allocation, choices.len())?;
+                let mut names = Vec::with_capacity(choices.len());
+                for choice in choices {
                     names.push(
-                        outer.wrapped(pallet).map(|arms| tags(arms, allocation)).transpose()?,
+                        outer.wrapped(choice).map(|arms| tags(arms, allocation)).transpose()?,
                     );
                 }
                 Some((target, names.into_boxed_slice()))
             }
-            None => None,
+            (None, _) | (Some(_), None) => None,
         };
         let columns = Some(Box::new(Columns { outer: Arc::clone(outer), pallet, name, encoded }));
         Ok(Self { node, pass, columns })
     }
 
-    pub(in crate::decode::program) fn owned_bytes(&self) -> usize {
+    pub(crate) fn owned_bytes(&self) -> usize {
         let Some(columns) = &self.columns else { return 0 };
         let mut bytes = size_of::<Columns>();
         if let Some((_, tags)) = &columns.pallet {
@@ -193,7 +203,7 @@ impl Encoded {
     ) -> Result<(), DecodeError> {
         let columns = self.columns.as_ref().expect("a delimited call has an outer declaration");
         let selected = header(&columns.outer, &mut &bytes[..])?;
-        self.write(run, bytes, row, selected)
+        self.write(run, bytes, row, &selected)
     }
 
     pub(in crate::decode::program) fn read(
@@ -214,7 +224,7 @@ impl Encoded {
             Some(labels) => labels.map(|label| label.map(usize::from)),
             None => [None; 2],
         };
-        self.write(run, bytes, row, selected)
+        self.write(run, bytes, row, &selected)
     }
 
     fn write(
@@ -222,11 +232,11 @@ impl Encoded {
         run: &mut Run<'_, '_, '_>,
         bytes: &[u8],
         row: usize,
-        selected: [Option<usize>; 2],
+        selected: &[Option<usize>; 2],
     ) -> Result<(), DecodeError> {
         let target = if let Some(columns) = &self.columns {
             run.valid(self.node, At::From(row), 1)?;
-            if let [Some(first), second] = selected {
+            if let [Some(first), second] = *selected {
                 if let Some((node, names)) = &columns.pallet {
                     run.label(*node, row, names, first)?;
                 }
@@ -241,7 +251,7 @@ impl Encoded {
         } else {
             self.node
         };
-        let (column, charge) = run.charged_column(target, row, Values::output)?;
+        let (column, charge) = run.charged_column(target, row)?;
         let Values::Views(views) = column else { unreachable!("opaque bytes use views") };
         views.append(bytes, charge)
     }
@@ -255,7 +265,7 @@ impl Run<'_, '_, '_> {
         names: &Tags,
         position: usize,
     ) -> Result<(), DecodeError> {
-        let (column, charge) = self.charged_column(node, row, Values::output)?;
+        let (column, charge) = self.charged_column(node, row)?;
         let Values::Views(views) = column else { unreachable!("opaque names use views") };
         let block = views.block(names, charge)?;
         views.tag(names, block, position);

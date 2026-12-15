@@ -397,8 +397,11 @@ fn an_empty_window_bootstraps_at_its_first_block() {
             .with(tracing_subscriber::EnvFilter::new("shukuzo::status=info"))
             .with(stated.clone()),
     );
-    let mut runtime = tokio::runtime::Builder::new_multi_thread();
-    let _ = runtime.on_thread_start(move || core::mem::forget(capture::register(&dispatch)));
+    let _capture = capture::register(&dispatch);
+    // Bootstrap and block 31, the last in its file range, each have their own blocking job.
+    // On this thread the warp task cannot start the next job between dropping the read guard
+    // and taking it again.
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
     sync::run_on(&mut runtime, async |[serving, receiving]| {
         let headers = chain();
         let input = input(&headers);

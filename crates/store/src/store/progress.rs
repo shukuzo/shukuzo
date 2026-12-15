@@ -116,6 +116,18 @@ impl Progress {
         StoreError::ProgressClosed(failure)
     }
 
+    /// The end in effect, once set.
+    pub(crate) fn ended(&self) -> Option<End> {
+        self.state.lock().as_ref().map(Termination::end)
+    }
+
+    /// The next commit or the end, registered before the end is checked.
+    pub(crate) fn changed(self: &Arc<Self>) -> Result<Changed, StoreError> {
+        let listener = self.committed.listen();
+        self.waited()?;
+        Ok(Changed { listener, progress: Arc::clone(self) })
+    }
+
     fn end_by(&self, ending: Termination) -> End {
         let ended = {
             let mut state = self.state.lock();
@@ -131,11 +143,6 @@ impl Progress {
         };
         self.notify();
         ended
-    }
-
-    /// The end in effect, once set.
-    pub(crate) fn ended(&self) -> Option<End> {
-        self.state.lock().as_ref().map(Termination::end)
     }
 
     /// The end as a wait returns it: the store's own failure as `ProgressClosed` holding it,
@@ -155,13 +162,6 @@ impl Progress {
                 Err(StoreError::AuthoritySetExpired { block: *block, set: *set })
             }
         }
-    }
-
-    /// The next commit or the end, registered before the end is checked.
-    pub(crate) fn changed(self: &Arc<Self>) -> Result<Changed, StoreError> {
-        let listener = self.committed.listen();
-        self.waited()?;
-        Ok(Changed { listener, progress: Arc::clone(self) })
     }
 }
 

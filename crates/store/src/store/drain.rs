@@ -1,9 +1,9 @@
-use crate::close::{Removed, Written};
-use crate::store::DRAINED;
-use crate::store::blockchain::HASH_LEN;
-use crate::{Store, StoreError};
-use parking_lot::MutexGuard;
 use std::sync::Arc;
+
+use parking_lot::MutexGuard;
+
+use crate::close::{Removed, Written};
+use crate::{Store, StoreError};
 
 #[expect(
     clippy::multiple_inherent_impl,
@@ -102,12 +102,11 @@ fn record_drained(
     let Some(following) = ordinal.checked_add(1) else {
         return Err(StoreError::OrdinalOverflow);
     };
-    let _ = write.open_table(DRAINED)?.insert((), (last, following))?;
-    write
-        .open_table(crate::changes::CHANGES)?
-        .retain_in(..=crate::block::Key { number: last, hash: [u8::MAX; HASH_LEN] }, |_, _| {
-            false
-        })?;
+    let _ = write.open_table(crate::store::DRAINED)?.insert((), (last, following))?;
+    write.open_table(crate::changes::CHANGES)?.retain_in(
+        ..=crate::block::Key { number: last, hash: [u8::MAX; crate::store::blockchain::HASH_LEN] },
+        |_, _| false,
+    )?;
     Ok(())
 }
 

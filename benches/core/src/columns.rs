@@ -1,28 +1,92 @@
 use std::sync::Arc;
 
-use arrow::array::ArrayRef;
-use arrow::datatypes::Field;
+use arrow::array::{Array, ArrayRef};
+use arrow::datatypes::{DataType, Field, FieldRef};
 use frame_metadata::v14::{ExtrinsicMetadata, RuntimeMetadataV14};
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use parity_scale_codec::{Decode, DecodeAll as _, Encode};
 use scale_decode::visitor::IgnoreVisitor;
 use scale_info::{PortableRegistry, Registry, TypeInfo};
-use shukuzo_core::decode::program::{Decoder, Program};
-use shukuzo_core::encode;
+use shukuzo_core::decode::program::{Binding, Decoder, Program, Selection};
 use shukuzo_core::memory::Charge;
-use shukuzo_core::schema::Schema;
+use shukuzo_core::schema::alignment::{Declaration, Domain};
+use shukuzo_core::schema::declaration::{Runtime, Tree, Wire};
+use shukuzo_core::ss58::Format;
 
 const ROWS: usize = 4096;
 
-pub(crate) fn schema<T: TypeInfo + 'static>() -> Schema {
+pub(crate) struct Declared {
+    pub metadata: Arc<RuntimeMetadataPrefixed>,
+    pub id: u32,
+    pub wire: Arc<Wire<Tree>>,
+    pub outer: [Option<Arc<Wire<Tree>>>; 2],
+    pub declaration: Declaration,
+    pub field: FieldRef,
+}
+
+impl Declared {
+    pub(crate) fn from_metadata(metadata: Arc<RuntimeMetadataPrefixed>, id: u32) -> Self {
+        let runtime = Runtime::read(&metadata.1).unwrap();
+        let outer =
+            runtime.outer().map(|outer| outer.map(|id| Arc::new(runtime.outer_tree(id).unwrap())));
+        let wire = Arc::new(runtime.tree(id).unwrap());
+        let binding = Binding {
+            tree: &wire.root,
+            definitions: &wire.definitions,
+            outer: [outer[0].as_ref(), outer[1].as_ref()],
+        };
+        let mut charge = Charge::default();
+        let declaration = Declaration::bound("value", binding, &mut charge).unwrap();
+        let domain = Domain::new_charged(core::slice::from_ref(&declaration), &mut charge).unwrap();
+        let field = Arc::clone(domain.field());
+        Self { metadata, id, wire, outer, declaration, field }
+    }
+
+    pub(crate) fn binding(&self) -> Binding<'_> {
+        Binding {
+            tree: &self.wire.root,
+            definitions: &self.wire.definitions,
+            outer: [self.outer[0].as_ref(), self.outer[1].as_ref()],
+        }
+    }
+
+    pub(crate) fn registry(&self) -> &PortableRegistry {
+        shukuzo_core::schema::registry(&self.metadata.1).unwrap()
+    }
+
+    pub(crate) fn program(&self) -> Program {
+        let selection = Selection::new(Arc::clone(&self.field)).with_ss58(Format::bind(42));
+        Program::declared(&self.binding(), &selection, &mut Charge::default()).unwrap()
+    }
+
+    pub(crate) fn selected(&self, paths: &[&[usize]]) -> Program {
+        let selection = Selection::new(Arc::clone(&self.field))
+            .with_ss58(Format::bind(42))
+            .project(paths)
+            .unwrap();
+        Program::declared(&self.binding(), &selection, &mut Charge::default()).unwrap()
+    }
+
+    pub(crate) fn encode(&self, array: &dyn Array, row: usize) -> Vec<u8> {
+        self.declaration
+            .native_literal(array, row, Format::bind(42), &mut Charge::default())
+            .unwrap()
+            .unwrap()
+    }
+}
+
+pub(crate) fn scan_selection() -> Selection {
+    Selection::new(Arc::new(Field::new("scan", DataType::Null, true)))
+}
+
+pub(crate) fn schema<T: TypeInfo + 'static>() -> Declared {
     let mut registry = Registry::new();
     let id = registry.register_type(&scale_info::meta_type::<T>()).id;
     portable(registry.into(), id)
 }
 
-pub(crate) fn portable(types: PortableRegistry, id: u32) -> Schema {
-    let metadata = metadata(types);
-    Schema::try_new(Arc::new(metadata), &[0; 32], &[("value", id)]).unwrap()
+pub(crate) fn portable(types: PortableRegistry, id: u32) -> Declared {
+    Declared::from_metadata(Arc::new(metadata(types)), id)
 }
 
 pub(crate) fn metadata(types: PortableRegistry) -> RuntimeMetadataPrefixed {
@@ -45,12 +109,11 @@ pub(crate) fn fill<'p, 'i>(
     program: &'p Program,
     inputs: &[&'i [u8]],
     rest: &mut [&'i [u8]],
-    bytes: usize,
 ) -> (Decoder<'p, 'i>, Charge) {
     rest.copy_from_slice(inputs);
     let mut charge = Charge::default();
     let decoder = program
-        .decoder(inputs.len(), bytes, &mut charge)
+        .decoder(inputs.len(), &mut charge)
         .unwrap()
         .extend(&mut *rest, &mut charge)
         .unwrap();
@@ -65,26 +128,23 @@ pub(crate) fn finish<'p>(
 }
 
 pub(crate) fn measure<T: Encode + Decode>(
-    schema: &Schema,
+    declared: &Declared,
     shape: &str,
     values: &[T],
     array: impl Fn(&[T], &Field) -> ArrayRef,
 ) {
     let encoded: Vec<_> = values.iter().map(Encode::encode).collect();
-    let program = Program::try_new(schema, 0).unwrap();
-    let field = &schema.columns()[0].1;
+    let program = declared.program();
+    let field = &declared.field;
     for count in [1, 16, values.len()] {
         let values = &values[..count];
         let inputs: Vec<_> = encoded[..count].iter().map(Vec::as_slice).collect();
-        let bytes = inputs.iter().map(|input| input.len()).sum();
         let mut rest = inputs.clone();
-        let mut decode = || finish(fill(&program, &inputs, &mut rest, bytes));
+        let mut decode = || finish(fill(&program, &inputs, &mut rest));
         let column = Arc::clone(decode().value());
         assert_eq!(column.as_ref(), array(values, field).as_ref());
-        let encode = || {
-            let bound = encode::rows(schema, 0, column.as_ref()).unwrap();
-            (0..count).map(|index| bound.row(index).unwrap()).collect::<Vec<_>>()
-        };
+        let encode =
+            || (0..count).map(|index| declared.encode(column.as_ref(), index)).collect::<Vec<_>>();
         assert_eq!(encode(), encoded[..count]);
         let name = format!("{count} {shape}");
         let iterations = (ROWS / count) as u32;
@@ -104,18 +164,18 @@ pub(crate) fn measure<T: Encode + Decode>(
             iterations,
             || values.iter().map(Encode::encode).collect::<Vec<_>>(),
         );
-        measure_pass(schema, &program, &inputs, &name, iterations);
+        measure_pass(declared, &program, &inputs, &name, iterations);
     }
 }
 
 pub(crate) fn measure_pass(
-    schema: &Schema,
+    declared: &Declared,
     program: &Program,
     inputs: &[&[u8]],
     name: &str,
     iterations: u32,
 ) {
-    let id = schema.columns()[0].0;
+    let id = declared.id;
     let pass = || {
         let mut remaining = 0;
         for &input in inputs {
@@ -132,7 +192,7 @@ pub(crate) fn measure_pass(
             scale_decode::visitor::decode_with_visitor(
                 &mut input,
                 id,
-                schema.registry(),
+                declared.registry(),
                 IgnoreVisitor::<PortableRegistry>::new(),
             )
             .unwrap();

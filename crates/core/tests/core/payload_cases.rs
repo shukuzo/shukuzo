@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, BinaryArray, ListArray, StructArray, UInt32Array, UInt64Array};
+use arrow::array::{ArrayRef, BinaryViewArray, ListArray, StructArray, UInt32Array, UInt64Array};
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{DataType, Field};
 
@@ -21,7 +21,7 @@ pub(crate) fn map(row: usize, width: usize) -> BTreeMap<u32, u64> {
 }
 
 pub(crate) fn binary_column(values: &[Vec<u8>], _: &Field) -> ArrayRef {
-    Arc::new(BinaryArray::from_iter_values(values))
+    Arc::new(BinaryViewArray::from_iter_values(values))
 }
 
 pub(crate) fn map_column(values: &[BTreeMap<u32, u64>], field: &Field) -> ArrayRef {

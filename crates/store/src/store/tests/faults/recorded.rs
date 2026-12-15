@@ -7,6 +7,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
+use frame_metadata::v14;
 use parity_scale_codec::Encode as _;
 use parking_lot::Mutex;
 use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
@@ -20,11 +21,8 @@ use sp_storage::StateVersion;
 
 use crate::Store;
 use crate::file::{self, Kind};
-use crate::store::backend::tests::{Signed, finalize, import};
-use crate::store::tests::faults::{
-    Disk, GAP_SEEDS, Image, PowerLoss, Reference, SEEDS, SplitMix64, closed, gap, intact, open,
-    record, restore, rows, settle, step,
-};
+use crate::store::backend::tests::{self, Signed};
+use crate::store::tests::faults::{self, Disk, Image, PowerLoss, Reference, SplitMix64};
 use crate::store::tests::finalization::snapshot;
 use crate::store::tests::recovery::Recovery;
 use crate::sync::testing::Observer;
@@ -72,16 +70,16 @@ fn reference(recovery: &Recovery) -> Reference {
 
     let reference = shukuzo_test_utils::directory::scratch();
     let power = PowerLoss::new(reference.path());
-    let store = open(recovery, &reference.path().join("store")).unwrap();
+    let store = faults::open(recovery, &reference.path().join("store")).unwrap();
     recovery.bootstrap(&store).unwrap();
-    settle(&store).unwrap();
+    faults::settle(&store).unwrap();
     let mut expected = BTreeMap::from([(first, snapshot(&store))]);
     let mut written = None;
     for index in 0..recovery.changes.len() {
-        step(recovery, &store, index).unwrap();
+        faults::step(recovery, &store, index).unwrap();
         let _ = expected.insert(store.head().unwrap().0, snapshot(&store));
         if written.is_none() && store.boundary().unwrap().is_none() && index > 0 {
-            written = Some(closed(&store, &store.core.directory));
+            written = Some(faults::closed(&store, &store.core.directory));
         }
     }
     let calls = power.calls();
@@ -89,10 +87,10 @@ fn reference(recovery: &Recovery) -> Reference {
     drop(power);
     let receiving = shukuzo_test_utils::directory::scratch();
     let power = PowerLoss::new(receiving.path());
-    let receiver = open(recovery, &receiving.path().join("store")).unwrap();
+    let receiver = faults::open(recovery, &receiving.path().join("store")).unwrap();
     let mut accepted = vec![snapshot(&receiver)];
     for index in 0..written.len() {
-        record(&receiver, &written, index).unwrap();
+        faults::record(&receiver, &written, index).unwrap();
         accepted.push(snapshot(&receiver));
     }
     let recordings = power.calls();
@@ -111,7 +109,7 @@ fn store_images_survive_power_loss() {
     let recovery = Arc::new(Recovery::new());
     let reference = Arc::new(reference(&recovery));
     let mut cuts = BTreeMap::<_, Vec<_>>::new();
-    for seed in 0..SEEDS {
+    for seed in 0..faults::SEEDS {
         let mut random = SplitMix64(seed);
         let image_seed = random.next();
         let call = random.within(1..=reference.calls);
@@ -153,7 +151,7 @@ fn store_images_survive_power_loss() {
             };
             for (cut, image) in captured {
                 let restored = shukuzo_test_utils::directory::scratch();
-                restore(restored.path(), &image);
+                faults::restore(restored.path(), &image);
                 let result = reference.recover_import(
                     &recovery,
                     &restored.path().join("store"),
@@ -169,13 +167,13 @@ fn store_images_survive_power_loss() {
     power.record(capture);
     let mut store = None;
     let driven = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-        store = Some(open(&recovery, &source.path().join("store")).unwrap());
+        store = Some(faults::open(&recovery, &source.path().join("store")).unwrap());
         let store = store.as_ref().unwrap();
         recovery.bootstrap(store).unwrap();
-        settle(store).unwrap();
+        faults::settle(store).unwrap();
         for index in 0..recovery.changes.len() {
             reached.store(recovery.headers[index + 1].number, Ordering::SeqCst);
-            step(&recovery, store, index).unwrap();
+            faults::step(&recovery, store, index).unwrap();
             if !store.core.unflushed.load(Ordering::SeqCst) {
                 durable.store(recovery.headers[index + 1].number, Ordering::SeqCst);
             }
@@ -190,12 +188,12 @@ fn store_images_survive_power_loss() {
     eprintln!("recorded import sites: {:?}", seen.lock());
     let imported = outcomes.lock().clone();
     assert_eq!(
-        imported.range(..SEEDS).count() as u64,
-        SEEDS,
+        imported.range(..faults::SEEDS).count() as u64,
+        faults::SEEDS,
         "import recovered seeds: {imported:?}"
     );
     assert!(
-        imported.range(..SEEDS).any(|(_, (_, lost))| *lost),
+        imported.range(..faults::SEEDS).any(|(_, (_, lost))| *lost),
         "no power loss lost an unsynchronized commit"
     );
 
@@ -240,7 +238,7 @@ fn store_images_survive_power_loss() {
             };
             for (cut, image) in captured {
                 let restored = shukuzo_test_utils::directory::scratch();
-                restore(restored.path(), &image);
+                faults::restore(restored.path(), &image);
                 reference.recover_record(
                     &recovery,
                     &restored.path().join("store"),
@@ -255,11 +253,11 @@ fn store_images_survive_power_loss() {
     power.record(capture);
     let mut receiver = None;
     let driven = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-        receiver = Some(open(&recovery, &source.path().join("store")).unwrap());
+        receiver = Some(faults::open(&recovery, &source.path().join("store")).unwrap());
         let receiver = receiver.as_ref().unwrap();
         for index in 0..reference.written.len() {
             reached.store(index + 1, Ordering::SeqCst);
-            record(receiver, &reference.written, index).unwrap();
+            faults::record(receiver, &reference.written, index).unwrap();
         }
         assert_eq!(
             power.calls(),
@@ -272,7 +270,7 @@ fn store_images_survive_power_loss() {
     if let Err(panic) = driven {
         std::panic::resume_unwind(panic);
     }
-    assert_eq!(checked.lock().range(..SEEDS).count() as u64, SEEDS);
+    assert_eq!(checked.lock().range(..faults::SEEDS).count() as u64, faults::SEEDS);
     for seed in imported.keys() {
         assert!(checked.lock().contains(seed));
     }
@@ -284,8 +282,8 @@ fn store_images_survive_power_loss() {
 #[track_caller]
 fn check_import_image(recovery: &Recovery, image: &Image, published: u32, cut: u64) {
     let restored = shukuzo_test_utils::directory::scratch();
-    restore(restored.path(), image);
-    let store = open(recovery, restored.path()).unwrap();
+    faults::restore(restored.path(), image);
+    let store = faults::open(recovery, restored.path()).unwrap();
     let head = store.finalized(None).unwrap().unwrap();
     let number = head.header().number;
     assert!((published..=recovery.headers[2].number).contains(&number), "cut {cut}");
@@ -315,7 +313,7 @@ fn check_import_image(recovery: &Recovery, image: &Image, published: u32, cut: u
         }
     }
     drop(store);
-    restore(restored.path(), image);
+    faults::restore(restored.path(), image);
     assert!(
         matches!(
             Store::check(restored.path(), 8 << 20, crate::sync::issue).unwrap(),
@@ -331,7 +329,7 @@ fn check_import_image(recovery: &Recovery, image: &Image, published: u32, cut: u
 fn import_and_close_recover_at_every_sync() {
     let recovery = Arc::new(Recovery::new());
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(&recovery, directory.path()).unwrap();
+    let store = faults::open(&recovery, directory.path()).unwrap();
     recovery.bootstrap(&store).unwrap();
     recovery.step(&store, 0).unwrap();
     let parent = recovery.headers[1].number;
@@ -422,10 +420,10 @@ fn recover_gap(
     seed: u64,
 ) -> Option<usize> {
     let store = open_gap(Arc::clone(input), path);
-    intact(&store, seed);
+    faults::intact(&store, seed);
     let restarted = gap_prefix(&store, headers, seed);
     crate::availability::tests::assert_intervals(&store);
-    gap(chain, &store, headers, crate::store::SEGMENT_BLOCKS.try_into().unwrap()).unwrap();
+    faults::gap(chain, &store, headers, crate::store::SEGMENT_BLOCKS.try_into().unwrap()).unwrap();
     // reason: the test store's history stops at its checkpoint, so backfill completes there, its
     // lowest block, with every supplied block kept and no SDK gap reported.
     assert_eq!(store.info().block_gap, None, "seed {seed}");
@@ -455,20 +453,20 @@ fn gap_images_survive_power_loss() {
     let directory = shukuzo_test_utils::directory::scratch();
     let power = PowerLoss::new(directory.path());
     let store = open_gap(Arc::clone(&input), &directory.path().join("store"));
-    gap(&chain, &store, &headers, 1).unwrap();
+    faults::gap(&chain, &store, &headers, 1).unwrap();
     assert_eq!(store.info().block_gap, None);
     let calls = power.calls();
     drop(store);
     drop(power);
     let mut cuts = BTreeMap::<_, Vec<_>>::new();
-    for seed in 0..GAP_SEEDS {
+    for seed in 0..faults::GAP_SEEDS {
         let mut random = SplitMix64(seed);
         let image_seed = random.next();
         let call = random.within(1..=calls);
         cuts.entry(call).or_default().push(Cut { seed, image_seed, random });
     }
     for call in 1..=calls {
-        let seed = GAP_SEEDS + call - 1;
+        let seed = faults::GAP_SEEDS + call - 1;
         let mut random = SplitMix64(seed);
         let image_seed = random.next();
         cuts.entry(call).or_default().push(Cut { seed, image_seed, random });
@@ -510,14 +508,14 @@ fn gap_images_survive_power_loss() {
             };
             for (cut, image) in captured {
                 let restored = shukuzo_test_utils::directory::scratch();
-                restore(restored.path(), &image);
+                faults::restore(restored.path(), &image);
                 let held =
                     recover_gap(&input, &chain, &restored.path().join("store"), &headers, cut.seed);
                 if let Some(held) = held {
-                    if cut.seed < GAP_SEEDS {
+                    if cut.seed < faults::GAP_SEEDS {
                         let _ = original.lock().insert(held);
                     }
-                    if cut.seed < GAP_SEEDS + calls {
+                    if cut.seed < faults::GAP_SEEDS + calls {
                         let _ = restarted.lock().insert(held);
                     }
                 }
@@ -529,7 +527,7 @@ fn gap_images_survive_power_loss() {
     let mut store = None;
     let driven = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
         store = Some(open_gap(Arc::clone(&input), &source.path().join("store")));
-        gap(&chain, store.as_ref().unwrap(), &headers, 1).unwrap();
+        faults::gap(&chain, store.as_ref().unwrap(), &headers, 1).unwrap();
         assert_eq!(power.calls(), calls, "recording changed the gap sync schedule");
     }));
     drop(power);
@@ -537,9 +535,12 @@ fn gap_images_survive_power_loss() {
     if let Err(panic) = driven {
         std::panic::resume_unwind(panic);
     }
-    assert_eq!(checked.lock().range(..GAP_SEEDS).count() as u64, GAP_SEEDS);
-    assert_eq!(checked.lock().range(GAP_SEEDS..GAP_SEEDS + calls).count() as u64, calls);
-    eprintln!("recorded gap recovery: original {GAP_SEEDS} seeds {:?}", original.lock());
+    assert_eq!(checked.lock().range(..faults::GAP_SEEDS).count() as u64, faults::GAP_SEEDS);
+    assert_eq!(
+        checked.lock().range(faults::GAP_SEEDS..faults::GAP_SEEDS + calls).count() as u64,
+        calls
+    );
+    eprintln!("recorded gap recovery: original {} seeds {:?}", faults::GAP_SEEDS, original.lock());
     let restarted = restarted.lock();
     eprintln!("recorded gap recovery: original seeds plus {calls} explicit cuts {restarted:?}");
     assert!(restarted.len() > 1, "{restarted:?}");
@@ -547,7 +548,6 @@ fn gap_images_survive_power_loss() {
 }
 
 fn indexed_chain() -> Signed {
-    use frame_metadata::v14;
     let mut metadata = shukuzo_test_support::runtime::storage_metadata(
         ("Generated", 0),
         "Generated",
@@ -617,7 +617,7 @@ fn history_state(chain: &Signed, store: &Store, head: &Header) {
 }
 
 fn history_prefix(chain: &Signed, headers: &[Header], store: &Store, maximum: u32, receiver: bool) {
-    intact(store, 4 * SITE_SEED);
+    faults::intact(store, 4 * SITE_SEED);
     let read = store.core.db.begin_read().unwrap();
     let published = store.core.published.load();
     assert_eq!(
@@ -806,7 +806,7 @@ fn history(
     // reason: the last block lies inside a segment, so its commit stays unflushed.
     assert_eq!(source.core.unflushed.load(Ordering::SeqCst), held < headers.last().unwrap().number);
     let _ = source.prune().unwrap();
-    let opened: Vec<_> = rows(&source)
+    let opened: Vec<_> = faults::rows(&source)
         .into_iter()
         .filter(|((kind, from), _)| {
             *kind == Kind::Chain(file::Chain::Merkle)
@@ -830,10 +830,10 @@ fn history(
     let receiver = open_gap(chain.chain(), &receiver_path);
     history_prefix(chain, headers, &receiver, maximum[1], true);
     reached[1].store(headers.last().unwrap().number, Ordering::SeqCst);
-    gap(chain, &receiver, headers, 1).unwrap();
+    faults::gap(chain, &receiver, headers, 1).unwrap();
     assert_eq!(receiver.info().block_gap, None);
     assert!(crate::testing::close_gap_blocks(&receiver, first..=end).unwrap());
-    let mut files: Vec<_> = rows(&source)
+    let mut files: Vec<_> = faults::rows(&source)
         .into_iter()
         .filter_map(|((kind, from), file::Record { file, .. })| match &kind {
             Kind::Storage(
@@ -871,13 +871,13 @@ fn history(
     for index in 0..files.len() {
         let (kind, from, bytes) = &files[index];
         let file = crate::File::import(&mut bytes.as_slice()).unwrap();
-        if rows(&receiver)
+        if faults::rows(&receiver)
             .iter()
             .any(|((held, point), record)| held == kind && point == from && record.file == file)
         {
             continue;
         }
-        record(&receiver, &files, index).unwrap();
+        faults::record(&receiver, &files, index).unwrap();
     }
 
     crate::availability::tests::assert_intervals(&receiver);
@@ -888,7 +888,7 @@ fn history(
         crate::ErrorKind::Unavailable
     );
     let indexed = |store: &Store| {
-        rows(store).iter().any(|((kind, from), _)| {
+        faults::rows(store).iter().any(|((kind, from), _)| {
             *from <= end
                 && matches!(
                     kind,
@@ -906,18 +906,18 @@ fn history(
         segments: vec!["sp_core".into(), "crypto".into(), "AccountId32".into()],
     });
     let open = end + 1..=headers.last().unwrap().number;
-    let catalogue = rows(&source);
+    let catalogue = faults::rows(&source);
     let prepared = prepared_index(&source, &index, &open);
-    assert!(rows(&source) == catalogue, "the preparation wrote files");
+    assert!(faults::rows(&source) == catalogue, "the preparation wrote files");
     drop(source);
     let source = open_gap(chain.chain(), &root.join("source"));
     drop(receiver);
     let receiver = open_gap(chain.chain(), &receiver_path);
-    intact(&source, 4 * SITE_SEED);
-    intact(&receiver, 4 * SITE_SEED);
-    let catalogue = rows(&source);
+    faults::intact(&source, 4 * SITE_SEED);
+    faults::intact(&receiver, 4 * SITE_SEED);
+    let catalogue = faults::rows(&source);
     assert_eq!(prepared_index(&source, &index, &open), prepared);
-    assert!(rows(&source) == catalogue, "the restarted preparation wrote files");
+    assert!(faults::rows(&source) == catalogue, "the restarted preparation wrote files");
     [snapshot(&source), snapshot(&receiver)]
 }
 
@@ -990,7 +990,7 @@ fn history_sites_survive_power_loss() {
             for cut in cuts {
                 let image = image(&disk, cut.image_seed);
                 let restored = shukuzo_test_utils::directory::scratch();
-                restore(restored.path(), &image);
+                faults::restore(restored.path(), &image);
                 assert_eq!(
                     history(
                         &chain,
@@ -1154,7 +1154,7 @@ fn open_range(chain: &Signed, headers: &[Header], path: &Path, apart: bool) -> A
     }
     store.overlay.write().active = None;
     assert_eq!(
-        rows(&store)
+        faults::rows(&store)
             .into_iter()
             .filter(|((kind, from), _)| crate::close::tests::segment(&store, kind, *from))
             .count(),
@@ -1168,12 +1168,12 @@ fn open_range(chain: &Signed, headers: &[Header], path: &Path, apart: bool) -> A
     store
 }
 
+const GENERATIONS: u32 = 2;
 /// Each segment records atomically: a cut within its recording recovers the preceding or
 /// following prefix, and a cut between segments keeps exactly the recorded prefix drained.
 /// The remaining finalized blocks keep their derived journals and every state stays answerable.
 #[test]
 fn drain_publications_are_atomic() {
-    const GENERATIONS: u32 = 2;
     let chain = Arc::new(indexed_chain());
     let headers = Arc::new(alternating_headers(&chain, first_range_end(&chain) + GENERATIONS));
     let prepare = |path: &Path| open_range(&chain, &headers, path, true);
@@ -1220,7 +1220,7 @@ fn drain_publications_are_atomic() {
             let call = disk.lock().calls + 1;
             let image = image(&disk, 5 * SITE_SEED + call);
             let restored = shukuzo_test_utils::directory::scratch();
-            restore(restored.path(), &image);
+            faults::restore(restored.path(), &image);
             let recovered = open_gap(chain.chain(), restored.path());
             history_prefix(&chain, &headers, &recovered, headers.last().unwrap().number, false);
             let drained = recovered.core.published.load().published.drained();
@@ -1245,7 +1245,7 @@ fn drain_publications_are_atomic() {
     assert_eq!(project(&store), prefixes[1].1);
     let completed = image(&power.disk, 6 * SITE_SEED);
     let restored = shukuzo_test_utils::directory::scratch();
-    restore(restored.path(), &completed);
+    faults::restore(restored.path(), &completed);
     let recovered = open_gap(chain.chain(), restored.path());
     history_prefix(&chain, &headers, &recovered, headers.last().unwrap().number, false);
     let drained = recovered.core.published.load().published.drained();
@@ -1277,6 +1277,22 @@ fn drain_publications_are_atomic() {
     );
 }
 
+macro_rules! held {
+    ($read:ident, $table:expr) => {
+        $read
+            .open_table($table)
+            .unwrap()
+            .iter()
+            .unwrap()
+            .map(|row| {
+                let (key, value) = row.unwrap();
+                (key.value().encode(), value.value().encode())
+            })
+            .collect::<Vec<_>>()
+            .encode()
+    };
+}
+
 #[test]
 fn finality_and_revision_publications_are_atomic() {
     for append in [false, true] {
@@ -1285,7 +1301,7 @@ fn finality_and_revision_publications_are_atomic() {
 
         let batch = |store: &Store| {
             let _import = store.import_lock().write();
-            finalize(
+            tests::finalize(
                 store,
                 &[&headers[1], &headers[2]],
                 chain.justify(&headers[2]),
@@ -1304,7 +1320,7 @@ fn finality_and_revision_publications_are_atomic() {
             {
                 let _import = store.import_lock().write();
                 for header in &headers[1..] {
-                    import(
+                    tests::import(
                         &store,
                         header,
                         vec![(key.clone(), Some(7_u32.encode()))],
@@ -1362,25 +1378,9 @@ fn finality_and_revision_publications_are_atomic() {
                     .collect::<Vec<_>>()
                     .encode(),
             );
-            macro_rules! held {
-                ($table:expr) => {
-                    result.push(
-                        read.open_table($table)
-                            .unwrap()
-                            .iter()
-                            .unwrap()
-                            .map(|row| {
-                                let (key, value) = row.unwrap();
-                                (key.value().encode(), value.value().encode())
-                            })
-                            .collect::<Vec<_>>()
-                            .encode(),
-                    );
-                };
-            }
-            held!(crate::unfinalized::BEST);
-            held!(crate::unfinalized::LEAVES);
-            held!(crate::unfinalized::DISPLACED);
+            result.push(held!(read, crate::unfinalized::BEST));
+            result.push(held!(read, crate::unfinalized::LEAVES));
+            result.push(held!(read, crate::unfinalized::DISPLACED));
             result.push(
                 read.open_table(crate::store::CATALOGUE_REVISION)
                     .unwrap()
@@ -1421,7 +1421,7 @@ fn finality_and_revision_publications_are_atomic() {
                 let call = disk.lock().calls + 1;
                 let image = image(&disk, 7 * SITE_SEED + call);
                 let restored = shukuzo_test_utils::directory::scratch();
-                restore(restored.path(), &image);
+                faults::restore(restored.path(), &image);
                 let recovered = open_gap(chain.chain(), restored.path());
                 let actual = project(&recovered);
                 assert!(
@@ -1458,7 +1458,7 @@ fn finality_and_revision_publications_are_atomic() {
         assert_eq!(project(&store), *after);
         let completed = image(&power.disk, 8 * SITE_SEED);
         let restored = shukuzo_test_utils::directory::scratch();
-        restore(restored.path(), &completed);
+        faults::restore(restored.path(), &completed);
         let recovered = open_gap(chain.chain(), restored.path());
         assert_eq!(project(&recovered), *after, "completed finality batch must be durable");
         history_state(&chain, &recovered, &headers[2]);
@@ -1517,9 +1517,9 @@ fn closing_cuts(
             let call = checked.load(Ordering::SeqCst) + 1;
             let image = image(&disk, namespace * SITE_SEED + call);
             let restored = shukuzo_test_utils::directory::scratch();
-            restore(restored.path(), &image);
+            faults::restore(restored.path(), &image);
             let recovered = open_gap(chain.chain(), restored.path());
-            intact(&recovered, namespace * SITE_SEED + call);
+            faults::intact(&recovered, namespace * SITE_SEED + call);
             let actual = project(&recovered);
             assert!(
                 actual == *before || actual == *after,
@@ -1544,9 +1544,9 @@ fn closing_cuts(
     assert_eq!(project(&store), *after);
     let completed = image(&power.disk, (namespace + 1) * SITE_SEED);
     let restored = shukuzo_test_utils::directory::scratch();
-    restore(restored.path(), &completed);
+    faults::restore(restored.path(), &completed);
     let recovered = open_gap(chain.chain(), restored.path());
-    intact(&recovered, (namespace + 1) * SITE_SEED);
+    faults::intact(&recovered, (namespace + 1) * SITE_SEED);
     history_state(chain, &recovered, headers.last().unwrap());
     assert_eq!(project(&recovered), *after, "completed closing must be durable");
     println!(
@@ -1569,7 +1569,7 @@ fn closing_publication_is_atomic() {
         {
             let _import = store.import_lock().write();
             for header in &headers[1..] {
-                import(
+                tests::import(
                     &store,
                     header,
                     vec![(key.clone(), Some(7_u32.encode()))],
@@ -1578,8 +1578,13 @@ fn closing_publication_is_atomic() {
                 )
                 .unwrap();
             }
-            finalize(&store, &[&headers[1], &headers[2]], chain.justify(&headers[2]), Vec::new())
-                .unwrap();
+            tests::finalize(
+                &store,
+                &[&headers[1], &headers[2]],
+                chain.justify(&headers[2]),
+                Vec::new(),
+            )
+            .unwrap();
         }
         assert_eq!(store.close().unwrap(), Some(headers[1].number..=headers[1].number));
         crate::store::tests::drain(&store);
@@ -1716,7 +1721,7 @@ fn pruning_forgets_before_it_drops_files() {
             let call = disk.lock().calls + 1;
             let image = image(&disk, 13 * SITE_SEED + call);
             let restored = shukuzo_test_utils::directory::scratch();
-            restore(restored.path(), &image);
+            faults::restore(restored.path(), &image);
             let (held, first) = {
                 let state =
                     redb::Database::open(restored.path().join(crate::store::view::FILE)).unwrap();
@@ -1809,50 +1814,50 @@ fn pruning_forgets_before_it_drops_files() {
     println!("pruning cuts by recovered stage: {images:?}");
 }
 
+fn reads(store: &Arc<Store>, headers: &[Header], key: &[u8], cut: u64) {
+    let head = store.finalized(None).unwrap().unwrap();
+    let states = store.core.published.load().published.states(head.header().number);
+    let entry = Entry::Main(Entry::of(key).into_owned());
+    for (number, value) in [(80, b"A".as_slice()), (128, b"B".as_slice())] {
+        let admitted = states.as_ref().is_some_and(|blocks| blocks.contains(&number));
+        if number == 128 {
+            assert!(admitted, "cut {cut}: retained state is admitted");
+        }
+        let point = store.require_point(&head, &entry, number);
+        let state =
+            store.state_at(headers[(number - 31) as usize].hash(), TrieCacheContext::Untrusted);
+        if admitted {
+            let mut sdk = sp_state_machine::new_in_mem::<BlakeTwo256>();
+            sdk.insert([(None, vec![(key.to_vec(), Some(value.to_vec()))])], StateVersion::V1);
+            let expected = sdk.storage(key).unwrap();
+            let (row, _) = point.unwrap().row(
+                key,
+                crate::availability::Provenance::Reported,
+                &mut shukuzo_core::memory::Charge::default(),
+            );
+            let actual = row
+                .unwrap()
+                .map(|row| file::storage(row.payload()).unwrap().unwrap().bytes.to_vec());
+            assert_eq!(actual, expected, "cut {cut}: point at {number}");
+            assert_eq!(
+                state.unwrap().storage(key).unwrap(),
+                expected,
+                "cut {cut}: SDK state at {number}"
+            );
+        } else {
+            assert!(matches!(
+                point,
+                Err(ref error) if error.kind() == crate::ErrorKind::Unavailable
+            ));
+            assert!(matches!(state, Err(sp_blockchain::Error::UnknownBlock(_))));
+        }
+    }
+}
+
 /// Every admitted read after interrupted pruning equals the SDK's value before another pass
 /// runs, including a key whose routing ranges were forgotten while its old snapshot remains.
 #[test]
 fn pruning_reads_match_the_sdk_before_retry() {
-    fn reads(store: &Arc<Store>, headers: &[Header], key: &[u8], cut: u64) {
-        let head = store.finalized(None).unwrap().unwrap();
-        let states = store.core.published.load().published.states(head.header().number);
-        let entry = Entry::Main(Entry::of(key).into_owned());
-        for (number, value) in [(80, b"A".as_slice()), (128, b"B".as_slice())] {
-            let admitted = states.as_ref().is_some_and(|blocks| blocks.contains(&number));
-            if number == 128 {
-                assert!(admitted, "cut {cut}: retained state is admitted");
-            }
-            let point = store.require_point(&head, &entry, number);
-            let state =
-                store.state_at(headers[(number - 31) as usize].hash(), TrieCacheContext::Untrusted);
-            if admitted {
-                let mut sdk = sp_state_machine::new_in_mem::<BlakeTwo256>();
-                sdk.insert([(None, vec![(key.to_vec(), Some(value.to_vec()))])], StateVersion::V1);
-                let expected = sdk.storage(key).unwrap();
-                let (row, _) = point.unwrap().row(
-                    key,
-                    crate::availability::Provenance::Reported,
-                    &mut shukuzo_core::memory::Charge::default(),
-                );
-                let actual = row
-                    .unwrap()
-                    .map(|row| file::storage(row.payload()).unwrap().unwrap().bytes.to_vec());
-                assert_eq!(actual, expected, "cut {cut}: point at {number}");
-                assert_eq!(
-                    state.unwrap().storage(key).unwrap(),
-                    expected,
-                    "cut {cut}: SDK state at {number}"
-                );
-            } else {
-                assert!(matches!(
-                    point,
-                    Err(ref error) if error.kind() == crate::ErrorKind::Unavailable
-                ));
-                assert!(matches!(state, Err(sp_blockchain::Error::UnknownBlock(_))));
-            }
-        }
-    }
-
     let key = [b"historical-key-prefix-32-bytes!!!!".as_slice(), b"key"].concat();
     assert!(key.len() > 32);
     let entry = Entry::Main(Entry::of(&key).into_owned());
@@ -1868,8 +1873,8 @@ fn pruning_reads_match_the_sdk_before_retry() {
             100 => chain.child(&store, parent, (&key, b"B".to_vec()), &[]),
             _ => (shukuzo_test_support::history::child(parent, parent.state_root), Vec::new()),
         };
-        import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
-        finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
+        tests::import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
+        tests::finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
         chain.headers.push(header);
         store.close_all().unwrap();
     }
@@ -1916,7 +1921,7 @@ fn pruning_reads_match_the_sdk_before_retry() {
             let call = disk.lock().calls + 1;
             let image = image(&disk, 19 * SITE_SEED + call);
             let restored = shukuzo_test_utils::directory::scratch();
-            restore(restored.path(), &image);
+            faults::restore(restored.path(), &image);
             let recovered = chain.reopen_pruned(
                 restored.path(),
                 crate::pruning::Pruning {
@@ -1976,7 +1981,7 @@ fn state_import_writes_the_state_database_first() {
     let recovery = Recovery::new();
     let source = shukuzo_test_utils::directory::scratch();
     let path = source.path().join("store");
-    let store = open(&recovery, &path).unwrap();
+    let store = faults::open(&recovery, &path).unwrap();
     let mut power = PowerLoss::new(&path);
     let images = Arc::new(Mutex::new(Vec::new()));
     let capture: Observer = {
@@ -1989,7 +1994,7 @@ fn state_import_writes_the_state_database_first() {
     };
     let capturing = power.before(capture);
     recovery.bootstrap(&store).unwrap();
-    settle(&store).unwrap();
+    faults::settle(&store).unwrap();
     drop(capturing);
     let expected = snapshot(&store);
     drop(store);
@@ -2009,7 +2014,7 @@ fn state_import_writes_the_state_database_first() {
     let mut stages = BTreeMap::<&str, u64>::new();
     for (call, _, image) in &images {
         let restored = shukuzo_test_utils::directory::scratch();
-        restore(restored.path(), image);
+        faults::restore(restored.path(), image);
         let rows = redb::Database::open(restored.path().join(crate::store::view::FILE))
             .unwrap()
             .begin_read()
@@ -2018,7 +2023,7 @@ fn state_import_writes_the_state_database_first() {
             .unwrap()
             .len()
             .unwrap();
-        let recovered = open(&recovery, restored.path()).unwrap();
+        let recovered = faults::open(&recovery, restored.path()).unwrap();
         let stage = match (recovered.head(), rows) {
             (None, 0) => "none",
             (None, _) => "rows without state",
@@ -2028,7 +2033,7 @@ fn state_import_writes_the_state_database_first() {
         if recovered.head().is_none() {
             recovery.bootstrap(&recovered).unwrap();
         }
-        settle(&recovered).unwrap();
+        faults::settle(&recovered).unwrap();
         assert_eq!(snapshot(&recovered), expected, "state import cut {call}");
     }
     assert!(stages.contains_key("rows without state"), "a cut between the two commits: {stages:?}");

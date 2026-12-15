@@ -542,19 +542,24 @@ async fn sql(built: &Built) {
         }
     }
 
+    let format = shukuzo_core::ss58::Format::bind(
+        store.chain().ss58_format().expect("Finney declares ss58Format").prefix(),
+    )
+    .expect("Finney declares a valid ss58Format");
     let signed = query(
         store,
-        format!("SELECT block, signed_account FROM extrinsics WHERE block > {first} AND signed_account IS NOT NULL"),
+        format!(
+            "SELECT block, address.\"Id\" FROM extrinsics WHERE block > {first} AND address.\"Id\" IS NOT NULL"
+        ),
     )
     .await;
     let mut found = BTreeSet::new();
     for batch in &signed {
         let blocks = batch.column(0).as_primitive::<UInt32Type>();
-        let signers =
-            arrow::compute::cast(batch.column(1), &arrow::datatypes::DataType::Binary).unwrap();
+        let signers = batch.column(1).as_string_view();
         for row in 0..batch.num_rows() {
-            let _ =
-                found.insert((blocks.value(row), signers.as_binary::<i32>().value(row).to_vec()));
+            let decoded = format.decode(signers.value(row)).unwrap();
+            let _ = found.insert((blocks.value(row), decoded.to_vec()));
         }
     }
     // A signed version 4 extrinsic, `0x84`, names its signer as `MultiAddress::Id`, `0x00`, and
@@ -579,16 +584,19 @@ async fn sql(built: &Built) {
             decoded.len()
         ));
     }
-    let (account, signing) = accounts
+    let (account_bytes, signing) = accounts
         .iter()
         .filter(|(_, blocks)| blocks.len() > 1)
         .min_by_key(|(_, blocks)| blocks.len())
         .expect("an account signing in more than one block");
-    let account = hex::encode(account);
+    let mut ss58_buf = [0_u8; shukuzo_core::ss58::MAX_TEXT];
+    let account_ss58 =
+        format.encode(account_bytes.as_slice().try_into().unwrap(), &mut ss58_buf).to_owned();
+    let account = hex::encode(account_bytes);
     let indexed: BTreeSet<u32> = query(
         store,
         format!(
-            "SELECT block FROM extrinsics WHERE block BETWEEN {from} AND {head} AND signed_account = X'{account}'"
+            "SELECT block FROM extrinsics WHERE block BETWEEN {from} AND {head} AND address.\"Id\" = '{account_ss58}'"
         ),
     )
     .await
@@ -714,7 +722,7 @@ async fn slice_at_32_blocks_per_file() {
 /// catalogue returns the metadata identity of the slice's runtime.
 async fn documented_queries_answer_over_the_slice(store: &Arc<Store>) {
     let code = store.state().unwrap().storage(sp_storage::well_known_keys::CODE).unwrap().unwrap();
-    let identity = store.runtime(&code).unwrap().metadata().unwrap().identity();
+    let version = store.runtime(&code).unwrap().version().clone();
     let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/types/finney");
     let mut paths: Vec<_> =
         std::fs::read_dir(&examples).unwrap().map(|entry| entry.unwrap().path()).collect();
@@ -729,17 +737,19 @@ async fn documented_queries_answer_over_the_slice(store: &Arc<Store>) {
         }
     }
     assert!(empty.is_empty(), "examples answering no rows: {empty:?}");
-    let identities = query(
+    let versions = query(
         store,
         format!(
-            "SELECT metadata_identity FROM runtimes WHERE code_hash = X'{}'",
+            "SELECT spec_version FROM runtimes WHERE code_hash = X'{}'",
             hex::encode(sp_crypto_hashing::blake2_256(&code))
         ),
     )
     .await;
-    let matched: Vec<_> =
-        identities.iter().flat_map(|batch| batch.column(0).as_fixed_size_binary().iter()).collect();
-    assert_eq!(matched, [Some(identity.as_slice())]);
+    let matched: Vec<_> = versions
+        .iter()
+        .flat_map(|batch| batch.column(0).as_primitive::<UInt32Type>().iter())
+        .collect();
+    assert_eq!(matched, [Some(version.spec_version)]);
 }
 
 /// The slice's trust is its declared authority and every root: the slice under another

@@ -1,16 +1,16 @@
-use crate::history::tests;
-use crate::history::tests::store;
-use crate::session::{Head, Session};
-use crate::table;
+use std::sync::Arc;
+
 use arrow::array::{Array as _, AsArray as _};
 use arrow::datatypes::UInt16Type;
 use serde_json::{Value, json};
 use shukuzo_core::merkle::StorageBytes;
-
 use shukuzo_store::StoreError;
 use shukuzo_store::chain::Request;
 use shukuzo_store::pruning::Pruning;
-use std::sync::Arc;
+
+use crate::history::tests::{self, store};
+use crate::session::{Head, Session};
+use crate::table;
 
 #[tokio::test]
 async fn preserve_accepted_input() {

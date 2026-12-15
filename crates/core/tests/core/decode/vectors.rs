@@ -1,18 +1,19 @@
 use core::ops::ControlFlow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use frame_decode::storage::StorageTypeInfo as _;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use parity_scale_codec::{Compact, Decode as _, DecodeAll as _, Encode as _};
-use shukuzo_core::decode::program::Program;
-use shukuzo_core::encode;
+use scale_info::TypeDefPrimitive;
+use shukuzo_core::decode::program::{Binding, Program};
 use shukuzo_core::memory::Charge;
-use shukuzo_core::schema::Schema;
+use shukuzo_core::schema::declaration::{Runtime, Tree, Wire};
 use shukuzo_core::storage::KeyBatch;
 use shukuzo_test_utils::vectors;
 
 use crate::support::decode;
+use crate::support::schema::Declared;
 
 #[test]
 fn entries() {
@@ -61,44 +62,38 @@ fn entries() {
             assert_eq!(pallet_name, pallet.name);
             assert_eq!(entry_name, entry.name);
             let info = metadata.storage_info(&pallet.name, &entry.name).unwrap();
-            let names: Vec<_> = (0..info.keys.len()).map(|index| format!("key_{index}")).collect();
-            let mut roots: Vec<_> = info
+            let keys: Vec<_> = info
                 .keys
                 .iter()
-                .zip(&names)
-                .map(|(key, name)| (name.as_str(), key.key_id))
+                .map(|key| Declared::try_new(Arc::clone(&owner), key.key_id).unwrap())
                 .collect();
-            roots.push(("value", info.value_id));
-            let schema =
-                Schema::try_new(Arc::clone(&owner), &crate::support::schema::IDENTITY, &roots)
-                    .map_err(|error| format!("{}.{} schema: {error}", pallet.name, entry.name))
-                    .unwrap();
+            let value_declared = Declared::try_new(Arc::clone(&owner), info.value_id).unwrap();
 
             let hashers: Vec<_> = info.keys.iter().map(|key| key.hasher).collect();
-            let programs = decode::programs(&schema);
+            let programs: Vec<_> = keys.iter().map(Declared::program).collect();
             let key_row =
                 KeyBatch::try_new(&programs, &hashers, &[&key[32..]], &mut Charge::default())
                     .map_err(|error| format!("{}.{} key: {error}", pallet.name, entry.name))
                     .unwrap();
             assert_eq!(
-                crate::decode::reencoded(&key_row, &schema, &hashers, 0),
+                crate::decode::reencoded(&key_row, &keys, &hashers, 0),
                 key[32..],
                 "{}.{} key reconstruction",
                 pallet.name,
                 entry.name
             );
             let mut cursor = value.as_slice();
-            let column = decode::column(&schema, info.keys.len(), &mut cursor)
+            let column = decode::column(&value_declared, &mut cursor)
                 .map_err(|error| format!("{}.{} value: {error}", pallet.name, entry.name))
                 .unwrap();
-            assert_eq!(
-                encode::rows(&schema, info.keys.len(), column.value().as_ref())
-                    .unwrap()
-                    .row(0)
-                    .unwrap(),
-                value
-            );
             assert!(cursor.is_empty(), "{}.{} trailing value bytes", pallet.name, entry.name);
+            assert_eq!(
+                value_declared.encode(column.value().as_ref(), 0).unwrap(),
+                Some(value),
+                "{}.{} value round-trip",
+                pallet.name,
+                entry.name
+            );
             decoded += 1;
         }
     }
@@ -121,33 +116,31 @@ fn finney_event_scans_report_compact_u64_values() {
     else {
         panic!("events sequence")
     };
-    let schema = Schema::try_new(
-        Arc::clone(&metadata),
-        &crate::support::schema::IDENTITY,
-        &[("record", sequence.type_param.id)],
+    let runtime = Runtime::read(&metadata.1).unwrap();
+    let record_declared = Declared::try_new(Arc::clone(&metadata), sequence.type_param.id).unwrap();
+    let outer: [Option<Arc<Wire<Tree>>>; 2] =
+        runtime.outer().map(|id| id.map(|id| Arc::new(runtime.outer_tree(id).unwrap())));
+    let binding = Binding {
+        tree: &record_declared.wire.root,
+        definitions: &record_declared.wire.definitions,
+        outer: [outer[0].as_ref(), outer[1].as_ref()],
+    };
+    let scanner = Program::reporting(
+        &binding,
+        &crate::support::schema::scan_selection(),
+        |site| match site.tree {
+            Tree::Account => Ok(Some(0)),
+            Tree::Primitive(TypeDefPrimitive::U64) => Ok(Some(1)),
+            Tree::Compact(inner)
+                if matches!(inner.as_ref(), Tree::Primitive(TypeDefPrimitive::U64)) =>
+            {
+                Ok(Some(1))
+            }
+            _ => Ok(None),
+        },
+        &mut Charge::default(),
     )
     .unwrap();
-    let accounts: BTreeSet<_> = native
-        .types
-        .types
-        .iter()
-        .filter(|ty| ty.ty.path.segments.last().is_some_and(|name| name == "AccountId32"))
-        .map(|ty| ty.id)
-        .collect();
-    let integers: BTreeSet<_> = native
-        .types
-        .types
-        .iter()
-        .filter(|ty| {
-            matches!(
-                ty.ty.type_def,
-                scale_info::TypeDef::Primitive(scale_info::TypeDefPrimitive::U64)
-            )
-        })
-        .map(|ty| ty.id)
-        .collect();
-    let types = accounts.union(&integers).copied().collect();
-    let scanner = Program::scanner(&schema, 0, &types, &mut Charge::default()).unwrap();
     let mut records = 0;
     let mut account_matches = 0;
     let mut integer_matches = 0;
@@ -165,16 +158,16 @@ fn finney_event_scans_report_compact_u64_values() {
                 assert_eq!(position, seen);
                 seen += 1;
                 let mut cursor = record;
-                let _ = decode::column(&schema, 0, &mut cursor).unwrap();
+                let _ = decode::column(&record_declared, &mut cursor).unwrap();
                 assert_eq!(cursor, [0_u8; 0]);
                 reconstructed.extend_from_slice(record);
-                for (id, range) in found {
+                for (slot, range) in found {
                     assert!(range.start <= range.end && range.end <= record.len());
-                    if accounts.contains(id) {
+                    if *slot == 0 {
                         assert_eq!(range.len(), 32);
                         account_matches += 1;
                     } else {
-                        assert!(integers.contains(id));
+                        assert_eq!(*slot, 1);
                         integer_matches += 1;
                     }
                 }

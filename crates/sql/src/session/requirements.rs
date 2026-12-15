@@ -1,10 +1,6 @@
-use arrow::datatypes::{DataType, Field};
+use datafusion::common::Result;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult as _, TreeNode as _};
-use datafusion::common::{Result, ScalarValue};
-use datafusion::functions::core::{get_field, named_struct};
-use datafusion::physical_expr::expressions::{Column, Literal};
-use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::enforce_distribution::{
     DistributionContext, PlanWithKeyRequirements, adjust_input_keys_ordering, ensure_distribution,
@@ -18,8 +14,6 @@ use datafusion::physical_optimizer::enforce_sorting::{
     parallelize_sorts, replace_with_partial_sort,
 };
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion::physical_plan::joins::CrossJoinExec;
-use datafusion::physical_plan::projection::ProjectionExec;
 use std::sync::Arc;
 
 // reason: DataFusion 55.0's sort-pushdown pass forwards output fetch below OFFSET and other
@@ -73,85 +67,5 @@ impl PhysicalOptimizerRule for EnsureRequirements {
 
     fn schema_check(&self) -> bool {
         true
-    }
-}
-
-const LIST_MEMBER: &str = "value";
-
-/// The pinned query engine extracts a list scalar when broadcasting a build-side row, replacing its
-/// child field with a new field that lacks metadata. Its struct scalar retains the fields.
-pub(crate) fn preserve_join_lists(
-    plan: Arc<dyn ExecutionPlan>,
-    config: &Arc<ConfigOptions>,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    plan.transform_up(|node| {
-        let Some(join) = node.downcast_ref::<CrossJoinExec>() else {
-            return Ok(Transformed::no(node));
-        };
-        let left = join.left().schema();
-        if !left.fields().iter().any(|field| has_list_metadata(field)) {
-            return Ok(Transformed::no(node));
-        }
-        let member: Arc<dyn PhysicalExpr> = Arc::new(Literal::new(ScalarValue::from(LIST_MEMBER)));
-        let mut expressions = Vec::with_capacity(left.fields().len());
-        for (index, field) in left.fields().iter().enumerate() {
-            let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
-            let expression = if has_list_metadata(field) {
-                Arc::new(ScalarFunctionExpr::try_new(
-                    named_struct(),
-                    vec![Arc::clone(&member), column],
-                    &left,
-                    Arc::clone(config),
-                )?)
-            } else {
-                column
-            };
-            expressions.push((expression, field.name().clone()));
-        }
-        let input = ProjectionExec::try_new(expressions, Arc::clone(join.left()))?;
-        let wrapped = CrossJoinExec::new(Arc::new(input), Arc::clone(join.right()));
-        Ok(Transformed::yes(Arc::new(unpack_lists(wrapped, &join.schema(), config)?)))
-    })
-    .data()
-}
-
-fn unpack_lists(
-    join: CrossJoinExec,
-    original: &arrow::datatypes::Schema,
-    config: &Arc<ConfigOptions>,
-) -> Result<ProjectionExec> {
-    let schema = join.schema();
-    let left = join.left().schema().fields().len();
-    let member: Arc<dyn PhysicalExpr> = Arc::new(Literal::new(ScalarValue::from(LIST_MEMBER)));
-    let mut expressions = Vec::with_capacity(original.fields().len());
-    for (index, field) in original.fields().iter().enumerate() {
-        let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
-        let expression = if index < left && has_list_metadata(field) {
-            Arc::new(
-                ScalarFunctionExpr::try_new(
-                    get_field(),
-                    vec![column, Arc::clone(&member)],
-                    &schema,
-                    Arc::clone(config),
-                )?
-                .with_nullable(field.is_nullable()),
-            )
-        } else {
-            column
-        };
-        expressions.push((expression, field.name().clone()));
-    }
-    ProjectionExec::try_new_with_schema_metadata(expressions, Arc::new(join), original)
-}
-
-fn has_list_metadata(field: &Field) -> bool {
-    #[expect(clippy::wildcard_enum_match_arm, reason = "the scalar builder replaces list fields")]
-    match field.data_type() {
-        DataType::List(item)
-        | DataType::LargeList(item)
-        | DataType::ListView(item)
-        | DataType::LargeListView(item)
-        | DataType::FixedSizeList(item, _) => !item.metadata().is_empty(),
-        _ => false,
     }
 }

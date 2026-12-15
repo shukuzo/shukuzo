@@ -8,8 +8,7 @@ use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use parity_scale_codec::Encode;
 use shukuzo_core::extrinsic::Envelope;
 use shukuzo_core::merkle::{Entry, Key};
-use shukuzo_core::schema::Schema;
-use shukuzo_core::schema::declaration::{Address, Compiler, Outer, Wire};
+use shukuzo_core::schema::declaration::{Address, Compiler, Outer, Runtime, Wire};
 
 use crate::StoreError;
 use crate::code::declared::{
@@ -159,7 +158,7 @@ pub(crate) fn resolve(
             shukuzo_core::schema::registry(&original.1).ok_or(StoreError::UnsupportedMetadata)?,
         )?),
     };
-    let types = Schema::try_from_outer(Arc::clone(original), identity, outer)?;
+    let types = Runtime::try_new(&original.1, outer)?;
     let mut events = known.is_none().then(|| Ok(Vec::new()));
     #[expect(clippy::wildcard_enum_match_arm, reason = "only V14 to V16 have a registry")]
     match &original.1 {
@@ -175,7 +174,12 @@ pub(crate) fn resolve(
         _ => unreachable!("read metadata has a portable registry"),
     }
     let mut address = None;
-    let data = envelope(&types, known.is_none(), names.is_some(), &mut address).map_err(unread);
+    let mode = match (known.is_none(), names.is_some()) {
+        (true, false) => EnvelopeMode::AddressOnly,
+        (true, true) => EnvelopeMode::AddressAndTree,
+        (false, _) => EnvelopeMode::TreeOnly,
+    };
+    let data = envelope(&types, mode, &mut address).map_err(unread);
     let resolved = match known {
         Some(held) => held,
         None => Arc::new(Ok(Outcomes {
@@ -202,24 +206,31 @@ pub(crate) fn resolve(
     Ok(resolved)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EnvelopeMode {
+    AddressOnly,
+    AddressAndTree,
+    TreeOnly,
+}
+
 fn envelope(
-    types: &Schema,
-    fresh: bool,
-    selected: bool,
+    types: &Runtime<'_>,
+    mode: EnvelopeMode,
     result: &mut Option<Address>,
 ) -> Result<Vec<u8>, StoreError> {
     let Envelope { general, components: [address, signature, call], versions } =
         shukuzo_core::extrinsic::table::envelope(types)?;
     let mut compiler = Compiler::new(types);
-    let tree = if fresh {
-        let (tree, found) = compiler.address(address)?;
-        *result = Some(found);
-        if !selected {
-            return Ok(Vec::new());
+    let tree = match mode {
+        EnvelopeMode::AddressOnly | EnvelopeMode::AddressAndTree => {
+            let (tree, found) = compiler.address(address)?;
+            *result = Some(found);
+            if mode == EnvelopeMode::AddressOnly {
+                return Ok(Vec::new());
+            }
+            tree
         }
-        tree
-    } else {
-        compiler.tree(address)?
+        EnvelopeMode::TreeOnly => compiler.tree(address)?,
     };
     let components = [tree, compiler.tree(signature)?, compiler.tree(call)?];
     let mut directory = Vec::with_capacity(versions.len());
@@ -233,7 +244,7 @@ fn envelope(
     Ok(compiler.finish(Envelope { general, components, versions: directory })?.encode())
 }
 
-fn arms(types: &Schema, names: &mut Names, pallet: &str, index: u8, kind: Kind, id: u32) {
+fn arms(types: &Runtime<'_>, names: &mut Names, pallet: &str, index: u8, kind: Kind, id: u32) {
     let root = types.registry().resolve(id).map(|ty| &ty.type_def);
     let Some(scale_info::TypeDef::Variant(variants)) = root else {
         let reason = match root {
@@ -272,7 +283,7 @@ fn arms(types: &Schema, names: &mut Names, pallet: &str, index: u8, kind: Kind, 
     }
 }
 
-fn domains(types: &Schema, pallets: &crate::schema::Declarations, names: &mut Names) {
+fn domains(types: &Runtime<'_>, pallets: &crate::schema::Declarations, names: &mut Names) {
     let registry = types.registry();
     let mut charge = shukuzo_core::memory::Charge::default();
     let indices = match crate::pruning::indices(registry, pallets, None, &mut charge) {

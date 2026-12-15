@@ -9,28 +9,24 @@
 //! as one group.
 
 use core::ops::{ControlFlow, Range};
-use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayBuilder as _, ArrayRef, BinaryBuilder, BooleanBuilder, Decimal256Builder,
-    FixedSizeBinaryBuilder, FixedSizeListArray, GenericByteBuilder, Int8Builder, Int16Builder,
-    Int32Builder, Int64Builder, ListArray, NullBufferBuilder, PrimitiveBuilder, StringBuilder,
-    StringViewBuilder, StructArray, UInt8Builder, UInt16Builder, UInt32Array, UInt32Builder,
+    ArrayBuilder as _, ArrayRef, BooleanBuilder, Decimal256Builder, FixedSizeBinaryBuilder,
+    FixedSizeListArray, Int8Builder, Int16Builder, Int32Builder, Int64Builder, ListArray,
+    NullBufferBuilder, PrimitiveBuilder, StructArray, UInt8Builder, UInt16Builder, UInt32Builder,
     UInt64Builder,
 };
-use arrow::buffer::{Buffer, OffsetBuffer, ScalarBuffer};
-use arrow::datatypes::{ArrowPrimitiveType, ByteArrayType, DataType, FieldRef, i256};
+use arrow::buffer::{OffsetBuffer, ScalarBuffer};
+use arrow::datatypes::{ArrowPrimitiveType, DataType, FieldRef, i256};
 use parity_scale_codec::{Compact, Decode};
 use scale_bits::scale::format::Format;
-use scale_info::form::PortableForm;
-use scale_info::{TypeDef, TypeDefPrimitive, TypeDefVariant};
+use scale_info::TypeDefPrimitive;
 use scale_type_resolver::{BitsOrderFormat, BitsStoreFormat};
 
 use crate::decode::program::views::{Tags, Views};
-use crate::decode::{Column, DecodeError, Depth, admission, select};
+use crate::decode::{Column, DecodeError, Depth, admission};
 use crate::memory::{Charge, MemoryError};
-use crate::schema::{Mapping, Schema};
 
 pub use declared::{Binding, SelectedArm, Selection};
 
@@ -40,20 +36,11 @@ mod views;
 /// The values of the index byte that tags a variant.
 const INDEX_VALUES: usize = 256;
 
-/// The members an opaque value can select: `pallet`, `name`, `encoded` and `metadata_identity`.
-const OUTER_MEMBERS: usize = 4;
-
-/// The bytes of a metadata identity.
-const IDENTITY_BYTES: usize = 32;
-
 /// The largest value of a compact in its one-byte mode.
 const MAX_COMPACT_SINGLE: u32 = 0b0011_1111;
 
 /// The largest value of a compact in its two-byte mode.
 const MAX_COMPACT_DOUBLE: u32 = 0b0011_1111_1111_1111;
-
-/// The most bytes one character takes in UTF-8.
-const CHAR_UTF8_BYTES: usize = 4;
 
 /// The width a compact integer decodes at, which is also its column's type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,9 +68,9 @@ pub(crate) enum Leaf {
     Char,
     Str,
     /// A 256-bit integer's 32 bytes.
-    Wide {
-        codec: bool,
-    },
+    Wide,
+    /// A 32-byte SDK account encoded in the chain's SS58 format.
+    Account(crate::ss58::Format),
     /// A byte sequence (`None`) or a byte array of its length.
     Bytes(Option<u32>),
     Compact(Width),
@@ -105,7 +92,7 @@ impl Leaf {
             TypeDefPrimitive::I32 => Self::I32,
             TypeDefPrimitive::I64 => Self::I64,
             TypeDefPrimitive::I128 => Self::I128,
-            TypeDefPrimitive::U256 | TypeDefPrimitive::I256 => Self::Wide { codec: false },
+            TypeDefPrimitive::U256 | TypeDefPrimitive::I256 => Self::Wide,
         }
     }
 }
@@ -163,12 +150,6 @@ enum Walk {
         inner: Skip,
         compact: Option<Width>,
     },
-    /// An opaque member of a list's items, walked by the list's cut: the input left after it is
-    /// kept in the list's marks, so its op takes the value's bytes without walking it again.
-    Mark {
-        scratch: u32,
-        inner: Skip,
-    },
 }
 
 impl Walk {
@@ -186,8 +167,7 @@ impl Walk {
             | Self::Sequence { item: _, length: _ }
             | Self::Bits(_)
             | Self::Nested { recursive: _, inner: _ }
-            | Self::Report { ty: _, inner: _, compact: _ }
-            | Self::Mark { scratch: _, inner: _ } => 0,
+            | Self::Report { ty: _, inner: _, compact: _ } => 0,
         }
     }
 }
@@ -217,32 +197,62 @@ struct Entered {
     position: usize,
 }
 
+/// A resolved SDK `ModuleError` ready to write into `{pallet, name, value}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedError {
+    /// The declaring pallet's name.
+    pub pallet: String,
+    /// The declared error variant's name.
+    pub name: String,
+    /// The export-formatted payload, or `None` for a unit error or unselected `value`.
+    pub value: Option<String>,
+}
+
+/// Byte width of an encoded SDK `sp_runtime::ModuleError` (`[pallet, error; 4]`).
+pub const MODULE_ERROR_BYTES: usize = 5;
+
+/// Whether a `ModuleError` resolution also formats the error's payload value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueMode {
+    /// Omit the error's payload column.
+    Omit,
+    /// Format the error's payload when present.
+    Include,
+}
+
+/// Resolves SDK `ModuleError` wire bytes at a row's execution block.
+pub trait ErrorResolver: 'static {
+    /// Resolves `[pallet_index, error[0], error[1], error[2], error[3]]` at `block`.
+    fn resolve(
+        &mut self,
+        block: u32,
+        bytes: [u8; MODULE_ERROR_BYTES],
+        mode: ValueMode,
+        admit: &mut Charge,
+    ) -> Result<ResolvedError, DecodeError>;
+}
+
 pub(crate) enum Op {
     Skip(Skip),
     /// A value that is validated and written as null: an uninhabited type or a root selected away.
     Null {
         node: u32,
         skip: Skip,
-        ty: Option<u32>,
     },
     Leaf {
         node: u32,
         leaf: Leaf,
-        ty: Option<u32>,
     },
     Unit {
         node: u32,
-        ty: Option<u32>,
     },
     Struct {
         node: u32,
-        ty: Option<u32>,
         members: Box<[u32]>,
     },
     List(Sequence),
     Bits {
         node: u32,
-        ty: Option<u32>,
         format: Format,
     },
     /// A root `Option`: `None` leaves the row null.
@@ -251,9 +261,15 @@ pub(crate) enum Op {
         scratch: u32,
     },
     Variant(Box<Variant>),
-    Outer(Box<Outer>),
     /// The exact bytes of a recursive or outer value, with its selected names.
     Encoded(declared::Encoded),
+    /// An SDK `ModuleError` resolved against the error declarations at the row's execution block.
+    ModuleError {
+        node: u32,
+        pallet: Option<u32>,
+        name: Option<u32>,
+        value: Option<u32>,
+    },
 }
 
 impl Op {
@@ -261,70 +277,43 @@ impl Op {
     fn destination(&self) -> Option<u32> {
         match self {
             Self::Encoded(value) => Some(value.node),
-            Self::Leaf { node, leaf: _, ty: _ }
-            | Self::Unit { node, ty: _ }
-            | Self::Bits { node, format: _, ty: _ }
-            | Self::Struct { node, members: _, ty: _ } => Some(*node),
+            Self::ModuleError { node, pallet: _, name: _, value: _ }
+            | Self::Leaf { node, leaf: _ }
+            | Self::Unit { node }
+            | Self::Bits { node, format: _ }
+            | Self::Struct { node, members: _ }
+            | Self::Null { node, skip: _ } => Some(*node),
             Self::List(list) => Some(list.node),
             Self::Variant(variant) => Some(variant.node),
-            Self::Outer(outer) => Some(outer.node),
-            Self::Null { node, .. } => Some(*node),
             Self::Skip(_) | Self::Option { some: _, scratch: _ } => None,
         }
     }
 
     fn owned_bytes(&self) -> usize {
         match self {
-            Self::Struct { members, node: _, ty: _ } => size_of_val(members.as_ref()),
+            Self::Struct { members, node: _ } => size_of_val(members.as_ref()),
             Self::List(sequence) => {
                 sequence.fixed.as_deref().map(crate::decode::fixed::Fixed::owned_bytes).unwrap_or(0)
             }
             Self::Variant(variant) => {
                 size_of_val(variant.as_ref())
-                    + match &variant.tag {
-                        Some(Tag::Name { names, node: _ }) => names.bytes(),
-                        Some(Tag::Index(_)) | None => 0,
-                    }
-                    + match &variant.dispatch {
-                        Dispatch::Walk { arms, walk: _ } => size_of_val(arms.as_ref()),
-                        Dispatch::Registry { positions, arms, ty: _ } => {
-                            size_of_val(positions.as_ref())
-                                + size_of_val(arms.as_ref())
-                                + arms.iter().map(|arm| size_of_val(arm.fields())).sum::<usize>()
-                        }
-                    }
-            }
-            Self::Outer(outer) => {
-                size_of_val(outer.as_ref())
-                    + size_of_val(outer.positions.as_ref())
-                    + size_of_val(outer.pallets.as_ref())
-                    + size_of_val(outer.firsts.as_ref())
-                    + size_of_val(outer.keys.as_ref())
-                    + outer.pallets.iter().map(pallet_owned_bytes).sum::<usize>()
+                    + variant.tag.as_ref().map(|tag| tag.names.bytes()).unwrap_or(0)
+                    + size_of_val(variant.arms.as_ref())
             }
             Self::Encoded(value) => value.owned_bytes(),
-            Self::Skip(_)
-            | Self::Null { .. }
-            | Self::Leaf { node: _, leaf: _, ty: _ }
-            | Self::Unit { node: _, ty: _ }
-            | Self::Bits { node: _, ty: _, format: _ }
+            Self::ModuleError { node: _, pallet: _, name: _, value: _ }
+            | Self::Skip(_)
+            | Self::Null { node: _, skip: _ }
+            | Self::Leaf { node: _, leaf: _ }
+            | Self::Unit { node: _ }
+            | Self::Bits { node: _, format: _ }
             | Self::Option { some: _, scratch: _ } => 0,
         }
     }
 }
 
-fn pallet_owned_bytes(pallet: &(String, Option<Names>)) -> usize {
-    let (name, variants) = pallet;
-    let Some(variants) = variants else { return name.capacity() };
-    name.capacity()
-        + size_of_val(variants.positions.as_ref())
-        + size_of_val(variants.names.as_ref())
-        + variants.names.iter().map(String::capacity).sum::<usize>()
-}
-
 pub(crate) struct Sequence {
     pub node: u32,
-    pub ty: Option<u32>,
     pub item: u32,
     pub length: Option<u32>,
     /// How an item is passed over: the items of a batch are cut by it, at once where their
@@ -336,60 +325,20 @@ pub(crate) struct Sequence {
     pub fixed: Option<Box<crate::decode::fixed::Fixed>>,
 }
 
-enum Tag {
-    Index(u32),
-    Name { node: u32, names: Tags },
-}
-
-enum Dispatch {
-    Registry { ty: u32, positions: Box<[u16; INDEX_VALUES]>, arms: Box<[Arm]> },
-    Walk { walk: u32, arms: Box<[Option<u32>]> },
+struct Tag {
+    node: u32,
+    names: Tags,
 }
 
 pub(crate) struct Variant {
     node: u32,
-    dispatch: Dispatch,
+    walk: u32,
+    arms: Box<[Option<u32>]>,
     scratch: u32,
     tag: Option<Tag>,
-    variants: Option<u32>,
     /// Whether every arm's fields write at most one leaf or validity per input: each arm then
     /// writes the inputs that chose it in place, rather than gathered copies of them.
     flat: bool,
-}
-
-/// A pallet enum's variant positions by index byte and its variant names.
-pub(crate) struct Names {
-    positions: Box<[u16; INDEX_VALUES]>,
-    names: Box<[String]>,
-}
-
-/// An opaque value: an outer enum value's pallet and variant names, or none for a recursive value,
-/// its bytes and the identity of the metadata it was decoded under.
-pub(crate) struct Outer {
-    node: u32,
-    ty: u32,
-    skip: Skip,
-    positions: Box<[u16; INDEX_VALUES]>,
-    /// Each pallet's name and, where it wraps one enum, that enum's variant positions and names.
-    pallets: Box<[(String, Option<Names>)]>,
-    /// Each pallet's first variant among all pallets' variants, each variant's key in the name
-    /// column, one per distinct name text, and how many distinct texts there are.
-    firsts: Box<[u32]>,
-    keys: Box<[u32]>,
-    variants: u32,
-    /// The nodes of the selected `pallet`, `name`, `encoded` and `metadata_identity` members.
-    members: [Option<u32>; OUTER_MEMBERS],
-    identity: [u8; IDENTITY_BYTES],
-    /// The scratch of the list whose cut marks where each of its items' value ends, where the
-    /// value is a member of those items.
-    marks: Option<u32>,
-    /// The scratch holding each input's value, all cut before any member is written.
-    scratch: u32,
-}
-
-pub(crate) struct Arm {
-    payload: Option<u32>,
-    fields: Box<[u32]>,
 }
 
 pub(crate) struct Node {
@@ -405,110 +354,29 @@ pub(crate) struct Node {
 }
 
 impl Variant {
-    pub(crate) fn ty(&self) -> u32 {
-        let Dispatch::Registry { ty, positions: _, arms: _ } = &self.dispatch else {
-            unreachable!("only registry programs carry a portable type")
+    fn positions<'layout>(&'layout self, layout: &'layout Layout) -> &'layout [u16; INDEX_VALUES] {
+        let Walk::Variant { positions, arms: _ } = entry(&layout.walks, self.walk) else {
+            unreachable!("a variant refers to its own walk")
         };
-        *ty
-    }
-
-    fn positions<'a>(&'a self, layout: &'a Layout) -> &'a [u16; INDEX_VALUES] {
-        match &self.dispatch {
-            Dispatch::Registry { positions, ty: _, arms: _ } => positions,
-            Dispatch::Walk { walk, arms: _ } => {
-                let Walk::Variant { positions, arms: _ } = entry(&layout.walks, *walk) else {
-                    unreachable!("a variant refers to its own walk")
-                };
-                positions
-            }
-        }
-    }
-
-    pub(crate) fn arms(&self) -> &[Arm] {
-        let Dispatch::Registry { arms, positions: _, ty: _ } = &self.dispatch else {
-            unreachable!("only registry programs encode nested payloads")
-        };
-        arms
+        positions
     }
 
     fn count(&self) -> usize {
-        match &self.dispatch {
-            Dispatch::Registry { arms, ty: _, positions: _ } => arms.len(),
-            Dispatch::Walk { arms, walk: _ } => arms.len(),
-        }
+        self.arms.len()
     }
 
-    fn arm(&self, position: usize) -> (Option<u32>, &[u32]) {
-        match &self.dispatch {
-            Dispatch::Registry { arms, ty: _, positions: _ } => {
-                let arm = arms.get(position).expect("a position names an arm");
-                (arm.payload, &arm.fields)
-            }
-            Dispatch::Walk { arms, walk: _ } => {
-                let op = arms.get(position).expect("a position names an arm");
-                (None, op.as_slice())
-            }
-        }
-    }
-}
-
-impl Names {
-    pub(crate) fn positions(&self) -> &[u16; INDEX_VALUES] {
-        &self.positions
-    }
-
-    pub(crate) fn names(&self) -> &[String] {
-        &self.names
-    }
-}
-
-impl Outer {
-    pub(crate) const fn ty(&self) -> u32 {
-        self.ty
-    }
-
-    pub(crate) const fn skip(&self) -> Skip {
-        self.skip
-    }
-
-    pub(crate) fn positions(&self) -> &[u16; INDEX_VALUES] {
-        &self.positions
-    }
-
-    pub(crate) fn pallets(&self) -> &[(String, Option<Names>)] {
-        &self.pallets
-    }
-
-    pub(crate) const fn members(&self) -> &[Option<u32>; OUTER_MEMBERS] {
-        &self.members
-    }
-
-    pub(crate) const fn identity(&self) -> &[u8; IDENTITY_BYTES] {
-        &self.identity
-    }
-}
-
-impl Arm {
-    pub(crate) const fn payload(&self) -> Option<u32> {
-        self.payload
-    }
-
-    pub(crate) fn fields(&self) -> &[u32] {
-        &self.fields
+    fn arm(&self, position: usize) -> Option<u32> {
+        *self.arms.get(position).expect("a position names an arm")
     }
 }
 
 impl Node {
-    pub(crate) const fn field(&self) -> &FieldRef {
-        &self.field
-    }
-
     pub(crate) const fn children(&self) -> &[u32] {
         self.children.as_slice()
     }
 }
 
-/// A compiled decode of one schema root and selection. It holds no schema or registry: running
+/// A compiled decode of one declared root and selection. It holds no schema or registry: running
 /// it resolves no type. Built once and shared by every batch that decodes the same selection.
 #[derive(Clone)]
 pub struct Program {
@@ -522,7 +390,6 @@ const _: () = assert!(
 
 struct Layout {
     field: FieldRef,
-    declared: bool,
     ops: Vec<Op>,
     walks: Vec<Walk>,
     /// Retained bytes of the compiled program, estimated once at construction.
@@ -538,21 +405,22 @@ struct Layout {
     /// The ops that split or expand their inputs, each with its own scratch lists.
     scratches: u32,
     recursive: usize,
-    /// The columns that copy variable-width bytes from inputs.
-    copies: ByteColumns,
+    /// Whether any selected op resolves an SDK `ModuleError`.
+    uses_errors: bool,
     /// How the root type is passed over unselected.
     pass: Skip,
     allocation: Charge,
-    #[expect(dead_code, reason = "the projected fields stay charged until the last layout drops")]
-    projection: Option<Arc<Charge>>,
 }
 
 impl Layout {
     fn refusal(&self, node: Option<u32>, position: usize, source: DecodeError) -> DecodeError {
-        if !self.declared {
+        if matches!(
+            source,
+            DecodeError::InsufficientMemory { requested: _ } | DecodeError::Memory(_)
+        ) {
             return source;
         }
-        if matches!(source, DecodeError::Column { .. }) {
+        if matches!(source, DecodeError::Column { field: _, position: _, source: _ }) {
             return source.remap(|_| position);
         }
         let field = match node {
@@ -565,7 +433,12 @@ impl Layout {
     /// The innermost selected field owns a failed instruction, even when its enclosing record
     /// reduced to the same walk. The caller supplies the position of this one input.
     fn walk_refusal(&self, step: Skip, source: DecodeError) -> DecodeError {
-        if !self.declared || matches!(source, DecodeError::Column { .. }) {
+        if matches!(
+            source,
+            DecodeError::Column { field: _, position: _, source: _ }
+                | DecodeError::InsufficientMemory { requested: _ }
+                | DecodeError::Memory(_)
+        ) {
             return source;
         }
         let walk = match step {
@@ -587,21 +460,6 @@ impl DecodeError {
         }
         self
     }
-}
-
-enum ByteColumns {
-    None,
-    One(usize),
-    Multiple,
-}
-
-fn byte_columns(nodes: &[Node]) -> ByteColumns {
-    let mut columns = nodes
-        .iter()
-        .enumerate()
-        .filter(|(_, node)| matches!(node.field.data_type(), DataType::Binary | DataType::Utf8));
-    let Some((first, _)) = columns.next() else { return ByteColumns::None };
-    if columns.next().is_some() { ByteColumns::Multiple } else { ByteColumns::One(first) }
 }
 
 /// A program is shown by the field it decodes: its ops are indices meaningful only together.
@@ -649,150 +507,42 @@ fn first_child(node: &Node) -> u32 {
 }
 
 impl Program {
-    /// The whole root at `column`.
-    pub fn try_new(schema: &Schema, column: usize) -> Result<Self, DecodeError> {
-        schema.program(column).cloned()
-    }
-
-    /// The root at `column` passed over as an unselected value is, reporting the range of every
-    /// value of the `reported` types inside it to [`Program::scan`].
-    /// `admit` reserves the program and its compilation workspace before either is allocated.
-    /// The caller releases the reservation on error and may shrink it to [`Program::retained_bytes`]
-    /// after successful construction.
-    pub fn scanner(
-        schema: &Schema,
-        column: usize,
-        reported: &BTreeSet<u32>,
-        admit: &mut Charge,
-    ) -> Result<Self, DecodeError> {
-        Self::scan_root(schema, schema.column(column)?, reported, admit)
-    }
-
-    /// Scans one item of a list root using that root's cached field and type mappings.
-    pub fn scanner_item(
-        schema: &Schema,
-        column: usize,
-        reported: &BTreeSet<u32>,
-        admit: &mut Charge,
-    ) -> Result<Self, DecodeError> {
-        let (id, root) = schema.column(column)?;
-        let DataType::List(item) = root.data_type() else {
-            return Err(DecodeError::InvalidPath { depth: 0 });
-        };
-        let Some(TypeDef::Sequence(sequence)) =
-            schema.registry().resolve(*id).map(|ty| &ty.type_def)
-        else {
-            return Err(DecodeError::InvalidPath { depth: 0 });
-        };
-        Self::scan_root(schema, &(sequence.type_param.id, Arc::clone(item)), reported, admit)
-    }
-
-    /// Arrow field paths relative to the root, in schema order: an empty path selects its whole
-    /// subtree, no paths produce a null column, and struct positions and list child position zero
-    /// follow the schema's finite Arrow field tree. Unselected values are validated and passed
-    /// over.
-    pub fn selected(
-        schema: &Schema,
-        column: usize,
-        paths: &[Vec<usize>],
-    ) -> Result<Self, DecodeError> {
-        let field = select(
-            &schema.column(column)?.1,
-            &paths.iter().map(Vec::as_slice).collect::<Vec<_>>(),
-        )?;
-        Self::compile(schema, column, field)
-    }
-
-    /// Compiles one selected root under the statement's budget. The caller retains the charge
-    /// for the selected field while it uses the program.
-    pub fn selected_charged(
-        schema: &Schema,
-        column: usize,
-        paths: &[Vec<usize>],
+    /// Compiles a wire declaration into the selected column.
+    pub fn declared(
+        source: &Binding<'_>,
+        selection: &Selection,
         charge: &mut Charge,
-    ) -> Result<Self, DecodeError> {
-        let root = schema.column(column)?;
-        let width =
-            root.1.size().checked_mul(3).ok_or(DecodeError::Memory(MemoryError::Overflow))?;
-        let path_bytes = paths
-            .len()
-            .checked_mul(2 * size_of::<&[usize]>())
-            .ok_or(DecodeError::Memory(MemoryError::Overflow))?;
-        let mut fields = charge.split(0);
-        admission::reserve(
-            &mut fields,
-            width.checked_add(path_bytes).ok_or(DecodeError::Memory(MemoryError::Overflow))?,
-        )?;
-        let field = select(&root.1, &paths.iter().map(Vec::as_slice).collect::<Vec<_>>())?;
-        if field == root.1 {
-            return schema.charged_program(column, charge);
-        }
-        let mut allocation = charge.split(0);
-        Self::reserve_build(schema, root.0, &field, &mut allocation)?;
-        let retained = field
-            .size()
-            .checked_add(2 * size_of::<usize>())
-            .ok_or(DecodeError::Memory(MemoryError::Overflow))?;
-        fields.resize(retained).map_err(DecodeError::Memory)?;
-        let program = Self::build(schema, root, field, &BTreeSet::new())
-            .map_err(CompileError::decode)?
-            .own_build(allocation);
-        charge.absorb(fields);
-        Ok(program)
+    ) -> Result<Self, crate::schema::alignment::AlignmentError> {
+        declared::compile(source, selection, charge)
     }
 
-    /// The root with an already selected field of its schema field.
-    pub(crate) fn compile(
-        schema: &Schema,
-        column: usize,
-        field: FieldRef,
-    ) -> Result<Self, DecodeError> {
-        let root = schema.column(column)?;
-        if field == root.1 {
-            Self::try_new(schema, column)
-        } else {
-            Self::build(schema, root, field, &BTreeSet::new()).map_err(CompileError::decode)
-        }
-    }
-
-    /// Compiles the selected root to decode `field`, reporting the values of the `reported`
-    /// types inside it; [`Schema`] keeps the whole root's program and [`Program::try_new`] shares it.
-    pub(crate) fn build(
-        schema: &Schema,
-        column: &(u32, FieldRef),
-        field: FieldRef,
-        reported: &BTreeSet<u32>,
-    ) -> Result<Self, CompileError> {
-        Self::build_position(schema, column, field, reported, RootPosition::Column)
-    }
-
-    pub(crate) fn build_member(
-        schema: &Schema,
-        column: &(u32, FieldRef),
-    ) -> Result<Self, CompileError> {
-        Self::build_position(
-            schema,
-            column,
-            Arc::clone(&column.1),
-            &BTreeSet::new(),
-            RootPosition::Member,
-        )
-    }
-
-    /// Admits the width of the walk compiler and every occurrence of a selected field.
-    pub(crate) fn reserve_build(
-        schema: &Schema,
-        id: u32,
-        field: &FieldRef,
+    /// Compiles a wire walk that reports each occurrence of the SDK account type.
+    pub fn address(
+        source: &Binding<'_>,
         charge: &mut Charge,
-    ) -> Result<(), DecodeError> {
-        let walks = scanner_workspace(schema, field, 0)
-            .ok_or(DecodeError::Memory(MemoryError::Overflow))?;
-        let positions =
-            whole_workspace(schema, id, field).ok_or(DecodeError::Memory(MemoryError::Overflow))?;
-        let bytes =
-            walks.checked_add(positions).ok_or(DecodeError::Memory(MemoryError::Overflow))?;
-        charge.grow(bytes).map_err(DecodeError::Memory)
+    ) -> Result<Self, crate::schema::alignment::AlignmentError> {
+        declared::compile_address(source, charge)
+    }
+
+    /// Compiles a wire walk that validates one value without writing output columns.
+    pub fn skip_declared(
+        source: &Binding<'_>,
+        charge: &mut Charge,
+    ) -> Result<Self, crate::schema::alignment::AlignmentError> {
+        declared::compile_skip(source, charge)
+    }
+
+    /// Compiles the same wire walk with local member numbers for scans. A binding is chosen
+    /// once for each declaration site, including sites inside a recursive body.
+    pub fn reporting<
+        Bind: FnMut(Binding<'_>) -> Result<Option<u32>, crate::schema::alignment::AlignmentError>,
+    >(
+        source: &Binding<'_>,
+        selection: &Selection,
+        report: Bind,
+        charge: &mut Charge,
+    ) -> Result<Self, crate::schema::alignment::AlignmentError> {
+        declared::compile_reporting(source, selection, report, charge)
     }
 
     /// About the bytes this program holds: itself, its field and its op, walk and column tables.
@@ -803,62 +553,7 @@ impl Program {
 
     /// Passes over one value of the root type, validated as an unselected value is.
     pub fn pass(&self, input: &mut &[u8], admit: &mut Charge) -> Result<(), DecodeError> {
-        self.pass_value::<false>(input, admit)
-    }
-
-    /// Validates one value of the root type without building its column.
-    pub fn pass_checked(&self, input: &mut &[u8], admit: &mut Charge) -> Result<(), DecodeError> {
-        self.pass_value::<true>(input, admit)
-    }
-
-    pub(crate) fn root(&self) -> u32 {
-        self.layout.root
-    }
-
-    /// The encoded size of every value of the root type, when it has one.
-    pub(crate) fn width(&self) -> Option<usize> {
-        match self.layout.pass {
-            Skip::Bytes { size, exact: _ } => Some(size),
-            Skip::Walk(_) => None,
-        }
-    }
-
-    pub(crate) fn positions<'a>(&'a self, variant: &'a Variant) -> &'a [u16; INDEX_VALUES] {
-        variant.positions(&self.layout)
-    }
-
-    pub(crate) fn op(&self, index: u32) -> &Op {
-        entry(&self.layout.ops, index)
-    }
-
-    pub(crate) fn node(&self, index: u32) -> &Node {
-        entry(&self.layout.nodes, index)
-    }
-
-    pub(crate) fn depths(&self) -> Vec<usize> {
-        vec![0; self.layout.recursive]
-    }
-
-    pub(crate) fn pass_opaque(
-        &self,
-        skip: Skip,
-        input: &mut &[u8],
-        depths: &mut [usize],
-    ) -> Result<(), DecodeError> {
-        Run {
-            program: &self.layout,
-            admit: &mut Charge::default(),
-            capacity: 0,
-            bytes: 0,
-            columns: &mut [],
-            depths,
-            scratch: &mut [],
-            frames: &mut [],
-            checked: false,
-            labels: None,
-            found: None,
-        }
-        .skip(skip, input, crate::decode::NESTED_TYPES)
+        self.pass_value(input, admit)
     }
 
     /// Passes over `count` values of the root, each validated as an unselected value is, and
@@ -906,36 +601,33 @@ impl Program {
         &self.layout.field
     }
 
-    /// A batch of `rows` values whose encodings together take `bytes`. The batch's workspace and
-    /// the bytes its byte and string columns copy from those encodings are admitted at once;
-    /// rows past `rows` and lists' items are admitted as they are reached, and bytes past
-    /// `bytes` once the columns containing them have been written.
-    /// The program itself is not charged.
+    /// Whether decoding with this program resolves an SDK `ModuleError`.
+    pub fn uses_errors(&self) -> bool {
+        self.layout.uses_errors
+    }
+
+    /// A batch of `rows` values. The batch's workspace is admitted at once; rows past `rows`
+    /// and lists' items are admitted as they are reached. The program itself is not charged.
     pub fn decoder<'program, 'input>(
         &'program self,
         rows: usize,
-        bytes: usize,
         admit: &mut Charge,
     ) -> Result<Decoder<'program, 'input>, DecodeError> {
         let layout = &self.layout;
-        let copied = if matches!(layout.copies, ByteColumns::None) { 0 } else { bytes };
         let workspace = [
             admission::multiply(layout.nodes.len(), size_of::<Option<Values>>())?,
             admission::multiply(layout.recursive, size_of::<usize>())?,
             admission::multiply(to_usize(layout.scratches), size_of::<Scratch<'_>>())?,
             admission::multiply(layout.frames, size_of::<Entered>())?,
-            copied,
         ];
         let mut total: usize = 0;
         for part in workspace {
             total = total.checked_add(part).ok_or(DecodeError::Memory(MemoryError::Overflow))?;
         }
-        // A copied byte column doubles as it grows: its old and new buffers coexist.
         admission::reserve(admit, admission::multiply(total, 3)?)?;
         Ok(Decoder {
             program: layout,
             capacity: rows,
-            copied,
             rows: 0,
             columns: core::iter::repeat_with(|| None).take(self.layout.nodes.len()).collect(),
             depths: vec![0; self.layout.recursive],
@@ -946,7 +638,7 @@ impl Program {
         })
     }
 
-    /// The allocation follows the Arc layout. The field tree was already owned by the schema.
+    /// The allocation follows the Arc layout.
     pub(crate) fn own_build(mut self, mut allocation: Charge) -> Self {
         if allocation.budget().is_some() {
             let layout = Arc::get_mut(&mut self.layout).expect("a fresh program owns its layout");
@@ -961,64 +653,19 @@ impl Program {
         self
     }
 
-    fn scan_root(
-        schema: &Schema,
-        root: &(u32, FieldRef),
-        reported: &BTreeSet<u32>,
-        admit: &mut Charge,
-    ) -> Result<Self, DecodeError> {
-        let full = &root.1;
-        let requested = scanner_workspace(schema, full, reported.len())
-            .ok_or(DecodeError::Memory(MemoryError::Overflow))?;
-        admission::reserve(admit, requested)?;
-        let field = select(full, &[])?;
-        Self::build(schema, root, field, reported).map_err(CompileError::decode)
-    }
-
-    fn build_position(
-        schema: &Schema,
-        column: &(u32, FieldRef),
-        field: FieldRef,
-        reported: &BTreeSet<u32>,
-        position: RootPosition,
-    ) -> Result<Self, CompileError> {
-        let mut compiler = Compiler::new(schema, reported);
-        let (id, full) = column;
-        let root = compiler.position(&Position {
-            id: *id,
-            full,
-            output: Some(&field),
-            node: None,
-            rows: Some(1),
-            outer: position == RootPosition::Column,
-            compact: Form::Plain,
-        });
-        let pass = compiler.skip(*id, Form::Plain);
-        if let Some(error) = compiler.refused.take() {
-            return Err(error);
-        }
-        let recursive = compiler.recursive_of.len();
-        Ok(compiler.finish(field, root, pass, schema.program_fields().cloned(), false, recursive))
-    }
-
-    fn pass_value<const CHECKED: bool>(
-        &self,
-        input: &mut &[u8],
-        admit: &mut Charge,
-    ) -> Result<(), DecodeError> {
+    fn pass_value(&self, input: &mut &[u8], admit: &mut Charge) -> Result<(), DecodeError> {
         admission::vector::<usize>(admit, self.layout.recursive)?;
         Run {
             program: &self.layout,
             admit,
             capacity: 0,
-            bytes: 0,
             columns: &mut [],
             depths: &mut vec![0; self.layout.recursive],
             scratch: &mut [],
             frames: &mut [],
-            checked: CHECKED,
             labels: None,
             found: None,
+            errors: None,
         }
         .skip(self.layout.pass, input, crate::decode::NESTED_TYPES)
         .map_err(|error| self.layout.refusal(None, 0, error))
@@ -1036,7 +683,6 @@ impl Program {
         admission::reserve(admit, to_usize(count))?;
         admission::vector::<usize>(admit, self.layout.recursive)?;
         let mut depths = vec![0; self.layout.recursive];
-        let checked = matches!(&reports, Reports::Members(_));
         for position in 0..count {
             let start = *input;
             reports.clear();
@@ -1044,14 +690,13 @@ impl Program {
                 program: &self.layout,
                 admit,
                 capacity: 0,
-                bytes: 0,
                 columns: &mut [],
                 depths: &mut depths,
                 scratch: &mut [],
                 frames: &mut [],
-                checked,
                 labels: None,
                 found: Some(Found { reports: &mut reports, length: start.len() }),
+                errors: None,
             }
             .skip(self.layout.pass, input, crate::decode::NESTED_TYPES)
             .map_err(|error| self.layout.refusal(None, to_usize(position), error))?;
@@ -1066,224 +711,21 @@ impl Program {
     }
 }
 
-/// A type's compiler maps, base walks and frame, including a compact form and table growth.
-const SCANNER_TYPE_BYTES: usize = 4 * 1024;
-
-/// A variant type covers its index table. Each arm holds a field vector and a branch.
-const SCANNER_ARM_BYTES: usize =
-    3 * (size_of::<Vec<u32>>() + size_of::<Branch>() + size_of::<Walk>());
-
-/// A declared field can inline two walks, with frame, skip and short-input tables growing beside them.
-const SCANNER_FIELD_BYTES: usize =
-    6 * (size_of::<Frame>() + size_of::<Walk>() + size_of::<Skip>() + size_of::<u32>());
-
-/// Bounds the scanner's transient storage from the already decoded registry, without allocating
-/// another graph. Each declared compact can report a type at most once along its target chain.
-fn scanner_workspace(schema: &Schema, field: &FieldRef, reported: usize) -> Option<usize> {
-    let types = &schema.registry().types;
-    let reports = types.len().min(reported).checked_mul(3 * size_of::<Walk>())?;
-    let maps = (types.len() + 1).checked_mul(SCANNER_TYPE_BYTES)?;
-    let mut bytes = maps.checked_add(field.name().len())?;
-    for ty in types {
-        let fields = match &ty.ty.type_def {
-            TypeDef::Composite(composite) => composite.fields.len(),
-            TypeDef::Tuple(tuple) => tuple.fields.len(),
-            TypeDef::Variant(declared) => {
-                let arms = declared.variants.len().checked_mul(SCANNER_ARM_BYTES)?;
-                bytes = bytes.checked_add(arms)?;
-                for arm in &declared.variants {
-                    let fields = arm.fields.len().checked_mul(SCANNER_FIELD_BYTES)?;
-                    bytes = bytes.checked_add(fields)?;
-                }
-                0
-            }
-            TypeDef::Compact(_) => {
-                bytes = bytes.checked_add(reports)?;
-                0
-            }
-            TypeDef::Array(_)
-            | TypeDef::BitSequence(_)
-            | TypeDef::Primitive(_)
-            | TypeDef::Sequence(_) => 0,
-        };
-        bytes = bytes.checked_add(fields.checked_mul(SCANNER_FIELD_BYTES)?)?;
-    }
-    Some(bytes)
-}
-
-const ARM_WORDS: usize = 8;
-const ARM_WORKSPACE: usize = 3 * size_of::<String>() + size_of::<[usize; ARM_WORDS]>();
-/// One selected occurrence can compile ops and derive a fixed item's column paths. An opaque
-/// outer occurrence also copies names and slot tables; the same portable type may occur twice.
-fn whole_workspace(schema: &Schema, id: u32, field: &FieldRef) -> Option<usize> {
-    let mut opaque: usize = 0;
-    for portable in &schema.registry().types {
-        if let TypeDef::Variant(declaration) = &portable.ty.type_def {
-            opaque = opaque.checked_add(SCANNER_TYPE_BYTES)?;
-            for arm in &declaration.variants {
-                opaque = opaque.checked_add(arm.name.len())?.checked_add(ARM_WORKSPACE)?;
-            }
-        }
-    }
-    selected_workspace(schema, id, field, opaque, Depth::ROOT)
-}
-
-fn selected_workspace(
-    schema: &Schema,
-    id: u32,
-    field: &FieldRef,
-    opaque: usize,
-    depth: Depth,
-) -> Option<usize> {
-    let below = depth.descend()?;
-    let id = resolved(schema, id);
-    let mut bytes = SCANNER_TYPE_BYTES + crate::scale::MAX_RECURSION * (2 * size_of::<usize>());
-    if schema.recursive(id) {
-        return Some(bytes);
-    }
-    match schema.mapping(id) {
-        Mapping::Outer { pallets: _, positions: _, event: _ } => {
-            bytes = bytes.checked_add(opaque)?;
-        }
-        Mapping::Compact { target, unit: _ } => {
-            return selected_workspace(schema, *target, field, opaque, below);
-        }
-        Mapping::Struct(declared) => {
-            if let DataType::Struct(children) = field.data_type() {
-                for child in children {
-                    if let Some((_, child_id)) =
-                        declared.iter().find(|(name, _)| name == child.name())
-                    {
-                        bytes = bytes.checked_add(selected_workspace(
-                            schema, *child_id, child, opaque, below,
-                        )?)?;
-                    }
-                }
-            }
-        }
-        Mapping::Variant { variants, positions: _, option } => {
-            if option.is_some()
-                && !matches!(
-                    field.data_type(),
-                    DataType::Struct(children)
-                        if children.find("tag").is_some() && children.find("variants").is_some()
-                )
-            {
-                if let Some((_, _, fields)) = variants.iter().find(|(_, name, _)| name == "Some")
-                    && let Some((_, inner)) = fields.first()
-                {
-                    bytes = bytes
-                        .checked_add(selected_workspace(schema, *inner, field, opaque, below)?)?;
-                }
-            } else if let DataType::Struct(children) = field.data_type()
-                && let Some((_, variants_field)) = children.find("variants")
-                && let DataType::Struct(arms) = variants_field.data_type()
-            {
-                for arm_field in arms {
-                    if let Some((_, _, members)) =
-                        variants.iter().find(|(_, name, _)| name == arm_field.name())
-                        && let DataType::Struct(fields) = arm_field.data_type()
-                    {
-                        for child in fields {
-                            if let Some((_, child_id)) =
-                                members.iter().find(|(name, _)| name == child.name())
-                            {
-                                bytes = bytes.checked_add(selected_workspace(
-                                    schema, *child_id, child, opaque, below,
-                                )?)?;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Mapping::List { element, length: _ } => {
-            if let DataType::List(child) | DataType::FixedSizeList(child, _) = field.data_type() {
-                bytes = bytes
-                    .checked_add(selected_workspace(schema, *element, child, opaque, below)?)?;
-            }
-        }
-        Mapping::Primitive(_)
-        | Mapping::Unit
-        | Mapping::Bits(_)
-        | Mapping::Bytes { element: _, length: _ }
-        | Mapping::Newtype(_) => {}
-    }
-    Some(bytes)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RootPosition {
-    Column,
-    Member,
-}
-
-struct Position<'field> {
-    id: u32,
-    full: &'field FieldRef,
-    output: Option<&'field FieldRef>,
-    /// The parent's node; `None` at a tree's root.
-    node: Option<u32>,
-    rows: Option<usize>,
-    outer: bool,
-    compact: Form,
-}
-
-/// Whether a type is walked as a compact over its target or as it is.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Form {
-    Plain,
-    Compact,
-}
-
-struct Compiler<'schema, Source> {
+pub(crate) struct Compiler<Source> {
     schema: Source,
-    /// The types whose values a scan reports.
-    reported: &'schema BTreeSet<u32>,
     ops: Vec<Op>,
     walks: Vec<Walk>,
     nodes: Vec<Node>,
-    /// Each type's walk, by compact.
-    walk_of: BTreeMap<(u32, Form), Skip>,
-    /// The types whose layout is compiling, with the slot of one met again inside it.
-    compiling: BTreeMap<u32, Option<Skip>>,
-    /// How many of the layouts compiling are of types outside recursive groups.
-    acyclic: usize,
-    /// Of each walk compiled, by type and compact, the most walks of types outside recursive
-    /// groups one path of it nests, its own included: a compact counts the types it reports.
-    heights: BTreeMap<(u32, Form), usize>,
-    /// A layout the program cannot walk.
-    refused: Option<CompileError>,
     scratches: u32,
-    recursive_of: BTreeMap<u32, u32>,
 }
 
 /// The members of a Struct field.
 fn members(field: &FieldRef) -> &arrow::datatypes::Fields {
     let DataType::Struct(fields) = field.data_type() else {
-        // reason: the schema maps structs, tuples, variant payloads and enums to Struct.
+        // reason: declared structs and enums map to Struct.
         unreachable!("accepted Struct mapping")
     };
     fields
-}
-
-/// The type `id` stands for through newtypes.
-fn resolved(schema: &Schema, mut id: u32) -> u32 {
-    // Bound: follow one newtype per pass, stopping at a recursive type or a non-newtype.
-    while let (false, Mapping::Newtype(target)) = (schema.recursive(id), schema.mapping(id)) {
-        id = *target;
-    }
-    id
-}
-
-/// The member and the type of the opaque value `member` writes, where it writes one.
-fn opaque_member(ops: &[Op], member: u32) -> Option<(u32, u32)> {
-    if let Op::Outer(outer) = entry(ops, member) { Some((member, outer.ty)) } else { None }
-}
-
-/// The selected field of `name` among a selected Struct's members, in declaration order.
-fn chosen<'field>(output: Option<&'field FieldRef>, name: &str) -> Option<&'field FieldRef> {
-    output.and_then(|output| members(output).iter().find(|field| field.name() == name))
 }
 
 /// The position among `parent`'s children of its last child, where that child has the type of
@@ -1294,36 +736,18 @@ fn sibling_like(nodes: &[Node], parent: u32, field: &FieldRef) -> Option<u32> {
     if last.field.data_type() == field.data_type() { Some(to_id(siblings.len() - 1)) } else { None }
 }
 
-impl<'schema, Source> Compiler<'schema, Source> {
-    fn new(schema: Source, reported: &'schema BTreeSet<u32>) -> Self {
-        Self {
-            schema,
-            reported,
-            ops: Vec::new(),
-            walks: Vec::new(),
-            nodes: Vec::new(),
-            walk_of: BTreeMap::new(),
-            compiling: BTreeMap::new(),
-            acyclic: 0,
-            heights: BTreeMap::new(),
-            refused: None,
-            scratches: 0,
-            recursive_of: BTreeMap::new(),
-        }
+impl<Source> Compiler<Source> {
+    fn new(schema: Source) -> Self {
+        Self { schema, ops: Vec::new(), walks: Vec::new(), nodes: Vec::new(), scratches: 0 }
     }
 
-    fn finish(
-        self,
-        field: FieldRef,
-        root: u32,
-        pass: Skip,
-        projection: Option<Arc<Charge>>,
-        declared: bool,
-        recursive: usize,
-    ) -> Program {
+    fn finish(self, field: FieldRef, root: u32, pass: Skip, recursive: usize) -> Program {
         let frames = continuations(&self.walks, &self.ops);
         let growth = admission::coefficient(field.data_type(), Depth::ROOT);
-        let copies = byte_columns(&self.nodes);
+        let uses_errors = self
+            .ops
+            .iter()
+            .any(|op| matches!(op, Op::ModuleError { node: _, pallet: _, name: _, value: _ }));
         let scratches = self.scratches;
         let bytes = size_of::<Layout>()
             + 2 * size_of::<usize>()
@@ -1339,7 +763,6 @@ impl<'schema, Source> Compiler<'schema, Source> {
                 .sum::<usize>();
         let program = Layout {
             field,
-            declared,
             ops: self.ops,
             walks: self.walks,
             bytes,
@@ -1349,10 +772,9 @@ impl<'schema, Source> Compiler<'schema, Source> {
             growth,
             scratches,
             recursive,
-            copies,
+            uses_errors,
             pass,
             allocation: Charge::default(),
-            projection,
         };
         Program { layout: Arc::new(program) }
     }
@@ -1385,373 +807,21 @@ impl<'schema, Source> Compiler<'schema, Source> {
         node
     }
 
-    fn recursive(&mut self, id: u32) -> u32 {
-        let next = to_id(self.recursive_of.len());
-        *self.recursive_of.entry(id).or_insert(next)
-    }
-}
-
-impl Compiler<'_, &Schema> {
-    fn position(&mut self, at: &Position<'_>) -> u32 {
-        let Some(output) = at.output else {
-            let skip = self.skip(at.id, at.compact);
-            return self.push(Op::Skip(skip));
-        };
-        let node = self.node(at.node, output, at.rows);
-        if output.data_type() == &DataType::Null && at.full.data_type() != &DataType::Null {
-            let skip = self.skip(at.id, at.compact);
-            return self.push(Op::Null { node, skip, ty: None });
-        }
-        self.op(at, node)
-    }
-
-    /// The op of a selected position whose node exists; transparent mappings recur on it.
-    fn op(&mut self, at: &Position<'_>, node: u32) -> u32 {
-        let schema = self.schema;
-        let id = at.id;
-        if schema.recursive(id) {
-            return self.opaque(at, node, Box::default(), Box::new([u16::MAX; INDEX_VALUES]));
-        }
-        self.body(at, node)
-    }
-
-    /// An opaque value's op: its bytes are passed over and kept, with the selected members.
-    fn opaque(
-        &mut self,
-        at: &Position<'_>,
-        node: u32,
-        pallets: Box<[(String, Option<Names>)]>,
-        positions: Box<[u16; INDEX_VALUES]>,
-    ) -> u32 {
-        let skip = self.skip(at.id, Form::Plain);
-        let mut slots = [None; OUTER_MEMBERS];
-        // reason: `position` compiles an op only for a selected field.
-        for field in members(at.output.expect("a compiled position is selected")).iter() {
-            let slot = ["pallet", "name", "encoded", "metadata_identity"]
-                .iter()
-                .position(|member| member == field.name())
-                // reason: the schema maps an opaque value to these members.
-                .expect("an opaque value has these members");
-            *slots.get_mut(slot).expect("a member has one of four slots") =
-                Some(self.node(Some(node), field, at.rows));
-        }
-        let mut texts = BTreeMap::new();
-        let mut keys = Vec::new();
-        let mut firsts = Vec::with_capacity(pallets.len());
-        for (_, wrapped) in pallets.iter() {
-            firsts.push(to_id(keys.len()));
-            for name in wrapped.iter().flat_map(|wrapped| wrapped.names.iter()) {
-                let next = to_id(texts.len());
-                keys.push(*texts.entry(name.as_str()).or_insert(next));
-            }
-        }
-        let variants = to_id(texts.len());
-        let scratch = self.scratch();
-        self.push(Op::Outer(Box::new(Outer {
-            node,
-            ty: at.id,
-            skip,
-            positions,
-            pallets,
-            firsts: firsts.into_boxed_slice(),
-            keys: keys.into_boxed_slice(),
-            variants,
-            members: slots,
-            identity: self.schema.identity(),
-            marks: None,
-            scratch,
-        })))
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one match over every mapping, each arm compiling its op in place"
-    )]
-    fn body(&mut self, at: &Position<'_>, node: u32) -> u32 {
-        let schema = self.schema;
-        let id = at.id;
-        let output = at.output.expect("a compiled position is selected");
-        match schema.mapping(id) {
-            Mapping::Primitive(primitive) => {
-                let leaf = if at.compact == Form::Compact {
-                    Leaf::Compact(width(primitive))
-                } else if *primitive == TypeDefPrimitive::U256 && schema.wide_limbs(id).is_some() {
-                    Leaf::Wide { codec: true }
-                } else {
-                    Leaf::primitive(primitive)
-                };
-                self.push(Op::Leaf { node, leaf, ty: Some(id) })
-            }
-            Mapping::Compact { target, unit } => {
-                let inner = Position {
-                    id: *target,
-                    full: at.full,
-                    output: at.output,
-                    node: at.node,
-                    rows: at.rows,
-                    outer: at.outer,
-                    compact: Form::Compact,
-                };
-                let root = self.op(&inner, node);
-                if *unit {
-                    let (Op::Struct { ty, .. } | Op::Unit { ty, .. }) =
-                        entry_mut(&mut self.ops, root)
-                    else {
-                        unreachable!("a compact unit is a unit or a record")
-                    };
-                    *ty = Some(id);
-                }
-                root
-            }
-            Mapping::Newtype(target) => {
-                let inner = Position {
-                    id: *target,
-                    full: at.full,
-                    output: at.output,
-                    node: at.node,
-                    rows: at.rows,
-                    outer: at.outer,
-                    compact: at.compact,
-                };
-                self.op(&inner, node)
-            }
-            Mapping::Bytes { element: _, length } => {
-                self.push(Op::Leaf { node, leaf: Leaf::Bytes(*length), ty: Some(id) })
-            }
-            Mapping::Unit => self.push(Op::Unit { node, ty: Some(id) }),
-            Mapping::Struct(declared) => {
-                let full = members(at.full);
-                let mut ops = Vec::new();
-                // reason: the schema maps each struct field to one Arrow member.
-                for ((name, ty), field) in declared.iter().zip(full.iter()) {
-                    let op = self.position(&Position {
-                        id: *ty,
-                        full: field,
-                        output: chosen(Some(output), name),
-                        node: Some(node),
-                        rows: at.rows,
-                        outer: false,
-                        compact: at.compact,
-                    });
-                    ops.push(op);
-                }
-                let members = self.folded(ops);
-                self.push(Op::Struct { node, ty: Some(id), members })
-            }
-            Mapping::List { element: item_id, length } => {
-                #[expect(
-                    clippy::wildcard_enum_match_arm,
-                    reason = "this match consumes an upstream enum"
-                )]
-                let (full, rows) = match at.full.data_type() {
-                    DataType::List(item) => (item, None),
-                    DataType::FixedSizeList(item, width) => {
-                        // A multiplicity beyond `usize` is reached by no batch: it is not preallocated.
-                        let multiplied =
-                            if let (Some(rows), Ok(width)) = (at.rows, usize::try_from(*width)) {
-                                rows.checked_mul(width)
-                            } else {
-                                None
-                            };
-                        (item, multiplied)
-                    }
-                    // reason: the schema maps sequences and non-byte arrays to lists.
-                    _ => unreachable!("accepted list mapping"),
-                };
-                let (DataType::List(out_item) | DataType::FixedSizeList(out_item, _)) =
-                    output.data_type()
-                else {
-                    // reason: a selected list keeps its one child.
-                    unreachable!("selected list")
-                };
-                let item = self.position(&Position {
-                    id: *item_id,
-                    full,
-                    output: Some(out_item),
-                    node: Some(node),
-                    rows,
-                    outer: false,
-                    compact: Form::Plain,
-                });
-                let scratch = self.scratch();
-                let cut = self.cut(*item_id, item, scratch);
-                let fixed = crate::decode::fixed::fixed(
-                    &self.ops,
-                    &self.nodes,
-                    item,
-                    first_child(entry(&self.nodes, node)),
-                );
-                self.push(Op::List(Sequence {
-                    node,
-                    ty: Some(id),
-                    item,
-                    length: *length,
-                    cut,
-                    growth: admission::coefficient(out_item.data_type(), Depth::ROOT),
-                    scratch,
-                    fixed,
-                }))
-            }
-            Mapping::Outer { pallets, positions, event: _ } => {
-                let mut named = Vec::with_capacity(pallets.len());
-                for (_, pallet, wrapped) in pallets.iter() {
-                    named.push((pallet.clone(), wrapped.map(|ty| pallet_names(schema, ty))));
-                }
-                self.opaque(at, node, named.into_boxed_slice(), positions.clone())
-            }
-            Mapping::Bits(format) => {
-                let DataType::List(item) = output.data_type() else {
-                    unreachable!("bit sequence list")
-                };
-                let _ = self.node(Some(node), item, None);
-                self.push(Op::Bits { node, ty: Some(id), format: *format })
-            }
-            Mapping::Variant { variants: declared, option: _, positions: _ }
-                if declared.is_empty() =>
-            {
-                let skip = self.skip(id, at.compact);
-                self.push(Op::Null { node, skip, ty: Some(id) })
-            }
-            Mapping::Variant { option: Some(some_id), variants: _, positions: _ } if at.outer => {
-                let inner = Position {
-                    id: *some_id,
-                    full: at.full,
-                    output: at.output,
-                    node: at.node,
-                    rows: at.rows,
-                    outer: false,
-                    compact: at.compact,
-                };
-                let some = self.op(&inner, node);
-                let scratch = self.scratch();
-                self.push(Op::Option { some, scratch })
-            }
-            Mapping::Variant { variants: declared, positions, option: _ } => {
-                let [tag_field, variants_field] = &**members(at.full) else {
-                    // reason: the schema maps a variant to a struct of its tag and its payloads.
-                    unreachable!("variant tag and payloads")
-                };
-                let tag = chosen(Some(output), tag_field.name())
-                    .map(|field| self.node(Some(node), field, at.rows));
-                let out_variants = chosen(Some(output), variants_field.name());
-                let variants = out_variants.map(|field| self.node(Some(node), field, at.rows));
-                let mut arms = Vec::new();
-                // reason: the schema maps each declared variant to one payload member.
-                for ((_, name, fields), payload) in
-                    declared.iter().zip(members(variants_field).iter())
-                {
-                    let out_payload = chosen(out_variants, name);
-                    let payload_node = out_payload.map(|field| self.node(variants, field, at.rows));
-                    let ops = self.arm_ops(at, fields, payload, payload_node, out_payload);
-                    arms.push(Arm { payload: payload_node, fields: self.folded(ops) });
-                }
-                let scratch = self.scratch();
-                let flat = arms.iter().all(|arm| arm.fields.iter().all(|&field| self.flat(field)));
-                self.push(Op::Variant(Box::new(Variant {
-                    node,
-                    dispatch: Dispatch::Registry {
-                        ty: id,
-                        positions: positions.clone(),
-                        arms: arms.into_boxed_slice(),
-                    },
-                    scratch,
-                    tag: tag.map(Tag::Index),
-                    variants,
-                    flat,
-                })))
-            }
-        }
-    }
-
-    /// The ops of a variant arm's fields, below its payload node where one is selected.
-    fn arm_ops(
-        &mut self,
-        at: &Position<'_>,
-        fields: &[(String, u32)],
-        payload: &FieldRef,
-        payload_node: Option<u32>,
-        out_payload: Option<&FieldRef>,
-    ) -> Vec<u32> {
-        if out_payload.is_some_and(|field| field.data_type() == &DataType::Boolean) {
-            return Vec::new();
-        }
-        #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
-        let full_fields = match payload.data_type() {
-            DataType::Struct(members) => members.iter().collect::<Vec<_>>(),
-            DataType::Boolean => Vec::new(),
-            // reason: the schema maps a variant's payload to its fields' struct, or to
-            // a boolean for a variant without fields.
-            _ => unreachable!("variant payload"),
-        };
-        let mut ops = Vec::new();
-        // reason: the schema maps each variant field to one member of its payload struct.
-        for ((field_name, ty), full) in fields.iter().zip(full_fields) {
-            let op = match payload_node {
-                Some(payload_node) => self.position(&Position {
-                    id: *ty,
-                    full,
-                    output: chosen(out_payload, field_name),
-                    node: Some(payload_node),
-                    rows: at.rows,
-                    outer: false,
-                    compact: Form::Plain,
-                }),
-                None => {
-                    let skip = self.skip(*ty, Form::Plain);
-                    self.push(Op::Skip(skip))
-                }
-            };
-            ops.push(op);
-        }
-        ops
-    }
-
-    /// How a list's items of `id` are cut. Where the item is a struct with exactly one field of
-    /// an opaque type its op writes, the cut walks the item field by field and marks where that
-    /// field ends, and the field's op takes its bytes from the marks.
-    fn cut(&mut self, id: u32, item: u32, scratch: u32) -> Skip {
-        let cut = self.skip(id, Form::Plain);
-        let schema = self.schema;
-        let Mapping::Struct(declared) = schema.mapping(resolved(schema, id)) else { return cut };
-        let Op::Struct { members, node: _, ty: _ } = entry(&self.ops, item) else { return cut };
-        let mut opaque = members.iter().filter_map(|&member| opaque_member(&self.ops, member));
-        let (Some((member, ty)), None) = (opaque.next(), opaque.next()) else { return cut };
-        let mut fields = declared.iter().map(|(_, field)| *field);
-        let mut found = fields.clone().filter(|&field| resolved(schema, field) == ty);
-        let (Some(_), None) = (found.next(), found.next()) else { return cut };
-        let mut skips = Vec::with_capacity(declared.len());
-        for field in &mut fields {
-            let skip = self.compiled(field, Form::Plain);
-            skips.push(if resolved(schema, field) == ty {
-                self.walk(Walk::Mark { scratch, inner: skip })
-            } else {
-                skip
-            });
-        }
-        let Op::Outer(outer) = entry_mut(&mut self.ops, member) else {
-            unreachable!("opaque member op")
-        };
-        outer.marks = Some(scratch);
-        self.walk(Walk::Fields(skips.into_boxed_slice()))
-    }
-}
-
-impl<Source> Compiler<'_, Source> {
     /// Whether `op` writes at most one leaf or validity per input: a variant arm of such fields
     /// writes the inputs that chose it in place.
     fn flat(&self, op: u32) -> bool {
         match entry(&self.ops, op) {
             Op::Skip(_)
-            | Op::Null { .. }
-            | Op::Leaf { node: _, leaf: _, ty: _ }
-            | Op::Unit { node: _, ty: _ } => true,
-            Op::Struct { node: _, ty: _, members: _ }
+            | Op::Null { node: _, skip: _ }
+            | Op::Leaf { node: _, leaf: _ }
+            | Op::Unit { node: _ } => true,
+            Op::Struct { node: _, members: _ }
             | Op::List(_)
-            | Op::Bits { node: _, ty: _, format: _ }
+            | Op::Bits { node: _, format: _ }
             | Op::Option { some: _, scratch: _ }
             | Op::Variant(_)
             | Op::Encoded(_)
-            | Op::Outer(_) => false,
+            | Op::ModuleError { node: _, pallet: _, name: _, value: _ } => false,
         }
     }
 
@@ -1824,168 +894,7 @@ impl<Source> Compiler<'_, Source> {
         self.walks.push(walk);
         Skip::Walk(to_id(self.walks.len() - 1))
     }
-}
 
-impl Compiler<'_, &Schema> {
-    /// How a value of `id` is passed over, compiled once per type.
-    ///
-    /// Layouts compile from an explicit stack of frames: a type's parts compile before the frame
-    /// that assembles its walk, so the depth of a type graph costs heap, never the call stack.
-    fn skip(&mut self, id: u32, compact: Form) -> Skip {
-        if let Some(&skip) = self.walk_of.get(&(id, compact)) {
-            return skip;
-        }
-        let mut frames = vec![Frame::Enter { id, compact }];
-        // Bound: pop a frame until empty. Each type expands once per encoding.
-        while let Some(frame) = frames.pop() {
-            match frame {
-                Frame::Enter { id: part, compact: compacted } => {
-                    self.enter(&mut frames, part, compacted);
-                }
-                Frame::Exit { id: exited, shape } => self.exit(exited, shape),
-            }
-        }
-        self.compiled(id, compact)
-    }
-
-    /// Assembles the walk of a layout whose parts have compiled.
-    fn exit(&mut self, id: u32, shape: Shape) {
-        let below = shape
-            .parts()
-            .filter_map(|part| self.heights.get(&part))
-            .fold(0, |most, &height| most.max(height));
-        let recursive = self.schema.recursive(id);
-        let _ = self.heights.insert((id, Form::Plain), usize::from(!recursive) + below);
-        let inner = self.assemble(shape);
-        let inner = self.report(id, inner, None);
-        self.acyclic -= usize::from(!recursive);
-        let skip = match self.compiling.remove(&id) {
-            Some(Some(slot)) => {
-                let level = self.recursive(id);
-                let Skip::Walk(index) = slot else { unreachable!("walk slot") };
-                *entry_mut(&mut self.walks, index) = Walk::Nested { recursive: level, inner };
-                slot
-            }
-            // Every type of a recursive group takes a level of its own depth, not
-            // only the one its walk met again: a cycle through many of them nests
-            // no further between two stack checks than one type does.
-            Some(None) | None if recursive => {
-                let level = self.recursive(id);
-                self.walk(Walk::Nested { recursive: level, inner })
-            }
-            Some(None) | None => inner,
-        };
-        let _ = self.walk_of.insert((id, Form::Plain), skip);
-    }
-
-    /// Starts the walk of a value of `id`: compiled at once where it has no parts, or an exit
-    /// frame above the frames of its parts.
-    fn enter(&mut self, frames: &mut Vec<Frame>, id: u32, compact: Form) {
-        let schema = self.schema;
-        if self.walk_of.contains_key(&(id, compact)) {
-            // A layout compiled once is reused wherever its type recurs, so the types its walk
-            // passes through count here as well as where it first compiled.
-            if let Some(&height) = self.heights.get(&(id, compact)) {
-                self.nests(id, height);
-            }
-            return;
-        }
-        if compact == Form::Compact {
-            let mut through = Vec::new();
-            let width = compact_width(schema, id, &mut through);
-            let (mut skip, encoding) = match width {
-                Ok(Some(width)) => (self.walk(Walk::Compact(width)), Some(width)),
-                Ok(None) => (self.fixed(0), None),
-                Err(error) => {
-                    let _ = self.refused.get_or_insert(error);
-                    (self.fixed(0), None)
-                }
-            };
-            // The types a compact is encoded through are each reported at the compact's range,
-            // the outermost first.
-            let reports = through.iter().filter(|&&ty| self.reported.contains(&ty)).count();
-            let mut plain = encoding;
-            for &ty in through.iter().rev() {
-                if matches!(schema.mapping(ty), Mapping::Compact { target: _, unit: _ }) {
-                    plain = None;
-                }
-                skip = self.report(ty, skip, plain);
-            }
-            let _ = self.heights.insert((id, compact), reports);
-            self.nests(id, reports);
-            let _ = self.walk_of.insert((id, compact), skip);
-            return;
-        }
-        // A type met again while its own layout compiles is recursive: its walk is a slot filled
-        // once the layout is known.
-        match self.compiling.get(&id) {
-            Some(Some(_)) => return,
-            Some(None) => {
-                let slot = self.walk(Walk::Fields(Box::new([])));
-                let _ = self.compiling.insert(id, Some(slot));
-                return;
-            }
-            None => {}
-        }
-        // Distinct types nested inside an opaque value have no Arrow field to bound their
-        // depth: the runtime refuses a value nested deeper than its call depth. A recursive
-        // group's types are bounded per value, by its depth, so a large group still compiles.
-        let recursive = schema.recursive(id);
-        if !recursive && self.acyclic >= crate::scale::MAX_RECURSION {
-            let _ = self.refused.get_or_insert(CompileError::NestingTooDeep { ty: id });
-            let skip = self.fixed(0);
-            let _ = self.walk_of.insert((id, Form::Plain), skip);
-            return;
-        }
-        let _ = self.compiling.insert(id, None);
-        self.acyclic += usize::from(!recursive);
-        let shape = self.shape(id);
-        let at = frames.len();
-        frames.extend(
-            shape
-                .parts()
-                .rev()
-                .map(|(part, compacted)| Frame::Enter { id: part, compact: compacted }),
-        );
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "at is the length of the frames before the extend, which only grew them"
-        )]
-        frames.insert(at, Frame::Exit { id, shape });
-    }
-
-    /// Refuses a walk of `id` nesting `height` walks below the layouts compiling where, with
-    /// them, it nests beyond the limit.
-    fn nests(&mut self, id: u32, height: usize) {
-        if self.acyclic + height > crate::scale::MAX_RECURSION {
-            let _ = self.refused.get_or_insert(CompileError::NestingTooDeep { ty: id });
-        }
-    }
-
-    /// `skip` as the walk of a value of `id`, which reports its range where a scan reports `id`.
-    fn report(&mut self, id: u32, skip: Skip, compact: Option<Width>) -> Skip {
-        if self.reported.contains(&id) {
-            self.walk(Walk::Report { ty: id, inner: skip, compact })
-        } else {
-            skip
-        }
-    }
-
-    /// The walk of a part whose frames have run: its own, or the slot of a layout compiling.
-    fn compiled(&self, id: u32, compact: Form) -> Skip {
-        match self.walk_of.get(&(id, compact)) {
-            Some(&skip) => skip,
-            // reason: a part not yet compiled is a layout compiling, which met it again.
-            None => *self
-                .compiling
-                .get(&id)
-                .and_then(Option::as_ref)
-                .expect("a layout compiling holds a slot"),
-        }
-    }
-}
-
-impl<Source> Compiler<'_, Source> {
     fn primitive(&mut self, primitive: &TypeDefPrimitive) -> Skip {
         match primitive {
             TypeDefPrimitive::Bool => self.walk(Walk::Bool),
@@ -1999,132 +908,7 @@ impl<Source> Compiler<'_, Source> {
             TypeDefPrimitive::U256 | TypeDefPrimitive::I256 => self.fixed(32),
         }
     }
-}
 
-impl Compiler<'_, &Schema> {
-    /// The layout of `id` in terms of the types it is built from.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one match over every mapping, each arm naming the shape of its type"
-    )]
-    fn shape(&mut self, id: u32) -> Shape {
-        let schema = self.schema;
-        match schema.mapping(id) {
-            Mapping::Primitive(TypeDefPrimitive::U256) => match schema.wide_limbs(id) {
-                Some(array) => Shape::Part { id: array, compact: Form::Plain },
-                None => Shape::Walk(self.fixed(WIDE_BYTES)),
-            },
-            Mapping::Primitive(primitive) => Shape::Walk(self.primitive(primitive)),
-            // Bytes whose element a scan reports are walked byte by byte, each reported.
-            Mapping::Bytes { element, length: None } if self.reported.contains(element) => {
-                Shape::Sequence(*element)
-            }
-            Mapping::Bytes { element, length: Some(length) } if self.reported.contains(element) => {
-                Shape::Array { item: *element, length: *length }
-            }
-            Mapping::Bytes { element: _, length: None } => {
-                Shape::Walk(self.walk(Walk::Prefixed { text: false }))
-            }
-            Mapping::Bytes { element: _, length: Some(length) } => {
-                Shape::Walk(self.fixed(to_usize(*length)))
-            }
-            Mapping::Unit => Shape::Walk(self.fixed(0)),
-            // The codec writes nothing for a compact over unit; its target's fields are walked as
-            // declared, each passing over nothing, so a scan reports the values they hold.
-            Mapping::Compact { target, unit: true } => {
-                let mut current = *target;
-                // Bound: strip one compact at a time along the validated path to unit.
-                while let Mapping::Compact { target: inner, unit: true } = schema.mapping(current) {
-                    current = *inner;
-                }
-                // Schema marks a compact unit only over unit through single fields.
-                if let Mapping::Newtype(inner) = schema.mapping(current) {
-                    Shape::Part { id: *inner, compact: Form::Plain }
-                } else if let Mapping::Struct(members) = schema.mapping(current) {
-                    Shape::Fields(members.iter().map(|(_, ty)| *ty).collect())
-                } else {
-                    Shape::Walk(self.fixed(0))
-                }
-            }
-            Mapping::Compact { target, unit: _ } => {
-                Shape::Part { id: *target, compact: Form::Compact }
-            }
-            Mapping::Newtype(target) => Shape::Part { id: *target, compact: Form::Plain },
-            Mapping::Struct(members) => Shape::Fields(members.iter().map(|(_, ty)| *ty).collect()),
-            Mapping::List { element: item, length: None } => Shape::Sequence(*item),
-            Mapping::List { element: item, length: Some(length) } => {
-                Shape::Array { item: *item, length: *length }
-            }
-            Mapping::Variant { variants, positions, option: _ } => Shape::Variant {
-                positions: positions.clone(),
-                variants: variants
-                    .iter()
-                    .map(|(_, _, fields)| fields.iter().map(|(_, ty)| *ty).collect())
-                    .collect(),
-            },
-            Mapping::Bits(format) => Shape::Walk(self.walk(Walk::Bits(*format))),
-            Mapping::Outer { pallets, positions, event: _ } => {
-                // reason: the schema maps an outer enum from a type of its registry.
-                let declared = &schema
-                    .registry()
-                    .resolve(id)
-                    .expect("an outer enum type is registered")
-                    .type_def;
-                match declared {
-                    TypeDef::Variant(declared) => Shape::Variant {
-                        positions: positions.clone(),
-                        variants: pallets
-                            .iter()
-                            .map(|(index, _, _)| declared_fields(declared, *index))
-                            .collect(),
-                    },
-                    // A declared outer type that is not an enum is walked as it is declared.
-                    TypeDef::Composite(composite) => {
-                        Shape::Fields(composite.fields.iter().map(|field| field.ty.id).collect())
-                    }
-                    TypeDef::Tuple(tuple) => {
-                        Shape::Fields(tuple.fields.iter().map(|field| field.id).collect())
-                    }
-                    TypeDef::Sequence(sequence) => Shape::Sequence(sequence.type_param.id),
-                    TypeDef::Array(array) => {
-                        Shape::Array { item: array.type_param.id, length: array.len }
-                    }
-                    TypeDef::Compact(compact) => {
-                        Shape::Part { id: compact.type_param.id, compact: Form::Compact }
-                    }
-                    TypeDef::Primitive(primitive) => Shape::Walk(self.primitive(primitive)),
-                    TypeDef::BitSequence(_) => {
-                        self.refused = Some(CompileError::UnsupportedBitSequence { ty: id });
-                        Shape::Walk(self.fixed(0))
-                    }
-                }
-            }
-        }
-    }
-
-    /// The walk of a layout whose parts are compiled.
-    fn assemble(&mut self, shape: Shape) -> Skip {
-        match shape {
-            Shape::Walk(skip) => skip,
-            Shape::Part { id, compact } => self.compiled(id, compact),
-            Shape::Fields(types) => self.fields(&types),
-            Shape::Sequence(item) => self.repeat(self.compiled(item, Form::Plain), None),
-            Shape::Array { item, length } => {
-                self.repeat(self.compiled(item, Form::Plain), Some(length))
-            }
-            Shape::Variant { positions, variants } => {
-                let mut arms = Vec::with_capacity(variants.len());
-                for fields in &variants {
-                    let skip = self.fields(fields);
-                    arms.push(self.branch(skip));
-                }
-                self.walk(Walk::Variant { positions, arms: arms.into_boxed_slice() })
-            }
-        }
-    }
-}
-
-impl<Source> Compiler<'_, Source> {
     fn repeat(&mut self, skip: Skip, length: Option<u32>) -> Skip {
         if let (Skip::Bytes { size, exact }, Some(length)) = (skip, length)
             && let Some(total) = size.checked_mul(to_usize(length))
@@ -2157,20 +941,7 @@ impl<Source> Compiler<'_, Source> {
             Skip::Walk(walk) => Branch::Walk(walk),
         }
     }
-}
 
-impl Compiler<'_, &Schema> {
-    fn fields(&mut self, types: &[u32]) -> Skip {
-        let mut skips = Vec::new();
-        let mut region = Region::default();
-        for ty in types {
-            self.add_field(self.compiled(*ty, Form::Plain), &mut region, &mut skips);
-        }
-        self.end_fields(region, skips)
-    }
-}
-
-impl<Source> Compiler<'_, Source> {
     fn add_field(&mut self, skip: Skip, region: &mut Region, skips: &mut Vec<Skip>) {
         let parts = match skip {
             Skip::Walk(walk) => match entry(&self.walks, walk) {
@@ -2178,10 +949,9 @@ impl<Source> Compiler<'_, Source> {
                     if (1..=2).contains(&parts.len())
                         && parts.iter().all(|part| match *part {
                             Skip::Bytes { size: _, exact: _ } => true,
-                            Skip::Walk(child) => !matches!(
-                                entry(&self.walks, child),
-                                Walk::Fields(_) | Walk::Mark { scratch: _, inner: _ }
-                            ),
+                            Skip::Walk(child) => {
+                                !matches!(entry(&self.walks, child), Walk::Fields(_))
+                            }
                         }) =>
                 {
                     [parts.first().copied(), parts.get(1).copied()]
@@ -2197,8 +967,7 @@ impl<Source> Compiler<'_, Source> {
                 | Walk::Variant { positions: _, arms: _ }
                 | Walk::Bits(_)
                 | Walk::Nested { recursive: _, inner: _ }
-                | Walk::Report { ty: _, inner: _, compact: _ }
-                | Walk::Mark { scratch: _, inner: _ } => [Some(skip), None],
+                | Walk::Report { ty: _, inner: _, compact: _ } => [Some(skip), None],
             },
             Skip::Bytes { size: _, exact: _ } => [Some(skip), None],
         };
@@ -2275,7 +1044,6 @@ fn continuations(walks: &[Walk], ops: &[Op]) -> usize {
                 })
                 .fold(0, usize::max),
             Walk::Report { inner, ty: _, compact: _ } => cut_depth(&depths, *inner),
-            Walk::Mark { inner, scratch: _ } => 1 + cut_depth(&depths, *inner),
             Walk::Leaf { size: _, codec: _ }
             | Walk::Repeat { size: _, exact: _, length: _ }
             | Walk::Bool
@@ -2298,19 +1066,6 @@ fn cut_depth(depths: &[usize], skip: Skip) -> usize {
     match skip {
         Skip::Bytes { size: _, exact: _ } => 0,
         Skip::Walk(walk) => *entry(depths, walk),
-    }
-}
-
-/// The positions and names of the variants of the pallet enum `ty` an outer enum wraps.
-fn pallet_names(schema: &Schema, ty: u32) -> Names {
-    let Mapping::Variant { variants, positions, option: _ } = schema.mapping(ty) else {
-        // reason: an outer enum maps with the pallet enums it wraps, and a wrapped type is a
-        // variant type other than an outer enum.
-        unreachable!("wrapped pallet enum")
-    };
-    Names {
-        positions: positions.clone(),
-        names: variants.iter().map(|(_, name, _)| name.clone()).collect(),
     }
 }
 
@@ -2344,51 +1099,6 @@ impl Region {
     }
 }
 
-/// A layout in terms of the types it is built from, whose walks compile first.
-enum Shape {
-    /// A layout with no parts.
-    Walk(Skip),
-    /// A compact's target or a newtype's inner type, walked as it is.
-    Part {
-        id: u32,
-        compact: Form,
-    },
-    Fields(Vec<u32>),
-    Sequence(u32),
-    Array {
-        item: u32,
-        length: u32,
-    },
-    Variant {
-        positions: Box<[u16; INDEX_VALUES]>,
-        variants: Vec<Vec<u32>>,
-    },
-}
-
-impl Shape {
-    /// The types the layout is built from, with whether each is compact, in walk order.
-    fn parts(&self) -> impl DoubleEndedIterator<Item = (u32, Form)> {
-        let (single, fields): (Option<(u32, Form)>, &[Vec<u32>]) = match self {
-            Self::Walk(_) => (None, &[]),
-            Self::Part { id, compact } => (Some((*id, *compact)), &[]),
-            Self::Fields(types) => (None, core::slice::from_ref(types)),
-            Self::Sequence(item) | Self::Array { item, length: _ } => {
-                (Some((*item, Form::Plain)), &[])
-            }
-            Self::Variant { positions: _, variants } => (None, variants),
-        };
-        single.into_iter().chain(fields.iter().flatten().map(|&ty| (ty, Form::Plain)))
-    }
-}
-
-/// One step of compiling layouts.
-enum Frame {
-    /// A type whose walk is wanted.
-    Enter { id: u32, compact: Form },
-    /// A layout whose parts have compiled.
-    Exit { id: u32, shape: Shape },
-}
-
 fn width(primitive: &TypeDefPrimitive) -> Width {
     match primitive {
         TypeDefPrimitive::U8 => Width::U8,
@@ -2396,7 +1106,7 @@ fn width(primitive: &TypeDefPrimitive) -> Width {
         TypeDefPrimitive::U32 => Width::U32,
         TypeDefPrimitive::U64 => Width::U64,
         TypeDefPrimitive::U128 => Width::U128,
-        // reason: the schema accepts a compact only over an unsigned integer or unit.
+        // reason: a compact only wraps an unsigned integer or unit.
         TypeDefPrimitive::Bool
         | TypeDefPrimitive::Char
         | TypeDefPrimitive::Str
@@ -2410,91 +1120,8 @@ fn width(primitive: &TypeDefPrimitive) -> Width {
     }
 }
 
-/// The types of the fields of the variant `declared` holds at `index`.
-fn declared_fields(declared: &TypeDefVariant<PortableForm>, index: u8) -> Vec<u32> {
-    let variant = declared.variants.iter().find(|variant| variant.index == index);
-    let variant = variant.expect("an outer variant is declared");
-    variant.fields.iter().map(|field| field.ty.id).collect()
-}
-
-/// Failures determined entirely by the schema, cached with its compiled program.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum CompileError {
-    InvalidCompact { ty: u32 },
-    NestingTooDeep { ty: u32 },
-    UnsupportedBitSequence { ty: u32 },
-}
-
-impl CompileError {
-    pub(crate) fn decode(self) -> DecodeError {
-        match self {
-            Self::InvalidCompact { ty } => DecodeError::InvalidCompact { ty },
-            Self::NestingTooDeep { ty } => DecodeError::NestingTooDeep { ty },
-            Self::UnsupportedBitSequence { ty } => DecodeError::UnsupportedBitSequence { ty },
-        }
-    }
-}
-
-/// The integer a compact value of `id` is encoded as, through single fields; `None` for unit.
-/// Schema validates the targets of the compacts it maps; an outer type that is itself a compact
-/// is walked from its declaration alone, so a target that is no unsigned integer is refused.
-/// `through` receives the types passed, `id` first.
-fn compact_width(
-    schema: &Schema,
-    mut id: u32,
-    through: &mut Vec<u32>,
-) -> Result<Option<Width>, CompileError> {
-    // Bound: each pass unwraps one type until an integer, unit or invalid target.
-    loop {
-        // A recursive type's single fields lead back to it, never to an integer.
-        if schema.recursive(id) {
-            return Err(CompileError::InvalidCompact { ty: id });
-        }
-        through.push(id);
-        match schema.mapping(id) {
-            Mapping::Primitive(
-                primitive @ (TypeDefPrimitive::U8
-                | TypeDefPrimitive::U16
-                | TypeDefPrimitive::U32
-                | TypeDefPrimitive::U64
-                | TypeDefPrimitive::U128),
-            ) => return Ok(Some(width(primitive))),
-            Mapping::Newtype(target) | Mapping::Compact { target, unit: false } => id = *target,
-            Mapping::Struct(members) if members.len() == 1 => {
-                id = members.first().expect("a one-field struct has its field").1;
-            }
-            Mapping::Compact { unit: true, target: _ } | Mapping::Unit => return Ok(None),
-            Mapping::Primitive(_)
-            | Mapping::Struct(_)
-            | Mapping::Bytes { element: _, length: _ }
-            | Mapping::List { element: _, length: _ }
-            | Mapping::Variant { variants: _, option: _, positions: _ }
-            | Mapping::Bits(_)
-            | Mapping::Outer { event: _, pallets: _, positions: _ } => {
-                return Err(CompileError::InvalidCompact { ty: id });
-            }
-        }
-    }
-}
-
-/// Several long names can share one small view payload block.
-const NAME_BLOCK_BYTES: u32 = 256;
 /// The pinned Arrow view's inline byte width.
 const INLINE_NAME_BYTES: usize = 12;
-
-/// A name column of a batch: each row's position among the batch's distinct names, which are
-/// written once each.
-struct NameColumn {
-    rows: Vec<u32>,
-    nulls: NullBufferBuilder,
-    distinct: StringViewBuilder,
-    space: usize,
-    /// Each of the program's names' position in `distinct`, `u32::MAX` until the batch writes it;
-    /// empty until the batch writes its second distinct name, as one name needs no table.
-    seen: Vec<u32>,
-    /// The last name written and its position.
-    last: Option<(usize, u32)>,
-}
 
 /// One node's column of a batch, created when first written.
 enum Values {
@@ -2509,25 +1136,17 @@ enum Values {
     Int64(Int64Builder),
     Decimal(Decimal256Builder),
     Fixed(FixedSizeBinaryBuilder),
-    Binary(BinaryBuilder),
-    Utf8(StringBuilder),
     Views(Box<Views>),
-    /// Boxed: a name column holds two builders, and only name columns pay for that size, through
-    /// the view builders a `Utf8View` column's header is charged for.
-    Names(Box<NameColumn>),
     Struct(NullBufferBuilder),
-    List {
-        offsets: Vec<i32>,
-        nulls: NullBufferBuilder,
-    },
+    List { offsets: Vec<i32>, nulls: NullBufferBuilder },
     FixedList(NullBufferBuilder),
 }
 
 impl Values {
-    fn new(data: &DataType, rows: usize, bytes: usize) -> Self {
+    fn new(data: &DataType, rows: usize) -> Self {
         #[expect(
             clippy::wildcard_enum_match_arm,
-            reason = "Schema maps SCALE to the Arrow types listed"
+            reason = "declared schemas map SCALE to the Arrow types listed"
         )]
         match data {
             DataType::Boolean => Self::Boolean(BooleanBuilder::with_capacity(rows)),
@@ -2545,17 +1164,7 @@ impl Values {
             DataType::FixedSizeBinary(width) => {
                 Self::Fixed(FixedSizeBinaryBuilder::with_capacity(rows, *width))
             }
-            DataType::Binary => Self::Binary(BinaryBuilder::with_capacity(rows, bytes)),
-            DataType::Utf8 => Self::Utf8(StringBuilder::with_capacity(rows, bytes)),
-            DataType::Utf8View => Self::Names(Box::new(NameColumn {
-                rows: Vec::with_capacity(rows),
-                nulls: NullBufferBuilder::new(rows),
-                distinct: StringViewBuilder::with_capacity(0)
-                    .with_fixed_block_size(NAME_BLOCK_BYTES),
-                space: 0,
-                seen: Vec::new(),
-                last: None,
-            })),
+            DataType::Utf8View | DataType::BinaryView => Self::Views(Box::new(Views::new(rows))),
             DataType::Struct(_) => Self::Struct(NullBufferBuilder::new(rows)),
             DataType::List(_) => {
                 let mut offsets = Vec::with_capacity(rows + 1);
@@ -2563,7 +1172,7 @@ impl Values {
                 Self::List { offsets, nulls: NullBufferBuilder::new(rows) }
             }
             DataType::FixedSizeList(_, _) => Self::FixedList(NullBufferBuilder::new(rows)),
-            // reason: a Null node is never written; the rest are Schema's accepted types.
+            // reason: a Null node is never written; the rest are declared Arrow types.
             _ => unreachable!("accepted written Arrow type"),
         }
     }
@@ -2581,10 +1190,7 @@ impl Values {
             Self::Int64(values) => values.len(),
             Self::Decimal(values) => values.len(),
             Self::Fixed(values) => values.len(),
-            Self::Binary(values) => values.len(),
-            Self::Utf8(values) => values.len(),
             Self::Views(values) => values.written(),
-            Self::Names(names) => names.rows.len(),
             Self::Struct(nulls) | Self::List { offsets: _, nulls } | Self::FixedList(nulls) => {
                 nulls.len()
             }
@@ -2609,10 +1215,7 @@ impl Values {
             | Self::Int64(_)
             | Self::Decimal(_)
             | Self::Fixed(_)
-            | Self::Binary(_)
-            | Self::Utf8(_)
-            | Self::Views(_)
-            | Self::Names(_) => unreachable!("struct or list column"),
+            | Self::Views(_) => unreachable!("struct or list column"),
         }
     }
 
@@ -2634,10 +1237,7 @@ impl Values {
             Self::Int64(values) => values.append_nulls(count),
             Self::Decimal(values) => values.append_nulls(count),
             Self::Fixed(values) => values.append_nulls(count),
-            Self::Binary(values) => values.append_nulls(count),
-            Self::Utf8(values) => values.append_nulls(count),
             Self::Views(values) => values.pad(count),
-            Self::Names(names) => names.pad(count),
             Self::Struct(nulls) | Self::FixedList(nulls) => nulls.append_n_nulls(count),
             Self::List { offsets, nulls } => {
                 // reason: a List column starts with its zero offset.
@@ -2663,17 +1263,6 @@ fn item_at(start: &[u8], index: usize, size: usize) -> &[u8] {
     start.get(index * size..).expect("a counted group lies within its input")
 }
 
-/// The position of the pallet the first byte of `value` selects, with its names, where the
-/// metadata declares one.
-fn pallet_of<'outer>(
-    outer: &'outer Outer,
-    value: &[u8],
-) -> Option<(usize, &'outer (String, Option<Names>))> {
-    let index = usize::from(*value.first()?);
-    let position = usize::from(*outer.positions.get(index).expect("a position per byte"));
-    Some((position, outer.pallets.get(position)?))
-}
-
 /// The arm chosen by the input at `start`.
 fn arm_of(choices: &[usize], start: usize) -> usize {
     *choices.get(start).expect("a start names an input")
@@ -2695,16 +1284,6 @@ impl At<'_> {
         }
     }
 
-    /// Pads a column for a listed row. Consecutive rows are padded when the column opens.
-    fn pad<P: Padded>(self, index: usize, column: &mut P) {
-        if let Self::Each(_) = self {
-            let gap = self.row(index).saturating_sub(column.written());
-            if gap != 0 {
-                column.pad(gap);
-            }
-        }
-    }
-
     /// The rows of the inputs at `range`.
     fn part(self, range: Range<usize>) -> Self {
         match self {
@@ -2721,8 +1300,6 @@ impl At<'_> {
 pub struct Decoder<'program, 'input> {
     program: &'program Layout,
     capacity: usize,
-    /// The input bytes admitted for copying into byte and string columns.
-    copied: usize,
     rows: usize,
     columns: Vec<Option<Values>>,
     depths: Vec<usize>,
@@ -2744,13 +1321,11 @@ struct Scratch<'input> {
     /// The rows of a split or expanded group.
     rows: Vec<usize>,
     cursors: Vec<&'input [u8]>,
-    /// The input left after each item's opaque member, where the list's cut marks it.
-    marks: Vec<usize>,
 }
 
 const _: () = assert!(
-    size_of::<Scratch<'_>>() == size_of::<[Vec<usize>; 6]>(),
-    "each decoder scratch holds six vector headers",
+    size_of::<Scratch<'_>>() == size_of::<[Vec<usize>; 5]>(),
+    "each decoder scratch holds five vector headers",
 );
 
 /// Empties `list` and admits room for `count` elements before it grows.
@@ -2868,15 +1443,6 @@ fn wide_values(
     });
 }
 
-/// Appends an empty value for each grouped item to a byte column.
-fn empties(values: &mut BinaryBuilder, grouped: &Grouped<'_>) {
-    groups(values, grouped, |builder, _, items| {
-        for _ in 0..items {
-            builder.append_value([]);
-        }
-    });
-}
-
 fn short() -> DecodeError {
     // reason: the codec's refusal of an empty input is its short-input error.
     DecodeError::Decode(u8::decode(&mut &[][..]).expect_err("an empty input is refused"))
@@ -2928,12 +1494,7 @@ fn narrow<T: TryFrom<u128>>(value: u128) -> T {
     narrow
 }
 
-fn padding(
-    encoded: &[u8],
-    length: usize,
-    format: Format,
-    ty: Option<u32>,
-) -> Result<(), DecodeError> {
+fn padding(encoded: &[u8], length: usize, format: Format) -> Result<(), DecodeError> {
     let width = match format.store {
         BitsStoreFormat::U8 => 1,
         BitsStoreFormat::U16 => 2,
@@ -2960,22 +1521,16 @@ fn padding(
             BitsOrderFormat::Msb0 => word & u64::MAX.unbounded_shr(64 - (word_bits - used)),
         };
         if padding != 0 {
-            return Err(match ty {
-                Some(ty) => DecodeError::InvalidPadding { ty },
-                None => DecodeError::NonzeroPadding,
-            });
+            return Err(DecodeError::NonzeroPadding);
         }
     }
     Ok(())
 }
 
-fn extent(ty: Option<u32>, current: usize, additional: u64) -> Result<(), DecodeError> {
+fn extent(current: usize, additional: u64) -> Result<(), DecodeError> {
     let length = to_u64(current) + additional;
     if length > u64::from(i32::MAX.unsigned_abs()) {
-        return Err(match ty {
-            Some(ty) => DecodeError::ColumnTooLong { ty, items: length },
-            None => DecodeError::Extent { items: length },
-        });
+        return Err(DecodeError::Extent { items: length });
     }
     Ok(())
 }
@@ -3044,17 +1599,6 @@ fn item_count(count: u128) -> Result<usize, DecodeError> {
     Ok(count)
 }
 
-/// How many variable-width bytes a column builder has copied from inputs.
-fn copied(value: &Values) -> usize {
-    if let Values::Binary(column) = value {
-        column.values_slice().len()
-    } else if let Values::Utf8(column) = value {
-        column.values_slice().len()
-    } else {
-        0
-    }
-}
-
 /// A batch is shown by its program's field and the rows appended so far.
 impl core::fmt::Debug for Decoder<'_, '_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -3105,25 +1649,23 @@ impl<'program, 'input> Decoder<'program, 'input> {
     /// A refused value consumes the batch: the error is that value's own refusal, the decoder and
     /// its rows are gone, and the inputs' positions are unspecified.
     pub fn extend(
+        self,
+        inputs: &mut [&'input [u8]],
+        admit: &mut Charge,
+    ) -> Result<Self, DecodeError> {
+        self.extend_with(inputs, None, admit)
+    }
+
+    /// Like [`Self::extend`], supplying a block-bound resolver for any selected `ModuleError`.
+    pub fn extend_with(
         mut self,
         inputs: &mut [&'input [u8]],
+        errors: Option<(u32, &mut dyn ErrorResolver)>,
         admit: &mut Charge,
     ) -> Result<Self, DecodeError> {
         let (root, at) = (self.program.root, At::From(self.rows));
         self.grow_rows(inputs.len(), admit)?;
-        self.run(admit).op(root, inputs, at, Depth::ROOT)?;
-        match self.program.copies {
-            ByteColumns::None => {}
-            ByteColumns::One(node) => {
-                let value = self.columns.get(node).expect("a byte column has its builder slot");
-                let bytes = value.as_ref().map(copied).unwrap_or(0);
-                self.admit_copied(bytes, admit)?;
-            }
-            ByteColumns::Multiple => {
-                let bytes = self.columns.iter().flatten().map(copied).sum();
-                self.admit_copied(bytes, admit)?;
-            }
-        }
+        self.run_with(admit, errors).op(root, inputs, at, Depth::ROOT)?;
         Ok(self)
     }
 
@@ -3133,8 +1675,18 @@ impl<'program, 'input> Decoder<'program, 'input> {
         input: &'input [u8],
         admit: &mut Charge,
     ) -> Result<(Self, &'input [u8]), DecodeError> {
+        self.append_with(input, None, admit)
+    }
+
+    /// Like [`Self::append`], supplying a block-bound resolver for any selected `ModuleError`.
+    pub fn append_with(
+        self,
+        input: &'input [u8],
+        errors: Option<(u32, &mut dyn ErrorResolver)>,
+        admit: &mut Charge,
+    ) -> Result<(Self, &'input [u8]), DecodeError> {
         let mut inputs = [input];
-        let decoder = self.extend(&mut inputs, admit)?;
+        let decoder = self.extend_with(&mut inputs, errors, admit)?;
         Ok((decoder, inputs[0]))
     }
 
@@ -3149,23 +1701,19 @@ impl<'program, 'input> Decoder<'program, 'input> {
         let at = self.rows;
         self.grow_rows(1, admit)?;
         match entry(&program.ops, program.root) {
-            Op::Outer(outer) => {
-                self.run(admit).outer(outer, &mut [value], At::From(at), |_, _, value| {
-                    Ok(core::mem::take(value))
-                })?;
-            }
             Op::Encoded(encoded) => encoded
                 .delimited(&mut self.run(admit), value, at)
                 .map_err(|error| program.refusal(Some(encoded.node), at, error))?,
             Op::Null { .. } => {}
             // reason: the caller appends only a root whose type maps as an outer enum.
             Op::Skip(_)
-            | Op::Leaf { node: _, leaf: _, ty: _ }
-            | Op::Unit { node: _, ty: _ }
-            | Op::Struct { node: _, ty: _, members: _ }
+            | Op::Leaf { node: _, leaf: _ }
+            | Op::Unit { node: _ }
+            | Op::Struct { node: _, members: _ }
             | Op::List(_)
-            | Op::Bits { node: _, ty: _, format: _ }
+            | Op::Bits { node: _, format: _ }
             | Op::Option { some: _, scratch: _ }
+            | Op::ModuleError { node: _, pallet: _, name: _, value: _ }
             | Op::Variant(_) => unreachable!("outer enum root"),
         }
         Ok(self)
@@ -3191,31 +1739,26 @@ impl<'program, 'input> Decoder<'program, 'input> {
         Ok(())
     }
 
-    /// Admits the columns' `bytes` beyond the copies already reserved for the batch.
-    fn admit_copied(&mut self, bytes: usize, admit: &mut Charge) -> Result<(), DecodeError> {
-        if bytes > self.copied {
-            admission::reserve(admit, admission::multiply(bytes - self.copied, 3)?)?;
-            self.copied = bytes;
-        }
-        Ok(())
+    fn run<'run>(&'run mut self, admit: &'run mut Charge) -> Run<'run, 'program, 'input> {
+        self.run_with(admit, None)
     }
 
-    fn run<'run>(&'run mut self, admit: &'run mut Charge) -> Run<'run, 'program, 'input> {
-        // A single byte column can use the whole reservation when it first opens.
-        let bytes =
-            if matches!(self.program.copies, ByteColumns::One(_)) { self.copied } else { 0 };
+    fn run_with<'run>(
+        &'run mut self,
+        admit: &'run mut Charge,
+        errors: Option<(u32, &'run mut dyn ErrorResolver)>,
+    ) -> Run<'run, 'program, 'input> {
         Run {
             program: self.program,
             admit,
             capacity: self.capacity,
-            bytes,
             columns: &mut self.columns,
             depths: &mut self.depths,
             scratch: &mut self.scratch,
             frames: &mut self.frames,
-            checked: false,
             labels: None,
             found: None,
+            errors,
         }
     }
 }
@@ -3254,18 +1797,7 @@ fn build(
         Values::Int64(mut values) => Arc::new(values.finish()),
         Values::Decimal(mut values) => Arc::new(values.finish()),
         Values::Fixed(mut values) => Arc::new(values.finish()),
-        Values::Binary(mut values) => Arc::new(values.finish()),
-        Values::Utf8(mut values) => Arc::new(values.finish()),
         Values::Views(values) => values.finish(data),
-        Values::Names(names) => {
-            let NameColumn { rows: positions, mut nulls, mut distinct, space: _, seen: _, last: _ } =
-                *names;
-            // reason: the array takes each row's sixteen-byte view from the distinct names.
-            admission::reserve(admit, admission::multiply(rows, size_of::<u128>())?)?;
-            let positions = UInt32Array::new(ScalarBuffer::from(positions), nulls.finish());
-            arrow::compute::take(&distinct.finish(), &positions, None)
-                .expect("each row's position names one of the distinct names")
-        }
         Values::Struct(mut nulls) => {
             let fields = members(&node_entry.field);
             let mut arrays: Vec<ArrayRef> = Vec::with_capacity(node_entry.children.len());
@@ -3346,16 +1878,6 @@ impl Padded for BooleanBuilder {
 }
 
 impl<T: ArrowPrimitiveType> Padded for PrimitiveBuilder<T> {
-    fn written(&self) -> usize {
-        self.len()
-    }
-
-    fn pad(&mut self, count: usize) {
-        self.append_nulls(count);
-    }
-}
-
-impl<T: ByteArrayType> Padded for GenericByteBuilder<T> {
     fn written(&self) -> usize {
         self.len()
     }
@@ -3520,100 +2042,21 @@ impl<'runs> Keep for Chose<'runs> {
     }
 }
 
-impl NameColumn {
-    fn pad(&mut self, count: usize) {
-        self.rows.resize(self.rows.len() + count, 0);
-        self.nulls.append_n_nulls(count);
-    }
-
-    /// Writes the name `named` finds in each of `values`, NULL where it finds none, to the rows
-    /// `at` names. `count` is how many names the program has, each a key below it.
-    fn write<'name, F: FnMut(&[u8]) -> Option<(usize, &'name str)>>(
-        &mut self,
-        at: At<'_>,
-        count: usize,
-        values: &[&[u8]],
-        admit: &mut Charge,
-        mut named: F,
-    ) -> Result<(), DecodeError> {
-        for (index, value) in values.iter().enumerate() {
-            if matches!(at, At::Each(_)) {
-                self.pad(at.row(index).saturating_sub(self.rows.len()));
-            }
-            let Some((key, text)) = named(value) else {
-                self.pad(1);
-                continue;
-            };
-            let position = match (self.last, self.seen.get(key)) {
-                (Some((last, position)), _) if last == key => position,
-                (_, Some(&position)) if position != u32::MAX => position,
-                _ => self.insert(count, key, text, admit)?,
-            };
-            self.last = Some((key, position));
-            self.rows.push(position);
-            self.nulls.append_non_null();
-        }
-        Ok(())
-    }
-
-    /// Writes the name `text` of `key` to the distinct names and returns its position.
-    fn insert(
-        &mut self,
-        count: usize,
-        key: usize,
-        text: &str,
-        admit: &mut Charge,
-    ) -> Result<u32, DecodeError> {
-        if let (Some((last, position)), true) = (self.last, self.seen.is_empty()) {
-            admission::vector::<u32>(admit, count)?;
-            self.seen.resize(count, u32::MAX);
-            *self.seen.get_mut(last).expect("a key is below the count of names") = position;
-        }
-        admission::vector::<u128>(admit, 1)?;
-        if text.len() > INLINE_NAME_BYTES {
-            if self.space < text.len() {
-                let bytes = text.len().max(to_usize(NAME_BLOCK_BYTES));
-                // The completed payload stays in the view; the builder also grows its list of blocks.
-                admission::reserve(admit, bytes + 3 * size_of::<Buffer>())?;
-                self.space = bytes;
-            }
-            self.space -= text.len();
-        }
-        let position = to_id(self.distinct.len());
-        self.distinct.append_value(text);
-        if let Some(seen) = self.seen.get_mut(key) {
-            *seen = position;
-        }
-        Ok(position)
-    }
-}
-
-/// The items of one input that a list's cut walked before it refused one of them.
-struct Refused<'input, 'rows> {
-    /// The input's bytes at its first item.
-    start: &'input [u8],
-    /// The positions of the walked items among the list's items.
-    walked: core::ops::RangeInclusive<usize>,
-    /// The rows of the list's items.
-    at: At<'rows>,
-}
-
 struct Run<'run, 'program, 'input> {
     program: &'program Layout,
     admit: &'run mut Charge,
     capacity: usize,
-    bytes: usize,
     columns: &'run mut [Option<Values>],
     depths: &'run mut [usize],
     scratch: &'run mut [Scratch<'input>],
     /// Outer continuations of a list's cut; passing and scanning use the native stack.
     frames: &'run mut [Entered],
-    /// Validates text and bit padding while passing over unselected values.
-    checked: bool,
     /// Positions consumed by the first two variant steps of a selected outer.
     labels: Option<[Option<u8>; 2]>,
     /// A scan's reports of the value it walks; a decode reports nothing.
     found: Option<Found<'run>>,
+    /// Block-bound resolver for selected `sp_runtime::ModuleError` values.
+    errors: Option<(u32, &'run mut dyn ErrorResolver)>,
 }
 
 /// The values a scan has reported in one value so far, each with its range, and the length of the
@@ -3719,14 +2162,13 @@ fn report<T>(values: &mut Vec<T>, value: T, admit: &mut Charge) -> Result<usize,
 impl<'input> Run<'_, '_, 'input> {
     /// The column of `node`, created on first use and extended with nulls to row `at`.
     fn column(&mut self, node: u32, at: usize) -> Result<&mut Values, DecodeError> {
-        self.charged_column(node, at, Values::output).map(|(column, _)| column)
+        self.charged_column(node, at).map(|(column, _)| column)
     }
 
     fn charged_column(
         &mut self,
         node: u32,
         at: usize,
-        create: impl FnOnce(&DataType, usize, usize) -> Values,
     ) -> Result<(&mut Values, &mut Charge), DecodeError> {
         let slot = entry_mut(self.columns, node);
         if slot.is_none() {
@@ -3738,12 +2180,60 @@ impl<'input> Run<'_, '_, 'input> {
             };
             admission::builder_node(self.admit, data)?;
             admission::reserve(self.admit, admission::multiply(rows, admission::width(data))?)?;
-            *slot = Some(create(data, rows, self.bytes));
+            *slot = Some(Values::new(data, rows));
         }
         // reason: the slot was filled above.
         let values = slot.as_mut().expect("the slot was filled above");
         values.pad(at);
         Ok((values, self.admit))
+    }
+
+    fn module_error(
+        &mut self,
+        node: u32,
+        pallet: Option<u32>,
+        name: Option<u32>,
+        value: Option<u32>,
+        inputs: &mut [&'input [u8]],
+        at: At<'_>,
+    ) -> Result<(), DecodeError> {
+        let program = self.program;
+        let mode = if value.is_some() { ValueMode::Include } else { ValueMode::Omit };
+        for (position, input) in inputs.iter_mut().enumerate() {
+            let Some((bytes, rest)) = input.split_first_chunk::<MODULE_ERROR_BYTES>() else {
+                return Err(program.refusal(Some(node), position, DecodeError::UnexpectedEnd));
+            };
+            *input = rest;
+            let resolved = match self.errors.as_mut() {
+                Some((block, resolver)) => resolver.resolve(*block, *bytes, mode, self.admit),
+                None => Err(DecodeError::MissingDeclaration {
+                    path: String::from("sp_runtime::ModuleError"),
+                }),
+            }
+            .map_err(|error| program.refusal(Some(node), position, error))?;
+            let row = at.row(position);
+            self.valid(node, At::From(row), 1)
+                .map_err(|error| program.refusal(Some(node), position, error))?;
+            if let Some(target) = pallet {
+                self.write_view(target, row, resolved.pallet.as_bytes())
+                    .map_err(|error| program.refusal(Some(node), position, error))?;
+            }
+            if let Some(target) = name {
+                self.write_view(target, row, resolved.name.as_bytes())
+                    .map_err(|error| program.refusal(Some(node), position, error))?;
+            }
+            if let (Some(target), Some(text)) = (value, resolved.value) {
+                self.write_view(target, row, text.as_bytes())
+                    .map_err(|error| program.refusal(Some(node), position, error))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_view(&mut self, node: u32, row: usize, bytes: &[u8]) -> Result<(), DecodeError> {
+        let (column, charge) = self.charged_column(node, row)?;
+        let Values::Views(views) = column else { unreachable!("module error fields use views") };
+        views.append(bytes, charge)
     }
 
     /// Writes `count` rows valid from `at`.
@@ -3786,7 +2276,7 @@ impl<'input> Run<'_, '_, 'input> {
             operation @ (Op::Skip(skip) | Op::Null { skip, .. }) => {
                 self.skip_kept(*skip, operation, Every, inputs)
             }
-            Op::Leaf { node, leaf, ty } => self.leaf(*node, *leaf, *ty, inputs, at, Every),
+            Op::Leaf { node, leaf } => self.leaf(*node, *leaf, inputs, at, Every),
             Op::Encoded(value) => {
                 for (position, input) in inputs.iter_mut().enumerate() {
                     value
@@ -3795,32 +2285,11 @@ impl<'input> Run<'_, '_, 'input> {
                 }
                 Ok(())
             }
-            Op::Unit { node, ty: _ } => self.valid(*node, at, inputs.len()),
-            // A list's cut marked each item's value, except on the path that decodes the items of
-            // a refused input one at a time, which leaves the marks empty.
-            Op::Outer(outer) => match outer.marks {
-                Some(scratch) if !entry(self.scratch, scratch).marks.is_empty() => {
-                    let marks = core::mem::take(&mut entry_mut(self.scratch, scratch).marks);
-                    let written = self.outer(outer, inputs, at, |_, index, input| {
-                        let kept = *marks.get(index).expect("a mark is kept for each item");
-                        let (encoded, rest) = input
-                            .split_at_checked(input.len() - kept)
-                            .expect("a mark lies within its input");
-                        *input = rest;
-                        Ok(encoded)
-                    });
-                    entry_mut(self.scratch, scratch).marks = marks;
-                    written
-                }
-                Some(_) | None => self.outer(outer, inputs, at, |run, _, input| {
-                    let start = *input;
-                    run.skip(outer.skip, input, crate::decode::NESTED_TYPES)?;
-                    Ok(start
-                        .get(..start.len() - input.len())
-                        .expect("a walk consumes a prefix of its input"))
-                }),
-            },
-            Op::Struct { node, members, ty: _ } => {
+            &Op::ModuleError { node, pallet, name, value } => {
+                self.module_error(node, pallet, name, value, inputs, at)
+            }
+            Op::Unit { node } => self.valid(*node, at, inputs.len()),
+            Op::Struct { node, members } => {
                 self.valid(*node, at, inputs.len())?;
                 for &member in members.iter() {
                     self.op(member, inputs, at, below)?;
@@ -3828,9 +2297,9 @@ impl<'input> Run<'_, '_, 'input> {
                 Ok(())
             }
             Op::List(list) => self.list(list, inputs, at, below),
-            Op::Bits { node, ty, format } => {
+            Op::Bits { node, format } => {
                 for (index, input) in inputs.iter_mut().enumerate() {
-                    self.bits(*node, *ty, *format, at.row(index), input)
+                    self.bits(*node, *format, at.row(index), input)
                         .map_err(|error| program.refusal(Some(*node), index, error))?;
                 }
                 Ok(())
@@ -3864,9 +2333,9 @@ impl<'input> Run<'_, '_, 'input> {
                 room(self.admit, &mut lists.choices, inputs.len())?;
                 let choices = &mut lists.choices;
                 match &variant.tag {
-                    Some(Tag::Name { node, names }) => {
+                    Some(Tag { node, names }) => {
                         let (Values::Views(values), admit) =
-                            self.charged_column(*node, at.row(0), Values::output)?
+                            self.charged_column(*node, at.row(0))?
                         else {
                             unreachable!("declared enum tags are text views")
                         };
@@ -3881,18 +2350,6 @@ impl<'input> Run<'_, '_, 'input> {
                             program.refusal(Some(variant.node), position, error)
                         })?;
                     }
-                    Some(Tag::Index(tag)) => {
-                        let Values::UInt8(values) = self.column(*tag, at.row(0))? else {
-                            unreachable!("tag column")
-                        };
-                        each(inputs, at, Every, values, |column, input| {
-                            let (index, position) = index(input, positions)?;
-                            column.append_value(index);
-                            choices.push(position);
-                            Ok(())
-                        })
-                        .map_err(|(_, error)| error)?;
-                    }
                     None => {
                         for (row, input) in inputs.iter_mut().enumerate() {
                             let (_, position) = index(input, positions)
@@ -3902,9 +2359,6 @@ impl<'input> Run<'_, '_, 'input> {
                     }
                 }
                 self.valid(variant.node, at, inputs.len())?;
-                if let Some(variants) = variant.variants {
-                    self.valid(variants, at, inputs.len())?;
-                }
                 if variant.flat {
                     self.chosen(variant, &mut lists, inputs, at, below)?;
                 } else {
@@ -3981,10 +2435,6 @@ impl<'input> Run<'_, '_, 'input> {
     /// Writes a flat variant's arms in place: the arms in order, each over the inputs that chose
     /// it, its payload validity first and then its fields one at a time, so values are written and
     /// refused in the order the arms' gathered inputs would be.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the split of a batch by variant, its gathers and its writes keep one order of effects"
-    )]
     fn chosen(
         &mut self,
         variant: &Variant,
@@ -4044,27 +2494,25 @@ impl<'input> Run<'_, '_, 'input> {
             if keep.runs.is_empty() {
                 continue;
             }
-            let (payload, fields) = variant.arm(position);
-            if let Some(payload) = payload {
-                self.chosen_valid(payload, at, keep, inputs.len())?;
-            }
-            for &field in fields {
+            if let Some(field) = variant.arm(position) {
                 match entry(&program.ops, field) {
-                    Op::Leaf { node, leaf, ty } => {
-                        self.leaf(*node, *leaf, *ty, inputs, at, keep)?;
+                    Op::Leaf { node, leaf } => {
+                        self.leaf(*node, *leaf, inputs, at, keep)?;
                     }
                     operation @ (Op::Skip(skip) | Op::Null { skip, .. }) => {
                         self.skip_kept(*skip, operation, keep, inputs)?;
                     }
-                    Op::Unit { node, ty: _ } => self.chosen_valid(*node, at, keep, inputs.len())?,
+                    Op::Unit { node } => self.chosen_valid(*node, at, keep, inputs.len())?,
                     // reason: a variant is flat where its arms' fields are the ops above.
-                    Op::Struct { node: _, ty: _, members: _ }
+                    Op::Struct { node: _, members: _ }
                     | Op::List(_)
-                    | Op::Bits { node: _, ty: _, format: _ }
+                    | Op::Bits { node: _, format: _ }
                     | Op::Option { some: _, scratch: _ }
                     | Op::Variant(_)
                     | Op::Encoded(_)
-                    | Op::Outer(_) => unreachable!("flat variant field"),
+                    | Op::ModuleError { node: _, pallet: _, name: _, value: _ } => {
+                        unreachable!("flat variant field")
+                    }
                 }
             }
         }
@@ -4105,18 +2553,15 @@ impl<'input> Run<'_, '_, 'input> {
         Ok(())
     }
 
-    /// Writes an arm's payload validity and fields for inputs that all chose it.
+    /// Writes an arm's op for inputs that all chose it.
     fn arm(
         &mut self,
-        (payload, fields): (Option<u32>, &[u32]),
+        field: Option<u32>,
         inputs: &mut [&'input [u8]],
         at: At<'_>,
         depth: Depth,
     ) -> Result<(), DecodeError> {
-        if let Some(payload) = payload {
-            self.valid(payload, at, inputs.len())?;
-        }
-        for &field in fields {
+        if let Some(field) = field {
             self.op(field, inputs, at, depth)?;
         }
         Ok(())
@@ -4140,7 +2585,7 @@ impl<'input> Run<'_, '_, 'input> {
         let grouped = Grouped { inputs, counts, first, rows, size: fixed.byte_len() };
         for column in fixed.columns() {
             match entry(&program.ops, column.op()) {
-                Op::Leaf { node, leaf, ty: _ } => {
+                Op::Leaf { node, leaf } => {
                     let values = self.column(*node, at.row(0))?;
                     match (leaf, values) {
                         (Leaf::U8, Values::UInt8(values)) => {
@@ -4170,30 +2615,29 @@ impl<'input> Run<'_, '_, 'input> {
                         (Leaf::U128 | Leaf::I128, Values::Decimal(values)) => {
                             decimals(values, &grouped, column, *leaf);
                         }
-                        (Leaf::Wide { codec: _ }, Values::Fixed(values)) => {
+                        (Leaf::Wide, Values::Fixed(values)) => {
                             wide_values(values, &grouped, column);
                         }
                         (Leaf::Bytes(Some(1..)), Values::Fixed(values)) => {
                             fields(values, &grouped, column);
                         }
-                        (Leaf::Bytes(Some(0)), Values::Binary(values)) => {
-                            empties(values, &grouped);
-                        }
                         // reason: a fixed byte cut contains no compact, boolean or character validation.
                         _ => unreachable!("fixed byte column"),
                     }
                 }
-                Op::Unit { node: _, ty: _ } => {}
+                Op::Unit { node: _ } => {}
                 // reason: list selected only flat fixed columns from the compiled table.
                 Op::Skip(_)
-                | Op::Null { .. }
-                | Op::Struct { node: _, ty: _, members: _ }
+                | Op::Null { node: _, skip: _ }
+                | Op::Struct { node: _, members: _ }
                 | Op::List(_)
-                | Op::Bits { node: _, ty: _, format: _ }
+                | Op::Bits { node: _, format: _ }
                 | Op::Option { some: _, scratch: _ }
                 | Op::Variant(_)
                 | Op::Encoded(_)
-                | Op::Outer(_) => unreachable!("flat fixed column"),
+                | Op::ModuleError { node: _, pallet: _, name: _, value: _ } => {
+                    unreachable!("flat fixed column")
+                }
             }
         }
         Ok(())
@@ -4210,7 +2654,7 @@ impl<'input> Run<'_, '_, 'input> {
         at: At<'_>,
         depth: Depth,
     ) -> Result<(), DecodeError> {
-        let &Sequence { node, ty, item, length, cut, growth, scratch, fixed: _ } = list;
+        let &Sequence { node, item, length, cut, growth, scratch, fixed: _ } = list;
         let fixed = list.fixed.as_deref();
         let mut lists = core::mem::take(entry_mut(self.scratch, scratch));
         room(self.admit, &mut lists.choices, inputs.len())?;
@@ -4221,7 +2665,7 @@ impl<'input> Run<'_, '_, 'input> {
                 None => {
                     let count = u64::try_from(small(Width::U64, input).map_err(refuse)?)
                         .expect("a compact of 64 bits fits 64 bits");
-                    extent(ty, 0, count).map_err(refuse)?;
+                    extent(0, count).map_err(refuse)?;
                     item_count(u128::from(count)).map_err(refuse)?
                 }
                 Some(length) => to_usize(length),
@@ -4248,7 +2692,7 @@ impl<'input> Run<'_, '_, 'input> {
         let first = match length {
             Some(0) | None => {
                 admission::grow(self.admit, growth, items).map_err(count_refusal)?;
-                self.offsets(node, ty, at, &lists.choices)?
+                self.offsets(node, at, &lists.choices)?
             }
             Some(length @ 1..) => {
                 self.valid(node, at, inputs.len())?;
@@ -4305,26 +2749,7 @@ impl<'input> Run<'_, '_, 'input> {
             }
             // Items of a varying layout, or of a short input, are cut by walking them.
             Some(_) | None => {
-                let marks = &mut entry_mut(self.scratch, scratch).marks;
-                *marks = core::mem::take(&mut lists.marks);
-                room(self.admit, marks, items).map_err(count_refusal)?;
-                let mut position = 0;
-                // reason: the choices hold one count for each input.
-                for (row, (input, &count)) in inputs.iter_mut().zip(&lists.choices).enumerate() {
-                    let start = *input;
-                    for index in 0..count {
-                        lists.cursors.push(*input);
-                        if let Err(error) = self.cut_item(cut, input) {
-                            if self.program.declared {
-                                return Err(error.remap(|_| row));
-                            }
-                            let walked = position - index..=position;
-                            let refused = Refused { start, walked, at: list_at };
-                            return self.in_turn(error, item, scratch, refused, depth);
-                        }
-                        position += 1;
-                    }
-                }
+                self.cut_varying(cut, inputs, &lists.choices, &mut lists.cursors)?;
             }
         }
         self.op(item, &mut lists.cursors, list_at, depth).map_err(|error| {
@@ -4340,20 +2765,32 @@ impl<'input> Run<'_, '_, 'input> {
                     .expect("the refused item belongs to an input list")
             })
         })?;
-        lists.marks = core::mem::take(&mut entry_mut(self.scratch, scratch).marks);
         *entry_mut(self.scratch, scratch) = lists;
+        Ok(())
+    }
+
+    fn cut_varying(
+        &mut self,
+        cut: Skip,
+        inputs: &mut [&'input [u8]],
+        counts: &[usize],
+        cursors: &mut Vec<&'input [u8]>,
+    ) -> Result<(), DecodeError> {
+        // reason: the counts hold one item count for each input.
+        for (row, (input, &count)) in inputs.iter_mut().zip(counts).enumerate() {
+            for _ in 0..count {
+                cursors.push(*input);
+                if let Err(error) = self.cut_item(cut, input) {
+                    return Err(error.remap(|_| row));
+                }
+            }
+        }
         Ok(())
     }
 
     /// Appends the offsets of the lists of a sequence column, `counts` of items each, at the
     /// rows `at` names, and returns where its items begin.
-    fn offsets(
-        &mut self,
-        node: u32,
-        ty: Option<u32>,
-        at: At<'_>,
-        counts: &[usize],
-    ) -> Result<usize, DecodeError> {
+    fn offsets(&mut self, node: u32, at: At<'_>, counts: &[usize]) -> Result<usize, DecodeError> {
         let program = self.program;
         let values = self.column(node, at.row(0))?;
         let Values::List { offsets: written, nulls: _ } = &*values else {
@@ -4366,7 +2803,7 @@ impl<'input> Run<'_, '_, 'input> {
                 let Values::List { offsets, nulls } = values else { unreachable!("list column") };
                 let mut start = first;
                 for (position, &count) in counts.iter().enumerate() {
-                    extent(ty, start, to_u64(count))
+                    extent(start, to_u64(count))
                         .map_err(|error| program.refusal(Some(node), position, error))?;
                     start += count;
                     offsets.push(to_offset(start));
@@ -4381,7 +2818,7 @@ impl<'input> Run<'_, '_, 'input> {
                         unreachable!("list column")
                     };
                     let start = last_offset(offsets);
-                    extent(ty, start, to_u64(count))
+                    extent(start, to_u64(count))
                         .map_err(|error| program.refusal(Some(node), position, error))?;
                     offsets.push(to_offset(start + count));
                     nulls.append_non_null();
@@ -4401,113 +2838,6 @@ impl<'input> Run<'_, '_, 'input> {
         }
     }
 
-    /// Where a walk of a list's items refused, decodes the items `refused` names one at a time
-    /// and returns the refusal: a walk checks less than a decode does, so the value refuses as
-    /// its items, decoded in turn, refuse.
-    fn in_turn(
-        &mut self,
-        error: DecodeError,
-        item: u32,
-        scratch: u32,
-        refused: Refused<'input, '_>,
-        depth: Depth,
-    ) -> Result<(), DecodeError> {
-        entry_mut(self.scratch, scratch).marks.clear();
-        let Refused { start, walked, at } = refused;
-        let mut alone = start;
-        for position in walked {
-            let row = At::From(at.row(position));
-            self.op(item, core::slice::from_mut(&mut alone), row, depth)?;
-        }
-        Err(error)
-    }
-
-    /// Writes one opaque value per input, `cut` taking exactly its bytes: an outer enum value's
-    /// pallet and variant names its index bytes select (NULL where the metadata declares none),
-    /// the bytes, and the metadata identity. Every input is cut first; each member column is then
-    /// written for the whole group in turn. Where an input is refused, the inputs before it are
-    /// written before its refusal is returned, as when each is written after its own cut.
-    fn outer<F: FnMut(&mut Self, usize, &mut &'input [u8]) -> Result<&'input [u8], DecodeError>>(
-        &mut self,
-        outer: &Outer,
-        inputs: &mut [&'input [u8]],
-        at: At<'_>,
-        mut cut: F,
-    ) -> Result<(), DecodeError> {
-        let Some(head) = inputs.first_mut() else { return Ok(()) };
-        let first = cut(self, 0, head)?;
-        self.valid(outer.node, at, inputs.len())?;
-        if inputs.len() == 1 {
-            return self.members(outer, &[first], at);
-        }
-        let mut values = core::mem::take(&mut entry_mut(self.scratch, outer.scratch).cursors);
-        room(self.admit, &mut values, inputs.len())?;
-        values.push(first);
-        let mut refused = Ok(());
-        for (index, input) in inputs.iter_mut().enumerate().skip(1) {
-            match cut(self, index, input) {
-                Ok(value) => values.push(value),
-                Err(error) => {
-                    refused = Err(error);
-                    break;
-                }
-            }
-        }
-        let written = self.members(outer, &values, at);
-        entry_mut(self.scratch, outer.scratch).cursors = values;
-        written?;
-        refused
-    }
-
-    /// Writes the member columns of the opaque `values`, one column at a time.
-    fn members(&mut self, outer: &Outer, values: &[&[u8]], at: At<'_>) -> Result<(), DecodeError> {
-        for (slot, node) in outer.members.iter().enumerate() {
-            let Some(node) = *node else { continue };
-            let (column, admit) = self.charged_column(node, at.row(0), Values::new)?;
-            match (slot, column) {
-                (0, Values::Names(names)) => {
-                    names.write(at, outer.pallets.len(), values, admit, |value| {
-                        pallet_of(outer, value)
-                            .map(|(position, (name, _))| (position, name.as_str()))
-                    })?;
-                }
-                (1, Values::Names(names)) => {
-                    names.write(at, to_usize(outer.variants), values, admit, |value| {
-                        let (position, (_, wrapped)) = pallet_of(outer, value)?;
-                        let wrapped = wrapped.as_ref()?;
-                        let index = usize::from(*value.get(1)?);
-                        let variant = usize::from(
-                            *wrapped.positions.get(index).expect("a position per byte"),
-                        );
-                        let name = wrapped.names.get(variant)?;
-                        let first =
-                            to_usize(*outer.firsts.get(position).expect("a first per pallet"));
-                        let key = *outer.keys.get(first + variant).expect("a key per variant");
-                        Some((to_usize(key), name.as_str()))
-                    })?;
-                }
-                (2, Values::Binary(column)) => {
-                    for (index, value) in values.iter().enumerate() {
-                        at.pad(index, column);
-                        extent(Some(outer.ty), column.values_slice().len(), to_u64(value.len()))?;
-                        column.append_value(value);
-                    }
-                }
-                (3, Values::Fixed(column)) => {
-                    for index in 0..values.len() {
-                        at.pad(index, column);
-                        column
-                            .append_value(outer.identity)
-                            .expect("an identity column is as wide as an identity");
-                    }
-                }
-                // reason: the schema maps an outer enum's members to these Arrow types.
-                _ => unreachable!("outer enum member column"),
-            }
-        }
-        Ok(())
-    }
-
     fn enter(&mut self, recursive: u32) -> Result<(), DecodeError> {
         let depth = entry_mut(self.depths, recursive);
         if *depth > crate::scale::MAX_RECURSION {
@@ -4525,13 +2855,12 @@ impl<'input> Run<'_, '_, 'input> {
         &mut self,
         node: u32,
         leaf: Leaf,
-        ty: Option<u32>,
         inputs: &mut [&'input [u8]],
         at: At<'_>,
         keep: K,
     ) -> Result<(), DecodeError> {
         let program = self.program;
-        let (values, admit) = self.charged_column(node, at.row(0), Values::output)?;
+        let (values, admit) = self.charged_column(node, at.row(0))?;
         match (leaf, values) {
             (Leaf::Bool, Values::Boolean(values)) => {
                 each(inputs, at, keep, values, |column, input| {
@@ -4645,40 +2974,15 @@ impl<'input> Run<'_, '_, 'input> {
                     Ok(())
                 })
             }
-            (Leaf::Str | Leaf::Char | Leaf::Bytes(_), Values::Views(values)) => {
+            (Leaf::Str | Leaf::Char | Leaf::Account(_) | Leaf::Bytes(_), Values::Views(values)) => {
                 each(inputs, at, keep, values.as_mut(), |column, input| {
                     column.write(leaf, input, admit)
                 })
             }
-            (Leaf::Char, Values::Utf8(values)) => {
+            (Leaf::Wide, Values::Fixed(values)) => {
                 each(inputs, at, keep, values, |column, input| {
-                    let code = u32::decode(input)?;
-                    let char = char::from_u32(code).ok_or(DecodeError::InvalidChar { code })?;
-                    extent(ty, column.values_slice().len(), to_u64(char.len_utf8()))?;
-                    column.append_value(char.encode_utf8(&mut [0_u8; CHAR_UTF8_BYTES]));
-                    Ok(())
-                })
-            }
-            (Leaf::Str, Values::Utf8(values)) => each(inputs, at, keep, values, |column, input| {
-                let length = Compact::<u32>::decode(input)?.0;
-                let text = if length == 0 {
-                    ""
-                } else {
-                    let bytes = take(input, to_usize(length))?;
-                    extent(ty, column.values_slice().len(), u64::from(length))?;
-                    core::str::from_utf8(bytes)?
-                };
-                column.append_value(text);
-                Ok(())
-            }),
-            (Leaf::Wide { codec }, Values::Fixed(values)) => {
-                each(inputs, at, keep, values, |column, input| {
-                    let mut value = if codec {
-                        array::<WIDE_BYTES>(input)?
-                    } else {
-                        <[u8; WIDE_BYTES]>::try_from(take(input, WIDE_BYTES)?)
-                            .expect("a wide integer has 32 bytes")
-                    };
+                    let mut value = <[u8; WIDE_BYTES]>::try_from(take(input, WIDE_BYTES)?)
+                        .expect("a wide integer has 32 bytes");
                     value.reverse();
                     column.append_value(value).expect("a wide column is 32 bytes wide");
                     Ok(())
@@ -4692,18 +2996,6 @@ impl<'input> Run<'_, '_, 'input> {
                     Ok(())
                 })
             }
-            (Leaf::Bytes(length), Values::Binary(values)) => {
-                each(inputs, at, keep, values, |column, input| {
-                    let length = match length {
-                        Some(length) => length,
-                        None => Compact::<u32>::decode(input)?.0,
-                    };
-                    let bytes = take(input, to_usize(length))?;
-                    extent(ty, column.values_slice().len(), to_u64(bytes.len()))?;
-                    column.append_value(bytes);
-                    Ok(())
-                })
-            }
             // reason: each leaf's column type follows from the same mapping.
             _ => unreachable!("leaf column"),
         }
@@ -4713,7 +3005,6 @@ impl<'input> Run<'_, '_, 'input> {
     fn bits(
         &mut self,
         node: u32,
-        ty: Option<u32>,
         format: Format,
         at: usize,
         input: &mut &[u8],
@@ -4721,13 +3012,13 @@ impl<'input> Run<'_, '_, 'input> {
         let bits = scale_bits::scale::decode_using_format_from(input, format)?;
         let end = bits.encoded_size();
         let encoded = input.get(..end).ok_or(DecodeError::UnexpectedEnd)?;
-        padding(encoded, bits.len(), format, ty)?;
+        padding(encoded, bits.len(), format)?;
         let child = first_child(entry(&self.program.nodes, node));
         let Values::List { offsets: written, nulls: _ } = self.column(node, at)? else {
             unreachable!("bit list column")
         };
         let start = last_offset(written);
-        extent(ty, start, to_u64(bits.len()))?;
+        extent(start, to_u64(bits.len()))?;
         admission::rows(self.admit, &DataType::Boolean, bits.len())?;
         let count = bits.len();
         let Values::Boolean(values) = self.column(child, start)? else {
@@ -4796,7 +3087,7 @@ impl<'input> Run<'_, '_, 'input> {
         nesting: Depth,
     ) -> Result<(), DecodeError> {
         let program = self.program;
-        let checked = !CUT && (program.declared || self.checked);
+        let checked = !CUT;
         let mut active = None;
         let mut depth = 0;
         // Bound: take one layout step until no continuation remains. Fields and items
@@ -4887,7 +3178,7 @@ impl<'input> Run<'_, '_, 'input> {
                         let count = bits.len();
                         let encoded = take(input, bits.encoded_size())?;
                         if checked {
-                            padding(encoded, count, *format, None)?;
+                            padding(encoded, count, *format)?;
                         }
                         None
                     }
@@ -4897,15 +3188,6 @@ impl<'input> Run<'_, '_, 'input> {
                     }
                     Walk::Report { ty, inner, compact } => {
                         self.reported(*ty, *inner, *compact, input, nesting)?
-                    }
-                    Walk::Mark { scratch, inner } if !CUT => {
-                        self.skip(*inner, input, nesting)?;
-                        entry_mut(self.scratch, *scratch).marks.push(input.len());
-                        None
-                    }
-                    Walk::Mark { inner, scratch: _ } => {
-                        entered = Some(Entered { walk, position: 0 });
-                        Some(*inner)
                     }
                 },
             };
@@ -4922,7 +3204,7 @@ impl<'input> Run<'_, '_, 'input> {
             // Bound: resume one continuation, popping marks until a child or the root.
             loop {
                 let Some(mut resuming) = active else { return Ok(()) };
-                let (upcoming, keep) = self.resume(&mut resuming, input);
+                let (upcoming, keep) = self.resume(&mut resuming);
                 active = if keep {
                     Some(resuming)
                 } else if depth > 0 {
@@ -5000,7 +3282,7 @@ impl<'input> Run<'_, '_, 'input> {
         Ok(None)
     }
 
-    fn resume(&mut self, entered: &mut Entered, input: &[u8]) -> (Option<Skip>, bool) {
+    fn resume(&self, entered: &mut Entered) -> (Option<Skip>, bool) {
         match entry(&self.program.walks, entered.walk) {
             Walk::Fields(fields) => {
                 let child = *fields.get(entered.position).expect("a position names a field");
@@ -5010,11 +3292,6 @@ impl<'input> Run<'_, '_, 'input> {
             Walk::Sequence { item, length: _ } => {
                 entered.position -= 1;
                 (Some(item.skip()), entered.position > 0)
-            }
-            Walk::Mark { scratch, inner: _ } => {
-                // The list admitted a mark per item before its cut began.
-                entry_mut(self.scratch, *scratch).marks.push(input.len());
-                (None, false)
             }
             // reason: walk enters continuations only for the composite layouts above.
             Walk::Leaf { size: _, codec: _ }
@@ -5127,44 +3404,49 @@ impl<'input> Run<'_, '_, 'input> {
 #[cfg(test)]
 mod tests {
     use core::ops::ControlFlow;
-    use std::collections::BTreeSet;
     use std::sync::Arc;
 
-    use arrow::array::ArrayBuilder as _;
-    use arrow::datatypes::DataType;
+    use arrow::array::AsArray as _;
+    use arrow::datatypes::{DataType, Field, UInt8Type};
     use parity_scale_codec::{Decode as _, Encode};
     use scale_info::Registry;
 
     use crate::decode::DecodeError;
-    use crate::decode::program::{Program, Values};
-    use crate::memory::{Budget, Charge};
-    use crate::schema::Schema;
+    use crate::decode::program::{Binding, Program, SelectedArm, Selection};
+    use crate::memory::Charge;
+    use crate::schema::OuterEnum;
+    use crate::schema::declaration::{Arm, Runtime, Tree, Wire};
 
     fn reported<T: scale_info::TypeInfo + 'static, E: scale_info::TypeInfo + 'static>()
     -> (Program, u32, u32) {
         let mut registry = Registry::new();
         let root = registry.register_type(&scale_info::meta_type::<T>()).id;
         let element = registry.register_type(&scale_info::meta_type::<E>()).id;
-        let schema = Schema::try_new(
-            crate::schema::tests::metadata(registry.into()),
-            &crate::schema::tests::IDENTITY,
-            &[("value", root)],
+        let meta = crate::schema::tests::metadata(registry.into());
+        let runtime = Runtime::read(&meta.1).unwrap();
+        let root_wire = runtime.tree(root).unwrap();
+        let element_wire = runtime.tree(element).unwrap();
+        let selection = Selection::new(Arc::new(Field::new("scan", DataType::Null, true)));
+        let program = Program::reporting(
+            &(&root_wire).into(),
+            &selection,
+            |site| {
+                if site.tree == &root_wire.root {
+                    Ok(Some(0))
+                } else if site.tree == &element_wire.root {
+                    Ok(Some(1))
+                } else {
+                    Ok(None)
+                }
+            },
+            &mut Charge::default(),
         )
         .unwrap();
-        let program =
-            Program::scanner(&schema, 0, &BTreeSet::from([root, element]), &mut Charge::default())
-                .unwrap();
-        (program, root, element)
+        (program, 0, 1)
     }
 
     #[test]
     fn an_option_at_the_call_root_selects_and_checks_both_indices() {
-        use crate::decode::program::{Binding, SelectedArm, Selection};
-        use crate::schema::OuterEnum;
-        use crate::schema::declaration::{Arm, Tree, Wire};
-        use arrow::array::AsArray as _;
-        use arrow::datatypes::{Field, UInt8Type};
-
         let deep = Arm {
             index: 0,
             name: "Deep".into(),
@@ -5180,10 +3462,10 @@ mod tests {
         let field = Arc::new(Field::new("call", DataType::Struct(Vec::from(fields).into()), false));
         let mut charge = Charge::default();
         let program =
-            Program::declared(source, &Selection::new(Arc::clone(&field)), &mut charge).unwrap();
+            Program::declared(&source, &Selection::new(Arc::clone(&field)), &mut charge).unwrap();
         let inputs: [&[u8]; 2] = [&[1, 0, 7], &[0]];
         for delimited in [false, true] {
-            let mut rows = program.decoder(2, 0, &mut charge).unwrap();
+            let mut rows = program.decoder(2, &mut charge).unwrap();
             for input in inputs {
                 rows = if delimited {
                     rows.append_outer(input, &mut charge).unwrap()
@@ -5204,7 +3486,7 @@ mod tests {
                 [Some("Deep"), None]
             );
             for input in [&[9][..], &[1], &[1, 9]] {
-                let rows = program.decoder(1, 0, &mut charge).unwrap();
+                let rows = program.decoder(1, &mut charge).unwrap();
                 let error = if delimited {
                     rows.append_outer(input, &mut charge).unwrap_err()
                 } else {
@@ -5231,7 +3513,7 @@ mod tests {
             &mut charge,
         )
         .unwrap();
-        let mut rows = selected.decoder(2, 0, &mut charge).unwrap();
+        let mut rows = selected.decoder(2, &mut charge).unwrap();
         for input in inputs {
             rows = selected.append(rows, input, &mut charge).unwrap();
         }
@@ -5244,9 +3526,6 @@ mod tests {
 
     #[test]
     fn delimited_headers_refuse_at_the_call_column() {
-        use crate::decode::program::{Binding, Selection};
-        use crate::schema::declaration::{Arm, Tree, Wire};
-
         let outer = Arc::new(Wire {
             root: Tree::Enum(vec![Arm {
                 index: 2,
@@ -5257,17 +3536,13 @@ mod tests {
         });
         let source =
             Binding { tree: &Tree::OuterCall, definitions: &[], outer: [Some(&outer), None] };
-        let name = arrow::datatypes::Field::new("name", DataType::Utf8View, true);
-        let field = Arc::new(arrow::datatypes::Field::new(
-            "call",
-            DataType::Struct(vec![name].into()),
-            false,
-        ));
+        let name = Field::new("name", DataType::Utf8View, true);
+        let field = Arc::new(Field::new("call", DataType::Struct(vec![name].into()), false));
         let mut charge = Charge::default();
         let program =
-            Program::declared(source, &Selection::new(Arc::clone(&field)), &mut charge).unwrap();
+            Program::declared(&source, &Selection::new(Arc::clone(&field)), &mut charge).unwrap();
         for input in [&[2][..], &[2, 9]] {
-            let rows = program.decoder(2, 0, &mut charge).unwrap();
+            let rows = program.decoder(2, &mut charge).unwrap();
             let rows = rows.append_outer(&[2, 0], &mut charge).unwrap();
             let error = rows.append_outer(input, &mut charge).unwrap_err();
             let DecodeError::Column { field: target, position: 1, source } = error else {
@@ -5280,28 +3555,6 @@ mod tests {
                 assert!(matches!(*source, DecodeError::UnknownVariant { index: 9 }));
             }
         }
-    }
-
-    #[test]
-    fn long_column_names_admit_their_backing_block_before_append() {
-        let Values::Names(mut names) = Values::new(&DataType::Utf8View, 1, 0) else {
-            unreachable!("a text view uses distinct names");
-        };
-        let mut limit = Arc::new(Budget::new(128).unwrap());
-        let mut charge = limit.charge(0).unwrap();
-        let name = "return_to_ledger_with_a_wide_name";
-        let error = names.insert(1, 0, name, &mut charge).unwrap_err();
-        assert!(matches!(error, DecodeError::InsufficientMemory { requested: _ }));
-        assert_eq!(names.distinct.len(), 0);
-        drop(charge);
-        let limit = Arc::get_mut(&mut limit).unwrap();
-        assert_eq!(limit.remaining(), limit.limit());
-
-        let mut admitted = Charge::default();
-        assert_eq!(names.insert(1, 0, name, &mut admitted).unwrap(), 0);
-        let values = names.distinct.finish();
-        assert_eq!(values.value(0), name);
-        assert!(admitted.bytes() >= values.data_buffers()[0].capacity());
     }
 
     fn check<T: scale_info::TypeInfo + Encode + 'static, E: scale_info::TypeInfo + 'static>(
@@ -5333,9 +3586,9 @@ mod tests {
     }
     #[test]
     fn reported_fixed_leaf_batches_report_each_item() {
-        check::<_, u8>(Vec::<u8>::new(), 0, 1);
-        check::<_, u8>(vec![5_u8], 1, 1);
-        check::<_, u8>(vec![5_u8; 64], 64, 1);
+        check::<_, u16>(Vec::<u16>::new(), 0, 2);
+        check::<_, u16>(vec![5_u16], 1, 2);
+        check::<_, u16>(vec![5_u16; 64], 64, 2);
         check::<_, u16>([7_u16; 32], 32, 2);
         check::<_, ()>(vec![(); 64], 64, 0);
     }
@@ -5350,8 +3603,12 @@ mod tests {
                 panic!("invalid boolean was reported")
             })
             .unwrap_err();
+        let cause = match &error {
+            DecodeError::Column { source, .. } => source.as_ref(),
+            other => other,
+        };
         assert!(
-            matches!(error, DecodeError::Decode(source) if source == bool::decode(&mut &encoded[1..]).unwrap_err())
+            matches!(cause, DecodeError::Decode(source) if *source == bool::decode(&mut &encoded[1..]).unwrap_err())
         );
         assert_eq!(input, &encoded[2..]);
 
@@ -5365,7 +3622,11 @@ mod tests {
                 })
                 .unwrap_err();
             let expected = u16::decode(&mut &encoded[end - end % 2..end]).unwrap_err();
-            assert!(matches!(error, DecodeError::Decode(source) if source == expected));
+            let cause = match &error {
+                DecodeError::Column { source, .. } => source.as_ref(),
+                other => other,
+            };
+            assert!(matches!(cause, DecodeError::Decode(source) if *source == expected));
             assert_eq!(input, &encoded[end - end % 2..end]);
         }
     }

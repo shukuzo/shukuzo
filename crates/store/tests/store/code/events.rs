@@ -1,15 +1,10 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use arrow::array::AsArray as _;
-use arrow::datatypes::{DataType, Field};
-use frame_decode::storage::StorageTypeInfo as _;
 use frame_metadata::RuntimeMetadata;
-use parity_scale_codec::Encode as _;
+use parity_scale_codec::{Compact, Decode as _, Encode as _};
 use serde_json::json;
-use shukuzo_core::encode;
 use shukuzo_core::merkle::Entry;
-use shukuzo_core::schema::{Schema, SelectedStorage};
 use shukuzo_store::file::{Kind, Storage};
 use shukuzo_store::runtime::Code;
 use shukuzo_store::verify;
@@ -20,26 +15,8 @@ use crate::code::{self, written};
 
 #[test]
 fn events_are_the_system_changes() {
-    let (blob, metadata) = crate::support::finney_metadata();
-    let RuntimeMetadata::V16(portable) = &metadata.original().1 else {
-        panic!("kept metadata version")
-    };
+    let (blob, _) = crate::support::finney_metadata();
     let key = frame_decode::storage::encode_storage_key_prefix("System", "Events");
-    let info = portable.storage_info("System", "Events").unwrap();
-    let SelectedStorage { schema, hashers } =
-        Schema::try_new(Arc::clone(metadata.original()), &metadata.identity(), &[])
-            .unwrap()
-            .storage(&info)
-            .unwrap();
-    assert_eq!(hashers, []);
-    let mut field = schema.columns()[0].1.as_ref().clone().with_nullable(true);
-    let _ = field.metadata_mut().insert(String::from("modifier"), String::from("Default"));
-    let _ = field.metadata_mut().insert(String::from("default"), String::from("0x00"));
-    let fields = Arc::new(arrow::datatypes::Schema::new(vec![
-        Arc::new(Field::new("block", DataType::UInt32, false)),
-        Arc::new(Field::new("hashed", DataType::Boolean, true)),
-        Arc::new(field),
-    ]));
     // reason: one recorded block shows the receive path; the SQL test
     // `kept_events_and_extrinsics_reencode_from_sql` and core's decode tests re-encode all three.
     {
@@ -107,15 +84,24 @@ fn events_are_the_system_changes() {
             imported.file()
         );
         let rows = code::typed_batches(&source, &imported).unwrap();
-        assert_eq!(rows[0].schema().fields(), fields.fields());
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].num_rows(), 1);
         assert_eq!(
             rows[0].column(0).as_primitive::<arrow::datatypes::UInt32Type>().value(0),
             block
         );
-        let encode = encode::rows(&schema, 0, rows[0].column(2).as_ref()).unwrap();
-        assert_eq!(encode.row(0).unwrap(), bytes, "{number}");
+        let mut cursor = bytes.as_slice();
+        let Compact(count) = Compact::<u32>::decode(&mut cursor).unwrap();
+        assert_eq!(
+            rows[0].column_by_name("value").unwrap().as_list::<i32>().value_length(0),
+            i32::try_from(count).unwrap()
+        );
+        let native = code::native_rows(&imported).unwrap();
+        assert_eq!(
+            shukuzo_store::file::storage(native[0].payload()).unwrap().unwrap().bytes,
+            bytes.as_slice(),
+            "{number}"
+        );
     }
 }
 

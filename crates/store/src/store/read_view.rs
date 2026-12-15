@@ -226,7 +226,7 @@ impl ReadView {
         charge: &mut Charge,
     ) -> Result<Vec<(u32, crate::code::declared::Held)>, StoreError> {
         let table = self.published.read.open_table(crate::code::declared::DECLARATIONS)?;
-        crate::code::declared::read(&table, kind, pallet, member, through, charge)
+        crate::code::declared::reader::read(&table, kind, pallet, member, through, charge)
     }
 
     /// Every name of `kind` that a runtime selected at or below state `through` declares, each
@@ -238,6 +238,17 @@ impl ReadView {
     ) -> Result<BTreeMap<String, BTreeSet<String>>, StoreError> {
         let table = self.published.read.open_table(crate::code::declared::DECLARATIONS)?;
         crate::code::declared::names(&table, kind, through)
+    }
+
+    /// All `Kind::Error` declarations holding at source state `state` and their unchanged interval.
+    pub fn errors_at(
+        &self,
+        state: u32,
+        charge: &mut Charge,
+    ) -> Result<crate::code::declared::ErrorsAt, StoreError> {
+        let table = self.published.read.open_table(crate::code::declared::DECLARATIONS)?;
+        let head = self.head().map(|(head, _)| head);
+        crate::code::declared::reader::errors_at(&table, state, head, charge)
     }
 
     /// Selects history from this publication.

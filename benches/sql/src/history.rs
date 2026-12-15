@@ -14,12 +14,10 @@ use parity_scale_codec::DecodeAll as _;
 use shukuzo_core::merkle::Entry;
 use shukuzo_sql::session::Head;
 use shukuzo_store::finality::Finalized;
-use shukuzo_store::runtime::Metadata;
-use shukuzo_store::schema::Storage;
-use shukuzo_store::{Store, code, file};
-use sp_core::traits::CallContext;
+use shukuzo_store::{Store, file};
 
-use crate::{memory, query, slice, small};
+use crate::small::{self, DeclaredStorage};
+use crate::{memory, query, slice};
 
 const BLOCKS_PER_FILE: u32 = 32;
 const ITERATIONS: u32 = 8;
@@ -114,8 +112,7 @@ fn direct(
     head: &Finalized,
     blocks: RangeInclusive<u32>,
     prefix: &[u8],
-    metadata: &Metadata,
-    typed: &Arc<Storage>,
+    typed: &DeclaredStorage,
     columns: Option<Arc<[usize]>>,
 ) -> Vec<RecordBatch> {
     let entry = Entry::Main(Entry::of(prefix).into_owned());
@@ -130,7 +127,6 @@ fn direct(
             Some(&memory::budget(&pool)),
         )
         .unwrap();
-    let _ = capture.declaration(&entry, &metadata.identity(), &blocks).unwrap();
     let kind = file::Kind::Storage(file::Storage::Changes(entry.clone()));
     let mut scan = capture.scan(&kind, blocks).unwrap();
     scan.restrict_prefix(prefix.to_vec()).unwrap();
@@ -149,19 +145,10 @@ fn direct(
             .visit(&mut workspace, &reserve, None, NonZeroUsize::MIN, &mut |rows, _| {
                 let versions = rows.collect::<Result<Vec<_>, _>>()?;
                 match &columns {
-                    Some(columns) => batches.extend(
-                        typed
-                            .decode_versions(
-                                &versions,
-                                &entry,
-                                Some(&columns[..]),
-                                None,
-                                None,
-                                admit.split(0),
-                            )
-                            .unwrap()
-                            .map(Result::unwrap),
-                    ),
+                    Some(columns) => {
+                        let mut batch_admit = admit.split(0);
+                        batches.push(typed.decode_versions(&versions, columns, &mut batch_admit));
+                    }
                     None => {
                         total += shukuzo_store::import::count(
                             &entry,
@@ -193,7 +180,6 @@ pub(crate) fn run() {
     assert_eq!(head.header().number, end);
     let range = store.unclosed().unwrap().unwrap();
     assert_eq!(*range.start() + BLOCKS_PER_FILE - 1, end);
-    let metadata = small::metadata(&store, &head, CallContext::Offchain);
     let owner = Head::new(Arc::clone(&store));
     let runtime = query::runtime();
     let answer = |sql: &str| query::answer(&runtime, &owner, &head, sql);
@@ -202,23 +188,10 @@ pub(crate) fn run() {
         [("Number", false, &["block", "value"][..]), ("Events", true, &["block"][..])]
     {
         let prefix = frame_decode::storage::encode_storage_key_prefix("System", name);
-        let entry = Entry::Main(Entry::of(&prefix).into_owned());
-        let typed = store.storage(&metadata, &entry).unwrap().unwrap();
+        let typed = DeclaredStorage::load(&store, "System", name, end);
         let columns: Arc<[usize]> =
             names.iter().map(|name| typed.fields().index_of(name).unwrap()).collect();
         let fields = Arc::new(typed.fields().project(&columns).unwrap());
-        let sources =
-            store.code_history(&head, code::parents(&range), CallContext::Offchain, None).unwrap();
-        for (_, source) in sources.sources() {
-            let selected = source.unwrap().prepare(CallContext::Onchain).unwrap().unwrap();
-            let metadata = selected.code().metadata().unwrap();
-            let storage = store.storage(&metadata, &entry).unwrap().unwrap();
-            let indices = names
-                .iter()
-                .map(|name| storage.fields().index_of(name).unwrap())
-                .collect::<Vec<_>>();
-            assert_eq!(storage.fields().project(&indices).unwrap().fields(), fields.fields());
-        }
         let native = verify(&store, &head, &range, &prefix);
         declarations.push((name, sequence, prefix, typed, columns, fields, native));
     }
@@ -245,15 +218,7 @@ pub(crate) fn run() {
                     );
                     let selected = if !count_only { Some(Arc::clone(columns)) } else { None };
                     let native = || {
-                        direct(
-                            &store,
-                            &head,
-                            blocks_range.clone(),
-                            prefix,
-                            &metadata,
-                            typed,
-                            selected.clone(),
-                        )
+                        direct(&store, &head, blocks_range.clone(), prefix, typed, selected.clone())
                     };
                     let expected =
                         if count_only { count(reference.num_rows()) } else { reference.clone() };

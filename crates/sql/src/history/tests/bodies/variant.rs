@@ -128,7 +128,7 @@ async fn refuses_what_planning_cannot_type() {
             "variant: the pallet and the variant name are string literals",
         ),
         (
-            "SELECT variant(signed_account, 'Ledger', 'Store') FROM extrinsics WHERE block = 4094",
+            "SELECT variant(address, 'Ledger', 'Store') FROM extrinsics WHERE block = 4094",
             "variant: the first argument is not a call or event value",
         ),
         (
@@ -182,7 +182,7 @@ async fn a_batch_spanning_two_metadata_decodes_each_run_under_its_own() {
     let session = tests::session(&store, 64 << 20).await;
     let (logical, _) = session
         .prepare(
-            "SELECT block, call.metadata_identity AS identity, variant(call, 'Ledger', 'Store') AS stored \
+            "SELECT block, variant(call, 'Ledger', 'Store') AS stored \
              FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY block",
             ParamValues::List(Vec::new()),
             false,
@@ -214,21 +214,17 @@ async fn a_batch_spanning_two_metadata_decodes_each_run_under_its_own() {
     );
     let batches = collect(physical, session.state().task_ctx()).await.unwrap();
     let rows = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
-    let identities = rows.column(1).as_fixed_size_binary();
     assert_eq!(rows.num_rows(), 2);
     assert_eq!(
         rows.column(0).as_primitive::<arrow::datatypes::UInt32Type>().values().as_ref(),
         &[4094, 4095]
     );
-    for (row, identity) in expected_identities.iter().enumerate() {
-        assert_eq!(identities.value(row), identity);
-    }
     assert_eq!(
-        (0..2).map(|row| rows.column(2).is_valid(row)).collect::<Vec<_>>(),
+        (0..2).map(|row| rows.column(1).is_valid(row)).collect::<Vec<_>>(),
         [true, true],
         "each row's variant decodes under its own metadata"
     );
-    let stored = rows.column(2).as_struct();
+    let stored = rows.column(1).as_struct();
     assert_eq!(stored.num_columns(), 1);
     assert_eq!(stored.fields()[0].name(), "_0");
     assert_eq!(stored.column(0).null_count(), 0);
@@ -554,11 +550,7 @@ async fn variant_dispatches_storage_outers_and_nested_calls_by_block() {
     )
     .await;
     assert_eq!(
-        nested
-            .column(2)
-            .as_primitive::<arrow::datatypes::UInt64Type>()
-            .iter()
-            .collect::<Vec<_>>(),
+        nested.column(2).as_primitive::<arrow::datatypes::UInt64Type>().iter().collect::<Vec<_>>(),
         [Some(17), Some(29), None],
         "nested call variants must dispatch by their row's block"
     );
@@ -570,11 +562,7 @@ async fn variant_dispatches_storage_outers_and_nested_calls_by_block() {
     )
     .await;
     assert_eq!(
-        storage
-            .column(1)
-            .as_primitive::<arrow::datatypes::UInt64Type>()
-            .iter()
-            .collect::<Vec<_>>(),
+        storage.column(1).as_primitive::<arrow::datatypes::UInt64Type>().iter().collect::<Vec<_>>(),
         [Some(17), Some(29)],
         "storage outer variants must dispatch by their row's block"
     );
@@ -585,11 +573,7 @@ async fn variant_dispatches_storage_outers_and_nested_calls_by_block() {
     )
     .await;
     assert_eq!(
-        point
-            .column(0)
-            .as_primitive::<arrow::datatypes::UInt64Type>()
-            .iter()
-            .collect::<Vec<_>>(),
+        point.column(0).as_primitive::<arrow::datatypes::UInt64Type>().iter().collect::<Vec<_>>(),
         [Some(29)],
         "point storage outer variants must dispatch at the point block"
     );

@@ -8,9 +8,10 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Write as _};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use shukuzo_core::memory::{Budget, Charge};
+
 use crate::file::raw::{self, Presence};
 use crate::{Store, StoreError};
-use shukuzo_core::memory::{Budget, Charge};
 
 const IO_BUFFER: usize = 8 << 10;
 /// Bytes that open a run term: the key length, the block and the presence flag.
@@ -21,6 +22,7 @@ const DECIMAL_BASE: usize = 10;
 
 const fn decimal_digits(mut value: usize) -> usize {
     let mut digits = 1;
+    // Bound: division by ten removes one digit until only one remains.
     while value >= DECIMAL_BASE {
         value /= DECIMAL_BASE;
         digits += 1;
@@ -31,7 +33,8 @@ const fn decimal_digits(mut value: usize) -> usize {
 pub(crate) struct Run {
     path: PathBuf,
     level: usize,
-    _charge: Charge,
+    #[expect(dead_code, reason = "keeps the run path charged until the run drops")]
+    charge: Charge,
 }
 
 const _: () = assert!(
@@ -53,7 +56,7 @@ impl Sorted {
     ) -> Result<Box<dyn Iterator<Item = Result<Term<'sorted>, StoreError>> + 'sorted>, StoreError>
     {
         if self.runs.is_empty() {
-            return Ok(Box::new(self.rows.iter().map(|row| Term::new(Cow::Borrowed(row), 0))));
+            return Ok(Box::new(self.rows.iter().map(|row| Term::try_new(Cow::Borrowed(row), 0))));
         }
         let mut charge = crate::import::charge(budget, 0)?;
         let mut leaves = Vec::new();
@@ -74,7 +77,8 @@ pub(crate) struct Runs {
     source: Sorted,
     _directory: Option<tempfile::TempDir>,
     charge: Charge,
-    _lease: Arc<crate::store::Lease>,
+    #[expect(dead_code, reason = "keeps the snapshot point leased while the runs are read")]
+    lease: Arc<crate::store::Lease>,
 }
 
 /// One merge term: a row, whether it stores a value, and the input it came from.
@@ -86,7 +90,7 @@ struct Term<'row> {
 
 impl<'row> Term<'row> {
     // plainstyle-allow(cow-position): a term keeps a row borrowed from a file or owned from a page
-    fn new(row: Cow<'row, raw::Row>, source: usize) -> Result<Self, StoreError> {
+    fn try_new(row: Cow<'row, raw::Row>, source: usize) -> Result<Self, StoreError> {
         let present = crate::file::storage(row.payload())?.is_some();
         Ok(Self { row, present, source })
     }
@@ -122,16 +126,16 @@ impl PartialOrd for Term<'_> {
     }
 }
 
-fn read_whole(input: &mut impl Read, output: &mut [u8]) -> Result<(), StoreError> {
+fn read_whole<R: Read>(input: &mut R, output: &mut [u8]) -> Result<(), StoreError> {
     input.read_exact(output).map_err(StoreError::Read)?;
     Ok(())
 }
 
-fn write_run<'row>(
+fn write_run<'row, I: Iterator<Item = Result<Term<'row>, StoreError>>>(
     directory: &std::path::Path,
     ordinal: usize,
     level: usize,
-    rows: impl Iterator<Item = Result<Term<'row>, StoreError>>,
+    rows: I,
     budget: Option<&Arc<Budget>>,
 ) -> Result<Run, StoreError> {
     let path_bytes = directory
@@ -162,7 +166,7 @@ fn write_run<'row>(
         output.write_all(key).map_err(StoreError::Write)?;
     }
     output.flush().map_err(StoreError::Write)?;
-    Ok(Run { path, level, _charge: charge })
+    Ok(Run { path, level, charge })
 }
 
 fn read_run(path: &std::path::Path) -> Result<BufReader<std::fs::File>, StoreError> {
@@ -172,8 +176,8 @@ fn read_run(path: &std::path::Path) -> Result<BufReader<std::fs::File>, StoreErr
     ))
 }
 
-fn next_run<'row>(
-    input: &mut impl BufRead,
+fn next_run<'row, R: BufRead>(
+    input: &mut R,
     source: usize,
 ) -> Result<Option<Term<'row>>, StoreError> {
     let mut header = [0; TERM_HEADER_BYTES];
@@ -181,7 +185,7 @@ fn next_run<'row>(
     match first {
         0 => return Ok(None),
         1 => read_whole(input, &mut header[1..])?,
-        // reason: Read cannot return more than the one-byte slice supplied above.
+        // reason: a read cannot return more than the one byte supplied above.
         _ => unreachable!("one byte was requested"),
     }
     let [length0, length1, length2, length3, block0, block1, block2, block3, present] = header;
@@ -215,10 +219,10 @@ fn merged_runs<'row>(
     merge(inputs, charge, next_run)
 }
 
-fn merge<'row, T>(
+fn merge<'row, T, F: FnMut(&mut T, usize) -> Result<Option<Term<'row>>, StoreError>>(
     mut inputs: Vec<T>,
     mut charge: Charge,
-    mut next: impl FnMut(&mut T, usize) -> Result<Option<Term<'row>>, StoreError>,
+    mut next: F,
 ) -> Result<impl Iterator<Item = Result<Term<'row>, StoreError>>, StoreError> {
     let mut heap = BinaryHeap::new();
     charge.grow(inputs.len() * size_of::<Term<'_>>())?;
@@ -237,6 +241,7 @@ fn merge<'row, T>(
             Ok(None) => {}
             Err(error) => return Some(Err(error)),
         }
+        // Bound: each pop consumes a term until the heap ends or the row changes.
         while heap.peek().is_some_and(|peeked| peeked.same_row(&row)) {
             // reason: the heap predicate above establishes that this duplicate exists.
             let duplicate = heap.pop().expect("the peeked duplicate is still in the heap");
@@ -317,6 +322,7 @@ fn finish_runs(
     budget: Option<&Arc<Budget>>,
 ) -> Result<Vec<Run>, StoreError> {
     let width = NonZero::<usize>::MIN.saturating_add(fan_in);
+    // Bound: each pass merges runs in groups of fan_in + 1 until at most fan_in remain.
     while runs.len() > fan_in {
         let mut next = Vec::new();
         charge.reserve(&mut next, runs.len().div_ceil(width.get()))?;
@@ -413,6 +419,10 @@ impl RunBuilder {
         self.point
     }
 
+    pub(crate) const fn refused(&self) -> bool {
+        self.refusal.is_some()
+    }
+
     pub(crate) fn refuse(&mut self, error: StoreError) {
         if self.refusal.is_none() {
             self.refusal = Some(error);
@@ -421,10 +431,6 @@ impl RunBuilder {
             self.bytes = 0;
             self.charge.shrink(held);
         }
-    }
-
-    pub(crate) const fn refused(&self) -> bool {
-        self.refusal.is_some()
     }
 
     /// Adds one row; of rows with one key and block, the last added wins.
@@ -454,38 +460,6 @@ impl RunBuilder {
         Ok(())
     }
 
-    /// Writes the rows in memory as one sorted run, then merges any level that grew past the
-    /// fan-in.
-    fn spill(&mut self) -> Result<(), StoreError> {
-        let Some(Scratch { directory, fan_in }) = &self.scratch else { return Ok(()) };
-        let budget = self.charge.budget().cloned();
-        let budget = budget.as_ref();
-        let mut rows = core::mem::take(&mut self.rows);
-        sort(&mut rows, &mut self.charge)?;
-        self.charge.reserve(&mut self.runs, 1)?;
-        let terms = rows.iter().map(|row| Term::new(Cow::Borrowed(row), 0));
-        let run = write_run(directory.path(), self.next_run, 0, terms, budget)?;
-        let held = rows.iter().map(raw::Row::capacity).sum::<usize>()
-            + rows.capacity() * size_of::<raw::Row>();
-        drop(rows);
-        self.charge.shrink(held.min(self.charge.bytes()));
-        self.bytes = 0;
-        self.next_run += 1;
-        self.runs.push(run);
-        let mut level = 0;
-        while merge_level(
-            &mut self.runs,
-            level,
-            *fan_in,
-            directory.path(),
-            &mut self.next_run,
-            budget,
-        )? {
-            level += 1;
-        }
-        Ok(())
-    }
-
     pub(crate) fn finish(mut self) -> Result<Runs, StoreError> {
         if let Some(error) = self.refusal.take() {
             return Err(error);
@@ -509,8 +483,41 @@ impl RunBuilder {
             source: Sorted { runs, rows: self.rows },
             _directory: self.scratch.map(|scratch| scratch.directory),
             charge: self.charge,
-            _lease: self.lease,
+            lease: self.lease,
         })
+    }
+
+    /// Writes the rows in memory as one sorted run, then merges any level that grew past the
+    /// fan-in.
+    fn spill(&mut self) -> Result<(), StoreError> {
+        let Some(Scratch { directory, fan_in }) = &self.scratch else { return Ok(()) };
+        let budget = self.charge.budget().cloned();
+        let budget = budget.as_ref();
+        let mut rows = core::mem::take(&mut self.rows);
+        sort(&mut rows, &mut self.charge)?;
+        self.charge.reserve(&mut self.runs, 1)?;
+        let terms = rows.iter().map(|row| Term::try_new(Cow::Borrowed(row), 0));
+        let run = write_run(directory.path(), self.next_run, 0, terms, budget)?;
+        let held = rows.iter().map(raw::Row::capacity).sum::<usize>()
+            + rows.capacity() * size_of::<raw::Row>();
+        drop(rows);
+        self.charge.shrink(held.min(self.charge.bytes()));
+        self.bytes = 0;
+        self.next_run += 1;
+        self.runs.push(run);
+        let mut level = 0;
+        // Bound: each merge reduces the run count until the next level fits its fan-in.
+        while merge_level(
+            &mut self.runs,
+            level,
+            *fan_in,
+            directory.path(),
+            &mut self.next_run,
+            budget,
+        )? {
+            level += 1;
+        }
+        Ok(())
     }
 }
 
@@ -555,7 +562,7 @@ impl<'sorted> Leaf<'sorted> {
         match self {
             Leaf::Run(input) => next_run(input, source),
             Leaf::Rows(rows) => {
-                rows.next().map(|row| Term::new(Cow::Borrowed(row), source)).transpose()
+                rows.next().map(|row| Term::try_new(Cow::Borrowed(row), source)).transpose()
             }
         }
     }
@@ -594,13 +601,11 @@ impl<'rows> Rows<'rows> {
 #[cfg(test)]
 pub(crate) mod tests {
     use core::sync::atomic;
+
+    use parity_scale_codec::Encode as _;
     use shukuzo_core::merkle::{self, Entry};
 
     use super::*;
-
-    use parity_scale_codec::Encode as _;
-
-    use crate::import::BATCH_BYTES;
 
     impl Runs {
         pub(crate) fn charge(&self) -> &Charge {
@@ -654,7 +659,7 @@ pub(crate) mod tests {
                 &term(value),
                 block,
                 if present { Some(merkle::StorageBytes::inline(&[])) } else { None },
-                BATCH_BYTES,
+                crate::import::BATCH_BYTES,
             )
             .unwrap()
         };
@@ -664,8 +669,11 @@ pub(crate) mod tests {
         ordered.batch(&[expected[2].clone(), expected[0].clone(), expected[1].clone()]).unwrap();
         assert!(ordered.runs.len() <= 1);
         let ordered = ordered.finish().unwrap();
-        let actual =
-            ordered.indexed_rows(BATCH_BYTES).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        let actual = ordered
+            .indexed_rows(crate::import::BATCH_BYTES)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
         assert_eq!(actual, expected);
     }
 
@@ -692,12 +700,20 @@ pub(crate) mod tests {
         let ordered = ordered.finish().unwrap();
         assert!(ordered.source.runs.len() <= 2);
         assert_eq!(ordered.charge.bytes(), ordered.source.runs.capacity() * size_of::<Run>());
-        let actual =
-            ordered.indexed_rows(BATCH_BYTES).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        let actual = ordered
+            .indexed_rows(crate::import::BATCH_BYTES)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
         let expected = (0..batches)
             .map(|batch| {
-                raw::storage(&[batch], 11, Some(merkle::StorageBytes::inline(&[])), BATCH_BYTES)
-                    .unwrap()
+                raw::storage(
+                    &[batch],
+                    11,
+                    Some(merkle::StorageBytes::inline(&[])),
+                    crate::import::BATCH_BYTES,
+                )
+                .unwrap()
             })
             .collect::<Vec<_>>();
         assert_eq!(actual, expected);
@@ -723,7 +739,7 @@ pub(crate) mod tests {
                     b"term",
                     11,
                     if present { Some(merkle::StorageBytes::inline(&[])) } else { None },
-                    BATCH_BYTES,
+                    crate::import::BATCH_BYTES,
                 )
                 .unwrap();
                 ordered.batch(core::slice::from_ref(&expected)).unwrap();
@@ -751,7 +767,7 @@ pub(crate) mod tests {
                 b"term",
                 11,
                 if present { Some(merkle::StorageBytes::inline(&[])) } else { None },
-                BATCH_BYTES,
+                crate::import::BATCH_BYTES,
             )
             .unwrap()
         };
@@ -760,7 +776,7 @@ pub(crate) mod tests {
         let actual = ordered
             .finish()
             .unwrap()
-            .indexed_rows(BATCH_BYTES)
+            .indexed_rows(crate::import::BATCH_BYTES)
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();

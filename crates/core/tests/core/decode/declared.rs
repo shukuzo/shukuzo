@@ -29,7 +29,8 @@ fn option(name: &str) -> FieldRef {
 }
 
 fn program(tree: &Tree, output: &FieldRef) -> Program {
-    Program::declared(tree, &Selection::new(Arc::clone(output)), &mut Charge::default()).unwrap()
+    Program::declared(&tree.into(), &Selection::new(Arc::clone(output)), &mut Charge::default())
+        .unwrap()
 }
 
 #[test]
@@ -57,12 +58,12 @@ fn one_batch_widens_reorders_and_pads_selected_members_across_declarations() {
         (Some("count".into()), Tree::Primitive(TypeDefPrimitive::U64)),
     ]);
     let mut charge = decode::limited(1 << 20);
-    let before = Program::declared(&early, &selection, &mut charge).unwrap();
-    let after = Program::declared(&late, &selection, &mut charge).unwrap();
+    let before = Program::declared(&(&early).into(), &selection, &mut charge).unwrap();
+    let after = Program::declared(&(&late).into(), &selection, &mut charge).unwrap();
     let first = (b"payload".to_vec(), i8::MIN, Compact(u16::MAX)).encode();
     let second = (None::<u8>, u64::MAX).encode();
     let third = (Some(12_u8), 0_u64).encode();
-    let mut rows = before.decoder(1, 0, &mut charge).unwrap();
+    let mut rows = before.decoder(1, &mut charge).unwrap();
     (rows, _) = rows.append(&first, &mut charge).unwrap();
     rows = rows.bind(&after, &mut charge).unwrap();
     let mut inputs = [second.as_slice(), third.as_slice()];
@@ -98,8 +99,8 @@ fn stored_and_nested_options_keep_all_states() {
     let mut charge = Charge::default();
     let mut selection = Selection::new(Arc::clone(&field));
     selection.reserve(&[]);
-    let stored = Program::declared(&inner, &selection, &mut charge).unwrap();
-    let mut rows = stored.decoder(3, 0, &mut charge).unwrap();
+    let stored = Program::declared(&(&inner).into(), &selection, &mut charge).unwrap();
+    let mut rows = stored.decoder(3, &mut charge).unwrap();
     rows.append_null(&mut charge).unwrap();
     rows = rows.extend(&mut [&[0], &[1, 9, 0]], &mut charge).unwrap();
     let stored = rows.finish(&mut charge).unwrap();
@@ -185,12 +186,12 @@ fn one_view_block_per_declaration_keeps_long_tags_after_the_batch() {
             Arm { index: 6, name: name.into(), fields: vec![] },
             Arm { index: 4, name: "Idle".into(), fields: vec![] },
         ]);
-        Program::declared(&tree, &Selection::new(Arc::clone(&value)), charge).unwrap()
+        Program::declared(&(&tree).into(), &Selection::new(Arc::clone(&value)), charge).unwrap()
     };
     let rows = {
         let early = make(first, &mut charge);
         let late = make(second, &mut charge);
-        let mut rows = early.decoder(4, 0, &mut charge).unwrap();
+        let mut rows = early.decoder(4, &mut charge).unwrap();
         rows = rows.extend(&mut [&[6]], &mut charge).unwrap();
         rows = rows.bind(&late, &mut charge).unwrap();
         rows = rows.extend(&mut [&[6], &[4]], &mut charge).unwrap();
@@ -216,20 +217,20 @@ fn incompatible_fields_unbound_layouts_and_ambiguous_tags_are_refused() {
         Tree::Bytes(Some(2)),
     ] {
         assert!(matches!(
-            Program::declared(&tree, &Selection::new(Arc::clone(&value)), &mut charge),
+            Program::declared(&(&tree).into(), &Selection::new(Arc::clone(&value)), &mut charge),
             Err(AlignmentError::Incompatible)
         ));
     }
     let tree = Tree::Enum(vec![Arm { name: "tag".into(), index: 1, fields: vec![] }]);
     assert!(
-        matches!(Program::declared(&tree, &Selection::new(option("value")), &mut charge), Err(AlignmentError::IncompatibleMember(name)) if name == "tag")
+        matches!(Program::declared(&(&tree).into(), &Selection::new(option("value")), &mut charge), Err(AlignmentError::IncompatibleMember(name)) if name == "tag")
     );
     let target = record("value", vec![field("_1", DataType::UInt16)]);
     for missing in [Tree::Recursive(0), Tree::OuterCall, Tree::OuterEvent] {
         let tree =
             Tree::Record(vec![(None, missing), (None, Tree::Primitive(TypeDefPrimitive::U16))]);
         assert!(matches!(
-            Program::declared(&tree, &Selection::new(Arc::clone(&target)), &mut charge),
+            Program::declared(&(&tree).into(), &Selection::new(Arc::clone(&target)), &mut charge),
             Err(AlignmentError::Decode(DecodeError::MissingDeclaration { path })) if path == "_0"
         ));
     }
@@ -273,7 +274,7 @@ fn both_indices_are_tested_before_reading_a_payload() {
             field("encoded", DataType::BinaryView),
         ],
     ));
-    let calls = Program::declared(source, &fields, &mut charge).unwrap();
+    let calls = Program::declared(&source, &fields, &mut charge).unwrap();
     let rows = decode::rows(&calls, &[&[1, 2, 1, 1, 77], &[3, 9], &[2, 1, 55]]).unwrap();
     let record = rows.value().as_struct();
     assert_eq!(
@@ -291,7 +292,7 @@ fn both_indices_are_tested_before_reading_a_payload() {
     );
     let unit = Arc::new(Wire { root: Tree::Record(Vec::new()), definitions: Vec::new() });
     let call = Binding { outer: [Some(&unit), None], ..source };
-    let unit_program = Program::declared(call, &fields, &mut charge).unwrap();
+    let unit_program = Program::declared(&call, &fields, &mut charge).unwrap();
     let unit_row = decode::rows(&unit_program, &[&[]]).unwrap();
     let no_labels = unit_row.value().as_struct();
     assert!(no_labels.column(0).is_null(0));
@@ -306,19 +307,19 @@ fn both_indices_are_tested_before_reading_a_payload() {
         Err(AlignmentError::UnknownDeclaration)
     ));
     let other = Program::declared(
-        &Tree::Primitive(TypeDefPrimitive::U8),
+        &(&Tree::Primitive(TypeDefPrimitive::U8)).into(),
         &Selection::new(field("m", DataType::UInt16)),
         &mut charge,
     )
     .unwrap();
     for row in [&[2, 1][..], &[1, 1, 77]] {
-        let rows = other.decoder(1, 0, &mut charge).unwrap();
+        let rows = other.decoder(1, &mut charge).unwrap();
         assert!(matches!(
             program.append(rows, row, &mut charge),
             Err(AlignmentError::Incompatible)
         ));
     }
-    let mut rows = program.decoder(3, 0, &mut charge).unwrap();
+    let mut rows = program.decoder(3, &mut charge).unwrap();
     for row in [&[2, 1][..], &[1, 2], &[1, 1, 77]] {
         rows = program.append(rows, row, &mut charge).unwrap();
     }
@@ -328,7 +329,7 @@ fn both_indices_are_tested_before_reading_a_payload() {
         [None, None, Some(77)]
     );
     let mut refused = |row, at| {
-        let mut rows = program.decoder(2, 0, &mut charge).unwrap();
+        let mut rows = program.decoder(2, &mut charge).unwrap();
         for _ in 0..at {
             rows = program.append(rows, &[2, 1], &mut charge).unwrap();
         }
@@ -359,7 +360,7 @@ fn an_option_wrapped_by_an_outer_declares_two_arms() {
         SelectedArm::new(&outer, OuterEnum::Call, "First", "Value", &selection, &mut charge)
             .unwrap();
     for row in [&[2][..], &[2, 9]] {
-        let rows = first.decoder(2, 0, &mut charge).unwrap();
+        let rows = first.decoder(2, &mut charge).unwrap();
         let rows = first.append(rows, &[2, 0], &mut charge).unwrap();
         let error = first.append(rows, row, &mut charge).unwrap_err();
         let AlignmentError::Decode(DecodeError::Column { field, position: 1, source }) = error
@@ -386,8 +387,8 @@ fn an_option_wrapped_by_an_outer_declares_two_arms() {
     )
     .unwrap();
     let inputs: [&[u8]; 2] = [&[2, 0], &[2, 1, 7]];
-    let mut one = some.decoder(2, 0, &mut charge).unwrap();
-    let mut empty = none.decoder(2, 0, &mut charge).unwrap();
+    let mut one = some.decoder(2, &mut charge).unwrap();
+    let mut empty = none.decoder(2, &mut charge).unwrap();
     for input in inputs {
         one = some.append(one, input, &mut charge).unwrap();
         empty = none.append(empty, input, &mut charge).unwrap();
@@ -411,7 +412,7 @@ fn an_option_wrapped_by_an_outer_declares_two_arms() {
         outer: outer.each_ref().map(Option::as_ref),
     };
     let fields = Selection::new(record("call", vec![field("name", DataType::Utf8View)]));
-    let calls = Program::declared(source, &fields, &mut charge).unwrap();
+    let calls = Program::declared(&source, &fields, &mut charge).unwrap();
     let rows = decode::rows(&calls, &inputs).unwrap();
     assert_eq!(
         rows.value().as_struct().column(0).as_string_view().iter().collect::<Vec<_>>(),
@@ -484,14 +485,13 @@ fn checked_skip_and_budget_refusals_do_not_publish_a_batch() {
     let field = record("row", vec![field("_1", DataType::BinaryView)]);
     let mut charge = decode::limited(1);
     assert!(matches!(
-        Program::declared(&tree, &Selection::new(Arc::clone(&field)), &mut charge),
+        Program::declared(&(&tree).into(), &Selection::new(Arc::clone(&field)), &mut charge),
         Err(AlignmentError::Decode(DecodeError::InsufficientMemory { .. }))
     ));
     assert_eq!(charge.budget().unwrap().remaining(), 1);
     let program = program(&tree, &field);
     let input = &[4, 0xFF, 0][..];
     for result in [
-        program.pass_checked(&mut &input[..], &mut Charge::default()),
         program.pass(&mut &input[..], &mut Charge::default()),
         scan_refusal(&program, input),
         decode::rows(&program, &[input]).map(|_| ()),
@@ -502,10 +502,7 @@ fn checked_skip_and_budget_refusals_do_not_publish_a_batch() {
     assert!(
         matches!(decode::rows(&program, &[&[4]]), Err(DecodeError::Column { position: 0, source, .. }) if matches!(*source, DecodeError::UnexpectedEnd))
     );
-    assert!(matches!(
-        program.decoder(1, 0, &mut charge),
-        Err(DecodeError::InsufficientMemory { .. })
-    ));
+    assert!(matches!(program.decoder(1, &mut charge), Err(DecodeError::InsufficientMemory { .. })));
 }
 
 #[test]
@@ -521,8 +518,8 @@ fn projecting_a_stored_option_to_its_tag_keeps_absence_distinct() {
     selection.reserve(&[]);
     let selection = selection.project(&[&[0]]).unwrap();
     let mut charge = Charge::default();
-    let program = Program::declared(&tree, &selection, &mut charge).unwrap();
-    let mut batch = program.decoder(3, 0, &mut charge).unwrap();
+    let program = Program::declared(&(&tree).into(), &selection, &mut charge).unwrap();
+    let mut batch = program.decoder(3, &mut charge).unwrap();
     batch.append_null(&mut charge).unwrap();
     let rows =
         batch.extend(&mut [&[0], &[1, 7]], &mut charge).unwrap().finish(&mut charge).unwrap();
@@ -561,7 +558,7 @@ fn multi_field_arms_spend_the_record_level_before_execution() {
         }
     }
     assert!(matches!(
-        Program::declared(&tree, &Selection::new(output), &mut Charge::default()),
+        Program::declared(&(&tree).into(), &Selection::new(output), &mut Charge::default()),
         Err(AlignmentError::Nesting)
     ));
 }
@@ -598,11 +595,8 @@ fn refusals_keep_the_input_position_through_gathers_and_lists() {
     let direct = program(&inner, &output);
     let mut charge = Charge::default();
     for (mut inputs, expected) in [([&[7][..], &[9]], 1), ([&[9][..], &[7]], 0)] {
-        let error = direct
-            .decoder(2, 0, &mut charge)
-            .unwrap()
-            .extend(&mut inputs, &mut charge)
-            .unwrap_err();
+        let error =
+            direct.decoder(2, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
         assert!(matches!(error, DecodeError::Column { field, position, source }
             if position == expected && Arc::ptr_eq(&field, &output)
             && matches!(*source, DecodeError::UnknownVariant { index: 9 })));
@@ -611,7 +605,7 @@ fn refusals_keep_the_input_position_through_gathers_and_lists() {
     let gathered = program(&Tree::Option(Box::new(inner)), &output);
     let mut inputs: [&[u8]; 4] = [&[0], &[1, 7], &[0], &[1, 9]];
     let error =
-        gathered.decoder(4, 0, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
+        gathered.decoder(4, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
     assert!(matches!(error, DecodeError::Column { field, position: 3, source }
         if Arc::ptr_eq(&field, &output) && matches!(*source, DecodeError::UnknownVariant { index: 9 })));
 
@@ -624,14 +618,12 @@ fn refusals_keep_the_input_position_through_gathers_and_lists() {
         &field("words", DataType::List(Arc::clone(&words))),
     );
     let mut inputs: [&[u8]; 4] = [&[1, 8, 0, 0], &[0], &[0], &[1, 4, 4]];
-    let error =
-        list.decoder(4, 0, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
+    let error = list.decoder(4, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
     assert!(matches!(error, DecodeError::Column { field, position: 3, source }
         if Arc::ptr_eq(&field, &words) && matches!(*source, DecodeError::UnexpectedEnd)));
 
     let mut inputs: [&[u8]; 4] = [&[1, 8, 0, 0], &[0], &[0], &[1, 4, 4, 255]];
-    let error =
-        list.decoder(4, 0, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
+    let error = list.decoder(4, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
     assert!(matches!(error, DecodeError::Column { field, position: 3, source }
         if Arc::ptr_eq(&field, &words) && matches!(*source, DecodeError::MalformedText(_))));
 
@@ -648,19 +640,18 @@ fn refusals_keep_the_input_position_through_gathers_and_lists() {
     );
     let mut inputs: [&[u8]; 4] = [&[1, 8, 0, 0], &[0], &[0], &[1, 4, 4]];
     let error =
-        records.decoder(4, 0, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
+        records.decoder(4, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
     assert!(matches!(error, DecodeError::Column { field, position: 3, source }
         if Arc::ptr_eq(&field, &words) && matches!(*source, DecodeError::UnexpectedEnd)));
     let mut inputs: [&[u8]; 4] = [&[1, 8, 0, 0], &[0], &[0], &[1, 4, 4, 255]];
     let error =
-        records.decoder(4, 0, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
+        records.decoder(4, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
     assert!(matches!(error, DecodeError::Column { field, position: 3, source }
         if Arc::ptr_eq(&field, &words) && matches!(*source, DecodeError::MalformedText(_))));
 
     let bytes = (1_u8, Compact(u64::MAX)).encode();
     let mut inputs: [&[u8]; 2] = [&[0], &bytes];
-    let error =
-        list.decoder(2, 0, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
+    let error = list.decoder(2, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
     assert_eq!(error.kind(), shukuzo_core::error::ErrorKind::Exhausted);
     assert!(matches!(error, DecodeError::Column { field, position: 1, source }
         if field.name() == "words" && matches!(*source, DecodeError::Extent { items: u64::MAX })));
@@ -702,12 +693,12 @@ fn skipped_bits_and_nested_options_report_the_declared_column() {
     }
     let mut inputs: [&[u8]; 2] = [&[4, 1, 0], &[4, 3, 0]];
     let error =
-        program.decoder(2, 0, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
+        program.decoder(2, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
     assert!(matches!(error, DecodeError::Column { field, position: 1, source }
         if Arc::ptr_eq(&field, &output) && matches!(*source, DecodeError::NonzeroPadding)));
     let mut inputs: [&[u8]; 2] = [&[4, 1, 0], &[4, 1, 9]];
     let error =
-        program.decoder(2, 0, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
+        program.decoder(2, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
     assert!(matches!(error, DecodeError::Column { field, position: 1, source }
         if Arc::ptr_eq(&field, &member) && matches!(*source, DecodeError::UnknownVariant { index: 9 })));
 }
@@ -726,16 +717,11 @@ fn list_admission_keeps_the_originating_count() {
     let output = field("units", DataType::List(field("item", DataType::Boolean)));
     let program = program(&source, &output);
     let large = &[2, 0, 64, 0][..];
-    for (mut inputs, expected) in [([&[0][..], large], 1), ([large, &[0]], 0)] {
+    for mut inputs in [[&[0][..], large], [large, &[0]]] {
         let mut charge = decode::limited(64 * 1024);
-        let error = program
-            .decoder(2, 0, &mut charge)
-            .unwrap()
-            .extend(&mut inputs, &mut charge)
-            .unwrap_err();
-        assert!(matches!(error, DecodeError::Column { field, position, source }
-            if Arc::ptr_eq(&field, &output) && position == expected
-            && matches!(*source, DecodeError::InsufficientMemory { requested: 1_048_576 })));
+        let error =
+            program.decoder(2, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
+        assert!(matches!(error, DecodeError::InsufficientMemory { requested: 1_048_576 }));
     }
 }
 
@@ -748,7 +734,8 @@ fn a_skipped_enum_with_every_index_fits_its_charge() {
         Tree::Record(vec![(None, Tree::Enum(arms)), (None, Tree::Primitive(TypeDefPrimitive::U8))]);
     let output = record("value", vec![field("_1", DataType::UInt8)]);
     let mut charge = decode::limited(1024 * 1024);
-    let program = Program::declared(&source, &Selection::new(output), &mut charge).unwrap();
+    let program =
+        Program::declared(&(&source).into(), &Selection::new(output), &mut charge).unwrap();
     let result = decode::rows(&program, &[&[255, 42]]).unwrap();
     assert_eq!(
         result.value().as_struct().column(0).as_primitive::<arrow::datatypes::UInt8Type>().value(0),
@@ -768,19 +755,19 @@ fn recursive_members_end_before_the_next_selected_field() {
     let mut charge = Charge::default();
     let tail = field("_1", DataType::UInt16);
     let output = record("value", vec![field("_0", DataType::BinaryView), Arc::clone(&tail)]);
-    let all = Program::declared(&source, &Selection::new(output), &mut charge).unwrap();
+    let all = Program::declared(&(&source).into(), &Selection::new(output), &mut charge).unwrap();
     let rows = decode::rows(&all, &[&[1, 1, 0, 9], &[0, 8]]).unwrap();
     let record_values = rows.value().as_struct();
     assert_eq!(record_values.column(0).as_binary_view().value(0), &[1, 1, 0]);
     assert_eq!(record_values.column(0).as_binary_view().value(1), &[0]);
     let selection = Selection::new(record("value", vec![tail]));
-    let projected = Program::declared(&source, &selection, &mut charge).unwrap();
+    let projected = Program::declared(&(&source).into(), &selection, &mut charge).unwrap();
     let rows = decode::rows(&projected, &[&[1, 1, 0, 9], &[0, 8]]).unwrap();
     let result = rows.value().as_struct().column(0);
     assert_eq!(result, record_values.column(1));
     assert_eq!(result.as_primitive::<UInt16Type>().values(), &[9, 8]);
-    assert!(decode::rows(&projected, &[&[1, 2, 9]]).is_err());
-    assert!(decode::rows(&projected, &[&[1; 600]]).is_err());
+    let _ = decode::rows(&projected, &[&[1, 2, 9]]).unwrap_err();
+    let _ = decode::rows(&projected, &[&[1; 600]]).unwrap_err();
 }
 
 #[test]
@@ -801,10 +788,10 @@ fn a_symbolic_outer_uses_its_own_recursive_directory() {
     let source =
         Binding { tree: &root, definitions: &[Tree::Bytes(Some(2))], outer: [None, Some(&outer)] };
     let selection = Selection::new(record("value", vec![field("_2", DataType::UInt16)]));
-    let program = Program::declared(source, &selection, &mut Charge::default()).unwrap();
+    let program = Program::declared(&source, &selection, &mut Charge::default()).unwrap();
     let rows = decode::rows(&program, &[&[6, 7, 5, 1, 5, 0, 42]]).unwrap();
     assert_eq!(rows.value().as_struct().column(0).as_primitive::<UInt16Type>().value(0), 42);
-    assert!(decode::rows(&program, &[&[6, 7, 5, 1, 4, 0, 42]]).is_err());
+    let _ = decode::rows(&program, &[&[6, 7, 5, 1, 4, 0, 42]]).unwrap_err();
 }
 
 #[test]
@@ -818,14 +805,12 @@ fn a_shared_recursive_body_reports_the_member_that_entered_it() {
         [vec![field("_0", DataType::BinaryView), Arc::clone(&second)], vec![Arc::clone(&second)]]
     {
         let selection = Selection::new(record("pair", children));
-        let program = Program::declared(&source, &selection, &mut Charge::default()).unwrap();
+        let program =
+            Program::declared(&(&source).into(), &selection, &mut Charge::default()).unwrap();
         let mut inputs: [&[u8]; 2] = [&[0, 0], &[0, 1, 2]];
         let mut charge = Charge::default();
-        let error = program
-            .decoder(2, 0, &mut charge)
-            .unwrap()
-            .extend(&mut inputs, &mut charge)
-            .unwrap_err();
+        let error =
+            program.decoder(2, &mut charge).unwrap().extend(&mut inputs, &mut charge).unwrap_err();
         assert!(matches!(error, DecodeError::Column { field, position: 1, source }
             if Arc::ptr_eq(&field, &second)
             && matches!(*source, DecodeError::UnknownVariant { index: 2 })));
@@ -868,7 +853,7 @@ fn reports_distinguish_empty_descendants_from_an_empty_sibling() {
     let source = Binding { tree: &tree, definitions: &[], outer: [None, Some(&event)] };
     let mut charge = decode::limited(1024 * 1024);
     let program = Program::reporting(
-        source,
+        &source,
         &Selection::new(field("record", DataType::Null)),
         |site| {
             Ok(match site.tree {

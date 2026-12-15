@@ -126,7 +126,7 @@ impl Events {
         }
         let field = Arc::new(Field::new("record", DataType::Null, true));
         let program = Program::reporting(
-            record,
+            &record,
             &Selection::new(field),
             |site| {
                 if core::ptr::eq(site.tree, direct) {
@@ -347,10 +347,11 @@ pub(crate) fn alignment_error(error: AlignmentError) -> StoreError {
         cause @ (AlignmentError::Empty
         | AlignmentError::Incompatible
         | AlignmentError::IncompatibleMember(_)
+        | AlignmentError::InvalidAccount { text: _, error: _, format: _ }
+        | AlignmentError::MissingSs58Format
         | AlignmentError::UnknownDeclaration
         | AlignmentError::Nesting
         | AlignmentError::UnexpectedTrailingBytes
-        | AlignmentError::Encode(_)
         | AlignmentError::Arrow(_)
         | AlignmentError::OutsideDomain) => StoreError::InvalidIndexDomain(Arc::new(cause)),
     }

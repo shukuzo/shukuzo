@@ -373,16 +373,6 @@ fn declared_sources_load_no_recorded_code() {
         .collect();
     let kinds: BTreeSet<_> = selections.iter().map(|selection| selection.substitute()).collect();
     assert_eq!(kinds, BTreeSet::from([None, Some(30)]));
-    let selected: Vec<_> = selections
-        .iter()
-        .map(|selection| {
-            let code = selection.code();
-            (code.metadata().unwrap().identity(), code.version().spec_version)
-        })
-        .collect();
-    let declared =
-        || sources.iter().map(|source| source.declared().unwrap().unwrap()).collect::<Vec<_>>();
-    assert_eq!(declared(), selected);
     let mut charge = capture.charge().unwrap();
     let identified: Vec<_> =
         crate::code::prepare(capture.sources(), CallContext::Offchain, &mut charge)
@@ -397,16 +387,19 @@ fn declared_sources_load_no_recorded_code() {
             })
             .collect();
     assert_eq!(identified.len(), 4);
+    let expected_identities: Vec<_> = selections
+        .iter()
+        .map(|selection| selection.code().metadata().unwrap().identity())
+        .collect();
     let hashes = codes.each_ref().map(|code| crate::code::history::hash(code).0);
     for hash in &hashes {
-        let _ = store.metadata_identity(hash).unwrap();
+        let _ = store.prepared(hash).unwrap().unwrap().1;
         store.runtimes().forget_code(*hash);
     }
     assert_eq!(
         &store.state().unwrap().runtime_version().unwrap(),
         selections.last().unwrap().code().version()
     );
-    assert_eq!(declared(), selected);
     assert_eq!(crate::code::identities(capture.sources(), &mut charge).unwrap(), identified);
     let runs = store
         .read_view()
@@ -415,7 +408,7 @@ fn declared_sources_load_no_recorded_code() {
     let mut identities: Vec<_> =
         runs.iter().map(|run| run.resolution.as_ref().unwrap().identity).collect();
     identities.dedup();
-    let mut expected: Vec<_> = selected.iter().map(|(identity, _)| *identity).collect();
+    let mut expected = expected_identities;
     expected.dedup();
     assert_eq!(identities, expected);
     assert!(hashes.iter().all(|hash| store.runtimes().cached(hash).is_none()));

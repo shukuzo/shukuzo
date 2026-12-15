@@ -4,10 +4,11 @@ use frame_decode::storage::encode_storage_key_prefix;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v14, v15};
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use scale_info::{TypeDef, TypeDefPrimitive};
+use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
-use shukuzo_store::pruning::Pruning;
+use shukuzo_store::code::declared::{Held, Kind, Unread};
 use shukuzo_store::runtime::{Code, Metadata};
-use shukuzo_store::{ErrorKind, Store, StoreError};
+use shukuzo_store::{Store, StoreError};
 
 fn recorded_metadata() -> v14::RuntimeMetadataV14 {
     static METADATA: std::sync::LazyLock<v14::RuntimeMetadataV14> =
@@ -64,12 +65,10 @@ fn prepare(metadata: RuntimeMetadata) -> Result<Metadata, StoreError> {
 }
 
 fn missing_event_type(missing: &Metadata) {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path());
-    let facts = store.facts(missing).unwrap().unwrap();
-    let error = Store::indices(&facts, None, None).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Source);
-    assert!(matches!(error, StoreError::UnknownType { id: u32::MAX }), "{error}");
+    assert_eq!(
+        missing.resolution().as_ref().unwrap().events,
+        Err(Unread::UnknownType { entry: String::from("System.Events"), id: u32::MAX })
+    );
 }
 
 fn metadata_v15(metadata: v14::RuntimeMetadataV14) -> RuntimeMetadata {
@@ -250,9 +249,7 @@ fn a_plain_list_of_records_selects_by_its_outer_event_alone() {
             let metadata = prepare(RuntimeMetadata::V14(metadata)).unwrap();
             assert_eq!(
                 metadata.resolution().as_ref().unwrap().events,
-                Err(shukuzo_store::code::declared::Unread::Invalid(
-                    "System.Events: portable schema is invalid".into()
-                ))
+                Err(Unread::Invalid("System.Events: portable schema is invalid".into()))
             );
             continue;
         }
@@ -375,13 +372,18 @@ fn a_plain_list_of_records_selects_by_its_outer_event_alone() {
     );
 }
 
-fn open(directory: &std::path::Path) -> std::sync::Arc<Store> {
-    shukuzo_store::testing::open(
-        directory,
-        crate::chain::new(&serde_json::to_vec(&crate::chain::document()).unwrap()).unwrap().0,
-        Some(Pruning::default()),
-        shukuzo_store::sync::testing::observed,
-    )
+fn declared(
+    metadata: RuntimeMetadata,
+) -> (shukuzo_test_utils::directory::Scratch, std::sync::Arc<Store>) {
+    let blob = shukuzo_test_support::runtime::metadata_code(
+        1,
+        1,
+        RuntimeMetadataPrefixed(frame_metadata::META_RESERVED, metadata),
+    );
+    let states = [BTreeMap::from([(sp_storage::well_known_keys::CODE.to_vec(), blob)])];
+    let (directory, store, _, _, _) = crate::code::history(&states, 0, serde_json::json!({}));
+    assert_eq!(crate::code::close(&store).unwrap(), Some(0..=0));
+    (directory, store)
 }
 
 #[test]
@@ -401,11 +403,15 @@ fn event_variants_not_wrapping_one_variant_keep_the_index_candidates() {
         .id;
     let events =
         Entry::Main(Entry::of(&encode_storage_key_prefix("System", "Events")).into_owned());
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path());
-    let facts = store.facts(&prepare(RuntimeMetadata::V14(original.clone())).unwrap()).unwrap();
-    let (expected, _charge) = Store::indices(&facts.unwrap(), None, None).unwrap();
-    assert!(!expected.is_empty());
+    let (_directory, store) = declared(RuntimeMetadata::V14(original.clone()));
+    let account = "sp_core::crypto::AccountId32";
+    let expected_rows = store
+        .read_view()
+        .declarations(Kind::Index, "", account, 0, &mut Charge::default())
+        .unwrap();
+    let [(_, Held::Typed { declared: Some((expected, _)), .. })] = expected_rows.as_slice() else {
+        panic!("expected a typed index declaration");
+    };
     for case in 0..2 {
         let mut metadata = original.clone();
         let TypeDef::Variant(outer) = &mut metadata.types.types[event as usize].ty.type_def else {
@@ -423,25 +429,38 @@ fn event_variants_not_wrapping_one_variant_keep_the_index_candidates() {
             });
         }
         // V15 names its outer event. V14 has to prove the wrapping relation.
-        for metadata in [RuntimeMetadata::V14(metadata.clone()), metadata_v15(metadata)] {
-            let metadata = prepare(metadata).unwrap();
-            let declared = metadata.original().1.version() == 15;
+        for is_v15 in [false, true] {
+            let make = || {
+                if is_v15 {
+                    metadata_v15(metadata.clone())
+                } else {
+                    RuntimeMetadata::V14(metadata.clone())
+                }
+            };
+            let prepared = prepare(make()).unwrap();
             assert_eq!(
-                metadata.resolution().as_ref().unwrap().event().as_ref(),
-                declared.then_some(&events),
+                prepared.resolution().as_ref().unwrap().event().as_ref(),
+                is_v15.then_some(&events),
                 "case {case}"
             );
-            assert!(store.storage(&metadata, &events).unwrap().is_some());
-            let facts = store.facts(&metadata).unwrap().unwrap();
-            let (candidates, _charge) = Store::indices(&facts, None, None).unwrap();
-            assert_eq!(
-                candidates.keys().collect::<Vec<_>>(),
-                expected.keys().collect::<Vec<_>>(),
+            let (_directory, store) = declared(make());
+            let rows = store
+                .read_view()
+                .declarations(Kind::Storage, "System", "Events", 0, &mut Charge::default())
+                .unwrap();
+            assert!(
+                matches!(rows.as_slice(), [(_, Held::Typed { declared: Some(_), .. })]),
                 "case {case}"
             );
-            for sources in candidates.values() {
-                assert_eq!(sources.get(&events), declared.then_some(&Vec::new()), "case {case}");
-            }
+            let candidates = store
+                .read_view()
+                .declarations(Kind::Index, "", account, 0, &mut Charge::default())
+                .unwrap();
+            let [(_, Held::Typed { declared: Some((resolved, _)), .. })] = candidates.as_slice()
+            else {
+                panic!("case {case}: expected a typed index declaration");
+            };
+            assert_eq!(resolved, expected, "case {case}");
         }
     }
 }
@@ -462,14 +481,18 @@ fn declaration_projections_preserve_independent_error_boundaries() {
     let metadata = prepare(RuntimeMetadata::V14(raw.clone())).unwrap();
     let event = Entry::Main(Entry::of(&encode_storage_key_prefix("System", "Events")).into_owned());
     assert_eq!(metadata.resolution().as_ref().unwrap().event().as_ref(), Some(&event));
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path());
-    let facts = store.facts(&metadata).unwrap().unwrap();
-    let pallets = facts.pallets();
-    let error = StoreError::from(pallets[system].entries().next().unwrap().2.unwrap_err().clone());
+    let (_directory, store) = declared(RuntimeMetadata::V14(raw.clone()));
+    let rows = store
+        .read_view()
+        .declarations(Kind::Storage, "System", "BrokenUnrelatedMap", 0, &mut Charge::default())
+        .unwrap();
     assert!(
-        matches!(&error, StoreError::ReadMetadata(source) if matches!(**source, frame_decode::storage::StorageInfoError::StorageTypeNotFound { id, entry_name: _, pallet_name: _ } if id == u32::MAX)),
-        "{error:?}"
+        matches!(
+            rows.as_slice(),
+            [(_, Held::Unread(reason))]
+                if matches!(reason.as_ref(), Unread::Invalid(message) if message.contains(&u32::MAX.to_string()))
+        ),
+        "{rows:?}"
     );
     let (system, events, ..) = event_types(&raw);
     raw.pallets[system].storage.as_mut().unwrap().entries[events].ty =

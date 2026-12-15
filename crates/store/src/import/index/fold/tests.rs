@@ -152,7 +152,8 @@ fn event_scanner_compilation_refuses_refunds_and_retains_only_its_program() {
     let domain = run.domain().unwrap();
     let alone = Arc::new(Budget::new(32 << 20).unwrap());
     let mut charge = alone.charge(0).unwrap();
-    let scanner = extract::Events::new(storage, &[(0, run.index.domain(), domain)], &mut charge).unwrap();
+    let scanner =
+        extract::Events::new(storage, &[(0, run.index.domain(), domain)], &mut charge).unwrap();
     let program = alone.limit() - alone.remaining();
     drop((scanner, charge));
 
@@ -383,7 +384,8 @@ enum PairedRuntimeEvent {
 struct Paired {
     indices: [Entry; 2],
     source: Entry,
-    declarations: [[(core::ops::RangeInclusive<u32>, Option<crate::import::index::IndexRun>); 1]; 2],
+    declarations:
+        [[(core::ops::RangeInclusive<u32>, Option<crate::import::index::IndexRun>); 1]; 2],
 }
 
 impl Paired {
@@ -540,7 +542,9 @@ fn synthetic_events_storage(payload: shukuzo_core::schema::declaration::Tree) ->
 fn synthetic_run(
     source: &Entry,
     storage: &Resolved,
-    candidates: Vec<shukuzo_core::schema::declaration::Wire<shukuzo_core::schema::declaration::Tree>>,
+    candidates: Vec<
+        shukuzo_core::schema::declaration::Wire<shukuzo_core::schema::declaration::Tree>,
+    >,
 ) -> crate::import::index::IndexRun {
     let index = Resolved {
         definition: Arc::new(crate::code::declared::Definition::Index(
@@ -569,8 +573,12 @@ fn event_scanner_follows_an_upgraded_domain_under_equal_event_storage() {
     use shukuzo_core::schema::declaration::{Tree, Wire};
 
     let foo = shukuzo_core::identifier::type_path("demo::Foo").unwrap();
-    let u8_tree = Tree::Wrapper { path: foo.clone(), inner: Box::new(Tree::Primitive(TypeDefPrimitive::U8)) };
-    let u16_tree = Tree::Wrapper { path: foo.clone(), inner: Box::new(Tree::Primitive(TypeDefPrimitive::U16)) };
+    let u8_tree =
+        Tree::Wrapper { path: foo.clone(), inner: Box::new(Tree::Primitive(TypeDefPrimitive::U8)) };
+    let u16_tree = Tree::Wrapper {
+        path: foo.clone(),
+        inner: Box::new(Tree::Primitive(TypeDefPrimitive::U16)),
+    };
     let (source, storage) = synthetic_events_storage(u8_tree.clone());
     let run_one = synthetic_run(
         &source,

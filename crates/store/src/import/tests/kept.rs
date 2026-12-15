@@ -1008,13 +1008,6 @@ fn open_row_count_matches_decoded_row_count() {
             None,
         )
         .unwrap();
-    let metadata =
-        crate::runtime::Code::new(&code, store.chain().executor()).unwrap().metadata().unwrap();
-    let crate::schema::FileSchema::Storage(storage) =
-        captured.declaration(&written, &metadata.identity(), &(4093..=4095)).unwrap().unwrap()
-    else {
-        panic!("storage declaration")
-    };
     let Entry::Main(key) = &written else { panic!("main storage entry") };
     let read = |prefix: &[u8], columns: Option<&[usize]>| {
         let mut reader =
@@ -1031,23 +1024,18 @@ fn open_row_count_matches_decoded_row_count() {
                 continue;
             }
             let versions = crate::tests::versions(&rows);
-            let batch = crate::import::batch(
-                &written,
-                &versions,
-                crate::import::Keys::Suffix,
-                crate::import::Empty::Include,
-            )
-            .unwrap();
             if columns.is_some_and(<[usize]>::is_empty) {
                 count += crate::import::count(&written, &versions, crate::import::Empty::Include)
                     .unwrap();
             } else {
-                let admit = shukuzo_core::memory::Charge::default();
-                count += storage
-                    .decode_batches(batch, admit)
-                    .unwrap()
-                    .map(|batch| batch.unwrap().num_rows())
-                    .sum::<usize>();
+                let batch = crate::import::batch(
+                    &written,
+                    &versions,
+                    crate::import::Keys::Suffix,
+                    crate::import::Empty::Include,
+                )
+                .unwrap();
+                count += batch.num_rows();
             }
         }
         count

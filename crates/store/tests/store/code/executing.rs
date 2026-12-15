@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::{Array as _, AsArray as _};
-use frame_decode::storage::encode_storage_key_prefix;
 use frame_metadata::v14::StorageHasher;
 use parity_scale_codec::Encode as _;
 use serde_json::json;
@@ -14,11 +13,11 @@ use shukuzo_store::file::{self, Kind};
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::runtime::Code;
 use shukuzo_store::{Store, StoreError};
-use sp_core::traits::CallContext;
-use sp_storage::well_known_keys::CODE;
-
-use crate::code::{advance_through, history};
 use shukuzo_test_support::runtime::executor;
+use sp_core::traits::CallContext;
+use sp_storage::well_known_keys;
+
+use crate::code::history;
 
 /// The old runtime stores `Physical.Stable` as `u32`; the upgrade stores it as `u64`.
 fn runtimes() -> ([Vec<u8>; 2], [[u8; 32]; 2], Vec<u8>) {
@@ -42,11 +41,15 @@ fn runtimes() -> ([Vec<u8>; 2], [[u8; 32]; 2], Vec<u8>) {
     let identities = codes
         .clone()
         .map(|code| Code::new(&code, &executor).unwrap().metadata().unwrap().identity());
-    (codes, identities, encode_storage_key_prefix("Physical", "Stable").to_vec())
+    (
+        codes,
+        identities,
+        frame_decode::storage::encode_storage_key_prefix("Physical", "Stable").to_vec(),
+    )
 }
 
 fn state(code: &[u8], stable: &[u8], value: Vec<u8>) -> BTreeMap<Vec<u8>, Vec<u8>> {
-    BTreeMap::from([(CODE.to_vec(), code.to_vec()), (stable.to_vec(), value)])
+    BTreeMap::from([(well_known_keys::CODE.to_vec(), code.to_vec()), (stable.to_vec(), value)])
 }
 
 fn identity(store: &Arc<Store>, kind: file::Storage, from: u32, block: u32) -> [u8; 32] {
@@ -79,7 +82,7 @@ fn upgrade_block_storage_uses_executing_code() {
         state(&new, &stable, 4_u64.encode()),
     ];
     let (_directory, store, headers, mut authority, _document) = history(&states, 4091, json!({}));
-    advance_through(&store, &mut authority, &headers, &states);
+    crate::code::advance_through(&store, &mut authority, &headers, &states);
     assert_eq!(crate::code::close(&store).unwrap(), Some(4093..=4095));
     assert_eq!(identity(&store, file::Storage::Changes(entry.clone()), 4092, 4092), before);
     assert_eq!(identity(&store, file::Storage::Changes(entry), 4092, 4094), after);
@@ -89,7 +92,7 @@ fn upgrade_block_storage_uses_executing_code() {
 fn history_begins_after_the_bootstrap_block() {
     let ([old, new], [before, after], stable) = runtimes();
     let entry = Entry::Main(Entry::of(&stable).into_owned());
-    let code = Entry::Main(Entry::of(CODE).into_owned());
+    let code = Entry::Main(Entry::of(well_known_keys::CODE).into_owned());
     // reason: the bootstrap state's `:code` executes block 4094, which writes the upgrade; block
     // 4095 executes the upgrade and rewrites the value it types.
     let states = [
@@ -168,8 +171,8 @@ fn history_begins_after_the_bootstrap_block() {
 }
 
 /// The `(block, value)` rows of raw batches.
-fn written(
-    batches: impl Iterator<Item = Result<arrow::array::RecordBatch, StoreError>>,
+fn written<Batches: Iterator<Item = Result<arrow::array::RecordBatch, StoreError>>>(
+    batches: Batches,
 ) -> Vec<(u32, Option<Vec<u8>>)> {
     let mut rows = Vec::new();
     for batch in batches {
@@ -190,7 +193,7 @@ fn written(
 fn first_range_reads_the_first_history_point() {
     let ([old, new], _, stable) = runtimes();
     let entry = Entry::Main(Entry::of(&stable).into_owned());
-    let code = Entry::Main(Entry::of(CODE).into_owned());
+    let code = Entry::Main(Entry::of(well_known_keys::CODE).into_owned());
     // reason: block 4094, the first history point, writes the upgrade and the value; the flat
     // state holds the bootstrap block 4093 until the first range closes.
     let states = [
@@ -199,7 +202,7 @@ fn first_range_reads_the_first_history_point() {
         state(&new, &stable, 3_u64.encode()),
     ];
     let (_directory, store, headers, mut authority, _document) = history(&states, 4093, json!({}));
-    advance_through(&store, &mut authority, &headers, &states);
+    crate::code::advance_through(&store, &mut authority, &headers, &states);
     let head = store.finalized(None).unwrap().unwrap();
     let extrinsics = std::collections::BTreeSet::from([Entry::Extrinsics]);
     let check = |closed: bool| {

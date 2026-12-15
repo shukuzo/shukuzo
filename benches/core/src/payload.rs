@@ -6,10 +6,7 @@ use std::sync::Arc;
 use arrow::array::ArrayRef;
 use arrow::datatypes::Field;
 use parity_scale_codec::{DecodeAll, Encode};
-use scale_info::{Registry, TypeInfo};
-use shukuzo_core::decode::program::Program;
-use shukuzo_core::encode;
-use shukuzo_core::schema::Schema;
+use scale_info::TypeInfo;
 
 use crate::payload_cases;
 
@@ -39,12 +36,9 @@ fn series<T: Encode + DecodeAll + TypeInfo + 'static>(
     value: impl Fn(usize, usize) -> T,
     array: impl Fn(&[T], &Field) -> ArrayRef,
 ) {
-    let mut registry = Registry::new();
-    let id = registry.register_type(&scale_info::meta_type::<T>()).id;
-    let metadata = crate::columns::metadata(registry.into());
-    let schema = Schema::try_new(Arc::new(metadata), &[0; 32], &[("value", id)]).unwrap();
-    let program = Program::try_new(&schema, 0).unwrap();
-    let field = &schema.columns()[0].1;
+    let declared = crate::columns::schema::<T>();
+    let program = declared.program();
+    let field = &declared.field;
     for &width in widths {
         let values: Vec<_> = (0..payload_cases::MAX_ROWS).map(|row| value(row, width)).collect();
         let encoded: Vec<_> = values.iter().map(Encode::encode).collect();
@@ -53,16 +47,13 @@ fn series<T: Encode + DecodeAll + TypeInfo + 'static>(
             let iterations = (ROWS / count) as u32;
             let values = &values[..count];
             let inputs: Vec<_> = encoded[..count].iter().map(Vec::as_slice).collect();
-            let bytes = inputs.iter().map(|input| input.len()).sum();
             let mut rest = inputs.clone();
-            let mut decode = || {
-                crate::columns::finish(crate::columns::fill(&program, &inputs, &mut rest, bytes))
-            };
+            let mut decode =
+                || crate::columns::finish(crate::columns::fill(&program, &inputs, &mut rest));
             let column = decode();
             let column = Arc::clone(column.value());
             let encode = || {
-                let bound = encode::rows(&schema, 0, column.as_ref()).unwrap();
-                (0..count).map(|index| bound.row(index).unwrap()).collect::<Vec<_>>()
+                (0..count).map(|index| declared.encode(column.as_ref(), index)).collect::<Vec<_>>()
             };
 
             shukuzo_test_utils::bench::bench(&format!("decode {name}"), iterations, &mut decode);
@@ -79,20 +70,11 @@ fn series<T: Encode + DecodeAll + TypeInfo + 'static>(
             );
             shukuzo_test_utils::bench::bench(&format!("encode {name}"), iterations, encode);
             shukuzo_test_utils::bench::bench(
-                &format!("bind {name} for encoding"),
-                iterations,
-                || encode::rows(&schema, 0, column.as_ref()).unwrap(),
-            );
-            let bound = encode::rows(&schema, 0, column.as_ref()).unwrap();
-            shukuzo_test_utils::bench::bench(&format!("encode bound {name}"), iterations, || {
-                (0..count).map(|index| bound.row(index).unwrap()).collect::<Vec<_>>()
-            });
-            shukuzo_test_utils::bench::bench(
                 &format!("write {name} with parity-scale-codec"),
                 iterations,
                 || values.iter().map(Encode::encode).collect::<Vec<_>>(),
             );
-            crate::columns::measure_pass(&schema, &program, &inputs, &name, iterations);
+            crate::columns::measure_pass(&declared, &program, &inputs, &name, iterations);
         }
     }
 }

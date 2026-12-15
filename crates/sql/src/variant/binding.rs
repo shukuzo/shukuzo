@@ -69,7 +69,7 @@ impl OuterShape {
                 for arm in arms {
                     let shape = match arm.fields.as_slice() {
                         [] => Self::None,
-                        [(_, single)] => Self::walk(single, below),
+                        [(None, single)] => Self::walk(single, below),
                         fields => {
                             let mut inner = BTreeMap::new();
                             for (position, (name, ty)) in fields.iter().enumerate() {
@@ -627,7 +627,8 @@ fn rebind_blocks(columns: &mut Columns, inner: Option<&[Relation]>) {
                     projected.iter().find(|(block, _)| *block == origin.block)
                 {
                     origin.block = BlockOrigin::Column { relation: None, column: out_name.clone() };
-                } else if inner.is_none_or(|sources| is_inner_relation(relation.as_ref(), sources)) {
+                } else if inner.is_none_or(|sources| is_inner_relation(relation.as_ref(), sources))
+                {
                     origin.block = BlockOrigin::None;
                 }
             }
@@ -920,14 +921,17 @@ fn case_block(
         .zip(branch_origins)
         .map(|(branch, found)| CaseWhen {
             condition: branch.condition.clone(),
-            result: found
-                .block
-                .to_expr()
-                .unwrap_or_else(|| Expr::Value(Value::Null.with_empty_span())),
+            result: match found.block.to_expr() {
+                Some(expr) => expr,
+                None => Expr::Value(Value::Null.with_empty_span()),
+            },
         })
         .collect();
     let mapped_else = else_origin.map(|found| {
-        Box::new(found.block.to_expr().unwrap_or_else(|| Expr::Value(Value::Null.with_empty_span())))
+        Box::new(match found.block.to_expr() {
+            Some(expr) => expr,
+            None => Expr::Value(Value::Null.with_empty_span()),
+        })
     });
     BlockOrigin::Expr(Box::new(Expr::Case {
         case_token: case_token.clone(),
@@ -959,7 +963,8 @@ fn coalesce_block(args_origins: &[(&Expr, Origin)]) -> BlockOrigin {
         return BlockOrigin::None;
     }
     BlockOrigin::Expr(Box::new(Expr::Case {
-        case_token: datafusion::sql::sqlparser::ast::helpers::attached_token::AttachedToken::empty(),
+        case_token: datafusion::sql::sqlparser::ast::helpers::attached_token::AttachedToken::empty(
+        ),
         end_token: datafusion::sql::sqlparser::ast::helpers::attached_token::AttachedToken::empty(),
         operand: None,
         conditions: mapped_conditions,

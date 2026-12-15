@@ -4,12 +4,15 @@
 use shukuzo_core::merkle::{Entry, StorageBytes};
 pub mod paged;
 
-use crate::{ErrorKind, StoreError};
-pub(crate) use paged::{BlockScan, Pages};
-use parity_scale_codec::{Compact, CompactLen, Decode as _, Encode};
 use std::fs::File;
 use std::os::unix::fs::FileExt as _;
 use std::sync::Arc;
+
+pub(crate) use paged::{BlockScan, Pages};
+use parity_scale_codec::{Compact, CompactLen, Decode as _, Encode};
+use zstd::zstd_safe::CParameter;
+
+use crate::{ErrorKind, StoreError};
 
 pub(crate) const DECODE_BYTES: usize = 128 << 10;
 
@@ -20,12 +23,12 @@ pub(crate) fn length(value: usize) -> Result<u32, StoreError> {
     let Ok(length) = u32::try_from(value) else { return Err(StoreError::InvalidExtent) };
     Ok(length)
 }
-fn word(out: &mut Vec<u8>, value: u32) {
-    out.extend(value.to_le_bytes());
+fn word(buffer: &mut Vec<u8>, value: u32) {
+    buffer.extend(value.to_le_bytes());
 }
-fn blob(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), StoreError> {
-    word(out, length(bytes.len())?);
-    out.extend(bytes);
+fn blob(buffer: &mut Vec<u8>, bytes: &[u8]) -> Result<(), StoreError> {
+    word(buffer, length(bytes.len())?);
+    buffer.extend(bytes);
     Ok(())
 }
 
@@ -63,8 +66,8 @@ pub(crate) fn u64le(input: &mut &[u8]) -> Result<u64, StoreError> {
     };
     Ok(u64::from_le_bytes(bytes))
 }
-pub(crate) fn compact(out: &mut Vec<u8>, value: u64) {
-    Encode::encode_to(&Compact(value), out);
+pub(crate) fn compact(buffer: &mut Vec<u8>, value: u64) {
+    Encode::encode_to(&Compact(value), buffer);
 }
 pub(crate) fn compact_len(value: u64) -> usize {
     <Compact<u64> as CompactLen<u64>>::compact_len(&value)
@@ -74,48 +77,48 @@ pub(crate) fn read_compact(input: &mut &[u8]) -> Result<u64, StoreError> {
     Ok(Compact::<u64>::decode(input)?.0)
 }
 pub(crate) fn read(file: &File, at: u64, count: usize) -> Result<Vec<u8>, StoreError> {
-    let mut out = Vec::new();
-    let Ok(()) = out.try_reserve_exact(count) else { return Err(StoreError::OutOfMemory) };
-    out.resize(count, 0);
-    file.read_exact_at(&mut out, at).map_err(StoreError::Read)?;
-    Ok(out)
+    let mut bytes = Vec::new();
+    let Ok(()) = bytes.try_reserve_exact(count) else { return Err(StoreError::OutOfMemory) };
+    bytes.resize(count, 0);
+    file.read_exact_at(&mut bytes, at).map_err(StoreError::Read)?;
+    Ok(bytes)
 }
 /// `count` bytes at `at` read into the buffer they are shared in, so no second copy is ever live.
 pub(crate) fn read_shared(file: &File, at: u64, count: usize) -> Result<Arc<[u8]>, StoreError> {
-    let mut out: Arc<[u8]> = core::iter::repeat_n(0, count).collect();
+    let mut bytes: Arc<[u8]> = core::iter::repeat_n(0, count).collect();
     // reason: the bytes were just allocated and have one owner.
-    let buffer = Arc::get_mut(&mut out).expect("a fresh allocation has one owner");
+    let buffer = Arc::get_mut(&mut bytes).expect("a fresh allocation has one owner");
     file.read_exact_at(buffer, at).map_err(StoreError::Read)?;
-    Ok(out)
+    Ok(bytes)
 }
 /// Reserves the required capacity for a writer buffer, doubling its old capacity when it grows.
-pub(crate) fn reserve<T>(out: &mut Vec<T>, capacity: usize) -> Result<(), StoreError> {
-    if capacity > out.capacity() {
-        let Some(grown) = out.capacity().checked_mul(2) else {
+pub(crate) fn reserve<T>(items: &mut Vec<T>, capacity: usize) -> Result<(), StoreError> {
+    if capacity > items.capacity() {
+        let Some(grown) = items.capacity().checked_mul(2) else {
             return Err(StoreError::InvalidExtent);
         };
-        exact(out, capacity.max(grown))?;
+        exact(items, capacity.max(grown))?;
     }
     Ok(())
 }
 
-pub(crate) fn exact<T>(out: &mut Vec<T>, capacity: usize) -> Result<(), StoreError> {
-    if capacity > out.capacity() && out.try_reserve_exact(capacity - out.len()).is_err() {
+pub(crate) fn exact<T>(items: &mut Vec<T>, capacity: usize) -> Result<(), StoreError> {
+    if capacity > items.capacity() && items.try_reserve_exact(capacity - items.len()).is_err() {
         return Err(StoreError::OutOfMemory);
     }
     Ok(())
 }
 
-pub(crate) fn spare<T>(out: &mut Vec<T>, additional: usize) -> Result<(), StoreError> {
-    let Some(capacity) = out.len().checked_add(additional) else {
+pub(crate) fn spare<T>(items: &mut Vec<T>, additional: usize) -> Result<(), StoreError> {
+    let Some(capacity) = items.len().checked_add(additional) else {
         return Err(StoreError::InvalidExtent);
     };
-    reserve(out, capacity)
+    reserve(items, capacity)
 }
 
-pub(crate) fn extend<T: Copy>(out: &mut Vec<T>, values: &[T]) -> Result<(), StoreError> {
-    spare(out, values.len())?;
-    out.extend_from_slice(values);
+pub(crate) fn extend<T: Copy>(items: &mut Vec<T>, values: &[T]) -> Result<(), StoreError> {
+    spare(items, values.len())?;
+    items.extend_from_slice(values);
     Ok(())
 }
 
@@ -147,9 +150,9 @@ impl Workspace {
 /// Makes room for one more item in `items`, doubling a full buffer once `admit` takes the bytes
 /// of the slots it adds, so the bytes admitted follow the capacity and each item moves a bounded
 /// number of times.
-pub(crate) fn room<T>(
+pub(crate) fn room<T, F: FnOnce(usize) -> Result<(), StoreError>>(
     items: &mut Vec<T>,
-    admit: impl FnOnce(usize) -> Result<(), StoreError>,
+    admit: F,
 ) -> Result<(), StoreError> {
     if items.len() < items.capacity() {
         return Ok(());
@@ -748,7 +751,7 @@ pub(crate) fn body(
     encoded: &[&[u8]],
     allowance: usize,
 ) -> Result<Row, StoreError> {
-    let mut payload = 1_usize;
+    let mut payload: usize = 1;
     for part in encoded {
         let Some(total) = payload.checked_add(part.len()) else {
             return Err(StoreError::InvalidExtent);
@@ -775,7 +778,6 @@ pub(crate) struct Encoder {
 impl Encoder {
     /// Allocates the native compression context, which can fail, and sets its parameters.
     pub(crate) fn allocate() -> Result<Self, StoreError> {
-        use zstd::zstd_safe::CParameter;
         let Some(mut context) = zstd::zstd_safe::CCtx::try_create() else {
             return Err(StoreError::OutOfMemory);
         };
@@ -816,9 +818,9 @@ pub(crate) fn checksum(bytes: &[u8]) -> u32 {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::*;
-    use crate::tests::allocated;
     use sp_storage::StateVersion;
+
+    use super::*;
 
     /// Heap bound for one pinned zstd context compressing frames of up to 64 KiB.
     pub(crate) const ENCODE_BYTES: usize = 3 << 20;
@@ -884,7 +886,7 @@ pub(crate) mod tests {
             let mut fresh = Encoder::allocate().unwrap();
             assert_eq!(frame, fresh.compress(&input[..length]).unwrap());
         }
-        let _ = allocated(|| {
+        let _ = crate::tests::allocated(|| {
             for length in [1, 4096, 32 << 10, 64 << 10] {
                 let _ = reused.compress(&input[..length]).unwrap();
             }
@@ -914,10 +916,10 @@ pub(crate) mod tests {
         assert_eq!(body(4, StateVersion::V1, &[&[0]], 5).unwrap_err().kind(), ErrorKind::Exhausted);
     }
 
+    const BYTEWISE: crc::Crc<u32, crc::Table<1>> =
+        crc::Crc::<u32, crc::Table<1>>::new(&crc::CRC_32_ISCSI);
     #[test]
     fn crc32c_uses_castagnoli() {
-        const BYTEWISE: crc::Crc<u32, crc::Table<1>> =
-            crc::Crc::<u32, crc::Table<1>>::new(&crc::CRC_32_ISCSI);
         assert_eq!(checksum(b"123456789"), 0xE306_9283);
         assert_eq!(BYTEWISE.checksum(b"123456789"), 0xE306_9283);
         let input: Vec<u8> = (0..8225_usize)
@@ -971,7 +973,7 @@ pub(crate) mod tests {
         );
         let payload = vec![7; 1024];
         let mut compressor = zstd::bulk::Compressor::new(3).unwrap();
-        compressor.set_parameter(zstd::zstd_safe::CParameter::ChecksumFlag(true)).unwrap();
+        compressor.set_parameter(CParameter::ChecksumFlag(true)).unwrap();
         let checksummed = compressor.compress(&payload).unwrap();
         assert_eq!(zstd::bulk::decompress(&checksummed, payload.len()).unwrap(), payload);
         assert!(frame_header(&checksummed, 1024).is_err());
@@ -1041,7 +1043,7 @@ pub(crate) mod tests {
     fn writer_capacity_refuses_an_impossible_allocation() {
         let mut values = vec![7_u8];
         let before = values.capacity();
-        let (result, peak) = allocated(|| exact(&mut values, usize::MAX));
+        let (result, peak) = crate::tests::allocated(|| exact(&mut values, usize::MAX));
         assert!(matches!(result, Err(StoreError::OutOfMemory)));
         assert_eq!(peak, 0);
         assert_eq!(values, [7_u8]);

@@ -1,5 +1,4 @@
 use core::slice;
-use shukuzo_core::merkle::{Entry, StorageBytes};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -8,20 +7,18 @@ use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use sc_consensus_grandpa::AuthoritySetHardFork;
 use shukuzo_core::block::Header;
+use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_test_support::justification;
 use sp_blockchain::HeaderBackend as _;
-use sp_core::{H256, Pair as _};
+use sp_core::Pair as _;
 use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::Backend as _;
 use sp_storage::{ChildInfo, StateVersion};
 
-use crate::block::BLOCKS;
 use crate::chain::tests::chain;
 use crate::generation::Direction;
 use crate::state::held::Trie;
-use crate::store::backend::tests::{finalize, import};
-use crate::store::{CHAIN, FILES, METADATA, RESUME};
 use crate::{Store, StoreError, Unfinalized, nodes};
 
 const BLOCKS_PER_FILE: u32 = 32;
@@ -60,53 +57,56 @@ pub(crate) fn heads(store: &Store) -> Vec<u8> {
     heads.encode()
 }
 
+macro_rules! rows {
+    ($read:ident, $table:expr) => {
+        $read
+            .open_table($table)
+            .unwrap()
+            .iter()
+            .unwrap()
+            .map(|row| {
+                let (key, value) = row.unwrap();
+                (key.value().encode(), value.value().encode())
+            })
+            .collect::<Vec<_>>()
+            .encode()
+    };
+}
+
+macro_rules! flat {
+    ($stated:ident, $tables:expr) => {
+        crate::state::flat::tests::facts(&$stated, $tables)
+            .0
+            .into_iter()
+            .map(|(key, fact)| (key, format!("{fact:?}")))
+            .collect::<Vec<_>>()
+            .encode()
+    };
+}
+
 /// The rows two stores holding the same history share.
 pub(crate) fn snapshot(store: &Store) -> Vec<Vec<u8>> {
     let read = store.core.db.begin_read().unwrap();
-    macro_rules! rows {
-        ($table:expr) => {
-            read.open_table($table)
-                .unwrap()
-                .iter()
-                .unwrap()
-                .map(|row| {
-                    let (key, value) = row.unwrap();
-                    (key.value().encode(), value.value().encode())
-                })
-                .collect::<Vec<_>>()
-                .encode()
-        };
-    }
     let stated = store.core.state.begin_read().unwrap();
-    macro_rules! flat {
-        ($tables:expr) => {
-            crate::state::flat::tests::facts(&stated, $tables)
-                .0
-                .into_iter()
-                .map(|(key, fact)| (key, format!("{fact:?}")))
-                .collect::<Vec<_>>()
-                .encode()
-        };
-    }
     vec![
-        flat!(crate::state::flat::MAIN),
-        flat!(crate::state::flat::CHILDREN),
-        rows!(BLOCKS),
-        rows!(crate::changes::CHANGES),
-        rows!(crate::changes::ORDER),
+        flat!(stated, crate::state::flat::MAIN),
+        flat!(stated, crate::state::flat::CHILDREN),
+        rows!(read, crate::block::BLOCKS),
+        rows!(read, crate::changes::CHANGES),
+        rows!(read, crate::changes::ORDER),
         heads(store),
         store.core.published.load().published.drained_merkle.encode(),
-        rows!(crate::store::DRAINED),
-        rows!(FILES),
-        rows!(RESUME),
-        rows!(METADATA),
-        rows!(CHAIN),
+        rows!(read, crate::store::DRAINED),
+        rows!(read, crate::store::FILES),
+        rows!(read, crate::store::RESUME),
+        rows!(read, crate::store::METADATA),
+        rows!(read, crate::store::CHAIN),
         store.core.published.load().published.merkle.encode(),
-        rows!(crate::store::blockchain::AUX),
-        rows!(crate::store::KEY_LOOKUP),
-        rows!(crate::block::BODIES),
-        rows!(crate::code::history::IDENTITIES),
-        rows!(<crate::code::history::HeapPages as crate::code::history::Family>::TABLE),
+        rows!(read, crate::store::blockchain::AUX),
+        rows!(read, crate::store::KEY_LOOKUP),
+        rows!(read, crate::block::BODIES),
+        rows!(read, crate::code::history::IDENTITIES),
+        rows!(read, <crate::code::history::HeapPages as crate::code::history::Family>::TABLE),
     ]
 }
 
@@ -139,7 +139,7 @@ fn commits_in_one_transaction() {
     );
     let header0 = Header {
         number: BLOCKS_PER_FILE - 2,
-        parent_hash: H256::zero(),
+        parent_hash: sp_core::H256::zero(),
         state_root: *sdk.root(),
         extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V0),
         digest: Default::default(),
@@ -238,7 +238,8 @@ fn commits_in_one_transaction() {
         let _closing = store.import_lock().upgradable_read();
         assert_eq!(store.close().unwrap(), Some(header0.number..=header0.number));
     }
-    let closed = store.core.db.begin_read().unwrap().open_table(FILES).unwrap().len().unwrap();
+    let closed =
+        store.core.db.begin_read().unwrap().open_table(crate::store::FILES).unwrap().len().unwrap();
     let justification = justification::justification(&header1, slice::from_ref(&key), 9, 0);
     let finalized1 = authority
         .advance(slice::from_ref(&header1), Some(&Encode::encode(&justification)[..]))
@@ -270,7 +271,7 @@ fn commits_in_one_transaction() {
             store.overlay.read().prepare(slice::from_ref(&held.overlay)).unwrap();
         let write = store.core.db.begin_write().unwrap();
         crate::block::insert(
-            &mut write.open_table(BLOCKS).unwrap(),
+            &mut write.open_table(crate::block::BLOCKS).unwrap(),
             &mut write.open_table(crate::block::BODIES).unwrap(),
             &finalized1.hash(),
             finalized1.header(),
@@ -288,7 +289,7 @@ fn commits_in_one_transaction() {
         )
         .unwrap();
         let _ = write
-            .open_table(RESUME)
+            .open_table(crate::store::RESUME)
             .unwrap()
             .insert(0, (header1.number, finalized1.hash().0))
             .unwrap();
@@ -302,7 +303,7 @@ fn commits_in_one_transaction() {
         let committed = crate::finality::at(
             &store,
             crate::finality::HeaderTables {
-                blocks: &read.open_table(BLOCKS).unwrap(),
+                blocks: &read.open_table(crate::block::BLOCKS).unwrap(),
                 published: &published.published,
             },
             committed_number.unwrap(),
@@ -316,12 +317,12 @@ fn commits_in_one_transaction() {
         // Restore the test store's exact publication before checking transaction atomicity.
         store.core.published.store(Arc::clone(&live));
         assert_eq!(
-            write.open_table(RESUME).unwrap().get(0).unwrap().unwrap().value().0,
+            write.open_table(crate::store::RESUME).unwrap().get(0).unwrap().unwrap().value().0,
             header1.number
         );
         assert!(
             write
-                .open_table(BLOCKS)
+                .open_table(crate::block::BLOCKS)
                 .unwrap()
                 .get(crate::block::Key { number: header1.number, hash: header1.hash().0 })
                 .unwrap()
@@ -357,12 +358,12 @@ fn commits_in_one_transaction() {
     assert_eq!(store.state().unwrap().storage(&[2; 33]).unwrap(), None);
     {
         let read = store.core.db.begin_read().unwrap();
-        let blocks = read.open_table(BLOCKS).unwrap();
+        let blocks = read.open_table(crate::block::BLOCKS).unwrap();
         let row = blocks
             .get(crate::block::Key { number: header1.number, hash: header1.hash().0 })
             .unwrap()
             .unwrap();
-        let crate::block::Row { mut header, body, proofs: proof, .. } = row.value();
+        let crate::block::Row { mut header, body, proofs: proof, revision: _ } = row.value();
         let stored_body = crate::block::tests::body(
             &read.open_table(crate::block::BODIES).unwrap(),
             &crate::block::Key { number: header1.number, hash: header1.hash().0 },
@@ -398,9 +399,9 @@ fn commits_in_one_transaction() {
             (child_key.as_slice(), b"b".as_slice()),
         );
         assert_eq!(fact.unwrap().value, Some(StorageBytes::inline(vec![6; 64])));
-        assert_eq!(read.open_table(FILES).unwrap().len().unwrap(), closed);
+        assert_eq!(read.open_table(crate::store::FILES).unwrap().len().unwrap(), closed);
         assert_eq!(
-            read.open_table(RESUME).unwrap().get(0).unwrap().unwrap().value(),
+            read.open_table(crate::store::RESUME).unwrap().get(0).unwrap().unwrap().value(),
             (header1.number, header1.hash().to_fixed_bytes())
         );
     }
@@ -432,7 +433,8 @@ fn commits_in_one_transaction() {
         assert!(store.drain(&closing, None).unwrap());
         assert_eq!(store.core.published.load().published.drained(), header1.number);
     }
-    let closed = store.core.db.begin_read().unwrap().open_table(FILES).unwrap().len().unwrap();
+    let closed =
+        store.core.db.begin_read().unwrap().open_table(crate::store::FILES).unwrap().len().unwrap();
     let committed = snapshot(&store);
     // reason: over the committed block its own rows change nothing, which only the crate's
     // canonicalizing build keeps, so the commit's parent check is what refuses the block.
@@ -477,7 +479,7 @@ fn commits_in_one_transaction() {
         assert_eq!(state.storage(child_key.as_slice()).unwrap(), None);
         let read = store.core.db.begin_read().unwrap();
         assert_eq!(
-            read.open_table(BLOCKS)
+            read.open_table(crate::block::BLOCKS)
                 .unwrap()
                 .get(crate::block::Key { number: header2.number, hash: header2.hash().0 })
                 .unwrap()
@@ -498,7 +500,7 @@ fn commits_in_one_transaction() {
                 Some((changes.number(), row.value.map(StorageBytes::into_owned)))
             });
         assert_eq!(removed, Some((header2.number, None)));
-        assert_eq!(read.open_table(FILES).unwrap().len().unwrap(), closed);
+        assert_eq!(read.open_table(crate::store::FILES).unwrap().len().unwrap(), closed);
     }
     let header3 = shukuzo_test_support::history::child(&header2, header2.state_root);
     let justification = justification::justification(&header3, slice::from_ref(&key), 10, 1);
@@ -528,7 +530,7 @@ fn commits_in_one_transaction() {
         assert!(changes.main().is_empty());
         assert_eq!(changes.children_len(), 0);
         assert_eq!(changes.merkle_len(), 0);
-        let blocks = read.open_table(BLOCKS).unwrap();
+        let blocks = read.open_table(crate::block::BLOCKS).unwrap();
         for header in [&header2, &header3] {
             assert!(
                 blocks
@@ -539,7 +541,7 @@ fn commits_in_one_transaction() {
         }
         assert_eq!(store.header(header0.hash()).unwrap(), Some(header0.clone()));
         assert_eq!(
-            read.open_table(RESUME).unwrap().get(0).unwrap().unwrap().value(),
+            read.open_table(crate::store::RESUME).unwrap().get(0).unwrap().unwrap().value(),
             (header3.number, header3.hash().to_fixed_bytes())
         );
     }
@@ -572,7 +574,14 @@ fn commits_in_one_transaction() {
     let first = chain.headers[0].clone();
     let body = vec![OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&vec![6; 3])).unwrap()];
     let (header1, changes1) = chain.child(&store, &first, (b"a", vec![1; 40]), &body);
-    import(&store, &header1, changes1, body.clone(), NewBlockState::Best).unwrap();
+    crate::store::backend::tests::import(
+        &store,
+        &header1,
+        changes1,
+        body.clone(),
+        NewBlockState::Best,
+    )
+    .unwrap();
     let (header2, changes2) = chain.child(&store, &header1, (b"a", vec![2; 40]), &body);
     let mut operation = store.begin_operation().unwrap();
     store.begin_state_operation(&mut operation, header2.parent_hash).unwrap();
@@ -588,7 +597,13 @@ fn commits_in_one_transaction() {
     let before = snapshot(&store);
     let aux = vec![(b"set".to_vec(), Some(b"enacted".to_vec()))];
     let refused = sp_blockchain::Error::from(
-        finalize(&store, &[&header1, &header2], chain.justify(&header2), aux.clone()).unwrap_err(),
+        crate::store::backend::tests::finalize(
+            &store,
+            &[&header1, &header2],
+            chain.justify(&header2),
+            aux.clone(),
+        )
+        .unwrap_err(),
     )
     .to_string();
     assert_eq!(
@@ -599,16 +614,23 @@ fn commits_in_one_transaction() {
     assert_eq!(sc_client_api::backend::AuxStore::get_aux(&*store, b"set").unwrap(), None);
     assert_eq!(store.info().finalized_hash, first.hash());
     assert_eq!(store.header(header1.hash()).unwrap(), Some(header1.clone()));
-    import(&store, &header2, changes2, body, NewBlockState::Best).unwrap();
-    finalize(&store, &[&header1, &header2], chain.justify(&header2), aux).unwrap();
+    crate::store::backend::tests::import(&store, &header2, changes2, body, NewBlockState::Best)
+        .unwrap();
+    crate::store::backend::tests::finalize(
+        &store,
+        &[&header1, &header2],
+        chain.justify(&header2),
+        aux,
+    )
+    .unwrap();
     let read = store.core.db.begin_read().unwrap();
     assert_eq!(
-        read.open_table(RESUME).unwrap().get(0).unwrap().unwrap().value(),
+        read.open_table(crate::store::RESUME).unwrap().get(0).unwrap().unwrap().value(),
         (header2.number, header2.hash().to_fixed_bytes())
     );
     for header in [&header1, &header2] {
         assert!(
-            read.open_table(BLOCKS)
+            read.open_table(crate::block::BLOCKS)
                 .unwrap()
                 .get(crate::block::Key { number: header.number, hash: header.hash().0 })
                 .unwrap()
@@ -635,14 +657,27 @@ fn later_finality_links_are_refused_without_writes() {
     let second = shukuzo_test_support::history::child(&first, first.state_root);
     let third = shukuzo_test_support::history::child(&second, second.state_root);
     for header in [&first, &second, &third] {
-        import(&store, header, Vec::new(), Vec::new(), NewBlockState::Best).unwrap();
+        crate::store::backend::tests::import(
+            &store,
+            header,
+            Vec::new(),
+            Vec::new(),
+            NewBlockState::Best,
+        )
+        .unwrap();
     }
     let before = (snapshot(&store), store.info(), store.revision(), store.appended());
     let published = store.core.published.load_full();
     let aux = vec![(b"route".to_vec(), Some(b"complete".to_vec()))];
     assert_eq!(sc_client_api::backend::AuxStore::get_aux(&*store, b"route").unwrap(), None);
     let error = sp_blockchain::Error::from(
-        finalize(&store, &[&first, &third], chain.justify(&third), aux.clone()).unwrap_err(),
+        crate::store::backend::tests::finalize(
+            &store,
+            &[&first, &third],
+            chain.justify(&third),
+            aux.clone(),
+        )
+        .unwrap_err(),
     );
     assert!(matches!(
         error,
@@ -655,7 +690,13 @@ fn later_finality_links_are_refused_without_writes() {
     assert_eq!((snapshot(&store), store.info(), store.revision(), store.appended()), before);
     assert!(Arc::ptr_eq(&store.core.published.load_full(), &published));
     assert_eq!(sc_client_api::backend::AuxStore::get_aux(&*store, b"route").unwrap(), None);
-    finalize(&store, &[&first, &second, &third], chain.justify(&third), aux).unwrap();
+    crate::store::backend::tests::finalize(
+        &store,
+        &[&first, &second, &third],
+        chain.justify(&third),
+        aux,
+    )
+    .unwrap();
     assert_eq!(store.info().finalized_hash, third.hash());
     assert_eq!(
         sc_client_api::backend::AuxStore::get_aux(&*store, b"route").unwrap(),

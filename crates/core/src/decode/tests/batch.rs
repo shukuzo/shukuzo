@@ -20,7 +20,7 @@ type Decoded = Result<(ArrayRef, Vec<usize>), DecodeError>;
 /// `rows` appended one value at a time; `None` is a null row.
 fn alone(program: &Program, rows: &[Option<&[u8]>]) -> Decoded {
     let mut charge = Charge::default();
-    let mut decoder = program.decoder(rows.len(), 0, &mut charge)?;
+    let mut decoder = program.decoder(rows.len(), &mut charge)?;
     let mut rests = Vec::new();
     for row in rows {
         match row {
@@ -39,9 +39,8 @@ fn alone(program: &Program, rows: &[Option<&[u8]>]) -> Decoded {
 /// into such batches, after an empty batch, by a decoder sized for one row.
 fn batched(program: &Program, rows: &[Option<&[u8]>], size: usize) -> Decoded {
     let mut charge = Charge::default();
-    let mut decoder = program
-        .decoder(1, 0, &mut charge)
-        .and_then(|decoder| decoder.extend(&mut [], &mut charge))?;
+    let mut decoder =
+        program.decoder(1, &mut charge).and_then(|decoder| decoder.extend(&mut [], &mut charge))?;
     let mut rests = Vec::new();
     for run in rows.chunk_by(|left, right| left.is_some() == right.is_some()) {
         for batch in run.chunks(size) {
@@ -263,16 +262,16 @@ fn shapes() -> Vec<(&'static str, PortableRegistry, u32, Vec<Vec<u8>>)> {
 #[test]
 fn batches_of_edge_shapes_decode_as_their_values_alone() {
     for (name, registry, id, mut values) in shapes() {
-        let schema = differential::schema_of(registry, id);
+        let declared = differential::declared_of(registry, id);
         let mut suffixed = values.last().unwrap().clone();
         suffixed.push(0xA7);
         values.push(suffixed);
         let mut candidates = Vec::new();
-        paths(&schema.columns()[0].1, 4, &mut Vec::new(), &mut candidates);
-        let mut programs = vec![(Program::try_new(&schema, 0).unwrap(), Vec::new())];
+        paths(&declared.field, 4, &mut Vec::new(), &mut candidates);
+        let mut programs = vec![(declared.program(None), Vec::new())];
         programs.extend(candidates.into_iter().map(|path| {
             let selection = vec![path];
-            (Program::selected(&schema, 0, &selection).unwrap(), selection)
+            (declared.program(Some(&selection)), selection)
         }));
         for (program, selection) in &programs {
             let context = format!("{name} {selection:?}");
@@ -312,7 +311,7 @@ fn batches_of_edge_shapes_decode_as_their_values_alone() {
     }
 
     let (registry, id) = differential::registered::<Leaves>();
-    let program = Program::try_new(&differential::schema_of(registry, id), 0).unwrap();
+    let program = differential::declared_of(registry, id).program(None);
     let good = Leaves::Finished.encode();
     let short = [0_u8, 1];
     let unknown = [9_u8];
@@ -332,10 +331,10 @@ fn batches_of_edge_shapes_decode_as_their_values_alone() {
 #[test]
 fn a_refused_null_append_preserves_the_batch_for_retry() {
     let (registry, id) = differential::registered::<u32>();
-    let program = Program::try_new(&differential::schema_of(registry, id), 0).unwrap();
+    let program = differential::declared_of(registry, id).program(None);
     let budget = Arc::new(Budget::new(1_000_000).unwrap());
     let mut charge = budget.charge(0).unwrap();
-    let mut decoder = program.decoder(1, 0, &mut charge).unwrap();
+    let mut decoder = program.decoder(1, &mut charge).unwrap();
     decoder.append_null(&mut charge).unwrap();
     let held = charge.bytes();
     let competing = budget.charge(budget.limit() - held).unwrap();
@@ -354,10 +353,10 @@ fn a_refused_null_append_preserves_the_batch_for_retry() {
 #[test]
 fn all_null_finalization_preserves_each_allocation_refusal() {
     let (registry, id) = differential::registered::<u32>();
-    let program = Program::try_new(&differential::schema_of(registry, id), 0).unwrap();
+    let program = differential::declared_of(registry, id).program(None);
     for rows in [1, 17] {
         let filled = |charge: &mut Charge| {
-            let mut decoder = program.decoder(rows, 0, charge).unwrap();
+            let mut decoder = program.decoder(rows, charge).unwrap();
             for _ in 0..rows {
                 decoder.append_null(charge).unwrap();
             }

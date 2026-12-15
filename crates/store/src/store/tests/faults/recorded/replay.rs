@@ -7,24 +7,24 @@ use std::sync::{Arc, mpsc};
 use parity_scale_codec::Encode as _;
 use parking_lot::Mutex;
 use sc_client_api::backend::NewBlockState;
+use shukuzo_core::block::Header;
+use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_blockchain::{Backend as _, HeaderBackend as _};
-use sp_core::{H256, traits::CallContext};
+use sp_core::H256;
+use sp_core::traits::CallContext;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::Backend as _;
 use sp_state_machine::backend::AsTrieBackend as _;
-use sp_storage::ChildInfo;
-use sp_storage::well_known_keys::{CODE, HEAP_PAGES};
+use sp_storage::{ChildInfo, well_known_keys};
 
-use super::{MarkerRows, SITE_SEED, file_identities, image, pruning_markers};
 use crate::file::{self, Kind, Storage};
 use crate::pruning::Pruning;
-use crate::pruning::tests::retention::append;
-use crate::store::backend::tests::{Signed, finalize, import};
-use crate::store::tests::faults::{PowerLoss, restore};
+use crate::pruning::tests::retention;
+use crate::store::backend::tests::Signed;
+use crate::store::tests::faults::PowerLoss;
+use crate::store::tests::faults::recorded::MarkerRows;
 use crate::sync::testing::Observer;
 use crate::{Store, StoreError};
-use shukuzo_core::block::Header;
-use shukuzo_core::merkle::{Entry, StorageBytes};
 
 /// Which durable transaction establishes the floor.
 #[derive(Debug, Clone, Copy)]
@@ -66,8 +66,8 @@ fn boundary(path: &Path, case: ReplayCut) -> (ReplayBoundary, Arc<Store>) {
         let mut main = vec![(b"boundary main".to_vec(), Some(vec![index; 40]))];
         let children = match index {
             at if at == first - 1 => {
-                main.push((CODE.to_vec(), Some(replacement.clone())));
-                main.push((HEAP_PAGES.to_vec(), Some(4096_u64.encode())));
+                main.push((well_known_keys::CODE.to_vec(), Some(replacement.clone())));
+                main.push((well_known_keys::HEAP_PAGES.to_vec(), Some(4096_u64.encode())));
                 vec![(b"boundary child".to_vec(), vec![(b"key".to_vec(), Some(vec![19; 40]))])]
             }
             at if at == first => {
@@ -76,13 +76,13 @@ fn boundary(path: &Path, case: ReplayCut) -> (ReplayBoundary, Arc<Store>) {
                     3,
                     shukuzo_test_support::runtime::empty_metadata(),
                 );
-                main.push((CODE.to_vec(), Some(next)));
-                main.push((HEAP_PAGES.to_vec(), Some(8192_u64.encode())));
+                main.push((well_known_keys::CODE.to_vec(), Some(next)));
+                main.push((well_known_keys::HEAP_PAGES.to_vec(), Some(8192_u64.encode())));
                 vec![(b"boundary child".to_vec(), vec![(b"key".to_vec(), Some(vec![29; 40]))])]
             }
             _ => Vec::new(),
         };
-        headers.push(append(&chain, &store, headers.last().unwrap(), main, children));
+        headers.push(retention::append(&chain, &store, headers.last().unwrap(), main, children));
     }
     let parent = headers[(first - 1) as usize].clone();
     let child = headers[first as usize].clone();
@@ -121,7 +121,7 @@ fn assert_boundary_state(state: &crate::state::BlockTrie, boundary: &ReplayBound
     assert_eq!(state.storage(b"boundary main").unwrap(), Some(value.clone()));
     let child = ChildInfo::new_default(b"boundary child");
     assert_eq!(state.child_storage(&child, b"key").unwrap(), Some(vec![19; 40]));
-    assert_eq!(state.storage(HEAP_PAGES).unwrap(), Some(4096_u64.encode()));
+    assert_eq!(state.storage(well_known_keys::HEAP_PAGES).unwrap(), Some(4096_u64.encode()));
     let selected = state.execution_code(CallContext::Onchain).unwrap();
     assert_eq!(selected.at(), (boundary.parent.number, boundary.parent.hash()));
     assert_eq!(selected.code().hash(), boundary.code.0);
@@ -163,7 +163,7 @@ fn every_pruning_sync_image_replays_the_signed_parent() {
     for case in [ReplayCut::Snapshot, ReplayCut::Forget, ReplayCut::Policy] {
         let reference = shukuzo_test_utils::directory::scratch();
         let (reference_boundary, reference_store) = boundary(reference.path(), case);
-        let before = file_identities(&reference_store);
+        let before = crate::store::tests::faults::recorded::file_identities(&reference_store);
         assert_eq!(
             crate::prune::tests::retirements(&reference_store),
             MarkerRows::new(),
@@ -171,8 +171,12 @@ fn every_pruning_sync_image_replays_the_signed_parent() {
         );
         let reference_store =
             install_floor(case, reference.path(), &reference_boundary, reference_store);
-        let marks = Arc::new(pruning_markers(&before, &reference_store));
-        let closed = Arc::new(file_identities(&reference_store));
+        let marks = Arc::new(crate::store::tests::faults::recorded::pruning_markers(
+            &before,
+            &reference_store,
+        ));
+        let closed =
+            Arc::new(crate::store::tests::faults::recorded::file_identities(&reference_store));
         let source = shukuzo_test_utils::directory::scratch();
         let (boundary, store) = boundary(source.path(), case);
         let boundary = Arc::new(boundary);
@@ -190,16 +194,21 @@ fn every_pruning_sync_image_replays_the_signed_parent() {
             Arc::new(move |_, path, _| {
                 databases.lock().push(path.file_name().unwrap().to_owned());
                 let call = disk.lock().calls + 1;
-                let cut = image(&disk, 37 * SITE_SEED + call);
+                let cut = crate::store::tests::faults::recorded::image(
+                    &disk,
+                    37 * crate::store::tests::faults::recorded::SITE_SEED + call,
+                );
                 let restored = shukuzo_test_utils::directory::scratch();
-                restore(restored.path(), &cut);
+                crate::store::tests::faults::restore(restored.path(), &cut);
                 let wide = Pruning { states: NonZeroU32::new(256), blocks: None };
                 let recovered = boundary.chain.reopen_pruned(restored.path(), wide);
                 let first = recovered.core().facts().first_kept;
                 assert!(first == 0 || first == boundary.child.number);
                 let expected = if first == 0 {
                     MarkerRows::new()
-                } else if file_identities(&recovered) == *closed {
+                } else if crate::store::tests::faults::recorded::file_identities(&recovered)
+                    == *closed
+                {
                     marks.1.clone()
                 } else {
                     marks.0.clone()
@@ -247,15 +256,15 @@ fn a_signed_pruning_cut_keeps_the_same_replay_after_the_next_head() {
     let source = shukuzo_test_utils::directory::scratch();
     let pruning = Pruning { states: NonZeroU32::new(1), blocks: None };
     let store = chain.open_pruned(source.path(), pruning.clone());
-    let changed = append(
+    let changed = retention::append(
         &chain,
         &store,
         &chain.headers[0],
         vec![(b"retired before the cut".to_vec(), None)],
         Vec::new(),
     );
-    let parent = append(&chain, &store, &changed, Vec::new(), Vec::new());
-    let child = append(&chain, &store, &parent, Vec::new(), Vec::new());
+    let parent = retention::append(&chain, &store, &changed, Vec::new(), Vec::new());
+    let child = retention::append(&chain, &store, &parent, Vec::new(), Vec::new());
     assert_eq!(child.number, 32);
     let kind = Kind::Storage(Storage::Changes(Entry::Main(
         Entry::of(b"retired before the cut").into_owned(),
@@ -273,7 +282,7 @@ fn a_signed_pruning_cut_keeps_the_same_replay_after_the_next_head() {
     let refused =
         matches!(recovered.changes(&kind, 30), Err(StoreError::MissingHistory { block: 30 }));
     for image in [&store, &recovered] {
-        let next = append(&chain, image, &child, Vec::new(), Vec::new());
+        let next = retention::append(&chain, image, &child, Vec::new(), Vec::new());
         assert_eq!(next.number, 33);
         assert_eq!(image.prune().unwrap(), Some(33));
         assert_eq!(image.core().facts().first_kept, 32);
@@ -295,15 +304,27 @@ fn closing_retirements(path: &Path, pruning: Pruning) -> (Signed, Arc<Store>, He
     let retired = b"retired before the cut";
     let chain = Signed::bootstrapped(vec![(None, vec![(retired.to_vec(), Some(vec![1; 40]))])]);
     let store = chain.open_pruned(path, pruning);
-    let changed =
-        append(&chain, &store, &chain.headers[0], vec![(retired.to_vec(), None)], Vec::new());
+    let changed = retention::append(
+        &chain,
+        &store,
+        &chain.headers[0],
+        vec![(retired.to_vec(), None)],
+        Vec::new(),
+    );
     let mut head = changed.clone();
     for number in 31..=32 {
         let body = Vec::new();
         let (header, writes) =
             chain.child(&store, &head, (b"kept after the cut", vec![number; 40]), &body);
-        import(&store, &header, writes, body, NewBlockState::Best).unwrap();
-        finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
+        crate::store::backend::tests::import(&store, &header, writes, body, NewBlockState::Best)
+            .unwrap();
+        crate::store::backend::tests::finalize(
+            &store,
+            &[&header],
+            chain.justify(&header),
+            Vec::new(),
+        )
+        .unwrap();
         head = header;
     }
     assert_eq!(head.number, 32);
@@ -329,7 +350,7 @@ fn split_prune(store: &Arc<Store>, source: &Path, target: &Path) -> (u64, u64) {
             Some(crate::store::view::FILE) => *saw_state.lock() = true,
             Some("store.redb") if *saw_state.lock() && !target.join("store.redb").exists() => {
                 *cut.lock() = Some(store.revision());
-                restore(&target, &disk.lock().stable());
+                crate::store::tests::faults::restore(&target, &disk.lock().stable());
             }
             _ => {}
         })
@@ -367,7 +388,7 @@ fn a_changed_state_window_counts_the_same_retirement_once() {
         Err(StoreError::MissingHistory { block }) if block == changed.number
     ));
     for image in [&store, &recovered] {
-        let next = append(&chain, image, &head, Vec::new(), Vec::new());
+        let next = retention::append(&chain, image, &head, Vec::new(), Vec::new());
         assert_eq!(next.number, 33);
         assert_eq!(image.prune().unwrap(), Some(33));
     }
@@ -435,7 +456,7 @@ fn next_pruning(path: &Path) -> (ReplayBoundary, Arc<Store>) {
     assert_eq!(store.prune().unwrap(), Some(boundary.child.number));
     let mut latest = store.header(store.head().unwrap().1).unwrap().unwrap();
     for index in 0..boundary.chain.blocks_per_file {
-        latest = append(
+        latest = retention::append(
             &boundary.chain,
             &store,
             &latest,

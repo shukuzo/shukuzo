@@ -4,16 +4,16 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
 use redb::{ReadTransaction, ReadableTable, ReadableTableMetadata as _, TableDefinition};
+use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use sp_storage::well_known_keys::{CODE, HEAP_PAGES};
+use sp_storage::well_known_keys;
 
-use crate::code::Source;
+use crate::code::{self, Source};
 use crate::file::{self, Kind, Storage};
 use crate::runtime::{Cache, Code};
-use crate::{Store, StoreError, availability, code};
-use shukuzo_core::memory::{Budget, Charge};
+use crate::{Store, StoreError, availability};
 
 /// Bytes of a blob identity.
 pub(crate) const HASH_LEN: usize = size_of::<H256>();
@@ -45,7 +45,7 @@ pub(crate) struct HeapPages;
 impl Family for CodeHash {
     type Identity = H256;
     type Stored = [u8; HASH_LEN];
-    const KEY: &'static [u8] = CODE;
+    const KEY: &'static [u8] = well_known_keys::CODE;
     const TABLE: TableDefinition<'static, u32, Option<[u8; HASH_LEN]>> = IDENTITIES;
 
     fn identity(bytes: &[u8]) -> Option<H256> {
@@ -56,7 +56,7 @@ impl Family for CodeHash {
 impl Family for HeapPages {
     type Identity = u64;
     type Stored = u64;
-    const KEY: &'static [u8] = HEAP_PAGES;
+    const KEY: &'static [u8] = well_known_keys::HEAP_PAGES;
     const TABLE: TableDefinition<'static, u32, Option<u64>> = TableDefinition::new("heappages");
 
     fn identity(bytes: &[u8]) -> Option<u64> {
@@ -140,10 +140,13 @@ pub(crate) fn at(
 
 /// The identities over `states`, from the one the first state has, each slot admitted to
 /// `admit` before it is allocated.
-pub(crate) fn identities(
-    table: &impl ReadableTable<u32, Option<[u8; HASH_LEN]>>,
+pub(crate) fn identities<
+    T: ReadableTable<u32, Option<[u8; HASH_LEN]>>,
+    F: FnMut(usize) -> Result<(), StoreError>,
+>(
+    table: &T,
     states: RangeInclusive<u32>,
-    mut admit: impl FnMut(usize) -> Result<(), StoreError>,
+    mut admit: F,
 ) -> Result<Vec<(u32, Option<H256>)>, StoreError> {
     let mut identities = Vec::new();
     for row in table.range(..=*states.end())?.rev() {
@@ -251,7 +254,7 @@ pub(crate) fn kept(
     )?
     .map(crate::close::HistoryStart::flat);
     let head = current.published.committed.map(|head| head.number());
-    if let Some((from, to)) = start.zip(head)
+    if let (Some(from), Some(to)) = (start, head)
         && from <= *states.start()
         && *states.end() <= to
     {
@@ -259,24 +262,26 @@ pub(crate) fn kept(
         return Ok(vec![states.clone()]);
     }
     let mut held = availability::code(chain, current, states)?;
-    if let Some((from, to)) = start.zip(head) {
-        let lo = from.max(*states.start());
-        let hi = to.min(*states.end());
-        if lo <= hi {
-            held.push(lo..=hi);
-            held.sort_unstable_by_key(|range| *range.start());
-            let mut merged: Vec<RangeInclusive<u32>> = Vec::with_capacity(held.len());
-            for range in held {
-                if let Some(last) = merged.last_mut()
-                    && *range.start() <= last.end().saturating_add(1)
-                {
-                    *last = *last.start()..=(*last.end()).max(*range.end());
-                } else {
-                    merged.push(range);
-                }
+    let overlap = match (start, head) {
+        (Some(from), Some(to)) => Some((from.max(*states.start()), to.min(*states.end()))),
+        _ => None,
+    };
+    if let Some((lo, hi)) = overlap
+        && lo <= hi
+    {
+        held.push(lo..=hi);
+        held.sort_unstable_by_key(|range| *range.start());
+        let mut merged: Vec<RangeInclusive<u32>> = Vec::with_capacity(held.len());
+        for range in held {
+            if let Some(last) = merged.last_mut()
+                && *range.start() <= last.end().saturating_add(1)
+            {
+                *last = *last.start()..=(*last.end()).max(*range.end());
+            } else {
+                merged.push(range);
             }
-            held = merged;
         }
+        held = merged;
     }
     charge.grow(held.len() * size_of::<RangeInclusive<u32>>())?;
     Ok(held)
@@ -304,14 +309,14 @@ fn resolve_in(
     )?
     .map(crate::close::HistoryStart::flat);
     let head = current.published.committed.map(|head| head.number());
-    // reason: both are options; a pair exists only once the store has a start and a head.
-    let available =
-        if start.zip(head).is_some_and(|(from, to)| from <= *states.start() && *states.end() <= to)
-        {
-            Vec::new()
-        } else {
-            availability::code(store.chain(), current, &states)?
-        };
+    let available = if let (Some(from), Some(to)) = (start, head)
+        && from <= *states.start()
+        && *states.end() <= to
+    {
+        Vec::new()
+    } else {
+        availability::code(store.chain(), current, &states)?
+    };
     working.grow(available.len() * size_of::<RangeInclusive<u32>>())?;
     working.grow(availability::tree_bytes::<u32>(1)?)?;
     let mut cuts = BTreeSet::from([*states.start()]);
@@ -329,13 +334,13 @@ fn resolve_in(
     }
     let mut result: Vec<Resolved> = Vec::new();
     let mut cuts = cuts.into_iter().peekable();
+    // Bound: each pass takes one cut until the ordered set is empty.
     while let Some(number) = cuts.next() {
         let end = match cuts.peek() {
             Some(next) => next - 1,
             None => *states.end(),
         };
-        // reason: both are options; a pair exists only once the store has a start and a head.
-        let held = start.zip(head).is_some_and(|(start, head)| start <= number && number <= head)
+        let held = matches!((start, head), (Some(from), Some(to)) if from <= number && number <= to)
             || available.iter().any(|held| held.contains(&number));
         let hash = if held {
             let Some(latest) = identities.iter().take_while(|(at, _)| *at <= number).last() else {
@@ -531,8 +536,12 @@ pub(crate) struct Blob {
 }
 
 impl Blob {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     /// Copies a borrowed database row after admitting its bytes.
-    fn new(bytes: &[u8], budget: Option<&Arc<Budget>>) -> Result<Self, StoreError> {
+    fn try_new(bytes: &[u8], budget: Option<&Arc<Budget>>) -> Result<Self, StoreError> {
         let charge = crate::import::charge(budget, bytes.len())?;
         Ok(Self { bytes: Vec::from(bytes), charge })
     }
@@ -541,10 +550,6 @@ impl Blob {
     fn owned(bytes: Vec<u8>, budget: Option<&Arc<Budget>>) -> Result<Self, StoreError> {
         let charge = crate::import::charge(budget, bytes.capacity())?;
         Ok(Self { bytes, charge })
-    }
-
-    pub(crate) fn bytes(&self) -> &[u8] {
-        &self.bytes
     }
 
     /// This blob shared, its owner header admitted to its own charge before allocation.
@@ -594,12 +599,12 @@ pub(crate) fn read(
         publication,
         &publication.core().chain.genesis_hash(),
         number,
-        &crate::state::kept::Target { child: None, key: CODE },
+        &crate::state::kept::Target { child: None, key: well_known_keys::CODE },
         &mut workspace,
         &mut |value| {
             let Some(value) = value else { return Ok(None) };
             let blob = match value.bytes {
-                Cow::Borrowed(bytes) => Blob::new(bytes, budget)?,
+                Cow::Borrowed(bytes) => Blob::try_new(bytes, budget)?,
                 Cow::Owned(bytes) => Blob::owned(bytes, budget)?,
             };
             Ok(Some(blob.shared()?))
@@ -639,8 +644,10 @@ pub(crate) fn authenticated_value(value: Option<&StorageBytes<&[u8]>>) -> Option
 pub(crate) fn changed(
     changes: &crate::changes::Changes,
 ) -> Result<Option<Option<H256>>, StoreError> {
-    let Some(at) = crate::generation::written(changes, None, CODE) else { return Ok(None) };
-    let Some(element) = changes.merkle_rows().find(|row| row.key == CODE) else {
+    let Some(at) = crate::generation::written(changes, None, well_known_keys::CODE) else {
+        return Ok(None);
+    };
+    let Some(element) = changes.merkle_rows().find(|row| row.key == well_known_keys::CODE) else {
         return Err(StoreError::MissingRecord);
     };
     match (changes.storage_row(at).1, element.value) {
@@ -655,7 +662,7 @@ pub(crate) fn changed(
 
 /// The `:code` value a block's `changes` write, `None` where they write none or delete it.
 pub(crate) fn written_code(changes: &crate::changes::Changes) -> Option<&[u8]> {
-    let at = crate::generation::written(changes, None, CODE)?;
+    let at = crate::generation::written(changes, None, well_known_keys::CODE)?;
     changes.storage_row(at).1
 }
 
@@ -665,7 +672,7 @@ pub(crate) fn written_code(changes: &crate::changes::Changes) -> Option<&[u8]> {
     reason = "the outer option says whether the block writes `:heappages`, the inner whether the value decodes"
 )]
 pub(crate) fn heap_pages_changed(changes: &crate::changes::Changes) -> Option<Option<u64>> {
-    let at = crate::generation::written(changes, None, HEAP_PAGES)?;
+    let at = crate::generation::written(changes, None, well_known_keys::HEAP_PAGES)?;
     Some(changes.storage_row(at).1.and_then(HeapPages::identity))
 }
 
@@ -684,8 +691,8 @@ pub(crate) mod tests {
         states: core::ops::RangeInclusive<u32>,
     ) -> Vec<(u32, Option<sp_core::H256>)> {
         let read = redb::ReadableDatabase::begin_read(store.core().db.as_ref()).unwrap();
-        let table = read.open_table(super::IDENTITIES).unwrap();
-        super::identities(&table, states, |_| Ok(())).unwrap()
+        let table = read.open_table(crate::code::history::IDENTITIES).unwrap();
+        crate::code::history::identities(&table, states, |_| Ok(())).unwrap()
     }
 
     impl Blob {
@@ -699,11 +706,11 @@ pub(crate) mod tests {
     fn code_bytes_are_admitted_before_copying() {
         let small = std::sync::Arc::new(shukuzo_core::memory::Budget::new(16).unwrap());
         assert_eq!(
-            Blob::new(&[7; 17], Some(&small)).err().map(|error| error.kind()),
+            Blob::try_new(&[7; 17], Some(&small)).err().map(|error| error.kind()),
             Some(crate::ErrorKind::Exhausted)
         );
         assert_eq!(small.remaining(), 16);
-        let blob = Blob::new(&[7; 16], Some(&small)).unwrap();
+        let blob = Blob::try_new(&[7; 16], Some(&small)).unwrap();
         assert_eq!((blob.charged(), small.remaining()), (16, 0));
         drop(blob);
         assert_eq!(small.remaining(), 16);

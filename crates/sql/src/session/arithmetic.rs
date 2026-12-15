@@ -1,13 +1,14 @@
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
 use arrow::array::{ArrayRef, Datum, Scalar};
-use arrow::compute::kernels::numeric::{add, div, mul, sub};
-use arrow::datatypes::{DECIMAL128_MAX_PRECISION, DECIMAL256_MAX_PRECISION, DataType, Field};
+use arrow::datatypes::{DataType, Field};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
-use datafusion::common::types::{NativeType, logical_uint64};
+use datafusion::common::types::NativeType;
 use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::binary::BinaryTypeCoercer;
 use datafusion::logical_expr::expr::{BinaryExpr, ScalarFunction};
-use datafusion::logical_expr::expr_fn::cast;
 use datafusion::logical_expr::expr_rewriter::FunctionRewrite;
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
@@ -18,8 +19,6 @@ use datafusion::logical_expr::{
     ScalarUDFImpl, Signature, StatisticsArgs, TypeSignature, TypeSignatureClass, Volatility,
 };
 use datafusion::sql::sqlparser::ast::BinaryOperator;
-use std::collections::BTreeSet;
-use std::sync::Arc;
 
 #[derive(Debug)]
 pub(crate) struct Checked;
@@ -89,8 +88,16 @@ pub(crate) fn checked(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>
     let Expr::BinaryExpr(BinaryExpr { left, op: _, right }) = expr else {
         unreachable!("a checked operator has two operands");
     };
-    let left = if left_type == left_input { *left } else { cast(*left, left_input) };
-    let right = if right_type == right_input { *right } else { cast(*right, right_input) };
+    let left = if left_type == left_input {
+        *left
+    } else {
+        datafusion::logical_expr::expr_fn::cast(*left, left_input)
+    };
+    let right = if right_type == right_input {
+        *right
+    } else {
+        datafusion::logical_expr::expr_fn::cast(*right, right_input)
+    };
     Ok(Transformed::yes(Expr::ScalarFunction(ScalarFunction::new_udf(function, vec![left, right]))))
 }
 
@@ -164,7 +171,7 @@ fn widened(dividend: &DataType, divisor: &DataType) -> Option<[DataType; 2]> {
     let wanted = i16::from(divisor_scale.max(16)) - i16::from(scale) - 4;
     let needed = i16::from(precision) + (i16::from(divisor_scale) + 4).max(0);
     if matches!((dividend, divisor), (DataType::Decimal128(..), DataType::Decimal128(..)))
-        && wanted <= i16::from(DECIMAL128_MAX_PRECISION) - needed
+        && wanted <= i16::from(arrow::datatypes::DECIMAL128_MAX_PRECISION) - needed
     {
         let shift = u8::try_from(wanted).ok().filter(|shift| *shift > 0)?;
         return Some([
@@ -172,9 +179,10 @@ fn widened(dividend: &DataType, divisor: &DataType) -> Option<[DataType; 2]> {
             divisor.clone(),
         ]);
     }
-    let shift = u8::try_from(wanted.min(i16::from(DECIMAL256_MAX_PRECISION) - needed))
-        .ok()
-        .filter(|shift| *shift > 0)?;
+    let shift =
+        u8::try_from(wanted.min(i16::from(arrow::datatypes::DECIMAL256_MAX_PRECISION) - needed))
+            .ok()
+            .filter(|shift| *shift > 0)?;
     Some([
         DataType::Decimal256(precision.checked_add(shift)?, scale.checked_add_unsigned(shift)?),
         DataType::Decimal256(divisor_precision, divisor_scale),
@@ -273,10 +281,10 @@ fn calculate(op: Operator, arguments: &[ColumnarValue]) -> Result<ColumnarValue>
         reason = "only the four kernel operators reach this function"
     )]
     let values = match op {
-        Operator::Plus => add(left.datum(), right.datum()),
-        Operator::Minus => sub(left.datum(), right.datum()),
-        Operator::Multiply => mul(left.datum(), right.datum()),
-        Operator::Divide => div(left.datum(), right.datum()),
+        Operator::Plus => arrow::compute::kernels::numeric::add(left.datum(), right.datum()),
+        Operator::Minus => arrow::compute::kernels::numeric::sub(left.datum(), right.datum()),
+        Operator::Multiply => arrow::compute::kernels::numeric::mul(left.datum(), right.datum()),
+        Operator::Divide => arrow::compute::kernels::numeric::div(left.datum(), right.datum()),
         _ => unreachable!("only the four arithmetic operators need these kernels"),
     }?;
     if matches!((&left, &right), (Operand::One(_), Operand::One(_))) {
@@ -326,7 +334,10 @@ impl IntegerSum {
         let decimal = NativeType::Decimal(SUM_INTEGER_PRECISION, 0);
         types.push(TypeSignature::Coercible(vec![Coercion::new_implicit(
             TypeSignatureClass::Native(Arc::new(decimal.clone())),
-            vec![TypeSignatureClass::Integer, TypeSignatureClass::Native(logical_uint64())],
+            vec![
+                TypeSignatureClass::Integer,
+                TypeSignatureClass::Native(datafusion::common::types::logical_uint64()),
+            ],
             decimal,
         )]));
         Self { engine, signature }

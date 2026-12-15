@@ -1387,10 +1387,7 @@ async fn aligned_query_exports_keep_their_field_and_buffer_owners() {
     })
     .await
     .unwrap();
-    assert_eq!(
-        caller_schema.field(0).metadata().get("modifier").map(String::as_str),
-        Some("Optional")
-    );
+    assert!(caller_schema.field(0).metadata().is_empty());
 }
 
 #[tokio::test]
@@ -1988,24 +1985,24 @@ async fn saved_examples_execute() {
     );
     let rows =
         tests::rows(&mut session, include_str!("../../../../../docs/types/options.sql")).await;
-    let absent = rows.column(1).as_boolean();
+    let removed = rows.column(1).as_boolean();
     let tags = rows.column(2).as_string_view();
-    let none = rows.column(3).as_boolean();
+    let inner_tags = rows.column(3).as_string_view();
     let some = rows.column(4).as_primitive::<arrow::datatypes::UInt64Type>();
     assert_eq!(
         (0..rows.num_rows())
             .map(|row| (
                 rows.column(0).as_primitive::<UInt32Type>().value(row),
-                absent.value(row),
+                removed.value(row),
                 tags.is_valid(row).then(|| tags.value(row)),
-                none.is_valid(row).then(|| none.value(row)),
+                inner_tags.is_valid(row).then(|| inner_tags.value(row)),
                 some.is_valid(row).then(|| some.value(row)),
             ))
             .collect::<Vec<_>>(),
         [
-            (4094, true, None, None, None),
-            (4095, false, Some("None"), Some(true), None),
-            (4096, false, Some("Some"), Some(false), Some(u64::MAX)),
+            (4094, false, Some("None"), None, None),
+            (4095, false, Some("Some"), Some("None"), None),
+            (4096, false, Some("Some"), Some("Some"), Some(u64::MAX)),
         ]
     );
 }
@@ -2335,7 +2332,11 @@ async fn unused_key_uses_latest_transparent_hasher_not_earlier_opaque() {
         1,
         v14::RuntimeMetadataV14::new(
             vec![map_pallet(v14::StorageHasher::Blake2_256)],
-            v14::ExtrinsicMetadata { ty: meta_type::<()>(), version: 4, signed_extensions: Vec::new() },
+            v14::ExtrinsicMetadata {
+                ty: meta_type::<()>(),
+                version: 4,
+                signed_extensions: Vec::new(),
+            },
             meta_type::<()>(),
         )
         .into(),
@@ -2345,7 +2346,11 @@ async fn unused_key_uses_latest_transparent_hasher_not_earlier_opaque() {
         1,
         v14::RuntimeMetadataV14::new(
             vec![map_pallet(v14::StorageHasher::Identity)],
-            v14::ExtrinsicMetadata { ty: meta_type::<()>(), version: 4, signed_extensions: Vec::new() },
+            v14::ExtrinsicMetadata {
+                ty: meta_type::<()>(),
+                version: 4,
+                signed_extensions: Vec::new(),
+            },
             meta_type::<()>(),
         )
         .into(),
@@ -2391,7 +2396,11 @@ async fn aligned_value_drops_disagreeing_modifier_and_default() {
         1,
         v14::RuntimeMetadataV14::new(
             vec![pallet("Visible", meta_type::<u32>())],
-            v14::ExtrinsicMetadata { ty: meta_type::<()>(), version: 4, signed_extensions: Vec::new() },
+            v14::ExtrinsicMetadata {
+                ty: meta_type::<()>(),
+                version: 4,
+                signed_extensions: Vec::new(),
+            },
             meta_type::<()>(),
         )
         .into(),
@@ -2401,7 +2410,11 @@ async fn aligned_value_drops_disagreeing_modifier_and_default() {
         1,
         v14::RuntimeMetadataV14::new(
             vec![after_pallet],
-            v14::ExtrinsicMetadata { ty: meta_type::<()>(), version: 4, signed_extensions: Vec::new() },
+            v14::ExtrinsicMetadata {
+                ty: meta_type::<()>(),
+                version: 4,
+                signed_extensions: Vec::new(),
+            },
             meta_type::<()>(),
         )
         .into(),
@@ -2421,10 +2434,7 @@ async fn aligned_value_drops_disagreeing_modifier_and_default() {
         .await
         .unwrap();
     let mixed_meta = mixed.fields().field(0).metadata();
-    assert!(
-        !mixed_meta.contains_key("modifier") && !mixed_meta.contains_key("default"),
-        "disagreeing modifier/default must be omitted: {mixed_meta:?}"
-    );
+    assert!(mixed_meta.is_empty(), "{mixed_meta:?}");
     let single = tests::session(&store, 64 << 20)
         .await
         .schema(
@@ -2434,6 +2444,62 @@ async fn aligned_value_drops_disagreeing_modifier_and_default() {
         .await
         .unwrap();
     let single_meta = single.fields().field(0).metadata();
-    assert_eq!(single_meta.get("modifier").map(String::as_str), Some("Default"));
-    assert_eq!(single_meta.get("default").map(String::as_str), Some("0x01000000"));
+    assert!(single_meta.is_empty(), "{single_meta:?}");
+}
+
+#[tokio::test]
+async fn storage_root_option_distinguishes_removed_key_from_stored_none() {
+    let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
+    let runtime = code(vec![pallet("Visible", meta_type::<Option<u32>>())]);
+    let states = vec![
+        BTreeMap::from([(CODE.to_vec(), runtime.clone()), (prefix.clone(), Some(7_u32).encode())]),
+        BTreeMap::from([(CODE.to_vec(), runtime.clone()), (prefix, None::<u32>.encode())]),
+        BTreeMap::from([(CODE.to_vec(), runtime)]),
+    ];
+    let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let at_4093 = tests::rows(
+        &mut session,
+        "SELECT value IS NULL AS removed, value.tag, value.\"Some\" \
+         FROM Visible.Value VERSION AS OF 4093",
+    )
+    .await;
+    assert_eq!(at_4093.num_rows(), 1);
+    assert!(!at_4093.column(0).as_boolean().value(0));
+    assert_eq!(at_4093.column(1).as_string_view().value(0), "Some");
+    assert_eq!(at_4093.column(2).as_primitive::<UInt32Type>().value(0), 7);
+    let at_4094 = tests::rows(
+        &mut session,
+        "SELECT value IS NULL AS removed, value.tag, value.\"Some\" \
+         FROM Visible.Value VERSION AS OF 4094",
+    )
+    .await;
+    assert_eq!(at_4094.num_rows(), 1);
+    assert!(!at_4094.column(0).as_boolean().value(0));
+    assert_eq!(at_4094.column(1).as_string_view().value(0), "None");
+    assert!(at_4094.column(2).is_null(0));
+    let at_4095 =
+        tests::rows(&mut session, "SELECT value.tag FROM Visible.Value VERSION AS OF 4095").await;
+    assert_eq!(at_4095.num_rows(), 0);
+    let rows = tests::rows(
+        &mut session,
+        "SELECT block, value IS NULL AS removed, value.tag, value.\"Some\" \
+         FROM table_changes('Visible.Value', 4093, 4095) ORDER BY block",
+    )
+    .await;
+    let blocks = rows.column(0).as_primitive::<UInt32Type>();
+    let removed = rows.column(1).as_boolean();
+    let tags = rows.column(2).as_string_view();
+    let some = rows.column(3).as_primitive::<UInt32Type>();
+    let actual: Vec<_> = (0..rows.num_rows())
+        .map(|row| {
+            (
+                blocks.value(row),
+                removed.value(row),
+                tags.is_valid(row).then(|| tags.value(row)),
+                some.is_valid(row).then(|| some.value(row)),
+            )
+        })
+        .collect();
+    assert_eq!(actual, vec![(4094, false, Some("None"), None), (4095, true, None, None),]);
 }

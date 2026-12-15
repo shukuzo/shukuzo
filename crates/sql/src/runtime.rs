@@ -17,7 +17,7 @@ use datafusion::functions::core::expr_fn::get_field;
 use datafusion::logical_expr::ptr_eq::PtrEq;
 use datafusion::logical_expr::{
     ColumnarValue, LogicalPlan, LogicalPlanBuilder, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, Volatility, create_udf,
+    ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::streaming::PartitionStream;
@@ -30,10 +30,10 @@ use sp_core::traits::CallContext;
 use std::fmt;
 use std::sync::Arc;
 
-/// The length of a code hash or a metadata identity, in bytes.
+/// The length of a code hash, in bytes.
 const HASH_LEN: usize = 32;
 
-/// The length of a code hash or a metadata identity as the width of an Arrow column.
+/// The length of a code hash as the width of an Arrow column.
 const HASH_WIDTH: i32 = 32;
 
 pub(crate) fn history_fields() -> SchemaRef {
@@ -326,7 +326,6 @@ fn version() -> Vec<Field> {
 pub(crate) fn fields() -> SchemaRef {
     let mut fields = vec![Field::new("code_hash", DataType::FixedSizeBinary(HASH_WIDTH), false)];
     fields.extend(version());
-    fields.push(Field::new("metadata_identity", DataType::FixedSizeBinary(HASH_WIDTH), true));
     Arc::new(Schema::new(fields))
 }
 
@@ -485,41 +484,9 @@ pub(crate) fn columns(store: &Arc<Store>, plan: LogicalPlan) -> Result<ViewTable
     let inputs = vec![DataType::FixedSizeBinary(HASH_WIDTH)];
     let version = ScalarUDF::from(Version {
         store: PtrEq::from(Arc::clone(store)),
-        signature: Signature::exact(inputs.clone(), Volatility::Immutable),
+        signature: Signature::exact(inputs, Volatility::Immutable),
         fields: Fields::from(version()),
     });
-    let store = Arc::clone(store);
-    let identity = create_udf(
-        "metadata_identity",
-        inputs,
-        DataType::FixedSizeBinary(HASH_WIDTH),
-        Volatility::Immutable,
-        Arc::new(move |arguments| {
-            let arrays = ColumnarValue::values_to_arrays(arguments)?;
-            // reason: the exact signature fixes the coerced input arrays.
-            let [input] = arrays.as_slice() else {
-                return Err(DataFusionError::Internal(String::from(
-                    "metadata_identity takes one argument",
-                )));
-            };
-            let hashes = input.as_fixed_size_binary();
-            let mut identities = FixedSizeBinaryBuilder::with_capacity(hashes.len(), HASH_WIDTH);
-            for value in hashes.iter() {
-                match value {
-                    Some(value) => {
-                        // reason: the exact FixedSizeBinary(32) signature fixes the hash length.
-                        let hash = <[u8; HASH_LEN]>::try_from(value)
-                            .expect("the signature fixes a 32-byte hash");
-                        let identity =
-                            store.metadata_identity(&hash).map_err(external("runtime"))?;
-                        identities.append_value(identity)?;
-                    }
-                    None => identities.append_null(),
-                }
-            }
-            Ok(ColumnarValue::Array(Arc::new(identities.finish())))
-        }),
-    );
     let plan = LogicalPlanBuilder::from(plan)
         .project([col("code_hash"), version.call(vec![col("code_hash")]).alias("Core_version")])?
         .project([
@@ -528,7 +495,6 @@ pub(crate) fn columns(store: &Arc<Store>, plan: LogicalPlan) -> Result<ViewTable
             get_field(col(Column::from_name("Core_version")), "spec_name").alias("spec_name"),
             get_field(col(Column::from_name("Core_version")), "system_version")
                 .alias("system_version"),
-            identity.call(vec![col("code_hash")]).alias("metadata_identity"),
         ])?
         .build()?;
 

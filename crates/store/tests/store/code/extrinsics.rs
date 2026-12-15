@@ -1,19 +1,16 @@
-use core::assert_matches;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
-use arrow::array::{Array, AsArray as _, RecordBatch};
+use arrow::array::{Array as _, AsArray as _, RecordBatch};
 use arrow::datatypes::DataType;
 use frame_metadata::{v15, v16};
 use parity_scale_codec::{Compact, Decode as _, Encode};
 use scale_info::{MetaType, meta_type};
 use serde_json::json;
 use shukuzo_core::block::Header;
-use shukuzo_core::extrinsic::table::Table;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::file::Kind;
 use shukuzo_store::runtime::Code;
-use shukuzo_store::{ErrorKind, Store, StoreError};
+use shukuzo_store::{ErrorKind, Store};
 use sp_core::crypto::AccountId32;
 use sp_runtime::generic::Preamble;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
@@ -52,102 +49,15 @@ pub(crate) fn runtime(spec: u32, system_version: u8, call: MetaType) -> Vec<u8> 
     metadata_code(spec, system_version, metadata.into())
 }
 
-pub(crate) fn mapping(code: &[u8]) -> (Arc<Table>, String) {
-    let metadata = Code::new(code, &executor()).unwrap().metadata().unwrap();
-    let table =
-        Table::try_new(Arc::clone(metadata.original()), &metadata.identity()).unwrap().unwrap();
-    (Arc::new(table), hex::encode(sp_crypto_hashing::blake2_256(&metadata.original().encode())))
-}
-
 pub(crate) fn bare<T: Encode>(call: Call<T>) -> OpaqueExtrinsic {
     let mut bytes = Preamble::<(), (), ()>::Bare(4).encode();
     bytes.extend(call.encode());
     OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&bytes)).unwrap()
 }
 
-fn decoded(
-    rows: Vec<shukuzo_store::file::Row>,
-    table: &Arc<Table>,
-) -> Result<Vec<RecordBatch>, StoreError> {
-    shukuzo_store::schema::decode_extrinsics_selected(
-        shukuzo_store::import::batch(
-            &Entry::Extrinsics,
-            &super::versions(&Entry::Extrinsics, &rows)?,
-            shukuzo_store::import::Keys::Suffix,
-            shukuzo_store::import::Empty::Include,
-        )?,
-        table,
-        None,
-        None,
-        crate::admission(),
-    )?
-    .collect()
-}
-
-fn encoded(table: &Table, value: &dyn Array, row: usize) -> Vec<u8> {
-    let value = value.as_struct();
-    assert!(value.is_valid(row));
-    let preamble = value.column(0).as_primitive::<arrow::datatypes::UInt8Type>();
-    assert!(preamble.is_valid(row));
-    let extension = if value.column(4).data_type() == &DataType::Null {
-        None
-    } else {
-        Some(value.column(4).as_struct())
-    };
-    let version = extension.filter(|value| value.is_valid(row)).map(|value| {
-        let tag = value.column(0).as_primitive::<arrow::datatypes::UInt8Type>();
-        assert!(tag.is_valid(row));
-        tag.value(row)
-    });
-    let mut header = vec![preamble.value(row)];
-    if let Some(version) = version {
-        header.push(version);
-    }
-    let preamble = Preamble::<(), (), ()>::decode(&mut header.as_slice()).unwrap();
-    let signed = match preamble {
-        Preamble::Bare(_) => {
-            assert!(version.is_none());
-            false
-        }
-        Preamble::Signed(..) => {
-            assert_eq!(version, Some(0));
-            true
-        }
-        Preamble::General(expected, ()) => {
-            assert_eq!(version, Some(expected));
-            false
-        }
-    };
-    let root = |index, column: &dyn Array| {
-        shukuzo_core::encode::rows(table.types(), index, column).unwrap().row(row).unwrap()
-    };
-    let mut payload = preamble.encode();
-    if signed {
-        for index in 0..2 {
-            assert!(value.column(index + 1).is_valid(row));
-            payload.extend(root(index, value.column(index + 1).as_ref()));
-        }
-    } else {
-        for index in [1, 2, 5] {
-            assert!(value.column(index).is_null(row));
-        }
-    }
-    if let Some(version) = version {
-        let extension = extension.unwrap();
-        let variants = extension.column(1).as_struct();
-        assert!(variants.is_valid(row));
-        let member = variants.column_by_name(&version.to_string()).unwrap();
-        assert!(member.is_valid(row));
-        let prefix = format!("{version}::");
-        for (index, (_, field)) in table.types().columns().iter().enumerate().skip(3) {
-            if let Some(name) = field.name().strip_prefix(&prefix) {
-                payload
-                    .extend(root(index, member.as_struct().column_by_name(name).unwrap().as_ref()));
-            }
-        }
-    }
-    payload.extend(root(2, value.column(3).as_ref()));
-    payload.encode()
+fn identity(code: &[u8]) -> String {
+    let metadata = Code::new(code, &executor()).unwrap().metadata().unwrap();
+    hex::encode(metadata.identity())
 }
 
 fn body_changes(store: &Store, bytes: &[u8], blocks: core::ops::RangeInclusive<u32>) -> Vec<u8> {
@@ -155,6 +65,15 @@ fn body_changes(store: &Store, bytes: &[u8], blocks: core::ops::RangeInclusive<u
         crate::code::read_file(store, bytes);
     rows.retain(|row| blocks.contains(&row.block));
     crate::code::write_file(store, &kind, &shukuzo_store::file::Range::Changes(blocks), &rows)
+}
+
+fn decoded_call_value_bytes(batch: &RecordBatch, row: usize) -> Vec<u8> {
+    let value = batch.column(3).as_struct();
+    assert!(value.is_valid(row));
+    let call = value.column_by_name("call").unwrap().as_struct();
+    assert!(call.is_valid(row));
+    assert_eq!(call.column_by_name("pallet").unwrap().as_string_view().value(row), "Example");
+    call.column_by_name("encoded").unwrap().as_binary_view().value(row).to_vec()
 }
 
 #[test]
@@ -235,7 +154,7 @@ fn typed_body_reads_follow_execution_metadata() {
         4094,
     )
     .unwrap();
-    check(&source, combined.clone(), None, &headers[1..3], &bodies[1..3]);
+    check(&source, combined.clone(), false, &headers[1..3], &bodies[1..3]);
     let shukuzo_store::file::ReadFile { kind, range, rows, charge: _charge } =
         crate::code::read_file(&source, &combined);
     assert_eq!(range, shukuzo_store::file::Range::Changes(4094..=4095));
@@ -270,48 +189,36 @@ fn typed_body_reads_follow_execution_metadata() {
     for bytes in snapshots.iter().chain(&code) {
         let _ = written::storage(&source, &target, bytes, &proven).unwrap();
     }
-    let old_table = mapping(&old).0;
-    let (new_table, identity) = mapping(&substitute);
-    let (pending_table, pending_identity) = mapping(&pending);
-    assert_ne!(identity, pending_identity);
-    // A call is read as one opaque value without a walk; encoding walks it and refuses the
-    // substitute's call bytes under the pending metadata.
-    let pending_rows = decoded(new_rows.clone(), &pending_table).unwrap();
-    let calls = pending_rows[0].column(3).as_struct().column_by_name("call").unwrap();
-    assert_matches!(
-        shukuzo_core::encode::rows(pending_table.types(), 2, calls.as_ref())
-            .and_then(|encode| encode.row(0)),
-        Err(shukuzo_core::encode::EncodeError::InvalidOpaque { ty: _, source: _ })
-    );
-    let _ = decoded(new_rows, &new_table).unwrap();
+    assert_ne!(identity(&substitute), identity(&pending));
     for (bytes, range) in
         [(&old_file, 4094..=4094), (&new_file, 4095..=4095), (&combined, 4094..=4095)]
     {
         let imported = written::storage(&source, &target, bytes, &proven).unwrap();
         assert_eq!(imported.range(), range.clone());
         let decoded = crate::code::typed_batches(&source, &imported).unwrap();
+        let mut seen = BTreeMap::new();
         for batch in decoded {
-            let block = batch.column(1).as_primitive::<arrow::datatypes::UInt32Type>().value(0);
-            let table = if block == 4094 { &old_table } else { &new_table };
-            assert_eq!(batch.schema().field(3).data_type(), table.field().data_type());
-            // The typed row is the body's extrinsic: it decodes from those bytes alone.
-            let original = bodies[(block - 4093) as usize].1[0].encode();
-            assert_eq!(
-                batch.column(3).slice(0, 1).to_data(),
-                table
-                    .rows(&[Some(&original)], &mut shukuzo_core::memory::Charge::default())
-                    .unwrap()
-                    .to_data()
-            );
-            assert_eq!(encoded(table, batch.column(3).as_ref(), 0), original);
+            let blocks = batch.column(1).as_primitive::<arrow::datatypes::UInt32Type>();
+            for row in 0..batch.num_rows() {
+                let block = blocks.value(row);
+                let call_bytes = decoded_call_value_bytes(&batch, row);
+                let expected = if block == 4094 {
+                    Call::Example(ExampleCall::Value(7_u32)).encode()
+                } else {
+                    Call::Example(ExampleCall::Value(11_u16)).encode()
+                };
+                assert_eq!(call_bytes, expected, "block {block}");
+                assert!(seen.insert(block, call_bytes).is_none());
+            }
         }
+        assert_eq!(seen.keys().copied().collect::<Vec<_>>(), range.collect::<Vec<_>>());
     }
 }
 
 fn check(
-    store: &Store,
+    store: &std::sync::Arc<Store>,
     bytes: Vec<u8>,
-    mapping: Option<&(Arc<Table>, String)>,
+    typed: bool,
     headers: &[Header],
     bodies: &[(StateVersion, Vec<OpaqueExtrinsic>)],
 ) {
@@ -329,30 +236,57 @@ fn check(
     assert!(
         rows.windows(2).all(|pair| (pair[0].key(), pair[0].block) < (pair[1].key(), pair[1].block))
     );
+    if typed {
+        let decoded = crate::code::typed_rows(store, &Entry::Extrinsics, rows.clone()).unwrap();
+        for batch in &decoded {
+            assert!(matches!(batch.schema().field(3).data_type(), DataType::Struct(_)));
+            let indices = batch.column(0).as_primitive::<arrow::datatypes::UInt32Type>();
+            let blocks = batch.column(1).as_primitive::<arrow::datatypes::UInt32Type>();
+            let hashed = batch.column(2).as_boolean();
+            let values = batch.column(3).as_struct();
+            for row in 0..batch.num_rows() {
+                if indices.is_null(row) {
+                    assert!(!hashed.value(row));
+                    assert!(values.is_null(row));
+                    continue;
+                }
+                let number = blocks.value(row);
+                let position = headers.iter().position(|header| header.number == number).unwrap();
+                let original = bodies[position].1[indices.value(row) as usize].encode();
+                let payload = Vec::<u8>::decode(&mut original.as_slice()).unwrap();
+                assert_eq!(
+                    values
+                        .column_by_name("preamble")
+                        .unwrap()
+                        .as_primitive::<arrow::datatypes::UInt8Type>()
+                        .value(row),
+                    payload[0]
+                );
+                let call = values.column_by_name("call").unwrap().as_struct();
+                assert_eq!(
+                    call.column_by_name("pallet").unwrap().as_string_view().value(row),
+                    "Example"
+                );
+                let encoded = call.column_by_name("encoded").unwrap().as_binary_view().value(row);
+                assert!(payload.ends_with(encoded));
+            }
+        }
+    }
     let mut reader = Vec::new();
     for rows in rows.chunks(513) {
-        if let Some((table, _)) = mapping {
-            reader.extend(decoded(rows.to_vec(), table).unwrap());
-        } else {
-            reader.push(
-                shukuzo_store::import::batch(
-                    &Entry::Extrinsics,
-                    &super::versions(&Entry::Extrinsics, rows).unwrap(),
-                    shukuzo_store::import::Keys::Suffix,
-                    shukuzo_store::import::Empty::Include,
-                )
-                .unwrap(),
-            );
-        }
+        reader.push(
+            shukuzo_store::import::batch(
+                &Entry::Extrinsics,
+                &super::versions(&Entry::Extrinsics, rows).unwrap(),
+                shukuzo_store::import::Keys::Suffix,
+                shukuzo_store::import::Empty::Include,
+            )
+            .unwrap(),
+        );
     }
     let mut actual = BTreeMap::<u32, BTreeMap<u32, Vec<u8>>>::new();
     for batch in reader {
-        match mapping {
-            Some((table, _)) => {
-                assert_eq!(batch.schema().field(3).data_type(), table.field().data_type())
-            }
-            None => assert_eq!(batch.schema().field(3).data_type(), &DataType::Binary),
-        }
+        assert_eq!(batch.schema().field(3).data_type(), &DataType::Binary);
         let indices = batch.column(0).as_primitive::<arrow::datatypes::UInt32Type>();
         let blocks = batch.column(1).as_primitive::<arrow::datatypes::UInt32Type>();
         let hashed = batch.column(2).as_boolean();
@@ -365,22 +299,7 @@ fn check(
                 continue;
             }
             let position = headers.iter().position(|header| header.number == number).unwrap();
-            let encoded = if let Some((table, _)) = mapping {
-                // The typed row is the body's extrinsic: it decodes from those bytes alone.
-                let original = bodies[position].1[indices.value(row) as usize].encode();
-                assert_eq!(
-                    batch.column(3).slice(row, 1).to_data(),
-                    table
-                        .rows(&[Some(&original)], &mut shukuzo_core::memory::Charge::default())
-                        .unwrap()
-                        .to_data()
-                );
-                let reconstructed = encoded(table, batch.column(3).as_ref(), row);
-                assert_eq!(reconstructed, original);
-                reconstructed
-            } else {
-                batch.column(3).as_binary::<i32>().value(row).to_vec()
-            };
+            let encoded = batch.column(3).as_binary::<i32>().value(row).to_vec();
             assert_eq!(
                 hashed.value(row),
                 bodies[position]
@@ -442,10 +361,20 @@ fn typed_extrinsic_files_preserve_bodies() {
         })
         .collect::<Vec<_>>();
     // Bootstrapped at 4091 and 4092, stores close bodies from 4092 and 4093 through 4095.
-    let (_directory, source, headers, _authority, document) =
+    let (_directory, source, headers, mut authority, document) =
         history_with_bodies(&states, 4091, json!({}), &bodies);
-    let old_mapping = mapping(&old);
-    assert_eq!(old_mapping.1, mapping(&new).1);
+    for index in 1..states.len() {
+        advance_body(
+            &source,
+            &mut authority,
+            &headers[index],
+            &states[index - 1],
+            &states[index],
+            &bodies[index].1,
+        );
+    }
+    crate::code::settle(&source).unwrap();
+    assert_eq!(identity(&old), identity(&new));
     for (at, kind, blocks) in [
         (0, Kind::Storage(shukuzo_store::file::Storage::Changes(Entry::Extrinsics)), 1..=4),
         (1, Kind::Storage(shukuzo_store::file::Storage::Changes(Entry::Extrinsics)), 2..=4),
@@ -466,7 +395,7 @@ fn typed_extrinsic_files_preserve_bodies() {
             &bytes,
             headers[*blocks.start()].number..=headers[*blocks.end()].number,
         );
-        check(&source, bytes, Some(&old_mapping), &headers[blocks.clone()], &bodies[blocks]);
+        check(&source, bytes, true, &headers[blocks.clone()], &bodies[blocks]);
     }
 }
 
@@ -517,11 +446,11 @@ fn typed_body_read_rejects_invalid_extrinsic() {
         headers[1].number,
     )
     .unwrap();
-    check(&store, bytes.clone(), None, &headers[1..], &bodies[1..]);
+    check(&store, bytes.clone(), false, &headers[1..], &bodies[1..]);
     let shukuzo_store::file::ReadFile { kind: _, range: _, rows, charge: _charge } =
         crate::code::read_file(&store, &bytes);
     assert!(matches!(
-        decoded(rows, &mapping(&code).0),
+        crate::code::typed_rows(&store, &Entry::Extrinsics, rows),
         Err(ref error) if error.kind() == ErrorKind::Source
     ));
 }
@@ -569,58 +498,24 @@ fn extrinsic_files_cross_execution_schema_ranges() {
     }
     .unwrap();
     let bytes = file(&store, &kind, 4092).unwrap();
-    check(&store, bytes.clone(), None, &headers[1..], &bodies[1..]);
-    let shukuzo_store::file::ReadFile { kind: _, range, rows, charge: _charge } =
-        crate::code::read_file(&store, &bytes);
-    assert_eq!(range, shukuzo_store::file::Range::Changes(4092..=4095));
-    for (code, start, end) in [(&old, 1, 1), (&substitute, 2, 2), (&new, 3, 4)] {
-        let blocks = headers[start].number..=headers[end].number;
-        let selected =
-            rows.iter().filter(|row| blocks.contains(&row.block)).cloned().collect::<Vec<_>>();
-        assert_ne!(selected, []);
-        let bytes = crate::code::write_file(
-            &store,
-            &kind,
-            &shukuzo_store::file::Range::Changes(blocks),
-            &selected,
-        );
-        check(&store, bytes, Some(&mapping(code)), &headers[start..=end], &bodies[start..=end]);
-    }
+    check(&store, bytes.clone(), true, &headers[1..], &bodies[1..]);
     let changes = store.changes(&kind, 4092).unwrap();
     let mut actual = BTreeMap::new();
     for batch in crate::code::typed_batches(&store, &changes).unwrap() {
         let blocks = batch.column(1).as_primitive::<arrow::datatypes::UInt32Type>();
         for row in 0..batch.num_rows() {
             let number = blocks.value(row);
-            let code = match number {
-                4092 => &old,
-                4093 => &substitute,
-                4094 | 4095 => &new,
-                _ => panic!("unexpected body block {number}"),
-            };
-            let table = mapping(code).0;
-            assert_eq!(batch.schema().field(3).data_type(), table.field().data_type());
-            // The typed row is the body's extrinsic: it decodes from those bytes alone.
-            let position = headers.iter().position(|header| header.number == number).unwrap();
-            let original = bodies[position].1[0].encode();
-            assert_eq!(
-                batch.column(3).slice(row, 1).to_data(),
-                table
-                    .rows(&[Some(&original)], &mut shukuzo_core::memory::Charge::default())
-                    .unwrap()
-                    .to_data()
-            );
-            let reconstructed = encoded(&table, batch.column(3).as_ref(), row);
-            assert_eq!(reconstructed, original);
-            assert!(actual.insert(number, reconstructed).is_none());
+            let call = decoded_call_value_bytes(&batch, row);
+            assert!(actual.insert(number, call).is_none());
         }
     }
     assert_eq!(
         actual,
-        headers[1..]
-            .iter()
-            .zip(&bodies[1..])
-            .map(|(header, (_, body))| (header.number, body[0].encode()))
-            .collect()
+        BTreeMap::from([
+            (4092, Call::Example(ExampleCall::Value(41_u32)).encode()),
+            (4093, Call::Example(ExampleCall::Value(43_u16)).encode()),
+            (4094, Call::Example(ExampleCall::Value(Compact(47_u32))).encode()),
+            (4095, Call::Example(ExampleCall::Value(Compact(53_u32))).encode()),
+        ])
     );
 }

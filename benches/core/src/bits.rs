@@ -7,8 +7,6 @@ use arrow::array::{ArrayRef, BooleanBuilder, ListBuilder};
 use arrow::datatypes::{DataType, Field};
 use scale_bits::scale::format::{Format, OrderFormat, StoreFormat};
 use scale_info::{PortableRegistry, Registry, TypeDef, TypeDefBitSequence};
-use shukuzo_core::decode::program::Program;
-use shukuzo_core::encode;
 
 const COUNT: usize = 256;
 const ROWS: usize = 1024;
@@ -37,8 +35,8 @@ pub(crate) fn run() {
                 bit_store_type: (*store_id).into(),
                 bit_order_type: ids[4].into(),
             });
-            let schema = crate::columns::portable(registry, id);
-            let program = Program::try_new(&schema, 0).unwrap();
+            let declared = crate::columns::portable(registry, id);
+            let program = declared.program();
             let format = Format::new(store, order);
             for bits in [0, 1, width + 1, 4096] {
                 let values: Vec<Vec<bool>> = (0..COUNT)
@@ -50,20 +48,16 @@ pub(crate) fn run() {
                     .collect();
                 for count in [1, 16, COUNT] {
                     let inputs: Vec<_> = encoded[..count].iter().map(Vec::as_slice).collect();
-                    let bytes = inputs.iter().map(|input| input.len()).sum();
                     let mut rest = inputs.clone();
                     let mut decode = || {
-                        crate::columns::finish(crate::columns::fill(
-                            &program, &inputs, &mut rest, bytes,
-                        ))
+                        crate::columns::finish(crate::columns::fill(&program, &inputs, &mut rest))
                     };
                     let column = Arc::clone(decode().value());
                     let library = || library(&inputs, format, program.field(), count * bits);
                     assert_eq!(column.as_ref(), library().as_ref());
                     let encode = || {
-                        let bound = encode::rows(&schema, 0, column.as_ref()).unwrap();
                         (0..count)
-                            .map(|row_index| bound.row(row_index).unwrap())
+                            .map(|row_index| declared.encode(column.as_ref(), row_index))
                             .collect::<Vec<_>>()
                     };
                     assert_eq!(encode(), encoded[..count]);
@@ -89,7 +83,7 @@ pub(crate) fn run() {
                                 .collect::<Vec<_>>()
                         },
                     );
-                    crate::columns::measure_pass(&schema, &program, &inputs, &name, iterations);
+                    crate::columns::measure_pass(&declared, &program, &inputs, &name, iterations);
                 }
             }
         }

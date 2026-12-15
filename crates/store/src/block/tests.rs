@@ -1,15 +1,12 @@
-use crate::block;
-use crate::block::BLOCKS;
-use crate::store::RESUME;
 use parity_scale_codec::{DecodeAll as _, Encode};
 use redb::{Database, ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use shukuzo_core::block::Header;
-use sp_consensus_grandpa::GRANDPA_ENGINE_ID;
-use sp_core::H256;
 use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::StateVersion;
+
+use crate::block;
 
 type Previous =
     (&'static [u8], Option<&'static [u8]>, Option<&'static [u8]>, u32, Option<&'static [u8]>);
@@ -41,7 +38,7 @@ pub(crate) fn justification(
     appended: u64,
 ) -> Result<Option<Vec<u8>>, crate::StoreError> {
     Ok(block::justifications(bytes, appended)?
-        .and_then(|proofs| proofs.into_justification(GRANDPA_ENGINE_ID)))
+        .and_then(|proofs| proofs.into_justification(sp_consensus_grandpa::GRANDPA_ENGINE_ID)))
 }
 
 #[test]
@@ -66,15 +63,15 @@ fn block_rows_keep_the_tuple_encoding() {
 
 #[test]
 fn block_keys_keep_the_tuple_encoding() {
-    use block::HASH_LEN;
     let keys = [
-        block::Key { number: 7, hash: [1; HASH_LEN] },
-        block::Key { number: 256, hash: [0; HASH_LEN] },
+        block::Key { number: 7, hash: [1; block::HASH_LEN] },
+        block::Key { number: 256, hash: [0; block::HASH_LEN] },
     ];
     let mut encoded = Vec::new();
     for key in keys {
         let bytes = <block::Key as redb::Value>::as_bytes(&key);
-        let written = <(u32, [u8; HASH_LEN]) as redb::Value>::as_bytes(&(key.number, key.hash));
+        let written =
+            <(u32, [u8; block::HASH_LEN]) as redb::Value>::as_bytes(&(key.number, key.hash));
         assert_eq!(bytes, written);
         assert_eq!(<block::Key as redb::Value>::from_bytes(&bytes), key);
         encoded.push(bytes);
@@ -82,19 +79,19 @@ fn block_keys_keep_the_tuple_encoding() {
     let [first, second] = encoded.as_slice() else { unreachable!("two keys were encoded") };
     assert_eq!(
         <block::Key as redb::Key>::compare(first, second),
-        <(u32, [u8; HASH_LEN]) as redb::Key>::compare(first, second)
+        <(u32, [u8; block::HASH_LEN]) as redb::Key>::compare(first, second)
     );
     assert_eq!(
         <block::Key as redb::Value>::fixed_width(),
-        <(u32, [u8; HASH_LEN]) as redb::Value>::fixed_width()
+        <(u32, [u8; block::HASH_LEN]) as redb::Value>::fixed_width()
     );
-    let name = <(u32, [u8; HASH_LEN]) as redb::Value>::type_name();
+    let name = <(u32, [u8; block::HASH_LEN]) as redb::Value>::type_name();
     assert_eq!(<block::Key as redb::Value>::type_name(), name);
 }
 
 #[test]
 fn raw_justifications_select_kept_proofs_and_preserve_scale_errors() {
-    let bytes = vec![(1_u64, (GRANDPA_ENGINE_ID, vec![7_u8; 12]))].encode();
+    let bytes = vec![(1_u64, (sp_consensus_grandpa::GRANDPA_ENGINE_ID, vec![7_u8; 12]))].encode();
     assert!(block::justifications(Some(&bytes), 0).unwrap().is_none());
     assert_eq!(justification(Some(&bytes), 1).unwrap(), Some(vec![7_u8; 12]));
     for bytes in [&bytes[..bytes.len() - 1], &[bytes.as_slice(), &[0]].concat()] {
@@ -109,9 +106,9 @@ fn body_writes_persist_and_previous_layout_is_refused() {
     let db = Database::create(directory.path().join("db")).unwrap();
     let header = Header {
         number: 1,
-        parent_hash: H256::zero(),
-        state_root: H256::zero(),
-        extrinsics_root: H256::zero(),
+        parent_hash: sp_core::H256::zero(),
+        state_root: sp_core::H256::zero(),
+        extrinsics_root: sp_core::H256::zero(),
         digest: Default::default(),
     };
     let extrinsics = [OpaqueExtrinsic::from_bytes(&vec![7_u8; 128].encode()).unwrap()];
@@ -119,7 +116,7 @@ fn body_writes_persist_and_previous_layout_is_refused() {
     let write = db.begin_write().unwrap();
     for _ in 0..2 {
         block::insert(
-            &mut write.open_table(BLOCKS).unwrap(),
+            &mut write.open_table(block::BLOCKS).unwrap(),
             &mut write.open_table(block::BODIES).unwrap(),
             &header.hash(),
             &header,
@@ -134,12 +131,18 @@ fn body_writes_persist_and_previous_layout_is_refused() {
     let db = Database::open(directory.path().join("db")).unwrap();
     let read = db.begin_read().unwrap();
     let old: redb::TableDefinition<'_, block::Key, Previous> = redb::TableDefinition::new("blocks");
-    assert!(matches!(read.open_table(old), Err(redb::TableError::TableTypeMismatch { .. })));
+    assert!(matches!(
+        read.open_table(old),
+        Err(redb::TableError::TableTypeMismatch { table: _, key: _, value: _ })
+    ));
     let rows: redb::TableDefinition<'_, (block::Key, u32), &'static [u8]> =
         redb::TableDefinition::new("bodies");
-    assert!(matches!(read.open_table(rows), Err(redb::TableError::TableTypeMismatch { .. })));
+    assert!(matches!(
+        read.open_table(rows),
+        Err(redb::TableError::TableTypeMismatch { table: _, key: _, value: _ })
+    ));
     let row = read
-        .open_table(BLOCKS)
+        .open_table(block::BLOCKS)
         .unwrap()
         .get(block::Key { number: 1, hash: header.hash().0 })
         .unwrap()
@@ -152,8 +155,8 @@ fn body_writes_persist_and_previous_layout_is_refused() {
     drop(previous);
     let previous = Database::open(directory.path().join("previous")).unwrap();
     assert!(matches!(
-        previous.begin_read().unwrap().open_table(BLOCKS),
-        Err(redb::TableError::TableTypeMismatch { .. })
+        previous.begin_read().unwrap().open_table(block::BLOCKS),
+        Err(redb::TableError::TableTypeMismatch { table: _, key: _, value: _ })
     ));
 
     let restored = body(
@@ -171,9 +174,9 @@ fn later_facts_preserve_body_and_captured_justifications() {
     let db = Database::create(directory.path().join("db")).unwrap();
     let header = Header {
         number: 1,
-        parent_hash: H256::zero(),
-        state_root: H256::zero(),
-        extrinsics_root: H256::zero(),
+        parent_hash: sp_core::H256::zero(),
+        state_root: sp_core::H256::zero(),
+        extrinsics_root: sp_core::H256::zero(),
         digest: Default::default(),
     };
     let hash = header.hash();
@@ -181,7 +184,7 @@ fn later_facts_preserve_body_and_captured_justifications() {
     let encoded_body = (StateVersion::V1, extrinsics.as_slice()).encode();
     let write = db.begin_write().unwrap();
     block::insert(
-        &mut write.open_table(BLOCKS).unwrap(),
+        &mut write.open_table(block::BLOCKS).unwrap(),
         &mut write.open_table(block::BODIES).unwrap(),
         &hash,
         &header,
@@ -194,24 +197,24 @@ fn later_facts_preserve_body_and_captured_justifications() {
     let captured = db.begin_read().unwrap();
     let write = db.begin_write().unwrap();
     block::insert(
-        &mut write.open_table(BLOCKS).unwrap(),
+        &mut write.open_table(block::BLOCKS).unwrap(),
         &mut write.open_table(block::BODIES).unwrap(),
         &hash,
         &header,
         Some(&(StateVersion::V1, extrinsics.as_slice().encode().as_slice())),
-        [(GRANDPA_ENGINE_ID, &[4, 5][..])],
+        [(sp_consensus_grandpa::GRANDPA_ENGINE_ID, &[4, 5][..])],
         1,
     )
     .unwrap();
     write.commit().unwrap();
     let read = db.begin_read().unwrap();
     let row = read
-        .open_table(BLOCKS)
+        .open_table(block::BLOCKS)
         .unwrap()
         .get(block::Key { number: 1, hash: hash.0 })
         .unwrap()
         .unwrap();
-    let block::Row { body: stored, proofs, revision, .. } = row.value();
+    let block::Row { body: stored, proofs, revision, header: _ } = row.value();
     assert_eq!(revision, 1);
     assert_eq!(stored, Some(true));
     let stored_body =
@@ -222,7 +225,7 @@ fn later_facts_preserve_body_and_captured_justifications() {
     assert_eq!(justification(proofs, 0).unwrap(), None);
     assert_eq!(justification(proofs, 1).unwrap(), Some(vec![4, 5]));
     let original = captured
-        .open_table(BLOCKS)
+        .open_table(block::BLOCKS)
         .unwrap()
         .get(block::Key { number: 1, hash: hash.0 })
         .unwrap()
@@ -232,12 +235,12 @@ fn later_facts_preserve_body_and_captured_justifications() {
     drop((row, read, original, captured));
     let write = db.begin_write().unwrap();
     block::insert(
-        &mut write.open_table(BLOCKS).unwrap(),
+        &mut write.open_table(block::BLOCKS).unwrap(),
         &mut write.open_table(block::BODIES).unwrap(),
         &hash,
         &header,
         Some(&(StateVersion::V1, extrinsics.as_slice().encode().as_slice())),
-        [(GRANDPA_ENGINE_ID, &[4, 5][..])],
+        [(sp_consensus_grandpa::GRANDPA_ENGINE_ID, &[4, 5][..])],
         2,
     )
     .unwrap();
@@ -245,12 +248,12 @@ fn later_facts_preserve_body_and_captured_justifications() {
     let competing = [OpaqueExtrinsic::from_bytes(&vec![9_u8, 8, 7, 6].encode()).unwrap()];
     let write = db.begin_write().unwrap();
     block::insert(
-        &mut write.open_table(BLOCKS).unwrap(),
+        &mut write.open_table(block::BLOCKS).unwrap(),
         &mut write.open_table(block::BODIES).unwrap(),
         &hash,
         &header,
         Some(&(StateVersion::V0, competing.as_slice().encode().as_slice())),
-        [(GRANDPA_ENGINE_ID, &[4, 5][..])],
+        [(sp_consensus_grandpa::GRANDPA_ENGINE_ID, &[4, 5][..])],
         3,
     )
     .unwrap();
@@ -259,7 +262,7 @@ fn later_facts_preserve_body_and_captured_justifications() {
     let db = Database::open(directory.path().join("db")).unwrap();
     let read = db.begin_read().unwrap();
     let row = read
-        .open_table(BLOCKS)
+        .open_table(block::BLOCKS)
         .unwrap()
         .get(block::Key { number: 1, hash: hash.0 })
         .unwrap()
@@ -284,16 +287,16 @@ fn proof_appends_keep_first_engines_and_count_payload_copies() {
     let db = Database::create(directory.path().join("db")).unwrap();
     let header = Header {
         number: 1,
-        parent_hash: H256::zero(),
-        state_root: H256::zero(),
-        extrinsics_root: H256::zero(),
+        parent_hash: sp_core::H256::zero(),
+        state_root: sp_core::H256::zero(),
+        extrinsics_root: sp_core::H256::zero(),
         digest: Default::default(),
     };
     let key = block::Key { number: header.number, hash: header.hash().0 };
     let held = [vec![3; 8191], vec![5; 12_347]];
     let added = [7; 17];
     let write = db.begin_write().unwrap();
-    let mut blocks = write.open_table(BLOCKS).unwrap();
+    let mut blocks = write.open_table(block::BLOCKS).unwrap();
     let mut bodies = write.open_table(block::BODIES).unwrap();
     block::insert(
         &mut blocks,
@@ -301,7 +304,10 @@ fn proof_appends_keep_first_engines_and_count_payload_copies() {
         &header.hash(),
         &header,
         None,
-        [(GRANDPA_ENGINE_ID, held[0].as_slice()), (*b"BABE", held[1].as_slice())],
+        [
+            (sp_consensus_grandpa::GRANDPA_ENGINE_ID, held[0].as_slice()),
+            (*b"BABE", held[1].as_slice()),
+        ],
         1,
     )
     .unwrap();
@@ -313,7 +319,7 @@ fn proof_appends_keep_first_engines_and_count_payload_copies() {
             &header,
             None,
             [
-                (GRANDPA_ENGINE_ID, &[9][..]),
+                (sp_consensus_grandpa::GRANDPA_ENGINE_ID, &[9][..]),
                 (*b"aura", added.as_slice()),
                 (*b"aura", &[8][..]),
                 (*b"BABE", &[6][..]),
@@ -324,7 +330,7 @@ fn proof_appends_keep_first_engines_and_count_payload_copies() {
     });
     assert_eq!(copies, [0, 0]);
     let expected = vec![
-        (1_u64, (GRANDPA_ENGINE_ID, held[0].clone())),
+        (1_u64, (sp_consensus_grandpa::GRANDPA_ENGINE_ID, held[0].clone())),
         (1, (*b"BABE", held[1].clone())),
         (2, (*b"aura", added.to_vec())),
     ];
@@ -343,7 +349,7 @@ fn proof_appends_keep_first_engines_and_count_payload_copies() {
         &header.hash(),
         &header,
         None,
-        [(GRANDPA_ENGINE_ID, &[4][..]), (*b"aura", &[2][..])],
+        [(sp_consensus_grandpa::GRANDPA_ENGINE_ID, &[4][..]), (*b"aura", &[2][..])],
         3,
     )
     .unwrap();
@@ -444,9 +450,9 @@ fn body_rows_follow_forks_and_transaction_lifetimes() {
     let db = Database::create(directory.path().join("db")).unwrap();
     let headers = [1, 2].map(|byte| Header {
         number: 1,
-        parent_hash: H256::zero(),
-        state_root: H256::repeat_byte(byte),
-        extrinsics_root: H256::zero(),
+        parent_hash: sp_core::H256::zero(),
+        state_root: sp_core::H256::repeat_byte(byte),
+        extrinsics_root: sp_core::H256::zero(),
         digest: Default::default(),
     });
     let payloads = [vec![3_u8; 32], vec![7_u8; 64]];
@@ -456,7 +462,7 @@ fn body_rows_follow_forks_and_transaction_lifetimes() {
         .collect::<Vec<_>>();
     let write = db.begin_write().unwrap();
     {
-        let mut blocks = write.open_table(BLOCKS).unwrap();
+        let mut blocks = write.open_table(block::BLOCKS).unwrap();
         let mut bodies = write.open_table(block::BODIES).unwrap();
         for header in &headers {
             block::insert(
@@ -475,7 +481,7 @@ fn body_rows_follow_forks_and_transaction_lifetimes() {
     let captured = db.begin_read().unwrap();
     let write = db.begin_write().unwrap();
     block::remove(
-        &mut write.open_table(BLOCKS).unwrap(),
+        &mut write.open_table(block::BLOCKS).unwrap(),
         &mut write.open_table(block::BODIES).unwrap(),
         &block::Key { number: 1, hash: headers[0].hash().0 },
     )
@@ -483,7 +489,7 @@ fn body_rows_follow_forks_and_transaction_lifetimes() {
     write.commit().unwrap();
     let read = db.begin_read().unwrap();
     assert!(
-        read.open_table(BLOCKS)
+        read.open_table(block::BLOCKS)
             .unwrap()
             .get(block::Key { number: 1, hash: headers[0].hash().0 })
             .unwrap()
@@ -507,7 +513,7 @@ fn body_rows_follow_forks_and_transaction_lifetimes() {
     }
     let write = db.begin_write().unwrap();
     block::remove(
-        &mut write.open_table(BLOCKS).unwrap(),
+        &mut write.open_table(block::BLOCKS).unwrap(),
         &mut write.open_table(block::BODIES).unwrap(),
         &block::Key { number: 1, hash: headers[1].hash().0 },
     )
@@ -532,13 +538,13 @@ fn finalized_ranges_do_not_choose_unfinalized_forks() {
         for byte in hashes {
             let header = Header {
                 number,
-                parent_hash: H256::zero(),
-                state_root: H256::repeat_byte(byte),
-                extrinsics_root: H256::zero(),
+                parent_hash: sp_core::H256::zero(),
+                state_root: sp_core::H256::repeat_byte(byte),
+                extrinsics_root: sp_core::H256::zero(),
                 digest: Default::default(),
             };
             block::insert(
-                &mut write.open_table(BLOCKS).unwrap(),
+                &mut write.open_table(block::BLOCKS).unwrap(),
                 &mut write.open_table(block::BODIES).unwrap(),
                 &header.hash(),
                 &header,
@@ -549,7 +555,7 @@ fn finalized_ranges_do_not_choose_unfinalized_forks() {
             .unwrap();
         }
     }
-    let _ = write.open_table(RESUME).unwrap().insert(0, (1, [1; 32])).unwrap();
+    let _ = write.open_table(crate::store::RESUME).unwrap().insert(0, (1, [1; 32])).unwrap();
     write.commit().unwrap();
     let read = db.begin_read().unwrap();
     let numbers = block::rows(&read, 0..=2, 1)
@@ -559,7 +565,7 @@ fn finalized_ranges_do_not_choose_unfinalized_forks() {
     assert_eq!(numbers, [1]);
     assert!(
         block::at(
-            &read.open_table(BLOCKS).unwrap(),
+            &read.open_table(block::BLOCKS).unwrap(),
             2,
             crate::store::resume(&read).unwrap().committed.map(|head| head.number())
         )
@@ -577,9 +583,9 @@ fn a_body_is_one_row_holding_its_encoded_extrinsics() {
     let db = Database::create(directory.path().join("db")).unwrap();
     let headers = [1, 2].map(|byte| Header {
         number: 1,
-        parent_hash: H256::zero(),
-        state_root: H256::repeat_byte(byte),
-        extrinsics_root: H256::zero(),
+        parent_hash: sp_core::H256::zero(),
+        state_root: sp_core::H256::repeat_byte(byte),
+        extrinsics_root: sp_core::H256::zero(),
         digest: Default::default(),
     });
     let body = [vec![3_u8; 32], vec![7_u8; 300]]
@@ -587,7 +593,7 @@ fn a_body_is_one_row_holding_its_encoded_extrinsics() {
     let write = db.begin_write().unwrap();
     for (header, body) in headers.iter().zip([&body[..], &[]]) {
         block::insert(
-            &mut write.open_table(BLOCKS).unwrap(),
+            &mut write.open_table(block::BLOCKS).unwrap(),
             &mut write.open_table(block::BODIES).unwrap(),
             &header.hash(),
             header,
@@ -627,7 +633,7 @@ fn a_body_row_walk_refuses_a_row_its_count_does_not_describe() {
     let fewer = [&[1 << 2][..], &value[1..]].concat();
     for damaged in [&[][..], &value[..value.len() - 1], &value[..4], &more, &fewer] {
         let error = block::extrinsics(damaged, block::damaged)
-            .and_then(|walk| walk.collect::<Result<Vec<_>, _>>())
+            .and_then(Iterator::collect::<Result<Vec<_>, _>>)
             .unwrap_err();
         assert!(matches!(error, crate::StoreError::MalformedRecord), "{damaged:?}");
     }

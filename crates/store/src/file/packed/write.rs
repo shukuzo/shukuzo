@@ -1,17 +1,19 @@
 //! The packed writer: regions streamed into one file, then their directory and footer.
 
-use crate::StoreError;
-use crate::file::Domain;
-use crate::file::packed::directory::{
-    DIRECTORY_CHILD_BYTES, DIRECTORY_PAGE, DIRECTORY_PAGE_HEADER, Directory, DirectoryRoot, Footer,
-    Format, REGION_DESCRIPTOR_BYTES, Region, RegionKey, RegionRole,
-};
-use crate::file::raw::paged::{Compression, Keys, Pages};
-use crate::file::raw::{Claim, PayloadKind, Reads, add, checksum, length, reserve, size};
-use parity_scale_codec::Encode as _;
 use std::fs::File;
 use std::io::{BufWriter, Read as _, Seek as _, Write};
 use std::path::Path;
+
+use parity_scale_codec::Encode as _;
+
+use crate::StoreError;
+use crate::file::Domain;
+use crate::file::packed::directory::{
+    self, DIRECTORY_PAGE_HEADER, Directory, DirectoryRoot, Footer, Format, Region, RegionKey,
+    RegionRole,
+};
+use crate::file::raw::paged::{Compression, Keys, Pages};
+use crate::file::raw::{Claim, PayloadKind, Reads, length};
 
 /// The writer's output buffer, and the chunk a region copy streams through.
 pub(crate) const OUTPUT: usize = 64 << 10;
@@ -67,16 +69,16 @@ impl<'pending> DirectoryWriter<'pending> {
             let Some(next) = self.page.len().checked_add(added) else {
                 return Err(StoreError::InvalidExtent);
             };
-            if next > DIRECTORY_PAGE {
+            if next > directory::DIRECTORY_PAGE {
                 self.flush()?;
             }
         }
         let Some(required) = self.page.len().checked_add(added + DIRECTORY_PAGE_HEADER) else {
             return Err(StoreError::InvalidExtent);
         };
-        reserve(&mut self.page, required)?;
+        crate::file::raw::reserve(&mut self.page, required)?;
         if self.records == 0 {
-            reserve(&mut self.first, key.encoded_size())?;
+            crate::file::raw::reserve(&mut self.first, key.encoded_size())?;
             self.first.clear();
             key.encode_to(&mut self.first);
             self.page.extend([0; DIRECTORY_PAGE_HEADER]);
@@ -99,9 +101,9 @@ impl<'pending> DirectoryWriter<'pending> {
         let root = DirectoryRoot {
             at: self.bytes,
             len: length(self.page.len())?,
-            crc: checksum(&self.page),
+            crc: crate::file::raw::checksum(&self.page),
         };
-        let bytes = add(self.bytes, u64::from(length(self.page.len())?))?;
+        let bytes = crate::file::raw::add(self.bytes, u64::from(length(self.page.len())?))?;
         if self.nodes == 0 {
             let page = core::mem::take(&mut self.page);
             self.held = Some((page, root, core::mem::take(&mut self.first)));
@@ -148,20 +150,22 @@ impl<'pending> DirectoryWriter<'pending> {
         let (mut scratch, mut children) =
             self.spill.take().expect("a nonempty directory flushed one leaf");
         scratch.rewind().map_err(StoreError::Read)?;
-        reserve(&mut self.page, OUTPUT)?;
+        crate::file::raw::reserve(&mut self.page, OUTPUT)?;
         self.page.resize(OUTPUT, 0);
         let mut left = self.bytes;
+        // Bound: each chunk consumes up to OUTPUT bytes until no spilled bytes remain.
         while left != 0 {
             let step = left.min(u64::from(length(OUTPUT)?));
-            let Some(chunk) = self.page.get_mut(..size(step)?) else {
+            let Some(chunk) = self.page.get_mut(..crate::file::raw::size(step)?) else {
                 return Err(StoreError::MalformedPage);
             };
             scratch.read_exact(chunk).map_err(StoreError::Read)?;
             file.write_all(chunk).map_err(StoreError::Write)?;
             left -= step;
         }
-        let mut height = 1_u8;
+        let mut height: u8 = 1;
         let mut fence = Vec::new();
+        // Bound: each level groups at least two children per parent until one root remains.
         while self.nodes > 1 {
             children.rewind().map_err(StoreError::Read)?;
             scratch.set_len(0).map_err(StoreError::Write)?;
@@ -172,21 +176,22 @@ impl<'pending> DirectoryWriter<'pending> {
             self.records = 0;
             for ordinal in 0..nodes {
                 let child = DirectoryRoot::read(&mut children, &mut fence, limit)?;
-                let added = DIRECTORY_CHILD_BYTES + size_of::<u32>() + fence.len();
+                let added = directory::DIRECTORY_CHILD_BYTES + size_of::<u32>() + fence.len();
                 let Some(with_child) = self.page.len().checked_add(added) else {
                     return Err(StoreError::InvalidExtent);
                 };
-                if self.records >= 2 && nodes - ordinal >= 2 && with_child > DIRECTORY_PAGE {
+                let can_split = self.records >= 2 && nodes - ordinal >= 2;
+                if can_split && with_child > directory::DIRECTORY_PAGE {
                     self.parent(height, file, &mut scratch)?;
                 }
                 let Some(required) = self.page.len().checked_add(added + DIRECTORY_PAGE_HEADER)
                 else {
                     return Err(StoreError::InvalidExtent);
                 };
-                reserve(&mut self.page, required)?;
+                crate::file::raw::reserve(&mut self.page, required)?;
                 if self.records == 0 {
                     self.page.extend([0; DIRECTORY_PAGE_HEADER]);
-                    reserve(&mut self.first, fence.len())?;
+                    crate::file::raw::reserve(&mut self.first, fence.len())?;
                     self.first.clear();
                     self.first.extend_from_slice(&fence);
                 }
@@ -222,11 +227,11 @@ impl<'pending> DirectoryWriter<'pending> {
         let root = DirectoryRoot {
             at: self.bytes,
             len: length(self.page.len())?,
-            crc: checksum(&self.page),
+            crc: crate::file::raw::checksum(&self.page),
         };
         file.write_all(&self.page).map_err(StoreError::Write)?;
         root.write(next, &self.first)?;
-        self.bytes = add(self.bytes, u64::from(length(self.page.len())?))?;
+        self.bytes = crate::file::raw::add(self.bytes, u64::from(length(self.page.len())?))?;
         self.nodes += 1;
         self.page.clear();
         self.records = 0;
@@ -290,7 +295,7 @@ impl<'writer> Packed<'writer> {
             input,
             footer: Footer {
                 domain,
-                binding: (u64::from(length(binding.len())?), checksum(binding)),
+                binding: (u64::from(length(binding.len())?), crate::file::raw::checksum(binding)),
                 payload: 0,
                 directory: 0,
                 count: 0,
@@ -311,9 +316,9 @@ impl<'writer> Packed<'writer> {
     /// Trains the file's Keys dictionary over the Keys pages of the paged regions `regions`
     /// samples into one sample, before any region is written, and writes it as the file's first
     /// region when one is trained; the sample ends with the training.
-    pub(crate) fn train_keys(
+    pub(crate) fn train_keys<F: FnOnce(&mut Sampling<'_>) -> Result<(), StoreError>>(
         mut self,
-        regions: impl FnOnce(&mut Sampling<'_>) -> Result<(), StoreError>,
+        regions: F,
     ) -> Result<Self, StoreError> {
         if self.previous.is_some() {
             return Err(StoreError::MalformedPage);
@@ -326,7 +331,7 @@ impl<'writer> Packed<'writer> {
             let domain = self.footer.domain;
             let key = RegionKey::dictionary(domain);
             self.follows(&key, domain)?;
-            let base = add(self.footer.binding.0, self.footer.payload)?;
+            let base = crate::file::raw::add(self.footer.binding.0, self.footer.payload)?;
             self.file.write_all(&dictionary).map_err(StoreError::Write)?;
             let binding = compression.dictionary();
             let region = Region {
@@ -356,7 +361,7 @@ impl<'writer> Packed<'writer> {
         if key.role == RegionRole::Dictionary {
             return Err(StoreError::MalformedPage);
         }
-        let base = add(self.footer.binding.0, self.footer.payload)?;
+        let base = crate::file::raw::add(self.footer.binding.0, self.footer.payload)?;
         let (descriptor, blocks) = crate::file::raw::paged::write(
             &mut self.file,
             self.pending,
@@ -370,11 +375,30 @@ impl<'writer> Packed<'writer> {
         )?;
         let mut length = 0;
         for (section, _) in &descriptor.sections {
-            length = add(length, *section)?;
+            length = crate::file::raw::add(length, *section)?;
         }
         let region = Region { key, base, length, format: Format::Paged { descriptor } };
         self.describe(&region)?;
         Ok((self, Facts { region, blocks }))
+    }
+
+    pub(crate) fn finish(mut self) -> Result<(Claim, Directory, Finished), StoreError> {
+        let (directory_bytes, root, height) = self
+            .directory
+            .finish(&mut self.file, crate::file::raw::size(u64::from(self.footer.largest))?)?;
+        self.footer.directory = directory_bytes;
+        self.footer.root = root;
+        self.footer.height = height;
+        let (bytes, footer_crc) = self.footer.encode();
+        self.file.write_all(&bytes).map_err(StoreError::Write)?;
+        let (identity, mut file) = self.file.finish();
+        file.flush().map_err(StoreError::Write)?;
+        let finished = Finished { dictionary: self.keys, input: std::sync::Arc::new(self.input) };
+        Ok((
+            Claim { file: identity, footer_crc },
+            Directory { footer: self.footer, budget: self.budget, reads: Reads::default() },
+            finished,
+        ))
     }
 
     /// Checks that a region `key` over `domain` lies in this file's domain and follows the
@@ -397,36 +421,20 @@ impl<'writer> Packed<'writer> {
 
     /// Records `region`, whose bytes this file now ends with, in the directory and the footer.
     fn describe(&mut self, region: &Region) -> Result<(), StoreError> {
-        let Some(encoded) = region.key.encoded_size().checked_add(REGION_DESCRIPTOR_BYTES) else {
+        let Some(encoded) =
+            region.key.encoded_size().checked_add(directory::REGION_DESCRIPTOR_BYTES)
+        else {
             return Err(StoreError::InvalidExtent);
         };
-        reserve(&mut self.record, encoded)?;
+        crate::file::raw::reserve(&mut self.record, encoded)?;
         self.record.clear();
         region.encode_to(&mut self.record);
         self.directory.push(&region.key, &self.record)?;
         self.previous = Some(region.key.clone());
-        self.footer.payload = add(self.footer.payload, region.length)?;
-        self.footer.count = add(self.footer.count, 1)?;
+        self.footer.payload = crate::file::raw::add(self.footer.payload, region.length)?;
+        self.footer.count = crate::file::raw::add(self.footer.count, 1)?;
         self.footer.largest = self.footer.largest.max(length(self.record.len())?);
         Ok(())
-    }
-
-    pub(crate) fn finish(mut self) -> Result<(Claim, Directory, Finished), StoreError> {
-        let (directory_bytes, root, height) =
-            self.directory.finish(&mut self.file, size(u64::from(self.footer.largest))?)?;
-        self.footer.directory = directory_bytes;
-        self.footer.root = root;
-        self.footer.height = height;
-        let (bytes, footer_crc) = self.footer.encode();
-        self.file.write_all(&bytes).map_err(StoreError::Write)?;
-        let (identity, mut file) = self.file.finish();
-        file.flush().map_err(StoreError::Write)?;
-        let finished = Finished { dictionary: self.keys, input: std::sync::Arc::new(self.input) };
-        Ok((
-            Claim { file: identity, footer_crc },
-            Directory { footer: self.footer, budget: self.budget, reads: Reads::default() },
-            finished,
-        ))
     }
 }
 
@@ -441,7 +449,7 @@ impl Finished {
     /// A reader over `region`, which this writer wrote, within its own workspace.
     pub(crate) fn reader(&self, region: &Region) -> Result<Pages<'static>, StoreError> {
         let descriptor = region.descriptor()?;
-        let budget = size(descriptor.workspace()?)?;
+        let budget = crate::file::raw::size(descriptor.workspace()?)?;
         let reader = Pages::open(
             crate::file::Input::Shared(std::sync::Arc::clone(&self.input)),
             region.base,
@@ -459,10 +467,10 @@ impl Finished {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arrays, Packed};
     use crate::StoreError;
     use crate::file::Domain;
     use crate::file::packed::directory::RegionKey;
+    use crate::file::packed::write::{Arrays, Packed};
     use crate::file::raw::Row;
 
     impl Packed<'_> {

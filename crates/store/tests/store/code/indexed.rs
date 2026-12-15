@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arrow::array::{Array as _, BooleanArray, ListArray, RecordBatch, UInt32Array};
+use arrow::array::{Array as _, AsArray as _, BooleanArray, ListArray, RecordBatch, UInt32Array};
 use frame_metadata::{RuntimeMetadataPrefixed, v14, v15};
 use parity_scale_codec::Encode;
 use scale_info::{TypeInfo, meta_type};
@@ -263,20 +263,83 @@ fn list_and_binary_values_decode_by_block() {
         let value = batch.column_by_name("value").unwrap();
         assert_eq!(value.null_count(), 0);
         if shape == meta_type::<Vec<u8>>() {
-            assert_eq!(value.data_type(), &arrow::datatypes::DataType::Binary);
-        } else {
-            assert!(matches!(value.data_type(), arrow::datatypes::DataType::List(_)));
+            assert_eq!(value.data_type(), &arrow::datatypes::DataType::BinaryView);
+            let actual: Vec<&[u8]> =
+                (0..value.len()).map(|row| value.as_binary_view().value(row)).collect();
+            assert_eq!(actual, [&[7_u8, 9, 11][..], &[][..], &[13_u8, 17][..]]);
+        } else if shape == meta_type::<Vec<Vec<u32>>>() {
             let lists = value.as_any().downcast_ref::<ListArray>().unwrap();
-            assert_eq!(lists.value_length(1), 0);
-        }
-        let metadata = crate::code::declaration(&source, bootstrap + 2).unwrap().unwrap();
-        let storage =
-            source.storage(&metadata, &Entry::Main(Entry::of(&key).into_owned())).unwrap().unwrap();
-        let encode = shukuzo_core::encode::rows(storage.types(), 0, value.as_ref()).unwrap();
-        for (row, expected) in values[1..].iter().enumerate() {
-            assert_eq!(encode.row(row).unwrap(), *expected);
+            assert_eq!(
+                nested_u32_lists(lists),
+                vec![
+                    vec![vec![], vec![7_u32, 9]],
+                    Vec::<Vec<u32>>::new(),
+                    vec![vec![13_u32], vec![]],
+                ]
+            );
+        } else {
+            let lists = value.as_any().downcast_ref::<ListArray>().unwrap();
+            assert_eq!(
+                decoded_item_lists(lists),
+                vec![
+                    vec![
+                        (String::from("Leaf"), Some(5), None),
+                        (String::from("Branch"), None, Some(vec![])),
+                        (String::from("Leaf"), Some(7), None),
+                    ],
+                    Vec::new(),
+                    vec![
+                        (String::from("Leaf"), Some(9), None),
+                        (String::from("Branch"), None, Some(vec![13])),
+                    ],
+                ]
+            );
         }
     }
+}
+
+fn nested_u32_lists(lists: &ListArray) -> Vec<Vec<Vec<u32>>> {
+    let mut rows = Vec::with_capacity(lists.len());
+    for row in 0..lists.len() {
+        let inner = lists.value(row);
+        let inner = inner.as_list::<i32>();
+        let mut items = Vec::with_capacity(inner.len());
+        for index in 0..inner.len() {
+            let values = inner.value(index);
+            let values = values.as_primitive::<arrow::datatypes::UInt32Type>();
+            items.push(Vec::from(values.values().as_ref()));
+        }
+        rows.push(items);
+    }
+    rows
+}
+
+type DecodedItem = (String, Option<u32>, Option<Vec<u32>>);
+
+fn decoded_item_lists(lists: &ListArray) -> Vec<Vec<DecodedItem>> {
+    let mut rows = Vec::with_capacity(lists.len());
+    for row in 0..lists.len() {
+        let items = lists.value(row);
+        let items = items.as_struct();
+        let tags = items.column_by_name("tag").unwrap().as_string_view();
+        let leaves =
+            items.column_by_name("Leaf").unwrap().as_primitive::<arrow::datatypes::UInt32Type>();
+        let branches = items.column_by_name("Branch").unwrap().as_list::<i32>();
+        let mut decoded = Vec::with_capacity(items.len());
+        for index in 0..items.len() {
+            let leaf = if leaves.is_valid(index) { Some(leaves.value(index)) } else { None };
+            let branch = if branches.is_valid(index) {
+                let values = branches.value(index);
+                let values = values.as_primitive::<arrow::datatypes::UInt32Type>();
+                Some(Vec::from(values.values().as_ref()))
+            } else {
+                None
+            };
+            decoded.push((String::from(tags.value(index)), leaf, branch));
+        }
+        rows.push(decoded);
+    }
+    rows
 }
 
 #[test]
@@ -369,11 +432,11 @@ fn indexed_empty_values_are_distinct() {
     let values = batch.column(2).as_any().downcast_ref::<ListArray>().unwrap();
     assert_eq!(values.value_offsets(), &[0, 2, 2, 2, 2]);
     assert!(values.is_null(2));
-    let metadata = crate::code::declaration(&source, first + 4).unwrap().unwrap();
-    let entry = Entry::Main(Entry::of(&key).into_owned());
-    let storage = source.storage(&metadata, &entry).unwrap().unwrap();
-    let encode = shukuzo_core::encode::rows(storage.types(), 0, values).unwrap();
-    assert_eq!(encode.row(0).unwrap(), vec![None, Some(7_u32)].encode());
+    let first_items = values.value(0);
+    assert_eq!(
+        first_items.as_primitive::<arrow::datatypes::UInt32Type>().iter().collect::<Vec<_>>(),
+        [None, Some(7_u32)]
+    );
     let received = written::held(&source, &changes);
     let imported = crate::code::typed_batches(&source, &received).unwrap();
     assert_eq!(imported[0], *batch);

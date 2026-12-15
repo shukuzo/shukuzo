@@ -1,6 +1,7 @@
 mod produce;
 
-use crate::support::{chain, proof};
+use std::collections::BTreeSet;
+use std::io::Cursor;
 use std::sync::Arc;
 
 use either::Either;
@@ -17,8 +18,8 @@ use sp_core::H256;
 use sp_runtime::Digest;
 use sp_storage::{ChildInfo, ChildType, PrefixedStorageKey};
 use sp_trie::StorageProof;
-use std::collections::BTreeSet;
-use std::io::Cursor;
+
+use crate::support::{chain, proof};
 
 fn finalized(root: H256) -> (shukuzo_store::chain::Request, Finalized) {
     let header = Header {

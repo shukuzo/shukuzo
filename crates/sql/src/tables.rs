@@ -23,7 +23,7 @@ use shukuzo_core::merkle::Entry;
 
 use datafusion::logical_expr::{LogicalPlanBuilder, TableType};
 use datafusion::sql::sqlparser::tokenizer::Location;
-use shukuzo_store::runtime::{Facts, Metadata};
+use frame_metadata::RuntimeMetadata;
 
 use core::ops::RangeInclusive;
 use core::pin::Pin;
@@ -50,10 +50,13 @@ pub(crate) struct Tables {
     pub code_error: Option<Arc<DataFusionError>>,
 }
 
-/// The head's execution code: its code hash and declarations.
+/// The length of a runtime code hash, in bytes.
+const CODE_HASH_BYTES: usize = 32;
+
+/// The head's execution code: its hash and declared pallet/storage entry names.
 pub(crate) struct HeadCode {
-    pub hash: [u8; IDENTITY_LEN],
-    pub facts: Arc<Facts>,
+    pub hash: [u8; CODE_HASH_BYTES],
+    pub pallets: Vec<(String, Vec<String>)>,
 }
 
 /// Providers keyed by relation name or by table function and evaluated arguments.
@@ -114,7 +117,7 @@ enum Call {
     Extrinsics {
         blocks: RangeInclusive<u32>,
         columns: arguments::Columns,
-        signer: Option<ScalarValue>,
+        signer: Option<(String, ScalarValue)>,
     },
     Changes {
         name: TableReference,
@@ -231,8 +234,8 @@ impl Tables {
             Some(selection) => {
                 let hash = selection.code().hash();
                 let metadata = selection.code().metadata().map_err(external("tables"))?;
-                let facts = facts(view.store(), &metadata)?;
-                Ok(Some(HeadCode { hash, facts }))
+                let pallets = declared_pallets(&metadata.original().1)?;
+                Ok(Some(HeadCode { hash, pallets }))
             }
             None => Ok(None),
         }
@@ -335,14 +338,33 @@ impl Tables {
     }
 }
 
-/// The facts of `metadata`, which typed relations require to be portable.
-pub(crate) fn facts(store: &Store, metadata: &Metadata) -> Result<Arc<Facts>> {
-    let Some(facts) = store.facts(metadata).map_err(external("facts"))? else {
-        return Err(DataFusionError::Plan(String::from(
-            "typed relations require portable metadata",
-        )));
+macro_rules! collect_pallets {
+    ($native:ident) => {
+        $native
+            .pallets
+            .iter()
+            .map(|pallet| {
+                let entries = match pallet.storage.as_ref() {
+                    Some(storage) => {
+                        storage.entries.iter().map(|entry| entry.name.clone()).collect()
+                    }
+                    None => Vec::new(),
+                };
+                (pallet.name.clone(), entries)
+            })
+            .collect()
     };
-    Ok(facts)
+}
+
+/// The pallet and storage entry names `metadata` declares, requiring portable metadata.
+fn declared_pallets(metadata: &RuntimeMetadata) -> Result<Vec<(String, Vec<String>)>> {
+    #[expect(clippy::wildcard_enum_match_arm, reason = "only V14 to V16 carry portable metadata")]
+    match metadata {
+        RuntimeMetadata::V14(native) => Ok(collect_pallets!(native)),
+        RuntimeMetadata::V15(native) => Ok(collect_pallets!(native)),
+        RuntimeMetadata::V16(native) => Ok(collect_pallets!(native)),
+        _ => Err(DataFusionError::Plan(String::from("typed relations require portable metadata"))),
+    }
 }
 
 /// Records `name`, refused when another object of the catalog already has it.
@@ -396,13 +418,13 @@ pub(crate) fn declare(
     // an entry it declares twice.
     let mut head = BTreeSet::from(reserved.clone());
     let pallets = match code {
-        Some(code) => code.facts.pallets(),
+        Some(code) => code.pallets.as_slice(),
         None => &[],
     };
-    for pallet in pallets {
-        reserve(&mut head, &TableReference::bare(pallet.name()))?;
-        for (entry, _, _) in pallet.entries() {
-            reserve(&mut head, &TableReference::partial(pallet.name(), entry))?;
+    for (pallet, entries) in pallets {
+        reserve(&mut head, &TableReference::bare(pallet.as_str()))?;
+        for entry in entries {
+            reserve(&mut head, &TableReference::partial(pallet.as_str(), entry.as_str()))?;
         }
     }
     let mut names = BTreeSet::from(reserved);
@@ -670,8 +692,12 @@ impl PalletSchema {
         let (selection, head, current) = if let Some(statement) = point {
             let head = statement.tables.head.header().number;
             let mut charge = statement.declaration_charge()?;
-            let declared =
-                storage::Declared::read(&statement.view, &entry, head, statement.declaration_charge()?)?;
+            let declared = storage::Declared::read(
+                &statement.view,
+                &entry,
+                head,
+                statement.declaration_charge()?,
+            )?;
             (declared.point(&entry, head, &mut charge)?, head, true)
         } else {
             let head = self.source.declared_at;
@@ -792,51 +818,21 @@ impl Statement {
             for (index, span, held) in rows.typed(&(first..=last)) {
                 match held {
                     Held::Typed { declared: Some((resolved, code)), retained: _ } => {
-                        if declared.contains_key(&index) {
-                            continue;
-                        }
-                        let (_, spec) =
-                            self.tables.store.declaring(code).map_err(external("variant"))?;
-                        let wire = match resolved.definition.as_ref() {
-                            code::declared::Definition::Call(wire)
-                            | code::declared::Definition::Event(wire) => wire,
-                            _ => {
-                                return Err(DataFusionError::Internal(String::from(
-                                    "variant declaration is not an arm",
-                                )));
-                            }
-                        };
-                        let tree = shukuzo_core::schema::declaration::Tree::Record(
-                            wire.root.fields.clone(),
-                        );
-                        let binding =
-                            resolved.bind(&tree, &wire.definitions).map_err(external("variant"))?;
-                        let outer = binding.outer.map(|wire| wire.cloned());
-                        let run = crate::variant::Run {
-                            blocks: rows.interval(index),
-                            arm: Some(crate::variant::Arm {
-                                spec,
-                                indices: wire.root.indices,
-                                fields: wire.root.fields.clone(),
-                                definitions: wire.definitions.clone(),
-                                outer,
-                            }),
-                        };
-                        let _ = declared.insert(index, run);
+                        self.record_variant_run(
+                            &mut declared,
+                            index,
+                            rows.interval(index),
+                            Some((resolved, code)),
+                        )?;
                     }
                     Held::Typed { declared: None, retained: _ } => {
-                        if declared.contains_key(&index) {
-                            continue;
-                        }
-                        let run =
-                            crate::variant::Run { blocks: rows.interval(index), arm: None };
-                        let _ = declared.insert(index, run);
+                        self.record_variant_run(&mut declared, index, rows.interval(index), None)?;
                     }
                     Held::Unread(_) | Held::Untyped(Some(_)) => {
                         let failure = crate::error::declared::failed(
                             &self.view,
                             *span.start(),
-                            &written.to_string(),
+                            &format!("{written}"),
                             "a variant",
                             held.reason(),
                             &mut charge,
@@ -852,6 +848,64 @@ impl Statement {
             }
         }
         Ok(Ok(declared.into_values().collect()))
+    }
+
+    fn record_variant_run(
+        &self,
+        declared: &mut BTreeMap<usize, crate::variant::Run>,
+        index: usize,
+        blocks: RangeInclusive<u32>,
+        entry: Option<(&code::declared::Resolved, &[u8; CODE_HASH_BYTES])>,
+    ) -> Result<()> {
+        let std::collections::btree_map::Entry::Vacant(slot) = declared.entry(index) else {
+            return Ok(());
+        };
+        let run = match entry {
+            Some((resolved, code)) => self.variant_run(blocks, resolved, code)?,
+            None => crate::variant::Run { blocks, arm: None },
+        };
+        let _ = slot.insert(run);
+        Ok(())
+    }
+
+    fn variant_run(
+        &self,
+        blocks: RangeInclusive<u32>,
+        resolved: &code::declared::Resolved,
+        code: &[u8; CODE_HASH_BYTES],
+    ) -> Result<crate::variant::Run> {
+        let spec =
+            self.tables.store.runtime_version(code).map_err(external("variant"))?.spec_version;
+        let wire = match resolved.definition.as_ref() {
+            code::declared::Definition::Call(wire) | code::declared::Definition::Event(wire) => {
+                wire
+            }
+            code::declared::Definition::Storage { prefix: _, entry: _ }
+            | code::declared::Definition::Extension(_)
+            | code::declared::Definition::Error(_)
+            | code::declared::Definition::Constant(_)
+            | code::declared::Definition::Api(_)
+            | code::declared::Definition::View(_)
+            | code::declared::Definition::Outer(_)
+            | code::declared::Definition::Index(_) => {
+                return Err(DataFusionError::Internal(String::from(
+                    "variant declaration is not an arm",
+                )));
+            }
+        };
+        let tree = shukuzo_core::schema::declaration::Tree::Record(wire.root.fields.clone());
+        let binding = resolved.bind(&tree, &wire.definitions).map_err(external("variant"))?;
+        let outer = binding.outer.map(|slot| slot.map(Arc::clone));
+        Ok(crate::variant::Run {
+            blocks,
+            arm: Some(crate::variant::Arm {
+                spec,
+                indices: wire.root.indices,
+                fields: wire.root.fields.clone(),
+                definitions: wire.definitions.clone(),
+                outer,
+            }),
+        })
     }
 
     pub(crate) fn field_owners(&self) -> Vec<FieldOwner> {
@@ -883,7 +937,7 @@ impl Statement {
         &self,
         blocks: RangeInclusive<u32>,
         columns: &arguments::Columns,
-        signer: Option<&ScalarValue>,
+        signer: Option<&(String, ScalarValue)>,
     ) -> Result<ViewTable> {
         let entry = Entry::Extrinsics;
         if blocks.is_empty() {
@@ -909,17 +963,11 @@ impl Statement {
             || columns.alias_count() > FIXED_COLUMNS
         {
             let mut charge = self.declaration_charge()?;
-            let want_signer = signer.is_some() || columns.uses("signed_account");
-            let signed = crate::error::declared::read_extrinsics(
-                &self.view,
-                &blocks,
-                want_signer,
-                &mut charge,
-            )?;
+            let signed = crate::error::declared::read_extrinsics(&self.view, &blocks, &mut charge)?;
             let selected = self.body_declarations(&blocks)?;
             let aligned = storage::bodies(Some(self), &blocks, &selected, columns)?;
             let postings = match signer {
-                Some(literal) => crate::signers::postings(self, &blocks, literal, &signed)?,
+                Some(signer) => crate::signers::postings(self, &blocks, signer, &signed)?,
                 None => Vec::new(),
             };
             let declarations = selected.into_iter().map(Arc::new).collect();
@@ -943,8 +991,6 @@ impl Statement {
         let mut charge = self.declaration_charge()?;
         let rows =
             storage::Rows::read(&self.view, Kind::Extension, "", "", *blocks.end(), &mut charge)?;
-        let runtime_runs =
-            self.view.runtime_runs(blocks, &mut charge).map_err(external("extrinsics"))?;
         // reason: genesis has no body.
         let bodies = (*blocks.start()).max(1)..=*blocks.end();
         let mut selected = Vec::new();
@@ -974,17 +1020,11 @@ impl Statement {
                 }
             };
             let store = &self.tables.store;
-            let (identity, spec) = store.declaring(code).map_err(external("extrinsics"))?;
-            let has_signer =
-                runtime_runs.iter().find(|run| run.blocks.contains(&first)).is_some_and(|run| {
-                    run.resolution.as_ref().is_ok_and(|outcomes| outcomes.signer().is_some())
-                });
+            let spec = store.runtime_version(code).map_err(external("extrinsics"))?.spec_version;
             selected.push(storage::BodyDeclaration {
                 first,
                 spec,
-                identity,
                 resolved: Arc::new(resolved.clone()),
-                has_signer,
             });
         }
         Ok(selected)
@@ -1541,9 +1581,7 @@ fn merge_storage_shapes(
 }
 
 fn reads_body_layout(columns: &arguments::Columns) -> bool {
-    ["preamble", "address", "signature", "call", "extensions", "signed_account"]
-        .iter()
-        .any(|name| columns.uses(name))
+    ["preamble", "address", "signature", "call", "extensions"].iter().any(|name| columns.uses(name))
 }
 
 /// The entries a relation over the runtime code reads.

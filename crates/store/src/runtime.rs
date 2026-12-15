@@ -10,11 +10,8 @@ use parking_lot::Mutex;
 use redb::{ReadableDatabase as _, ReadableTable as _, TableDefinition};
 use sc_executor::read_embedded_version;
 use sc_executor_common::runtime_blob::RuntimeBlob;
-use scale_info::PortableRegistry;
 use schnellru::{ByLength, LruMap};
 use serde_json::value::RawValue;
-use shukuzo_core::extrinsic::table::Table;
-use shukuzo_core::merkle::Entry;
 use shukuzo_executor::Executor;
 use sp_core::traits::{CallContext, RuntimeCode, WrappedRuntimeCode};
 use sp_core::{H256, OpaqueMetadata};
@@ -23,8 +20,7 @@ use sp_version::RuntimeVersion;
 
 use crate::chain::Spec;
 use crate::code::declared::compile::{self, Names};
-use crate::code::declared::{Duration, Outcomes, Resolution, Unread};
-use crate::schema::{Pallet, Storage};
+use crate::code::declared::{Duration, Resolution, Unread};
 use crate::{Store, StoreError};
 
 /// The length of a BLAKE2-256 digest in bytes: a code hash and a metadata identity.
@@ -62,16 +58,13 @@ impl Metadata {
         &self.resolution
     }
 
-    pub(crate) fn pallets(&self) -> &[Arc<Pallet>] {
-        self.declarations.as_ref().expect("read metadata has a portable registry")
-    }
-
     /// The metadata the runtime declared.
     pub fn original(&self) -> &Arc<RuntimeMetadataPrefixed> {
         &self.original.0
     }
 
     /// The identity of the declared metadata.
+    #[cfg(any(test, feature = "testing"))]
     pub fn identity(&self) -> [u8; DIGEST_BYTES] {
         self.original.1
     }
@@ -584,16 +577,6 @@ impl Store {
         Ok(prepared.metadata()?.map(|metadata| (prepared.version.clone(), metadata.identity())))
     }
 
-    /// The metadata identity and spec version of the code `hash` names, which the declaration
-    /// history records with every declaration it holds; refused where `runtimes` holds none.
-    pub fn declaring(
-        &self,
-        hash: &[u8; DIGEST_BYTES],
-    ) -> Result<([u8; DIGEST_BYTES], u32), StoreError> {
-        let held = self.runtimes().declarer(hash)?.ok_or(StoreError::UnknownMetadata)?;
-        Ok((held.identity.ok_or(StoreError::UnsupportedMetadata)?, held.spec))
-    }
-
     /// The version named by an authenticated code hash, from its facts or its kept storage value.
     pub fn runtime_version(&self, hash: &[u8; DIGEST_BYTES]) -> Result<RuntimeVersion, StoreError> {
         match self.runtimes().version(hash)? {
@@ -601,44 +584,6 @@ impl Store {
             None => Ok(crate::code::history::runtime(self, hash, None)?.version().clone()),
         }
     }
-
-    /// The metadata identity named by an authenticated code hash, prepared once when missing.
-    pub fn metadata_identity(
-        &self,
-        hash: &[u8; DIGEST_BYTES],
-    ) -> Result<[u8; DIGEST_BYTES], StoreError> {
-        let found =
-            match self.runtimes().declarer_or(hash, |row| Prepared::decode(row).map(Arc::new))? {
-                Ok(declared) => return declared.identity.ok_or(StoreError::UnsupportedMetadata),
-                Err(found) => found,
-            };
-        let code = crate::code::history::runtime(self, hash, found.clone())?;
-        let _ = code.recorded(found);
-        Ok(code.metadata()?.identity())
-    }
-}
-
-/// The metadata `identity` names among the runtimes `runtimes` records in `read`.
-pub(crate) fn metadata_for_identity(
-    read: &redb::ReadTransaction,
-    identity: &[u8; DIGEST_BYTES],
-) -> Result<Option<Metadata>, StoreError> {
-    let table = read.open_table(PREPARED)?;
-    for row in table.iter()? {
-        let (_, value) = row?;
-        let mut bytes = value.value();
-        let (_, Some(Ok(resolution))) = head::<Arc<Resolution>, _>(&mut bytes)? else {
-            continue;
-        };
-        if resolution.as_ref().as_ref().is_ok_and(|outcomes| outcomes.identity == *identity) {
-            let selected = Vec::<u8>::decode(&mut bytes)?;
-            let metadata = Metadata::decode(&selected, Some(resolution), None)?;
-            if metadata.identity() == *identity {
-                return Ok(Some(metadata));
-            }
-        }
-    }
-    Ok(None)
 }
 
 fn stored(store: &Store, hash: &[u8; DIGEST_BYTES]) -> Result<Option<Arc<Prepared>>, StoreError> {
@@ -704,15 +649,6 @@ fn write_recording(
     Ok(())
 }
 
-/// Extrinsic tables kept derived: one per metadata identity, so typed bodies of every runtime a
-/// chain declares derive once per process, without recompiling the runtimes `RUNTIMES` evicted.
-/// A runtime upgrade must increase `spec_version` (`frame_system` `can_set_code`,
-/// `substrate/frame/system/src/lib.rs:2343`), so a chain whose `spec_version` is below this bound
-/// has declared fewer runtimes.
-const TABLES: u32 = 1024;
-const _: () = assert!(RUNTIMES < TABLES);
-/// Declared storage schemas kept derived: every entry of those runtimes.
-const SCHEMAS: u32 = 8192;
 /// Keys are content hashes already, so the maps hash them deterministically, as the node cache does.
 type Map<K, V> = LruMap<K, V, ByLength, BuildHasherDefault<DefaultHasher>>;
 
@@ -741,79 +677,15 @@ fn idle_preparation(facts: &Arc<Prepared>) -> bool {
     Arc::strong_count(facts) == 1
 }
 
-#[expect(
-    clippy::ref_option,
-    reason = "`trim` hands each stored value to its predicate by reference"
-)]
-fn idle_facts(facts: &Option<Arc<Facts>>) -> bool {
-    facts.as_ref().is_none_or(|facts| Arc::strong_count(facts) == 1 && !facts.types.is_shared())
-}
-
 fn map<K: core::hash::Hash + PartialEq, V>(capacity: u32) -> Map<K, V> {
     LruMap::with_hasher(ByLength::new(capacity), BuildHasherDefault::default())
 }
 
-/// What portable metadata declares independent of any state: its prepared types and its pallets'
-/// storage and event facts.
-#[derive(Debug)]
-pub struct Facts {
-    metadata: Metadata,
-    types: shukuzo_core::schema::Schema,
-}
-
-impl Facts {
-    /// The metadata these facts derive from.
-    pub fn metadata(&self) -> &Metadata {
-        &self.metadata
-    }
-
-    /// The metadata's types, prepared for decoding.
-    pub fn types(&self) -> &shukuzo_core::schema::Schema {
-        &self.types
-    }
-
-    /// The pallets' storage declarations, with each entry's own typing result.
-    pub fn pallets(&self) -> &[Arc<Pallet>] {
-        self.metadata.pallets()
-    }
-
-    /// The structural outcomes recorded at metadata admission.
-    pub fn outcomes(&self) -> &Outcomes {
-        self.metadata.resolution().as_ref().expect("facts require readable metadata")
-    }
-
-    /// The metadata's portable type registry.
-    pub fn registry(&self) -> &PortableRegistry {
-        // reason: facts exist only for metadata with a portable registry.
-        shukuzo_core::schema::registry(&self.metadata.original().1)
-            .expect("portable metadata has a registry")
-    }
-}
-
-/// Substitution needs the spec even when the code has no Metadata API.
-#[derive(Clone, Copy)]
-pub(crate) struct Declarer {
-    pub identity: Option<[u8; DIGEST_BYTES]>,
-    pub spec: u32,
-}
-
-/// Executable runtimes, derived once per content hash, sharing their `Code`. What
-/// metadata alone declares is keyed by the metadata identity, so an imported file's declared
-/// identity finds its schema without resolving history.
+/// Executable runtimes, derived once per content hash, sharing their `Code`.
 /// Every key is content, so no entry is stale.
 pub(crate) struct Cache {
     codes: Mutex<Map<[u8; DIGEST_BYTES], Arc<Code>>>,
     preparations: Mutex<Owners<Arc<Prepared>>>,
-    facts: Mutex<Owners<Option<Arc<Facts>>>>,
-    tables: Mutex<Map<[u8; DIGEST_BYTES], Option<Arc<Table>>>>,
-    #[expect(
-        clippy::type_complexity,
-        reason = "a metadata identity and an entry's canonical bytes key one declared schema"
-    )]
-    schemas: Mutex<Map<([u8; DIGEST_BYTES], Vec<u8>), Option<Arc<Storage>>>>,
-    /// Each code's metadata identity and spec version, by which a schema the code declares is
-    /// found without its metadata.
-    identities: Mutex<Map<[u8; DIGEST_BYTES], Declarer>>,
     executor: Executor,
     #[expect(
         clippy::disallowed_types,
@@ -823,8 +695,7 @@ pub(crate) struct Cache {
 }
 
 /// The runtime cache's maps, in the order `Cache::entries` counts them.
-pub(crate) const MAPS: [&str; 6] =
-    ["codes", "preparations", "facts", "tables", "schemas", "identities"];
+pub(crate) const MAPS: [&str; 2] = ["codes", "preparations"];
 
 impl Cache {
     /// Each map's entries, in `MAPS` order: the count each evicts or trims by. Each count is its
@@ -832,11 +703,7 @@ impl Cache {
     pub(crate) fn entries(&self) -> [usize; MAPS.len()] {
         let codes = self.codes.lock().len();
         let preparations = self.preparations.lock().len();
-        let facts = self.facts.lock().len();
-        let tables = self.tables.lock().len();
-        let schemas = self.schemas.lock().len();
-        let identities = self.identities.lock().len();
-        [codes, preparations, facts, tables, schemas, identities]
+        [codes, preparations]
     }
 
     /// Starts from the chain input's own runtimes, which the chain keeps derived.
@@ -854,129 +721,9 @@ impl Cache {
         Self {
             codes: Mutex::new(codes),
             preparations: Mutex::new(Owners::default()),
-            facts: Mutex::new(Owners::default()),
-            tables: Mutex::new(map(TABLES)),
-            schemas: Mutex::new(map(SCHEMAS)),
-            // reason: a schema is found through its code's identity, so as many are kept.
-            identities: Mutex::new(map(SCHEMAS)),
             executor: chain.executor().clone(),
             store,
         }
-    }
-
-    /// The facts metadata `identity` declares, from `metadata` on a miss; `None` for metadata
-    /// without a portable registry.
-    pub(crate) fn facts(
-        &self,
-        identity: &[u8; DIGEST_BYTES],
-        metadata: impl FnOnce() -> Result<Option<Metadata>, StoreError>,
-    ) -> Result<Option<Arc<Facts>>, StoreError> {
-        {
-            let mut facts = self.facts.lock();
-            trim(&mut facts, RUNTIMES, idle_facts);
-            if let Some(facts) = facts.get(identity) {
-                return Ok(facts.clone());
-            }
-        }
-        let metadata = metadata()?;
-        let mut facts = self.facts.lock();
-        trim(&mut facts, RUNTIMES, idle_facts);
-        if let Some(facts) = facts.get(identity) {
-            return Ok(facts.clone());
-        }
-        let derived = match metadata {
-            Some(metadata) => {
-                let Ok(outcomes) = metadata.resolution() else { return Ok(None) };
-                let types = shukuzo_core::schema::Schema::try_from_outer(
-                    Arc::clone(metadata.original()),
-                    &metadata.identity(),
-                    &outcomes.outer,
-                )?;
-                Some(Arc::new(Facts { metadata, types }))
-            }
-            None => None,
-        };
-        let _ = facts.insert(*identity, derived.clone());
-        trim(&mut facts, RUNTIMES, idle_facts);
-        Ok(derived)
-    }
-
-    /// The settled declaration at the head of the row for `hash`. Only a selected
-    /// metadata format this node cannot read needs its bytes hashed.
-    pub(crate) fn declarer(
-        &self,
-        hash: &[u8; DIGEST_BYTES],
-    ) -> Result<Option<Declarer>, StoreError> {
-        Ok(self.declarer_or(hash, |_| Ok(()))?.ok())
-    }
-
-    /// What [`Self::declarer`] finds for the code `hash`, or else what `undeclared` decodes from
-    /// the same read of a row that records no metadata; `Err(None)` without a row.
-    fn declarer_or<T>(
-        &self,
-        hash: &[u8; DIGEST_BYTES],
-        undeclared: impl FnOnce(&[u8]) -> Result<T, StoreError>,
-    ) -> Result<Result<Declarer, Option<T>>, StoreError> {
-        let Some(store) = self.store.upgrade() else { return Ok(Err(None)) };
-        if let Some(found) = self.identities.lock().get(hash) {
-            return Ok(Ok(*found));
-        }
-        store.core().report(&crate::sync::Event::RuntimeLookup);
-        let found = row(&store, hash, |bytes| {
-            let mut rest = bytes;
-            let (version, selection) = head::<Resolution, _>(&mut rest)?;
-            let identity = match selection {
-                Some(Ok(Ok(held))) => Some(held.identity),
-                Some(Ok(Err(_))) => {
-                    Some(sp_crypto_hashing::blake2_256(&Vec::<u8>::decode(&mut rest)?))
-                }
-                Some(Err(_)) if version.api_version(&METADATA_API).is_none() => None,
-                Some(Err(reason)) => return Err(StoreError::UnreadDeclaration(Box::new(reason))),
-                None => return undeclared(bytes).map(|facts| Err(Some(facts))),
-            };
-            Ok(Ok(Declarer { identity, spec: version.spec_version }))
-        })?;
-        let Some(found) = found else { return Ok(Err(None)) };
-        if let Ok(declared) = found {
-            let _ = self.identities.lock().insert(*hash, declared);
-        }
-        Ok(found)
-    }
-
-    /// The extrinsic table metadata `identity` declares, from `facts` on a miss. Without a
-    /// readable envelope the block positions remain available.
-    pub(crate) fn table(
-        &self,
-        identity: &[u8; DIGEST_BYTES],
-        facts: impl FnOnce() -> Result<Option<Arc<Facts>>, StoreError>,
-    ) -> Result<Option<Arc<Table>>, StoreError> {
-        shared(&self.tables, *identity, || {
-            let Some(facts) = facts()? else { return Ok(None) };
-            if facts.outcomes().address.is_err() {
-                return Ok(None);
-            }
-            Ok(Some(Arc::new(Table::try_from_schema(facts.types(), facts.outcomes().signer())?)))
-        })
-    }
-
-    /// The storage schema metadata `identity` declares for `entry`, from `facts` on a miss;
-    /// `None` where the entry is undeclared.
-    pub(crate) fn storage(
-        &self,
-        identity: &[u8; DIGEST_BYTES],
-        entry: &Entry,
-        facts: impl FnOnce() -> Result<Option<Arc<Facts>>, StoreError>,
-    ) -> Result<Option<Arc<Storage>>, StoreError> {
-        // reason: an entry is keyed by its canonical SCALE bytes.
-        shared(&self.schemas, (*identity, entry.encode()), || {
-            let Some(facts) = facts()? else { return Ok(None) };
-            Ok(facts
-                .pallets()
-                .iter()
-                .find_map(|pallet| pallet.schema(entry, facts.types()))
-                .transpose()?
-                .map(Arc::new))
-        })
     }
 
     #[expect(
@@ -1737,23 +1484,6 @@ fn executed(failure: shukuzo_executor::Failure) -> StoreError {
 
 fn response_json(response: &[u8]) -> Result<Arc<RawValue>, StoreError> {
     Ok(Arc::from(serde_json::value::to_raw_value(&sp_core::Bytes(Vec::from(response)))?))
-}
-
-/// The value at `key`, derived only when `map` holds none. A miss derives outside the guard; the
-/// first insert wins.
-fn shared<K: core::hash::Hash + PartialEq, V: Clone>(
-    map: &Mutex<Map<K, V>>,
-    key: K,
-    derive: impl FnOnce() -> Result<V, StoreError>,
-) -> Result<V, StoreError> {
-    if let Some(value) = map.lock().get(&key) {
-        return Ok(value.clone());
-    }
-    let value = derive()?;
-    let mut map = map.lock();
-    // reason: a length-limited map with a nonzero capacity accepts every entry.
-    let shared = map.get_or_insert(key, || value).expect("bounded runtime cache entry");
-    Ok(shared.clone())
 }
 
 #[cfg(test)]

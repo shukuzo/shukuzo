@@ -42,7 +42,7 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
                     .collect(),
                 Vec::new(),
             ],
-            None,
+            Some(42),
             &[],
         );
         let session = tests::session(&store, 64 << 20).await;
@@ -79,7 +79,8 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
             other => panic!("unexpected Extension declaration: {other:?}"),
         };
 
-        let records = session.tables().code.as_ref().unwrap().facts.outcomes().event().unwrap();
+        let events_key = frame_decode::storage::encode_storage_key_prefix("System", "Events");
+        let records = Entry::Main(Entry::of(&events_key).into_owned());
         let (_, source) = tests::table(
             &tests::statement(&session, [records.clone()]),
             records.clone(),
@@ -98,8 +99,9 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].num_rows(), 1);
         assert_eq!(batches[0].column(0).as_primitive::<UInt32Type>().value(0), 4094);
+        let ss58 = shukuzo_core::ss58::Format::bind(42);
         let encoded_events = event_decl
-            .native_literal(batches[0].column(1).as_ref(), 0, &mut charge)
+            .native_literal(batches[0].column(1).as_ref(), 0, ss58, &mut charge)
             .unwrap()
             .unwrap();
         assert_eq!(encoded_events, events, "{number} event vector");
@@ -128,7 +130,7 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
         for batch in batches {
             let blocks = batch.column_by_name("block").unwrap().as_primitive::<UInt32Type>();
             let indices = batch.column_by_name("index").unwrap().as_primitive::<UInt32Type>();
-            let encoded = encode_extrinsics(&ext_resolved, &batch, &mut charge);
+            let encoded = encode_extrinsics(&ext_resolved, &batch, ss58, &mut charge);
             for (index, encoded) in encoded.into_iter().enumerate() {
                 assert_eq!(blocks.value(index), 4094);
                 assert_eq!(indices.value(index), actual.len() as u32);
@@ -142,6 +144,7 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
 fn encode_extrinsics(
     resolved: &Resolved,
     batch: &arrow::array::RecordBatch,
+    ss58: Option<shukuzo_core::ss58::Format>,
     charge: &mut Charge,
 ) -> Vec<Vec<u8>> {
     let Definition::Extension(envelope) = resolved.definition.as_ref() else {
@@ -210,11 +213,14 @@ fn encode_extrinsics(
             let mut payload = preamble.encode();
             if signed {
                 payload.extend(
-                    address_decl.native_literal(addresses.as_ref(), row, charge).unwrap().unwrap(),
+                    address_decl
+                        .native_literal(addresses.as_ref(), row, ss58, charge)
+                        .unwrap()
+                        .unwrap(),
                 );
                 payload.extend(
                     signature_decl
-                        .native_literal(signatures.as_ref(), row, charge)
+                        .native_literal(signatures.as_ref(), row, ss58, charge)
                         .unwrap()
                         .unwrap(),
                 );
@@ -225,12 +231,14 @@ fn encode_extrinsics(
             {
                 payload.extend(
                     version_decls[&version]
-                        .native_literal(col.as_ref(), row, charge)
+                        .native_literal(col.as_ref(), row, ss58, charge)
                         .unwrap()
                         .unwrap(),
                 );
             }
-            payload.extend(call_decl.native_literal(calls.as_ref(), row, charge).unwrap().unwrap());
+            payload.extend(
+                call_decl.native_literal(calls.as_ref(), row, ss58, charge).unwrap().unwrap(),
+            );
             let mut bytes = Compact(u32::try_from(payload.len()).unwrap()).encode();
             bytes.extend(payload);
             bytes

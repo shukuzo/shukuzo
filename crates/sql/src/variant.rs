@@ -17,7 +17,7 @@ use datafusion::logical_expr::{
 use shukuzo_core::decode::program::{Binding, Program};
 use shukuzo_core::schema::alignment::{Declaration, Domain};
 use shukuzo_core::schema::declaration::{Fields, Tree, Wire};
-use shukuzo_store::SeedableRandomState;
+use shukuzo_store::{ReadView, SeedableRandomState};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -51,6 +51,7 @@ pub(crate) struct Input {
 struct Scope {
     inputs: Vec<Input>,
     owners: FieldOwners,
+    view: Option<ReadView>,
     outputs: parking_lot::Mutex<HashMap<usize, Arc<Compiled>, SeedableRandomState>>,
 }
 
@@ -59,6 +60,7 @@ pub(crate) struct Variant {
     signature: Signature,
     scope: Scope,
     pool: Arc<dyn MemoryPool>,
+    ss58: Option<shukuzo_core::ss58::Format>,
     /// The count of decodes that `invoke_with_args` runs.
     #[expect(
         clippy::disallowed_types,
@@ -82,6 +84,7 @@ struct Compiled {
 impl Compiled {
     fn new(
         pool: &Arc<dyn MemoryPool>,
+        ss58: Option<shukuzo_core::ss58::Format>,
         declarations: &[Run],
         pallet: &str,
         name: &str,
@@ -132,7 +135,7 @@ impl Compiled {
             }
             Err(error) => return Err(external("variant alignment")(error)),
         };
-        let selection = domain.selection();
+        let selection = domain.selection().with_ss58(ss58);
         let mut compiled_present = Vec::with_capacity(trees.len());
         for (arm, tree) in &trees {
             let binding = Binding {
@@ -140,8 +143,8 @@ impl Compiled {
                 definitions: &arm.definitions,
                 outer: arm.outer.each_ref().map(Option::as_ref),
             };
-            let program =
-                Program::declared(binding, &selection, &mut charge).map_err(external("variant"))?;
+            let program = Program::declared(&binding, &selection, &mut charge)
+                .map_err(external("variant"))?;
             compiled_present.push((arm.spec, arm.indices, program));
         }
         let mut runs = Vec::with_capacity(declarations.len());
@@ -216,7 +219,11 @@ impl core::hash::Hash for Variant {
 
 impl Variant {
     /// Creates the `variant` scalar function, charging decoding to `pool`.
-    pub(crate) fn new(pool: Arc<dyn MemoryPool>, hasher: SeedableRandomState) -> Self {
+    pub(crate) fn new(
+        pool: Arc<dyn MemoryPool>,
+        hasher: SeedableRandomState,
+        ss58: Option<shukuzo_core::ss58::Format>,
+    ) -> Self {
         #[expect(
             clippy::disallowed_types,
             reason = "the counter that the `decodes` field declares"
@@ -228,19 +235,27 @@ impl Variant {
             scope: Scope {
                 inputs: Vec::new(),
                 owners: FieldOwners::default(),
+                view: None,
                 outputs: parking_lot::Mutex::new(HashMap::with_hasher(hasher)),
             },
             pool,
+            ss58,
             decodes,
         }
     }
 
-    pub(crate) fn scope(&mut self, inputs: Vec<Input>, owners: FieldOwners) {
+    pub(crate) fn scope(
+        &mut self,
+        inputs: Vec<Input>,
+        owners: FieldOwners,
+        view: Option<ReadView>,
+    ) {
         self.signature = Signature::any(5, Volatility::Immutable);
         let hasher = *self.scope.outputs.get_mut().hasher();
         self.scope = Scope {
             inputs,
             owners,
+            view,
             outputs: parking_lot::Mutex::new(HashMap::with_hasher(hasher)),
         };
     }
@@ -257,6 +272,7 @@ impl Variant {
             source.runs.as_ref().map_err(|error| DataFusionError::Shared(Arc::clone(error)))?;
         let output = Arc::new(Compiled::new(
             &self.pool,
+            self.ss58,
             declared,
             pallet,
             name,
@@ -369,12 +385,12 @@ impl ScalarUDFImpl for Variant {
             .ok_or_else(|| refuse("the first argument is not a call or event value"))?;
         let encoded = cast(encoded_column, &DataType::BinaryView)?;
         let encoded = encoded.as_binary_view();
-        let block_argument =
-            args.args.get(4).ok_or_else(|| DataFusionError::Internal(String::from("variant block")))?;
+        let Some(block_argument) = args.args.get(4) else {
+            return Err(DataFusionError::Internal(String::from("variant block")));
+        };
         let blocks = cast(&block_argument.to_array(args.number_rows)?, &DataType::UInt32)?;
         let blocks = blocks.as_primitive::<UInt32Type>();
 
-        let mut matched_bytes = 0_usize;
         let mut any_match = false;
         for row in 0..values.len() {
             if values.is_null(row) || encoded.is_null(row) {
@@ -385,7 +401,7 @@ impl ScalarUDFImpl for Variant {
             let bytes = encoded.value(row);
             if bytes.starts_with(indices) {
                 any_match = true;
-                matched_bytes = matched_bytes.saturating_add(bytes.len().saturating_sub(2));
+                break;
             }
         }
         if !any_match {
@@ -403,8 +419,23 @@ impl ScalarUDFImpl for Variant {
             .iter()
             .find_map(|run| run.declared.as_ref())
             .expect("a compiled variant has at least one declaring run");
-        let mut decoder =
-            initial.decoder(values.len(), matched_bytes, &mut charge).map_err(decode_error)?;
+        let mut decoder = initial.decoder(values.len(), &mut charge).map_err(decode_error)?;
+        let needs_errors = compiled
+            .runs
+            .iter()
+            .any(|run| run.declared.as_ref().is_some_and(|(_, _, program)| program.uses_errors()));
+        let mut errors = if needs_errors {
+            self.scope.view.as_ref().map(|view| {
+                crate::errors::Errors::new(
+                    view.clone(),
+                    self.ss58,
+                    crate::errors::ResolutionPoint::Execution,
+                    charge.split(0),
+                )
+            })
+        } else {
+            None
+        };
         for row in 0..values.len() {
             if values.is_null(row) || encoded.is_null(row) {
                 decoder.append_null(&mut charge).map_err(decode_error)?;
@@ -423,7 +454,9 @@ impl ScalarUDFImpl for Variant {
                 continue;
             };
             let bound = decoder.bind(program, &mut charge).map_err(external("variant"))?;
-            let (next, rest) = bound.append(payload, &mut charge).map_err(decode_error)?;
+            let resolver = errors.as_mut().map(|errors| (blocks.value(row), errors.as_resolver()));
+            let (next, rest) =
+                bound.append_with(payload, resolver, &mut charge).map_err(decode_error)?;
             if !rest.is_empty() {
                 return Err(DataFusionError::Execution(format!(
                     "variant: a {}.{} value under spec {spec} at block {} has {} bytes after its fields",

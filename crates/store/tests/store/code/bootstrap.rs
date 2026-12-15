@@ -261,8 +261,20 @@ fn bootstrap_is_first_snapshot() {
             );
             assert!(rows.iter().all(|row| row.block == point));
             if *entry == Entry::Main(Entry::of(&prefix).into_owned()) {
-                let metadata = crate::code::declaration(&store, point).unwrap().unwrap();
-                assert!(store.storage(&metadata, entry).unwrap().is_some());
+                let rows = store
+                    .read_view()
+                    .declarations(
+                        shukuzo_store::code::declared::Kind::Storage,
+                        "Physical",
+                        "Rows",
+                        shukuzo_store::code::state(point).0,
+                        &mut shukuzo_core::memory::Charge::default(),
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    rows.last(),
+                    Some((_, shukuzo_store::code::declared::Held::Typed { declared: Some(_), .. }))
+                ));
             }
         }
         snapshots(&store, point);

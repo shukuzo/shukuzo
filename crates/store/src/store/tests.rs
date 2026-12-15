@@ -201,7 +201,7 @@ pub(crate) fn with_backend(
         reason = "the runtime cache keeps a weak handle to the store that owns it, so it cannot keep the store alive"
     )]
     let store = Arc::new_cyclic(|this| Store {
-        runtimes: Arc::new(runtime::Cache::new(&chain, Weak::clone(this))),
+        runtimes: Arc::new(crate::runtime::Cache::new(&chain, Weak::clone(this))),
         ..store
     });
     (store, io, entering, resume)
@@ -4652,8 +4652,8 @@ fn admission_requires_every_current_table_family() {
     for (file, family) in [
         ("store.redb", code::history::IDENTITIES.name()),
         ("store.redb", <HeapPages as code::history::Family>::TABLE.name()),
-        ("store.redb", runtime::PREPARED.name()),
-        ("store.redb", runtime::DURATIONS.name()),
+        ("store.redb", crate::runtime::PREPARED.name()),
+        ("store.redb", crate::runtime::DURATIONS.name()),
         ("store.redb", code::declared::DECLARATIONS.name()),
     ] {
         let chain = Signed::new();
@@ -4858,7 +4858,7 @@ fn reopen_states_its_recovery() {
 pub(crate) fn derived(store: &Store) -> BTreeMap<String, Vec<String>> {
     let read = store.core().db.begin_read().unwrap();
     let mut derived = BTreeMap::new();
-    for table in [runtime::PREPARED, runtime::DURATIONS] {
+    for table in [crate::runtime::PREPARED, crate::runtime::DURATIONS] {
         let rows = read.open_table(table).unwrap();
         let rows = rows.iter().unwrap().map(|row| {
             let (key, value) = row.unwrap();

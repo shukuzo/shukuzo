@@ -1,19 +1,18 @@
-use crate::arguments::Columns;
-use crate::error::external;
-use crate::storage::Declaration as StorageDeclaration;
-use crate::tables::{IDENTITY_LEN, Statement};
-use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use core::ops::RangeInclusive;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use datafusion::common::{DataFusionError, Result, TableReference};
-use frame_metadata::v14::StorageEntryModifier;
 use shukuzo_core::memory::Charge;
-use shukuzo_core::schema::ACCOUNT;
 use shukuzo_core::schema::alignment::{AlignmentError, Declaration, Domain};
 use shukuzo_core::schema::declaration::Tree;
 use shukuzo_store::ReadView;
 use shukuzo_store::code::declared::{Definition, Held, Kind, Resolved};
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+
+use crate::arguments::Columns;
+use crate::tables::Statement;
+use crate::{error, storage};
 
 #[derive(Debug)]
 pub(crate) struct Aligned {
@@ -30,6 +29,10 @@ impl Aligned {
 
     pub(crate) fn domain(&self, name: &str) -> Option<&Domain> {
         self.domains.get(name)
+    }
+
+    pub(crate) fn uses_errors(&self) -> bool {
+        self.domains.values().any(Domain::uses_errors)
     }
 
     pub(crate) const fn compatible_from(&self) -> u32 {
@@ -56,33 +59,30 @@ pub(crate) fn columns(
     from_block: u32,
     check_blocks: Option<&RangeInclusive<u32>>,
     message_blocks: &RangeInclusive<u32>,
-    chain: &[Arc<StorageDeclaration>],
+    chain: &[Arc<storage::Declaration>],
     columns: &Columns,
 ) -> Result<Aligned> {
-    let eligible: Vec<&Arc<StorageDeclaration>> =
+    let eligible: Vec<&Arc<storage::Declaration>> =
         chain.iter().filter(|declared| declared.first <= from_block).collect();
     if eligible.is_empty() {
         return Err(DataFusionError::Plan(format!("no storage declaration for {name}")));
     }
     let mut charge = column_charge(statement)?;
     let last_index = eligible.len() - 1;
-    let mut best =
-        match try_align_window(&eligible[last_index..], check_blocks, columns, &mut charge)? {
-            Ok(window) => window,
-            Err(failure) => {
-                return Err(format_failure(
-                    name,
-                    message_blocks,
-                    &eligible[last_index..],
-                    failure,
-                    &mut charge,
-                )?);
-            }
-        };
+    let tail = eligible.get(last_index..).expect("eligible declarations are not empty");
+    let aligned = try_align_window(tail, columns, &mut charge)?;
+    let mut best = match aligned {
+        Ok(window) => window,
+        Err(failure) => {
+            return Err(format_failure(name, message_blocks, tail, failure, &mut charge)?);
+        }
+    };
     let mut start = last_index;
     let mut first_failure: Option<(usize, WindowFailure)> = None;
     for index in (0..last_index).rev() {
-        match try_align_window(&eligible[index..], check_blocks, columns, &mut charge)? {
+        let slice = eligible.get(index..).expect("index is within eligible declarations");
+        let candidate = try_align_window(slice, columns, &mut charge)?;
+        match candidate {
             Ok(window) => {
                 best = window;
                 start = index;
@@ -99,20 +99,23 @@ pub(crate) fn columns(
             check_members(name, col_name, &paths, domain.field())?;
         }
     }
-    let compatible_from = if start == 0 { 0 } else { eligible[start].first };
-    let incompatibility = match first_failure {
-        Some((bad_index, failure)) => Some(format_failure(
-            name,
-            message_blocks,
-            &eligible[bad_index..],
-            failure,
-            &mut charge,
-        )?),
-        None => None,
+    let compatible_from = if start == 0 {
+        0
+    } else {
+        eligible.get(start).expect("start indexes an eligible declaration").first
     };
-    if let Some(requested) = check_blocks
-        && !requested.is_empty()
-        && *requested.start() < compatible_from
+    let need_error = match check_blocks {
+        Some(requested) => !requested.is_empty() && *requested.start() < compatible_from,
+        None => true,
+    };
+    let incompatibility = match first_failure {
+        Some((bad_index, failure)) if need_error => {
+            let slice = eligible.get(bad_index..).expect("bad_index indexes eligible declarations");
+            Some(format_failure(name, message_blocks, slice, failure, &mut charge)?)
+        }
+        _ => None,
+    };
+    if check_blocks.is_some()
         && let Some(error) = incompatibility
     {
         return Err(error);
@@ -142,16 +145,15 @@ enum WindowFailure {
 }
 
 fn try_align_window(
-    window: &[&Arc<StorageDeclaration>],
-    check_blocks: Option<&RangeInclusive<u32>>,
+    window: &[&Arc<storage::Declaration>],
     columns: &Columns,
     charge: &mut Charge,
 ) -> Result<core::result::Result<Window, WindowFailure>> {
     let latest = window.last().expect("a window has at least one declaration");
     let latest_hashers = latest.hashers();
     let latest_keys = latest_hashers.len();
-    let max_keys = window.iter().map(|d| d.hasher_count()).max().unwrap_or(0);
-    if window.iter().any(|d| d.hasher_count() != latest_keys)
+    let max_keys = window.iter().map(|declared| declared.hasher_count()).max().unwrap_or(0);
+    if window.iter().any(|declared| declared.hasher_count() != latest_keys)
         && let Some(column) =
             (0..max_keys).map(|index| format!("key_{index}")).find(|column| columns.uses(column))
     {
@@ -162,62 +164,99 @@ fn try_align_window(
     let mut domains = BTreeMap::new();
 
     for (position, &hasher) in latest_hashers.iter().enumerate() {
-        let col_name = format!("key_{position}");
-        let used = columns.uses(&col_name);
-        if used && window.iter().any(|d| d.hashers().get(position) != Some(&hasher)) {
-            return Ok(Err(WindowFailure::Hasher { column: col_name, position }));
-        }
-        let participants: &[&Arc<StorageDeclaration>] =
-            if used { window } else { core::slice::from_ref(latest) };
-        let any_opaque = participants
-            .iter()
-            .any(|d| d.hashers().get(position).is_some_and(|candidate| !candidate.ends_with_key()));
-        if any_opaque {
-            let length = i32::try_from(hasher.len_excluding_key())
-                .expect("a hasher's digest length fits in i32");
-            let field = Field::new(&col_name, DataType::FixedSizeBinary(length), false)
-                .with_metadata(HashMap::from([(String::from("hasher"), format!("{hasher:?}"))]));
-            output.push(Arc::new(field));
-            continue;
-        }
-        let paths = if used { columns.paths(&col_name) } else { Vec::new() };
-        let mut types = Vec::with_capacity(participants.len());
-        for declared in participants {
-            let Some(key_tree) = declared.storage().keys.get(position) else {
-                return Ok(Err(WindowFailure::KeyArity(col_name)));
-            };
-            let binding = declared.binding(key_tree)?;
-            types.push(
-                Declaration::bound(&col_name, binding, charge)
-                    .map_err(external("storage declaration"))?,
-            );
-        }
-        let domain = match Domain::new_projected_charged(&types, &paths, charge) {
-            Ok(domain) => domain,
-            Err(error) if error.is_incompatible() => {
-                return Ok(Err(WindowFailure::Types { column: col_name, types, used: paths }));
-            }
-            Err(error) => return Err(external("storage alignment")(error)),
+        let key = align_key_column(window, latest, position, hasher, columns, charge)?;
+        let KeyColumn { field, domain } = match key {
+            Ok(aligned) => aligned,
+            Err(failure) => return Ok(Err(failure)),
         };
-        let mut field = domain.field().as_ref().clone();
-        retain_shared_account(&mut field, participants, |d| d.storage().keys.get(position));
-        output.push(Arc::new(field));
-        let _ = domains.insert(col_name, domain);
+        if let Some((col_name, domain)) = domain {
+            let _ = domains.insert(col_name, domain);
+        }
+        output.push(field);
     }
 
     output.push(Arc::new(Field::new("block", DataType::UInt32, false)));
     output.push(Arc::new(Field::new("hashed", DataType::Boolean, true)));
 
+    let value = align_value_column(window, latest, columns, charge)?;
+    let (value_field, value_domain) = match value {
+        Ok(aligned) => aligned,
+        Err(failure) => return Ok(Err(failure)),
+    };
+    output.push(value_field);
+    let _ = domains.insert(String::from("value"), value_domain);
+
+    Ok(Ok(Window { fields: Arc::new(Schema::new(output)), domains }))
+}
+
+struct KeyColumn {
+    field: FieldRef,
+    domain: Option<(String, Domain)>,
+}
+
+fn align_key_column(
+    window: &[&Arc<storage::Declaration>],
+    latest: &Arc<storage::Declaration>,
+    position: usize,
+    hasher: frame_decode::storage::StorageHasher,
+    columns: &Columns,
+    charge: &mut Charge,
+) -> Result<core::result::Result<KeyColumn, WindowFailure>> {
+    let col_name = format!("key_{position}");
+    let used = columns.uses(&col_name);
+    if used && window.iter().any(|declared| declared.hashers().get(position) != Some(&hasher)) {
+        return Ok(Err(WindowFailure::Hasher { column: col_name, position }));
+    }
+    let participants: &[&Arc<storage::Declaration>] =
+        if used { window } else { core::slice::from_ref(&latest) };
+    let any_opaque = participants.iter().any(|declared| {
+        declared.hashers().get(position).is_some_and(|candidate| !candidate.ends_with_key())
+    });
+    if any_opaque {
+        let length = i32::try_from(hasher.len_excluding_key())
+            .expect("a hasher's digest length fits in i32");
+        let field = Field::new(&col_name, DataType::FixedSizeBinary(length), false);
+        return Ok(Ok(KeyColumn { field: Arc::new(field), domain: None }));
+    }
+    let paths = if used { columns.paths(&col_name) } else { Vec::new() };
+    let mut types = Vec::with_capacity(participants.len());
+    for declared in participants {
+        let Some(key_tree) = declared.storage().keys.get(position) else {
+            return Ok(Err(WindowFailure::KeyArity(col_name)));
+        };
+        let binding = declared.binding(key_tree)?;
+        types.push(
+            Declaration::bound(&col_name, binding, charge)
+                .map_err(error::external("storage declaration"))?,
+        );
+    }
+    let domain = match Domain::new_projected_charged(&types, &paths, charge) {
+        Ok(domain) => domain,
+        Err(error) if error.is_incompatible() => {
+            return Ok(Err(WindowFailure::Types { column: col_name, types, used: paths }));
+        }
+        Err(error) => return Err(error::external("storage alignment")(error)),
+    };
+    let field = Arc::new(domain.field().as_ref().clone());
+    Ok(Ok(KeyColumn { field, domain: Some((col_name, domain)) }))
+}
+
+fn align_value_column(
+    window: &[&Arc<storage::Declaration>],
+    latest: &Arc<storage::Declaration>,
+    columns: &Columns,
+    charge: &mut Charge,
+) -> Result<core::result::Result<(FieldRef, Domain), WindowFailure>> {
     let value_used = columns.uses("value");
     let value_paths = if value_used { columns.paths("value") } else { Vec::new() };
-    let participants: &[&Arc<StorageDeclaration>] =
-        if value_used { window } else { core::slice::from_ref(latest) };
+    let participants: &[&Arc<storage::Declaration>] =
+        if value_used { window } else { core::slice::from_ref(&latest) };
     let mut value_types = Vec::with_capacity(participants.len());
     for declared in participants {
         let binding = declared.binding(&declared.storage().value)?;
         value_types.push(
-            Declaration::bound("value", binding, charge)
-                .map_err(external("storage declaration"))?,
+            Declaration::bound_reserved("value", &binding, charge)
+                .map_err(error::external("storage declaration"))?,
         );
     }
     let value_domain = match Domain::new_projected_charged(&value_types, &value_paths, charge) {
@@ -229,89 +268,27 @@ fn try_align_window(
                 used: value_paths,
             }));
         }
-        Err(error) => return Err(external("storage alignment")(error)),
+        Err(error) => return Err(error::external("storage alignment")(error)),
     };
-    let mut value_field = value_domain.field().as_ref().clone().with_nullable(true);
-    retain_shared_account(&mut value_field, participants, |d| Some(&d.storage().value));
-    attach_storage_annotations(&mut value_field, participants, check_blocks);
-    output.push(Arc::new(value_field));
-    let _ = domains.insert(String::from("value"), value_domain);
-
-    Ok(Ok(Window { fields: Arc::new(Schema::new(output)), domains }))
-}
-
-fn retain_shared_account(
-    field: &mut Field,
-    participants: &[&Arc<StorageDeclaration>],
-    tree_of: impl Fn(&StorageDeclaration) -> Option<&Tree>,
-) {
-    if field.metadata().contains_key(ACCOUNT)
-        && !participants.iter().all(|d| tree_of(d).is_some_and(is_account_tree))
-    {
-        let _ = field.metadata_mut().remove(ACCOUNT);
-    }
-}
-
-fn is_account_tree(tree: &Tree) -> bool {
-    match tree {
-        Tree::Account => true,
-        Tree::Named { inner, .. } | Tree::Wrapper { inner, .. } | Tree::Compact(inner) => {
-            is_account_tree(inner)
-        }
-        _ => false,
-    }
-}
-
-fn attach_storage_annotations(
-    field: &mut Field,
-    participants: &[&Arc<StorageDeclaration>],
-    check_blocks: Option<&RangeInclusive<u32>>,
-) {
-    let active = match check_blocks {
-        Some(range) if !range.is_empty() => {
-            let start =
-                participants.partition_point(|d| d.first <= *range.start()).saturating_sub(1);
-            let end = participants.partition_point(|d| d.first <= *range.end());
-            let Some(slice) = participants.get(start..end) else { return };
-            slice
-        }
-        _ => {
-            let Some(last) = participants.last() else { return };
-            core::slice::from_ref(last)
-        }
-    };
-    let Some(first) = active.first() else { return };
-    let modifier = &first.storage().modifier;
-    if active.iter().all(|declared| declared.storage().modifier == *modifier) {
-        let label = match modifier {
-            StorageEntryModifier::Optional => "Optional",
-            StorageEntryModifier::Default => "Default",
-        };
-        let _ = field.metadata_mut().insert(String::from("modifier"), String::from(label));
-    }
-    let default = &first.storage().default;
-    if active.iter().all(|declared| declared.storage().default == *default) {
-        let _ = field
-            .metadata_mut()
-            .insert(String::from("default"), format!("0x{}", hex::encode(default)));
-    }
+    let value_field = Arc::new(value_domain.field().as_ref().clone().with_nullable(true));
+    Ok(Ok((value_field, value_domain)))
 }
 
 fn format_failure(
     name: &TableReference,
     blocks: &RangeInclusive<u32>,
-    window: &[&Arc<StorageDeclaration>],
+    window: &[&Arc<storage::Declaration>],
     failure: WindowFailure,
     charge: &mut Charge,
 ) -> Result<DataFusionError> {
     match failure {
         WindowFailure::KeyArity(column) => {
-            Ok(refuse(name, &column, blocks, window, |d| format!("{:?}", d.hashers())))
+            refuse(name, &column, blocks, window, |declared| format!("{:?}", declared.hashers()))
         }
         WindowFailure::Hasher { column, position } => {
-            Ok(refuse(name, &column, blocks, window, |d| {
-                format!("{:?}", d.hashers().get(position))
-            }))
+            refuse(name, &column, blocks, window, |declared| {
+                format!("{:?}", declared.hashers().get(position))
+            })
         }
         WindowFailure::Types { column, types, used } => {
             let Some(Disagreement { before, after, member: path }) =
@@ -329,14 +306,14 @@ fn format_failure(
                 &path,
                 charge,
             )
-            .map_err(external("storage alignment"))?;
+            .map_err(error::external("storage alignment"))?;
             Ok(changed(
                 &format!("{name}.{column}"),
                 &path,
                 Some(blocks),
                 later.first,
-                (earlier.spec, before_name),
-                (later.spec, after_name),
+                (earlier.spec()?, before_name),
+                (later.spec()?, after_name),
             ))
         }
     }
@@ -378,9 +355,7 @@ fn column_charge(statement: Option<&Statement>) -> Result<Charge> {
 pub(crate) struct BodyDeclaration {
     pub first: u32,
     pub spec: u32,
-    pub identity: [u8; IDENTITY_LEN],
     pub resolved: Arc<Resolved>,
-    pub has_signer: bool,
 }
 
 impl BodyDeclaration {
@@ -402,19 +377,13 @@ pub(crate) fn body_fields(view: &ReadView, head: u32, charge: &mut Charge) -> Re
     let (state, _) = shukuzo_store::code::state(head.max(1));
     let mut rows = view
         .declarations(Kind::Extension, "", "", state, charge)
-        .map_err(external("tables"))?;
+        .map_err(error::external("tables"))?;
     let Some((_, Held::Typed { declared: Some((resolved, code)), retained: _ })) = rows.pop()
     else {
         return Ok(fallback());
     };
-    let (identity, spec) = view.store().declaring(&code).map_err(external("tables"))?;
-    let has_signer = view
-        .runtime_runs(&(head..=head), charge)
-        .map_err(external("tables"))?
-        .pop()
-        .is_some_and(|run| run.resolution.is_ok_and(|outcomes| outcomes.signer().is_some()));
-    let declaration =
-        BodyDeclaration { first: head, spec, identity, resolved: Arc::new(resolved), has_signer };
+    let spec = view.store().runtime_version(&code).map_err(error::external("tables"))?.spec_version;
+    let declaration = BodyDeclaration { first: head, spec, resolved: Arc::new(resolved) };
     let aligned = bodies(None, &(head..=head), &[declaration], &Columns::default())?;
     Ok(aligned.fields())
 }
@@ -472,7 +441,7 @@ pub(crate) fn bodies(
         output.push(Arc::new(Field::new("call", DataType::Null, true)));
     } else {
         let mut call_charge = charge.split(0);
-        call_charge.grow(4 * size_of::<FieldRef>() + 64).map_err(external("extrinsics"))?;
+        call_charge.grow(3 * size_of::<FieldRef>() + 48).map_err(error::external("extrinsics"))?;
         if let Some(statement) = statement {
             statement.retain_field(Arc::new(call_charge));
         }
@@ -480,11 +449,6 @@ pub(crate) fn bodies(
             Arc::new(Field::new("pallet", DataType::Utf8View, true)),
             Arc::new(Field::new("name", DataType::Utf8View, true)),
             Arc::new(Field::new("encoded", DataType::BinaryView, true)),
-            Arc::new(Field::new(
-                "metadata_identity",
-                DataType::FixedSizeBinary(i32::try_from(IDENTITY_LEN).expect("32 fits i32")),
-                true,
-            )),
         ];
         output.push(Arc::new(Field::new(
             "call",
@@ -497,23 +461,10 @@ pub(crate) fn bodies(
         output.push(Arc::new(Field::new("extensions", DataType::Null, true)));
     } else {
         let paths = columns.paths("extensions");
-        let ext_field = align_extensions(statement, blocks, declarations, &paths, &mut charge)?;
+        let (ext_field, ext_domains) =
+            align_extensions(statement, blocks, declarations, &paths, &mut charge)?;
         output.push(ext_field);
-    }
-
-    if declarations.iter().any(|d| d.has_signer) {
-        if !columns.uses("signed_account") {
-            output.push(Arc::new(Field::new("signed_account", DataType::Null, true)));
-        } else {
-            let mut signer_field = Field::new(
-                "signed_account",
-                DataType::FixedSizeBinary(i32::try_from(IDENTITY_LEN).expect("32 fits i32")),
-                true,
-            );
-            let _ =
-                signer_field.metadata_mut().insert(String::from(ACCOUNT), String::from("true"));
-            output.push(Arc::new(signer_field));
-        }
+        domains.extend(ext_domains);
     }
 
     let value_field = Field::new("value", DataType::Struct(Fields::from(output)), true);
@@ -531,7 +482,7 @@ fn align_extensions(
     declarations: &[BodyDeclaration],
     paths: &[Vec<String>],
     charge: &mut Charge,
-) -> Result<FieldRef> {
+) -> Result<(FieldRef, Vec<(String, Domain)>)> {
     let mut by_version: BTreeMap<u8, Vec<(&BodyDeclaration, Tree)>> = BTreeMap::new();
     for declaration in declarations {
         for (version, declared) in &declaration.envelope().root.versions {
@@ -542,9 +493,10 @@ fn align_extensions(
         }
     }
     if by_version.is_empty() {
-        return Ok(Arc::new(Field::new("extensions", DataType::Null, true)));
+        return Ok((Arc::new(Field::new("extensions", DataType::Null, true)), Vec::new()));
     }
     let mut fields: Vec<FieldRef> = Vec::with_capacity(by_version.len() + 1);
+    let mut domains: Vec<(String, Domain)> = Vec::with_capacity(by_version.len());
     fields.push(Arc::new(Field::new("tag", DataType::Utf8View, true)));
     for (version, entries) in by_version {
         let label = version.to_string();
@@ -557,11 +509,13 @@ fn align_extensions(
             let binding = declaration
                 .resolved
                 .bind(last_tree, &declaration.envelope().definitions)
-                .map_err(external("extrinsics declaration"))?;
+                .map_err(error::external("extrinsics declaration"))?;
             let decl = Declaration::bound(&label, binding, charge)
-                .map_err(external("extrinsics declaration"))?;
-            let domain = Domain::new_charged(&[decl], charge).map_err(external("extrinsics"))?;
+                .map_err(error::external("extrinsics declaration"))?;
+            let domain =
+                Domain::new_charged(&[decl], charge).map_err(error::external("extrinsics"))?;
             fields.push(Arc::new(domain.field().as_ref().clone().with_nullable(true)));
+            domains.push((format!("extensions.{label}"), domain));
             continue;
         }
         let mut types = BodyTypes::default();
@@ -574,8 +528,9 @@ fn align_extensions(
             statement.retain_field(owner);
         }
         fields.push(Arc::new(aligned.as_ref().clone().with_nullable(true)));
+        domains.push((format!("extensions.{label}"), domain));
     }
-    Ok(Arc::new(Field::new("extensions", DataType::Struct(Fields::from(fields)), true)))
+    Ok((Arc::new(Field::new("extensions", DataType::Struct(Fields::from(fields)), true)), domains))
 }
 
 fn extension_path<'path>(path: &'path [String], version: &str) -> Option<&'path [String]> {
@@ -603,9 +558,9 @@ impl BodyTypes {
         let binding = run
             .resolved
             .bind(tree, &run.envelope().definitions)
-            .map_err(external("extrinsics declaration"))?;
+            .map_err(error::external("extrinsics declaration"))?;
         let domain = Declaration::bound(name, binding, charge)
-            .map_err(external("extrinsics declaration"))?;
+            .map_err(error::external("extrinsics declaration"))?;
         self.types.push(domain);
         self.locations.push((run.first, run.spec));
         Ok(())
@@ -623,7 +578,7 @@ impl BodyTypes {
             Err(error) if error.is_incompatible() => {
                 Err(self.refusal(name, blocks, paths, charge)?)
             }
-            Err(error) => Err(external("extrinsics alignment")(error)),
+            Err(error) => Err(error::external("extrinsics alignment")(error)),
         }
     }
 
@@ -649,7 +604,7 @@ impl BodyTypes {
             &member,
             charge,
         )
-        .map_err(external("extrinsic alignment"))?;
+        .map_err(error::external("extrinsic alignment"))?;
         Ok(changed(
             &format!("extrinsics.{name}"),
             &member,
@@ -679,7 +634,7 @@ pub(crate) fn disagreement(
         let member = match Domain::new_projected_charged(prefix, paths, charge) {
             Ok(_) => continue,
             Err(error) if error.is_incompatible() => error,
-            Err(error) => return Err(external("declarations")(error)),
+            Err(error) => return Err(error::external("declarations")(error)),
         };
         for (before, earlier) in previous.iter().enumerate().rev() {
             match Domain::compare_projected(earlier, later, paths, charge) {
@@ -691,7 +646,7 @@ pub(crate) fn disagreement(
                         member: member_path(error, paths),
                     }));
                 }
-                Err(error) => return Err(external("declarations")(error)),
+                Err(error) => return Err(error::external("declarations")(error)),
             }
         }
         return Ok(Some(Disagreement {
@@ -735,13 +690,13 @@ pub(crate) fn changed(
     ))
 }
 
-fn refuse(
+fn refuse<F: Fn(&storage::Declaration) -> String>(
     name: &TableReference,
     path: &str,
     blocks: &RangeInclusive<u32>,
-    declarations: &[&Arc<StorageDeclaration>],
-    describe: impl Fn(&StorageDeclaration) -> String,
-) -> DataFusionError {
+    declarations: &[&Arc<storage::Declaration>],
+    describe: F,
+) -> Result<DataFusionError> {
     // reason: each run is paired with its next declaration.
     for (before, after) in declarations.iter().zip(declarations.iter().skip(1)) {
         let before_desc = describe(before);
@@ -750,14 +705,14 @@ fn refuse(
             continue;
         }
         let name = format!("{name}.{path}");
-        return changed(
+        return Ok(changed(
             &name,
             &[],
             Some(blocks),
             after.first,
-            (before.spec, before_desc),
-            (after.spec, after_desc),
-        );
+            (before.spec()?, before_desc),
+            (after.spec()?, after_desc),
+        ));
     }
-    DataFusionError::Plan(format!("the declarations of {name}.{path} do not align"))
+    Ok(DataFusionError::Plan(format!("the declarations of {name}.{path} do not align")))
 }

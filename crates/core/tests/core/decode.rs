@@ -4,7 +4,6 @@
 )]
 
 use core::ops::ControlFlow;
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arrow::array::{Array as _, AsArray as _, BooleanArray, Decimal256Array, StructArray};
@@ -15,15 +14,14 @@ use scale_bits::scale::format::Format;
 use scale_info::{PortableRegistry, Registry, TypeDef, TypeDefPrimitive, TypeInfo};
 use scale_type_resolver::{BitsOrderFormat, BitsStoreFormat};
 use shukuzo_core::decode::DecodeError;
-use shukuzo_core::decode::program::{Program, Selection};
-use shukuzo_core::encode;
+use shukuzo_core::decode::program::Program;
 use shukuzo_core::error::ErrorKind;
 use shukuzo_core::memory::{Charge, MemoryError};
-use shukuzo_core::schema::{Schema, SchemaError};
+use shukuzo_core::schema::declaration;
 use shukuzo_core::storage::{self, KeyBatch, StorageError};
 
 use crate::support::decode;
-use crate::support::schema::schema;
+use crate::support::schema::{self, Declared};
 
 mod declared;
 mod scan;
@@ -37,37 +35,43 @@ fn documented_block_decode_consumes_the_complete_input() {
     crates_example::main().unwrap();
 }
 
-/// The key suffix the inverse rebuilds from `key`'s typed `row` through `storage::key`.
+/// The key suffix the inverse rebuilds from `key`'s typed `row`.
 fn reencoded(
     key: &KeyBatch<'_>,
-    schema: &Schema,
+    parts: &[Declared],
     hashers: &[StorageHasher],
     row: usize,
 ) -> Vec<u8> {
-    key.columns()
-        .enumerate()
-        .flat_map(|(column, (_, value))| {
-            storage::key(hashers[column], schema, column, value.as_ref()).unwrap().row(row).unwrap()
-        })
-        .collect()
+    let mut output = Vec::new();
+    for (column, (_, value)) in key.columns().enumerate() {
+        match hashers[column] {
+            StorageHasher::Identity
+            | StorageHasher::Twox64Concat
+            | StorageHasher::Blake2_128Concat => {
+                let encoded = parts[column].encode(value.as_ref(), row).unwrap().unwrap();
+                storage::append_reversible_key(hashers[column], &encoded, &mut output).unwrap();
+            }
+            StorageHasher::Twox128
+            | StorageHasher::Twox256
+            | StorageHasher::Blake2_128
+            | StorageHasher::Blake2_256 => {
+                output.extend_from_slice(value.as_fixed_size_binary().value(row));
+            }
+        }
+    }
+    output
 }
 
-fn decode(schema: &Schema, inputs: &[&[u8]]) -> Result<decode::Decoded, DecodeError> {
-    decode::rows(&Program::try_new(schema, 0)?, inputs)
+fn decode(declared: &Declared, inputs: &[&[u8]]) -> Result<decode::Decoded, DecodeError> {
+    decode::rows(&declared.program(), inputs)
 }
 
 fn round_trip<T: Encode + TypeInfo + 'static>(value: &T) {
-    let schema = schema::<T>();
+    let declared = schema::schema::<T>();
     let bytes = value.encode();
 
-    let row = decode(&schema, &[&bytes]).unwrap();
-    assert_eq!(encode::rows(&schema, 0, row.value().as_ref()).unwrap().row(0).unwrap(), bytes);
-    let native = arrow::compute::cast(
-        row.value(),
-        shukuzo_core::schema::view(&schema.columns()[0].1).data_type(),
-    )
-    .unwrap();
-    assert_eq!(encode::rows(&schema, 0, native.as_ref()).unwrap().row(0).unwrap(), bytes);
+    let row = decode(&declared, &[&bytes]).unwrap();
+    assert_eq!(declared.encode(row.value().as_ref(), 0).unwrap(), Some(bytes));
     assert_eq!(row.value().len(), 1);
 }
 
@@ -151,7 +155,7 @@ fn typed_row_reencodes_to_bytes() {
         name: "SCALE \u{d55c}\u{ae00} \u{1f980}".into(),
     });
 
-    let schema = schema::<(u128, i128)>();
+    let schema = schema::schema::<(u128, i128)>();
     let bytes = (u128::MAX, i128::MIN).encode();
     let row = decode(&schema, &[&bytes]).unwrap();
     let value = row.value();
@@ -164,37 +168,48 @@ fn typed_row_reencodes_to_bytes() {
 
 #[test]
 fn decode_consumes_input() {
-    let boolean = schema::<bool>();
+    let boolean = schema::schema::<bool>();
     let mut cursor = &[1, 0][..];
-    assert!(matches!(
-        decode::column(&boolean, 1, &mut cursor),
-        Err(DecodeError::InvalidSchema(SchemaError::UnknownColumn))
-    ));
-    let _ = decode::column(&boolean, 0, &mut cursor).unwrap();
+    let _ = decode::column(&boolean, &mut cursor).unwrap();
     assert_eq!(cursor, [0]);
-    assert!(matches!(decode(&boolean, &[&[2]]), Err(DecodeError::Decode(_))));
-    assert!(matches!(decode(&boolean, &[&[]]), Err(DecodeError::Decode(_))));
-    let compact = schema::<Compact<u32>>();
-    assert!(matches!(decode(&compact, &[&[1, 0]]), Err(DecodeError::Decode(_))));
-    let string = schema::<String>();
-    assert!(matches!(decode(&string, &[&[4, 255]]), Err(DecodeError::MalformedText(_))));
     assert!(matches!(
-        decode(&schema::<char>(), &[&0xD800_u32.encode()]),
-        Err(DecodeError::InvalidChar { code: 0xD800 })
+        decode::cause(&decode(&boolean, &[&[2]]).unwrap_err()),
+        DecodeError::Decode(_)
+    ));
+    assert!(matches!(
+        decode::cause(&decode(&boolean, &[&[]]).unwrap_err()),
+        DecodeError::Decode(_)
+    ));
+    let compact = schema::schema::<Compact<u32>>();
+    assert!(matches!(
+        decode::cause(&decode(&compact, &[&[1, 0]]).unwrap_err()),
+        DecodeError::Decode(_)
+    ));
+    let string = schema::schema::<String>();
+    assert!(matches!(
+        decode::cause(&decode(&string, &[&[4, 255]]).unwrap_err()),
+        DecodeError::MalformedText(_)
+    ));
+    assert!(matches!(
+        decode::cause(&decode(&schema::schema::<char>(), &[&0xD800_u32.encode()]).unwrap_err()),
+        DecodeError::InvalidChar { code: 0xD800 }
     ));
     for (schema, bytes) in [
-        (schema::<Vec<u8>>(), vec![1, 0]),
-        (schema::<Vec<u32>>(), vec![1, 0]),
-        (schema::<Compact<u8>>(), vec![1, 0]),
-        (schema::<Compact<u64>>(), vec![1, 0]),
-        (schema::<Compact<u128>>(), vec![1, 0]),
+        (schema::schema::<Vec<u8>>(), vec![1, 0]),
+        (schema::schema::<Vec<u32>>(), vec![1, 0]),
+        (schema::schema::<Compact<u8>>(), vec![1, 0]),
+        (schema::schema::<Compact<u64>>(), vec![1, 0]),
+        (schema::schema::<Compact<u128>>(), vec![1, 0]),
     ] {
-        assert!(matches!(decode(&schema, &[&bytes]), Err(DecodeError::Decode(_))));
+        assert!(matches!(
+            decode::cause(&decode(&schema, &[&bytes]).unwrap_err()),
+            DecodeError::Decode(_)
+        ));
     }
-    let character = schema::<char>();
+    let character = schema::schema::<char>();
     let bytes = ('\u{1f980}' as u32).encode();
     let _ = decode(&character, &[&bytes]).unwrap();
-    let unit = schema::<()>();
+    let unit = schema::schema::<()>();
     let row = decode(&unit, &[&[]]).unwrap();
     assert!(row.value().as_any().downcast_ref::<BooleanArray>().unwrap().value(0));
 }
@@ -231,17 +246,12 @@ fn recursive_keys_and_values_are_their_bytes() {
         next: Some(Box::new(Node { number: 2, next: None, children: vec![] })),
         children: vec![Node { number: 3, next: None, children: vec![] }],
     };
-    let schema = schema::<Node>();
+    let declared = schema::schema::<Node>();
     let bytes = value.encode();
 
-    let row = decode(&schema, &[&bytes]).unwrap();
-    let root = row.value().as_any().downcast_ref::<StructArray>().unwrap();
-    assert_eq!(root.num_columns(), 2);
-    assert_eq!(
-        root.column(0).as_any().downcast_ref::<arrow::array::BinaryArray>().unwrap().value(0),
-        bytes
-    );
-    let programs = decode::programs(&schema);
+    let row = decode(&declared, &[&bytes]).unwrap();
+    assert_eq!(row.value().as_binary_view().value(0), bytes);
+    let programs = [declared.program()];
     let key = KeyBatch::try_new(
         &programs,
         &[StorageHasher::Identity],
@@ -249,7 +259,7 @@ fn recursive_keys_and_values_are_their_bytes() {
         &mut Charge::default(),
     )
     .unwrap();
-    assert_eq!(reencoded(&key, &schema, &[StorageHasher::Identity], 0), value.encode());
+    assert_eq!(reencoded(&key, &[declared], &[StorageHasher::Identity], 0), value.encode());
     round_trip(&Left::Right(Box::new(Right {
         value: u128::MAX,
         next: Some(Box::new(Left::Right(Box::new(Right {
@@ -265,13 +275,18 @@ fn values_decode_consecutive_records() {
     let first =
         Node { number: 1, next: Some(Box::new(node(2, vec![]))), children: vec![] }.encode();
     let second = node(3, vec![node(4, vec![])]).encode();
-    let schema = schema::<Node>();
-    let id = schema.columns()[0].0;
-    let types = BTreeSet::from([id]);
+    let declared = schema::schema::<Node>();
+    let id = declared.id;
     let input = [first.as_slice(), &second, &second, &[0xAA]].concat();
     let at = |bytes: &[u8]| (bytes.as_ptr() as usize - input.as_ptr() as usize, bytes.len());
 
-    let scanner = Program::scanner(&schema, 0, &types, &mut Charge::default()).unwrap();
+    let scanner = Program::reporting(
+        &declared.binding(),
+        &schema::scan_selection(),
+        |site| Ok(matches!(site.tree, declaration::Tree::Recursive(0)).then_some(id)),
+        &mut Charge::default(),
+    )
+    .unwrap();
     let mut records = Vec::new();
     let mut cursor = &input[..first.len() + second.len() + 1];
     let _ = scanner
@@ -318,7 +333,10 @@ fn values_decode_consecutive_records() {
         positions.push(position);
         ControlFlow::Continue(())
     });
-    assert!(matches!(result, Err(DecodeError::UnexpectedEnd | DecodeError::Decode(_))));
+    assert!(matches!(
+        decode::cause(&result.unwrap_err()),
+        DecodeError::UnexpectedEnd | DecodeError::Decode(_)
+    ));
     assert_eq!(positions, [0]);
 
     let mut cursor = input.as_slice();
@@ -357,9 +375,8 @@ fn values_decode_consecutive_records() {
 
 #[test]
 fn a_scan_refused_its_reports_leaves_the_program_reusable() {
-    let schema = schema::<Node>();
-    let id = schema.columns()[0].0;
-    let types = BTreeSet::from([id]);
+    let declared = schema::schema::<Node>();
+    let id = declared.id;
     let small = Node { number: 1, next: None, children: vec![] }.encode();
     let large = Node {
         number: 1,
@@ -370,7 +387,13 @@ fn a_scan_refused_its_reports_leaves_the_program_reusable() {
     // The first room for reports holds eight; a larger request is the reports growing.
     let first = 3 * 8 * size_of::<(u32, core::ops::Range<usize>)>();
 
-    let scanner = Program::scanner(&schema, 0, &types, &mut Charge::default()).unwrap();
+    let scanner = Program::reporting(
+        &declared.binding(),
+        &schema::scan_selection(),
+        |site| Ok(matches!(site.tree, declaration::Tree::Recursive(0)).then_some(id)),
+        &mut Charge::default(),
+    )
+    .unwrap();
     let (mut measured, sizes) = decode::reservations(1_000_000);
     let _ = scanner
         .scan::<(), _>(&mut large.as_slice(), 1, &mut measured, |_, _, _| ControlFlow::Continue(()))
@@ -470,36 +493,30 @@ fn decode_all_is_exact_and_bounded() {
 
 #[test]
 fn decode_preserves_the_first_error() {
-    let null = |schema: &Schema, root| -> Result<_, DecodeError> {
-        let program = Program::try_new(schema, root)?;
+    let null = |declared: &Declared| -> Result<_, DecodeError> {
+        let program = declared.program();
         let mut charge = Charge::default();
-        let mut decoder = program.decoder(0, 0, &mut charge)?;
+        let mut decoder = program.decoder(0, &mut charge)?;
         decoder.append_null(&mut charge)?;
         Ok(Arc::clone(decoder.finish(&mut charge)?.value()))
     };
-    let absent = schema::<[u16; 3]>();
+    assert!(null(&schema::schema::<[u16; 3]>()).unwrap().is_null(0));
+    let units = schema::schema::<Vec<()>>();
 
     assert!(matches!(
-        null(&absent, 1),
-        Err(DecodeError::InvalidSchema(SchemaError::UnknownColumn))
-    ));
-    assert!(null(&schema::<[u16; 3]>(), 0).unwrap().is_null(0));
-    let units = schema::<Vec<()>>();
-
-    assert!(matches!(
-        decode(&units, &[&Compact(u64::MAX).encode()]),
-        Err(DecodeError::ColumnTooLong { ty: _, items: u64::MAX })
+        decode::cause(&decode(&units, &[&Compact(u64::MAX).encode()]).unwrap_err()),
+        DecodeError::Extent { items: u64::MAX }
     ));
 
-    let schema = schema::<Vec<bool>>();
+    let declared = schema::schema::<Vec<bool>>();
     for length in [2_u32, 10_000] {
         let mut bytes = Compact(length).encode();
         bytes.push(2);
         bytes.extend(core::iter::repeat_n(1, length as usize - 1));
 
         assert!(matches!(
-            decode::column(&schema, 0, &mut bytes.as_slice()),
-            Err(DecodeError::Decode(_))
+            decode::cause(&decode::column(&declared, &mut bytes.as_slice()).unwrap_err()),
+            DecodeError::Decode(_)
         ));
     }
 }
@@ -519,16 +536,19 @@ fn decode_nesting_is_bounded() {
     std::thread::Builder::new()
         .stack_size(512 << 10)
         .spawn(|| {
-            let branch = schema::<Branch>();
+            let branch = schema::schema::<Branch>();
             let mut bytes = vec![1; 256];
             bytes.push(0);
 
             let _ = decode(&branch, &[&bytes]).unwrap();
             let mut deeper = vec![1; 257];
             deeper.push(0);
-            assert!(matches!(decode(&branch, &[&deeper]), Err(DecodeError::RecursionTooDeep)));
+            assert!(matches!(
+                decode::cause(&decode(&branch, &[&deeper]).unwrap_err()),
+                DecodeError::RecursionTooDeep
+            ));
             round_trip(&Tree::Branch(vec![Tree::Value(true)]));
-            let schema = schema::<Vec<Tree>>();
+            let schema = schema::schema::<Vec<Tree>>();
             let mut failing = Compact(2_u32).encode();
             failing.extend([0, 2]);
             for _ in 0..10_000 {
@@ -536,7 +556,10 @@ fn decode_nesting_is_bounded() {
                 failing.extend(Compact(1_u32).encode());
             }
             failing.extend([0, 1]);
-            assert!(matches!(decode(&schema, &[&failing]), Err(DecodeError::Decode(_))));
+            assert!(matches!(
+                decode::cause(&decode(&schema, &[&failing]).unwrap_err()),
+                DecodeError::Decode(_)
+            ));
         })
         .unwrap()
         .join()
@@ -566,17 +589,10 @@ fn bit_rows_reject_noncanonical_padding() {
                     bit_store_type: (*id).into(),
                     bit_order_type: ids[4].into(),
                 });
-            let schema = Schema::try_new(
-                crate::support::schema::metadata::metadata(Arc::new(registry.clone())),
-                &crate::support::schema::IDENTITY,
-                &[("value", root)],
-            )
-            .unwrap();
-            let field = &schema.columns()[0].1;
-            let selection = Selection::new(Arc::clone(field));
+            let declared_type = schema::from_registry(registry.clone(), root);
+            let field = &declared_type.field;
             let mut charge = Charge::default();
-            let declared =
-                Program::declared(&schema.tree(root).unwrap(), &selection, &mut charge).unwrap();
+            let declared = declared_type.program();
             for length in
                 [0, 1, 3, width - 1, width, width + 1, 2 * width - 1, 2 * width, 2 * width + 1]
             {
@@ -586,22 +602,19 @@ fn bit_rows_reject_noncanonical_padding() {
                 );
                 let mut followed = bytes.clone();
                 followed.push(0x5A);
-                let mut input = followed.as_slice();
-                let row = decode::column(&schema, 0, &mut input).unwrap();
-                assert_eq!(input, [0x5A]);
-                assert_eq!(
-                    encode::rows(&schema, 0, row.value().as_ref()).unwrap().row(0).unwrap(),
-                    bytes
-                );
                 let (decoded, rest) = declared
-                    .decoder(1, 0, &mut charge)
+                    .decoder(1, &mut charge)
                     .unwrap()
                     .append(&followed, &mut charge)
                     .unwrap();
                 assert_eq!(rest, [0x5A]);
-                assert_eq!(decoded.finish(&mut charge).unwrap().value(), row.value());
+                let column = decoded.finish(&mut charge).unwrap();
+                assert_eq!(
+                    declared_type.encode(column.value().as_ref(), 0).unwrap(),
+                    Some(bytes.clone())
+                );
                 let mut rest = followed.as_slice();
-                declared.pass_checked(&mut rest, &mut charge).unwrap();
+                declared.pass(&mut rest, &mut charge).unwrap();
                 assert_eq!(rest, [0x5A]);
                 if length.is_multiple_of(width) {
                     continue;
@@ -615,20 +628,12 @@ fn bit_rows_reject_noncanonical_padding() {
                     let mut tampered = bytes.clone();
                     let offset = tampered.len() - width / 8 + bit / 8;
                     tampered[offset] |= 1 << (bit % 8);
-                    assert!(
-                        matches!(
-                            decode::column(&schema, 0, &mut tampered.as_slice()),
-                            Err(DecodeError::InvalidPadding { ty: _ })
-                        ),
-                        "{store:?} {order:?} length {length} padding bit {bit}"
-                    );
                     let selected = declared
-                        .decoder(1, 0, &mut charge)
+                        .decoder(1, &mut charge)
                         .unwrap()
                         .append(&tampered, &mut charge)
                         .unwrap_err();
-                    let checked =
-                        declared.pass_checked(&mut tampered.as_slice(), &mut charge).unwrap_err();
+                    let checked = declared.pass(&mut tampered.as_slice(), &mut charge).unwrap_err();
                     for error in [selected, checked] {
                         let report = shukuzo_core::error::report(&error);
                         assert_eq!(
@@ -648,8 +653,8 @@ fn bit_rows_reject_noncanonical_padding() {
 
 #[test]
 fn a_storage_key_part_must_decode_its_text() {
-    let schema = schema::<String>();
-    let programs = decode::programs(&schema);
+    let declared = schema::schema::<String>();
+    let programs = [declared.program()];
     let hashers = [StorageHasher::Identity];
     let invalid = [4, 0xFF];
     let typed = KeyBatch::try_new(&programs, &hashers, &[&invalid], &mut Charge::default());
@@ -671,22 +676,7 @@ fn a_storage_key_part_must_decode_its_text() {
 
 #[test]
 fn storage_key_reconstructs_hashers() {
-    let mut registry = Registry::new();
-    let id = registry.register_type(&scale_info::meta_type::<u32>()).id;
-    let schema = Schema::try_new(
-        crate::support::schema::metadata::metadata(Arc::new(registry.into())),
-        &crate::support::schema::IDENTITY,
-        &[
-            ("identity", id),
-            ("twox_concat", id),
-            ("blake_concat", id),
-            ("twox128", id),
-            ("twox256", id),
-            ("blake128", id),
-            ("blake256", id),
-        ],
-    )
-    .unwrap();
+    let parts: Vec<Declared> = (0..7).map(|_| schema::schema::<u32>()).collect();
     let hashers = [
         StorageHasher::Identity,
         StorageHasher::Twox64Concat,
@@ -707,15 +697,15 @@ fn storage_key_reconstructs_hashers() {
     suffix.extend_from_slice(&sp_crypto_hashing::blake2_128(&value));
     suffix.extend_from_slice(&sp_crypto_hashing::blake2_256(&value));
 
-    let programs = decode::programs(&schema);
-    let mut parts = Vec::new();
+    let programs: Vec<Program> = parts.iter().map(Declared::program).collect();
+    let mut seen_parts = Vec::new();
     storage::key_parts(&programs, hashers, &suffix, &mut Charge::default(), |part, bytes| {
-        parts.push((part, bytes));
+        seen_parts.push((part, bytes));
     })
     .unwrap();
-    assert_eq!(parts, [(0, value.as_slice()), (1, &value), (2, &value)]);
+    assert_eq!(seen_parts, [(0, value.as_slice()), (1, &value), (2, &value)]);
     let key = KeyBatch::try_new(&programs, &hashers, &[&suffix], &mut Charge::default()).unwrap();
-    assert_eq!(reencoded(&key, &schema, &hashers, 0), suffix);
+    assert_eq!(reencoded(&key, &parts, &hashers, 0), suffix);
     for (index, (field, value)) in key.columns().enumerate() {
         let expected = if index < 3 {
             DataType::UInt32
@@ -729,7 +719,7 @@ fn storage_key_reconstructs_hashers() {
         let mut bad = suffix.clone();
         bad[offset] ^= 1;
         assert!(matches!(
-            KeyBatch::try_new(&decode::programs(&schema), &hashers, &[&bad], &mut Charge::default()),
+            KeyBatch::try_new(&programs, &hashers, &[&bad], &mut Charge::default()),
             Err(StorageError::HashMismatch { part: found }) if found == part
         ));
         assert!(matches!(
@@ -763,24 +753,18 @@ fn storage_key_reconstructs_hashers() {
     let mut extra = suffix.clone();
     extra.push(0);
     assert!(matches!(
-        KeyBatch::try_new(&decode::programs(&schema), &hashers, &[&extra], &mut Charge::default()),
+        KeyBatch::try_new(&programs, &hashers, &[&extra], &mut Charge::default()),
         Err(StorageError::UnexpectedBytes { count: 1 })
     ));
     assert!(matches!(
-        KeyBatch::try_new(
-            &decode::programs(&schema),
-            &hashers,
-            &[&suffix[..5]],
-            &mut Charge::default()
-        ),
+        KeyBatch::try_new(&programs, &hashers, &[&suffix[..5]], &mut Charge::default()),
         Err(StorageError::UnexpectedEnd { part: 1, available: 1 })
     ));
     assert!(matches!(
-        KeyBatch::try_new(&decode::programs(&schema), &hashers, &[&suffix[..2]], &mut Charge::default()),
+        KeyBatch::try_new(&programs, &hashers, &[&suffix[..2]], &mut Charge::default()),
         Err(error) if error.kind() == ErrorKind::Source
     ));
 
-    let programs = decode::programs(&schema);
     let refused = KeyBatch::try_new(&programs, &hashers, &[&suffix], &mut decode::limited(1));
     assert!(
         matches!(
@@ -790,16 +774,8 @@ fn storage_key_reconstructs_hashers() {
         "{refused:?}"
     );
 
-    let empty = Schema::try_new(
-        crate::support::schema::metadata::metadata(Arc::new(PortableRegistry {
-            types: Vec::new(),
-        })),
-        &crate::support::schema::IDENTITY,
-        &[],
-    )
-    .unwrap();
     assert!(matches!(
-        KeyBatch::try_new(&decode::programs(&empty), &hashers, &[&suffix], &mut Charge::default()),
+        KeyBatch::try_new(&[], &hashers, &[&suffix], &mut Charge::default()),
         Err(StorageError::MissingProgram { part: 0 })
     ));
 
@@ -813,7 +789,8 @@ fn storage_key_reconstructs_hashers() {
             .encode()
         })
         .collect();
-    let schema = crate::support::schema::schema::<Node>();
+    let declared = schema::schema::<Node>();
+    let node_programs = [declared.program()];
     for hasher in [
         StorageHasher::Identity,
         StorageHasher::Twox64Concat,
@@ -837,11 +814,10 @@ fn storage_key_reconstructs_hashers() {
             })
             .collect();
         let borrowed: Vec<_> = encoded.iter().map(Vec::as_slice).collect();
-        let programs = decode::programs(&schema);
-        let key =
-            KeyBatch::try_new(&programs, &[hasher], &borrowed, &mut Charge::default()).unwrap();
+        let key = KeyBatch::try_new(&node_programs, &[hasher], &borrowed, &mut Charge::default())
+            .unwrap();
         for (row, value) in encoded.iter().enumerate() {
-            assert_eq!(reencoded(&key, &schema, &[hasher], row), *value);
+            assert_eq!(reencoded(&key, core::slice::from_ref(&declared), &[hasher], row), *value);
         }
     }
 }
@@ -863,18 +839,12 @@ fn every_scale_tag_reconstructs() {
             .collect();
         registry.types[root as usize].ty.type_def =
             TypeDef::Variant(scale_info::TypeDefVariant { variants });
-        let schema = Schema::try_new(
-            crate::support::schema::metadata::metadata(Arc::new(registry.clone())),
-            &crate::support::schema::IDENTITY,
-            &[("value", root)],
-        )
-        .unwrap();
+        let declared = schema::from_registry(registry.clone(), root);
         let tags: Vec<_> = (0..length).map(|tag| [tag as u8]).collect();
         let inputs: Vec<_> = tags.iter().map(<[u8; 1]>::as_slice).collect();
-        let column = decode(&schema, &inputs).unwrap();
-        let encode = encode::rows(&schema, 0, column.value().as_ref()).unwrap();
+        let column = decode(&declared, &inputs).unwrap();
         for (row, tag) in tags.iter().enumerate() {
-            assert_eq!(encode.row(row).unwrap(), *tag);
+            assert_eq!(declared.encode(column.value().as_ref(), row).unwrap(), Some(tag.to_vec()));
         }
     }
 }
@@ -900,11 +870,11 @@ fn typed_batches_preserve_rows() {
         })
         .encode(),
     ];
-    let schema = schema::<Option<Node>>();
+    let declared = schema::schema::<Option<Node>>();
 
-    let program = Program::try_new(&schema, 0).unwrap();
+    let program = declared.program();
     let mut charge = Charge::default();
-    let mut builder = program.decoder(0, 0, &mut charge).unwrap();
+    let mut builder = program.decoder(0, &mut charge).unwrap();
     for value in &values {
         let (next, rest) = builder.append(value, &mut charge).unwrap();
         assert_eq!(rest, [0_u8; 0]);
@@ -914,18 +884,17 @@ fn typed_batches_preserve_rows() {
     let column = builder.finish(&mut charge).unwrap();
     assert_eq!(column.value().len(), 4);
     assert!(column.value().is_null(1) && column.value().is_null(3));
-    let encode = encode::rows(&schema, 0, column.value().as_ref()).unwrap();
     for (row, value) in values.iter().enumerate() {
-        assert_eq!(encode.row(row).unwrap(), *value);
+        assert_eq!(declared.encode(column.value().as_ref(), row).unwrap(), Some(value.clone()));
     }
 }
 
 #[test]
 fn admission_refusal_names_the_refused_request() {
-    let schema = schema::<u64>();
+    let declared = schema::schema::<u64>();
     let (mut charge, sizes) = decode::reservations(1);
-    let program = Program::try_new(&schema, 0).unwrap();
-    let Err(error) = program.decoder(0, 0, &mut charge) else {
+    let program = declared.program();
+    let Err(error) = program.decoder(0, &mut charge) else {
         panic!("the initial decoder allocation must be admitted");
     };
     assert_eq!(error.kind(), ErrorKind::Exhausted);
@@ -937,12 +906,11 @@ fn admission_refusal_names_the_refused_request() {
 
 #[test]
 fn a_batch_whose_size_overflows_is_refused() {
-    let schema = schema::<u64>();
-    let program = Program::try_new(&schema, 0).unwrap();
+    let declared = schema::schema::<u64>();
+    let program = declared.program();
     let encoded = 7_u64.encode();
     let mut charge = Charge::default();
-    let appended =
-        program.decoder(usize::MAX, 0, &mut charge).unwrap().append(&encoded, &mut charge);
+    let appended = program.decoder(usize::MAX, &mut charge).unwrap().append(&encoded, &mut charge);
     assert!(matches!(appended.map(drop).unwrap_err(), DecodeError::Memory(MemoryError::Overflow)));
 }
 
@@ -952,21 +920,33 @@ fn nested_zero_sized_sequences_stop_after_any_failure() {
     let refused = Compact(10_001_u32).encode();
     assert!(refused.len() <= 5);
     let cases = [
-        (schema::<Vec<()>>(), refused.clone(), ErrorKind::Exhausted),
-        (schema::<Vec<Vec<()>>>(), [vec![8], maximum.clone()].concat(), ErrorKind::Exhausted),
-        (schema::<Vec<(Vec<()>,)>>(), [vec![8], maximum.clone()].concat(), ErrorKind::Exhausted),
-        (schema::<[Vec<()>; 2]>(), maximum, ErrorKind::Exhausted),
-        (schema::<Vec<Vec<()>>>(), [vec![8], refused.clone()].concat(), ErrorKind::Exhausted),
+        (schema::schema::<Vec<()>>(), refused.clone(), ErrorKind::Exhausted),
         (
-            schema::<Vec<(bool, Vec<()>)>>(),
+            schema::schema::<Vec<Vec<()>>>(),
+            [vec![8], maximum.clone()].concat(),
+            ErrorKind::Exhausted,
+        ),
+        (
+            schema::schema::<Vec<(Vec<()>,)>>(),
+            [vec![8], maximum.clone()].concat(),
+            ErrorKind::Exhausted,
+        ),
+        (schema::schema::<[Vec<()>; 2]>(), maximum, ErrorKind::Exhausted),
+        (
+            schema::schema::<Vec<Vec<()>>>(),
+            [vec![8], refused.clone()].concat(),
+            ErrorKind::Exhausted,
+        ),
+        (
+            schema::schema::<Vec<(bool, Vec<()>)>>(),
             [vec![8, 2], refused.clone()].concat(),
             ErrorKind::Source,
         ),
     ];
-    for (schema, encoded, kind) in cases {
+    for (declared, encoded, kind) in cases {
         let mut charge = decode::limited(10_000);
-        let program = Program::try_new(&schema, 0).unwrap();
-        let builder = program.decoder(1, 0, &mut charge).unwrap();
+        let program = declared.program();
+        let builder = program.decoder(1, &mut charge).unwrap();
         let error = builder.append(&encoded, &mut charge).unwrap_err();
         assert_eq!(error.kind(), kind);
         if encoded == refused {
@@ -978,13 +958,18 @@ fn nested_zero_sized_sequences_stop_after_any_failure() {
 #[test]
 fn values_admit_zero_sized_sequences_and_stop_nested_skips() {
     let count = Compact(1000_u32).encode();
-    for (schema, encoded) in [
-        (schema::<Vec<()>>(), count.clone()),
-        (schema::<Vec<Vec<()>>>(), [vec![8], count.clone()].concat()),
-        (schema::<[Vec<()>; 2]>(), count),
+    for (declared, encoded) in [
+        (schema::schema::<Vec<()>>(), count.clone()),
+        (schema::schema::<Vec<Vec<()>>>(), [vec![8], count.clone()].concat()),
+        (schema::schema::<[Vec<()>; 2]>(), count),
     ] {
-        let scanner =
-            Program::scanner(&schema, 0, &BTreeSet::new(), &mut Charge::default()).unwrap();
+        let scanner = Program::reporting(
+            &declared.binding(),
+            &schema::scan_selection(),
+            |_| Ok(None),
+            &mut Charge::default(),
+        )
+        .unwrap();
         for limit in [999, usize::MAX] {
             let mut charge = decode::limited(limit);
             charge.grow(limit - 999).unwrap();
@@ -1005,10 +990,10 @@ fn values_admit_zero_sized_sequences_and_stop_nested_skips() {
         }
     }
 
-    let schema = schema::<(u64, Vec<()>)>();
+    let declared = schema::schema::<(u64, Vec<()>)>();
     let mut charge = decode::limited(1_000_000);
-    let program = Program::selected(&schema, 0, &[vec![0]]).unwrap();
-    let builder = program.decoder(0, 0, &mut charge).unwrap();
+    let program = declared.selected(&[&[0]]);
+    let builder = program.decoder(0, &mut charge).unwrap();
     let _held = charge.budget().unwrap().charge(1_000_000 - charge.bytes() - 999).unwrap();
     let bytes = (7_u64, vec![(); 1000]).encode();
     let error = builder.append(&bytes, &mut charge).unwrap_err();
@@ -1024,12 +1009,12 @@ struct Nested(Vec<Self>);
 
 #[test]
 fn recursive_lists_reserve_each_declared_length_once() {
-    let schema = schema::<Nested>();
+    let declared = schema::schema::<Nested>();
     let (mut charge, sizes) = decode::reservations(1_000_000);
     let encoded = Nested(vec![Nested((0..5).map(|_| Nested(Vec::new())).collect())]).encode();
-    let program = Program::try_new(&schema, 0).unwrap();
+    let program = declared.program();
     let (builder, rest) =
-        program.decoder(0, 0, &mut charge).unwrap().append(&encoded, &mut charge).unwrap();
+        program.decoder(0, &mut charge).unwrap().append(&encoded, &mut charge).unwrap();
     assert_eq!(rest, [0_u8; 0]);
     assert_eq!(sizes.lock().unwrap().windows(2).filter(|pair| pair[1] == pair[0] + 5).count(), 1);
     let _ = builder.finish(&mut charge).unwrap();
@@ -1039,44 +1024,42 @@ fn recursive_lists_reserve_each_declared_length_once() {
 struct Number(u64);
 
 fn check_compacts<T: Encode + TypeInfo + 'static>(first: T, last: T) {
-    let schema = schema::<(T, u64, T)>();
-    let root = schema.columns()[0].0;
-    let integer = schema
-        .registry()
-        .types
-        .iter()
-        .find(|ty| matches!(ty.ty.type_def, TypeDef::Primitive(TypeDefPrimitive::U64)))
-        .unwrap()
-        .id;
-    let compact = schema
-        .registry()
-        .types
-        .iter()
-        .find(|ty| matches!(ty.ty.type_def, TypeDef::Compact(_)))
-        .unwrap()
-        .id;
+    let declared = schema::schema::<(T, u64, T)>();
     let first_len = first.encode().len();
     let encoded = (first, 99_u64, last).encode();
     let middle = first_len..first_len + 8;
     let expected = [
-        (root, 0..encoded.len()),
-        (compact, 0..first_len),
-        (integer, 0..first_len),
-        (integer, middle.clone()),
-        (compact, middle.end..encoded.len()),
-        (integer, middle.end..encoded.len()),
+        (0_u32, 0..encoded.len()),
+        (1, 0..first_len),
+        (2, 0..first_len),
+        (2, middle.clone()),
+        (1, middle.end..encoded.len()),
+        (2, middle.end..encoded.len()),
     ];
-    for types in [
-        BTreeSet::from([compact]),
-        BTreeSet::from([integer]),
-        BTreeSet::from([root, compact, integer]),
-    ] {
-        let scanner = Program::scanner(&schema, 0, &types, &mut Charge::default()).unwrap();
+    for wanted in [&[1_u32][..], &[2], &[0, 1, 2]] {
+        let scanner = Program::reporting(
+            &declared.binding(),
+            &schema::scan_selection(),
+            |site| {
+                let slot = match site.tree {
+                    declaration::Tree::Record(fields) if fields.len() == 3 => Some(0),
+                    declaration::Tree::Compact(_) => Some(1),
+                    declaration::Tree::Primitive(TypeDefPrimitive::U64) => Some(2),
+                    _ => None,
+                };
+                Ok(slot.filter(|slot| wanted.contains(slot)))
+            },
+            &mut Charge::default(),
+        )
+        .unwrap();
         let mut cut = &encoded[..encoded.len() - 1];
         let result = scanner.scan::<(), _>(&mut cut, 1, &mut Charge::default(), |_, _, _| {
             panic!("a truncated record cannot be emitted")
         });
-        assert!(matches!(result, Err(DecodeError::UnexpectedEnd | DecodeError::Decode(_))));
+        assert!(matches!(
+            decode::cause(&result.unwrap_err()),
+            DecodeError::UnexpectedEnd | DecodeError::Decode(_)
+        ));
         let input = [encoded.as_slice(), encoded.as_slice(), &[0xAA]].concat();
         let mut cursor = input.as_slice();
         let mut seen = 0;
@@ -1088,7 +1071,7 @@ fn check_compacts<T: Encode + TypeInfo + 'static>(first: T, last: T) {
                     found,
                     expected
                         .iter()
-                        .filter(|(id, _)| types.contains(id))
+                        .filter(|(slot, _)| wanted.contains(slot))
                         .cloned()
                         .collect::<Vec<_>>()
                 );
@@ -1109,22 +1092,14 @@ fn scans_report_compacts_and_their_inner_values_independently() {
     check_compacts(Compact(Count { value: 63 }), Compact(Count { value: 16384 }));
     check_compacts(Compact(Number(63)), Compact(Number(16384)));
 
-    let schema = schema::<Compact<((),)>>();
-    let root = schema.columns()[0].0;
-    let id = |fields: usize| {
-        schema
-            .registry()
-            .types
-            .iter()
-            .find(|ty| matches!(&ty.ty.type_def, TypeDef::Tuple(tuple) if tuple.fields.len() == fields))
-            .unwrap()
-            .id
-    };
-    let (wrapper, unit) = (id(1), id(0));
-    let scanner = Program::scanner(
-        &schema,
-        0,
-        &BTreeSet::from([root, wrapper, unit]),
+    let declared = schema::schema::<Compact<((),)>>();
+    let scanner = Program::reporting(
+        &declared.binding(),
+        &schema::scan_selection(),
+        |site| {
+            Ok(matches!(site.tree, declaration::Tree::Record(fields) if fields.is_empty())
+                .then_some(0))
+        },
         &mut Charge::default(),
     )
     .unwrap();
@@ -1136,7 +1111,7 @@ fn scans_report_compacts_and_their_inner_values_independently() {
             ControlFlow::Continue(())
         })
         .unwrap();
-    assert_eq!(found, [(root, 0..0), (unit, 0..0)]);
+    assert_eq!(found, [(0, 0..0)]);
 }
 
 #[test]
@@ -1182,17 +1157,18 @@ fn check_list_stride<T: Encode + TypeInfo + 'static>(
     selections: &[&[usize]],
     expected: &[&[u32]],
 ) {
-    let schema = schema::<T>();
+    let declared = schema::schema::<T>();
     let encoded = value.encode();
     let suffixed = [encoded.as_slice(), &[0xA7, 0x19]].concat();
     for &selection in selections {
         let paths: Vec<_> = selection.iter().map(|&field| vec![0, field]).collect();
-        let program = Program::selected(&schema, 0, &paths).unwrap();
+        let borrowed: Vec<&[usize]> = paths.iter().map(Vec::as_slice).collect();
+        let program = declared.selected(&borrowed);
         for count in [1, 2] {
             let mut inputs = vec![suffixed.as_slice(); count];
             let mut charge = Charge::default();
             let column = program
-                .decoder(count, 0, &mut charge)
+                .decoder(count, &mut charge)
                 .unwrap()
                 .extend(&mut inputs, &mut charge)
                 .unwrap()
@@ -1213,7 +1189,7 @@ fn check_list_stride<T: Encode + TypeInfo + 'static>(
             let mut charge = Charge::default();
             assert!(
                 program
-                    .decoder(1, 0, &mut charge)
+                    .decoder(1, &mut charge)
                     .unwrap()
                     .append(&encoded[..end], &mut charge)
                     .is_err(),
@@ -1263,23 +1239,14 @@ fn a_recursive_group_of_many_types_compiles_without_exhausting_the_stack() {
             },
         })
         .collect();
-    let schema = Schema::try_new(
-        crate::support::schema::metadata::metadata(Arc::new(PortableRegistry { types })),
-        &crate::support::schema::IDENTITY,
-        &[("value", 0)],
-    )
-    .unwrap();
-    let program = Program::try_new(&schema, 0).unwrap();
+    let declared = schema::from_registry(PortableRegistry { types }, 0);
+    let program = declared.program();
     // A sequence of one struct whose own sequence is empty.
     let bytes = [4_u8, 0];
     let mut charge = Charge::default();
     let (decoder, rest) =
-        program.decoder(1, 0, &mut charge).unwrap().append(&bytes, &mut charge).unwrap();
+        program.decoder(1, &mut charge).unwrap().append(&bytes, &mut charge).unwrap();
     assert_eq!(rest, [0_u8; 0]);
     let column = decoder.finish(&mut charge).unwrap();
-    let value = column.value().as_struct();
-    assert_eq!(
-        value.column(0).as_any().downcast_ref::<arrow::array::BinaryArray>().unwrap().value(0),
-        bytes
-    );
+    assert_eq!(column.value().as_binary_view().value(0), bytes);
 }

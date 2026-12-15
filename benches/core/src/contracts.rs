@@ -1,10 +1,7 @@
-//! Schema compatibility beside scale-info comparisons over aligned portable type identifiers.
-
-use std::sync::Arc;
+//! Declaration compatibility beside scale-info comparisons over aligned portable type identifiers.
 
 use parity_scale_codec::Encode;
 use scale_info::{PortableRegistry, Registry, TypeDef, TypeDefPrimitive, TypeInfo};
-use shukuzo_core::schema::Schema;
 
 const CALLS: u32 = 1024;
 
@@ -44,17 +41,13 @@ pub(crate) fn run() {
         types.push(parent);
         let registry = PortableRegistry { types };
         let id = fields as u32;
-        let left = schema(registry.clone(), id, [0xA5; 32]);
+        let left = crate::columns::portable(registry.clone(), id);
         for difference in [
-            "shared declarations",
-            "separate metadata identities",
+            "identical declarations",
             "first primitive changed",
             "last primitive changed",
             "first member renamed",
             "last member renamed",
-            "root renamed",
-            "no roots",
-            "nominal type renamed",
         ] {
             let mut other = registry.clone();
             match difference {
@@ -71,67 +64,17 @@ pub(crate) fn run() {
                     let index = if difference == "first member renamed" { 0 } else { fields - 1 };
                     record.fields[index].name = Some("changed".to_owned());
                 }
-                "nominal type renamed" => {
-                    other.types[fields].ty.path.segments[0] = "OtherRecord".to_owned();
-                }
-                "shared declarations"
-                | "separate metadata identities"
-                | "root renamed"
-                | "no roots" => {}
-                _ => unreachable!("nine compatibility comparisons"),
+                "identical declarations" => {}
+                _ => unreachable!("five compatibility comparisons"),
             }
-            let right = if difference == "shared declarations" {
-                left.clone()
-            } else {
-                let right = schema(other, id, [0x5A; 32]);
-                match difference {
-                    "root renamed" => right.select(&[("other", id)]).unwrap(),
-                    "no roots" => right.select(&[]).unwrap(),
-                    _ => right,
-                }
-            };
-            for source in [&left, &right] {
-                assert!(
-                    source
-                        .registry()
-                        .types
-                        .iter()
-                        .enumerate()
-                        .all(|(index, ty)| ty.id as usize == index)
-                );
-            }
-            let same_type = !matches!(
-                difference,
-                "first primitive changed"
-                    | "last primitive changed"
-                    | "first member renamed"
-                    | "last member renamed"
-            );
-            let same_schema = same_type && !matches!(difference, "root renamed" | "no roots");
+            let right = crate::columns::portable(other, id);
+            let same_type = difference == "identical declarations";
             let library_type = || declarations(left.registry(), right.registry());
-            let library_schema = || {
-                left.columns()
-                    .iter()
-                    .map(|(_, field)| field.name())
-                    .eq(right.columns().iter().map(|(_, field)| field.name()))
-                    && library_type()
-            };
-            assert_eq!(left.compatible(&right), same_schema, "schema: {difference}");
-            assert_eq!(library_schema(), same_schema, "scale-info schema: {difference}");
-            assert_eq!(left.compatible_type(id, &right, id), same_type, "type: {difference}");
+            assert_eq!(left.wire == right.wire, same_type, "type: {difference}");
             assert_eq!(library_type(), same_type, "scale-info type: {difference}");
-            let name = format!("{fields} field schemas with {difference}");
-            shukuzo_test_utils::bench::bench(&format!("compare {name}"), CALLS, || {
-                left.compatible(&right)
-            });
-            shukuzo_test_utils::bench::bench(
-                &format!("compare {name} with scale-info"),
-                CALLS,
-                library_schema,
-            );
             let name = format!("{fields} field types with {difference}");
             shukuzo_test_utils::bench::bench(&format!("compare {name}"), CALLS, || {
-                left.compatible_type(id, &right, id)
+                left.wire == right.wire
             });
             shukuzo_test_utils::bench::bench(
                 &format!("compare {name} with scale-info"),
@@ -149,9 +92,4 @@ fn declarations(left: &PortableRegistry, right: &PortableRegistry) -> bool {
             .iter()
             .zip(&right.types)
             .all(|(left, right)| left.ty.type_def == right.ty.type_def)
-}
-
-fn schema(types: PortableRegistry, id: u32, identity: [u8; 32]) -> Schema {
-    let metadata = crate::columns::metadata(types);
-    Schema::try_new(Arc::new(metadata), &identity, &[("value", id)]).unwrap()
 }

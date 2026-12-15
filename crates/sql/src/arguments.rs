@@ -132,7 +132,7 @@ const SCALARS: [Function; 3] = [
         positional: &[parameter("account", "FixedSizeBinary(32)")],
         named: &[],
         text: "The SS58 address of a 32-byte account id, in the chain's address format.",
-        example: "ss58(signed_account)",
+        example: "ss58(from_ss58('5FHxxe8ZKYaNmGcSLdG5ekxXeZDhQnk9cbpHdsJW8RunGpSs'))",
     },
     Function {
         name: "from_ss58",
@@ -226,7 +226,7 @@ pub(crate) struct Call {
     pub source: Source,
     pub events: Option<Box<str>>,
     pub keys: Vec<(usize, ScalarValue)>,
-    pub signer: Option<ScalarValue>,
+    pub signer: Option<(String, ScalarValue)>,
     pub columns: Columns,
     pub block_bounds: Option<RangeInclusive<u32>>,
     pub times: Option<Box<crate::block::time::Filter>>,
@@ -351,17 +351,8 @@ impl Columns {
     }
 }
 
-const EXTRINSIC_COLUMNS: [&str; 9] = [
-    "block",
-    "timestamp",
-    "index",
-    "preamble",
-    "address",
-    "signature",
-    "call",
-    "extensions",
-    "signed_account",
-];
+const EXTRINSIC_COLUMNS: [&str; 8] =
+    ["block", "timestamp", "index", "preamble", "address", "signature", "call", "extensions"];
 
 fn source_path(
     path: Vec<String>,
@@ -554,7 +545,7 @@ impl<'call> Arguments<'call> {
         {
             let name = parameter_name(id)?;
             if !self.parameters.contains_key(name) {
-                let value = crate::ss58::parameter(self.values.get_placeholders_with_values(id)?);
+                let value = self.values.get_placeholders_with_values(id)?;
                 let _ = self.parameters.insert(String::from(name), value);
             }
         }
@@ -897,7 +888,7 @@ impl<'call> Arguments<'call> {
         }
     }
 
-    fn seek(&mut self, table: &TableFactor, equality: &[(&[ast::Ident], ScalarValue)]) {
+    fn seek(&mut self, table: &TableFactor, equality: &[(Vec<String>, ScalarValue)]) {
         let (name, alias) =
             if let Some(TableName { name, alias, arguments: _, version: _ }) = named_table(table) {
                 (name, alias)
@@ -916,8 +907,10 @@ impl<'call> Arguments<'call> {
         {
             call.signer = equality
                 .iter()
-                .find(|(column, _)| signer_name(name, alias, column))
-                .map(|(_, value)| value.clone());
+                .filter_map(|(column, value)| {
+                    address_path(name, alias, column).map(|path| (path, value.clone()))
+                })
+                .next();
             return;
         }
         let keys: Vec<_> = equality
@@ -1211,26 +1204,33 @@ fn field_name(access: &ast::AccessExpr) -> Option<&str> {
 fn key_position(
     relation: &ObjectName,
     alias: Option<&TableAlias>,
-    column: &[ast::Ident],
+    column: &[String],
 ) -> Option<usize> {
     let (field, qualifier) = column.split_last()?;
-    let part = field.value.strip_prefix("key_")?.parse::<usize>().ok()?;
-    if field.value != format!("key_{part}") {
+    let part = field.strip_prefix("key_")?.parse::<usize>().ok()?;
+    if *field != format!("key_{part}") {
         return None;
     }
     if qualified(relation, alias, qualifier) { Some(part) } else { None }
 }
 
-fn signer_name(relation: &ObjectName, alias: Option<&TableAlias>, column: &[ast::Ident]) -> bool {
-    column.split_last().is_some_and(|(field, qualifier)| {
-        field.value == "signed_account" && qualified(relation, alias, qualifier)
-    })
+fn address_path(
+    relation: &ObjectName,
+    alias: Option<&TableAlias>,
+    column: &[String],
+) -> Option<String> {
+    let position = column.iter().position(|part| part == "address")?;
+    let (qualifier, path) = column.split_at_checked(position)?;
+    if !qualified(relation, alias, qualifier) {
+        return None;
+    }
+    Some(path.join("."))
 }
 
-fn qualified(relation: &ObjectName, alias: Option<&TableAlias>, qualifier: &[ast::Ident]) -> bool {
+fn qualified(relation: &ObjectName, alias: Option<&TableAlias>, qualifier: &[String]) -> bool {
     match (qualifier, alias) {
         ([], _) => true,
-        ([written], Some(alias)) => written.value == alias.name.value,
+        ([written], Some(alias)) => *written == alias.name.value,
         (_, Some(_)) => false,
         (written, None) => relation
             .0
@@ -1241,11 +1241,12 @@ fn qualified(relation: &ObjectName, alias: Option<&TableAlias>, qualifier: &[ast
     }
 }
 
-fn same_qualifier(names: &[ast::ObjectNamePart], written: &[ast::Ident]) -> bool {
+fn same_qualifier(names: &[ast::ObjectNamePart], written: &[String]) -> bool {
     // reason: the caller takes the written-length suffix of names.
-    names.iter().zip(written).all(|(segment, written)| {
-        segment.as_ident().is_some_and(|ident| ident.value == written.value)
-    })
+    names
+        .iter()
+        .zip(written)
+        .all(|(segment, written)| segment.as_ident().is_some_and(|ident| ident.value == *written))
 }
 
 fn reverse_comparison(operator: &BinaryOperator) -> BinaryOperator {
@@ -1301,19 +1302,15 @@ impl ast::Visitor for Bound {
     }
 }
 
-/// A key column and the operand it equals, where that operand names no column and no subquery.
+/// A key or address column and the operand it equals, where that operand names no column and no subquery.
 fn key_operand<'sql>(
     column: &'sql ast::Expr,
     value: &'sql ast::Expr,
-) -> Option<(&'sql [ast::Ident], &'sql ast::Expr)> {
-    #[expect(clippy::wildcard_enum_match_arm, reason = "only identifiers can name a complete key")]
-    let parts = match column {
-        ast::Expr::Identifier(column) => core::slice::from_ref(column),
-        ast::Expr::CompoundIdentifier(parts) => parts.as_slice(),
-        _ => return None,
-    };
-    let field = parts.last()?;
-    if field.value != "signed_account" && !field.value.starts_with("key_") {
+) -> Option<(Vec<String>, &'sql ast::Expr)> {
+    let parts = column_path(column, Depth::ROOT)?;
+    let is_key = parts.last().is_some_and(|field| field.starts_with("key_"));
+    let is_address = parts.iter().any(|part| part == "address");
+    if !is_key && !is_address {
         return None;
     }
     let mut bound = Bound;
@@ -1469,10 +1466,6 @@ pub(crate) fn call_array(value: &ScalarValue, field: &Field) -> Result<ArrayRef>
     array(value, field)
 }
 
-pub(crate) fn key_array(value: &ScalarValue, field: &Field) -> Result<ArrayRef> {
-    cast(value, field, &arrow::compute::CastOptions::default())
-}
-
 fn cast(
     value: &ScalarValue,
     field: &Field,
@@ -1518,7 +1511,7 @@ fn coercion(source: &DataType, target: &DataType, depth: Depth) -> Result<()> {
     }
 }
 
-fn is_integer(ty: &DataType) -> bool {
+pub(crate) fn is_integer(ty: &DataType) -> bool {
     ty.is_integer()
         || matches!(
             ty,

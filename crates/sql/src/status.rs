@@ -79,25 +79,10 @@ pub(crate) fn read(statement: &Statement, plan: &LogicalPlan) -> Result<Vec<Valu
 /// The result schema metadata key stating the result's status as JSON.
 pub const STATUS: &str = "shukuzo.status";
 
-/// The chain's SS58 prefix in a result schema.
-pub const SS58_FORMAT: &str = "shukuzo.ss58_format";
-
-/// The result schema with the statement status and the chain's account spelling.
-pub(crate) fn attach(
-    fields: &Schema,
-    status: &Value,
-    format: Option<sp_core::crypto::Ss58AddressFormat>,
-) -> SchemaRef {
+/// The result schema with the statement status.
+pub(crate) fn attach(fields: &Schema, status: &Value) -> SchemaRef {
     let mut metadata = fields.metadata().clone();
     let _ = metadata.insert(String::from(STATUS), format!("{status}"));
-    if let Some(format) = format
-        && fields
-            .fields()
-            .iter()
-            .any(|field| field.metadata().contains_key(shukuzo_core::schema::ACCOUNT))
-    {
-        let _ = metadata.insert(String::from(SS58_FORMAT), format!("{}", u16::from(format)));
-    }
     Arc::new(fields.clone().with_metadata(metadata))
 }
 

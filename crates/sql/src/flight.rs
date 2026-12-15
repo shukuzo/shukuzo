@@ -401,7 +401,7 @@ impl Server {
         };
         let batch = batch.map_err(|error| Status::internal(format!("{error}")))?;
         let status = status::value(&declared.tables, &[]);
-        let schema = status::attach(&batch.schema(), &status, None);
+        let schema = status::attach(&batch.schema(), &status);
         let batch = batch
             .with_schema(Arc::clone(&schema))
             .map_err(|error| Status::internal(format!("{error}")))?;

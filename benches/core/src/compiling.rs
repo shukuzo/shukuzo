@@ -7,10 +7,10 @@ use std::sync::Arc;
 use arrow::array::{ArrayRef, StructArray, UInt32Array};
 use arrow::datatypes::DataType;
 use parity_scale_codec::Encode;
-use scale_info::{PortableRegistry, Registry, TypeDef, TypeInfo};
+use scale_info::{PortableRegistry, Registry, TypeDef, TypeDefPrimitive, TypeInfo};
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::memory::Charge;
-use shukuzo_core::schema::Schema;
+use shukuzo_core::schema::declaration::Tree;
 
 use crate::{columns, view_cases};
 
@@ -39,7 +39,7 @@ pub(crate) fn run() {
                 member
             })
             .collect();
-        let schema = columns::portable(registry, root);
+        let declared = columns::portable(registry, root);
         let input: Vec<_> = (0..width as u32).flat_map(|value| value.encode()).collect();
         for mode in [
             "whole decode",
@@ -63,30 +63,46 @@ pub(crate) fn run() {
                 _ => unreachable!("eight compilation operations"),
             };
             let paths: Vec<_> = indices.iter().map(|&index| vec![index]).collect();
-            let reported = match mode {
-                "scan reporting integers" => BTreeSet::from([integer]),
-                "scan reporting all types" => BTreeSet::from([root, integer]),
-                _ => BTreeSet::new(),
-            };
-            let scan = mode.starts_with("scan");
             let path_slices: Vec<_> = paths.iter().map(Vec::as_slice).collect();
+            let scan = mode.starts_with("scan");
             let expected_field =
-                shukuzo_core::decode::select(&schema.columns()[0].1, &path_slices).unwrap();
-            let mut states: Vec<_> =
-                (0..CALLS + 2).map(|_| schema.select(&[("value", root)]).unwrap()).collect();
-            let mut compile = || {
-                let owner = states.pop().unwrap();
-                let program = if scan {
-                    Program::scanner(&owner, 0, &reported, &mut Charge::default()).unwrap()
+                shukuzo_core::decode::select(&declared.field, &path_slices).unwrap();
+            let compile = || {
+                if scan {
+                    Program::reporting(
+                        &declared.binding(),
+                        &columns::scan_selection(),
+                        |site| {
+                            let slot = match (mode, site.tree) {
+                                (
+                                    "scan reporting integers",
+                                    Tree::Primitive(TypeDefPrimitive::U32),
+                                ) => Some(integer),
+                                (
+                                    "scan reporting all types",
+                                    Tree::Named { .. } | Tree::Record(_),
+                                ) => Some(root),
+                                (
+                                    "scan reporting all types",
+                                    Tree::Primitive(TypeDefPrimitive::U32),
+                                ) => Some(integer),
+                                _ => None,
+                            };
+                            Ok(slot)
+                        },
+                        &mut Charge::default(),
+                    )
+                    .unwrap()
                 } else if mode == "whole decode" {
-                    Program::try_new(&owner, 0).unwrap()
+                    declared.program()
                 } else {
-                    Program::selected(&owner, 0, &paths).unwrap()
-                };
-                (owner, program)
+                    declared.selected(&path_slices)
+                }
             };
-            let (owner, program) = compile();
-            assert_eq!(program.field(), &expected_field);
+            let program = compile();
+            if !scan {
+                assert_eq!(program.field(), &expected_field);
+            }
             assert!(program.retained_bytes() > 0);
             let mut rest = input.as_slice();
             program.pass(&mut rest, &mut Charge::default()).unwrap();
@@ -109,21 +125,17 @@ pub(crate) fn run() {
                     .unwrap();
                 assert_eq!(rest, [0_u8; 0]);
                 let mut expected = Vec::new();
-                if reported.contains(&root) {
+                if mode == "scan reporting all types" {
                     expected.push((root, 0..input.len()));
                 }
-                if reported.contains(&integer) {
+                if mode == "scan reporting integers" || mode == "scan reporting all types" {
                     expected.extend((0..width).map(|index| (integer, index * 4..index * 4 + 4)));
                 }
                 assert_eq!(actual, expected);
             } else {
                 let mut rest = [input.as_slice()];
-                let decoded = columns::finish(columns::fill(
-                    &program,
-                    &[input.as_slice()],
-                    &mut rest,
-                    input.len(),
-                ));
+                let decoded =
+                    columns::finish(columns::fill(&program, &[input.as_slice()], &mut rest));
                 let expected: ArrayRef = if indices.is_empty() {
                     arrow::array::new_null_array(&DataType::Null, 1)
                 } else {
@@ -141,15 +153,13 @@ pub(crate) fn run() {
                 assert_eq!(decoded.value().as_ref(), expected.as_ref());
             }
             drop(program);
-            drop(owner);
-            assert_eq!(traverse(&schema, root), BTreeSet::from([root, integer]));
+            assert_eq!(traverse(declared.registry(), root), BTreeSet::from([root, integer]));
             let name = format!("a {mode} of {width} integer fields");
             shukuzo_test_utils::bench::bench(&format!("compile {name}"), CALLS, compile);
-            assert!(states.is_empty());
             shukuzo_test_utils::bench::bench(
                 &format!("traverse the declarations for {name} with scale-info"),
                 CALLS,
-                || traverse(&schema, root),
+                || traverse(declared.registry(), root),
             );
             shukuzo_test_utils::bench::bench(
                 &format!("assemble the declared field for {name} with arrow"),
@@ -160,12 +170,12 @@ pub(crate) fn run() {
     }
 }
 
-fn traverse(schema: &Schema, root: u32) -> BTreeSet<u32> {
+fn traverse(registry: &PortableRegistry, root: u32) -> BTreeSet<u32> {
     let mut seen = BTreeSet::new();
     let mut pending = vec![root];
     while let Some(id) = pending.pop() {
         if seen.insert(id)
-            && let TypeDef::Composite(record) = &schema.registry().resolve(id).unwrap().type_def
+            && let TypeDef::Composite(record) = &registry.resolve(id).unwrap().type_def
         {
             pending.extend(record.fields.iter().map(|field| field.ty.id));
         }

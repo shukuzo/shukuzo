@@ -1,16 +1,8 @@
 //! Portable type graphs and root selections shared by schema tests and measurements.
 
-use std::sync::Arc;
-
-use arrow::datatypes::FieldRef;
 use parity_scale_codec::Encode;
 use petgraph::graph::{DiGraph, NodeIndex};
 use scale_info::{PortableRegistry, Registry, TypeDef, TypeInfo};
-use shukuzo_core::schema::Schema;
-
-use crate::view_cases;
-
-pub(crate) const IDENTITY: [u8; 32] = [0xA5; 32];
 
 #[derive(Encode, TypeInfo)]
 struct Record {
@@ -56,14 +48,6 @@ pub(crate) fn roots<F: FnMut(&[(&str, u32)])>(count: usize, mut check: F) {
             .collect();
         check(&roots);
     }
-}
-
-pub(crate) fn fields(schema: &Schema) -> Vec<(u32, FieldRef)> {
-    schema
-        .columns()
-        .iter()
-        .map(|(id, field)| (*id, Arc::new(view_cases::construct(field))))
-        .collect()
 }
 
 pub(crate) fn graph(registry: &PortableRegistry) -> Vec<bool> {

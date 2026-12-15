@@ -141,12 +141,12 @@ fn version_and_identity_are_read_by_hash_or_derived() {
     let (directory, store, _, _, document) = code::history(&states, 0, json!({}));
     assert_eq!(logged_calls(TARGET), 1, "recording the code derives what it declares");
     let version = store.runtime_version(&hash).unwrap();
-    let identity = store.metadata_identity(&hash).unwrap();
+    let identity = store.prepared(&hash).unwrap().unwrap().1;
     assert_eq!(logged_calls(TARGET), 1, "recorded code executes no Metadata API again");
     drop(store);
     let reopened = code::written::open(directory.path(), &document);
     assert_eq!(reopened.runtime_version(&hash).unwrap(), version);
-    assert_eq!(reopened.metadata_identity(&hash).unwrap(), identity);
+    assert_eq!(reopened.prepared(&hash).unwrap().unwrap().1, identity);
     assert_eq!(logged_calls(TARGET), 1, "prepared code is read by its hash");
 }
 

@@ -1,22 +1,24 @@
-use crate::cli::options::{DECIDED, Decided, Misuse, Takes, UsageError, parse};
+use core::num::NonZeroU32;
+use std::ffi::OsString;
+
+use sc_network::config::SyncMode;
+use sc_service::config::{IpNetwork, RpcMethods};
+use shukuzo_store::pruning::Count;
+use sp_core::crypto::ExposeSecret as _;
+
+use crate::cli::options::{self, Decided, Misuse, Takes, UsageError};
 use crate::cli::pruning::{Existence, Mode, Retention};
 use crate::cli::{
     Chain, Cli, Command, Cors, Directory, Interfaces, Metrics, NodeKey, Password, Peers, RateLimit,
     Run,
 };
-use core::num::NonZeroU32;
-use sc_network::config::SyncMode;
-use sc_service::config::{IpNetwork, RpcMethods};
-use shukuzo_store::pruning::Count;
-use sp_core::crypto::ExposeSecret as _;
-use std::ffi::OsString;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStringExt as _;
 
 fn parsed(arguments: &[&str]) -> Result<Cli, UsageError> {
     let mut line = vec![OsString::from("shukuzo")];
     line.extend(arguments.iter().map(OsString::from));
-    parse(&line)
+    options::parse(&line)
 }
 
 fn run(arguments: &[&str]) -> Run {
@@ -261,7 +263,7 @@ fn a_refused_option_names_the_one_action_on_shukuzo() {
 
 #[test]
 fn no_text_names_another_node() {
-    for &Decided { name, takes: _, refusal } in DECIDED {
+    for &Decided { name, takes: _, refusal } in options::DECIDED {
         let Some(refusal) = refusal else { continue };
         let lower = refusal.to_lowercase();
         assert!(!lower.contains("subtensor") && !lower.contains("stock"), "{name}: {refusal}");
@@ -436,9 +438,10 @@ fn assert_connect_value_absent(value: OsString) {
     inline.push(&value);
     for command in ["query", "status"] {
         let separate =
-            parse(&["shukuzo".into(), command.into(), "--connect".into(), value.clone()])
+            options::parse(&["shukuzo".into(), command.into(), "--connect".into(), value.clone()])
                 .unwrap_err();
-        let attached = parse(&["shukuzo".into(), command.into(), inline.clone()]).unwrap_err();
+        let attached =
+            options::parse(&["shukuzo".into(), command.into(), inline.clone()]).unwrap_err();
         let refusals =
             format!("{separate}\n{:?}\n{attached}\n{:?}", separate.misuse, attached.misuse);
         for part in ["name72", "secret83", "host94", "48261", "broken15", "\u{FFFD}", r"\xFF"] {
@@ -469,7 +472,7 @@ fn connect_refusals_keep_non_text_values_out_of_the_error() {
 #[test]
 fn other_non_text_options_remain_unexpected() {
     let format = OsString::from_vec(b"--format=\xFF".to_vec());
-    let error = parse(&["shukuzo".into(), "query".into(), format.clone()]).unwrap_err();
+    let error = options::parse(&["shukuzo".into(), "query".into(), format.clone()]).unwrap_err();
     assert_eq!(*error.misuse, Misuse::Unexpected(format));
 }
 
@@ -510,7 +513,7 @@ fn verify_takes_its_proof_and_a_chain_alone() {
 
 #[test]
 fn the_decided_list_is_sorted_once_and_holds_no_fact() {
-    let names = DECIDED.iter().map(|decided| decided.name).collect::<Vec<_>>();
+    let names = options::DECIDED.iter().map(|decided| decided.name).collect::<Vec<_>>();
     let mut sorted = names.clone();
     sorted.sort_unstable();
     sorted.dedup();
@@ -524,5 +527,5 @@ fn the_decided_list_is_sorted_once_and_holds_no_fact() {
             assert_eq!(cli.decided, [name], "--{name} is read as a fact");
         }
     }
-    assert!(DECIDED.iter().any(|decided| decided.takes == Takes::OptionalValue));
+    assert!(options::DECIDED.iter().any(|decided| decided.takes == Takes::OptionalValue));
 }

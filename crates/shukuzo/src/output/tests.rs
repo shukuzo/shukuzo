@@ -12,10 +12,8 @@ use arrow::array::{
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::error::ArrowError;
 use parking_lot::Mutex;
-use shukuzo_core::schema;
 use shukuzo_node::cli::output::OutputError;
 use shukuzo_node::cli::{self, Command, Format};
-use shukuzo_sql::status;
 use shukuzo_test_utils::wait;
 use sp_core::crypto::{AccountId32, Ss58AddressFormat, Ss58Codec as _};
 
@@ -204,15 +202,10 @@ async fn query_output_propagates_partial_write_and_final_flush_failures() {
 
 #[tokio::test]
 async fn table_distinguishes_empty_text_from_null_and_renders_accounts() {
-    let schema = Arc::new(
-        Schema::new(vec![
-            Field::new("text", DataType::Utf8, true),
-            Field::new("address", DataType::FixedSizeBinary(32), false).with_metadata(
-                HashMap::from([(String::from(schema::ACCOUNT), String::from("true"))]),
-            ),
-        ])
-        .with_metadata(HashMap::from([(String::from(status::SS58_FORMAT), String::from("105"))])),
-    );
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("text", DataType::Utf8, true),
+        Field::new("address", DataType::Utf8View, false),
+    ]));
     let bytes = [11_u8; 32];
     let address =
         AccountId32::new(bytes).to_ss58check_with_version(Ss58AddressFormat::from(105_u16));
@@ -220,7 +213,7 @@ async fn table_distinguishes_empty_text_from_null_and_renders_accounts() {
         Arc::clone(&schema),
         vec![
             Arc::new(StringArray::from(vec![Some(""), Some("NULL"), None])),
-            Arc::new(FixedSizeBinaryArray::try_from_iter([bytes; 3].into_iter()).unwrap()),
+            Arc::new(arrow::array::StringViewArray::from_iter_values([address.as_str(); 3])),
         ],
     )
     .unwrap();

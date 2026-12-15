@@ -52,6 +52,8 @@ async fn history_orderings_reject_overlap_and_support_reverse() {
         schema: Arc::clone(&schema),
         selection: None,
         pool: Arc::clone(&session.state().runtime_env().memory_pool),
+        ss58: None,
+        view: None,
     };
     let plan = ordered.scan(session.state(), None, &[], None).await.unwrap();
     assert!(plan.properties().eq_properties.output_ordering().is_some());
@@ -67,6 +69,8 @@ async fn history_orderings_reject_overlap_and_support_reverse() {
         schema,
         selection: None,
         pool: Arc::clone(&session.state().runtime_env().memory_pool),
+        ss58: None,
+        view: None,
     };
     let plan = overlap.scan(session.state(), None, &[], None).await.unwrap();
     assert!(plan.properties().eq_properties.output_ordering().is_none());

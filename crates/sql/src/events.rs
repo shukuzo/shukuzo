@@ -1,13 +1,10 @@
-use crate::error::external;
-use crate::lookup::{self, Prepared};
-use crate::tables::Statement;
-use crate::{history, status, table};
-use arrow::array::{
-    Array as _, ArrayRef, AsArray as _, FixedSizeBinaryArray, RecordBatch, StructArray,
-    UInt32Array, UInt32Builder,
-};
-use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use core::ops::RangeInclusive;
+use std::collections::BTreeSet;
+use std::fmt;
+use std::sync::Arc;
+
+use arrow::array::{Array as _, ArrayRef, AsArray as _, RecordBatch, UInt32Array, UInt32Builder};
+use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::catalog::streaming::StreamingTable;
 use datafusion::catalog::view::ViewTable;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
@@ -24,15 +21,15 @@ use shukuzo_core::merkle::Entry;
 use shukuzo_core::schema::alignment::{Declaration, Domain};
 use shukuzo_store::import::Occurrence;
 use shukuzo_store::{ReadView, StoreError};
-use std::collections::BTreeSet;
-use std::fmt;
-use std::sync::Arc;
+
+use crate::error::external;
+use crate::lookup::{self, Prepared};
+use crate::tables::Statement;
+use crate::{history, status, table};
 
 mod reader;
 
 pub(crate) use reader::{Reader, Record, Witness};
-
-const IDENTITY: i32 = 32;
 
 fn base_schema() -> SchemaRef {
     Arc::new(Schema::new([
@@ -41,41 +38,15 @@ fn base_schema() -> SchemaRef {
     ]))
 }
 
-fn schema_of(record: &FieldRef, event_name: Option<&str>) -> Result<(SchemaRef, Option<usize>)> {
+fn schema_of(record: &FieldRef) -> Result<SchemaRef> {
     let DataType::Struct(record_fields) = record.data_type() else {
         return Err(DataFusionError::Internal(String::from("event record is not a struct")));
     };
     let mut fields: Vec<FieldRef> = Vec::with_capacity(2 + record_fields.len());
     fields.push(Arc::new(Field::new("block", DataType::UInt32, false)));
     fields.push(Arc::new(Field::new("index", DataType::UInt32, false)));
-    let mut event_column = None;
-    for (position, field) in record_fields.iter().enumerate() {
-        if event_name == Some(field.name().as_str()) {
-            event_column = Some(position);
-            fields.push(decorate_event(field)?);
-        } else {
-            fields.push(Arc::clone(field));
-        }
-    }
-    Ok((Arc::new(Schema::new(fields)), event_column))
-}
-
-fn decorate_event(field: &FieldRef) -> Result<FieldRef> {
-    let DataType::Struct(members) = field.data_type() else {
-        return Err(DataFusionError::Internal(String::from("event member is not a struct")));
-    };
-    let mut decorated: Vec<FieldRef> = Vec::with_capacity(members.len() + 1);
-    decorated.extend(members.iter().cloned());
-    decorated.push(Arc::new(Field::new(
-        "metadata_identity",
-        DataType::FixedSizeBinary(IDENTITY),
-        true,
-    )));
-    Ok(Arc::new(Field::new(
-        field.name(),
-        DataType::Struct(Fields::from(decorated)),
-        field.is_nullable(),
-    )))
+    fields.extend(record_fields.iter().cloned());
+    Ok(Arc::new(Schema::new(fields)))
 }
 
 pub(crate) fn fields(view: &ReadView, head: u32, charge: &mut Charge) -> Result<SchemaRef> {
@@ -90,16 +61,14 @@ pub(crate) fn fields(view: &ReadView, head: u32, charge: &mut Charge) -> Result<
         }
         Err(error) => return Err(external("events")(error)),
     };
-    let (record, _, event_member) = match storage.event_record() {
+    let (record, _, _) = match storage.event_record() {
         Ok(record) => record,
         Err(StoreError::UnsupportedEventShape) => return Ok(base_schema()),
         Err(error) => return Err(external("events")(error)),
     };
-    let declaration =
-        Declaration::bound("record", record, charge).map_err(external("events"))?;
+    let declaration = Declaration::bound("record", record, charge).map_err(external("events"))?;
     let domain = Domain::new_charged(&[declaration], charge).map_err(external("events"))?;
-    let event_name = reader::event_column_name(&storage, event_member);
-    let (schema, _) = schema_of(domain.field(), Some(&event_name))?;
+    let schema = schema_of(domain.field())?;
     Ok(table::views(&schema))
 }
 
@@ -179,19 +148,19 @@ fn relation(
         declarations.push(declaration);
     }
     let domain = Domain::new_charged(&declarations, &mut charge).map_err(external("events"))?;
-    let selection = domain.selection();
+    let ss58 = crate::ss58::format(statement.tables.store.chain().ss58_format());
+    let selection = domain.selection().with_ss58(ss58);
     let mut programs = Vec::new();
     charge.reserve(&mut programs, reader.runs().len()).map_err(memory)?;
     for run in reader.runs() {
         let (record, _, _) = run.storage().event_record().map_err(external("events"))?;
         let program =
-            Program::declared(record, &selection, &mut charge).map_err(external("events"))?;
+            Program::declared(&record, &selection, &mut charge).map_err(external("events"))?;
         programs.push(program);
     }
     let (record_field, owner) = domain.field_with_owner();
     statement.retain_field(owner);
-    let event_name = reader.runs().first().map(reader::Run::event_column_name);
-    let (schema, event_column) = schema_of(&record_field, event_name.as_deref())?;
+    let schema = schema_of(&record_field)?;
     let schema = table::views(&schema);
     let mut entries: BTreeSet<_> = reader.runs().iter().map(|run| run.source().clone()).collect();
     if let Some(indexed) = &indexed {
@@ -199,7 +168,7 @@ fn relation(
     }
     let ordered = indexed.is_none();
     let relation = Relation {
-        input: Arc::new(Input { reader, programs, event_column, charge }),
+        input: Arc::new(Input { reader, programs, view: statement.view.clone(), ss58, charge }),
         schema: Arc::clone(&schema),
         blocks: blocks.clone(),
         indexed: indexed.map(Arc::new),
@@ -217,7 +186,8 @@ fn relation(
 struct Input {
     reader: Reader,
     programs: Vec<Program>,
-    event_column: Option<usize>,
+    view: ReadView,
+    ss58: Option<shukuzo_core::ss58::Format>,
     charge: Charge,
 }
 
@@ -253,8 +223,25 @@ impl PartitionStream for Relation {
                 .ok_or(StoreError::MissingAdmission)
                 .and_then(|budget| budget.charge(0).map_err(StoreError::from))
                 .map_err(external("events"))?;
+            let mut errors = if input.programs.iter().any(Program::uses_errors) {
+                Some(crate::errors::Errors::new(
+                    input.view.clone(),
+                    input.ss58,
+                    crate::errors::ResolutionPoint::Execution,
+                    admit.split(0),
+                ))
+            } else {
+                None
+            };
             Ok(core::iter::from_fn(move || {
-                next_batch(&input, &fields, &mut blocks, &mut admit, active.as_ref())
+                next_batch(
+                    &input,
+                    &fields,
+                    &mut blocks,
+                    &mut admit,
+                    errors.as_mut(),
+                    active.as_ref(),
+                )
             }))
         })
     }
@@ -265,11 +252,12 @@ fn next_batch(
     fields: &SchemaRef,
     blocks: &mut RangeInclusive<u32>,
     charge: &mut Charge,
+    mut errors: Option<&mut crate::errors::Errors>,
     active: &dyn Fn() -> bool,
 ) -> Option<Result<RecordBatch>> {
     while active() {
         let block = blocks.next()?;
-        match input.batch(block, fields, charge, None) {
+        match input.batch(block, fields, charge, None, errors.as_deref_mut()) {
             Ok(None) => {}
             Ok(Some(batch)) => return Some(Ok(batch)),
             Err(error) => return Some(Err(error)),
@@ -285,13 +273,14 @@ impl Input {
         schema: &SchemaRef,
         admit: &mut Charge,
         selected: Option<&[(u32, Witness)]>,
+        mut errors: Option<&mut crate::errors::Errors>,
     ) -> Result<Option<RecordBatch>> {
         let run_at = self.reader.runs().partition_point(|run| *run.blocks().end() < block);
-        let Some(run) = self.reader.run(block) else {
+        if self.reader.run(block).is_none() {
             return Err(DataFusionError::Internal(format!(
                 "missing prepared event run for block {block}"
             )));
-        };
+        }
         let Some(program) = self.programs.get(run_at) else {
             return Err(DataFusionError::Internal(String::from("missing event record program")));
         };
@@ -299,16 +288,16 @@ impl Input {
         let Some((indices, decoded)) =
             self.reader.records(block, selected, &mut scratch, |records, charge| {
                 let expected = records.expected();
-                let mut decoder = Some(
-                    program
-                        .decoder(expected, records.bytes(), charge)
-                        .map_err(external("events"))?,
-                );
+                let mut decoder =
+                    Some(program.decoder(expected, charge).map_err(external("events"))?);
                 let mut indices = UInt32Builder::with_capacity(expected);
                 records.walk(|record: Record<'_>| {
                     let current = decoder.take().expect("event decoder is open");
-                    let (next, remaining) =
-                        current.append(record.bytes, charge).map_err(external("events"))?;
+                    let resolver =
+                        errors.as_deref_mut().map(|errors| (block, errors.as_resolver()));
+                    let (next, remaining) = current
+                        .append_with(record.bytes, resolver, charge)
+                        .map_err(external("events"))?;
                     if !remaining.is_empty() {
                         return Err(DataFusionError::Internal(String::from(
                             "validated event record left input",
@@ -339,30 +328,13 @@ impl Input {
         columns.push(Arc::new(UInt32Array::from(vec![block; len])));
         columns.push(Arc::new(indices));
         for (position, column) in record_array.columns().iter().enumerate() {
-            if self.event_column == Some(position) {
-                let target = schema.field(2 + position);
-                let DataType::Struct(fields) = target.data_type() else {
-                    return Err(DataFusionError::Internal(String::from("event column shape")));
-                };
-                scratch.grow(len * run.identity().len()).map_err(memory)?;
-                let inner = column.as_struct();
-                let mut parts: Vec<ArrayRef> = Vec::with_capacity(inner.num_columns() + 1);
-                parts.extend(inner.columns().iter().cloned());
-                parts.push(Arc::new(FixedSizeBinaryArray::try_from_iter(core::iter::repeat_n(
-                    run.identity().as_slice(),
-                    len,
-                ))?));
-                let event = StructArray::try_new(fields.clone(), parts, inner.nulls().cloned())?;
-                columns.push(Arc::new(event));
+            let target = schema.field(2 + position);
+            let column = if column.data_type() == target.data_type() {
+                Arc::clone(column)
             } else {
-                let target = schema.field(2 + position);
-                let column = if column.data_type() == target.data_type() {
-                    Arc::clone(column)
-                } else {
-                    arrow::compute::cast(column, target.data_type())?
-                };
-                columns.push(column);
-            }
+                arrow::compute::cast(column, target.data_type())?
+            };
+            columns.push(column);
         }
         Ok(Some(RecordBatch::try_new(Arc::clone(schema), columns)?))
     }
@@ -375,11 +347,22 @@ fn indexed_stream(
     indexed: Arc<Prepared>,
 ) -> SendableRecordBatchStream {
     lookup::stream("indexed event rows", Arc::clone(&schema), context, move |active, emit| {
+        let mut errors: Option<crate::errors::Errors> = None;
         indexed.grouped(
             active,
             |row, prefix| witness(&input.reader, row, prefix),
             |block, witnesses, charge| {
-                let Some(batch) = input.batch(block, &schema, charge, Some(witnesses))? else {
+                if errors.is_none() && input.programs.iter().any(Program::uses_errors) {
+                    errors = Some(crate::errors::Errors::new(
+                        input.view.clone(),
+                        input.ss58,
+                        crate::errors::ResolutionPoint::Execution,
+                        charge.split(0),
+                    ));
+                }
+                let Some(batch) =
+                    input.batch(block, &schema, charge, Some(witnesses), errors.as_mut())?
+                else {
                     return Ok(true);
                 };
                 emit(batch)

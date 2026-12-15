@@ -213,11 +213,11 @@ impl RowReader for crate::file::raw::paged::rows::BlockRows<'_> {
 pub(crate) fn read_rows(
     mut rows: impl RowReader,
 ) -> Result<Vec<crate::file::Row>, crate::StoreError> {
-    let mut out = Vec::new();
+    let mut output = Vec::new();
     while let Some(required) = rows.next_size()? {
-        out.extend(rows.next_page(required)?.unwrap());
+        output.extend(rows.next_page(required)?.unwrap());
     }
-    Ok(out)
+    Ok(output)
 }
 
 pub(crate) fn write_file(
@@ -242,8 +242,8 @@ pub(crate) fn write_file(
 }
 
 /// A charge whose individual growth requests the allocation or ordering test observes.
-pub(crate) fn observed_charge(
-    observe: impl Fn(usize) -> bool + Send + Sync + 'static,
+pub(crate) fn observed_charge<F: Fn(usize) -> bool + Send + Sync + 'static>(
+    observe: F,
 ) -> shukuzo_core::memory::Charge {
     let absolute = parking_lot::Mutex::new(0);
     let budget = shukuzo_core::memory::Budget::with_reservation(usize::MAX, move |bytes| {

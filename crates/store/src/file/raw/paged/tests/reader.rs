@@ -1,9 +1,11 @@
-use crate::cache::Cache;
-use crate::file::packed::{Location, RegionKey, find_region};
-use crate::file::raw::paged::{Array, Decoding, Pages, Place, Run, empty, head};
-use crate::file::raw::{PayloadKind, size};
-use shukuzo_core::merkle::StorageBytes;
 use std::sync::Arc;
+
+use shukuzo_core::merkle::StorageBytes;
+
+use crate::cache::Cache;
+use crate::file::packed::{Location, RegionKey};
+use crate::file::raw::PayloadKind;
+use crate::file::raw::paged::{Array, Decoding, Pages, Place, Run};
 
 /// One version's stored value: a tag (1 plain, 2 hashed) and bytes, or empty for a deletion or an
 /// available-empty body.
@@ -21,13 +23,13 @@ impl Stored {
     pub(crate) fn native(
         &self,
         kind: PayloadKind,
-        out: &mut Vec<u8>,
+        output: &mut Vec<u8>,
     ) -> Result<(), crate::StoreError> {
         match self.0.split_first() {
-            None => empty(kind, out),
+            None => crate::file::raw::paged::empty(kind, output),
             Some((&tag, bytes)) => {
-                head(kind, tag, bytes.len(), out)?;
-                out.extend_from_slice(bytes);
+                crate::file::raw::paged::head(kind, tag, bytes.len(), output)?;
+                output.extend_from_slice(bytes);
                 Ok(())
             }
         }
@@ -46,7 +48,7 @@ impl<'file> Pages<'file> {
         checked: Arc<parking_lot::Mutex<crate::pin::Checked>>,
     ) -> Result<Option<Self>, crate::StoreError> {
         let Location { footer, domain, key } = location;
-        let (region, reads) = find_region(
+        let (region, reads) = crate::file::packed::find_region(
             &file,
             &claim.file,
             Location { footer: footer.clone(), domain, key },
@@ -57,7 +59,7 @@ impl<'file> Pages<'file> {
         let dictionary_length = region.region().descriptor()?.dictionary.0;
         let dictionary = match dictionary_length {
             0 => None,
-            _ => find_region(
+            _ => crate::file::packed::find_region(
                 &file,
                 &claim.file,
                 Location { footer, domain, key: &RegionKey::dictionary(domain) },
@@ -73,27 +75,27 @@ impl<'file> Pages<'file> {
         Ok(Some(pages))
     }
 
-    /// The latest version of `key` at or before `block` and its native payload.
-    pub(crate) fn point_at(
-        &mut self,
-        key: &[u8],
-        block: u32,
-        mut charge: impl FnMut(usize) -> Result<(), crate::StoreError>,
-    ) -> Result<Option<(u32, Vec<u8>)>, crate::StoreError> {
-        charge(self.required()?)?;
-        let Some((at, value)) = self.version(key, block)? else { return Ok(None) };
-        let mut payload = Vec::new();
-        value.native(self.descriptor.kind, &mut payload)?;
-        Ok(Some((at, payload)))
-    }
-
     pub(crate) fn domain(&self) -> crate::file::Domain {
         self.descriptor.domain
     }
 
     /// The workspace one read of this region that assembles a value holds.
     pub(crate) fn required(&self) -> Result<usize, crate::StoreError> {
-        size(self.descriptor.workspace()?)
+        crate::file::raw::size(self.descriptor.workspace()?)
+    }
+
+    /// The latest version of `key` at or before `block` and its native payload.
+    pub(crate) fn point_at<F: FnMut(usize) -> Result<(), crate::StoreError>>(
+        &mut self,
+        key: &[u8],
+        block: u32,
+        mut charge: F,
+    ) -> Result<Option<(u32, Vec<u8>)>, crate::StoreError> {
+        charge(self.required()?)?;
+        let Some((at, value)) = self.version(key, block)? else { return Ok(None) };
+        let mut payload = Vec::new();
+        value.native(self.descriptor.kind, &mut payload)?;
+        Ok(Some((at, payload)))
     }
 
     /// The version of `key` at or before `block`: its block and value, a deletion's value empty.

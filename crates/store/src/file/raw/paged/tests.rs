@@ -1,4 +1,3 @@
-use core::mem::discriminant;
 use core::ops::Bound;
 use std::collections::BTreeMap;
 use std::os::unix::fs::FileExt as _;
@@ -14,14 +13,13 @@ use crate::file::packed::{Format, Region, RegionKey};
 use crate::file::raw::paged::rows::{BlockRows, KeyRows};
 use crate::file::raw::paged::write::{Compression, Writing};
 use crate::file::raw::paged::{
-    ARRAY_INDEX, ARRAY_PAGE, ARRAY_ROW, ARRAYS, Array, ArrayIndex, At, Cached, Choice, Counts,
-    DICTIONARY_FROM, Decoding, Descriptor, INDEX, Keys, Layout, Maxima, PAGE, PAGES, PageIndex,
-    PageRow, Pages, Part, Place, ROW, SAMPLE, Sample, Source, Window, write,
+    self, Array, ArrayIndex, At, Cached, Choice, Counts, Decoding, Descriptor, Keys, Layout,
+    Maxima, PageIndex, PageRow, Pages, Part, Place, Sample, Source, Window,
 };
-use crate::file::raw::{DECODE_BYTES, Encoder, PayloadKind, Row, storage};
+use crate::file::raw::{self, Encoder, PayloadKind, Row};
 use crate::file::{Domain, Kind, Storage};
 use crate::generation::Direction;
-use crate::store::drain::tests::{History, drain_frozen};
+use crate::store::drain::tests::History;
 use crate::{ErrorKind, StoreError};
 
 impl ArrayIndex {
@@ -72,7 +70,7 @@ fn rows_of(model: &Model) -> Vec<Row> {
     for (key, versions) in model {
         for (block, value) in versions {
             let value = value.as_ref().map(StorageBytes::as_slice);
-            rows.push(storage(key, *block, value, BUDGET).unwrap());
+            rows.push(raw::storage(key, *block, value, BUDGET).unwrap());
         }
     }
     rows
@@ -117,12 +115,13 @@ fn model(random: &mut Random, domain: Domain, keys: usize, largest: usize) -> Mo
             .map(|block| (block, Some(StorageBytes::inline(random.bytes(200)))))
             .collect(),
     );
-    let mut long = vec![(domain.first, Some(StorageBytes::inline(random.bytes(3 * PAGE + 17))))];
+    let mut long =
+        vec![(domain.first, Some(StorageBytes::inline(random.bytes(3 * paged::PAGE + 17))))];
     if domain.last > domain.first + 1 {
         long.push((domain.first + 1, None));
     }
     if domain.last > domain.first {
-        long.push((domain.last, Some(StorageBytes::hashed(random.bytes(PAGE)))));
+        long.push((domain.last, Some(StorageBytes::hashed(random.bytes(paged::PAGE)))));
     }
     let _ = model.insert(vec![0x40; 33], long);
     model
@@ -133,7 +132,7 @@ fn model(random: &mut Random, domain: Domain, keys: usize, largest: usize) -> Mo
 /// the writer ran the source.
 pub(crate) fn written(rows: &[Row], domain: Domain) -> (std::fs::File, Descriptor, usize) {
     let mut passes = 0;
-    let mut source = |sink: &mut super::Sink<'_>| {
+    let mut source = |sink: &mut paged::Sink<'_>| {
         passes += 1;
         rows.iter().cloned().try_for_each(&mut *sink)
     };
@@ -167,7 +166,7 @@ fn region(
     let mut file = tempfile::tempfile().unwrap();
     let scratch = shukuzo_test_utils::directory::scratch();
     let mut compression = Compression::new(dictionary).unwrap();
-    let (descriptor, _) = write(
+    let (descriptor, _) = paged::write(
         &mut file,
         scratch.path(),
         &mut compression,
@@ -211,7 +210,7 @@ fn check_model(file: &std::fs::File, descriptor: &Descriptor, model: &Model, ran
     check_pages(|| open(file, descriptor), model, random);
 }
 
-fn check_pages(open: impl Fn() -> Pages<'static>, model: &Model, random: &mut Random) {
+fn check_pages<F: Fn() -> Pages<'static>>(open: F, model: &Model, random: &mut Random) {
     let mut pages = open();
     let domain = pages.descriptor().domain;
     for (key, versions) in model {
@@ -267,7 +266,7 @@ fn check_pages(open: impl Fn() -> Pages<'static>, model: &Model, random: &mut Ra
             let (block, value) = latest_of(model, key, *window.end())?;
             window.contains(&block).then(|| {
                 let value = value.as_ref().map(StorageBytes::as_slice);
-                storage(key, block, value, BUDGET).unwrap()
+                raw::storage(key, block, value, BUDGET).unwrap()
             })
         })
         .collect::<Vec<_>>();
@@ -298,7 +297,7 @@ fn every_read_path_answers_random_regions() {
 }
 
 /// A region is read once to sample and once to write, whatever its size; a sample below
-/// [`DICTIONARY_FROM`] trains no dictionary.
+/// [`paged::DICTIONARY_FROM`] trains no dictionary.
 #[test]
 fn small_regions_take_no_dictionary_large_ones_one() {
     let mut random = Random(7);
@@ -317,7 +316,7 @@ fn small_regions_take_no_dictionary_large_ones_one() {
     assert_eq!(passes, 2);
     check_model(&file, &descriptor, &medium, &mut random);
     let mut large = Model::new();
-    for index in 0_u32..(2 * SAMPLE / 3_000) as u32 {
+    for index in 0_u32..(2 * paged::SAMPLE / 3_000) as u32 {
         let _ = large.insert(
             index.to_be_bytes().to_vec(),
             vec![(1, Some(StorageBytes::inline(random.bytes(3_000))))],
@@ -332,12 +331,12 @@ fn small_regions_take_no_dictionary_large_ones_one() {
     assert_eq!(value.storage().unwrap().bytes, large[&key.to_vec()][0].1.as_ref().unwrap().bytes);
     let (again, _, _) = written(&rows_of(&large), Domain { first: 0, last: 4_095 });
     let bytes = |file: &std::fs::File| {
-        let mut out = vec![0; file.metadata().unwrap().len() as usize];
-        file.read_exact_at(&mut out, 0).unwrap();
-        out
+        let mut buffer = vec![0; file.metadata().unwrap().len() as usize];
+        file.read_exact_at(&mut buffer, 0).unwrap();
+        buffer
     };
     assert_eq!(bytes(&file), bytes(&again), "the writer is deterministic");
-    const { assert!(DICTIONARY_FROM < 1_200 * 3_000) };
+    const { assert!(paged::DICTIONARY_FROM < 1_200 * 3_000) };
 }
 
 /// A cold read of a hot key in a long run decodes its header pages and the selected value's
@@ -383,7 +382,7 @@ fn long_header_is_bounded_by_its_charged_maximum() {
             .collect(),
     )]);
     let (file, descriptor, _) = written(&rows_of(&model), Domain { first: 0, last: versions - 1 });
-    assert!(usize::try_from(descriptor.maxima.header).unwrap() > PAGE);
+    assert!(usize::try_from(descriptor.maxima.header).unwrap() > paged::PAGE);
     let opened = |file: &std::fs::File, descriptor: Descriptor| {
         Pages::open(
             crate::file::Input::Shared(Arc::new(file.try_clone().unwrap())),
@@ -413,7 +412,7 @@ fn long_header_is_bounded_by_its_charged_maximum() {
 fn runs_written_once_read_their_one_value_and_refuse_another_version() {
     let mut random = Random(5);
     let mut model = Model::new();
-    for (block, bytes) in [(3_u32, 20), (4, 40), (5, 3 * PAGE), (6, 30)] {
+    for (block, bytes) in [(3_u32, 20), (4, 40), (5, 3 * paged::PAGE), (6, 30)] {
         let _ = model.insert(
             block.to_be_bytes().to_vec(),
             vec![(block, Some(StorageBytes { hashed: block == 4, bytes: random.bytes(bytes) }))],
@@ -455,7 +454,7 @@ fn runs_written_once_read_their_one_value_and_refuse_another_version() {
 }
 
 /// A cold open and point read of an incompressible key well over a page fits the reader's
-/// workspace: its PageIndex is read into the buffer it shares, and its long header is assembled
+/// workspace: its `PageIndex` is read into the buffer it shares, and its long header is assembled
 /// from one decoded page at a time.
 #[test]
 fn long_key_reads_fit_their_workspace() {
@@ -472,7 +471,7 @@ fn long_key_reads_fit_their_workspace() {
         false,
         Source::Rows(&mut |sink| rows.iter().cloned().try_for_each(&mut *sink)),
     );
-    assert!(descriptor.maxima.header > 8 * PAGE as u64);
+    assert!(descriptor.maxima.header > 8 * paged::PAGE as u64);
     let workspace = descriptor.workspace().unwrap() as usize;
     let input = file.try_clone().unwrap();
     let (selected, peak) = crate::tests::allocated(|| {
@@ -501,7 +500,7 @@ fn damaged(file: &std::fs::File, at: u64) -> std::fs::File {
     copy
 }
 
-/// Damage to the dictionary, any page or the PageIndex is refused as Source, and through a kept
+/// Damage to the dictionary, any page or the `PageIndex` is refused as Source, and through a kept
 /// file's cache as Backend with the file marked damaged.
 #[test]
 fn damage_to_every_section_is_refused() {
@@ -518,11 +517,14 @@ fn damage_to_every_section_is_refused() {
     // The dictionary follows the region in a written file.
     let starts = [
         0,
-        descriptor.sections[PAGES].0,
-        descriptor.sections[PAGES].0 + descriptor.sections[INDEX].0,
+        descriptor.sections[paged::PAGES].0,
+        descriptor.sections[paged::PAGES].0 + descriptor.sections[paged::INDEX].0,
     ];
-    let lengths =
-        [descriptor.sections[PAGES].0, descriptor.sections[INDEX].0, descriptor.dictionary.0];
+    let lengths = [
+        descriptor.sections[paged::PAGES].0,
+        descriptor.sections[paged::INDEX].0,
+        descriptor.dictionary.0,
+    ];
     for section in 0..3 {
         for at in [0, lengths[section] / 2, lengths[section] - 1] {
             let copy = damaged(&file, starts[section] + at);
@@ -550,7 +552,7 @@ fn damage_to_every_section_is_refused() {
     let identity = crate::File::import(&mut b"paged damage".as_slice()).unwrap();
     let checked = Arc::new(parking_lot::Mutex::new(crate::pin::Checked::default()));
     checked.lock().insert(&identity.hash());
-    let copy = damaged(&file, starts[PAGES] + descriptor.sections[PAGES].0 / 2);
+    let copy = damaged(&file, starts[paged::PAGES] + descriptor.sections[paged::PAGES].0 / 2);
     let mut pages = Pages::open(
         crate::file::Input::Shared(Arc::new(copy)),
         0,
@@ -624,7 +626,7 @@ fn wrong_places_refuse_without_marking_damage() {
     );
 }
 
-/// A region's PageIndex is cached on first open so a second open reads zero bytes and answers
+/// A region's `PageIndex` is cached on first open so a second open reads zero bytes and answers
 /// identically to the first.
 #[test]
 fn cached_page_indexes_are_reused_without_rereading() {
@@ -666,7 +668,7 @@ fn cached_page_indexes_are_reused_without_rereading() {
 /// reader of the file takes those same bytes without reading or copying them.
 #[test]
 fn cached_pages_are_shared_without_copying() {
-    let rows = [storage(b"key", 1, Some(StorageBytes::inline(b"value")), BUDGET).unwrap()];
+    let rows = [raw::storage(b"key", 1, Some(StorageBytes::inline(b"value")), BUDGET).unwrap()];
     let (file, descriptor, _) = written(&rows, Domain { first: 1, last: 1 });
     let identity = crate::File::import(&mut b"paged shared page".as_slice()).unwrap();
     let cache = Arc::new(Cache::new(64 << 20));
@@ -739,7 +741,7 @@ fn array_versions_read_their_page_once() {
         let position = pages.walk(&mut decoding, walk, block).unwrap();
         assert!(matches!(
             position.chosen,
-            Some((super::Version::Array { array: _, index: _ }, _, _))
+            Some((paged::Version::Array { array: _, index: _ }, _, _))
         ));
         let value = pages.walked_position(&mut decoding, &position, &mut spare).unwrap().unwrap();
         let (_, expected) = latest_of(&model, b"array", block).unwrap();
@@ -762,7 +764,7 @@ fn runs_of_64_versions_move_to_value_pages_one_byte_past_a_page() {
     // width byte, 64 two-byte block offsets and four-byte ends, and 63 tagged 1,000-byte values;
     // a page adds its two-byte run count and the run's two-byte offset.
     let fixed = 1 + 1 + 1 + 2 + 1 + 64 * (2 + 4) + 63 * (1 + 1_000);
-    let fits = PAGE - 4 - fixed - 1;
+    let fits = paged::PAGE - 4 - fixed - 1;
     for (last, long) in [(fits, false), (fits + 1, true)] {
         let mut model = Model::new();
         let _ = model.insert(
@@ -790,10 +792,10 @@ fn run_widths_are_canonical() {
     let (file, descriptor, _) = written(&rows_of(&model), Domain { first: 0, last: 69_999 });
     check_model(&file, &descriptor, &model, &mut random);
     let mut header = Vec::new();
-    crate::file::raw::compact(&mut header, 1);
+    raw::compact(&mut header, 1);
     header.push(b'k');
     header.push(0);
-    crate::file::raw::compact(&mut header, 1);
+    raw::compact(&mut header, 1);
     header.push(8);
     header.extend(0_u16.to_le_bytes());
     header.extend(2_u64.to_le_bytes());
@@ -805,28 +807,28 @@ fn run_widths_are_canonical() {
         dictionary: (0, 0),
         sections: [(0, 0); 4],
     };
-    assert!(refused(super::Header::parse(&header, 0, &descriptor), StoreError::MalformedPage));
+    assert!(refused(paged::Header::parse(&header, 0, &descriptor), StoreError::MalformedPage));
 }
 
 /// A Compact in an entry header is SCALE's shortest encoding of its value: a key length or a
 /// version count of 1 in the two-byte mode is refused, so one entry has one encoding.
 #[test]
 fn noncanonical_compacts_are_refused() {
-    let rows = [storage(b"a", 100, Some(StorageBytes::inline(b"one")), BUDGET).unwrap()];
+    let rows = [raw::storage(b"a", 100, Some(StorageBytes::inline(b"one")), BUDGET).unwrap()];
     let (_, mut descriptor, _) = written(&rows, Domain { first: 100, last: 110 });
     descriptor.maxima.value = u32::MAX;
     let canonical = header_bytes(b"a", &[(0, 4)], 4);
-    let _ = super::Header::parse(&canonical, 0, &descriptor).unwrap();
+    let _ = paged::Header::parse(&canonical, 0, &descriptor).unwrap();
     for (field, at) in [("key length", 0), ("version count", 3)] {
         let mut longer = canonical.clone();
         assert_eq!(longer[at], 4, "{field} is the one-byte Compact(1)");
         let _ = longer.splice(at..=at, [5, 0]);
-        assert!(super::Header::parse(&longer, 0, &descriptor).is_err(), "{field}");
+        assert!(paged::Header::parse(&longer, 0, &descriptor).is_err(), "{field}");
     }
 }
 
 /// Page fences after the first page's, which is its whole first key, are the shortest prefixes
-/// that separate pages, so 100 KB keys sharing a long prefix keep a PageIndex of a few bytes per
+/// that separate pages, so 100 KB keys sharing a long prefix keep a `PageIndex` of a few bytes per
 /// later page besides the region's first and last keys, and every key is still found and walked.
 #[test]
 fn fences_of_long_keys_are_short_separators() {
@@ -841,16 +843,17 @@ fn fences_of_long_keys_are_short_separators() {
         .iter()
         .flat_map(|key| {
             (2..=5).map(move |block| {
-                storage(key, block, Some(StorageBytes::inline(&[block as u8])), BUDGET).unwrap()
+                raw::storage(key, block, Some(StorageBytes::inline(&[block as u8])), BUDGET)
+                    .unwrap()
             })
         })
         .collect::<Vec<_>>();
     let (file, descriptor, _) = written(&rows, Domain { first: 2, last: 5 });
     let pages = descriptor.counts.pages;
     assert!(pages >= 32, "each 100 KB key's run spans its own pages");
-    let index = descriptor.sections[INDEX].0;
+    let index = descriptor.sections[paged::INDEX].0;
     assert!(
-        index <= pages * (ROW as u64 + 34) + 2 * keys[0].len() as u64,
+        index <= pages * (paged::ROW as u64 + 34) + 2 * keys[0].len() as u64,
         "later fences hold at most 34 bytes each: {index} bytes for {pages} pages"
     );
     let mut reader = open(&file, &descriptor);
@@ -871,7 +874,7 @@ fn fences_of_long_keys_are_short_separators() {
     assert_eq!(walked, 25);
 }
 
-/// A reader's decompression context stays within `DECODE_BYTES` decoding with and without the
+/// A reader's decompression context stays within `raw::DECODE_BYTES` decoding with and without the
 /// largest dictionary prepared, which stays within [`prepared_bytes`], and a writer's compression context, with the paged writer's fixed
 /// window and tables and that dictionary loaded, within `ENCODE_BYTES` and
 /// [`DICTIONARY_ENCODER`] at the writer's level, after compressing and decoding a full page.
@@ -880,71 +883,74 @@ fn fences_of_long_keys_are_short_separators() {
 #[test]
 fn paged_contexts_fit_their_charges() {
     let mut random = Random(7);
-    let dictionary: Vec<u8> = (0..super::DICTIONARY).map(|_| random.below(16) as u8).collect();
-    let page: Vec<u8> = (0..PAGE).map(|_| random.below(16) as u8).collect();
+    let dictionary: Vec<u8> = (0..paged::DICTIONARY).map(|_| random.below(16) as u8).collect();
+    let page: Vec<u8> = (0..paged::PAGE).map(|_| random.below(16) as u8).collect();
     let plain = DCtx::create();
-    assert!(plain.sizeof() <= DECODE_BYTES);
+    assert!(plain.sizeof() <= raw::DECODE_BYTES);
     let mut encoder = Encoder::allocate().unwrap();
     for parameter in [
-        CParameter::WindowLog(super::WINDOW_LOG as u32),
-        CParameter::HashLog(super::TABLE_LOG as u32),
-        CParameter::ChainLog(super::TABLE_LOG as u32),
+        CParameter::WindowLog(paged::WINDOW_LOG as u32),
+        CParameter::HashLog(paged::TABLE_LOG as u32),
+        CParameter::ChainLog(paged::TABLE_LOG as u32),
     ] {
         let _ = encoder.context.set_parameter(parameter).unwrap();
     }
     let _ = encoder.context.load_dictionary(&dictionary).unwrap();
     let frame = encoder.compress(&page).unwrap().to_vec();
     assert!(
-        encoder.context.sizeof() <= crate::file::raw::tests::ENCODE_BYTES + DICTIONARY_ENCODER,
+        encoder.context.sizeof() <= raw::tests::ENCODE_BYTES + DICTIONARY_ENCODER,
         "{}",
         encoder.context.sizeof()
     );
     let prepared = DDict::create(&dictionary);
-    assert!(prepared.sizeof() as u64 <= super::prepared_bytes(super::DICTIONARY as u64));
+    assert!(prepared.sizeof() as u64 <= paged::prepared_bytes(paged::DICTIONARY as u64));
     let mut decoder = DCtx::create();
-    let mut decoded = vec![0; PAGE];
-    assert_eq!(decoder.decompress_using_ddict(&mut decoded[..], &frame, &prepared).unwrap(), PAGE);
+    let mut decoded = vec![0; paged::PAGE];
+    assert_eq!(
+        decoder.decompress_using_ddict(&mut decoded[..], &frame, &prepared).unwrap(),
+        paged::PAGE
+    );
     assert_eq!(decoded, page);
-    assert!(decoder.sizeof() <= DECODE_BYTES, "{}", decoder.sizeof());
+    assert!(decoder.sizeof() <= raw::DECODE_BYTES, "{}", decoder.sizeof());
 }
 
 /// Whether `result` refused with the variant of `expected`.
 fn refused<T>(result: Result<T, StoreError>, expected: StoreError) -> bool {
-    result.is_err_and(|error| discriminant(&error) == discriminant(&expected))
+    result.is_err_and(|error| core::mem::discriminant(&error) == core::mem::discriminant(&expected))
 }
 
 fn refuses<T>(result: Result<T, StoreError>, expected: StoreError) {
     let error = result.err().expect("inconsistent page facts must be refused");
     assert_eq!(error.kind(), ErrorKind::Source);
-    assert_eq!(discriminant(&error), discriminant(&expected), "{error:?}");
+    assert_eq!(core::mem::discriminant(&error), core::mem::discriminant(&expected), "{error:?}");
 }
 
 /// A descriptor refuses each count or section bound alone, and accepts each bound's limit: an
 /// index of exactly its rows (an empty key's fence is empty) and the largest dictionary.
 #[test]
 fn descriptor_refuses_each_broken_bound_alone() {
-    let rows = [storage(b"", 3, Some(StorageBytes::inline(b"value")), BUDGET).unwrap()];
+    let rows = [raw::storage(b"", 3, Some(StorageBytes::inline(b"value")), BUDGET).unwrap()];
     let (_, descriptor, _) = written(&rows, Domain { first: 0, last: 9 });
     let length =
         |descriptor: &Descriptor| descriptor.sections.iter().map(|section| section.0).sum::<u64>();
     assert_eq!(
-        descriptor.sections[INDEX].0,
-        descriptor.counts.pages * ROW as u64,
+        descriptor.sections[paged::INDEX].0,
+        descriptor.counts.pages * paged::ROW as u64,
         "the empty key's page has an empty fence"
     );
     descriptor.validate(length(&descriptor)).unwrap();
     let mut largest = descriptor.clone();
-    largest.dictionary = (super::DICTIONARY as u64, 1);
+    largest.dictionary = (paged::DICTIONARY as u64, 1);
     largest.validate(length(&largest)).unwrap();
     let broken: [(&str, Breaking); 8] = [
         ("no runs", |target| target.counts.runs = 0),
         ("no pages", |target| target.counts.pages = 0),
         ("more runs than rows", |target| target.counts.runs = target.counts.rows + 1),
-        ("no pages section", |target| target.sections[PAGES].0 = 0),
-        ("an index shorter than its rows", |target| target.sections[INDEX].0 -= 1),
-        ("an index beyond u32", |target| target.sections[INDEX].0 = u64::from(u32::MAX) + 1),
+        ("no pages section", |target| target.sections[paged::PAGES].0 = 0),
+        ("an index shorter than its rows", |target| target.sections[paged::INDEX].0 -= 1),
+        ("an index beyond u32", |target| target.sections[paged::INDEX].0 = u64::from(u32::MAX) + 1),
         ("a dictionary beyond its bound", |target| {
-            target.dictionary = (super::DICTIONARY as u64 + 1, 1)
+            target.dictionary = (paged::DICTIONARY as u64 + 1, 1)
         }),
         ("an empty dictionary with a CRC32C", |target| target.dictionary = (0, 1)),
     ];
@@ -956,7 +962,7 @@ fn descriptor_refuses_each_broken_bound_alone() {
 }
 
 /// A descriptor refuses each array count or section bound alone, so the array page count a
-/// reader sizes its ArrayIndex by is exactly that section's rows, and accepts Array pages at
+/// reader sizes its `ArrayIndex` by is exactly that section's rows, and accepts Array pages at
 /// their bound.
 #[test]
 fn descriptor_refuses_each_broken_array_bound_alone() {
@@ -966,23 +972,25 @@ fn descriptor_refuses_each_broken_array_bound_alone() {
         |descriptor: &Descriptor| descriptor.sections.iter().map(|section| section.0).sum::<u64>();
     descriptor.validate(length(&descriptor)).unwrap();
     let mut largest = descriptor.clone();
-    largest.sections[ARRAYS].0 =
-        largest.counts.array_pages * super::bound(ARRAY_PAGE as u64).unwrap();
+    largest.sections[paged::ARRAYS].0 =
+        largest.counts.array_pages * paged::bound(paged::ARRAY_PAGE as u64).unwrap();
     largest.validate(length(&largest)).unwrap();
     let broken: [(&str, Breaking); 7] = [
         ("array pages without arrays", |target| target.counts.arrays = 0),
-        ("arrays without an Array pages section", |target| target.sections[ARRAYS].0 = 0),
+        ("arrays without an Array pages section", |target| target.sections[paged::ARRAYS].0 = 0),
         ("more array pages than arrays", |target| {
             target.counts.arrays = target.counts.array_pages - 1
         }),
         ("more arrays than rows", |target| target.counts.arrays = target.counts.rows + 1),
-        ("an ArrayIndex shorter than its rows", |target| target.sections[ARRAY_INDEX].0 -= 1),
+        ("an ArrayIndex shorter than its rows", |target| {
+            target.sections[paged::ARRAY_INDEX].0 -= 1
+        }),
         ("an ArrayIndex longer than its rows", |target| {
-            target.sections[ARRAY_INDEX].0 += ARRAY_ROW as u64
+            target.sections[paged::ARRAY_INDEX].0 += paged::ARRAY_ROW as u64
         }),
         ("Array pages beyond their bound", |target| {
-            target.sections[ARRAYS].0 =
-                target.counts.array_pages * super::bound(ARRAY_PAGE as u64).unwrap() + 1
+            target.sections[paged::ARRAYS].0 =
+                target.counts.array_pages * paged::bound(paged::ARRAY_PAGE as u64).unwrap() + 1
         }),
     ];
     for (name, breaking) in broken {
@@ -992,18 +1000,18 @@ fn descriptor_refuses_each_broken_array_bound_alone() {
     }
 }
 
-/// A PageIndex row refuses each broken field alone: its frame offset, an empty or oversized
+/// A `PageIndex` row refuses each broken field alone: its frame offset, an empty or oversized
 /// decoded length, a compressed length beyond its bound, and a block span reversed or past the
 /// region's domain, which starts after block 0.
 #[test]
 fn page_rows_refuse_each_broken_field_alone() {
     let rows = [
-        storage(b"a", 100, Some(StorageBytes::inline(b"one")), BUDGET).unwrap(),
-        storage(b"b", 104, Some(StorageBytes::inline(b"two")), BUDGET).unwrap(),
+        raw::storage(b"a", 100, Some(StorageBytes::inline(b"one")), BUDGET).unwrap(),
+        raw::storage(b"b", 104, Some(StorageBytes::inline(b"two")), BUDGET).unwrap(),
     ];
     let (file, descriptor, _) = written(&rows, Domain { first: 100, last: 110 });
-    let mut bytes = vec![0; descriptor.sections[INDEX].0 as usize];
-    file.read_exact_at(&mut bytes, descriptor.start(INDEX)).unwrap();
+    let mut bytes = vec![0; descriptor.sections[paged::INDEX].0 as usize];
+    file.read_exact_at(&mut bytes, descriptor.start(paged::INDEX)).unwrap();
     let _ = PageIndex::check(Arc::from(bytes.as_slice()), &descriptor).unwrap();
     let set = |bytes: &mut [u8], at: usize, value: u32| {
         bytes[at..at + 4].copy_from_slice(&value.to_le_bytes())
@@ -1011,7 +1019,7 @@ fn page_rows_refuse_each_broken_field_alone() {
     let broken: [(&str, BreakingBytes<'_>); 6] = [
         ("a frame offset", &|buffer| buffer[0] = 1),
         ("an empty page", &|buffer| set(buffer, 12, 0)),
-        ("a page beyond PAGE", &|buffer| set(buffer, 12, PAGE as u32 + 1)),
+        ("a page beyond PAGE", &|buffer| set(buffer, 12, paged::PAGE as u32 + 1)),
         ("a frame beyond its bound", &|buffer| set(buffer, 8, u32::MAX)),
         ("a reversed span", &|buffer| {
             set(buffer, 20, 4);
@@ -1036,18 +1044,18 @@ fn page_rows_refuse_each_broken_field_alone() {
 /// flags, Compact(versions), u8 end width, versions x two-byte block offset, versions x value
 /// end`.
 fn header_bytes(key: &[u8], versions: &[(u16, u64)], end_width: u8) -> Vec<u8> {
-    let mut out = Compact(key.len() as u64).encode();
-    out.extend(key);
-    out.push(0);
-    out.extend(Compact(versions.len() as u64).encode());
-    out.push(end_width);
+    let mut header = Compact(key.len() as u64).encode();
+    header.extend(key);
+    header.push(0);
+    header.extend(Compact(versions.len() as u64).encode());
+    header.push(end_width);
     for (block, _) in versions {
-        out.extend(block.to_le_bytes());
+        header.extend(block.to_le_bytes());
     }
     for (_, end) in versions {
-        out.extend(&end.to_le_bytes()[..usize::from(end_width)]);
+        header.extend(&end.to_le_bytes()[..usize::from(end_width)]);
     }
-    out
+    header
 }
 
 /// A run header parses at any offset to its key, blocks and ends, and accepts each bound's limit:
@@ -1056,7 +1064,7 @@ fn header_bytes(key: &[u8], versions: &[(u16, u64)], end_width: u8) -> Vec<u8> {
 /// broken bound alone.
 #[test]
 fn run_headers_parse_their_limits_and_refuse_each_broken_bound_alone() {
-    let rows = [storage(b"a", 100, Some(StorageBytes::inline(b"one")), BUDGET).unwrap()];
+    let rows = [raw::storage(b"a", 100, Some(StorageBytes::inline(b"one")), BUDGET).unwrap()];
     let (_, mut descriptor, _) = written(&rows, Domain { first: 100, last: 110 });
     assert_eq!(descriptor.block_width(), 2);
     descriptor.maxima.key = 2;
@@ -1065,7 +1073,7 @@ fn run_headers_parse_their_limits_and_refuse_each_broken_bound_alone() {
     let parsed = |bytes: &[u8], descriptor: &Descriptor| {
         let mut shifted = vec![0xEE; 5];
         shifted.extend(bytes);
-        super::Header::parse(&shifted, 5, descriptor).map(|header| {
+        paged::Header::parse(&shifted, 5, descriptor).map(|header| {
             let blocks: Vec<_> = (0..header.count())
                 .map(|version| (header.block(&shifted, version), header.end(&shifted, version)))
                 .collect();
@@ -1118,26 +1126,34 @@ fn run_headers_parse_their_limits_and_refuse_each_broken_bound_alone() {
 /// Rows that lay out every page part: an empty first key, runs filling pages, a long run whose
 /// header continues on `More` pages, and a last run whose value spans `Values` pages.
 fn every_part() -> Vec<Row> {
-    let mut rows = vec![storage(b"", 0, Some(StorageBytes::inline(b"empty")), BUDGET).unwrap()];
+    let mut rows =
+        vec![raw::storage(b"", 0, Some(StorageBytes::inline(b"empty")), BUDGET).unwrap()];
     let mut random = Random(35);
     for key in 0..4_000_u32 {
         let key = format!("a{key:05}");
         rows.push(
-            storage(key.as_bytes(), 1, Some(StorageBytes::inline(&random.bytes(40))), BUDGET)
+            raw::storage(key.as_bytes(), 1, Some(StorageBytes::inline(&random.bytes(40))), BUDGET)
                 .unwrap(),
         );
     }
     for block in 0..20_000 {
-        rows.push(storage(b"m00000", block, Some(StorageBytes::inline(b"v")), BUDGET).unwrap());
+        rows.push(
+            raw::storage(b"m00000", block, Some(StorageBytes::inline(b"v")), BUDGET).unwrap(),
+        );
     }
     rows.push(
-        storage(b"z00000", 5, Some(StorageBytes::inline(&random.bytes(2 * PAGE + 5))), BUDGET)
-            .unwrap(),
+        raw::storage(
+            b"z00000",
+            5,
+            Some(StorageBytes::inline(&random.bytes(2 * paged::PAGE + 5))),
+            BUDGET,
+        )
+        .unwrap(),
     );
     rows
 }
 
-/// One PageIndex row field: its byte offset and width.
+/// One `PageIndex` row field: its byte offset and width.
 const AT: usize = 0;
 const LEN: usize = 8;
 const DECODED: usize = 12;
@@ -1146,7 +1162,7 @@ const PART: usize = 28;
 const OWNER: usize = 29;
 const FENCE_END: usize = 33;
 
-/// A PageIndex accepts its writer's index and each limit, and refuses each broken structure
+/// A `PageIndex` accepts its writer's index and each limit, and refuses each broken structure
 /// alone with its own reason: part order after a short value page, fences outside their bytes
 /// or the longest key, fences that do not increase, value pages another header owns, a fence
 /// end moved on an unfenced page, a page another page owns, and an extent that leaves fence
@@ -1154,16 +1170,19 @@ const FENCE_END: usize = 33;
 #[test]
 fn page_index_refuses_each_broken_structure_alone() {
     let (file, descriptor, _) = written(&every_part(), Domain { first: 0, last: 20_000 });
-    let mut bytes = vec![0; descriptor.sections[INDEX].0 as usize];
-    file.read_exact_at(&mut bytes, descriptor.start(INDEX)).unwrap();
+    let mut bytes = vec![0; descriptor.sections[paged::INDEX].0 as usize];
+    file.read_exact_at(&mut bytes, descriptor.start(paged::INDEX)).unwrap();
     let index = open(&file, &descriptor).index().clone();
     let count = index.len();
     let parts: Vec<Part> = (0..count).map(|page| index.part(page)).collect();
     let field = |bytes: &[u8], page: usize, at: usize| {
-        u32::from_le_bytes(bytes[page * ROW + at..page * ROW + at + 4].try_into().unwrap())
+        u32::from_le_bytes(
+            bytes[page * paged::ROW + at..page * paged::ROW + at + 4].try_into().unwrap(),
+        )
     };
     let set = |bytes: &mut Vec<u8>, page: usize, at: usize, value: u32| {
-        bytes[page * ROW + at..page * ROW + at + 4].copy_from_slice(&value.to_le_bytes())
+        bytes[page * paged::ROW + at..page * paged::ROW + at + 4]
+            .copy_from_slice(&value.to_le_bytes())
     };
     let find = |pattern: &[Part]| {
         (0..count)
@@ -1171,7 +1190,7 @@ fn page_index_refuses_each_broken_structure_alone() {
             .expect("the rows lay out the pattern")
     };
     let fenced: Vec<usize> = (0..count).filter(|&page| parts[page].fenced()).collect();
-    let fences = bytes.len() - count * ROW;
+    let fences = bytes.len() - count * paged::ROW;
     let fence = |nth: usize| {
         let start = match nth.checked_sub(1) {
             Some(before) => field(&bytes, fenced[before], FENCE_END) as usize,
@@ -1193,9 +1212,9 @@ fn page_index_refuses_each_broken_structure_alone() {
     let _ = check(&bytes, &limits).unwrap();
     let mut bounded = bytes.clone();
     let last = count - 1;
-    let frame = super::bound(u64::from(field(&bytes, last, DECODED))).unwrap() as u32;
+    let frame = paged::bound(u64::from(field(&bytes, last, DECODED))).unwrap() as u32;
     let mut grown = descriptor.clone();
-    grown.sections[PAGES].0 += u64::from(frame - field(&bytes, last, LEN));
+    grown.sections[paged::PAGES].0 += u64::from(frame - field(&bytes, last, LEN));
     set(&mut bounded, last, LEN, frame);
     let _ = check(&bounded, &grown).unwrap();
 
@@ -1214,7 +1233,7 @@ fn page_index_refuses_each_broken_structure_alone() {
         cases.push((name, bytes, descriptor, message));
     };
     broken("values after a short value page", StoreError::InvalidOrder, &|buffer, _| {
-        set(buffer, values, DECODED, PAGE as u32 - 1)
+        set(buffer, values, DECODED, paged::PAGE as u32 - 1)
     });
     broken("a first More page", StoreError::InvalidOrder, &|buffer, _| {
         buffer[PART] = Part::More.tag()
@@ -1235,8 +1254,10 @@ fn page_index_refuses_each_broken_structure_alone() {
     broken("a repeated fence", StoreError::InvalidOrder, &|buffer, _| {
         let (first, next) = (fence(1), fence(2));
         assert_eq!(first.len(), next.len());
-        let copied = buffer[count * ROW + first.start..count * ROW + first.end].to_vec();
-        buffer[count * ROW + next.start..count * ROW + next.end].copy_from_slice(&copied);
+        let copied =
+            buffer[count * paged::ROW + first.start..count * paged::ROW + first.end].to_vec();
+        buffer[count * paged::ROW + next.start..count * paged::ROW + next.end]
+            .copy_from_slice(&copied);
     });
     broken("a value page another header owns", StoreError::MalformedPage, &|buffer, _| {
         set(buffer, header - 1, OWNER, header as u32 - 1)
@@ -1254,19 +1275,19 @@ fn page_index_refuses_each_broken_structure_alone() {
         buffer.extend(vec![0; target.maxima.key as usize + 1])
     });
     broken("a last key before the last fence", StoreError::MalformedPage, &|buffer, _| {
-        buffer.truncate(count * ROW + fences_end)
+        buffer.truncate(count * paged::ROW + fences_end)
     });
     broken("page bytes past the last page", StoreError::InvalidExtent, &|_, target| {
-        target.sections[PAGES].0 += 1
+        target.sections[paged::PAGES].0 += 1
     });
     broken("values without their header", StoreError::InvalidExtent, &|buffer, target| {
-        let kept = field(buffer, header, AT) as u64;
+        let kept = u64::from(field(buffer, header, AT));
         let end = field(buffer, header - 1, FENCE_END) as usize;
-        let mut truncated = buffer[..header * ROW].to_vec();
-        truncated.extend(&buffer[count * ROW..count * ROW + end]);
+        let mut truncated = buffer[..header * paged::ROW].to_vec();
+        truncated.extend(&buffer[count * paged::ROW..count * paged::ROW + end]);
         *buffer = truncated;
         target.counts.pages -= 1;
-        target.sections[PAGES].0 = kept;
+        target.sections[paged::PAGES].0 = kept;
     });
     for (name, bytes, descriptor, message) in cases {
         assert!(refused(check(&bytes, &descriptor), message), "{name}");
@@ -1466,14 +1487,14 @@ fn selection_takes_the_previous_array_before_an_array_starting_after_the_block()
     let place = |segment, first, last, full| Place { segment, slot: 0, first, last, full };
     let arrays = [Array::at(place(0, 0, 31, true)), Array::at(place(1, 16, 31, false))];
     let domain = Domain { first: 0, last: 95 };
-    let choice = super::choose(&arrays, domain, None, 40);
+    let choice = paged::choose(&arrays, domain, None, 40);
     assert_eq!(choice, Some(Choice::Array { array: 0, offset: 31 }));
-    let choice = super::choose(&arrays, domain, None, 48);
+    let choice = paged::choose(&arrays, domain, None, 48);
     assert_eq!(choice, Some(Choice::Array { array: 1, offset: 16 }));
-    assert_eq!(super::choose(&arrays, domain, Some(70), 75), Some(Choice::Inline));
-    let choice = super::choose(&arrays, domain, None, 69);
+    assert_eq!(paged::choose(&arrays, domain, Some(70), 75), Some(Choice::Inline));
+    let choice = paged::choose(&arrays, domain, None, 69);
     assert_eq!(choice, Some(Choice::Array { array: 1, offset: 31 }));
-    assert_eq!(super::choose(&arrays[1..], domain, None, 40), None);
+    assert_eq!(paged::choose(&arrays[1..], domain, None, 40), None);
     let full = Layout { tag: 1, bitmap: u32::MAX, len: 0, low: 0, width: 0, head: 0 };
     assert_eq!(full.latest(31), Some(31));
     let partial = Layout { bitmap: 0xFFFF_0000, ..full };
@@ -1481,15 +1502,15 @@ fn selection_takes_the_previous_array_before_an_array_starting_after_the_block()
     assert_eq!((partial.latest(31), partial.offset(15)), (Some(15), 31));
 }
 
-/// The bytes of a segment region's ArrayIndex and its first array page, decoded.
+/// The bytes of a segment region's `ArrayIndex` and its first array page, decoded.
 fn array_sections(file: &std::fs::File, descriptor: &Descriptor) -> (Vec<u8>, Vec<u8>) {
     let start = |section: usize| descriptor.start(section);
-    let mut index = vec![0; descriptor.sections[ARRAY_INDEX].0 as usize];
-    file.read_exact_at(&mut index, start(ARRAY_INDEX)).unwrap();
+    let mut index = vec![0; descriptor.sections[paged::ARRAY_INDEX].0 as usize];
+    file.read_exact_at(&mut index, start(paged::ARRAY_INDEX)).unwrap();
     let stored = u32::from_le_bytes(index[..4].try_into().unwrap()) as usize;
     let mut frame = vec![0; stored];
-    file.read_exact_at(&mut frame, start(ARRAYS)).unwrap();
-    (index, zstd::bulk::decompress(&frame, ARRAY_PAGE).unwrap())
+    file.read_exact_at(&mut frame, start(paged::ARRAYS)).unwrap();
+    (index, zstd::bulk::decompress(&frame, paged::ARRAY_PAGE).unwrap())
 }
 
 /// An array's layout refuses each broken field alone: a tag that is neither plain nor hashed, a
@@ -1593,11 +1614,11 @@ fn array_page_tables_refuse_each_broken_extent_alone() {
         bytes
     };
     let valid = page([6, 10]);
-    assert_eq!(super::array_range(&valid, 0).unwrap(), (6, 10));
-    assert_eq!(super::array_range(&valid, 1).unwrap(), (10, 14));
-    assert!(refused(super::array_range(&valid, 2), StoreError::InvalidExtent));
+    assert_eq!(paged::array_range(&valid, 0).unwrap(), (6, 10));
+    assert_eq!(paged::array_range(&valid, 1).unwrap(), (10, 14));
+    assert!(refused(paged::array_range(&valid, 2), StoreError::InvalidExtent));
     for (name, table) in [("an empty table", &[0, 0][..]), ("a cut table", &valid[..5])] {
-        assert!(refused(super::array_range(table, 0), StoreError::MalformedPage), "{name}");
+        assert!(refused(paged::array_range(table, 0), StoreError::MalformedPage), "{name}");
     }
     let broken = [
         ("a first array after the table's end", [7, 10], 0),
@@ -1608,14 +1629,14 @@ fn array_page_tables_refuse_each_broken_extent_alone() {
     ];
     for (name, offsets, slot) in broken {
         assert!(
-            refused(super::array_range(&page(offsets), slot), StoreError::MalformedPage),
+            refused(paged::array_range(&page(offsets), slot), StoreError::MalformedPage),
             "{name}"
         );
     }
 }
 
-/// An ArrayIndex accepts rows at each bound and refuses each broken field alone: a decoded
-/// length of 0 or above `ARRAY_PAGE`, a stored length of 0 or above zstd's bound of the decoded
+/// An `ArrayIndex` accepts rows at each bound and refuses each broken field alone: a decoded
+/// length of 0 or above `paged::ARRAY_PAGE`, a stored length of 0 or above zstd's bound of the decoded
 /// one, a segment past the region's, a segment's first page not starting at slot 0, first slots
 /// that do not increase in a segment, and segments that decrease. A place's page is the last of
 /// its segment starting at or before its slot, and a place in a segment without pages has none.
@@ -1630,12 +1651,12 @@ fn array_index_rows_refuse_each_broken_field_alone() {
         // Three segments.
         descriptor.domain = Domain { first: 0, last: 95 };
         descriptor.counts.array_pages = rows.len() as u64;
-        descriptor.sections[ARRAYS].0 = rows.iter().map(|row| u64::from(row.0.0)).sum();
+        descriptor.sections[paged::ARRAYS].0 = rows.iter().map(|row| u64::from(row.0.0)).sum();
         let mut bytes = Vec::new();
         for &((len, decoded, crc), (segment, first)) in rows {
             ArrayIndex::encode_row(
                 &mut bytes,
-                &super::ArrayPageRow { len, decoded, crc, segment, first },
+                &paged::ArrayPageRow { len, decoded, crc, segment, first },
             );
         }
         ArrayIndex::parse(Arc::from(bytes), &descriptor)
@@ -1647,12 +1668,12 @@ fn array_index_rows_refuse_each_broken_field_alone() {
     let bound = zstd::zstd_safe::compress_bound(100) as u32;
     let mut limits = valid;
     limits[1].0 = (bound, 100, 0);
-    limits[2].0 = (1, ARRAY_PAGE as u16, 0);
+    limits[2].0 = (1, paged::ARRAY_PAGE as u16, 0);
     let _ = parse(&limits).unwrap();
 
     let broken: [(&str, usize, ArrayRow); 9] = [
         ("a decoded length of 0", 1, ((10, 0, 0), (0, 5))),
-        ("a decoded length above ARRAY_PAGE", 1, ((10, ARRAY_PAGE as u16 + 1, 0), (0, 5))),
+        ("a decoded length above ARRAY_PAGE", 1, ((10, paged::ARRAY_PAGE as u16 + 1, 0), (0, 5))),
         ("a stored length of 0", 1, ((0, 100, 0), (0, 5))),
         ("a stored length above the decoded one's bound", 1, ((bound + 1, 100, 0), (0, 5))),
         ("a segment past the region's", 4, (page, (3, 0))),
@@ -1687,8 +1708,8 @@ fn array_index_rows_refuse_each_broken_field_alone() {
     assert!(refused(later.page(place(0, 0)), StoreError::InvalidExtent));
 }
 
-/// The ArrayIndex, array pages, array references in Keys entries and the file dictionary refuse
-/// each broken bound alone: rows that do not tile Array pages, a page above `ARRAY_PAGE`, a
+/// The `ArrayIndex`, array pages, array references in Keys entries and the file dictionary refuse
+/// each broken bound alone: rows that do not tile Array pages, a page above `paged::ARRAY_PAGE`, a
 /// segment past the region's, slots that do not increase, a slot past its page, a segment past
 /// an entry's bitmap, a wrong array page CRC32C, and an empty or oversized dictionary region.
 #[test]
@@ -1701,18 +1722,18 @@ fn array_boundaries_refuse_each_broken_bound_alone() {
         |bytes: &[u8], descriptor: &Descriptor| ArrayIndex::parse(Arc::from(bytes), descriptor);
     let _ = check(&index, &descriptor).unwrap();
     let set = |bytes: &mut Vec<u8>, page: usize, at: usize, value: &[u8]| {
-        let at = page * ARRAY_ROW + at;
+        let at = page * paged::ARRAY_ROW + at;
         bytes[at..at + value.len()].copy_from_slice(value);
     };
     let broken: [(&str, BreakingArrays<'_>, StoreError); 6] = [
         (
             "rows that do not tile Array pages",
-            &|_, target| target.sections[ARRAYS].0 += 1,
+            &|_, target| target.sections[paged::ARRAYS].0 += 1,
             StoreError::InvalidExtent,
         ),
         (
             "a page above ARRAY_PAGE",
-            &|buffer, _| set(buffer, 0, 4, &(ARRAY_PAGE as u16 + 1).to_le_bytes()),
+            &|buffer, _| set(buffer, 0, 4, &(paged::ARRAY_PAGE as u16 + 1).to_le_bytes()),
             StoreError::MalformedPage,
         ),
         (
@@ -1774,19 +1795,19 @@ fn array_boundaries_refuse_each_broken_bound_alone() {
             row.map(|(block, value)| (block, value.storage().map(StorageBytes::into_owned)))
         })
     };
-    let expected = arrays.get(b"full".as_slice()).unwrap().last().cloned();
+    let expected = arrays[b"full".as_slice()].last().cloned();
     assert_eq!(read(file.try_clone().unwrap(), descriptor.clone()).unwrap(), expected);
     let rewritten = |at: usize, value: u8| {
         let mut copy = page.clone();
         copy[at] = value;
-        let mut index = vec![0; descriptor.sections[INDEX].0 as usize];
-        file.read_exact_at(&mut index, descriptor.start(INDEX)).unwrap();
-        index[16..20].copy_from_slice(&crate::file::raw::checksum(&copy).to_le_bytes());
+        let mut index = vec![0; descriptor.sections[paged::INDEX].0 as usize];
+        file.read_exact_at(&mut index, descriptor.start(paged::INDEX)).unwrap();
+        index[16..20].copy_from_slice(&raw::checksum(&copy).to_le_bytes());
         let mut descriptor = descriptor.clone();
-        descriptor.sections[INDEX].1 = crate::file::raw::checksum(&index);
+        descriptor.sections[paged::INDEX].1 = raw::checksum(&index);
         let damaged = damaged(&file, 0);
         damaged.write_all_at(&copy, 0).unwrap();
-        damaged.write_all_at(&index, descriptor.start(INDEX)).unwrap();
+        damaged.write_all_at(&index, descriptor.start(paged::INDEX)).unwrap();
         read(damaged, descriptor)
     };
     assert!(refused(rewritten(entry + 1, 0b11), StoreError::InvalidExtent));
@@ -1795,20 +1816,20 @@ fn array_boundaries_refuse_each_broken_bound_alone() {
     let (mut index, _) = array_sections(&file, &descriptor);
     index[6] ^= 1;
     let mut wrong = descriptor.clone();
-    wrong.sections[ARRAY_INDEX].1 = crate::file::raw::checksum(&index);
+    wrong.sections[paged::ARRAY_INDEX].1 = raw::checksum(&index);
     let mut bytes = vec![0; file.metadata().unwrap().len() as usize];
     file.read_exact_at(&mut bytes, 0).unwrap();
     let damaged = tempfile::tempfile().unwrap();
     damaged.write_all_at(&bytes, 0).unwrap();
-    damaged.write_all_at(&index, descriptor.start(ARRAY_INDEX)).unwrap();
+    damaged.write_all_at(&index, descriptor.start(paged::ARRAY_INDEX)).unwrap();
     assert!(refused(read(damaged.try_clone().unwrap(), wrong), StoreError::ChecksumMismatch));
     index[6] ^= 1;
-    damaged.write_all_at(&index, descriptor.start(ARRAY_INDEX)).unwrap();
+    damaged.write_all_at(&index, descriptor.start(paged::ARRAY_INDEX)).unwrap();
     assert_eq!(read(damaged, descriptor.clone()).unwrap(), expected);
 
     // A dictionary region is refused empty or beyond its bound, and a reader refuses a region
     // bound to a dictionary it is not given.
-    for length in [0, super::DICTIONARY as u64 + 1] {
+    for length in [0, paged::DICTIONARY as u64 + 1] {
         let region = Region::decoded_test(
             RegionKey::dictionary(Domain { first: 0, last: 95 }),
             length,
@@ -1826,7 +1847,7 @@ fn array_boundaries_refuse_each_broken_bound_alone() {
 /// Heap used by the pinned zstd trainer beyond the full sample and the dictionary.
 pub(crate) const TRAIN_BYTES: usize = 16 << 20;
 /// Extra heap in a paged encoder when loading and preparing its dictionary.
-const DICTIONARY_ENCODER: usize = super::DICTIONARY + 4 * (4 << super::TABLE_LOG) + (1 << 20);
+const DICTIONARY_ENCODER: usize = paged::DICTIONARY + 4 * (4 << paged::TABLE_LOG) + (1 << 20);
 
 /// Dictionary training reads a full sample in place with bounded working memory.
 #[test]
@@ -1835,7 +1856,7 @@ fn dictionary_training_keeps_a_bounded_heap() {
     let mut sample = Sample::EMPTY;
     let rows = (0_u32..)
         .map(|index| {
-            storage(
+            raw::storage(
                 &index.to_be_bytes(),
                 1,
                 Some(StorageBytes::inline(&random.bytes(3_000))),
@@ -1843,7 +1864,7 @@ fn dictionary_training_keeps_a_bounded_heap() {
             )
             .unwrap()
         })
-        .take(2 * SAMPLE / 3_000)
+        .take(2 * paged::SAMPLE / 3_000)
         .collect::<Vec<_>>();
     sample
         .region(
@@ -1853,12 +1874,12 @@ fn dictionary_training_keeps_a_bounded_heap() {
         )
         .unwrap();
     drop(rows);
-    let sampled = write::tests::sample_bytes(&sample);
-    assert!(sampled >= DICTIONARY_FROM);
+    let sampled = paged::write::tests::sample_bytes(&sample);
+    assert!(sampled >= paged::DICTIONARY_FROM);
     let (dictionary, peak) = crate::tests::allocated(|| sample.train().unwrap());
-    assert!(dictionary.len() <= super::DICTIONARY);
+    assert!(dictionary.len() <= paged::DICTIONARY);
     assert_ne!(dictionary, Vec::<u8>::new());
-    assert!(peak <= TRAIN_BYTES + super::DICTIONARY, "training heap peak {peak}");
+    assert!(peak <= TRAIN_BYTES + paged::DICTIONARY, "training heap peak {peak}");
 }
 
 /// A key longer than a page whose versions form an array alone moves to a long header, as a
@@ -1887,7 +1908,7 @@ fn long_keys_with_arrays_alone_take_long_headers() {
     );
     let (file, descriptor) = segment(&rows_of(&model), domain);
     assert_eq!(descriptor.counts.arrays, 1);
-    assert!(descriptor.maxima.header > PAGE as u64, "a long header");
+    assert!(descriptor.maxima.header > paged::PAGE as u64, "a long header");
     let mut random = Random(37);
     check_model(&file, &descriptor, &model, &mut random);
 
@@ -1906,28 +1927,31 @@ fn long_keys_with_arrays_alone_take_long_headers() {
     let open = || crate::close::tests::selected_pages(&bytes, Some((&kind, 64))).0;
     let pages = open();
     assert_eq!(pages.descriptor().counts.arrays, 1);
-    assert!(pages.descriptor().maxima.header > PAGE as u64, "a long header");
+    assert!(pages.descriptor().maxima.header > paged::PAGE as u64, "a long header");
     drop(pages);
     check_pages(open, &model, &mut random);
 }
 
 /// `file`'s region with Keys page `page` replaced by `edit` of its decoded bytes, compressed
-/// again without a dictionary, its PageIndex row, the later rows' offsets and the sections'
+/// again without a dictionary, its `PageIndex` row, the later rows' offsets and the sections'
 /// lengths and CRC32Cs following it.
-fn rewritten(
+fn rewritten<F: FnOnce(&mut Vec<u8>)>(
     file: &std::fs::File,
     descriptor: &Descriptor,
     page: usize,
-    edit: impl FnOnce(&mut Vec<u8>),
+    edit: F,
 ) -> (std::fs::File, Descriptor) {
     let mut bytes = vec![0; file.metadata().unwrap().len() as usize];
     file.read_exact_at(&mut bytes, 0).unwrap();
-    let pages = descriptor.sections[PAGES].0 as usize;
-    let mut index = bytes[pages..pages + descriptor.sections[INDEX].0 as usize].to_vec();
+    let pages = descriptor.sections[paged::PAGES].0 as usize;
+    let mut index = bytes[pages..pages + descriptor.sections[paged::INDEX].0 as usize].to_vec();
     let word = |index: &[u8], at: usize| {
-        u32::from_le_bytes(index[page * ROW + at..page * ROW + at + 4].try_into().unwrap())
+        u32::from_le_bytes(
+            index[page * paged::ROW + at..page * paged::ROW + at + 4].try_into().unwrap(),
+        )
     };
-    let at = u64::from_le_bytes(index[page * ROW..page * ROW + 8].try_into().unwrap()) as usize;
+    let at = u64::from_le_bytes(index[page * paged::ROW..page * paged::ROW + 8].try_into().unwrap())
+        as usize;
     let stored = word(&index, LEN) as usize;
     let mut decoded =
         zstd::bulk::decompress(&bytes[at..at + stored], word(&index, DECODED) as usize).unwrap();
@@ -1935,13 +1959,15 @@ fn rewritten(
     let frame = zstd::bulk::compress(&decoded, 3).unwrap();
     let grown = frame.len() as i64 - stored as i64;
     let set = |index: &mut Vec<u8>, page: usize, at: usize, value: &[u8]| {
-        index[page * ROW + at..page * ROW + at + value.len()].copy_from_slice(value)
+        index[page * paged::ROW + at..page * paged::ROW + at + value.len()].copy_from_slice(value)
     };
     set(&mut index, page, LEN, &(frame.len() as u32).to_le_bytes());
     set(&mut index, page, DECODED, &(decoded.len() as u32).to_le_bytes());
-    set(&mut index, page, CRC, &crate::file::raw::checksum(&decoded).to_le_bytes());
+    set(&mut index, page, CRC, &raw::checksum(&decoded).to_le_bytes());
     for later in page + 1..descriptor.counts.pages as usize {
-        let moved = u64::from_le_bytes(index[later * ROW..later * ROW + 8].try_into().unwrap());
+        let moved = u64::from_le_bytes(
+            index[later * paged::ROW..later * paged::ROW + 8].try_into().unwrap(),
+        );
         set(&mut index, later, AT, &((moved as i64 + grown) as u64).to_le_bytes());
     }
     let mut region = bytes[..at].to_vec();
@@ -1951,9 +1977,9 @@ fn rewritten(
     region.extend(&index);
     region.extend(&bytes[pages + index.len()..]);
     let mut descriptor = descriptor.clone();
-    descriptor.sections[PAGES] =
-        (pages_section as u64, crate::file::raw::checksum(&region[..pages_section]));
-    descriptor.sections[INDEX].1 = crate::file::raw::checksum(&index);
+    descriptor.sections[paged::PAGES] =
+        (pages_section as u64, raw::checksum(&region[..pages_section]));
+    descriptor.sections[paged::INDEX].1 = raw::checksum(&index);
     let copy = tempfile::tempfile().unwrap();
     copy.write_all_at(&region, 0).unwrap();
     (copy, descriptor)
@@ -1973,7 +1999,7 @@ fn run_extents_past_their_page_are_refused() {
     assert_eq!(open(&file, &descriptor).index().part(0), Part::Runs);
     // Page 3 follows two value pages. A third would reach back into the Runs page.
     let value = descriptor.maxima.value;
-    for (first, end) in [(u32::MAX, value), (0, value + PAGE as u32)] {
+    for (first, end) in [(u32::MAX, value), (0, value + paged::PAGE as u32)] {
         let (broken, mut descriptor) = rewritten(&file, &descriptor, 3, |page| {
             let tail = page.last_chunk_mut::<8>().unwrap();
             tail[..4].copy_from_slice(&end.to_le_bytes());
@@ -2002,7 +2028,7 @@ fn run_extents_past_their_page_are_refused() {
 }
 
 /// A long header whose Header and More pages decode to more than the region's longest header
-/// is refused from its PageIndex rows, before any of its pages is decoded.
+/// is refused from its `PageIndex` rows, before any of its pages is decoded.
 #[test]
 fn long_headers_past_their_maximum_are_refused_before_decoding() {
     let (file, descriptor, _) = written(&every_part(), Domain { first: 0, last: 20_000 });
@@ -2028,23 +2054,24 @@ fn kind_rows(kind: PayloadKind, domain: Domain) -> Vec<Row> {
         PayloadKind::Block => {
             for number in domain.blocks() {
                 let header =
-                    random.bytes(if number == domain.first + 1 { 2 * PAGE + 9 } else { 90 });
+                    random.bytes(if number == domain.first + 1 { 2 * paged::PAGE + 9 } else { 90 });
                 let proofs = if number % 3 == 0 {
                     Some(vec![(u64::from(number), (*b"FRNK", random.bytes(40)))].encode())
                 } else {
                     None
                 };
-                rows.push(
-                    crate::file::raw::block(number, &header, proofs.as_deref(), BUDGET).unwrap(),
-                );
+                rows.push(raw::block(number, &header, proofs.as_deref(), BUDGET).unwrap());
             }
         }
         PayloadKind::Extrinsic => {
             for number in domain.blocks() {
                 let body: Vec<_> = (0..number % 4)
                     .map(|index| {
-                        let length =
-                            if number == domain.first + 1 && index == 0 { PAGE + 5 } else { 30 };
+                        let length = if number == domain.first + 1 && index == 0 {
+                            paged::PAGE + 5
+                        } else {
+                            30
+                        };
                         random.bytes(length).encode()
                     })
                     .collect();
@@ -2053,7 +2080,7 @@ fn kind_rows(kind: PayloadKind, domain: Domain) -> Vec<Row> {
                     _ => sp_storage::StateVersion::V1,
                 };
                 let encoded = crate::block::tests::encode(body.iter()).unwrap();
-                rows.push(crate::file::raw::body(number, version, &[&encoded], BUDGET).unwrap());
+                rows.push(raw::body(number, version, &[&encoded], BUDGET).unwrap());
             }
         }
         PayloadKind::Merkle | PayloadKind::Index | PayloadKind::Storage => {
@@ -2070,7 +2097,7 @@ fn kind_rows(kind: PayloadKind, domain: Domain) -> Vec<Row> {
                         _ => Some(StorageBytes { hashed: block % 2 == 0, bytes: random.bytes(32) }),
                     };
                     let value = value.as_ref().map(StorageBytes::as_slice);
-                    rows.push(storage(&key, block, value, BUDGET).unwrap());
+                    rows.push(raw::storage(&key, block, value, BUDGET).unwrap());
                 }
             }
         }
@@ -2135,14 +2162,14 @@ fn every_payload_kind_round_trips_through_pages() {
     }
 }
 
-/// Opening a region charges its PageIndex before reading it: a budget one byte below the
+/// Opening a region charges its `PageIndex` before reading it: a budget one byte below the
 /// index's share is refused as Exhausted without allocating its payload or reaching an EOF.
 #[test]
 fn opening_charges_the_page_index_before_reading_it() {
     let mut random = Random(19);
     let model = model(&mut random, Domain { first: 0, last: 4_095 }, 400, 400);
     let (file, descriptor, _) = written(&rows_of(&model), Domain { first: 0, last: 4_095 });
-    let share = crate::file::raw::shared_bytes(descriptor.sections[INDEX].0).unwrap();
+    let share = raw::shared_bytes(descriptor.sections[paged::INDEX].0).unwrap();
     let error = Pages::open(
         crate::file::Input::Shared(Arc::new(file)),
         0,
@@ -2160,9 +2187,9 @@ fn opening_charges_the_page_index_before_reading_it() {
     let (file, descriptor) = segment(&rows_of(&model), Domain { first: 0, last: 31 });
     assert_eq!(open(&file, &descriptor).index().last(), key);
     assert_eq!(descriptor.counts.array_pages, 0);
-    let index_bytes = usize::try_from(descriptor.sections[INDEX].0).unwrap();
+    let index_bytes = usize::try_from(descriptor.sections[paged::INDEX].0).unwrap();
     assert!(index_bytes >= key.len());
-    let share = crate::file::raw::shared_bytes(descriptor.sections[INDEX].0).unwrap();
+    let share = raw::shared_bytes(descriptor.sections[paged::INDEX].0).unwrap();
     let file = Arc::new(file);
     for truncated in [false, true] {
         if truncated {
@@ -2190,7 +2217,7 @@ fn array_indexes_drop_with_readers_after_cache_eviction() {
     for number in blocks..2 * blocks {
         let _ =
             history.commit(vec![(key.clone(), Some(number.to_le_bytes().repeat(4)))], Vec::new());
-        drain_frozen(&history.store);
+        crate::store::drain::tests::drain_frozen(&history.store);
     }
     let store = &history.store;
     store.close_all().unwrap();
@@ -2245,11 +2272,11 @@ fn array_index_cache_charges_both_allocations_and_leaves_evicted_readers_usable(
         .unwrap();
         let arrays = reader.arrays.as_ref().unwrap();
         let (bytes, offsets) = (Arc::downgrade(&arrays.bytes), Arc::downgrade(&arrays.offsets));
-        let (length, crc) = descriptor.sections[ARRAY_INDEX];
+        let (length, crc) = descriptor.sections[paged::ARRAY_INDEX];
         if let Some(crate::cache::Frame::ArrayIndex(held)) = cache.get(
             &identity,
             Role::ArrayIndex,
-            descriptor.start(ARRAY_INDEX),
+            descriptor.start(paged::ARRAY_INDEX),
             length as u32,
             crc,
         ) {
@@ -2276,7 +2303,7 @@ fn array_index_cache_charges_both_allocations_and_leaves_evicted_readers_usable(
 
 #[test]
 fn a_pass_skips_an_irrelevant_final_runs_page_without_decoding() {
-    let rows = [storage(b"key", 100, Some(StorageBytes::inline(b"value")), BUDGET).unwrap()];
+    let rows = [raw::storage(b"key", 100, Some(StorageBytes::inline(b"value")), BUDGET).unwrap()];
     let (file, descriptor, _) = written(&rows, Domain { first: 100, last: 105 });
     let mut reader = open(&file, &descriptor);
     let mut decoding = Decoding::default();
@@ -2358,7 +2385,7 @@ fn passed_runs_load_no_entry() {
                     return None;
                 }
                 Some(
-                    storage(key, block, value.as_ref().map(StorageBytes::as_slice), BUDGET)
+                    raw::storage(key, block, value.as_ref().map(StorageBytes::as_slice), BUDGET)
                         .unwrap(),
                 )
             })
@@ -2425,7 +2452,7 @@ fn paged_writer_refuses_invalid_rows_and_layouts() {
     let attempt = |dictionary: &[u8], layout: &Writing, rows: &[Row]| {
         let mut output = Vec::new();
         let mut compression = Compression::new(dictionary).unwrap();
-        let result = write(
+        let result = paged::write(
             &mut output,
             scratch.path(),
             &mut compression,
@@ -2435,11 +2462,11 @@ fn paged_writer_refuses_invalid_rows_and_layouts() {
         (result, output)
     };
     let row = |key: &[u8], block| {
-        storage(key, block, Some(StorageBytes::inline(b"value")), BUDGET).unwrap()
+        raw::storage(key, block, Some(StorageBytes::inline(b"value")), BUDGET).unwrap()
     };
-    let body = crate::file::raw::body(7, sp_storage::StateVersion::V1, &[&[0]], BUDGET).unwrap();
+    let body = raw::body(7, sp_storage::StateVersion::V1, &[&[0]], BUDGET).unwrap();
     let header = shukuzo_test_support::history::header(7, Default::default(), Default::default());
-    let block = crate::file::raw::block(7, &header.encode(), None, BUDGET).unwrap();
+    let block = raw::block(7, &header.encode(), None, BUDGET).unwrap();
     for (kind, (first, last), rows, reason) in [
         (PayloadKind::Storage, (7, 9), vec![row(b"a", 7), row(b"a", 7)], StoreError::InvalidOrder),
         (PayloadKind::Storage, (7, 9), vec![row(b"a", 9), row(b"a", 7)], StoreError::InvalidOrder),
@@ -2450,13 +2477,13 @@ fn paged_writer_refuses_invalid_rows_and_layouts() {
         (
             PayloadKind::Index,
             (7, 9),
-            vec![storage(b"a", 7, Some(StorageBytes::hashed(&[])), BUDGET).unwrap()],
+            vec![raw::storage(b"a", 7, Some(StorageBytes::hashed(&[])), BUDGET).unwrap()],
             StoreError::InvalidTag,
         ),
         (
             PayloadKind::Index,
             (7, 9),
-            vec![storage(b"a", 7, Some(StorageBytes::inline(&[1])), BUDGET).unwrap()],
+            vec![raw::storage(b"a", 7, Some(StorageBytes::inline(&[1])), BUDGET).unwrap()],
             StoreError::InvalidTag,
         ),
         (PayloadKind::Merkle, (7, 9), vec![row(&[7; 33], 7)], StoreError::MalformedPage),
@@ -2477,16 +2504,19 @@ fn paged_writer_refuses_invalid_rows_and_layouts() {
         let (result, output) = attempt(&[], &Writing { kind, domain, arrays: false }, &rows);
         let error = result.expect_err("invalid rows must refuse writing");
         assert_eq!(error.kind(), ErrorKind::Source);
-        assert_eq!(discriminant(&error), discriminant(&reason));
+        assert_eq!(core::mem::discriminant(&error), core::mem::discriminant(&reason));
         assert_eq!(output, Vec::<u8>::new());
     }
-    let oversized = vec![0; super::DICTIONARY + 1];
+    let oversized = vec![0; paged::DICTIONARY + 1];
     let oversized_error =
         Compression::new(&oversized).err().expect("an oversized dictionary must refuse");
     assert_eq!(oversized_error.kind(), ErrorKind::Source);
-    assert_eq!(discriminant(&oversized_error), discriminant(&StoreError::InvalidExtent));
+    assert_eq!(
+        core::mem::discriminant(&oversized_error),
+        core::mem::discriminant(&StoreError::InvalidExtent)
+    );
     for ((first, last), arrays, dictionary, reason) in [
-        ((super::SEGMENT - 1, super::SEGMENT), true, &[][..], StoreError::MalformedPage),
+        ((paged::SEGMENT - 1, paged::SEGMENT), true, &[][..], StoreError::MalformedPage),
         ((7, 9), true, &[0][..], StoreError::MalformedPage),
     ] {
         let domain = Domain { first, last };
@@ -2494,7 +2524,7 @@ fn paged_writer_refuses_invalid_rows_and_layouts() {
             attempt(dictionary, &Writing { kind: PayloadKind::Storage, domain, arrays }, &[]);
         let error = result.expect_err("an invalid layout must refuse writing");
         assert_eq!(error.kind(), ErrorKind::Source);
-        assert_eq!(discriminant(&error), discriminant(&reason));
+        assert_eq!(core::mem::discriminant(&error), core::mem::discriminant(&reason));
         assert_eq!(output, Vec::<u8>::new());
     }
     for (kind, rows) in [
@@ -2503,8 +2533,8 @@ fn paged_writer_refuses_invalid_rows_and_layouts() {
         (
             PayloadKind::Index,
             vec![
-                storage(b"a", 7, Some(StorageBytes::inline(&[])), BUDGET).unwrap(),
-                storage(b"a", 9, None, BUDGET).unwrap(),
+                raw::storage(b"a", 7, Some(StorageBytes::inline(&[])), BUDGET).unwrap(),
+                raw::storage(b"a", 9, None, BUDGET).unwrap(),
             ],
         ),
         (PayloadKind::Extrinsic, vec![body]),
@@ -2557,7 +2587,7 @@ fn page_ordinals_and_first_key_fences_must_agree() {
             dictionary: (0, 0),
             sections: [
                 (rows.len() as u64, 0),
-                (bytes.len() as u64, crate::file::raw::checksum(&bytes)),
+                (bytes.len() as u64, raw::checksum(&bytes)),
                 (0, 0),
                 (0, 0),
             ],
@@ -2569,7 +2599,8 @@ fn page_ordinals_and_first_key_fences_must_agree() {
     assert_eq!((index.ordinal(0), index.ordinal(1)), (0, 1));
     for (page, ordinal) in [(0, 1_u32), (1, 0), (1, 2)] {
         let mut broken = bytes.clone();
-        broken[page * ROW + 37..page * ROW + 41].copy_from_slice(&ordinal.to_le_bytes());
+        broken[page * paged::ROW + 37..page * paged::ROW + 41]
+            .copy_from_slice(&ordinal.to_le_bytes());
         refuses(PageIndex::check(Arc::from(broken), &descriptor), StoreError::MalformedPage);
     }
     let (bytes, descriptor) = synthetic(&[
@@ -2581,15 +2612,16 @@ fn page_ordinals_and_first_key_fences_must_agree() {
     let _ = PageIndex::check(Arc::from(bytes.as_slice()), &descriptor).unwrap();
     for page in [0, 2] {
         let mut broken = bytes.clone();
-        broken[page * ROW + 37..page * ROW + 41].copy_from_slice(&1_u32.to_le_bytes());
+        broken[page * paged::ROW + 37..page * paged::ROW + 41]
+            .copy_from_slice(&1_u32.to_le_bytes());
         refuses(PageIndex::check(Arc::from(broken), &descriptor), StoreError::MalformedPage);
     }
 
     let rows = [
-        storage(b"a", 0, Some(StorageBytes::inline(b"one")), BUDGET).unwrap(),
-        storage(b"a", 1, Some(StorageBytes::inline(b"two")), BUDGET).unwrap(),
-        storage(b"z", 0, Some(StorageBytes::inline(b"three")), BUDGET).unwrap(),
-        storage(b"z", 1, Some(StorageBytes::inline(b"four")), BUDGET).unwrap(),
+        raw::storage(b"a", 0, Some(StorageBytes::inline(b"one")), BUDGET).unwrap(),
+        raw::storage(b"a", 1, Some(StorageBytes::inline(b"two")), BUDGET).unwrap(),
+        raw::storage(b"z", 0, Some(StorageBytes::inline(b"three")), BUDGET).unwrap(),
+        raw::storage(b"z", 1, Some(StorageBytes::inline(b"four")), BUDGET).unwrap(),
     ];
     let (file, descriptor, _) = written(&rows, Domain { first: 0, last: 1 });
     assert_eq!(descriptor.counts.pages, 1);
@@ -2602,8 +2634,8 @@ fn page_ordinals_and_first_key_fences_must_agree() {
     refuses(pages.check_runs(0, &decoded), StoreError::MalformedPage);
     pages.descriptor.counts.runs = 2;
     let mut bytes = pages.index.bytes.to_vec();
-    assert_eq!(bytes[ROW], b'a');
-    bytes[ROW] = b'b';
+    assert_eq!(bytes[paged::ROW], b'a');
+    bytes[paged::ROW] = b'b';
     pages.index = PageIndex::check(Arc::from(bytes), &pages.descriptor).unwrap();
     refuses(pages.check_runs(0, &decoded), StoreError::MalformedPage);
 }
@@ -2652,7 +2684,7 @@ fn array_headers_refuse_offsets_and_inline_overlap() {
         ((64, 127), encoded(2, 0, None, Some(31)), place(1, 0, 0, 31, true), Some(31)),
     ] {
         let domain = Domain { first, last };
-        let header = super::Header::parse(&bytes, 0, &descriptor(domain)).unwrap();
+        let header = paged::Header::parse(&bytes, 0, &descriptor(domain)).unwrap();
         assert_eq!(&bytes[header.key()], b"a");
         let arrays = header.arrays(&bytes, domain);
         assert_eq!(arrays.iter().map(|array| array.place).collect::<Vec<_>>(), [expected]);
@@ -2675,14 +2707,14 @@ fn array_headers_refuse_offsets_and_inline_overlap() {
         ((64, 127), encoded(1, 1, Some((5, 10)), Some(5)), StoreError::MalformedPage),
         ((64, 127), encoded(1, 1, Some((5, 10)), Some(2)), StoreError::MalformedPage),
     ] {
-        let error = super::Header::parse(
+        let error = paged::Header::parse(
             &bytes,
             0,
             &descriptor(Domain { first: domain.0, last: domain.1 }),
         )
         .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Source);
-        assert_eq!(discriminant(&error), discriminant(&reason));
+        assert_eq!(core::mem::discriminant(&error), core::mem::discriminant(&reason));
     }
 }
 
@@ -2690,16 +2722,16 @@ fn array_headers_refuse_offsets_and_inline_overlap() {
 #[test]
 fn positioned_inline_value_shares_the_walked_page() {
     let source = [
-        storage(b"a", 1, Some(StorageBytes::hashed(b"first")), BUDGET).unwrap(),
-        storage(b"b", 1, Some(StorageBytes::inline(b"")), BUDGET).unwrap(),
-        storage(b"c", 1, None, BUDGET).unwrap(),
+        raw::storage(b"a", 1, Some(StorageBytes::hashed(b"first")), BUDGET).unwrap(),
+        raw::storage(b"b", 1, Some(StorageBytes::inline(b"")), BUDGET).unwrap(),
+        raw::storage(b"c", 1, None, BUDGET).unwrap(),
     ];
     let (file, descriptor, _) = written(&source, Domain { first: 1, last: 1 });
     let mut pages = open(&file, &descriptor);
     let mut decoding = Decoding::default();
     let at = pages.walk_from(&mut decoding, &Bound::Unbounded).unwrap().unwrap();
     let walked = pages.walk(&mut decoding, at, 1).unwrap();
-    let super::Held::Page { page, range: _ } = &walked.loaded.held else {
+    let paged::Held::Page { page, range: _ } = &walked.loaded.held else {
         panic!("the first run is on a Runs page");
     };
     let weak = Arc::downgrade(page);
@@ -2709,7 +2741,7 @@ fn positioned_inline_value_shares_the_walked_page() {
         pages.walked_position(&mut decoding, &walked, &mut spare).unwrap().unwrap()
     });
     assert_eq!(bytes, 0);
-    let super::Held::Page { page: positioned, range: _ } = &position.bytes else {
+    let paged::Held::Page { page: positioned, range: _ } = &position.bytes else {
         panic!("the value is shared");
     };
     assert!(Arc::ptr_eq(page, positioned));
@@ -2741,8 +2773,8 @@ fn positioned_inline_value_shares_the_walked_page() {
 /// The positioned fallback preserves append semantics, accounting and the owned long value.
 #[test]
 fn positioned_multi_page_value_matches_the_appending_read() {
-    let data = Random(19).bytes(3 * PAGE + 17);
-    let row = storage(b"a", 1, Some(StorageBytes::hashed(&data)), BUDGET).unwrap();
+    let data = Random(19).bytes(3 * paged::PAGE + 17);
+    let row = raw::storage(b"a", 1, Some(StorageBytes::hashed(&data)), BUDGET).unwrap();
     let (file, descriptor, _) = written(&[row], Domain { first: 1, last: 1 });
     let select = |pages: &mut Pages<'_>| {
         let mut decoding = Decoding::default();
@@ -2777,8 +2809,8 @@ fn positioned_multi_page_value_matches_the_appending_read() {
 #[test]
 fn positioned_multi_page_value_preserves_tag_failure_order() {
     let domain = Domain { first: 1, last: 1 };
-    let data = Random(31).bytes(3 * PAGE + 17);
-    let row = storage(b"a", 1, Some(StorageBytes::inline(&data)), BUDGET).unwrap();
+    let data = Random(31).bytes(3 * paged::PAGE + 17);
+    let row = raw::storage(b"a", 1, Some(StorageBytes::inline(&data)), BUDGET).unwrap();
     let (file, descriptor) = segment(&[row], domain);
     let pages = open(&file, &descriptor);
     let first_value =

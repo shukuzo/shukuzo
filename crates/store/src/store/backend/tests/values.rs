@@ -1,15 +1,16 @@
 //! Point reads answer repeats from the store's value cache, keyed by block hash, child trie and
 //! key: once per identity at the source, across States, with every outcome as the source gave it.
 
-use crate::Store;
-use crate::state::BlockTrie;
-use crate::store::backend::tests::{Signed, finalize, update_storage};
 use sc_client_api::backend::{Backend, BlockImportOperation as _, NewBlockState, TrieCacheContext};
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::StorageBytes;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, ChildStorageCollection, StorageCollection};
 use sp_storage::{ChildInfo, StateVersion};
+
+use crate::Store;
+use crate::state::BlockTrie;
+use crate::store::backend::tests::{self, Signed};
 
 fn key(tag: u8) -> Vec<u8> {
     vec![0x52, tag]
@@ -47,7 +48,7 @@ fn child(
     };
     let mut operation = store.begin_operation().unwrap();
     store.begin_state_operation(&mut operation, header.parent_hash).unwrap();
-    update_storage(&mut operation, main, children, StateVersion::V1).unwrap();
+    tests::update_storage(&mut operation, main, children, StateVersion::V1).unwrap();
     operation.set_block_data(header.clone(), Some(Vec::new()), None, None, leaf).unwrap();
     store.commit_operation(operation).unwrap();
     header
@@ -69,7 +70,7 @@ fn value_cache_identity_is_block_child_and_key() {
     let (parent_main, parent_children) = writes(&same, &[&first, &second], 1);
     let parent =
         child(&store, &chain.headers[0], parent_main, parent_children, NewBlockState::Best);
-    finalize(&store, &[&parent], chain.justify(&parent), Vec::new()).unwrap();
+    tests::finalize(&store, &[&parent], chain.justify(&parent), Vec::new()).unwrap();
     let (left_main, left_children) = writes(&same, &[&first, &second], 2);
     let left = child(&store, &parent, left_main, left_children, NewBlockState::Best);
     let (right_main, right_children) = writes(&same, &[&first, &second], 4);
@@ -168,7 +169,7 @@ fn value_cache_keeps_outcomes_distinct() {
     );
     let later =
         child(&store, &block, vec![(key(0x20), Some(vec![1]))], Vec::new(), NewBlockState::Best);
-    finalize(&store, &[&block, &later], chain.justify(&later), Vec::new()).unwrap();
+    tests::finalize(&store, &[&block, &later], chain.justify(&later), Vec::new()).unwrap();
     let state = opened(&store, &block);
     let keys = [empty.clone(), absent.clone(), small.clone(), large.clone()];
     for _ in 0_u8..2 {
@@ -212,13 +213,15 @@ fn close_through_segment(
         Some(header) => header.clone(),
         None => start.clone(),
     };
+    // Bound: each child advances one block until the segment ends.
     while tip.number % crate::store::SEGMENT_BLOCKS != crate::store::SEGMENT_BLOCKS - 1 {
         tip = child(store, &tip, Vec::new(), Vec::new(), NewBlockState::Best);
         headers.push(tip.clone());
     }
     let refs: Vec<&Header> = headers.iter().collect();
-    finalize(store, &refs, chain.justify(&tip), Vec::new()).unwrap();
+    tests::finalize(store, &refs, chain.justify(&tip), Vec::new()).unwrap();
     let mut closed = None;
+    // Bound: each close consumes a range until none remain at the fixed tip.
     while let Some(range) = store.close().unwrap() {
         closed = Some(range);
     }

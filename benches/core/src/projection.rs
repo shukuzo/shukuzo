@@ -8,10 +8,8 @@ use arrow::datatypes::{DataType, Field, Fields};
 use parity_scale_codec::Encode;
 use scale_decode::visitor::types::Composite;
 use scale_decode::visitor::{DecodeError, IgnoreVisitor, Visitor};
-use scale_info::{PortableRegistry, Registry, TypeInfo};
-use shukuzo_core::decode::program::Program;
+use scale_info::{PortableRegistry, TypeInfo};
 use shukuzo_core::memory::Charge;
-use shukuzo_core::schema::Schema;
 
 const COUNT: usize = 256;
 const ROWS: usize = 4096;
@@ -31,10 +29,8 @@ struct Pair {
 }
 
 pub(crate) fn run() {
-    let mut registry = Registry::new();
-    let id = registry.register_type(&scale_info::meta_type::<Record>()).id;
-    let metadata = crate::columns::metadata(registry.into());
-    let schema = Schema::try_new(Arc::new(metadata), &[0; 32], &[("value", id)]).unwrap();
+    let declared = crate::columns::schema::<Record>();
+    let id = declared.id;
     let sizes = [0, 32, 4096].map(|bytes| {
         let values: Vec<_> = (0..COUNT)
             .map(|row| Record {
@@ -48,16 +44,16 @@ pub(crate) fn run() {
         (bytes, values, encoded)
     });
     for (name, paths, selected) in [
-        ("nothing", vec![], [false, false]),
-        ("number", vec![vec![0]], [true, false]),
-        ("pair amount", vec![vec![2, 0]], [false, true]),
-        ("number and pair amount", vec![vec![0], vec![2, 0]], [true, true]),
+        ("nothing", &[][..], [false, false]),
+        ("number", &[&[0][..]][..], [true, false]),
+        ("pair amount", &[&[2, 0][..]][..], [false, true]),
+        ("number and pair amount", &[&[0][..], &[2, 0][..]][..], [true, true]),
     ] {
-        let program = Program::selected(&schema, 0, &paths).unwrap();
+        let program = declared.selected(paths);
         for count in [1, 16, COUNT] {
             let nulls = || {
                 let mut charge = Charge::default();
-                let mut decoder = program.decoder(count, 0, &mut charge).unwrap();
+                let mut decoder = program.decoder(count, &mut charge).unwrap();
                 for _ in 0..count {
                     decoder.append_null(&mut charge).unwrap();
                 }
@@ -80,16 +76,9 @@ pub(crate) fn run() {
         for (bytes, values, encoded) in &sizes {
             for count in [1, 16, COUNT] {
                 let inputs: Vec<_> = encoded[..count].iter().map(Vec::as_slice).collect();
-                let bytes_total = inputs.iter().map(|input| input.len()).sum();
                 let mut rest = inputs.clone();
-                let mut decode = || {
-                    crate::columns::finish(crate::columns::fill(
-                        &program,
-                        &inputs,
-                        &mut rest,
-                        bytes_total,
-                    ))
-                };
+                let mut decode =
+                    || crate::columns::finish(crate::columns::fill(&program, &inputs, &mut rest));
                 let library = || {
                     let values: Vec<_> = inputs
                         .iter()
@@ -98,7 +87,7 @@ pub(crate) fn run() {
                             let value = scale_decode::visitor::decode_with_visitor(
                                 &mut input,
                                 id,
-                                schema.registry(),
+                                declared.registry(),
                                 RecordVisitor(selected),
                             )
                             .unwrap();

@@ -5,7 +5,7 @@ use shukuzo_core::merkle::{Entry, Key, StorageBytes};
 use sp_core::H256;
 
 use crate::file::{Chain, Extrinsic, Kind, LogicalWrites, Range, Record, RecordOf, Storage};
-use crate::store::{FILES, Stored};
+use crate::store::Stored;
 use crate::{File, StoreError};
 
 mod golden;
@@ -87,14 +87,17 @@ fn files_preserve_file_identity() {
     ];
     let write = db.begin_write().unwrap();
     for (key, value) in &records {
-        let _ = write.open_table(FILES).unwrap().insert(key, value).unwrap();
+        let _ = write.open_table(crate::store::FILES).unwrap().insert(key, value).unwrap();
     }
     write.commit().unwrap();
     drop(db);
     let db = redb::Database::open(directory.path().join("files.redb")).unwrap();
     let read = db.begin_read().unwrap();
     for (key, value) in &records {
-        assert_eq!(read.open_table(FILES).unwrap().get(key).unwrap().unwrap().value(), *value);
+        assert_eq!(
+            read.open_table(crate::store::FILES).unwrap().get(key).unwrap().unwrap().value(),
+            *value
+        );
     }
 }
 
@@ -335,7 +338,7 @@ fn body_rows_refuse_malformed_bodies_as_sources() {
         (&[0, 0, 0, 4, 0, 0, 0, 0], &[1, 0]),
     ] {
         let error = crate::file::extrinsics(key, payload)
-            .and_then(|walk| walk.collect::<Result<Vec<_>, _>>())
+            .and_then(Iterator::collect::<Result<Vec<_>, _>>)
             .unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::Source, "{key:?} {payload:?}");
     }

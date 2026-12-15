@@ -569,7 +569,7 @@ async fn version_predicates_preserve_canonical_key_domains() {
             shukuzo_core::schema::alignment::Domain::new_charged(&[declaration], &mut charge)
                 .unwrap();
         let program = shukuzo_core::decode::program::Program::declared(
-            binding,
+            &binding,
             &domain.selection(),
             &mut charge,
         )
@@ -755,9 +755,9 @@ async fn an_account_key_narrows_under_every_spelling() {
     let address = owner.to_ss58check_with_version(42_u16.into());
     let foreign = owner.to_ss58check_with_version(105_u16.into());
     let spellings = [
-        format!("X'{}'", hex::encode(account(42))),
         format!("'{address}'"),
-        format!("from_ss58('{address}')"),
+        format!("ss58(X'{}')", hex::encode(account(42))),
+        format!("ss58(from_ss58('{address}'))"),
     ];
     // reason: a point read reports the rows the store returned. A history read reports its
     // pages, each decoded once and then taken from the store's cache, so the two counters
@@ -781,10 +781,10 @@ async fn an_account_key_narrows_under_every_spelling() {
             let read: f64 = measures.iter().flat_map(|name| counters(&explained, name)).sum();
             reads.push((files(&mut session, &sql).await, read));
         }
-        let [scan, bytes, text, function] = reads.try_into().unwrap();
-        assert!(bytes.1 < scan.1, "{source}: the key reads {} of {}", bytes.1, scan.1);
-        assert_eq!(text, bytes, "{source}: the address");
-        assert_eq!(function, bytes, "{source}: from_ss58");
+        let [scan, text, from_bytes, round_trip] = reads.try_into().unwrap();
+        assert!(text.1 < scan.1, "{source}: the key reads {} of {}", text.1, scan.1);
+        assert_eq!(from_bytes, text, "{source}: ss58(bytes)");
+        assert_eq!(round_trip, text, "{source}: ss58(from_ss58)");
         let sql = format!("SELECT value FROM {source} WHERE key_0 = '{foreign}'");
         let error =
             session.prepare(&sql, ParamValues::List(Vec::new()), false).await.err().unwrap();
@@ -923,11 +923,6 @@ async fn account_text_comparisons_require_the_chain_prefix_and_refuse_bad_text()
     for (sql, values) in [
         (format!("SELECT value FROM Measure.Map WHERE key_0 = '{second}'"), Vec::new()),
         (format!("SELECT from_ss58('{second}')"), Vec::new()),
-        (format!("SELECT value.account = '{second}' FROM Measure.Map"), Vec::new()),
-        (
-            String::from("SELECT value.account = $1 FROM Measure.Map"),
-            vec![ScalarAndMetadata::new(ScalarValue::Utf8(Some(second.clone())), None)],
-        ),
     ] {
         let statement = tests::session(&store, 64 << 20).await;
         let failure = match statement.execute(&sql, ParamValues::List(values)).await {
@@ -935,6 +930,22 @@ async fn account_text_comparisons_require_the_chain_prefix_and_refuse_bad_text()
             Err(error) => shukuzo_core::error::report(&error),
         };
         assert!(failure.contains(&second), "{sql}: {failure}");
+    }
+    for (sql, values) in [
+        (format!("SELECT value.account = '{second}' FROM Measure.Map"), Vec::new()),
+        (
+            String::from("SELECT value.account = $1 FROM Measure.Map"),
+            vec![ScalarAndMetadata::new(ScalarValue::Utf8(Some(second.clone())), None)],
+        ),
+    ] {
+        let statement = tests::session(&store, 64 << 20).await;
+        let mut reader = statement.execute(&sql, ParamValues::List(values)).await.unwrap();
+        let batch = reader.next().unwrap().unwrap();
+        assert_eq!(
+            ScalarValue::try_from_array(batch.column(0), 0).unwrap(),
+            ScalarValue::Boolean(Some(false)),
+            "{sql}"
+        );
     }
     let sql = "SELECT value FROM Measure.Map WHERE key_0 = 'wrong'";
     let error = session.prepare(sql, ParamValues::List(Vec::new()), false).await.err().unwrap();
@@ -1187,4 +1198,171 @@ async fn cross_join_retains_typed_list_fields() {
     let first = batch.column(0).as_list::<i32>();
     assert_eq!(first.value(0).as_primitive::<UInt16Type>().values(), &values);
     assert_eq!(batch.column(0), batch.column(1));
+}
+
+#[derive(TypeInfo)]
+#[expect(dead_code, reason = "only the declared record shape is read")]
+struct AccountOwner {
+    account: AccountId32,
+}
+
+#[tokio::test]
+async fn accounts_read_as_utf8_at_every_depth_and_refuse_missing_ss58_format() {
+    let declaration = storage_metadata(
+        ("Measure", 7),
+        "Physical",
+        "Map",
+        v14::StorageEntryType::Map {
+            hashers: vec![v14::StorageHasher::Blake2_128Concat],
+            key: meta_type::<AccountId32>(),
+            value: meta_type::<AccountOwner>(),
+        },
+    );
+    let account = AccountId32::new([0x4A; 32]);
+    let native = account.encode();
+    let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Map");
+    let state = BTreeMap::from([
+        (Vec::from(CODE), metadata_code(1, 1, declaration)),
+        ([&prefix[..], &blake2_128(&native), native.as_slice()].concat(), native),
+    ]);
+    let states = vec![state; 2];
+    let (_directory, store, headers, mut authority, _) =
+        setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
+    append(&store, &mut authority, &headers[1], &states[0], &states[1]);
+
+    let first = account.to_ss58check_with_version(Ss58AddressFormat::from(42_u16));
+    let second = account.to_ss58check_with_version(Ss58AddressFormat::from(105_u16));
+    let mut session = tests::session(&store, 64 << 20).await;
+    let rows = tests::rows(
+        &mut session,
+        &format!("SELECT key_0, value.account FROM Measure.Map WHERE key_0 = '{first}'"),
+    )
+    .await;
+    assert_eq!(rows.num_rows(), 1);
+    assert_eq!(rows.schema().field(0).data_type(), &DataType::Utf8View);
+    assert_eq!(rows.schema().field(1).data_type(), &DataType::Utf8View);
+    assert!(
+        rows.schema().field(0).metadata().is_empty(),
+        "{:?}",
+        rows.schema().field(0).metadata()
+    );
+    assert!(
+        rows.schema().field(1).metadata().is_empty(),
+        "{:?}",
+        rows.schema().field(1).metadata()
+    );
+    assert!(!rows.schema().metadata().contains_key("shukuzo.ss58_format"));
+    assert_eq!(rows.column(0).as_string_view().value(0), first);
+    assert_eq!(rows.column(1).as_string_view().value(0), first);
+
+    let ordinary =
+        tests::rows(&mut session, &format!("SELECT value.account = '{second}' FROM Measure.Map"))
+            .await;
+    assert_eq!(
+        ScalarValue::try_from_array(ordinary.column(0), 0).unwrap(),
+        ScalarValue::Boolean(Some(false))
+    );
+
+    let (_no_fmt_dir, no_fmt_store, _, _) =
+        tests::closed(vec![states[0].clone(); 3], Default::default(), None, &[]);
+    let mut no_fmt = tests::session(&no_fmt_store, 64 << 20).await;
+    let blocks = tests::rows(&mut no_fmt, "SELECT number FROM blocks WHERE number = 4094").await;
+    assert_eq!(blocks.num_rows(), 1);
+    let error = match no_fmt
+        .execute("SELECT value.account FROM Measure.Map", ParamValues::List(Vec::new()))
+        .await
+    {
+        Ok(mut rows) => rows.next().unwrap().unwrap_err().to_string(),
+        Err(error) => shukuzo_core::error::report(&error),
+    };
+    assert!(
+        error.contains("ss58 requires properties.ss58Format in the chain specification"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn fixed_binary_accepts_exact_0x_hex_and_refuses_malformed_text() {
+    let declaration = storage_metadata(
+        ("Measure", 7),
+        "Physical",
+        "Digest",
+        v14::StorageEntryType::Map {
+            hashers: vec![v14::StorageHasher::Blake2_128],
+            key: meta_type::<u32>(),
+            value: meta_type::<[u8; 4]>(),
+        },
+    );
+    let digest = blake2_128(&7_u32.encode());
+    let value = [0x01_u8, 0x02, 0x03, 0x04];
+    let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Digest");
+    let state = BTreeMap::from([
+        (Vec::from(CODE), metadata_code(1, 1, declaration)),
+        ([&prefix[..], &digest[..]].concat(), value.encode()),
+    ]);
+    let (_directory, store, _, _) = tests::closed(vec![state; 3], Default::default(), None, &[]);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let digest_hex = format!("0x{}", hex::encode(digest));
+    let rows = tests::rows(
+        &mut session,
+        &format!(
+            "SELECT key_0, value FROM Measure.Digest \
+             WHERE key_0 = '{digest_hex}' AND value = '0x01020304'"
+        ),
+    )
+    .await;
+    assert_eq!(rows.num_rows(), 1);
+    assert!(
+        rows.schema().field(0).metadata().is_empty(),
+        "{:?}",
+        rows.schema().field(0).metadata()
+    );
+    assert!(
+        rows.schema().field(1).metadata().is_empty(),
+        "{:?}",
+        rows.schema().field(1).metadata()
+    );
+    assert_eq!(rows.column(0).as_fixed_size_binary().value(0), digest);
+    assert_eq!(rows.column(1).as_fixed_size_binary().value(0), value);
+
+    let in_list = tests::rows(
+        &mut session,
+        "SELECT value IN ('0x01020304', '0x00000000') FROM Measure.Digest",
+    )
+    .await;
+    assert_eq!(
+        ScalarValue::try_from_array(in_list.column(0), 0).unwrap(),
+        ScalarValue::Boolean(Some(true))
+    );
+
+    let param_session = tests::session(&store, 64 << 20).await;
+    let mut param = param_session
+        .execute(
+            "SELECT value = $1 FROM Measure.Digest",
+            ParamValues::List(vec![ScalarAndMetadata::new(
+                ScalarValue::Utf8(Some(String::from("0x01020304"))),
+                None,
+            )]),
+        )
+        .await
+        .unwrap();
+    let batch = param.next().unwrap().unwrap();
+    assert_eq!(
+        ScalarValue::try_from_array(batch.column(0), 0).unwrap(),
+        ScalarValue::Boolean(Some(true))
+    );
+
+    for bad in [
+        "SELECT value FROM Measure.Digest WHERE value = '01020304'",
+        "SELECT value FROM Measure.Digest WHERE value = '0x0102'",
+        "SELECT value FROM Measure.Digest WHERE value = '0xzzzzzzzz'",
+        "SELECT value FROM Measure.Digest WHERE key_0 = 'not-hex'",
+    ] {
+        let statement = tests::session(&store, 64 << 20).await;
+        let refused = match statement.execute(bad, ParamValues::List(Vec::new())).await {
+            Ok(mut rows) => rows.next().unwrap().is_err(),
+            Err(_) => true,
+        };
+        assert!(refused, "expected refusal for {bad}");
+    }
 }

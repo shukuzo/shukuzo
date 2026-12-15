@@ -63,18 +63,13 @@ async fn reader_preserves_pool_and_logical_lease() {
         schema: Arc::clone(&schema),
         selection: None,
         pool: Arc::clone(&session.state().runtime_env().memory_pool),
+        ss58: None,
+        view: None,
     };
     let native = source.scan(session.state(), Some(&vec![block]), &[], None).await.unwrap();
-    let (_, plan) = history::read(
-        &tests::statement(&session, [entry.clone()]),
-        &entry,
-        4093..=4093,
-        4093,
-        &history::Relation::Raw,
-        None,
-        Vec::new(),
-    )
-    .unwrap();
+    let (_, plan) =
+        tests::raw_read(&tests::statement(&session, [entry.clone()]), &entry, 4093..=4093, 4093)
+            .unwrap();
     let table = datafusion::catalog::view::ViewTable::new(plan, None);
     let context = tests::context(&session);
     let _ = context.register_table("rows", Arc::new(table)).unwrap();

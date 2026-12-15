@@ -78,6 +78,7 @@ mod arguments;
 mod block;
 mod call;
 mod error;
+mod errors;
 /// A statement's failure in the words its author reads.
 pub use error::{Refusal, wording};
 mod events;

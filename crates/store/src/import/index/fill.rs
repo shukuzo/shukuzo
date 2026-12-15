@@ -187,8 +187,7 @@ fn kept(store: &Store, published: &Committed) -> Result<Option<(u32, u32)>, Stor
 /// changes file and leaving unwritten each whose derivation refuses, as closing does. The caller
 /// holds the closing slot.
 pub(crate) fn fill(store: &Store, span: &RangeInclusive<u32>) -> Result<(), StoreError> {
-    let Some((_, blocks)) =
-        Closed::blocks(store, &store.core().published.load_full(), span)?
+    let Some((_, blocks)) = Closed::blocks(store, &store.core().published.load_full(), span)?
     else {
         return Ok(());
     };
@@ -377,7 +376,9 @@ fn derived(
             range: unit,
             starts: &starts,
             indices: &indices,
-            full: &|index: &Entry, declarations: &[(RangeInclusive<u32>, Option<IndexRun>)], end| {
+            full: &|index: &Entry,
+                    declarations: &[(RangeInclusive<u32>, Option<IndexRun>)],
+                    end| {
                 let builder = RunBuilder::new(store, end, None, Arc::clone(&lease))?;
                 from_state(store, builder, index, declarations, None)
             },

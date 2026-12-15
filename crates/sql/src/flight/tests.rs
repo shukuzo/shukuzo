@@ -353,18 +353,16 @@ async fn flight_compacts_storage_value_views() {
     use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
     let mut registry = scale_info::Registry::new();
     let id = registry.register_type(&scale_info::meta_type::<Stored>()).id;
-    let metadata = Arc::new(shukuzo_test_support::runtime::registry_metadata(registry.into()));
-    let shukuzo_core::schema::SelectedStorage { schema, hashers: _ } =
-        shukuzo_core::schema::Schema::try_new(metadata, &[0; 32], &[])
-            .unwrap()
-            .storage(&frame_decode::storage::StorageInfo {
-                keys: Vec::new().into(),
-                value_id: id,
-                default_value: None,
-                use_old_v9_storage_hashers: false,
-            })
+    let metadata = shukuzo_test_support::runtime::registry_metadata(registry.into());
+    let runtime = shukuzo_core::schema::declaration::Runtime::read(&metadata.1).unwrap();
+    let wire = runtime.tree(id).unwrap();
+    let mut charge = shukuzo_core::memory::Charge::default();
+    let decl =
+        shukuzo_core::schema::alignment::Declaration::bound("value", (&wire).into(), &mut charge)
             .unwrap();
-    let field = shukuzo_core::schema::view(&schema.columns()[0].1);
+    let domain =
+        shukuzo_core::schema::alignment::Domain::new_charged(&[decl], &mut charge).unwrap();
+    let field = shukuzo_core::schema::view(domain.field());
     let DataType::Struct(fields) = field.data_type() else { panic!("storage value struct") };
     let text = StringViewArray::from(vec!["x".repeat(1 << 20), "selected storage string".into()])
         .slice(1, 1);
