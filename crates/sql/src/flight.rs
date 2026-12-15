@@ -1,25 +1,29 @@
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::task::Poll;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array as _, ArrayRef, AsArray as _, FixedSizeListArray, GenericByteViewArray, ListArray,
-    RecordBatch, StringArray, StructArray,
+    Array as _, ArrayRef, AsArray as _, FixedSizeListArray, GenericByteViewArray, Int32Array,
+    ListArray, RecordBatch, StringArray, StringBuilder, StructArray,
 };
-use arrow::compute::kernels::comparison::like;
+use arrow::compute::kernels::comparison;
 use arrow::datatypes::{ByteViewType, DataType, Field, Fields};
-use arrow::ipc::root_as_message_with_opts;
 use arrow::ipc::writer::IpcWriteOptions;
+use arrow::ipc::{Message, MessageArgs, MessageHeader, MetadataVersion};
 use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::encode::{DictionaryHandling, FlightDataEncoderBuilder};
 use arrow_flight::error::FlightError;
 use arrow_flight::flight_descriptor::DescriptorType;
 use arrow_flight::flight_service_server::FlightService;
-use arrow_flight::sql::metadata::{GetTablesBuilder, SqlInfoDataBuilder};
+use arrow_flight::sql::metadata::{
+    GetTablesBuilder, SqlInfoDataBuilder, XdbcTypeInfo, XdbcTypeInfoDataBuilder,
+};
 use arrow_flight::sql::{
-    ActionCreatePreparedStatementResult, Any, Command, DoPutPreparedStatementResult,
-    ProstMessageExt as _, SqlInfo, SqlSupportedTransaction, TicketStatementQuery,
+    ActionCreatePreparedStatementResult, Any, Command, CommandGetPrimaryKeys, CommandGetTables,
+    DoPutPreparedStatementResult, Nullable, ProstMessageExt as _, Searchable, SqlInfo,
+    SqlSupportedTransaction, TicketStatementQuery, XdbcDataType, XdbcDatetimeSubcode,
 };
 use arrow_flight::{
     Action, ActionType, CancelFlightInfoRequest, CancelFlightInfoResult, CancelStatus, Criteria,
@@ -27,16 +31,16 @@ use arrow_flight::{
     HandshakeResponse, PollInfo, PutResult, SchemaAsIpc, SchemaResult,
 };
 use datafusion::catalog::information_schema::InformationSchemaProvider;
-use datafusion::catalog::{CatalogProviderList, SchemaProvider};
+use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider};
 use datafusion::common::metadata::{FieldMetadata, ScalarAndMetadata};
-use datafusion::common::{DataFusionError, ParamValues, ScalarValue};
+use datafusion::common::{Constraint, DataFusionError, ParamValues, ScalarValue};
 use datafusion::execution::memory_pool::{
     GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation,
 };
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use either::Either;
-use flatbuffers::VerifierOptions;
+use flatbuffers::{FlatBufferBuilder, VerifierOptions};
 use futures::{Stream, StreamExt as _, TryStreamExt as _, stream};
 use parking_lot::Mutex;
 use prost::Message as _;
@@ -51,8 +55,8 @@ use tonic::{Request, Response, Status, Streaming};
 
 use crate::error::Refusal;
 use crate::flight::slots::{Claim, Reading, Slots};
-use crate::session::pool::Pool;
-use crate::session::{self, Declaration, Head, Session};
+use crate::session::pool::{Cost, Pool};
+use crate::session::{self, Declaration, Flight, Head, Session};
 use crate::{status, table};
 
 mod slots;
@@ -334,21 +338,21 @@ impl Server {
         &self,
         query: Query,
         at: Option<&BlockId<Block>>,
-    ) -> Result<SendableRecordBatchStream, Status> {
+    ) -> Result<(SendableRecordBatchStream, Option<Arc<Flight>>), Status> {
         match query {
             Either::Left((sql, parameters, memory)) => {
                 let statement = self.timer(|metrics| &metrics.statement);
-                let batches = self
-                    .session(at)?
-                    .stream(&sql, parameters)
-                    .await
-                    .map_err(|error| sql_error(&error))?;
-                Ok(Box::pin(RecordBatchStreamAdapter::new(
+                let session = self.session(at)?;
+                let slot = session.flight();
+                let batches =
+                    session.stream(&sql, parameters).await.map_err(|error| sql_error(&error))?;
+                let batches = RecordBatchStreamAdapter::new(
                     batches.schema(),
                     table::holding(batches, (statement, memory)),
-                )))
+                );
+                Ok((Box::pin(batches), slot))
             }
-            Either::Right(command) => self.discovery(command, at).await,
+            Either::Right(command) => Ok((self.discovery(command, at).await?, None)),
         }
     }
 
@@ -390,7 +394,14 @@ impl Server {
                         builder.build().map_err(|error| Status::internal(format!("{error}")))?;
                     (command.into_builder(&data).build(), self.declared(at)?)
                 }
+                Command::CommandGetXdbcTypeInfo(command) => {
+                    (type_info(command.data_type), self.declared(at)?)
+                }
+                Command::CommandGetImportedKeys(_)
+                | Command::CommandGetExportedKeys(_)
+                | Command::CommandGetCrossReference(_) => (Ok(references()), self.declared(at)?),
                 listing @ (Command::CommandGetCatalogs(_)
+                | Command::CommandGetPrimaryKeys(_)
                 | Command::CommandGetDbSchemas(_)
                 | Command::CommandGetTables(_)) => {
                     let declared = self.declared(at)?;
@@ -409,106 +420,214 @@ impl Server {
     }
 }
 
+/// SQL type families in the node's vocabulary. XDBC has no code for a list or a struct.
+fn type_info(filter: Option<i32>) -> Result<RecordBatch, FlightError> {
+    let mut types = XdbcTypeInfoDataBuilder::new();
+    for (name, data_type, size) in [
+        ("integer", XdbcDataType::XdbcInteger, None),
+        ("decimal(39, 0)", XdbcDataType::XdbcDecimal, Some(39_i32)),
+        ("text", XdbcDataType::XdbcVarchar, None),
+        ("account", XdbcDataType::XdbcVarchar, None),
+        ("boolean", XdbcDataType::XdbcBit, None),
+        ("timestamp", XdbcDataType::XdbcTimestamp, None),
+        ("bytes", XdbcDataType::XdbcVarbinary, None),
+        ("bytes(32)", XdbcDataType::XdbcBinary, Some(32_i32)),
+        ("list", XdbcDataType::XdbcUnknownType, None),
+        ("struct", XdbcDataType::XdbcUnknownType, None),
+    ] {
+        let timestamp = data_type == XdbcDataType::XdbcTimestamp;
+        let decimal = data_type == XdbcDataType::XdbcDecimal;
+        let numeric = decimal || data_type == XdbcDataType::XdbcInteger;
+        let text = data_type == XdbcDataType::XdbcVarchar;
+        let quote = if text { Some(String::from("'")) } else { None };
+        let scale = if decimal { Some(0_i32) } else { None };
+        types.append(XdbcTypeInfo {
+            type_name: String::from(name),
+            data_type,
+            column_size: size,
+            literal_prefix: quote.clone(),
+            literal_suffix: quote,
+            create_params: None,
+            nullable: Nullable::NullabilityNullable,
+            case_sensitive: text,
+            searchable: if text { Searchable::Full } else { Searchable::Basic },
+            unsigned_attribute: None,
+            fixed_prec_scale: decimal,
+            auto_increment: if numeric { Some(false) } else { None },
+            local_type_name: None,
+            minimum_scale: scale,
+            maximum_scale: scale,
+            sql_data_type: if timestamp { XdbcDataType::XdbcDatetime } else { data_type },
+            datetime_subcode: if timestamp {
+                Some(XdbcDatetimeSubcode::XdbcSubcodeTimestamp)
+            } else {
+                None
+            },
+            num_prec_radix: if numeric { Some(10_i32) } else { None },
+            interval_precision: None,
+        });
+    }
+    types.build()?.record_batch(filter)
+}
+
+/// No declaration states a foreign key. The three reference commands share this schema.
+fn references() -> RecordBatch {
+    RecordBatch::new_empty(Arc::new(arrow::datatypes::Schema::new(vec![
+        Field::new("pk_catalog_name", DataType::Utf8, true),
+        Field::new("pk_db_schema_name", DataType::Utf8, true),
+        Field::new("pk_table_name", DataType::Utf8, false),
+        Field::new("pk_column_name", DataType::Utf8, false),
+        Field::new("fk_catalog_name", DataType::Utf8, true),
+        Field::new("fk_db_schema_name", DataType::Utf8, true),
+        Field::new("fk_table_name", DataType::Utf8, false),
+        Field::new("fk_column_name", DataType::Utf8, false),
+        Field::new("key_sequence", DataType::Int32, false),
+        Field::new("fk_key_name", DataType::Utf8, true),
+        Field::new("pk_key_name", DataType::Utf8, true),
+        Field::new("update_rule", DataType::UInt8, false),
+        Field::new("delete_rule", DataType::UInt8, false),
+    ])))
+}
+
+fn selected(
+    catalogs: &Arc<dyn CatalogProviderList>,
+    filter: Option<&str>,
+) -> impl Iterator<Item = (Arc<dyn CatalogProvider>, String)> {
+    let mut names = catalogs.catalog_names();
+    if let Some(filter) = filter {
+        names.retain(|name| name == filter);
+    }
+    names.sort_unstable();
+    names
+        .into_iter()
+        .map(move |name| (catalogs.catalog(&name).expect("catalog list is fixed"), name))
+}
+
+/// A primary key's positions are in declaration order, which can differ from column order.
+async fn primary_keys(
+    catalogs: &Arc<dyn CatalogProviderList>,
+    command: CommandGetPrimaryKeys,
+) -> Result<RecordBatch, Status> {
+    let mut names = StringBuilder::new();
+    let mut schemas = StringBuilder::new();
+    let mut columns = StringBuilder::new();
+    let mut sequence = Vec::new();
+    for (catalog, name) in selected(catalogs, command.catalog.as_deref()) {
+        let mut schema_names = catalog.schema_names();
+        schema_names.sort_unstable();
+        for schema_name in schema_names {
+            if command.db_schema.as_ref().is_some_and(|wanted| *wanted != schema_name) {
+                continue;
+            }
+            let schema = catalog.schema(&schema_name).expect("a statement's schemas are fixed");
+            let Some(table) =
+                schema.table(&command.table).await.map_err(|error| sql_error(&error))?
+            else {
+                continue;
+            };
+            let Some(constraints) = table.constraints() else { continue };
+            let Some(key) = constraints
+                .iter()
+                .filter_map(|constraint| match constraint {
+                    Constraint::PrimaryKey(key) => Some(key),
+                    Constraint::Unique(_) => None,
+                })
+                .next()
+            else {
+                continue;
+            };
+            let fields = table.schema();
+            for (position, &index) in key.iter().enumerate() {
+                names.append_value(&name);
+                schemas.append_value(&schema_name);
+                columns.append_value(fields.field(index).name());
+                sequence.push(i32::try_from(position + 1).expect("a key fits in the table schema"));
+            }
+        }
+    }
+    let tables: ArrayRef = Arc::new(StringArray::from_iter_values(core::iter::repeat_n(
+        &command.table,
+        sequence.len(),
+    )));
+    let names: ArrayRef = Arc::new(names.finish());
+    RecordBatch::try_from_iter_with_nullable([
+        ("catalog_name", names, true),
+        ("db_schema_name", Arc::new(schemas.finish()), true),
+        ("table_name", tables, false),
+        ("column_name", Arc::new(columns.finish()), false),
+        ("key_name", Arc::new(StringArray::new_null(sequence.len())), true),
+        ("key_sequence", Arc::new(Int32Array::from(sequence)), false),
+    ])
+    .map_err(|error| Status::internal(format!("{error}")))
+}
+
 /// The answer to a catalog `command` from the head's declarations.
 #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
 async fn catalog(
     catalogs: &Arc<dyn CatalogProviderList>,
     command: Command,
 ) -> Result<Result<RecordBatch, FlightError>, Status> {
-    let mut catalog_names = catalogs.catalog_names();
-    catalog_names.sort_unstable();
     Ok(match command {
         Command::CommandGetCatalogs(command) => {
             let mut builder = command.into_builder();
-            for name in catalog_names {
-                builder.append(&name);
+            for name in catalogs.catalog_names() {
+                builder.append(name);
             }
             builder.build()
         }
         Command::CommandGetDbSchemas(command) => {
             let mut builder = command.into_builder();
-            for name in catalog_names {
-                let Some(declared) = catalogs.catalog(&name) else { continue };
-                for schema in declared.schema_names() {
+            for (catalog, name) in selected(catalogs, None) {
+                for schema in catalog.schema_names() {
                     builder.append(&name, &schema);
                 }
                 builder.append(&name, "information_schema");
             }
             builder.build()
         }
-        Command::CommandGetTables(mut command) => {
-            // reason: every Shukuzo relation is a view over imported history, as
-            // GetTableTypes states.
-            let columns = if command.include_schema { Columns::Included } else { Columns::Omitted };
-            let catalog_filter = command.catalog.take();
-            let views_match = command.table_types.is_empty()
-                || command.table_types.iter().any(|table| table == "VIEW");
-            let schema_pattern = command.db_schema_filter_pattern.take();
-            let table_pattern = command.table_name_filter_pattern.take();
-            let mut builder = command.into_builder();
-            if views_match {
-                append_catalog_tables(
-                    &mut builder,
-                    catalogs,
-                    &catalog_names,
-                    catalog_filter.as_deref(),
-                    schema_pattern.as_deref(),
-                    table_pattern.as_deref(),
-                    columns,
-                )
-                .await?;
-            }
-            builder.build()
-        }
+        Command::CommandGetPrimaryKeys(command) => Ok(primary_keys(catalogs, command).await?),
+        Command::CommandGetTables(command) => return tables(catalogs, command).await,
         other => return Err(Status::from(Refusal::unanswered(other.type_url()))),
     })
 }
 
-async fn append_catalog_tables(
-    builder: &mut GetTablesBuilder,
+async fn tables(
     catalogs: &Arc<dyn CatalogProviderList>,
-    catalog_names: &[String],
-    catalog_filter: Option<&str>,
-    schema_pattern: Option<&str>,
-    table_pattern: Option<&str>,
-    columns: Columns,
-) -> Result<(), Status> {
-    for name in catalog_names {
-        if catalog_filter.is_some_and(|filter| filter != name) {
-            continue;
-        }
-        let Some(declared) = catalogs.catalog(name) else { continue };
-        let mut names = declared.schema_names();
+    mut command: CommandGetTables,
+) -> Result<Result<RecordBatch, FlightError>, Status> {
+    // reason: every Shukuzo relation is a view over imported history, as
+    // GetTableTypes states.
+    let columns = if command.include_schema { Columns::Included } else { Columns::Omitted };
+    let filter = command.catalog.take();
+    let views_match =
+        command.table_types.is_empty() || command.table_types.iter().any(|table| table == "VIEW");
+    let schema_pattern = command.db_schema_filter_pattern.take();
+    let table_pattern = command.table_name_filter_pattern.take();
+    let mut builder = command.into_builder();
+    if !views_match {
+        return Ok(builder.build());
+    }
+    for (catalog, name) in selected(catalogs, filter.as_deref()) {
+        let mut names = catalog.schema_names();
         names.push(String::from("information_schema"));
-        let names = matching(names, schema_pattern)?;
-        list_tables(builder, catalogs, declared.as_ref(), name, names, columns, table_pattern)
+        for schema_name in matching(names, schema_pattern.as_deref())? {
+            let schema: Arc<dyn SchemaProvider> = if schema_name == "information_schema" {
+                Arc::new(InformationSchemaProvider::new(Arc::clone(catalogs)))
+            } else {
+                catalog.schema(&schema_name).expect("a statement's schemas are fixed")
+            };
+            append_tables(
+                &mut builder,
+                &name,
+                &schema_name,
+                schema.as_ref(),
+                columns,
+                table_pattern.as_deref(),
+            )
             .await?;
+        }
     }
-    Ok(())
-}
-
-async fn list_tables(
-    builder: &mut GetTablesBuilder,
-    catalogs: &Arc<dyn CatalogProviderList>,
-    declared: &dyn datafusion::catalog::CatalogProvider,
-    catalog_name: &str,
-    schema_names: Vec<String>,
-    columns: Columns,
-    pattern: Option<&str>,
-) -> Result<(), Status> {
-    for schema_name in schema_names {
-        let schema = if schema_name == "information_schema" {
-            let schema: Arc<dyn SchemaProvider> =
-                Arc::new(InformationSchemaProvider::new(Arc::clone(catalogs)));
-            Some(schema)
-        } else {
-            declared.schema(&schema_name)
-        };
-        let Some(schema) = schema else { continue };
-        append_tables(builder, catalog_name, &schema_name, schema.as_ref(), columns, pattern)
-            .await?;
-    }
-    Ok(())
+    Ok(builder.build())
 }
 
 /// Whether a `GetTables` answer carries the columns of each relation.
@@ -552,8 +671,8 @@ fn matching(names: Vec<String>, pattern: Option<&str>) -> Result<Vec<String>, St
     let Some(pattern) = pattern else { return Ok(names) };
     let columns = StringArray::from_iter_values(&names);
     let pattern = StringArray::new_scalar(pattern);
-    let matches =
-        like(&columns, &pattern).map_err(|error| Status::invalid_argument(format!("{error}")))?;
+    let matches = comparison::like(&columns, &pattern)
+        .map_err(|error| Status::invalid_argument(format!("{error}")))?;
     let mut output = Vec::new();
     // reason: LIKE produces one flag for each submitted name.
     for (name, matched) in names.into_iter().zip(matches.values().iter()) {
@@ -607,7 +726,7 @@ impl FlightService for Server {
         let at = at(request.metadata())?;
         let query = query(&request)?;
         let claim = self.slots.claim(self.bytes)?;
-        let batches = Box::pin(self.execute(query, at.as_ref())).await?;
+        let (batches, slot) = Box::pin(self.execute(query, at.as_ref())).await?;
         representable(batches.schema().fields(), "", session::STATEMENT)?;
         let mut schema = batches.schema().as_ref().clone();
         // reason: Session and discovery attach result status before a stream enters Flight; the
@@ -620,7 +739,8 @@ impl FlightService for Server {
             .try_with_schema(&schema)
             .map_err(|error| Status::internal(format!("{error}")))?
             .with_app_metadata(status);
-        claim.park(Box::pin(encode(batches, self.ipc_options.clone())));
+        let messages = encode(batches, self.ipc_options.clone());
+        claim.park(Box::pin(completed(messages, slot)));
         let id = connection.insert(&self.sequence, |handles| &mut handles.queries, claim)?;
         let result_ticket = TicketStatementQuery { statement_handle: Bytes::from(id) };
         Ok(Response::new(
@@ -1006,8 +1126,8 @@ fn parameter_data(
         // reason: flatbuffers VerifierOptions: only the size bound differs from the upstream defaults.
         ..Default::default()
     };
-    let message =
-        root_as_message_with_opts(&options, &data.data_header).map_err(|error| invalid(&error))?;
+    let message = arrow::ipc::root_as_message_with_opts(&options, &data.data_header)
+        .map_err(|error| invalid(&error))?;
     if let Some(received) = message.header_as_schema() {
         return parameter_schema(&received, schema);
     }
@@ -1270,6 +1390,54 @@ fn encode(
         .with_dictionary_handling(DictionaryHandling::Resend)
         .build(batches.map_err(|error| FlightError::from(sql_error(&error))))
         .map_err(Status::from)
+}
+
+/// Only successful SQL exhaustion has a measurement. Discovery ends with its rows.
+fn completed<S: Stream<Item = Result<FlightData, Status>> + Unpin>(
+    mut messages: S,
+    mut slot: Option<Arc<Flight>>,
+) -> impl Stream<Item = Result<FlightData, Status>> {
+    stream::poll_fn(move |cx| match messages.poll_next_unpin(cx) {
+        Poll::Ready(None) => Poll::Ready(
+            slot.take().and_then(|flight| flight.cost.get().map(|cost| Ok(terminal(cost)))),
+        ),
+        Poll::Ready(Some(Err(error))) => {
+            slot = None;
+            Poll::Ready(Some(Err(error)))
+        }
+        Poll::Ready(Some(Ok(data))) => Poll::Ready(Some(Ok(data))),
+        Poll::Pending => Poll::Pending,
+    })
+}
+
+/// An IPC message without a body lets ordinary Arrow readers skip the cost.
+fn terminal(cost: &Cost) -> FlightData {
+    let mut builder = FlatBufferBuilder::new();
+    let message = Message::create(
+        &mut builder,
+        &MessageArgs {
+            version: MetadataVersion::V5,
+            header_type: MessageHeader::NONE,
+            header: None,
+            bodyLength: 0,
+            custom_metadata: None,
+        },
+    );
+    builder.finish(message, None);
+    let Cost { blocks, bytes, peak } = cost;
+    let metadata = serde_json::to_vec(&(blocks, bytes, peak))
+        .expect("three unsigned integers are JSON values");
+    FlightData::new()
+        .with_data_header(Bytes::copy_from_slice(builder.finished_data()))
+        .with_app_metadata(metadata)
+}
+
+/// Reads the terminal SQL message's JSON array of blocks read, bytes read and peak bytes held.
+pub fn cost_line(metadata: &[u8]) -> Result<String, FlightError> {
+    let (blocks, bytes, peak) = serde_json::from_slice(metadata)
+        .map_err(|error| FlightError::protocol(format!("invalid statement cost: {error}")))?;
+    let cost = Cost { blocks, bytes, peak };
+    Ok(format!("{cost}"))
 }
 
 /// Refuses a field arrow-flight 59.3 would misdeclare: it states a `LargeList` as a List while

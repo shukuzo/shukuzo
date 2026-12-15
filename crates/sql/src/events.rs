@@ -878,6 +878,27 @@ impl ExecutionPlan for EventsScan {
 }
 
 impl EventsScan {
+    pub(crate) fn describe(&self) -> String {
+        let runtimes = self
+            .input
+            .reader
+            .runs()
+            .iter()
+            .filter(|run| {
+                run.blocks.start() <= self.blocks.end() && self.blocks.start() <= run.blocks.end()
+            })
+            .count();
+        let mut detail =
+            format!("events {}", session::execution::blocks(&self.blocks, Some(runtimes)));
+        if matches!(self.mode, ScanMode::Indexed(_)) {
+            detail.push_str(", index key given");
+        }
+        if self.projection.is_empty() {
+            detail.push_str(", no column decoded");
+        }
+        detail
+    }
+
     fn execute_ordinary(
         &self,
         context: Arc<TaskContext>,

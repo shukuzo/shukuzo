@@ -1,29 +1,31 @@
-use crate::session;
+use core::fmt;
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::sync::Arc;
+
 use arrow::array::{
     Array, ArrayAccessor, ArrayRef, AsArray as _, BinaryArray, BinaryViewArray,
-    FixedSizeBinaryArray, LargeBinaryArray,
+    FixedSizeBinaryArray, LargeBinaryArray, PrimitiveArray,
 };
-use arrow::compute::cast;
+use arrow::compute;
 use arrow::datatypes::{
-    DECIMAL32_MAX_PRECISION, DECIMAL64_MAX_PRECISION, DECIMAL128_MAX_PRECISION,
-    DECIMAL256_MAX_PRECISION, DataType, Field, FieldRef, Fields, Float16Type, Float32Type,
-    Float64Type, IntervalUnit, Schema, SchemaRef, TimeUnit,
+    self, ArrowTemporalType, DataType, DurationMillisecondType, DurationSecondType, Field,
+    FieldRef, Fields, Float16Type, Float32Type, Float64Type, IntervalUnit, Schema, SchemaRef,
+    TimeUnit,
 };
 use arrow::error::ArrowError;
 use arrow::record_batch::{RecordBatch, RecordBatchWriter};
 use arrow::util::display::{
     ArrayFormatter, ArrayFormatterFactory, DisplayIndex, FormatOptions, FormatResult,
 };
-use arrow_json::writer::{Encoder, EncoderFactory, EncoderOptions, NullableEncoder, make_encoder};
-use core::fmt;
+use arrow_json::writer::{self, Encoder, EncoderFactory, EncoderOptions, NullableEncoder};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 use shukuzo_core::scale;
 use shukuzo_kernel::limits::Depth;
-use std::collections::BTreeSet;
-use std::io::Write;
-use std::sync::Arc;
+
+use crate::session;
 
 /// The file format of an exported result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,8 +55,10 @@ pub const NULL: &str = "NULL";
 
 /// The one text of each value: Arrow's display, with NULL printed and every binary kind as `0x`
 /// and lowercase hex at any depth.
-const OPTIONS: FormatOptions<'static> =
-    FormatOptions::new().with_null(NULL).with_formatter_factory(Some(&Hex));
+const OPTIONS: FormatOptions<'static> = FormatOptions::new()
+    .with_null(NULL)
+    .with_display_error(false)
+    .with_formatter_factory(Some(&Hex));
 
 /// Schema validation precedes native writer construction. Every batch must keep
 /// that exact schema.
@@ -140,7 +144,7 @@ impl<W: Write + Send> RecordBatchWriter for Writer<W> {
         match &mut self.kind {
             Kind::Parquet(writer) => Ok(writer.write(batch)?),
             Kind::Json(writer) => writer.write(self.schema.fields(), batch),
-            Kind::Csv(writer) => writer.write(self.schema.fields(), batch),
+            Kind::Csv(writer) => writer.write(batch),
         }
     }
 
@@ -177,16 +181,13 @@ impl Text {
         Ok(Self { kinds })
     }
 
-    /// The text of each value of the top-level column `array`, read by [`Self::columns`], under
-    /// `field`.
-    pub fn formatter<'array>(
-        array: &'array dyn Array,
-        _field: &Field,
-    ) -> Result<ArrayFormatter<'array>, ArrowError> {
-        if let Some(bytes) = Bytes::of(array) {
-            return Ok(ArrayFormatter::new(Box::new(bytes), OPTIONS.safe()));
+    /// The text of a plain column. Only nested strings need quotes inside the value.
+    pub fn formatter(array: &dyn Array) -> Result<ArrayFormatter<'_>, ArrowError> {
+        let options = OPTIONS.with_quoted_strings(array.data_type().is_nested());
+        match Hex.create_array_formatter(array, &options, None)? {
+            Some(formatter) => Ok(formatter),
+            None => ArrayFormatter::try_new(array, &options),
         }
-        ArrayFormatter::try_new(array, &OPTIONS)
     }
 
     /// The columns of `batch` in their plain types, so that no text sees a dictionary.
@@ -196,19 +197,14 @@ impl Text {
             .columns()
             .iter()
             .zip(&self.kinds)
-            .map(|(array, kind)| cast(array.as_ref(), kind))
+            .map(|(array, kind)| compute::cast(array.as_ref(), kind))
             .collect()
     }
 }
 
-/// Formats one row of `array` using the same text formatter as table, CSV, and JSON exports.
+/// Formats one row of `array` in the table's text form.
 pub(crate) fn value_text(array: &dyn Array, row: usize) -> Result<String, ArrowError> {
-    let formatter = if let Some(bytes) = Bytes::of(array) {
-        ArrayFormatter::new(Box::new(bytes), OPTIONS.safe())
-    } else {
-        ArrayFormatter::try_new(array, &OPTIONS)?
-    };
-    Ok(format!("{}", formatter.value(row)))
+    Text::formatter(array)?.value(row).try_to_string()
 }
 
 /// `kind` with every dictionary and run-end encoding replaced by its values' type, at any depth,
@@ -280,6 +276,9 @@ impl ArrayFormatterFactory for Hex {
         options: &FormatOptions<'array>,
         _field: Option<&'array Field>,
     ) -> Result<Option<ArrayFormatter<'array>>, ArrowError> {
+        if let Some(value) = invalid_time(array) {
+            return Err(ArrowError::CastError(format!("cannot print {value} as a time")));
+        }
         let safe = options.safe();
         Ok(Bytes::of(array).map(|bytes| ArrayFormatter::new(Box::new(bytes), safe)))
     }
@@ -292,6 +291,12 @@ impl EncoderFactory for Hex {
         array: &'array dyn Array,
         _options: &'array EncoderOptions,
     ) -> Result<Option<NullableEncoder<'array>>, ArrowError> {
+        if let Some(value) = invalid_time(array) {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "JSON cannot print {value} as a time in {}",
+                field.name()
+            )));
+        }
         if nonfinite(array) {
             return Err(ArrowError::InvalidArgumentError(format!(
                 "JSON requires CAST(expr AS VARCHAR) for nonfinite numbers at {}",
@@ -301,6 +306,42 @@ impl EncoderFactory for Hex {
         let nulls = array.nulls();
         Ok(Bytes::of(array).map(|bytes| NullableEncoder::new(Box::new(bytes), nulls.cloned())))
     }
+}
+
+/// The first value Arrow would print as an error or an invalid duration.
+fn invalid_time(array: &dyn Array) -> Option<i64> {
+    arrow::array::downcast_temporal_array!(
+        array => out_of_range(array),
+        DataType::Duration(TimeUnit::Second) => {
+            out_of_range(array.as_primitive::<DurationSecondType>())
+        }
+        DataType::Duration(TimeUnit::Millisecond) => {
+            out_of_range(array.as_primitive::<DurationMillisecondType>())
+        }
+        _ => None
+    )
+}
+
+fn out_of_range<T: ArrowTemporalType>(array: &PrimitiveArray<T>) -> Option<i64>
+where
+    i64: From<T::Native>,
+{
+    for row in 0..array.len() {
+        if array.is_null(row) {
+            continue;
+        }
+        let invalid = if matches!(T::DATA_TYPE, DataType::Time32(_) | DataType::Time64(_)) {
+            array.value_as_time(row).is_none()
+        } else if matches!(T::DATA_TYPE, DataType::Duration(_)) {
+            array.value_as_duration(row).is_none()
+        } else {
+            array.value_as_datetime(row).is_none()
+        };
+        if invalid {
+            return Some(i64::from(array.value(row)));
+        }
+    }
+    None
 }
 
 /// Whether `array` holds floating-point numbers and one of them is nonfinite.
@@ -425,7 +466,7 @@ impl<W: Write> Json<W> {
         let mut encoders = Vec::with_capacity(columns.len());
         // reason: a batch holds one column for each field of its schema.
         for (field, array) in fields.iter().zip(&columns) {
-            encoders.push(make_encoder(field, array.as_ref(), &options)?);
+            encoders.push(writer::make_encoder(field, array.as_ref(), &options)?);
         }
         let mut buffer = Vec::with_capacity(BUFFER_BYTES);
         for row in 0..batch.num_rows() {
@@ -483,14 +524,13 @@ struct Csv<W> {
 }
 
 impl<W: Write> Csv<W> {
-    fn write(&mut self, fields: &Fields, batch: &RecordBatch) -> Result<(), ArrowError> {
+    fn write(&mut self, batch: &RecordBatch) -> Result<(), ArrowError> {
         let columns = self.text.columns(batch)?;
         let mut cells = Vec::with_capacity(columns.len());
-        // reason: a batch holds one column for each field of its schema.
-        for (field, array) in fields.iter().zip(&columns) {
+        for array in &columns {
             let kind = array.data_type();
             let quoted = !(kind.is_numeric() || kind == &DataType::Boolean);
-            cells.push((Text::formatter(array.as_ref(), field)?, array.logical_nulls(), quoted));
+            cells.push((Text::formatter(array.as_ref())?, array.logical_nulls(), quoted));
         }
         let mut buffer = String::with_capacity(BUFFER_BYTES);
         for row in 0..batch.num_rows() {
@@ -577,16 +617,16 @@ fn parquet(kind: &DataType, path: &str, depth: Depth) -> Result<(), ArrowError> 
             reject(path, kind, "decode(encode(expr, 'hex'), 'hex')")
         }
         DataType::Decimal32(precision, scale) => {
-            decimal(path, kind, *precision, *scale, DECIMAL32_MAX_PRECISION)
+            decimal(path, kind, *precision, *scale, datatypes::DECIMAL32_MAX_PRECISION)
         }
         DataType::Decimal64(precision, scale) => {
-            decimal(path, kind, *precision, *scale, DECIMAL64_MAX_PRECISION)
+            decimal(path, kind, *precision, *scale, datatypes::DECIMAL64_MAX_PRECISION)
         }
         DataType::Decimal128(precision, scale) => {
-            decimal(path, kind, *precision, *scale, DECIMAL128_MAX_PRECISION)
+            decimal(path, kind, *precision, *scale, datatypes::DECIMAL128_MAX_PRECISION)
         }
         DataType::Decimal256(precision, scale) => {
-            decimal(path, kind, *precision, *scale, DECIMAL256_MAX_PRECISION)
+            decimal(path, kind, *precision, *scale, datatypes::DECIMAL256_MAX_PRECISION)
         }
         DataType::Struct(fields) => members(fields, kind, path, below),
         DataType::List(child)

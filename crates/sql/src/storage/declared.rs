@@ -18,6 +18,7 @@ const CODE_HASH_BYTES: usize = 32;
 /// One declaration of a name: every runtime from its first block to the name's next declaration
 /// decodes and types the rows as its storage declaration does.
 pub(crate) struct Declaration {
+    pub name: TableReference,
     /// The first block whose rows it types.
     pub first: u32,
     pub code: [u8; CODE_HASH_BYTES],
@@ -179,6 +180,7 @@ impl Declared {
                     };
                     let entry = Entry::Main(Key::Prefix(*prefix));
                     Some(Arc::new(Declaration {
+                        name: name.clone(),
                         first,
                         code,
                         store: Arc::clone(store),

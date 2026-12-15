@@ -314,7 +314,7 @@ fn token_bound_statements_fit_the_work_budget() {
                     .await
                     .unwrap();
                 let physical =
-                    crate::session::execution::physical_plan(&mut planning_session.state, &plan)
+                    crate::session::execution::physical_plan(&planning_session.state, &plan)
                         .await
                         .unwrap();
                 assert!(!physical.schema().fields().is_empty());

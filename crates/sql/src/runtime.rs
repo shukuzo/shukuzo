@@ -8,7 +8,6 @@ use arrow::array::{
     UInt32Builder,
 };
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
-use datafusion::catalog::streaming::StreamingTable;
 use datafusion::catalog::view::ViewTable;
 use datafusion::common::{Column, DataFusionError, Result, ScalarValue};
 use datafusion::datasource::provider_as_source;
@@ -24,9 +23,9 @@ use datafusion::physical_plan::streaming::PartitionStream;
 use datafusion::prelude;
 use shukuzo_store::{Store, code};
 
-use crate::error::external;
-use crate::preparation::overlap;
-use crate::table;
+use crate::relation::Fixed;
+use crate::session::execution::reader::{Reader, Source};
+use crate::{preparation, table};
 
 /// The length of a code hash, in bytes.
 const HASH_BYTES: usize = 32;
@@ -51,19 +50,19 @@ pub(crate) fn fields() -> SchemaRef {
     Arc::new(Schema::new(fields))
 }
 
-pub(crate) fn table(prepared: &crate::preparation::Preparation) -> Result<ViewTable> {
+pub(crate) fn table(prepared: &preparation::Preparation) -> Result<ViewTable> {
     let view = prepared.view();
-    let start = view.starting_state().map_err(external("runtimes"))?;
+    let start = view.starting_state().map_err(crate::error::external("runtimes"))?;
     let schema = Arc::new(fields().project(&[0, 1, 4])?);
     let runs = Runs {
         source: Arc::clone(prepared.source()),
         states: start..=prepared.head().header().number,
-        schema: Arc::clone(&schema),
+        schema,
     };
-    let table = StreamingTable::try_new(schema, vec![Arc::new(runs)])?
-        .with_sort_order(vec![prelude::col("first_block").sort(true, false)]);
-    let plan =
-        LogicalPlanBuilder::scan("runtimes", provider_as_source(Arc::new(table)), None)?.build()?;
+    let source = Source::Fixed(Fixed::Runtimes);
+    let table = Reader::new(source, runs.states.clone(), Arc::new(runs), None);
+    let plan = LogicalPlanBuilder::scan(source.name(), provider_as_source(Arc::new(table)), None)?
+        .build()?;
     columns(view.store(), plan)
 }
 
@@ -90,18 +89,21 @@ pub(crate) fn runs(
     charge
         .reserve(&mut runs, sources.len())
         .map_err(shukuzo_store::StoreError::from)
-        .map_err(external("runtimes"))?;
-    let captured =
-        sources.filter_map(|(span, value)| overlap(span, states).map(|range| (range, value)));
+        .map_err(crate::error::external("runtimes"))?;
+    let captured = sources
+        .filter_map(|(span, value)| preparation::overlap(span, states).map(|range| (range, value)));
     for typed in code::typing(captured, states) {
         let block = *typed.blocks.start();
-        let Some(Some(code)) = typed
+        let identity = typed
             .value
             .map(code::Source::identity)
             .transpose()
-            .map_err(|error| external("runtimes")(error).context(format!("block {block}")))?
+            .map_err(crate::error::external("runtimes"));
+        let Some(Some(code)) = identity.map_err(|error| error.context(format!("block {block}")))?
         else {
-            return Err(external("runtimes")(shukuzo_store::StoreError::MissingCode { block }));
+            return Err(crate::error::external("runtimes")(
+                shukuzo_store::StoreError::MissingCode { block },
+            ));
         };
         if let Some(previous) = runs.last_mut()
             && previous.hash == code.hash
@@ -235,7 +237,8 @@ impl ScalarUDFImpl for Version {
             // reason: the exact FixedSizeBinary(32) signature fixes the hash length.
             let hash = <[u8; HASH_BYTES]>::try_from(hashes.value(index))
                 .expect("the signature fixes a 32-byte hash");
-            let version = self.store.runtime_version(&hash).map_err(external("runtime"))?;
+            let version =
+                self.store.runtime_version(&hash).map_err(crate::error::external("runtime"))?;
             if i32::try_from(names.values_slice().len() + version.spec_name.len()).is_err() {
                 return Err(DataFusionError::from(arrow::error::ArrowError::MemoryError(
                     String::from("runtime field exceeds Arrow offset capacity"),

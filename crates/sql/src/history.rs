@@ -20,7 +20,8 @@ use datafusion::logical_expr::{
     Expr, LogicalPlan, LogicalPlanBuilder, Operator, TableProviderFilterPushDown, TableType,
 };
 use datafusion::physical_expr::expressions::{
-    BinaryExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, Literal, NotExpr,
+    BinaryExpr, Column, DynamicFilterPhysicalExpr, InListExpr, IsNotNullExpr, IsNullExpr, Literal,
+    NotExpr,
 };
 use datafusion::physical_expr::{
     EquivalenceProperties, Partitioning, PhysicalExpr, PhysicalSortExpr, ScalarFunctionExpr,
@@ -47,7 +48,7 @@ use shukuzo_store::{ReadView, StoreError, file};
 
 use crate::error::{self, SqlError};
 use crate::relation::{self, Exact};
-use crate::session::control::StatementControl;
+use crate::session::control::{BlockSet, StatementControl};
 use crate::tables::Statement;
 use crate::{block, session, status, table};
 
@@ -1203,7 +1204,7 @@ impl PartitionStream for HistoryTable {
 }
 
 #[derive(Debug, Clone)]
-struct Scan {
+pub(crate) struct Scan {
     source: Arc<HistoryTable>,
     projection_memory: Arc<MemoryReservation>,
     properties: Arc<PlanProperties>,
@@ -1212,6 +1213,164 @@ struct Scan {
     exclude_empty: bool,
     reverse: shukuzo_store::import::Direction,
     pruning: Vec<Arc<dyn PhysicalExpr>>,
+}
+
+impl Scan {
+    pub(crate) fn describe(&self) -> Result<Option<String>> {
+        let Some(first) = self.source.inputs.first() else { return Ok(None) };
+        let storage = first.typed.as_ref().and_then(|typed| typed.declared.storage.as_ref());
+        let mut detail = match storage {
+            Some(declared) => format!("{} ", declared.name),
+            None if self.source.extrinsics() => String::from("extrinsics "),
+            None => String::from("history "),
+        };
+        let point = first.point_read();
+        let keys = if point.is_none() { self.dynamic_keys()? } else { None };
+        if keys == Some(1) {
+            detail.push_str("blocks depend on a filter computed during execution");
+        } else {
+            let selected = self.planned_blocks(point.map(|(block, _)| block))?;
+            if selected.ranges().next().is_none() {
+                return Ok(None);
+            }
+            let runs = self.runtimes(&selected);
+            detail.push_str(&session::execution::spans(selected.ranges(), runs));
+            if keys.is_some() {
+                detail.push_str(", filter on several keys computed during execution");
+            }
+        }
+        if self.source.inputs.iter().any(Input::indexed) {
+            detail.push_str(", signer key given");
+        } else if matches!(point, Some((_, true)))
+            && storage.is_some_and(|declared| declared.hasher_count() > 0)
+        {
+            detail.push_str(", key given");
+        } else if first.typed.as_ref().is_some_and(|typed| !typed.prefix.is_empty()) {
+            detail.push_str(", key prefix given");
+        }
+        Ok(Some(detail))
+    }
+
+    /// Only a filter on block alone is certain to supply a block predicate.
+    fn dynamic_keys(&self) -> Result<Option<usize>> {
+        let mut count = None;
+        for filter in &self.pruning {
+            if filter.exists(|expr| {
+                if !expr.is::<DynamicFilterPhysicalExpr>() {
+                    return Ok(false);
+                }
+                let keys = expr.children();
+                if keys.iter().any(|key| {
+                    key.downcast_ref::<Column>().is_some_and(|column| column.name() == "block")
+                }) {
+                    count = Some(keys.len());
+                }
+                Ok(count == Some(1))
+            })? {
+                break;
+            }
+        }
+        Ok(count)
+    }
+
+    fn runtimes(&self, selected: &BlockSet) -> Option<usize> {
+        let mut declarations = BTreeSet::new();
+        for input in &self.source.inputs {
+            let typed = input.typed.as_ref()?;
+            if typed.removed.is_some()
+                || input.blocks().is_some_and(|range| !overlaps(selected, range))
+            {
+                continue;
+            }
+            if let Some(storage) = &typed.declared.storage {
+                let _ = declarations.insert(storage.first);
+            }
+            if let Some(body) = &typed.declared.extrinsics {
+                // All body files share their runs. The last declaration also types a single run.
+                if selected.ranges().any(|range| body.first <= *range.end()) {
+                    let _ = declarations.insert(body.first);
+                }
+                declarations.extend(
+                    typed
+                        .runs
+                        .iter()
+                        .filter(|run| overlaps(selected, &run.blocks))
+                        .filter_map(|run| run.declared.extrinsics.as_ref())
+                        .map(|declared| declared.first),
+                );
+                break;
+            }
+        }
+        if declarations.is_empty() { None } else { Some(declarations.len()) }
+    }
+
+    fn planned_blocks(&self, point: Option<u32>) -> Result<BlockSet> {
+        let mut spans = BlockSet::default();
+        if let Some(block) = point {
+            spans.insert_range(block..=block);
+            return Ok(spans);
+        }
+        let filters = admitting(&self.pruning)?;
+        let mut files = BlockSet::default();
+        for input in &self.source.inputs {
+            let Some(range) = input.blocks() else { continue };
+            if !filters.is_empty() && !input.indexed() {
+                files.insert_range(range.clone());
+            } else if filters.is_empty() || selected(input, &filters)? {
+                spans.insert_range(range.clone());
+            }
+        }
+        if files.ranges().next().is_some() {
+            filter_blocks(&files, &filters, &mut spans)?;
+        }
+        Ok(spans)
+    }
+}
+
+fn overlaps(selected: &BlockSet, blocks: &RangeInclusive<u32>) -> bool {
+    selected.ranges().any(|range| crate::preparation::overlap(range, blocks).is_some())
+}
+
+/// An admitted comparison changes truth only at an integer literal or just above it.
+/// Evaluate the same mask as the scan once at the start of each such interval.
+fn filter_blocks(
+    spans: &BlockSet,
+    filters: &[Arc<dyn PhysicalExpr>],
+    selected: &mut BlockSet,
+) -> Result<()> {
+    let mut cuts = BTreeSet::new();
+    for filter in filters {
+        let _ = filter.apply(|expr| {
+            if let Some(ScalarValue::UInt32(Some(value))) =
+                expr.downcast_ref::<Literal>().map(Literal::value)
+            {
+                let _ = cuts.insert(*value);
+                let _ = cuts.insert(value.saturating_add(1));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+    }
+    let mut intervals = Vec::new();
+    for span in spans.ranges() {
+        let mut start = *span.start();
+        #[expect(clippy::disallowed_methods, reason = "a block set holds only nonempty spans")]
+        for &cut in cuts.range(span.clone()) {
+            if start < cut {
+                intervals.push(start..=cut - 1);
+                start = cut;
+            }
+        }
+        intervals.push(start..=*span.end());
+    }
+    let starts = intervals.iter().map(|span| *span.start());
+    let mask = block_mask(arrow::array::UInt32Array::from_iter_values(starts), filters)?;
+    // reason: the mask has one entry for the start of each interval.
+    for (range, admitted) in intervals.into_iter().zip(&mask) {
+        if admitted == Some(true) {
+            selected.insert_range(range);
+        }
+    }
+    Ok(())
 }
 
 impl DisplayAs for Scan {
@@ -1569,15 +1728,8 @@ fn admit(
     // reason: `chunk_by` yields no empty group.
     let first_blocks =
         groups.map(|group| group.first().expect("a chunk holds at least one row").block);
-    let batch = arrow::array::RecordBatch::try_new(
-        blocks(),
-        vec![Arc::new(arrow::array::UInt32Array::from_iter_values(first_blocks))],
-    )?;
-    let mut admitted = BooleanArray::from(vec![true; count]);
-    for conjunct in admitting {
-        let mask = conjunct.evaluate(&batch)?.into_array(batch.num_rows())?;
-        admitted = arrow::compute::and(&admitted, mask.as_boolean())?;
-    }
+    let admitted =
+        block_mask(arrow::array::UInt32Array::from_iter_values(first_blocks), admitting)?;
     // reason: rows arrive grouped by block, in the order of the block column.
     let mut at = 0;
     // reason: the early return above leaves rows nonempty.
@@ -1585,6 +1737,19 @@ fn admit(
     rows.retain(|row| admits(row.block, &mut previous, &mut at, &admitted));
     let _ = memory.free();
     Ok(())
+}
+
+fn block_mask(
+    numbers: arrow::array::UInt32Array,
+    admitting: &[Arc<dyn PhysicalExpr>],
+) -> Result<BooleanArray> {
+    let batch = arrow::array::RecordBatch::try_new(blocks(), vec![Arc::new(numbers)])?;
+    let mut admitted = BooleanArray::from(vec![true; batch.num_rows()]);
+    for conjunct in admitting {
+        let mask = conjunct.evaluate(&batch)?.into_array(batch.num_rows())?;
+        admitted = arrow::compute::and(&admitted, mask.as_boolean())?;
+    }
+    Ok(admitted)
 }
 
 /// Whether `admitted` admits `block`, the block of the next row: the block at `at`, which moves
@@ -1639,6 +1804,26 @@ fn is_value_column(expr: &Expr) -> bool {
 }
 
 impl Input {
+    fn point_read(&self) -> Option<(u32, bool)> {
+        if let Read::Point {
+            block,
+            exact,
+            view: _,
+            head: _,
+            sources: _,
+            entry: _,
+            blocks: _,
+            prefix: _,
+            provenance: _,
+            _inputs: _,
+        } = &self.read
+        {
+            Some((*block, *exact))
+        } else {
+            None
+        }
+    }
+
     /// Whether this input reads its rows through index postings.
     const fn indexed(&self) -> bool {
         matches!(self.read, Read::Indexed { postings: _, bodies: _, blocks: _ })

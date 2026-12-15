@@ -1548,6 +1548,27 @@ async fn signer_lookup_over_declarations_whose_unread_signature_differs() {
     )
     .await;
     assert_eq!(positions.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4095]);
+
+    for (first, range) in [
+        (4095, "block 4095 (1 block, 1 runtime)"),
+        (4094, "blocks 4094 to 4095 (2 blocks, 2 runtimes)"),
+    ] {
+        let sql = format!(
+            "EXPLAIN SELECT extensions FROM extrinsics WHERE block BETWEEN {first} AND 4095 AND address.\"Id\" = '{addr}'"
+        );
+        let plan = tests::session(&store, 64 << 20)
+            .await
+            .stream(&sql, ParamValues::List(Vec::new()))
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(plan[0].column(0).as_string::<i32>().iter().eq([Some("reads"), Some("holds")]));
+        let details = plan[0].column(1).as_string::<i32>();
+        assert_eq!(details.value(0), format!("extrinsics {range}, signer key given"));
+        assert_eq!(details.value(1), "nothing");
+    }
 }
 
 #[tokio::test]

@@ -8,7 +8,7 @@ use datafusion::datasource::MemTable;
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::GreedyMemoryPool;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::physical_plan::streaming::StreamingTableExec;
+use datafusion::physical_plan::ExecutionPlanProperties as _;
 use datafusion::prelude::SessionContext;
 use frame_metadata::v14;
 use futures::TryStreamExt as _;
@@ -534,21 +534,13 @@ async fn sql_relations_use_configured_batch_size() {
             let mut sources = 0;
             while let Some(plan) = pending.pop() {
                 pending.extend(plan.children().into_iter().map(Arc::clone));
-                let streams = plan.downcast_ref::<StreamingTableExec>();
-                let partitions = match streams {
-                    Some(streams) => streams.partitions().len(),
-                    None if plan.name() == "Blocks" => 1,
-                    None => continue,
-                };
-                for partition in 0..partitions {
-                    let execute = |context| match streams {
-                        Some(streams) => streams.partitions()[partition].execute(context),
-                        None => plan.execute(partition, context).unwrap(),
-                    };
-                    let schema = match streams {
-                        Some(streams) => Arc::clone(streams.partitions()[partition].schema()),
-                        None => plan.schema(),
-                    };
+                let streams = plan.downcast_ref::<crate::session::execution::reader::Reader>();
+                if streams.is_none() && !plan.is::<block::Scan>() {
+                    continue;
+                }
+                for partition in 0..plan.output_partitioning().partition_count() {
+                    let execute = |context| plan.execute(partition, context).unwrap();
+                    let schema = plan.schema();
                     let batches: Vec<RecordBatch> =
                         execute(session.state().task_ctx()).try_collect().await.unwrap();
                     assert!(

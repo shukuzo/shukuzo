@@ -1,13 +1,18 @@
 use std::io::{Seek as _, SeekFrom};
 use std::sync::Arc;
 
-use arrow::array::{Array as _, AsArray as _, RecordBatch, StringArray};
+use arrow::array::{
+    Array as _, ArrayRef, AsArray as _, Date32Array, DurationMillisecondArray, DurationSecondArray,
+    ListArray, RecordBatch, StringArray, StringViewArray, StructArray, TimestampSecondArray,
+};
+use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{DataType, Field, Schema};
+use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatchWriter as _;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
-use crate::export::{Format, Kind, Writer};
+use crate::export::{self, Format, Kind, Text, Writer};
 
 #[test]
 fn export_parquet_row_groups_bounded() {
@@ -94,4 +99,96 @@ fn exports_refuse_repeated_column_names_before_writing() {
     let error = format!("{}", Writer::new(&mut bytes, schema, Format::Parquet).unwrap_err());
     assert!(error.contains("duplicate export field \"duplicate\" at record"), "{error}");
     assert_eq!(bytes, Vec::<u8>::new());
+}
+
+fn text(word: &str) -> ArrayRef {
+    Arc::new(StringViewArray::from_iter_values([word]))
+}
+
+#[test]
+fn nested_text_survives_each_outer_format() {
+    let values = [None, Some(""), Some("NULL"), Some("a, {b}"), Some("\"\n\\")];
+    let strings: ArrayRef = Arc::new(StringArray::from_iter(values));
+    let list: ArrayRef = Arc::new(ListArray::new(
+        Arc::new(Field::new("item", DataType::Utf8, true)),
+        OffsetBuffer::from_lengths([values.len()]),
+        strings,
+        None,
+    ));
+    let payload = export::value_text(list.as_ref(), 0).unwrap();
+    assert_eq!(payload, r#"[NULL, "", "NULL", "a, {b}", "\"\n\\"]"#);
+    let error = RecordBatch::try_from_iter([
+        ("pallet", text("Example")),
+        ("name", text("Rejected")),
+        ("value", text(payload.as_str())),
+    ])
+    .unwrap();
+    let module: ArrayRef = Arc::new(StructArray::from(error));
+    let batch = RecordBatch::try_from_iter([("items", list), ("Module", module)]).unwrap();
+    let expected = format!(r#"{{pallet: "Example", name: "Rejected", value: {payload:?}}}"#);
+    // reason: one expected string per column of the two-column batch.
+    for (column, plain) in batch.columns().iter().zip([&payload, &expected]) {
+        let display = Text::formatter(column.as_ref()).unwrap();
+        assert_eq!(display.value(0).try_to_string().unwrap(), *plain);
+        assert_eq!(export::value_text(column.as_ref(), 0).unwrap(), *plain);
+    }
+    let export = |format| {
+        let mut bytes = Vec::new();
+        let mut writer = Writer::new(&mut bytes, batch.schema(), format).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        String::from_utf8(bytes).unwrap()
+    };
+
+    assert_eq!(
+        export(Format::Csv),
+        format!(
+            "\"items\",\"Module\"\n\"{}\",\"{}\"\n",
+            payload.replace('"', "\"\""),
+            expected.replace('"', "\"\"")
+        )
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&export(Format::Json)).unwrap(),
+        serde_json::json!([{"items": values, "Module": {
+            "pallet": "Example", "name": "Rejected", "value": payload
+        }}])
+    );
+}
+
+#[test]
+fn an_unprintable_time_refuses_the_batch_before_writing_rows() {
+    let date: ArrayRef = Arc::new(Date32Array::from(vec![None, Some(i32::MAX)]));
+    let time: ArrayRef = Arc::new(TimestampSecondArray::from(vec![Some(0), Some(i64::MAX)]));
+    let seconds: ArrayRef = Arc::new(DurationSecondArray::from(vec![0, i64::MAX]));
+    let millis: ArrayRef = Arc::new(DurationMillisecondArray::from(vec![0, i64::MIN]));
+    let text: ArrayRef =
+        Arc::new(StringArray::from(vec!["x".repeat(export::BUFFER_BYTES), String::new()]));
+    for (column, value) in
+        [(date, i64::from(i32::MAX)), (time, i64::MAX), (seconds, i64::MAX), (millis, i64::MIN)]
+    {
+        assert!(matches!(Text::formatter(column.as_ref()), Err(ArrowError::CastError(_))));
+        let inner = RecordBatch::try_from_iter([("when", column)]).unwrap();
+        let nested: ArrayRef = Arc::new(StructArray::from(inner));
+        let error = export::value_text(nested.as_ref(), 1).unwrap_err();
+        assert!(matches!(error, ArrowError::CastError(_)), "{error}");
+        let batch =
+            RecordBatch::try_from_iter([("text", Arc::clone(&text)), ("nested", nested)]).unwrap();
+        let mut csv = Vec::new();
+        let mut writer = Writer::new(&mut csv, batch.schema(), Format::Csv).unwrap();
+        let error = writer.write(&batch).unwrap_err();
+        assert!(matches!(error, ArrowError::CastError(_)), "{error}");
+        drop(writer);
+        assert_eq!(csv, b"\"text\",\"nested\"\n");
+        let mut bytes = Vec::new();
+        let mut writer = Writer::new(&mut bytes, batch.schema(), Format::Json).unwrap();
+        let error = writer.write(&batch).unwrap_err();
+        assert!(
+            matches!(error, ArrowError::InvalidArgumentError(ref reason)
+            if reason == &format!("JSON cannot print {value} as a time in when")),
+            "{error}"
+        );
+        drop(writer);
+        assert_eq!(bytes, Vec::<u8>::new());
+    }
 }

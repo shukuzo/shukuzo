@@ -266,7 +266,7 @@ fn text_forms_print_one_text_for_each_value() {
         RecordBatch::try_new(Arc::new(schema), columns.map(|(_, array)| array).to_vec()).unwrap();
 
     let hash = format!("0x{}", "11".repeat(32));
-    let nested = format!("{{who: {address}}}");
+    let nested = format!(r#"{{who: "{address}"}}"#);
     let (large, max) = (u64::MAX, u128::MAX);
     let (large_text, max_text) = (large.to_string(), max.to_string());
     assert_eq!(
@@ -298,7 +298,7 @@ fn text_forms_print_one_text_for_each_value() {
     assert_eq!(
         String::from_utf8(bytes(write(&batch, Format::Csv))).unwrap(),
         format!(
-            "{header}\ntrue,\"\",\"a,\"\"b\"\"\",-1,{large},{max},\"1970-01-01T00:00:00.020Z\",\"0x00ff\",\"0x\",\"0x6162\",\"{hash}\",\"{address}\",\"{nested}\",\"[0x01, NULL]\",\"[1, 2]\",\"{{tag: 0, variants: {{some: 7, none: NULL}}}}\",\n{}\n",
+            "{header}\ntrue,\"\",\"a,\"\"b\"\"\",-1,{large},{max},\"1970-01-01T00:00:00.020Z\",\"0x00ff\",\"0x\",\"0x6162\",\"{hash}\",\"{address}\",\"{{who: \"\"{address}\"\"}}\",\"[0x01, NULL]\",\"[1, 2]\",\"{{tag: 0, variants: {{some: 7, none: NULL}}}}\",\n{}\n",
             ",".repeat(16)
         )
     );
@@ -383,12 +383,8 @@ fn texts<const COLUMNS: usize>(batch: &RecordBatch) -> Vec<[String; COLUMNS]> {
     let schema = batch.schema();
     let text = Text::try_new(&schema).unwrap();
     let columns = text.columns(batch).unwrap();
-    let formatters: Vec<_> = schema
-        .fields()
-        .iter()
-        .zip(&columns)
-        .map(|(field, array)| Text::formatter(array.as_ref(), field).unwrap())
-        .collect();
+    let formatters: Vec<_> =
+        columns.iter().map(|array| Text::formatter(array.as_ref()).unwrap()).collect();
     (0..batch.num_rows())
         .map(|row| {
             core::array::from_fn(|column| formatters[column].value(row).try_to_string().unwrap())

@@ -42,6 +42,8 @@ use tonic::{Request, Status};
 static ALLOCATOR: shukuzo_test_utils::allocations::Counting<std::alloc::System> =
     shukuzo_test_utils::allocations::Counting(std::alloc::System);
 
+mod answers;
+
 fn encode(
     batches: SendableRecordBatchStream,
     options: IpcWriteOptions,
@@ -425,7 +427,7 @@ async fn flight_compacts_storage_value_views() {
             ),
         ));
         let server = Server::new(Arc::new(head), bytes, None);
-        let mut batches = server
+        let (mut batches, _control) = server
             .execute(flight::query(&describe(&connection, "SELECT payload()")).unwrap(), None)
             .await
             .unwrap();

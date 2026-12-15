@@ -542,6 +542,17 @@ impl<'arguments> Reader<'arguments> {
         let value = self.value(option, inline)?;
         self.text(option, value)
     }
+
+    fn port(
+        &mut self,
+        option: &str,
+        inline: Option<&'arguments str>,
+        slot: &mut Option<u16>,
+    ) -> Result<(), UsageError> {
+        let value = self.value(option, inline)?;
+        let number = self.parsed(option, value, PORT)?;
+        self.once(slot, option, number)
+    }
 }
 
 /// The spelling of a long option.
@@ -819,17 +830,10 @@ impl Root {
                 reader.flag(&option, inline)?;
                 reader.once(&mut self.no_private_ip, &option, ())?;
             }
-            "port" | "rpc-port" | "flight-port" | "prometheus-port" => {
-                let value = reader.value(&option, inline)?;
-                let port = reader.parsed(&option, value, PORT)?;
-                let slot = match name {
-                    "port" => &mut self.port,
-                    "rpc-port" => &mut self.rpc_port,
-                    "flight-port" => &mut self.flight_port,
-                    _ => &mut self.prometheus_port,
-                };
-                reader.once(slot, &option, port)?;
-            }
+            "port" => reader.port(&option, inline, &mut self.port)?,
+            "rpc-port" => reader.port(&option, inline, &mut self.rpc_port)?,
+            "flight-port" => reader.port(&option, inline, &mut self.flight_port)?,
+            "prometheus-port" => reader.port(&option, inline, &mut self.prometheus_port)?,
             "listen-addr" | "public-addr" => {
                 let mut addresses = Vec::new();
                 for value in reader.values(&option, inline)? {
@@ -932,7 +936,7 @@ impl Root {
         };
         let password = password(self.password, self.password_filename, reader)?;
         Ok(Run {
-            chain: self.chain.unwrap_or(Chain::Finney),
+            chain: self.chain.unwrap_or(Run::DEFAULT.chain),
             base,
             pruning: pruning::Retention { states: self.states, blocks: self.blocks },
             rpc: exposed(self.rpc_external),
@@ -1047,7 +1051,7 @@ impl Store {
     }
 
     fn location(self) -> Location {
-        Location { chain: self.chain.unwrap_or(Chain::Finney), base: self.base }
+        Location { chain: self.chain.unwrap_or(Run::DEFAULT.chain), base: self.base }
     }
 }
 
@@ -1200,10 +1204,9 @@ impl Subcommand {
     }
 
     fn command(mut self, reader: &Reader<'_>) -> Result<Command, UsageError> {
-        if self.kind == Kind::Query {
-            return self.query(reader);
-        }
-        if let Some(extra) = self.positional.get(usize::from(self.kind == Kind::Verify)) {
+        if self.kind != Kind::Query
+            && let Some(extra) = self.positional.get(usize::from(self.kind == Kind::Verify))
+        {
             return Err(reader.misuse(Misuse::Unexpected(extra.clone())));
         }
         Ok(match self.kind {
@@ -1223,7 +1226,7 @@ impl Subcommand {
                     return Err(reader.misuse(Misuse::Missing("<PROOF>")));
                 };
                 Command::Verify(crate::cli::proof::Verify {
-                    chain: self.store.chain.unwrap_or(Chain::Finney),
+                    chain: self.store.chain.unwrap_or(Run::DEFAULT.chain),
                     proof: PathBuf::from(proof),
                 })
             }
@@ -1234,11 +1237,12 @@ impl Subcommand {
                 };
                 Command::Status(status::Status { uri })
             }
-            Kind::Query | Kind::CheckStore => Command::CheckStore(self.store.location()),
+            Kind::Query => Command::Query(self.query(reader)?),
+            Kind::CheckStore => Command::CheckStore(self.store.location()),
         })
     }
 
-    fn query(self, reader: &Reader<'_>) -> Result<Command, UsageError> {
+    fn query(self, reader: &Reader<'_>) -> Result<query::Query, UsageError> {
         let mut positional = self.positional.into_iter();
         let sql = match positional.next().map(OsString::into_string) {
             Some(Ok(sql)) => Some(sql),
@@ -1264,7 +1268,7 @@ impl Subcommand {
             Some(uri) => uri,
             None => query::default_uri(),
         };
-        Ok(Command::Query(query::Query { uri, sql, format, output: self.output }))
+        Ok(query::Query { uri, sql, format, output: self.output })
     }
 }
 

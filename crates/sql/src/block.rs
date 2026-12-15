@@ -93,6 +93,10 @@ impl BlocksColumn {
         }
     }
 
+    const fn needs_header(self) -> bool {
+        !matches!(self, Self::Block | Self::Timestamp)
+    }
+
     const fn width(self) -> usize {
         match self {
             Self::Block => size_of::<u32>(),
@@ -244,7 +248,7 @@ impl TableProvider for BlocksTable {
 }
 
 #[derive(Debug, Clone)]
-struct Scan {
+pub(crate) struct Scan {
     source: BlocksTable,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
@@ -258,6 +262,14 @@ impl DisplayAs for Scan {
 }
 
 impl Scan {
+    pub(crate) fn describe(&self) -> Option<String> {
+        if !self.source.columns.iter().copied().any(BlocksColumn::needs_header) {
+            return None;
+        }
+        let range = self.source.selected(self.limit())?;
+        Some(session::execution::blocks(&range, None))
+    }
+
     /// The rows to emit at most: the lower of the pushed limit and the fetch.
     fn limit(&self) -> Option<usize> {
         match (self.source.limit, self.fetch) {
@@ -508,7 +520,7 @@ impl BlocksTable {
                 | BlocksColumn::ExtrinsicsRoot => rows * column.width() + ROUNDING,
             };
             memory.try_grow(bytes)?;
-            if !matches!(column, BlocksColumn::Block | BlocksColumn::Timestamp) {
+            if column.needs_header() {
                 hashes.push((column, FixedSizeBinaryBuilder::with_capacity(rows, HASH_WIDTH)));
             }
         }

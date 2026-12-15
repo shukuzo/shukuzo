@@ -56,7 +56,7 @@ pub(crate) const IDENTITY_LEN: usize = 32;
 const CODE_HASH_BYTES: usize = 32;
 
 /// Table functions registered on every session.
-pub(crate) const FUNCTIONS: [&str; 2] = ["events", "keys"];
+pub(crate) const FUNCTIONS: [&str; 2] = ["events", crate::index::NAME];
 
 pub(crate) struct Tables {
     pub store: Arc<Store>,

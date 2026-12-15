@@ -1328,6 +1328,14 @@ async fn a_delete_under_the_previous_prefix_belongs_to_the_same_exact_name() {
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4095, 4095]);
     assert!(rows.column(1).is_null(0));
     assert!(rows.column(1).as_boolean().value(1));
+
+    let sql = "EXPLAIN SELECT block, value FROM changes.Visible.Value WHERE block = 4095";
+    let stream = session.stream(sql, ParamValues::List(Vec::new())).await.unwrap();
+    let plan = futures::TryStreamExt::try_collect::<Vec<_>>(stream).await.unwrap();
+    assert!(plan[0].column(0).as_string::<i32>().iter().eq([Some("reads"), Some("holds")]));
+    let details = plan[0].column(1).as_string::<i32>();
+    assert_eq!(details.value(0), "Visible.Value block 4095 (1 block, 1 runtime)");
+    assert_eq!(details.value(1), "nothing");
 }
 
 #[tokio::test]

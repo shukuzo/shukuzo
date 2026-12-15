@@ -95,6 +95,13 @@ fn shell(args: &[&str], input: &str) -> Output {
     output
 }
 
+fn cost(line: &str) -> (u64, u64, usize) {
+    let (blocks, rest) = line.split_once(" blocks read, ").unwrap();
+    let (bytes, rest) = rest.split_once(" bytes read, ").unwrap();
+    let peak = rest.strip_suffix(" bytes held").unwrap();
+    (blocks.parse().unwrap(), bytes.parse().unwrap(), peak.parse().unwrap())
+}
+
 #[test]
 fn binary_commands() {
     let directory = shukuzo_test_utils::directory::scratch();
@@ -162,8 +169,8 @@ fn binary_commands() {
         serde_json::json!([{"value":30}])
     );
     let errors = String::from_utf8(output.stderr).unwrap();
-    let [query] = &errors.lines().collect::<Vec<_>>()[..] else {
-        panic!("one event: {errors}");
+    let [query, measured] = &errors.lines().collect::<Vec<_>>()[..] else {
+        panic!("one event and one cost: {errors}");
     };
     assert!(query.contains(" DEBUG shukuzo::query: Query status=\""), "{query}");
     assert!(
@@ -173,7 +180,27 @@ fn binary_commands() {
     );
     let plain = run(&query_args);
     assert_eq!(plain.stdout, output.stdout);
-    assert!(plain.stderr.is_empty(), "{}", String::from_utf8_lossy(&plain.stderr));
+    let (_, _, peak) = cost(measured);
+    assert!(peak > 0);
+    assert_eq!(plain.stderr, format!("{measured}\n").as_bytes());
+    for format in ["table", "csv", "json", "parquet"] {
+        let path = directory.path().join(format);
+        let saved = run(&[
+            "query",
+            "--connect",
+            &flight,
+            "--format",
+            format,
+            "--output",
+            path.to_str().unwrap(),
+            query_args[5],
+        ]);
+        assert_eq!(saved.stderr, plain.stderr, "{format}");
+        assert_eq!(saved.stdout, Vec::<u8>::new());
+        let file = fs::read(path).unwrap();
+        assert_ne!(file, Vec::<u8>::new());
+        assert!(!file.windows(measured.len()).any(|part| part == measured.as_bytes()));
+    }
     let input = format!(
         "\\at 29\nSELECT value FROM \"Public\".\"Item\";\n\\at {:#x}\nSELECT value FROM \"Public\".\"Item\";\n\\head\nSELECT value FROM \"Public\".\"Item\";\n\\quit\n",
         headers[1].hash()
@@ -194,6 +221,7 @@ fn binary_commands() {
     );
     let errors = String::from_utf8(output.stderr).unwrap();
     assert!(!output.status.success() && errors.contains("the statement panicked"), "{errors}");
+    assert!(!errors.contains("bytes held"), "{errors}");
     let output =
         run(&["query", "--connect", &flight, "SELECT value / 1e9 AS tao FROM \"Public\".\"Item\""]);
     let text = String::from_utf8(output.stdout).unwrap();
@@ -206,7 +234,10 @@ fn binary_commands() {
         "json",
         "SELECT string_agg('x', '') AS value FROM generate_series(1, 5242880)",
     ]);
-    assert!(output.stderr.is_empty(), "{}", String::from_utf8_lossy(&output.stderr));
+    let errors = String::from_utf8(output.stderr).unwrap();
+    let (blocks, bytes, peak) = cost(errors.strip_suffix('\n').unwrap());
+    assert_eq!((blocks, bytes), (0, 0));
+    assert!(peak >= 5 << 20);
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let value = value[0]["value"].as_str().unwrap();
     assert_eq!(value.len(), 5 << 20);
@@ -219,7 +250,12 @@ fn binary_commands() {
     assert!(values(&text) == ["20", "30"], "{text}; {errors}");
     assert_eq!(footers(&text).len(), 2, "{text}");
     assert!(!text.contains("Success.") && !text.contains("Incomplete."), "{text}");
-    assert_eq!(errors.lines().count(), 1, "{errors}");
+    let [refusal, old, latest] = &errors.lines().collect::<Vec<_>>()[..] else {
+        panic!("one refusal and two costs: {errors}");
+    };
+    assert!(!refusal.contains("bytes held"));
+    assert!(cost(old).2 > 0);
+    assert_eq!(*latest, *measured);
     assert!(
         errors.contains("Public.Item at block 29: runtime metadata is unavailable"),
         "{errors}"
@@ -384,7 +420,10 @@ fn accept_errors_do_not_end_service() {
         || descriptors(id) <= idle,
     );
     let output = run(&["query", "--connect", &flight, "--format", "json", "SELECT 30 AS value"]);
-    assert!(output.stderr.is_empty(), "{}", String::from_utf8_lossy(&output.stderr));
+    let errors = String::from_utf8(output.stderr).unwrap();
+    let (blocks, bytes, peak) = cost(errors.strip_suffix('\n').unwrap());
+    assert_eq!((blocks, bytes), (0, 0));
+    assert!(peak > 0);
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
         serde_json::json!([{"value":30}])

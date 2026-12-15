@@ -1,15 +1,13 @@
-use crate::error::external;
-use crate::lookup::{self, Prepared};
-use crate::session::control::StatementControl;
-use crate::status;
-use crate::tables::Statement;
+use core::ops::RangeInclusive;
+use std::collections::BTreeSet;
+use std::fmt;
+use std::sync::Arc;
+
 use arrow::array::{
     ArrayBuilder as _, BinaryViewBuilder, BooleanBuilder, RecordBatch, StringViewBuilder,
     UInt32Builder,
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use core::ops::RangeInclusive;
-use datafusion::catalog::streaming::StreamingTable;
 use datafusion::catalog::view::ViewTable;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::datasource::provider_as_source;
@@ -21,9 +19,15 @@ use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::StoreError;
 use shukuzo_store::import::Occurrence;
-use std::collections::BTreeSet;
-use std::fmt;
-use std::sync::Arc;
+
+use crate::error::external;
+use crate::lookup::{self, Prepared};
+use crate::session::control::StatementControl;
+use crate::session::execution::reader::{Reader, Source};
+use crate::status;
+use crate::tables::Statement;
+
+pub(crate) const NAME: &str = "keys";
 
 pub(crate) fn fields() -> SchemaRef {
     Arc::new(Schema::new(vec![
@@ -47,11 +51,11 @@ pub(crate) fn table(
     } else {
         let prepared =
             Prepared::new(statement, entry.clone(), Occurrence::Keys, value, blocks.clone())?;
-        Relation { schema: Arc::clone(&schema), prepared: Arc::new(prepared) }
+        Relation { schema, prepared: Arc::new(prepared) }
     };
-    let table = StreamingTable::try_new(schema, vec![Arc::new(operator)])?;
+    let table = Reader::new(Source::Keys, blocks.clone(), Arc::new(operator), None);
     let plan =
-        LogicalPlanBuilder::scan("keys", provider_as_source(Arc::new(table)), None)?.build()?;
+        LogicalPlanBuilder::scan(NAME, provider_as_source(Arc::new(table)), None)?.build()?;
     status::table(statement, plan, Some(BTreeSet::from([entry])), blocks)
 }
 

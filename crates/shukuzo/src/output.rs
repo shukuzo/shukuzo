@@ -108,7 +108,7 @@ fn write_batch<W: Write + Send>(
     let rows = batch.num_rows();
     match writer {
         Sink::Table { output, text, widths } => {
-            let values = values(text, schema, batch)?;
+            let values = values(text, batch)?;
             let table = match widths {
                 Some(widths) => lines(schema, &values, widths, rows),
                 None => {
@@ -144,16 +144,11 @@ fn finish<W: Write + Send>(writer: Sink<W>, schema: &Schema) -> Result<(), Arrow
 const GAP: &str = "    ";
 
 /// `batch`'s values as shown, by column; a text equal to NULL is quoted apart from a NULL.
-fn values(
-    text: &Text,
-    schema: &Schema,
-    batch: &RecordBatch,
-) -> Result<Vec<Vec<String>>, ArrowError> {
+fn values(text: &Text, batch: &RecordBatch) -> Result<Vec<Vec<String>>, ArrowError> {
     let columns = text.columns(batch)?;
     let mut values = Vec::with_capacity(columns.len());
-    // reason: the batch and its reader share the same columns.
-    for (field, array) in schema.fields().iter().zip(&columns) {
-        let formatter = Text::formatter(array.as_ref(), field)?;
+    for array in &columns {
+        let formatter = Text::formatter(array.as_ref())?;
         let mut column = Vec::with_capacity(array.len());
         for row in 0..array.len() {
             let cell = formatter.value(row).try_to_string()?;

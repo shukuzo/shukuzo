@@ -17,13 +17,17 @@ use parking_lot::Mutex;
 
 /// Disjoint, non-adjacent inclusive block intervals holding the distinct blocks one statement read.
 #[derive(Default)]
-struct BlockSet {
+pub(crate) struct BlockSet {
     ranges: BTreeMap<u32, u32>,
     count: u64,
 }
 
 impl BlockSet {
-    fn insert_range(&mut self, range: RangeInclusive<u32>) {
+    pub(crate) fn ranges(&self) -> impl Iterator<Item = RangeInclusive<u32>> + Clone {
+        self.ranges.iter().map(|(&first, &last)| first..=last)
+    }
+
+    pub(crate) fn insert_range(&mut self, range: RangeInclusive<u32>) {
         if range.is_empty() {
             return;
         }

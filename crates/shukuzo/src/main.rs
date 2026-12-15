@@ -18,10 +18,11 @@ use std::time::Instant;
 
 use arrow::array::{RecordBatchIterator, RecordBatchReader};
 use arrow::error::ArrowError;
+use arrow_flight::decode::DecodedPayload;
 use arrow_flight::error::FlightError;
 use arrow_flight::flight_service_client::FlightServiceClient;
 use arrow_flight::sql::client::FlightSqlServiceClient;
-use futures::StreamExt as _;
+use futures::TryStreamExt as _;
 use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
 use sc_client_api::{ExecutorProvider as _, HeaderBackend as _};
@@ -46,6 +47,7 @@ use sp_runtime::generic::BlockId;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use substrate_prometheus_endpoint::PrometheusError;
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 use tokio::task::JoinError;
 use tonic::codegen::http::uri::InvalidUri;
 use tonic::transport::Channel;
@@ -421,7 +423,7 @@ fn run<F: FnOnce() -> [u8; ENTROPY_BYTES]>(
         Command::Query(query) => output(async |_| {
             let prompt = if terminal { Prompt::Shown } else { Prompt::Hidden };
             match &query.sql {
-                Some(sql) => Box::pin(query_run(query, sql, None, stdout)).await,
+                Some(sql) => Box::pin(query_run(query, sql, None, stdout, stderr)).await,
                 None => Box::pin(shell_run(query, prompt, stdout, stderr)).await,
             }
         })?,
@@ -940,6 +942,7 @@ async fn read(
     channel: Channel,
     sql: &str,
     at: Option<&BlockId<Block>>,
+    completed: oneshot::Sender<String>,
 ) -> Result<Box<dyn RecordBatchReader + Send>, CommandError> {
     let mut client = FlightSqlServiceClient::new_from_inner(
         FlightServiceClient::new(channel).max_decoding_message_size(QUERY_BYTES),
@@ -962,18 +965,44 @@ async fn read(
         String::from(core::str::from_utf8(&info.app_metadata)?),
     );
     let schema = Arc::new(schema);
-    let mut streams = Vec::new();
-    for endpoint in endpoints {
-        if !endpoint.location.is_empty() {
-            return Err(CommandError::UnsupportedRedirect);
-        }
-        let Some(ticket) = endpoint.ticket else { return Err(CommandError::MissingTicket) };
-        streams.push(client.do_get(ticket).await?);
+    let [endpoint] = endpoints.as_slice() else {
+        return Err(CommandError::Flight(FlightError::protocol(
+            "expected one endpoint for the statement",
+        )));
+    };
+    if !endpoint.location.is_empty() {
+        return Err(CommandError::UnsupportedRedirect);
     }
-    let batches = futures::stream::iter(streams).flatten().map(|batch| {
-        batch.map_err(|error| ArrowError::ExternalError(Box::new(CommandError::Flight(error))))
-    });
-    Ok(Box::new(RecordBatchIterator::new(futures::executor::block_on_stream(batches), schema)))
+    let Some(ticket) = &endpoint.ticket else { return Err(CommandError::MissingTicket) };
+    let mut messages = client.do_get(ticket.clone()).await?.into_inner();
+    if !matches!(
+        messages.try_next().await?.map(|data| data.payload),
+        Some(DecodedPayload::Schema(_))
+    ) {
+        return Err(CommandError::Flight(FlightError::protocol("expected the statement's schema")));
+    }
+    let batches = futures::stream::try_unfold((messages, completed), async |(mut input, send)| {
+        let Some(data) = input.try_next().await? else {
+            return Err(FlightError::protocol("statement ended without its cost"));
+        };
+        match data.payload {
+            DecodedPayload::RecordBatch(batch) => Ok(Some((batch, (input, send)))),
+            DecodedPayload::Schema(_) => {
+                Err(FlightError::protocol("a statement has only one schema"))
+            }
+            DecodedPayload::None => {
+                let cost = shukuzo_sql::flight::cost_line(&data.inner.app_metadata)?;
+                if input.try_next().await?.is_some() {
+                    return Err(FlightError::protocol("messages followed the statement's cost"));
+                }
+                drop(send.send(cost));
+                Ok(None)
+            }
+        }
+    })
+    .map_err(|error| ArrowError::ExternalError(Box::new(CommandError::Flight(error))));
+    let batches = futures::executor::block_on_stream(Box::pin(batches));
+    Ok(Box::new(RecordBatchIterator::new(batches, schema)))
 }
 
 async fn query_run(
@@ -981,6 +1010,7 @@ async fn query_run(
     sql: &str,
     at: Option<&BlockId<Block>>,
     stdout: &mut Stdout,
+    stderr: &mut Stderr,
 ) -> Result<(), CommandError> {
     let channel = connect(query).await?;
     #[expect(
@@ -988,7 +1018,8 @@ async fn query_run(
         reason = "the binary owns the clock: a table's footer states the query's time"
     )]
     let started = Instant::now();
-    let batches = Box::pin(read(channel, sql, at)).await?;
+    let (completed, cost) = oneshot::channel();
+    let batches = Box::pin(read(channel, sql, at, completed)).await?;
     #[expect(
         clippy::disallowed_methods,
         reason = "`output::query` hands its writer to a render task that owns it, which a borrowed handle cannot be"
@@ -1010,6 +1041,8 @@ async fn query_run(
             .expect("a query time in milliseconds fits in 64 bits");
         stdout.write_all(output::footer(rows, millis).as_bytes())?;
     }
+    let cost = cost.await.expect("the reader sends the cost before successful exhaustion");
+    writeln!(stderr, "{cost}")?;
     Ok(())
 }
 
@@ -1062,7 +1095,7 @@ async fn shell_statement(
     } else {
         String::from(line)
     };
-    if let Err(error) = Box::pin(query_run(query, &sql, at.as_ref(), stdout)).await {
+    if let Err(error) = Box::pin(query_run(query, &sql, at.as_ref(), stdout, stderr)).await {
         // reason: standard error is the last channel; a failed write has nowhere to be reported.
         writeln!(stderr, "{}", shukuzo_core::error::report(&error)).unwrap_or(());
     }

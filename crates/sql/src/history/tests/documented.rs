@@ -211,7 +211,7 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
                 .iter()
                 .filter(|(name, _)| matches!(
                     name.as_str(),
-                    "History" | "State" | "StreamingTableExec"
+                    "History" | "State" | "keys" | "runtimes" | "metadata"
                 ))
                 .all(|(_, count)| *count == 1),
             "{}: {nodes:?}",

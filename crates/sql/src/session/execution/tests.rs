@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use arrow::array::{AsArray as _, RecordBatch};
-use datafusion::common::ParamValues;
+use datafusion::common::{DataFusionError, ParamValues};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
 use frame_metadata::v15;
 use futures::TryStreamExt as _;
@@ -59,14 +59,11 @@ async fn explain_analyze_preserves_operator_metrics() {
     let sql = "EXPLAIN ANALYZE SELECT 1";
     let expected =
         datafusion::prelude::SessionContext::new().sql(sql).await.unwrap().collect().await.unwrap();
-    let actual = head
-        .session(None, 64 << 20)
-        .unwrap()
-        .unwrap()
-        .stream(sql, ParamValues::List(Vec::new()))
-        .await
-        .unwrap()
-        .try_collect::<Vec<_>>()
+    let session = head.session(None, 64 << 20).unwrap().unwrap();
+    let (plan, _statement) =
+        session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
+    let actual = datafusion::dataframe::DataFrame::new(session.state().clone(), plan)
+        .collect()
         .await
         .unwrap();
     for (name, text) in [("DataFusion", explain_text(&expected)), ("SQL", explain_text(&actual))] {
@@ -92,7 +89,28 @@ fn a_refusal_says_what_holds_the_statement_and_which_reader_asked() {
          history input, when state output asked for 4194304 more. Read fewer blocks or fewer \
          columns."
     );
+    let decode = crate::error::external("runtime call decode")(refusal);
+    let shared = DataFusionError::Shared(Arc::new(decode)).context("Core.version at block 1");
+    let control = StatementControl::new(Arc::clone(&pool));
+    let started = tokio::time::Instant::now().into_std();
+    let error = crate::session::pool::refusal(shared, &control, started);
+    let text = crate::error::wording(&error).to_string();
+    assert!(
+        text.starts_with(
+            "Core.version at block 1: runtime call decode: the statement held 65011712"
+        ),
+        "{text}"
+    );
+    assert!(output.try_grow(usize::MAX).is_err());
     assert_eq!(pool.reserved(), 62 << 20);
+
+    drop((first, second));
+    let rows = MemoryConsumer::new("RecursiveQuery").register(&pool);
+    let keys = MemoryConsumer::new("RecursiveQueryHashTable").register(&pool);
+    rows.try_grow(18 << 20).unwrap();
+    keys.try_grow(19 << 20).unwrap();
+    let refusal = output.try_grow(8 << 20).unwrap_err();
+    assert!(refusal.to_string().contains("38797312 of them in WITH RECURSIVE"), "{refusal}");
 }
 
 #[test]
@@ -180,6 +198,54 @@ async fn statement_control_counts_actual_reads_and_resets_per_statement() {
         .unwrap();
     assert_eq!(fresh_control.blocks_read(), 0);
     assert_eq!(fresh_control.bytes_read(), 0);
+}
+
+#[tokio::test]
+async fn sort_refusals_keep_the_denied_growth_before_and_after_buffering() {
+    let (_directory, store, _, _) = tests::store(0, None);
+    let head = Head::new(store);
+    // Each batch of 8192 integers reserves the input buffer and its sorted copy.
+    let sql = "SELECT n FROM generate_series(1, 16384) AS t(n) ORDER BY n DESC";
+    for (limit, held) in [(65_536_usize, 0_usize), (196_608, 131_072)] {
+        let session = head.session(None, limit).unwrap().unwrap();
+        let mut rows = session.stream(sql, ParamValues::List(Vec::new())).await.unwrap();
+        let error = rows.try_next().await.unwrap_err();
+        let text = crate::error::wording(&error).to_string();
+        let Some((reason, progress)) = text.split_once(", after ") else { panic!("{text}") };
+        let facts = format!(
+            "the statement held {held} of the {limit} bytes a statement holds, {held} of them in "
+        );
+        assert!(reason.starts_with(&facts), "{text}");
+        assert!(reason.ends_with("when ORDER BY asked for 131072 more"), "{text}");
+        let (elapsed, reads) = progress.split_once(" ms, ").unwrap();
+        let _ = elapsed.parse::<u128>().unwrap();
+        assert_eq!(reads, "0 blocks read and 0 bytes read. Add LIMIT, or select fewer columns.");
+    }
+}
+
+#[tokio::test]
+async fn explain_plans_the_child_without_reading_it() {
+    let (_directory, store) = tests::genesis_store(1);
+    let head = Head::new(store);
+    let sql =
+        "EXPLAIN SELECT a.hash FROM blocks a JOIN blocks b ON a.hash = b.hash ORDER BY a.hash";
+    let schema = head
+        .session(None, 64 << 20)
+        .unwrap()
+        .unwrap()
+        .schema(sql, ParamValues::List(Vec::new()))
+        .await
+        .unwrap();
+    let session = head.session(None, 64 << 20).unwrap().unwrap();
+    let control = Arc::clone(session.control());
+    let rows = session.stream(sql, ParamValues::List(Vec::new())).await.unwrap();
+    assert_eq!(schema.fields().fields(), rows.schema().fields());
+    let batches = rows.try_collect::<Vec<_>>().await.unwrap();
+    let text = explain_text(&batches);
+    assert!(text.contains("left input to build the JOIN"), "{text}");
+    assert!(text.contains("all input for ORDER BY"), "{text}");
+    assert!(!text.contains("Exec") && !text.contains("bytes"), "{text}");
+    assert_eq!((control.blocks_read(), control.bytes_read()), (0, 0));
 }
 
 fn signed_extrinsic(who: &AccountId32, amount: u64) -> OpaqueExtrinsic {

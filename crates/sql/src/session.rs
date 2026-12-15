@@ -45,7 +45,7 @@ use crate::call::{Executor, Functions};
 use crate::error::SqlError;
 use crate::session::control::StatementControl;
 use crate::session::dialect::SqlDialect;
-use crate::session::pool::Pool;
+use crate::session::pool::{Cost, Pool};
 use crate::session::requirements::EnsureRequirements;
 use crate::tables::{self, Tables};
 use crate::{history, ss58, status, table};
@@ -54,7 +54,7 @@ pub(crate) mod arithmetic;
 pub mod control;
 mod dialect;
 pub(crate) mod discovery;
-mod execution;
+pub(crate) mod execution;
 mod exported;
 pub(crate) mod planner;
 pub(crate) mod pool;
@@ -204,7 +204,15 @@ impl Head {
             Arc::strong_count(&pool) == 1 && Arc::weak_count(&pool) == 0 && pool.is::<Pool>();
         let ready = if idle { self.idle_state.take(&id, &pool.memory_limit()) } else { None };
         let mut state = match ready {
-            Some(ready) => ready,
+            Some(ready) => {
+                ready
+                    .runtime_env()
+                    .memory_pool
+                    .downcast_ref::<Pool>()
+                    .expect("only statement pools enter the idle slot")
+                    .reset();
+                ready
+            }
             None => self.build_state(id, pool)?,
         };
         let original = state.config().clone();
@@ -588,8 +596,15 @@ fn bounded_nested_scalars() -> Vec<Arc<ScalarUDF>> {
     ]
 }
 
-/// Marks a session serving Flight, whose results are compacted for the wire.
-struct Flight;
+/// Flight holds the completed cost, so it can send it after the session returns to idle.
+#[derive(Default)]
+pub(crate) struct Flight {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "one completed value passes from the statement to Flight after the session returns to idle"
+    )]
+    pub cost: OnceLock<Cost>,
+}
 
 /// The relations a statement is prepared over.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -612,6 +627,10 @@ impl Session {
     /// The per-statement scope holding actual read totals and the selected pool.
     pub const fn control(&self) -> &Arc<StatementControl> {
         &self.control
+    }
+
+    pub(crate) fn flight(&self) -> Option<Arc<Flight>> {
+        self.state.config().get_extension::<Flight>()
     }
 
     /// The reader's schema states `shukuzo.status` once as JSON metadata, and its batches share
@@ -667,7 +686,7 @@ impl Session {
     /// Uses Flight's SQL string format and result compaction.
     pub(crate) fn with_flight_options(mut self, at: Option<&BlockId<Block>>) -> Self {
         self.follow_head = at.is_none();
-        let mut config = self.state.config().clone().with_extension(Arc::new(Flight));
+        let mut config = self.state.config().clone().with_extension(Arc::new(Flight::default()));
         config.options_mut().sql_parser.map_string_types_to_utf8view = false;
         *self.state.config_mut() = config;
         self
@@ -678,13 +697,22 @@ impl Session {
         sql: &str,
         parameters: ParamValues,
     ) -> Result<SendableRecordBatchStream, DataFusionError> {
-        control::contained_future(self.stream_inner(sql, parameters)).await
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a refusal reports the statement's elapsed time"
+        )]
+        let started = std::time::Instant::now();
+        let control = Arc::clone(self.control());
+        control::contained_future(self.stream_inner(sql, parameters, started))
+            .await
+            .map_err(|error| pool::refusal(error, &control, started))
     }
 
     async fn stream_inner(
         mut self,
         sql: &str,
         parameters: ParamValues,
+        started: std::time::Instant,
     ) -> Result<SendableRecordBatchStream, DataFusionError> {
         let (plan, statement) = self.prepare_inner(sql, parameters, Relations::Named).await?;
         let inputs = status::read(&statement, &plan)?;
@@ -692,22 +720,56 @@ impl Session {
         // reason: providers hold what they read; status was the statement's last reader.
         drop(statement);
         let context = self.task_context();
-        let physical = execution::physical_plan(&mut self.state, &plan).await?;
+        let physical = execution::physical_plan(&self.state, &plan).await?;
         // reason: native information-schema sources do not reserve their output batches.
         let output = MemoryConsumer::new("SQL output").register(context.memory_pool());
         let status = status::value(&self.declared.tables, &inputs);
         let schema = physical.schema();
         let schema = status::attach(&schema, &status);
-        let stream = execution::stream(physical, context);
-        let fields = Arc::clone(&schema);
+        let (stream, analyze) = physical.stream(context);
+        let fields = if analyze.is_some() { stream.schema() } else { Arc::clone(&schema) };
         let rows = stream.map(move |batch| attach(batch, &output, &fields));
-        let rows = if self.state.config().get_extension::<Flight>().is_some() {
+        let flight = self.flight();
+        let rows = if let Some(slot) = &flight {
             let views =
                 MemoryConsumer::new("Flight views").register(&self.state.runtime_env().memory_pool);
-            Either::Left(crate::flight::compact(rows, views))
+            let mut batches = crate::flight::compact(rows, views);
+            let scope = Arc::clone(self.control());
+            let mut pending = Some(Arc::clone(slot));
+            // The adapter drops its input before returning None. Measure inside the holder.
+            Either::Left(futures::stream::poll_fn(move |cx| {
+                let item = core::task::ready!(batches.poll_next_unpin(cx));
+                if matches!(item, Some(Err(_))) {
+                    pending = None;
+                } else if item.is_none()
+                    && let Some(completed) = pending.take()
+                {
+                    let _ = completed.cost.get_or_init(|| Cost::measured(&scope));
+                }
+                core::task::Poll::Ready(item)
+            }))
         } else {
             Either::Right(rows)
         };
+        let control = Arc::clone(self.control());
+        let rows = match analyze {
+            Some(report) => {
+                let scope = Arc::clone(&control);
+                Either::Left(Box::pin(futures::stream::once(report.analyze(
+                    rows,
+                    Arc::clone(&schema),
+                    move || match flight {
+                        Some(slot) => {
+                            *slot.cost.get().expect("the child finished before its report")
+                        }
+                        None => Cost::measured(&scope),
+                    },
+                ))))
+            }
+            None => Either::Right(rows),
+        };
+        let rows =
+            rows.map(move |batch| batch.map_err(|error| pool::refusal(error, &control, started)));
         // reason: every output reservation ends before the session can be returned.
         let rows = table::holding(rows, (plan, field_owners, state::Return(Some(self))));
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, control::contained_stream(rows))))
@@ -727,7 +789,7 @@ impl Session {
         parameters: ParamValues,
     ) -> Result<exported::SchemaResult, DataFusionError> {
         let (plan, statement) = self.prepare_inner(sql, parameters, Relations::Declared).await?;
-        let schema = execution::physical_plan(&mut self.state, &plan).await?.schema();
+        let schema = execution::physical_plan(&self.state, &plan).await?.schema();
         Ok(exported::SchemaResult::new(schema, statement.field_owners(), state::Return(Some(self))))
     }
 
