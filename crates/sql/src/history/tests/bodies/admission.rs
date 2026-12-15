@@ -300,7 +300,7 @@ async fn held_value_programs_are_charged_to_the_selection() {
         let typed = source.inputs.first().unwrap().typed.as_ref().unwrap();
         let held = match (&relation, typed.declared.projection.as_ref().unwrap()) {
             (ProgramSource::Storage, crate::history::decode::Recipe::Storage(storage)) => {
-                storage.value.retained_bytes()
+                storage.value().retained_bytes()
             }
             (ProgramSource::Bodies, crate::history::decode::Recipe::Body(body)) => {
                 body.body.as_ref().unwrap().retained_bytes()

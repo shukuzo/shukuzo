@@ -2,13 +2,13 @@ use core::num::NonZeroUsize;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array as _, ArrayRef, AsArray as _, BooleanArray, RecordBatch, RecordBatchOptions, UInt32Array,
+    Array, ArrayRef, AsArray as _, BooleanArray, RecordBatch, RecordBatchOptions, UInt32Array,
 };
 use arrow::datatypes::{DataType, SchemaRef, UInt32Type};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::memory_pool::MemoryReservation;
 use frame_decode::storage::StorageHasher;
-use shukuzo_core::decode::program::{Program, Selection};
+use shukuzo_core::decode::program::{Binding, Program, Selection};
 use shukuzo_core::extrinsic::table::DeclaredBody;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, StorageBytes};
@@ -87,7 +87,8 @@ pub(crate) struct DeclaredStorage {
     hashers: Vec<StorageHasher>,
     key_mask: Vec<bool>,
     keys: Vec<Program>,
-    pub(super) value: Program,
+    value: Program,
+    value_equals: Option<Vec<u8>>,
     decode_value: bool,
     limit: usize,
     _charge: Charge,
@@ -122,14 +123,16 @@ pub(crate) struct Shapes {
     memory: Arc<MemoryReservation>,
     charge: Option<Charge>,
     ss58: Option<shukuzo_core::ss58::Format>,
+    value_literal: Option<ArrayRef>,
 }
 
 impl Shapes {
     pub(crate) const fn new(
         memory: Arc<MemoryReservation>,
         ss58: Option<shukuzo_core::ss58::Format>,
+        value_literal: Option<ArrayRef>,
     ) -> Self {
-        Self { shapes: Vec::new(), memory, charge: None, ss58 }
+        Self { shapes: Vec::new(), memory, charge: None, ss58, value_literal }
     }
 
     pub(crate) fn recipe(
@@ -157,10 +160,13 @@ impl Shapes {
             Declaration::Storage(declared) => Recipe::Storage(Arc::new(compile_storage(
                 declared,
                 target,
-                aligned,
-                value_paths,
-                removed,
-                self.ss58,
+                &StorageOptions {
+                    aligned,
+                    value_paths,
+                    removed,
+                    ss58: self.ss58,
+                    value_literal: self.value_literal.as_deref(),
+                },
                 charge.split(0),
             )?)),
             Declaration::Body(declared) => {
@@ -181,15 +187,21 @@ impl Shapes {
     }
 }
 
+struct StorageOptions<'shape> {
+    aligned: Option<&'shape storage::Aligned>,
+    value_paths: Option<&'shape [Vec<usize>]>,
+    removed: bool,
+    ss58: Option<shukuzo_core::ss58::Format>,
+    value_literal: Option<&'shape dyn Array>,
+}
+
 fn compile_storage(
     declared: &storage::Declaration,
     target: &SchemaRef,
-    aligned: Option<&storage::Aligned>,
-    value_paths: Option<&[Vec<usize>]>,
-    removed: bool,
-    ss58: Option<shukuzo_core::ss58::Format>,
+    options: &StorageOptions<'_>,
     mut charge: Charge,
 ) -> Result<DeclaredStorage> {
+    let StorageOptions { aligned, value_paths, removed, ss58, value_literal } = *options;
     let hashers = declared.hashers();
     let mut key_mask = vec![false; hashers.len()];
     let mut columns = Vec::with_capacity(target.fields().len());
@@ -267,6 +279,12 @@ fn compile_storage(
         Program::skip_declared(&value_binding, &mut charge)
             .map_err(error::external("history projection"))?
     };
+    let value_equals = match value_literal {
+        Some(literal) if !removed => {
+            encode_value_literal(&value_binding, aligned, literal, ss58, &mut charge)?
+        }
+        Some(_) | None => None,
+    };
     let limit = schema::batch_rows(target);
     Ok(DeclaredStorage {
         fields: Arc::clone(target),
@@ -275,10 +293,47 @@ fn compile_storage(
         key_mask,
         keys,
         value,
+        value_equals,
         decode_value,
         limit,
         _charge: charge,
     })
+}
+
+fn encode_value_literal(
+    binding: &Binding<'_>,
+    aligned: Option<&storage::Aligned>,
+    literal: &dyn Array,
+    ss58: Option<shukuzo_core::ss58::Format>,
+    charge: &mut Charge,
+) -> Result<Option<Vec<u8>>> {
+    let Some(aligned_domain) = aligned.and_then(|aligned| aligned.domain("value")) else {
+        return Ok(None);
+    };
+    let mut scratch = charge.split(0);
+    let declaration = shukuzo_core::schema::alignment::Declaration::bound_reserved(
+        "value",
+        binding,
+        &mut scratch,
+    )
+    .map_err(error::external("history projection"))?;
+    let run_domain = shukuzo_core::schema::alignment::Domain::new_charged(
+        core::slice::from_ref(&declaration),
+        &mut scratch,
+    )
+    .map_err(error::external("history projection"))?;
+    if !aligned_domain.same_encoding(&run_domain) {
+        return Ok(None);
+    }
+    match declaration.native_literal(literal, 0, ss58, charge) {
+        Ok(encoded) => Ok(encoded),
+        Err(shukuzo_core::schema::alignment::AlignmentError::InvalidAccount {
+            text: _,
+            error: _,
+            format: _,
+        }) => Ok(None),
+        Err(failure) => Err(error::external("history projection")(failure)),
+    }
 }
 
 fn compile_body(
@@ -375,6 +430,10 @@ pub(crate) fn timestamp_column(
 }
 
 impl DeclaredStorage {
+    pub(crate) const fn value(&self) -> &Program {
+        &self.value
+    }
+
     fn decode_versions(
         &self,
         rows: &[Version<'_>],
@@ -388,6 +447,32 @@ impl DeclaredStorage {
         }
         let step = self.limit.min(decoding.batch_size.get());
         let mut admit = decoding.decoded.split(0);
+        let mut matched = Vec::new();
+        let mut filter_charge = admit.split(0);
+        // The runtime's encoder is the only writer and gives one encoding per value of a type;
+        // `value_equals` is built under the declared type the rows decode with, or absent.
+        let rows = match self.value_equals.as_deref() {
+            Some(expected) => {
+                let count = rows
+                    .iter()
+                    .filter(|row| row.value.is_some_and(|value| value.bytes == expected))
+                    .count();
+                if count == 0 {
+                    return Ok(());
+                }
+                filter_charge
+                    .reserve(&mut matched, count)
+                    .map_err(StoreError::from)
+                    .map_err(error::external("history"))?;
+                matched.extend(
+                    rows.iter()
+                        .copied()
+                        .filter(|row| row.value.is_some_and(|value| value.bytes == expected)),
+                );
+                matched.as_slice()
+            }
+            None => rows,
+        };
         let mut at = 0;
         // Bound: each pass advances `at` by at least one row until `at == rows.len()`.
         while at < rows.len() {
@@ -429,7 +514,11 @@ impl DeclaredStorage {
             .map_err(StoreError::from)
             .map_err(error::external("history"))?;
         let mut value = if self.decode_value {
-            Some(self.value.decoder(slice.len(), &mut window).map_err(error::external("history"))?)
+            Some(
+                self.value()
+                    .decoder(slice.len(), &mut window)
+                    .map_err(error::external("history"))?,
+            )
         } else {
             None
         };
@@ -487,7 +576,7 @@ impl DeclaredStorage {
             bytes = rest;
             *value = Some(next);
         } else {
-            self.value
+            self.value()
                 .pass(&mut bytes, &mut window.split(0))
                 .map_err(error::external("history"))?;
         }
@@ -863,10 +952,13 @@ fn stored(
     let projection = compile_storage(
         storage,
         decoding.fields,
-        typed.aligned.as_deref(),
-        None,
-        typed.removed.is_some(),
-        decoding.ss58,
+        &StorageOptions {
+            aligned: typed.aligned.as_deref(),
+            value_paths: None,
+            removed: typed.removed.is_some(),
+            ss58: decoding.ss58,
+            value_literal: None,
+        },
         charge,
     )?;
     projection.decode_versions(rows, entry, decoding, out)

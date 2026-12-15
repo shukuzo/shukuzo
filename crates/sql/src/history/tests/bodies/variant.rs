@@ -579,5 +579,27 @@ async fn variant_dispatches_storage_outers_and_nested_calls_by_block() {
     );
 }
 
+#[tokio::test]
+async fn aliased_variant_reads_multiple_fields_with_one_physical_call() {
+    let (_directory, store, _, _) = upgraded_ledger();
+    let mut session = tests::session(&store, 64 << 20).await;
+    let sql = "SELECT s['_0'] AS a, s['_1'] AS b, NOT s['_1'] AS c \
+               FROM (SELECT variant(call, 'Ledger', 'Store') AS s \
+                     FROM extrinsics WHERE block = 4095)";
+    let explained = tests::rows(&mut session, &format!("EXPLAIN {sql}")).await;
+    let types = explained.column(0).as_string::<i32>();
+    let plans = explained.column(1).as_string::<i32>();
+    let physical = (0..plans.len())
+        .find(|&row| types.value(row) == "physical_plan")
+        .map(|row| plans.value(row))
+        .expect("EXPLAIN includes physical_plan");
+    assert_eq!(physical.matches("variant(").count(), 1, "{physical}");
+    let rows = tests::rows(&mut session, sql).await;
+    assert_eq!(rows.num_rows(), 1);
+    assert_eq!(rows.column(0).as_primitive::<arrow::datatypes::UInt64Type>().value(0), 2);
+    assert!(rows.column(1).as_boolean().value(0));
+    assert!(!rows.column(2).as_boolean().value(0));
+}
+
 #[expect(trivial_numeric_casts, reason = "the derived encoder casts a discriminant")]
 mod reindexed;

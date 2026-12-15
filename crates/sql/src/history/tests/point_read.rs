@@ -1261,3 +1261,327 @@ async fn fixed_binary_accepts_exact_0x_hex_and_refuses_malformed_text() {
         assert!(refused, "expected refusal for {bad}");
     }
 }
+
+#[tokio::test]
+async fn value_equality_prefilters_accounts_before_decoding() {
+    let declaration = || {
+        storage_metadata(
+            ("Measure", 7),
+            "Physical",
+            "Owner",
+            v14::StorageEntryType::Map {
+                hashers: vec![v14::StorageHasher::Blake2_128Concat],
+                key: meta_type::<AccountId32>(),
+                value: meta_type::<AccountId32>(),
+            },
+        )
+    };
+    let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Owner");
+    let mut state = BTreeMap::from([(Vec::from(CODE), metadata_code(1, 1, declaration()))]);
+    for byte in 0x10_u8..0x1A_u8 {
+        let key_account = AccountId32::new([byte; 32]).encode();
+        let value_account = AccountId32::new([byte + 0x40; 32]).encode();
+        let full = [&prefix[..], &blake2_128(&key_account), key_account.as_slice()].concat();
+        let _ = state.insert(full, value_account);
+    }
+    let states = vec![state; 2];
+    let (_directory, store, headers, mut authority, _) =
+        setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
+    append(&store, &mut authority, &headers[1], &states[0], &states[1]);
+
+    let target =
+        AccountId32::new([0x53; 32]).to_ss58check_with_version(Ss58AddressFormat::from(42_u16));
+    let other =
+        AccountId32::new([0x55; 32]).to_ss58check_with_version(Ss58AddressFormat::from(42_u16));
+    let wrong_prefix =
+        AccountId32::new([0x53; 32]).to_ss58check_with_version(Ss58AddressFormat::from(105_u16));
+    let mut session = tests::session(&store, 64 << 20).await;
+
+    for sql in [
+        format!("SELECT count(*) FROM Measure.Owner WHERE value = '{target}'"),
+        format!("SELECT count(*) FROM Measure.Owner WHERE '{target}' = value"),
+    ] {
+        let rows = tests::rows(&mut session, &sql).await;
+        assert_eq!(
+            ScalarValue::try_from_array(rows.column(0), 0).unwrap(),
+            ScalarValue::Int64(Some(1))
+        );
+    }
+
+    for zero_sql in [
+        String::from("SELECT count(*) FROM Measure.Owner WHERE value = 'not-an-ss58'"),
+        format!("SELECT count(*) FROM Measure.Owner WHERE value = '{wrong_prefix}'"),
+    ] {
+        let rows = tests::rows(&mut session, &zero_sql).await;
+        assert_eq!(
+            ScalarValue::try_from_array(rows.column(0), 0).unwrap(),
+            ScalarValue::Int64(Some(0))
+        );
+    }
+
+    let both = tests::rows(
+        &mut session,
+        &format!(
+            "SELECT count(*) FROM Measure.Owner WHERE value = '{target}' OR value = '{other}'"
+        ),
+    )
+    .await;
+    assert_eq!(
+        ScalarValue::try_from_array(both.column(0), 0).unwrap(),
+        ScalarValue::Int64(Some(2))
+    );
+
+    // Non-matching raw bytes must be skipped before SCALE decoding touches them.
+    let mut truncated = BTreeMap::from([(Vec::from(CODE), metadata_code(1, 1, declaration()))]);
+    let matching_key = AccountId32::new([0x13; 32]).encode();
+    let _ = truncated.insert(
+        [&prefix[..], &blake2_128(&matching_key), matching_key.as_slice()].concat(),
+        AccountId32::new([0x53; 32]).encode(),
+    );
+    let skipped_key = AccountId32::new([0x14; 32]).encode();
+    let _ = truncated.insert(
+        [&prefix[..], &blake2_128(&skipped_key), skipped_key.as_slice()].concat(),
+        vec![0xFF],
+    );
+    let truncated_states = vec![truncated; 2];
+    let (_trunc_dir, trunc_store, t_headers, mut t_authority, _) =
+        setup(&truncated_states, serde_json::json!({}), serde_json::json!({}), 4093);
+    append(
+        &trunc_store,
+        &mut t_authority,
+        &t_headers[1],
+        &truncated_states[0],
+        &truncated_states[1],
+    );
+    let mut trunc_session = tests::session(&trunc_store, 64 << 20).await;
+    let skipped = tests::rows(
+        &mut trunc_session,
+        &format!("SELECT count(*) FROM Measure.Owner WHERE value = '{target}'"),
+    )
+    .await;
+    assert_eq!(
+        ScalarValue::try_from_array(skipped.column(0), 0).unwrap(),
+        ScalarValue::Int64(Some(1))
+    );
+}
+
+#[tokio::test]
+async fn value_equality_preserves_widened_runs_and_optional_values() {
+    let narrow = storage_metadata(
+        ("Measure", 7),
+        "Physical",
+        "Map",
+        v14::StorageEntryType::Map {
+            hashers: vec![v14::StorageHasher::Blake2_128Concat],
+            key: meta_type::<u32>(),
+            value: meta_type::<u16>(),
+        },
+    );
+    let wide = storage_metadata(
+        ("Measure", 7),
+        "Physical",
+        "Map",
+        v14::StorageEntryType::Map {
+            hashers: vec![v14::StorageHasher::Blake2_128Concat],
+            key: meta_type::<u32>(),
+            value: meta_type::<u32>(),
+        },
+    );
+    let v1_code = metadata_code(1, 1, narrow);
+    let v2_code = metadata_code(1, 2, wide);
+    let mut s0 = BTreeMap::from([(Vec::from(CODE), v1_code)]);
+    let _ = s0.insert(key(1), 1_u16.encode());
+    // Block 4094 executes under v1 (u16) and writes the v2 runtime upgrade for block 4095.
+    let mut s1 = BTreeMap::from([(Vec::from(CODE), v2_code.clone())]);
+    let _ = s1.insert(key(1), 42_u16.encode());
+    let _ = s1.insert(key(2), 7_u16.encode());
+    // Block 4095 executes under v2 (u32).
+    let mut s2 = BTreeMap::from([(Vec::from(CODE), v2_code)]);
+    let _ = s2.insert(key(1), 42_u32.encode());
+    let _ = s2.insert(key(2), 70_000_u32.encode());
+    let states = vec![s0, s1, s2];
+    let (_directory, store, headers, mut authority, _) =
+        setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
+    append(&store, &mut authority, &headers[1], &states[0], &states[1]);
+    append(&store, &mut authority, &headers[2], &states[1], &states[2]);
+
+    let mut session = tests::session(&store, 64 << 20).await;
+    let forty_two = tests::rows(
+        &mut session,
+        "SELECT block, value FROM table_changes('Measure.Map', 4094, 4095) WHERE value = 42 ORDER BY block",
+    )
+    .await;
+    assert_eq!(forty_two.num_rows(), 2);
+    assert_eq!(forty_two.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4095]);
+    assert_eq!(forty_two.column(1).as_primitive::<UInt32Type>().values(), &[42, 42]);
+
+    let big = tests::rows(
+        &mut session,
+        "SELECT block, value FROM table_changes('Measure.Map', 4094, 4095) WHERE value = 70000",
+    )
+    .await;
+    assert_eq!(big.num_rows(), 1);
+    assert_eq!(big.column(0).as_primitive::<UInt32Type>().value(0), 4095);
+    assert_eq!(big.column(1).as_primitive::<UInt32Type>().value(0), 70_000);
+
+    let negative = tests::rows(
+        &mut session,
+        "SELECT count(*) FROM table_changes('Measure.Map', 4094, 4095) WHERE value = -1",
+    )
+    .await;
+    assert_eq!(
+        ScalarValue::try_from_array(negative.column(0), 0).unwrap(),
+        ScalarValue::Int64(Some(0))
+    );
+
+    let optional = storage_metadata(
+        ("Measure", 7),
+        "Physical",
+        "Maybe",
+        v14::StorageEntryType::Map {
+            hashers: vec![v14::StorageHasher::Blake2_128Concat],
+            key: meta_type::<u32>(),
+            value: meta_type::<Option<u32>>(),
+        },
+    );
+    let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Maybe");
+    let maybe_key = |id: u32| [&prefix[..], &blake2_128(&id.encode()), &id.encode()].concat();
+    let opt_state = BTreeMap::from([
+        (Vec::from(CODE), metadata_code(1, 1, optional)),
+        (maybe_key(1), Some(7_u32).encode()),
+        (maybe_key(2), Option::<u32>::None.encode()),
+        (maybe_key(3), Some(9_u32).encode()),
+    ]);
+    let (_opt_dir, opt_store, _, _) =
+        tests::closed(vec![opt_state; 3], Default::default(), None, &[]);
+    let mut opt_session = tests::session(&opt_store, 64 << 20).await;
+    let rows = tests::rows(
+        &mut opt_session,
+        "SELECT count(*) FROM Measure.Maybe \
+         WHERE value = named_struct('tag', 'Some', 'Some', CAST(7 AS INT UNSIGNED))",
+    )
+    .await;
+    assert_eq!(
+        ScalarValue::try_from_array(rows.column(0), 0).unwrap(),
+        ScalarValue::Int64(Some(1))
+    );
+    let none_rows = tests::rows(
+        &mut opt_session,
+        "SELECT count(*) FROM Measure.Maybe \
+         WHERE value = named_struct('tag', 'None', 'Some', CAST(NULL AS INT UNSIGNED))",
+    )
+    .await;
+    assert_eq!(
+        ScalarValue::try_from_array(none_rows.column(0), 0).unwrap(),
+        ScalarValue::Int64(Some(1))
+    );
+}
+
+#[derive(parity_scale_codec::Encode, TypeInfo)]
+struct AddedMemberBefore {
+    amount: u32,
+}
+
+#[derive(parity_scale_codec::Encode, TypeInfo)]
+struct AddedMemberAfter {
+    amount: u32,
+    member: Option<Option<u32>>,
+}
+
+#[tokio::test]
+async fn value_equality_keeps_rows_when_added_nested_option_member_flattens_and_preserves_cast_overflow()
+ {
+    let before = storage_metadata(
+        ("Measure", 7),
+        "Physical",
+        "Added",
+        v14::StorageEntryType::Map {
+            hashers: vec![v14::StorageHasher::Blake2_128Concat],
+            key: meta_type::<u32>(),
+            value: meta_type::<AddedMemberBefore>(),
+        },
+    );
+    let after = storage_metadata(
+        ("Measure", 7),
+        "Physical",
+        "Added",
+        v14::StorageEntryType::Map {
+            hashers: vec![v14::StorageHasher::Blake2_128Concat],
+            key: meta_type::<u32>(),
+            value: meta_type::<AddedMemberAfter>(),
+        },
+    );
+    let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Added");
+    let added_key = |id: u32| [&prefix[..], &blake2_128(&id.encode()), &id.encode()].concat();
+    let v1_code = metadata_code(1, 1, before);
+    let v2_code = metadata_code(1, 2, after);
+    let mut s0 = BTreeMap::from([(Vec::from(CODE), v1_code)]);
+    let _ = s0.insert(added_key(1), AddedMemberBefore { amount: 0 }.encode());
+    // Block 4094 executes under v1 (no `member`) and upgrades CODE to v2 for block 4095.
+    let mut s1 = BTreeMap::from([(Vec::from(CODE), v2_code.clone())]);
+    let _ = s1.insert(added_key(1), AddedMemberBefore { amount: 1 }.encode());
+    // Block 4095 executes under v2 (`member: Option<Option<u32>>`): outer None vs Some(None) vs Some(Some(9)).
+    let mut s2 = BTreeMap::from([(Vec::from(CODE), v2_code)]);
+    let _ = s2.insert(added_key(1), AddedMemberAfter { amount: 1, member: None }.encode());
+    let _ = s2.insert(added_key(2), AddedMemberAfter { amount: 1, member: Some(None) }.encode());
+    let _ = s2.insert(added_key(3), AddedMemberAfter { amount: 1, member: Some(Some(9)) }.encode());
+    let states = vec![s0, s1, s2];
+    let (_directory, store, headers, mut authority, _) =
+        setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
+    append(&store, &mut authority, &headers[1], &states[0], &states[1]);
+    append(&store, &mut authority, &headers[2], &states[1], &states[2]);
+
+    let mut session = tests::session(&store, 64 << 20).await;
+    let reference = tests::rows(
+        &mut session,
+        "SELECT value FROM table_changes('Measure.Added', 4094, 4095) \
+         WHERE block = 4095 AND key_0 = 1",
+    )
+    .await;
+    let outer_none = ScalarValue::try_from_array(reference.column(0), 0).unwrap();
+
+    let mut filtered = session
+        .execute(
+            "SELECT block, key_0 FROM table_changes('Measure.Added', 4094, 4095) \
+             WHERE value = $1 ORDER BY block, key_0",
+            ParamValues::List(vec![ScalarAndMetadata::new(outer_none, None)]),
+        )
+        .await
+        .unwrap();
+    let batch = filtered.next().unwrap().unwrap();
+    assert_eq!(batch.num_rows(), 1);
+    assert_eq!(batch.column(0).as_primitive::<UInt32Type>().value(0), 4095);
+    assert_eq!(batch.column(1).as_primitive::<UInt32Type>().value(0), 1);
+
+    let wide = storage_metadata(
+        ("Measure", 7),
+        "Physical",
+        "Big",
+        v14::StorageEntryType::Map {
+            hashers: vec![v14::StorageHasher::Blake2_128Concat],
+            key: meta_type::<u32>(),
+            value: meta_type::<u128>(),
+        },
+    );
+    let big_prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Big");
+    let big_key = |id: u32| [&big_prefix[..], &blake2_128(&id.encode()), &id.encode()].concat();
+    let big_state = BTreeMap::from([
+        (Vec::from(CODE), metadata_code(1, 1, wide)),
+        (big_key(1), 5_u128.encode()),
+        (big_key(2), u128::MAX.encode()),
+    ]);
+    let (_big_dir, big_store, _, _) =
+        tests::closed(vec![big_state; 3], Default::default(), None, &[]);
+    let big_session = tests::session(&big_store, 64 << 20).await;
+    let error = match big_session
+        .execute(
+            "SELECT count(*) FROM Measure.Big WHERE CAST(value AS BIGINT) = 5",
+            ParamValues::List(Vec::new()),
+        )
+        .await
+    {
+        Ok(mut rows) => rows.next().unwrap().unwrap_err().to_string(),
+        Err(error) => shukuzo_core::error::report(&error),
+    };
+    assert!(error.contains("out of range Int64"), "expected cast overflow error, got: {error}");
+}

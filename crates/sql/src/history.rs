@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
-use arrow::array::{AsArray as _, BooleanArray};
+use arrow::array::{ArrayRef, AsArray as _, BooleanArray};
 use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion::catalog::TableProvider;
@@ -856,7 +856,8 @@ impl HistoryTable {
         memory: &Arc<MemoryReservation>,
     ) -> Result<Vec<Input>> {
         let mut inputs = Vec::with_capacity(self.inputs.len());
-        let mut shapes = decode::Shapes::new(Arc::clone(memory), self.ss58);
+        let literal = value_literal(filters)?;
+        let mut shapes = decode::Shapes::new(Arc::clone(memory), self.ss58, literal);
         // reason: the inputs of one group are adjacent and share their typing.
         let mut group: Option<(&Arc<Typed>, Arc<Typed>)> = None;
         let needs_time = self.needs_timestamp(projection);
@@ -1599,6 +1600,42 @@ fn admits(block: u32, previous: &mut u32, at: &mut usize, admitted: &BooleanArra
 
 fn present_index(filter: &Expr) -> bool {
     matches!(filter, Expr::IsNotNull(expr) if matches!(expr.as_ref(), Expr::Column(column) if column.name == "index"))
+}
+
+fn value_literal(filters: &[Expr]) -> Result<Option<ArrayRef>> {
+    let Some(value) =
+        filters.iter().filter_map(|filter| value_equality(filter, session::STATEMENT)).next()
+    else {
+        return Ok(None);
+    };
+    Ok(Some(value.to_array()?))
+}
+
+fn value_equality(filter: &Expr, depth: Depth) -> Option<&ScalarValue> {
+    let below = depth.descend()?;
+    let Expr::BinaryExpr(expr) = filter else { return None };
+    if expr.op == Operator::And {
+        return match value_equality(&expr.left, below) {
+            Some(value) => Some(value),
+            None => value_equality(&expr.right, below),
+        };
+    }
+    if expr.op != Operator::Eq {
+        return None;
+    }
+    let other = if is_value_column(&expr.left) {
+        &expr.right
+    } else if is_value_column(&expr.right) {
+        &expr.left
+    } else {
+        return None;
+    };
+    let Expr::Literal(value, _) = other.as_ref() else { return None };
+    if value.is_null() { None } else { Some(value) }
+}
+
+fn is_value_column(expr: &Expr) -> bool {
+    matches!(expr, Expr::Column(column) if column.name == "value")
 }
 
 impl Input {
