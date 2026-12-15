@@ -188,7 +188,7 @@ impl Head {
 
 impl Session {
     pub(crate) fn tables(&self) -> &Arc<tables::Tables> {
-        &self.tables
+        &self.declared.tables
     }
 
     pub(crate) const fn state(&self) -> &SessionState {
@@ -205,12 +205,11 @@ impl Session {
             state: self.state.clone(),
             control: Arc::clone(&self.control),
             information_schema: false,
-            tables: Arc::clone(&self.tables),
+            declared: Arc::clone(&self.declared),
             executor: self.executor.clone(),
             reuse: None,
             follow_head: false,
             runtimes: Arc::clone(&self.runtimes),
-            revision: self.revision,
         }
     }
 
@@ -271,15 +270,15 @@ fn token_bound_statements_fit_the_work_budget() {
     let session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
     let mut statements = vec![
         at_bound("SELECT 0", "+0", "", " v"),
-        at_bound("SELECT number FROM blocks WHERE number=1", " OR number=0", "", ""),
-        at_bound("SELECT number FROM blocks ORDER BY number", "+number", "", " DESC"),
+        at_bound("SELECT block FROM blocks WHERE block=1", " OR block=0", "", ""),
+        at_bound("SELECT block FROM blocks ORDER BY block", "+block", "", " DESC"),
         at_bound(
-            "SELECT number FROM blocks WHERE number IN (SELECT number FROM blocks ORDER BY number",
-            "+number",
+            "SELECT block FROM blocks WHERE block IN (SELECT block FROM blocks ORDER BY block",
+            "+block",
             ")",
             "",
         ),
-        at_bound("SELECT key_0 FROM table_changes('Ledger.Map', 1", "+0", ",2) d", ""),
+        at_bound("SELECT key_0 FROM changes.Ledger.Map WHERE block BETWEEN 1", "+0", " AND 2", ""),
     ];
     for (opening, closing) in [("- ", ""), ("(", ")")] {
         let nested = |depth: usize| {
@@ -331,25 +330,25 @@ async fn admitted_subqueries_answer_like_copied_rows() {
     let owner = Head::new(Arc::clone(&store));
     let session = Session::new(&owner, head.clone(), 64 << 20).unwrap();
     let stream =
-        session.stream("SELECT number FROM blocks", ParamValues::List(Vec::new())).await.unwrap();
+        session.stream("SELECT block FROM blocks", ParamValues::List(Vec::new())).await.unwrap();
     let schema = stream.schema();
     let batches: Vec<_> = stream.try_collect().await.unwrap();
     let table = datafusion::catalog::MemTable::try_new(schema, vec![batches]).unwrap();
     let reference = SessionContext::new();
     let _ = reference.register_table("blocks", Arc::new(table)).unwrap();
-    let expression = core::iter::repeat_n("number", 256).collect::<Vec<_>>().join("+");
+    let expression = core::iter::repeat_n("block", 256).collect::<Vec<_>>().join("+");
     let analytic =
         format!("SELECT (SELECT (SELECT (SELECT max({expression}) FROM blocks))) AS total");
     for sql in [
-        "SELECT number, (SELECT max(number) FROM blocks) AS latest FROM blocks ORDER BY number",
-        "SELECT number FROM blocks b WHERE EXISTS (SELECT 1 FROM blocks c WHERE c.number=b.number) ORDER BY number",
-        "SELECT number FROM blocks WHERE number IN (SELECT number FROM blocks) ORDER BY number",
-        "SELECT number FROM blocks WHERE number = ANY (SELECT number FROM blocks) ORDER BY number",
-        "SELECT number FROM blocks WHERE number >= ALL (SELECT number FROM blocks) ORDER BY number",
-        "WITH a AS (SELECT number FROM blocks), b AS (SELECT (SELECT max(number) FROM a) AS number) SELECT number FROM b",
-        "WITH a AS (SELECT number FROM blocks), b AS (SELECT number FROM a UNION ALL SELECT number FROM a) SELECT number FROM b ORDER BY number",
-        "WITH \"KeepCase\" AS (SELECT number FROM blocks) SELECT number FROM \"KeepCase\" ORDER BY number",
-        "SELECT (SELECT NULLIF(number, number) FROM blocks WHERE false) AS absent",
+        "SELECT block, (SELECT max(block) FROM blocks) AS latest FROM blocks ORDER BY block",
+        "SELECT block FROM blocks b WHERE EXISTS (SELECT 1 FROM blocks c WHERE c.block=b.block) ORDER BY block",
+        "SELECT block FROM blocks WHERE block IN (SELECT block FROM blocks) ORDER BY block",
+        "SELECT block FROM blocks WHERE block = ANY (SELECT block FROM blocks) ORDER BY block",
+        "SELECT block FROM blocks WHERE block >= ALL (SELECT block FROM blocks) ORDER BY block",
+        "WITH a AS (SELECT block FROM blocks), b AS (SELECT (SELECT max(block) FROM a) AS block) SELECT block FROM b",
+        "WITH a AS (SELECT block FROM blocks), b AS (SELECT block FROM a UNION ALL SELECT block FROM a) SELECT block FROM b ORDER BY block",
+        "WITH \"KeepCase\" AS (SELECT block FROM blocks) SELECT block FROM \"KeepCase\" ORDER BY block",
+        "SELECT (SELECT NULLIF(block, block) FROM blocks WHERE false) AS absent",
     ]
     .into_iter()
     .chain(core::iter::once(analytic.as_str()))
@@ -374,7 +373,7 @@ async fn admitted_subqueries_answer_like_copied_rows() {
         assert_eq!(actual.num_rows(), expected.num_rows(), "{sql}");
         assert_eq!(actual.columns(), expected.columns(), "{sql}");
     }
-    let sql = "SELECT (SELECT number FROM blocks WHERE false) AS absent";
+    let sql = "SELECT (SELECT block FROM blocks WHERE false) AS absent";
     let expected = reference.sql(sql).await.unwrap().collect().await.unwrap_err();
     let actual = Session::new(&owner, head, 64 << 20)
         .unwrap()
@@ -386,6 +385,27 @@ async fn admitted_subqueries_answer_like_copied_rows() {
         .unwrap_err();
     assert_eq!(actual.find_root().to_string(), expected.find_root().to_string());
     assert!(expected.to_string().contains("declared as non-nullable"));
+}
+
+#[tokio::test]
+async fn now_is_one_instant_per_statement() {
+    let (_directory, store, _, _) = crate::history::tests::store(1, None);
+    let head = Head::new(store);
+    let read = async || {
+        let session = head.session(None, 64 << 20).unwrap().unwrap();
+        let mut stream = session
+            .stream("SELECT now() AS a, now() AS b", ParamValues::List(Vec::new()))
+            .await
+            .unwrap();
+        let batch = stream.try_next().await.unwrap().unwrap();
+        assert_eq!(batch.column(0), batch.column(1));
+        arrow::array::as_primitive_array::<arrow::datatypes::TimestampNanosecondType>(
+            batch.column(0),
+        )
+        .value(0)
+    };
+    let first = read().await;
+    assert!(read().await > first);
 }
 
 #[tokio::test]
@@ -410,7 +430,7 @@ async fn temporal_unpinned_execution_starts_at_the_current_head() {
     let sessions = [(unpinned, 1), (fixed, 0)];
     for (session, expected) in sessions {
         let stream = session
-            .stream("SELECT max(number) AS head FROM blocks", ParamValues::List(Vec::new()))
+            .stream("SELECT max(block) AS head FROM blocks", ParamValues::List(Vec::new()))
             .await
             .unwrap();
         let status: serde_json::Value =
@@ -522,7 +542,7 @@ fn token_bound_statements_run_on_the_serving_stacks() {
             (at_bound("SELECT 0", "+0", ""), String::from("0")),
             (at_bound("SELECT 1", "/1e9", ""), format!("0.{:0<38}", "")),
             (
-                at_bound("SELECT number FROM blocks WHERE number=1", " OR number=0", ""),
+                at_bound("SELECT block FROM blocks WHERE block=1", " OR block=0", ""),
                 String::from("0"),
             ),
         ];

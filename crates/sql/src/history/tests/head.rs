@@ -102,9 +102,8 @@ async fn and_entry_at_read_as_a_closed_block() {
         for (name, head, closed) in [
             (
                 "Number",
-                r#"SELECT block, hashed, value FROM "Clock"."Number""#.to_owned(),
-                r#"SELECT block, hashed, value FROM "Clock"."Number" VERSION AS OF 4094"#
-                    .to_owned(),
+                r#"SELECT block, value FROM "Clock"."Number""#.to_owned(),
+                r#"SELECT block, value FROM "Clock"."Number" VERSION AS OF 4094"#.to_owned(),
             ),
             (
                 "Map count",

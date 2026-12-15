@@ -299,6 +299,11 @@ async fn rows(
         .await
 }
 
+fn catalogs(batches: &[RecordBatch]) {
+    let names = batches.iter().flat_map(|batch| batch.column(0).as_string::<i32>().iter());
+    assert!(names.eq(["calls", "chain", "changes", "events"].map(Some)));
+}
+
 /// Waits until only `owners` own the store: the caller, the server's head owner, and, once a
 /// call read the latest finalized head, the tables that owner holds for it.
 async fn released(store: &Arc<Store>, owners: usize, serving: &Serving) {
@@ -438,13 +443,12 @@ async fn flight_sql() {
         .into_inner();
     assert_eq!(Schema::try_from(schema).unwrap().fields(), expected_schema.fields());
     let info = task.wait("the Flight catalogs return", client.get_catalogs()).await.unwrap();
-    let files = rows(&mut client, info, &task).await;
-    assert_eq!(files[0].column(0).as_string::<i32>().value(0), "datafusion");
+    catalogs(&rows(&mut client, info, &task).await);
     let info = task
         .wait(
             "the Flight database schemas return",
             client.get_db_schemas(CommandGetDbSchemas {
-                catalog: Some("datafusion".into()),
+                catalog: Some("chain".into()),
                 db_schema_filter_pattern: Some("Led%".into()),
             }),
         )
@@ -457,7 +461,7 @@ async fn flight_sql() {
         .wait(
             "the Flight tables return",
             client.get_tables(CommandGetTables {
-                catalog: Some("datafusion".into()),
+                catalog: Some("chain".into()),
                 db_schema_filter_pattern: Some("Ledger".into()),
                 table_name_filter_pattern: Some("Packets".into()),
                 table_types: vec!["VIEW".into()],
@@ -600,7 +604,7 @@ async fn flight_sql() {
         task.wait("the Flight result stream opens", client.do_get(discarded)).await.unwrap_err();
     released(&store, 4, &task).await;
 
-    let sql = "SELECT number FROM blocks WHERE number >= 100";
+    let sql = "SELECT block FROM blocks WHERE block >= 100";
     let info = task
         .wait("the Flight query executes", client.execute(String::from(sql), None))
         .await
@@ -673,7 +677,7 @@ async fn flight_connection_age_ends_a_connection_and_its_tickets() {
     let info = task
         .wait(
             "the Flight query executes",
-            client.execute("SELECT number FROM blocks WHERE number >= 100".into(), None),
+            client.execute("SELECT block FROM blocks WHERE block >= 100".into(), None),
         )
         .await
         .unwrap();
@@ -932,7 +936,7 @@ async fn flight_selects_authenticated_heads() {
                 .wait(
                     "the Flight query executes",
                     client.execute(
-                        "SELECT MAX(number) AS number FROM blocks WHERE number >= 100".into(),
+                        "SELECT MAX(block) AS block FROM blocks WHERE block >= 100".into(),
                         None,
                     ),
                 )
@@ -949,7 +953,7 @@ async fn flight_selects_authenticated_heads() {
                 task.wait("the Flight catalogs return", client.get_catalogs()).await.unwrap();
             let status: serde_json::Value = serde_json::from_slice(&info.app_metadata).unwrap();
             assert_eq!(status["head"]["number"], head.header().number);
-            assert_eq!(rows(&mut client, info, &task).await[0].num_rows(), 1);
+            catalogs(&rows(&mut client, info, &task).await);
         }
     }
     for at in [

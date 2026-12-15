@@ -665,6 +665,7 @@ impl Program {
             scratch: &mut [],
             frames: &mut [],
             labels: None,
+            calls: (&[], &[]),
             found: None,
             errors: None,
         }
@@ -696,6 +697,7 @@ impl Program {
                 scratch: &mut [],
                 frames: &mut [],
                 labels: None,
+                calls: (&[], &[]),
                 found: Some(Found { reports: &mut reports, length: start.len() }),
                 errors: None,
             }
@@ -1691,6 +1693,24 @@ impl<'program, 'input> Decoder<'program, 'input> {
         Ok((decoder, inputs[0]))
     }
 
+    /// Decodes the arguments of one scanned call. All positions refer to the same outer call.
+    pub fn append_call(
+        mut self,
+        input: &'input [u8],
+        origin: &[u8],
+        reports: &[ScannedMember],
+        errors: Option<(u32, &mut dyn ErrorResolver)>,
+        admit: &mut Charge,
+    ) -> Result<(Self, &'input [u8]), DecodeError> {
+        let (root, at) = (self.program.root, At::From(self.rows));
+        self.grow_rows(1, admit)?;
+        let mut inputs = [input];
+        let mut run = self.run_with(admit, errors);
+        run.calls = (origin, reports);
+        run.op(root, &mut inputs, at, decode::ARROW)?;
+        Ok((self, inputs[0]))
+    }
+
     /// Appends a call delimited by its extrinsic, with its index bytes first. The extrinsic table
     /// admits the length of every extrinsic before this decoder can copy its call bytes.
     pub(crate) fn append_outer(
@@ -1758,6 +1778,7 @@ impl<'program, 'input> Decoder<'program, 'input> {
             scratch: &mut self.scratch,
             frames: &mut self.frames,
             labels: None,
+            calls: (&[], &[]),
             found: None,
             errors,
         }
@@ -2054,6 +2075,8 @@ struct Run<'run, 'program, 'input> {
     frames: &'run mut [Entered],
     /// Positions consumed by the first two variant steps of a selected outer.
     labels: Option<[Option<u8>; 2]>,
+    /// The extrinsic's root call and the reports of its completed scan.
+    calls: (&'run [u8], &'run [ScannedMember]),
     /// A scan's reports of the value it walks; a decode reports nothing.
     found: Option<Found<'run>>,
     /// Block-bound resolver for selected `sp_runtime::ModuleError` values.

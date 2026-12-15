@@ -25,8 +25,8 @@ fn published_guides_have_parsed_commands_and_sql() {
     let guides = [
         ("README.md", include_str!("../../../../README.md"), (8, 0)),
         ("docs/CRATES.md", include_str!("../../../../docs/CRATES.md"), (10, 0)),
-        ("docs/QUERYING.md", include_str!("../../../../docs/QUERYING.md"), (24, 26)),
-        ("docs/OPERATING.md", include_str!("../../../../docs/OPERATING.md"), (23, 2)),
+        ("docs/QUERYING.md", include_str!("../../../../docs/QUERYING.md"), (12, 25)),
+        ("docs/OPERATING.md", include_str!("../../../../docs/OPERATING.md"), (33, 2)),
     ];
     for (path, source, expected) in guides {
         let parts = source.split("```").collect::<Vec<_>>();
@@ -151,20 +151,7 @@ fn published_guides_have_parsed_commands_and_sql() {
                 language => panic!("{path} has an unconsumed {language} example"),
             }
         }
-        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(path);
-        let links = source
-            .split("](")
-            .skip(1)
-            .map(|link| link.split_once(')').unwrap().0)
-            .filter(|link| link.ends_with(".sql"))
-            .collect::<std::collections::BTreeSet<_>>();
-        for link in links {
-            let sql = std::fs::read_to_string(directory.parent().unwrap().join(link)).unwrap();
-            published.1 += 1;
-            parse_sql(&sql);
-            consumed.1 += 1;
-        }
-        if path == "docs/QUERYING.md" {
+        if path == "docs/OPERATING.md" {
             assert_eq!(
                 proofs,
                 [

@@ -86,6 +86,33 @@ fn first_startup(path: &Path, document: &[u8]) -> Request {
 }
 
 #[test]
+fn token_properties_require_the_declared_scalar_types() {
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&spec::small(&[spec::small_genesis()])).unwrap();
+    document["id"] = json!("test-id");
+    document["properties"] = json!({"tokenSymbol": "UNIT", "tokenDecimals": 255});
+    let bytes = serde_json::to_vec(&document).unwrap();
+    let chain = Request::new(&bytes, &executor(), None, None).unwrap().0.create();
+    assert_eq!(chain.id(), "test-id");
+    assert_eq!(chain.token_symbol(), Some("UNIT"));
+    assert_eq!(chain.token_decimals(), Some(u8::MAX));
+    for (name, value) in [
+        ("tokenSymbol", json!(["UNIT"])),
+        ("tokenSymbol", json!(null)),
+        ("tokenDecimals", json!([9])),
+        ("tokenDecimals", json!(256)),
+        ("tokenDecimals", json!(-1)),
+    ] {
+        document["properties"] = json!({name: value});
+        let bytes = serde_json::to_vec(&document).unwrap();
+        let error = Request::new(&bytes, &executor(), None, None).unwrap_err();
+        assert!(
+            matches!(error, StoreError::ParseChainSpec(source) if source.to_string().contains(name))
+        );
+    }
+}
+
+#[test]
 fn ss58_format_is_imported_once() {
     let mut document: serde_json::Value =
         serde_json::from_slice(&spec::small(&[spec::small_genesis()])).unwrap();

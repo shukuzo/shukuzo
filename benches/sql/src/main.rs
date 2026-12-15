@@ -38,7 +38,6 @@ mod small;
 mod sorting;
 mod statements;
 mod validation;
-mod versions;
 
 /// The `System.Account` entries at the committed slice's final block: the accounts of its first
 /// state with every block's recorded changes applied.
@@ -80,7 +79,6 @@ fn main() -> std::process::ExitCode {
             ("lookup", lookup::run),
             ("maps", maps::run),
             ("inventory", inventory::run),
-            ("versions", versions::run),
             ("catalog", catalog::run),
             ("description", description::run),
             ("discovery", discovery::run),

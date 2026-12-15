@@ -77,7 +77,6 @@ enum StorageColumn {
     Key(usize),
     Block,
     Timestamp,
-    Hashed,
     Value,
 }
 
@@ -217,7 +216,6 @@ fn compile_storage(
             match name {
                 "block" => columns.push(StorageColumn::Block),
                 "timestamp" => columns.push(StorageColumn::Timestamp),
-                "hashed" => columns.push(StorageColumn::Hashed),
                 "value" => {
                     decode_value = !removed;
                     columns.push(StorageColumn::Value);
@@ -507,8 +505,7 @@ impl DeclaredStorage {
         admit: &mut Charge,
     ) -> Result<RecordBatch> {
         let mut window = admit.split(0);
-        let row_overhead =
-            size_of::<&[u8]>() + size_of::<u32>() + size_of::<Option<bool>>() + size_of::<usize>();
+        let row_overhead = size_of::<&[u8]>() + size_of::<u32>() + size_of::<usize>();
         window
             .grow(slice.len() * row_overhead)
             .map_err(StoreError::from)
@@ -524,13 +521,10 @@ impl DeclaredStorage {
         };
         let mut suffixes = Vec::with_capacity(slice.len());
         let mut blocks = Vec::with_capacity(slice.len());
-        let mut hashed_flags = Vec::with_capacity(slice.len());
         for row in slice {
-            let hashed =
-                self.decode_row(row, &mut value, errors.as_deref_mut(), point_block, &mut window)?;
+            self.decode_row(row, &mut value, errors.as_deref_mut(), point_block, &mut window)?;
             suffixes.push(row.key.get(prefix.len()..).expect("checked entry prefix"));
             blocks.push(row.block);
-            hashed_flags.push(hashed);
         }
         let decoded_value = value
             .map(|dec| dec.finish(&mut window))
@@ -538,10 +532,8 @@ impl DeclaredStorage {
             .map_err(error::external("history"))?;
         let keys = self.decode_keys(&suffixes, &blocks, errors, point_block, &mut window)?;
         let columns = self.assemble_columns(
-            slice.len(),
             &keys,
             &blocks,
-            &hashed_flags,
             decoded_value.as_ref().map(shukuzo_core::decode::Column::value),
             view,
             &mut window,
@@ -561,12 +553,12 @@ impl DeclaredStorage {
         errors: Option<&mut crate::errors::Errors>,
         point_block: Option<u32>,
         window: &mut Charge,
-    ) -> Result<Option<bool>> {
-        let Some(StorageBytes { hashed, mut bytes }) = row.value else {
+    ) -> Result<()> {
+        let Some(StorageBytes { hashed: _, mut bytes }) = row.value else {
             if let Some(decoder) = value {
                 decoder.append_null(window).map_err(error::external("history"))?;
             }
-            return Ok(None);
+            return Ok(());
         };
         if let Some(decoder) = value.take() {
             let error_block = point_block.unwrap_or(row.block);
@@ -583,7 +575,7 @@ impl DeclaredStorage {
         if !bytes.is_empty() {
             return Err(error::external("history")(StoreError::UnexpectedBytes));
         }
-        Ok(Some(hashed))
+        Ok(())
     }
 
     fn decode_keys(
@@ -619,16 +611,10 @@ impl DeclaredStorage {
         .map_err(error::external("history"))
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "assembles projected storage columns with decoded keys, values and clock view"
-    )]
     fn assemble_columns(
         &self,
-        len: usize,
         keys: &KeyBatch<'_>,
         blocks: &[u32],
-        hashed_flags: &[Option<bool>],
         decoded_value: Option<&ArrayRef>,
         view: Option<&ReadView>,
         window: &mut Charge,
@@ -641,12 +627,12 @@ impl DeclaredStorage {
                 }
                 StorageColumn::Block => Arc::new(UInt32Array::from(Vec::from(blocks))),
                 StorageColumn::Timestamp => timestamp_column(view, blocks, window)?,
-                StorageColumn::Hashed => Arc::new(BooleanArray::from(Vec::from(hashed_flags))),
                 StorageColumn::Value => match decoded_value {
                     Some(column) => Arc::clone(column),
-                    None => {
-                        arrow::array::new_null_array(self.fields.field(position).data_type(), len)
-                    }
+                    None => arrow::array::new_null_array(
+                        self.fields.field(position).data_type(),
+                        blocks.len(),
+                    ),
                 },
             };
             let target_field = self.fields.field(position);

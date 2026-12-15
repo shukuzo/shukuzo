@@ -117,7 +117,7 @@ Stop the node with SIGINT (Ctrl-C) or SIGTERM. It prints `Stopping`, waits at mo
 
 ## Querying
 
-[Query a node](docs/QUERYING.md) covers JSON-RPC, SQL, exports and proof verification.
+Use [SQL](docs/QUERYING.md) to query finalized history and export results. See [JSON-RPC](docs/OPERATING.md#json-rpc) for the methods the node serves.
 
 ## Upgrading
 

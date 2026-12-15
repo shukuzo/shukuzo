@@ -614,22 +614,46 @@ pub(crate) fn fold(write: &WriteTransaction, store: &Store) -> Result<(), StoreE
     history.write(&mut write.open_table(DECLARATIONS)?)
 }
 
-/// Every name of `kind` in `table` that a runtime selected at or below state `through`
-/// declares, each pallet with its members.
+/// Names declared by a readable runtime in the requested source states.
 pub(crate) fn names(
     table: &impl redb::ReadableTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>,
     kind: Kind,
-    through: u32,
+    states: core::ops::RangeInclusive<u32>,
 ) -> Result<BTreeMap<String, BTreeSet<String>>, StoreError> {
     let mut names = BTreeMap::<String, BTreeSet<String>>::new();
-    let (first, end) = (kind.tag(), kind.tag().saturating_add(1));
-    for row in table.range(((first, ""), ("", 0))..((end, ""), ("", 0)))? {
-        let (key, _) = row?;
-        let ((_, pallet), (member, block)) = key.value();
-        if !pallet.is_empty() && !member.is_empty() && block <= through {
-            let _ = names.entry(String::from(pallet)).or_default().insert(String::from(member));
+    // Missing and unread runtimes leave the preceding name steps in place.
+    let mut from = None;
+    for selection in selections(table, *states.end())?.rev() {
+        let (state, runtime) = selection?;
+        if matches!(runtime, Runtime::Read(_)) {
+            from = Some(state.max(*states.start()));
+        }
+        if state <= *states.start() {
+            break;
         }
     }
+    let Some(from) = from else { return Ok(names) };
+    let (first, end) = (kind.tag(), kind.tag().saturating_add(1));
+    for row in table.range(((first, ""), ("", 0))..((end, ""), ("", 0)))? {
+        let (key, value) = row?;
+        let ((_, pallet), (member, block)) = key.value();
+        if pallet.is_empty() || block > *states.end() {
+            continue;
+        }
+        if member.is_empty() && !matches!(kind, Kind::Call | Kind::Event | Kind::Error) {
+            continue;
+        }
+        // The leading Option tag records presence even when the type is unreadable.
+        if Option::<()>::decode(&mut value.value())?.is_some() {
+            let _ = names.entry(String::from(pallet)).or_default().insert(String::from(member));
+        } else if block <= from
+            && let Some(entries) = names.get_mut(pallet)
+        {
+            let _ = entries.remove(member);
+        }
+    }
+    // An unread family has a pallet and no individual arms to list.
+    names.retain(|_, members| members.remove("") || !members.is_empty());
     Ok(names)
 }
 

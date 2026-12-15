@@ -141,7 +141,7 @@ async fn statement_control_counts_actual_reads_and_resets_per_statement() {
     let numbers_control = Arc::clone(numbers_only.control());
     let _ = numbers_only
         .stream(
-            &format!("SELECT number FROM blocks WHERE number >= {first}"),
+            &format!("SELECT block FROM blocks WHERE block >= {first}"),
             ParamValues::List(Vec::new()),
         )
         .await
@@ -156,7 +156,7 @@ async fn statement_control_counts_actual_reads_and_resets_per_statement() {
     let headers_control = Arc::clone(with_headers.control());
     let _ = with_headers
         .stream(
-            &format!("SELECT number, hash FROM blocks WHERE number >= {first}"),
+            &format!("SELECT block, hash FROM blocks WHERE block >= {first}"),
             ParamValues::List(Vec::new()),
         )
         .await
@@ -170,7 +170,7 @@ async fn statement_control_counts_actual_reads_and_resets_per_statement() {
     let fresh_control = Arc::clone(fresh.control());
     let _ = fresh
         .stream(
-            &format!("SELECT number FROM blocks WHERE number >= {first} LIMIT 1"),
+            &format!("SELECT block FROM blocks WHERE block >= {first} LIMIT 1"),
             ParamValues::List(Vec::new()),
         )
         .await
@@ -280,7 +280,7 @@ async fn statement_control_counts_closed_block_and_indexed_bytes() {
     let (rows, headers_only) = run_cold(
         directory.path(),
         &document,
-        "SELECT number, hash FROM blocks WHERE number >= 4093",
+        "SELECT block, hash FROM blocks WHERE block >= 4093 ORDER BY block",
         64,
     )
     .await;
@@ -291,11 +291,11 @@ async fn statement_control_counts_closed_block_and_indexed_bytes() {
     let (rows, with_bodies) = run_cold(
         directory.path(),
         &document,
-        "SELECT number, hash, body FROM blocks WHERE number >= 4093",
+        "SELECT b.block, b.hash, e.address FROM blocks b LEFT JOIN extrinsics e USING (block) WHERE b.block >= 4093 ORDER BY b.block, e.extrinsic",
         64,
     )
     .await;
-    assert_eq!(rows, 3);
+    assert_eq!(rows, 5);
     assert_eq!(with_bodies.blocks_read(), 3);
     assert!(with_bodies.bytes_read() > headers_only.bytes_read());
 
@@ -304,7 +304,7 @@ async fn statement_control_counts_closed_block_and_indexed_bytes() {
         directory.path(),
         &document,
         &format!(
-            "SELECT block, pallet, entry FROM index('sp_core::crypto::AccountId32', from_ss58('{alice_ss58}'), 4094, 4095)"
+            "SELECT block, pallet, name FROM keys(from_ss58('{alice_ss58}')) WHERE block BETWEEN 4094 AND 4095 ORDER BY block, pallet, name, key"
         ),
         64,
     )
@@ -317,7 +317,7 @@ async fn statement_control_counts_closed_block_and_indexed_bytes() {
         directory.path(),
         &document,
         &format!(
-            "SELECT call FROM extrinsics WHERE block BETWEEN 4093 AND 4095 AND address.\"Id\" = '{alice_ss58}'"
+            "SELECT address FROM extrinsics WHERE block BETWEEN 4093 AND 4095 AND address.\"Id\" = '{alice_ss58}' ORDER BY block, extrinsic"
         ),
         64,
     )
@@ -336,7 +336,7 @@ async fn statement_control_deduplicates_split_blocks_across_deliveries() {
         directory.path(),
         &document,
         &format!(
-            "SELECT call FROM extrinsics WHERE block BETWEEN 4093 AND 4095 AND address.\"Id\" = '{alice_ss58}'"
+            "SELECT address FROM extrinsics WHERE block BETWEEN 4093 AND 4095 AND address.\"Id\" = '{alice_ss58}' ORDER BY block, extrinsic"
         ),
         2,
     )
@@ -359,7 +359,7 @@ async fn statement_control_deduplicates_split_blocks_across_deliveries() {
     let (rows, changes_multi) = run_cold(
         directory.path(),
         &document,
-        "SELECT key_0, value FROM table_changes('Ledger.First', 4094, 4094)",
+        "SELECT key_0, value FROM changes.Ledger.First WHERE block = 4094 ORDER BY key_0",
         2,
     )
     .await;

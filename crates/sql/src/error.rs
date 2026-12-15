@@ -27,8 +27,8 @@ pub(crate) enum SqlError {
     },
     /// A batch of the answer does not build.
     BuildBatch(ArrowError),
-    /// A count of runtime runs does not fit its type.
-    CountOverflow,
+    /// A selected column is unavailable over part of the scan.
+    ColumnBound(Box<str>),
     /// Expanding `WITH` names exceeds the expression and relation limit.
     ExpandedTooLarge,
     /// Call inputs do not select a schema; the inner error says why.
@@ -45,14 +45,10 @@ pub(crate) enum SqlError {
         /// The session's block.
         head: u32,
     },
-    /// The allocator refused a request.
-    OutOfMemory,
     /// The client refused to pin a block.
     PinBlock(Box<sc_client_api::blockchain::Error>),
     /// The store failed; the inner error says why.
     Read(StoreError),
-    /// The query's memory pool refused a reservation.
-    Reserve(Box<DataFusionError>),
     /// A size does not fit its type.
     SizeOverflow,
     /// The statement holds more bytes than a statement may.
@@ -62,19 +58,6 @@ pub(crate) enum SqlError {
     },
     /// The statement nests expression subqueries past the allowed depth.
     SubqueriesTooDeep,
-    /// A scan would need a runtime before the first executing code this store holds.
-    TimeBound {
-        /// The requested projection or predicate.
-        written: Box<str>,
-        /// The relation's block column.
-        column: &'static str,
-        /// The first timed block.
-        from: u32,
-        /// The untimed part of the scan.
-        first: u32,
-        /// The last untimed block in the scan.
-        last: u32,
-    },
     /// The requested time lies outside the timed blocks of this session.
     TimeRange {
         /// What the statement wrote.
@@ -115,10 +98,7 @@ impl SqlError {
                 }
             }
             Self::BlockNotKept { from: _, head: _ } => ErrorKind::Unavailable,
-            Self::CountOverflow
-            | Self::ExpandedTooLarge
-            | Self::OutOfMemory
-            | Self::Reserve(_)
+            Self::ExpandedTooLarge
             | Self::SizeOverflow
             | Self::StatementTooLong { bytes: _ }
             | Self::SubqueriesTooDeep
@@ -126,7 +106,7 @@ impl SqlError {
             Self::MalformedTime { written: _ }
             | Self::MalformedVersion { written: _, head: _ }
             | Self::TimeRange { written: _, span: _, head: _ }
-            | Self::TimeBound { written: _, column: _, from: _, first: _, last: _ }
+            | Self::ColumnBound(_)
             | Self::Undeclared { written: _, first: _, last: _, spec: _, outcome: _ }
             | Self::VersionTooLarge { relation: _, block: _, head: _ } => ErrorKind::Request,
             Self::InvalidSchema(source) => core_kind(source.kind()),
@@ -147,10 +127,9 @@ impl fmt::Display for SqlError {
         match self {
             Self::BlockNotKept { from, head } => write!(
                 f,
-                "blocks: this node keeps blocks {from} to {head}. Bound number at or after {from}."
+                "blocks: this node keeps blocks {from} to {head}. Bound block at or after {from}."
             ),
             Self::BuildBatch(_) => f.write_str("a batch of the answer does not build"),
-            Self::CountOverflow => f.write_str("run count overflows"),
             Self::ExpandedTooLarge => write!(
                 f,
                 "the statement comes to more than {} expressions and relations once each WITH name stands for its body.",
@@ -161,13 +140,10 @@ impl fmt::Display for SqlError {
                 f,
                 "TIMESTAMP AS OF {written}: not a time. Write a date ('2024-03-01') or a time with its offset ('2024-03-01T12:00:00Z')."
             ),
+            Self::ColumnBound(message) => f.write_str(message),
             Self::MalformedVersion { written, head } => {
                 write!(f, "VERSION AS OF {written}: a block is a number from 0 to {head}.")
             }
-            Self::TimeBound { written, column, from, first, last } => write!(
-                f,
-                "{written}: this node holds the runtime from block {from}. Blocks {first}..={last} are headers whose time it cannot state. Write WHERE {column} >= {from}, or select the columns without timestamp."
-            ),
             Self::TimeRange { written, span, head } => match span.as_deref() {
                 Some((from, first, last)) => write!(
                     f,
@@ -178,11 +154,8 @@ impl fmt::Display for SqlError {
                     "{written}: this node holds no timed block through the session block {head}."
                 ),
             },
-            Self::OutOfMemory => f.write_str("allocator refused the request"),
             Self::PinBlock(_) => f.write_str("client refused to pin the block"),
             Self::Read(source) => fmt::Display::fmt(source, f),
-            // reason: the pool words its refusal whole, so the reservation adds nothing to it.
-            Self::Reserve(source) => fmt::Display::fmt(&wording(source), f),
             Self::SizeOverflow => f.write_str("size overflows"),
             Self::StatementTooLong { bytes } => write!(
                 f,
@@ -220,19 +193,16 @@ impl error::Error for SqlError {
             Self::InvalidSchema(source) => Some(source),
             Self::PinBlock(source) => Some(source.as_ref()),
             Self::Read(source) => Some(source),
-            Self::Reserve(source) => Some(source.as_ref()),
             Self::BlockNotKept { from: _, head: _ }
-            | Self::CountOverflow
             | Self::ExpandedTooLarge
             | Self::MalformedTime { written: _ }
             | Self::MalformedVersion { written: _, head: _ }
-            | Self::OutOfMemory
             | Self::SizeOverflow
             | Self::StatementTooLong { bytes: _ }
             | Self::SubqueriesTooDeep
             | Self::TooManyTokens { tokens: _ }
             | Self::TimeRange { written: _, span: _, head: _ }
-            | Self::TimeBound { written: _, column: _, from: _, first: _, last: _ }
+            | Self::ColumnBound(_)
             | Self::Undeclared { written: _, first: _, last: _, spec: _, outcome: _ }
             | Self::VersionTooLarge { relation: _, block: _, head: _ } => None,
         }

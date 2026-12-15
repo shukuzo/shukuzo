@@ -12,10 +12,13 @@ use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::catalog::view::ViewTable;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::common::{Column, DataFusionError, Result, ScalarValue};
 use datafusion::datasource::provider_as_source;
 use datafusion::execution::TaskContext;
-use datafusion::logical_expr::{Expr, LogicalPlanBuilder, TableProviderFilterPushDown, TableType};
+use datafusion::functions::core::expr_fn;
+use datafusion::logical_expr::{
+    self, Expr, LogicalPlanBuilder, TableProviderFilterPushDown, TableType,
+};
 use datafusion::physical_expr::{
     EquivalenceProperties, Partitioning, PhysicalExpr, PhysicalSortExpr, expressions,
 };
@@ -31,7 +34,6 @@ use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, Key};
 use shukuzo_core::schema::SchemaError;
 use shukuzo_core::schema::alignment::{AlignmentError, Declaration, Domain};
-use shukuzo_core::schema::declaration::Tree;
 use shukuzo_store::availability::Provenance;
 use shukuzo_store::code::declared::{Definition, Held, Kind, Resolved, StorageName};
 use shukuzo_store::finality::Finalized;
@@ -42,7 +44,7 @@ use crate::lookup::{self, Prepared};
 use crate::relation::{self, Exact};
 use crate::session::control::StatementControl;
 use crate::tables::{self, Statement};
-use crate::{block, error, history, session, status, table};
+use crate::{block, calls, error, history, session, status, table};
 
 /// The width of a runtime metadata identity in bytes.
 const IDENTITY_BYTES: usize = tables::IDENTITY_LEN;
@@ -94,12 +96,19 @@ pub(crate) struct Run {
     source: Entry,
     scan: Program,
     keyed: [bool; PALLET_TAGS_LEN],
+    selected: Selected,
 }
 
 const _: () = assert!(
     size_of::<Run>() <= 1024,
     "event runs are stored in a Vec per reader; bound their inline footprint",
 );
+
+enum Selected {
+    All,
+    Arm([u8; 2]),
+    Absent,
+}
 
 impl Reader {
     pub(crate) fn open(
@@ -304,6 +313,11 @@ fn visit_record<'input, F: FnMut(Record<'input>) -> Result<()>>(
     each: &mut F,
 ) -> Result<bool> {
     let event = event_bytes(&run.keyed, bytes, found).map_err(at_record(block, index))?;
+    match run.selected {
+        Selected::All => {}
+        Selected::Arm(tags) if event.starts_with(&tags) => {}
+        Selected::Arm(_) | Selected::Absent => return Ok(true),
+    }
     let record = Record { index, bytes, event };
     let Some(remaining) = witnesses else {
         each(record)?;
@@ -352,14 +366,22 @@ impl Run {
             charge,
         )
         .map_err(alignment_error)?;
-        Ok(Self { blocks, identity: *identity, storage, source, scan, keyed })
+        Ok(Self {
+            blocks,
+            identity: *identity,
+            storage,
+            source,
+            scan,
+            keyed,
+            selected: Selected::All,
+        })
     }
 }
 
 fn base_schema() -> SchemaRef {
     Arc::new(Schema::new([
         Arc::new(Field::new("block", DataType::UInt32, false)),
-        Arc::new(Field::new("index", DataType::UInt32, true)),
+        Arc::new(Field::new("event", DataType::UInt32, true)),
     ]))
 }
 
@@ -376,7 +398,12 @@ fn schema_of(record: &FieldRef) -> Result<SchemaRef> {
     Ok(Arc::new(Schema::new(fields)))
 }
 
-pub(crate) fn fields(view: &ReadView, head: u32, charge: &mut Charge) -> Result<SchemaRef> {
+pub(crate) fn fields(
+    view: &ReadView,
+    head: u32,
+    arm: Option<&calls::Arm>,
+    charge: &mut Charge,
+) -> Result<SchemaRef> {
     let mut runs = view.runtime_runs(&(head..=head), charge).map_err(error::external("events"))?;
     let Some(run) = runs.pop() else { return Ok(base_schema()) };
     let Ok(outcomes) = run.resolution else { return Ok(base_schema()) };
@@ -388,7 +415,7 @@ pub(crate) fn fields(view: &ReadView, head: u32, charge: &mut Charge) -> Result<
         }
         Err(error) => return Err(error::external("events")(error)),
     };
-    let (record, _, _) = match storage.event_record() {
+    let (record, _, direct) = match storage.event_record() {
         Ok(record) => record,
         Err(StoreError::UnsupportedEventShape) => return Ok(base_schema()),
         Err(error) => return Err(error::external("events")(error)),
@@ -397,41 +424,86 @@ pub(crate) fn fields(view: &ReadView, head: u32, charge: &mut Charge) -> Result<
         Declaration::bound("record", record, charge).map_err(error::external("events"))?;
     let domain = Domain::new_charged(&[declaration], charge).map_err(error::external("events"))?;
     let schema = schema_of(domain.field())?;
-    Ok(table::views(&schema))
+    let mut fields = Vec::from(base_schema().fields().as_ref());
+    let payload = match arm {
+        Some(arm) => arm.field(view, Kind::Event, charge)?,
+        None => Arc::new(Field::new("value", DataType::Utf8View, true)),
+    };
+    for (index, field) in schema.fields().iter().skip(2).enumerate() {
+        if index != direct {
+            fields.push(Arc::clone(field));
+        } else if arm.is_none() {
+            fields.extend(
+                ["pallet", "name"]
+                    .map(|label| Arc::new(Field::new(label, DataType::Utf8View, true))),
+            );
+        }
+    }
+    fields.push(payload);
+    Ok(table::views(&Arc::new(Schema::new(fields))))
 }
 
-pub(crate) fn event_column(
-    view: &ReadView,
-    block: u32,
-    charge: &mut Charge,
-) -> Result<Option<String>> {
-    let mut runs =
-        view.runtime_runs(&(block..=block), charge).map_err(error::external("events"))?;
-    let Some(run) = runs.pop() else { return Ok(None) };
-    let Ok(outcomes) = run.resolution else { return Ok(None) };
-    let Some(source) = outcomes.event_source() else { return Ok(None) };
-    let storage = match event_storage(view, source, block, charge) {
-        Ok(storage) => storage,
-        Err(StoreError::RecordMismatch | StoreError::UnreadDeclaration(_)) => return Ok(None),
-        Err(error) => return Err(error::external("events")(error)),
+fn project(
+    statement: &Statement,
+    table: EventsTable,
+    typed: Option<calls::Runs>,
+    entries: BTreeSet<Entry>,
+) -> Result<ViewTable> {
+    let blocks = table.blocks.clone();
+    let run = table.input.reader.runs().last().expect("a non-empty scan has an event run");
+    let (_, _, direct) = run.storage().event_record().map_err(error::external("events"))?;
+    let offset = match table.mode {
+        ScanMode::Ordinary(_) => LEADING_COLUMNS_LEN,
+        ScanMode::Indexed(_) => 2,
     };
-    let (_, _, event_member) = match storage.event_record() {
-        Ok(record) => record,
-        Err(StoreError::UnsupportedEventShape) => return Ok(None),
-        Err(error) => return Err(error::external("events")(error)),
-    };
-    Ok(Some(event_column_name(&storage, event_member)))
+    let event = table.schema.fields().get(offset + direct).expect("the record includes its event");
+    let outer = Expr::Column(Column::new_unqualified(event.name()));
+    let pallet = expr_fn::get_field(outer.clone(), "pallet");
+    let name = expr_fn::get_field(outer, "name");
+    let mut columns = Vec::new();
+    for (index, field) in table.schema.fields().iter().enumerate() {
+        if index == offset + direct {
+            if typed.is_none() {
+                columns.extend([pallet.clone().alias("pallet"), name.clone().alias("name")]);
+            }
+        } else if index == offset - 1 {
+            columns.push(logical_expr::col("index").alias("event"));
+        } else {
+            columns.push(Expr::Column(Column::new_unqualified(field.name())));
+        }
+    }
+    columns.push(calls::event_values(statement, typed, event)?);
+    let plan = LogicalPlanBuilder::scan("events", provider_as_source(Arc::new(table)), None)?;
+    status::table(statement, plan.project(columns)?.build()?, Some(entries), blocks)
 }
 
 /// Ordinary `events`: reads `System.Events` as `Versions(AsOf)` per runtime identity via one seed
 /// lookup and one D1 write walk, decoding each stored value once for every block it stays in force.
-pub(crate) fn ordinary(statement: &Statement, blocks: RangeInclusive<u32>) -> Result<ViewTable> {
-    if blocks.is_empty() {
-        let mut charge = statement.declaration_charge()?;
-        let empty = fields(&statement.view, statement.tables.head.header().number, &mut charge)?;
-        return Ok(ViewTable::new(table::empty(block::time::fields(&empty))?, None));
-    }
+pub(crate) fn ordinary(
+    statement: &Statement,
+    blocks: RangeInclusive<u32>,
+    arm: Option<&calls::Arm>,
+) -> Result<ViewTable> {
     let mut reader = Reader::open(statement, blocks.clone(), "events")?;
+    let typed = match arm {
+        Some(arm) => {
+            let runs = calls::Runs::try_new(
+                &statement.view,
+                Kind::Event,
+                arm,
+                &blocks,
+                &mut statement.declaration_charge()?,
+            )?;
+            for run in &mut reader.runs {
+                run.selected = match runs.indices(*run.blocks.start()) {
+                    Some(tags) => Selected::Arm(tags),
+                    None => Selected::Absent,
+                };
+            }
+            Some(runs)
+        }
+        None => None,
+    };
     let (record_field, programs, charge) = compile_programs(statement, &mut reader)?;
     let ss58 = crate::ss58::format(statement.tables.store.chain().ss58_format());
     let schema = block::time::fields(&table::views(&schema_of(&record_field)?));
@@ -442,9 +514,7 @@ pub(crate) fn ordinary(statement: &Statement, blocks: RangeInclusive<u32>) -> Re
         schema,
         blocks: blocks.clone(),
     };
-    let plan =
-        LogicalPlanBuilder::scan("events", provider_as_source(Arc::new(table)), None)?.build()?;
-    status::table(statement, plan, Some(entries), blocks)
+    project(statement, table, typed, entries)
 }
 
 pub(crate) fn indexed(
@@ -456,10 +526,10 @@ pub(crate) fn indexed(
 ) -> Result<ViewTable> {
     if blocks.is_empty() {
         let mut charge = statement.declaration_charge()?;
-        let empty = fields(&statement.view, statement.tables.head.header().number, &mut charge)?;
+        let empty =
+            fields(&statement.view, statement.tables.head.header().number, None, &mut charge)?;
         return Ok(ViewTable::new(table::empty(empty)?, None));
     }
-    if matches!(&entry, Entry::Index(path) if *path == shukuzo_core::schema::declaration::account_path())
     {
         let mut charge =
             history::charge(&statement.captured(), 0).map_err(error::external("events"))?;
@@ -479,9 +549,7 @@ pub(crate) fn indexed(
         schema,
         blocks: blocks.clone(),
     };
-    let plan =
-        LogicalPlanBuilder::scan("events", provider_as_source(Arc::new(table)), None)?.build()?;
-    status::table(statement, plan, Some(entries), blocks)
+    project(statement, table, None, entries)
 }
 
 fn compile_programs(
@@ -1878,20 +1946,6 @@ fn event_storage(
             Err(StoreError::UnreadDeclaration(Box::new((*reason).clone())))
         }
         _ => Err(StoreError::RecordMismatch),
-    }
-}
-
-fn event_column_name(storage: &Resolved, event_member: usize) -> String {
-    let Tree::List { length: None, element } = &storage.storage().root.value else {
-        unreachable!("validated event record list");
-    };
-    let Tree::Record(fields) = element.body() else {
-        unreachable!("validated event record");
-    };
-    let (name, _) = fields.get(event_member).expect("validated direct event position");
-    match name {
-        Some(name) if !name.is_empty() => name.clone(),
-        _ => format!("_{event_member}"),
     }
 }
 

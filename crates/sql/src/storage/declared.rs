@@ -74,11 +74,27 @@ enum Row {
     Untyped,
 }
 
-/// A name's rows of the declaration history through a head, each by the source state it holds
-/// from; the first holds from state 0.
+/// A name's declarations, each from its first block through the block before the next.
 pub(crate) struct Rows<T>(Vec<(u32, T)>);
 
 impl Rows<Held> {
+    pub(crate) const fn post_state(kind: Kind) -> bool {
+        matches!(kind, Kind::Api | Kind::View)
+    }
+
+    pub(crate) fn through(kind: Kind, head: u32) -> u32 {
+        if Self::post_state(kind) { head } else { code::state(head).0 }
+    }
+
+    /// First block executed under the code selected at this state.
+    pub(crate) fn first_block(state: u32) -> u32 {
+        *code::typing([(state..=state, ())], &(0..=u32::MAX))
+            .next()
+            .expect("an execution selection types a block")
+            .blocks
+            .start()
+    }
+
     /// The rows of the `kind` name `pallet`.`member` as the runtimes typing the blocks through
     /// `head` declare it.
     pub(crate) fn read(
@@ -89,10 +105,15 @@ impl Rows<Held> {
         head: u32,
         charge: &mut Charge,
     ) -> Result<Self> {
-        let (through, _) = code::state(head);
-        view.declarations(kind, pallet, member, through, charge)
-            .map(Self)
-            .map_err(error::external("declarations"))
+        let mut rows = view
+            .declarations(kind, pallet, member, Self::through(kind, head), charge)
+            .map_err(error::external("declarations"))?;
+        if !Self::post_state(kind) {
+            for (state, _) in &mut rows {
+                *state = Self::first_block(*state);
+            }
+        }
+        Ok(Self(rows))
     }
 }
 
@@ -101,28 +122,17 @@ impl<T> Rows<T> {
     pub(crate) fn typed(
         &self,
         blocks: &RangeInclusive<u32>,
-    ) -> impl Iterator<Item = (usize, RangeInclusive<u32>, &T)> {
-        let ends = self
-            .0
-            .iter()
-            .skip(1)
-            .map(|(next, _)| next.saturating_sub(1))
-            .chain(core::iter::once(u32::MAX));
-        // reason: every row has its end, the state before the next row or the last state.
-        let states = self
-            .0
-            .iter()
-            .zip(ends)
-            .enumerate()
-            .map(|(index, ((state, row), end))| (*state..=end, (index, row)));
-        code::typing(states, blocks).map(|typed| (typed.value.0, typed.blocks, typed.value.1))
+    ) -> impl DoubleEndedIterator<Item = (usize, RangeInclusive<u32>, &T)> {
+        self.0.iter().enumerate().filter_map(move |(index, (_, row))| {
+            crate::preparation::overlap(self.interval(index), blocks).map(|span| (index, span, row))
+        })
     }
 
-    /// The complete execution interval typed by row `index`.
+    /// The complete interval typed by row `index`.
     pub(crate) fn interval(&self, index: usize) -> RangeInclusive<u32> {
-        let (state, _) = self.0.get(index).expect("the index names a declaration row");
-        let end = self.0.get(index + 1).map_or(u32::MAX, |(next, _)| *next);
-        first(*state)..=end
+        let (first, _) = self.0.get(index).expect("the index names a declaration row");
+        let end = self.0.get(index + 1).map(|(next, _)| *next - 1).unwrap_or(u32::MAX);
+        *first..=end
     }
 }
 
@@ -149,15 +159,15 @@ impl Declared {
             None => Rows(vec![(0, Held::Untyped(None))]),
         };
         let mut rows = Vec::with_capacity(held.0.len());
-        for (state, row) in held.0 {
+        for (first, row) in held.0 {
             let (declared, retained) = match row {
                 Held::Typed { declared, retained } => (declared, retained),
                 Held::Untyped(None) => {
-                    rows.push((state, Row::Untyped));
+                    rows.push((first, Row::Untyped));
                     continue;
                 }
                 Held::Unread(_) | Held::Untyped(Some(_)) => {
-                    rows.push((state, Row::Unread(row.reason().cloned())));
+                    rows.push((first, Row::Unread(row.reason().cloned())));
                     continue;
                 }
             };
@@ -169,7 +179,7 @@ impl Declared {
                     };
                     let entry = Entry::Main(Key::Prefix(*prefix));
                     Some(Arc::new(Declaration {
-                        first: first(state),
+                        first,
                         code,
                         store: Arc::clone(store),
                         entry,
@@ -179,8 +189,8 @@ impl Declared {
                 None => None,
             };
             let retained =
-                retained.into_iter().map(|held| Entry::Main(Key::Prefix(held.prefix))).collect();
-            rows.push((state, Row::Typed { declared, retained }));
+                retained.into_iter().map(|prior| Entry::Main(Key::Prefix(prior.prefix))).collect();
+            rows.push((first, Row::Typed { declared, retained }));
         }
         Ok(Self { view: view.clone(), session_head: head, rows: Rows(rows) })
     }
@@ -194,7 +204,7 @@ impl Declared {
     ) -> Result<(Vec<Arc<Declaration>>, Arc<Declaration>)> {
         let Some(own) = self.at(name, block, charge)? else {
             let Some(pallet) = name.schema() else {
-                return Err(error::declared::unknown_storage(name));
+                return Err(error::declared::absent(name, block, core::iter::empty()));
             };
             let head = self.session_head;
             let held = Rows::read(&self.view, Kind::Storage, pallet, name.table(), head, charge)?;
@@ -202,34 +212,14 @@ impl Declared {
             let spans = held.typed(&through).filter_map(span);
             return Err(error::declared::absent(name, block, spans));
         };
-        Ok((self.declarations(), own))
+        Ok((self.declarations().cloned().collect(), own))
     }
 
-    /// Every declaration of the name in block order, and the last of them; refused where no
-    /// runtime declares it.
-    pub(crate) fn chain(
-        &self,
-        name: &TableReference,
-        requested: &RangeInclusive<u32>,
-        charge: &mut Charge,
-    ) -> Result<(Vec<Arc<Declaration>>, Arc<Declaration>)> {
-        let chain = self.declarations();
-        if let Some(last) = chain.last().cloned() {
-            return Ok((chain, last));
-        }
-        for (_, span, row) in self.rows.typed(requested) {
-            if let Row::Unread(reason) = row {
-                return Err(self.unread(name, *span.start(), reason.as_ref(), charge)?);
-            }
-        }
-        Err(error::declared::unknown_storage(name))
-    }
-
-    /// Whether `blocks` holds an unread declaration while no runtime through the head declares the
-    /// name.
-    pub(crate) fn has_unread(&self, blocks: &RangeInclusive<u32>) -> bool {
-        self.declarations().is_empty()
-            && self.rows.typed(blocks).any(|(_, _, row)| matches!(row, Row::Unread(_)))
+    pub(crate) fn declarations(&self) -> impl Iterator<Item = &Arc<Declaration>> {
+        self.rows.0.iter().filter_map(|(_, row)| match row {
+            Row::Typed { declared, retained: _ } => declared.as_ref(),
+            Row::Unread(_) | Row::Untyped => None,
+        })
     }
 
     /// The declaration typing `name` at `block`; none where its runtime declares no such name.
@@ -288,16 +278,6 @@ impl Declared {
         self
     }
 
-    fn declarations(&self) -> Vec<Arc<Declaration>> {
-        let mut chain = Vec::new();
-        for (_, row) in &self.rows.0 {
-            if let Row::Typed { declared: Some(declared), retained: _ } = row {
-                chain.push(Arc::clone(declared));
-            }
-        }
-        chain
-    }
-
     fn unread(
         &self,
         name: &TableReference,
@@ -323,17 +303,16 @@ impl Declared {
         prefix: &Entry,
         charge: &mut Charge,
     ) -> Result<Arc<Declaration>> {
-        for (state, row) in self.rows.0.iter().take(index).rev() {
+        for (first, row) in self.rows.0.iter().take(index).rev() {
             match row {
                 Row::Unread(reason) => {
                     return Err(self
-                        .unread(name, first(*state), reason.as_ref(), charge)?
+                        .unread(name, *first, reason.as_ref(), charge)?
                         .context("cannot establish the last owner of a retained storage prefix"));
                 }
                 Row::Untyped => {
                     return Err(DataFusionError::Plan(format!(
-                        "cannot read {name}: runtime metadata at block {} is unavailable, so the last owner of a retained storage prefix cannot be established",
-                        first(*state)
+                        "cannot read {name}: runtime metadata at block {first} is unavailable, so the last owner of a retained storage prefix cannot be established"
                     )));
                 }
                 Row::Typed { declared: Some(declared), retained: _ }
@@ -348,20 +327,12 @@ impl Declared {
     }
 }
 
-/// The first block the code at source state `state` types.
-fn first(state: u32) -> u32 {
-    code::typing([(state..=state, ())], &(0..=u32::MAX))
-        .next()
-        .map(|typed| *typed.blocks.start())
-        .unwrap_or(state)
-}
-
 fn span(typed: (usize, RangeInclusive<u32>, &Held)) -> Option<RangeInclusive<u32>> {
     let (_, range, row) = typed;
     if matches!(row, Held::Typed { declared: Some(_), retained: _ }) { Some(range) } else { None }
 }
 
-fn unknown(name: &TableReference, block: u32) -> DataFusionError {
+pub(crate) fn unknown(name: &TableReference, block: u32) -> DataFusionError {
     DataFusionError::Plan(format!(
         "cannot read {name} at block {block}: runtime metadata is unavailable"
     ))

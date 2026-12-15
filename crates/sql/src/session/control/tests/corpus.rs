@@ -22,16 +22,6 @@ const MAX_ANSWER_TIME: Duration = Duration::from_secs(10);
 const CANCELLED: &str = "cancelled at the bound";
 
 const QUERYING: &str = include_str!("../../../../../../docs/QUERYING.md");
-const EXAMPLES: [&str; 7] = [
-    include_str!("../../../../../../docs/types/finney/account_activity.sql"),
-    include_str!("../../../../../../docs/types/finney/account_events.sql"),
-    include_str!("../../../../../../docs/types/finney/extrinsic_outcome.sql"),
-    include_str!("../../../../../../docs/types/finney/metagraph.sql"),
-    include_str!("../../../../../../docs/types/finney/open_events.sql"),
-    include_str!("../../../../../../docs/types/finney/storage_upgrades.sql"),
-    include_str!("../../../../../../docs/types/finney/subtensor_events.sql"),
-];
-
 /// Statements a person wrote against Finney, each of which ended the process through `1e9`.
 const QUESTIONS: [&str; 14] = [
     r#"SELECT value.data.free / 1e9 AS free_tao,
@@ -40,18 +30,18 @@ const QUESTIONS: [&str; 14] = [
 FROM System.Account
 WHERE key_0 = X'8ed1bb538da3040845945432aabc503a5c1bdbbcbf45486e4a4251b1687a8060'"#,
     r#"SELECT block, value.data.free / 1e9 AS free_tao
-FROM table_changes('System.Account', 0)
+FROM changes.System.Account
 WHERE key_0 = X'8ed1bb538da3040845945432aabc503a5c1bdbbcbf45486e4a4251b1687a8060'
   AND block < (
       SELECT min(block)
-      FROM table_changes('Timestamp.Now', 1)
-      WHERE to_timestamp_millis(CAST(value AS BIGINT)) >= TIMESTAMP '2024-03-01 00:00:00'
+      FROM changes.Timestamp.Now
+      WHERE block >= 1 AND to_timestamp_millis(CAST(value AS BIGINT)) >= TIMESTAMP '2024-03-01 00:00:00'
   )
 ORDER BY block DESC
 LIMIT 1"#,
     r#"WITH changes AS (
     SELECT block, value.data.free AS free, lag(value.data.free) OVER (ORDER BY block) AS previous
-    FROM table_changes('System.Account', 0)
+    FROM changes.System.Account
     WHERE key_0 = X'8ed1bb538da3040845945432aabc503a5c1bdbbcbf45486e4a4251b1687a8060'
 )
 SELECT c.block,
@@ -59,13 +49,13 @@ SELECT c.block,
        c.free / 1e9 AS free_tao,
        (CAST(c.free AS DOUBLE) - CAST(c.previous AS DOUBLE)) / 1e9 AS change_tao
 FROM changes c
-LEFT JOIN table_changes('Timestamp.Now', 1) t ON t.block = c.block
+LEFT JOIN changes.Timestamp.Now t ON t.block >= 1 AND t.block = c.block
 WHERE c.previous IS NULL OR c.free IS DISTINCT FROM c.previous
 ORDER BY c.block"#,
     r#"SELECT date_trunc('month', to_timestamp_millis(CAST(t.value AS BIGINT))) AS month,
        last_value(c.value.data.free ORDER BY c.block) / 1e9 AS free_tao
-FROM table_changes('System.Account', 0) c
-JOIN table_changes('Timestamp.Now', 1) t ON t.block = c.block
+FROM changes.System.Account c
+JOIN changes.Timestamp.Now t ON t.block >= 1 AND t.block = c.block
 WHERE c.key_0 = X'8ed1bb538da3040845945432aabc503a5c1bdbbcbf45486e4a4251b1687a8060'
 GROUP BY 1
 ORDER BY 1"#,
@@ -79,8 +69,8 @@ ORDER BY value.data.free DESC
 LIMIT 20"#,
     r#"SELECT date_trunc('month', to_timestamp_millis(CAST(t.value AS BIGINT))) AS month,
        last_value(i.value ORDER BY i.block) / 1e9 AS total_issuance_tao
-FROM table_changes('SubtensorModule.TotalIssuance', 0) i
-JOIN table_changes('Timestamp.Now', 1) t ON t.block = i.block
+FROM changes.SubtensorModule.TotalIssuance i
+JOIN changes.Timestamp.Now t ON t.block >= 1 AND t.block = i.block
 GROUP BY 1
 ORDER BY 1"#,
     r#"SELECT block,
@@ -88,16 +78,16 @@ ORDER BY 1"#,
        encode(tr."to", 'hex') AS recipient,
        tr.amount / 1e9 AS tao
 FROM (
-    SELECT block, variant(value.event, 'Balances', 'Transfer') AS tr
-    FROM (SELECT block, unnest(value) AS value FROM table_changes('System.Events', 1))
-    WHERE value.event.pallet = 'Balances' AND value.event.name = 'Transfer'
+    SELECT block, value AS tr
+    FROM events.Balances.Transfer
+    WHERE block >= 1
 )
 ORDER BY tr.amount DESC
 LIMIT 20"#,
     r#"SELECT block, burn / 1e9 AS burn_tao
 FROM (
     SELECT block, value AS burn, lag(value) OVER (ORDER BY block) AS previous
-    FROM table_changes('SubtensorModule.Burn', 0)
+    FROM changes.SubtensorModule.Burn
     WHERE key_0 = 13
 )
 WHERE previous IS NULL OR burn IS DISTINCT FROM previous
@@ -107,23 +97,22 @@ FROM SubtensorModule.SubnetTAO VERSION AS OF 8000000
 ORDER BY subnet_tao DESC"#,
     r#"WITH t AS (
     SELECT block, to_timestamp_millis(CAST(value AS BIGINT)) AS at
-    FROM table_changes('Timestamp.Now', 1)
+    FROM changes.Timestamp.Now WHERE block >= 1
 )
 SELECT date_trunc('month', t.at) AS month,
        s.key_0 AS netuid,
        last_value(s.value ORDER BY s.block) / 1e9 AS subnet_tao
-FROM table_changes('SubtensorModule.SubnetTAO', 0) s
+FROM changes.SubtensorModule.SubnetTAO s
 JOIN t ON t.block = s.block
 WHERE t.at >= TIMESTAMP '2025-02-13 00:00:00'
 GROUP BY 1, 2
 ORDER BY 1, 2"#,
     r#"SELECT encode(s.hotkey, 'hex') AS hotkey, s.netuid, s.stake / 1e9 AS stake_alpha
 FROM (
-    SELECT unnest(value) AS s
-    FROM runtime_call('StakeInfoRuntimeApi', 'get_stake_info_for_coldkey', X'8ed1bb538da3040845945432aabc503a5c1bdbbcbf45486e4a4251b1687a8060')
+    SELECT unnest(StakeInfoRuntimeApi.get_stake_info_for_coldkey(X'8ed1bb538da3040845945432aabc503a5c1bdbbcbf45486e4a4251b1687a8060')) AS s
 )"#,
-    r#"SELECT block, value / 1e9 AS cost_tao
-FROM runtime_call('SubnetRegistrationRuntimeApi', 'get_network_registration_cost')"#,
+    r#"SELECT block, SubnetRegistrationRuntimeApi.get_network_registration_cost(block => block) / 1e9 AS cost_tao
+FROM blocks ORDER BY block DESC LIMIT 1"#,
     r#"SELECT coalesce(b.key_0, a.key_0) AS netuid,
        a.value / 1e9 AS tao_before,
        b.value / 1e9 AS tao_after,
@@ -133,8 +122,7 @@ FULL OUTER JOIN SubtensorModule.SubnetTAO VERSION AS OF 8870000 AS b ON b.key_0 
 ORDER BY change_tao DESC"#,
 ];
 
-const RELATIONS: [&str; 3] =
-    ["Ledger.Map", "Ledger.Map VERSION AS OF 1", "table_changes('Ledger.Map', 0)"];
+const RELATIONS: [&str; 3] = ["Ledger.Map", "Ledger.Map VERSION AS OF 1", "changes.Ledger.Map"];
 
 /// Each relation gets the same eight query forms at expression depths one to three.
 /// Keep each statement with the head that declares its columns.
@@ -180,7 +168,6 @@ async fn corpus<'a>(head: &'a Head, recorded: &'a Head) -> Vec<(&'a Head, String
     let blocks = QUERYING.split("```sql").skip(1).filter_map(|block| block.split_once("```"));
     let written: Vec<_> = blocks
         .map(|(block, _)| block)
-        .chain(EXAMPLES)
         .flat_map(|text| text.split(';'))
         .map(str::trim)
         .filter(|statement| !statement.is_empty())
@@ -245,14 +232,14 @@ async fn answer(head: &Head, sql: &str) -> Result<usize, String> {
 /// Answers the statements that panic by construction, then the corpus with the questions last.
 async fn answered(head: &Head, corpus: &[(&Head, String)]) -> Outcome {
     for (sql, message) in [
-        ("SELECT CAST(number AS DECIMAL(5,-2)) = 100 FROM blocks", "the statement panicked: "),
+        ("SELECT CAST(block AS DECIMAL(5,-2)) = 100 FROM blocks", "the statement panicked: "),
         ("SELECT panics_typing(7)", "the statement panicked: typed"),
     ] {
         let session = head.session(None, 64 << 20).unwrap().unwrap();
         let error = session.stream(sql, ParamValues::List(Vec::new())).await.err().unwrap();
         assert!(format!("{error}").contains(message), "{sql}: {error}");
     }
-    for sql in ["SELECT panics(7)", "SELECT panics(CAST(number AS BIGINT)) FROM blocks"] {
+    for sql in ["SELECT panics(7)", "SELECT panics(CAST(block AS BIGINT)) FROM blocks"] {
         let session = head.session(None, 64 << 20).unwrap().unwrap();
         let mut rows = session.stream(sql, ParamValues::List(Vec::new())).await.unwrap();
         let error = rows.next().await.unwrap().unwrap_err();

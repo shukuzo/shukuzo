@@ -212,7 +212,7 @@ pub(crate) fn run() {
                 let selection = if *sequence { "block" } else { "block, value" };
                 for count_only in [false, true] {
                     let sql = format!(
-                        "SELECT {} FROM table_changes('System.{name}', {from}, {end}){}",
+                        "SELECT {} FROM changes.System.{name} WHERE block BETWEEN {from} AND {end}{}",
                         if count_only { "COUNT(*) AS count" } else { selection },
                         if count_only { String::new() } else { String::from(" ORDER BY block") },
                     );

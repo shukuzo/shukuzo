@@ -290,7 +290,12 @@ impl Domain {
         newer: &[Declaration],
         charge: &mut Charge,
     ) -> Result<Self, AlignmentError> {
-        Self::build(older.iter().chain(newer), &[], charge)
+        Self::build(older.iter().chain(newer), &[], FieldMode::Public, charge)
+    }
+
+    /// A call payload refers to other rows of its extrinsic by position.
+    pub fn call(declarations: &[Declaration], charge: &mut Charge) -> Result<Self, AlignmentError> {
+        Self::build(declarations.iter(), &[], FieldMode::Call, charge)
     }
 
     /// The selection for compiling a bound declaration directly into this domain's column.
@@ -308,7 +313,7 @@ impl Domain {
         declarations: &[Declaration],
         charge: &mut Charge,
     ) -> Result<Self, AlignmentError> {
-        match Self::build(declarations.iter(), &[], charge) {
+        match Self::build(declarations.iter(), &[], FieldMode::Public, charge) {
             Err(AlignmentError::IncompatibleMember(_)) => Err(AlignmentError::Incompatible),
             result => result,
         }
@@ -413,12 +418,13 @@ impl Domain {
         let mut projected = Vec::new();
         workspace.reserve(&mut projected, paths.len())?;
         projected.extend(paths.iter().map(Vec::as_slice));
-        Self::build(declarations, &projected, charge)
+        Self::build(declarations, &projected, FieldMode::Public, charge)
     }
 
     fn build<'input, I: Iterator<Item = &'input Declaration> + Clone>(
         declarations: I,
         paths: &[&[String]],
+        mode: FieldMode,
         charge: &mut Charge,
     ) -> Result<Self, AlignmentError> {
         let mut remaining = declarations.clone();
@@ -442,7 +448,7 @@ impl Domain {
         }
         let mut field_owner = FieldOwner { allocation: charge.split(0) };
         field_owner.allocation.grow(ARC_HEADER + size_of::<FieldOwner>())?;
-        let field = Arc::new(root.field(FieldMode::Public, decode::ARROW, &mut field_owner)?);
+        let field = Arc::new(root.field(mode, decode::ARROW, &mut field_owner)?);
         let mut sources = Vec::new();
         allocation.reserve(&mut sources, declarations.clone().count())?;
         sources.extend(declarations.map(|declaration| Source {
@@ -456,6 +462,7 @@ impl Domain {
 
 #[derive(Clone, Copy)]
 enum FieldMode {
+    Call,
     Public,
     Wire,
 }
@@ -1236,11 +1243,11 @@ impl Leaf {
         Ok(match self {
             Self::Primitive(primitive) => primitive_datatype(primitive),
             Self::Account => match mode {
-                FieldMode::Public => DataType::Utf8View,
+                FieldMode::Public | FieldMode::Call => DataType::Utf8View,
                 FieldMode::Wire => DataType::FixedSizeBinary(32),
             },
             Self::ModuleError => match mode {
-                FieldMode::Public => {
+                FieldMode::Public | FieldMode::Call => {
                     let pallet = simple_field("pallet", DataType::Utf8View, &mut owner.allocation)?;
                     let name = simple_field("name", DataType::Utf8View, &mut owner.allocation)?;
                     let value = simple_field("value", DataType::Utf8View, &mut owner.allocation)?;
@@ -1257,11 +1264,15 @@ impl Leaf {
                 owner.allocation.grow(field_bytes(&item))?;
                 DataType::List(item)
             }
-            Self::Outer(_) => {
+            Self::Outer(which) => {
                 let pallet = simple_field("pallet", DataType::Utf8View, &mut owner.allocation)?;
                 let name = simple_field("name", DataType::Utf8View, &mut owner.allocation)?;
-                let encoded = simple_field("encoded", DataType::BinaryView, &mut owner.allocation)?;
-                DataType::Struct(fields(vec![pallet, name, encoded], &mut owner.allocation)?)
+                let reference = if matches!((mode, which), (FieldMode::Call, OuterEnum::Call)) {
+                    simple_field("call", DataType::UInt32, &mut owner.allocation)?
+                } else {
+                    simple_field("encoded", DataType::BinaryView, &mut owner.allocation)?
+                };
+                DataType::Struct(fields(vec![pallet, name, reference], &mut owner.allocation)?)
             }
         })
     }
@@ -1374,7 +1385,15 @@ fn cast_number(
     if !is_number || array.data_type() == datatype {
         return Ok(Some(None));
     }
-    if !array.data_type().is_integer() && !matches!(array.data_type(), DataType::Decimal256(_, 0)) {
+    if !array.data_type().is_integer()
+        && !matches!(
+            array.data_type(),
+            DataType::Decimal32(_, 0)
+                | DataType::Decimal64(_, 0)
+                | DataType::Decimal128(_, 0)
+                | DataType::Decimal256(_, 0)
+        )
+    {
         return Ok(None);
     }
     let one = array.slice(row, 1);

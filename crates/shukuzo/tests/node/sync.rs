@@ -3468,7 +3468,7 @@ fn binary_keeps_commits_at_stop_signals() {
                 std::process::Command::new(env!("CARGO_BIN_EXE_shukuzo"))
                     .args(["query", "--format", "json"])
                     .args(["--connect", flight])
-                    .arg("SELECT max(number) AS head FROM blocks"),
+                    .arg("SELECT max(block) AS head FROM blocks"),
                 None,
                 limit,
             );

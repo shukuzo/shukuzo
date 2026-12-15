@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
-use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
+use arrow::datatypes::SchemaRef;
 use datafusion::catalog::view::ViewTable;
 use datafusion::catalog::{
     CatalogProvider as _, CatalogProviderList as _, MemoryCatalogProvider,
@@ -13,7 +13,8 @@ use datafusion::catalog::{
 };
 use datafusion::common::tree_node::{Transformed, TreeNode as _, TreeNodeRecursion};
 use datafusion::common::{
-    Column, DFSchema, DataFusionError, ParamValues, Result, ScalarValue, TableReference,
+    Column, Constraint, Constraints, DFSchema, DataFusionError, ParamValues, Result, ScalarValue,
+    TableReference,
 };
 use datafusion::datasource;
 use datafusion::datasource::empty::EmptyTable;
@@ -40,12 +41,11 @@ use shukuzo_store::import::{History, LookupSource, Occurrence, Requested};
 use shukuzo_store::{ReadView, Store, availability, code};
 use sp_core::storage::well_known_keys;
 
-use crate::call::Executor;
 use crate::preparation::Preparation;
 use crate::relation::{self, Fixed, UpperBound};
 use crate::session::Relations;
 use crate::{
-    block, call, error, events, history, index, lookup, runtime, session, ss58, status, storage,
+    block, call, calls, error, events, history, lookup, runtime, session, ss58, status, storage,
     table,
 };
 
@@ -56,13 +56,7 @@ pub(crate) const IDENTITY_LEN: usize = 32;
 const CODE_HASH_BYTES: usize = 32;
 
 /// Table functions registered on every session.
-pub(crate) const FUNCTIONS: [&str; 3] = ["table_changes", "events", "index"];
-
-/// Table functions registered when a session carries a client executor.
-pub(crate) const CALL_FUNCTIONS: [&str; 2] = ["runtime_call", "view_function"];
-
-/// Body columns that require decoding the extrinsic envelope.
-const BODY_COMPONENTS: [&str; 5] = ["preamble", "address", "signature", "call", "extensions"];
+pub(crate) const FUNCTIONS: [&str; 2] = ["events", "keys"];
 
 pub(crate) struct Tables {
     pub store: Arc<Store>,
@@ -99,9 +93,7 @@ pub(crate) struct Statement {
     pub captured: OnceLock<Arc<History>>,
     /// The publication that owns the inputs while planning and result status choose them.
     pub view: ReadView,
-    pub executor: Option<Arc<Executor>>,
     pub declarations_only: bool,
-    pub event_written: parking_lot::Mutex<Option<Box<str>>>,
 }
 
 impl fmt::Debug for Statement {
@@ -114,22 +106,43 @@ impl fmt::Debug for Statement {
 pub(crate) type FieldOwner = Arc<dyn Send + Sync>;
 pub(crate) type FieldOwners = Arc<parking_lot::Mutex<Vec<FieldOwner>>>;
 
-pub(crate) type CatalogKey = (u64, Option<u32>);
-
-/// The store and head shared by a catalogue's pallet schemas.
+/// The declaration history shared by a catalogue's pallet schemas.
 #[derive(Debug)]
 struct CatalogSource {
     store: Arc<Store>,
-    declared_at: u32,
-    key: CatalogKey,
+    key: (u64, [Option<u32>; 2]),
 }
 
 /// A pallet's declared relations: their fields, for declarations and planning alike.
+#[derive(Clone, Copy)]
+pub(crate) enum Catalog {
+    Chain,
+    Changes,
+    Calls,
+    Events,
+}
+
+impl Catalog {
+    pub(crate) fn arm(reference: &TableReference) -> Option<Self> {
+        let name = reference.catalog()?;
+        [Self::Calls, Self::Events].into_iter().find(|catalog| catalog.name() == name)
+    }
+
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Chain => "chain",
+            Self::Changes => "changes",
+            Self::Calls => "calls",
+            Self::Events => "events",
+        }
+    }
+}
+
 struct PalletSchema {
     source: Arc<CatalogSource>,
     pallet: String,
-    /// The entries a runtime through the head declares.
-    members: BTreeSet<String>,
+    members: Arc<BTreeSet<String>>,
+    catalog: Catalog,
     fields: parking_lot::Mutex<BTreeMap<String, Arc<dyn TableProvider>>>,
 }
 
@@ -154,7 +167,12 @@ enum ScanKind {
         upper: Option<u32>,
     },
     Events {
+        arm: Option<TableReference>,
         upper: Option<u32>,
+    },
+    Calls {
+        upper: Option<u32>,
+        arm: Option<TableReference>,
     },
     Extrinsics {
         upper: Option<u32>,
@@ -162,28 +180,18 @@ enum ScanKind {
     Point {
         name: TableReference,
         block: Option<u32>,
+        constraints: Option<Constraints>,
         cached: bool,
     },
     Changes {
         name: TableReference,
-        from_range: RangeInclusive<u32>,
-        chain: Vec<Arc<storage::Declaration>>,
-        declared: storage::Declared,
+        upper: Option<u32>,
     },
     Lookup {
-        events: Option<Box<str>>,
+        function: &'static str,
         entry: Entry,
         value: ScalarValue,
         blocks: RangeInclusive<u32>,
-    },
-    Runtime {
-        executor: Arc<Executor>,
-        function: call::Function,
-        owner: String,
-        name: String,
-        blocks: RangeInclusive<u32>,
-        inputs: Vec<ScalarValue>,
-        layout_block: u32,
     },
 }
 
@@ -192,39 +200,28 @@ impl fmt::Debug for ScanKind {
         match self {
             Self::Fixed(fixed) => f.debug_tuple("Fixed").field(fixed).finish(),
             Self::Blocks { upper } => f.debug_struct("Blocks").field("upper", upper).finish(),
-            Self::Events { upper } => f.debug_struct("Events").field("upper", upper).finish(),
+            Self::Events { upper, arm } => {
+                f.debug_struct("Events").field("upper", upper).field("arm", arm).finish()
+            }
+            Self::Calls { upper, arm } => {
+                f.debug_struct("Calls").field("upper", upper).field("arm", arm).finish()
+            }
             Self::Extrinsics { upper } => {
                 f.debug_struct("Extrinsics").field("upper", upper).finish()
             }
-            Self::Point { name, block, cached } => f
+            Self::Point { name, block, cached, constraints: _ } => f
                 .debug_struct("Point")
                 .field("name", name)
                 .field("block", block)
                 .field("cached", cached)
                 .finish(),
-            Self::Changes { name, from_range, chain: _, declared: _ } => f
-                .debug_struct("Changes")
-                .field("name", name)
-                .field("from_range", from_range)
-                .finish_non_exhaustive(),
-            Self::Lookup { events: written, entry, value: _, blocks } => f
+            Self::Changes { name, upper } => {
+                f.debug_struct("Changes").field("name", name).field("upper", upper).finish()
+            }
+            Self::Lookup { function, entry, value: _, blocks } => f
                 .debug_struct("Lookup")
-                .field("events", written)
+                .field("function", function)
                 .field("entry", entry)
-                .field("blocks", blocks)
-                .finish_non_exhaustive(),
-            Self::Runtime {
-                executor: _,
-                function: _,
-                owner,
-                name,
-                blocks,
-                inputs: _,
-                layout_block: _,
-            } => f
-                .debug_struct("Runtime")
-                .field("owner", owner)
-                .field("name", name)
                 .field("blocks", blocks)
                 .finish_non_exhaustive(),
         }
@@ -232,12 +229,32 @@ impl fmt::Debug for ScanKind {
 }
 
 impl CatalogScan {
+    fn empty_body(
+        &self,
+        statement: &Statement,
+        at: u32,
+        projection: &storage::Projection,
+    ) -> Result<SchemaRef> {
+        if matches!(self.kind, ScanKind::Extrinsics { upper: _ }) && envelope(projection).is_some()
+        {
+            return extrinsics_schema(&statement.view, at, &mut statement.declaration_charge()?);
+        }
+        Ok(Arc::clone(&self.schema))
+    }
+
     fn new(kind: ScanKind, schema: SchemaRef) -> Self {
         Self { kind, schema }
     }
 }
 
 impl TableProvider for CatalogScan {
+    fn constraints(&self) -> Option<&Constraints> {
+        let ScanKind::Point { constraints, name: _, block: _, cached: _ } = &self.kind else {
+            return None;
+        };
+        constraints.as_ref()
+    }
+
     fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
     }
@@ -302,146 +319,26 @@ impl TableFunctionImpl for TableFunction {
             .collect::<Result<_>>()?;
         let values = relation::simplified(state.config_options(), resolved)?;
         let last = statement.tables.head.header().number;
-        match self.name {
-            "table_changes" => call_table_changes(state, &statement, self.name, &values, last),
-            "events" | "index" => call_lookup(&statement, self.name, &values, last),
-            "runtime_call" | "view_function" => call_runtime(&statement, self.name, &values, last),
-            _ => Err(DataFusionError::Plan(format!("invalid arguments for {}", self.name))),
-        }
-    }
-}
-
-fn call_table_changes(
-    state: &SessionState,
-    statement: &Statement,
-    name: &str,
-    values: &[ScalarValue],
-    last: u32,
-) -> Result<Arc<dyn TableProvider>> {
-    let [reference, from, rest @ ..] = values else {
-        return Err(DataFusionError::Plan(format!("invalid arguments for {name}")));
-    };
-    if rest.len() > 1 {
-        return Err(DataFusionError::Plan(format!("invalid arguments for {name}")));
-    }
-    let entry_name = source(state, reference)?;
-    let from = relation::block_number(from)
-        .map_err(|failure| failure.context("invalid table_changes range"))?;
-    let to = rest
-        .first()
-        .map(relation::block_number)
-        .transpose()
-        .map_err(|failure| failure.context("invalid table_changes range"))?
-        .unwrap_or(last);
-    if from > to || to > last {
-        return Err(DataFusionError::Plan(format!(
-            "invalid table_changes range {from}..={to} at session block {last}"
-        )));
-    }
-    let from_range = from..=to;
-    let declared = statement.storage_declarations(&entry_name, to)?;
-    let (chain, schema) = if declared.has_unread(&from_range) {
-        let placeholder = Arc::new(Schema::new(vec![
-            Field::new("block", DataType::UInt32, false),
-            Field::new("hashed", DataType::Boolean, true),
-            Field::new("value", DataType::Null, true),
-        ]));
-        (Vec::new(), block::time::fields(&placeholder))
-    } else {
-        let mut charge = statement.declaration_charge()?;
-        let (chain, _) = declared.chain(&entry_name, &from_range, &mut charge)?;
-        let fields = storage::chain_shape(statement, &entry_name, to, &chain)?.fields();
-        (chain, block::time::fields(&table::views(&fields)))
-    };
-    Ok(Arc::new(CatalogScan::new(
-        ScanKind::Changes { name: entry_name, from_range, chain, declared },
-        schema,
-    )))
-}
-
-fn call_lookup(
-    statement: &Statement,
-    name: &str,
-    values: &[ScalarValue],
-    last: u32,
-) -> Result<Arc<dyn TableProvider>> {
-    let [path, value, range @ ..] = values else {
-        return Err(DataFusionError::Plan(format!("invalid arguments for {name}")));
-    };
-    if range.len() > 2 {
-        return Err(DataFusionError::Plan(format!("invalid arguments for {name}")));
-    }
-    let path_text = text(path)?;
-    let Some(parsed_path) = shukuzo_core::identifier::type_path(&path_text) else {
-        return Err(DataFusionError::Plan(format!("{name} requires a complete type path")));
-    };
-    let start = range.first().map(relation::block_number).transpose()?.unwrap_or(0);
-    let end = range.get(1).map(relation::block_number).transpose()?.unwrap_or(last);
-    if start > end || end > last {
-        return Err(DataFusionError::Plan(format!(
-            "invalid {name} range {start}..={end} at block {last}"
-        )));
-    }
-    let (events_written, schema) = if name == "events" {
-        let mut charge = statement.declaration_charge()?;
-        let fields = events::fields(&statement.view, last, &mut charge)?;
-        let taken = statement.event_written.lock().take();
-        let written = match taken {
-            Some(written) => written,
-            None => format!("events('{path_text}')").into_boxed_str(),
+        let [value] = values.as_slice() else {
+            return Err(DataFusionError::Plan(format!("{} takes one account", self.name)));
         };
-        (Some(written), block::time::fields(&fields))
-    } else {
-        (None, block::time::fields(&index::fields()))
-    };
-    Ok(Arc::new(CatalogScan::new(
-        ScanKind::Lookup {
-            events: events_written,
-            entry: Entry::Index(parsed_path),
-            value: value.clone(),
-            blocks: start..=end,
-        },
-        schema,
-    )))
-}
-
-fn call_runtime(
-    statement: &Statement,
-    name: &str,
-    values: &[ScalarValue],
-    last: u32,
-) -> Result<Arc<dyn TableProvider>> {
-    let Some(executor) = statement.executor.as_ref() else {
-        return Err(DataFusionError::Plan(format!("{name} requires an executor")));
-    };
-    let [owner, method, inputs @ .., point, first, last_arg] = values else {
-        return Err(DataFusionError::Plan(format!(
-            "{name} requires a name and method followed by positional inputs"
-        )));
-    };
-    let blocks = call::blocks(name, point, first, last_arg, last)?;
-    let layout_block = *blocks.end();
-    let function = if name == "runtime_call" { call::Function::Api } else { call::Function::View };
-    let request = call::Request {
-        function,
-        owner: text(owner)?,
-        name: text(method)?,
-        blocks: blocks.clone(),
-        inputs: Vec::from(inputs),
-    };
-    let schema = block::time::fields(&call::fields(statement, &request, layout_block)?);
-    Ok(Arc::new(CatalogScan::new(
-        ScanKind::Runtime {
-            executor: Arc::clone(executor),
-            function,
-            owner: request.owner,
-            name: request.name,
-            blocks,
-            inputs: request.inputs,
-            layout_block,
-        },
-        schema,
-    )))
+        let schema = if self.name == "events" {
+            let mut charge = statement.declaration_charge()?;
+            let fields = events::fields(&statement.view, last, None, &mut charge)?;
+            block::time::fields(&fields)
+        } else {
+            block::time::fields(&crate::index::fields())
+        };
+        Ok(Arc::new(CatalogScan::new(
+            ScanKind::Lookup {
+                function: self.name,
+                entry: Entry::Index(shukuzo_core::schema::declaration::account_path()),
+                value: value.clone(),
+                blocks: 0..=last,
+            },
+            schema,
+        )))
+    }
 }
 
 impl Tables {
@@ -542,15 +439,13 @@ fn reserve(names: &mut BTreeSet<TableReference>, name: &TableReference) -> Resul
     Ok(())
 }
 
-/// The declarations through the head: fixed relations and each pallet's entries as live
-/// `TableProvider`s registered in one catalog list.
-pub(crate) fn declare(
-    default_catalog: &str,
-    default_schema: &str,
-    tables: &Arc<Tables>,
-    view: &ReadView,
-    key: CatalogKey,
-) -> Result<MemoryCatalogProviderList> {
+fn extrinsics_schema(view: &ReadView, block: u32, charge: &mut Charge) -> Result<SchemaRef> {
+    let fields = storage::body_fields(view, block, charge)?;
+    let body = table::extrinsics(table::empty(table::views(&fields))?)?;
+    Ok(block::time::fields(&body.schema()))
+}
+
+fn fixed_schema(tables: &Tables, view: &ReadView) -> Result<MemorySchemaProvider> {
     let fixed = MemorySchemaProvider::new();
     for relation in Fixed::ALL {
         let _ = fixed.register_table(
@@ -559,7 +454,8 @@ pub(crate) fn declare(
         )?;
     }
     let mut catalogue_charge = Charge::default();
-    let events_fields = events::fields(view, tables.head.header().number, &mut catalogue_charge)?;
+    let events_fields =
+        events::fields(view, tables.head.header().number, None, &mut catalogue_charge)?;
     let _ = fixed.register_table(
         String::from("blocks"),
         Arc::new(CatalogScan::new(ScanKind::Blocks { upper: None }, block::fields())),
@@ -567,25 +463,39 @@ pub(crate) fn declare(
     let _ = fixed.register_table(
         String::from("events"),
         Arc::new(CatalogScan::new(
-            ScanKind::Events { upper: None },
+            ScanKind::Events { arm: None, upper: None },
             block::time::fields(&events_fields),
         )),
     )?;
-    let extrinsic_fields =
-        extrinsics_catalog_fields(view, tables.head.header().number, &mut catalogue_charge)?;
-    let body = table::extrinsics(table::empty(table::views(&extrinsic_fields))?)?;
-    let extrinsics_fields = block::time::fields(&body.schema());
+    let extrinsics_fields =
+        extrinsics_schema(view, tables.head.header().number, &mut catalogue_charge)?;
     let _ = fixed.register_table(
         String::from("extrinsics"),
         Arc::new(CatalogScan::new(ScanKind::Extrinsics { upper: None }, extrinsics_fields)),
     )?;
+    let _ = fixed.register_table(
+        String::from("calls"),
+        Arc::new(CatalogScan::new(
+            ScanKind::Calls { arm: None, upper: None },
+            calls::fields(view, tables.head.header().number, None, &mut catalogue_charge)?,
+        )),
+    )?;
     let _ = fixed.register_table(String::from("chains"), Arc::new(table::chains(tables)?))?;
+    Ok(fixed)
+}
+
+/// The declarations through the head: fixed relations and each pallet's entries as live
+/// `TableProvider`s registered in one catalog list.
+pub(crate) fn declare(
+    default_catalog: &str,
+    default_schema: &str,
+    tables: &Arc<Tables>,
+    view: &ReadView,
+    key: &(u64, [Option<u32>; 2]),
+) -> Result<(MemoryCatalogProviderList, call::Functions)> {
+    let fixed = fixed_schema(tables, view)?;
     let code = if tables.code.is_some() { Some(tables.code()?) } else { None };
-    let source = Arc::new(CatalogSource {
-        store: Arc::clone(&tables.store),
-        declared_at: tables.head.header().number,
-        key,
-    });
+    let source = Arc::new(CatalogSource { store: Arc::clone(&tables.store), key: *key });
     let schemas = MemoryCatalogProvider::new();
     let _ = schemas.register_schema(default_schema, Arc::new(fixed))?;
     let reserved =
@@ -604,42 +514,51 @@ pub(crate) fn declare(
         }
     }
     let mut names = BTreeSet::from(reserved);
-    let (through, _) = code::state(tables.head.header().number);
+    let changes = MemoryCatalogProvider::new();
+    let mut functions = call::Functions::default();
+    let last = tables.head.header().number;
+    let state = storage::Rows::through(Kind::Storage, last);
     let declared =
-        view.declared_names(Kind::Storage, through).map_err(error::external("tables"))?;
+        view.declared_names(Kind::Storage, state..=state).map_err(error::external("tables"))?;
     for (pallet, members) in declared {
         reserve(&mut names, &TableReference::bare(pallet.as_str()))?;
-        let schema = PalletSchema {
-            source: Arc::clone(&source),
-            pallet: pallet.clone(),
-            members,
-            fields: parking_lot::Mutex::default(),
-        };
-        let _ = schemas.register_schema(&pallet, Arc::new(schema))?;
+        functions.declare(call::Function::Entry, &pallet, &members);
+        let members = Arc::new(members);
+        for (catalog, family) in [(&schemas, Catalog::Chain), (&changes, Catalog::Changes)] {
+            let schema = PalletSchema {
+                source: Arc::clone(&source),
+                pallet: pallet.clone(),
+                members: Arc::clone(&members),
+                catalog: family,
+                fields: parking_lot::Mutex::default(),
+            };
+            let _ = catalog.register_schema(&pallet, Arc::new(schema))?;
+        }
     }
+    functions.methods(view, last)?;
     let catalogs = MemoryCatalogProviderList::new();
     let _ = catalogs.register_catalog(String::from(default_catalog), Arc::new(schemas));
-    Ok(catalogs)
-}
-
-/// The text of a non-null string constant.
-fn text(value: &ScalarValue) -> Result<String> {
-    #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
-    match value {
-        ScalarValue::Utf8(Some(value))
-        | ScalarValue::Utf8View(Some(value))
-        | ScalarValue::LargeUtf8(Some(value)) => Ok(value.clone()),
-        _ => Err(DataFusionError::Plan(String::from("expected a non-null text constant"))),
+    let _ = catalogs.register_catalog(String::from(Catalog::Changes.name()), Arc::new(changes));
+    for (kind, family) in [(Kind::Call, Catalog::Calls), (Kind::Event, Catalog::Events)] {
+        let catalog = MemoryCatalogProvider::new();
+        for (pallet, members) in
+            view.declared_names(kind, state..=state).map_err(error::external("tables"))?
+        {
+            if members.is_empty() {
+                continue;
+            }
+            let schema = PalletSchema {
+                source: Arc::clone(&source),
+                pallet: pallet.clone(),
+                members: Arc::new(members),
+                catalog: family,
+                fields: parking_lot::Mutex::default(),
+            };
+            let _ = catalog.register_schema(&pallet, Arc::new(schema))?;
+        }
+        let _ = catalogs.register_catalog(String::from(family.name()), Arc::new(catalog));
     }
-}
-
-/// The relation a text constant names, resolved as `state`'s configuration resolves a name.
-fn source(state: &SessionState, value: &ScalarValue) -> Result<TableReference> {
-    let options = state.config_options();
-    Ok(TableReference::parse_str_normalized(
-        &text(value)?,
-        !options.sql_parser.enable_ident_normalization,
-    ))
+    Ok((catalogs, functions))
 }
 
 impl PalletSchema {
@@ -651,34 +570,74 @@ impl PalletSchema {
             return Ok(Some(Arc::clone(table)));
         }
         let entry = TableReference::partial(self.pallet.as_str(), name);
-        let head = self.source.declared_at;
+        let (revision, [execution, _]) = self.source.key;
+        let head = storage::Rows::first_block(execution.expect("a listed name has a runtime"));
         let view = self.source.store.read_view();
-        if view.declaration_key(head).map_err(error::external("declarations"))? != self.source.key {
+        let (current, [selected, _]) =
+            view.declaration_key(head).map_err(error::external("declarations"))?;
+        if (current, selected) != (revision, execution) {
             return Err(DataFusionError::Plan(format!(
                 "the declaration history for {entry} at block {head} changed after the catalogue was opened"
             )));
         }
         // The shared catalogue has no statement pool.
         let mut charge = Charge::default();
+        if let Catalog::Calls | Catalog::Events = self.catalog {
+            let arm = calls::Arm { name: entry, at: head };
+            let table = arm_table(&view, self.catalog, arm, None, &mut charge)?;
+            let table = Arc::clone(self.fields.lock().entry(String::from(name)).or_insert(table));
+            return Ok(Some(table));
+        }
         let history = storage::Declared::read(&view, &entry, head, Charge::default())?;
-        let present = history.at(&entry, head, &mut charge)?.is_some();
-        let (chain, own) = history.chain(&entry, &(0..=head), &mut charge)?;
-        let block = if present { head } else { own.first };
-        let fields = point_fields(None, &entry, &chain, block)?;
+        let (chain, own) = history.point(&entry, head, &mut charge)?;
+        if matches!(self.catalog, Catalog::Changes) {
+            let fields = storage::chain_shape(None, &entry, head, &chain)?.fields();
+            let table: Arc<dyn TableProvider> = Arc::new(CatalogScan::new(
+                ScanKind::Changes { name: entry, upper: None },
+                block::time::fields(&table::views(&fields)),
+            ));
+            let table = Arc::clone(self.fields.lock().entry(String::from(name)).or_insert(table));
+            return Ok(Some(table));
+        }
+        let fields = point_fields(None, &entry, &chain, head)?;
+        let constraints = point_constraints(&own);
         let uncached: Arc<dyn TableProvider> = Arc::new(CatalogScan::new(
-            ScanKind::Point { name: entry.clone(), block: None, cached: false },
+            ScanKind::Point {
+                name: entry.clone(),
+                block: None,
+                constraints: constraints.clone(),
+                cached: false,
+            },
             Arc::clone(&fields),
         ));
-        if !present {
-            return Ok(Some(uncached));
-        }
         let cached: Arc<dyn TableProvider> = Arc::new(CatalogScan::new(
-            ScanKind::Point { name: entry, block: None, cached: true },
+            ScanKind::Point { name: entry, block: None, constraints, cached: true },
             fields,
         ));
         let _ = self.fields.lock().entry(String::from(name)).or_insert(cached);
         Ok(Some(uncached))
     }
+}
+
+fn arm_table(
+    view: &ReadView,
+    catalog: Catalog,
+    arm: calls::Arm,
+    upper: Option<u32>,
+    charge: &mut Charge,
+) -> Result<Arc<dyn TableProvider>> {
+    let (kind, fields) = match catalog {
+        Catalog::Events => {
+            let fields = events::fields(view, arm.at, Some(&arm), charge)?;
+            (ScanKind::Events { arm: Some(arm.name), upper }, block::time::fields(&fields))
+        }
+        Catalog::Calls => {
+            let fields = calls::fields(view, arm.at, Some(&arm), charge)?;
+            (ScanKind::Calls { arm: Some(arm.name), upper }, fields)
+        }
+        Catalog::Changes | Catalog::Chain => unreachable!("a storage name does not name an arm"),
+    };
+    Ok(Arc::new(CatalogScan::new(kind, fields)))
 }
 
 impl SchemaProvider for PalletSchema {
@@ -722,7 +681,6 @@ impl Statement {
         tables: Arc<Tables>,
         view: ReadView,
         parameters: ParamValues,
-        executor: Option<Arc<Executor>>,
         state: &SessionState,
         relations: Relations,
     ) -> Self {
@@ -735,9 +693,7 @@ impl Statement {
             preparation: OnceLock::new(),
             captured: OnceLock::new(),
             view,
-            executor,
             declarations_only: relations == Relations::Declared,
-            event_written: parking_lot::Mutex::new(None),
         }
     }
 
@@ -763,22 +719,41 @@ impl Statement {
         name: TableReference,
         block: u32,
     ) -> Result<Arc<dyn TableProvider>> {
-        let last = self.tables.head.header().number;
-        if block > last {
-            return Err(DataFusionError::External(Box::new(error::SqlError::VersionTooLarge {
-                relation: format!("{name}"),
-                block,
-                head: last,
-            })));
-        }
         let mut charge = self.declaration_charge()?;
-        let (chain, _) =
+        let (chain, own) =
             self.storage_declarations(&name, block)?.point(&name, block, &mut charge)?;
+        if name.catalog() == Some(Catalog::Changes.name()) {
+            let entry = TableReference::partial(
+                name.schema().expect("a storage entry names a pallet"),
+                name.table(),
+            );
+            let fields = storage::chain_shape(Some(self), &entry, block, &chain)?.fields();
+            return Ok(Arc::new(CatalogScan::new(
+                ScanKind::Changes { name: entry, upper: Some(block) },
+                block::time::fields(&table::views(&fields)),
+            )));
+        }
         let fields = point_fields(Some(self), &name, &chain, block)?;
+        let constraints = point_constraints(&own);
         Ok(Arc::new(CatalogScan::new(
-            ScanKind::Point { name, block: Some(block), cached: false },
+            ScanKind::Point { name, block: Some(block), constraints, cached: false },
             fields,
         )))
+    }
+
+    pub(crate) fn arm_provider(
+        &self,
+        catalog: Catalog,
+        name: TableReference,
+        at: u32,
+    ) -> Result<Arc<dyn TableProvider>> {
+        arm_table(
+            &self.view,
+            catalog,
+            calls::Arm { name, at },
+            Some(at),
+            &mut self.declaration_charge()?,
+        )
     }
 
     /// Builds a lightweight versioned fixed-relation provider for `blocks`/`events`/`extrinsics`
@@ -788,26 +763,21 @@ impl Statement {
         name: &str,
         block: u32,
     ) -> Result<Arc<dyn TableProvider>> {
-        let last = self.tables.head.header().number;
-        if block > last {
-            return Err(DataFusionError::External(Box::new(error::SqlError::VersionTooLarge {
-                relation: String::from(name),
-                block,
-                head: last,
-            })));
-        }
         let mut charge = self.declaration_charge()?;
         let (kind, schema) = match name {
             "blocks" => (ScanKind::Blocks { upper: Some(block) }, block::fields()),
             "events" => {
-                let fields = events::fields(&self.view, last, &mut charge)?;
-                (ScanKind::Events { upper: Some(block) }, block::time::fields(&fields))
+                let fields = events::fields(&self.view, block, None, &mut charge)?;
+                (ScanKind::Events { arm: None, upper: Some(block) }, block::time::fields(&fields))
             }
-            "extrinsics" => {
-                let extrinsic_fields = extrinsics_catalog_fields(&self.view, last, &mut charge)?;
-                let body = table::extrinsics(table::empty(table::views(&extrinsic_fields))?)?;
-                (ScanKind::Extrinsics { upper: Some(block) }, block::time::fields(&body.schema()))
-            }
+            "calls" => (
+                ScanKind::Calls { arm: None, upper: Some(block) },
+                calls::fields(&self.view, block, None, &mut charge)?,
+            ),
+            "extrinsics" => (
+                ScanKind::Extrinsics { upper: Some(block) },
+                extrinsics_schema(&self.view, block, &mut charge)?,
+            ),
             _ => {
                 return Err(DataFusionError::Plan(format!(
                     "unsupported table version on {name}: this relation has no block coordinate"
@@ -821,58 +791,6 @@ impl Statement {
         self.fields.lock().push(owner);
     }
 
-    /// The declarations of the `kind` variant `pallet`.`name` that type the authored ranges,
-    /// each from the first of their blocks it types.
-    pub(crate) fn variant_runs(
-        &self,
-        kind: Kind,
-        pallet: &str,
-        name: &str,
-        requested: &BTreeSet<(u32, u32)>,
-        written: &impl fmt::Display,
-    ) -> Result<crate::variant::Runs> {
-        let Some(&last) = requested.iter().map(|(_, end)| end).max() else {
-            return Ok(Ok(Vec::new()));
-        };
-        let mut charge = self.declaration_charge()?;
-        let rows = storage::Rows::read(&self.view, kind, pallet, name, last, &mut charge)?;
-        let mut declared = BTreeMap::new();
-        for &(first, last) in requested {
-            for (index, span, held) in rows.typed(&(first..=last)) {
-                match held {
-                    Held::Typed { declared: Some((resolved, code)), retained: _ } => {
-                        self.record_variant_run(
-                            &mut declared,
-                            index,
-                            rows.interval(index),
-                            Some((resolved, code)),
-                        )?;
-                    }
-                    Held::Typed { declared: None, retained: _ } => {
-                        self.record_variant_run(&mut declared, index, rows.interval(index), None)?;
-                    }
-                    Held::Unread(_) | Held::Untyped(Some(_)) => {
-                        let failure = error::declared::failed(
-                            &self.view,
-                            *span.start(),
-                            &format!("{written}"),
-                            "a variant",
-                            held.reason(),
-                            &mut charge,
-                        )?;
-                        return Ok(Err(Arc::new(failure)));
-                    }
-                    Held::Untyped(None) => {
-                        return Err(error::external("variant")(
-                            shukuzo_store::StoreError::MissingMetadata { block: *span.start() },
-                        ));
-                    }
-                }
-            }
-        }
-        Ok(Ok(declared.into_values().collect()))
-    }
-
     pub(crate) fn field_owners(&self) -> Vec<FieldOwner> {
         self.fields.lock().clone()
     }
@@ -880,6 +798,7 @@ impl Statement {
     pub(crate) fn body_declarations(
         &self,
         blocks: &RangeInclusive<u32>,
+        columns: Option<&str>,
     ) -> Result<Vec<storage::BodyDeclaration>> {
         let mut charge = self.declaration_charge()?;
         let rows =
@@ -889,6 +808,17 @@ impl Statement {
         let mut selected = Vec::new();
         for (_, span, held) in rows.typed(&bodies) {
             let first = *span.start();
+            if let Some(written) = columns
+                && !matches!(held, Held::Typed { declared: Some(_), retained: _ })
+            {
+                return Err(error::declared::envelope(
+                    &self.view,
+                    first,
+                    written,
+                    held,
+                    &mut charge,
+                )?);
+            }
             let (resolved, code) = match held {
                 Held::Typed { declared: Some((resolved, code)), retained: _ } => (resolved, code),
                 Held::Typed { declared: None, retained: _ } => {
@@ -956,67 +886,6 @@ impl Statement {
                 .get()
                 .expect("the statement captured its history before any provider reads it"),
         )
-    }
-
-    fn record_variant_run(
-        &self,
-        declared: &mut BTreeMap<usize, crate::variant::Run>,
-        index: usize,
-        blocks: RangeInclusive<u32>,
-        entry: Option<(&code::declared::Resolved, &[u8; CODE_HASH_BYTES])>,
-    ) -> Result<()> {
-        let btree_map::Entry::Vacant(slot) = declared.entry(index) else { return Ok(()) };
-        let run = match entry {
-            Some((resolved, code)) => self.variant_run(blocks, resolved, code)?,
-            None => crate::variant::Run { blocks, arm: None },
-        };
-        let _ = slot.insert(run);
-        Ok(())
-    }
-
-    fn variant_run(
-        &self,
-        blocks: RangeInclusive<u32>,
-        resolved: &code::declared::Resolved,
-        code: &[u8; CODE_HASH_BYTES],
-    ) -> Result<crate::variant::Run> {
-        let spec = self
-            .tables
-            .store
-            .runtime_version(code)
-            .map_err(error::external("variant"))?
-            .spec_version;
-        let wire = match resolved.definition.as_ref() {
-            code::declared::Definition::Call(wire) | code::declared::Definition::Event(wire) => {
-                wire
-            }
-            code::declared::Definition::Storage { prefix: _, entry: _ }
-            | code::declared::Definition::Extension(_)
-            | code::declared::Definition::Error(_)
-            | code::declared::Definition::Constant(_)
-            | code::declared::Definition::Api(_)
-            | code::declared::Definition::View(_)
-            | code::declared::Definition::Outer(_)
-            | code::declared::Definition::Index(_) => {
-                return Err(DataFusionError::Internal(String::from(
-                    "variant declaration is not an arm",
-                )));
-            }
-        };
-        let tree = shukuzo_core::schema::declaration::Tree::Record(wire.root.fields.clone());
-        let binding =
-            resolved.bind(&tree, &wire.definitions).map_err(error::external("variant"))?;
-        let outer = binding.outer.map(|slot| slot.map(Arc::clone));
-        Ok(crate::variant::Run {
-            blocks,
-            arm: Some(crate::variant::Arm {
-                spec,
-                indices: wire.root.indices,
-                fields: wire.root.fields.clone(),
-                definitions: wire.definitions.clone(),
-                outer,
-            }),
-        })
     }
 
     fn capture_history(
@@ -1312,12 +1181,16 @@ struct PlannedChanges {
     projection: storage::Projection,
 }
 
+struct Signer {
+    address: (String, ScalarValue),
+    runs: Vec<code::declared::Run>,
+}
+
 struct PlannedExtrinsics {
     blocks: RangeInclusive<u32>,
-    selected_components: Option<BTreeSet<String>>,
-    reads_body: BodyRead,
-    signer: Option<(String, ScalarValue)>,
-    projection: storage::Projection,
+    relation: history::Relation,
+    signer: Option<Signer>,
+    calls: Option<Box<calls::Read>>,
 }
 
 struct PlannedPoint {
@@ -1336,18 +1209,6 @@ struct PlannedLookup {
     blocks: RangeInclusive<u32>,
 }
 
-struct PlannedRuntime {
-    executor: Arc<Executor>,
-    request: call::Request,
-    layout_block: u32,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BodyRead {
-    Needed,
-    Omitted,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TimeProjection {
     Included,
@@ -1357,13 +1218,12 @@ enum TimeProjection {
 enum PlannedScan {
     Empty { schema: SchemaRef },
     Fixed(Fixed),
-    Blocks { blocks: RangeInclusive<u32>, reads_body: BodyRead },
-    Events { blocks: RangeInclusive<u32> },
+    Blocks { blocks: RangeInclusive<u32> },
+    Events { blocks: RangeInclusive<u32>, arm: Option<Box<calls::Arm>> },
     Extrinsics(Box<PlannedExtrinsics>),
     Point(Box<PlannedPoint>),
     Changes(Box<PlannedChanges>),
     Lookup(Box<PlannedLookup>),
-    Runtime(Box<PlannedRuntime>),
 }
 
 const _: () = assert!(
@@ -1384,11 +1244,6 @@ const _: () = assert!(
     size_of::<PlannedLookup>() <= 256,
     "planned lookup payload stays bounded behind its box"
 );
-const _: () = assert!(
-    size_of::<PlannedRuntime>() <= 256,
-    "planned runtime payload stays bounded behind its box"
-);
-
 fn collect_scans(
     state: &SessionState,
     statement: &Statement,
@@ -1566,32 +1421,6 @@ fn scan_uses_column(scan: &TableScan, name: &str) -> bool {
     }
 }
 
-fn selected_body_components(scan: &TableScan) -> Option<BTreeSet<String>> {
-    let indices = scan.projection.as_ref()?;
-    let schema = scan.source.schema();
-    let mut selected = BTreeSet::new();
-    for &index in indices {
-        if let Some(field) = schema.fields().get(index)
-            && BODY_COMPONENTS.contains(&field.name().as_str())
-        {
-            let _ = selected.insert(field.name().clone());
-        }
-    }
-    Some(selected)
-}
-
-fn body_component_refs<'selected>(
-    selected: Option<&'selected BTreeSet<String>>,
-    signer: Option<&(String, ScalarValue)>,
-) -> Option<BTreeSet<&'selected str>> {
-    let set = selected?;
-    let mut refs: BTreeSet<&str> = set.iter().map(String::as_str).collect();
-    if signer.is_some() {
-        let _ = refs.insert("address");
-    }
-    Some(refs)
-}
-
 fn select_blocks(
     statement: &Statement,
     mut blocks: RangeInclusive<u32>,
@@ -1613,82 +1442,6 @@ struct ScanFilters<'plan> {
     filters: &'plan [Expr],
     times: Option<&'plan block::time::Filter>,
     projected_time: TimeProjection,
-}
-
-fn plan_declared_scan(
-    statement: &Statement,
-    catalog_scan: &CatalogScan,
-    scan: &TableScan,
-    filters: &ScanFilters<'_>,
-    projection: &storage::Projection,
-) -> Result<PlannedScan> {
-    let last = statement.tables.head.header().number;
-    match &catalog_scan.kind {
-        ScanKind::Point { name, block, cached } => {
-            if !*cached {
-                let at = block.unwrap_or(last);
-                let mut charge = statement.declaration_charge()?;
-                let _ = statement.storage_declarations(name, at)?.point(name, at, &mut charge)?;
-            }
-        }
-        ScanKind::Extrinsics { upper } => {
-            let cap = upper.unwrap_or(last);
-            let blocks =
-                relation::block_bounds(filters.filters, "block", 1..=cap, UpperBound::Preserve);
-            let blocks =
-                select_blocks(statement, blocks, filters.times, filters.projected_time, "block")?;
-            let signer = relation::address_equality(filters.filters);
-            let selected_components = selected_body_components(scan);
-            let reads_body =
-                signer.is_some() || selected_components.as_ref().is_none_or(|set| !set.is_empty());
-            if reads_body && !blocks.is_empty() {
-                let selected = statement.body_declarations(&blocks)?;
-                let component_refs =
-                    body_component_refs(selected_components.as_ref(), signer.as_ref());
-                let _ = storage::bodies(
-                    Some(statement),
-                    &blocks,
-                    &selected,
-                    component_refs.as_ref(),
-                    projection,
-                )?;
-            }
-        }
-        ScanKind::Changes { name, from_range, chain, declared } => {
-            if chain.is_empty() {
-                let blocks = relation::block_bounds(
-                    filters.filters,
-                    "block",
-                    from_range.clone(),
-                    UpperBound::Clamp,
-                );
-                let blocks = select_blocks(
-                    statement,
-                    blocks,
-                    filters.times,
-                    filters.projected_time,
-                    "block",
-                )?;
-                let mut charge = statement.declaration_charge()?;
-                let _ = declared.runs(name, &blocks, &mut charge)?;
-                let _ = declared.chain(name, from_range, &mut charge)?;
-            }
-        }
-        ScanKind::Fixed(_)
-        | ScanKind::Blocks { upper: _ }
-        | ScanKind::Events { upper: _ }
-        | ScanKind::Lookup { events: _, entry: _, value: _, blocks: _ }
-        | ScanKind::Runtime {
-            executor: _,
-            function: _,
-            owner: _,
-            name: _,
-            blocks: _,
-            inputs: _,
-            layout_block: _,
-        } => {}
-    }
-    Ok(PlannedScan::Empty { schema: Arc::clone(&catalog_scan.schema) })
 }
 
 fn fold_scan_filter(simplifier: &ExprSimplifier, empty: &DFSchema, filter: Expr) -> Result<Expr> {
@@ -1748,61 +1501,72 @@ fn plan_scan(
         TimeProjection::Omitted
     };
     let filters = ScanFilters { filters: &combined, times: times.as_ref(), projected_time };
-    if statement.declarations_only {
-        return plan_declared_scan(statement, catalog_scan, scan, &filters, &projection);
+    if statement.declarations_only
+        && !(matches!(catalog_scan.kind, ScanKind::Extrinsics { upper: _ })
+            && envelope(&projection).is_some())
+    {
+        if let ScanKind::Changes { name, upper } = &catalog_scan.kind {
+            let at = upper.unwrap_or(last);
+            let mut charge = statement.declaration_charge()?;
+            let (chain, _) =
+                statement.storage_declarations(name, at)?.point(name, at, &mut charge)?;
+            let fields = storage::chain_shape(Some(statement), name, at, &chain)?.fields();
+            return Ok(PlannedScan::Empty { schema: block::time::fields(&table::views(&fields)) });
+        }
+        if let ScanKind::Point { name, block, cached: false, constraints: _ } = &catalog_scan.kind {
+            let at = block.unwrap_or(last);
+            let mut charge = statement.declaration_charge()?;
+            let _ = statement.storage_declarations(name, at)?.point(name, at, &mut charge)?;
+        }
+        return Ok(PlannedScan::Empty { schema: Arc::clone(&catalog_scan.schema) });
     }
     match &catalog_scan.kind {
         ScanKind::Fixed(fixed) => Ok(PlannedScan::Fixed(*fixed)),
-        ScanKind::Blocks { upper } => {
-            plan_blocks_scan(statement, scan, *upper, &filters, collected)
-        }
-        ScanKind::Events { upper } => {
-            let cap = upper.unwrap_or(last);
-            let blocks =
-                relation::block_bounds(filters.filters, "block", 0..=cap, UpperBound::Preserve);
+        ScanKind::Blocks { upper } => plan_blocks_scan(statement, *upper, &filters, collected),
+        ScanKind::Events { upper, arm } => {
+            let (cap, blocks) = history_bounds(filters.filters, 0, last, *upper);
             let blocks =
                 select_blocks(statement, blocks, filters.times, filters.projected_time, "block")?;
-            if !blocks.is_empty() {
-                collected
-                    .inputs
-                    .push(Requested { entries: BTreeSet::new(), blocks: blocks.clone() });
-                collected.lookups.push(LookupSource::Events(blocks.clone()));
+            let arm = arm.clone().map(|name| Box::new(calls::Arm { name, at: cap }));
+            if blocks.is_empty() {
+                let fields = events::fields(
+                    &statement.view,
+                    cap,
+                    arm.as_deref(),
+                    &mut statement.declaration_charge()?,
+                )?;
+                return Ok(PlannedScan::Empty { schema: block::time::fields(&fields) });
             }
-            Ok(PlannedScan::Events { blocks })
+            collected.inputs.push(Requested { entries: BTreeSet::new(), blocks: blocks.clone() });
+            collected.lookups.push(LookupSource::Events(blocks.clone()));
+            Ok(PlannedScan::Events { blocks, arm })
         }
-        ScanKind::Extrinsics { upper } => {
-            plan_extrinsics_scan(statement, scan, *upper, &filters, projection, collected)
+        ScanKind::Calls { upper, arm: _ } | ScanKind::Extrinsics { upper } => {
+            plan_extrinsics_scan(statement, catalog_scan, *upper, &filters, projection, collected)
         }
-        ScanKind::Point { name, block, cached: _ } => {
+        ScanKind::Point { name, block, cached: _, constraints: _ } => {
             plan_point_scan(statement, name, *block, &filters)
         }
-        ScanKind::Changes { name: _, from_range: _, chain: _, declared: _ } => {
-            plan_changes_scan(statement, &catalog_scan.kind, &filters, projection, collected)
+        ScanKind::Changes { name, upper } => {
+            plan_changes_scan(statement, name, *upper, &filters, projection, collected)
         }
-        ScanKind::Lookup { events: _, entry: _, value: _, blocks: _ } => {
-            plan_lookup_scan(statement, &catalog_scan.kind, &filters, collected)
+        ScanKind::Lookup { function: _, entry: _, value: _, blocks: _ } => {
+            plan_lookup_scan(statement, &catalog_scan.kind, &scan.table_name, &filters, collected)
         }
-        ScanKind::Runtime {
-            executor: _,
-            function: _,
-            owner: _,
-            name: _,
-            blocks: _,
-            inputs: _,
-            layout_block: _,
-        } => plan_runtime_scan(statement, &catalog_scan.kind, &filters),
     }
 }
 
 fn plan_lookup_scan(
     statement: &Statement,
     kind: &ScanKind,
+    name: &TableReference,
     filters: &ScanFilters<'_>,
     collected: &mut Collected,
 ) -> Result<PlannedScan> {
-    let ScanKind::Lookup { events: written, entry, value, blocks } = kind else {
+    let ScanKind::Lookup { function, entry, value, blocks } = kind else {
         unreachable!("plan_lookup_scan only handles Lookup scans");
     };
+    let written = if *function == "events" { Some(Box::from(name.table())) } else { None };
     let blocks =
         relation::block_bounds(filters.filters, "block", blocks.clone(), UpperBound::Clamp);
     let blocks = select_blocks(statement, blocks, filters.times, filters.projected_time, "block")?;
@@ -1822,102 +1586,123 @@ fn plan_lookup_scan(
     })))
 }
 
-fn plan_runtime_scan(
-    statement: &Statement,
-    kind: &ScanKind,
-    filters: &ScanFilters<'_>,
-) -> Result<PlannedScan> {
-    let ScanKind::Runtime {
-        executor,
-        function,
-        owner,
-        name,
-        blocks,
-        inputs: call_inputs,
-        layout_block,
-    } = kind
-    else {
-        unreachable!("plan_runtime_scan only handles Runtime scans");
-    };
-    let blocks =
-        relation::block_bounds(filters.filters, "block", blocks.clone(), UpperBound::Clamp);
-    let blocks = select_blocks(statement, blocks, filters.times, filters.projected_time, "block")?;
-    Ok(PlannedScan::Runtime(Box::new(PlannedRuntime {
-        executor: Arc::clone(executor),
-        request: call::Request {
-            function: *function,
-            owner: owner.clone(),
-            name: name.clone(),
-            blocks,
-            inputs: call_inputs.clone(),
-        },
-        layout_block: *layout_block,
-    })))
-}
-
 fn plan_blocks_scan(
     statement: &Statement,
-    scan: &TableScan,
     upper: Option<u32>,
     filters: &ScanFilters<'_>,
     collected: &mut Collected,
 ) -> Result<PlannedScan> {
-    let head = statement.tables.head.header().number;
-    let cap = upper.unwrap_or(head);
-    let blocks = relation::block_bounds(filters.filters, "number", 0..=cap, UpperBound::Clamp);
-    let blocks = select_blocks(statement, blocks, filters.times, filters.projected_time, "number")?;
-    let reads_body =
-        if scan_uses_column(scan, "body") { BodyRead::Needed } else { BodyRead::Omitted };
+    let cap = match upper {
+        Some(block) => block,
+        None => statement.tables.head.header().number,
+    };
+    let blocks = relation::block_bounds(filters.filters, "block", 0..=cap, UpperBound::Clamp);
+    let blocks = select_blocks(statement, blocks, filters.times, filters.projected_time, "block")?;
     if !blocks.is_empty() {
         availability::requested(&blocks, &statement.tables.head)
             .map_err(error::external("blocks"))?;
-        let entries = if reads_body == BodyRead::Needed {
-            BTreeSet::from([Entry::Extrinsics])
-        } else {
-            BTreeSet::new()
-        };
-        collected.inputs.push(Requested { entries, blocks: blocks.clone() });
+        collected.inputs.push(Requested { entries: BTreeSet::new(), blocks: blocks.clone() });
     }
-    Ok(PlannedScan::Blocks { blocks, reads_body })
+    Ok(PlannedScan::Blocks { blocks })
+}
+
+fn envelope(projection: &storage::Projection) -> Option<&'static str> {
+    match (projection.uses("address"), projection.uses("extensions")) {
+        (true, true) => Some("address and extensions"),
+        (true, false) => Some("address"),
+        (false, true) => Some("extensions"),
+        (false, false) => None,
+    }
+}
+
+/// A version constrains the relation. Unversioned reads beyond the head require a coverage error.
+fn history_bounds(
+    filters: &[Expr],
+    first: u32,
+    head: u32,
+    version: Option<u32>,
+) -> (u32, RangeInclusive<u32>) {
+    let (last, bound) = match version {
+        Some(block) => (block, UpperBound::Clamp),
+        None => (head, UpperBound::Preserve),
+    };
+    (last, relation::block_bounds(filters, "block", first..=last, bound))
 }
 
 fn plan_extrinsics_scan(
     statement: &Statement,
-    scan: &TableScan,
+    catalog_scan: &CatalogScan,
     upper: Option<u32>,
     filters: &ScanFilters<'_>,
-    projection: storage::Projection,
+    mut projection: storage::Projection,
     collected: &mut Collected,
 ) -> Result<PlannedScan> {
     let last = statement.tables.head.header().number;
-    let cap = upper.unwrap_or(last);
-    let blocks = relation::block_bounds(filters.filters, "block", 1..=cap, UpperBound::Preserve);
+    let (cap, blocks) = history_bounds(filters.filters, 1, last, upper);
     let blocks = select_blocks(statement, blocks, filters.times, filters.projected_time, "block")?;
-    let signer = relation::address_equality(filters.filters);
-    let selected_components = selected_body_components(scan);
-    let reads_body =
-        if signer.is_some() || selected_components.as_ref().is_none_or(|set| !set.is_empty()) {
-            BodyRead::Needed
-        } else {
-            BodyRead::Omitted
-        };
-    let visible = *blocks.start()..=(*blocks.end()).min(last);
-    if !visible.is_empty() {
-        collected.inputs.push(Requested {
-            entries: BTreeSet::from([Entry::Extrinsics]),
-            blocks: visible.clone(),
-        });
-        if signer.is_some() {
-            collected.lookups.push(LookupSource::Signers(visible));
-        }
+    if blocks.is_empty() {
+        let schema = catalog_scan.empty_body(statement, cap, &projection)?;
+        return Ok(PlannedScan::Empty { schema });
     }
-    Ok(PlannedScan::Extrinsics(Box::new(PlannedExtrinsics {
-        blocks,
-        selected_components,
-        reads_body,
-        signer,
-        projection,
-    })))
+    if !statement.declarations_only {
+        availability::requested(&blocks, &statement.tables.head)
+            .map_err(error::external("extrinsics"))?;
+    }
+    let address = relation::address_equality(filters.filters);
+    if address.is_some()
+        && let Some(columns) = &mut projection.columns
+    {
+        let _ = columns.insert(String::from("address"));
+    }
+    let mut calls = None;
+    let mut charge = statement.declaration_charge()?;
+    let written = envelope(&projection);
+    let is_call = matches!(catalog_scan.kind, ScanKind::Calls { arm: _, upper: _ });
+    let (relation, signer) = if is_call || written.is_some() {
+        let runs = if is_call {
+            error::declared::Rule::Call.read(&statement.view, &blocks, "calls", &mut charge)?
+        } else if address.is_some() {
+            statement
+                .view
+                .runtime_runs(&blocks, &mut charge)
+                .map_err(error::external("extrinsics"))?
+        } else {
+            Vec::new()
+        };
+        let selected =
+            statement.body_declarations(&blocks, if is_call { None } else { written })?;
+        if let ScanKind::Calls { arm, upper: _ } = &catalog_scan.kind {
+            let arm = arm.clone().map(|name| calls::Arm { name, at: cap });
+            calls = Some(Box::new(calls::Read::try_new(
+                statement,
+                &selected,
+                arm.as_ref(),
+                &blocks,
+                &projection,
+            )?));
+            let mut columns = BTreeSet::from([String::from("call")]);
+            if projection.uses("address") {
+                let _ = columns.insert(String::from("address"));
+            }
+            projection.columns = Some(columns);
+        }
+        let aligned = storage::bodies(Some(statement), &blocks, &selected, &projection)?;
+        let declarations = selected.into_iter().map(Arc::new).collect();
+        let body = history::Relation::AlignedBodies { aligned: Arc::new(aligned), declarations };
+        (body, address.map(|address| Signer { address, runs }))
+    } else {
+        (history::Relation::BodyPositions, None)
+    };
+    if statement.declarations_only {
+        return Ok(PlannedScan::Empty { schema: Arc::clone(&catalog_scan.schema) });
+    }
+    collected
+        .inputs
+        .push(Requested { entries: BTreeSet::from([Entry::Extrinsics]), blocks: blocks.clone() });
+    if signer.is_some() {
+        collected.lookups.push(LookupSource::Signers(blocks.clone()));
+    }
+    Ok(PlannedScan::Extrinsics(Box::new(PlannedExtrinsics { blocks, relation, signer, calls })))
 }
 
 fn plan_point_scan(
@@ -1928,13 +1713,6 @@ fn plan_point_scan(
 ) -> Result<PlannedScan> {
     let last = statement.tables.head.header().number;
     let at = block.unwrap_or(last);
-    if at > last {
-        return Err(DataFusionError::External(Box::new(error::SqlError::VersionTooLarge {
-            relation: format!("{name}"),
-            block: at,
-            head: last,
-        })));
-    }
     let mut charge = statement.declaration_charge()?;
     let (chain, own) = statement.storage_declarations(name, at)?.point(name, at, &mut charge)?;
     let keys = relation::key_equalities(filters.filters);
@@ -1971,24 +1749,20 @@ fn plan_point_scan(
 
 fn plan_changes_scan(
     statement: &Statement,
-    kind: &ScanKind,
+    name: &TableReference,
+    upper: Option<u32>,
     filters: &ScanFilters<'_>,
     projection: storage::Projection,
     collected: &mut Collected,
 ) -> Result<PlannedScan> {
-    let ScanKind::Changes { name, from_range, chain, declared } = kind else {
-        unreachable!("plan_changes_scan only handles Changes scans");
-    };
-    let blocks =
-        relation::block_bounds(filters.filters, "block", from_range.clone(), UpperBound::Clamp);
-    let blocks = select_blocks(statement, blocks, filters.times, filters.projected_time, "block")?;
+    let (last, blocks) =
+        history_bounds(filters.filters, 0, statement.tables.head.header().number, upper);
+    let declared = statement.storage_declarations(name, last)?;
     let mut charge = statement.declaration_charge()?;
-    if chain.is_empty() {
-        let _ = declared.runs(name, &blocks, &mut charge)?;
-        let _ = declared.chain(name, from_range, &mut charge)?;
-    }
+    let (chain, _) = declared.point(name, last, &mut charge)?;
+    let blocks = select_blocks(statement, blocks, filters.times, filters.projected_time, "block")?;
     let held = statement.view.write_ranges(&statement.tables.head);
-    availability::require_kept(&held, &blocks).map_err(error::external("table_changes"))?;
+    availability::require_kept(&held, &blocks).map_err(error::external("changes"))?;
     let runs = declared.runs(name, &blocks, &mut charge)?;
     if !blocks.is_empty() {
         collected.inputs.push(Requested {
@@ -1999,9 +1773,9 @@ fn plan_changes_scan(
     let keys = relation::key_equalities(filters.filters);
     Ok(PlannedScan::Changes(Box::new(PlannedChanges {
         name: name.clone(),
-        chain: Vec::from(chain.as_slice()),
+        chain,
         runs,
-        from_range: from_range.clone(),
+        from_range: *blocks.start()..=last,
         blocks,
         keys,
         projection,
@@ -2013,15 +1787,16 @@ fn build_provider(statement: &Statement, prepared: PlannedScan) -> Result<Arc<dy
     let provider: Arc<dyn TableProvider> = match prepared {
         PlannedScan::Empty { schema } => Arc::new(EmptyTable::new(schema)),
         PlannedScan::Fixed(fixed) => build_fixed(statement, fixed)?,
-        PlannedScan::Blocks { blocks, reads_body } => build_blocks(statement, blocks, reads_body)?,
-        PlannedScan::Events { blocks } => Arc::new(events::ordinary(statement, blocks)?),
+        PlannedScan::Blocks { blocks } => build_blocks(statement, blocks)?,
+        PlannedScan::Events { blocks, arm } => {
+            Arc::new(events::ordinary(statement, blocks, arm.as_deref())?)
+        }
         PlannedScan::Extrinsics(extrinsics) => Arc::new(build_extrinsics(
             statement,
             extrinsics.blocks,
-            extrinsics.selected_components.as_ref(),
-            extrinsics.reads_body,
+            &extrinsics.relation,
             extrinsics.signer.as_ref(),
-            &extrinsics.projection,
+            extrinsics.calls,
         )?),
         PlannedScan::Point(point) => {
             writes = point.writes;
@@ -2043,14 +1818,13 @@ fn build_provider(statement: &Statement, prepared: PlannedScan) -> Result<Arc<dy
                 lookup.blocks,
                 &written,
             )?),
-            None => Arc::new(index::table(statement, lookup.entry, &lookup.value, lookup.blocks)?),
+            None => Arc::new(crate::index::table(
+                statement,
+                lookup.entry,
+                &lookup.value,
+                lookup.blocks,
+            )?),
         },
-        PlannedScan::Runtime(runtime) => Arc::new(call::table(
-            statement,
-            runtime.executor,
-            &runtime.request,
-            runtime.layout_block,
-        )?),
     };
     if provider.schema().index_of("block").is_ok()
         && provider.schema().index_of("timestamp").is_err()
@@ -2095,37 +1869,24 @@ fn build_scan_plan(
 fn build_fixed(statement: &Statement, fixed: Fixed) -> Result<Arc<dyn TableProvider>> {
     let head = &statement.tables.head;
     let blocks = 0..=head.header().number;
-    let (table, entries): (Arc<dyn TableProvider>, _) = match fixed {
-        Fixed::Runtimes => (
-            Arc::new(runtime::table(&statement.tables.store, statement.preparation()?.source())?),
-            code_entries(),
-        ),
-        Fixed::RuntimeHistory => {
-            (Arc::new(runtime::history(&statement.preparation()?, blocks.clone())?), code_entries())
-        }
+    let table: Arc<dyn TableProvider> = match fixed {
+        Fixed::Runtimes => Arc::new(runtime::table(statement.preparation()?.as_ref())?),
+        Fixed::Metadata => Arc::new(crate::metadata::Metadata {
+            view: statement.view.clone(),
+            head: head.header().number,
+        }),
     };
     let plan =
         LogicalPlanBuilder::scan("input", datasource::provider_as_source(table), None)?.build()?;
-    Ok(Arc::new(status::table(statement, plan, Some(entries), blocks)?))
+    Ok(Arc::new(status::table(statement, plan, Some(code_entries()), blocks)?))
 }
 
 fn build_blocks(
     statement: &Statement,
     blocks: RangeInclusive<u32>,
-    reads_body: BodyRead,
 ) -> Result<Arc<dyn TableProvider>> {
     if blocks.is_empty() {
         return Ok(Arc::new(EmptyTable::new(block::fields())));
-    }
-    let body = BTreeSet::from([Entry::Extrinsics]);
-    if reads_body == BodyRead::Needed {
-        let required = (*blocks.start()).max(1)..=*blocks.end();
-        if !required.is_empty() {
-            statement
-                .captured()
-                .require(&body, required, None)
-                .map_err(error::external("blocks body"))?;
-        }
     }
     let prepared = statement.preparation()?;
     let table = block::table(&prepared, blocks.clone())
@@ -2156,7 +1917,7 @@ fn blocks_not_kept(statement: &Statement, failure: DataFusionError) -> DataFusio
 fn build_changes(statement: &Statement, changes: PlannedChanges) -> Result<ViewTable> {
     if changes.blocks.is_empty() {
         let fields = storage::chain_shape(
-            statement,
+            Some(statement),
             &changes.name,
             *changes.from_range.end(),
             &changes.chain,
@@ -2165,7 +1926,7 @@ fn build_changes(statement: &Statement, changes: PlannedChanges) -> Result<ViewT
         return Ok(ViewTable::new(table::empty(table::views(&fields))?, None));
     }
     availability::require_kept(statement.captured().writes(), &changes.blocks)
-        .map_err(error::external("table_changes"))?;
+        .map_err(error::external("changes"))?;
     let aligned = storage::align(
         statement,
         &changes.name,
@@ -2187,56 +1948,26 @@ fn build_changes(statement: &Statement, changes: PlannedChanges) -> Result<ViewT
 fn build_extrinsics(
     statement: &Statement,
     blocks: RangeInclusive<u32>,
-    selected_components: Option<&BTreeSet<String>>,
-    reads_body: BodyRead,
-    signer: Option<&(String, ScalarValue)>,
-    projection: &storage::Projection,
+    relation: &history::Relation,
+    signer: Option<&Signer>,
+    calls: Option<Box<calls::Read>>,
 ) -> Result<ViewTable> {
     let entry = Entry::Extrinsics;
-    if blocks.is_empty() {
-        let mut charge = statement.declaration_charge()?;
-        let fields = table::views(&storage::body_fields(
-            &statement.view,
-            statement.tables.head.header().number,
-            &mut charge,
-        )?);
-        return table::extrinsics(table::empty(fields)?);
-    }
-    let visible = *blocks.start()..=(*blocks.end()).min(statement.tables.head.header().number);
-    let held = if visible.is_empty() {
-        Vec::new()
-    } else {
-        let captured = statement.captured();
-        captured.kept_from(*visible.start()).map_err(error::external("extrinsics"))?;
-        captured.kept(&entry, visible).map_err(error::external("extrinsics"))?
-    };
+    let captured = statement.captured();
+    captured.kept_from(*blocks.start()).map_err(error::external("extrinsics"))?;
+    let held = captured.kept(&entry, blocks.clone()).map_err(error::external("extrinsics"))?;
     availability::require_kept(&held, &blocks).map_err(error::external("extrinsics"))?;
-    let (relation, postings) = if reads_body == BodyRead::Needed {
-        let mut charge = statement.declaration_charge()?;
-        let signed = error::declared::read_extrinsics(&statement.view, &blocks, &mut charge)?;
-        let selected = statement.body_declarations(&blocks)?;
-        let component_refs = body_component_refs(selected_components, signer);
-        let aligned = storage::bodies(
-            Some(statement),
-            &blocks,
-            &selected,
-            component_refs.as_ref(),
-            projection,
-        )?;
-        let postings = match signer {
-            Some(signer) => signer_postings(statement, &blocks, signer, &signed)?,
-            None => Vec::new(),
-        };
-        let declarations = selected.into_iter().map(Arc::new).collect();
-        (history::Relation::AlignedBodies { aligned: Arc::new(aligned), declarations }, postings)
-    } else {
-        (history::Relation::BodyPositions, Vec::new())
+    let postings = match signer {
+        Some(signer) => signer_postings(statement, &blocks, &signer.address, &signer.runs)?,
+        None => Vec::new(),
     };
     let first = *blocks.start();
-    let plan =
-        history::read(statement, &entry, blocks.clone(), first, &relation, None, postings)?.1;
-    let table = table::extrinsics(plan)?;
-    status::table(statement, table.logical_plan().clone(), Some(BTreeSet::from([entry])), blocks)
+    let plan = history::read(statement, &entry, blocks.clone(), first, relation, None, postings)?.1;
+    let plan = match calls {
+        Some(read) => read.plan(plan)?,
+        None => table::extrinsics(plan)?.logical_plan().clone(),
+    };
+    status::table(statement, plan, Some(BTreeSet::from([entry])), blocks)
 }
 
 /// A signer's runs over `blocks`, one per runtime: the postings of its index where the runtime's
@@ -2289,30 +2020,13 @@ fn signer_postings(
     Ok(signed)
 }
 
-fn extrinsics_catalog_fields(view: &ReadView, head: u32, charge: &mut Charge) -> Result<SchemaRef> {
-    let fields = storage::body_fields(view, head, charge)?;
-    let is_raw =
-        fields.field_with_name("value").is_ok_and(|field| *field.data_type() == DataType::Binary);
-    if !is_raw {
-        return Ok(fields);
+// The key fields lead the schema in the declared hashers' order.
+fn point_constraints(declaration: &storage::Declaration) -> Option<Constraints> {
+    let keys = declaration.hasher_count();
+    if keys == 0 {
+        return None;
     }
-    let call_members = vec![
-        Arc::new(Field::new("pallet", DataType::Utf8View, true)),
-        Arc::new(Field::new("name", DataType::Utf8View, true)),
-        Arc::new(Field::new("encoded", DataType::BinaryView, true)),
-    ];
-    let components = vec![
-        Arc::new(Field::new("preamble", DataType::UInt8, true)),
-        Arc::new(Field::new("address", DataType::Null, true)),
-        Arc::new(Field::new("signature", DataType::Null, true)),
-        Arc::new(Field::new("call", DataType::Struct(Fields::from(call_members)), true)),
-        Arc::new(Field::new("extensions", DataType::Null, true)),
-    ];
-    Ok(shukuzo_store::schema::extrinsics(&Field::new(
-        "value",
-        DataType::Struct(Fields::from(components)),
-        true,
-    )))
+    Some(Constraints::new_unverified(vec![Constraint::PrimaryKey((0..keys).collect())]))
 }
 
 fn point_fields(
@@ -2389,9 +2103,7 @@ pub(crate) mod tests {
                 preparation: OnceLock::new(),
                 captured,
                 view,
-                executor: None,
                 declarations_only: false,
-                event_written: parking_lot::Mutex::new(None),
             }
         }
     }

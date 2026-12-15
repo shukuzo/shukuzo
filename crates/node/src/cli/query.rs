@@ -7,7 +7,7 @@ use crate::cli::Format;
 pub struct Query {
     /// The running node's Flight SQL URI.
     pub uri: url::Url,
-    /// The statement, such as "SELECT number, hash FROM blocks LIMIT 10"; absent, the prompt.
+    /// The statement, such as "SELECT block, hash FROM blocks LIMIT 10"; absent, the prompt.
     pub sql: Option<String>,
     /// A table on standard output, or the rows as JSON, CSV or Parquet.
     pub format: Format,

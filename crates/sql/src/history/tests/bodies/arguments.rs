@@ -97,14 +97,6 @@ async fn query_arguments_reencode_exactly() {
             bytes.extend(bodies::Call::Ledger(bodies::Ledger::Empty).encode());
             OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&bytes)).unwrap()
         };
-        let (_genesis_directory, genesis, _, _, _) = tests::runtimes::setup(
-            &[state.clone()],
-            serde_json::json!({}),
-            serde_json::json!({}),
-            0,
-        );
-        genesis.close_all().unwrap();
-        let mut index_session = tests::session(&genesis, 64 << 20).await;
         let (_directory, store, _, _document) = tests::closed(
             vec![state.clone(), state.clone(), state],
             [Vec::new(), vec![body(3), body(5)], Vec::new()],
@@ -112,7 +104,6 @@ async fn query_arguments_reencode_exactly() {
             &[],
         );
         let mut session = tests::session(&store, 64 << 20).await;
-        let path = path.segments.join("::");
         {
             let aliased = if !recursive {
                 let sql = "SELECT key_0 AS value, NULL, value AS expected FROM \"Ledger\".\"Keys\" ORDER BY expected";
@@ -143,16 +134,9 @@ async fn query_arguments_reencode_exactly() {
             );
             for row in 0..2 {
                 let parameter = ScalarValue::try_from_array(value, row).unwrap();
-                let query = format!(
-                    "SELECT key FROM index('{path}', {}, 0, 0)",
-                    tests::constant(&parameter)
-                );
-                let result = tests::rows(&mut index_session, &query).await;
-                assert_eq!(result.num_rows(), 1, "index");
-                assert_eq!(
-                    result.column(0).as_binary_view().value(0),
-                    [prefix.clone(), encoded([3, 5][row])].concat()
-                );
+                let query = format!("SELECT Ledger.Keys({})", tests::constant(&parameter));
+                let result = tests::rows(&mut session, &query).await;
+                assert_eq!(result.column(0), &values.column(1).slice(row, 1));
                 let field = index_domain.field();
                 let array = crate::relation::array(&parameter, field).unwrap();
                 let bytes =

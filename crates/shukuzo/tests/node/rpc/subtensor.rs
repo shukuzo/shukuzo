@@ -192,7 +192,7 @@ async fn assert_answer(node: &Node, method: &str, params: Value, expected: &Valu
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subtensor_numbers_match_runtime_answers_and_registered_names() {
-    let document = include_str!("../../../../../docs/QUERYING.md");
+    let document = include_str!("../../../../../docs/OPERATING.md");
     let section = document.split("\n## Subtensor queries\n").nth(1).unwrap();
     let mut request: Value =
         serde_json::from_str(section.split("-d '").nth(1).unwrap().split('\'').next().unwrap())

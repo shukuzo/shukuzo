@@ -948,7 +948,7 @@ async fn status_metrics_preserve_sdk_descriptors_and_global_registrations() {
 /// replaced `state_queryStorageAt` answering as the SDK's safe method answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rpc_methods_match_sdk_and_served_ethereum_methods() {
-    let document = include_str!("../../../../docs/QUERYING.md");
+    let document = include_str!("../../../../docs/OPERATING.md");
     let section = document.split("\n## Discover methods\n").nth(1).unwrap();
     let request: Value =
         serde_json::from_str(section.split("-d '").nth(1).unwrap().split('\'').next().unwrap())
@@ -1130,7 +1130,7 @@ async fn in_memory_answers_every_listed_method() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn documented_rpc_read_proof_checks_a_trusted_root() {
-    let document = include_str!("../../../../docs/QUERYING.md");
+    let document = include_str!("../../../../docs/OPERATING.md");
     let section = document.split("\n## Verify an RPC read proof\n").nth(1).unwrap();
     let mut request: Value =
         serde_json::from_str(section.split("-d '").nth(1).unwrap().split('\'').next().unwrap())
@@ -3102,7 +3102,7 @@ fn executed_runtime_facts_match_sdk_and_reopen() {
                     .unwrap();
                     let reader = session
                         .execute(
-                            "SELECT code_hash FROM runtime_history WHERE context = 'state' AND from_block <= 3 AND to_block > 3",
+                            "SELECT code_hash FROM runtimes WHERE 3 BETWEEN first_block AND last_block",
                             shukuzo_sql::ParamValues::List(Vec::new()),
                         )
                         .await
@@ -3125,7 +3125,7 @@ fn executed_runtime_facts_match_sdk_and_reopen() {
                                 .collect::<Vec<_>>()
                         })
                         .collect::<Vec<_>>();
-                    table.push(json!({"phase":phase,"sql_expected_hash":hex::encode(hashes[expected[3]]),"sql_observed_hashes":sql_hashes.iter().map(hex::encode).collect::<Vec<_>>(),"pass":sql_hashes == vec![hashes[expected[3]].to_vec()]}));
+                    table.push(json!({"phase":phase,"sql_expected_hash":hex::encode(hashes[expected[2]]),"sql_observed_hashes":sql_hashes.iter().map(hex::encode).collect::<Vec<_>>(),"pass":sql_hashes == vec![hashes[expected[2]].to_vec()]}));
                     let charged = aura_calls() - before;
                     // The five SDK controls execute the Aura API once each; all other calls are
                     // cold Code facts.

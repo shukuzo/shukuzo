@@ -26,8 +26,8 @@ fn a_store_refusal_reads_in_the_stores_words() {
 fn a_missing_column_names_the_columns_there_are() {
     for (valid_fields, expected) in [
         (
-            vec![Column::new(Some("blocks"), "number"), Column::new_unqualified("hash")],
-            "blocks.nope: no such column. Its columns are blocks.number, hash.",
+            vec![Column::new(Some("blocks"), "block"), Column::new_unqualified("hash")],
+            "blocks.nope: no such column. Its columns are blocks.block, hash.",
         ),
         (Vec::new(), "blocks.nope: no such column."),
     ] {
@@ -47,7 +47,7 @@ async fn no_refusal_carries_engine_rust_or_arrow_spelling() {
     let task = tokio::spawn(core::future::pending::<()>());
     task.abort();
     let cancelled = task.await.unwrap_err();
-    let column = || Box::new(Column::new(Some("blocks"), "number"));
+    let column = || Box::new(Column::new(Some("blocks"), "block"));
     let plan = || DataFusionError::Plan(String::from("table 'missing_table' not found"));
     let mut failures: Vec<_> = [
         ArrowError::NotYetImplemented(String::from("the kernel for this type")),

@@ -1,10 +1,7 @@
-use crate::history::tests;
-use crate::session::{Head, Session};
-use crate::{block, runtime};
-use arrow::array::{
-    ArrayRef, AsArray as _, BooleanArray, FixedSizeBinaryArray, FixedSizeBinaryBuilder,
-    RecordBatch, StringArray, UInt64Array,
-};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use arrow::array::{ArrayRef, AsArray as _, FixedSizeBinaryArray, RecordBatch, StringArray};
 use arrow::compute::concat_batches;
 use datafusion::catalog::TableProvider;
 use datafusion::datasource::MemTable;
@@ -18,20 +15,21 @@ use futures::TryStreamExt as _;
 use serde_json::{Value, json};
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::StorageBytes;
-use shukuzo_test_support::runtime::{embedded, metadata_code, trapping, version};
-use shukuzo_test_support::{history, spec};
-use shukuzo_test_utils::directory::Scratch;
-
 use shukuzo_store::Store;
 use shukuzo_store::chain::Request;
 use shukuzo_store::finality::AuthoritySet;
 use shukuzo_store::pruning::Pruning;
+use shukuzo_test_support::runtime::{embedded, metadata_code, trapping, version};
+use shukuzo_test_support::{history, spec};
+use shukuzo_test_utils::directory::Scratch;
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::well_known_keys::CODE;
 use sp_trie::{LayoutV1, TrieConfiguration as _};
-use std::collections::BTreeMap;
-use std::sync::Arc;
+
+use crate::history::tests;
+use crate::session::{Head, Session};
+use crate::{block, runtime};
 
 const PAYLOAD: usize = 128 << 10;
 const MAX_QUERY_BYTES: usize = 1 << 20;
@@ -191,7 +189,7 @@ pub(crate) fn append_remaining(
 fn inventory(
     tables: &crate::tables::Tables,
 ) -> datafusion::common::Result<datafusion::catalog::view::ViewTable> {
-    runtime::table(&tables.store, tests::prepared(&tables.store, &tables.head).source())
+    runtime::table(tests::prepared(&tables.store, &tables.head).as_ref())
 }
 
 #[tokio::test]
@@ -208,8 +206,6 @@ async fn runtime_columns_are_lazy_and_captured() {
         setup(&states, json!({}), json!({}), 0);
     let earlier = tests::session(&store, 64 << 20).await;
     let captured = inventory(earlier.tables()).unwrap();
-    let history =
-        runtime::history(&tests::prepared(&store, &earlier.tables().head), 0..=0).unwrap();
     append(&store, &mut authority, &headers[1], &states[0], &states[1]);
     // reason: block 2 is the first executed by the invalid code written at block 1.
     append(&store, &mut authority, &headers[2], &states[1], &states[2]);
@@ -230,11 +226,9 @@ async fn runtime_columns_are_lazy_and_captured() {
         shukuzo_core::error::report(&typed_error).contains("runtime call failed"),
         "{typed_error}"
     );
-    for statement in [
-        "SELECT number FROM blocks",
-        "SELECT count(*) FROM chains",
-        "SELECT count(*) FROM runtime_history",
-    ] {
+    for statement in
+        ["SELECT block FROM blocks", "SELECT count(*) FROM chains", "SELECT count(*) FROM runtimes"]
+    {
         let session = tests::session(&store, 64 << 20).await;
         let stream = session
             .stream(statement, datafusion::common::ParamValues::List(Vec::new()))
@@ -249,46 +243,56 @@ async fn runtime_columns_are_lazy_and_captured() {
     let context = tests::context(&session);
     let _ = context.register_table("runtimes", Arc::new(table)).unwrap();
     let _ = context.register_table("captured", Arc::new(captured)).unwrap();
-    let _ = context.register_table("history", Arc::new(history)).unwrap();
     assert_eq!(
-        tests::count(&context, "SELECT count(*) FROM captured WHERE spec_version=1").await,
+        tests::count(
+            &context,
+            "SELECT count(*) FROM captured WHERE first_block=0 AND last_block=0 AND spec_version=1"
+        )
+        .await,
         1
     );
-    assert_eq!(tests::count(&context, "SELECT count(*) FROM history").await, 1);
-    assert_eq!(tests::count(&context, "SELECT count(*) FROM history WHERE context='state' AND new_runtime=true AND from_block=0 AND to_block=1").await, 1);
-    for sql in [
-        "SELECT code_hash FROM runtimes",
-        "SELECT code_hash AS a, code_hash AS b FROM runtimes",
-        "SELECT a.code_hash FROM runtimes a JOIN runtimes b ON a.code_hash=b.code_hash",
+    for (sql, count) in [
+        ("SELECT code_hash FROM runtimes", 3),
+        ("SELECT code_hash AS a, code_hash AS b FROM runtimes", 3),
+        ("SELECT a.code_hash FROM runtimes a JOIN runtimes b ON a.code_hash=b.code_hash", 5),
     ] {
-        assert_eq!(collect(&context, sql).await.num_rows(), 2, "{sql}");
+        assert_eq!(collect(&context, sql).await.num_rows(), count, "{sql}");
     }
-    let rows = collect(&context, "SELECT code_hash FROM runtimes ORDER BY code_hash").await;
-    let mut expected = [BlakeTwo256::hash(&old), BlakeTwo256::hash(&invalid)];
-    expected.sort_unstable();
-    let hashes = rows.column(0).as_fixed_size_binary();
+    let rows = collect(
+        &context,
+        "SELECT first_block, last_block, code_hash FROM runtimes ORDER BY first_block",
+    )
+    .await;
+    assert_eq!(rows.column(0).as_primitive::<arrow::datatypes::UInt32Type>().values(), &[0, 2, 3]);
+    assert_eq!(rows.column(1).as_primitive::<arrow::datatypes::UInt32Type>().values(), &[1, 2, 3]);
+    let old_hash = BlakeTwo256::hash(&old);
     assert_eq!(
-        hashes.iter().map(|hash| H256::from_slice(hash.unwrap())).collect::<Vec<_>>(),
-        expected
+        rows.column(2)
+            .as_fixed_size_binary()
+            .iter()
+            .map(|hash| H256::from_slice(hash.unwrap()))
+            .collect::<Vec<_>>(),
+        [old_hash, BlakeTwo256::hash(&invalid), old_hash],
     );
-    assert_eq!(tests::count(&context, "SELECT count(*) FROM runtimes").await, 2);
+    assert_eq!(tests::count(&context, "SELECT count(*) FROM runtimes").await, 3);
     // reason: each version comes from its code's embedded section, without invoking the runtime.
-    let rows = collect(&context, "SELECT spec_version FROM runtimes ORDER BY spec_version").await;
-    assert_eq!(rows.column(0).as_primitive::<arrow::datatypes::UInt32Type>().values(), &[1, 2]);
+    let rows = collect(&context, "SELECT spec_version FROM runtimes ORDER BY first_block").await;
+    assert_eq!(rows.column(0).as_primitive::<arrow::datatypes::UInt32Type>().values(), &[1, 2, 1]);
     let rows = collect(&context, "SELECT code_hash FROM runtimes WHERE spec_version=1").await;
-    assert_eq!(rows.num_rows(), 1);
-    assert_eq!(rows.column(0).as_fixed_size_binary().value(0), BlakeTwo256::hash(&old).as_bytes());
+    assert_eq!(rows.num_rows(), 2);
+    assert!(
+        rows.column(0).as_fixed_size_binary().iter().all(|hash| hash == Some(old_hash.as_bytes()))
+    );
     let rows = collect(
         &context,
         &format!(
-            "SELECT spec_version, spec_name, system_version FROM runtimes WHERE code_hash = X'{}'",
-            hex::encode(BlakeTwo256::hash(&old))
+            "SELECT spec_version, spec_name FROM runtimes WHERE code_hash = X'{}'",
+            hex::encode(old_hash)
         ),
     )
     .await;
-    assert_eq!(rows.column(0).as_primitive::<arrow::datatypes::UInt32Type>().value(0), 1);
+    assert_eq!(rows.column(0).as_primitive::<arrow::datatypes::UInt32Type>().values(), &[1, 1]);
     assert_eq!(rows.column(1).as_string::<i32>().value(0), "generated");
-    assert_eq!(rows.column(2).as_primitive::<arrow::datatypes::UInt8Type>().value(0), 1);
     assert!(
         context.sql("SELECT metadata_identity FROM runtimes").await.is_err(),
         "metadata_identity is no longer a column of runtimes"
@@ -303,7 +307,7 @@ async fn runtime_columns_are_lazy_and_captured() {
 }
 
 #[tokio::test]
-async fn runtime_history_preserves_sources_and_intervals() {
+async fn open_after_the_code_change() {
     let old = tests::code(Vec::new());
     let new = tests::code(vec![v14::PalletMetadata {
         name: "Next",
@@ -326,62 +330,25 @@ async fn runtime_history_preserves_sources_and_intervals() {
         setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
     append_remaining(&store, &mut authority, &headers, &states);
     let session = tests::session(&store, 64 << 20).await;
-    let table = runtime::history(&tests::prepared(&store, &session.tables().head), 0..=3).unwrap();
-    let mut hashes = FixedSizeBinaryBuilder::new(32);
-    for hash in [old_hash, new_hash, old_hash, old_hash, new_hash] {
-        hashes.append_value(hash.as_bytes()).unwrap();
-    }
-    let expected = RecordBatch::try_new(
-        table.schema(),
-        vec![
-            Arc::new(StringArray::from(vec!["execution", "execution", "state", "state", "state"])),
-            Arc::new(UInt64Array::from(vec![1, 3, 0, 1, 2])),
-            Arc::new(UInt64Array::from(vec![3, 4, 1, 2, 4])),
-            Arc::new(hashes.finish()),
-            Arc::new(StringArray::from(vec!["stored", "stored", "genesis", "stored", "stored"])),
-            Arc::new(BooleanArray::from(vec![true, true, true, false, true])),
-            Arc::new(FixedSizeBinaryArray::new_null(32, 5)),
-            Arc::new(UInt64Array::from(vec![None; 5])),
-        ],
-    )
-    .unwrap();
     let context = tests::context(&session);
-    let _ = context.register_table("runs", Arc::new(table)).unwrap();
-    let _ = context
-        .register_table(
-            "expected",
-            Arc::new(MemTable::try_new(expected.schema(), vec![vec![expected.clone()]]).unwrap()),
-        )
-        .unwrap();
-    assert_eq!(
-        collect(&context, "SELECT * FROM runs ORDER BY context, from_block").await,
-        expected
-    );
-    let clipped =
-        runtime::history(&tests::prepared(&store, &session.tables().head), 2..=3).unwrap();
-    let _ = context.register_table("clipped", Arc::new(clipped)).unwrap();
-    assert_eq!(
-        collect(&context, "SELECT * FROM clipped WHERE context='execution' ORDER BY from_block").await,
-        collect(&context, "SELECT context, CASE WHEN from_block < 2 THEN 2::BIGINT UNSIGNED ELSE from_block END AS from_block, to_block, code_hash, source, CASE WHEN from_block < 2 THEN false ELSE new_runtime END AS new_runtime, substitute_specification, substitute_from_block FROM expected WHERE context='execution' ORDER BY from_block").await
-    );
     let table = inventory(session.tables()).unwrap();
     let _ = context.register_table("runtimes", Arc::new(table)).unwrap();
-    let output = collect(&context, "SELECT * FROM runtimes ORDER BY code_hash").await;
+    let output = collect(&context, "SELECT * FROM runtimes ORDER BY first_block").await;
     assert_eq!(output.num_rows(), 2);
     let names: ArrayRef = Arc::new(StringArray::from(vec!["generated", "generated"]));
     assert_eq!(output.column_by_name("spec_name").unwrap(), &names);
     let hashes = output.column_by_name("code_hash").unwrap().as_fixed_size_binary();
-    let mut expected = [old_hash, new_hash];
-    expected.sort_unstable();
+    assert_eq!(output.column(0).as_primitive::<arrow::datatypes::UInt32Type>().values(), &[0, 3]);
+    assert_eq!(output.column(1).as_primitive::<arrow::datatypes::UInt32Type>().values(), &[2, 3]);
     assert_eq!(
         hashes.iter().map(|hash| H256::from_slice(hash.unwrap())).collect::<Vec<_>>(),
-        expected
+        [old_hash, new_hash]
     );
     assert_eq!(tests::count(&context, "SELECT count(*) FROM runtimes a JOIN runtimes b ON a.code_hash=b.code_hash WHERE a.spec_version=1").await, 2);
 }
 
 #[tokio::test]
-async fn runtime_history_preserves_substitutes() {
+async fn coalesce_equal_substitutes() {
     for distinct in [false, true] {
         let old = tests::code(Vec::new());
         let mut substitute = old.clone();
@@ -414,84 +381,31 @@ async fn runtime_history_preserves_substitutes() {
         let initial = inventory(initial.tables()).unwrap();
         append_remaining(&store, &mut authority, &headers, &states);
         let session = tests::session(&store, 64 << 20).await;
-        let history =
-            runtime::history(&tests::prepared(&store, &session.tables().head), 0..=4).unwrap();
         let context = tests::context(&session);
-        let _ = context.register_table("runs", Arc::new(history)).unwrap();
         let _ = context.register_table("initial", Arc::new(initial)).unwrap();
-        let rows = collect(&context, "SELECT context, from_block, to_block, code_hash, source, new_runtime FROM runs ORDER BY context, from_block").await;
-        let mut hashes = FixedSizeBinaryBuilder::new(32);
-        for hash in [old_hash, substitute_hash, old_hash, old_hash, substitute_hash] {
-            hashes.append_value(hash.as_bytes()).unwrap();
-        }
-        let expected = RecordBatch::try_new(
-            rows.schema(),
-            vec![
-                Arc::new(StringArray::from(vec![
-                    "execution",
-                    "execution",
-                    "state",
-                    "state",
-                    "state",
-                ])),
-                Arc::new(UInt64Array::from(vec![1, 3, 0, 1, 2])),
-                Arc::new(UInt64Array::from(vec![3, 5, 1, 2, 5])),
-                Arc::new(hashes.finish()),
-                Arc::new(StringArray::from(vec![
-                    "stored",
-                    "substitute",
-                    "genesis",
-                    "stored",
-                    "substitute",
-                ])),
-                Arc::new(BooleanArray::from(vec![true, distinct, true, false, distinct])),
-            ],
-        )
-        .unwrap();
-        assert_eq!(rows, expected);
-        assert_eq!(tests::count(&context, &format!("SELECT count(*) FROM runs WHERE source='substitute' AND substitute_from_block=2 AND new_runtime={distinct}")).await, 2);
-        assert_eq!(tests::count(&context, "SELECT count(*) FROM runs WHERE (source IS DISTINCT FROM 'substitute') AND substitute_specification IS NULL AND substitute_from_block IS NULL").await, 3);
-        let row = collect(
-            &context,
-            "SELECT DISTINCT code_hash, substitute_specification FROM runs WHERE source='substitute'",
-        )
-        .await;
-        assert_eq!(row.num_rows(), 1);
-        for (column, expected) in
-            [(0, substitute_hash), (1, store.chain().identity(store.head().unwrap().0).1)]
-        {
-            assert_eq!(row.column(column).as_fixed_size_binary().value(0), expected.as_bytes());
-        }
-        assert_eq!(
-            tests::count(&context, "SELECT count(*) FROM initial WHERE spec_version=2").await,
-            1
-        );
-        assert_eq!(
-            tests::count(&context, "SELECT count(*) FROM initial").await,
-            2 + i64::from(distinct)
-        );
-        let expected = collect(&context, "SELECT * FROM runs ORDER BY context, from_block").await;
-        let expected_runtimes = collect(&context, "SELECT * FROM initial ORDER BY code_hash").await;
-        let mut known = vec![old_hash, substitute_hash, BlakeTwo256::hash(&future)];
-        known.sort_unstable();
-        known.dedup();
-        let hashes = expected_runtimes.column_by_name("code_hash").unwrap().as_fixed_size_binary();
-        assert_eq!(
-            hashes.iter().map(|hash| H256::from_slice(hash.unwrap())).collect::<Vec<_>>(),
-            known
-        );
+        let initial = collect(&context, "SELECT * FROM initial").await;
+        assert_eq!(initial.num_rows(), 1);
+        assert_eq!(initial.column(4).as_fixed_size_binary().value(0), old_hash.as_bytes());
         let table = inventory(session.tables()).unwrap();
         let _ = context.register_table("runtimes", Arc::new(table)).unwrap();
+        let sql = "SELECT * FROM runtimes ORDER BY first_block";
+        let expected = collect(&context, sql).await;
         drop(store);
         drop(session);
-        assert_eq!(
-            collect(&context, "SELECT * FROM runs ORDER BY context, from_block").await,
-            expected
-        );
-        assert_eq!(
-            collect(&context, "SELECT * FROM runtimes ORDER BY code_hash").await,
-            expected_runtimes
-        );
+        let runs = collect(&context, sql).await;
+        assert_eq!(runs, expected);
+        let first = runs.column(0).as_primitive::<arrow::datatypes::UInt32Type>();
+        let last = runs.column(1).as_primitive::<arrow::datatypes::UInt32Type>();
+        let hashes = runs.column(4).as_fixed_size_binary();
+        assert_eq!(hashes.value(0), old_hash.as_bytes());
+        if distinct {
+            assert_eq!(first.values(), &[0, 3]);
+            assert_eq!(last.values(), &[2, 4]);
+            assert_eq!(hashes.value(1), substitute_hash.as_bytes());
+        } else {
+            assert_eq!(first.values(), &[0]);
+            assert_eq!(last.values(), &[4]);
+        }
     }
 }
 
@@ -528,19 +442,19 @@ async fn runtime_inventory_names_more_wasm_than_the_query_can_hold() {
                 .unwrap(),
         );
         let mut charge = captured.charge().unwrap();
-        let held = captured.held(&mut charge).unwrap();
+        let runs = runtime::runs(&captured, &(0..=head.header().number), &mut charge).unwrap();
         let calls = shukuzo_test_utils::allocations::thread().unwrap().since(before);
         let allocated = calls.bytes;
         assert!(allocated < PAYLOAD as u64, "pass {pass} listing allocated {allocated} bytes");
         if pass == 1 {
             // The header digest log and its payload each allocate once.
-            assert_eq!(calls.allocations, 103, "capture and hashes pass {pass}");
+            assert_eq!(calls.allocations, 103, "capture and runs pass {pass}");
         }
-        assert_eq!(held.len(), states.len(), "pass {pass}");
-        drop(held);
+        assert_eq!(runs.len(), states.len() - 1, "pass {pass}");
+        drop(runs);
         drop(charge);
         drop(captured);
-        assert_eq!(budget.remaining(), MAX_QUERY_BYTES, "capture and hashes pass {pass}");
+        assert_eq!(budget.remaining(), MAX_QUERY_BYTES, "capture and runs pass {pass}");
     }
     let mut session = tests::session(&store, MAX_QUERY_BYTES).await;
     let config = session.state().config().clone().with_batch_size(1);
@@ -555,8 +469,8 @@ async fn runtime_inventory_names_more_wasm_than_the_query_can_hold() {
         assert_eq!(batch.num_rows(), 1, "row {}", hashes.len());
         hashes.push(H256::from_slice(batch.column(0).as_fixed_size_binary().value(0)));
     }
-    let mut expected: Vec<_> = states.iter().map(|state| BlakeTwo256::hash(&state[CODE])).collect();
-    expected.sort_unstable();
+    let expected: Vec<_> =
+        states.iter().take(states.len() - 1).map(|state| BlakeTwo256::hash(&state[CODE])).collect();
     assert_eq!(hashes, expected);
     assert!(states.iter().map(|state| state[CODE].len()).sum::<usize>() > MAX_QUERY_BYTES);
     drop(stream);
@@ -576,7 +490,7 @@ async fn runtime_inventory_names_more_wasm_than_the_query_can_hold() {
         session.stream(sorted, datafusion::common::ParamValues::List(Vec::new())).await.unwrap();
     let mut ordered = Vec::new();
     while let Some(batch) = stream.try_next().await.unwrap() {
-        let hashes = batch.column(0).as_fixed_size_binary();
+        let hashes = batch.column(4).as_fixed_size_binary();
         ordered.extend((0..batch.num_rows()).map(|row| H256::from_slice(hashes.value(row))));
     }
     assert_eq!(ordered, expected);
@@ -585,7 +499,8 @@ async fn runtime_inventory_names_more_wasm_than_the_query_can_hold() {
 #[tokio::test]
 async fn sql_relations_use_configured_batch_size() {
     let original = tests::code(Vec::new());
-    let states: Vec<_> = (0..8_u8)
+    // reason: the retained buffers must exceed three batches including their array headers.
+    let states: Vec<_> = (0..16_u8)
         .map(|version| {
             let mut code = original.clone();
             code.extend([0, 2, 1, b'a' + version]);
@@ -601,19 +516,14 @@ async fn sql_relations_use_configured_batch_size() {
         let mut session = tests::session(&store, 64 << 20).await;
         let config = session.state().config().clone().with_batch_size(batch_size);
         *session.state_mut().config_mut() = config;
+        let last = session.tables().head.header().number;
         let tables: Vec<(Arc<dyn TableProvider>, usize)> = vec![
             (
                 Arc::new(
-                    block::table(&tests::prepared(&store, &session.tables().head), 0..=7).unwrap(),
-                ),
-                1,
-            ),
-            (
-                Arc::new(
-                    runtime::history(&tests::prepared(&store, &session.tables().head), 0..=7)
+                    block::table(&tests::prepared(&store, &session.tables().head), 0..=last)
                         .unwrap(),
                 ),
-                2,
+                1,
             ),
             (Arc::new(inventory(session.tables()).unwrap()), 1),
         ];
@@ -693,7 +603,7 @@ async fn sql_relations_use_configured_batch_size() {
             assert_eq!(actual, previous);
         }
     }
-    assert_eq!(bounded, std::collections::BTreeSet::from([(1, 0), (1, 1), (2, 0)]));
+    assert_eq!(bounded, std::collections::BTreeSet::from([(1, 0)]));
 }
 
 /// The `runtimes` functions name prepared code by its row's hash: the version and metadata
@@ -706,12 +616,16 @@ async fn functions_read_prepared_code_by_hash() {
         setup(&states, json!({}), json!({}), 0);
     let prepared = store.runtime(&original).unwrap();
     let session = tests::session(&store, 64 << 20).await;
-    let schema = Arc::new(runtime::fields().project(&[0]).unwrap());
+    let schema = Arc::new(runtime::fields().project(&[0, 1, 4]).unwrap());
     let rows = RecordBatch::try_new(
         Arc::clone(&schema),
-        vec![Arc::new(
-            FixedSizeBinaryArray::try_from_iter(core::iter::once(prepared.hash())).unwrap(),
-        )],
+        vec![
+            Arc::new(arrow::array::UInt32Array::from(vec![0])),
+            Arc::new(arrow::array::UInt32Array::from(vec![0])),
+            Arc::new(
+                FixedSizeBinaryArray::try_from_iter(core::iter::once(prepared.hash())).unwrap(),
+            ),
+        ],
     )
     .unwrap();
     let source = MemTable::try_new(schema, vec![vec![rows]]).unwrap();
@@ -727,16 +641,166 @@ async fn functions_read_prepared_code_by_hash() {
     let _ = context
         .register_table("runtimes", Arc::new(runtime::columns(&store, plan).unwrap()))
         .unwrap();
-    let rows =
-        collect(&context, "SELECT spec_version, spec_name, system_version FROM runtimes").await;
+    let rows = collect(&context, "SELECT spec_version, spec_name FROM runtimes").await;
     let version = prepared.version();
     assert_eq!(
         rows.column(0).as_primitive::<arrow::datatypes::UInt32Type>().value(0),
         version.spec_version
     );
     assert_eq!(rows.column(1).as_string::<i32>().value(0), &*version.spec_name);
+}
+
+fn metadata_context(store: &Arc<Store>, head: u32) -> SessionContext {
+    let context = SessionContext::new();
+    let provider = crate::metadata::Metadata { view: store.read_view(), head };
+    let _ = context.register_table("metadata", Arc::new(provider)).unwrap();
+    context
+}
+
+#[derive(scale_info::TypeInfo, parity_scale_codec::Encode)]
+struct Record<T> {
+    member: T,
+}
+
+type Eight<T> = Record<Record<Record<Record<Record<Record<Record<Record<T>>>>>>>>;
+
+#[tokio::test]
+async fn metadata_counts_each_named_record_once() {
+    let ty = scale_info::meta_type::<Record<Record<Eight<Eight<Eight<Eight<u32>>>>>>>();
+    let code = tests::code(vec![tests::tables::pallet("Nested", ty)]);
+    let state = BTreeMap::from([(CODE.to_vec(), code)]);
+    let (_directory, store, _, _, _) = setup(&[state], json!({}), json!({}), 0);
+    let rows = collect(&metadata_context(&store, 0), "SELECT type FROM metadata").await;
+    let expected = format!("{}integer{}", "struct(member ".repeat(34), ")".repeat(34));
+    assert_eq!(rows.column(0).as_string::<i32>().value(0), expected);
+}
+
+#[tokio::test]
+async fn metadata_keeps_one_run_across_unrelated_outer_changes() {
+    let first = tests::bodies::metadata(scale_info::meta_type::<[u8; 32]>(), Vec::new());
+    let mut second = first.clone();
+    let event = second.pallets[1].event.as_ref().unwrap().ty.id;
+    let scale_info::TypeDef::Variant(arms) = &mut second.types.types[event as usize].ty.type_def
+    else {
+        unreachable!()
+    };
+    arms.variants[0].name = String::from("Added");
+    let before = BTreeMap::from([(CODE.to_vec(), metadata_code(1, 1, first.into()))]);
+    let after = BTreeMap::from([(CODE.to_vec(), metadata_code(2, 1, second.into()))]);
+    let states = [before, after.clone(), after];
+    let (_directory, store, headers, mut authority, _) = setup(&states, json!({}), json!({}), 0);
+    append_remaining(&store, &mut authority, &headers, &states);
+    let declarations = store
+        .read_view()
+        .declarations(
+            shukuzo_store::code::declared::Kind::Storage,
+            "Ledger",
+            "Events",
+            1,
+            &mut shukuzo_core::memory::Charge::default(),
+        )
+        .unwrap();
+    assert_eq!(declarations.len(), 2);
+    let rows = collect(
+        &metadata_context(&store, 2),
+        r#"SELECT first_block, last_block, "type", value FROM metadata
+           WHERE kind = 'entry' AND pallet = 'Ledger' AND name = 'Events'"#,
+    )
+    .await;
+    assert_eq!(rows.column(0).as_primitive::<arrow::datatypes::UInt32Type>().values(), &[0]);
+    assert_eq!(rows.column(1).as_primitive::<arrow::datatypes::UInt32Type>().values(), &[2]);
+    let word = rows.column(2).as_string::<i32>().value(0);
+    assert!(word.contains("ApplyExtrinsic(integer)"), "{word}");
+    assert_eq!(rows.column(3).as_string::<i32>().value(0), "[]");
+}
+
+#[tokio::test]
+async fn metadata_dates_api_changes_from_the_upgrade_block() {
+    let state = |spec, method: &str| {
+        let mut runtime = tests::bodies::metadata(scale_info::meta_type::<[u8; 32]>(), Vec::new());
+        runtime.apis.push(frame_metadata::v15::RuntimeApiMetadata {
+            name: String::from("Api"),
+            methods: vec![frame_metadata::v15::RuntimeApiMethodMetadata {
+                name: String::from(method),
+                inputs: Vec::new(),
+                output: runtime.ty,
+                docs: Vec::new(),
+            }],
+            docs: Vec::new(),
+        });
+        BTreeMap::from([(CODE.to_vec(), metadata_code(spec, 1, runtime.into()))])
+    };
+    let mut states = vec![state(1, "old"); 4];
+    states.extend(core::iter::repeat_n(state(2, "foo"), 2));
+    let (_directory, store, headers, mut authority, _) = setup(&states, json!({}), json!({}), 0);
+    append_remaining(&store, &mut authority, &headers, &states[..5]);
+    let at_upgrade = collect(
+        &metadata_context(&store, 4),
+        "SELECT first_block, last_block FROM metadata
+         WHERE kind = 'api' AND pallet = 'Api' AND name = 'foo'",
+    )
+    .await;
+    append(&store, &mut authority, &headers[5], &states[4], &states[5]);
+    let after = collect(
+        &metadata_context(&store, 5),
+        "SELECT name, first_block, last_block FROM metadata
+         WHERE kind = 'api' AND pallet = 'Api' ORDER BY first_block",
+    )
+    .await;
+    assert_eq!(at_upgrade.column(0).as_primitive::<arrow::datatypes::UInt32Type>().values(), &[4]);
+    assert_eq!(at_upgrade.column(1).as_primitive::<arrow::datatypes::UInt32Type>().values(), &[4]);
     assert_eq!(
-        rows.column(2).as_primitive::<arrow::datatypes::UInt8Type>().value(0),
-        version.system_version
+        after.column(0).as_string::<i32>().iter().collect::<Vec<_>>(),
+        [Some("old"), Some("foo")]
     );
+    assert_eq!(after.column(1).as_primitive::<arrow::datatypes::UInt32Type>().values(), &[0, 4]);
+    assert_eq!(after.column(2).as_primitive::<arrow::datatypes::UInt32Type>().values(), &[3, 5]);
+}
+
+pub(crate) fn legacy_code(spec: u32) -> Vec<u8> {
+    let old = frame_metadata::RuntimeMetadataPrefixed(
+        frame_metadata::META_RESERVED,
+        frame_metadata::RuntimeMetadata::V13(frame_metadata::v13::RuntimeMetadataV13 {
+            modules: frame_metadata::decode_different::DecodeDifferent::Decoded(Vec::new()),
+            extrinsic: frame_metadata::v13::ExtrinsicMetadata {
+                version: 4,
+                signed_extensions: Vec::new(),
+            },
+        }),
+    );
+    metadata_code(spec, 1, old)
+}
+
+#[tokio::test]
+async fn metadata_refuses_an_unread_runtime_or_family() {
+    let old = legacy_code(2);
+
+    let mut states = vec![BTreeMap::from([(CODE.to_vec(), tests::code(Vec::new()))]); 4];
+    states.push(BTreeMap::from([(CODE.to_vec(), old.clone())]));
+    let (_directory, store, headers, mut authority, _) = setup(&states, json!({}), json!({}), 0);
+    append_remaining(&store, &mut authority, &headers, &states);
+    let frame = metadata_context(&store, 4).sql("SELECT * FROM metadata").await.unwrap();
+    let failure = frame.collect().await.unwrap_err();
+    let words = crate::error::wording(&failure).to_string();
+    assert!(words.contains("metadata version 13"), "{words}");
+
+    let broken = shukuzo_test_support::runtime::pallets_metadata(vec![v14::PalletMetadata {
+        name: "Broken",
+        storage: None,
+        calls: Some(v14::PalletCallMetadata { ty: scale_info::meta_type::<u32>() }),
+        event: None,
+        constants: Vec::new(),
+        error: None,
+        index: 7,
+    }]);
+    for (code, reason) in
+        [(old, "metadata version 13"), (metadata_code(1, 1, broken), "is not an enum")]
+    {
+        let state = BTreeMap::from([(CODE.to_vec(), code)]);
+        let (_directory, store, _, _, _) = setup(&[state], json!({}), json!({}), 0);
+        let frame = metadata_context(&store, 0).sql("SELECT * FROM metadata").await.unwrap();
+        let failure = frame.collect().await.unwrap_err();
+        let words = crate::error::wording(&failure).to_string();
+        assert!(words.contains(reason), "{words}");
+    }
 }

@@ -184,13 +184,98 @@ pub(crate) struct Comparisons;
 const DISTINCT: &str = "IS DISTINCT FROM";
 const NOT_DISTINCT: &str = "IS NOT DISTINCT FROM";
 
-/// Native SQL converts these two spellings without calling its binary expression planners.
-pub(crate) fn comparisons(statement: &mut ast::Statement) {
-    let _: core::ops::ControlFlow<core::convert::Infallible> =
-        ast::visit_expressions_mut(statement, plannable);
+pub(crate) fn expressions(
+    statement: &mut ast::Statement,
+    parameters: &datafusion::common::ParamValues,
+    state: &datafusion::execution::SessionState,
+) -> Result<Option<(String, String)>> {
+    let visited = ast::visit_expressions_mut(statement, |expr| {
+        crate::session::arithmetic::type_parameter(expr, parameters);
+        plannable(expr);
+        let call = if let ast::Expr::CompoundFieldAccess { root, access_chain } = expr
+            && let (ast::Expr::Identifier(owner), Some(ast::AccessExpr::Dot(call))) =
+                (root.as_ref(), access_chain.first_mut())
+            && let ast::Expr::Function(function) = call
+        {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "zero is a valid insertion point even in an empty name"
+            )]
+            function.name.0.insert(0, ast::ObjectNamePart::Identifier(owner.clone()));
+            core::mem::swap(root.as_mut(), call);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "first_mut matched the call at position zero"
+            )]
+            let _ = access_chain.remove(0);
+            root.as_mut()
+        } else {
+            expr
+        };
+        if let ast::Expr::Function(function) = call
+            && let [owner, member] = function.name.0.as_slice()
+            && let (Some(owner), Some(member)) = (owner.as_ident(), member.as_ident())
+        {
+            let Some(udf) = state.scalar_functions().get(&format!("{}", function.name)) else {
+                return core::ops::ControlFlow::Break(Ok(Some((
+                    owner.value.clone(),
+                    member.value.clone(),
+                ))));
+            };
+            if let ast::FunctionArguments::List(list) = &mut function.args
+                && let Err(error) = coordinate(udf, &mut list.args)
+            {
+                return core::ops::ControlFlow::Break(Err(error));
+            }
+        }
+        core::ops::ControlFlow::Continue(())
+    });
+    match visited {
+        core::ops::ControlFlow::Continue(()) => Ok(None),
+        core::ops::ControlFlow::Break(result) => result,
+    }
 }
 
-fn plannable(expr: &mut ast::Expr) -> core::ops::ControlFlow<core::convert::Infallible> {
+fn coordinate(udf: &ScalarUDF, args: &mut Vec<ast::FunctionArg>) -> Result<()> {
+    let arity = crate::call::arity(udf)?;
+    let (inputs, coordinate) = match args.as_slice() {
+        [inputs @ .., ast::FunctionArg::Named { name, arg: _, operator: _ }]
+            if matches!(name.value.as_str(), "block" | "timestamp") =>
+        {
+            (inputs, Some(name.value.as_str()))
+        }
+        inputs => (inputs, None),
+    };
+    if inputs.iter().any(|input| !matches!(input, ast::FunctionArg::Unnamed(_))) {
+        return Err(DataFusionError::Plan(format!(
+            "{} takes at most one final named argument, block or timestamp.",
+            udf.name()
+        )));
+    }
+    if inputs.len() != arity {
+        return Err(crate::error::declared::arity(udf.name(), arity));
+    }
+    if coordinate != Some("timestamp") {
+        return Ok(());
+    }
+    // The engine requires each earlier slot to be filled before a named argument.
+    let time = args.pop().expect("the last argument names a timestamp");
+    args.push(ast::FunctionArg::Named {
+        name: ast::Ident::new("block"),
+        operator: ast::FunctionArgOperator::RightArrow,
+        arg: ast::FunctionArgExpr::Expr(ast::Expr::Cast {
+            kind: ast::CastKind::Cast,
+            expr: Box::new(ast::Expr::Value(ast::Value::Null.with_empty_span())),
+            data_type: ast::DataType::IntUnsigned(None),
+            array: false,
+            format: None,
+        }),
+    });
+    args.push(time);
+    Ok(())
+}
+
+fn plannable(expr: &mut ast::Expr) {
     if matches!(expr, ast::Expr::IsDistinctFrom(..) | ast::Expr::IsNotDistinctFrom(..)) {
         let written =
             core::mem::replace(expr, ast::Expr::Value(ast::Value::Null.with_empty_span()));
@@ -205,7 +290,6 @@ fn plannable(expr: &mut ast::Expr) -> core::ops::ControlFlow<core::convert::Infa
         };
         *expr = ast::Expr::BinaryOp { left, op: BinaryOperator::Custom(String::from(op)), right };
     }
-    core::ops::ControlFlow::Continue(())
 }
 
 impl ExprPlanner for Comparisons {
@@ -337,7 +421,7 @@ fn convert(expr: Expr, width: i32) -> Result<Expr> {
     Ok(Expr::ScalarFunction(ScalarFunction::new_udf(function, vec![expr])))
 }
 
-fn fixed_hex_operand(arguments: &[ColumnarValue], width: i32) -> Result<ColumnarValue> {
+pub(crate) fn fixed_hex_operand(arguments: &[ColumnarValue], width: i32) -> Result<ColumnarValue> {
     let [value] = arguments else {
         return Err(DataFusionError::Internal(String::from(
             "fixed binary comparison has one operand",

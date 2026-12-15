@@ -29,7 +29,7 @@ pub(crate) fn fields() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("block", DataType::UInt32, false),
         Field::new("pallet", DataType::Utf8View, false),
-        Field::new("entry", DataType::Utf8View, false),
+        Field::new("name", DataType::Utf8View, false),
         Field::new("key", DataType::BinaryView, false),
         Field::new("present", DataType::Boolean, false),
     ]))
@@ -51,7 +51,7 @@ pub(crate) fn table(
     };
     let table = StreamingTable::try_new(schema, vec![Arc::new(operator)])?;
     let plan =
-        LogicalPlanBuilder::scan("index", provider_as_source(Arc::new(table)), None)?.build()?;
+        LogicalPlanBuilder::scan("keys", provider_as_source(Arc::new(table)), None)?.build()?;
     status::table(statement, plan, Some(BTreeSet::from([entry])), blocks)
 }
 
@@ -95,7 +95,7 @@ struct KeyBatches {
 
 impl KeyBatches {
     fn push_matched(&mut self, matched: &lookup::MatchedRow) -> Result<usize> {
-        let prefix = self.cursor.prefix(matched.seek, matched.slot);
+        let prefix = self.cursor.prefix(matched.seek);
         let (source, suffix) = lookup::source(&matched.row, prefix)?;
         let Entry::Main(key) = &source else {
             return Err(external("index key")(StoreError::UnexpectedKey));
@@ -160,7 +160,7 @@ impl Iterator for KeyBatches {
 struct Rows {
     block: UInt32Builder,
     pallet: StringViewBuilder,
-    entry: StringViewBuilder,
+    name: StringViewBuilder,
     key: BinaryViewBuilder,
     present: BooleanBuilder,
     /// The key of the row being pushed, kept across rows and charged to its caller.
@@ -192,7 +192,7 @@ impl Rows {
         admit.grow(4 * bytes).map_err(lookup::memory)?;
         self.block.append_value(block);
         self.pallet.append_value(pallet);
-        self.entry.append_value(name);
+        self.name.append_value(name);
         self.key.append_value(&self.joined);
         self.present.append_value(present);
         Ok(bytes)
@@ -204,7 +204,7 @@ impl Rows {
             vec![
                 Arc::new(self.block.finish()),
                 Arc::new(self.pallet.finish()),
-                Arc::new(self.entry.finish()),
+                Arc::new(self.name.finish()),
                 Arc::new(self.key.finish()),
                 Arc::new(self.present.finish()),
             ],

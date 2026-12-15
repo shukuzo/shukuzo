@@ -128,6 +128,7 @@ struct Columns {
     pallet: Option<(u32, Tags)>,
     name: Option<(u32, Box<[Option<Tags>]>)>,
     encoded: Option<u32>,
+    call: Option<u32>,
 }
 
 fn tags(arms: Variants<'_>, charge: &mut Charge) -> Result<Tags, DecodeError> {
@@ -150,13 +151,16 @@ impl Encoded {
         };
         for field in fields.iter() {
             match (field.name().as_str(), field.data_type()) {
-                ("pallet" | "name", DataType::Utf8View) | ("encoded", DataType::BinaryView) => {}
+                ("pallet" | "name", DataType::Utf8View)
+                | ("encoded", DataType::BinaryView)
+                | ("call", DataType::UInt32) => {}
                 _ => return Err(AlignmentError::IncompatibleMember(field.name().clone())),
             }
         }
         let pallet = compiler.child(node, "pallet");
         let name = compiler.child(node, "name");
         let encoded = compiler.child(node, "encoded");
+        let call = compiler.child(node, "call");
         let allocation = &mut compiler.schema.allocation;
         admission::reserve(allocation, size_of::<Columns>())?;
         let pallets = outer.pallets();
@@ -178,7 +182,8 @@ impl Encoded {
             }
             (None, _) | (Some(_), None) => None,
         };
-        let columns = Some(Box::new(Columns { outer: Arc::clone(outer), pallet, name, encoded }));
+        let columns =
+            Some(Box::new(Columns { outer: Arc::clone(outer), pallet, name, encoded, call }));
         Ok(Self { node, pass, columns })
     }
 
@@ -213,6 +218,23 @@ impl Encoded {
         row: usize,
     ) -> Result<(), DecodeError> {
         let start = *input;
+        if let Some(target) = self.columns.as_ref().and_then(|columns| columns.call) {
+            let (origin, reports) = run.calls;
+            let offset = start.as_ptr().addr() - origin.as_ptr().addr();
+            let position = reports
+                .binary_search_by_key(&offset, |member| member.range().start)
+                .expect("each nested call has a report");
+            let report = reports.get(position).expect("the search found this report");
+            let (bytes, rest) = start
+                .split_at_checked(report.range().len())
+                .expect("the reported call belongs to this row");
+            *input = rest;
+            let Values::UInt32(values) = run.column(target, row)? else {
+                unreachable!("call positions are unsigned integers")
+            };
+            values.append_value(u32::try_from(position).expect("a call has at least two bytes"));
+            return self.delimited(run, bytes, row);
+        }
         if let Some(columns) = &self.columns
             && (columns.pallet.is_some() || columns.name.is_some())
         {

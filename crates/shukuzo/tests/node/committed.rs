@@ -509,19 +509,19 @@ async fn sql(built: &Built) {
     for (sql, expected) in [
         (
             format!(
-                "SELECT block, value FROM table_changes('System.Number', {from}, {head}) ORDER BY block"
+                "SELECT block, value FROM changes.System.Number WHERE block BETWEEN {from} AND {head} ORDER BY block"
             ),
             number,
         ),
         (
             format!(
-                "SELECT block, value FROM table_changes('Timestamp.Now', {from}, {head}) ORDER BY block"
+                "SELECT block, value FROM changes.Timestamp.Now WHERE block BETWEEN {from} AND {head} ORDER BY block"
             ),
             now,
         ),
         (
             format!(
-                "SELECT block, array_length(value) FROM table_changes('System.Events', {from}, {head}) ORDER BY block"
+                "SELECT block, array_length(value) FROM changes.System.Events WHERE block BETWEEN {from} AND {head} ORDER BY block"
             ),
             events,
         ),
@@ -615,9 +615,7 @@ async fn sql(built: &Built) {
     let refused = Session::new(&owner, finalized, 64 << 20)
         .unwrap()
         .execute(
-            &format!(
-                "SELECT block FROM index('sp_core::crypto::AccountId32', X'{account}', {from}, {head})"
-            ),
+            &format!("SELECT block FROM keys(X'{account}') WHERE block BETWEEN {from} AND {head}"),
             HashMap::<String, _>::new().into(),
         )
         .await
@@ -694,7 +692,7 @@ async fn slice_at_32_blocks_per_file() {
             ))
             .unwrap();
             let sql = format!(
-                "SELECT * FROM index('sp_core::crypto::AccountId32', X'{account}', {first}, {head}) ORDER BY pallet, entry, key, block"
+                "SELECT * FROM keys(X'{account}') WHERE block BETWEEN {first} AND {head} ORDER BY pallet, name, key, block"
             );
             let answer = query(&built.store, sql).await;
             assert!(
@@ -719,24 +717,23 @@ async fn slice_at_32_blocks_per_file() {
 }
 
 /// Every documented Finney SQL example answers rows over the slice, and the public runtime
-/// catalogue returns the metadata identity of the slice's runtime.
+/// catalog gives the recorded code's specification version.
 async fn documented_queries_answer_over_the_slice(store: &Arc<Store>) {
     let code = store.state().unwrap().storage(sp_storage::well_known_keys::CODE).unwrap().unwrap();
     let version = store.runtime(&code).unwrap().version().clone();
-    let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/types/finney");
-    let mut paths: Vec<_> =
-        std::fs::read_dir(&examples).unwrap().map(|entry| entry.unwrap().path()).collect();
-    paths.sort();
-    assert_eq!(paths.len(), 7);
-    let mut empty = Vec::new();
-    for path in &paths {
-        let sql = std::fs::read_to_string(path).unwrap();
-        let rows: usize = query(store, sql).await.iter().map(RecordBatch::num_rows).sum();
-        if rows == 0 {
-            empty.push(path.file_name().unwrap().to_owned());
-        }
+    let guide = include_str!("../../../../docs/QUERYING.md");
+    let first = guide.split_once("```sql\n").unwrap().1.split_once("\n```").unwrap().0;
+    let headers = query(store, first.to_owned()).await;
+    let printed = guide.split_once("The answer is ").unwrap().1.split_once('.').unwrap().0;
+    assert_eq!(
+        arrow::util::display::array_value_to_string(headers[0].column(0), 0).unwrap(),
+        printed
+    );
+    for (heading, sql) in slice::examples() {
+        let rows: usize =
+            query(store, sql.to_owned()).await.iter().map(RecordBatch::num_rows).sum();
+        assert_ne!(rows, 0, "{heading}");
     }
-    assert!(empty.is_empty(), "examples answering no rows: {empty:?}");
     let versions = query(
         store,
         format!(

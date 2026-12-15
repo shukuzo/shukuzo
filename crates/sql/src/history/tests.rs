@@ -338,8 +338,9 @@ fn fields(
     match entry {
         Entry::Main(shukuzo_core::merkle::Key::Prefix(target_prefix)) => {
             let mut charge = shukuzo_core::memory::Charge::default();
-            let names =
-                view.declared_names(shukuzo_store::code::declared::Kind::Storage, through).unwrap();
+            let names = view
+                .declared_names(shukuzo_store::code::declared::Kind::Storage, 0..=through)
+                .unwrap();
             for (pallet, members) in names {
                 for member in members {
                     let rows = view
@@ -376,7 +377,7 @@ fn fields(
                             shukuzo_core::memory::Charge::default(),
                         )
                         .unwrap();
-                        let (chain, _) = declared.chain(&name, &blocks, &mut charge).unwrap();
+                        let chain: Vec<_> = declared.declarations().cloned().collect();
                         let aligned =
                             crate::storage::point_shape(None, &name, &chain, *blocks.end())
                                 .unwrap();
@@ -848,7 +849,7 @@ async fn session_survives_dropped_query() {
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
     let plan = session
         .prepare(
-            "SELECT * FROM table_changes('Ledger.Map', 0, 2)",
+            "SELECT * FROM changes.Ledger.Map WHERE block BETWEEN 0 AND 2",
             ParamValues::List(Vec::new()),
             false,
         )
@@ -867,7 +868,7 @@ async fn session_survives_dropped_query() {
     .unwrap();
     for (sql, expected) in [
         ("SELECT count(*) FROM Ledger.Map VERSION AS OF 2", i64::from(count / 4 * 3)),
-        ("SELECT count(*) FROM table_changes('Ledger.Map', 2, 2)", i64::from(count)),
+        ("SELECT count(*) FROM changes.Ledger.Map WHERE block = 2", i64::from(count)),
     ] {
         let batch = rows(&mut session, sql).await;
         assert_eq!(batch.column(0).as_primitive::<Int64Type>().value(0), expected);
@@ -975,7 +976,7 @@ async fn open_typed_reads_hold_bounded_batches() {
         *session.state_mut().config_mut() = config;
         let counted = rows(
             &mut session,
-            "SELECT count(item) FROM (SELECT unnest(value) AS item FROM table_changes('Wide.Items', 1, 4))",
+            "SELECT count(item) FROM (SELECT unnest(value) AS item FROM changes.Wide.Items WHERE block BETWEEN 1 AND 4)",
         )
         .await;
         assert_eq!(counted.column(0).as_primitive::<Int64Type>().value(0), 4 * 1024);
@@ -1544,7 +1545,7 @@ async fn typed_points_preserve_values() {
             empty
         );
         assert_eq!(count(&context, "SELECT count(*) FROM vectors WHERE value IS NULL").await, 0);
-        assert_eq!(count(&context, "SELECT count(*) FROM vectors WHERE hashed IS NULL").await, 0);
+        assert_eq!(count(&context, "SELECT count(*) FROM vectors WHERE block IS NULL").await, 0);
     }
     let (_, history) = tests::table(
         &statement(&session, [Entry::Main(Entry::of(&vectors).into_owned())]),
@@ -1555,7 +1556,14 @@ async fn typed_points_preserve_values() {
     .unwrap();
     let _ = context.register_table("vector_history", Arc::new(history)).unwrap();
     assert_eq!(count(&context, "SELECT count(*) FROM vector_history").await, 6);
-    assert_eq!(count(&context, "SELECT count(*) FROM vector_history WHERE hashed IS NULL AND key_0 = 1 AND block = 4095 AND value IS NULL").await, 1);
+    assert_eq!(
+        count(
+            &context,
+            "SELECT count(*) FROM vector_history WHERE key_0 = 1 AND block = 4095 AND value IS NULL"
+        )
+        .await,
+        1
+    );
     assert_eq!(
         count(&context, "SELECT count(*) FROM vectors WHERE key_0 = 0 AND value[1] = 9").await,
         1
@@ -1834,7 +1842,8 @@ async fn typed_point(
     let view = session.tables().store.read_view();
     let (through, _) = shukuzo_store::code::state(block);
     let mut charge = shukuzo_core::memory::Charge::default();
-    let names = view.declared_names(shukuzo_store::code::declared::Kind::Storage, through).unwrap();
+    let names =
+        view.declared_names(shukuzo_store::code::declared::Kind::Storage, 0..=through).unwrap();
     let mut found = None;
     'search: for (pallet, members) in names {
         for member in members {
@@ -1960,7 +1969,7 @@ async fn bounded_changes(
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
     let plan = session
         .prepare(
-            "SELECT count(*) FROM table_changes('Ledger.Blobs', 4093, 4095)",
+            "SELECT count(*) FROM changes.Ledger.Blobs WHERE block BETWEEN 4093 AND 4095",
             ParamValues::List(Vec::new()),
             false,
         )
@@ -2089,7 +2098,7 @@ async fn typed_output_releases_finished_decoder_workspace() {
                 assert_eq!(batch.num_rows(), 1);
                 assert_eq!(
                     batch
-                        .column(2)
+                        .column(1)
                         .as_list::<i32>()
                         .values()
                         .as_struct()
@@ -2113,7 +2122,7 @@ async fn typed_output_releases_finished_decoder_workspace() {
     .unwrap();
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
     assert!(pool.reserved() > 0);
-    let nested = batches[0].column(2).as_list::<i32>().values().as_struct().column(0).slice(0, 1);
+    let nested = batches[0].column(1).as_list::<i32>().values().as_struct().column(0).slice(0, 1);
     drop(batches);
     assert!(pool.reserved() > 0);
     assert_eq!(nested.as_string_view().value(0), "Eight");
@@ -2227,7 +2236,7 @@ fn test_typed(
             let (through, _) = shukuzo_store::code::state(*blocks.end());
             let names = statement
                 .view
-                .declared_names(shukuzo_store::code::declared::Kind::Storage, through)
+                .declared_names(shukuzo_store::code::declared::Kind::Storage, 0..=through)
                 .map_err(crate::error::external("history"))?;
             for (pallet, members) in names {
                 for member in members {
@@ -2304,7 +2313,7 @@ fn test_typed(
             }) {
                 return Ok(None);
             }
-            let declarations = statement.body_declarations(blocks)?;
+            let declarations = statement.body_declarations(blocks, None)?;
             if declarations.is_empty() {
                 return Ok(None);
             }
@@ -2365,10 +2374,9 @@ async fn integer_arithmetic_reports_overflow_before_returning_values() {
     let (_directory, store, _, _document) = store(1, None);
     for sql in [
         "SELECT CAST(18446744073709551615 AS BIGINT UNSIGNED) + CAST(1 AS BIGINT UNSIGNED)",
-        "SELECT CAST(0 AS BIGINT UNSIGNED) - CAST(1 AS BIGINT UNSIGNED)",
         "SELECT CAST(18446744073709551615 AS BIGINT UNSIGNED) * CAST(2 AS BIGINT UNSIGNED)",
         "SELECT v.x + CAST(1 AS BIGINT UNSIGNED) FROM (VALUES (CAST(18446744073709551615 AS BIGINT UNSIGNED))) v(x)",
-        "SELECT * FROM table_changes('Ledger.Pair', CAST(18446744073709551615 AS BIGINT UNSIGNED) + CAST(1 AS BIGINT UNSIGNED))",
+        "SELECT key FROM keys(CAST(18446744073709551615 AS BIGINT UNSIGNED) + CAST(1 AS BIGINT UNSIGNED)) WHERE block = 4094",
     ] {
         let session = session(&store, 64 << 20).await;
         let error = match session.execute(sql, ParamValues::List(Vec::new())).await {
@@ -2377,6 +2385,63 @@ async fn integer_arithmetic_reports_overflow_before_returning_values() {
         };
         assert!(error.to_ascii_lowercase().contains("overflow"), "{sql}: {error}");
     }
+    let query = "SELECT CAST(0 AS BIGINT UNSIGNED) - CAST(1 AS BIGINT UNSIGNED), \
+                 CAST(0 AS INT UNSIGNED) - CAST(4294967295 AS INT UNSIGNED), \
+                 x - y, y - x, sum(x - y) OVER () \
+                 FROM (VALUES (CAST(0 AS BIGINT UNSIGNED), \
+                 CAST(18446744073709551615 AS BIGINT UNSIGNED))) AS t(x, y)";
+    let session = session(&store, 64 << 20).await;
+    let mut reader = session.execute(query, ParamValues::List(Vec::new())).await.unwrap();
+    let batch = reader.next().unwrap().unwrap();
+    let max = i128::from(u64::MAX);
+    assert_eq!(batch.num_rows(), 1);
+    assert_eq!(
+        ScalarValue::try_from_array(batch.column(0), 0).unwrap(),
+        ScalarValue::Decimal128(Some(-1), 20, 0)
+    );
+    assert_eq!(
+        ScalarValue::try_from_array(batch.column(1), 0).unwrap(),
+        ScalarValue::Int64(Some(-i64::from(u32::MAX)))
+    );
+    for (column, expected) in [(2, -max), (3, max)] {
+        assert_eq!(
+            ScalarValue::try_from_array(batch.column(column), 0).unwrap(),
+            ScalarValue::Decimal128(Some(expected), 20, 0)
+        );
+    }
+    assert_eq!(batch.column(4).as_primitive::<arrow::datatypes::Decimal128Type>().value(0), -max);
+    assert!(reader.next().is_none());
+}
+
+#[tokio::test]
+async fn unsigned_differences_use_the_bound_parameter_type() {
+    let (_directory, store) = genesis_store(1);
+    let mut results = Vec::new();
+    for (sql, value) in [
+        ("SELECT CAST(0 AS BIGINT UNSIGNED) - $1", ScalarValue::UInt64(Some(1))),
+        ("SELECT block - $1 FROM blocks WHERE block = 0", ScalarValue::UInt32(Some(1))),
+        ("SELECT CAST(0 AS BIGINT UNSIGNED) - $1", ScalarValue::UInt64(Some(0))),
+        ("SELECT CAST(0 AS BIGINT) - $1", ScalarValue::Int64(Some(-1))),
+    ] {
+        let session = session(&store, 64 << 20).await;
+        let result = session.execute(sql, ParamValues::from(vec![value])).await;
+        results.push(
+            result
+                .and_then(|mut rows| {
+                    ScalarValue::try_from_array(rows.next().unwrap()?.column(0), 0)
+                })
+                .map_err(|error| error.to_string()),
+        );
+    }
+    assert_eq!(
+        results,
+        [
+            Ok(ScalarValue::Decimal128(Some(-1), 20, 0)),
+            Ok(ScalarValue::Int64(Some(-1))),
+            Ok(ScalarValue::Decimal128(Some(0), 20, 0)),
+            Ok(ScalarValue::Int64(Some(1))),
+        ]
+    );
 }
 
 #[tokio::test]

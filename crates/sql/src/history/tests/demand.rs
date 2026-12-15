@@ -56,7 +56,7 @@ async fn limited_closed_history_preserves_native_admission() {
     let (_head, changed) = tests::point_read::stored(64);
     for (source_store, source, max) in [
         (&changed, r#"key_0, value FROM "Measure"."Map""#, 1),
-        (&open, "* FROM table_changes('Ledger.Map', 0, 2)", 128),
+        (&open, "* FROM changes.Ledger.Map WHERE block BETWEEN 0 AND 2", 128),
     ] {
         let mut reader = tests::session(source_store, 64 << 20).await;
         let sql = format!("SELECT {source}");
@@ -80,7 +80,7 @@ async fn limited_closed_history_preserves_native_admission() {
     let session = tests::session(&store, 2 << 20).await;
     let (plan, mut stream) = tests::executed(
         &session,
-        "SELECT value FROM table_changes('Measure.Writes', 4094, 4095) LIMIT 1",
+        "SELECT value FROM changes.Measure.Writes WHERE block BETWEEN 4094 AND 4095 LIMIT 1",
     )
     .await;
     let first = stream.next().await.unwrap().unwrap();
@@ -93,7 +93,7 @@ async fn limited_closed_history_preserves_native_admission() {
 async fn closed_history_admits_a_large_row_only_within_the_pool() {
     let bytes = vec![37_u8; 9 << 20];
     let (_directory, store) = closed_history(&meta_type::<Vec<u8>>(), [bytes.encode()]);
-    let sql = "SELECT value FROM table_changes('Measure.Writes', 4094, 4095)";
+    let sql = "SELECT value FROM changes.Measure.Writes WHERE block BETWEEN 4094 AND 4095";
     let admitted = tests::session(&store, 128 << 20).await;
     let (_, mut first) = tests::executed(&admitted, sql).await;
     let batch = first.next().await.unwrap().unwrap();
@@ -123,9 +123,9 @@ async fn closed_history_delivers_batches_and_refunds_a_paused_scan() {
         closed_history(&meta_type::<u32>(), (0..64_u32).map(|id| id.encode()));
     let (_head, changed) = tests::point_read::stored(64);
     for (source, sql, size) in [
-        (&store, "SELECT value FROM table_changes('Measure.Writes', 4094, 4095)", 4),
+        (&store, "SELECT value FROM changes.Measure.Writes WHERE block BETWEEN 4094 AND 4095", 4),
         (&changed, r#"SELECT key_0, value FROM "Measure"."Map""#, 1),
-        (&changed, "SELECT * FROM table_changes('Measure.Map', 4094, 4095)", 1),
+        (&changed, "SELECT * FROM changes.Measure.Map WHERE block BETWEEN 4094 AND 4095", 1),
         (&changed, r#"SELECT key_0, value FROM "Measure"."Map" VERSION AS OF 4094"#, 1),
     ] {
         let mut session = tests::session(source, 64 << 20).await;
@@ -150,7 +150,7 @@ async fn closed_history_delivers_batches_and_refunds_a_paused_scan() {
         if size == 4 {
             assert_eq!(batch.column(0).as_primitive::<UInt32Type>().values(), &[0, 1, 2, 3]);
             assert!(native > size, "a native delivery leaves charged rows pending");
-        } else if !sql.contains("table_changes") {
+        } else if !sql.contains("changes") {
             assert_eq!(native, 1, "{sql}");
         }
         drop((batch, stream));
@@ -201,13 +201,13 @@ async fn changes_count_genesis_lists_and_deletes_once() {
         ];
         for (first, last, predicate, count, present) in cases {
             let sql = format!(
-                "SELECT COUNT(*), COUNT(value) FROM table_changes('Measure.Lists', {first}, {last}) {predicate}"
+                "SELECT COUNT(*), COUNT(value) FROM (SELECT * FROM changes.Measure.Lists WHERE block BETWEEN {first} AND {last}) {predicate}"
             );
             let rows = tests::rows(&mut session, &sql).await;
             assert_eq!(rows.column(0).as_primitive::<Int64Type>().value(0), count, "{sql}");
             assert_eq!(rows.column(1).as_primitive::<Int64Type>().value(0), present, "{sql}");
             let count_sql = format!(
-                "SELECT COUNT(*) FROM table_changes('Measure.Lists', {first}, {last}) {predicate}"
+                "SELECT COUNT(*) FROM (SELECT * FROM changes.Measure.Lists WHERE block BETWEEN {first} AND {last}) {predicate}"
             );
             let counted = tests::rows(&mut session, &count_sql).await;
             assert_eq!(
@@ -218,7 +218,7 @@ async fn changes_count_genesis_lists_and_deletes_once() {
         }
         let rows = tests::rows(
             &mut session,
-            "SELECT value FROM table_changes('Measure.Lists', 0, 2) WHERE key_0 = 0",
+            "SELECT value FROM changes.Measure.Lists WHERE block BETWEEN 0 AND 2 AND key_0 = 0",
         )
         .await;
         let values = rows.column(0).as_list::<i32>();

@@ -165,14 +165,19 @@ impl ReadView {
         )
     }
 
-    /// The declaration revision and the first source state of the interval typing this block.
-    pub fn declaration_key(&self, block: u32) -> Result<(u64, Option<u32>), StoreError> {
+    /// The declaration revision and the starts of the execution and post-state runs.
+    pub fn declaration_key(&self, block: u32) -> Result<(u64, [Option<u32>; 2]), StoreError> {
         use crate::code::declared;
 
         let table = self.published.read.open_table(declared::DECLARATIONS)?;
-        let mut selections = declared::selections(&table, crate::code::state(block).0)?;
-        let first = selections.next_back().transpose()?.map(|(state, _)| state);
-        Ok((declared::revision(&table)?, first))
+        let mut selections = declared::selections(&table, block)?;
+        let post = selections.next_back().transpose()?.map(|(state, _)| state);
+        let execution = if post.is_some_and(|state| state > crate::code::state(block).0) {
+            selections.next_back().transpose()?.map(|(state, _)| state)
+        } else {
+            post
+        };
+        Ok((declared::revision(&table)?, [execution, post]))
     }
 
     /// The full runtime intervals meeting `blocks`, from this publication. A gap has no code.
@@ -234,15 +239,14 @@ impl ReadView {
         crate::code::declared::reader::read(&table, kind, pallet, member, through, charge)
     }
 
-    /// Every name of `kind` that a runtime selected at or below state `through` declares, each
-    /// pallet with its members.
+    /// Every name of `kind` declared in `states`, grouped by pallet.
     pub fn declared_names(
         &self,
         kind: crate::code::declared::Kind,
-        through: u32,
+        states: RangeInclusive<u32>,
     ) -> Result<BTreeMap<String, BTreeSet<String>>, StoreError> {
         let table = self.published.read.open_table(crate::code::declared::DECLARATIONS)?;
-        crate::code::declared::names(&table, kind, through)
+        crate::code::declared::names(&table, kind, states)
     }
 
     /// All `Kind::Error` declarations holding at source state `state` and their unchanged interval.

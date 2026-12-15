@@ -13,7 +13,7 @@ use crate::{query, slice};
 
 /// The slice's file width: closed ranges and an open range above them.
 const BLOCKS_PER_FILE: u32 = 32;
-const SQL: &str = r#"SELECT key_0, hashed, value FROM "System"."Account""#;
+const SQL: &str = r#"SELECT key_0, value FROM "System"."Account""#;
 
 pub(crate) fn run() {
     let built = slice::build(BLOCKS_PER_FILE);

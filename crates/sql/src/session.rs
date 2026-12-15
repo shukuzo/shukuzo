@@ -8,7 +8,7 @@ use arrow::array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
 use arrow::datatypes::{DECIMAL256_MAX_PRECISION, SchemaRef};
 use arrow::error::ArrowError;
 use datafusion::catalog::{CatalogProviderList, MemoryCatalogProviderList};
-use datafusion::common::{DataFusionError, ParamValues};
+use datafusion::common::{DataFusionError, ParamValues, TableReference};
 use datafusion::execution::context::{SQLOptions, SessionConfig};
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::{
@@ -22,7 +22,6 @@ use datafusion::execution::{
 use datafusion::logical_expr::planner::ExprPlanner;
 use datafusion::logical_expr::{AggregateUDF, LogicalPlan, ScalarUDF};
 use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
-use datafusion::physical_optimizer::sanity_checker::SanityCheckPlan;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::sql::parser::{CopyToSource, CreateExternalTable, DFParserBuilder, Statement};
@@ -37,11 +36,12 @@ use futures::StreamExt as _;
 use futures::future::Either;
 use shukuzo_core::block::Block;
 use shukuzo_kernel::limits::Depth;
+use shukuzo_store::code::declared::{Held, Kind};
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::{ReadView, Store};
 use sp_runtime::generic::BlockId;
 
-use crate::call::Executor;
+use crate::call::{Executor, Functions};
 use crate::error::SqlError;
 use crate::session::control::StatementControl;
 use crate::session::dialect::SqlDialect;
@@ -75,12 +75,11 @@ pub struct Session {
     state: SessionState,
     control: Arc<StatementControl>,
     information_schema: bool,
-    tables: Arc<Tables>,
+    declared: Arc<Declaration>,
     executor: Option<Arc<Executor>>,
     reuse: Option<state::Reuse>,
     follow_head: bool,
     runtimes: Arc<Runtimes>,
-    revision: u64,
 }
 
 /// The latest finalized head that sessions plan over.
@@ -120,16 +119,34 @@ impl core::fmt::Debug for Head {
     reason = "declarations are dropped with their last holder, which a head or session holds at its own time"
 )]
 type Runtimes = parking_lot::Mutex<
-    HashMap<tables::CatalogKey, Weak<MemoryCatalogProviderList>, BuildHasherDefault<DefaultHasher>>,
+    HashMap<
+        (u64, [Option<u32>; 2]),
+        (Weak<MemoryCatalogProviderList>, Weak<Functions>),
+        BuildHasherDefault<DefaultHasher>,
+    >,
 >;
 
 /// A finalized head's tables and the declarations of its metadata.
 pub(crate) struct Declaration {
     pub tables: Arc<Tables>,
     pub catalogs: Arc<dyn CatalogProviderList>,
+    pub functions: Arc<Functions>,
     /// The store's catalogue revision before the tables were read: the history and code they
     /// select change only with it.
     pub revision: u64,
+}
+
+impl Declaration {
+    fn bind(
+        &self,
+        state: &mut SessionState,
+        view: ReadView,
+        control: &Arc<StatementControl>,
+        executor: Option<Arc<Executor>>,
+    ) -> Result<(), DataFusionError> {
+        state.register_catalog_list(Arc::clone(&self.catalogs));
+        self.functions.register(state, view, &self.tables.head, control, executor)
+    }
 }
 
 impl Head {
@@ -157,8 +174,7 @@ impl Head {
         }
     }
 
-    /// Every session declares `runtime_call` and `view_function`, executing through `executor`,
-    /// as [`Session::with_executor`] does.
+    /// Sessions execute declared runtime APIs and view functions through this executor.
     pub fn with_executor(mut self, executor: Arc<Executor>) -> Self {
         self.executor = Some(executor);
         self
@@ -180,7 +196,7 @@ impl Head {
     /// A session over `declared` using `pool`.
     pub(crate) fn served(
         &self,
-        declared: &Declaration,
+        declared: &Arc<Declaration>,
         pool: Arc<dyn MemoryPool>,
     ) -> Result<Session, DataFusionError> {
         let id = format!("{:x}", declared.tables.head.hash());
@@ -194,25 +210,24 @@ impl Head {
         let original = state.config().clone();
         let control = Arc::new(StatementControl::new(Arc::clone(&state.runtime_env().memory_pool)));
         *state.config_mut() = original.clone().with_extension(Arc::clone(&control));
-        state.register_catalog_list(Arc::clone(&declared.catalogs));
-        let _ = state.register_udf(variant(&declared.tables, &state.runtime_env().memory_pool))?;
+        declared.bind(
+            &mut state,
+            declared.tables.store.read_view(),
+            &control,
+            self.executor.clone(),
+        )?;
         for function in series::functions(&state.runtime_env().memory_pool) {
             let _ = state.register_udf(function)?;
         }
-        let session = Session {
+        Ok(Session {
             state,
             control,
             information_schema: false,
-            tables: Arc::clone(&declared.tables),
-            executor: None,
+            declared: Arc::clone(declared),
+            executor: self.executor.clone(),
             reuse: if idle { Some(state::Reuse::new(&self.idle_state, original)) } else { None },
             follow_head: false,
             runtimes: Arc::clone(&self.runtimes),
-            revision: declared.revision,
-        };
-        Ok(match &self.executor {
-            Some(executor) => session.with_executor(Arc::clone(executor)),
-            None => session,
         })
     }
 
@@ -339,36 +354,36 @@ fn declare(
     let declared = view
         .declaration_key(tables.head.header().number)
         .map_err(crate::error::external("declarations"))?;
-    #[expect(
-        clippy::disallowed_types,
-        reason = "a catalogue expires with the last head or session holding it"
-    )]
-    let held = runtimes.lock().get(&declared).and_then(Weak::upgrade);
-    let catalogs: Arc<MemoryCatalogProviderList> = match held {
-        Some(catalogs) => catalogs,
-        None => {
-            let catalogs =
-                Arc::new(tables::declare(default_catalog, naming, &tables, view, declared)?);
+    let held =
+        runtimes.lock().get(&declared).map(|(list, calls)| (list.upgrade(), calls.upgrade()));
+    let (catalogs, functions) = match held {
+        Some((Some(list), Some(calls))) => (list, calls),
+        Some((None, _) | (_, None)) | None => {
+            let (catalogs, functions) =
+                tables::declare(default_catalog, naming, &tables, view, &declared)?;
+            let catalogs = Arc::new(catalogs);
+            let functions = Arc::new(functions);
             let mut runtimes = runtimes.lock();
             let mut expired: Vec<_> = runtimes
                 .iter()
-                .filter(|(_, weak)| weak.strong_count() == 0)
+                .filter(|(_, (list, _))| list.strong_count() == 0)
                 .map(|(key, _)| *key)
                 .collect();
             expired.sort_unstable();
             for key in expired {
                 let _ = runtimes.remove(&key);
             }
-            let _ = runtimes.insert(declared, Arc::downgrade(&catalogs));
-            catalogs
+            let _ =
+                runtimes.insert(declared, (Arc::downgrade(&catalogs), Arc::downgrade(&functions)));
+            (catalogs, functions)
         }
     };
-    Ok(Arc::new(Declaration { tables, catalogs, revision }))
+    Ok(Arc::new(Declaration { tables, catalogs, functions, revision }))
 }
 
 impl core::fmt::Debug for Session {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Session").field("head", &self.tables.head).finish_non_exhaustive()
+        f.debug_struct("Session").field("head", &self.declared.tables.head).finish_non_exhaustive()
     }
 }
 
@@ -378,6 +393,7 @@ pub(crate) fn template(store: &Store) -> SessionStateBuilder {
         // reason: a statement reads its sources once, in order; a wider plan buys wall time
         // with the same or more CPU and holds a batch per partition.
         .with_target_partitions(1)
+        .with_default_catalog_and_schema(tables::Catalog::Chain.name(), "public")
         .with_information_schema(false)
         .with_create_default_catalog_and_schema(false);
     config.options_mut().optimizer.prefer_existing_sort = true;
@@ -432,13 +448,6 @@ fn install_physical_rules(state: &mut SessionStateBuilder) {
         if rule.name() == EnsureRequirements.name() {
             *rule = Arc::new(EnsureRequirements);
         }
-    }
-    let sanity = SanityCheckPlan::new();
-    for rule in core::mem::take(physical) {
-        if rule.name() == sanity.name() {
-            physical.push(Arc::new(crate::variant::Share));
-        }
-        physical.push(rule);
     }
 }
 
@@ -605,16 +614,6 @@ impl Session {
         &self.control
     }
 
-    /// Declares `runtime_call` and `view_function`, which execute through `executor`, the executing
-    /// node's client executor, at every block whose state that client holds in full.
-    pub fn with_executor(mut self, executor: Arc<Executor>) -> Self {
-        self.executor = Some(executor);
-        for name in tables::CALL_FUNCTIONS {
-            self.state.register_udtf(name, Arc::new(tables::TableFunction { name }));
-        }
-        self
-    }
-
     /// The reader's schema states `shukuzo.status` once as JSON metadata, and its batches share
     /// it. Consume this blocking reader on a blocking thread while its Tokio runtime runs. Results
     /// are complete only at successful end, and a failure is carried in its
@@ -696,7 +695,7 @@ impl Session {
         let physical = execution::physical_plan(&mut self.state, &plan).await?;
         // reason: native information-schema sources do not reserve their output batches.
         let output = MemoryConsumer::new("SQL output").register(context.memory_pool());
-        let status = status::value(&self.tables, &inputs);
+        let status = status::value(&self.declared.tables, &inputs);
         let schema = physical.schema();
         let schema = status::attach(&schema, &status);
         let stream = execution::stream(physical, context);
@@ -735,12 +734,12 @@ impl Session {
     /// Binds the declaration to this statement's publication and follows finality when unpinned.
     fn refresh_head(&mut self, view: &ReadView) -> Result<(), DataFusionError> {
         let current = !self.follow_head
-            || view.head().is_some_and(|(_, hash)| hash == self.tables.head.hash());
-        if current && self.revision == view.revision() {
+            || view.head().is_some_and(|(_, hash)| hash == self.declared.tables.head.hash());
+        if current && self.declared.revision == view.revision() {
             return Ok(());
         }
         let head = if current {
-            self.tables.head.clone()
+            self.declared.tables.head.clone()
         } else {
             let Some(head) =
                 view.finalized(None).map_err(crate::error::external("finalized head"))?
@@ -754,13 +753,10 @@ impl Session {
         let options = &self.state.config_options().catalog;
         let declared =
             declare(view, &self.runtimes, &options.default_catalog, &options.default_schema, head)?;
-        self.state.register_catalog_list(Arc::clone(&declared.catalogs));
-        let _ = self
-            .state
-            .register_udf(variant(&declared.tables, &self.state.runtime_env().memory_pool))?;
-        self.tables = Arc::clone(&declared.tables);
+        self.declared.functions.remove(&mut self.state)?;
+        declared.bind(&mut self.state, view.clone(), &self.control, self.executor.clone())?;
+        self.declared = declared;
         self.reuse = None;
-        self.revision = declared.revision;
         Ok(())
     }
 
@@ -770,9 +766,10 @@ impl Session {
         parameters: ParamValues,
         relations: Relations,
     ) -> Result<(LogicalPlan, Arc<tables::Statement>), DataFusionError> {
-        let view = self.tables.store.read_view();
+        let view = self.declared.tables.store.read_view();
         self.refresh_head(&view)?;
-        let mut statement = statement(&self.state, sql, self.tables.head.header().number)?;
+        self.state.mark_start_execution();
+        let mut statement = statement(&self.state, sql, self.declared.tables.head.header().number)?;
         check_function_placeholders(&statement, &parameters)?;
         let mode = if relations == Relations::Declared || describes(&statement) {
             Relations::Declared
@@ -783,19 +780,16 @@ impl Session {
         let catalog = &self.state.config_options().catalog;
         self.information_schema = discovery::requested(&references, &catalog.default_catalog);
         let prepared = Arc::new(tables::Statement::new(
-            Arc::clone(&self.tables),
+            Arc::clone(&self.declared.tables),
             view,
             parameters.clone(),
-            self.executor.clone(),
             &self.state,
             mode,
         ));
-        let bound_variants = crate::variant::bind(&mut statement, &prepared, &self.state)?;
-        if let Some(inputs) = bound_variants {
-            let _ = self.state.register_udf(scoped_variant(&prepared, inputs))?;
-        }
-        if let Statement::Statement(statement) = &mut statement {
-            ss58::comparisons(statement);
+        if let Statement::Statement(statement) = &mut statement
+            && let Some((owner, member)) = ss58::expressions(statement, &parameters, &self.state)?
+        {
+            return Err(missing_call(&prepared, &owner, &member)?);
         }
         let original_config = self.state.config().clone();
         let mut planning_config = original_config.clone().with_extension(Arc::clone(&prepared));
@@ -820,6 +814,34 @@ impl Session {
     }
 }
 
+fn missing_call(
+    prepared: &tables::Statement,
+    owner: &str,
+    member: &str,
+) -> Result<DataFusionError, DataFusionError> {
+    let head = prepared.tables.head.header().number;
+    let mut charge = prepared.declaration_charge()?;
+    let name = TableReference::partial(owner, member);
+    let mut spans = Vec::new();
+    for kind in [Kind::Storage, Kind::Api, Kind::View] {
+        let rows =
+            crate::storage::Rows::read(&prepared.view, kind, owner, member, head, &mut charge)?;
+        if kind == Kind::Storage
+            && matches!(rows.typed(&(head..=head)).next(), None | Some((_, _, Held::Untyped(None))))
+        {
+            return Ok(crate::storage::unknown(&name, head));
+        }
+        for (_, span, held) in rows.typed(&(0..=head)) {
+            if matches!(held, Held::Typed { declared: Some(_), retained: _ }) {
+                charge.reserve(&mut spans, 1).map_err(crate::error::external("declarations"))?;
+                spans.push(span);
+            }
+        }
+    }
+    spans.sort_unstable_by_key(|span| *span.start());
+    Ok(crate::error::declared::absent(&name, head, spans.into_iter()))
+}
+
 fn checked_read(
     plan: LogicalPlan,
     parameters: &ParamValues,
@@ -830,27 +852,6 @@ fn checked_read(
         .with_allow_statements(false)
         .verify_plan(&plan)?;
     plan.replace_params_with_values(parameters)
-}
-
-fn scoped_variant(
-    statement: &tables::Statement,
-    inputs: Vec<crate::variant::Input>,
-) -> Arc<ScalarUDF> {
-    let mut implementation = variant_impl(&statement.tables, &statement.pool);
-    implementation.scope(inputs, Arc::clone(&statement.fields), Some(statement.view.clone()));
-    Arc::new(ScalarUDF::new_from_impl(implementation))
-}
-
-fn variant(tables: &Tables, pool: &Arc<dyn MemoryPool>) -> Arc<ScalarUDF> {
-    Arc::new(ScalarUDF::new_from_impl(variant_impl(tables, pool)))
-}
-
-fn variant_impl(tables: &Tables, pool: &Arc<dyn MemoryPool>) -> crate::variant::Variant {
-    crate::variant::Variant::new(
-        Arc::clone(pool),
-        *tables.store.hasher(),
-        ss58::format(tables.store.chain().ss58_format()),
-    )
 }
 
 /// Whether `statement` is `DESCRIBE` or `DESC` of a table or of a statement.

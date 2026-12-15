@@ -67,13 +67,14 @@ fn below(
     first: u32,
     end: u32,
 ) -> DataFusionError {
-    DataFusionError::External(Box::new(SqlError::TimeBound {
-        written: format!("{written}").into_boxed_str(),
-        column,
-        from,
-        first,
-        last: end.min(from - 1),
-    }))
+    error::declared::column(
+        written,
+        first..=end.min(from - 1),
+        format_args!("this node holds the runtime from block {from}"),
+        "are headers whose time it cannot state",
+        format_args!("{column} >= {from}"),
+        "timestamp",
+    )
 }
 
 pub(crate) fn require(
@@ -119,7 +120,11 @@ pub(crate) fn resolve(clock: &Clock, head: u32, time: i128, written: &str) -> Re
     let after = clock
         .first(blocks, |at| i128::from(at) * MILLIS > time)
         .map_err(error::external("TIMESTAMP AS OF"))?;
-    if after == from || after > head {
+    if after == from
+        || (after > head
+            && i128::from(clock.at(head).map_err(error::external("TIMESTAMP AS OF"))?) * MILLIS
+                < time)
+    {
         return Err(outside(clock, head, &written)?);
     }
     Ok(after - 1)

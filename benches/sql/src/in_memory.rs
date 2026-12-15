@@ -18,7 +18,7 @@ use crate::{query, slice};
 const BLOCKS_PER_FILE: u32 = 32;
 // reason: typed columns refuse a value written before the held history, as the slice's first
 // state is, so the ladder reads the map's stored columns.
-const SQL: &str = r#"SELECT key_0, hashed, value FROM "System"."Account""#;
+const SQL: &str = r#"SELECT key_0, value FROM "System"."Account""#;
 
 pub(crate) fn run() {
     let built = slice::build(BLOCKS_PER_FILE);

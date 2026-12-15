@@ -18,7 +18,7 @@ use datafusion::logical_expr::{
     ExprSchemable as _, GroupsAccumulator, Operator, ReversedUDAF, ScalarFunctionArgs, ScalarUDF,
     ScalarUDFImpl, Signature, StatisticsArgs, TypeSignature, TypeSignatureClass, Volatility,
 };
-use datafusion::sql::sqlparser::ast::BinaryOperator;
+use datafusion::sql::sqlparser::ast::{self, BinaryOperator};
 
 #[derive(Debug)]
 pub(crate) struct Checked;
@@ -59,6 +59,41 @@ impl FunctionRewrite for Checked {
         checked(expr, schema)
     }
 }
+
+/// Parameter substitution comes after planning fixes the result type of a difference.
+pub(crate) fn type_parameter(expr: &mut ast::Expr, parameters: &datafusion::common::ParamValues) {
+    if let ast::Expr::BinaryOp { left, op: BinaryOperator::Minus, right } = expr {
+        type_operand(left, parameters);
+        type_operand(right, parameters);
+    }
+}
+
+fn type_operand(mut expr: &mut ast::Expr, parameters: &datafusion::common::ParamValues) {
+    // Bound: each step removes one pair of parentheses.
+    while let ast::Expr::Nested(inner) = expr {
+        expr = inner;
+    }
+    let ast::Expr::Value(value) = expr else { return };
+    let ast::Value::Placeholder(id) = &value.value else { return };
+    let Ok(bound) = parameters.get_placeholders_with_values(id) else { return };
+    #[expect(clippy::wildcard_enum_match_arm, reason = "only unsigned operands widen a difference")]
+    let data_type = match bound.value {
+        ScalarValue::UInt8(_) => ast::DataType::TinyIntUnsigned(None),
+        ScalarValue::UInt16(_) => ast::DataType::SmallIntUnsigned(None),
+        ScalarValue::UInt32(_) => ast::DataType::IntUnsigned(None),
+        ScalarValue::UInt64(_) => ast::DataType::BigIntUnsigned(None),
+        _ => return,
+    };
+    *expr = ast::Expr::Cast {
+        kind: ast::CastKind::Cast,
+        expr: Box::new(ast::Expr::Value(value.clone())),
+        data_type,
+        array: false,
+        format: None,
+    };
+}
+
+const UNSIGNED_DIGITS: u8 = 20;
 
 pub(crate) fn checked(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let Expr::BinaryExpr(BinaryExpr { left: left_operand, op, right: right_operand }) = &expr
@@ -110,6 +145,7 @@ fn operand_type(expression: &Expr, schema: &DFSchema) -> Result<DataType> {
     expression.get_type(schema)
 }
 
+/// Widens unsigned differences before the projection gets its schema.
 /// Plans a decimal division as a kernel over a widened dividend, giving the quotient
 /// `max(16, s1 + 4, s2)` fraction digits: the static form of Postgres's numeric division scale
 /// (`select_div_scale`: 16 significant digits for a quotient of weight zero, never fewer than either
@@ -124,7 +160,7 @@ impl ExprPlanner for Quotient {
         expr: RawBinaryExpr,
         schema: &DFSchema,
     ) -> Result<PlannerResult<RawBinaryExpr>> {
-        if expr.op != BinaryOperator::Divide {
+        if !matches!(expr.op, BinaryOperator::Minus | BinaryOperator::Divide) {
             return Ok(PlannerResult::Original(expr));
         }
         // An operand whose type does not resolve fails in coercion, and an unbound parameter is
@@ -133,6 +169,22 @@ impl ExprPlanner for Quotient {
         else {
             return Ok(PlannerResult::Original(expr));
         };
+        if expr.op == BinaryOperator::Minus {
+            if !left.is_unsigned_integer() || !right.is_unsigned_integer() {
+                return Ok(PlannerResult::Original(expr));
+            }
+            let wide = if left == DataType::UInt64 || right == DataType::UInt64 {
+                DataType::Decimal128(UNSIGNED_DIGITS, 0)
+            } else {
+                DataType::Int64
+            };
+            // Decimal subtraction adds a carry digit. The difference fits the operands' precision.
+            let difference = datafusion::logical_expr::expr_fn::cast(expr.left, wide.clone())
+                - datafusion::logical_expr::expr_fn::cast(expr.right, wide.clone());
+            return Ok(PlannerResult::Planned(datafusion::logical_expr::expr_fn::cast(
+                difference, wide,
+            )));
+        }
         if left.is_null() || right.is_null() {
             return Ok(PlannerResult::Original(expr));
         }

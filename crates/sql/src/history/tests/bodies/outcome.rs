@@ -316,8 +316,8 @@ async fn the_call_rule_precedes_the_body_table_at_the_head_and_in_history() {
             );
             let mut session = tests::session(&store, 64 << 20).await;
             for (query, expected) in [
-                ("SELECT index FROM extrinsics WHERE block = 4094", 0),
-                ("SELECT number FROM blocks WHERE number = 4094", 4094),
+                ("SELECT extrinsic FROM extrinsics WHERE block = 4094", 0),
+                ("SELECT block FROM blocks WHERE block = 4094", 4094),
             ] {
                 let rows = tests::rows(&mut session, query).await;
                 assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[expected]);
@@ -327,21 +327,22 @@ async fn the_call_rule_precedes_the_body_table_at_the_head_and_in_history() {
                 2 => "2 types wrapping every pallet's calls.",
                 _ => unreachable!(),
             };
-            for query in [
-                "SELECT call FROM extrinsics WHERE block = 4094",
+            let message = format!(
+                "calls over blocks 4093 to {last}: the runtime of these blocks (spec 7) declares {reason}"
+            );
+            refusal(&session, "SELECT call FROM calls WHERE block = 4094", &[&message]).await;
+            refusal(
+                &session,
                 "SELECT address FROM extrinsics WHERE block = 4094",
-            ] {
-                let message = format!(
-                    "extrinsics over blocks 4093 to {last}: the runtime of these blocks (spec 7) declares {reason}"
-                );
-                refusal(&session, query, &[&message]).await;
-            }
+                &["address", &format!("4093..={last}"), "without address and extensions"],
+            )
+            .await;
         }
     }
 }
 
 #[tokio::test]
-async fn variant_refuses_only_the_selected_family() {
+async fn only_the_selected_family_requires_its_declaration() {
     for call in [false, true] {
         let mut native = metadata::<Event>(None, true);
         if call {
@@ -351,9 +352,9 @@ async fn variant_refuses_only_the_selected_family() {
         }
         let runtime = metadata_code(1, 1, native.into());
         let (_directory, mut session) = open(runtime, Some(records(vec![passed(0)])), 1).await;
-        let sql = "SELECT variant(call, 'Ledger', 'Empty') FROM extrinsics WHERE block = 4094";
+        let sql = "SELECT value FROM calls.Ledger.Empty WHERE block = 4094";
         if call {
-            refusal(&session,sql,&["variant(call, 'Ledger', 'Empty') over blocks 4093 to 4095: the runtime of these blocks (spec 1) declares a variant this node does not read (Ledger: metadata type 4294967295 does not exist)."]).await;
+            refusal(&session,sql,&["calls.Ledger.Empty over blocks 4093 to 4095: the runtime of these blocks (spec 1) declares a variant this node does not read (Ledger: metadata type 4294967295 does not exist)."]).await;
         } else {
             assert_eq!(tests::rows(&mut session, sql).await.num_rows(), 1);
         }
@@ -361,20 +362,22 @@ async fn variant_refuses_only_the_selected_family() {
 }
 
 #[tokio::test]
-async fn an_outer_keeps_its_declared_tags_without_a_field_marker() {
+async fn outer_names_follow_the_declared_tags() {
     let (_directory, mut session) = open(
         declaration::<Event>(Some(meta_type::<Payment>()), true),
         Some(records(vec![passed(0)])),
         1,
     )
     .await;
-    for (table, column, tags) in [("events", "event", [3, 5]), ("extrinsics", "call", [7, 3])] {
-        let sql = format!("SELECT {column} FROM {table} WHERE block = 4094");
+    for (table, pallet, name) in
+        [("events", "System", "ExtrinsicSuccess"), ("calls", "Ledger", "Empty")]
+    {
+        let sql = format!("SELECT pallet, name, value FROM {table} WHERE block = 4094");
         let rows = tests::rows(&mut session, &sql).await;
-        let value = rows.column(0).as_struct();
-        let index = value.fields().find("encoded").unwrap().0;
-        assert_eq!(value.column(index).as_binary_view().value(0), tags);
-        assert!(!value.fields()[index].metadata().contains_key("scale_outer"));
+        assert_eq!(rows.column(0).as_string_view().value(0), pallet);
+        assert_eq!(rows.column(1).as_string_view().value(0), name);
+        assert_eq!(rows.column(2).data_type(), &DataType::Utf8View);
+        assert!(!rows.schema().field(2).metadata().contains_key("scale_outer"));
     }
 }
 
@@ -404,7 +407,7 @@ async fn point_schema_and_rows_refuse_the_same_unread_declaration() {
         session.prepare(sql, ParamValues::List(Vec::new()), false).await.expect_err("unread point");
     let filtered = session
         .prepare(
-            "SELECT value FROM table_changes('Ledger.Invalid', 4094, 4095) WHERE block = 4095",
+            "SELECT value FROM changes.Ledger.Invalid WHERE block = 4095",
             ParamValues::List(Vec::new()),
             false,
         )
@@ -440,7 +443,7 @@ async fn an_unreadable_envelope_allows_session_opening_and_positions_and_names_i
     assert_eq!(
         tests::rows(
             &mut session,
-            "SELECT number FROM blocks WHERE number BETWEEN 4093 AND 4095 ORDER BY number"
+            "SELECT block FROM blocks WHERE block BETWEEN 4093 AND 4095 ORDER BY block"
         )
         .await
         .num_rows(),
@@ -449,7 +452,7 @@ async fn an_unreadable_envelope_allows_session_opening_and_positions_and_names_i
     assert_eq!(
         tests::rows(
             &mut session,
-            "SELECT block, index FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY block, index",
+            "SELECT block, extrinsic FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY block, extrinsic",
         )
             .await
             .num_rows(),
@@ -457,7 +460,7 @@ async fn an_unreadable_envelope_allows_session_opening_and_positions_and_names_i
     );
     for sql in [
         "SELECT address FROM extrinsics WHERE block = 4094",
-        "SELECT call FROM extrinsics WHERE block = 4094",
+        "SELECT * FROM extrinsics WHERE block = 4094",
     ] {
         let error = session
             .prepare(sql, ParamValues::List(Vec::new()), false)
@@ -496,7 +499,7 @@ async fn an_unreadable_envelope_allows_session_opening_and_positions_and_names_i
         .await
         .expect_err("history refuses unreadable envelope before signer");
     let text = crate::error::wording(&error).to_string();
-    assert!(text.contains("4294967295") && text.contains("Read blocks from 4095 on."), "{text}");
+    assert!(text.contains("4294967295") && text.contains("WHERE block >= 4095"), "{text}");
 }
 
 #[tokio::test]
@@ -522,7 +525,7 @@ async fn table_changes_reports_the_unread_declaration_of_the_filtered_block() {
     let session = tests::session(&store, 64 << 20).await;
     let error = session
         .prepare(
-            "SELECT value FROM table_changes('Ledger.Invalid', 4094, 4095) WHERE block = 4095",
+            "SELECT value FROM changes.Ledger.Invalid WHERE block = 4095",
             ParamValues::List(Vec::new()),
             false,
         )
@@ -649,7 +652,7 @@ async fn one_invalid_entry_does_not_hide_other_declarations() {
     );
     refusal(
         &session,
-        "SELECT * FROM index('sp_core::crypto::AccountId32', X'00', 4094, 4094)",
+        "SELECT * FROM keys(X'00') WHERE block = 4094",
         &[
             "cannot determine index sources over blocks 4093 to 4094",
             "Cannot find type ID 4294967295 for Ledger.Invalid",
@@ -671,10 +674,10 @@ async fn application_events_preserve_the_declared_error_and_amounts() {
     let (_directory, mut session) =
         open(declaration::<Event>(Some(meta_type::<Payment>()), true), Some(data), 3).await;
     let wildcard =
-        tests::rows(&mut session, "SELECT * FROM extrinsics WHERE block = 4094 ORDER BY index")
+        tests::rows(&mut session, "SELECT * FROM extrinsics WHERE block = 4094 ORDER BY extrinsic")
             .await;
     assert_eq!(wildcard.num_rows(), 3);
-    for column in ["success", "error", "fee", "tip"] {
+    for column in ["call", "pallet", "name", "success", "error", "fee", "tip"] {
         assert!(wildcard.column_by_name(column).is_none());
         let sql = format!("SELECT {column} FROM extrinsics WHERE block = 4094");
         refusal(&session, &sql, &[&format!("No field named {column}")]).await;
@@ -685,10 +688,13 @@ async fn application_events_preserve_the_declared_error_and_amounts() {
                   failed.dispatch_error."Module".index AS pallet,
                   failed.dispatch_error."Module".error AS encoded,
                   paid.actual_fee AS amount, paid.tip AS gratuity
-           FROM (SELECT index, phase."ApplyExtrinsic" AS ordinal, event.name AS name,
-                        variant(event, 'System', 'ExtrinsicFailed') AS failed,
-                        variant(event, 'TransactionPayment', 'TransactionFeePaid') AS paid
-                 FROM events WHERE block = 4094) ORDER BY index"#,
+           FROM (SELECT e.event, e.phase."ApplyExtrinsic" AS ordinal, e.name,
+                        f.value AS failed, p.value AS paid
+                 FROM events e
+                 LEFT JOIN events.System.ExtrinsicFailed f ON f.block = e.block AND f.event = e.event AND f.block = 4094
+                 LEFT JOIN events.TransactionPayment.TransactionFeePaid p
+                    ON p.block = e.block AND p.event = e.event AND p.block = 4094
+                 WHERE e.block = 4094) ORDER BY event"#,
     )
     .await;
     assert_eq!(
@@ -764,11 +770,13 @@ async fn dispatch_error_uses_the_executing_declaration() {
     let mut session = tests::session(&store, 64 << 20).await;
     let sql = |bounds: &str| {
         format!(
-            "SELECT variant(event, 'System', 'ExtrinsicFailed')['dispatch_error']['Module']['error']
-             FROM events WHERE block {bounds}"
+            "SELECT value['dispatch_error']['Module']['error']
+             FROM events.System.ExtrinsicFailed WHERE block {bounds}"
         )
     };
-    let wide = tests::rows(&mut session, &sql("= 4094")).await;
+    let wide =
+        tests::rows(&mut session, &sql("= 4094").replace(" WHERE", " VERSION AS OF 4094 WHERE"))
+            .await;
     assert_eq!(wide.column(0).as_fixed_size_binary().value(0), [9, 1, 2, 3]);
     let narrow = tests::rows(&mut session, &sql("= 4095")).await;
     assert_eq!(narrow.column(0).as_primitive::<arrow::datatypes::UInt8Type>().values(), &[9]);
@@ -804,8 +812,8 @@ async fn repeated_events_keep_each_payload_and_missing_events_leave_bodies_intac
         .await;
         let rows = tests::rows(
             &mut session,
-            "SELECT phase.\"ApplyExtrinsic\", event.name, variant(event, 'TransactionPayment', 'TransactionFeePaid') AS paid
-             FROM events WHERE block = 4094 ORDER BY index",
+            "SELECT e.phase.\"ApplyExtrinsic\", e.name, p.value AS paid
+             FROM events e LEFT JOIN events.TransactionPayment.TransactionFeePaid p USING (block, event) WHERE e.block = 4094 ORDER BY e.event",
         ).await;
         assert_eq!(
             rows.column(0).as_primitive::<UInt32Type>().iter().collect::<Vec<_>>(),
@@ -827,14 +835,16 @@ async fn repeated_events_keep_each_payload_and_missing_events_leave_bodies_intac
         open(declaration::<WithoutFees>(None, true), Some(data), 2).await;
     let events = tests::rows(
         &mut session,
-        "SELECT phase.\"ApplyExtrinsic\", event.name FROM events WHERE block = 4094",
+        "SELECT phase.\"ApplyExtrinsic\", name FROM events WHERE block = 4094",
     )
     .await;
     assert_eq!(events.column(0).as_primitive::<UInt32Type>().values(), &[0]);
     assert_eq!(events.column(1).as_string_view().value(0), "ExtrinsicSuccess");
-    let rows =
-        tests::rows(&mut session, "SELECT index FROM extrinsics WHERE block = 4094 ORDER BY index")
-            .await;
+    let rows = tests::rows(
+        &mut session,
+        "SELECT extrinsic FROM extrinsics WHERE block = 4094 ORDER BY extrinsic",
+    )
+    .await;
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[0, 1]);
 }
 
@@ -843,21 +853,21 @@ async fn bodies_need_no_event_record() {
     let (_directory, mut session) =
         open(declaration::<Event>(Some(meta_type::<Payment>()), false), None, 1).await;
     for sql in [
-        "SELECT block, index FROM extrinsics WHERE block = 4094",
-        "SELECT call.name FROM extrinsics WHERE block = 4094",
-        "SELECT fee.index FROM extrinsics AS fee WHERE fee.block = 4094",
-        "SELECT e.index FROM (extrinsics AS e CROSS JOIN (SELECT 1 AS fee) f) WHERE e.block = 4094 ORDER BY e.index",
-        "SELECT e.fee FROM extrinsics AS e(height, instant, fee, pre, addr, sig, c, ext) WHERE e.height = 4094",
+        "SELECT block, extrinsic FROM extrinsics WHERE block = 4094",
+        "SELECT name FROM calls WHERE block = 4094",
+        "SELECT fee.extrinsic FROM extrinsics AS fee WHERE fee.block = 4094",
+        "SELECT e.extrinsic FROM (extrinsics AS e CROSS JOIN (SELECT 1 AS fee) f) WHERE e.block = 4094 ORDER BY e.extrinsic",
+        "SELECT e.fee FROM extrinsics AS e(height, instant, fee, addr, ext) WHERE e.height = 4094",
     ] {
         assert_eq!(tests::rows(&mut session, sql).await.num_rows(), 1);
     }
     let rows = tests::rows(
         &mut session,
-        "SELECT e.instant, e.fee, e.c.name FROM extrinsics AS e(height, instant, fee, pre, addr, sig, c, ext) WHERE e.height = 4094",
+        "SELECT e.instant, e.fee, e.kind FROM calls AS e(height, instant, fee, position, addr, module, kind, args) WHERE e.height = 4094",
     ).await;
     let original = tests::rows(
         &mut session,
-        "SELECT timestamp, index, call.name FROM extrinsics WHERE block = 4094",
+        "SELECT timestamp, extrinsic, name FROM calls WHERE block = 4094",
     )
     .await;
     assert_eq!(rows.columns(), original.columns());
@@ -865,7 +875,7 @@ async fn bodies_need_no_event_record() {
     assert_eq!(rows.column(2).as_string_view().value(0), "Empty");
     refusal(&session,
         "SELECT e.ordinal FROM extrinsics AS e(height, instant, ordinal, pre, addr, sig, c, ext, signer, passed, fault, amount, gratuity) WHERE e.height = 4094",
-        &["8 columns", "13 names"]
+        &["5 columns", "13 names"]
     ).await;
 }
 
@@ -881,6 +891,52 @@ enum IncompletePayment {
     System(System),
     #[codec(index = 9)]
     TransactionPayment(IncompleteFee),
+}
+
+#[tokio::test]
+async fn an_empty_event_scan_keeps_the_versioned_schema_under_an_unread_head() {
+    let first = BTreeMap::from([(CODE.to_vec(), declaration::<WithoutFees>(None, true))]);
+    let last = BTreeMap::from([(CODE.to_vec(), tests::runtimes::legacy_code(2))]);
+    let (_directory, store, _, _) =
+        tests::imported(vec![first, last.clone(), last], Default::default(), None, &[], false);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let rows = tests::rows(
+        &mut session,
+        "SELECT value FROM events.System.ExtrinsicSuccess VERSION AS OF 4094
+         WHERE block = 4093 AND block = 4094",
+    )
+    .await;
+    assert_eq!(rows.num_rows(), 0);
+    assert_eq!(rows.column(0).data_type(), &DataType::Boolean);
+
+    let rows = tests::rows(&mut session, "SELECT hash FROM blocks WHERE false").await;
+    assert_eq!(rows.num_rows(), 0);
+    assert_eq!(rows.column(0).data_type(), &DataType::FixedSizeBinary(32));
+    assert_eq!(session.control().blocks_read(), 0);
+}
+
+#[tokio::test]
+async fn an_earlier_event_cannot_add_a_removed_field_to_the_selected_type() {
+    let key = frame_decode::storage::encode_storage_key_prefix("Records", "Journal").to_vec();
+    let old = declaration::<Event>(Some(meta_type::<Payment>()), true);
+    let new = metadata_code(
+        2,
+        1,
+        metadata::<IncompletePayment>(Some(meta_type::<IncompleteFee>()), true).into(),
+    );
+    let states = vec![
+        BTreeMap::from([(CODE.to_vec(), old)]),
+        BTreeMap::from([(CODE.to_vec(), new.clone()), (key, records(vec![fee(0, 5, 2)]))]),
+        BTreeMap::from([(CODE.to_vec(), new)]),
+    ];
+    let (_directory, store, _, _) =
+        tests::imported(states, [Vec::new(), vec![body()], Vec::new()], None, &[], false);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let sql = "SELECT value FROM events.TransactionPayment.TransactionFeePaid WHERE block = 4094";
+    refusal(&session, sql, &["blocks 4095 to 4095", "VERSION AS OF 4094"]).await;
+    let earlier =
+        tests::rows(&mut session, &sql.replace(" WHERE", " VERSION AS OF 4094 WHERE")).await;
+    assert!(earlier.column(0).as_struct().column_by_name("tip").is_some());
 }
 
 #[tokio::test]
@@ -902,8 +958,8 @@ async fn a_fee_event_exposes_only_its_declared_amount() {
     .await;
     let rows = tests::rows(
         &mut session,
-        "SELECT event.name, variant(event, 'TransactionPayment', 'TransactionFeePaid')['actual_fee'] AS amount
-         FROM events WHERE block = 4094 ORDER BY index",
+        "SELECT e.name, p.value['actual_fee'] AS amount
+         FROM events e LEFT JOIN events.TransactionPayment.TransactionFeePaid p USING (block, event) WHERE e.block = 4094 ORDER BY e.event",
     ).await;
     assert_eq!(
         rows.column(0).as_string_view().iter().collect::<Vec<_>>(),
@@ -913,10 +969,12 @@ async fn a_fee_event_exposes_only_its_declared_amount() {
         rows.column(1).as_primitive::<arrow::datatypes::UInt64Type>().iter().collect::<Vec<_>>(),
         [None, Some(5)]
     );
-    refusal(&session,
-        "SELECT variant(event, 'TransactionPayment', 'TransactionFeePaid')['tip'] FROM events WHERE block = 4094",
+    refusal(
+        &session,
+        "SELECT value['tip'] FROM events.TransactionPayment.TransactionFeePaid WHERE block = 4094",
         &["Field tip not found in struct"],
-    ).await;
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -963,7 +1021,7 @@ async fn only_event_reads_refuse_unwrapped_and_truncated_records() {
             &[4094]
         );
         assert_eq!(
-            rows.column_by_name("index").unwrap().as_primitive::<UInt32Type>().values(),
+            rows.column_by_name("extrinsic").unwrap().as_primitive::<UInt32Type>().values(),
             &[0]
         );
         refusal(
@@ -1002,10 +1060,10 @@ async fn a_body_batch_spans_blocks_without_reading_events() {
                 .with_config(config)
                 .build();
         for columns in [
-            "index, call.name",
-            "index, address.\"Id\", call, signature",
-            "index, address.\"Id\"",
-            "index",
+            "extrinsic, extensions",
+            "extrinsic, address.\"Id\", extensions",
+            "extrinsic, address.\"Id\"",
+            "extrinsic",
         ] {
             let sql = format!(
                 "SELECT block, {columns} FROM extrinsics WHERE block BETWEEN 4094 AND 4095"
@@ -1039,7 +1097,7 @@ async fn a_body_batch_spans_blocks_without_reading_events() {
         let pool = Arc::clone(&single.state().runtime_env().memory_pool);
         let mut stream = single
             .stream(
-                "SELECT block, index, call, address.\"Id\" FROM extrinsics WHERE block = 4094",
+                "SELECT block, extrinsic, extensions, address.\"Id\" FROM extrinsics WHERE block = 4094",
                 ParamValues::List(Vec::new()),
             )
             .await
@@ -1057,15 +1115,14 @@ async fn a_body_batch_spans_blocks_without_reading_events() {
 async fn a_read_drops_the_markers_of_empty_bodies() {
     let (_directory, mut session) =
         open(declaration::<Event>(Some(meta_type::<Payment>()), true), None, 2).await;
-    let rows = tests::rows(&mut session, "SELECT block, index FROM extrinsics WHERE block BETWEEN 4093 AND 4095 ORDER BY block, index").await;
+    let rows = tests::rows(&mut session, "SELECT block, extrinsic FROM extrinsics WHERE block BETWEEN 4093 AND 4095 ORDER BY block, extrinsic").await;
     let blocks = rows.column_by_name("block").unwrap().as_primitive::<UInt32Type>();
     assert_eq!(blocks.values(), &[4094, 4094]);
-    let indexes = rows.column_by_name("index").unwrap().as_primitive::<UInt32Type>();
+    let indexes = rows.column_by_name("extrinsic").unwrap().as_primitive::<UInt32Type>();
     assert_eq!(indexes.iter().collect::<Vec<_>>(), [Some(0), Some(1)]);
 }
 
-const BODY_COLUMNS: [&str; 8] =
-    ["block", "timestamp", "index", "preamble", "address", "signature", "call", "extensions"];
+const BODY_COLUMNS: [&str; 5] = ["block", "timestamp", "extrinsic", "address", "extensions"];
 
 #[tokio::test]
 async fn discovery_uses_the_same_body_schema_as_the_session_block() {
@@ -1152,10 +1209,10 @@ async fn a_malformed_dispatch_declaration_does_not_affect_body_discovery() {
         ),
         (
             "SELECT column_name FROM information_schema.columns
-             WHERE table_schema = 'public' AND table_name = 'blocks' AND column_name = 'number'",
+             WHERE table_schema = 'public' AND table_name = 'blocks' AND column_name = 'block'",
             1,
         ),
-        ("SELECT index FROM extrinsics WHERE block = 4094", 1),
+        ("SELECT extrinsic FROM extrinsics WHERE block = 4094", 1),
     ] {
         let rows = tests::rows(&mut session, sql).await;
         assert_eq!(rows.num_rows(), expected, "{sql}");
@@ -1224,8 +1281,8 @@ async fn signer_reads_use_indexed_body_positions_and_the_unindexed_run() {
     let mut session = tests::session(&store, 64 << 20).await;
     let signed = |signer: &str| {
         format!(
-            "SELECT block, index FROM extrinsics WHERE block BETWEEN 4094 AND 4095 \
-             AND address.\"Id\" {signer} ORDER BY block, index"
+            "SELECT block, extrinsic FROM extrinsics WHERE block BETWEEN 4094 AND 4095 \
+             AND address.\"Id\" {signer} ORDER BY block, extrinsic"
         )
     };
     let owner = AccountId32::new([3; 32]);
@@ -1248,9 +1305,8 @@ async fn signer_reads_use_indexed_body_positions_and_the_unindexed_run() {
 
     let events = tests::rows(
         &mut session,
-        "SELECT block, phase.\"ApplyExtrinsic\", event.name,
-                variant(event, 'TransactionPayment', 'TransactionFeePaid')['actual_fee'] AS amount
-         FROM events WHERE block BETWEEN 4094 AND 4095 ORDER BY block, index",
+        "SELECT e.block, e.phase.\"ApplyExtrinsic\", e.name, p.value['actual_fee'] AS amount
+         FROM events e LEFT JOIN events.TransactionPayment.TransactionFeePaid p USING (block, event) WHERE e.block BETWEEN 4094 AND 4095 ORDER BY e.block, e.event",
     )
     .await;
     assert_eq!(events.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4094, 4095, 4095]);
@@ -1286,14 +1342,14 @@ async fn signer_and_event_reads_keep_the_statement_publication_during_backfill()
     let mut head = Head::new(Arc::clone(&receiver));
     let addr = AccountId32::new([3; 32]).to_ss58check_with_version(42_u16.into());
     let sql = format!(
-        "SELECT b.body, e.index, s.event.name,
-                variant(f.event, 'TransactionPayment', 'TransactionFeePaid')['actual_fee'] AS amount
+        "SELECT b.bodies, e.extrinsic, s.name,
+                f.value['actual_fee'] AS amount
          FROM extrinsics e
-         JOIN events s ON s.block = e.block AND s.phase.\"ApplyExtrinsic\" = e.index
-         JOIN events f ON f.block = e.block AND f.phase.\"ApplyExtrinsic\" = e.index
-         CROSS JOIN blocks b LEFT JOIN Ledger.First VERSION AS OF 4095 p ON true
-         WHERE b.number = 4093 AND e.block = 4094 AND s.block = 4094 AND f.block = 4094
-           AND s.event.pallet = 'System' AND f.event.name = 'TransactionFeePaid'
+         JOIN events s ON s.block = e.block AND s.phase.\"ApplyExtrinsic\" = e.extrinsic
+         JOIN events.TransactionPayment.TransactionFeePaid f ON f.block = e.block AND f.phase.\"ApplyExtrinsic\" = e.extrinsic
+         CROSS JOIN (SELECT count(*) AS bodies FROM extrinsics WHERE block = 4093) b LEFT JOIN Ledger.First VERSION AS OF 4095 p ON true
+         WHERE e.block = 4094 AND s.block = 4094 AND f.block = 4094
+           AND s.pallet = 'System'
            AND e.address.\"Id\" = '{addr}'"
     );
     let sql = sql.as_str();
@@ -1337,7 +1393,7 @@ async fn signer_and_event_reads_keep_the_statement_publication_during_backfill()
     let batches: Vec<_> = after.stream(sql, params()).await.unwrap().try_collect().await.unwrap();
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
     let batch = batches.iter().find(|batch| batch.num_rows() != 0).unwrap();
-    assert_eq!(batch.column(0).as_list::<i32>().value_length(0), 0_i32);
+    assert_eq!(batch.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0), 0);
     assert_eq!(batch.column(1).as_primitive::<UInt32Type>().values(), &[1]);
     assert_eq!(batch.column(2).as_string_view().iter().next(), Some(Some("ExtrinsicSuccess")));
     assert_eq!(batch.column(3).as_primitive::<Decimal256Type>().values(), &[i256::from_i128(7)]);
@@ -1345,7 +1401,7 @@ async fn signer_and_event_reads_keep_the_statement_publication_during_backfill()
 
 #[tokio::test]
 async fn schema_only_body_reads_hold_the_field_reservation_until_export_drops() {
-    for column in ["address", "call"] {
+    for column in ["address", "extensions"] {
         let (_directory, session) =
             open(declaration::<Event>(Some(meta_type::<Payment>()), true), Some(vec![4]), 1).await;
         let pool = Arc::clone(&session.state().runtime_env().memory_pool);
@@ -1354,7 +1410,7 @@ async fn schema_only_body_reads_hold_the_field_reservation_until_export_drops() 
         let exported = session.schema(&sql, ParamValues::List(Vec::new())).await.unwrap();
         let field = exported.fields().field(0);
         assert_eq!(field.name(), column);
-        if column == "call" {
+        if column == "extensions" {
             assert!(matches!(field.data_type(), DataType::Struct(_)));
         } else {
             assert_eq!(field.data_type(), &DataType::Utf8View);
@@ -1393,11 +1449,11 @@ async fn unselected_signed_account_does_not_panic_on_mixed_address_runtimes() {
     let mut session = tests::session(&store, 64 << 20).await;
     let rows = tests::rows(
         &mut session,
-        "SELECT block, preamble FROM extrinsics WHERE block BETWEEN 4094 AND 4095 AND preamble = 4 ORDER BY block",
+        "SELECT block, extrinsic FROM extrinsics WHERE block BETWEEN 4094 AND 4095 AND extrinsic = 0 ORDER BY block",
     )
     .await;
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4095]);
-    assert_eq!(rows.column(1).as_primitive::<arrow::datatypes::UInt8Type>().values(), &[4, 4]);
+    assert_eq!(rows.column(1).as_primitive::<UInt32Type>().values(), &[0, 0]);
     refusal(
         &session,
         "SELECT block, address FROM extrinsics WHERE block BETWEEN 4094 AND 4095",
@@ -1473,12 +1529,12 @@ async fn extrinsics_drops_signed_account_and_accelerates_address_id_equality() {
     let addr = owner.to_ss58check_with_version(42_u16.into());
     let foreign = owner.to_ss58check_with_version(105_u16.into());
     let narrowed_sql = format!(
-        "SELECT block, index, address.\"Id\" FROM extrinsics \
-         WHERE block BETWEEN 4094 AND 4095 AND address.\"Id\" = '{addr}' ORDER BY block, index"
+        "SELECT block, extrinsic, address.\"Id\" FROM extrinsics \
+         WHERE block BETWEEN 4094 AND 4095 AND address.\"Id\" = '{addr}' ORDER BY block, extrinsic"
     );
     let unbound_sql = format!(
-        "SELECT block, index, address.\"Id\" FROM extrinsics \
-         WHERE block BETWEEN 4094 AND 4095 AND address.\"Id\" IN ('{addr}', '{foreign}') ORDER BY block, index"
+        "SELECT block, extrinsic, address.\"Id\" FROM extrinsics \
+         WHERE block BETWEEN 4094 AND 4095 AND address.\"Id\" IN ('{addr}', '{foreign}') ORDER BY block, extrinsic"
     );
     let rows = tests::rows(&mut session, &narrowed_sql).await;
     assert_eq!(rows.schema().field(2).data_type(), &DataType::Utf8View);
@@ -1493,7 +1549,7 @@ async fn extrinsics_drops_signed_account_and_accelerates_address_id_equality() {
     let foreign_rows = tests::rows(
         &mut session,
         &format!(
-            "SELECT block, index FROM extrinsics \
+            "SELECT block, extrinsic FROM extrinsics \
              WHERE block BETWEEN 4094 AND 4095 AND address.\"Id\" = '{foreign}'"
         ),
     )
@@ -1653,14 +1709,14 @@ async fn module_error_resolves_unit_payload_and_index_move_at_each_block() {
     let mut session = tests::session(&store, 64 << 20).await;
     let rows = tests::rows(
         &mut session,
-        r#"SELECT block, index,
+        r#"SELECT block, event,
                   failed.dispatch_error."Module".pallet AS err_pallet,
                   failed.dispatch_error."Module".name AS err_name,
                   failed.dispatch_error."Module".value AS err_value
-           FROM (SELECT block, index,
-                        variant(event, 'System', 'ExtrinsicFailed') AS failed
-                 FROM events WHERE block BETWEEN 4094 AND 4095)
-           ORDER BY block, index"#,
+           FROM (SELECT block, event,
+                        value AS failed
+                 FROM events.System.ExtrinsicFailed WHERE block BETWEEN 4094 AND 4095)
+           ORDER BY block, event"#,
     )
     .await;
     assert_eq!(rows.num_rows(), 4);
@@ -1684,9 +1740,9 @@ async fn module_error_resolves_unit_payload_and_index_move_at_each_block() {
 
     let names_only = tests::rows(
         &mut session,
-        r#"SELECT block, index,
-                  variant(event, 'System', 'ExtrinsicFailed')['dispatch_error']['Module']['name'] AS err_name
-           FROM events WHERE block BETWEEN 4094 AND 4095 ORDER BY block, index"#,
+        r#"SELECT block, event,
+                  value['dispatch_error']['Module']['name'] AS err_name
+           FROM events.System.ExtrinsicFailed WHERE block BETWEEN 4094 AND 4095 ORDER BY block, event"#,
     )
     .await;
     assert_eq!(
@@ -1697,7 +1753,7 @@ async fn module_error_resolves_unit_payload_and_index_move_at_each_block() {
     let storage_changes = tests::rows(
         &mut session,
         "SELECT block, value.pallet, value.name, value.value \
-         FROM table_changes('Ledger.LastError', 4094, 4095) ORDER BY block",
+         FROM changes.Ledger.LastError WHERE block BETWEEN 4094 AND 4095 ORDER BY block",
     )
     .await;
     assert_eq!(storage_changes.num_rows(), 1);
@@ -1725,8 +1781,8 @@ async fn module_error_resolves_unit_payload_and_index_move_at_each_block() {
 async fn module_error_query_error(session: Session) -> String {
     match session
         .execute(
-            r#"SELECT variant(event, 'System', 'ExtrinsicFailed')['dispatch_error']['Module']
-               FROM events WHERE block = 4094"#,
+            r#"SELECT value['dispatch_error']['Module']
+               FROM events.System.ExtrinsicFailed WHERE block = 4094"#,
             ParamValues::List(Vec::new()),
         )
         .await

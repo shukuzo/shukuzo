@@ -33,6 +33,7 @@ impl Projection {
 pub(crate) struct Aligned {
     fields: SchemaRef,
     domains: BTreeMap<String, Domain>,
+    boundary: Option<Box<Boundary>>,
     uses_errors: bool,
 }
 
@@ -45,13 +46,37 @@ impl Aligned {
         self.domains.get(name)
     }
 
+    pub(crate) fn require<
+        'declarations,
+        I: Iterator<Item = &'declarations Arc<storage::Declaration>>,
+    >(
+        &self,
+        block: u32,
+        name: &TableReference,
+        blocks: &RangeInclusive<u32>,
+        declarations: I,
+        charge: &mut Charge,
+    ) -> Result<()> {
+        if let Some(boundary) = &self.boundary
+            && block < boundary.first
+        {
+            let slice: Vec<_> = declarations.skip(boundary.index).collect();
+            return Err(format_failure(name, blocks, &slice, &boundary.failure, charge)?);
+        }
+        Ok(())
+    }
+
     pub(crate) const fn uses_errors(&self) -> bool {
         self.uses_errors
     }
 
-    fn new(fields: SchemaRef, domains: BTreeMap<String, Domain>) -> Self {
+    fn new(
+        fields: SchemaRef,
+        domains: BTreeMap<String, Domain>,
+        boundary: Option<Box<Boundary>>,
+    ) -> Self {
         let uses_errors = domains.values().any(Domain::uses_errors);
-        Self { fields, domains, uses_errors }
+        Self { fields, domains, boundary, uses_errors }
     }
 }
 
@@ -75,48 +100,44 @@ pub(crate) fn columns(
     let mut charge = column_charge(statement)?;
     let last_index = eligible.len() - 1;
     let tail = eligible.get(last_index..).expect("eligible declarations are not empty");
-    let aligned = try_align_window(tail, projection, &mut charge)?;
-    let mut best = match aligned {
+    let initial = try_align_window(tail, projection, &mut charge)?;
+    let mut best = match initial {
         Ok(window) => window,
         Err(failure) => {
-            return Err(format_failure(name, message_blocks, tail, failure, &mut charge)?);
+            return Err(format_failure(name, message_blocks, tail, &failure, &mut charge)?);
         }
     };
-    let mut start = last_index;
-    let mut first_failure: Option<(usize, WindowFailure)> = None;
+    let mut boundary = None;
     for index in (0..last_index).rev() {
         let slice = eligible.get(index..).expect("index is within eligible declarations");
         let candidate = try_align_window(slice, projection, &mut charge)?;
         match candidate {
-            Ok(window) => {
-                best = window;
-                start = index;
-            }
+            Ok(window) => best = window,
             Err(failure) => {
-                first_failure = Some((index, failure));
+                let first = slice.get(1).expect("the previous window aligned").first;
+                boundary = Some(Box::new(Boundary { first, index, failure }));
                 break;
             }
         }
     }
-    let compatible_from = if start == 0 {
-        0
-    } else {
-        eligible.get(start).expect("start indexes an eligible declaration").first
-    };
+    let aligned = Aligned::new(best.fields, best.domains, boundary);
     if let Some(requested) = check_blocks
         && !requested.is_empty()
-        && *requested.start() < compatible_from
-        && let Some((bad_index, failure)) = first_failure
     {
-        let slice = eligible.get(bad_index..).expect("bad_index indexes eligible declarations");
-        return Err(format_failure(name, message_blocks, slice, failure, &mut charge)?);
+        aligned.require(
+            *requested.start(),
+            name,
+            message_blocks,
+            eligible.into_iter(),
+            &mut charge,
+        )?;
     }
     if let Some(statement) = statement {
-        for domain in best.domains.values() {
+        for domain in aligned.domains.values() {
             statement.retain_field(domain.field_with_owner().1);
         }
     }
-    Ok(Aligned::new(best.fields, best.domains))
+    Ok(aligned)
 }
 
 struct Window {
@@ -124,6 +145,15 @@ struct Window {
     domains: BTreeMap<String, Domain>,
 }
 
+/// A scalar call supplies its block only after the result has been typed.
+#[derive(Debug)]
+struct Boundary {
+    first: u32,
+    index: usize,
+    failure: WindowFailure,
+}
+
+#[derive(Debug)]
 enum WindowFailure {
     KeyArity(String),
     Hasher { column: String, position: usize },
@@ -146,7 +176,7 @@ fn try_align_window(
         return Ok(Err(WindowFailure::KeyArity(column)));
     }
 
-    let mut output: Vec<FieldRef> = Vec::with_capacity(latest_keys + 3);
+    let mut output: Vec<FieldRef> = Vec::with_capacity(latest_keys + 2);
     let mut domains = BTreeMap::new();
 
     for (position, &hasher) in latest_hashers.iter().enumerate() {
@@ -162,7 +192,6 @@ fn try_align_window(
     }
 
     output.push(Arc::new(Field::new("block", DataType::UInt32, false)));
-    output.push(Arc::new(Field::new("hashed", DataType::Boolean, true)));
 
     let value = align_value_column(window, latest, projection, charge)?;
     let (value_field, value_domain) = match value {
@@ -264,21 +293,21 @@ fn format_failure(
     name: &TableReference,
     blocks: &RangeInclusive<u32>,
     window: &[&Arc<storage::Declaration>],
-    failure: WindowFailure,
+    failure: &WindowFailure,
     charge: &mut Charge,
 ) -> Result<DataFusionError> {
     match failure {
         WindowFailure::KeyArity(column) => {
-            refuse(name, &column, blocks, window, |declared| format!("{:?}", declared.hashers()))
+            refuse(name, column, blocks, window, |declared| format!("{:?}", declared.hashers()))
         }
         WindowFailure::Hasher { column, position } => {
-            refuse(name, &column, blocks, window, |declared| {
-                format!("{:?}", declared.hashers().get(position))
+            refuse(name, column, blocks, window, |declared| {
+                format!("{:?}", declared.hashers().get(*position))
             })
         }
         WindowFailure::Types { column, types, used } => {
             let Some(Disagreement { before, after, member: path }) =
-                disagreement(&types, &used, charge)?
+                disagreement(types, used, charge)?
             else {
                 return Ok(DataFusionError::Plan(format!(
                     "the declarations of {name}.{column} do not align"
@@ -330,22 +359,21 @@ impl BodyDeclaration {
     }
 }
 
-/// The catalogue `extrinsics` fields at `head`, built lazily from `declarations/1` with fallback
-/// to fixed `Binary` only when `head` has no readable `Kind::Extension` declaration.
+/// The session block gives the envelope its declared types. Positions do not need an envelope.
 pub(crate) fn body_fields(view: &ReadView, head: u32, charge: &mut Charge) -> Result<SchemaRef> {
-    let fallback =
-        || shukuzo_store::schema::extrinsics(&Field::new("value", DataType::Binary, true));
     let (state, _) = shukuzo_store::code::state(head.max(1));
     let mut rows = view
         .declarations(Kind::Extension, "", "", state, charge)
         .map_err(error::external("tables"))?;
     let Some((_, Held::Typed { declared: Some((resolved, code)), retained: _ })) = rows.pop()
     else {
-        return Ok(fallback());
+        let members = ["address", "extensions"].map(|name| Field::new(name, DataType::Null, true));
+        let value = Field::new("value", DataType::Struct(Fields::from(Vec::from(members))), true);
+        return Ok(shukuzo_store::schema::extrinsics(&value));
     };
     let spec = view.store().runtime_version(&code).map_err(error::external("tables"))?.spec_version;
     let declaration = BodyDeclaration { first: head, spec, resolved: Arc::new(resolved) };
-    let aligned = bodies(None, &(head..=head), &[declaration], None, &Projection::default())?;
+    let aligned = bodies(None, &(head..=head), &[declaration], &Projection::default())?;
     Ok(aligned.fields())
 }
 
@@ -353,7 +381,6 @@ pub(crate) fn bodies(
     statement: Option<&Statement>,
     blocks: &RangeInclusive<u32>,
     declarations: &[BodyDeclaration],
-    selected: Option<&BTreeSet<&str>>,
     projection: &Projection,
 ) -> Result<Aligned> {
     if declarations.is_empty() {
@@ -370,22 +397,18 @@ pub(crate) fn bodies(
         }
         None => Charge::default(),
     };
-    let mut output: Vec<FieldRef> = Vec::with_capacity(6);
+    let mut output: Vec<FieldRef> = Vec::with_capacity(2);
     let mut domains = BTreeMap::new();
-
-    output.push(Arc::new(Field::new("preamble", DataType::UInt8, true)));
-
-    for (index, name) in [(0, "address"), (1, "signature")] {
-        if !selected.is_none_or(|names| names.contains(name)) {
-            output.push(Arc::new(Field::new(name, DataType::Null, true)));
-            continue;
-        }
+    let name = "address";
+    if !projection.uses(name) {
+        output.push(Arc::new(Field::new(name, DataType::Null, true)));
+    } else {
         let mut types = BodyTypes::default();
         for declaration in declarations {
             types.push(
                 declaration,
                 name,
-                &declaration.envelope().root.components[index],
+                &declaration.envelope().root.components[0],
                 &mut charge,
             )?;
         }
@@ -399,27 +422,14 @@ pub(crate) fn bodies(
         let _ = domains.insert(String::from(name), domain);
     }
 
-    if !selected.is_none_or(|names| names.contains("call")) {
-        output.push(Arc::new(Field::new("call", DataType::Null, true)));
-    } else {
-        let mut call_charge = charge.split(0);
-        call_charge.grow(3 * size_of::<FieldRef>() + 48).map_err(error::external("extrinsics"))?;
-        if let Some(statement) = statement {
-            statement.retain_field(Arc::new(call_charge));
-        }
-        let call_members = vec![
-            Arc::new(Field::new("pallet", DataType::Utf8View, true)),
-            Arc::new(Field::new("name", DataType::Utf8View, true)),
-            Arc::new(Field::new("encoded", DataType::BinaryView, true)),
-        ];
+    if projection.columns.as_ref().is_some_and(|columns| columns.contains("call")) {
+        let encoded = Field::new("encoded", DataType::BinaryView, true);
         output.push(Arc::new(Field::new(
             "call",
-            DataType::Struct(Fields::from(call_members)),
+            DataType::Struct(Fields::from(vec![encoded])),
             true,
         )));
-    }
-
-    if !selected.is_none_or(|names| names.contains("extensions")) {
+    } else if !projection.uses("extensions") {
         output.push(Arc::new(Field::new("extensions", DataType::Null, true)));
     } else {
         let paths = projection.paths("extensions");
@@ -430,7 +440,7 @@ pub(crate) fn bodies(
     }
 
     let value_field = Field::new("value", DataType::Struct(Fields::from(output)), true);
-    Ok(Aligned::new(shukuzo_store::schema::extrinsics(&value_field), domains))
+    Ok(Aligned::new(shukuzo_store::schema::extrinsics(&value_field), domains, None))
 }
 
 fn align_extensions(

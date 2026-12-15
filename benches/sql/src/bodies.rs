@@ -1,4 +1,4 @@
-//! Recorded Finney block bodies beside native header/body reads and Arrow list construction.
+//! Recorded Finney extrinsic positions beside native reads of the complete bodies.
 //! Open and closed partners hold the same finalized head, block ranges and complete recorded
 //! extrinsic bytes. Earlier ranges are already filed; closing only moves the final complete
 //! range. Each operation captures sources and charges fresh 64 MiB pools. Store, declarations
@@ -8,8 +8,8 @@ use core::ops::RangeInclusive;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, BinaryBuilder, ListBuilder, UInt32Array};
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::array::{ArrayRef, AsArray as _, BinaryBuilder, ListBuilder, UInt32Array};
+use arrow::datatypes::{DataType, Field, Schema, UInt32Type};
 use arrow::record_batch::RecordBatch;
 use datafusion::execution::memory_pool::MemoryConsumer;
 use parity_scale_codec::Encode;
@@ -42,7 +42,7 @@ fn batch(bodies: &BTreeMap<u32, Vec<Vec<u8>>>) -> RecordBatch {
     ];
     RecordBatch::try_new(
         Arc::new(Schema::new(vec![
-            Field::new("number", DataType::UInt32, false),
+            Field::new("block", DataType::UInt32, false),
             Field::new("body", DataType::List(item), true),
         ])),
         columns,
@@ -127,8 +127,7 @@ pub(crate) fn run() {
             let from = last + 1 - count;
             let range = from..=last;
             let sql = format!(
-                "SELECT number, body FROM blocks WHERE number BETWEEN {from} AND {last} \
-                 ORDER BY number"
+                "SELECT block, extrinsic FROM extrinsics WHERE block BETWEEN {from} AND {last} ORDER BY block, extrinsic"
             );
             let expected = recorded(range.clone());
             assert_eq!(expected.num_rows(), count as usize);
@@ -136,11 +135,24 @@ pub(crate) fn run() {
             assert_eq!(native.columns(), expected.columns());
             let batches = answer(&sql);
             let actual = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
-            assert_eq!(actual.schema().fields(), expected.schema().fields());
-            assert_eq!(actual.num_rows(), expected.num_rows());
-            assert_eq!(actual.columns(), expected.columns());
+            let positions = shukuzo_test_support::slice::slice()
+                .blocks
+                .iter()
+                .filter(|block| range.contains(&block.header.number))
+                .flat_map(|block| {
+                    (0..u32::try_from(block.body.len()).unwrap())
+                        .map(move |index| (block.header.number, index))
+                });
+            let blocks = actual.column(0).as_primitive::<UInt32Type>();
+            let indices = actual.column(1).as_primitive::<UInt32Type>();
+            assert!(
+                blocks
+                    .iter()
+                    .zip(indices.iter())
+                    .eq(positions.map(|(block, index)| (Some(block), Some(index))))
+            );
             shukuzo_test_utils::bench::bench(
-                &format!("answer {count} block bodies {place}"),
+                &format!("answer extrinsic positions in {count} blocks {place}"),
                 ITERATIONS,
                 || answer(&sql),
             );

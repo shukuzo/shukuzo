@@ -30,15 +30,13 @@ pub(crate) struct Prepared {
 
 struct Seek {
     blocks: RangeInclusive<u32>,
-    prefixes: [Option<Vec<u8>>; 2],
+    prefix: Vec<u8>,
 }
 
 const _: () = assert!(
     size_of::<Seek>()
-        <= size_of::<RangeInclusive<u32>>()
-            + size_of::<[Option<Vec<u8>>; 2]>()
-            + size_of::<usize>(),
-    "a seek holds one interval and each side's optional prefix",
+        <= size_of::<RangeInclusive<u32>>() + size_of::<Vec<u8>>() + size_of::<usize>(),
+    "a seek holds one interval and one account prefix",
 );
 
 impl Prepared {
@@ -60,27 +58,20 @@ impl Prepared {
             if next != Some(first) || !indexed {
                 return Err(unindexed(statement, &entry, next.unwrap_or(first))?);
             }
-            let (boundary, prefixes) =
-                encode(&history, &entry, occurrence, value, format, first, &mut charge)?;
-            if boundary {
-                keep(&mut seeks, first..=first, prefixes, &mut charge)?;
-                if first < *span.end() {
-                    let first = first + 1;
-                    let (_, interior) =
-                        encode(&history, &entry, occurrence, value, format, first, &mut charge)?;
-                    keep(&mut seeks, first..=*span.end(), interior, &mut charge)?;
-                }
-            } else {
-                keep(&mut seeks, span.clone(), prefixes, &mut charge)?;
+            let prefix = encode(&history, &entry, occurrence, value, format, first, &mut charge)?;
+            if seeks.len() == seeks.capacity() {
+                let additional = seeks.capacity().max(1);
+                charge.reserve(&mut seeks, additional).map_err(memory)?;
             }
+            seeks.push(Seek { blocks: span.clone(), prefix });
             next = span.end().checked_add(1);
         }
         if let Some(first) = next.filter(|first| first <= blocks.end()) {
             return Err(unindexed(statement, &entry, first)?);
         }
         let mut prefixes = Vec::new();
-        charge.reserve(&mut prefixes, 2 * seeks.len()).map_err(memory)?;
-        prefixes.extend(seeks.iter().flat_map(Seek::queries).map(|(_, prefix)| prefix));
+        charge.reserve(&mut prefixes, seeks.len()).map_err(memory)?;
+        prefixes.extend(seeks.iter().map(|seek| seek.prefix.as_slice()));
         let keys_from = history.first().map(import::keys_after);
         let index = statement
             .tables
@@ -110,7 +101,6 @@ impl Prepared {
         Ok(PostingCursor {
             prepared: Arc::clone(self),
             seek: 0,
-            prefix: 0,
             current: None,
             scan: empty_charge(&self.charge)?,
             control,
@@ -143,11 +133,10 @@ impl Prepared {
     }
 }
 
-/// One matched posting row with the seek slot that produced it and its output charge.
+/// One matched posting row with the seek that produced it and its output charge.
 pub(crate) struct MatchedRow {
     pub row: file::Row,
     pub seek: usize,
-    pub slot: usize,
     pub charge: Charge,
 }
 
@@ -155,8 +144,7 @@ pub(crate) struct MatchedRow {
 pub(crate) struct PostingCursor {
     prepared: Arc<Prepared>,
     seek: usize,
-    prefix: usize,
-    current: Option<(Candidates<(), (), ()>, usize, usize)>,
+    current: Option<(Candidates<(), (), ()>, usize)>,
     scan: Charge,
     control: Option<Arc<StatementControl>>,
     counted_bytes: u64,
@@ -175,19 +163,14 @@ impl PostingCursor {
         self.prepared.source_name(block, prefix)
     }
 
-    pub(crate) fn prefix(&self, seek: usize, slot: usize) -> &[u8] {
-        self.prepared
-            .seeks
-            .get(seek)
-            .and_then(|seek| seek.prefixes.get(slot))
-            .and_then(Option::as_deref)
-            .expect("posting cursor yielded a present prefix")
+    pub(crate) fn prefix(&self, seek: usize) -> &[u8] {
+        &self.prepared.seeks.get(seek).expect("posting cursor yielded a prepared seek").prefix
     }
 
     pub(crate) fn next_row(&mut self) -> Option<Result<MatchedRow>> {
         // Bound: each pass advances one candidate row or opens one of the finite seek prefixes.
         loop {
-            if let Some((cursor, seek, slot)) = &mut self.current {
+            if let Some((cursor, seek)) = &mut self.current {
                 let next = cursor.advance(&self.prepared.index, &self.scan);
                 record_read_bytes(
                     self.control.as_deref(),
@@ -196,7 +179,7 @@ impl PostingCursor {
                 );
                 match next {
                     Some(Ok((row, charge))) => {
-                        return Some(Ok(MatchedRow { row, seek: *seek, slot: *slot, charge }));
+                        return Some(Ok(MatchedRow { row, seek: *seek, charge }));
                     }
                     Some(Err(error)) => {
                         self.current = None;
@@ -219,41 +202,24 @@ impl PostingCursor {
     }
 
     fn open_next(&mut self) -> Result<()> {
-        // Bound: each pass advances `prefix` or `seek` across the finite prepared seeks list.
-        loop {
-            if self.seek >= self.prepared.seeks.len() {
-                return Ok(());
-            }
-            if self.prefix >= 2 {
-                self.seek += 1;
-                self.prefix = 0;
-                continue;
-            }
-            let slot = self.prefix;
-            self.prefix += 1;
-            let seek = self.seek;
-            let Some(entry) = self.prepared.seeks.get(seek) else { return Ok(()) };
-            let Some(bytes) = entry.prefixes.get(slot).and_then(Option::as_deref) else { continue };
-            let cursor = self
-                .prepared
-                .index
-                .cursor_in(
-                    self.prepared.occurrence,
-                    entry.blocks.clone(),
-                    bytes,
-                    usize::MAX,
-                    &self.scan,
-                )
-                .map_err(error::external("lookup"))?;
-            self.counted_bytes = 0;
-            record_read_bytes(
-                self.control.as_deref(),
-                &mut self.counted_bytes,
-                cursor.read_bytes(),
-            );
-            self.current = Some((cursor, seek, slot));
-            return Ok(());
-        }
+        let seek = self.seek;
+        let Some(entry) = self.prepared.seeks.get(seek) else { return Ok(()) };
+        self.seek += 1;
+        let cursor = self
+            .prepared
+            .index
+            .cursor_in(
+                self.prepared.occurrence,
+                entry.blocks.clone(),
+                &entry.prefix,
+                usize::MAX,
+                &self.scan,
+            )
+            .map_err(error::external("lookup"))?;
+        self.counted_bytes = 0;
+        record_read_bytes(self.control.as_deref(), &mut self.counted_bytes, cursor.read_bytes());
+        self.current = Some((cursor, seek));
+        Ok(())
     }
 }
 
@@ -403,55 +369,32 @@ impl<T: Ord> GroupedCursor<T> {
         let max_rows = (PIECE_BYTES / size_of::<(u32, T)>()).max(2);
         let mut window = piece_blocks.clone();
         let mut split = PieceSplit::Whole;
-        for prefix in seek.prefixes.iter().flatten() {
-            let mut cursor = prepared
-                .index
-                .cursor_in(prepared.occurrence, window.clone(), prefix, usize::MAX, &scan)
-                .map_err(error::external("lookup"))?;
-            let mut drain = PieceDrain {
-                prepared: &prepared,
-                scan: &scan,
-                prefix,
-                window: &mut window,
-                max_rows,
-                split: &mut split,
-                counted_bytes: 0,
-            };
-            self.drain_prefix(&mut cursor, &mut drain, locate)?;
+        let prefix = &seek.prefix;
+        let mut cursor = prepared
+            .index
+            .cursor_in(prepared.occurrence, window.clone(), prefix, usize::MAX, &scan)
+            .map_err(error::external("lookup"))?;
+        let mut counted_bytes = 0;
+        record_read_bytes(self.control.as_deref(), &mut counted_bytes, cursor.read_bytes());
+        // Bound: each pass consumes one posting row from the finite piece cursor.
+        while let Some(found) = cursor.advance(&prepared.index, &scan) {
+            record_read_bytes(self.control.as_deref(), &mut counted_bytes, cursor.read_bytes());
+            let (row, _reserved) = found.map_err(error::external("lookup"))?;
+            if !window.contains(&row.block) {
+                continue;
+            }
+            let item = locate(&row, prefix)?;
+            if self.enforce_window(&mut window, max_rows) {
+                split = PieceSplit::Narrowed;
+            }
+            if !window.contains(&item.0) {
+                continue;
+            }
+            self.push_item(item, max_rows)?;
         }
+        record_read_bytes(self.control.as_deref(), &mut counted_bytes, cursor.read_bytes());
         self.finish_piece(&piece_blocks, &window, split, max_rows);
         Ok(true)
-    }
-
-    fn drain_prefix<F: FnMut(&file::Row, &[u8]) -> Result<(u32, T)>>(
-        &mut self,
-        cursor: &mut Candidates<(), (), ()>,
-        drain: &mut PieceDrain<'_>,
-        locate: &mut F,
-    ) -> Result<()> {
-        record_read_bytes(self.control.as_deref(), &mut drain.counted_bytes, cursor.read_bytes());
-        // Bound: each pass consumes one posting row from the finite piece cursor.
-        while let Some(found) = cursor.advance(&drain.prepared.index, drain.scan) {
-            record_read_bytes(
-                self.control.as_deref(),
-                &mut drain.counted_bytes,
-                cursor.read_bytes(),
-            );
-            let (row, _reserved) = found.map_err(error::external("lookup"))?;
-            if !drain.window.contains(&row.block) {
-                continue;
-            }
-            let item = locate(&row, drain.prefix)?;
-            if self.enforce_window(drain.window, drain.max_rows) {
-                *drain.split = PieceSplit::Narrowed;
-            }
-            if !drain.window.contains(&item.0) {
-                continue;
-            }
-            self.push_item(item, drain.max_rows)?;
-        }
-        record_read_bytes(self.control.as_deref(), &mut drain.counted_bytes, cursor.read_bytes());
-        Ok(())
     }
 
     fn enforce_window(&mut self, window: &mut RangeInclusive<u32>, max_rows: usize) -> bool {
@@ -527,16 +470,6 @@ enum PieceSplit {
     Narrowed,
 }
 
-struct PieceDrain<'drain> {
-    prepared: &'drain Prepared,
-    scan: &'drain Charge,
-    prefix: &'drain [u8],
-    window: &'drain mut RangeInclusive<u32>,
-    max_rows: usize,
-    split: &'drain mut PieceSplit,
-    counted_bytes: u64,
-}
-
 fn record_read_bytes(control: Option<&StatementControl>, counted: &mut u64, total: u64) {
     let delta = total.saturating_sub(*counted);
     *counted = total;
@@ -571,12 +504,6 @@ fn shrink_window<T: Ord>(
     true
 }
 
-impl Seek {
-    fn queries(&self) -> impl Iterator<Item = (RangeInclusive<u32>, &[u8])> {
-        self.prefixes.iter().flatten().map(|prefix| (self.blocks.clone(), prefix.as_slice()))
-    }
-}
-
 /// The entry and unframed occurrence suffix from one matched canonical term.
 pub(crate) fn source<'row>(row: &'row file::Row, prefix: &[u8]) -> Result<(Entry, &'row [u8])> {
     let Some(mut input) = row.key().strip_prefix(prefix) else { return Err(invalid_source()) };
@@ -608,54 +535,33 @@ fn encode(
     format: Option<sp_core::crypto::Ss58AddressFormat>,
     block: u32,
     charge: &mut Charge,
-) -> Result<(bool, [Option<Vec<u8>>; 2])> {
+) -> Result<Vec<u8>> {
     let mut scratch = charge.split(0);
     let encoding = history
         .lookup_encoding(entry, occurrence, block, &mut scratch)
         .map_err(error::external("lookup"))?;
-    let field = encoding.field();
-    let shape = if encoding.is_account() { LookupShape::Account } else { LookupShape::Ordinary };
-    let typed = literal(value, field, shape, &mut scratch)
+    let typed = literal(value, encoding.field(), &mut scratch)
         .map_err(|error| error.context(format!("invalid lookup value at block {block}")))?;
     let ss58 = crate::ss58::format(format);
-    let prefixes =
-        encoding.prefixes(typed.as_ref(), 0, ss58, charge).map_err(error::external("lookup"))?;
-    if prefixes[1].is_none() {
+    let [_, Some(prefix)] =
+        encoding.prefixes(typed.as_ref(), 0, ss58, charge).map_err(error::external("lookup"))?
+    else {
         return Err(DataFusionError::Plan(format!(
             "lookup value cannot be represented at block {block}"
         )));
-    }
-    Ok((encoding.is_boundary(), prefixes))
+    };
+    Ok(prefix)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LookupShape {
-    Ordinary,
-    Account,
-}
-
-pub(crate) fn literal(
-    value: &ScalarValue,
-    field: &Field,
-    shape: LookupShape,
-    charge: &mut Charge,
-) -> Result<ArrayRef> {
+fn literal(value: &ScalarValue, field: &Field, charge: &mut Charge) -> Result<ArrayRef> {
     if value.is_null() {
         return Err(DataFusionError::Plan(String::from("a lookup value must be non-null")));
     }
     charge.grow(4 * value.size() + 4 * size_of::<ScalarValue>()).map_err(memory)?;
-    let array = if shape == LookupShape::Account && relation::is_binary(&value.data_type()) {
+    let array = if relation::is_binary(&value.data_type()) {
         let fixed =
             Field::new(field.name(), arrow::datatypes::DataType::FixedSizeBinary(32), false);
         relation::array(value, &fixed)?
-    } else if let Some(Some(text)) = value.try_as_str()
-        && let arrow::datatypes::DataType::FixedSizeBinary(width) = field.data_type()
-    {
-        let bytes = crate::ss58::fixed_hex(
-            text,
-            usize::try_from(*width).expect("fixed binary width is non-negative"),
-        )?;
-        ScalarValue::FixedSizeBinary(*width, Some(bytes)).to_array()?
     } else {
         relation::array(value, field)?
     };
@@ -663,19 +569,6 @@ pub(crate) fn literal(
         return Err(DataFusionError::Plan(String::from("a lookup value must be representable")));
     }
     Ok(array)
-}
-
-fn keep(
-    seeks: &mut Vec<Seek>,
-    blocks: RangeInclusive<u32>,
-    prefixes: [Option<Vec<u8>>; 2],
-    charge: &mut Charge,
-) -> Result<()> {
-    if seeks.len() == seeks.capacity() {
-        charge.reserve(seeks, seeks.capacity().max(1)).map_err(memory)?;
-    }
-    seeks.push(Seek { blocks, prefixes });
-    Ok(())
 }
 
 /// The store's refusal of a lookup; Keys below the first block whose parent state the store types

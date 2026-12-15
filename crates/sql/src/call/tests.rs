@@ -1,4 +1,4 @@
-use crate::call::{Function, Pin, Request, pinned};
+use crate::call::{self, Pin};
 use crate::error::SqlError;
 use core::num::NonZeroU32;
 use datafusion::common::DataFusionError;
@@ -19,8 +19,8 @@ use std::sync::Arc;
 
 /// A block below the recorded first kept block and a block the store never held both refuse a
 /// pin as unavailable history, which Flight reports as `NotFound`.
-#[test]
-fn refused_pins_are_unavailable() {
+#[tokio::test]
+async fn refused_pins_are_unavailable() {
     let top = BTreeMap::from([(CODE.to_vec(), metadata_code(1, 1, empty_metadata()))]);
     let genesis = history::header(0, H256::zero(), LayoutV1::<BlakeTwo256>::trie_root(&top));
     let next = history::child(&genesis, genesis.state_root);
@@ -49,14 +49,23 @@ fn refused_pins_are_unavailable() {
     let second = authority.advance(core::slice::from_ref(&next), None).unwrap().unwrap();
     shukuzo_store::testing::commit_empty(&store, &second).unwrap();
     store.record_first_kept_test(second.header().number).unwrap();
-    for (source, kind) in [
-        (store.pin_block(genesis.hash()).unwrap_err(), ErrorKind::Unavailable),
-        (store.pin_block(H256::repeat_byte(0xAB)).unwrap_err(), ErrorKind::Unavailable),
-        (Error::Backend("database read failed".into()), ErrorKind::Backend),
+    for (source, kind, code) in [
+        (
+            store.pin_block(genesis.hash()).unwrap_err(),
+            ErrorKind::Unavailable,
+            tonic::Code::NotFound,
+        ),
+        (
+            store.pin_block(H256::repeat_byte(0xAB)).unwrap_err(),
+            ErrorKind::Unavailable,
+            tonic::Code::NotFound,
+        ),
+        (Error::Backend("database read failed".into()), ErrorKind::Backend, tonic::Code::Internal),
     ] {
         let variant = core::mem::discriminant(&source);
         let message = source.to_string();
-        let DataFusionError::External(error) = pinned(source) else {
+        let refusal = call::pinned(source);
+        let DataFusionError::External(error) = &refusal else {
             panic!("pin refusal lost its store error");
         };
         let error = error.downcast_ref::<SqlError>().unwrap();
@@ -66,6 +75,7 @@ fn refused_pins_are_unavailable() {
         };
         assert_eq!(core::mem::discriminant(&**source), variant);
         assert_eq!(source.to_string(), message);
+        crate::flight::Server::assert_pin_refusal(Arc::clone(&store), refusal, code).await;
     }
 }
 
@@ -132,14 +142,6 @@ fn call_coverage_stays_at_the_captured_publication_during_import() {
     }];
     let before = crate::tables::Statement::capture(&tables, &pool, &inputs);
     assert_eq!(before.view.revision(), revision);
-    let request = Request {
-        function: Function::Api,
-        owner: String::from("Core"),
-        name: String::from("version"),
-        blocks: 3..=3,
-        inputs: Vec::new(),
-    };
-
     let next = history::child(&headers[2], root);
     let mut operation = store.begin_operation().unwrap();
     store.begin_state_operation(&mut operation, headers[2].hash()).unwrap();
@@ -154,8 +156,9 @@ fn call_coverage_stays_at_the_captured_publication_during_import() {
     assert!(store.have_state_at(next.hash(), 3));
     assert_eq!(before.view.head(), at);
     assert_eq!(before.view.revision(), revision);
-    let error =
-        Pin::new(&before, &request).err().expect("the old statement cannot use newly held state");
+    let error = Pin::try_new(&before.view, &before.tables.head, 3)
+        .err()
+        .expect("the old statement cannot use newly held state");
     let report = shukuzo_core::error::report(&error);
     assert!(report.contains("no history is kept at block 3"), "{report}");
 
@@ -166,12 +169,12 @@ fn call_coverage_stays_at_the_captured_publication_during_import() {
     let after = crate::tables::Statement::capture(&tables, &pool, &inputs);
     assert_eq!(after.view.head(), Some((3, next.hash())));
     assert!(after.view.revision() > revision);
-    let pin = Pin::new(&after, &request).unwrap();
+    let pin = Pin::try_new(&after.view, &after.tables.head, 3).unwrap();
     assert_eq!(pin.hash, next.hash());
 }
 
-#[test]
-fn unread_post_state_api_reports_its_own_spec_and_interval() {
+#[tokio::test]
+async fn unread_post_state_api_reports_its_own_spec_and_interval() {
     use frame_metadata::v15;
     use scale_info::meta_type;
 
@@ -209,7 +212,10 @@ fn unread_post_state_api_reports_its_own_spec_and_interval() {
             name: "Foo",
             methods: vec![v15::RuntimeApiMethodMetadata {
                 name: "bar",
-                inputs: Vec::new(),
+                inputs: vec![v15::RuntimeApiMethodParamMetadata {
+                    name: "key",
+                    ty: meta_type::<u32>(),
+                }],
                 output: meta_type::<()>(),
                 docs: Vec::new(),
             }],
@@ -237,25 +243,38 @@ fn unread_post_state_api_reports_its_own_spec_and_interval() {
         false,
     );
 
-    let view = store.read_view();
-    let request = Request {
-        function: Function::Api,
-        owner: String::from("Foo"),
-        name: String::from("bar"),
-        blocks: 4094..=4094,
-        inputs: Vec::new(),
-    };
-    let error = crate::call::declared::compile(
-        &view,
-        &request,
-        4094..=4094,
-        &mut shukuzo_core::memory::Charge::default(),
-    )
-    .err()
-    .expect("unread post-state API must refuse");
+    let owner = crate::session::Head::new(store);
+    let session = owner.session(None, 64 << 20).unwrap().unwrap();
+    let error = session
+        .prepare(
+            "SELECT Foo.bar(1, block => 4094)",
+            datafusion::common::ParamValues::List(Vec::new()),
+            false,
+        )
+        .await
+        .expect_err("unread post-state API must refuse");
     let text = crate::error::wording(&error).to_string();
     assert!(
         text.contains("spec 2") && text.contains("blocks 4094 to 4095"),
         "post-state unread API must name spec 2 over blocks 4094 to 4095: {text}"
     );
+}
+
+#[tokio::test]
+async fn a_statement_resolves_only_the_names_it_uses() {
+    let (_directory, store) = crate::history::tests::genesis_store(2);
+    let head = crate::session::Head::new(store);
+    let session = head.session(None, 64 << 20).unwrap().unwrap();
+    let function = Arc::clone(&session.state().scalar_functions()["Ledger.Map"]);
+    let binding = function.inner().downcast_ref::<call::Callable>().unwrap();
+    let reader = session
+        .execute("SELECT 1", datafusion::common::ParamValues::List(Vec::new()))
+        .await
+        .unwrap();
+    let rows = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows[0].num_rows(), 1);
+    assert!(binding.0.declaration.get().is_none());
 }

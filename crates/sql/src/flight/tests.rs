@@ -11,9 +11,11 @@ use arrow::datatypes::{
 };
 use arrow::ipc::writer::IpcWriteOptions;
 use arrow_flight::decode::{DecodedPayload, FlightDataDecoder, FlightRecordBatchStream};
-use arrow_flight::flight_service_server::FlightService as _;
+use arrow_flight::flight_service_client::FlightServiceClient;
+use arrow_flight::flight_service_server::{FlightService as _, FlightServiceServer};
 use arrow_flight::sql::{
-    CommandGetTables, CommandPreparedStatementQuery, CommandStatementQuery, ProstMessageExt as _,
+    ActionClosePreparedStatementRequest, CommandGetTables, CommandPreparedStatementQuery,
+    CommandStatementQuery, DoPutPreparedStatementResult, ProstMessageExt as _,
 };
 use arrow_flight::{FlightData, FlightDescriptor, Ticket};
 use core::pin::Pin;
@@ -22,6 +24,7 @@ use core::time::Duration;
 use datafusion::common::{DataFusionError, ParamValues};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+use datafusion::logical_expr::{self, ColumnarValue, Volatility};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::sql::parser::DFParserBuilder;
 use datafusion::sql::sqlparser::dialect::GenericDialect;
@@ -47,6 +50,31 @@ fn encode(
 }
 
 impl Server {
+    pub(crate) async fn assert_pin_refusal(
+        store: Arc<shukuzo_store::Store>,
+        refusal: DataFusionError,
+        expected: tonic::Code,
+    ) {
+        let mut head = Head::new(store);
+        let failure = Arc::new(refusal);
+        head.template_mut().scalar_functions().get_or_insert_default().push(Arc::new(
+            logical_expr::create_udf(
+                "pin_block",
+                Vec::new(),
+                DataType::UInt32,
+                Volatility::Volatile,
+                Arc::new(move |_| Err(DataFusionError::Shared(Arc::clone(&failure)))),
+            ),
+        ));
+        let server = Self::new(Arc::new(head), 64 << 20, None);
+        let connection = Arc::new(Connection::new(16 << 20));
+        let ticket = tickets(&server, &connection, "SELECT pin_block()", 1).await.pop().unwrap();
+        let batches = server.do_get(connected(ticket, &connection)).await.unwrap().into_inner();
+        let status = batches.try_collect::<Vec<_>>().await.unwrap_err();
+        assert_eq!(status.code(), expected, "{status}");
+        assert!(status.message().contains("client refused to pin the block"), "{status}");
+    }
+
     fn with_ipc_options(mut self, ipc_options: IpcWriteOptions) -> Self {
         self.ipc_options = ipc_options;
         self
@@ -350,7 +378,6 @@ type Stored = (String, Vec<u8>, Vec<String>, [String; 1]);
 
 #[tokio::test]
 async fn flight_compacts_storage_value_views() {
-    use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
     let mut registry = scale_info::Registry::new();
     let id = registry.register_type(&scale_info::meta_type::<Stored>()).id;
     let metadata = shukuzo_test_support::runtime::registry_metadata(registry.into());
@@ -388,13 +415,15 @@ async fn flight_compacts_storage_value_views() {
     for bytes in [64 << 20, payload.get_array_memory_size()] {
         let mut head = Head::new(Arc::clone(&store));
         let source = Arc::clone(&payload);
-        head.template_mut().scalar_functions().get_or_insert_default().push(Arc::new(create_udf(
-            "payload",
-            Vec::new(),
-            payload.data_type().clone(),
-            Volatility::Volatile,
-            Arc::new(move |_| Ok(ColumnarValue::Array(Arc::clone(&source)))),
-        )));
+        head.template_mut().scalar_functions().get_or_insert_default().push(Arc::new(
+            logical_expr::create_udf(
+                "payload",
+                Vec::new(),
+                payload.data_type().clone(),
+                Volatility::Volatile,
+                Arc::new(move |_| Ok(ColumnarValue::Array(Arc::clone(&source)))),
+            ),
+        ));
         let server = Server::new(Arc::new(head), bytes, None);
         let mut batches = server
             .execute(flight::query(&describe(&connection, "SELECT payload()")).unwrap(), None)
@@ -742,11 +771,11 @@ async fn flight_aggregate_evaluates_operators_only_once_read() {
     let observed = Arc::clone(&calls);
     let mut head = Head::new(store);
     head.template_mut().scalar_functions().get_or_insert_default().push(Arc::new(
-        datafusion::logical_expr::create_udf(
+        logical_expr::create_udf(
             "observe_operator",
             vec![DataType::Int64],
             DataType::Int64,
-            datafusion::logical_expr::Volatility::Volatile,
+            Volatility::Volatile,
             Arc::new(move |arguments| {
                 let _ = observed.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
                 Ok(arguments[0].clone())
@@ -835,6 +864,38 @@ fn flight_parameters_of_the_other_byte_order_are_refused() {
         refused.message().contains(&format!("parameters are in {other:?} endian byte order")),
         "{refused}"
     );
+}
+
+#[tokio::test]
+async fn flight_rejects_a_nested_large_list_before_issuing_a_ticket() {
+    let (_scratch, store, _, _) = crate::history::tests::store(0, None);
+    let mut head = Head::new(store);
+    let list = DataType::LargeList(Arc::new(Field::new("item", DataType::Utf8, true)));
+    let nested = DataType::Struct(vec![Field::new("inner", list, true)].into());
+    let value = arrow::array::new_null_array(&nested, 1);
+    head.template_mut().scalar_functions().get_or_insert_default().push(Arc::new(
+        logical_expr::create_udf(
+            "nested",
+            Vec::new(),
+            nested,
+            Volatility::Volatile,
+            Arc::new(move |_| Ok(ColumnarValue::Array(Arc::clone(&value)))),
+        ),
+    ));
+    let server = Server::new(Arc::new(head), 64 << 20, None);
+    let connection = Arc::new(Connection::new(16 << 20));
+    let query = "SELECT nested() AS result";
+    for error in [
+        server.get_schema(describe(&connection, query)).await.unwrap_err(),
+        server.get_flight_info(describe(&connection, query)).await.unwrap_err(),
+    ] {
+        assert_eq!(error.code(), tonic::Code::Unimplemented);
+        assert_eq!(
+            error.message(),
+            "Flight results cannot carry the LargeList field result.inner; cast it to a List"
+        );
+    }
+    assert!(connection.handles.lock().queries.is_empty());
 }
 
 #[test]
@@ -1065,16 +1126,16 @@ fn too_deep(sql: &str) -> bool {
 fn deepest(tokens: usize) -> Vec<String> {
     let chains = [
         ("SELECT 0", "+0", "", " v"),
-        ("SELECT number FROM blocks WHERE number=1", " OR number=0", "", ""),
-        ("SELECT number FROM blocks ORDER BY number", "+number", "", " DESC"),
+        ("SELECT block FROM blocks WHERE block=1", " OR block=0", "", ""),
+        ("SELECT block FROM blocks ORDER BY block", "+block", "", " DESC"),
         (
-            "SELECT number FROM blocks WHERE number IN \
-             (SELECT number FROM blocks ORDER BY number",
-            "+number",
+            "SELECT block FROM blocks WHERE block IN \
+             (SELECT block FROM blocks ORDER BY block",
+            "+block",
             ")",
             "",
         ),
-        ("SELECT key_0 FROM table_changes('Ledger.Map', 1", "+0", ",2) d", ""),
+        ("SELECT key_0 FROM changes.Ledger.Map WHERE block BETWEEN 1", "+0", " AND 2", ""),
     ];
     let nestings = [("SELECT ", "- ", "0", "", "+0", " v"), ("SELECT ", "(", "0", ")", "+0", " v")];
     let mut statements: Vec<String> = chains
@@ -1137,12 +1198,12 @@ async fn flight_refuses_statements_past_the_token_bound_before_parsing() {
         server.get_schema(describe(&connection, &"FROM ".repeat(limit))).await.unwrap_err();
     assert_eq!(unparsable.code(), tonic::Code::InvalidArgument);
     let addition = "0+".repeat(1_000) + "0";
-    let predicate = "number=0 OR ".repeat(1_000) + "number=1";
+    let predicate = "block=0 OR ".repeat(1_000) + "block=1";
     let past = deepest(limit).into_iter().map(|sql| (sql + " FROM", limit + 1)).chain([
         ("FROM ".repeat(limit + 1), limit + 1),
-        (format!("SELECT * FROM table_changes('Ledger.Map', {addition},0)"), 2011),
+        (format!("SELECT * FROM keys({addition})"), 2007),
         (format!("SELECT {addition} AS value"), 2004),
-        (format!("SELECT number FROM blocks WHERE {predicate}"), 4008),
+        (format!("SELECT block FROM blocks WHERE {predicate}"), 4008),
     ]);
     for (sql, tokens) in past {
         let refused = server.get_schema(describe(&connection, &sql)).await.unwrap_err();
@@ -1168,6 +1229,38 @@ async fn flight_refuses_statements_past_the_token_bound_before_parsing() {
     );
 }
 
+async fn marker_ticket(
+    server: &Arc<Server>,
+    connection: &Arc<Connection>,
+    descriptor: &FlightDescriptor,
+    marker: ArrayRef,
+    parked: usize,
+) -> arrow_flight::FlightInfo {
+    let expected = marker.data_type().clone();
+    let batch = RecordBatch::try_from_iter([("marker", marker)]).unwrap();
+    let mut messages =
+        arrow_flight::utils::batches_to_flight_data(&batch.schema(), vec![batch]).unwrap();
+    messages[0].flight_descriptor = Some(descriptor.clone());
+    let mut client = FlightServiceClient::new(FlightServiceServer::from_arc(Arc::clone(server)));
+    let mut replies =
+        client.do_put(connected(stream::iter(messages), connection)).await.unwrap().into_inner();
+    let reply = replies.message().await.unwrap().unwrap();
+    let result = DoPutPreparedStatementResult::decode(reply.app_metadata).unwrap();
+    assert!(result.prepared_statement_handle.is_none());
+    assert!(replies.message().await.unwrap().is_none());
+    let reply = server.get_schema(connected(descriptor.clone(), connection)).await.unwrap();
+    let schema = Schema::try_from(reply.into_inner()).unwrap();
+    assert_eq!(schema.field(1).data_type(), &expected);
+    assert_eq!(connection.handles.lock().queries.len(), parked);
+    let info = server
+        .get_flight_info(connected(descriptor.clone(), connection))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(info.clone().try_decode_schema().unwrap(), schema);
+    info
+}
+
 #[tokio::test]
 async fn temporal_prepared_ticket_survives_rebind_head_and_schema_requests() {
     let code = shukuzo_test_support::runtime::metadata_code(
@@ -1182,43 +1275,50 @@ async fn temporal_prepared_ticket_survives_rebind_head_and_schema_requests() {
         serde_json::json!({}),
         0,
     );
-    let server = Server::new(Arc::new(Head::new(Arc::clone(&store))), 64 << 20, None);
+    let server = Arc::new(Server::new(Arc::new(Head::new(Arc::clone(&store))), 64 << 20, None));
     let connection = Arc::new(Connection::new(16 << 20));
-    let sql = "SELECT max(number) AS head, $1 AS marker FROM blocks";
+    let sql = "SELECT max(block) AS head, $1 AS marker FROM blocks";
     let id = connection.prepare(&server.sequence, String::from(sql)).unwrap();
-    let id_number = flight::handle(&id).unwrap();
-    let bind = |values: ArrayRef| {
-        let batch = RecordBatch::try_from_iter([("marker", values)]).unwrap();
-        connection.bind(id_number, &batch).unwrap();
-    };
-    let request = || {
-        let command = CommandPreparedStatementQuery {
-            prepared_statement_handle: prost::bytes::Bytes::from(id.clone()),
-        };
-        connected(FlightDescriptor::new_cmd(command.as_any().encode_to_vec()), &connection)
-    };
-    bind(Arc::new(StringArray::from(vec!["old"])));
-    let old_schema =
-        Schema::try_from(server.get_schema(request()).await.unwrap().into_inner()).unwrap();
-    assert!(connection.handles.lock().queries.is_empty());
-    let old = server.get_flight_info(request()).await.unwrap().into_inner();
-    assert_eq!(old.clone().try_decode_schema().unwrap(), old_schema);
+    let command = CommandPreparedStatementQuery { prepared_statement_handle: id.into() };
+    let descriptor = FlightDescriptor::new_cmd(command.as_any().encode_to_vec());
+    let old = marker_ticket(
+        &server,
+        &connection,
+        &descriptor,
+        Arc::new(StringArray::from(vec!["old"])),
+        0,
+    )
+    .await;
     crate::history::tests::runtimes::append(&store, &mut authority, &headers[1], &state, &state);
-    bind(Arc::new(UInt32Array::from(vec![33])));
-    let new_schema =
-        Schema::try_from(server.get_schema(request()).await.unwrap().into_inner()).unwrap();
-    assert_eq!(new_schema.field(1).data_type(), &DataType::UInt32);
-    assert_eq!(connection.handles.lock().queries.len(), 1);
-    let new = server.get_flight_info(request()).await.unwrap().into_inner();
-    assert_eq!(new.clone().try_decode_schema().unwrap(), new_schema);
-    drop(connection.handles.lock().statements.remove(&id_number));
-    for (info, expected) in [(old, 0), (new, 1)] {
+    let new =
+        marker_ticket(&server, &connection, &descriptor, Arc::new(UInt32Array::from(vec![33])), 1)
+            .await;
+    let close = ActionClosePreparedStatementRequest {
+        prepared_statement_handle: command.prepared_statement_handle,
+    };
+    let action =
+        arrow_flight::Action::new("ClosePreparedStatement", close.as_any().encode_to_vec());
+    let mut replies = server.do_action(connected(action, &connection)).await.unwrap().into_inner();
+    assert!(replies.try_next().await.unwrap().is_none());
+    assert_eq!(
+        server.get_schema(connected(descriptor, &connection)).await.unwrap_err().code(),
+        tonic::Code::NotFound
+    );
+    let other = Arc::new(Connection::new(16 << 20));
+    for (info, expected, marker) in [
+        (old, 0, datafusion::common::ScalarValue::from("old")),
+        (new, 1, datafusion::common::ScalarValue::from(33_u32)),
+    ] {
         let status: serde_json::Value = serde_json::from_slice(&info.app_metadata).unwrap();
         assert_eq!(status["head"]["number"], expected);
         let schema = info.clone().try_decode_schema().unwrap();
+        let ticket = info.endpoint[0].ticket.clone().unwrap();
+        let wrong_connection =
+            server.do_get(connected(ticket.clone(), &other)).await.err().unwrap();
+        assert_eq!(wrong_connection.code(), tonic::Code::NotFound);
         let mut batches = FlightRecordBatchStream::new_from_flight_data(
             server
-                .do_get(connected(info.endpoint[0].ticket.clone().unwrap(), &connection))
+                .do_get(connected(ticket.clone(), &connection))
                 .await
                 .unwrap()
                 .into_inner()
@@ -1230,7 +1330,14 @@ async fn temporal_prepared_ticket_survives_rebind_head_and_schema_requests() {
             arrow::array::as_primitive_array::<UInt32Type>(row.column(0)).value(0),
             expected
         );
+        assert_eq!(row.num_rows(), 1);
+        assert_eq!(
+            datafusion::common::ScalarValue::try_from_array(row.column(1), 0).unwrap(),
+            marker
+        );
         assert!(batches.try_next().await.unwrap().is_none());
+        let used = server.do_get(connected(ticket, &connection)).await.err().unwrap();
+        assert_eq!(used.code(), tonic::Code::NotFound);
     }
 }
 
@@ -1307,7 +1414,7 @@ async fn temporal_same_head_backfill_does_not_enter_the_current_statement() {
         backfill_fixture();
     let at = sp_runtime::generic::BlockId::Number(4095);
     let mut head = Head::new(Arc::clone(&receiver));
-    let sql = "SELECT b.number, b.body, p.value FROM blocks b CROSS JOIN Measure.Reading VERSION AS OF 4095 p WHERE b.number = 4094";
+    let sql = "SELECT b.block, b.extrinsic, p.value FROM extrinsics b CROSS JOIN Measure.Reading VERSION AS OF 4095 p WHERE b.block = 4094";
     let fixed = head.session(Some(&at), 64 << 20).unwrap().unwrap();
     let before = fixed.stream(sql, ParamValues::List(Vec::new())).await.err().unwrap();
     assert!(shukuzo_core::error::report(&before).contains("block 4094"), "{before}");
@@ -1351,7 +1458,13 @@ async fn temporal_same_head_backfill_does_not_enter_the_current_statement() {
     assert!(error.message().contains("block 4094"), "{error}");
     assert!(connection.handles.lock().queries.is_empty());
 
-    read_backfilled_ticket(&server, &connection, request(), &schema, &body).await;
+    read_backfilled_ticket(&server, &connection, request(), &schema).await;
+    let head = receiver.finalized(None).unwrap().unwrap();
+    let captured = receiver.blocks(&head, 4094..=4094, None).unwrap();
+    assert_eq!(
+        captured.bodies(4094..=4094, &mut Default::default()).unwrap()[&4094],
+        [parity_scale_codec::Encode::encode(&body)]
+    );
 }
 
 async fn read_backfilled_ticket(
@@ -1359,7 +1472,6 @@ async fn read_backfilled_ticket(
     connection: &Arc<Connection>,
     request: Request<FlightDescriptor>,
     schema: &Schema,
-    body: &sp_runtime::OpaqueExtrinsic,
 ) {
     let after = server.get_flight_info(request).await.unwrap().into_inner();
     assert_eq!(&after.clone().try_decode_schema().unwrap(), schema);
@@ -1376,11 +1488,7 @@ async fn read_backfilled_ticket(
     let row = batches.try_next().await.unwrap().unwrap();
     assert_eq!(row.schema().fields(), schema.fields());
     assert_eq!(row.column(0).as_primitive::<UInt32Type>().values(), &[4094]);
-    let returned_bodies = row.column(1).as_list::<i32>();
-    assert_eq!(
-        returned_bodies.value(0).as_binary::<i32>().value(0),
-        parity_scale_codec::Encode::encode(body)
-    );
+    assert_eq!(row.column(1).as_primitive::<UInt32Type>().values(), &[0]);
     assert_eq!(row.column(2).as_primitive::<UInt64Type>().values(), &[73]);
     assert!(batches.try_next().await.unwrap().is_none());
 }
@@ -1463,17 +1571,17 @@ async fn discovery_filters_names_before_building_fields() {
     let head = Arc::new(Head::new(store));
     let session = head.session(None, 64 << 20).unwrap().unwrap();
     let mut columns = session.stream(
-        "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'Pallet' AND (table_name LIKE 'G_od' OR table_name = 'Missing') ORDER BY ordinal_position",
+        "SELECT table_name, column_name FROM information_schema.columns WHERE table_catalog = 'chain' AND table_schema = 'Pallet' AND (table_name LIKE 'G_od' OR table_name = 'Missing') ORDER BY ordinal_position",
         ParamValues::List(Vec::new()),
     ).await.unwrap();
     let result = columns.try_next().await.unwrap().unwrap();
     assert!(columns.try_next().await.unwrap().is_none());
     drop(columns);
     let columns = result;
-    assert_eq!(columns.column(0).as_string::<i32>().iter().collect::<Vec<_>>(), [Some("Good"); 4]);
+    assert_eq!(columns.column(0).as_string::<i32>().iter().collect::<Vec<_>>(), [Some("Good"); 3]);
     assert_eq!(
         columns.column(1).as_string::<i32>().iter().collect::<Vec<_>>(),
-        [Some("block"), Some("timestamp"), Some("hashed"), Some("value")]
+        [Some("block"), Some("timestamp"), Some("value")]
     );
 
     let server = Server::new(head, 64 << 20, None);
@@ -1485,7 +1593,7 @@ async fn discovery_filters_names_before_building_fields() {
     ] {
         let descriptor = FlightDescriptor::new_cmd(
             CommandGetTables {
-                catalog: None,
+                catalog: Some(String::from("chain")),
                 db_schema_filter_pattern: Some(String::from(schema)),
                 table_name_filter_pattern: Some(String::from(table)),
                 table_types: vec![String::from("VIEW")],

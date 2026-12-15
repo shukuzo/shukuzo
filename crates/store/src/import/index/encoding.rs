@@ -64,14 +64,6 @@ impl LookupEncoding {
         }
     }
 
-    /// Whether the current run's root value is an SDK account.
-    pub fn is_account(&self) -> bool {
-        match &self.encoding {
-            Encoding::Run(domain) => domain.is_account(),
-            Encoding::Boundary(boundary) => boundary.is_account(),
-        }
-    }
-
     /// Prefixes for the same literal on the two sides. The second slot is the ordinary prefix
     /// outside a representation boundary. An unrepresentable side has no prefix.
     pub fn prefixes(

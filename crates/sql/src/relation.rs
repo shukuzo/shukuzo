@@ -247,6 +247,9 @@ pub(crate) fn block_bounds(
 ) -> RangeInclusive<u32> {
     let mut combined: Option<Span<i128>> = None;
     for filter in filters {
+        if matches!(filter, Expr::Literal(ScalarValue::Boolean(Some(false)), _)) {
+            return RangeInclusive::new(1, 0);
+        }
         if let Some((span, _)) = block_span(filter, column, session::STATEMENT) {
             combined = Some(match combined {
                 Some(current) => current.intersect(span),
@@ -400,23 +403,23 @@ fn high_key<T>(bound: &Bound<T>) -> (bool, Option<(&T, bool)>) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fixed {
     Runtimes,
-    RuntimeHistory,
+    Metadata,
 }
 
 impl Fixed {
-    pub(crate) const ALL: [Self; 2] = [Self::Runtimes, Self::RuntimeHistory];
+    pub(crate) const ALL: [Self; 2] = [Self::Runtimes, Self::Metadata];
 
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Runtimes => "runtimes",
-            Self::RuntimeHistory => "runtime_history",
+            Self::Metadata => "metadata",
         }
     }
 
     pub(crate) fn fields(self) -> SchemaRef {
         match self {
             Self::Runtimes => runtime::fields(),
-            Self::RuntimeHistory => runtime::history_fields(),
+            Self::Metadata => crate::metadata::fields(),
         }
     }
 }

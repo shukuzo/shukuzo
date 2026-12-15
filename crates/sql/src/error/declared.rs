@@ -2,6 +2,7 @@
 
 use core::ops::RangeInclusive;
 
+use arrow::datatypes::Field;
 use datafusion::common::{DataFusionError, Result, TableReference};
 use shukuzo_core::memory::Charge;
 use shukuzo_store::code::declared::{Held, Kind, Outcomes, Run, Unread};
@@ -136,8 +137,19 @@ fn undeclared(run: &Run, written: &str, outcome: String) -> SqlError {
     }
 }
 
-pub(crate) fn unknown_storage(name: &TableReference) -> DataFusionError {
-    DataFusionError::Plan(format!("no runtime of the chain declares the storage entry {name}"))
+pub(crate) fn arity(name: &str, arity: usize) -> DataFusionError {
+    let inputs = if arity == 1 { "input" } else { "inputs" };
+    DataFusionError::Plan(format!(
+        "{name} declares {arity} {inputs} and takes one optional named block or timestamp"
+    ))
+}
+
+pub(crate) fn argument(field: &Field) -> DataFusionError {
+    DataFusionError::Plan(format!(
+        "argument {} cannot be encoded as {}",
+        field.name(),
+        field.data_type()
+    ))
 }
 
 /// Where a name absent at the selected point was declared.
@@ -150,13 +162,14 @@ pub(crate) fn absent(
     let mut declared = Vec::new();
     while let Some(span) = spans.next() {
         let (start, mut end) = span.into_inner();
-        while let Some(next) = spans.next_if(|next| end.checked_add(1) == Some(*next.start())) {
-            end = *next.end();
+        // Bound: each iteration consumes one overlapping declaration from the sorted list.
+        while let Some(next) = spans.next_if(|next| *next.start() <= end.saturating_add(1)) {
+            end = end.max(*next.end());
         }
         declared.push(format!("{start} to {end}"));
     }
     if declared.is_empty() {
-        return unknown_storage(name);
+        return DataFusionError::Plan(format!("no runtime of the chain declares {name}"));
     }
     let intervals = declared.join(", ");
     DataFusionError::Plan(format!(
@@ -164,106 +177,86 @@ pub(crate) fn absent(
     ))
 }
 
-/// Reads the runtime runs of an `extrinsics` query, checking Call and Extension (envelope) in
-/// that order, with successor advice matching both checks.
-pub(crate) fn read_extrinsics(
-    view: &ReadView,
-    blocks: &RangeInclusive<u32>,
-    charge: &mut Charge,
-) -> Result<Vec<Run>> {
-    let runs = view.runtime_runs(blocks, charge).map_err(error::external("declarations"))?;
-    let mut start = *blocks.start();
-    for run in &runs {
-        if *run.blocks.start() > start {
-            return Err(Rule::Call.missing(view, start));
-        }
-        start = run.blocks.end().saturating_add(1);
-        let failure = extrinsics_failure(view, run, charge)?;
-        let Some(failure) = failure else { continue };
-        let mut next = None;
-        let mut visit = charge.split(0);
-        let mut step = charge.split(0);
-        view.visit_runtimes(&(start..=u32::MAX), &mut visit, |later, _owner| {
-            let mut inner = step.split(0);
-            if extrinsics_accepts(view, &later, &mut inner)? {
-                next = Some(*later.blocks.start());
-                return Ok(false);
-            }
-            Ok(true)
-        })
-        .map_err(error::external("declarations"))?;
-        let refusal = match failure {
-            ExtrinsicsFailure::Call => Rule::Call.refusal(run, "extrinsics", next),
-            ExtrinsicsFailure::Envelope(reason) => {
-                let outcome = match reason {
-                    Some(reason) => format!(
-                        "an envelope this node does not read ({}). {}",
-                        reason.to_string().trim_end_matches('.'),
-                        advice(next)
-                    ),
-                    None => format!("no portable extrinsics declaration. {}", advice(next)),
-                };
-                undeclared(run, "extrinsics", outcome)
-            }
-        };
-        return Err(error::converted(refusal));
-    }
-    if start <= *blocks.end() {
-        return Err(Rule::Call.missing(view, start));
-    }
-    Ok(runs)
-}
-
-enum ExtrinsicsFailure {
-    Call,
-    Envelope(Option<Unread>),
-}
-
-fn extension_at(
-    view: &ReadView,
-    block: u32,
-    charge: &mut Charge,
-) -> Result<Option<Held>, StoreError> {
-    let (state, _) = code::state(block.max(1));
-    let mut rows = view.declarations(Kind::Extension, "", "", state, charge)?;
-    Ok(rows.pop().map(|(_, held)| held))
-}
-
-fn extrinsics_accepts(view: &ReadView, run: &Run, charge: &mut Charge) -> Result<bool, StoreError> {
-    let Ok(outcomes) = &run.resolution else { return Ok(false) };
-    if !Rule::Call.accepts(outcomes) {
-        return Ok(false);
-    }
-    Ok(matches!(
-        extension_at(view, *run.blocks.start(), charge)?,
-        Some(Held::Typed { declared: Some(_), retained: _ })
+pub(crate) fn payload(
+    name: &TableReference,
+    member: &[String],
+    selected: RangeInclusive<u32>,
+    previous: u32,
+    earlier: (u32, String),
+    later: (u32, String),
+) -> DataFusionError {
+    let ((old, before), (new, after)) = (earlier, later);
+    let path: String = member.iter().flat_map(|segment| [".", segment.as_str()]).collect();
+    let first = selected.start();
+    let last = selected.end();
+    DataFusionError::Plan(format!(
+        "{name}{path}: the declaration at block {previous} is {before} (spec {old}), incompatible with {after} (spec {new}) over blocks {first} to {last}. Write {name} VERSION AS OF {previous} to read it."
     ))
 }
 
-fn extrinsics_failure(
+pub(crate) fn column(
+    written: &dyn core::fmt::Display,
+    blocks: RangeInclusive<u32>,
+    reason: core::fmt::Arguments<'_>,
+    missing: &str,
+    predicate: core::fmt::Arguments<'_>,
+    omitted: &str,
+) -> DataFusionError {
+    let first = blocks.start();
+    let last = blocks.end();
+    let message = format!(
+        "{written}: {reason}. Blocks {first}..={last} {missing}. Write WHERE {predicate}, or select the columns without {omitted}."
+    );
+    error::converted(SqlError::ColumnBound(message.into_boxed_str()))
+}
+
+/// An unreadable envelope prevents reading its fields, but not the positions in a body.
+pub(crate) fn envelope(
     view: &ReadView,
-    run: &Run,
+    block: u32,
+    written: &str,
+    held: &Held,
     charge: &mut Charge,
-) -> Result<Option<ExtrinsicsFailure>> {
-    let Ok(outcomes) = &run.resolution else {
-        return Ok(Some(ExtrinsicsFailure::Call));
+) -> Result<DataFusionError> {
+    let Some(run) =
+        view.runtime_runs(&(block..=block), charge).map_err(error::external("extrinsics"))?.pop()
+    else {
+        return Ok(Rule::Call.missing(view, block));
     };
-    if !Rule::Call.accepts(outcomes) {
-        return Ok(Some(ExtrinsicsFailure::Call));
-    }
-    let mut probe = charge.split(0);
-    match extension_at(view, *run.blocks.start(), &mut probe)
-        .map_err(error::external("extrinsics"))?
-    {
-        Some(Held::Typed { declared: Some(_), retained: _ }) => {}
-        Some(held @ (Held::Unread(_) | Held::Untyped(Some(_)))) => {
-            return Ok(Some(ExtrinsicsFailure::Envelope(held.reason().cloned())));
+    let reason = match (&run.resolution, held) {
+        (Err(reason), _) => format!("metadata this node does not read ({reason})"),
+        (Ok(_), Held::Unread(reason)) => format!("an envelope this node does not read ({reason})"),
+        (Ok(_), Held::Typed { declared: None, retained: _ } | Held::Untyped(_)) => {
+            String::from("no portable extrinsics declaration")
         }
-        Some(Held::Typed { declared: None, retained: _ } | Held::Untyped(None)) | None => {
-            return Ok(Some(ExtrinsicsFailure::Envelope(None)));
+        (Ok(_), Held::Typed { declared: Some(_), retained: _ }) => {
+            unreachable!("a readable envelope has a declaration")
         }
-    }
-    Ok(None)
+    };
+    let mut next = None;
+    let start = run.blocks.end().saturating_add(1);
+    view.visit_runtimes(&(start..=u32::MAX), charge, |later, mut owner| {
+        let first = *later.blocks.start();
+        let rows = view.declarations(Kind::Extension, "", "", code::state(first).0, &mut owner)?;
+        if matches!(rows.last(), Some((_, Held::Typed { declared: Some(_), retained: _ }))) {
+            next = Some(first);
+            return Ok(false);
+        }
+        Ok(true)
+    })
+    .map_err(error::external("extrinsics"))?;
+    let bound = match next {
+        Some(first) => format!("block >= {first}"),
+        None => format!("block < {}", run.blocks.start()),
+    };
+    Ok(column(
+        &written,
+        run.blocks,
+        format_args!("runtime {} declares {reason}", run.spec),
+        "have no readable extrinsic envelope",
+        format_args!("{bound}"),
+        "address and extensions",
+    ))
 }
 
 /// The stored failure at the runtime that typed the requested block.

@@ -302,23 +302,6 @@ impl Capture {
         self.sources.get(index).filter(|(range, _)| range.contains(&block)).map(borrowed)
     }
 
-    /// The hashes of the distinct runtimes this capture holds, in order: the chain's code, its
-    /// substitutes and each captured code whose bytes the store holds. Their slots are admitted to
-    /// `charge`, which the caller keeps with them; no code is read.
-    pub fn held(&self, charge: &mut Charge) -> Result<Vec<[u8; HASH_BYTES]>, StoreError> {
-        let chain = self.chain();
-        let mut hashes = Vec::new();
-        charge.reserve(&mut hashes, self.sources.len() + 1 + chain.substitutes().len())?;
-        let configured = core::iter::once(chain.code())
-            .chain(chain.substitutes().values().map(|(_, code)| code));
-        hashes.extend(configured.map(|code| code.hash()));
-        let captured = self.sources.iter().filter_map(|(_, source)| source.as_ref());
-        hashes.extend(captured.map(|source| source.hash.0));
-        hashes.sort_unstable();
-        hashes.dedup();
-        Ok(hashes)
-    }
-
     /// An empty charge on the budget this capture's sources are admitted to, which a caller
     /// preparing them keeps with its runs.
     pub fn charge(&self) -> Result<Charge, StoreError> {
@@ -339,7 +322,13 @@ impl<'capture> Iterator for Sources<'capture> {
     fn next(&mut self) -> Option<Self::Item> {
         self.sources.next().map(borrowed)
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.sources.size_hint()
+    }
 }
+
+impl ExactSizeIterator for Sources<'_> {}
 
 impl DoubleEndedIterator for Sources<'_> {
     fn next_back(&mut self) -> Option<Self::Item> {

@@ -1,13 +1,13 @@
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroUsize};
 use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use arrow::array::{
-    Array as _, ArrayRef, AsArray as _, BinaryArray, BinaryBuilder, FixedSizeBinaryArray,
-    ListBuilder, RecordBatch, StringArray, TimestampMillisecondArray, UInt32Array,
+    Array as _, ArrayRef, AsArray as _, FixedSizeBinaryArray, RecordBatch,
+    TimestampMillisecondArray, UInt32Array,
 };
-use arrow::datatypes::{DataType, Field, Int64Type, TimestampMillisecondType, UInt32Type};
+use arrow::datatypes::{DataType, Int64Type, TimestampMillisecondType, UInt32Type};
 use datafusion::catalog::{MemTable, TableProvider as _};
 use datafusion::common::{DataFusionError, ParamValues};
 use datafusion::physical_plan::ExecutionPlanProperties as _;
@@ -23,6 +23,7 @@ use shukuzo_store::ErrorKind;
 use shukuzo_store::chain::Request;
 use shukuzo_store::file::{self, Kind};
 use shukuzo_store::finality::WarpSyncFragment;
+use shukuzo_store::import::Direction;
 use shukuzo_store::pruning::Pruning;
 use sp_core::crypto::AccountId32;
 use sp_core::{H256, Pair as _};
@@ -100,37 +101,18 @@ async fn preserve_captured_values() {
             .unwrap(),
         )
     };
-    let old_hash = BlakeTwo256::hash(&old);
-    let next_hash = BlakeTwo256::hash(&next);
-    let encoded: Vec<_> = headers[..3].iter().map(Encode::encode).collect();
-    let mut bodies = ListBuilder::new(BinaryBuilder::new()).with_field(Arc::new(Field::new(
-        "item",
-        DataType::Binary,
-        false,
-    )));
-    bodies.append(false);
-    bodies.append(true);
-    bodies.append(true);
     let expected = RecordBatch::try_new(
         schema,
         vec![
             Arc::new(UInt32Array::from(vec![0, 1, 2])),
-            hash(headers[..3].iter().map(|header| Some(header.hash())).collect()),
-            hash(headers[..3].iter().map(|header| Some(header.parent_hash)).collect()),
-            hash(headers[..3].iter().map(|header| Some(header.state_root)).collect()),
-            hash(headers[..3].iter().map(|header| Some(header.extrinsics_root)).collect()),
-            Arc::new(BinaryArray::from_iter_values(encoded.iter().map(Vec::as_slice))),
-            Arc::new(bodies.finish()),
             Arc::new(
                 TimestampMillisecondArray::from(vec![None, Some(1000), Some(2000)])
                     .with_timezone("UTC"),
             ),
-            hash(vec![Some(old_hash), Some(next_hash), Some(next_hash)]),
-            hash(vec![Some(old_hash), Some(next_hash), Some(next_hash)]),
-            hash(vec![None, Some(old_hash), Some(next_hash)]),
-            Arc::new(StringArray::from(vec!["stored"; 3])),
-            Arc::new(StringArray::from(vec![None, Some("stored"), Some("stored")])),
-            Arc::new(BinaryArray::from(vec![None::<&[u8]>; 3])),
+            hash(headers[..3].iter().map(|header| Some(header.hash())).collect()),
+            hash(headers[..3].iter().map(|header| Some(header.parent_hash)).collect()),
+            hash(headers[..3].iter().map(|header| Some(header.state_root)).collect()),
+            hash(headers[..3].iter().map(|header| Some(header.extrinsics_root)).collect()),
         ],
     )
     .unwrap();
@@ -140,20 +122,19 @@ async fn preserve_captured_values() {
             Arc::new(MemTable::try_new(expected.schema(), vec![vec![expected.clone()]]).unwrap()),
         )
         .unwrap();
-    assert_eq!(runtimes::collect(&context, "SELECT * FROM blocks ORDER BY number").await, expected);
-    assert_eq!(runtimes::collect(&context, "SELECT * FROM later ORDER BY number").await, expected);
+    assert_eq!(runtimes::collect(&context, "SELECT * FROM blocks ORDER BY block").await, expected);
+    assert_eq!(runtimes::collect(&context, "SELECT * FROM later ORDER BY block").await, expected);
     for fields in [
         "count(*) AS n",
-        "number, header, hash, body, justification",
-        "number, stored_code_hash, state_code_hash, execution_code_hash",
-        "number, state_code_source, execution_code_source",
-        "sum(number) AS n, count(body) AS bodies",
-        "number, lag(hash) OVER (ORDER BY number) AS previous",
+        "block, parent_hash, hash, timestamp",
+        "block, state_root, hash, extrinsics_root",
+        "sum(block) AS n, count(timestamp) AS timed",
+        "block, lag(hash) OVER (ORDER BY block) AS previous",
     ] {
         let suffix = if fields.starts_with("count") || fields.starts_with("sum") {
             ""
         } else {
-            " ORDER BY number"
+            " ORDER BY block"
         };
         let actual =
             runtimes::collect(&context, &format!("SELECT {fields} FROM blocks{suffix}")).await;
@@ -162,22 +143,21 @@ async fn preserve_captured_values() {
         assert_eq!(actual, reference, "{fields}");
     }
     for predicate in [
-        "number=1",
-        "body IS NULL",
-        "body IS NOT NULL",
-        "stored_code_hash<>execution_code_hash",
-        "state_code_hash=execution_code_hash",
-        "execution_code_source IS NULL",
-        "number BETWEEN 1 AND 2",
+        "block=1",
+        "timestamp IS NULL",
+        "timestamp IS NOT NULL",
+        "hash<>parent_hash",
+        "state_root=extrinsics_root",
+        "block BETWEEN 1 AND 2",
     ] {
         let actual = runtimes::collect(
             &context,
-            &format!("SELECT * FROM blocks WHERE {predicate} ORDER BY number"),
+            &format!("SELECT * FROM blocks WHERE {predicate} ORDER BY block"),
         )
         .await;
         let reference = runtimes::collect(
             &context,
-            &format!("SELECT * FROM expected WHERE {predicate} ORDER BY number"),
+            &format!("SELECT * FROM expected WHERE {predicate} ORDER BY block"),
         )
         .await;
         assert_eq!(actual, reference, "{predicate}");
@@ -204,7 +184,7 @@ async fn preserve_captured_values() {
     drop(initial);
     drop(session);
     drop(store);
-    assert_eq!(runtimes::collect(&context, "SELECT * FROM blocks ORDER BY number").await, expected);
+    assert_eq!(runtimes::collect(&context, "SELECT * FROM blocks ORDER BY block").await, expected);
 }
 
 #[tokio::test]
@@ -226,8 +206,7 @@ async fn block_columns_are_lazy() {
     let mut session = tests::session(&store, 64 << 20).await;
     for sql in [
         "SELECT count(*) FROM blocks",
-        "SELECT number, header, hash FROM blocks",
-        "SELECT stored_code_hash FROM blocks",
+        "SELECT block, parent_hash, hash FROM blocks",
         "SELECT * FROM chains",
     ] {
         let _ = tests::rows(&mut session, sql).await;
@@ -237,12 +216,10 @@ async fn block_columns_are_lazy() {
     let _ = context.register_table("blocks", Arc::new(blocks)).unwrap();
     for sql in [
         "SELECT count(*) FROM blocks",
-        "SELECT number, header, hash FROM blocks",
-        "SELECT body, justification FROM blocks",
+        "SELECT block, parent_hash, hash FROM blocks",
+        "SELECT state_root, extrinsics_root FROM blocks",
         "SELECT timestamp FROM blocks",
-        "SELECT stored_code_hash FROM blocks",
-        "SELECT execution_code_hash, execution_code_source FROM blocks",
-        "SELECT a.number, b.hash FROM blocks a JOIN blocks b ON a.number=b.number",
+        "SELECT a.block, b.hash FROM blocks a JOIN blocks b ON a.block=b.block",
     ] {
         let _ = context
             .sql(sql)
@@ -253,25 +230,20 @@ async fn block_columns_are_lazy() {
             .map_err(|error| format!("{sql}: {error}"))
             .unwrap();
     }
-    let row =
-        runtimes::collect(&context, "SELECT stored_code_hash FROM blocks WHERE number=1").await;
-    assert_eq!(
-        row.column(0).as_fixed_size_binary().value(0),
-        BlakeTwo256::hash(&invalid).as_bytes()
-    );
-    // reason: code that commits prepares, so block 1's state code is read rather than refused;
-    // the blocks a scan produces are those whose state code it reads.
-    let (old_hash, invalid_hash) = (BlakeTwo256::hash(&old), BlakeTwo256::hash(&invalid));
+    let prepared = tests::prepared(&store, &session.tables().head);
+    for (block, code) in [(0, &old), (1, &invalid)] {
+        let source = prepared.source().source(block).unwrap().1.unwrap();
+        assert_eq!(source.stored_hash(), BlakeTwo256::hash(code));
+        assert_eq!(source.identity().unwrap().unwrap().hash, BlakeTwo256::hash(code).0);
+    }
+    let (old_hash, invalid_hash) = (headers[0].hash(), headers[1].hash());
     for (sql, hashes) in [
         (
-            "SELECT state_code_hash FROM blocks WHERE CAST(number AS DECIMAL(20,0))<0.5",
+            "SELECT hash FROM blocks WHERE CAST(block AS DECIMAL(20,0))<0.5",
             BTreeSet::from([old_hash]),
         ),
-        (
-            "SELECT state_code_hash FROM blocks WHERE CAST(number AS DOUBLE)<0.5",
-            BTreeSet::from([old_hash]),
-        ),
-        ("SELECT state_code_hash FROM blocks", BTreeSet::from([old_hash, invalid_hash])),
+        ("SELECT hash FROM blocks WHERE CAST(block AS DOUBLE)<0.5", BTreeSet::from([old_hash])),
+        ("SELECT hash FROM blocks", BTreeSet::from([old_hash, invalid_hash])),
     ] {
         let rows = runtimes::collect(&context, sql).await;
         let column = rows.column(0).as_fixed_size_binary();
@@ -279,21 +251,21 @@ async fn block_columns_are_lazy() {
         assert_eq!(found.collect::<BTreeSet<_>>(), hashes, "{sql}");
         assert_eq!(scanned(&context, sql).await, 2.0, "{sql}");
     }
-    let sql = "SELECT number FROM blocks WHERE state_code_source='stored' ORDER BY number";
+    let sql = "SELECT block FROM blocks WHERE hash IS NOT NULL ORDER BY block";
     let rows = runtimes::collect(&context, sql).await;
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[0, 1]);
     assert_eq!(scanned(&context, sql).await, 2.0, "{sql}");
     for sql in [
-        "SELECT state_code_hash, state_code_source FROM blocks WHERE number=0",
-        "SELECT state_code_hash FROM blocks WHERE number>=0 AND number<1",
-        "SELECT state_code_hash FROM blocks WHERE number BETWEEN 0 AND 0",
-        "SELECT state_code_hash FROM blocks WHERE CAST(number AS BIGINT)=0",
-        "SELECT state_code_hash FROM blocks WHERE 0>=number",
-        "SELECT state_code_hash FROM blocks WHERE number>1",
-        "SELECT state_code_hash, state_code_source FROM blocks LIMIT 1",
-        "SELECT state_code_hash FROM blocks WHERE false",
-        "SELECT body FROM blocks LIMIT 0",
-        "EXPLAIN SELECT state_code_source FROM blocks",
+        "SELECT hash, parent_hash FROM blocks WHERE block=0",
+        "SELECT hash FROM blocks WHERE block>=0 AND block<1",
+        "SELECT hash FROM blocks WHERE block BETWEEN 0 AND 0",
+        "SELECT hash FROM blocks WHERE CAST(block AS BIGINT)=0",
+        "SELECT hash FROM blocks WHERE 0>=block",
+        "SELECT hash FROM blocks WHERE block>1",
+        "SELECT hash, parent_hash FROM blocks LIMIT 1",
+        "SELECT hash FROM blocks WHERE false",
+        "SELECT hash FROM blocks LIMIT 0",
+        "EXPLAIN SELECT hash FROM blocks",
     ] {
         let _ = context
             .sql(sql)
@@ -303,7 +275,7 @@ async fn block_columns_are_lazy() {
             .await
             .map_err(|error| format!("{sql}: {error}"))
             .unwrap();
-        if sql.starts_with("SELECT state_code") {
+        if sql.starts_with("SELECT hash") {
             assert!(scanned(&context, sql).await <= 1.0, "{sql}");
         }
     }
@@ -375,9 +347,9 @@ async fn preserve_closed_bodies() {
         assert!(matches!(
             captured.bodies_batch(
                 4095..=4095,
-                shukuzo_store::import::Direction::Forward,
-                core::num::NonZeroUsize::new(1).unwrap(),
-                core::num::NonZeroUsize::new(1).unwrap(),
+                Direction::Forward,
+                NonZeroUsize::new(1).unwrap(),
+                NonZeroUsize::new(1).unwrap(),
                 &mut shukuzo_core::memory::Charge::default(),
                 Some(&|| {
                     let (first, second) = active.get();
@@ -411,12 +383,12 @@ async fn preserve_closed_bodies() {
         let context = tests::context(&session);
         register(&context, &session, "blocks", 4093..=4095);
         let rows =
-            runtimes::collect(&context, "SELECT number, body FROM blocks ORDER BY number").await;
-        for fields in ["number", "number, body"] {
+            runtimes::collect(&context, "SELECT block, hash FROM blocks ORDER BY block").await;
+        for fields in ["block", "block, hash"] {
             for (direction, expected) in [("ASC", [4093, 4094, 4095]), ("DESC", [4095, 4094, 4093])]
             {
                 let sql =
-                    format!("SELECT {fields} FROM blocks ORDER BY number {direction} LIMIT 20");
+                    format!("SELECT {fields} FROM blocks ORDER BY block {direction} LIMIT 20");
                 let query = context.sql(&sql).await.unwrap();
                 let plan = query.clone().create_physical_plan().await.unwrap();
                 let text =
@@ -430,7 +402,7 @@ async fn preserve_closed_bodies() {
                     })
                     .collect::<Vec<_>>();
                 assert_eq!(numbers, expected, "{sql}");
-                if fields == "number, body" {
+                if fields == "block, hash" {
                     assert_eq!(batches.len(), 1);
                     for (row, number) in expected.into_iter().enumerate() {
                         assert_eq!(
@@ -445,7 +417,7 @@ async fn preserve_closed_bodies() {
         *limited.state_mut().config_mut() = limited.state().config().clone().with_batch_size(1);
         let (plan, mut stream) = tests::executed(
             &limited,
-            "SELECT number, body FROM blocks WHERE number BETWEEN 4093 AND 4095",
+            "SELECT block, hash FROM blocks WHERE block BETWEEN 4093 AND 4095",
         )
         .await;
         for index in 0..3 {
@@ -459,53 +431,49 @@ async fn preserve_closed_bodies() {
         assert!(stream.try_next().await.unwrap().is_none());
         drop((stream, plan));
         for sql in [
-            "SELECT number, body FROM blocks WHERE number=4094",
-            "SELECT number, body FROM blocks WHERE number BETWEEN 4094 AND 4094 LIMIT 1",
-            "SELECT number, body FROM blocks WHERE number>=4093 AND array_length(body)=257 LIMIT 1",
-            "SELECT number, body FROM blocks LIMIT 1 OFFSET 1",
+            "SELECT block, hash FROM blocks WHERE block=4094",
+            "SELECT block, hash FROM blocks WHERE block BETWEEN 4094 AND 4094 LIMIT 1",
+            "SELECT block, hash FROM blocks WHERE block>=4093 AND block=4094 LIMIT 1",
+            "SELECT block, hash FROM blocks LIMIT 1 OFFSET 1",
         ] {
             assert_eq!(runtimes::collect(&context, sql).await, rows.slice(1, 1), "{sql}");
         }
         assert_eq!(
-            runtimes::collect(
-                &context,
-                "SELECT number, body FROM blocks WHERE number>4094 LIMIT 1"
-            )
-            .await,
+            runtimes::collect(&context, "SELECT block, hash FROM blocks WHERE block>4094 LIMIT 1")
+                .await,
             rows.slice(2, 1),
         );
-        let actual = rows.column(1).as_list::<i32>();
-        // reason: 4093 is the first history point, whose empty body is kept.
-        for (index, body) in bodies.iter().enumerate() {
-            assert!(actual.is_valid(index));
-            let value = actual.value(index);
-            assert_eq!(
-                value
-                    .as_binary::<i32>()
-                    .iter()
-                    .map(|value| value.unwrap().to_vec())
-                    .collect::<Vec<_>>(),
-                body.iter().map(Encode::encode).collect::<Vec<_>>()
-            );
+        let captured = store.blocks(&session.tables().head, 4093..=4095, None).unwrap();
+        let actual = captured.bodies(4093..=4095, &mut Default::default()).unwrap();
+        assert_eq!(actual.len(), 3);
+        for (block, body) in (4093..=4095).zip(&bodies) {
+            assert_eq!(actual[&block], body.iter().map(Encode::encode).collect::<Vec<_>>());
         }
-        assert_eq!(
-            tests::count(&context, "SELECT count(*) FROM blocks WHERE array_length(body)=257")
-                .await,
-            1
-        );
-        assert_eq!(
-            tests::count(&context, "SELECT count(*) FROM blocks WHERE body IS NULL").await,
-            0
-        );
-        assert_eq!(
-            tests::count(&context, "SELECT count(*) FROM blocks WHERE array_length(body)=0").await,
-            2
-        );
+        let extrinsics = tests::rows(
+            &mut limited,
+            "SELECT extrinsic FROM extrinsics WHERE block BETWEEN 4093 AND 4095 ORDER BY block, extrinsic",
+        )
+        .await;
+        assert_eq!(extrinsics.num_rows(), 257);
+        let (plan, _) = session
+            .prepare(
+                "SELECT extrinsic FROM extrinsics WHERE block BETWEEN 4093 AND 4095",
+                ParamValues::List(Vec::new()),
+                false,
+            )
+            .await
+            .unwrap();
+        let _ = context
+            .register_table(
+                "extrinsics",
+                Arc::new(datafusion::catalog::view::ViewTable::new(plan, None)),
+            )
+            .unwrap();
         for (kind, number, sql) in [
             (
                 Kind::Storage(file::Storage::Changes(Entry::Extrinsics)),
                 4093,
-                "SELECT body FROM blocks",
+                "SELECT extrinsic FROM extrinsics",
             ),
             (Kind::Chain(file::Chain::Block), 4092, "SELECT hash FROM blocks"),
         ] {
@@ -527,7 +495,9 @@ async fn preserve_closed_bodies() {
             assert_eq!(tests::count(&context, "SELECT count(*) FROM blocks").await, 3);
             if matches!(kind, Kind::Storage(file::Storage::Changes(_))) {
                 assert_eq!(
-                    runtimes::collect(&context, "SELECT hash, header FROM blocks").await.num_rows(),
+                    runtimes::collect(&context, "SELECT hash, parent_hash FROM blocks")
+                        .await
+                        .num_rows(),
                     3
                 );
             }
@@ -549,7 +519,7 @@ async fn preserve_closed_bodies() {
             assert_eq!(runtimes::collect(&context, sql).await, expected);
         }
         assert_eq!(
-            runtimes::collect(&context, "SELECT number, body FROM blocks ORDER BY number").await,
+            runtimes::collect(&context, "SELECT block, hash FROM blocks ORDER BY block").await,
             rows
         );
         refused(
@@ -562,30 +532,36 @@ async fn preserve_closed_bodies() {
 
 #[tokio::test]
 async fn block_batches_stay_within_batch_bytes() {
-    let body = || vec![OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&vec![0; 5 << 20])).unwrap()];
-    let (_directory, store, proven, _) = tests::closed(
-        vec![BTreeMap::from([(CODE.to_vec(), tests::code(Vec::new()))]); 3],
-        [Vec::new(), body(), body()],
-        None,
-        &[],
+    let encoded = vec![0u8; 5 << 20].encode();
+    let body = || vec![OpaqueExtrinsic::from_bytes(&encoded).unwrap()];
+    let code = tests::code(Vec::new());
+    let setup = tests::Setup { format: None, snapshots: &[], close: false };
+    let (_directory, store, proven, _) = tests::bootstrapped(
+        code.clone(),
+        vec![BTreeMap::from([(CODE.to_vec(), code)]); 4],
+        [Vec::new(), body(), body(), body()],
+        &setup,
     );
-    let session = Session::new(
-        &Head::new(Arc::clone(&store)),
-        proven.blocks().last().unwrap().clone(),
-        64 << 20,
-    )
-    .unwrap();
-    let context = tests::context(&session);
-    register(&context, &session, "blocks", 4093..=4095);
-    let batches =
-        context.sql("SELECT number, body FROM blocks").await.unwrap().collect().await.unwrap();
-    assert_eq!(
-        batches
-            .iter()
-            .map(|batch| batch.column(0).as_primitive::<UInt32Type>().values().to_vec())
-            .collect::<Vec<_>>(),
-        [vec![4093, 4094], vec![4095]]
-    );
+    let captured = store.blocks(proven.blocks().last().unwrap(), 4094..=4096, None).unwrap();
+    for (direction, expected) in
+        [(Direction::Forward, 4094..=4095), (Direction::Reverse, 4095..=4096)]
+    {
+        let (covered, bodies) = captured
+            .bodies_batch(
+                4094..=4096,
+                direction,
+                NonZeroUsize::MAX,
+                NonZeroUsize::new(crate::table::BATCH_BYTES).unwrap(),
+                &mut Default::default(),
+                None,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(covered, expected);
+        assert!(bodies.keys().copied().eq(expected));
+        assert!(bodies.values().all(|items| items.len() == 1 && items[0] == encoded));
+    }
 }
 
 fn timestamp_code(duration: u64) -> (Vec<u8>, Vec<u8>) {
@@ -627,7 +603,7 @@ async fn block_timestamps_follow_slots_across_closing() {
     register(&context, &session, "captured", 0..=4);
     runtimes::append(&store, &mut authority, &headers[5], &states[4], &states[5]);
     while tests::close(&store).is_some() {}
-    let rows = runtimes::collect(&context, "SELECT timestamp FROM captured ORDER BY number").await;
+    let rows = runtimes::collect(&context, "SELECT timestamp FROM captured ORDER BY block").await;
     assert_eq!(
         rows.column(0).as_ref(),
         &TimestampMillisecondArray::from(vec![None, Some(10), Some(20), Some(30), Some(40)])
@@ -643,7 +619,7 @@ async fn block_timestamps_follow_slots_across_closing() {
         (29999, Some(2)),
         (30000, Some(3)),
     ] {
-        let rows = runtimes::collect(&context, &format!("SELECT max(number) FILTER (WHERE timestamp <= to_timestamp_micros({target})) AS number FROM captured HAVING count(*) = 5 AND count(timestamp) = 4 AND count(*) FILTER (WHERE timestamp <= to_timestamp_micros({target})) > 0")).await;
+        let rows = runtimes::collect(&context, &format!("SELECT max(block) FILTER (WHERE timestamp <= to_timestamp_micros({target})) AS block FROM captured HAVING count(*) = 5 AND count(timestamp) = 4 AND count(*) FILTER (WHERE timestamp <= to_timestamp_micros({target})) > 0")).await;
         assert_eq!(
             rows.column(0).as_primitive::<UInt32Type>().iter().collect::<Vec<_>>(),
             expected.into_iter().map(Some).collect::<Vec<_>>(),
@@ -653,7 +629,7 @@ async fn block_timestamps_follow_slots_across_closing() {
     drop((context, session, store));
     let reopened = tests::reopen(directory.path(), &document);
     let mut session = tests::session(&reopened, 64 << 20).await;
-    let rows = tests::rows(&mut session, "SELECT timestamp FROM blocks ORDER BY number DESC").await;
+    let rows = tests::rows(&mut session, "SELECT timestamp FROM blocks ORDER BY block DESC").await;
     assert_eq!(
         rows.column(0).as_ref(),
         &TimestampMillisecondArray::from(vec![
@@ -667,11 +643,11 @@ async fn block_timestamps_follow_slots_across_closing() {
         .with_timezone("UTC")
     );
     for version in ["VERSION AS OF 2", "TIMESTAMP AS OF '1970-01-01T00:00:00.020000001Z'"] {
-        let query = format!("SELECT number FROM blocks {version} ORDER BY number");
+        let query = format!("SELECT block FROM blocks {version} ORDER BY block");
         let rows = tests::rows(&mut session, &query).await;
         assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[0, 1, 2]);
     }
-    let join = tests::rows(&mut session, "SELECT a.number FROM blocks a JOIN blocks b ON a.timestamp = CAST(b.timestamp AS TIMESTAMP) ORDER BY a.number").await;
+    let join = tests::rows(&mut session, "SELECT a.block FROM blocks a JOIN blocks b ON a.timestamp = CAST(b.timestamp AS TIMESTAMP) ORDER BY a.block").await;
     assert_eq!(join.column(0).as_primitive::<UInt32Type>().values(), &[1, 2, 3, 4, 5]);
     for (predicate, numbers) in [
         ("timestamp < to_timestamp_nanos(20000001)", vec![1, 2]),
@@ -683,10 +659,10 @@ async fn block_timestamps_follow_slots_across_closing() {
             "timestamp BETWEEN to_timestamp_nanos(10000001) AND to_timestamp_nanos(20000001)",
             vec![2],
         ),
-        ("concat(number, 1) = '11'", vec![1]),
-        ("number = 1 + 1 OR number = 2 + 1", vec![2, 3]),
+        ("concat(block, 1) = '11'", vec![1]),
+        ("block = 1 + 1 OR block = 2 + 1", vec![2, 3]),
     ] {
-        let sql = format!("SELECT number FROM blocks WHERE {predicate} ORDER BY number");
+        let sql = format!("SELECT block FROM blocks WHERE {predicate} ORDER BY block");
         let rows = tests::rows(&mut session, &sql).await;
         assert_eq!(
             rows.column(0).as_primitive::<UInt32Type>().values(),
@@ -697,7 +673,7 @@ async fn block_timestamps_follow_slots_across_closing() {
     let mut bounded = tests::session(&reopened, 64 << 20).await;
     let _ = tests::rows(
         &mut bounded,
-        "SELECT number, parent_hash FROM blocks WHERE number = 1 + 1 OR number = 2 + 1 ORDER BY number",
+        "SELECT block, parent_hash FROM blocks WHERE block = 1 + 1 OR block = 2 + 1 ORDER BY block",
     )
     .await;
     assert_eq!(bounded.control().blocks_read(), 2);
@@ -709,7 +685,7 @@ async fn block_timestamps_follow_slots_across_closing() {
     *session.state_mut().config_mut() = session.state().config().clone().with_batch_size(1);
     let (_, mut stream) = tests::executed(
         &session,
-        "SELECT number, timestamp FROM blocks WHERE number BETWEEN 4093 AND 4095",
+        "SELECT block, timestamp FROM blocks WHERE block BETWEEN 4093 AND 4095",
     )
     .await;
     for number in 4093..=4095 {
@@ -769,12 +745,12 @@ async fn number_filter_reads_only_its_source() {
         let session = tests::session(&store, 64 << 20).await;
         let context = tests::context(&session);
         register(&context, &session, "blocks", first..=1025);
-        let sql = "EXPLAIN ANALYZE SELECT hash FROM blocks WHERE number = 1022";
+        let sql = "EXPLAIN ANALYZE SELECT hash FROM blocks WHERE block = 1022";
         let cold = runtimes::collect(&context, sql).await;
         assert_eq!(
             point_read::counters(&cold, "header_payloads_read"),
             vec![1.0],
-            "a cold number lookup decodes one located header unit for first={first}"
+            "a cold block lookup decodes one located header unit for first={first}"
         );
         assert_eq!(point_read::counters(&cold, "header_logical_decodes"), vec![1.0]);
         assert!(
@@ -788,7 +764,7 @@ async fn number_filter_reads_only_its_source() {
         assert_eq!(point_read::counters(&warm, "header_logical_decodes"), vec![1.0]);
         let open = runtimes::collect(
             &context,
-            "EXPLAIN ANALYZE SELECT hash FROM blocks WHERE number = 1025",
+            "EXPLAIN ANALYZE SELECT hash FROM blocks WHERE block = 1025",
         )
         .await;
         assert_eq!(point_read::counters(&open, "header_payloads_read"), vec![0.0]);
@@ -797,14 +773,14 @@ async fn number_filter_reads_only_its_source() {
             assert_eq!(
                 tests::count(
                     &context,
-                    &format!("SELECT count(*) FROM blocks WHERE number = {number}"),
+                    &format!("SELECT count(*) FROM blocks WHERE block = {number}"),
                 )
                 .await,
                 1
             );
         }
         let error = context
-            .sql(&format!("SELECT hash FROM blocks WHERE number = {first}"))
+            .sql(&format!("SELECT hash FROM blocks WHERE block = {first}"))
             .await
             .unwrap()
             .collect()
@@ -816,7 +792,7 @@ async fn number_filter_reads_only_its_source() {
         );
         // reason: every number of the range has a held header, so the numbers alone read none,
         // the damaged page included.
-        let numbers = format!("SELECT number FROM blocks WHERE number BETWEEN {first} AND 1025");
+        let numbers = format!("SELECT block FROM blocks WHERE block BETWEEN {first} AND 1025");
         let explained = runtimes::collect(&context, &format!("EXPLAIN ANALYZE {numbers}")).await;
         for counter in ["header_logical_decodes", "header_payloads_read", "header_bytes_scanned"] {
             assert_eq!(
@@ -833,7 +809,7 @@ async fn number_filter_reads_only_its_source() {
                 .values(),
             &(first..=1025).collect::<Vec<_>>()
         );
-        let totals = "SELECT count(*), min(number), max(number) FROM blocks";
+        let totals = "SELECT count(*), min(block), max(block) FROM blocks";
         let answer = runtimes::collect(&context, totals).await;
         assert_eq!(answer.column(0).as_primitive::<Int64Type>().value(0), i64::from(1026 - first));
         assert_eq!(answer.column(1).as_primitive::<UInt32Type>().value(0), first);
@@ -852,7 +828,7 @@ async fn number_filter_reads_only_its_source() {
 
 /// The numbers `bound` selects from `table`, with the header decodes of each scan reading them.
 async fn bounded(context: &SessionContext, table: &str, bound: &str) -> (Vec<u32>, Vec<f64>) {
-    let sql = format!("SELECT number, hash FROM {table} WHERE {bound} ORDER BY number");
+    let sql = format!("SELECT block, hash FROM {table} WHERE {bound} ORDER BY block");
     let rows = runtimes::collect(context, &sql).await;
     let explained = runtimes::collect(context, &format!("EXPLAIN ANALYZE {sql}")).await;
     (
@@ -937,21 +913,21 @@ async fn a_timestamp_bound_reads_only_what_it_selects() {
         // reason: a number and a time follow from the state, so their scan reads no header.
         for (sql, expected) in [
             (
-                "SELECT number, timestamp FROM filed WHERE number <= 2 ORDER BY number",
+                "SELECT block, timestamp FROM filed WHERE block <= 2 ORDER BY block",
                 [(0_u32, None), (1, Some(1_000_i64)), (2, Some(2_000))].as_slice(),
             ),
             (
-                "SELECT number, timestamp FROM filed ORDER BY number DESC LIMIT 2",
+                "SELECT block, timestamp FROM filed ORDER BY block DESC LIMIT 2",
                 [(63_u32, Some(63_000_i64)), (62, Some(62_000))].as_slice(),
             ),
             (
-                "SELECT timestamp, number FROM filed WHERE timestamp > '1970-01-01T00:00:19Z' \
-                 AND timestamp < '1970-01-01T00:00:22Z' ORDER BY number",
+                "SELECT timestamp, block FROM filed WHERE timestamp > '1970-01-01T00:00:19Z' \
+                 AND timestamp < '1970-01-01T00:00:22Z' ORDER BY block",
                 [(20_u32, Some(20_000_i64)), (21, Some(21_000))].as_slice(),
             ),
         ] {
             let rows = runtimes::collect(&context, sql).await;
-            let numbers = rows.column_by_name("number").unwrap().as_primitive::<UInt32Type>();
+            let numbers = rows.column_by_name("block").unwrap().as_primitive::<UInt32Type>();
             let times = rows
                 .column_by_name("timestamp")
                 .unwrap()
@@ -970,7 +946,7 @@ async fn a_timestamp_bound_reads_only_what_it_selects() {
         }
         // reason: a proven time bound is a number bound, so the head at a time needs no time read
         // beyond the search and no filter over the rows.
-        let sql = "SELECT max(number) FROM filed WHERE timestamp <= '1970-01-01T00:00:30.500Z'";
+        let sql = "SELECT max(block) FROM filed WHERE timestamp <= '1970-01-01T00:00:30.500Z'";
         assert_eq!(
             runtimes::collect(&context, sql).await.column(0).as_primitive::<UInt32Type>().value(0),
             30
@@ -992,7 +968,7 @@ async fn a_timestamp_bound_reads_only_what_it_selects() {
         let later = tests::session(&store, 64 << 20).await;
         let later_context = tests::context(&later);
         register(&later_context, &later, "blocks", 0..=83);
-        let sql = "SELECT max(number) FROM blocks WHERE timestamp <= '1970-01-01T00:01:21.500Z'";
+        let sql = "SELECT max(block) FROM blocks WHERE timestamp <= '1970-01-01T00:01:21.500Z'";
         for _ in 0..2 {
             assert_eq!(
                 runtimes::collect(&later_context, sql)
@@ -1014,10 +990,11 @@ async fn a_timestamp_bound_reads_only_what_it_selects() {
     {
         let (_directory, store, _, _, _) = runtimes::setup(&states(1), json!({}), json!({}), 2);
         let mut session = tests::session(&store, 64 << 20).await;
-        let alias = tests::rows(&mut session, "SELECT b.n FROM blocks AS b(n,h,p,s,e,hd,bd,t,stored,post,executing,ps,es,j) ORDER BY b.n").await;
+        let alias =
+            tests::rows(&mut session, "SELECT b.n FROM blocks AS b(n,t,h,p,s,e) ORDER BY b.n")
+                .await;
         assert_eq!(alias.column(0).as_primitive::<UInt32Type>().values(), &[0, 1, 2]);
-        let rows =
-            tests::rows(&mut session, "SELECT number, hash FROM blocks ORDER BY number").await;
+        let rows = tests::rows(&mut session, "SELECT block, hash FROM blocks ORDER BY block").await;
         assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[0, 1, 2]);
     }
     let states = states(7);
@@ -1036,7 +1013,7 @@ async fn a_timestamp_bound_reads_only_what_it_selects() {
     let context = tests::context(&session);
     register(&context, &session, "blocks", 4093..=4099);
     assert_eq!(
-        bounded(&context, "blocks", "number >= 4094 AND timestamp >= '1970-01-01T01:08:16Z'")
+        bounded(&context, "blocks", "block >= 4094 AND timestamp >= '1970-01-01T01:08:16Z'")
             .await
             .0,
         [4096, 4097, 4098, 4099]
@@ -1045,27 +1022,27 @@ async fn a_timestamp_bound_reads_only_what_it_selects() {
     let mut session = tests::session(&store, 64 << 20).await;
     for sql in [
         "SELECT * FROM blocks",
-        "SELECT timestamp FROM blocks ORDER BY number DESC LIMIT 1",
+        "SELECT timestamp FROM blocks ORDER BY block DESC LIMIT 1",
         "SELECT timestamp FROM blocks LIMIT 0",
     ] {
         let error = session.prepare(sql, ParamValues::List(Vec::new()), false).await.err().unwrap();
         let text = crate::wording(&error).to_string();
         assert!(
             text.contains("runtime from block 4093")
-                && text.contains("WHERE number >= 4093")
+                && text.contains("WHERE block >= 4093")
                 && text.contains("without timestamp"),
             "{text}"
         );
     }
     for sql in [
-        "SELECT * FROM blocks WHERE number >= 4093",
-        "SELECT number, hash FROM blocks WHERE number >= 4093",
+        "SELECT * FROM blocks WHERE block >= 4093",
+        "SELECT block, hash FROM blocks WHERE block >= 4093",
     ] {
         assert_eq!(tests::rows(&mut session, sql).await.num_rows(), 7, "{sql}");
     }
     let rows = tests::rows(
         &mut session,
-        "SELECT number FROM blocks WHERE timestamp >= '1970-01-01T01:08:16Z' ORDER BY number",
+        "SELECT block FROM blocks WHERE timestamp >= '1970-01-01T01:08:16Z' ORDER BY block",
     )
     .await;
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4096, 4097, 4098, 4099]);
@@ -1084,11 +1061,11 @@ async fn one_statement_keeps_body_absence_between_two_scans_and_an_import() {
     let (_receiver_directory, receiver) =
         tests::peer(&document, &headers, &states, &bodies, 3, |_| Pruning::default());
     let session = tests::session(&receiver, 64 << 20).await;
-    let body_sql = "SELECT number, body FROM blocks WHERE number=4095";
+    let body_sql = "SELECT block, extrinsic FROM extrinsics WHERE block=4095";
     let error =
         session.prepare(body_sql, ParamValues::List(Vec::new()), false).await.err().unwrap();
     assert!(shukuzo_core::error::report(&error).contains("block 4095"), "{error}");
-    let sql = "SELECT number, header FROM blocks WHERE number=4095 UNION ALL SELECT number, header FROM blocks WHERE number=4095";
+    let sql = "SELECT block, hash FROM blocks WHERE block=4095 UNION ALL SELECT block, hash FROM blocks WHERE block=4095";
     let (logical, _) = session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
     let physical = session.state().create_physical_plan(&logical).await.unwrap();
     assert_eq!(physical.output_partitioning().partition_count(), 2);
@@ -1099,7 +1076,7 @@ async fn one_statement_keeps_body_absence_between_two_scans_and_an_import() {
         .await
         .unwrap();
     assert_eq!(first.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
-    assert_eq!(first[0].column(1).as_binary::<i32>().value(0), headers[3].encode());
+    assert_eq!(first[0].column(1).as_fixed_size_binary().value(0), headers[3].hash().as_bytes());
     let captured = receiver
         .history(
             &session.tables().head,
@@ -1135,9 +1112,25 @@ async fn one_statement_keeps_body_absence_between_two_scans_and_an_import() {
         .collect()
         .await
         .unwrap();
-    let actual = batches[0].column(1).as_list::<i32>();
-    assert!(actual.is_valid(0));
-    assert_eq!(actual.value(0).as_binary::<i32>().value(0), body[0].encode());
+    assert_eq!(batches[0].column(1).as_primitive::<UInt32Type>().values(), &[0]);
+    let fresh = receiver.blocks(&session.tables().head, 4095..=4095, None).unwrap();
+    assert_eq!(
+        fresh.bodies(4095..=4095, &mut Default::default()).unwrap()[&4095],
+        [body[0].encode()]
+    );
+}
+
+fn proof_at(statement: &crate::tables::Statement, block: u32) -> Option<Vec<u8>> {
+    let rows = statement.preparation().unwrap().blocks().unwrap();
+    let mut headers = rows.headers(
+        block..=block,
+        Direction::Forward,
+        shukuzo_store::import::HeaderProof::Held,
+        None,
+    );
+    let (row, _) = headers.next().unwrap().unwrap();
+    assert_eq!(row.header.number, block);
+    row.proof
 }
 
 #[tokio::test]
@@ -1155,7 +1148,7 @@ async fn one_statement_keeps_block_revision_between_two_scans_and_closing() {
         );
     }
     let session = tests::session(&store, 64 << 20).await;
-    let sql = "SELECT number, body, justification, state_code_hash, execution_code_hash FROM blocks WHERE number=254 UNION ALL SELECT number, body, justification, state_code_hash, execution_code_hash FROM blocks WHERE number=254";
+    let sql = "SELECT block, hash FROM blocks WHERE block=254 UNION ALL SELECT block, hash FROM blocks WHERE block=254";
     let (logical, statement) =
         session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
     let physical = session.state().create_physical_plan(&logical).await.unwrap();
@@ -1167,10 +1160,19 @@ async fn one_statement_keeps_block_revision_between_two_scans_and_closing() {
         .await
         .unwrap();
     assert_eq!(first.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
-    assert!(first[0].column(1).is_valid(0));
-    assert!(first[0].column(2).is_null(0));
     let entries = BTreeSet::from([Entry::Extrinsics]);
-    let captured = statement.captured();
+    let captured = statement
+        .view
+        .history(
+            &session.tables().head,
+            &[shukuzo_store::import::Requested { entries: entries.clone(), blocks: 254..=254 }],
+            None,
+        )
+        .unwrap();
+    assert!(
+        captured.blocks().bodies(254..=254, &mut Default::default()).unwrap().contains_key(&254)
+    );
+    assert_eq!(proof_at(&statement, 254), None);
     let available = captured.rows(&entries, 254..=254, None).unwrap();
     assert!(available.as_slice().iter().any(|row| row.available.contains(&Entry::Extrinsics)));
 
@@ -1203,20 +1205,9 @@ async fn one_statement_keeps_block_revision_between_two_scans_and_closing() {
         .unwrap();
     assert_eq!(second, first);
     assert_eq!(captured.rows(&entries, 254..=254, None).unwrap(), available);
-
-    let (fresh, _) = session
-        .prepare(
-            "SELECT justification FROM blocks WHERE number=254",
-            ParamValues::List(Vec::new()),
-            false,
-        )
-        .await
-        .unwrap();
-    let fresh = datafusion::dataframe::DataFrame::new(session.state().clone(), fresh)
-        .collect()
-        .await
-        .unwrap();
-    assert_eq!(fresh[0].column(0).as_binary::<i32>().value(0), proof);
+    assert_eq!(proof_at(&statement, 254), None);
+    let (_, fresh) = session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
+    assert_eq!(proof_at(&fresh, 254), Some(proof));
 }
 
 #[tokio::test]
@@ -1297,7 +1288,7 @@ async fn one_statement_keeps_gap_revision_through_file_replacement() {
         let _ = shukuzo_store::close::testing::copy_test(&source, &store, &kind, from, proven.budget().unwrap()).unwrap();
     }
     let session = tests::session(&store, 64 << 20).await;
-    let sql = "SELECT number, body, justification FROM blocks WHERE number=4094 UNION ALL SELECT number, body, justification FROM blocks WHERE number=4094";
+    let sql = "SELECT block, hash FROM blocks WHERE block=4094 UNION ALL SELECT block, hash FROM blocks WHERE block=4094";
     let (logical, statement) =
         session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
     let physical = session.state().create_physical_plan(&logical).await.unwrap();
@@ -1309,10 +1300,19 @@ async fn one_statement_keeps_gap_revision_through_file_replacement() {
         .await
         .unwrap();
     assert_eq!(first.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
-    assert!(first[0].column(1).is_valid(0));
-    assert!(first[0].column(2).is_null(0));
     let entries = BTreeSet::from([Entry::Extrinsics]);
-    let captured = statement.captured();
+    let captured = statement
+        .view
+        .history(
+            &session.tables().head,
+            &[shukuzo_store::import::Requested { entries: entries.clone(), blocks: 4094..=4094 }],
+            None,
+        )
+        .unwrap();
+    assert!(
+        captured.blocks().bodies(4094..=4094, &mut Default::default()).unwrap().contains_key(&4094)
+    );
+    assert_eq!(proof_at(&statement, 4094), None);
     let available = captured.rows(&entries, 4094..=4094, None).unwrap();
 
     assert!(shukuzo_store::testing::close_gap_blocks(&store, 4094..=4095).unwrap());
@@ -1367,19 +1367,9 @@ async fn one_statement_keeps_gap_revision_through_file_replacement() {
         .unwrap();
     assert_eq!(second, first);
     assert_eq!(captured.rows(&entries, 4094..=4094, None).unwrap(), available);
-    let (fresh, _) = session
-        .prepare(
-            "SELECT justification FROM blocks WHERE number=4094",
-            ParamValues::List(Vec::new()),
-            false,
-        )
-        .await
-        .unwrap();
-    let fresh = datafusion::dataframe::DataFrame::new(session.state().clone(), fresh)
-        .collect()
-        .await
-        .unwrap();
-    assert_eq!(fresh[0].column(0).as_binary::<i32>().value(0), proof);
+    assert_eq!(proof_at(&statement, 4094), None);
+    let (_, fresh) = session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
+    assert_eq!(proof_at(&fresh, 4094), Some(proof));
 }
 
 #[tokio::test]
@@ -1417,7 +1407,7 @@ async fn reversed_blocks_keep_runtime_runs_and_limits() {
         *session.state_mut().config_mut() = config;
         let context = tests::context(&session);
         register(&context, &session, "blocks", 0..=3);
-        let columns = "number, header, body, timestamp, state_code_hash, state_code_source, execution_code_hash, execution_code_source";
+        let columns = "block, hash, timestamp, state_root, parent_hash, extrinsics_root";
         let full = context.sql(&format!("SELECT {columns} FROM blocks")).await.unwrap();
         let schema = Arc::new(full.schema().as_arrow().clone());
         let batches = full.collect().await.unwrap();
@@ -1428,20 +1418,20 @@ async fn reversed_blocks_keep_runtime_runs_and_limits() {
             )
             .unwrap();
         for suffix in [
-            "ORDER BY number DESC",
-            "ORDER BY number ASC LIMIT 20",
-            "ORDER BY number DESC LIMIT 20",
-            "WHERE number BETWEEN 1 AND 2 ORDER BY number DESC LIMIT 2",
-            "WHERE CAST(number AS BIGINT) = 1 ORDER BY number DESC LIMIT 2",
-            "WHERE number > 4294967295 ORDER BY number DESC LIMIT 2",
-            "WHERE number < 0 ORDER BY number DESC LIMIT 2",
-            "WHERE number = 1 OR number = 2 ORDER BY number DESC LIMIT 2",
-            "WHERE CAST(number AS DOUBLE) > 0.5 ORDER BY number DESC LIMIT 2",
-            "ORDER BY number DESC LIMIT 1",
-            "ORDER BY number DESC LIMIT 2 OFFSET 1",
-            "ORDER BY number ASC LIMIT 2 OFFSET 1",
-            "ORDER BY number DESC, timestamp LIMIT 2",
-            "ORDER BY number ASC, header DESC LIMIT 3 OFFSET 1",
+            "ORDER BY block DESC",
+            "ORDER BY block ASC LIMIT 20",
+            "ORDER BY block DESC LIMIT 20",
+            "WHERE block BETWEEN 1 AND 2 ORDER BY block DESC LIMIT 2",
+            "WHERE CAST(block AS BIGINT) = 1 ORDER BY block DESC LIMIT 2",
+            "WHERE block > 4294967295 ORDER BY block DESC LIMIT 2",
+            "WHERE block < 0 ORDER BY block DESC LIMIT 2",
+            "WHERE block = 1 OR block = 2 ORDER BY block DESC LIMIT 2",
+            "WHERE CAST(block AS DOUBLE) > 0.5 ORDER BY block DESC LIMIT 2",
+            "ORDER BY block DESC LIMIT 1",
+            "ORDER BY block DESC LIMIT 2 OFFSET 1",
+            "ORDER BY block ASC LIMIT 2 OFFSET 1",
+            "ORDER BY block DESC, timestamp LIMIT 2",
+            "ORDER BY block ASC, hash DESC LIMIT 3 OFFSET 1",
         ] {
             let query =
                 context.sql(&format!("SELECT {columns} FROM blocks {suffix}")).await.unwrap();
@@ -1450,7 +1440,7 @@ async fn reversed_blocks_keep_runtime_runs_and_limits() {
                 datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();
             // reason: a later key stays sorted above the scan, which stops at its first key.
             if suffix.contains(',') {
-                assert!(text.contains("sort_prefix=[number@0"), "{text}");
+                assert!(text.contains("sort_prefix=[block@0"), "{text}");
             } else if !text.contains("FilterExec") {
                 assert!(!text.contains("SortExec") || text.contains("EmptyExec"), "{text}");
             }
@@ -1469,7 +1459,7 @@ async fn reversed_blocks_keep_runtime_runs_and_limits() {
         for (inner, outer) in [("ASC", "DESC"), ("DESC", "ASC")] {
             for limit in ["LIMIT 2", "LIMIT 2 OFFSET 0", "LIMIT 1 OFFSET 1"] {
                 let sql = format!(
-                    "SELECT number FROM (SELECT number FROM blocks ORDER BY number {inner} {limit}) ORDER BY number {outer}"
+                    "SELECT block FROM (SELECT block FROM blocks ORDER BY block {inner} {limit}) ORDER BY block {outer}"
                 );
                 let actual = context.sql(&sql).await.unwrap().collect().await.unwrap();
                 let expected = context
@@ -1495,20 +1485,6 @@ async fn block_gather_bounds_four_oversized_native_bodies() {
     let encoded = [1_u8, 2, 3, 4].map(|byte| vec![byte; 9 << 20].encode());
     let [one, two, three, four] =
         encoded.each_ref().map(|bytes| vec![OpaqueExtrinsic::from_bytes(bytes).unwrap()]);
-    let check = |batch: &RecordBatch, number: u32| {
-        assert_eq!(batch.column(0).as_primitive::<UInt32Type>().values(), &[number]);
-        let lists = batch.column(1).as_list::<i32>();
-        assert!(lists.is_valid(0));
-        let values = lists.value(0);
-        let actual = values.as_binary::<i32>();
-        if number == 4093 {
-            assert!(actual.is_empty());
-        } else {
-            assert_eq!(actual.len(), 1);
-            assert!(actual.is_valid(0));
-            assert!(actual.value(0) == encoded[(number - 4094) as usize], "block {number}");
-        }
-    };
     let code = tests::code(Vec::new());
     let setup = tests::Setup { format: None, snapshots: &[], close: false };
     let (_directory, store, _, _) = tests::bootstrapped(
@@ -1521,33 +1497,56 @@ async fn block_gather_bounds_four_oversized_native_bodies() {
         if close {
             assert_eq!(tests::close(&store), Some(4094..=4095));
         }
-        let session = tests::session(&store, 48 << 20).await;
-        let context = tests::context(&session);
-        register(&context, &session, "blocks", first..=last);
-        for direction in ["ASC", "DESC"] {
-            let sql = format!("SELECT number, body FROM blocks ORDER BY number {direction}");
-            let batches = context.sql(&sql).await.unwrap().collect().await.unwrap();
-            let mut numbers = (first..=last).collect::<Vec<_>>();
-            if direction == "DESC" {
-                numbers.reverse();
+        for budget in [48 << 20, 24 << 20] {
+            let session = tests::session(&store, budget).await;
+            let blocks = store.blocks(&session.tables().head, first..=last, None).unwrap();
+            let memory = datafusion::execution::memory_pool::MemoryConsumer::new("native bodies")
+                .register(session.control().pool());
+            let mut charge = crate::table::charge(Arc::new(memory)).unwrap();
+            for direction in [Direction::Forward, Direction::Reverse] {
+                let mut next = first..=last;
+                while !next.is_empty() {
+                    let mut taken = charge.split(0);
+                    let (covered, bodies) = blocks
+                        .bodies_batch(
+                            next.clone(),
+                            direction,
+                            NonZeroUsize::MAX,
+                            NonZeroUsize::new(crate::table::BATCH_BYTES).unwrap(),
+                            &mut taken,
+                            None,
+                            None,
+                        )
+                        .unwrap()
+                        .unwrap();
+                    assert!(bodies.keys().copied().eq(covered.clone()));
+                    for (number, items) in &bodies {
+                        if *number == 4093 {
+                            assert_eq!(items.len(), 0);
+                        } else {
+                            assert_eq!(items.len(), 1);
+                            assert!(
+                                items[0] == encoded[(*number - 4094) as usize],
+                                "block {number}"
+                            );
+                        }
+                    }
+                    assert_eq!(
+                        bodies.values().map(Vec::len).sum::<usize>(),
+                        usize::from(*covered.end() >= 4094)
+                    );
+                    next = match direction {
+                        Direction::Forward => {
+                            assert_eq!(covered.start(), next.start());
+                            *covered.end() + 1..=last
+                        }
+                        Direction::Reverse => {
+                            assert_eq!(covered.end(), next.end());
+                            first..=*covered.start() - 1
+                        }
+                    };
+                }
             }
-            assert_eq!(batches.len(), numbers.len());
-            for (batch, number) in batches.iter().zip(numbers) {
-                check(batch, number);
-            }
-        }
-        // The pool fits one body and its output, but not a second body beside them.
-        let session = tests::session(&store, 24 << 20).await;
-        let context = tests::context(&session);
-        register(&context, &session, "blocks", 4093..=4095);
-        for (direction, indices) in [("ASC", [0, 1, 2]), ("DESC", [2, 1, 0])] {
-            let sql = format!("SELECT number, body FROM blocks ORDER BY number {direction}");
-            let mut stream = context.sql(&sql).await.unwrap().execute_stream().await.unwrap();
-            for index in indices {
-                let batch = stream.try_next().await.unwrap().unwrap();
-                check(&batch, 4093 + index);
-            }
-            assert!(stream.try_next().await.unwrap().is_none());
         }
     }
 }
@@ -1570,55 +1569,34 @@ async fn code_hashes_follow_three_runtimes_both_ways() {
         let (_directory, store, headers, mut authority, _document) =
             runtimes::setup(&states, json!({}), json!({}), 0);
         runtimes::append_remaining(&store, &mut authority, &headers, &states);
-        let stored = |block: usize| Some(BlakeTwo256::hash(&states[block][CODE]).0);
-        let hashes = |column: &ArrayRef| {
-            let column = column.as_fixed_size_binary();
-            (0..column.len())
-                .map(|row| {
-                    column.is_valid(row).then(|| <[u8; 32]>::try_from(column.value(row)).unwrap())
-                })
-                .collect::<Vec<_>>()
-        };
+        let stored = |block: usize| BlakeTwo256::hash(&states[block][CODE]);
         let mut single = BTreeMap::new();
         for batch_size in [1, 2, 4, 8192] {
             let mut session = tests::session(&store, 64 << 20).await;
             let config = session.state().config().clone().with_batch_size(batch_size);
             *session.state_mut().config_mut() = config;
-            let context = tests::context(&session);
-            register(&context, &session, "blocks", 0..=states.len() as u32 - 1);
+            let prepared = tests::prepared(&store, &session.tables().head);
             for direction in ["ASC", "DESC"] {
                 let mut blocks = (0..states.len()).collect::<Vec<_>>();
                 if direction == "DESC" {
                     blocks.reverse();
                 }
                 let sql = format!(
-                    "SELECT number, stored_code_hash, state_code_hash, execution_code_hash, state_code_source, execution_code_source FROM blocks ORDER BY number {direction}"
+                    "SELECT block, code_hash FROM blocks JOIN runtimes ON block BETWEEN first_block AND last_block ORDER BY block {direction}"
                 );
-                let rows = runtimes::collect(&context, &sql).await;
+                let rows = tests::rows(&mut session, &sql).await;
+                assert_eq!(rows.num_rows(), blocks.len());
                 for (row, &block) in blocks.iter().enumerate() {
-                    assert_eq!(rows.column(4).as_string::<i32>().value(row), "stored");
-                    if block == 0 {
-                        assert!(rows.column(5).is_null(row));
-                    } else {
-                        assert_eq!(rows.column(5).as_string::<i32>().value(row), "stored");
-                    }
+                    let number = u32::try_from(block).unwrap();
+                    let source = prepared.source().source(number).unwrap().1.unwrap();
+                    assert_eq!(source.stored_hash(), stored(block));
+                    assert_eq!(source.identity().unwrap().unwrap().hash, stored(block).0);
+                    assert_eq!(rows.column(0).as_primitive::<UInt32Type>().value(row), number);
+                    assert_eq!(
+                        rows.column(1).as_fixed_size_binary().value(row),
+                        stored(block.saturating_sub(1)).as_bytes()
+                    );
                 }
-                let actual = (
-                    rows.column(0).as_primitive::<UInt32Type>().values().to_vec(),
-                    hashes(rows.column(1)),
-                    hashes(rows.column(2)),
-                    hashes(rows.column(3)),
-                );
-                let expected = (
-                    blocks.iter().map(|block| u32::try_from(*block).unwrap()).collect::<Vec<_>>(),
-                    blocks.iter().map(|block| stored(*block)).collect::<Vec<_>>(),
-                    blocks.iter().map(|block| stored(*block)).collect::<Vec<_>>(),
-                    blocks
-                        .iter()
-                        .map(|block| block.checked_sub(1).and_then(stored))
-                        .collect::<Vec<_>>(),
-                );
-                assert_eq!(actual, expected, "batch size {batch_size}, {direction}");
                 if batch_size == 1 {
                     let _ = single.insert(direction, rows);
                 } else {
@@ -1655,7 +1633,7 @@ async fn temporal_timestamp_comes_from_the_executing_declaration() {
     }
     let mut session = tests::session(&store, 64 << 20).await;
     let rows =
-        tests::rows(&mut session, "SELECT number, timestamp FROM blocks ORDER BY number").await;
+        tests::rows(&mut session, "SELECT block, timestamp FROM blocks ORDER BY block").await;
     assert_eq!(rows.column(1).null_count(), 1);
     let expected =
         DataType::Timestamp(arrow::datatypes::TimeUnit::Millisecond, Some(Arc::from("UTC")));
@@ -1683,18 +1661,23 @@ async fn temporal_version_keeps_the_slot_prefix_after_reopen() {
     }
     let head = Arc::new(Head::new(Arc::clone(&store)));
     let sql = "SELECT value FROM Timestamp.Now TIMESTAMP AS OF '1970-01-01T01:00:00.029999+01:00'";
-    for query in
-        [sql, "SELECT value FROM Timestamp.Now TIMESTAMP AS OF TIMESTAMP '1970-01-01 00:00:00.020'"]
-    {
+    for (query, value) in [
+        (sql, 20),
+        ("SELECT value FROM Timestamp.Now TIMESTAMP AS OF TIMESTAMP '1970-01-01 00:00:00.020'", 20),
+        ("SELECT value FROM Timestamp.Now TIMESTAMP AS OF '1970-01-01T00:00:00.040Z'", 30),
+    ] {
         let mut session = head.session(None, 64 << 20).unwrap().unwrap();
         let rows = tests::rows(&mut session, query).await;
-        assert_eq!(rows.column(0).as_primitive::<arrow::datatypes::UInt64Type>().values(), &[20]);
+        assert_eq!(
+            rows.column(0).as_primitive::<arrow::datatypes::UInt64Type>().values(),
+            &[value]
+        );
     }
     let session = head.session(None, 64 << 20).unwrap().unwrap();
     timestamp_parameters(&session).await;
     for (time, expected) in [
         ("'1970-01-01T00:00:00.019Z'", "1970-01-01T00:00:00.020Z (block 1)"),
-        ("'1970-01-01T00:00:00.040Z'", "1970-01-01T00:00:00.040Z (block 2)"),
+        ("'1970-01-01T00:00:00.040000001Z'", "1970-01-01T00:00:00.040Z (block 2)"),
         (
             "'1970-01-01T00:00:00.020'",
             "TIMESTAMP AS OF '1970-01-01T00:00:00.020': not a time. Write a date ('2024-03-01') or a time with its offset ('2024-03-01T12:00:00Z').",
@@ -1805,12 +1788,12 @@ async fn temporal_block_coverage_follows_the_authored_number() {
     let wording = crate::error::wording(&error);
     assert_eq!(
         wording.to_string(),
-        "blocks: this node keeps blocks 4092 to 4095. Bound number at or after 4092."
+        "blocks: this node keeps blocks 4092 to 4095. Bound block at or after 4092."
     );
     assert_eq!(tonic::Status::from(wording).code(), tonic::Code::NotFound);
     let rows = tests::rows(
         &mut session,
-        "WITH held AS (SELECT number AS height FROM blocks) SELECT height FROM held WHERE height BETWEEN 4093 AND 4094 ORDER BY height",
+        "WITH held AS (SELECT block AS height FROM blocks) SELECT height FROM held WHERE height BETWEEN 4093 AND 4094 ORDER BY height",
     )
     .await;
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4093, 4094]);
@@ -1829,14 +1812,14 @@ async fn the_first_timed_block_bounds_a_window_before_capture() {
         (4093, "TIMESTAMP '1970-01-01 01:08:13'"),
         (4094, "'1970-01-01T01:08:14Z'"),
     ] {
-        let sql = format!("SELECT number FROM blocks WHERE timestamp >= {literal} ORDER BY number");
+        let sql = format!("SELECT block FROM blocks WHERE timestamp >= {literal} ORDER BY block");
         let rows = tests::rows(&mut session, &sql).await;
         let expected: Vec<u32> = (first..=4095).collect();
         assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), expected.as_slice());
         let plan = tests::rows(&mut session, &format!("EXPLAIN {sql}")).await;
         let text = plan.column(1).as_string::<i32>();
         let physical = text.value(text.len() - 1);
-        assert!(physical.contains(&format!("Blocks: number={first}..=4095")), "{physical}");
+        assert!(physical.contains(&format!("Blocks: block={first}..=4095")), "{physical}");
         assert!(!physical.contains("FilterExec"), "{physical}");
     }
     let at = tests::rows(
@@ -1848,7 +1831,7 @@ async fn the_first_timed_block_bounds_a_window_before_capture() {
         tests::rows(&mut session, "SELECT value FROM Timestamp.Now VERSION AS OF 4094").await;
     assert_eq!(at, version);
     let span = "this node keeps blocks from 1970-01-01T01:08:13Z (block 4093) to 1970-01-01T01:08:15Z (block 4095).";
-    let remedy = "this node holds the runtime from block 4093. Blocks 1..=4092 are headers whose time it cannot state. Write WHERE number >= 4093, or select the columns without timestamp.";
+    let remedy = "this node holds the runtime from block 4093. Blocks 1..=4092 are headers whose time it cannot state. Write WHERE block >= 4093, or select the columns without timestamp.";
     for (source, condition, clause, written, reason) in [
         (
             "blocks",
@@ -1886,7 +1869,7 @@ async fn the_first_timed_block_bounds_a_window_before_capture() {
     }
     let bad_date = session
         .prepare(
-            "SELECT number FROM blocks WHERE timestamp >= TIMESTAMP '2024-02-30 00:00:00'",
+            "SELECT block FROM blocks WHERE timestamp >= TIMESTAMP '2024-02-30 00:00:00'",
             ParamValues::List(Vec::new()),
             false,
         )
@@ -1908,9 +1891,9 @@ async fn temporal_timestamp_coverage_is_checked_before_limit_zero() {
         runtimes::setup(&[state.clone(), state.clone()], json!({}), json!({}), 0);
     runtimes::append(&store, &mut authority, &headers[1], &state, &state);
     let mut session = tests::session(&store, 64 << 20).await;
-    let rows = tests::rows(&mut session, "SELECT number FROM blocks WHERE number = 1").await;
+    let rows = tests::rows(&mut session, "SELECT block FROM blocks WHERE block = 1").await;
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[1]);
-    let sql = "SELECT timestamp FROM blocks WHERE number = 1 LIMIT 0";
+    let sql = "SELECT timestamp FROM blocks WHERE block = 1 LIMIT 0";
     let error = session
         .stream(sql, ParamValues::List(Vec::new()))
         .await

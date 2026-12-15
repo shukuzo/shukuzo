@@ -18,19 +18,76 @@ use crate::session::{Head, Session};
 async fn slice_at_32_blocks_per_file() {
     let built = slice::build(32);
     metagraph_discovery_distinguishes_bootstrap_from_typed_history(&built).await;
+    arm_catalogs_follow_the_session_block(&built).await;
+    versions_bound_history_even_with_a_later_filter(&built).await;
     statements_answer_alike_whatever_the_filters(&built).await;
     scans_keep_sql_rows_and_global_limits(&built).await;
     dropping_body_stream_refunds_its_reservation(&built).await;
     extrinsic_bounds_follow_written_columns_and_occurrences(&built).await;
-    variant_inherits_a_correlated_scalar_source(&built).await;
+    correlated_fields_reach_the_engine(&built).await;
     history_refusals_name_the_missing_block_or_declaration(&built).await;
+}
+
+async fn arm_catalogs_follow_the_session_block(built: &slice::Built) {
+    let source = Head::new(Arc::clone(&built.store));
+    let at = sp_runtime::generic::BlockId::Number(8870604);
+    let earlier = source.session(Some(&at), 64 << 20).unwrap().unwrap();
+    let at = sp_runtime::generic::BlockId::Number(8870605);
+    let later = source.session(Some(&at), 64 << 20).unwrap().unwrap();
+    for relation in ["events.System.ExtrinsicSuccess", "calls.Timestamp.set"] {
+        let sql = format!("SELECT max(block) AS latest FROM {relation} WHERE block >= 8870604");
+        for (session, block) in [(&earlier, 8870604), (&later, 8870605)] {
+            let (rows, _) = answer(session, &sql).await;
+            assert_eq!(rows, [serde_json::json!({"latest": block}).to_string()], "{sql}");
+        }
+        let sql = format!("SELECT block FROM {relation} WHERE block = 8870605");
+        let error = earlier.prepare(&sql, ParamValues::List(Vec::new()), false).await.unwrap_err();
+        assert!(
+            crate::error::wording(&error)
+                .to_string()
+                .contains("no history is kept at block 8870605"),
+            "{sql}: {error}"
+        );
+        assert!(!answer(&later, &sql).await.0.is_empty(), "{sql}");
+        let sql = format!("SELECT block FROM {relation} VERSION AS OF 9999999");
+        let error = later.prepare(&sql, ParamValues::List(Vec::new()), false).await.unwrap_err();
+        assert_eq!(
+            crate::error::wording(&error).to_string(),
+            format!("{relation} VERSION AS OF 9999999: this session reads up to block 8870605.")
+        );
+    }
+}
+
+async fn versions_bound_history_even_with_a_later_filter(built: &slice::Built) {
+    let source = Head::new(Arc::clone(&built.store));
+    let session = source.session(None, 64 << 20).unwrap().unwrap();
+    for relation in [
+        "events",
+        "events.System.ExtrinsicSuccess",
+        "extrinsics",
+        "calls",
+        "calls.Timestamp.set",
+        "changes.System.Number",
+    ] {
+        let sql =
+            format!("SELECT block FROM {relation} VERSION AS OF 8870604 WHERE block = 8870605");
+        assert!(answer(&session, &sql).await.0.is_empty(), "{sql}");
+    }
 }
 
 async fn metagraph_discovery_distinguishes_bootstrap_from_typed_history(built: &slice::Built) {
     let first = shukuzo_test_support::slice::slice().first.0.number;
     let last = built.store.finalized(None).unwrap().unwrap();
-    let discovery = include_str!("../../../../../docs/types/metagraph_tables.sql");
-    let sql = include_str!("../../../../../docs/types/finney/metagraph.sql");
+    let guide = include_str!("../../../../../docs/QUERYING.md");
+    let section = guide.split_once("\n## Metagraph\n").unwrap().1;
+    let mut statements =
+        section.split("```sql\n").skip(1).map(|fence| fence.split_once("\n```").unwrap().0);
+    let latest = statements.next().unwrap();
+    let discovery = statements.next().unwrap();
+    let (_, sql) = shukuzo_test_support::slice::examples()
+        .into_iter()
+        .find(|(name, _)| *name == "Neurons")
+        .unwrap();
     for number in [first, first + 1, last.header().number] {
         let head = built
             .store
@@ -38,10 +95,16 @@ async fn metagraph_discovery_distinguishes_bootstrap_from_typed_history(built: &
             .unwrap()
             .unwrap();
         let session = Session::new(&Head::new(Arc::clone(&built.store)), head, 64 << 20).unwrap();
-        let bounded = include_str!("../../../../../docs/types/metagraph_block.sql")
-            .replace("FROM blocks", &format!("FROM blocks WHERE number >= {first}"));
-        let (selected, _) = answer(&session, &bounded).await;
-        assert_eq!(selected, [serde_json::json!({"number": number}).to_string()]);
+        let error = session
+            .prepare(latest, ParamValues::List(Vec::new()), false)
+            .await
+            .expect_err("the slice has no headers between genesis and its first block");
+        assert_eq!(
+            crate::error::wording(&error).to_string(),
+            format!(
+                "blocks: this node keeps blocks {first} to {number}. Bound block at or after {first}."
+            )
+        );
         let (tables, _) = answer(&session, discovery).await;
         let prepared =
             session.prepare(sql, ParamValues::List(Vec::new()), false).await.map(|(plan, _)| plan);
@@ -54,7 +117,13 @@ async fn metagraph_discovery_distinguishes_bootstrap_from_typed_history(built: &
             );
         } else {
             let pallets = &session.tables().code.as_ref().unwrap().pallets;
-            let mut names = discovery.split('\'').skip(1).step_by(2);
+            let mut names = discovery
+                .split_once(") AND table_catalog")
+                .unwrap()
+                .0
+                .split('\'')
+                .skip(1)
+                .step_by(2);
             let schema = names.next().unwrap();
             let (_, entries) = pallets.iter().find(|(pallet, _)| pallet == schema).unwrap();
             let mut expected: Vec<_> = names
@@ -117,11 +186,6 @@ async fn answer(session: &Session, sql: &str) -> (Vec<String>, usize) {
 /// dynamic filters.
 async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
     let head = built.store.finalized(None).unwrap().unwrap();
-    let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/types/finney");
-    let mut paths: Vec<_> =
-        std::fs::read_dir(&examples).unwrap().map(|entry| entry.unwrap().path()).collect();
-    paths.sort();
-    assert_eq!(paths.len(), 7);
     let source = Head::new(Arc::clone(&built.store));
     let planning = Session::new(&source, head.clone(), 64 << 20).unwrap();
     let sessions = ["true", "false"].map(|pushdown| {
@@ -130,25 +194,18 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
         options.set("datafusion.optimizer.enable_dynamic_filter_pushdown", pushdown).unwrap();
         session
     });
-    for path in &paths {
-        let sql = std::fs::read_to_string(path).unwrap();
-        let order: &[(&str, bool)] = match path.file_name().unwrap().to_str().unwrap() {
-            "account_activity.sql" | "extrinsic_outcome.sql" => {
-                &[("block", false), ("index", false)]
-            }
-            "account_events.sql" => &[("block", false), ("event", false)],
-            "storage_upgrades.sql" => &[("block", false)],
-            "metagraph.sql" => &[("uid", false)],
-            "subtensor_events.sql" => &[("events", true), ("kind", false)],
-            "open_events.sql" => &[("events", true), ("pallet", false)],
+    for (heading, sql) in shukuzo_test_support::slice::examples() {
+        let order: &[(&str, bool)] = match heading {
+            "Account activity" | "Extrinsic outcomes" => &[("block", false), ("extrinsic", false)],
+            "Account events" => &[("block", false), ("event", false)],
+            "Subnet reserves" => &[("block", false)],
+            "Neurons" => &[("uid", false)],
+            "Subnet events" => &[("events", true), ("kind", false)],
+            "Recent events" => &[("events", true), ("pallet", false)],
             other => panic!("undocumented ordering: {other}"),
         };
-        let nodes = partitions(&planning, &sql).await;
-        assert!(
-            nodes.iter().all(|(name, _)| name != "RepartitionExec"),
-            "{}: {nodes:?}",
-            path.display()
-        );
+        let nodes = partitions(&planning, sql).await;
+        assert!(nodes.iter().all(|(name, _)| name != "RepartitionExec"), "{}: {nodes:?}", heading);
         assert!(
             nodes
                 .iter()
@@ -158,13 +215,13 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
                 ))
                 .all(|(_, count)| *count == 1),
             "{}: {nodes:?}",
-            path.display()
+            heading
         );
         let mut answers = Vec::new();
         for session in &sessions {
-            let ordered = answer(session, &sql).await;
+            let ordered = answer(session, sql).await;
             assert_ordered(&ordered.0, order);
-            if path.file_name().unwrap() == "storage_upgrades.sql" {
+            if heading == "Subnet reserves" {
                 assert!(ordered.0.len() > 1);
                 let descending = sql.replace("ORDER BY block", "ORDER BY block DESC");
                 assert_ne!(descending, sql);
@@ -173,7 +230,7 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
                 let expected: Vec<_> = ordered.0.iter().rev().cloned().collect();
                 assert_eq!(reversed, expected);
             }
-            if path.file_name().unwrap() == "extrinsic_outcome.sql" {
+            if heading == "Extrinsic outcomes" {
                 // A join's final sort can hide a backwards input; read its source directly too.
                 assert_extrinsic_source_order(session).await;
             }
@@ -181,15 +238,15 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
         }
         let [(filtered, filtered_blocks), (unfiltered, unfiltered_blocks)] =
             answers.try_into().unwrap();
-        assert!(!unfiltered.is_empty(), "{}", path.display());
-        if path.file_name().unwrap() == "storage_upgrades.sql" {
+        assert!(!unfiltered.is_empty(), "{}", heading);
+        if heading == "Subnet reserves" {
             let (pallet, member) = sql
-                .split_once("table_changes('")
+                .split_once("FROM changes.")
                 .unwrap()
                 .1
-                .split_once('\'')
+                .split_whitespace()
+                .next()
                 .unwrap()
-                .0
                 .split_once('.')
                 .unwrap();
             let id = sql
@@ -292,17 +349,17 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
                 .split("\n```")
                 .next()
                 .unwrap()
-                .replace("BLOCK", &number.to_string());
+                .replace("8870703", &number.to_string());
             let (rows, _) = answer(&planning, &point).await;
             assert_eq!(rows, [serde_json::json!({"subnet_tao": last["subnet_tao"]}).to_string()]);
             let expected: Vec<_> = expected.iter().map(ToString::to_string).collect();
             assert_eq!(unfiltered, expected);
         }
-        assert_eq!(filtered, unfiltered, "{}", path.display());
+        assert_eq!(filtered, unfiltered, "{}", heading);
         assert!(
             filtered_blocks <= unfiltered_blocks,
             "{}: {filtered_blocks} blocks decoded with dynamic filters, {unfiltered_blocks} without",
-            path.display()
+            heading
         );
     }
 }
@@ -338,17 +395,16 @@ async fn scans_keep_sql_rows_and_global_limits(built: &slice::Built) {
     let last = head.header().number;
     let session = Session::new(&Head::new(Arc::clone(&built.store)), head, 64 << 20).unwrap();
     let body = format!("FROM extrinsics WHERE block BETWEEN {first} AND {last}");
-    let wide = format!(
-        "SELECT block, index, call.name AS name, call.pallet AS pallet {body} ORDER BY block, index"
-    );
+    let wide =
+        format!("SELECT block, extrinsic, address, extensions {body} ORDER BY block, extrinsic");
     let events = format!(
-        "SELECT block, index, event.name AS name FROM events WHERE block BETWEEN {first} AND {last} ORDER BY block, index"
+        "SELECT block, event, name FROM events WHERE block BETWEEN {first} AND {last} ORDER BY block, event"
     );
     let history = format!(
-        "SELECT block, value FROM table_changes('SubtensorModule.SubnetTAO', {first}, {last}) WHERE key_0 = 5 ORDER BY block"
+        "SELECT block, value FROM changes.SubtensorModule.SubnetTAO WHERE block BETWEEN {first} AND {last} AND key_0 = 5 ORDER BY block"
     );
     let lists = format!(
-        "SELECT block, array_length(value) AS size FROM table_changes('System.Events', {first}, {last}) ORDER BY block"
+        "SELECT block, array_length(value) AS size FROM changes.System.Events WHERE block BETWEEN {first} AND {last} ORDER BY block"
     );
     let mut ordered = Vec::new();
     for (sql, source) in
@@ -370,20 +426,21 @@ async fn scans_keep_sql_rows_and_global_limits(built: &slice::Built) {
         }
     }
     let descending = format!(
-        "SELECT block, index, call.name AS name, call.pallet AS pallet {body} ORDER BY block DESC, index DESC LIMIT 4 OFFSET 2"
+        "SELECT block, extrinsic, address, extensions {body} ORDER BY block DESC, extrinsic DESC LIMIT 4 OFFSET 2"
     );
     let (limited, _) = answer(&session, &descending).await;
     assert_eq!(limited, ordered.into_iter().rev().skip(2).take(4).collect::<Vec<_>>());
     let short =
-        format!("SELECT index FROM extrinsics WHERE block BETWEEN {} AND {last}", last - 62);
+        format!("SELECT extrinsic FROM extrinsics WHERE block BETWEEN {} AND {last}", last - 62);
     assert!(partitions(&session, &short).await.contains(&(String::from("History"), 1)));
-    let fetch = format!("SELECT index {body} LIMIT 1");
+    let fetch = format!("SELECT extrinsic {body} LIMIT 1");
     assert!(partitions(&session, &fetch).await.contains(&(String::from("History"), 1)));
     ordered_limit_sources(&session, &body).await;
     ordered_body_projections(&session, &body).await;
     let missing = last + 1;
-    let invalid =
-        format!("SELECT index FROM extrinsics WHERE block BETWEEN {first} AND {missing} LIMIT 1");
+    let invalid = format!(
+        "SELECT extrinsic FROM extrinsics WHERE block BETWEEN {first} AND {missing} LIMIT 1"
+    );
     let error = session
         .prepare(&invalid, ParamValues::List(Vec::new()), false)
         .await
@@ -397,18 +454,15 @@ async fn scans_keep_sql_rows_and_global_limits(built: &slice::Built) {
     );
 }
 
-/// Aliases preserve the two coordinates for both the raw and typed body readers.
+/// Aliases preserve the two coordinates for both positions and typed envelopes.
 async fn ordered_body_projections(session: &Session, body: &str) {
-    for (value, by_block, by_index) in [
-        ("", false, false),
-        (", call.name AS name", false, false),
-        ("", true, false),
-        ("", false, true),
-    ] {
+    for (value, by_block, by_index) in
+        [("", false, false), (", address", false, false), ("", true, false), ("", false, true)]
+    {
         let block = if by_block { "DESC" } else { "ASC" };
         let index = if by_index { "DESC" } else { "ASC" };
         let sql = format!(
-            "SELECT index AS ordinal, block AS height{value} {body} ORDER BY height {block}, ordinal {index}"
+            "SELECT extrinsic AS ordinal, block AS height{value} {body} ORDER BY height {block}, ordinal {index}"
         );
         let (rows, physical) = observed(session, &sql).await;
         let plan = nodes(&physical);
@@ -423,10 +477,10 @@ async fn ordered_body_projections(session: &Session, body: &str) {
 /// A bounded ordered read, with the source block first or not, reads one partition.
 async fn ordered_limit_sources(session: &Session, body: &str) {
     for (columns, order, fetch) in [
-        ("block, index", "block DESC, index DESC", 3),
-        ("block AS slot, index AS ordinal", "slot DESC, ordinal DESC", 3),
-        ("block, index", "index DESC, block DESC", 3),
-        ("block, index", "block DESC, index DESC", 2048),
+        ("block, extrinsic", "block DESC, extrinsic DESC", 3),
+        ("block AS slot, extrinsic AS ordinal", "slot DESC, ordinal DESC", 3),
+        ("block, extrinsic", "extrinsic DESC, block DESC", 3),
+        ("block, extrinsic", "block DESC, extrinsic DESC", 2048),
     ] {
         let sql = format!("SELECT {columns} {body} ORDER BY {order} LIMIT {fetch} OFFSET 2");
         let (rows, physical) = observed(session, &sql).await;
@@ -444,7 +498,7 @@ async fn dropping_body_stream_refunds_its_reservation(built: &slice::Built) {
     let observed = Arc::new(crate::table::tests::Observations::default());
     session.state_mut().config_mut().set_extension(Arc::clone(&observed));
     let sql = format!(
-        "SELECT block, index, call.name FROM extrinsics WHERE block BETWEEN {first} AND {last}"
+        "SELECT block, extrinsic, address FROM extrinsics WHERE block BETWEEN {first} AND {last}"
     );
     let mut stream = session.stream(&sql, ParamValues::List(Vec::new())).await.unwrap();
     let batch = stream.next().await.unwrap().unwrap();
@@ -523,17 +577,17 @@ async fn assert_extrinsic_source_order(session: &Session) {
 async fn extrinsic_bounds_follow_written_columns_and_occurrences(built: &slice::Built) {
     let tail = built.store.finalized(None).unwrap().unwrap();
     let session = Session::new(&Head::new(Arc::clone(&built.store)), tail, 64 << 20).unwrap();
-    let control = "SELECT count(*) AS n FROM extrinsics WHERE block = 8870600 AND index = 0";
+    let control = "SELECT count(*) AS n FROM extrinsics WHERE block = 8870600 AND extrinsic = 0";
     let expected = ["{\"n\":1}"];
     assert_eq!(answer(&session, control).await.0, expected);
     let mut failures = Vec::new();
     for sql in [
-        "SELECT count(*) AS n FROM extrinsics AS e(height, instant, block, p, a, s, c, x) WHERE e.height = 8870600 AND e.block = 0",
-        "SELECT count(*) AS n FROM extrinsics a CROSS JOIN extrinsics b WHERE a.block = 8870600 AND b.block = 8870600 AND a.index = 0 AND b.index = 0",
-        "SELECT count(*) AS n FROM extrinsics a CROSS JOIN (extrinsics b CROSS JOIN (SELECT 1 AS pad) k) WHERE a.block = 8870600 AND b.block = 8870600 AND a.index = 0 AND b.index = 0",
-        "WITH x AS (SELECT block AS height, index FROM extrinsics) SELECT count(*) AS n FROM x WHERE height = 8870600 AND index = 0",
-        "SELECT count(*) AS n FROM extrinsics e JOIN (SELECT 1 AS n) k ON e.block = 8870600 WHERE e.index = 0",
-        "SELECT count(*) AS n FROM public.extrinsics WHERE public.extrinsics.block = 8870600 AND index = 0",
+        "SELECT count(*) AS n FROM extrinsics AS e(height, instant, block, a, x) WHERE e.height = 8870600 AND e.block = 0",
+        "SELECT count(*) AS n FROM extrinsics a CROSS JOIN extrinsics b WHERE a.block = 8870600 AND b.block = 8870600 AND a.extrinsic = 0 AND b.extrinsic = 0",
+        "SELECT count(*) AS n FROM extrinsics a CROSS JOIN (extrinsics b CROSS JOIN (SELECT 1 AS pad) k) WHERE a.block = 8870600 AND b.block = 8870600 AND a.extrinsic = 0 AND b.extrinsic = 0",
+        "WITH x AS (SELECT block AS height, extrinsic FROM extrinsics) SELECT count(*) AS n FROM x WHERE height = 8870600 AND extrinsic = 0",
+        "SELECT count(*) AS n FROM extrinsics e JOIN (SELECT 1 AS n) k ON e.block = 8870600 WHERE e.extrinsic = 0",
+        "SELECT count(*) AS n FROM public.extrinsics WHERE public.extrinsics.block = 8870600 AND extrinsic = 0",
     ] {
         if let Err(error) = session.prepare(sql, ParamValues::List(Vec::new()), false).await {
             failures.push(format!("{sql}: {error}"));
@@ -547,17 +601,18 @@ async fn extrinsic_bounds_follow_written_columns_and_occurrences(built: &slice::
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-async fn variant_inherits_a_correlated_scalar_source(built: &slice::Built) {
+async fn correlated_fields_reach_the_engine(built: &slice::Built) {
     let tail = built.store.finalized(None).unwrap().unwrap();
     let session = Session::new(&Head::new(Arc::clone(&built.store)), tail, 64 << 20).unwrap();
     let (expected, _) = answer(
         &session,
-        "SELECT count(variant(e.call, 'Timestamp', 'set')) AS n FROM extrinsics e WHERE e.block = 8870600",
-    ).await;
+        "SELECT count(e.value) AS n FROM calls.Timestamp.set e WHERE e.block = 8870600",
+    )
+    .await;
     assert_eq!(expected, ["{\"n\":1}"]);
     for sql in [
-        "SELECT count((SELECT e.call)) FROM extrinsics e WHERE e.block = 8870600",
-        "SELECT count(variant((SELECT e.call), 'Timestamp', 'set')) FROM extrinsics e WHERE e.block = 8870600",
+        "SELECT count((SELECT e.address)) FROM extrinsics e WHERE e.block = 8870600",
+        "SELECT count((SELECT e.value)) FROM calls.Timestamp.set e WHERE e.block = 8870600",
     ] {
         let (plan, _) = session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
         let error = session.state().create_physical_plan(&plan).await.unwrap_err();
@@ -586,17 +641,16 @@ async fn history_refusals_name_the_missing_block_or_declaration(built: &slice::B
             missing("extrinsics", 8870704),
         ),
         (
-            "SELECT count(*) FROM table_changes('NotARealPallet.DoesNotExist', 8870600, 8870600)",
-            "no runtime of the chain declares the storage entry NotARealPallet.DoesNotExist"
-                .to_owned(),
+            "SELECT count(*) FROM changes.NotARealPallet.DoesNotExist WHERE block = 8870600",
+            "no runtime of the chain declares changes.NotARealPallet.DoesNotExist".to_owned(),
         ),
         ("SELECT count(*) FROM extrinsics WHERE block = 8870575", missing("extrinsics", 8870575)),
         (
-            "SELECT count(*) FROM extrinsics e LEFT JOIN (SELECT 1 AS n) k ON e.block = 8870600 WHERE e.index = 0",
+            "SELECT count(*) FROM extrinsics e LEFT JOIN (SELECT 1 AS n) k ON e.block = 8870600 WHERE e.extrinsic = 0",
             missing("extrinsics", 1),
         ),
         (
-            "WITH x AS (SELECT block, index FROM extrinsics ORDER BY block LIMIT 1) SELECT count(*) FROM x WHERE block = 8870600",
+            "WITH x AS (SELECT block, extrinsic FROM extrinsics ORDER BY block LIMIT 1) SELECT count(*) FROM x WHERE block = 8870600",
             missing("extrinsics", 1),
         ),
         (

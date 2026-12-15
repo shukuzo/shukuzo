@@ -1506,19 +1506,6 @@ fn kept_code_history_survives_closing_reopening_and_pruning() {
             for context in [CallContext::Offchain, CallContext::Onchain] {
                 let history =
                     store.code_history(&head, 28..=32, context, Some(&crate::budget())).unwrap();
-                let mut expected_held: Vec<_> = [&old, &new]
-                    .into_iter()
-                    .chain(if substituted { Some(&substitute) } else { None })
-                    .map(|bytes| BlakeTwo256::hash(bytes).to_fixed_bytes())
-                    .collect();
-                expected_held.sort_unstable();
-                expected_held.dedup();
-                for _ in 0..2 {
-                    assert_eq!(
-                        history.held(&mut history.charge().unwrap()).unwrap(),
-                        expected_held
-                    );
-                }
                 let actual: Vec<_> = hashes(&history)
                     .into_iter()
                     .flat_map(|(range, selected)| range.map(move |number| (number, selected)))

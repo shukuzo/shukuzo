@@ -2,7 +2,7 @@ use core::pin::Pin;
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, FixedSizeBinaryArray, RecordBatch, RecordBatchOptions, StringArray, UInt16Array,
+    ArrayRef, RecordBatch, RecordBatchOptions, StringArray, UInt8Array, UInt16Array,
 };
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, SchemaRef};
@@ -249,18 +249,17 @@ pub(crate) fn empty(schema: SchemaRef) -> Result<LogicalPlan> {
 pub(crate) fn chains(tables: &Tables) -> Result<MemTable> {
     let chain = tables.store.chain();
 
-    let genesis = chain.genesis().hash();
-    let genesis_hash: ArrayRef =
-        Arc::new(FixedSizeBinaryArray::try_from_iter([genesis.as_bytes()].into_iter())?);
+    let id: ArrayRef = Arc::new(StringArray::from(vec![chain.id()]));
     let batch = RecordBatch::try_from_iter_with_nullable([
-        ("genesis_hash", genesis_hash, false),
+        ("id", id, false),
         ("name", Arc::new(StringArray::from(vec![chain.name()])), false),
         (
             "ss58_format",
             Arc::new(UInt16Array::from(vec![chain.ss58_format().map(u16::from)])),
             true,
         ),
-        ("fork_id", Arc::new(StringArray::from(vec![chain.fork_id()])), true),
+        ("token_symbol", Arc::new(StringArray::from(vec![chain.token_symbol()])), true),
+        ("token_decimals", Arc::new(UInt8Array::from(vec![chain.token_decimals()])), true),
     ])?;
 
     MemTable::try_new(batch.schema(), vec![vec![batch]])
@@ -271,14 +270,15 @@ pub(crate) fn extrinsics(plan: LogicalPlan) -> Result<ViewTable> {
     if plan.schema().has_column_with_unqualified_name("timestamp") {
         columns.push(col("timestamp"));
     }
-    columns.push(col("index"));
+    columns.push(col("index").alias("extrinsic"));
     let field = plan.schema().field_with_unqualified_name("value")?;
     if let DataType::Struct(fields) = field.data_type() {
         columns.extend(
-            fields.iter().map(|member| get_field(col("value"), member.name()).alias(member.name())),
+            fields
+                .iter()
+                .filter(|member| member.name() != "call")
+                .map(|member| get_field(col("value"), member.name()).alias(member.name())),
         );
-    } else {
-        columns.push(col("value"));
     }
     let plan = LogicalPlanBuilder::from(plan)
         .filter(col("index").is_not_null())?

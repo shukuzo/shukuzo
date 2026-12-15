@@ -7,7 +7,7 @@ use parity_scale_codec::{Decode, Encode};
 use redb::{ReadableTable as _, WriteTransaction};
 use sc_client_api::{BadBlocks, ForkBlocks};
 use serde::Deserialize;
-use serde::de::IgnoredAny;
+use serde::de::{DeserializeOwned, Error as _, IgnoredAny};
 use serde_json::value::RawValue;
 use shukuzo_core::block::Header;
 use shukuzo_executor::Executor;
@@ -43,8 +43,7 @@ pub(crate) mod tests;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Document<'raw> {
     name: String,
-    #[serde(rename = "id")]
-    _id: IgnoredAny,
+    id: String,
     #[serde(rename = "chainType")]
     _chain_type: Option<IgnoredAny>,
     #[serde(rename = "bootNodes")]
@@ -199,6 +198,9 @@ pub struct Spec<N> {
     extension: Arc<Extension>,
     authority_set: AuthoritySet,
     ss58_format: Option<Ss58AddressFormat>,
+    token_symbol: Option<String>,
+    token_decimals: Option<u8>,
+    id: String,
     name: String,
     fork_id: Option<String>,
     checkpoint: Option<(H256, u32)>,
@@ -299,6 +301,16 @@ fn declared_ss58_format(spec: &Document<'_>) -> Result<Option<Ss58AddressFormat>
         .filter(|format| AccountId32::format_is_allowed(*format));
     let Some(format) = format else { return Err(StoreError::InvalidSs58Format) };
     Ok(Some(format))
+}
+
+fn token_property<T: DeserializeOwned>(
+    spec: &mut Document<'_>,
+    name: &str,
+) -> Result<Option<T>, StoreError> {
+    let value = spec.properties.as_mut().and_then(|properties| properties.remove(name));
+    value.map(serde_json::from_value).transpose().map_err(|error| {
+        StoreError::ParseChainSpec(serde_json::Error::custom(format!("properties.{name}: {error}")))
+    })
 }
 
 fn genesis_storage(genesis: &RawValue) -> Result<Storage, StoreError> {
@@ -453,13 +465,15 @@ impl Request {
         blocks_per_file: Option<NonZeroU32>,
         stored: Option<&Persisted>,
     ) -> Result<(Self, Storage), StoreError> {
-        let spec: Document<'_> = serde_json::from_slice(document)?;
+        let mut spec: Document<'_> = serde_json::from_slice(document)?;
         let blocks_per_file = blocks_per_file
             .or_else(|| spec.shukuzo.as_ref().and_then(|declared| declared.blocks_per_file));
         if let Some(requested) = blocks_per_file {
             validate_blocks_per_file(requested)?;
         }
         let ss58_format = declared_ss58_format(&spec)?;
+        let token_symbol = token_property(&mut spec, "tokenSymbol")?;
+        let token_decimals = token_property(&mut spec, "tokenDecimals")?;
         let checkpoint = spec
             .grandpa_warp_sync_checkpoint
             .as_ref()
@@ -502,6 +516,9 @@ impl Request {
                 extension: Arc::new(extension),
                 authority_set,
                 ss58_format,
+                token_symbol,
+                token_decimals,
+                id: spec.id,
                 name: spec.name,
                 fork_id: spec.fork_id,
                 checkpoint: checkpoint_block,
@@ -606,6 +623,21 @@ impl<N> Spec<N> {
         )
     }
 
+    /// The chain spec's identifier.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The token symbol declared by the chain spec, if present.
+    pub fn token_symbol(&self) -> Option<&str> {
+        self.token_symbol.as_deref()
+    }
+
+    /// The number of decimal places declared by the chain spec, if present.
+    pub const fn token_decimals(&self) -> Option<u8> {
+        self.token_decimals
+    }
+
     pub(crate) fn with_blocks_per_file<M>(self, blocks_per_file: M) -> Spec<M> {
         Spec {
             blocks_per_file,
@@ -621,6 +653,9 @@ impl<N> Spec<N> {
             extension: self.extension,
             authority_set: self.authority_set,
             ss58_format: self.ss58_format,
+            token_symbol: self.token_symbol,
+            token_decimals: self.token_decimals,
+            id: self.id,
             name: self.name,
             fork_id: self.fork_id,
             checkpoint: self.checkpoint,

@@ -66,18 +66,18 @@ async fn generated_extrinsic_selections_build_only_requested_fields() {
         let mut session = tests::session(&store, 64 << 20).await;
         let full = tests::rows(
             &mut session,
-            "SELECT block, index, preamble, address, signature, call, extensions FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY block, index",
+            "SELECT block, extrinsic, address, extensions FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY block, extrinsic",
         )
         .await;
         let context = tests::context(&session);
         let _ = context.register_batch("complete", full).unwrap();
-        for (columns, calls) in [
-            ("block, index, address.\"Id\" AS signer", false),
-            ("index, block", false),
-            ("call.name AS amount, address.\"Id\" AS signer, index", true),
-            ("block, index, preamble, address, signature, call, extensions", true),
+        for (columns, extensions) in [
+            ("block, extrinsic, address.\"Id\" AS signer", false),
+            ("extrinsic, block", false),
+            ("extensions, extrinsic", true),
+            ("block, extrinsic, address, extensions", true),
         ] {
-            let suffix = "WHERE block BETWEEN 4094 AND 4095 ORDER BY block, index";
+            let suffix = "WHERE block BETWEEN 4094 AND 4095 ORDER BY block, extrinsic";
             let sql = format!("SELECT {columns} FROM extrinsics {suffix}");
             let (logical, _) =
                 session.prepare(&sql, ParamValues::List(Vec::new()), false).await.unwrap();
@@ -94,12 +94,12 @@ async fn generated_extrinsic_selections_build_only_requested_fields() {
                         .fields()
                         .find("value")
                         .map_or(&DataType::Null, |(_, field)| field.data_type());
-                    let has_call =
-                        matches!(value, DataType::Struct(fields) if fields.find("call").is_some());
-                    assert_eq!(has_call, calls, "{sql}");
+                    let has_extensions =
+                        matches!(value, DataType::Struct(fields) if fields.find("extensions").is_some());
+                    assert_eq!(has_extensions, extensions, "{sql}");
                     for input in &scan.source.inputs {
                         let Some(typed) = &input.typed else {
-                            assert_eq!(columns, "index, block");
+                            assert_eq!(columns, "extrinsic, block");
                             assert!(scan.source.selection.is_none());
                             continue;
                         };
@@ -196,7 +196,7 @@ async fn value_paths_compile_once_per_metadata_identity() {
         let mut session = tests::session(&store, 64 << 20).await;
         let rows = tests::rows(
             &mut session,
-            "SELECT block, index, call.name AS name FROM extrinsics WHERE block > 4093 ORDER BY block, index",
+            "SELECT block, extrinsic, address.tag AS tag FROM extrinsics WHERE block > 4093 ORDER BY block, extrinsic",
         ).await;
         assert_eq!(rows.num_rows(), count - 1);
         assert_eq!(rows.column(2).null_count(), 0);
@@ -214,7 +214,7 @@ async fn wide_body_buffers_keep_their_statement_after_cancellation() {
     let right = tests::session(&store, 64 << 20).await;
     let left_pool = Arc::clone(&left.state().runtime_env().memory_pool);
     let right_pool = Arc::clone(&right.state().runtime_env().memory_pool);
-    let sql = "SELECT block, index, preamble, address, signature, call, extensions
+    let sql = "SELECT block, extrinsic, address, extensions
                FROM extrinsics WHERE block BETWEEN 4094 AND 4097 ORDER BY block";
     let (left, right) = futures::try_join!(
         left.execute(sql, ParamValues::List(Vec::new())),
@@ -226,11 +226,14 @@ async fn wide_body_buffers_keep_their_statement_after_cancellation() {
         let fields = reader.schema();
         let first = reader.next().unwrap().unwrap();
         assert!(Arc::ptr_eq(&fields, &first.schema()));
-        let call = first.column_by_name("call").unwrap().as_struct();
-        let bytes = call.column_by_name("encoded").unwrap().as_binary_view();
-        let expected = bodies::Call::Ledger(bodies::Ledger::Store(1)).encode();
-        assert_eq!(bytes.value(0), expected);
-        let retained = bytes.views().inner().clone();
+        let address = first.column_by_name("address").unwrap().as_struct();
+        let account = address.column_by_name("Id").unwrap().as_string_view();
+        let expected = sp_core::crypto::Ss58Codec::to_ss58check_with_version(
+            &AccountId32::new([3; 32]),
+            42_u16.into(),
+        );
+        assert_eq!(account.value(0), expected);
+        let retained = account.views().inner().clone();
         (fields, retained)
     });
     let all = tokio::task::spawn_blocking(move || {
@@ -252,5 +255,5 @@ async fn wide_body_buffers_keep_their_statement_after_cancellation() {
     assert!(left_pool.reserved() >= retained.len());
     drop(retained);
     assert_eq!(left_pool.reserved(), 0);
-    assert!(matches!(schema.field_with_name("call").unwrap().data_type(), DataType::Struct(_)));
+    assert!(matches!(schema.field_with_name("address").unwrap().data_type(), DataType::Struct(_)));
 }

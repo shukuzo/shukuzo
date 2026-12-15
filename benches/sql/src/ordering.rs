@@ -1,5 +1,5 @@
 //! First/latest block answers beside directional native reads and a complete native read
-//! followed by `DataFusion`'s physical sort and limit. Number-only and encoded-header projections
+//! followed by `DataFusion`'s physical sort and limit. Number-only and hash projections
 //! use the same 32 recorded blocks before and after closing, with unchanged head and SDK bytes.
 //! Each operation captures sources and uses a fresh 64 MiB pool. The complete-read partner
 //! constructs physical operators directly; SQL session construction and planning are additional
@@ -7,7 +7,7 @@
 use core::ops::RangeInclusive;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, BinaryBuilder, UInt32Array};
+use arrow::array::{ArrayRef, FixedSizeBinaryBuilder, UInt32Array};
 use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
@@ -30,18 +30,17 @@ use crate::{functions, memory, query, slice, small};
 const BLOCKS_PER_FILE: u32 = 32;
 const ITERATIONS: u32 = 16;
 
-fn batch(rows: &[Row], headers: bool) -> RecordBatch {
-    let mut fields = vec![Field::new("number", DataType::UInt32, false)];
+pub(crate) fn batch(rows: &[Row], headers: bool) -> RecordBatch {
+    let mut fields = vec![Field::new("block", DataType::UInt32, false)];
     let mut columns: Vec<ArrayRef> =
         vec![Arc::new(UInt32Array::from_iter_values(rows.iter().map(|row| row.header.number)))];
     if headers {
-        let bytes = rows.iter().map(|row| row.encoded.len()).sum();
-        let mut encoded = BinaryBuilder::with_capacity(rows.len(), bytes);
+        let mut hashes = FixedSizeBinaryBuilder::with_capacity(rows.len(), 32);
         for row in rows {
-            encoded.append_value(&row.encoded);
+            hashes.append_value(row.header.hash().as_bytes()).unwrap();
         }
-        fields.push(Field::new("header", DataType::Binary, false));
-        columns.push(Arc::new(encoded.finish()));
+        fields.push(Field::new("hash", DataType::FixedSizeBinary(32), false));
+        columns.push(Arc::new(hashes.finish()));
     }
     RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
 }
@@ -62,7 +61,7 @@ fn read(
         .headers(
             range,
             if reverse { Direction::Reverse } else { Direction::Forward },
-            HeaderProof::Held,
+            HeaderProof::Omit,
             None,
         )
         .take(count)
@@ -71,7 +70,7 @@ fn read(
         .into_iter()
         .unzip();
     admit.grow(held.iter().map(shukuzo_core::memory::Charge::bytes).sum()).unwrap();
-    let bytes = if headers { rows.iter().map(|row| row.encoded.len()).sum() } else { 0 };
+    let bytes = if headers { rows.len() * 32 } else { 0 };
     let output = MemoryConsumer::new("ordered block columns").register(pool);
     output.try_grow(bytes + rows.len() * 8 + 1024).unwrap();
     batch(&rows, headers)
@@ -120,7 +119,7 @@ pub(crate) fn run() {
             // sorting consumes the complete native batch before the limit slices its result.
             let scan = table.scan(&state, None, &[], None).await.unwrap();
             let order = LexOrdering::new([PhysicalSortExpr::new(
-                Arc::new(Column::new("number", 0)),
+                Arc::new(Column::new("block", 0)),
                 SortOptions { descending: reverse, nulls_first: false },
             )])
             .unwrap();
@@ -141,11 +140,11 @@ pub(crate) fn run() {
             }
             for count in [1, 8, BLOCKS_PER_FILE as usize] {
                 for (projection, selection, headers) in
-                    [("numbers", "number", false), ("headers", "number, header", true)]
+                    [("numbers", "block", false), ("hashes", "block, hash", true)]
                 {
                     let sql = format!(
-                        "SELECT {selection} FROM blocks WHERE number BETWEEN {} AND {end} \
-                         ORDER BY number {order} LIMIT {count}",
+                        "SELECT {selection} FROM blocks WHERE block BETWEEN {} AND {end} \
+                         ORDER BY block {order} LIMIT {count}",
                         range.start()
                     );
                     let expected = batch(&rows[..count], headers);

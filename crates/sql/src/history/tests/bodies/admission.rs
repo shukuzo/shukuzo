@@ -43,9 +43,9 @@ fn statement(account: u8) -> String {
     format!(
         r#"SELECT block, index, count(*) AS events
            FROM (
-               SELECT x.block, x.index, unnest(e.value) AS event
+               SELECT x.block, x.extrinsic AS index, unnest(e.value) AS event
                FROM extrinsics x
-               JOIN table_changes('Ledger.Events', {FIRST}, {last}) e ON e.block = x.block
+               JOIN (SELECT * FROM changes.Ledger.Events WHERE block BETWEEN {FIRST} AND {last}) e ON e.block = x.block
                WHERE x.block BETWEEN {FIRST} AND {last}
                  AND x.address."Id" = '{address}'
 
@@ -237,11 +237,14 @@ async fn held_value_programs_are_charged_to_the_selection() {
     let (_directory, store) = store();
     let head = Head::new(store);
     for relation in [ProgramSource::Storage, ProgramSource::Bodies] {
-        let changes = format!("table_changes('Ledger.Record', {FIRST}, {})", FIRST + BLOCKS - 1);
+        let changes = format!(
+            "(SELECT * FROM changes.Ledger.Record WHERE block BETWEEN {FIRST} AND {})",
+            FIRST + BLOCKS - 1
+        );
         let (projection, table): (&str, &str) = if relation == ProgramSource::Storage {
             ("value.phase", &changes)
         } else {
-            ("call.name", "extrinsics")
+            ("address.\"Id\"", "extrinsics")
         };
         let tracked = Arc::new(TrackConsumersPool::new(
             GreedyMemoryPool::new(64 << 20),

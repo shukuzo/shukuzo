@@ -1354,3 +1354,32 @@ fn errors_at_above_head_is_untyped_and_caps_interval_at_head() {
     let above = view.errors_at(head + 1, &mut Charge::default()).unwrap();
     assert!(matches!(above.state, declared::ErrorDeclarations::Untyped));
 }
+
+#[test]
+fn listing_separates_execution_from_post_state_at_an_upgrade() {
+    let ty = scale_info::meta_type::<u32>();
+    let input = Input {
+        first: 0,
+        codes: [
+            runtime(1, "Old", &[("Kept", ty), ("Removed", ty)]),
+            runtime(2, "Old", &[("Kept", ty)]),
+        ],
+        substitutes: serde_json::json!({}),
+    };
+    let (_directory, store, _) =
+        tests::coded(input, |number| usize::from(number >= 4), &[], |_| None, 8, None, 1024);
+    let before = rows(&store);
+    assert_eq!(before.len(), 7);
+    let view = store.read_view();
+    let initial = revision(&store);
+    for (block, starts) in [(3, [0, 0]), (4, [0, 4]), (5, [4, 4])] {
+        assert_eq!(view.declaration_key(block).unwrap(), (initial, starts.map(Some)));
+        let names = view.declared_names(declared::Kind::Storage, block..=block).unwrap();
+        assert!(names["Generated"].contains("Kept"));
+        assert_eq!(names["Generated"].contains("Removed"), block < 4);
+    }
+    let history = view.declared_names(declared::Kind::Storage, 0..=5).unwrap();
+    assert!(history["Generated"].contains("Removed"));
+    assert_eq!(rows(&store), before);
+    assert_eq!(revision(&store), initial);
+}

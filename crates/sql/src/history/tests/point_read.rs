@@ -130,11 +130,11 @@ async fn a_window_checks_the_write_range_before_looking_up_a_key() {
     assert_eq!(cells(&rows), [["0", "0", "4092"], ["1", "40960", "4096"]]);
     let aliased = tests::rows(
         &mut session,
-        "SELECT m.k, m.v, m.b FROM Measure.Map AS m(k,b,t,h,v) ORDER BY m.k",
+        "SELECT m.k, m.v, m.b FROM Measure.Map AS m(k,b,t,v) ORDER BY m.k",
     )
     .await;
     assert_eq!(cells(&aliased), cells(&rows));
-    let times = tests::rows(&mut session, "SELECT block, timestamp FROM table_changes('Measure.Map', 4093) WHERE timestamp >= '1970-01-01T01:08:15Z' ORDER BY block").await;
+    let times = tests::rows(&mut session, "SELECT block, timestamp FROM changes.Measure.Map WHERE block >= 4093 AND timestamp >= '1970-01-01T01:08:15Z' ORDER BY block").await;
     assert_eq!(times.column(0).as_primitive::<UInt32Type>().values(), &[4095, 4096]);
     assert_eq!(
         times.column(1).as_primitive::<arrow::datatypes::TimestampMillisecondType>().values(),
@@ -657,7 +657,7 @@ async fn changes_key_lookup_decodes_only_located_pages() {
     }
     while tests::close(&store).is_some() {}
     let mut session = tests::session(&store, 64 << 20).await;
-    let table = "table_changes('Measure.Map', 0, 2)";
+    let table = "(SELECT * FROM changes.Measure.Map WHERE block BETWEEN 0 AND 2)";
     let full_sql = format!("SELECT count(*) FROM {table}");
     let full = metric(&mut session, &full_sql, "payloads_read").await;
     assert!(!full.is_empty(), "history scan must expose native counters");
@@ -765,7 +765,7 @@ async fn an_account_key_narrows_under_every_spelling() {
     for (source, values, measures) in [
         (r#""Measure"."Map" VERSION AS OF 1"#, &[42_u32][..], &["rows_read"][..]),
         (
-            "table_changes('Measure.Map', 0, 2)",
+            "(SELECT * FROM changes.Measure.Map WHERE block BETWEEN 0 AND 2)",
             &[42, 999_999],
             &["payloads_read", "payloads_cached"],
         ),
@@ -1037,7 +1037,7 @@ async fn absent_keys_return_zero_rows_identically_across_predicates() {
         &[1000]
     );
     for (sql, expected) in [
-        (format!("SELECT key_0, block, hashed, value FROM {map} WHERE key_0 = 5"), Vec::new()),
+        (format!("SELECT key_0, block, value FROM {map} WHERE key_0 = 5"), Vec::new()),
         (format!("SELECT key_0, block, value FROM {map} WHERE key_0 IN (5)"), Vec::new()),
         (
             format!("SELECT key_0, block, value FROM {map} VERSION AS OF 1 WHERE key_0 = 0"),
@@ -1051,7 +1051,9 @@ async fn absent_keys_return_zero_rows_identically_across_predicates() {
         (String::from(r#"SELECT value FROM "Measure"."Optional" WHERE key_0 = 6"#), Vec::new()),
         (format!("SELECT key_0 FROM {map}"), vec![vec!["1"]]),
         (
-            String::from("SELECT value FROM table_changes('Measure.Map', 0, 2) WHERE key_0 = 5"),
+            String::from(
+                "SELECT value FROM changes.Measure.Map WHERE block BETWEEN 0 AND 2 AND key_0 = 5",
+            ),
             Vec::new(),
         ),
     ] {
@@ -1059,15 +1061,13 @@ async fn absent_keys_return_zero_rows_identically_across_predicates() {
     }
 }
 
-#[tokio::test]
-async fn cross_join_retains_typed_list_fields() {
+fn samples(values: [u16; 2]) -> (shukuzo_test_utils::directory::Scratch, Arc<Store>) {
     let metadata = storage_metadata(
         ("Measure", 7),
         "Measure",
         "Samples",
         v14::StorageEntryType::Plain(meta_type::<Vec<u16>>()),
     );
-    let values = [7_u16, 29];
     let state = BTreeMap::from([
         (Vec::from(CODE), metadata_code(1, 1, metadata)),
         (
@@ -1075,7 +1075,27 @@ async fn cross_join_retains_typed_list_fields() {
             Vec::from(values).encode(),
         ),
     ]);
-    let (_directory, store, _, _) = tests::closed(vec![state; 3], Default::default(), None, &[]);
+    let (directory, store, _, _) = tests::closed(vec![state; 3], Default::default(), None, &[]);
+    (directory, store)
+}
+
+#[tokio::test]
+async fn subscripts_of_qualified_calls_read_the_result() {
+    let (_directory, store) = samples([7, 29]);
+    let mut session = tests::session(&store, 64 << 20).await;
+    for call in ["Measure.Samples()", "(Measure.Samples())"] {
+        let batch = tests::rows(&mut session, &format!("SELECT {call}[2]")).await;
+        assert_eq!(
+            ScalarValue::try_from_array(batch.column(0), 0).unwrap(),
+            ScalarValue::UInt16(Some(29))
+        );
+    }
+}
+
+#[tokio::test]
+async fn cross_join_retains_typed_list_fields() {
+    let values = [7_u16, 29];
+    let (_directory, store) = samples(values);
     let session = tests::session(&store, 64 << 20).await;
     let sql = "SELECT a.value AS first, b.value AS second
         FROM Measure.Samples a CROSS JOIN Measure.Samples b";
@@ -1161,7 +1181,7 @@ async fn accounts_read_as_utf8_at_every_depth_and_refuse_missing_ss58_format() {
     let (_no_fmt_dir, no_fmt_store, _, _) =
         tests::closed(vec![states[0].clone(); 3], Default::default(), None, &[]);
     let mut no_fmt = tests::session(&no_fmt_store, 64 << 20).await;
-    let blocks = tests::rows(&mut no_fmt, "SELECT number FROM blocks WHERE number = 4094").await;
+    let blocks = tests::rows(&mut no_fmt, "SELECT block FROM blocks WHERE block = 4094").await;
     assert_eq!(blocks.num_rows(), 1);
     let error = match no_fmt
         .execute("SELECT value.account FROM Measure.Map", ParamValues::List(Vec::new()))
@@ -1408,7 +1428,7 @@ async fn value_equality_preserves_widened_runs_and_optional_values() {
     let mut session = tests::session(&store, 64 << 20).await;
     let forty_two = tests::rows(
         &mut session,
-        "SELECT block, value FROM table_changes('Measure.Map', 4094, 4095) WHERE value = 42 ORDER BY block",
+        "SELECT block, value FROM changes.Measure.Map WHERE block BETWEEN 4094 AND 4095 AND value = 42 ORDER BY block",
     )
     .await;
     assert_eq!(forty_two.num_rows(), 2);
@@ -1417,7 +1437,7 @@ async fn value_equality_preserves_widened_runs_and_optional_values() {
 
     let big = tests::rows(
         &mut session,
-        "SELECT block, value FROM table_changes('Measure.Map', 4094, 4095) WHERE value = 70000",
+        "SELECT block, value FROM changes.Measure.Map WHERE block BETWEEN 4094 AND 4095 AND value = 70000",
     )
     .await;
     assert_eq!(big.num_rows(), 1);
@@ -1426,7 +1446,7 @@ async fn value_equality_preserves_widened_runs_and_optional_values() {
 
     let negative = tests::rows(
         &mut session,
-        "SELECT count(*) FROM table_changes('Measure.Map', 4094, 4095) WHERE value = -1",
+        "SELECT count(*) FROM changes.Measure.Map WHERE block BETWEEN 4094 AND 4095 AND value = -1",
     )
     .await;
     assert_eq!(
@@ -1534,16 +1554,16 @@ async fn value_equality_keeps_rows_when_added_nested_option_member_flattens_and_
     let mut session = tests::session(&store, 64 << 20).await;
     let reference = tests::rows(
         &mut session,
-        "SELECT value FROM table_changes('Measure.Added', 4094, 4095) \
-         WHERE block = 4095 AND key_0 = 1",
+        "SELECT value FROM changes.Measure.Added \
+         WHERE block BETWEEN 4094 AND 4095 AND block = 4095 AND key_0 = 1",
     )
     .await;
     let outer_none = ScalarValue::try_from_array(reference.column(0), 0).unwrap();
 
     let mut filtered = session
         .execute(
-            "SELECT block, key_0 FROM table_changes('Measure.Added', 4094, 4095) \
-             WHERE value = $1 ORDER BY block, key_0",
+            "SELECT block, key_0 FROM changes.Measure.Added \
+             WHERE block BETWEEN 4094 AND 4095 AND value = $1 ORDER BY block, key_0",
             ParamValues::List(vec![ScalarAndMetadata::new(outer_none, None)]),
         )
         .await

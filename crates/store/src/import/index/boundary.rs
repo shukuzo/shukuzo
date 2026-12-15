@@ -85,10 +85,6 @@ impl Boundary {
         Ok(changes)
     }
 
-    pub(crate) fn is_account(&self) -> bool {
-        self.newer.is_account()
-    }
-
     pub(crate) fn current_field(&self) -> &arrow::datatypes::FieldRef {
         self.newer.field()
     }

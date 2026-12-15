@@ -70,7 +70,8 @@ fn generated_chain()
 /// block, through the node at `flight`: plain digits, `0x` and lowercase hex for every binary
 /// value, and NULL as the table's NULL, CSV's empty field and JSON's null.
 fn forms_print_one_text(flight: &str, genesis: &str) {
-    let sql = "SELECT number, hash, justification, named_struct('hash', parent_hash) AS parent FROM blocks";
+    let sql =
+        "SELECT block, hash, timestamp, named_struct('hash', parent_hash) AS parent FROM blocks";
     let output = |format| {
         let output = binary::run(&["query", "--connect", flight, "--format", format, sql]);
         String::from_utf8(output.stdout).unwrap()
@@ -84,20 +85,18 @@ fn forms_print_one_text(flight: &str, genesis: &str) {
         .collect();
     assert_eq!(
         cells,
-        [["number", "hash", "justification", "parent"], ["0", genesis, "NULL", parent.as_str()]]
+        [["block", "hash", "timestamp", "parent"], ["0", genesis, "NULL", parent.as_str()]]
     );
     assert_eq!(
         output("csv"),
-        format!(
-            "\"number\",\"hash\",\"justification\",\"parent\"\n0,\"{genesis}\",,\"{parent}\"\n"
-        )
+        format!("\"block\",\"hash\",\"timestamp\",\"parent\"\n0,\"{genesis}\",,\"{parent}\"\n")
     );
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&output("json")).unwrap(),
         serde_json::json!([{
-            "number": 0,
+            "block": 0,
             "hash": genesis,
-            "justification": null,
+            "timestamp": null,
             "parent": {"hash": format!("0x{}", "00".repeat(32))},
         }])
     );
@@ -153,7 +152,7 @@ fn node_starts_and_stops() {
             binary::rpc(&rpc_address, "chain_getBlockHash", serde_json::json!([0]), wait::ANSWER,),
             genesis.as_str()
         );
-        let document = include_str!("../../../../../docs/QUERYING.md");
+        let document = include_str!("../../../../../docs/OPERATING.md");
         let section = document.split("\n## Pin a finalized block\n").nth(1).unwrap();
         let request: serde_json::Value =
             serde_json::from_str(section.split("-d '").nth(1).unwrap().split('\'').next().unwrap())
@@ -165,7 +164,7 @@ fn node_starts_and_stops() {
             wait::ANSWER,
         );
         assert_eq!(finalized, genesis.as_str());
-        let section = document.split("\n## JSON-RPC\n").nth(1).unwrap();
+        let section = document.split("\n## Call a runtime API\n").nth(1).unwrap();
         let mut request: serde_json::Value =
             serde_json::from_str(section.split("-d '").nth(1).unwrap().split('\'').next().unwrap())
                 .unwrap();
@@ -183,16 +182,20 @@ fn node_starts_and_stops() {
         let version: sp_version::RuntimeVersion =
             parity_scale_codec::DecodeAll::decode_all(&mut &bytes[..]).unwrap();
         assert_eq!(version.spec_version, 447);
-        let command = section
+        let document = include_str!("../../../../../docs/QUERYING.md");
+        let command = document
+            .split("\n## Call the runtime\n")
+            .nth(1)
+            .unwrap()
             .split("```sh\n")
-            .nth(2)
+            .nth(1)
             .unwrap()
             .split("\n```")
             .next()
             .unwrap()
             .replace("\\\n", " ");
         let (arguments, sql) = command.split_once('"').unwrap();
-        let sql = sql.strip_suffix('"').unwrap().replace("BLOCK", "0");
+        let sql = sql.strip_suffix('"').unwrap().replace("8870703", "0");
         let mut arguments: Vec<_> = arguments
             .split_whitespace()
             .skip(1)
@@ -216,8 +219,14 @@ fn node_starts_and_stops() {
             .lines()
             .find(|line| line.starts_with("shukuzo query \""))
             .unwrap();
-        let sql = example.strip_prefix("shukuzo query \"").unwrap().strip_suffix('"').unwrap();
-        let output = binary::run(&["query", "--connect", flight.as_str(), "--format", "json", sql]);
+        let sql = example
+            .strip_prefix("shukuzo query \"")
+            .unwrap()
+            .strip_suffix('"')
+            .unwrap()
+            .replace("8870703", "0");
+        let output =
+            binary::run(&["query", "--connect", flight.as_str(), "--format", "json", &sql]);
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
             serde_json::json!([{"blocks": 1}])

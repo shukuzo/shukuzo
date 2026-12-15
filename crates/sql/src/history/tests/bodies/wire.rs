@@ -36,3 +36,33 @@ pub(crate) enum Phase {
     Finalization,
     Initialization,
 }
+
+#[derive(Encode, TypeInfo)]
+pub(crate) enum OuterV1 {
+    #[codec(index = 7)]
+    Ledger(InnerV1),
+}
+
+#[derive(Encode, TypeInfo)]
+pub(crate) enum InnerV1 {
+    #[codec(index = 0)]
+    Batch(Vec<OuterV1>),
+    #[codec(index = 1)]
+    Store(u64),
+}
+
+#[derive(Encode, TypeInfo)]
+pub(crate) enum OuterV2 {
+    #[codec(index = 7)]
+    Ledger(InnerV2),
+}
+
+#[derive(Encode, TypeInfo)]
+pub(crate) enum InnerV2 {
+    #[codec(index = 0)]
+    Batch(Vec<OuterV2>),
+    #[codec(index = 1)]
+    Other(u64),
+    #[codec(index = 5)]
+    Store(u64),
+}

@@ -53,6 +53,21 @@ fn members<'key>(key: &'key [u8], parts: &[Program], selected: &[usize]) -> Vec<
 }
 
 #[test]
+fn signed_and_unsigned_keys_have_no_common_domain() {
+    let pair = || (declaration::<u32>().1, declaration::<i32>().1);
+    let (unsigned, signed) = pair();
+    assert!(matches!(
+        TypeDomain::compile(vec![unsigned, signed], admission()),
+        Err(AlignmentError::Incompatible)
+    ));
+    let (older, newer) = pair();
+    assert!(matches!(
+        Boundary::new(&domain(older), &domain(newer), &mut admission()),
+        Err(AlignmentError::Incompatible)
+    ));
+}
+
+#[test]
 fn a_key_keeps_its_membership_when_the_declared_integer_widens() {
     let (narrow, old) = declaration::<u16>();
     let (wide, new) = declaration::<u32>();

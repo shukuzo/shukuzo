@@ -40,7 +40,7 @@ async fn generated_surface_has_no_stubs() {
         panic!("unexpected metadata version")
     };
     let rows =
-        tests::rows(&mut session, "SELECT table_schema, table_name FROM information_schema.tables")
+        tests::rows(&mut session, "SELECT table_schema, table_name FROM information_schema.tables WHERE table_catalog = 'chain'")
             .await;
     let schemas = rows.column(0).as_string::<i32>();
     let names = rows.column(1).as_string::<i32>();
@@ -50,7 +50,7 @@ async fn generated_surface_has_no_stubs() {
         .collect();
     let default_schema = session.state().config_options().catalog.default_schema.clone();
     let mut tables: BTreeSet<_> =
-        ["blocks", "chains", "events", "extrinsics", "runtimes", "runtime_history"]
+        ["blocks", "calls", "chains", "events", "extrinsics", "metadata", "runtimes"]
             .into_iter()
             .map(|name| TableReference::partial(default_schema.clone(), name))
             .collect();
@@ -68,24 +68,10 @@ async fn generated_surface_has_no_stubs() {
         actual.symmetric_difference(&tables).collect::<Vec<_>>(),
         Vec::<&TableReference>::new()
     );
-    // Table functions exist only in a statement's planning state, beside its calls.
     assert_eq!(
         session.state().table_functions().keys().cloned().collect::<BTreeSet<_>>(),
-        BTreeSet::from(
-            ["events", "generate_series", "index", "range", "table_changes"].map(ToOwned::to_owned)
-        )
+        BTreeSet::from(["events", "generate_series", "keys", "range"].map(String::from))
     );
-    for sql in [
-        "SELECT * FROM runtime_call('Core', 'version', block => 0)",
-        "SELECT * FROM view_function('Proxy', 'is_superset', 0, 0, block => 0)",
-    ] {
-        let error = session
-            .prepare(sql, ParamValues::List(Vec::new()), false)
-            .await
-            .map(|(plan, _)| plan)
-            .unwrap_err();
-        assert!(shukuzo_core::error::report(&error).contains("not found"), "{error}");
-    }
     assert!(entries > 100);
     let error = session
         .prepare("SELECT * FROM \"Core\".\"version\"()", ParamValues::List(Vec::new()), false)
@@ -131,13 +117,13 @@ async fn generated_storage_names_preserve_metadata() {
     let (_directory, store, _, _document) = closed(states, Default::default(), None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     for sql in [
-        r#"SELECT value FROM table_changes('Visible."value.dot"', 4095, 4095) WHERE block = 4095"#,
+        r#"SELECT value FROM changes.Visible."value.dot" WHERE block = 4095 AND block = 4095"#,
         "SELECT value FROM \"pallet.dot\".\"value.dot\"",
         "SELECT value FROM \"pallet.dot\".\"value.dot\" VERSION AS OF 4095",
-        "SELECT value FROM datafusion.\"pallet.dot\".\"value.dot\" VERSION AS OF 4095",
+        "SELECT value FROM chain.\"pallet.dot\".\"value.dot\" VERSION AS OF 4095",
         "WITH r AS (SELECT value FROM \"pallet.dot\".\"value.dot\" VERSION AS OF 4095) SELECT value FROM r",
         "SELECT a.value FROM \"pallet.dot\".\"value.dot\" VERSION AS OF 4095 a JOIN \"pallet.dot\".\"value.dot\" VERSION AS OF 4094 b ON a.value = b.value + 1",
-        "SELECT value FROM table_changes('\"pallet.dot\".\"value.dot\"', 4095, 4095) WHERE block = 4095",
+        "SELECT value FROM changes.\"pallet.dot\".\"value.dot\" WHERE block = 4095 AND block = 4095",
     ] {
         let rows = tests::rows(&mut session, sql).await;
         assert_eq!(rows.num_rows(), 1, "{sql}");
@@ -155,14 +141,14 @@ async fn generated_storage_names_preserve_metadata() {
             .unwrap_err();
         let message = shukuzo_core::error::report(&error);
         assert!(
-            message.contains("no runtime of the chain declares the storage entry")
+            message.contains("no runtime of the chain declares")
                 || message.contains("unsupported table version"),
             "{sql}: {error}"
         );
     }
     for sql in [
         r#"SELECT r.value AS "value.dot" FROM "pallet.dot"."value.dot" VERSION AS OF 4094 AS r"#,
-        r#"WITH "selected.rows" AS (SELECT r.value FROM datafusion."pallet.dot"."value.dot" VERSION AS OF 4094 r) SELECT a.value AS "value.dot" FROM "selected.rows" a JOIN "pallet.dot"."value.dot" VERSION AS OF 4094 b ON a.value = b.value"#,
+        r#"WITH "selected.rows" AS (SELECT r.value FROM chain."pallet.dot"."value.dot" VERSION AS OF 4094 r) SELECT a.value AS "value.dot" FROM "selected.rows" a JOIN "pallet.dot"."value.dot" VERSION AS OF 4094 b ON a.value = b.value"#,
     ] {
         let row = tests::rows(&mut session, sql).await;
         assert_eq!(row.num_rows(), 1);
@@ -271,7 +257,9 @@ async fn storage_history_omits_an_unwritten_block_between_writes() {
             store.close_all().unwrap();
         }
         let mut session = tests::session(&store, 64 << 20).await;
-        let changes = |from, to| format!("table_changes('Visible.Value', {from}, {to})");
+        let changes = |from, to| {
+            format!("(SELECT * FROM changes.Visible.Value WHERE block BETWEEN {from} AND {to})")
+        };
         let rows = tests::rows(
             &mut session,
             &format!("SELECT block, value FROM {} ORDER BY block", changes(1, 3)),
@@ -308,32 +296,40 @@ async fn keep_the_captured_metadata() {
         runtimes::setup(&states, json!({}), json!({}), 0);
     let before = tests::session(&store, 64 << 20).await;
     runtimes::append(&store, &mut authority, &headers[1], &states[0], &states[1]);
-    // reason: block 2 is the first executed by the code written at block 1.
+    let upgrade = tests::session(&store, 64 << 20).await;
+    // Block 2 is the first executed by the code written at block 1.
     runtimes::append(&store, &mut authority, &headers[2], &states[1], &states[2]);
     let after = tests::session(&store, 64 << 20).await;
-    // reason: a session lists every pallet a runtime through its head declares.
     for (session, present, absent) in
-        [(&before, &["Before"][..], &["After"][..]), (&after, &["Before", "After"][..], &[][..])]
+        [(&before, "Before", "After"), (&upgrade, "Before", "After"), (&after, "After", "Before")]
     {
-        let tables = session.state().catalog_list().catalog("datafusion").unwrap();
-        for pallet in present {
-            assert!(tables.schema(pallet).unwrap().table_names().contains(&"Value".into()));
-        }
-        for pallet in absent {
-            assert!(tables.schema(pallet).is_none());
-        }
+        let tables = session.state().catalog_list().catalog("chain").unwrap();
+        assert_eq!(tables.schema(present).unwrap().table_names(), ["Value"]);
+        assert!(tables.schema(absent).is_none());
     }
     let sql = r#"SELECT value FROM "Before"."Value""#;
     let rows = after.prepare(sql, ParamValues::List(Vec::new()), false).await.err();
+    let call = after
+        .prepare("SELECT Before.Value(block => 0)", ParamValues::List(Vec::new()), false)
+        .await
+        .err();
+    let missing = after
+        .prepare("SELECT Never.Value()", ParamValues::List(Vec::new()), false)
+        .await
+        .expect_err("no runtime declared Never.Value");
+    assert_eq!(
+        crate::error::wording(&missing).to_string(),
+        "no runtime of the chain declares Never.Value"
+    );
     let fields = after.schema(sql, ParamValues::List(Vec::new())).await.err();
-    for error in [rows, fields] {
-        let error = error.expect("Before.Value is listed but absent at the point");
+    for error in [rows, fields, call] {
+        let error = error.expect("Before.Value is absent at the point");
         assert_eq!(
             crate::error::wording(&error).to_string(),
             "Before.Value is not declared at block 2. It is declared over blocks 0 to 1."
         );
     }
-    let catalog = before.state().catalog_list().catalog("datafusion").unwrap();
+    let catalog = before.state().catalog_list().catalog("chain").unwrap();
     let pallet = catalog.schema("Before").unwrap();
     let error =
         pallet.table("Value").await.err().expect("a later publication cannot supply the fields");
@@ -341,9 +337,8 @@ async fn keep_the_captured_metadata() {
         if message == "the declaration history for Before.Value at block 0 changed after the catalogue was opened"));
 }
 
-/// A head lists the entries of every runtime the store's codes declare. Pruning that forgets
-/// the one code declaring an entry takes it out of the next session's listing, though the
-/// head's own metadata is the same before and after.
+/// Pruning the last code that declared an entry changes the history, while the head
+/// continues to list only its own entries.
 #[tokio::test]
 async fn pruning_a_code_drops_its_entries_from_the_listing() {
     let codes = [
@@ -374,8 +369,7 @@ async fn pruning_a_code_drops_its_entries_from_the_listing() {
     runtimes::append_remaining(&store, &mut authority, &headers, &states);
     while tests::close(&store).is_some() {}
     let head = Head::new(Arc::clone(&store));
-    let listing = "SELECT table_schema FROM information_schema.columns WHERE table_schema IN ('Kept', 'Removed') AND column_name = 'value' ORDER BY table_schema";
-    let mut listed = Vec::new();
+    let listing = "SELECT table_schema FROM information_schema.columns WHERE table_catalog = 'chain' AND table_schema IN ('Kept', 'Removed') AND column_name = 'value' ORDER BY table_schema";
     for pruned in [false, true] {
         if pruned {
             assert!(store.prune().unwrap().is_some());
@@ -383,7 +377,12 @@ async fn pruning_a_code_drops_its_entries_from_the_listing() {
         let mut session = head.session(None, 64 << 20).unwrap().unwrap();
         let rows = tests::rows(&mut session, listing).await;
         let schemas = rows.column(0).as_string::<i32>();
-        listed.push(schemas.iter().flatten().map(str::to_owned).collect::<Vec<_>>());
+        assert_eq!(schemas.iter().collect::<Vec<_>>(), [Some("Kept")]);
+        let names = store
+            .read_view()
+            .declared_names(shukuzo_store::code::declared::Kind::Storage, 0..=199)
+            .unwrap();
+        assert_eq!(names.contains_key("Removed"), !pruned);
         if !pruned {
             let at = sp_runtime::generic::BlockId::Number(199);
             let earlier = head.session(Some(&at), 64 << 20).unwrap().unwrap();
@@ -402,7 +401,6 @@ async fn pruning_a_code_drops_its_entries_from_the_listing() {
             }
         }
     }
-    assert_eq!(listed, [vec!["Kept", "Removed"], vec!["Kept"]]);
 }
 
 #[tokio::test]
@@ -551,7 +549,7 @@ async fn changes_preserve_compatible_metadata() {
     let (_directory, store, _, _document) = closed(states, Default::default(), None, &[]);
     let session = tests::session(&store, 64 << 20).await;
     for (relation, expected) in [
-        ("table_changes('Visible.Value', 4094, 4095)", vec![11, 12]),
+        ("(SELECT * FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095)", vec![11, 12]),
         ("\"Visible\".\"Value\" VERSION AS OF 4093", vec![10]),
         ("\"Visible\".\"Value\"", vec![12]),
     ] {
@@ -627,7 +625,7 @@ async fn a_member_projection_ignores_a_changed_sibling() {
         ];
         let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
         let mut session = tests::session(&store, 64 << 20).await;
-        let changes = "table_changes('Visible.Value', 4094, 4095)";
+        let changes = "(SELECT * FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095)";
         for sql in [
             format!("SELECT value.{member} FROM {changes} ORDER BY block"),
             format!("SELECT value['{member}'] FROM {changes} ORDER BY block"),
@@ -646,7 +644,7 @@ async fn a_member_projection_ignores_a_changed_sibling() {
         }
         let error = session
             .prepare(
-                "SELECT value FROM table_changes('Visible.Value', 4094, 4095)",
+                "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095",
                 ParamValues::List(Vec::new()),
                 false,
             )
@@ -677,7 +675,7 @@ async fn a_scalar_does_not_declare_a_record_member() {
     ];
     let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
     let session = tests::session(&store, 64 << 20).await;
-    let sql = "SELECT value.amount FROM table_changes('Visible.Value', 4094, 4095)";
+    let sql = "SELECT value.amount FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095";
     let error = session
         .prepare(sql, ParamValues::List(Vec::new()), false)
         .await
@@ -715,7 +713,7 @@ async fn refusal_names_the_actual_earlier_declaration_through_a_bare_value() {
         runtimes::append(&store, &mut authority, header, &states[position - 1], &states[position]);
     }
     let session = tests::session(&store, 64 << 20).await;
-    let sql = "SELECT value FROM table_changes('Visible.Value', 4094, 4096)";
+    let sql = "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4096";
     let error = session
         .prepare(sql, ParamValues::List(Vec::new()), false)
         .await
@@ -753,7 +751,7 @@ async fn an_enum_tag_does_not_require_its_payloads_to_align() {
     let mut session = tests::session(&store, 64 << 20).await;
     let rows = tests::rows(
         &mut session,
-        "SELECT value.tag FROM table_changes('Visible.Value', 4094, 4095) ORDER BY block",
+        "SELECT value.tag FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095 ORDER BY block",
     )
     .await;
     let tags = rows.column(0).as_string_view();
@@ -795,7 +793,7 @@ async fn value_projection_does_not_use_the_changed_key_arity() {
     let mut session = tests::session(&store, 64 << 20).await;
     let row = tests::rows(
         &mut session,
-        "SELECT value FROM table_changes('Visible.Value', 4094, 4095) WHERE hashed IS NOT NULL ORDER BY block",
+        "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095 AND value IS NOT NULL ORDER BY block",
     )
     .await;
     assert_eq!(row.column(0).as_primitive::<arrow::datatypes::UInt16Type>().values(), &[8, 9]);
@@ -844,7 +842,7 @@ async fn a_key_equality_encodes_the_literal_under_each_runtime() {
     let mut session = tests::session(&store, 64 << 20).await;
     let keys = tests::rows(
         &mut session,
-        "SELECT key_0 FROM table_changes('Visible.Value', 4094, 4095) ORDER BY value",
+        "SELECT key_0 FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095 ORDER BY value",
     )
     .await;
     assert_eq!(keys.num_rows(), 4);
@@ -852,7 +850,7 @@ async fn a_key_equality_encodes_the_literal_under_each_runtime() {
         let argument = ScalarValue::try_from_array(keys.column(0), row).unwrap();
         let (plan, _) = session
             .prepare(
-                "SELECT value FROM table_changes('Visible.Value', 4094, 4095) WHERE key_0 = $1 ORDER BY block",
+                "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095 AND key_0 = $1 ORDER BY block",
                 vec![argument].into(),
                 false,
             )
@@ -906,11 +904,7 @@ async fn a_key_equality_narrows_by_a_bound_operand_only() {
     let _ = tests::rows(&mut scan, &with_block("key_0 = value")).await;
     assert_eq!(scan.control().blocks_read(), 2);
     let error = session
-        .prepare(
-            "SELECT * FROM table_changes('Measure.Map', 4094, random())",
-            ParamValues::List(Vec::new()),
-            false,
-        )
+        .prepare("SELECT * FROM keys(random())", ParamValues::List(Vec::new()), false)
         .await
         .map(|(plan, _)| plan)
         .unwrap_err();
@@ -956,7 +950,7 @@ async fn changes_over_three_runtime_runs_are_one_scan() {
     while tests::close(&store).is_some() {}
     let changes = |blocks: usize, order: &str| {
         format!(
-            "SELECT block, value FROM table_changes('Visible.Value', 4094, {}) ORDER BY block{order}",
+            "SELECT block, value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND {} ORDER BY block{order}",
             4093 + blocks
         )
     };
@@ -996,7 +990,7 @@ async fn changes_over_three_runtime_runs_are_one_scan() {
     let read = async |blocks: usize, order: &str, pool: Arc<dyn MemoryPool>| {
         let mut session = head.served(&declared, pool).unwrap();
         let sql = format!(
-            "SELECT block, value IS NULL FROM table_changes('Visible.Value', 4094, {}) ORDER BY block{order}",
+            "SELECT block, value IS NULL FROM changes.Visible.Value WHERE block BETWEEN 4094 AND {} ORDER BY block{order}",
             4093 + blocks
         );
         tests::rows(&mut session, &sql).await.num_rows()
@@ -1058,7 +1052,7 @@ async fn a_dropped_member_reads_null_under_the_type_of_the_whole_chain() {
         let (_directory, store, _, _) =
             tests::bootstrapped::<4>(first, states, Default::default(), &setup);
         let mut session = tests::session(&store, 64 << 20).await;
-        let changes = "table_changes('Visible.Value', 4094, 4096)";
+        let changes = "(SELECT * FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4096)";
         for selection in ["value.frozen", "value.frozen, value"] {
             let sql = format!("SELECT {selection} FROM {changes} ORDER BY block");
             let rows = tests::rows(&mut session, &sql).await;
@@ -1077,9 +1071,18 @@ async fn a_dropped_member_reads_null_under_the_type_of_the_whole_chain() {
         }
         let mut fields = Vec::new();
         for (relation, expected) in [
-            ("table_changes('Visible.Value', 4093, 4094)", vec![(11, Some(2))]),
-            ("table_changes('Visible.Value', 4094, 4095)", vec![(11, Some(2)), (12, None)]),
-            ("table_changes('Visible.Value', 4095, 4096)", vec![(12, None), (13, None)]),
+            (
+                "(SELECT * FROM changes.Visible.Value WHERE block BETWEEN 4093 AND 4094)",
+                vec![(11, Some(2))],
+            ),
+            (
+                "(SELECT * FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095)",
+                vec![(11, Some(2)), (12, None)],
+            ),
+            (
+                "(SELECT * FROM changes.Visible.Value WHERE block BETWEEN 4095 AND 4096)",
+                vec![(12, None), (13, None)],
+            ),
             ("Visible.Value VERSION AS OF 4094", vec![(11, Some(2))]),
             ("Visible.Value VERSION AS OF 4095", vec![(12, None)]),
             ("Visible.Value", vec![(13, None)]),
@@ -1098,7 +1101,7 @@ async fn a_dropped_member_reads_null_under_the_type_of_the_whole_chain() {
 
         let error = session
             .prepare(
-                "SELECT value.missing FROM table_changes('Visible.Value', 4095, 4096)",
+                "SELECT value.missing FROM changes.Visible.Value WHERE block BETWEEN 4095 AND 4096",
                 ParamValues::List(Vec::new()),
                 false,
             )
@@ -1180,8 +1183,16 @@ async fn an_incompatible_value_reads_on_either_side_of_its_change() {
         tests::bootstrapped::<5>(integer, states, Default::default(), &setup);
     let mut session = tests::session(&store, 64 << 20).await;
     for (relation, datatype, count) in [
-        ("table_changes('Visible.Value', 4093, 4094)", arrow::datatypes::DataType::UInt32, 1),
-        ("table_changes('Visible.Value', 4095, 4096)", arrow::datatypes::DataType::Boolean, 2),
+        (
+            "(SELECT * FROM changes.Visible.Value VERSION AS OF 4094 WHERE block BETWEEN 4093 AND 4094)",
+            arrow::datatypes::DataType::UInt32,
+            1,
+        ),
+        (
+            "(SELECT * FROM changes.Visible.Value VERSION AS OF 4096 WHERE block BETWEEN 4095 AND 4096)",
+            arrow::datatypes::DataType::Boolean,
+            2,
+        ),
         ("Visible.Value VERSION AS OF 4094", arrow::datatypes::DataType::UInt32, 1),
         ("Visible.Value VERSION AS OF 4096", arrow::datatypes::DataType::Boolean, 1),
         ("Visible.Value VERSION AS OF 4093", arrow::datatypes::DataType::UInt32, 1),
@@ -1191,7 +1202,9 @@ async fn an_incompatible_value_reads_on_either_side_of_its_change() {
         assert_eq!((rows.column(0).data_type(), rows.num_rows()), (&datatype, count), "{relation}");
     }
     for (first, last) in [(4094, 4095), (4096, 4097)] {
-        let sql = format!("SELECT value FROM table_changes('Visible.Value', {first}, {last})");
+        let sql = format!(
+            "SELECT value FROM changes.Visible.Value VERSION AS OF {last} WHERE block BETWEEN {first} AND {last}"
+        );
         let error = session
             .prepare(&sql, ParamValues::List(Vec::new()), false)
             .await
@@ -1206,13 +1219,13 @@ async fn an_incompatible_value_reads_on_either_side_of_its_change() {
     }
     let rows = tests::rows(
         &mut session,
-        "SELECT value FROM table_changes('Visible.Value', 4094, 4097) WHERE block = 4097",
+        "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4097 AND block = 4097",
     )
     .await;
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[12]);
     let error = session
         .prepare(
-            "SELECT value FROM table_changes('Visible.Value', 4094, 4097) WHERE block = 4095",
+            "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4097 AND block = 4095",
             ParamValues::List(Vec::new()),
             false,
         )
@@ -1260,23 +1273,25 @@ async fn only_deletes_belong_to_the_last_declaration_of_a_removed_prefix() {
     let before = code(vec![pallet("Visible", meta_type::<u32>())]);
     let after = code(Vec::new());
     for delete in [true, false] {
-        let mut end = BTreeMap::from([(CODE.to_vec(), after.clone())]);
+        let mut end = BTreeMap::from([(CODE.to_vec(), before.clone())]);
         if !delete {
             let _ = end.insert(key.clone(), 11_u32.encode());
         }
         let states = vec![
             BTreeMap::from([(CODE.to_vec(), before.clone()), (key.clone(), 7_u32.encode())]),
             BTreeMap::from([(CODE.to_vec(), after.clone()), (key.clone(), 8_u32.encode())]),
+            end.clone(),
             end,
         ];
-        let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
+        let setup = tests::Setup { format: None, snapshots: &[], close: true };
+        let (_directory, store, _, _) =
+            tests::bootstrapped::<4>(before.clone(), states, Default::default(), &setup);
         let mut session = tests::session(&store, 64 << 20).await;
-        let sql = "SELECT block, hashed, value FROM table_changes('Visible.Value', 4095, 4095)";
+        let sql = "SELECT block, value FROM changes.Visible.Value WHERE block = 4095";
         if delete {
             let rows = tests::rows(&mut session, sql).await;
             assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4095]);
             assert!(rows.column(1).is_null(0));
-            assert!(rows.column(2).is_null(0));
         } else {
             use futures::TryStreamExt as _;
             let stream = session.stream(sql, ParamValues::List(Vec::new())).await.unwrap();
@@ -1307,7 +1322,7 @@ async fn a_delete_under_the_previous_prefix_belongs_to_the_same_exact_name() {
     let mut session = tests::session(&store, 64 << 20).await;
     let rows = tests::rows(
         &mut session,
-        "SELECT block, value FROM table_changes('Visible.Value', 4095, 4095) ORDER BY value NULLS FIRST",
+        "SELECT block, value FROM changes.Visible.Value WHERE block = 4095 ORDER BY value NULLS FIRST",
     )
     .await;
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4095, 4095]);
@@ -1335,7 +1350,7 @@ async fn aligned_query_exports_keep_their_field_and_buffer_owners() {
         BTreeMap::from([(CODE.to_vec(), runtime), (key, vec![Item { amount: 12 }].encode())]),
     ];
     let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
-    let sql = "SELECT value FROM table_changes('Visible.Value', 4094, 4095)";
+    let sql = "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095";
 
     let session = tests::session(&store, 64 << 20).await;
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
@@ -1400,7 +1415,7 @@ async fn table_columns_do_not_read_history() {
         let (_directory, store, _, _, _document) =
             runtimes::setup(core::slice::from_ref(&state), json!({}), json!({}), first);
         let mut session = tests::session(&store, 64 << 20).await;
-        let rows = tests::rows(&mut session, "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'Visible' ORDER BY table_name, ordinal_position").await;
+        let rows = tests::rows(&mut session, "SELECT table_name, column_name FROM information_schema.columns WHERE table_catalog = 'chain' AND table_schema = 'Visible' ORDER BY table_name, ordinal_position").await;
         let [tables, names] = [0, 1].map(|column| rows.column(column).as_string::<i32>());
         let columns: Vec<_> = (0..rows.num_rows())
             .map(|row| (tables.value(row).to_owned(), names.value(row).to_owned()))
@@ -1409,7 +1424,7 @@ async fn table_columns_do_not_read_history() {
             columns,
             ["Value"]
                 .into_iter()
-                .flat_map(|table| ["block", "timestamp", "hashed", "value"]
+                .flat_map(|table| ["block", "timestamp", "value"]
                     .map(|column| (table.to_owned(), column.to_owned())))
                 .collect::<Vec<_>>()
         );
@@ -1423,9 +1438,10 @@ async fn table_columns_do_not_read_history() {
             .await
             .unwrap();
         let owners = Arc::strong_count(&store);
-        for sql in
-            [r#"SELECT * FROM "Visible"."Value" WHERE block >= 4095"#, "SELECT body FROM blocks"]
-        {
+        for sql in [
+            r#"SELECT * FROM "Visible"."Value" WHERE block >= 4095"#,
+            "SELECT extrinsic FROM extrinsics",
+        ] {
             let command = CommandStatementQuery { query: sql.into(), transaction_id: None };
             let result = server
                 .get_schema(attached(FlightDescriptor::new_cmd(prost::Message::encode_to_vec(
@@ -1459,7 +1475,7 @@ async fn table_columns_do_not_read_history() {
         {
             assert_eq!(
                 tests::rows(&mut session, sql).await.num_rows(),
-                if sql.contains("SELECT") { 1 } else { 4 },
+                if sql.contains("SELECT") { 1 } else { 3 },
                 "{sql}"
             );
         }
@@ -1478,7 +1494,7 @@ async fn table_columns_do_not_read_history() {
         runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
     runtimes::append_remaining(&store, &mut authority, &headers, &states);
     let session = tests::session(&store, 64 << 20).await;
-    let tables = session.state().catalog_list().catalog("datafusion").unwrap();
+    let tables = session.state().catalog_list().catalog("chain").unwrap();
     for schema in ["public", "Visible"] {
         let declarations = tables.schema(schema).unwrap();
         for name in declarations.table_names() {
@@ -1490,7 +1506,7 @@ async fn table_columns_do_not_read_history() {
                         fields.fields().iter().map(|field| field.name().as_str()).collect();
                     (columns.join(", "), " WHERE block BETWEEN 1 AND 2")
                 }
-                "events" => (String::from("*"), " WHERE block < 0"),
+                "events" | "calls" => (String::from("*"), " WHERE block < 0"),
                 _ => (String::from("*"), ""),
             };
             let plan = session
@@ -1560,7 +1576,7 @@ async fn recursive_values_read_as_their_bytes_at_each_block() {
             );
         }
         if case == "upgraded" {
-            let sql = "SELECT * FROM table_changes('Visible.Value', 4094, 4095)";
+            let sql = "SELECT * FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095";
             let error = session
                 .prepare(sql, ParamValues::List(Vec::new()), false)
                 .await
@@ -1571,11 +1587,10 @@ async fn recursive_values_read_as_their_bytes_at_each_block() {
         if case == "deleted" {
             // reason: the range form keeps the authenticated deletion as a row without a value.
             let rows = tests::rows(&mut session,
-                "SELECT block, hashed, value FROM table_changes('Visible.Value', 4094, 4095) ORDER BY block",
+                "SELECT block, value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095 ORDER BY block",
             ).await;
             assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094]);
             assert_eq!(rows.column(1).null_count(), 1);
-            assert_eq!(rows.column(2).null_count(), 1);
         }
     }
 }
@@ -1599,7 +1614,7 @@ async fn blocks_after_the_head_refuse_points_and_ranges() {
             "SELECT * FROM \"Visible\".\"Value\" VERSION AS OF 4096".to_owned(),
             "Visible.Value VERSION AS OF 4096: this session reads up to block 4095.",
         ),
-        ("SELECT * FROM table_changes('Visible.Value', 4096, 4096)".to_owned(), "4096"),
+        ("SELECT * FROM changes.Visible.Value WHERE block = 4096".to_owned(), "4096"),
     ] {
         let error =
             session.prepare(&sql, ParamValues::List(Vec::new()), false).await.map(|(plan, _)| plan);
@@ -1660,9 +1675,9 @@ async fn empty_declared_entry_is_absent() {
         assert_eq!(rows, []);
     }
     for sql in [
-        r#"SELECT block, hashed, value FROM "Visible"."Empty""#.to_owned(),
-        r#"SELECT block, hashed, value FROM "Visible"."Empty" VERSION AS OF 4094"#.to_owned(),
-        "SELECT * FROM table_changes('Visible.Empty', 4094, 4095)".to_owned(),
+        r#"SELECT block, value FROM "Visible"."Empty""#.to_owned(),
+        r#"SELECT block, value FROM "Visible"."Empty" VERSION AS OF 4094"#.to_owned(),
+        "SELECT * FROM changes.Visible.Empty WHERE block BETWEEN 4094 AND 4095".to_owned(),
     ] {
         for suffix in ["", " LIMIT 0"] {
             let rows = tests::rows(&mut session, &format!("{sql}{suffix}")).await;
@@ -1704,8 +1719,8 @@ async fn schema_bindings_use_parameters() {
         .unwrap();
     let repeated = session.prepare(sql, parameters, false).await.map(|(plan, _)| plan).unwrap();
     let historical = session.prepare(
-        "SELECT value FROM table_changes(source => $1, block_start => 4094, block_end => 4093 + 2) WHERE block = $2 + 2",
-        vec![ScalarValue::Utf8(Some("Visible.Value".into())), ScalarValue::UInt32(Some(4093))].into(),
+        "SELECT value FROM changes.Visible.Value WHERE block BETWEEN $1 AND 4093 + 2 AND block = $2 + 2",
+        vec![ScalarValue::UInt32(Some(4094)), ScalarValue::UInt32(Some(4093))].into(),
         false,
     ).await.map(|(plan, _)| plan).unwrap();
     for (plan, expected) in [(first, 12), (second, 11), (repeated, 12), (historical, 12)] {
@@ -1722,7 +1737,7 @@ async fn schema_bindings_use_parameters() {
     )
     .await;
     assert_eq!(rows.column(0).as_primitive::<arrow::datatypes::Int64Type>().values(), &[2]);
-    let sql = "SELECT count(*) FROM TABLE_CHANGES(block_end => $2, block_start => $1, source => 'Visible.Value')";
+    let sql = "SELECT count(*) FROM changes.Visible.Value WHERE block BETWEEN $1 AND $2";
     for (end, count) in [(4094, 1), (4095, 2)] {
         let plan = session
             .prepare(
@@ -1739,34 +1754,6 @@ async fn schema_bindings_use_parameters() {
     let series = tests::rows(&mut session, "SELECT * FROM range(1, 2)").await;
     assert_eq!(series.num_rows(), 1);
     for (sql, diagnostic) in [
-        (r#"SELECT * FROM LATERAL "Pallet"."view_fn"(1, 2)"#, "must use a bare name"),
-        ("SELECT * FROM range(1, 2) JOIN api.method(1, 2) ON true", "must use a bare name"),
-        (
-            "SELECT * FROM unknown JOIN TABLE_CHANGES('Visible.Value', 4094, block_end => $1) ON true",
-            "No value found for placeholder",
-        ),
-        (
-            "SELECT * FROM TABLE_CHANGES('Visible.Value', source => 'Visible.Value')",
-            "repeated argument",
-        ),
-        ("SELECT * FROM TABLE_CHANGES(block_start => 4094)", "missing argument"),
-        ("SELECT * FROM TABLE_CHANGES(c => 4094)", "unknown argument"),
-        ("SELECT * FROM generate_series(start := 1, stop := 2)", "Unsupported function argument"),
-        (
-            "SELECT * FROM table_changes('Visible.Value', block_start := 4093)",
-            "Unsupported function argument",
-        ),
-        ("SELECT * FROM table_changes('Visible.Value', BLOCK_START => 4093)", "unknown argument"),
-        (
-            "SELECT * FROM LATERAL table_changes('Visible.Value', block_start := 4094)",
-            "Unsupported function argument",
-        ),
-        (
-            "SELECT * FROM table_changes('Visible.Value', 4094, block_start => 4095)",
-            "repeated argument",
-        ),
-        ("SELECT * FROM Visible.table_changes(4094)", "must use a bare name"),
-        ("SELECT * FROM table_changes()", "invalid arguments"),
         (
             "SELECT * FROM Visible.Value VERSION AS OF -1",
             "VERSION AS OF -1: a block is a number from 0 to 4095.",
@@ -1775,11 +1762,6 @@ async fn schema_bindings_use_parameters() {
             "SELECT * FROM Visible.Value VERSION AS OF value",
             "VERSION AS OF value: a block is a number from 0 to 4095.",
         ),
-        (
-            "SELECT * FROM table_changes('Visible.Value', 4095, 4094)",
-            "invalid table_changes range 4095..=4094",
-        ),
-        ("SELECT * FROM table_changes('Visible.Value', NULL)", "invalid table_changes range"),
     ] {
         let error = session
             .prepare(sql, ParamValues::List(Vec::new()), false)
@@ -1805,9 +1787,8 @@ async fn schema_bindings_use_parameters() {
             10,
         ),
         (
-            r#"SELECT value FROM "table_changes"($1, $2, $2)"#,
-            vec![ScalarValue::Utf8(Some("Visible.Value".into())), ScalarValue::UInt32(Some(4094))]
-                .into(),
+            r#"SELECT value FROM "changes"."Visible"."Value" WHERE block = $1"#,
+            vec![ScalarValue::UInt32(Some(4094))].into(),
             11,
         ),
     ] {
@@ -1995,7 +1976,7 @@ async fn saved_examples_execute() {
     let mut session = tests::session(&store, 64 << 20).await;
     let rows = tests::rows(
         &mut session,
-        "SELECT key_0, block, value FROM table_changes('Types.Nodes', 4094, 4096) ORDER BY block, key_0",
+        "SELECT key_0, block, value FROM changes.Types.Nodes WHERE block BETWEEN 4094 AND 4096 ORDER BY block, key_0",
     )
     .await;
     let values = tests::opaque(rows.column(2));
@@ -2011,7 +1992,8 @@ async fn saved_examples_execute() {
             .map(|(key, block, node)| (key, block, node.encode()))
     );
     let rows =
-        tests::rows(&mut session, include_str!("../../../../../docs/types/options.sql")).await;
+        tests::rows(&mut session, "SELECT block, value IS NULL AS removed, value.tag, value.\"Some\".tag AS inner_tag, \
+         value.\"Some\".\"Some\" AS inner_value FROM changes.Types.Options WHERE block >= 4093 ORDER BY block").await;
     let removed = rows.column(1).as_boolean();
     let tags = rows.column(2).as_string_view();
     let inner_tags = rows.column(3).as_string_view();
@@ -2045,11 +2027,7 @@ async fn heads_before_the_first_history_point_have_no_typed_relations() {
         assert_eq!(store.first_history_point().unwrap(), 4093);
         let mut session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
         let storage = session
-            .prepare(
-                "SELECT block, hashed, value FROM Visible.Value",
-                ParamValues::List(Vec::new()),
-                false,
-            )
+            .prepare("SELECT block, value FROM Visible.Value", ParamValues::List(Vec::new()), false)
             .await
             .map(|(plan, _)| plan);
         assert_eq!(storage.is_ok(), typed, "{storage:?}");
@@ -2092,7 +2070,7 @@ async fn open_table_changes_read_the_first_history_point() {
     let mut session = tests::session(&store, 64 << 20).await;
     let rows = tests::rows(
         &mut session,
-        "SELECT block, value FROM table_changes('Visible.Value', 4093, 4095) ORDER BY block",
+        "SELECT block, value FROM changes.Visible.Value WHERE block BETWEEN 4093 AND 4095 ORDER BY block",
     )
     .await;
     assert_eq!(
@@ -2208,7 +2186,7 @@ async fn whole_rows_check_key_arity_even_when_the_last_entry_is_keyless() {
     let mut session = tests::session(&store, 64 << 20).await;
     let error = session
         .prepare(
-            "SELECT * FROM table_changes('Visible.Value', 4094, 4095)",
+            "SELECT * FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095",
             ParamValues::List(Vec::new()),
             false,
         )
@@ -2218,7 +2196,7 @@ async fn whole_rows_check_key_arity_even_when_the_last_entry_is_keyless() {
     assert!(message.contains("key_0") && message.contains("4095"), "{message}");
     let rows = tests::rows(
         &mut session,
-        "SELECT value FROM table_changes('Visible.Value', 4094, 4095) WHERE hashed IS NOT NULL ORDER BY block",
+        "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095 AND value IS NOT NULL ORDER BY block",
     ).await;
     assert_eq!(rows.column(0).as_primitive::<arrow::datatypes::UInt16Type>().values(), &[8, 9]);
 }
@@ -2245,7 +2223,7 @@ async fn aligned_schema_drops_registry_local_type_numbers() {
     assert!(!point.schema().field(0).metadata().contains_key("scale_type"));
     let range = tests::rows(
         &mut session,
-        "SELECT value FROM table_changes('Visible.Value', 4094, 4095) ORDER BY block",
+        "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095 ORDER BY block",
     )
     .await;
     assert_eq!(range.column(0).as_primitive::<UInt32Type>().values(), &[8, 9]);
@@ -2276,7 +2254,7 @@ async fn a_missing_runtime_leaves_an_old_prefix_owner_uncertain() {
         &tests::Setup { format: None, snapshots: &[], close: false },
     );
     let session = tests::session(&store, 64 << 20).await;
-    let sql = "SELECT value FROM table_changes('Visible.Value', 4096, 4096)";
+    let sql = "SELECT value FROM changes.Visible.Value WHERE block = 4096";
     let error = session
         .prepare(sql, ParamValues::List(Vec::new()), false)
         .await
@@ -2310,7 +2288,7 @@ async fn a_read_below_the_first_kept_state_is_refused_at_its_own_first_block() {
     let head = Head::new(Arc::clone(&store));
     for (sql, refused) in [
         ("SELECT count(*) FROM extrinsics WHERE block BETWEEN 1 AND 150", "extrinsics"),
-        ("SELECT count(*) FROM table_changes('Kept.Value', 1, 150)", "table_changes"),
+        ("SELECT count(*) FROM changes.Kept.Value WHERE block BETWEEN 1 AND 150", "changes"),
     ] {
         let session = head.session(None, 64 << 20).unwrap().unwrap();
         let Err(error) = session.stream(sql, ParamValues::List(Vec::new())).await else {
@@ -2389,7 +2367,7 @@ async fn unused_key_uses_latest_transparent_hasher_not_earlier_opaque() {
     let session = tests::session(&store, 64 << 20).await;
     let (plan, _) = session
         .prepare(
-            "SELECT value FROM table_changes('Visible.Map', 4094, 4095)",
+            "SELECT value FROM changes.Visible.Map WHERE block BETWEEN 4094 AND 4095",
             ParamValues::List(Vec::new()),
             false,
         )
@@ -2453,7 +2431,7 @@ async fn aligned_value_drops_disagreeing_modifier_and_default() {
     let session = tests::session(&store, 64 << 20).await;
     let mixed = session
         .schema(
-            "SELECT value FROM table_changes('Visible.Value', 4094, 4095)",
+            "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095",
             ParamValues::List(Vec::new()),
         )
         .await
@@ -2463,7 +2441,7 @@ async fn aligned_value_drops_disagreeing_modifier_and_default() {
     let single = tests::session(&store, 64 << 20)
         .await
         .schema(
-            "SELECT value FROM table_changes('Visible.Value', 4095, 4095)",
+            "SELECT value FROM changes.Visible.Value WHERE block = 4095",
             ParamValues::List(Vec::new()),
         )
         .await
@@ -2509,7 +2487,7 @@ async fn storage_root_option_distinguishes_removed_key_from_stored_none() {
     let rows = tests::rows(
         &mut session,
         "SELECT block, value IS NULL AS removed, value.tag, value.\"Some\" \
-         FROM table_changes('Visible.Value', 4093, 4095) ORDER BY block",
+         FROM changes.Visible.Value WHERE block BETWEEN 4093 AND 4095 ORDER BY block",
     )
     .await;
     let blocks = rows.column(0).as_primitive::<UInt32Type>();
@@ -2556,7 +2534,7 @@ async fn missing_point_entry_refuses_with_all_declaring_runs() {
         ),
         (
             r#"SELECT value FROM "Absent"."Value" VERSION AS OF 2"#,
-            "no runtime of the chain declares the storage entry Absent.Value",
+            "no runtime of the chain declares Absent.Value",
         ),
     ] {
         let session = tests::session(&store, 64 << 20).await;

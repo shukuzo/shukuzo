@@ -69,7 +69,7 @@ async fn versions_bind_to_their_authored_sources() {
     let mut session = tests::session(&store, 64 << 20).await;
     let row = tests::rows(
         &mut session,
-        r#"SELECT l.value, r.value AS right_value, s.value AS suffix_value, t.value AS repeated FROM "Measure"."Left" VERSION AS OF 4094 l CROSS JOIN datafusion."Measure"."Right" VERSION AS OF 4094 r CROSS JOIN "Measure"."Left_at" VERSION AS OF 4094 s CROSS JOIN "Measure"."Left" VERSION AS OF 4094 t"#,
+        r#"SELECT l.value, r.value AS right_value, s.value AS suffix_value, t.value AS repeated FROM "Measure"."Left" VERSION AS OF 4094 l CROSS JOIN chain."Measure"."Right" VERSION AS OF 4094 r CROSS JOIN "Measure"."Left_at" VERSION AS OF 4094 s CROSS JOIN "Measure"."Left" VERSION AS OF 4094 t"#,
     )
     .await;
     assert_eq!(row.num_rows(), 1);
@@ -83,11 +83,11 @@ async fn versions_bind_to_their_authored_sources() {
         ),
         (
             r#"SELECT * FROM "Measure"."Missing" VERSION AS OF 4094"#,
-            "no runtime of the chain declares the storage entry Measure.Missing",
+            "no runtime of the chain declares Measure.Missing",
         ),
         (
             r#"SELECT * FROM "Missing"."Left" VERSION AS OF 4094"#,
-            "no runtime of the chain declares the storage entry Missing.Left",
+            "no runtime of the chain declares Missing.Left",
         ),
         (r#"SELECT * FROM other."Measure"."Left" VERSION AS OF 4094"#, "unsupported table version"),
         (r#"SELECT * FROM "Measure"."Left_at"(4094)"#, "must use a bare name"),
@@ -163,7 +163,7 @@ async fn prepared_tables_end_with_statement() {
     let session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
     let (plan, statement) = session
         .prepare(
-            "SELECT block, value FROM table_changes('Measure.Left', 4094) ORDER BY block",
+            "SELECT block, value FROM changes.Measure.Left WHERE block >= 4094 ORDER BY block",
             ParamValues::List(Vec::new()),
             false,
         )
@@ -250,41 +250,31 @@ async fn point_reads_keep_the_native_value_schema_and_do_not_read_before_poll() 
     }
 
     let mut session = tests::session(&store, 64 << 20).await;
-    let rows = tests::rows(
-        &mut session,
-        "SELECT block, hashed, value FROM Measure.Left VERSION AS OF 4095",
-    )
-    .await;
+    let rows =
+        tests::rows(&mut session, "SELECT block, value FROM Measure.Left VERSION AS OF 4095").await;
     assert_eq!(rows.num_rows(), 0);
     let schema = rows.schema();
     let value = schema.field_with_name("value").unwrap();
     assert!(value.metadata().is_empty());
 }
 
-async fn missing_raw_coverage(sql: &str, expected: &str) {
-    let (_directory, store, _, _) = super::store(3, None);
-    let session = super::session(&store, 64 << 20).await;
-    let error = session.prepare(sql, ParamValues::List(Vec::new()), false).await.err().unwrap();
-    assert!(shukuzo_core::error::report(&error).contains(expected), "{sql}: {error}");
-}
-
 #[tokio::test]
 async fn temporal_changes_require_their_whole_window_before_reading() {
     let prefix = frame_decode::storage::encode_storage_key_prefix("Ledger", "Map");
-    let states = super::raw_states(&super::ledger_map(), &prefix, 3, 2);
-    let (_directory, store, _, _) = super::closed(states, Default::default(), None, &[]);
-    let session = super::session(&store, 64 << 20).await;
-    let sql = "SELECT count(*) FROM table_changes('Ledger.Map', 4091, 4095) LIMIT 0";
+    let states = tests::raw_states(&tests::ledger_map(), &prefix, 3, 2);
+    let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
+    let session = tests::session(&store, 64 << 20).await;
+    let sql = "SELECT count(*) FROM changes.Ledger.Map WHERE block BETWEEN 4091 AND 4095 LIMIT 0";
     let error = session.prepare(sql, ParamValues::List(Vec::new()), false).await.err().unwrap();
     let report = shukuzo_core::error::report(&error);
     assert!(report.contains("no history is kept at block 4091"), "{report}");
 }
 
 #[tokio::test]
-async fn temporal_runtime_history_refuses_unknown_intervals_before_reading() {
-    missing_raw_coverage(
-        "SELECT count(*) FROM runtime_history LIMIT 0",
-        "runtime_history cannot establish the runtime at block",
-    )
-    .await;
+async fn runtimes_start_after_the_bootstrap_state() {
+    let (_directory, store, _, _) = tests::store(3, None);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let rows = tests::rows(&mut session, "SELECT first_block, last_block FROM runtimes").await;
+    assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4093]);
+    assert_eq!(rows.column(1).as_primitive::<UInt32Type>().values(), &[4095]);
 }

@@ -1,27 +1,29 @@
 use std::sync::Arc;
 
 use arrow::array::{Array as _, AsArray as _};
-use arrow::datatypes::UInt16Type;
+use arrow::datatypes::{UInt8Type, UInt16Type};
 use serde_json::{Value, json};
 use shukuzo_core::merkle::StorageBytes;
 use shukuzo_store::StoreError;
 use shukuzo_store::chain::Request;
 use shukuzo_store::pruning::Pruning;
 
-use crate::history::tests::{self, store};
+use crate::history::tests;
 use crate::session::{Head, Session};
 use crate::table;
 
 #[tokio::test]
 async fn preserve_accepted_input() {
-    let (_directory, _source, proven, input) = store(0, None);
+    let (_directory, _source, proven, input) = tests::store(0, None);
     let original: Value = serde_json::from_slice(&input).unwrap();
     for present in [false, true] {
         let mut document = original.clone();
         if present {
             document["name"] = json!("A quoted \"chain\" \u{d55c}\u{ae00}");
             document["forkId"] = json!("fork-1");
-            document["properties"] = json!({"ss58Format": 42});
+            document["id"] = json!("example");
+            document["properties"] =
+                json!({"ss58Format": 42, "tokenSymbol": "UNIT", "tokenDecimals": 9});
         }
         let (chain, storage) = Request::new(
             &serde_json::to_vec(&document).unwrap(),
@@ -60,24 +62,25 @@ async fn preserve_accepted_input() {
         assert_eq!(row.num_rows(), 1);
         assert_eq!(
             row.schema().fields().iter().map(|field| field.name().as_str()).collect::<Vec<_>>(),
-            ["genesis_hash", "name", "ss58_format", "fork_id"]
+            ["id", "name", "ss58_format", "token_symbol", "token_decimals"]
         );
-        let genesis = store.chain().genesis().hash();
-        assert_eq!(row.column(0).as_fixed_size_binary().value(0), genesis.as_bytes());
-        assert!(row.column(1).is_valid(0));
-        for column in 2..4 {
+        for (index, property) in [(0, "id"), (1, "name")] {
+            assert!(row.column(index).is_valid(0));
+            assert_eq!(
+                row.column(index).as_string::<i32>().value(0),
+                document[property].as_str().unwrap()
+            );
+        }
+        for column in 2..5 {
             assert_eq!(row.column(column).is_valid(0), present);
         }
         if present {
-            assert_eq!(
-                row.column(1).as_string::<i32>().value(0),
-                "A quoted \"chain\" \u{d55c}\u{ae00}"
-            );
             assert_eq!(row.column(2).as_primitive::<UInt16Type>().value(0), 42);
-            assert_eq!(row.column(3).as_string::<i32>().value(0), "fork-1");
+            assert_eq!(row.column(3).as_string::<i32>().value(0), "UNIT");
+            assert_eq!(row.column(4).as_primitive::<UInt8Type>().value(0), 9);
         }
     }
-    for field in ["name", "forkId"] {
+    for field in ["id", "name", "forkId"] {
         let mut document = original.clone();
         document[field] = json!(42);
         assert!(matches!(

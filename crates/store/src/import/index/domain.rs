@@ -63,10 +63,6 @@ impl TypeDomain {
         self.domain.field()
     }
 
-    pub(crate) const fn is_account(&self) -> bool {
-        self.domain.is_account()
-    }
-
     pub(crate) fn seek(
         &self,
         value: &dyn Array,

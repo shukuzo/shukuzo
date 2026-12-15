@@ -122,7 +122,7 @@ async fn block_limit_completes_with_bounded_batches() {
         .register_table("blocks", Arc::new(block::table(&prepared, 1..=LAST).unwrap()))
         .unwrap();
     let rows =
-        context.sql("SELECT number FROM blocks LIMIT 1").await.unwrap().collect().await.unwrap();
+        context.sql("SELECT block FROM blocks LIMIT 1").await.unwrap().collect().await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].num_rows(), 1);
     assert_eq!(rows[0].column(0).as_primitive::<UInt32Type>().value(0), 1);
@@ -143,7 +143,7 @@ async fn block_limit_completes_with_bounded_batches() {
     pool.batches.store(0, Ordering::Relaxed);
     pool.bytes.store(0, Ordering::Relaxed);
     let mut stream =
-        context.sql("SELECT number FROM blocks").await.unwrap().execute_stream().await.unwrap();
+        context.sql("SELECT block FROM blocks").await.unwrap().execute_stream().await.unwrap();
     let mut numbers = Vec::new();
     let mut batches = 0;
     while let Some(batch) = stream.try_next().await.unwrap() {
@@ -158,9 +158,9 @@ async fn block_limit_completes_with_bounded_batches() {
     for (bytes, sql) in [
         (
             UInt32Array::from(vec![1_u32]).get_array_memory_size() - 1,
-            "SELECT number FROM blocks LIMIT 1",
+            "SELECT block FROM blocks LIMIT 1",
         ),
-        (bound - 1, "SELECT number FROM blocks"),
+        (batch_bytes - 1, "SELECT block FROM blocks"),
     ] {
         let refused = Arc::new(Pool::new(bytes));
         let small = SessionContext::new_with_state(
@@ -219,7 +219,7 @@ async fn header_scans_grow_per_batch_and_file() {
     let blocks = block::table(&prepared, scanned).unwrap();
     let _ = context.register_table("blocks", Arc::new(blocks)).unwrap();
     let batches =
-        context.sql("SELECT number, header FROM blocks").await.unwrap().collect().await.unwrap();
+        context.sql("SELECT block, hash FROM blocks").await.unwrap().collect().await.unwrap();
     assert_eq!(batches.len(), 3);
     for (index, batch) in batches.iter().enumerate() {
         let first = 32 * (1 + index as u32);

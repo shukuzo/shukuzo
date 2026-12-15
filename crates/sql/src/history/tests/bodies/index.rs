@@ -1,5 +1,5 @@
 use crate::history::tests;
-use crate::history::tests::bodies::{self, Call, EventRecord, Ledger, metadata};
+use crate::history::tests::bodies::{self, Call, EventRecord, Ledger};
 use crate::history::tests::{closed, runtimes};
 use crate::session::{Head, Session};
 use arrow::array::AsArray as _;
@@ -28,15 +28,6 @@ use std::sync::Arc;
 #[derive(Encode, TypeInfo)]
 struct Other([u8; 32]);
 
-#[derive(Encode, TypeInfo)]
-struct Key(u32);
-
-#[derive(Encode, TypeInfo)]
-struct Signed(i32);
-
-#[derive(Encode, TypeInfo)]
-struct Unused(u16);
-
 fn prefix(name: &str) -> Vec<u8> {
     frame_decode::storage::encode_storage_key_prefix("Storage", name).to_vec()
 }
@@ -46,7 +37,7 @@ fn path(ty: scale_info::Type) -> Path<PortableForm> {
 }
 
 fn store() -> (Scratch, Arc<Store>, Vec<u8>) {
-    let runtime = |upgraded| {
+    let runtime = |upgraded, name: &str| {
         let entries = [
             ("First", if upgraded { meta_type::<Other>() } else { meta_type::<AccountId32>() }, 1),
             ("Second", meta_type::<AccountId32>(), 1),
@@ -66,22 +57,25 @@ fn store() -> (Scratch, Arc<Store>, Vec<u8>) {
             docs: Vec::new(),
         })
         .collect();
-        metadata_code(1, 1, metadata(meta_type::<MultiAddress<AccountId32, u32>>(), entries).into())
+        let mut metadata = bodies::metadata(meta_type::<MultiAddress<AccountId32, u32>>(), entries);
+        metadata.pallets[0].name = String::from(name);
+        metadata_code(1, 1, metadata.into())
     };
     let before = BTreeMap::from([
-        (CODE.to_vec(), runtime(false)),
+        (CODE.to_vec(), runtime(false, "Ledger")),
         (prefix("Events"), Vec::<EventRecord>::new().encode()),
         ([prefix("First"), vec![3; 32]].concat(), 1_u32.encode()),
         ([prefix("Second"), vec![5; 32]].concat(), 1_u32.encode()),
         ([prefix("Pair"), vec![3; 64]].concat(), 1_u32.encode()),
     ]);
     let mut middle = before.clone();
+    let _ = middle.insert(CODE.to_vec(), runtime(false, "Renamed"));
     let _ = middle.insert([prefix("First"), vec![3; 32]].concat(), 2_u32.encode());
     let _ = middle.insert([prefix("First"), vec![5; 32]].concat(), 2_u32.encode());
     let _ = middle.remove(&[prefix("Second"), vec![5; 32]].concat());
     let _ = middle.insert([prefix("Pair"), vec![7; 32], vec![8; 32]].concat(), 1_u32.encode());
     let mut after = middle.clone();
-    let _ = after.insert(CODE.to_vec(), runtime(true));
+    let _ = after.insert(CODE.to_vec(), runtime(true, "Renamed"));
     let _ = after.insert([prefix("First"), Other([5; 32]).encode()].concat(), 2_u32.encode());
     let _ = after.remove(&[prefix("First"), vec![3; 32]].concat());
     let _ = after.insert([prefix("Second"), vec![3; 32]].concat(), 3_u32.encode());
@@ -110,7 +104,7 @@ async fn arguments_use_indexed_key_domains() {
     let mut session = tests::session(&store, 64 << 20).await;
     let account = AccountId32::new([3; 32]);
     let address = account.to_ss58check_with_version(42_u16.into());
-    let sql = "SELECT * FROM index('sp_core::crypto::AccountId32', X'0303030303030303030303030303030303030303030303030303030303030303', 4094, 4095) ORDER BY block, entry, key";
+    let sql = "SELECT * FROM keys(X'0303030303030303030303030303030303030303030303030303030303030303') WHERE block BETWEEN 4094 AND 4095 ORDER BY block, name, key";
     let found = tests::rows(&mut session, sql).await;
     let text = sql.replace(
         "X'0303030303030303030303030303030303030303030303030303030303030303'",
@@ -124,136 +118,29 @@ async fn arguments_use_indexed_key_domains() {
         .err()
         .unwrap();
     assert!(shukuzo_core::error::report(&error).contains(&foreign), "{error}");
+    for invalid in ["NULL", "7", "X'03'"] {
+        let sql = format!("SELECT key FROM keys({invalid}) WHERE block BETWEEN 4094 AND 4095");
+        let error =
+            session.prepare(&sql, ParamValues::List(Vec::new()), false).await.err().unwrap();
+        let report = shukuzo_core::error::report(&error);
+        assert!(report.contains("invalid lookup value at block 4094"), "{report}");
+    }
+    assert_eq!(
+        found.column(2).as_string_view().iter().collect::<Vec<_>>(),
+        [Some("Ledger"), Some("Renamed")]
+    );
+    assert_eq!(found.column(5).as_boolean().iter().collect::<Vec<_>>(), [Some(false), Some(true)]);
     assert_eq!(found.num_rows(), 2);
     assert_eq!(
         found.column(3).as_string_view().iter().collect::<Vec<_>>(),
         [Some("First"), Some("Second")]
     );
-
-    let requested = path(Key::type_info());
-    for case in ["decoy", "ambiguous", "upgrade"] {
-        let runtime = |wide: bool| {
-            let mut entries = vec![v15::StorageEntryMetadata {
-                name: "Unused",
-                modifier: v15::StorageEntryModifier::Optional,
-                ty: v15::StorageEntryType::Plain(meta_type::<Unused>()),
-                default: Vec::new(),
-                docs: Vec::new(),
-            }];
-            for (name, wide) in [("First", wide), ("Second", wide || case == "ambiguous")] {
-                entries.push(v15::StorageEntryMetadata {
-                    name,
-                    modifier: v15::StorageEntryModifier::Optional,
-                    ty: v15::StorageEntryType::Map {
-                        hashers: vec![v15::StorageHasher::Identity],
-                        key: if wide { meta_type::<Signed>() } else { meta_type::<Key>() },
-                        value: meta_type::<u8>(),
-                    },
-                    default: Vec::new(),
-                    docs: Vec::new(),
-                });
-            }
-            let mut metadata = metadata(meta_type::<MultiAddress<AccountId32, u32>>(), entries);
-            for ty in &mut metadata.types.types {
-                if ty.ty.path == path(Signed::type_info())
-                    || (case == "decoy" && ty.ty.path == path(Unused::type_info()))
-                {
-                    ty.ty.path = requested.clone();
-                }
-            }
-            metadata_code(1, 1, metadata.into())
-        };
-        let states = (0..3)
-            .map(|block| {
-                let wide = case == "upgrade" && block > 0;
-                let mut state = BTreeMap::from([
-                    (CODE.to_vec(), runtime(wide)),
-                    (prefix("Events"), Vec::<EventRecord>::new().encode()),
-                ]);
-                for (name, wide) in [("First", wide), ("Second", wide || case == "ambiguous")] {
-                    let key = if wide { Signed(70_000).encode() } else { Key(70_000).encode() };
-                    let _ = state.insert([prefix(name), key].concat(), 1_u8.encode());
-                }
-                if case == "upgrade" && block == 2 {
-                    let _ = state.remove(&[prefix("First"), Signed(70_000).encode()].concat());
-                    let _ = state
-                        .insert([prefix("First"), Signed(-7).encode()].concat(), 1_u8.encode());
-                }
-                state
-            })
-            .collect();
-        let states: Vec<_> = states;
-        let (_directory, store, headers, mut authority, _) =
-            runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
-        assert_eq!(tests::close(&store), Some(0..=0));
-        for at in 1..states.len() {
-            runtimes::append(&store, &mut authority, &headers[at], &states[at - 1], &states[at]);
-        }
-        let mut session = tests::session(&store, 64 << 20).await;
-        let query = |value: &str, from: u32, to: u32| {
-            format!(
-                "SELECT block, pallet, entry, key, present FROM index('{}', {value}, {from}, {to}) ORDER BY block, entry, present",
-                requested.segments.join("::")
-            )
-        };
-        if matches!(case, "ambiguous" | "upgrade") {
-            let error = session
-                .prepare(
-                    &format!("{} LIMIT 0", query("70000", 0, 2)),
-                    ParamValues::List(Vec::new()),
-                    false,
-                )
-                .await
-                .map(|(plan, _)| plan)
-                .unwrap_err();
-            let report = shukuzo_core::error::report(&error);
-            assert!(report.contains("different logical types"), "{report}");
-            continue;
-        }
-        let cases = [
-            ("70000", 0, 0, Key(70_000).encode(), vec![(0, "First", true), (0, "Second", true)]),
-            ("70000", 1, 2, Key(70_000).encode(), Vec::new()),
-        ];
-        for (value, from, to, encoded, entries) in cases {
-            let rows = tests::rows(&mut session, &query(value, from, to)).await;
-            assert!(rows.columns().iter().all(|column| column.null_count() == 0));
-            let actual: Vec<_> = (0..rows.num_rows())
-                .map(|row| {
-                    (
-                        rows.column(0).as_primitive::<UInt32Type>().value(row),
-                        rows.column(1).as_string_view().value(row),
-                        rows.column(2).as_string_view().value(row),
-                        rows.column(3).as_binary_view().value(row).to_vec(),
-                        rows.column(4).as_boolean().value(row),
-                    )
-                })
-                .collect();
-            let expected: Vec<_> = entries
-                .into_iter()
-                .map(|(block, name, present)| {
-                    (block, "Ledger", name, [prefix(name), encoded.clone()].concat(), present)
-                })
-                .collect();
-            assert_eq!(actual, expected, "{case}: {value} in {from}..={to}");
-        }
-
-        for value in ["-1", "70000.0", "'70000'", "NULL", "4294967296"] {
-            assert!(
-                session
-                    .prepare(&query(value, 0, 0), ParamValues::List(Vec::new()), false)
-                    .await
-                    .map(|(plan, _)| plan)
-                    .is_err(),
-                "{case}: {value}"
-            );
-        }
-    }
 }
+
+const QUERY: &str = "(SELECT * FROM keys(X'0303030303030303030303030303030303030303030303030303030303030303') WHERE block BETWEEN 4094 AND 4095)";
 
 #[tokio::test]
 async fn needs_its_sources() {
-    const QUERY: &str = "index('sp_core::crypto::AccountId32',
-        X'0303030303030303030303030303030303030303030303030303030303030303', 4094, 4095)";
     let (_directory, original, _document) = store();
     let mut session = tests::session(&original, 64 << 20).await;
     for (sql, expected) in [
@@ -261,7 +148,7 @@ async fn needs_its_sources() {
         (format!("SELECT count(*) FROM {QUERY} a JOIN {QUERY} b USING(key, block)"), 2),
         (
             format!(
-                "SELECT count(*) FROM (VALUES (1)) a(id) LEFT JOIN {QUERY} b ON false WHERE b.entry IS NULL"
+                "SELECT count(*) FROM (VALUES (1)) a(id) LEFT JOIN {QUERY} b ON false WHERE b.name IS NULL"
             ),
             1,
         ),
@@ -286,7 +173,7 @@ async fn needs_its_sources() {
     let keys = tests::rows(&mut session, &format!("SELECT * FROM {QUERY}")).await;
     assert_eq!(keys.num_rows(), 2);
     let error = session.prepare(
-        "SELECT index FROM extrinsics WHERE block = 4094 AND address.\"Id\" = '5C7C2Z5sWbytvHpuLTvzKunJpfgokjk1expression'",
+        "SELECT extrinsic FROM extrinsics WHERE block = 4094 AND address.\"Id\" = '5C7C2Z5sWbytvHpuLTvzKunJpfgokjk1expression'",
         ParamValues::List(Vec::new()), false,
     ).await.map(|(plan, _)| plan).unwrap_err();
     assert_eq!(
@@ -305,8 +192,7 @@ async fn keys_before_the_first_typed_parent_name_their_start() {
     let mut session = tests::session(&store, 64 << 20).await;
     let query = |from| {
         format!(
-            "SELECT count(*) FROM index('sp_core::crypto::AccountId32', \
-             X'0303030303030303030303030303030303030303030303030303030303030303', {from}, 4095)"
+            "SELECT count(*) FROM keys(X'0303030303030303030303030303030303030303030303030303030303030303') WHERE block BETWEEN {from} AND 4095"
         )
     };
     let error = session
@@ -328,9 +214,8 @@ async fn keys_before_the_first_typed_parent_name_their_start() {
 #[tokio::test]
 async fn accepts_a_proven_empty_source_without_its_snapshot() {
     let (directory, original, document) = store();
-    let sql = "SELECT * FROM index('sp_core::crypto::AccountId32',
-        X'0303030303030303030303030303030303030303030303030303030303030303', 4094, 4095)
-        ORDER BY block, entry, key";
+    let sql = "SELECT * FROM keys(X'0303030303030303030303030303030303030303030303030303030303030303') WHERE block BETWEEN 4094 AND 4095
+        ORDER BY block, name, key";
     let mut session = tests::session(&original, 64 << 20).await;
     let expected = tests::rows(&mut session, sql).await;
     assert_eq!(expected.num_rows(), 2);
@@ -357,8 +242,7 @@ async fn names_a_key_of_the_last_declared_entry() {
     let mut session = tests::session(&store, 64 << 20).await;
     let rows = tests::rows(
         &mut session,
-        "SELECT block, pallet, entry, key, present FROM index('sp_core::crypto::AccountId32',
-            X'0707070707070707070707070707070707070707070707070707070707070707', 4094, 4095)",
+        "SELECT block, pallet, name, key, present FROM keys(X'0707070707070707070707070707070707070707070707070707070707070707') WHERE block BETWEEN 4094 AND 4095",
     )
     .await;
     assert_eq!(rows.num_rows(), 1);
@@ -472,10 +356,11 @@ fn empty() -> accounts::Outer {
 async fn a_tuple_keeps_its_declared_order() {
     let record = (empty(), false);
     assert_eq!(record.encode(), [0, 0, 0]);
-    let rows = layout([record, (paid(), true)], "_0").await;
-    assert_eq!(rows.schema().field(3).name(), "_0");
-    assert_eq!(rows.schema().field(4).name(), "_1");
-    assert_eq!(rows.column(4).as_boolean().iter().collect::<Vec<_>>(), [Some(false), Some(true)]);
+    let rows = layout([record, (paid(), true)], &["pallet", "name", "_1"]).await;
+    assert_eq!(
+        rows.column_by_name("_1").unwrap().as_boolean().iter().collect::<Vec<_>>(),
+        [Some(false), Some(true)]
+    );
 }
 
 #[derive(Encode, TypeInfo)]
@@ -492,7 +377,7 @@ async fn an_event_in_the_phase_is_not_the_direct_event() {
             Moved { phase: accounts::Nested::Contains(paid()), other: 73, event: empty() },
             Moved { phase: accounts::Nested::Contains(empty()), other: 29, event: paid() },
         ],
-        "event",
+        &["phase", "other", "pallet", "name"],
     )
     .await;
     let phase = rows.column_by_name("phase").unwrap().as_struct();
@@ -511,7 +396,7 @@ async fn an_event_in_the_phase_is_not_the_direct_event() {
 
 async fn layout<R: TypeInfo + Encode + 'static>(
     records: [R; 2],
-    column: &str,
+    fields: &[&str],
 ) -> arrow::array::RecordBatch {
     let code =
         records_runtime::<R, accounts::Outer, accounts::Transfer>(1, "Events", Some(vec![0]), 0);
@@ -519,28 +404,44 @@ async fn layout<R: TypeInfo + Encode + 'static>(
     let before = BTreeMap::from([(CODE.to_vec(), code)]);
     let mut after = before.clone();
     let _ = after.insert(key, records.as_slice().encode());
-    let (_directory, store, _, _) =
-        tests::imported(vec![before, after.clone(), after], Default::default(), None, &[], false);
+    let (_directory, store, _, _) = tests::imported(
+        vec![before, after.clone(), after],
+        Default::default(),
+        Some(42),
+        &[],
+        false,
+    );
     let mut session = tests::session(&store, 64 << 20).await;
     let rows =
-        tests::rows(&mut session, "SELECT * FROM events WHERE block = 4094 ORDER BY index").await;
-    assert_eq!(rows.num_rows(), 2);
+        tests::rows(&mut session, "SELECT * FROM events WHERE block = 4094 ORDER BY event").await;
+    let names = |rows: &arrow::array::RecordBatch| {
+        rows.schema().fields().iter().map(|field| field.name().clone()).collect::<Vec<_>>()
+    };
+    let mut expected = vec!["block", "timestamp", "event"];
+    expected.extend_from_slice(fields);
+    expected.push("value");
+    assert_eq!(names(&rows), expected);
     assert_eq!(
-        rows.column_by_name("index").unwrap().as_primitive::<UInt32Type>().values(),
+        rows.column_by_name("event").unwrap().as_primitive::<UInt32Type>().values(),
         &[0, 1]
     );
-    let event = rows.column_by_name(column).unwrap().as_struct();
     assert_eq!(
-        event.column_by_name("pallet").unwrap().as_string_view().iter().collect::<Vec<_>>(),
+        rows.column_by_name("pallet").unwrap().as_string_view().iter().collect::<Vec<_>>(),
         [Some("Balances"), Some("Balances")]
     );
     assert_eq!(
-        event.column_by_name("name").unwrap().as_string_view().iter().collect::<Vec<_>>(),
+        rows.column_by_name("name").unwrap().as_string_view().iter().collect::<Vec<_>>(),
         [Some("Empty"), Some("Paid")]
     );
+    let typed =
+        tests::rows(&mut session, "SELECT * FROM events.Balances.Paid WHERE block = 4094").await;
+    expected.retain(|member| !matches!(*member, "pallet" | "name"));
+    assert_eq!(names(&typed), expected);
+    assert_eq!(typed.column_by_name("event").unwrap().as_primitive::<UInt32Type>().values(), &[1]);
+    let value = typed.column_by_name("value").unwrap();
     assert_eq!(
-        event.column_by_name("encoded").unwrap().as_binary_view().iter().collect::<Vec<_>>(),
-        [Some(empty().encode().as_slice()), Some(paid().encode().as_slice())]
+        rows.column_by_name("value").unwrap().as_string_view().value(1),
+        crate::export::value_text(value.as_ref(), 0).unwrap()
     );
 
     let entry = Entry::Index(path(AccountId32::type_info()));
@@ -631,8 +532,7 @@ async fn indexed_events_read_the_certified_pinned_source() {
         let (directory, store, _, document) =
             tests::imported(states.clone(), Default::default(), None, &[], closed);
         let entry = Entry::Main(Entry::of(&events).into_owned());
-        let lookup = "SELECT block, index FROM events('sp_core::crypto::AccountId32',
-            X'0303030303030303030303030303030303030303030303030303030303030303', 4094, 4095) ORDER BY block, index";
+        let lookup = "SELECT block, event FROM events(X'0303030303030303030303030303030303030303030303030303030303030303') WHERE block BETWEEN 4094 AND 4095 ORDER BY block, event";
         let mut session = tests::session(&store, 64 << 20).await;
         let rows = tests::rows(&mut session, lookup).await;
         assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4094, 4095]);
@@ -716,21 +616,20 @@ async fn an_answer_passes_once_over_a_block_and_reads_the_events_the_walk_reads(
         })
         .collect();
     states.push(BTreeMap::from([(CODE.to_vec(), code.clone())]));
-    let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
+    let (_directory, store, _, _) = closed(states, Default::default(), Some(42), &[]);
     let mut session = tests::session(&store, 256 << 20).await;
 
     let busiest = crate::probe::tests::Watch::new(values[1].encode());
     let keyed = tests::rows(
         &mut session,
-        "SELECT * FROM events('sp_core::crypto::AccountId32',
-            X'0303030303030303030303030303030303030303030303030303030303030303', 4093, 4095)
-            ORDER BY block, index",
+        "SELECT * FROM events(X'0303030303030303030303030303030303030303030303030303030303030303') WHERE block BETWEEN 4093 AND 4095
+            ORDER BY block, event",
     )
     .await;
     assert_eq!(busiest.passes(), 1);
     let walked = tests::rows(
         &mut session,
-        "SELECT * FROM events WHERE block BETWEEN 4093 AND 4095 ORDER BY block, index",
+        "SELECT * FROM events WHERE block BETWEEN 4093 AND 4095 ORDER BY block, event",
     )
     .await;
     let pairs = |rows: &arrow::record_batch::RecordBatch| {
@@ -1005,8 +904,8 @@ async fn due_snapshot_merges_previous_and_changes() {
     let rows = tests::rows(
         &mut session,
         &format!(
-            "SELECT entry, block, present FROM index('sp_core::crypto::AccountId32', X'{}', 4095, 4097) \
-             ORDER BY block, entry, present",
+            "SELECT name, block, present FROM keys(X'{}') WHERE block BETWEEN 4095 AND 4097 \
+             ORDER BY block, name, present",
             hex::encode([3; 32]),
         ),
     )
@@ -1056,9 +955,8 @@ async fn unclosed_index_queries_answer_from_the_open_blocks_without_publishing()
         (_directory, store)
     };
     let (_reference_directory, store) = world();
-    let sql = "SELECT block, pallet, entry, key, present FROM index('sp_core::crypto::AccountId32',
-        X'0303030303030303030303030303030303030303030303030303030303030303', 2, 5)
-        ORDER BY block, entry, key";
+    let sql = "SELECT block, pallet, name, key, present FROM keys(X'0303030303030303030303030303030303030303030303030303030303030303') WHERE block BETWEEN 2 AND 5
+        ORDER BY block, name, key";
     let session = tests::session(&store, 64 << 20).await;
     let (plan, capture) = session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
     let schema = Arc::new(plan.schema().as_arrow().clone());
@@ -1198,34 +1096,33 @@ async fn public_lookups_agree_with_events_and_report_whole_keys() {
     let mut session = tests::session(&store, 64 << 20).await;
     let foreign = account(3).to_ss58check_with_version(105_u16.into());
     let account = account(3).to_ss58check_with_version(42_u16.into());
-    let path = "sp_core::crypto::AccountId32";
     let indexed = tests::rows(
         &mut session,
         &format!(
-            "SELECT * FROM events('{path}', '{account}', block_start => 0, block_end => 3) ORDER BY block, index"
+            "SELECT * FROM events('{account}') WHERE block BETWEEN 0 AND 3 ORDER BY block, event"
         ),
     )
     .await;
     let ordinary = tests::rows(&mut session,
-        "SELECT * FROM events WHERE block BETWEEN 0 AND 3 AND index IN (0, 2) ORDER BY block, index",
+        "SELECT * FROM events WHERE block BETWEEN 0 AND 3 AND event IN (0, 2) ORDER BY block, event",
     ).await;
     assert_eq!(indexed, ordinary);
     assert_eq!(indexed.column(2).as_primitive::<UInt32Type>().values(), &[0, 2, 0]);
-    let sql = format!("SELECT * FROM events('{path}', '{foreign}', 0, 3)");
+    let sql = format!("SELECT * FROM events('{foreign}') WHERE block BETWEEN 0 AND 3");
     let error = session.prepare(&sql, ParamValues::List(Vec::new()), false).await.err().unwrap();
     assert!(shukuzo_core::error::report(&error).contains(&foreign), "{error}");
     let empty =
-        tests::rows(&mut session, &format!("SELECT * FROM events('{path}', '{account}', 3, 3)"))
+        tests::rows(&mut session, &format!("SELECT * FROM events('{account}') WHERE block = 3"))
             .await;
     assert_eq!(empty.num_rows(), 0);
     let keys = tests::rows(
         &mut session,
-        &format!("SELECT * FROM index('{path}', '{account}') ORDER BY block, entry"),
+        &format!("SELECT * FROM keys('{account}') ORDER BY block, name, key"),
     )
     .await;
     assert_eq!(
         keys.schema().fields().iter().map(|field| field.name().as_str()).collect::<Vec<_>>(),
-        ["block", "timestamp", "pallet", "entry", "key", "present"]
+        ["block", "timestamp", "pallet", "name", "key", "present"]
     );
     assert_eq!(keys.column(0).as_primitive::<UInt32Type>().values(), &[0, 1, 1]);
     assert_eq!(keys.column(2).as_string_view().iter().collect::<Vec<_>>(), [Some("Balances"); 3]);
@@ -1271,7 +1168,7 @@ async fn public_event_lookup_refuses_a_late_bad_record_for_an_absent_value() {
     runtimes::append(&store, &mut authority, &headers[1], &states[0], &states[1]);
     let session = tests::session(&store, 64 << 20).await;
     let error = session.prepare(
-        "SELECT * FROM events('sp_core::crypto::AccountId32', X'0303030303030303030303030303030303030303030303030303030303030303', 1, 1) LIMIT 0",
+        "SELECT * FROM events(X'0303030303030303030303030303030303030303030303030303030303030303') WHERE block BETWEEN 1 AND 1 LIMIT 0",
         ParamValues::List(Vec::new()), false,
     ).await.map(|(plan, _)| plan).unwrap_err();
     let report = shukuzo_core::error::report(&error);
@@ -1302,95 +1199,6 @@ fn posting_suffix_borrows_and_checks_its_complete_term() {
     }
 }
 
-#[derive(Encode, TypeInfo)]
-struct Wide(u64);
-
-#[tokio::test]
-async fn public_key_boundary_seeks_both_encodings_and_names_their_sides() {
-    let path = path(Key::type_info());
-    let code = |wide| {
-        let maps = ["First", "Second"].map(|name| v15::StorageEntryMetadata {
-            name,
-            modifier: v15::StorageEntryModifier::Optional,
-            ty: v15::StorageEntryType::Map {
-                hashers: vec![v15::StorageHasher::Identity],
-                key: if wide { meta_type::<Wide>() } else { meta_type::<Key>() },
-                value: meta_type::<u32>(),
-            },
-            default: Vec::new(),
-            docs: Vec::new(),
-        });
-        let mut declared = metadata(meta_type::<MultiAddress<AccountId32, u32>>(), Vec::from(maps));
-        if wide {
-            declared.pallets[0].name = String::from("Renamed");
-            for ty in &mut declared.types.types {
-                if ty.ty.path.segments.last().is_some_and(|name| name == "Wide") {
-                    ty.ty.path = path.clone();
-                }
-            }
-        }
-        metadata_code(u32::from(wide) + 1, 1, declared.into())
-    };
-    let old = |entry| [prefix(entry), Key(7).encode()].concat();
-    let new = |entry, value| [prefix(entry), Wide(value).encode()].concat();
-    let initial = BTreeMap::from([
-        (CODE.to_vec(), code(false)),
-        (old("First"), 1_u32.encode()),
-        (old("Second"), 1_u32.encode()),
-    ]);
-    let mut upgraded = initial.clone();
-    let _ = upgraded.insert(CODE.to_vec(), code(true));
-    let mut after = upgraded.clone();
-    let _ = after.remove(&old("First"));
-    let _ = after.remove(&old("Second"));
-    let _ = after.insert(new("First", 7), 1_u32.encode());
-    let _ = after.insert(new("Second", 5_000_000_000), 1_u32.encode());
-    let states = [initial, upgraded, after];
-    let (_directory, store, headers, mut authority, _) =
-        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
-    assert_eq!(tests::close(&store), Some(0..=0));
-    for at in 1..states.len() {
-        runtimes::append(&store, &mut authority, &headers[at], &states[at - 1], &states[at]);
-    }
-    let mut session = tests::session(&store, 64 << 20).await;
-    let path = path.segments.join("::");
-    let rows = tests::rows(&mut session, &format!(
-        "SELECT pallet, entry, key, present FROM index('{path}', 7, 2, 2) ORDER BY pallet, entry"
-    )).await;
-    assert_eq!(rows.num_rows(), 3);
-    assert_eq!(
-        rows.column(0).as_string_view().iter().collect::<Vec<_>>(),
-        [Some("Ledger"), Some("Ledger"), Some("Renamed")]
-    );
-    assert_eq!(
-        rows.column(2).as_binary_view().iter().collect::<Vec<_>>(),
-        [
-            Some(old("First").as_slice()),
-            Some(old("Second").as_slice()),
-            Some(new("First", 7).as_slice())
-        ]
-    );
-    assert_eq!(
-        rows.column(3).as_boolean().iter().collect::<Vec<_>>(),
-        [Some(false), Some(false), Some(true)]
-    );
-    let wide =
-        tests::rows(&mut session, &format!("SELECT key FROM index('{path}', 5000000000, 2, 2)"))
-            .await;
-    assert_eq!(wide.num_rows(), 1);
-    assert_eq!(wide.column(0).as_binary_view().value(0), new("Second", 5_000_000_000));
-    let error = session
-        .prepare(
-            &format!("SELECT * FROM index('{path}', 5000000000, 0, 2) LIMIT 0"),
-            ParamValues::List(Vec::new()),
-            false,
-        )
-        .await
-        .map(|(plan, _)| plan)
-        .unwrap_err();
-    assert!(shukuzo_core::error::report(&error).contains("block 0"));
-}
-
 #[tokio::test]
 async fn signer_equality_reads_an_index_then_falls_back_to_a_strict_run() {
     let code = |indexed| {
@@ -1411,7 +1219,7 @@ async fn signer_equality_reads_an_index_then_falls_back_to_a_strict_run() {
         metadata_code(
             1 + u32::from(!indexed),
             1,
-            metadata(meta_type::<MultiAddress<AccountId32, u32>>(), maps).into(),
+            bodies::metadata(meta_type::<MultiAddress<AccountId32, u32>>(), maps).into(),
         )
     };
     let body = |address| {
@@ -1442,15 +1250,15 @@ async fn signer_equality_reads_an_index_then_falls_back_to_a_strict_run() {
             42_u16.into(),
         );
         let query = format!(
-            "SELECT block, index FROM extrinsics WHERE block BETWEEN 4094 AND 4095
+            "SELECT block, extrinsic FROM extrinsics WHERE block BETWEEN 4094 AND 4095
             AND address.\"Id\" = '{addr}'
-            ORDER BY block, index"
+            ORDER BY block, extrinsic"
         );
         let rows = tests::rows(&mut session, &query).await;
         assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094]);
         assert_eq!(rows.column(1).as_primitive::<UInt32Type>().values(), &[0]);
         let positions = tests::rows(&mut session,
-            "SELECT block, index, address.\"Id\" FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY block",
+            "SELECT block, extrinsic, address.\"Id\" FROM extrinsics WHERE block BETWEEN 4094 AND 4095 ORDER BY block",
         ).await;
         assert_eq!(positions.num_rows(), 2);
         assert!(positions.column(2).is_null(1));
@@ -1517,9 +1325,9 @@ async fn a_signer_reads_across_runtimes_whose_signatures_differ() {
     let rows = tests::rows(
         &mut session,
         &format!(
-            "SELECT block, index, call.pallet FROM extrinsics WHERE block BETWEEN 4094 AND 4095
+            "SELECT block, extrinsic, pallet FROM calls WHERE call = 0 AND block BETWEEN 4094 AND 4095
             AND address.\"Id\" = '{addr}'
-            ORDER BY block, index"
+            ORDER BY block, extrinsic"
         ),
     )
     .await;
@@ -1590,7 +1398,7 @@ async fn a_signer_reads_its_runtimes_in_one_scan_of_the_read_components() {
         format!("FROM extrinsics WHERE block BETWEEN 4094 AND 4096 AND address.\"Id\" = '{addr}'");
     let rows = tests::rows(
         &mut session,
-        &format!("SELECT block, index, call.pallet {signed} ORDER BY block, index"),
+        &format!("SELECT block, extrinsic, pallet FROM calls WHERE block BETWEEN 4094 AND 4096 AND address.\"Id\" = '{addr}' AND call = 0 ORDER BY block, extrinsic"),
     )
     .await;
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4095, 4096]);
@@ -1603,7 +1411,7 @@ async fn a_signer_reads_its_runtimes_in_one_scan_of_the_read_components() {
     let last = tests::rows(&mut session, &last).await;
     assert_eq!(last.column(0).as_primitive::<UInt32Type>().values(), &[4096, 4095]);
 
-    let calls = format!("SELECT call {signed}");
+    let calls = format!("SELECT extensions {signed}");
     let nodes = tests::documented::partitions(&session, &calls).await;
     let scans: Vec<_> = nodes.iter().filter(|(name, _)| name == "History").collect();
     assert_eq!(scans, [&(String::from("History"), 1)], "{nodes:?}");
@@ -1650,7 +1458,7 @@ async fn a_signer_reads_its_runtimes_in_one_scan_of_the_read_components() {
     })
     .unwrap();
     // reason: the signer filter above the scan reads `address` too.
-    let read = ["address", "call"].map(String::from);
+    let read = ["address", "extensions"].map(String::from);
     assert_eq!(components, vec![read; 3]);
 }
 
@@ -1667,9 +1475,7 @@ struct Recoverable {
     recovery: u8,
 }
 
-/// A signer statement over two declarations whose signatures differ in their fields: unread, the
-/// signature takes no type, so no run's is cast to the last declaration's; read, it keeps the
-/// aligned shape.
+/// A signer filter skips each signature according to its own runtime.
 #[tokio::test]
 async fn signer_lookup_over_declarations_whose_unread_signature_differs() {
     let code = |wide: bool| {
@@ -1690,7 +1496,7 @@ async fn signer_lookup_over_declarations_whose_unread_signature_differs() {
                 docs: Vec::new(),
             })
             .collect();
-        let mut declared = metadata(meta_type::<MultiAddress<AccountId32, u32>>(), maps);
+        let mut declared = bodies::metadata(meta_type::<MultiAddress<AccountId32, u32>>(), maps);
         let name = if wide { "Recoverable" } else { "Signature" };
         let id = declared
             .types
@@ -1729,29 +1535,26 @@ async fn signer_lookup_over_declarations_whose_unread_signature_differs() {
     let signer = format!("block BETWEEN 4094 AND 4095 AND address.\"Id\" = '{addr}'");
     let calls = tests::rows(
         &mut session,
-        &format!("SELECT call.pallet, count(*) FROM extrinsics WHERE {signer} GROUP BY 1"),
+        &format!("SELECT pallet, count(*) FROM calls WHERE call = 0 AND {signer} GROUP BY 1"),
     )
     .await;
     assert_eq!(calls.num_rows(), 1);
     assert_eq!(calls.column(1).as_primitive::<arrow::datatypes::Int64Type>().values(), &[2]);
-    let signatures = tests::rows(
+    let positions = tests::rows(
         &mut session,
-        &format!("SELECT block, signature FROM extrinsics WHERE {signer} ORDER BY block"),
+        &format!(
+            "SELECT block, extrinsic FROM extrinsics WHERE {signer} ORDER BY block, extrinsic"
+        ),
     )
     .await;
-    assert_eq!(signatures.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4095]);
-    let signature = signatures.column(1).as_struct();
-    let names: Vec<_> = signature.fields().iter().map(|field| field.name().as_str()).collect();
-    assert_eq!(names, ["point", "scalar", "recovery"]);
-    let recovery = signature.column_by_name("recovery").unwrap();
-    assert!(arrow::array::Array::is_null(recovery, 0));
-    assert!(arrow::array::Array::is_valid(recovery, 1));
+    assert_eq!(positions.column(0).as_primitive::<UInt32Type>().values(), &[4094, 4095]);
 }
 
 #[tokio::test]
 async fn events_refuse_a_missing_or_ambiguous_declared_source() {
     for duplicate in [false, true] {
-        let mut declared = metadata(meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new());
+        let mut declared =
+            bodies::metadata(meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new());
         let storage = declared.pallets[0].storage.as_mut().unwrap();
         let selected = storage.entries.pop().unwrap();
         if duplicate {
@@ -1772,8 +1575,8 @@ async fn events_refuse_a_missing_or_ambiguous_declared_source() {
         for (written, sql) in [
             ("events", "SELECT * FROM events WHERE block = 4094 LIMIT 0"),
             (
-                "events('sp_core::crypto::AccountId32', X'00', 4094, 4094)",
-                "SELECT * FROM events('sp_core::crypto::AccountId32', X'00', 4094, 4094) LIMIT 0",
+                "events(X'00')",
+                "SELECT * FROM events(X'00') WHERE block BETWEEN 4094 AND 4094 LIMIT 0",
             ),
         ] {
             let error = session
@@ -1795,7 +1598,7 @@ async fn events_refuse_a_missing_or_ambiguous_declared_source() {
         }
         let _ = session
             .prepare(
-                "SELECT block, index FROM extrinsics WHERE block = 4094",
+                "SELECT block, extrinsic FROM extrinsics WHERE block = 4094",
                 ParamValues::List(Vec::new()),
                 false,
             )
@@ -1820,8 +1623,7 @@ async fn lookup_streams_pause_and_release_all_memory_when_dropped_early() {
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
     let mut stream = session
         .stream(
-            "SELECT block, key FROM index('sp_core::crypto::AccountId32', \
-             X'0303030303030303030303030303030303030303030303030303030303030303', 4094, 4095)",
+            "SELECT block, key FROM keys(X'0303030303030303030303030303030303030303030303030303030303030303') WHERE block BETWEEN 4094 AND 4095",
             ParamValues::List(Vec::new()),
         )
         .await
@@ -1858,7 +1660,7 @@ async fn events_skip_absent_storage_defaults_and_surface_upstream_decode_failure
     );
     let mut session = tests::session(&store, 64 << 20).await;
     let empty =
-        tests::rows(&mut session, "SELECT block, index FROM events WHERE block >= 4093").await;
+        tests::rows(&mut session, "SELECT block, event FROM events WHERE block >= 4093").await;
     assert_eq!(empty.num_rows(), 0, "absent System.Events must never fabricate metadata defaults");
 
     let valid = BTreeMap::from([
@@ -1877,7 +1679,7 @@ async fn events_skip_absent_storage_defaults_and_surface_upstream_decode_failure
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
     let stream = session
         .stream(
-            "SELECT block, index FROM events WHERE block >= 4093",
+            "SELECT block, event FROM events WHERE block >= 4093",
             ParamValues::List(Vec::new()),
         )
         .await
@@ -2004,7 +1806,7 @@ async fn events_as_of_repeats_equal_runs_once_and_matches_indexed() {
     ];
     assert_events_watch(
         &mut session,
-        "SELECT block, index FROM events WHERE block BETWEEN 4093 AND 4099 ORDER BY block, index",
+        "SELECT block, event FROM events WHERE block BETWEEN 4093 AND 4099 ORDER BY block, event",
         &repeated,
         1,
         &full_expected,
@@ -2012,18 +1814,18 @@ async fn events_as_of_repeats_equal_runs_once_and_matches_indexed() {
     .await;
     assert_events_watch(
         &mut session,
-        "SELECT block, index FROM events WHERE block = 4095",
+        "SELECT block, event FROM events WHERE block = 4095",
         &repeated,
         1,
         &[(4095, 0), (4095, 1)],
     )
     .await;
     let removed =
-        tests::rows(&mut session, "SELECT block, index FROM events WHERE block = 4098").await;
+        tests::rows(&mut session, "SELECT block, event FROM events WHERE block = 4098").await;
     assert_eq!(removed.num_rows(), 0, "removal at 4098 ends the preceding run");
     assert_events_watch(
         &mut session,
-        "SELECT block, index FROM events WHERE block BETWEEN 4095 AND 4097 ORDER BY block, index",
+        "SELECT block, event FROM events WHERE block BETWEEN 4095 AND 4097 ORDER BY block, event",
         &repeated,
         1,
         &[(4095, 0), (4095, 1), (4096, 0), (4096, 1), (4097, 0)],
@@ -2031,7 +1833,7 @@ async fn events_as_of_repeats_equal_runs_once_and_matches_indexed() {
     .await;
     assert_events_watch(
         &mut session,
-        "SELECT block, index FROM events WHERE block BETWEEN 4093 AND 4095 ORDER BY block, index",
+        "SELECT block, event FROM events WHERE block BETWEEN 4093 AND 4095 ORDER BY block, event",
         &repeated,
         1,
         &[(4093, 0), (4094, 0), (4094, 1), (4095, 0), (4095, 1)],
@@ -2039,7 +1841,7 @@ async fn events_as_of_repeats_equal_runs_once_and_matches_indexed() {
     .await;
     assert_events_watch(
         &mut session,
-        "SELECT block, index FROM events WHERE block BETWEEN 4093 AND 4099 ORDER BY block DESC, index ASC",
+        "SELECT block, event FROM events WHERE block BETWEEN 4093 AND 4099 ORDER BY block DESC, event ASC",
         &repeated,
         1,
         &desc_expected,
@@ -2047,15 +1849,15 @@ async fn events_as_of_repeats_equal_runs_once_and_matches_indexed() {
     .await;
     let walked = tests::rows(
         &mut session,
-        "SELECT * FROM events WHERE block BETWEEN 4093 AND 4099 ORDER BY block, index",
+        "SELECT * FROM events WHERE block BETWEEN 4093 AND 4099 ORDER BY block, event",
     )
     .await;
     let alice_hex = hex::encode(<[u8; 32]>::from(alice));
     let keyed = tests::rows(
         &mut session,
         &format!(
-            "SELECT * FROM events('sp_core::crypto::AccountId32', X'{alice_hex}', 4093, 4099) \
-             ORDER BY block, index"
+            "SELECT * FROM events(X'{alice_hex}') WHERE block BETWEEN 4093 AND 4099 \
+             ORDER BY block, event"
         ),
     )
     .await;
@@ -2069,10 +1871,10 @@ async fn statement_control_counts_events_blocks_read_across_equal_runs() {
     let alice_hex = hex::encode(<[u8; 32]>::from(alice));
 
     for (sql, expected_rows, expected_blocks) in [
-        ("SELECT block, index FROM events WHERE block BETWEEN 4093 AND 4095", 5, 2),
+        ("SELECT block, event FROM events WHERE block BETWEEN 4093 AND 4095", 5, 2),
         (
             &format!(
-                "SELECT block, index FROM events('sp_core::crypto::AccountId32', X'{alice_hex}', 4093, 4095)"
+                "SELECT block, event FROM events(X'{alice_hex}') WHERE block BETWEEN 4093 AND 4095"
             ),
             5,
             2,

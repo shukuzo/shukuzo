@@ -15,8 +15,8 @@ async fn unbound_table_functions_in_bound_constants_are_refused() {
     let (_directory, store, _, _) = tests::store(1, None);
     let session = tests::session(&store, 64 << 20).await;
     for sql in [
-        "SELECT * FROM table_changes('System.Number', (SELECT value FROM System.Number VERSION AS OF 4094))",
-        "SELECT * FROM table_changes('System.Number', current_date())",
+        "SELECT * FROM keys((SELECT block FROM blocks VERSION AS OF 4094 LIMIT 1))",
+        "SELECT * FROM keys(current_date())",
     ] {
         let result = session.prepare(sql, ParamValues::List(Vec::new()), false).await;
         let error = result.map(|(plan, _)| plan).unwrap_err();
@@ -73,7 +73,7 @@ async fn sessions_register_only_bounded_scalar_functions() {
         session.state().scalar_functions().values().map(|function| function.name()).collect();
     let admitted: BTreeSet<&str> = crate::session::tests::SCALARS
         .into_iter()
-        .chain(["ss58", "from_ss58", "variant", "range", "generate_series"])
+        .chain(["ss58", "from_ss58", "range", "generate_series"])
         .collect();
     assert_eq!(registered, admitted);
     for sql in [
@@ -102,7 +102,7 @@ async fn sessions_register_only_bounded_scalar_functions() {
         "SELECT TRY_CAST(NULL AS INT[2][2147483647])",
         "SELECT 1 WHERE EXISTS (SELECT CAST(NULL AS INT[2]))",
         "SELECT * FROM (VALUES (NULL), (CAST(NULL AS INT[2147483647])))",
-        "SELECT * FROM table_changes('System.Account', CAST(NULL AS INT[2147483647]))",
+        "SELECT * FROM keys(CAST(NULL AS INT[2147483647]))",
         "PREPARE widths(INT[2]) AS SELECT $1",
         "CREATE TABLE widths (v INT[2]) AS VALUES (NULL)",
     ] {
@@ -182,17 +182,17 @@ async fn pushed_block_ranges_match_filtering_a_materialized_table() {
     let (_directory, store) = tests::genesis_store(7);
     let mut session = tests::session(&store, 64 << 20).await;
     let copied = SessionContext::new();
-    let all = tests::rows(&mut session, "SELECT number, hash FROM blocks").await;
+    let all = tests::rows(&mut session, "SELECT block, hash FROM blocks").await;
     let _ = copied.register_batch("blocks", all).unwrap();
 
     for (low, high) in [(0_u32, 0_u32), (0, 1), (1, 2), (2, 1), (u32::MAX, u32::MAX)] {
         for predicate in [
-            format!("number BETWEEN {low} AND {high}"),
-            format!("{low} <= number AND number < {high}"),
-            format!("number > {high} OR number = {low}"),
-            format!("number IS NULL OR NOT (number BETWEEN {low} AND {high})"),
+            format!("block BETWEEN {low} AND {high}"),
+            format!("{low} <= block AND block < {high}"),
+            format!("block > {high} OR block = {low}"),
+            format!("block IS NULL OR NOT (block BETWEEN {low} AND {high})"),
         ] {
-            let sql = format!("SELECT number, hash FROM blocks WHERE {predicate} ORDER BY number");
+            let sql = format!("SELECT block, hash FROM blocks WHERE {predicate} ORDER BY block");
             let expected = tests::runtimes::collect(&copied, &sql).await;
             assert_eq!(tests::rows(&mut session, &sql).await, expected, "{predicate}");
         }
@@ -219,7 +219,7 @@ async fn the_catalogue_describes_the_functions_it_binds() {
     let mut session = tests::session(&store, 64 << 20).await;
     let (plan, _) = session
         .prepare(
-            "SELECT number FROM blocks UNION ALL SELECT number FROM datafusion.public.blocks",
+            "SELECT block FROM blocks UNION ALL SELECT block FROM chain.public.blocks",
             ParamValues::List(Vec::new()),
             false,
         )
@@ -229,11 +229,11 @@ async fn the_catalogue_describes_the_functions_it_binds() {
     let routines = printed(
         &mut session,
         "SELECT routine_name FROM information_schema.routines \
-         WHERE function_type = 'TABLE' AND routine_name IN ('table_changes', 'events', 'index', 'runtime_call', 'view_function') \
+         WHERE function_type = 'TABLE' AND routine_name IN ('events', 'keys') \
          ORDER BY routine_name",
     )
     .await;
-    assert_eq!(routines, [["events"], ["index"], ["table_changes"]]);
+    assert_eq!(routines, [["events"], ["keys"]]);
     let engine = printed(
         &mut session,
         "SELECT (SELECT count(*) > 0 FROM information_schema.parameters \
@@ -250,7 +250,7 @@ async fn the_catalogue_describes_the_functions_it_binds() {
          AND (SELECT count(*)=3 FROM information_schema.routines WHERE routine_name IN ('ss58','count','row_number')) \
          AND (SELECT count(*)>0 FROM information_schema.parameters WHERE specific_name='ss58') \
          AND (SELECT count(*)>0 FROM information_schema.parameters WHERE specific_name='sum') \
-         AND (SELECT count(*)=2 FROM information_schema.routines WHERE function_type='TABLE' AND routine_name IN ('table_changes','storage_diff','index'))",
+         AND (SELECT count(*)=2 FROM information_schema.routines WHERE function_type='TABLE' AND routine_name IN ('events','keys'))",
         ParamValues::List(Vec::new()),
     ).await.unwrap();
     let batch = stream.next().await.unwrap().unwrap();
@@ -272,12 +272,12 @@ async fn the_catalogue_lists_its_declared_relations() {
     .await;
     assert_eq!(
         relations,
-        [["blocks"], ["chains"], ["events"], ["extrinsics"], ["runtime_history"], ["runtimes"]]
+        [["blocks"], ["calls"], ["chains"], ["events"], ["extrinsics"], ["metadata"], ["runtimes"]]
     );
     let others = printed(
         &mut session,
         "SELECT table_schema, table_name FROM information_schema.tables \
-         WHERE table_schema = 'Measure' ORDER BY table_name",
+         WHERE table_catalog = 'chain' AND table_schema = 'Measure' ORDER BY table_name",
     )
     .await;
     assert_eq!(others, [["Measure", "Writes"]]);

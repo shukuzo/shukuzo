@@ -1,12 +1,11 @@
-//! Block-number and encoded-header answers beside direct captured store headers and Arrow
+//! Block-number and hash answers beside direct captured store headers and Arrow
 //! construction. Both paths read identical ascending ranges with fresh 64 MiB pools. The
 //! recorded slice is built once, including its bootstrap, commits and complete-range closing;
 //! its store, declaration owner and one-worker Tokio runtime are shared by every line.
 use core::ops::RangeInclusive;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, BinaryBuilder, RecordBatch, UInt32Array};
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::array::RecordBatch;
 use datafusion::execution::memory_pool::MemoryConsumer;
 use shukuzo_sql::session::Head;
 use shukuzo_store::Store;
@@ -29,27 +28,16 @@ fn direct(
         store.blocks(head, 0..=head.header().number, Some(&memory::budget(&pool))).unwrap();
     let mut admit = memory::admission("header decoding", &pool);
     let (rows, held): (Vec<_>, Vec<_>) = captured
-        .headers(range, Direction::Forward, HeaderProof::Held, None)
+        .headers(range, Direction::Forward, HeaderProof::Omit, None)
         .collect::<Result<Vec<_>, _>>()
         .unwrap()
         .into_iter()
         .unzip();
     admit.grow(held.iter().map(shukuzo_core::memory::Charge::bytes).sum()).unwrap();
-    let bytes = rows.iter().map(|row| row.encoded.len()).sum::<usize>();
     let output = MemoryConsumer::new("block columns").register(&pool);
-    output.try_grow(rows.len() * 8 + bytes + 1024).unwrap();
-    let mut fields = vec![Field::new("number", DataType::UInt32, false)];
-    let mut columns: Vec<ArrayRef> =
-        vec![Arc::new(UInt32Array::from_iter_values(rows.iter().map(|row| row.header.number)))];
-    if headers {
-        let mut encoded = BinaryBuilder::with_capacity(rows.len(), bytes);
-        for row in &rows {
-            encoded.append_value(&row.encoded);
-        }
-        fields.push(Field::new("header", DataType::Binary, false));
-        columns.push(Arc::new(encoded.finish()));
-    }
-    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+    let width = if headers { 36 } else { 4 };
+    output.try_grow(rows.len() * width + 1024).unwrap();
+    crate::ordering::batch(&rows, headers)
 }
 
 pub(crate) fn run() {
@@ -73,11 +61,11 @@ pub(crate) fn run() {
             places.into_iter().chain(if count == 1 { Some(("first", first)) } else { None });
         for (place, from) in places {
             let to = from + count - 1;
-            for (columns, headers) in [("numbers", false), ("headers", true)] {
-                let selection = if headers { "number, header" } else { "number" };
+            for (columns, headers) in [("numbers", false), ("hashes", true)] {
+                let selection = if headers { "block, hash" } else { "block" };
                 let sql = format!(
-                    "SELECT {selection} FROM blocks WHERE number BETWEEN {from} AND {to} \
-                     ORDER BY number"
+                    "SELECT {selection} FROM blocks WHERE block BETWEEN {from} AND {to} \
+                     ORDER BY block"
                 );
                 let batches = answer(&sql);
                 let actual =

@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use arrow::array::{Array as _, AsArray as _};
+use arrow::array::{Array as _, ArrayRef, AsArray as _};
 use datafusion::common::{ParamValues, ScalarValue};
+use datafusion::logical_expr::ColumnarValue;
 use frame_metadata::v14;
 use parity_scale_codec::Encode as _;
 use sp_storage::well_known_keys;
 
-use crate::history::tests::{self, Tree};
+use crate::history::tests::{self, Tree, runtimes, tables};
 
 #[tokio::test]
 async fn value_metadata_comes_from_the_version_read() {
@@ -55,11 +57,34 @@ async fn value_metadata_comes_from_the_version_read() {
     let (_directory, store, _, _document) =
         tests::imported(states.into(), Default::default(), None, &[], true);
     let mut session = tests::session(&store, 64 << 20).await;
+    let result = tests::rows(
+        &mut session,
+        "SELECT Visible.Value(block => at_block) FROM (VALUES
+         (0, 4094), (1, 4093), (2, 4095), (3, NULL), (4, 4094)
+         ) AS points(ordinal, at_block) ORDER BY ordinal",
+    )
+    .await;
+    let values = result.column(0).as_struct();
+    assert_eq!(
+        values.column_by_name("tag").unwrap().as_string_view().iter().collect::<Vec<_>>(),
+        [Some("Some"), Some("None"), None, None, Some("Some")]
+    );
+    assert_eq!(
+        values
+            .column_by_name("Some")
+            .unwrap()
+            .as_primitive::<arrow::datatypes::UInt32Type>()
+            .iter()
+            .collect::<Vec<_>>(),
+        [Some(2), None, None, None, Some(2)]
+    );
+    assert_ne!(session.control().blocks_read(), 0);
+    drop(result);
     // The key holds an empty option at 4093 and is absent after it; absent keys produce no row.
     for (block, rows, expected) in
         [(4093, 1, Some(("None", None))), (4094, 0, None), (4095, 0, None)]
     {
-        let sql = format!("SELECT hashed, value FROM Visible.Value VERSION AS OF {block}");
+        let sql = format!("SELECT block, value FROM Visible.Value VERSION AS OF {block}");
         let batch = tests::rows(&mut session, &sql).await;
         assert_eq!(batch.num_rows(), rows, "{sql}");
         if let Some((tag, some)) = expected {
@@ -88,8 +113,7 @@ async fn value_metadata_comes_from_the_version_read() {
     let (_directory, store, _, _) = tests::closed(vec![state; 3], Default::default(), None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     for suffix in ["", " LIMIT 0"] {
-        let sql =
-            format!("SELECT block, hashed, value FROM Visible.Value VERSION AS OF 4094{suffix}");
+        let sql = format!("SELECT block, value FROM Visible.Value VERSION AS OF 4094{suffix}");
         let batch = tests::rows(&mut session, &sql).await;
         assert_eq!(batch.num_rows(), 0);
         let schema = batch.schema();
@@ -98,8 +122,7 @@ async fn value_metadata_comes_from_the_version_read() {
     }
 }
 
-#[tokio::test]
-async fn keyed_reads_keep_whole_values_and_digests() {
+fn maps() -> (shukuzo_test_utils::directory::Scratch, Arc<shukuzo_store::Store>) {
     let runtime = tests::code(vec![v14::PalletMetadata {
         name: "Visible",
         storage: Some(v14::PalletStorageMetadata {
@@ -178,13 +201,100 @@ async fn keyed_reads_keep_whole_values_and_digests() {
             state
         })
         .collect();
-    let (_directory, store, _, _document) = tests::closed(states, Default::default(), None, &[]);
+    let (directory, store, _, _document) = tests::closed(states, Default::default(), None, &[]);
+    (directory, store)
+}
+
+#[tokio::test]
+async fn point_keys_follow_the_declared_hashers() {
+    let (_directory, store) = maps();
+    let session = tests::session(&store, 64 << 20).await;
+    let state = session.state();
+    let catalog =
+        state.catalog_list().catalog(&state.config_options().catalog.default_catalog).unwrap();
+    let names = catalog.schema("Visible").unwrap();
+    let table = names.table("Map").await.unwrap().unwrap();
+    let [datafusion::common::Constraint::PrimaryKey(indices)] = &table.constraints().unwrap()[..]
+    else {
+        panic!("the map has one primary key");
+    };
+    let fields = table.schema();
+    let keys = indices.iter().map(|index| fields.field(*index).name().as_str()).collect::<Vec<_>>();
+    assert_eq!(keys, ["key_0", "key_1"]);
+}
+
+#[tokio::test]
+async fn keyed_reads_keep_whole_values_and_digests() {
+    let (_directory, store) = maps();
+    let hash = sp_crypto_hashing::blake2_256(&9_u32.encode());
+    let recursive = Tree::Next(Box::new(Tree::Leaf(1)));
     let mut session = tests::session(&store, 64 << 20).await;
+    let result = tests::rows(
+        &mut session,
+        "SELECT Visible.Map(id, 2, block => at_block) FROM (VALUES
+         (0, 9, 4095), (1, 1, 4093), (2, 8, 4094), (3, NULL, 4095), (4, 1, 4093)
+         ) AS points(ordinal, id, at_block) ORDER BY ordinal",
+    )
+    .await;
+    let map = result.column(0).as_struct();
+    assert_eq!(
+        map.column_by_name("tag").unwrap().as_string_view().iter().collect::<Vec<_>>(),
+        [Some("None"), Some("Some"), None, None, Some("Some")]
+    );
+    assert_eq!(
+        map.column_by_name("Some")
+            .unwrap()
+            .as_primitive::<arrow::datatypes::UInt32Type>()
+            .iter()
+            .collect::<Vec<_>>(),
+        [None, Some(17), None, None, Some(17)]
+    );
+    assert_ne!(session.control().blocks_read(), 0);
+    drop(result);
+    let result = tests::rows(
+        &mut session,
+        &format!("SELECT Visible.Hash('0x{}', block => 4095)", hex::encode(hash)),
+    )
+    .await;
+    assert_eq!(
+        result
+            .column(0)
+            .as_struct()
+            .column_by_name("Some")
+            .unwrap()
+            .as_primitive::<arrow::datatypes::UInt32Type>()
+            .value(0),
+        19
+    );
+    drop(result);
+    let catalogs = session.state().catalog_list();
+    let changes = catalogs.catalog("changes").unwrap();
+    let entries = changes.schema("Visible").unwrap();
+    let history = entries.table("Map").await.unwrap().unwrap();
+    assert!(history.constraints().is_none_or(|constraints| constraints.is_empty()));
+    let routine = tests::rows(
+        &mut session,
+        "SELECT r.data_type, p.parameter_mode, p.parameter_name, p.data_type
+         FROM information_schema.routines r
+         JOIN information_schema.parameters p ON p.specific_name = r.routine_name
+         WHERE r.routine_name = 'Visible.Map'
+         ORDER BY p.parameter_mode, p.ordinal_position",
+    )
+    .await;
+    let fields = tests::rows(&mut session, "SELECT value FROM Visible.Map LIMIT 0").await;
+    let result =
+        datafusion::common::types::NativeType::from(fields.column(0).data_type()).to_string();
+    assert_eq!(routine.num_rows(), 3);
+    let strings = |index| routine.column(index).as_string::<i32>().iter().collect::<Vec<_>>();
+    assert_eq!(strings(0), [Some(result.as_str()); 3]);
+    assert_eq!(strings(1), [Some("IN"), Some("IN"), Some("OUT")]);
+    assert_eq!(strings(2), [Some("key_0"), Some("key_1"), None]);
+    assert_eq!(strings(3), [Some("UInt32"), Some("UInt16"), Some(result.as_str())]);
     for (left, right, expected, present) in
         [(1, 2, Some(17), true), (9, 2, None, true), (1, 3, None, false)]
     {
         let sql = format!(
-            "SELECT key_0, key_1, hashed, value FROM Visible.Map WHERE key_1 = {right} AND key_0 = {left}"
+            "SELECT key_0, key_1, block, value FROM Visible.Map WHERE key_1 = {right} AND key_0 = {left}"
         );
         let batch = tests::rows(&mut session, &sql).await;
         assert_eq!(batch.num_rows(), usize::from(present), "{sql}");
@@ -279,4 +389,223 @@ async fn keyed_reads_keep_whole_values_and_digests() {
             );
         }
     }
+}
+
+async fn refused(session: &crate::session::Session, sql: &str) -> String {
+    let error = async {
+        let (plan, _statement) = session.prepare(sql, ParamValues::List(Vec::new()), false).await?;
+        datafusion::dataframe::DataFrame::new(session.state().clone(), plan).collect().await
+    }
+    .await
+    .unwrap_err();
+    crate::error::wording(&error).to_string()
+}
+
+#[tokio::test]
+async fn earlier_entry_calls_refuse_the_same_change_as_the_table() {
+    let state = |ty| {
+        BTreeMap::from([(
+            well_known_keys::CODE.to_vec(),
+            tests::code(vec![tables::pallet("Visible", ty)]),
+        )])
+    };
+    let text = state(scale_info::meta_type::<String>());
+    let states = [state(scale_info::meta_type::<u32>()), text.clone(), text];
+    let (_directory, store, headers, mut authority, _) =
+        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
+    runtimes::append_remaining(&store, &mut authority, &headers, &states);
+    let session = tests::session(&store, 64 << 20).await;
+    let report = refused(&session, "SELECT Visible.Value(block => 0)").await;
+    let table =
+        refused(&session, "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 0 AND 2")
+            .await;
+    assert!(report.contains("at block 2"), "{report}");
+    assert_eq!(report, table);
+}
+
+#[tokio::test]
+async fn a_null_key_cannot_hide_a_future_block() {
+    let (_directory, store) = maps();
+    let session = tests::session(&store, 64 << 20).await;
+    for left in ["NULL", "1"] {
+        let sql = format!("SELECT Visible.Map({left}, 2, block => 4096)");
+        assert_eq!(
+            refused(&session, &sql).await,
+            "Visible.Map VERSION AS OF 4096: this session reads up to block 4095."
+        );
+    }
+}
+
+#[tokio::test]
+async fn integral_decimal_keys_match_the_table() {
+    let (_directory, store) = maps();
+    let mut session = tests::session(&store, 64 << 20).await;
+    let calls = tests::rows(
+        &mut session,
+        "SELECT Visible.Map(CAST(1 AS DECIMAL(20,0)), 2),
+            Visible.Map(CAST(2 AS BIGINT UNSIGNED) - CAST(1 AS BIGINT UNSIGNED), 2)",
+    )
+    .await;
+    let table = tests::rows(
+        &mut session,
+        "SELECT value FROM Visible.Map WHERE key_0 = CAST(1 AS DECIMAL(20,0)) AND key_1 = 2",
+    )
+    .await;
+    assert_eq!(table.num_rows(), 1);
+    for call in calls.columns() {
+        assert_eq!(call.null_count(), 0);
+        assert_eq!(call.as_ref(), table.column(0).as_ref());
+    }
+    let error = refused(&session, "SELECT Visible.Map(CAST(0.1 AS DECIMAL(20,1)), 2)").await;
+    assert!(error.contains("argument cannot convert"), "{error}");
+}
+
+fn default_map(
+    key: scale_info::MetaType,
+) -> (shukuzo_test_utils::directory::Scratch, Arc<shukuzo_store::Store>) {
+    let mut pallet = tables::pallet("Visible", scale_info::meta_type::<u32>());
+    let entry = &mut pallet.storage.as_mut().unwrap().entries[0];
+    entry.name = "DefaultMap";
+    entry.ty = v14::StorageEntryType::Map {
+        hashers: vec![v14::StorageHasher::Identity],
+        key,
+        value: scale_info::meta_type::<u32>(),
+    };
+    entry.modifier = v14::StorageEntryModifier::Default;
+    entry.default = 42_u32.encode();
+    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), tests::code(vec![pallet]))]);
+    let (directory, store, _, _, _) =
+        runtimes::setup(&[state], serde_json::json!({}), serde_json::json!({}), 0);
+    (directory, store)
+}
+
+#[tokio::test]
+async fn entry_arguments_must_fit_the_declared_key() {
+    let (_directory, store) = default_map(scale_info::meta_type::<u16>());
+    let mut session = tests::session(&store, 64 << 20).await;
+    let table =
+        tests::rows(&mut session, "SELECT value FROM Visible.DefaultMap WHERE key_0 = -1").await;
+    assert_eq!(table.num_rows(), 0);
+    for number in [-1, 70000] {
+        let key = ColumnarValue::Scalar(ScalarValue::Int64(Some(number)));
+        let expected = key.cast_to(&arrow::datatypes::DataType::UInt16, None).unwrap_err();
+        let sql = format!("SELECT Visible.DefaultMap({number}, block => 0)");
+        assert_eq!(refused(&session, &sql).await, crate::error::wording(&expected).to_string());
+    }
+    let calls = tests::rows(
+        &mut session,
+        "SELECT Visible.DefaultMap(k, block => 0)
+        FROM (VALUES (7), (NULL)) AS keys(k) ORDER BY k NULLS LAST",
+    )
+    .await;
+    assert_eq!(
+        calls.column(0).as_primitive::<arrow::datatypes::UInt32Type>().iter().collect::<Vec<_>>(),
+        [Some(42), None]
+    );
+}
+
+#[tokio::test]
+async fn digest_columns_use_the_pool_before_conversion() {
+    let (_directory, store) = maps();
+    let session = tests::session(&store, 64 << 10).await;
+    let digest = format!("0x{}", hex::encode([0_u8; 32]));
+    let input = ColumnarValue::Array(Arc::new(arrow::array::StringArray::from_iter_values(
+        core::iter::repeat_n(digest.as_str(), 8192),
+    )));
+    let sql = format!(
+        "SELECT Visible.Hash(CASE WHEN id % 2 = 0 THEN '{digest}' ELSE '0x{}' END) FROM generate_series(1, 8192) AS t(id)",
+        hex::encode([1_u8; 32])
+    );
+    let error = refused(&session, &sql).await;
+    assert!(error.contains("memory") || error.contains("65536"), "{error}");
+    let name = datafusion::common::TableReference::partial("Visible", "Hash");
+    let history =
+        crate::storage::Declared::read(&store.read_view(), &name, 4095, Default::default())
+            .unwrap();
+    let (_, own) = history.point(&name, 4095, &mut Default::default()).unwrap();
+    let pool = Arc::new(shukuzo_core::memory::Budget::new(64 << 10).unwrap());
+    let mut charge = pool.charge(0).unwrap();
+    let result = crate::storage::KeyPart::bind(
+        &own,
+        0,
+        own.hashers()[0],
+        &input,
+        crate::storage::KeyUse::Argument,
+        &mut charge,
+    );
+    assert!(
+        result.is_err(),
+        "8192 digests fit without admission, {} bytes reserved",
+        charge.bytes()
+    );
+}
+
+#[tokio::test]
+async fn unsigned_keys_reject_values_outside_the_wire_range() {
+    let (_directory, store) = default_map(scale_info::meta_type::<u128>());
+    let session = tests::session(&store, 64 << 20).await;
+    for key in [
+        "-1",
+        "CAST(-1 AS DECIMAL(39,0))",
+        "CAST('340282366920938463463374607431768211456' AS DECIMAL(39,0))",
+    ] {
+        let error =
+            refused(&session, &format!("SELECT Visible.DefaultMap({key}, block => 0)")).await;
+        assert!(error.contains("argument key_0 cannot be encoded as Decimal256"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn a_struct_key_names_the_declared_type_on_failure() {
+    let (_directory, store) = default_map(scale_info::meta_type::<(u16, u32)>());
+    let session = tests::session(&store, 64 << 20).await;
+    let text =
+        refused(&session, "SELECT Visible.DefaultMap(named_struct('_0', -1, '_1', 2), block => 0)")
+            .await;
+    assert!(
+        text.contains("argument key_0 cannot be encoded as Struct")
+            && text.contains("UInt16")
+            && text.contains("UInt32"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn binary_views_reserve_the_fixed_bytes_they_copy() {
+    let (_directory, store) = default_map(scale_info::meta_type::<Vec<u8>>());
+    let name = datafusion::common::TableReference::partial("Visible", "DefaultMap");
+    let history =
+        crate::storage::Declared::read(&store.read_view(), &name, 0, Default::default()).unwrap();
+    let (_, own) = history.point(&name, 0, &mut Default::default()).unwrap();
+    let input =
+        arrow::array::FixedSizeBinaryArray::try_from_iter(core::iter::repeat_n([1_u8; 32], 8192))
+            .unwrap();
+    let bind = |array: ArrayRef, limit| {
+        let pool = Arc::new(shukuzo_core::memory::Budget::new(limit).unwrap());
+        let mut charge = pool.charge(0).unwrap();
+        let result = crate::storage::KeyPart::bind(
+            &own,
+            0,
+            own.hashers()[0],
+            &ColumnarValue::Array(array),
+            crate::storage::KeyUse::Argument,
+            &mut charge,
+        );
+        (result.is_ok(), charge.bytes())
+    };
+    let full: ArrayRef = Arc::new(input);
+    let (fits, held) = bind(Arc::clone(&full), 256 << 10);
+    assert!(!fits, "8192 fixed keys fit with {held} bytes reserved");
+    let views = 8192 * size_of::<u128>() + 1024;
+    assert_eq!(bind(full, 512 << 10), (true, views + 8192 * 32));
+    let some = arrow::array::FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+        (0..8192).map(|row| (row % 2 == 0).then_some([1_u8; 32])),
+        32,
+    )
+    .unwrap();
+    assert_eq!(bind(Arc::new(some), 512 << 10), (true, views + 4096 * 32));
+    let inline =
+        arrow::array::FixedSizeBinaryArray::try_from_iter(core::iter::repeat_n([1_u8; 12], 8192))
+            .unwrap();
+    assert_eq!(bind(Arc::new(inline), 256 << 10), (true, views));
 }

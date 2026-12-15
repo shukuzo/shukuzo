@@ -59,7 +59,7 @@
 //! let reader = runtime.block_on(async {
 //!     let session = Session::new(&Head::new(store), head, 64 << 20)?;
 //!     let parameters = datafusion::common::ParamValues::List(Vec::new());
-//!     session.execute("SELECT max(number) FROM blocks WHERE number>=100", parameters).await
+//!     session.execute("SELECT max(block) FROM blocks WHERE block>=100", parameters).await
 //! })?;
 //! let batches = runtime
 //!     .block_on(tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>()))??;
@@ -76,6 +76,7 @@
 )]
 mod block;
 mod call;
+mod calls;
 mod error;
 mod errors;
 /// A statement's failure in the words its author reads.
@@ -93,6 +94,7 @@ pub mod flight;
 mod history;
 mod index;
 mod lookup;
+mod metadata;
 mod order;
 mod preparation;
 mod probe;
@@ -106,4 +108,3 @@ pub mod status;
 mod storage;
 mod table;
 mod tables;
-mod variant;

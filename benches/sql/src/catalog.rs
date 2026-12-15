@@ -5,7 +5,7 @@
 //! The engine template keeps the upstream scalar functions SQL's information schema declares.
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, FixedSizeBinaryArray, RecordBatch, StringArray, UInt16Array};
+use arrow::array::{ArrayRef, RecordBatch, StringArray, UInt8Array, UInt16Array};
 use datafusion::datasource::MemTable;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::prelude::SessionConfig;
@@ -20,19 +20,17 @@ const BLOCKS_PER_FILE: u32 = 32;
 const ITERATIONS: u32 = 16;
 
 fn row(chain: &Chain) -> RecordBatch {
-    let genesis = chain.genesis().hash();
-    let genesis_hash: ArrayRef = Arc::new(
-        FixedSizeBinaryArray::try_from_iter(core::iter::once(genesis.as_bytes())).unwrap(),
-    );
+    let id: ArrayRef = Arc::new(StringArray::from(vec![chain.id()]));
     RecordBatch::try_from_iter_with_nullable([
-        ("genesis_hash", genesis_hash, false),
+        ("id", id, false),
         ("name", Arc::new(StringArray::from(vec![chain.name()])), false),
         (
             "ss58_format",
             Arc::new(UInt16Array::from(vec![chain.ss58_format().map(u16::from)])),
             true,
         ),
-        ("fork_id", Arc::new(StringArray::from(vec![chain.fork_id()])), true),
+        ("token_symbol", Arc::new(StringArray::from(vec![chain.token_symbol()])), true),
+        ("token_decimals", Arc::new(UInt8Array::from(vec![chain.token_decimals()])), true),
     ])
     .unwrap()
 }
@@ -68,8 +66,7 @@ pub(crate) fn run() {
     shukuzo_test_utils::bench::bench("construct the accepted chain row", ITERATIONS, || {
         row(store.chain())
     });
-    for (selection, sql) in
-        [("genesis", "SELECT genesis_hash FROM chains"), ("identity", "SELECT * FROM chains")]
+    for (selection, sql) in [("id", "SELECT id FROM chains"), ("identity", "SELECT * FROM chains")]
     {
         let expected = direct(sql);
         let expected = arrow::compute::concat_batches(&expected[0].schema(), &expected).unwrap();

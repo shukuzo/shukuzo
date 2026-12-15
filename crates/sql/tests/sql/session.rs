@@ -79,7 +79,7 @@ async fn session_pins_one_head() {
     shukuzo_store::testing::commit_empty(&store, &second).unwrap();
     assert_eq!(store.head(), Some((101, second.header().hash())));
     let reader = session
-        .execute("SELECT max(number) FROM blocks WHERE number>=100", ParamValues::List(Vec::new()))
+        .execute("SELECT max(block) FROM blocks WHERE block>=100", ParamValues::List(Vec::new()))
         .await
         .unwrap();
     let batches = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
@@ -121,7 +121,7 @@ async fn session_planning_is_read_only() {
         ),
         (
             "COPY missing_table TO '/x' STORED AS CSV",
-            "table 'datafusion.public.missing_table' not found",
+            "table 'chain.public.missing_table' not found",
         ),
         ("COPY blocks TO '/x' STORED AS CSV", copy),
         ("EXPLAIN COPY (SELECT 1) TO '/x' STORED AS CSV", copy),
@@ -138,7 +138,7 @@ async fn session_planning_is_read_only() {
         ("CREATE TABLE example AS SELECT 1", "DDL not supported: CreateMemoryTable"),
         (
             "INSERT INTO blocks VALUES (1)",
-            "Inconsistent data length across values list: got 1 values in row 0 but expected 14",
+            "Inconsistent data length across values list: got 1 values in row 0 but expected 6",
         ),
         ("CREATE VIEW v AS SELECT 1", "DDL not supported: CreateView"),
         (
@@ -175,17 +175,17 @@ async fn a_failure_reads_in_the_words_of_its_statement() {
     let head = Head::new(store);
     let (statements, expected): (Vec<_>, Vec<_>) = [
         ("SELECT * FROM missing_table", "table 'missing_table' not found"),
-        ("SELECT nope FROM blocks WHERE number = 100", "column 'nope' not found"),
+        ("SELECT nope FROM blocks WHERE block = 100", "column 'nope' not found"),
         (
-            "SELECT number, count(*) AS number FROM blocks WHERE number = 100 GROUP BY number",
-            "the output has the column blocks.number and another column named number; give one \
+            "SELECT block, count(*) AS block FROM blocks WHERE block = 100 GROUP BY block",
+            "the output has the column blocks.block and another column named block; give one \
              of them another name with AS",
         ),
         ("SELECT 1 +", "Expected: an expression, found: EOF"),
         ("SELECT 1 / 0", "division by zero"),
         (
-            "SELECT count(*) FROM blocks WHERE number >= 100 \
-             AND CAST(number AS BIGINT UNSIGNED) / 1000000000. > 0.0000000999",
+            "SELECT count(*) FROM blocks WHERE block >= 100 \
+             AND CAST(block AS BIGINT UNSIGNED) / 1000000000. > 0.0000000999",
             "1",
         ),
     ]
@@ -283,24 +283,24 @@ async fn decimal_division_streams() {
         ("SELECT CAST(7500000000 AS BIGINT UNSIGNED) / 1e9 AS value", "7.5000000000000000"),
         ("SELECT CAST(5 AS BIGINT) / 1e9 AS value", "0.0000000050000000"),
         ("SELECT arrow_typeof(1e9) AS value", "Decimal128(10, 0)"),
-        ("SELECT number / 1e2 AS value FROM blocks WHERE number = 100", "1.0000000000000000"),
-        ("SELECT number > 1e1 AS value FROM blocks WHERE number = 100", "true"),
-        ("SELECT FREE / 1e9 AS value FROM blocks WHERE number = 100", tao),
+        ("SELECT block / 1e2 AS value FROM blocks WHERE block = 100", "1.0000000000000000"),
+        ("SELECT block > 1e1 AS value FROM blocks WHERE block = 100", "true"),
+        ("SELECT FREE / 1e9 AS value FROM blocks WHERE block = 100", tao),
         (
-            "SELECT FREE / 1e9 AS value FROM blocks WHERE number = 100 AND FREE / 1e9 > 218.454609812",
+            "SELECT FREE / 1e9 AS value FROM blocks WHERE block = 100 AND FREE / 1e9 > 218.454609812",
             tao,
         ),
         (
-            "SELECT FREE / 1e9 AS value FROM blocks WHERE number = 100 ORDER BY FREE DESC LIMIT 20",
+            "SELECT FREE / 1e9 AS value FROM blocks WHERE block = 100 ORDER BY FREE DESC LIMIT 20",
             tao,
         ),
-        ("SELECT sum(FREE) / 1e9 AS value FROM blocks WHERE number = 100", tao),
+        ("SELECT sum(FREE) / 1e9 AS value FROM blocks WHERE block = 100", tao),
         (
-            "SELECT last_value(FREE ORDER BY number) / 1e9 AS value FROM blocks WHERE number = 100",
+            "SELECT last_value(FREE ORDER BY block) / 1e9 AS value FROM blocks WHERE block = 100",
             tao,
         ),
         (
-            "SELECT first_value(FREE) OVER (ORDER BY number) / 1e9 AS value FROM blocks WHERE number = 100",
+            "SELECT first_value(FREE) OVER (ORDER BY block) / 1e9 AS value FROM blocks WHERE block = 100",
             tao,
         ),
         (
@@ -310,7 +310,7 @@ async fn decimal_division_streams() {
         ]
         .map(|(statement, expected)| (statement, Vec::new(), expected)),
     ) {
-        let sql = statement.replace("FREE", "(CAST(number AS BIGINT UNSIGNED) * 2184546098 + 13)");
+        let sql = statement.replace("FREE", "(CAST(block AS BIGINT UNSIGNED) * 2184546098 + 13)");
         let session =
             Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).unwrap();
         let reader = session
@@ -341,8 +341,8 @@ fn reader_completes_outside_an_entered_runtime() {
     let readers = runtime.block_on(async {
         let mut readers = Vec::new();
         for (sql, count) in [
-            ("SELECT number FROM blocks WHERE number=100", 1),
-            ("SELECT number FROM blocks WHERE number=100 UNION ALL SELECT number FROM blocks WHERE number=100", 2),
+            ("SELECT block FROM blocks WHERE block=100", 1),
+            ("SELECT block FROM blocks WHERE block=100 UNION ALL SELECT block FROM blocks WHERE block=100", 2),
         ] {
             let reader = Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20)
                 .unwrap()

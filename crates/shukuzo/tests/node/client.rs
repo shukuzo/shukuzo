@@ -960,9 +960,10 @@ async fn query(
     wait::completed("the SQL query returns its batch", async {
         let head = store.finalized(None).unwrap().unwrap();
         // reason: an edge renders an error with its cause chain.
-        let reader = Session::new(&Head::new(Arc::clone(store)), head, 64 << 20)
+        let source =
+            Head::new(Arc::clone(store)).with_executor(Arc::new(client.executor().clone()));
+        let reader = Session::new(&source, head, 64 << 20)
             .map_err(|error| shukuzo_core::error::report(&error))?
-            .with_executor(Arc::new(client.executor().clone()))
             .execute(sql, ParamValues::List(Vec::new()))
             .await
             .map_err(|error| shukuzo_core::error::report(&error))?;
@@ -1018,7 +1019,7 @@ async fn runtime_calls_are_typed_by_metadata() {
         &store,
         &client,
         "SELECT value.spec_name, value.spec_version, cardinality(value.apis), value.apis[1]['_1'] \
-         FROM runtime_call('Core', 'version', block => 1)",
+         FROM (SELECT Core.version(block => 1) AS value)",
     )
     .await
     .unwrap();
@@ -1034,13 +1035,10 @@ async fn runtime_calls_are_typed_by_metadata() {
 
     let versions =
         Vec::<u32>::decode_all(&mut call("Metadata_metadata_versions", &[]).as_slice()).unwrap();
-    let rows = query(
-        &store,
-        &client,
-        "SELECT CAST(value AS VARCHAR) FROM runtime_call('Metadata', 'metadata_versions', block => 1)",
-    )
-    .await
-    .unwrap();
+    let rows =
+        query(&store, &client, "SELECT CAST(Metadata.metadata_versions(block => 1) AS VARCHAR)")
+            .await
+            .unwrap();
     assert_eq!(
         text(&rows, 0),
         format!("[{}]", versions.iter().map(u32::to_string).collect::<Vec<_>>().join(", "))
@@ -1052,10 +1050,7 @@ async fn runtime_calls_are_typed_by_metadata() {
     let rows = query(
         &store,
         &client,
-        &format!(
-            "SELECT value FROM runtime_call('AccountNonceApi', 'account_nonce', X'{}', block => 1)",
-            hex::encode(account)
-        ),
+        &format!("SELECT AccountNonceApi.account_nonce(X'{}', block => 1)", hex::encode(account)),
     )
     .await
     .unwrap();
@@ -1068,115 +1063,123 @@ async fn runtime_calls_are_typed_by_metadata() {
         &sp_core::crypto::AccountId32::new(account),
         42_u16.into(),
     );
-    let rows = query(
-        &store,
-        &client,
-        &format!("SELECT value FROM runtime_call('AccountNonceApi', 'account_nonce', '{address}')"),
-    )
-    .await
-    .unwrap();
+    let rows =
+        query(&store, &client, &format!("SELECT AccountNonceApi.account_nonce('{address}')"))
+            .await
+            .unwrap();
     assert_eq!(text(&rows, 0), nonce.to_string());
 
     let dynamic = call("SubnetInfoRuntimeApi_get_dynamic_info", &1_u16.encode());
     let rows = query(
         &store,
         &client,
-        "SELECT value IS NULL FROM runtime_call('SubnetInfoRuntimeApi', 'get_dynamic_info', 1, block => 1)",
+        "SELECT SubnetInfoRuntimeApi.get_dynamic_info(1, block => 1) IS NULL",
     )
     .await
     .unwrap();
     assert_eq!(text(&rows, 0), (dynamic == [0]).to_string());
 
-    let error = query(
-        &store,
-        &client,
-        "SELECT * FROM runtime_call('AccountNonceApi', 'account_nonce', block => 1)",
-    )
-    .await
-    .unwrap_err();
-    assert!(error.contains("declares 1 inputs, got 0"), "{error}");
+    let error = query(&store, &client, "SELECT AccountNonceApi.account_nonce(block => 1)")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        "Error during planning: AccountNonceApi.account_nonce declares 1 input and takes one optional named block or timestamp"
+    );
 }
 
 /// The callable runtime APIs and view functions are those the metadata at each block declares, so
 /// the generated upgrade from spec 143, whose metadata V14 declares none, to spec 447 changes them
 /// with no code change. Spec 447 declares view functions but not the `RuntimeViewFunction` API,
-/// so calling one refuses with the executor's error. Planning a call executes nothing: `DESCRIBE`
-/// and `EXPLAIN` state that relation's fields from the metadata at its block, and only reading it
-/// reaches the executor's refusal.
+/// so the planner can describe a call that the runtime cannot execute.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runtime_call_set_follows_upgrades() {
     let (subtensor, ..) = support::subtensor();
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, client, _tasks, _) = upgraded(directory.path());
     let (any, name) = any_proxy_type(subtensor);
+    let account = hex::encode([7; 32]);
 
     for (sql, expected) in [
         (
-            "SELECT value.spec_version FROM runtime_call('Core', 'version', block => 1)".to_owned(),
+            "SELECT System.Number(block => block) = System.Number(timestamp => timestamp) \
+             AND Core.version(block => block)['spec_version'] = \
+                 Core.version(timestamp => timestamp)['spec_version'] \
+             FROM blocks WHERE block = 1".to_owned(),
+            Ok("true".to_owned()),
+        ),
+        (
+            format!("SELECT Proxy.is_superset({any}, {any}, timestamp => timestamp) \
+                     FROM blocks WHERE block = 1"),
+            Err("declares no view function Proxy.is_superset"),
+        ),
+        (
+            "SELECT Core.version(block => 1)['spec_version']".to_owned(),
             Ok("447".to_owned()),
         ),
         (
-            "SELECT value IS NOT NULL FROM \
-             runtime_call('SubnetRegistrationRuntimeApi', 'get_network_registration_cost', block => 1)"
+            "SELECT SubnetRegistrationRuntimeApi.get_network_registration_cost(block => 1) IS NOT NULL"
                 .to_owned(),
             Ok("true".to_owned()),
         ),
         (
-            "SELECT * FROM runtime_call('Core', 'version', block => 0)".to_owned(),
+            "SELECT Core.version(block => 0)".to_owned(),
             Err("runtime API Core.version is not declared at block 0"),
         ),
         (
-            "SELECT * FROM runtime_call('DelegateInfoRuntimeApi', 'get_delegated_stake', block => 1)"
+            "SELECT DelegateInfoRuntimeApi.get_delegated_stake(block => 1)"
                 .to_owned(),
-            Err("runtime API DelegateInfoRuntimeApi.get_delegated_stake is not declared at block 1"),
+            Err("no runtime of the chain declares DelegateInfoRuntimeApi.get_delegated_stake"),
         ),
         (
-            format!("SELECT * FROM view_function('Proxy', 'is_superset', {any}, {any}, block => 0)"),
+            format!("SELECT Proxy.is_superset({any}, {any}, block => 0)"),
             Err("view function Proxy.is_superset is not declared at block 0"),
         ),
         (
-            format!("SELECT * FROM view_function('Proxy', 'is_superset', {any}, {any}, block => 1)"),
-            Err("Exported method RuntimeViewFunction_execute_view_function is not found"),
+            format!("SELECT Proxy.is_superset({any}, {any}, block => 1)"),
+            Err("declares no view function Proxy.is_superset"),
         ),
         // reason: a text names a variant that carries no value, so it encodes and reaches the
-        // executor as the whole form does.
+        // same dispatch check as the whole form.
         (
-            format!("SELECT * FROM view_function('Proxy', 'is_superset', {name}, {any}, block => 1)"),
-            Err("Exported method RuntimeViewFunction_execute_view_function is not found"),
+            format!("SELECT Proxy.is_superset({name}, {any}, block => 1)"),
+            Err("declares no view function Proxy.is_superset"),
         ),
         (
-            format!("SELECT * FROM view_function('Proxy', 'is_superset', 'NoSuch', {any}, block => 1)"),
+            format!("SELECT Proxy.is_superset('NoSuch', {any}, block => 1)"),
             Err("cannot be encoded as"),
         ),
         (
-            "SELECT * FROM runtime_call('Core', 'version', block => 1, block_start => 0)"
-                .to_owned(),
-            Err("cannot combine block with block_start"),
+            "SELECT Core.version(block => 2)".to_owned(),
+            Err("no history is kept at block 2"),
         ),
         (
-            "SELECT * FROM runtime_call('Core', 'version', block_end => 1)".to_owned(),
-            Err("needs block_start"),
+            "SELECT AccountNonceApi.account_nonce(NULL, block => block + 100000) FROM blocks WHERE block = 1".to_owned(),
+            Err("no history is kept at block 100001"),
         ),
         (
-            "SELECT * FROM runtime_call('Core', 'version', block_start => 1, block_end => 0)"
-                .to_owned(),
-            Err("invalid runtime_call range 1..=0 at session block 1"),
+            "SELECT Core.version(block => NULL) IS NULL".to_owned(),
+            Ok("true".to_owned()),
         ),
         (
-            "SELECT * FROM runtime_call('Core', 'version', block => 2)".to_owned(),
-            Err("invalid runtime_call range 2..=2 at session block 1"),
+            "SELECT Core.version(1)".to_owned(),
+            Err("Core.version declares 0 inputs and takes one optional named block or timestamp"),
         ),
         (
-            "SELECT * FROM runtime_call('Core', 'version', block => null)".to_owned(),
-            Err("invalid block for runtime_call"),
+            "SELECT Core.version(block => 1, timestamp => NULL)".to_owned(),
+            Err("takes at most one final named argument, block or timestamp"),
         ),
         (
-            "SELECT * FROM runtime_call('Core', 'version', block => 1, block => 1)".to_owned(),
-            Err("repeated argument block"),
+            format!("SELECT AccountNonceApi.account_nonce(X'{account}', block, '2026-06-01T00:00:00Z') FROM blocks WHERE block = 1"),
+            Err("AccountNonceApi.account_nonce declares 1 input and takes one optional named block or timestamp"),
         ),
         (
-            "SELECT * FROM runtime_call('Core', 'version', unknown => 1)".to_owned(),
-            Err("unknown argument unknown"),
+            format!("SELECT AccountNonceApi.account_nonce(X'{account}', CAST(NULL AS INT UNSIGNED), '2026-06-01T00:00:00Z')"),
+            Err("AccountNonceApi.account_nonce declares 1 input and takes one optional named block or timestamp"),
+        ),
+        (
+            "SELECT Core.version(unknown => 1)".to_owned(),
+            Err("takes at most one final named argument, block or timestamp"),
         ),
     ] {
         match (query(&store, &client, &sql).await, expected) {
@@ -1185,16 +1188,10 @@ async fn runtime_call_set_follows_upgrades() {
             (actual, expected) => panic!("{sql}: {actual:?}, expected {expected:?}"),
         }
     }
-    let call =
-        format!("SELECT * FROM view_function('Proxy', 'is_superset', {any}, {any}, block => 1)");
+    let call = format!("SELECT Proxy.is_superset({any}, {any}, block => 1) AS value");
     let fields = query(&store, &client, &format!("DESCRIBE {call}")).await.unwrap();
-    assert_eq!(text(&fields, 0), "block");
-    assert_eq!(fields.num_rows(), 3);
-    assert_eq!(
-        arrow::util::display::array_value_to_string(fields.column(0), 1).unwrap(),
-        "timestamp"
-    );
-    assert_eq!(arrow::util::display::array_value_to_string(fields.column(0), 2).unwrap(), "value");
+    assert_eq!(text(&fields, 0), "value");
+    assert_eq!(fields.num_rows(), 1);
     let _ = query(&store, &client, &format!("EXPLAIN {call}")).await.unwrap();
 }
 
@@ -1288,15 +1285,13 @@ async fn calls_pin_their_block() {
     for header in &headers[1..=3] {
         import(header);
     }
-    let call = |block: u32| {
-        format!("SELECT value.spec_version FROM runtime_call('Core', 'version', block => {block})")
-    };
+    let call = |block: u32| format!("SELECT Core.version(block => {block})['spec_version']");
     let retained = query(&store, &client, &call(1)).await.unwrap();
     assert_eq!(text(&retained, 0), "447");
     let head = store.finalized(None).unwrap().unwrap();
-    let reader = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20)
+    let source = Head::new(Arc::clone(&store)).with_executor(Arc::new(client.executor().clone()));
+    let reader = Session::new(&source, head, 64 << 20)
         .unwrap()
-        .with_executor(Arc::new(client.executor().clone()))
         .execute(&call(2), ParamValues::List(Vec::new()))
         .await
         .unwrap();
@@ -1478,16 +1473,10 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
             .await
             .unwrap()
             .unwrap();
-        let versions: Vec<_> = batches
-            .iter()
-            .flat_map(|batch| {
-                (0..batch.num_rows()).map(move |row| {
-                    assert!(!batch.column(1).is_null(row));
-                    arrow::util::display::array_value_to_string(batch.column(0), row).unwrap()
-                })
-            })
-            .collect();
-        assert_eq!(versions, ["1", "2", "3"]);
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        let genesis = batches.iter().find(|batch| batch.num_rows() == 1).unwrap();
+        assert_eq!(arrow::util::display::array_value_to_string(genesis.column(0), 0).unwrap(), "1");
+        assert!(!genesis.column(1).is_null(0));
         drop(batches);
         drop(Arc::into_inner(store).expect("the offline query releases the native store"));
         drop(writeln!(std::io::stderr(), "runtime cache state before finished: {}", state(&cache)));
@@ -2152,13 +2141,11 @@ async fn view_function_dispatch_checks_its_id_inputs_and_each_result_variant() {
         let executor = Arc::clone(&executor);
         async move {
             let head = store.finalized(None).unwrap().unwrap();
-            let reader = Session::new(&Head::new(Arc::clone(&store)), head, 4 << 20)
+            let source = Head::new(Arc::clone(&store)).with_executor(executor);
+            let reader = Session::new(&source, head, 4 << 20)
                 .map_err(|error| shukuzo_core::error::report(&error))?
-                .with_executor(executor)
                 .execute(
-                    &format!(
-                        "SELECT value FROM view_function('Example', 'read', {argument}, block => 0)"
-                    ),
+                    &format!("SELECT Example.read({argument}, block => 0)"),
                     ParamValues::List(Vec::new()),
                 )
                 .await
@@ -2319,11 +2306,11 @@ async fn runtime_call_results_require_complete_scale_and_decode_memory() {
         let executor = Arc::clone(&executor);
         async move {
             let head = store.finalized(None).unwrap().unwrap();
-            let reader = Session::new(&Head::new(Arc::clone(&store)), head, bytes)
+            let source = Head::new(Arc::clone(&store)).with_executor(executor);
+            let reader = Session::new(&source, head, bytes)
                 .map_err(|error| shukuzo_core::error::report(&error))?
-                .with_executor(executor)
                 .execute(
-                    &format!("SELECT value FROM runtime_call('Example', '{method}', {argument}, block => 0)"),
+                    &format!("SELECT Example.{method}({argument}, block => 0)"),
                     ParamValues::List(Vec::new()),
                 )
                 .await
@@ -2345,8 +2332,10 @@ async fn runtime_call_results_require_complete_scale_and_decode_memory() {
     assert_eq!(row.schema().field(0).data_type(), &arrow::datatypes::DataType::UInt32);
     assert_eq!(text(&row, 0), "42");
     let undeclared = read("missing", "7", 4 << 20).await.unwrap_err();
-    assert!(undeclared.contains("block 0"), "{undeclared}");
-    assert!(undeclared.contains("missing"), "{undeclared}");
+    assert!(
+        undeclared.contains("no runtime of the chain declares Example.missing"),
+        "{undeclared}"
+    );
     let truncated = read("read", "8", 4 << 20).await.unwrap_err();
     assert!(truncated.contains("runtime call result"), "{truncated}");
     assert!(truncated.contains("block 0"), "{truncated}");
@@ -2478,6 +2467,18 @@ struct After {
     shared: u32,
 }
 
+async fn call_error(session: Session, sql: &str) -> String {
+    let reader = match session.execute(sql, ParamValues::List(Vec::new())).await {
+        Ok(reader) => reader,
+        Err(error) => return shukuzo_core::error::report(&error),
+    };
+    let error = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
+        .await
+        .unwrap()
+        .unwrap_err();
+    shukuzo_core::error::report(&error)
+}
+
 #[tokio::test]
 async fn call_series_uses_post_state_and_maps_arguments_by_name() {
     let parameter = |name, ty| v15::RuntimeApiMethodParamMetadata { name, ty };
@@ -2488,7 +2489,7 @@ async fn call_series_uses_post_state_and_maps_arguments_by_name() {
             parameter("flag", scale_info::meta_type::<bool>()),
         ],
         scale_info::meta_type::<Before>(),
-        ((9_u16, true).encode(), Before { shared: 10, earlier: 11 }.encode()),
+        ((8_u16, true).encode(), Before { shared: 10, earlier: 11 }.encode()),
     );
     let second = series_code(
         2,
@@ -2519,13 +2520,10 @@ async fn call_series_uses_post_state_and_maps_arguments_by_name() {
         )
         .unwrap(),
     );
-    let head = Head::new(Arc::clone(&store));
+    let head = Head::new(Arc::clone(&store)).with_executor(executor);
     let at_one = store.finalized(Some(&sp_runtime::generic::BlockId::Number(1))).unwrap().unwrap();
-    let session = async || {
-        Session::new(&head, at_one.clone(), 64 << 20).unwrap().with_executor(executor.clone())
-    };
-    let reader = session().await.execute(
-        "SELECT * FROM runtime_call('Example', 'read', true, 9, block_start => 0) ORDER BY block",
+    let reader = Session::new(&head, at_one.clone(), 64 << 20).unwrap().execute(
+        "SELECT block, timestamp, Example.read(true, block + 8, block => block) AS value FROM blocks ORDER BY block",
         ParamValues::List(Vec::new()),
     ).await.unwrap();
     let schema = reader.schema();
@@ -2557,10 +2555,11 @@ async fn call_series_uses_post_state_and_maps_arguments_by_name() {
     assert!(values.column(2).is_null(1));
     assert_eq!(arrow::util::display::array_value_to_string(values.column(2), 0).unwrap(), "11");
 
-    let reader = session()
-        .await
+    let reader = Session::new(&head, at_one, 64 << 20)
+        .unwrap()
         .execute(
-            "SELECT block, value.shared FROM runtime_call('Example', 'read', true, 9)",
+            "SELECT Example.read(true, 8, block => 0)['shared'] AS earlier, \
+                    Example.read(true, 9)['shared'] AS current",
             ParamValues::List(Vec::new()),
         )
         .await
@@ -2571,17 +2570,16 @@ async fn call_series_uses_post_state_and_maps_arguments_by_name() {
         .unwrap()
         .try_into()
         .unwrap();
-    assert_eq!(text(&row, 0), "1");
+    assert_eq!(text(&row, 0), "10");
     assert_eq!(text(&row, 1), "70000");
 
     let latest = store.finalized(None).unwrap().unwrap();
     let before = shukuzo_store::sync::testing::counts(&store).states(&headers[0].hash());
-    let error = Session::new(&head, latest, 64 << 20).unwrap().with_executor(executor)
-        .execute(
-            "SELECT block FROM runtime_call('Example', 'read', true, 9, block_start => 0) WHERE false",
-            ParamValues::List(Vec::new()),
-        ).await.err().unwrap();
-    let error = shukuzo_core::error::report(&error);
+    let error = call_error(
+        Session::new(&head, latest, 64 << 20).unwrap(),
+        "SELECT Example.read(true, 9, block => block) FROM blocks WHERE block = 0",
+    )
+    .await;
     assert!(
         error.contains("block 2") && error.contains("different") && error.contains("spec 3"),
         "{error}"
@@ -2606,19 +2604,13 @@ async fn call_series_names_a_changed_result_declaration() {
         )
         .unwrap(),
     );
-    let head = Head::new(Arc::clone(&store));
+    let head = Head::new(Arc::clone(&store)).with_executor(executor);
     let at = store.finalized(None).unwrap().unwrap();
-    let error = Session::new(&head, at, 64 << 20)
-        .unwrap()
-        .with_executor(executor)
-        .execute(
-            "SELECT * FROM runtime_call('Example', 'read', block_start => 0)",
-            ParamValues::List(Vec::new()),
-        )
-        .await
-        .err()
-        .unwrap();
-    let error = shukuzo_core::error::report(&error);
+    let error = call_error(
+        Session::new(&head, at, 64 << 20).unwrap(),
+        "SELECT Example.read(block => block) FROM blocks WHERE block = 0",
+    )
+    .await;
     assert!(
         error.contains(
             "cannot read runtime API Example.read.value over blocks 0 to 1: at block 1 the \
@@ -2679,15 +2671,17 @@ async fn a_call_series_refuses_before_the_first_held_state_without_execution() {
         )
         .unwrap(),
     );
-    let head = Head::new(Arc::clone(&store));
+    let head = Head::new(Arc::clone(&store)).with_executor(executor);
     let at = store.finalized(None).unwrap().unwrap();
-    let session =
-        async || Session::new(&head, at.clone(), 64 << 20).unwrap().with_executor(executor.clone());
     let head_before = store.head();
     let revision_before = store.revision();
-    let point = "SELECT block, value FROM runtime_call('Example', 'read', block => 0)";
-    let unavailable =
-        session().await.execute(point, ParamValues::List(Vec::new())).await.err().unwrap();
+    let point = "SELECT Example.read(block => 0)";
+    let unavailable = Session::new(&head, at.clone(), 64 << 20)
+        .unwrap()
+        .execute(point, ParamValues::List(Vec::new()))
+        .await
+        .err()
+        .unwrap();
     let unavailable = shukuzo_core::error::report(&unavailable);
     assert!(unavailable.contains("no history is kept at block 0"), "{unavailable}");
 
@@ -2698,26 +2692,18 @@ async fn a_call_series_refuses_before_the_first_held_state_without_execution() {
     assert_eq!(store.head(), head_before);
     assert_eq!(store.revision(), revision_before);
     let before = shukuzo_store::sync::testing::counts(&store).states(&target.hash());
-    let error = session()
-        .await
-        .execute(
-            "SELECT block, value FROM runtime_call('Example', 'read', block_start => 1) WHERE value = 0",
-            ParamValues::List(Vec::new()),
-        )
-        .await
-        .err()
-        .unwrap();
-    let error = shukuzo_core::error::report(&error);
+    let error = call_error(
+        Session::new(&head, at.clone(), 64 << 20).unwrap(),
+        "SELECT block FROM blocks WHERE block = 1 AND Example.read(block => block) = 0",
+    )
+    .await;
     assert!(error.contains("no history is kept at block 1"), "{error}");
     assert_eq!(shukuzo_store::sync::testing::counts(&store).states(&target.hash()), before);
 
     assert!(!store.write_ranges(&at).iter().any(|range| range.contains(&2)));
-    let reader = session()
-        .await
-        .execute(
-            "SELECT block, value FROM runtime_call('Example', 'read', block => 2)",
-            ParamValues::List(Vec::new()),
-        )
+    let reader = Session::new(&head, at.clone(), 64 << 20)
+        .unwrap()
+        .execute("SELECT Example.read(block => 2)", ParamValues::List(Vec::new()))
         .await
         .unwrap();
     let [row] = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
@@ -2726,13 +2712,12 @@ async fn a_call_series_refuses_before_the_first_held_state_without_execution() {
         .unwrap()
         .try_into()
         .unwrap();
-    assert_eq!(text(&row, 0), "2");
-    assert_eq!(text(&row, 1), "7");
+    assert_eq!(text(&row, 0), "7");
 
-    let reader = session()
-        .await
+    let reader = Session::new(&head, at.clone(), 64 << 20)
+        .unwrap()
         .execute(
-            "SELECT block, value FROM runtime_call('Example', 'read', block_start => 0) \
+            "SELECT block, Example.read(block => block) FROM blocks \
              WHERE block = 2",
             ParamValues::List(Vec::new()),
         )
@@ -2755,10 +2740,10 @@ async fn a_call_series_refuses_before_the_first_held_state_without_execution() {
         shukuzo_store::sync::testing::counts(&store).states(&headers[0].hash()),
         shukuzo_store::sync::testing::counts(&store).states(&target.hash()),
     );
-    let reader = session()
-        .await
+    let reader = Session::new(&head, at, 64 << 20)
+        .unwrap()
         .execute(
-            "SELECT block, value FROM runtime_call('Example', 'read', block_start => 0) WHERE block > 2",
+            "SELECT block, Example.read(block => block) FROM blocks WHERE block > 2",
             ParamValues::List(Vec::new()),
         )
         .await
@@ -2785,11 +2770,9 @@ async fn a_call_series_refuses_before_the_first_held_state_without_execution() {
     store.commit_operation(operation).unwrap();
     let reader = Session::new(&head, store.finalized(None).unwrap().unwrap(), 64 << 20)
         .unwrap()
-        .with_executor(executor)
         .execute(
-            "SELECT a.block, b.block FROM \
-             runtime_call('Example', 'read', block_start => 0) AS a CROSS JOIN \
-             runtime_call('Example', 'read', block_start => 0) AS b \
+            "SELECT a.block, b.block, Example.read(block => a.block), Example.read(block => b.block) \
+             FROM blocks a CROSS JOIN blocks b \
              WHERE a.block = 2 AND b.block = 3",
             ParamValues::List(Vec::new()),
         )
@@ -2803,6 +2786,8 @@ async fn a_call_series_refuses_before_the_first_held_state_without_execution() {
         .unwrap();
     assert_eq!(text(&row, 0), "2");
     assert_eq!(text(&row, 1), "3");
+    assert_eq!(text(&row, 2), "7");
+    assert_eq!(text(&row, 3), "7");
 }
 
 #[tokio::test]
@@ -2974,13 +2959,13 @@ async fn runtime_call_resolves_module_error_against_post_state() {
         )
         .unwrap(),
     );
-    let head = Head::new(Arc::clone(&store));
+    let head = Head::new(Arc::clone(&store)).with_executor(executor);
     let at_upgrade =
         store.finalized(Some(&sp_runtime::generic::BlockId::Number(4094))).unwrap().unwrap();
-    let session = Session::new(&head, at_upgrade, 64 << 20).unwrap().with_executor(executor);
+    let session = Session::new(&head, at_upgrade, 64 << 20).unwrap();
     let reader = session
         .execute(
-            "SELECT value.pallet, value.name FROM runtime_call('Example', 'read', block => 4094)",
+            "SELECT value.pallet, value.name FROM (SELECT Example.read(block => 4094) AS value)",
             ParamValues::List(Vec::new()),
         )
         .await

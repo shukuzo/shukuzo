@@ -103,8 +103,11 @@ async fn result_status_pinned() {
     let mut range_status = None;
     for (sql, rows) in [
         ("SELECT value FROM \"Ledger\".\"Count\" VERSION AS OF 4094", 1),
-        ("SELECT value FROM table_changes('Ledger.Count', 4094, 4095) ORDER BY block", 2),
-        ("SELECT count(*) AS count FROM table_changes('Ledger.Count', 4094, 4095)", 1),
+        (
+            "SELECT value FROM changes.Ledger.Count WHERE block BETWEEN 4094 AND 4095 ORDER BY block",
+            2,
+        ),
+        ("SELECT count(*) AS count FROM changes.Ledger.Count WHERE block BETWEEN 4094 AND 4095", 1),
     ] {
         let reader = execute(&store, &head, sql).await;
         let expected_schema = reader.schema();
@@ -161,7 +164,7 @@ async fn result_status_pinned() {
     let changes_reader = Box::pin(execute(
         &complete,
         &complete_head,
-        "SELECT count(*) FROM table_changes('Ledger.Map', 0, 2)",
+        "SELECT count(*) FROM changes.Ledger.Map WHERE block BETWEEN 0 AND 2",
     ))
     .await;
     let changes_batches = drain(changes_reader).await;
@@ -173,13 +176,13 @@ async fn result_status_pinned() {
     let session = tests::session(&complete, 64 << 20).await;
     for (sql, count) in [
         ("WITH unused AS (SELECT * FROM blocks) SELECT 1", 0),
-        ("SELECT number FROM blocks LIMIT 0", 1),
-        ("SELECT b.number FROM blocks b CROSS JOIN blocks c LIMIT 0", 1),
+        ("SELECT block FROM blocks LIMIT 0", 1),
+        ("SELECT b.block FROM blocks b CROSS JOIN blocks c LIMIT 0", 1),
         (
-            "WITH used AS (SELECT number FROM blocks) SELECT a.number FROM used a CROSS JOIN used b LIMIT 0",
+            "WITH used AS (SELECT block FROM blocks) SELECT a.block FROM used a CROSS JOIN used b LIMIT 0",
             1,
         ),
-        ("WITH unused AS (SELECT * FROM Ledger.Map) SELECT number FROM blocks LIMIT 0", 1),
+        ("WITH unused AS (SELECT * FROM Ledger.Map) SELECT block FROM blocks LIMIT 0", 1),
     ] {
         let (plan, statement) =
             session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
@@ -247,9 +250,9 @@ async fn result_status_pinned() {
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
     assert!(batches.iter().all(|batch| status(batch) == description));
     for sql in [
-        "SELECT h.value FROM blocks b JOIN table_changes('Ledger.Count', 4094, 4095) h ON b.number = h.block WHERE b.number BETWEEN 4094 AND 4095",
-        "SELECT value FROM table_changes('Ledger.Count', 4094, 4095) WHERE block BETWEEN 4094 AND 4095",
-        "SELECT number FROM blocks WHERE number BETWEEN 4094 AND 4095",
+        "SELECT h.value FROM blocks b JOIN (SELECT * FROM changes.Ledger.Count WHERE block BETWEEN 4094 AND 4095) h ON b.block = h.block WHERE b.block BETWEEN 4094 AND 4095",
+        "SELECT value FROM changes.Ledger.Count WHERE block BETWEEN 4094 AND 4095 AND block BETWEEN 4094 AND 4095",
+        "SELECT block FROM blocks WHERE block BETWEEN 4094 AND 4095",
     ] {
         let session = Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).unwrap();
         let plan = session
@@ -268,7 +271,7 @@ async fn result_status_pinned() {
     let path = directory.path().join(missing.name());
     let hidden = directory.path().join("query-independent-file");
     std::fs::rename(&path, &hidden).unwrap();
-    for sql in ["SELECT 1", "SELECT number FROM blocks WHERE number = 4095"] {
+    for sql in ["SELECT 1", "SELECT block FROM blocks WHERE block = 4095"] {
         let reader = execute(&store, &head, sql).await;
         let batches = drain(reader).await;
         let description = status(&batches[0]);
@@ -302,7 +305,7 @@ async fn result_status_pinned() {
     let reader = execute(
         &store,
         &head,
-        "SELECT value FROM table_changes('Ledger.Count', 4094, 4095) ORDER BY block",
+        "SELECT value FROM changes.Ledger.Count WHERE block BETWEEN 4094 AND 4095 ORDER BY block",
     )
     .await;
     let captured = reader.schema();
@@ -339,7 +342,7 @@ async fn result_status_is_constant_size() {
     let mut sizes = Vec::new();
     for sql in [
         "SELECT value FROM \"Ledger\".\"Count\" VERSION AS OF 4096",
-        "SELECT value FROM table_changes('Ledger.Count', 4094)",
+        "SELECT value FROM changes.Ledger.Count WHERE block >= 4094",
     ] {
         let reader = execute(&store, &head, sql).await;
         let status = reader.schema().metadata()["shukuzo.status"].clone();
@@ -371,7 +374,7 @@ async fn empty_history_preserves_status_inputs() {
     let session = tests::session(&store, 64 << 20).await;
     let (_, statement) = session
         .prepare(
-            "SELECT * FROM table_changes('Ledger.Count', 4094, 4095)",
+            "SELECT * FROM changes.Ledger.Count WHERE block BETWEEN 4094 AND 4095",
             ParamValues::List(Vec::new()),
             false,
         )
@@ -393,29 +396,34 @@ async fn empty_history_preserves_status_inputs() {
         "requested_entries": [hex::encode(entry.encode())],
     });
     for (sql, count, history, rows) in [
-        ("SELECT * FROM table_changes('Ledger.Count', 4094, 4095)", 1, true, 0),
-        ("SELECT * FROM table_changes('Ledger.Count', 4094, 4095) LIMIT 0", 1, true, 0),
-        ("SELECT count(*) FROM table_changes('Ledger.Count', 4094, 4095)", 1, true, 1),
+        ("SELECT * FROM changes.Ledger.Count WHERE block BETWEEN 4094 AND 4095", 1, true, 0),
         (
-            "WITH used AS (SELECT * FROM table_changes('Ledger.Count', 4094, 4095)) SELECT a.block FROM used a CROSS JOIN used b",
+            "SELECT * FROM changes.Ledger.Count WHERE block BETWEEN 4094 AND 4095 LIMIT 0",
+            1,
+            true,
+            0,
+        ),
+        ("SELECT count(*) FROM changes.Ledger.Count WHERE block BETWEEN 4094 AND 4095", 1, true, 1),
+        (
+            "WITH used AS (SELECT * FROM changes.Ledger.Count WHERE block BETWEEN 4094 AND 4095) SELECT a.block FROM used a CROSS JOIN used b",
             1,
             true,
             0,
         ),
         (
-            "SELECT h.block FROM table_changes('Ledger.Count', 4094, 4095) h CROSS JOIN blocks b WHERE b.number BETWEEN 4094 AND 4095",
+            "SELECT h.block FROM (SELECT * FROM changes.Ledger.Count WHERE block BETWEEN 4094 AND 4095) h CROSS JOIN blocks b WHERE b.block BETWEEN 4094 AND 4095",
             2,
             true,
             0,
         ),
         (
-            "WITH unused AS (SELECT * FROM table_changes('Ledger.Count', 4094, 4095)) SELECT 1",
+            "WITH unused AS (SELECT * FROM changes.Ledger.Count WHERE block BETWEEN 4094 AND 4095) SELECT 1",
             0,
             false,
             1,
         ),
         (
-            "WITH unused AS (SELECT * FROM table_changes('Ledger.Count', 4094, 4095)) SELECT number FROM blocks WHERE number=4095 LIMIT 0",
+            "WITH unused AS (SELECT * FROM changes.Ledger.Count WHERE block BETWEEN 4094 AND 4095) SELECT block FROM blocks WHERE block=4095 LIMIT 0",
             1,
             false,
             0,

@@ -87,45 +87,46 @@ pub(crate) fn run() {
     let statements = [
         (
             "answer System.Account LIMIT 1",
-            r#"SELECT key_0, hashed, value FROM "System"."Account" LIMIT 1"#.to_owned(),
+            r#"SELECT key_0, value FROM "System"."Account" LIMIT 1"#.to_owned(),
         ),
         (
             "answer System.Account LIMIT 100",
-            r#"SELECT key_0, hashed, value FROM "System"."Account" LIMIT 100"#.to_owned(),
+            r#"SELECT key_0, value FROM "System"."Account" LIMIT 100"#.to_owned(),
         ),
-        (
-            "answer System.Account",
-            r#"SELECT key_0, hashed, value FROM "System"."Account""#.to_owned(),
-        ),
+        ("answer System.Account", r#"SELECT key_0, value FROM "System"."Account""#.to_owned()),
         (
             "answer System.Account by key",
-            format!(
-                r#"SELECT key_0, hashed, value FROM "System"."Account" WHERE key_0 = X'{account}'"#
-            ),
+            format!(r#"SELECT key_0, value FROM "System"."Account" WHERE key_0 = X'{account}'"#),
         ),
         (
             "answer System.Number changes of 1 block",
-            format!("SELECT * FROM table_changes('System.Number', {last}, {last})"),
+            format!("SELECT * FROM changes.System.Number WHERE block = {last}"),
         ),
         (
             "answer System.Number changes of 16 blocks",
-            format!("SELECT * FROM table_changes('System.Number', {}, {last})", last - 15),
+            format!(
+                "SELECT * FROM changes.System.Number WHERE block BETWEEN {} AND {last}",
+                last - 15
+            ),
         ),
         (
             "answer System.Number changes of 128 blocks",
-            format!("SELECT * FROM table_changes('System.Number', {start}, {last})"),
+            format!("SELECT * FROM changes.System.Number WHERE block BETWEEN {start} AND {last}"),
         ),
         (
             "answer System.Events changes of 1 block",
-            format!("SELECT * FROM table_changes('System.Events', {last}, {last})"),
+            format!("SELECT * FROM changes.System.Events WHERE block = {last}"),
         ),
         (
             "answer System.Events changes of 16 blocks",
-            format!("SELECT * FROM table_changes('System.Events', {}, {last})", last - 15),
+            format!(
+                "SELECT * FROM changes.System.Events WHERE block BETWEEN {} AND {last}",
+                last - 15
+            ),
         ),
         (
             "answer System.Events changes of 128 blocks",
-            format!("SELECT * FROM table_changes('System.Events', {start}, {last})"),
+            format!("SELECT * FROM changes.System.Events WHERE block BETWEEN {start} AND {last}"),
         ),
         (
             "answer System.Number version at last block",
@@ -142,43 +143,43 @@ pub(crate) fn run() {
         (
             "answer extrinsics newest 200",
             format!(
-                "SELECT block, index, preamble, address, signature, call, extensions FROM extrinsics WHERE block BETWEEN {start} AND {last} ORDER BY block DESC, index DESC LIMIT 200"
+                "SELECT block, timestamp, extrinsic, address, extensions FROM extrinsics WHERE block BETWEEN {start} AND {last} ORDER BY block DESC, extrinsic DESC LIMIT 200"
             ),
         ),
         (
             "answer extrinsics of one signer",
             format!(
-                "SELECT block, index, preamble, address, signature, call, extensions FROM extrinsics WHERE block BETWEEN {start} AND {last} AND address.\"Id\" = ss58(X'{signer}')"
+                "SELECT block, timestamp, extrinsic, address, extensions FROM extrinsics WHERE block BETWEEN {start} AND {last} AND address.\"Id\" = ss58(X'{signer}') ORDER BY block, extrinsic"
             ),
         ),
         (
             "answer newest event lists",
             format!(
-                "SELECT * FROM table_changes('System.Events', {start}, {last}) WHERE hashed IS NOT NULL ORDER BY block DESC LIMIT 200"
+                "SELECT * FROM changes.System.Events WHERE block BETWEEN {start} AND {last} AND value IS NOT NULL ORDER BY block DESC LIMIT 200"
             ),
         ),
         (
             "answer events of one kind",
             format!(
-                "SELECT block, event FROM (SELECT block, unnest(value) AS event FROM table_changes('System.Events', {start}, {last})) WHERE event.event.pallet = 'TransactionPayment' AND event.event.name = 'TransactionFeePaid'"
+                "SELECT * FROM events.TransactionPayment.TransactionFeePaid WHERE block BETWEEN {start} AND {last} ORDER BY block, event"
             ),
         ),
         (
             "answer index of a created account",
             format!(
-                "SELECT * FROM index('sp_core::crypto::AccountId32', X'{created}', {keys}, {last})"
+                "SELECT * FROM keys(X'{created}') WHERE block BETWEEN {keys} AND {last} ORDER BY block, pallet, name, key"
             ),
         ),
-        ("answer blocks", format!("SELECT * FROM blocks WHERE number BETWEEN {start} AND {last}")),
+        ("answer blocks", format!("SELECT * FROM blocks WHERE block BETWEEN {start} AND {last}")),
         (
             "answer blocks newest 1",
             format!(
-                "SELECT * FROM blocks WHERE number BETWEEN {start} AND {last} ORDER BY number DESC LIMIT 1"
+                "SELECT * FROM blocks WHERE block BETWEEN {start} AND {last} ORDER BY block DESC LIMIT 1"
             ),
         ),
         (
             "count blocks",
-            format!("SELECT count(*) FROM blocks WHERE number BETWEEN {start} AND {last}"),
+            format!("SELECT count(*) FROM blocks WHERE block BETWEEN {start} AND {last}"),
         ),
         (
             "count extrinsics",
@@ -187,7 +188,9 @@ pub(crate) fn run() {
         ("count System.Account", r#"SELECT count(*) FROM "System"."Account""#.to_owned()),
         (
             "count System.Events changes",
-            format!("SELECT count(*) FROM table_changes('System.Events', {start}, {last})"),
+            format!(
+                "SELECT count(*) FROM changes.System.Events WHERE block BETWEEN {start} AND {last}"
+            ),
         ),
         ("answer SHOW TABLES", "SHOW TABLES".to_owned()),
         ("answer DESCRIBE System.Account", r#"DESCRIBE "System"."Account""#.to_owned()),

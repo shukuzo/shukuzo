@@ -432,7 +432,7 @@ fn ledger() -> Vec<u8> {
     }])
 }
 
-/// A `table_changes` plan reads the changes of its first block. The capture keeps its answer when
+/// A changes plan reads the changes of its first block. The capture keeps its answer when
 /// removal advances the first kept block. Later plans refuse below that floor, including after
 /// reopen, and a read from the first kept block returns its earlier rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -458,7 +458,7 @@ async fn table_changes_below_the_kept_floor_refuses() {
     tests::runtimes::append_remaining(&store, &mut authority, &headers, &states);
     let changes = |from: u32| {
         format!(
-            "SELECT block, key_0, value FROM table_changes('Ledger.Map', {from}, 4100) ORDER BY block, key_0"
+            "SELECT block, key_0, value FROM changes.Ledger.Map WHERE block BETWEEN {from} AND 4100 ORDER BY block, key_0"
         )
     };
     let refused = |result: Result<RecordBatch, String>| {
@@ -806,7 +806,7 @@ async fn history_preserves_authenticated_absence() {
                         .value(row),
                     4094
                 );
-                assert!(batch.column_by_name("hashed").unwrap().is_null(row));
+                assert!(batch.column_by_name("value").unwrap().is_null(row));
             }
         }
     }

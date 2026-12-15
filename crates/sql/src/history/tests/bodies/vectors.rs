@@ -1,9 +1,9 @@
-use crate::history::tests;
-use crate::history::tests::closed;
-use crate::table;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use arrow::array::{Array as _, AsArray as _};
-use arrow::datatypes::{DataType, UInt8Type, UInt32Type};
-use parity_scale_codec::{Compact, Decode as _, DecodeAll as _, Encode as _};
+use arrow::datatypes::UInt32Type;
+use parity_scale_codec::DecodeAll as _;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 use shukuzo_core::schema::alignment::Declaration;
@@ -11,14 +11,20 @@ use shukuzo_core::schema::declaration::Tree;
 use shukuzo_store::code::declared::{Definition, Held, Kind, Resolved};
 use shukuzo_test_utils::vectors::protected;
 use sp_runtime::OpaqueExtrinsic;
-use sp_runtime::generic::Preamble;
-use sp_storage::well_known_keys::CODE;
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use sp_storage::well_known_keys;
+
+use crate::history::tests;
 
 #[tokio::test]
 async fn kept_events_and_extrinsics_reencode_from_sql() {
     let blob = protected("shapes/finney/runtime.code");
+    let metadata = frame_metadata::RuntimeMetadataPrefixed::decode_all(
+        &mut &protected("shapes/finney/metadata.scale")[..],
+    )
+    .unwrap();
+    let frame_metadata::RuntimeMetadata::V16(native) = &metadata.1 else {
+        panic!("kept V16 metadata")
+    };
     let key = frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();
     for number in [8_870_129, 8_870_204, 8_874_603] {
         let bytes = protected(format!("shapes/finney/{number}.json"));
@@ -31,9 +37,15 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
             .iter()
             .map(|encoded| hex::decode(encoded.as_str().unwrap().trim_start_matches("0x")).unwrap())
             .collect();
-        let before = BTreeMap::from([(CODE.to_vec(), blob.clone()), (key.clone(), vec![0])]);
-        let state = BTreeMap::from([(CODE.to_vec(), blob.clone()), (key.clone(), events.clone())]);
-        let (_directory, store, _, _document) = closed(
+        let before = BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), blob.clone()),
+            (key.clone(), vec![0]),
+        ]);
+        let state = BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), blob.clone()),
+            (key.clone(), events.clone()),
+        ]);
+        let (_directory, store, _, _document) = tests::closed(
             vec![before.clone(), state, before],
             [
                 Vec::new(),
@@ -45,7 +57,7 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
             Some(42),
             &[],
         );
-        let session = tests::session(&store, 64 << 20).await;
+        let mut session = tests::session(&store, 64 << 20).await;
         let context = tests::context(&session);
         let view = store.read_view();
         let mut charge = Charge::default();
@@ -106,65 +118,32 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
             .unwrap();
         assert_eq!(encoded_events, events, "{number} event vector");
 
-        let (_, source) = tests::table(
-            &tests::statement(&session, [Entry::Extrinsics]),
-            Entry::Extrinsics,
-            4094..=4095,
-            tests::fields(session.tables(), Entry::Extrinsics, 4094..=4095),
+        let items = tests::rows(
+            &mut session,
+            "SELECT x.*, c.pallet, c.name FROM extrinsics x \
+             JOIN calls c USING (block, extrinsic) \
+             WHERE x.block = 4094 AND c.block = 4094 AND c.call = 0 ORDER BY x.extrinsic",
         )
-        .unwrap();
-        let _ = context
-            .register_table(
-                "items",
-                Arc::new(table::extrinsics(source.logical_plan().clone()).unwrap()),
-            )
-            .unwrap();
-        let batches = context
-            .sql("SELECT * FROM items ORDER BY block, index")
-            .await
-            .unwrap()
-            .collect()
-            .await
-            .unwrap();
-        let mut actual = Vec::new();
-        for batch in batches {
-            let blocks = batch.column_by_name("block").unwrap().as_primitive::<UInt32Type>();
-            let indices = batch.column_by_name("index").unwrap().as_primitive::<UInt32Type>();
-            let encoded = encode_extrinsics(&ext_resolved, &batch, ss58, &mut charge);
-            for (index, encoded) in encoded.into_iter().enumerate() {
-                assert_eq!(blocks.value(index), 4094);
-                assert_eq!(indices.value(index), actual.len() as u32);
-                actual.push(encoded);
-            }
-        }
-        assert_eq!(actual, body, "{number} body");
+        .await;
+        assert_eq!(items.num_rows(), body.len(), "{number} body");
+        check_extrinsics(&ext_resolved, &items, &body, native, ss58, &mut charge);
     }
 }
 
-fn encode_extrinsics(
+fn check_extrinsics(
     resolved: &Resolved,
     batch: &arrow::array::RecordBatch,
+    body: &[Vec<u8>],
+    native: &frame_metadata::v16::RuntimeMetadataV16,
     ss58: Option<shukuzo_core::ss58::Format>,
     charge: &mut Charge,
-) -> Vec<Vec<u8>> {
+) {
     let Definition::Extension(envelope) = resolved.definition.as_ref() else {
         panic!("extension definition")
     };
     let address_decl = Declaration::bound(
         "address",
         resolved.bind(&envelope.root.components[0], &envelope.definitions).unwrap(),
-        charge,
-    )
-    .unwrap();
-    let signature_decl = Declaration::bound(
-        "signature",
-        resolved.bind(&envelope.root.components[1], &envelope.definitions).unwrap(),
-        charge,
-    )
-    .unwrap();
-    let call_decl = Declaration::bound(
-        "call",
-        resolved.bind(&Tree::OuterCall, &envelope.definitions).unwrap(),
         charge,
     )
     .unwrap();
@@ -185,63 +164,52 @@ fn encode_extrinsics(
             (*version, decl)
         })
         .collect();
-    let preambles = batch.column_by_name("preamble").unwrap().as_primitive::<UInt8Type>();
     let addresses = batch.column_by_name("address").unwrap();
-    let signatures = batch.column_by_name("signature").unwrap();
-    let calls = batch.column_by_name("call").unwrap();
-    let extensions = batch.column_by_name("extensions").unwrap();
-    let ext_struct = if matches!(extensions.data_type(), DataType::Null) {
-        None
-    } else {
-        let ext = extensions.as_struct();
-        Some((ext, ext.column_by_name("tag").unwrap().as_string_view()))
-    };
-    (0..batch.num_rows())
-        .map(|row| {
-            let mut header = vec![preambles.value(row)];
-            if let Some((ext, tags)) = ext_struct
-                && !ext.is_null(row)
-            {
-                header.push(tags.value(row).parse::<u8>().unwrap());
-            }
-            let preamble = Preamble::<(), (), ()>::decode(&mut header.as_slice()).unwrap();
-            let (signed, version) = match preamble {
-                Preamble::Bare(_) => (false, None),
-                Preamble::Signed(..) => (true, Some(0)),
-                Preamble::General(version, ()) => (false, Some(version)),
-            };
-            let mut payload = preamble.encode();
-            if signed {
-                payload.extend(
-                    address_decl
-                        .native_literal(addresses.as_ref(), row, ss58, charge)
-                        .unwrap()
-                        .unwrap(),
-                );
-                payload.extend(
-                    signature_decl
-                        .native_literal(signatures.as_ref(), row, ss58, charge)
-                        .unwrap()
-                        .unwrap(),
-                );
-            }
-            if let Some(version) = version
-                && let Some((ext, _)) = ext_struct
-                && let Some(col) = ext.column_by_name(&version.to_string())
-            {
-                payload.extend(
-                    version_decls[&version]
-                        .native_literal(col.as_ref(), row, ss58, charge)
-                        .unwrap()
-                        .unwrap(),
-                );
-            }
-            payload.extend(
-                call_decl.native_literal(calls.as_ref(), row, ss58, charge).unwrap().unwrap(),
-            );
-            let mut bytes = Compact(u32::try_from(payload.len()).unwrap()).encode();
-            bytes.extend(payload);
-            bytes
-        })
-        .collect()
+    let extensions = batch.column_by_name("extensions").unwrap().as_struct();
+    let tags = extensions.column_by_name("tag").unwrap().as_string_view();
+    for (row, bytes) in body.iter().enumerate() {
+        let decoded = frame_decode::extrinsics::decode_extrinsic(
+            &mut bytes.as_slice(),
+            native,
+            &native.types,
+        )
+        .unwrap();
+        assert_eq!(
+            batch.column_by_name("block").unwrap().as_primitive::<UInt32Type>().value(row),
+            4094
+        );
+        assert_eq!(
+            batch.column_by_name("extrinsic").unwrap().as_primitive::<UInt32Type>().value(row),
+            row as u32
+        );
+        assert_eq!(
+            batch.column_by_name("pallet").unwrap().as_string_view().value(row),
+            decoded.pallet_name()
+        );
+        assert_eq!(
+            batch.column_by_name("name").unwrap().as_string_view().value(row),
+            decoded.call_name()
+        );
+        if let Some(signature) = decoded.signature_payload() {
+            let address = address_decl
+                .native_literal(addresses.as_ref(), row, ss58, charge)
+                .unwrap()
+                .unwrap();
+            assert_eq!(address, bytes[signature.address_range()]);
+        } else {
+            assert!(addresses.is_null(row));
+        }
+        if let Some(payload) = decoded.transaction_extension_payload() {
+            let version = payload.version();
+            assert_eq!(tags.value(row), version.to_string());
+            let field = extensions.column_by_name(&version.to_string()).unwrap();
+            let encoded = version_decls[&version]
+                .native_literal(field.as_ref(), row, ss58, charge)
+                .unwrap()
+                .unwrap();
+            assert_eq!(encoded, bytes[payload.range()]);
+        } else {
+            assert!(extensions.is_null(row));
+        }
+    }
 }

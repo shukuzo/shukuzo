@@ -1,7 +1,6 @@
 use std::sync::{Arc, Weak};
 
 use datafusion::catalog::MemoryCatalogProviderList;
-use datafusion::common::alias::AliasGenerator;
 use datafusion::execution::context::SessionConfig;
 use datafusion::execution::memory_pool::MemoryLimit;
 use datafusion::execution::{FunctionRegistry as _, SessionState};
@@ -42,18 +41,17 @@ impl Reuse {
         Self { slot: Arc::downgrade(slot), original }
     }
 
-    fn put(self, mut state: SessionState) {
+    fn put(self, mut state: SessionState, declared: &crate::session::Declaration) {
         let Some(slot) = self.slot.upgrade() else { return };
         if Arc::strong_count(state.runtime_env()) != 1 || Arc::weak_count(state.runtime_env()) != 0
         {
             return;
         }
-        drop(state.deregister_udf("variant"));
+        if declared.functions.remove(&mut state).is_err() {
+            return;
+        }
         for name in super::series::NAMES {
             drop(state.deregister_udf(name));
-        }
-        for name in crate::tables::CALL_FUNCTIONS {
-            drop(state.deregister_udtf(name));
         }
         state.register_catalog_list(Arc::new(MemoryCatalogProviderList::new()));
         *state.config_mut() = self.original;
@@ -61,7 +59,6 @@ impl Reuse {
         if Arc::strong_count(pool) != 1 || Arc::weak_count(pool) != 0 || pool.reserved() != 0 {
             return;
         }
-        state.execution_props_mut().alias_generator = Arc::new(AliasGenerator::new());
         let Some(mut idle) = slot.0.try_lock() else { return };
         let previous = idle.replace(state);
         drop(idle);
@@ -81,7 +78,7 @@ impl Drop for Return {
             let _ = control;
         }
         if let Some(reuse) = session.reuse {
-            reuse.put(session.state);
+            reuse.put(session.state, &session.declared);
         }
     }
 }

@@ -175,45 +175,43 @@ fn blocks_push_exact_ranges_and_inexact_hulls() {
         view: preparation.view().clone(),
         source: preparation.blocks().unwrap(),
         range: 4093..=4093,
-        state: Arc::clone(preparation.source()),
-        execution: Some(Arc::clone(preparation.source())),
         columns: BlocksColumn::ALL.to_vec(),
         schema: crate::block::fields(),
         reverse: false,
         limit: None,
     };
-    let in_hull = logical_expr::col("number")
+    let in_hull = logical_expr::col("block")
         .in_list(vec![logical_expr::lit(5_u32), logical_expr::lit(9_u32)], false);
-    let or_hull = logical_expr::col("number")
+    let or_hull = logical_expr::col("block")
         .eq(logical_expr::lit(5_u32))
-        .or(logical_expr::col("number").eq(logical_expr::lit(9_u32)));
+        .or(logical_expr::col("block").eq(logical_expr::lit(9_u32)));
     for filter in [&in_hull, &or_hull] {
-        assert!(!crate::block::exact_number_filter(filter, "number"), "{filter}");
-        assert_eq!(crate::block::exact_bounds(filter, "number", 0..=u32::MAX), None, "{filter}");
+        assert!(!crate::block::exact_number_filter(filter, "block"), "{filter}");
+        assert_eq!(crate::block::exact_bounds(filter, "block", 0..=u32::MAX), None, "{filter}");
         assert_eq!(
-            crate::block::narrowed_bounds(filter, "number", 0..=u32::MAX),
+            crate::block::narrowed_bounds(filter, "block", 0..=u32::MAX),
             Some(5..=9),
             "{filter}"
         );
     }
     for (filter, expected) in [
         (
-            logical_expr::col("number").between(logical_expr::lit(1_u32), logical_expr::lit(3_u32)),
+            logical_expr::col("block").between(logical_expr::lit(1_u32), logical_expr::lit(3_u32)),
             TableProviderFilterPushDown::Exact,
         ),
         (
-            logical_expr::col("number").not_eq(logical_expr::lit(2_u32)),
+            logical_expr::col("block").not_eq(logical_expr::lit(2_u32)),
             TableProviderFilterPushDown::Unsupported,
         ),
         (
-            logical_expr::col("number")
+            logical_expr::col("block")
                 .eq(logical_expr::lit(1_u32))
-                .or(logical_expr::col("number").eq(logical_expr::lit(3_u32))),
+                .or(logical_expr::col("block").eq(logical_expr::lit(3_u32))),
             TableProviderFilterPushDown::Inexact,
         ),
         (in_hull, TableProviderFilterPushDown::Inexact),
         (
-            logical_expr::col("number").gt(logical_expr::lit(0.5_f64)),
+            logical_expr::col("block").gt(logical_expr::lit(0.5_f64)),
             TableProviderFilterPushDown::Unsupported,
         ),
         (logical_expr::col("timestamp"), TableProviderFilterPushDown::Unsupported),
@@ -241,10 +239,8 @@ fn selected_numbers_follow_the_reading_order_and_the_limit() {
         view: preparation.view().clone(),
         source: preparation.blocks().unwrap(),
         range,
-        state: Arc::clone(preparation.source()),
-        execution: None,
-        columns: vec![BlocksColumn::Number],
-        schema: Arc::new(Schema::new(vec![BlocksColumn::Number.field()])),
+        columns: vec![BlocksColumn::Block],
+        schema: Arc::new(Schema::new(vec![BlocksColumn::Block.field()])),
         reverse,
         limit: None,
     };
@@ -308,7 +304,7 @@ async fn hash_column_from_parent_hash_matches_headers() {
     let batches = session
         .stream(
             &format!(
-                "SELECT number, hash, parent_hash FROM blocks WHERE number >= {first} ORDER BY number"
+                "SELECT block, hash, parent_hash FROM blocks WHERE block >= {first} ORDER BY block"
             ),
             ParamValues::List(Vec::new()),
         )
@@ -341,7 +337,7 @@ async fn hash_equality_pushes_down_to_single_block_or_empty() {
     let hit_batches = hit_session
         .stream(
             &format!(
-                "SELECT number, hash FROM blocks WHERE number >= {} AND hash = X'{}'",
+                "SELECT block, hash FROM blocks WHERE block >= {} AND hash = X'{}'",
                 proven.blocks()[0].header().number,
                 hex::encode(target.hash().as_bytes())
             ),
@@ -364,7 +360,7 @@ async fn hash_equality_pushes_down_to_single_block_or_empty() {
     let clipped_batches = clipped_session
         .stream(
             &format!(
-                "SELECT number, hash FROM blocks WHERE number = {other} AND hash = X'{}'",
+                "SELECT block, hash FROM blocks WHERE block = {other} AND hash = X'{}'",
                 hex::encode(target.hash().as_bytes())
             ),
             ParamValues::List(Vec::new()),
@@ -383,7 +379,7 @@ async fn hash_equality_pushes_down_to_single_block_or_empty() {
     let miss_batches = miss_session
         .stream(
             &format!(
-                "SELECT number FROM blocks WHERE number >= {} AND hash = \
+                "SELECT block FROM blocks WHERE block >= {} AND hash = \
                  X'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff'",
                 proven.blocks()[0].header().number
             ),

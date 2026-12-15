@@ -36,7 +36,7 @@ async fn partitions_and_aggregates_preserve_answers() {
         .session(None, 64 << 20)
         .unwrap()
         .unwrap()
-        .stream("SELECT number FROM blocks", ParamValues::List(Vec::new()))
+        .stream("SELECT block FROM blocks", ParamValues::List(Vec::new()))
         .await
         .unwrap()
         .try_collect::<Vec<_>>()
@@ -57,13 +57,13 @@ async fn partitions_and_aggregates_preserve_answers() {
         Arc::new(|arguments| Ok(arguments[0].clone())),
     ));
     for sql in [
-        "SELECT observe_number(number) AS value FROM blocks UNION ALL SELECT observe_number(number) AS value FROM blocks ORDER BY value",
-        "SELECT sum(observe_number(number)) AS total FROM blocks",
-        "SELECT observe_number(a.number) AS value FROM blocks a JOIN blocks b ON a.number = b.number ORDER BY value",
+        "SELECT observe_number(block) AS value FROM blocks UNION ALL SELECT observe_number(block) AS value FROM blocks ORDER BY value",
+        "SELECT sum(observe_number(block)) AS total FROM blocks",
+        "SELECT observe_number(a.block) AS value FROM blocks a JOIN blocks b ON a.block = b.block ORDER BY value",
     ] {
         let oracle = sql.replace(
-            "sum(observe_number(number))",
-            "sum(CAST(observe_number(number) AS DECIMAL(28, 0)))",
+            "sum(observe_number(block))",
+            "sum(CAST(observe_number(block) AS DECIMAL(28, 0)))",
         );
         let expected = context.sql(&oracle).await.unwrap().collect().await.unwrap();
         let session = head.session(None, 64 << 20).unwrap().unwrap();
@@ -78,14 +78,14 @@ async fn partitions_and_aggregates_preserve_answers() {
     }
     for bytes in [1 << 20, 64 << 20] {
         for sql in [
-            "SELECT number, abs(CAST(number AS BIGINT)-4094) AS distance, sum(number) OVER () AS total, row_number() OVER (ORDER BY number DESC) AS position FROM blocks ORDER BY number",
-            "SELECT count(*) AS count, sum(number) AS total FROM blocks",
+            "SELECT block, abs(CAST(block AS BIGINT)-4094) AS distance, sum(block) OVER () AS total, row_number() OVER (ORDER BY block DESC) AS position FROM blocks ORDER BY block",
+            "SELECT count(*) AS count, sum(block) AS total FROM blocks",
         ] {
             let session = head.session(None, bytes).unwrap().unwrap();
             let pool = Arc::clone(&session.state().runtime_env().memory_pool);
             let stream = session.stream(sql, ParamValues::List(Vec::new())).await.unwrap();
             let batches: Vec<_> = stream.try_collect().await.unwrap();
-            let oracle = sql.replace("sum(number)", "sum(CAST(number AS DECIMAL(28, 0)))");
+            let oracle = sql.replace("sum(block)", "sum(CAST(block AS DECIMAL(28, 0)))");
             let expected = crate::history::tests::runtimes::collect(&context, &oracle).await;
             assert_eq!(
                 arrow::compute::concat_batches(&expected.schema(), &batches).unwrap(),

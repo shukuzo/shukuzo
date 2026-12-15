@@ -224,3 +224,26 @@ impl Slice {
         Self { declaration, first, state, blocks, changes: self.changes.clone() }
     }
 }
+
+/// The recorded Finney examples in the order they appear in the guide.
+pub fn examples() -> Vec<(&'static str, &'static str)> {
+    include_str!("../../../docs/QUERYING.md")
+        .split("\n##")
+        .skip(1)
+        .filter_map(|section| section.strip_prefix("# "))
+        .map(|section| {
+            let (heading, body) = section.split_once('\n').expect("a heading has a body");
+            let (_, fence) = body.split_once("```sql\n").expect("the example has a SQL fence");
+            let (sql, _) = fence.split_once("\n```").expect("the SQL fence closes");
+            (heading, sql)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_guide_has_seven_recorded_examples() {
+        assert_eq!(crate::slice::examples().len(), 7);
+    }
+}
