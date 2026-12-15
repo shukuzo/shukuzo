@@ -139,7 +139,7 @@ pub(crate) fn inputs_at(
     let headers = history::chain(first, H256::zero(), roots);
     let pair = AuthorityPair::from_seed(&[1; 32]);
     let mut fork = spec::fork(0, (headers[0].hash(), first));
-    fork.authorities = vec![(pair.public(), 1)];
+    fork.authorities = vec![(pair.public().into(), 1)];
     let document =
         serde_json::to_vec(&spec::document("generated", initial.clone(), &[fork])).unwrap();
     let executor = runtime::executor();

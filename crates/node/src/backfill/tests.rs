@@ -2661,13 +2661,14 @@ async fn backfill_keeps_justifications_from_its_one_block_pass() {
                     sp_blockchain::Backend::justifications(&*store, header.hash()).unwrap(),
                     Some(sp_runtime::Justifications::from((
                         sp_consensus_grandpa::GRANDPA_ENGINE_ID,
-                        shukuzo_test_support::justification::justification(
-                            header,
-                            core::slice::from_ref(&key),
-                            1,
-                            0
+                        shukuzo_test_support::justification::encode(
+                            shukuzo_test_support::justification::justification(
+                                header,
+                                core::slice::from_ref(&key),
+                                1,
+                                0,
+                            ),
                         )
-                        .encode()
                     )))
                 );
             }
@@ -2989,7 +2990,7 @@ async fn ancestry_enactment_proof(set: Option<u64>) {
                     sp_consensus_grandpa::GRANDPA_ENGINE_ID,
                     sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(
                         sp_consensus_grandpa::ScheduledChange {
-                            next_authorities: vec![(key.public(), 1)],
+                            next_authorities: vec![(key.public().into(), 1)],
                             delay: 0,
                         },
                     ).encode(),
@@ -3101,7 +3102,7 @@ async fn required_proof_shares_peers_with_lower_range_fetch() {
                     sp_consensus_grandpa::GRANDPA_ENGINE_ID,
                     sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(
                         sp_consensus_grandpa::ScheduledChange {
-                            next_authorities: vec![(key.public(), 1)],
+                            next_authorities: vec![(key.public().into(), 1)],
                             delay: 0,
                         },
                     )
@@ -3366,13 +3367,14 @@ async fn required_proofs_refuse_malformed_and_wrong_block_hashes_without_writes(
     )
     .unwrap();
     let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
-    let proof = shukuzo_test_support::justification::justification(
-        &headers[1],
-        core::slice::from_ref(&key),
-        1,
-        0,
-    )
-    .encode();
+    let proof = shukuzo_test_support::justification::encode(
+        shukuzo_test_support::justification::justification(
+            &headers[1],
+            core::slice::from_ref(&key),
+            1,
+            0,
+        ),
+    );
     let proofs = sp_runtime::Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof));
     let response = sc_network_sync::BlockData {
         hash: headers[1].hash().encode(),

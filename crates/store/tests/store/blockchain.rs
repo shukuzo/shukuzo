@@ -12,7 +12,7 @@ use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_store::file::{self, Kind};
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::{Store, StoreError};
-use shukuzo_test_support::justification::justification;
+use shukuzo_test_support::justification;
 use sp_blockchain::{Backend as _, BlockStatus, HeaderBackend as _, HeaderMetadata, Info};
 use sp_consensus_grandpa::AuthorityPair;
 use sp_core::{H256, Pair as _};
@@ -92,7 +92,7 @@ impl History {
         [AuthoritySetHardFork {
             set_id: 0,
             block: (self.headers[0].hash(), self.headers[0].number),
-            authorities: vec![(self.key.public(), 1)],
+            authorities: vec![(self.key.public().into(), 1)],
             last_finalized: None,
         }]
     }
@@ -135,7 +135,12 @@ impl History {
     pub(crate) fn justification(&self, index: usize) -> Option<Vec<u8>> {
         let header = &self.headers[index];
         if self.justified[index] {
-            Some(justification(header, core::slice::from_ref(&self.key), 1, 0).encode())
+            Some(justification::encode(justification::justification(
+                header,
+                core::slice::from_ref(&self.key),
+                1,
+                0,
+            )))
         } else {
             None
         }
@@ -574,7 +579,7 @@ fn declared_at_second(history: &History, path: &Path) -> Arc<Store> {
     let declared = AuthoritySetHardFork {
         set_id: 7,
         block: (history.headers[2].hash(), history.headers[2].number),
-        authorities: vec![(AuthorityPair::from_seed(&[7; 32]).public(), 1)],
+        authorities: vec![(AuthorityPair::from_seed(&[7; 32]).public().into(), 1)],
         last_finalized: None,
     };
     let store = history.open_with(path, 32, &[origin, declared]);
@@ -619,7 +624,7 @@ fn a_declared_hard_fork_is_crossed_after_import_stops() {
         .unwrap();
     assert_eq!(
         shukuzo_store::finality::record::grandpa_set(&record).unwrap(),
-        (7, vec![(AuthorityPair::from_seed(&[7; 32]).public(), 1)])
+        (7, vec![(AuthorityPair::from_seed(&[7; 32]).public().into(), 1)])
     );
 }
 

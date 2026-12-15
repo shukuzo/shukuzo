@@ -39,7 +39,7 @@ fn next(parent: &Header, logs: Vec<ConsensusLog<u32>>) -> Header {
 fn authorities(
     keys: &[sp_consensus_grandpa::AuthorityPair],
 ) -> Vec<(sp_consensus_grandpa::AuthorityId, u64)> {
-    keys.iter().map(|key| (key.public(), 1)).collect()
+    keys.iter().map(|key| (key.public().into(), 1)).collect()
 }
 
 fn signed(
@@ -54,7 +54,7 @@ fn signed(
 > {
     let precommit = Precommit { target_hash: header.hash(), target_number: header.number };
     let bytes = (Message::Precommit(precommit.clone()), 1_u64, set).encode();
-    SignedPrecommit { precommit, signature: key.sign(&bytes), id: key.public() }
+    SignedPrecommit { precommit, signature: key.sign(&bytes).into(), id: key.public().into() }
 }
 
 fn proof(
@@ -69,7 +69,7 @@ fn proof(
             target_number: header.number,
             precommits: keys.iter().map(|key| signed(header, key, set)).collect(),
         },
-        votes_ancestries: Vec::new(),
+        votes_ancestries: Vec::<Header>::new(),
     })
 }
 
@@ -134,7 +134,10 @@ fn hard_fork_list_folds() {
         .unwrap()
         .unwrap();
     assert_eq!(state.set_id(), 1);
-    assert_eq!(finalized.justification(), Some(proof(&h2, &first, 0).encode().as_slice()));
+    assert_eq!(
+        finalized.justification(),
+        Some(proof(&h2, &first, 0).encode_with_legacy().as_slice())
+    );
     assert_eq!(finalized.parent(h1.clone()).unwrap().justification(), None);
     assert_eq!(finalized.parent(h1.clone()).unwrap().parent(root.clone()).unwrap(), base);
     assert!(matches!(finalized.parent(root.clone()), Err(StoreError::InvalidHeaderPath)));
@@ -152,7 +155,10 @@ fn hard_fork_list_folds() {
     );
     let own = Encode::encode(&proof(&h3, &third, 7));
     let with_own = state.clone().advance(core::slice::from_ref(&h3), Some(&own)).unwrap().unwrap();
-    assert_eq!(with_own.justification(), Some(own.as_slice()));
+    assert_eq!(
+        with_own.justification(),
+        Some(proof(&h3, &third, 7).encode_with_legacy().as_slice())
+    );
     let adopted = state.advance(core::slice::from_ref(&h3), None).unwrap().unwrap();
     assert_eq!(adopted.header(), with_own.header());
     assert_eq!(adopted.justification(), None);
@@ -233,7 +239,10 @@ fn hard_forks_adopt_scheduled_changes_without_justifications() {
         if [0, 6].contains(&finalized.header().number) {
             assert!(finalized.justification().is_none());
         } else {
-            assert_eq!(finalized.justification(), proof.as_ref().map(Encode::encode).as_deref());
+            assert_eq!(
+                finalized.justification(),
+                proof.as_ref().map(GrandpaJustification::encode_with_legacy).as_deref()
+            );
         }
     }
 }
@@ -258,10 +267,10 @@ fn finality_rejects_invalid_configuration() {
     ));
     for list in [
         vec![],
-        vec![(key[0].public(), 0)],
+        vec![(key[0].public().into(), 0)],
         vec![
-            (key[0].public(), u64::MAX),
-            (sp_consensus_grandpa::AuthorityPair::from_seed(&[2; 32]).public(), 1),
+            (key[0].public().into(), u64::MAX),
+            (sp_consensus_grandpa::AuthorityPair::from_seed(&[2; 32]).public().into(), 1),
         ],
     ] {
         let mut invalid = fork(&root, &key, 0);
@@ -273,7 +282,7 @@ fn finality_rejects_invalid_configuration() {
     }
     // reason: upstream VoterSet accumulates repeated ids as partial weights.
     let mut repeated = fork(&root, &key, 0);
-    repeated.authorities = vec![(key[0].public(), 1), (key[0].public(), 1)];
+    repeated.authorities = vec![(key[0].public().into(), 1), (key[0].public().into(), 1)];
     let _ = crate::finality::tests::authority_set(&[repeated]).unwrap();
 }
 
@@ -422,15 +431,6 @@ fn finality_bounds_ancestry_walks() {
     let h5 = next(&h4, vec![]);
     for headers in [vec![h2.clone()], vec![h2, h3, h4, h5]] {
         let tip = headers.last().unwrap();
-        let ancestry = crate::finality::Ancestry(
-            headers.iter().map(|header| (header.hash(), header)).collect(),
-        );
-        let route = finality_grandpa::Chain::ancestry(&ancestry, h1.hash(), tip.hash()).unwrap();
-        let expected =
-            headers[..headers.len() - 1].iter().rev().map(Header::hash).collect::<Vec<_>>();
-        assert_eq!(route, expected);
-        assert_eq!(route.len() + 1, headers.len());
-
         let mut state = established(&root, &keys, 0);
         let before = state.recorded();
         let mut justification = proof(&h1, &keys, 0);
@@ -438,12 +438,6 @@ fn finality_bounds_ancestry_walks() {
         justification.justification.commit.precommits[2] = signed(tip, &keys[2], 0);
         justification.justification.votes_ancestries = headers.clone();
         for missing in &headers {
-            let mut incomplete = crate::finality::Ancestry(ancestry.0.clone());
-            let _ = incomplete.0.remove(&missing.hash());
-            assert!(matches!(
-                finality_grandpa::Chain::ancestry(&incomplete, h1.hash(), tip.hash()),
-                Err(finality_grandpa::Error::NotDescendent)
-            ));
             let mut damaged = justification.clone();
             damaged.justification.votes_ancestries.retain(|header| header.hash() != missing.hash());
             let mut candidate = state.clone();
@@ -486,15 +480,14 @@ fn hard_fork_last_finalized_refused() {
 }
 
 /// The store's verification of a justification's bytes gives the SDK's decision and error for
-/// every shape: `AuthoritySet::verify` decodes as `decode_and_verify_finalizes` does and
-/// `finalizes` composes the primitives `verify_with_voter_set` composes.
+/// every classical shape, including proofs of descendant votes.
 #[test]
 fn finalizes_as_the_sdk_verifies() {
     let keys = [1, 2, 3, 4].map(|seed| sp_consensus_grandpa::AuthorityPair::from_seed(&[seed; 32]));
     let outsider = sp_consensus_grandpa::AuthorityPair::from_seed(&[9; 32]);
     let equal = authorities(&keys);
     let weighted: Vec<_> =
-        keys.iter().zip([3, 1, 1, 1]).map(|(key, weight)| (key.public(), weight)).collect();
+        keys.iter().zip([3, 1, 1, 1]).map(|(key, weight)| (key.public().into(), weight)).collect();
     let root = root();
     let h1 = next(&root, vec![]);
     let h2 = next(&h1, vec![]);
@@ -684,7 +677,7 @@ fn finalizes_as_the_sdk_verifies() {
         let sdk = GrandpaJustification::<shukuzo_core::block::Block>::decode_and_verify_finalizes(
             &bytes, target, set_id, &voters,
         )
-        .map(drop)
+        .map(|verified| verified.encode_with_legacy())
         .map_err(|error| format!("{error:?}"));
         let state = crate::finality::tests::authority_set(&[AuthoritySetHardFork {
             set_id,

@@ -231,13 +231,13 @@ pub(crate) fn babe(parent: &Header, slot: u64, logs: Vec<DigestItem>) -> Header 
 
 /// A GRANDPA justification of `header` by set `set`, whose one authority is the one from `seed`.
 pub(crate) fn justify(header: &Header, seed: &[u8; 32], set: u64) -> Vec<u8> {
-    justification::justification(
+    sc_consensus_grandpa::GrandpaJustification::<Block>::from(justification::justification(
         header,
         &[sp_consensus_grandpa::AuthorityPair::from_seed(seed)],
         1,
         set,
-    )
-    .encode()
+    ))
+    .encode_with_legacy()
 }
 
 /// One queue imports a chain authored under Aura and then under BABE: each header's pre-runtime
@@ -1027,7 +1027,10 @@ async fn full_sync_stops_at_justification_less_set_change() {
     let directory = shukuzo_test_utils::directory::scratch();
     let mut node = node(directory.path());
     let change = ScheduledChange {
-        next_authorities: vec![(sp_consensus_grandpa::AuthorityPair::from_seed(&NEXT).public(), 1)],
+        next_authorities: vec![(
+            sp_consensus_grandpa::AuthorityPair::from_seed(&NEXT).public().into(),
+            1,
+        )],
         delay: 0,
     };
     let first = aura(
@@ -1035,7 +1038,7 @@ async fn full_sync_stops_at_justification_less_set_change() {
         1,
         vec![DigestItem::Consensus(
             sp_consensus_grandpa::GRANDPA_ENGINE_ID,
-            sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(change).encode(),
+            sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(change).encode_for_digest(),
         )],
     );
     let second = aura(&first, 2, Vec::new());
@@ -1063,7 +1066,10 @@ async fn full_sync_crosses_a_delayed_set_change_at_its_enactment() {
     let directory = shukuzo_test_utils::directory::scratch();
     let mut node = node(directory.path());
     let change = ScheduledChange {
-        next_authorities: vec![(sp_consensus_grandpa::AuthorityPair::from_seed(&NEXT).public(), 1)],
+        next_authorities: vec![(
+            sp_consensus_grandpa::AuthorityPair::from_seed(&NEXT).public().into(),
+            1,
+        )],
         delay: 3,
     };
     let signal = aura(
@@ -1071,7 +1077,7 @@ async fn full_sync_crosses_a_delayed_set_change_at_its_enactment() {
         1,
         vec![DigestItem::Consensus(
             sp_consensus_grandpa::GRANDPA_ENGINE_ID,
-            sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(change).encode(),
+            sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(change).encode_for_digest(),
         )],
     );
     let second = aura(&signal, 2, Vec::new());
@@ -2555,12 +2561,12 @@ fn scheduled_change() -> DigestItem {
         sp_consensus_grandpa::GRANDPA_ENGINE_ID,
         sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
             next_authorities: vec![(
-                sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED).public(),
+                sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED).public().into(),
                 1,
             )],
             delay: 0,
         })
-        .encode(),
+        .encode_for_digest(),
     )
 }
 
@@ -3079,13 +3085,13 @@ fn restart_resumes_finality() {
     );
 }
 
-/// SDK warp proofs enact scheduled changes immediately; the store must still verify each
-/// fragment under the set selected by the header's delay, including across proof messages.
+/// The SDK refuses delayed warp changes, and the store checks the actual signing set
+/// even when it receives the fragments separately.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warp_proof_keeps_delayed_store_signatures_distinct_from_sdk() {
     let directory = shukuzo_test_utils::directory::scratch();
     let key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
-    let authorities = vec![(key.public(), 1)];
+    let authorities: sp_consensus_grandpa::AuthorityList = vec![(key.public().into(), 1)];
     for delay in [0, 2] {
         let (_, service) = open(
             &directory.path().join(delay.to_string()),
@@ -3100,7 +3106,7 @@ async fn warp_proof_keeps_delayed_store_signatures_distinct_from_sdk() {
                 next_authorities: authorities.clone(),
                 delay,
             })
-            .encode(),
+            .encode_for_digest(),
         ));
         let target = history::child(&change, change.state_root);
         let fragment = |header: &Header, set| WarpSyncFragment {
@@ -3125,16 +3131,23 @@ async fn warp_proof_keeps_delayed_store_signatures_distinct_from_sdk() {
                 },
             ]),
         );
-        let verified = provider
-            .verify(&EncodedProof((&fragments[..], true).encode()), 0, authorities.clone())
-            .unwrap();
-        assert!(matches!(verified, VerificationResult::Complete(1, ref next, ref header)
-                if next == &authorities && header == &target));
-        let continued = provider
-            .verify(&EncodedProof((&fragments[..1], false).encode()), 0, authorities.clone())
-            .unwrap();
-        assert!(matches!(continued, VerificationResult::Partial(1, ref next, hash)
+        let verified =
+            provider.verify(&EncodedProof((&fragments[..], true).encode()), 0, authorities.clone());
+        let continued = provider.verify(
+            &EncodedProof((&fragments[..1], false).encode()),
+            0,
+            authorities.clone(),
+        );
+        if delay == 0 {
+            assert!(
+                matches!(verified.unwrap(), VerificationResult::Complete(1, ref next, ref header)
+                if next == &authorities && header == &target)
+            );
+            assert!(matches!(continued.unwrap(), VerificationResult::Partial(1, ref next, hash)
                 if next == &authorities && hash == change.hash()));
+        } else {
+            assert!(verified.is_err() && continued.is_err());
+        }
         match (delay, store.warp(&fragments)) {
             (0, Ok(())) => {}
             (2, Err(error)) => {
@@ -3215,7 +3228,10 @@ fn warp_target_finalizes_from_proof() {
         assert_eq!(node.info().finalized_state, Some((target.hash(), 6)));
         assert_eq!(
             node.justifications(target.hash()).unwrap(),
-            Some(Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.encode())))
+            Some(Justifications::from((
+                sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+                proof.encode_with_legacy()
+            )))
         );
         assert_eq!(store.state().unwrap().merkle().unwrap().root(), target.state_root);
     });
@@ -3574,7 +3590,7 @@ async fn warp_through_queue(service: &mut Service, storage: Storage, fragments: 
         &provider,
         &EncodedProof((&fragments, true).encode()),
         0,
-        vec![(key.public(), 1)],
+        vec![(key.public().into(), 1)],
     )
     .unwrap();
     service.parts.backend.warp(&fragments).unwrap();
@@ -3724,7 +3740,7 @@ async fn warp_bootstrap_finality_precedes_forward_execution() {
     let target = aura(&second, 3, Vec::new());
     let change = ScheduledChange {
         next_authorities: vec![(
-            sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED).public(),
+            sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED).public().into(),
             1,
         )],
         delay: 0,
@@ -3734,7 +3750,7 @@ async fn warp_bootstrap_finality_precedes_forward_execution() {
         4,
         vec![DigestItem::Consensus(
             sp_consensus_grandpa::GRANDPA_ENGINE_ID,
-            sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(change).encode(),
+            sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(change).encode_for_digest(),
         )],
     );
     let directory = shukuzo_test_utils::directory::scratch();
@@ -3779,7 +3795,7 @@ async fn warp_bootstrap_finality_precedes_forward_execution() {
 async fn skip_execution_blocks_never_reach_grandpa() {
     let change = ScheduledChange {
         next_authorities: vec![(
-            sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED).public(),
+            sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED).public().into(),
             1,
         )],
         delay: 0,
@@ -3789,7 +3805,7 @@ async fn skip_execution_blocks_never_reach_grandpa() {
         1,
         vec![DigestItem::Consensus(
             sp_consensus_grandpa::GRANDPA_ENGINE_ID,
-            sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(change).encode(),
+            sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(change).encode_for_digest(),
         )],
     );
     let directory = shukuzo_test_utils::directory::scratch();
@@ -4299,7 +4315,7 @@ async fn backfilled_block_responses_match_sdk_direction_fields_limits_and_justif
                     |fragment| {
                         Justifications::from((
                             sp_consensus_grandpa::GRANDPA_ENGINE_ID,
-                            fragment.justification.encode(),
+                            justification::encode(fragment.justification.clone()),
                         ))
                     },
                 ),
@@ -4827,7 +4843,7 @@ async fn an_undeclared_forced_change_ends_the_node_at_finality() {
         0,
         ScheduledChange {
             next_authorities: vec![(
-                sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED).public(),
+                sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED).public().into(),
                 1,
             )],
             delay: 0,
@@ -4836,7 +4852,10 @@ async fn an_undeclared_forced_change_ends_the_node_at_finality() {
     let signalling = aura(
         &blocks[1298].0,
         1300,
-        vec![DigestItem::Consensus(sp_consensus_grandpa::GRANDPA_ENGINE_ID, forced.encode())],
+        vec![DigestItem::Consensus(
+            sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+            forced.encode_for_digest(),
+        )],
     );
     blocks.push((signalling.clone(), None));
     blocks.extend(proven_chain(&signalling, 1301, 2000, 0, &[]));

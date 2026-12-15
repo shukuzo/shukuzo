@@ -32,7 +32,7 @@ pub(crate) fn run() {
         BlakeTwo256::trie_root(top.clone().into_iter().collect(), StateVersion::V1),
     );
     let mut fork = spec::fork(0, (genesis.hash(), 0));
-    fork.authorities = vec![(grandpa.public(), 1)];
+    fork.authorities = vec![(grandpa.public().into(), 1)];
     let document = serde_json::to_vec(&spec::document("historical", top.clone(), &[fork])).unwrap();
     let (chain, storage) = Request::new(
         &document,

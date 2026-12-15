@@ -2793,7 +2793,7 @@ async fn a_peer_proving_from_an_undeclared_checkpoint_is_refused_by_name() {
             sp_consensus_grandpa::GRANDPA_ENGINE_ID,
             sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(
                 sp_consensus_grandpa::ScheduledChange {
-                    next_authorities: vec![(next.public(), 1)],
+                    next_authorities: vec![(next.public().into(), 1)],
                     delay: 0,
                 },
             )

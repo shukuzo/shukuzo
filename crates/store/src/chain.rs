@@ -16,16 +16,14 @@ use sp_core::crypto::{AccountId32, Ss58AddressFormat, Ss58Codec as _};
 use sp_core::{Bytes, H256};
 use sp_runtime::Digest;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use sp_storage::well_known_keys::CODE;
 use sp_storage::{
     ChildInfo, StateVersion, Storage, StorageChild, StorageData, StorageKey, StorageMap,
 };
 use sp_trie::TrieConfiguration as _;
 
 use crate::chain::extension::Extension;
-use crate::finality::AuthoritySet;
+use crate::finality::{AuthoritySet, record};
 use crate::runtime::Code;
-use crate::store::CHAIN;
 use crate::{ChainInput, StoreError};
 
 pub mod extension;
@@ -45,17 +43,22 @@ struct Document<'raw> {
     name: String,
     id: String,
     #[serde(rename = "chainType")]
-    _chain_type: Option<IgnoredAny>,
+    #[expect(dead_code, reason = "serde accepts this client key under deny_unknown_fields")]
+    chain_type: Option<IgnoredAny>,
     #[serde(rename = "bootNodes")]
-    _boot_nodes: IgnoredAny,
+    #[expect(dead_code, reason = "serde accepts this client key under deny_unknown_fields")]
+    boot_nodes: IgnoredAny,
     #[serde(rename = "telemetryEndpoints")]
-    _telemetry_endpoints: Option<IgnoredAny>,
+    #[expect(dead_code, reason = "serde accepts this client key under deny_unknown_fields")]
+    telemetry_endpoints: Option<IgnoredAny>,
     #[serde(rename = "protocolId")]
-    _protocol_id: Option<IgnoredAny>,
+    #[expect(dead_code, reason = "serde accepts this client key under deny_unknown_fields")]
+    protocol_id: Option<IgnoredAny>,
     // reason: sc-chain-spec keeps the retired key as a unit read only for backward
     // compatibility (`chain_spec.rs:300-303`), so `null` loads and any other value refuses.
     #[serde(rename = "consensusEngine", default)]
-    _consensus_engine: (),
+    #[expect(dead_code, reason = "serde requires null when the retired key is present")]
+    consensus_engine: (),
     #[serde(default)]
     fork_id: Option<String>,
     properties: Option<serde_json::Map<String, serde_json::Value>>,
@@ -131,8 +134,10 @@ impl GrandpaWarpSyncCheckpoint {
         if header.number == 0 {
             return Err(StoreError::InvalidCheckpoint);
         }
-        let (set_id, authorities): (u64, AuthorityList) =
-            shukuzo_core::scale::decode_all(&decode_checkpoint(&self.grandpa_authority_set)?)?;
+        let encoded = decode_checkpoint(&self.grandpa_authority_set)?;
+        let mut input = encoded.as_slice();
+        let set_id = u64::decode(&mut input)?;
+        let authorities = crate::finality::decode_authorities(input)?;
         Ok((
             AuthoritySetHardFork {
                 set_id,
@@ -160,7 +165,7 @@ struct Declaration {
 /// sc-consensus-grandpa's `AuthoritySetHardFork` (`lib.rs:525-541`), field for field.
 ///
 /// The chain input's identity encodes the fields in this order.
-#[derive(Debug, Clone, Decode, Deserialize, Encode)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AuthoritySetHardFork {
     /// The new authority set id.
@@ -173,6 +178,28 @@ pub struct AuthoritySetHardFork {
     pub last_finalized: Option<u32>,
 }
 
+impl Encode for AuthoritySetHardFork {
+    fn encode_to<O: parity_scale_codec::Output + ?Sized>(&self, dest: &mut O) {
+        self.set_id.encode_to(dest);
+        self.block.encode_to(dest);
+        record::write_list(&self.authorities, record::legacy, dest);
+        self.last_finalized.encode_to(dest);
+    }
+}
+
+impl Decode for AuthoritySetHardFork {
+    fn decode<I: parity_scale_codec::Input>(
+        input: &mut I,
+    ) -> Result<Self, parity_scale_codec::Error> {
+        Ok(Self {
+            set_id: u64::decode(input)?,
+            block: Decode::decode(input)?,
+            authorities: record::read_list(input, record::authority)?,
+            last_finalized: Option::decode(input)?,
+        })
+    }
+}
+
 const _: () = assert!(
     size_of::<AuthoritySetHardFork>() == 80,
     "a hard fork is its set id, block, the authority list's header and an optional block"
@@ -180,7 +207,10 @@ const _: () = assert!(
 
 /// The native file range length used when a store is created without an explicit value.
 pub const DEFAULT_BLOCKS_PER_FILE: NonZeroU32 = NonZeroU32::new(4096).unwrap();
-const _: () = assert!(DEFAULT_BLOCKS_PER_FILE.get().is_multiple_of(crate::store::SEGMENT_BLOCKS));
+const _: () = assert!(
+    DEFAULT_BLOCKS_PER_FILE.get().is_multiple_of(crate::store::SEGMENT_BLOCKS),
+    "the default file range holds a whole number of segments"
+);
 
 /// A chain's parsed inputs: genesis, runtime code, substitutes, hard forks and file range length.
 #[derive(Clone)]
@@ -383,11 +413,16 @@ pub(crate) fn trie_root(pairs: &StorageMap, state_version: StateVersion) -> H256
 }
 
 /// The earlier-starting of the two inputs at the first position where two ordered lists differ.
-fn first_change<T: PartialEq>(
-    stored: impl IntoIterator<Item = (ChainInput, T)>,
-    configured: impl IntoIterator<Item = (ChainInput, T)>,
+fn first_change<
+    T: PartialEq,
+    Stored: IntoIterator<Item = (ChainInput, T)>,
+    Configured: IntoIterator<Item = (ChainInput, T)>,
+>(
+    stored: Stored,
+    configured: Configured,
 ) -> Option<ChainInput> {
     let (mut stored, mut configured) = (stored.into_iter(), configured.into_iter());
+    // Bound: each equal pair advances both lists until they differ or end.
     loop {
         match (stored.next(), configured.next()) {
             (None, None) => return None,
@@ -427,7 +462,7 @@ fn hard_fork_extension(
         // (`sc_consensus_grandpa::aux_schema::load_persistent`).
         let authorities = match stored.and_then(|stored| stored.inputs.first()) {
             Some(fork) if fork.block == (*genesis_hash, 0) => fork.authorities.clone(),
-            _ => shukuzo_core::scale::decode_all(&code.call_over(
+            _ => crate::finality::decode_authorities(&code.call_over(
                 storage.clone(),
                 &crate::runtime::OFFCHAIN,
                 "GrandpaApi_grandpa_authorities",
@@ -466,8 +501,10 @@ impl Request {
         stored: Option<&Persisted>,
     ) -> Result<(Self, Storage), StoreError> {
         let mut spec: Document<'_> = serde_json::from_slice(document)?;
-        let blocks_per_file = blocks_per_file
-            .or_else(|| spec.shukuzo.as_ref().and_then(|declared| declared.blocks_per_file));
+        let blocks_per_file = match blocks_per_file {
+            Some(_) => blocks_per_file,
+            None => spec.shukuzo.as_ref().and_then(|declared| declared.blocks_per_file),
+        };
         if let Some(requested) = blocks_per_file {
             validate_blocks_per_file(requested)?;
         }
@@ -480,7 +517,7 @@ impl Request {
             .map(GrandpaWarpSyncCheckpoint::hard_fork)
             .transpose()?;
         let mut storage = genesis_storage(spec.genesis)?;
-        let Some(code_bytes) = storage.top.get(CODE) else {
+        let Some(code_bytes) = storage.top.get(sp_storage::well_known_keys::CODE) else {
             return Err(StoreError::MissingCodeEntry { block: 0 });
         };
         let code = Code::new(code_bytes, executor)?;
@@ -496,7 +533,7 @@ impl Request {
             hard_fork_extension(spec.shukuzo, checkpoint, &genesis_hash, &code, &storage, stored)?;
         let authority_set =
             AuthoritySet::with_checkpoint(extension.hard_forks(), checkpoint_block.as_ref())?;
-        // reason: AuthoritySet::new refused an empty hard-fork list.
+        // reason: constructing the authority set rejects an empty hard-fork list.
         let first = extension.hard_forks().first().expect("the hard-fork list is not empty").block;
         if first.1 == 0 && first.0 != genesis_hash {
             return Err(StoreError::GenesisMismatch { found: genesis_hash });
@@ -534,11 +571,6 @@ impl Request {
         self.blocks_per_file
     }
 
-    pub(crate) fn create(self) -> Chain {
-        let blocks_per_file = self.blocks_per_file.unwrap_or(DEFAULT_BLOCKS_PER_FILE);
-        self.with_blocks_per_file(blocks_per_file)
-    }
-
     /// Checks the kept interpretation through `at`, permitting edits only above it.
     pub(crate) fn check(
         &self,
@@ -573,6 +605,11 @@ impl Request {
             return Err(StoreError::ChainSpecMismatch { input, used: at });
         }
         Ok((blocks_per_file, changed))
+    }
+
+    pub(crate) fn create(self) -> Chain {
+        let blocks_per_file = self.blocks_per_file.unwrap_or(DEFAULT_BLOCKS_PER_FILE);
+        self.with_blocks_per_file(blocks_per_file)
     }
 
     fn check_file_range(&self, stored: NonZeroU32) -> Result<(), StoreError> {
@@ -636,41 +673,6 @@ impl<N> Spec<N> {
     /// The number of decimal places declared by the chain spec, if present.
     pub const fn token_decimals(&self) -> Option<u8> {
         self.token_decimals
-    }
-
-    pub(crate) fn with_blocks_per_file<M>(self, blocks_per_file: M) -> Spec<M> {
-        Spec {
-            blocks_per_file,
-            hash: self.hash,
-            genesis: self.genesis,
-            ethereum: self.ethereum,
-            genesis_hash: self.genesis_hash,
-            code: self.code,
-            executor: self.executor,
-            substitutes: self.substitutes,
-            fork_blocks: self.fork_blocks,
-            bad_blocks: self.bad_blocks,
-            extension: self.extension,
-            authority_set: self.authority_set,
-            ss58_format: self.ss58_format,
-            token_symbol: self.token_symbol,
-            token_decimals: self.token_decimals,
-            id: self.id,
-            name: self.name,
-            fork_id: self.fork_id,
-            checkpoint: self.checkpoint,
-            warp_begin: self.warp_begin,
-        }
-    }
-
-    /// The spec version, first block and code hash of each code substitute in force by `through`,
-    /// as identities bind them.
-    fn substitute_hashes(&self, through: u32) -> Vec<(u32, u32, [u8; CODE_HASH_BYTES])> {
-        self.substitutes
-            .iter()
-            .filter(|(_, (start, _))| *start <= through)
-            .map(|(version, (start, code))| (*version, *start, code.hash()))
-            .collect()
     }
 
     /// The chain spec's name.
@@ -776,8 +778,43 @@ impl<N> Spec<N> {
 
     /// The first configured hard fork's block, at genesis or at the trusted checkpoint.
     pub fn first_hard_fork(&self) -> (H256, u32) {
-        // reason: AuthoritySet::new refused an empty hard-fork list.
+        // reason: constructing the authority set rejects an empty hard-fork list.
         self.extension.hard_forks().first().expect("the hard-fork list is not empty").block
+    }
+
+    pub(crate) fn with_blocks_per_file<M>(self, blocks_per_file: M) -> Spec<M> {
+        Spec {
+            blocks_per_file,
+            hash: self.hash,
+            genesis: self.genesis,
+            ethereum: self.ethereum,
+            genesis_hash: self.genesis_hash,
+            code: self.code,
+            executor: self.executor,
+            substitutes: self.substitutes,
+            fork_blocks: self.fork_blocks,
+            bad_blocks: self.bad_blocks,
+            extension: self.extension,
+            authority_set: self.authority_set,
+            ss58_format: self.ss58_format,
+            token_symbol: self.token_symbol,
+            token_decimals: self.token_decimals,
+            id: self.id,
+            name: self.name,
+            fork_id: self.fork_id,
+            checkpoint: self.checkpoint,
+            warp_begin: self.warp_begin,
+        }
+    }
+
+    /// The spec version, first block and code hash of each code substitute in force by `through`,
+    /// as identities bind them.
+    fn substitute_hashes(&self, through: u32) -> Vec<(u32, u32, [u8; CODE_HASH_BYTES])> {
+        self.substitutes
+            .iter()
+            .filter(|(_, (start, _))| *start <= through)
+            .map(|(version, (start, code))| (*version, *start, code.hash()))
+            .collect()
     }
 }
 
@@ -790,7 +827,7 @@ impl Chain {
         self.extension.inputs(u32::MAX).encode_to(&mut bytes);
         self.substitute_hashes(u32::MAX).encode_to(&mut bytes);
         self.checkpoint.encode_to(&mut bytes);
-        let mut table = write.open_table(CHAIN)?;
+        let mut table = write.open_table(crate::store::CHAIN)?;
         if table.get(0)?.is_some_and(|row| row.value() == bytes.as_slice()) {
             return Ok(false);
         }

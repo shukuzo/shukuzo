@@ -2193,7 +2193,7 @@ pub(crate) mod tests {
     use sc_client_api::backend::Backend;
     use sc_consensus_grandpa::AuthoritySetHardFork;
     use shukuzo_core::merkle::Entry;
-    use shukuzo_test_support::justification::justification;
+    use shukuzo_test_support::justification;
     // claim(imports): the file's own import of this module does not carry the trait, which only the tests use.
     use sp_core::Pair as _;
     // claim(imports): the file's own import of this module does not carry the trait, which only the tests use.
@@ -3181,7 +3181,7 @@ pub(crate) mod tests {
                     AuthoritySetHardFork {
                         set_id: 0,
                         block: (self.headers[0].hash(), self.headers[0].number),
-                        authorities: vec![(self.key.public(), 1)],
+                        authorities: vec![(self.key.public().into(), 1)],
                         last_finalized: None,
                     },
                 ]))
@@ -3288,7 +3288,12 @@ pub(crate) mod tests {
 
         /// A GRANDPA justification of `header` by the chain's authority.
         pub(crate) fn justify(&self, header: &Header) -> Vec<u8> {
-            justification(header, core::slice::from_ref(&self.key), 1, 0).encode()
+            justification::encode(justification::justification(
+                header,
+                core::slice::from_ref(&self.key),
+                1,
+                0,
+            ))
         }
 
         /// Imports a block without changes over the store's head through `last`, each justified,

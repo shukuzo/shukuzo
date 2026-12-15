@@ -5,6 +5,7 @@
 //! node it did not change with the version it was updated from.
 
 use core::cmp::Ordering;
+use core::ops::Bound;
 use std::sync::Arc;
 
 use hash_db::Prefix;
@@ -13,16 +14,16 @@ use shukuzo_kernel::limits::Depth;
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::ChildInfo;
-use sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
 use trie_db::{ChildReference, NodeCodec as _};
 
 use crate::StoreError;
-use crate::nodes::stored::{CHILDREN, Position};
+use crate::nodes::stored::Position;
 
 type Codec = sp_trie::NodeCodec<BlakeTwo256>;
 
 /// An empty set of nibble-indexed child nodes.
-const EMPTY_NODES: [Option<Node>; CHILDREN] = [const { None }; CHILDREN];
+const EMPTY_NODES: [Option<Node>; crate::nodes::stored::CHILDREN] =
+    [const { None }; crate::nodes::stored::CHILDREN];
 
 /// The length a reference records for a node it holds by its hash: a hash's, which no inline node
 /// reaches.
@@ -141,8 +142,7 @@ pub(crate) fn bounds(
     path: &[u8],
     nibbles: usize,
     after: Option<&[u8]>,
-) -> (core::ops::Bound<Vec<u8>>, core::ops::Bound<Vec<u8>>) {
-    use core::ops::Bound;
+) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
     let lower = lowest(path, nibbles);
     let whole = lower.get(..nibbles / 2).unwrap_or(&[]);
     let odd = if nibbles.is_multiple_of(2) { None } else { lower.last().copied() };
@@ -228,8 +228,10 @@ impl<R: Rows, V: Content> Rows for Written<'_, R, V> {
             .iter()
             .filter(|(key, _)| after.is_none_or(|after| key.as_slice() > after))
             .take_while(|(key, _)| begins(key, path, nibbles))
-            .find_map(|(key, value)| value.as_ref().map(|value| (key, value)));
+            .filter_map(|(key, value)| value.as_ref().map(|value| (key, value)))
+            .next();
         let mut kept = after.map(Vec::from);
+        // Bound: skip one overwritten key until an untouched row, exhaustion or error.
         let held = loop {
             let Some((key, value)) = self.rows.first(path, nibbles, kept.as_deref())? else {
                 break None;
@@ -364,14 +366,14 @@ impl Branch {
     }
 
     /// The branch of `partial`, `value` and the children `child` yields by nibble, at `position`.
-    fn sealed(
+    fn sealed<F: FnMut(u8) -> Option<Node>>(
         partial: Box<[u8]>,
         value: Option<Box<Payload>>,
         capacities: (usize, usize),
-        mut child: impl FnMut(u8) -> Option<Node>,
+        mut child: F,
         position: Position,
     ) -> Arc<Self> {
-        let mut references = [None; CHILDREN];
+        let mut references = [None; crate::nodes::stored::CHILDREN];
         let (mut present, mut nested) = (0_u16, 0_u16);
         let mut leaves = Vec::with_capacity(capacities.0);
         let mut branches = Vec::with_capacity(capacities.1);
@@ -419,8 +421,8 @@ impl Branch {
     }
 
     /// The references of the children, by nibble.
-    fn references(&self) -> [Option<Reference>; CHILDREN] {
-        let mut references = [None; CHILDREN];
+    fn references(&self) -> [Option<Reference>; crate::nodes::stored::CHILDREN] {
+        let mut references = [None; crate::nodes::stored::CHILDREN];
         let (mut leaves, mut branches) = (self.leaves.iter(), self.branches.iter());
         for (nibble, slot) in (0_u8..).zip(references.iter_mut()) {
             if self.nested & bit(nibble) != 0 {
@@ -442,7 +444,7 @@ impl Branch {
 fn encoded(
     partial: &[u8],
     value: Option<&Payload>,
-    children: &[Option<Reference>; CHILDREN],
+    children: &[Option<Reference>; crate::nodes::stored::CHILDREN],
 ) -> Vec<u8> {
     let children = children.map(|child| child.map(Reference::child));
     Codec::branch_node_nibbled(
@@ -525,7 +527,7 @@ struct Frame {
     depth: usize,
     path: Vec<u8>,
     value: Option<Box<Payload>>,
-    children: [Option<Node>; CHILDREN],
+    children: [Option<Node>; crate::nodes::stored::CHILDREN],
 }
 
 impl Frame {
@@ -551,8 +553,8 @@ impl Frame {
 }
 
 /// Builds the trie of `rows`, sorted and distinct, whose keys share their first `start` nibbles.
-fn subtrie(
-    rows: impl Iterator<Item = Result<(Vec<u8>, Payload), StoreError>>,
+fn subtrie<I: Iterator<Item = Result<(Vec<u8>, Payload), StoreError>>>(
+    rows: I,
     start: usize,
     position: Position,
 ) -> Result<Made, StoreError> {
@@ -589,6 +591,7 @@ fn subtrie(
     let reference = leaf(&previous, top.depth + 1, &held, Position::Inner);
     top.adopt(&previous, Node::Leaf(reference));
     let mut frame = stack.pop().expect("a frame took the last key");
+    // Bound: pop one parent per pass until the stack is empty.
     while let Some(parent) = stack.last_mut() {
         let path = frame.path.clone();
         parent.adopt(&path, Node::Branch(frame.sealed(parent.depth + 1, Position::Inner)));
@@ -609,6 +612,7 @@ fn open<'stack>(stack: &'stack mut Vec<Frame>, depth: usize, path: &[u8]) -> &'s
 /// Seals each frame deeper than `depth` into the frame above it, opening one at `depth` where
 /// none is.
 fn close(stack: &mut Vec<Frame>, depth: usize) {
+    // Bound: pop one deeper frame until the top is at the requested depth.
     while stack.last().is_some_and(|top| top.depth > depth) {
         let frame = stack.pop().expect("the loop saw a frame");
         let parent = open(stack, depth, &frame.path);
@@ -719,6 +723,7 @@ pub(crate) enum NextKey {
 
 /// The least key in `node`, whose path begins with the first `count` nibbles packed in `bytes`.
 fn leftmost(mut node: NodeRef<'_>, mut bytes: Vec<u8>, mut count: usize) -> NextStrict {
+    // Bound: descend one child at a time to a leaf or a branch with a value.
     loop {
         match node {
             NodeRef::Leaf(_) => return NextStrict::Leaf(bytes),
@@ -868,7 +873,7 @@ impl<R: Rows> Walk<'_, R> {
             rest = after;
             next_first += 1;
         }
-        let mut made = [const { None }; CHILDREN];
+        let mut made = [const { None }; crate::nodes::stored::CHILDREN];
         let below = Place {
             start: end,
             first: next_first,
@@ -890,10 +895,11 @@ impl<R: Rows> Walk<'_, R> {
         node: &Branch,
         mut writes: &[Write<'_>],
         below: &Place,
-        made: &mut [Option<Made>; CHILDREN],
+        made: &mut [Option<Made>; crate::nodes::stored::CHILDREN],
     ) -> Result<(u16, u16, u16), StoreError> {
         let (mut emptied, mut leaves, mut branches) = (0_u16, 0_u16, 0_u16);
         let mut first = below.first;
+        // Bound: consume one nibble group until writes run out or an update fails.
         while let Some(lead) = writes.first() {
             let nibble =
                 nibble(lead.key, below.start).expect("a write below a branch goes past it");
@@ -936,7 +942,7 @@ impl<R: Rows> Walk<'_, R> {
         node: &Branch,
         value: Option<Box<Payload>>,
         deltas: (u16, u16, u16),
-        made: &mut [Option<Made>; CHILDREN],
+        made: &mut [Option<Made>; crate::nodes::stored::CHILDREN],
         base: &[u8],
         at: &Place,
     ) -> Result<Made, StoreError> {
@@ -972,11 +978,11 @@ impl<R: Rows> Walk<'_, R> {
                         } else {
                             None
                         };
-                        match made.get_mut(usize::from(nibble)).and_then(Option::take) {
-                            Some(created) => created.node(),
-                            None => old_branch
-                                .map(|branch| Node::Branch(Arc::clone(branch)))
-                                .or_else(|| old_leaf.copied().map(Node::Leaf)),
+                        let created = made.get_mut(usize::from(nibble)).and_then(Option::take);
+                        match (created, old_branch) {
+                            (Some(created), _) => created.node(),
+                            (None, Some(branch)) => Some(Node::Branch(Arc::clone(branch))),
+                            (None, None) => old_leaf.copied().map(Node::Leaf),
                         }
                     },
                     at.position,
@@ -1089,24 +1095,15 @@ impl Trie {
     /// The trie that holds no key.
     pub(crate) const EMPTY: Self = Self { root: merkle::EMPTY_TRIE_ROOT, top: None };
 
-    pub(crate) const fn root(&self) -> &H256 {
-        &self.root
-    }
-
-    fn of(made: Made) -> Self {
-        let top = made.node();
-        let root = match &top {
-            None => merkle::EMPTY_TRIE_ROOT,
-            Some(top) => top.reference().hash().expect("a root is held by its hash"),
-        };
-        Self { root, top }
-    }
-
     /// The trie of `rows`, sorted and distinct.
-    pub(crate) fn build(
-        rows: impl Iterator<Item = Result<(Vec<u8>, Payload), StoreError>>,
+    pub(crate) fn build<I: Iterator<Item = Result<(Vec<u8>, Payload), StoreError>>>(
+        rows: I,
     ) -> Result<Self, StoreError> {
         Ok(Self::of(subtrie(rows, 0, Position::Root)?))
+    }
+
+    pub(crate) const fn root(&self) -> &H256 {
+        &self.root
     }
 
     /// This trie after `writes`, sorted by key and distinct, whose leaves `rows` holds; and what
@@ -1147,6 +1144,7 @@ impl Trie {
         let path = [bytes, odd.as_slice()].concat();
         let mut node = self.top.as_ref().map(Node::as_ref);
         let mut start = 0;
+        // Bound: each descent consumes a nibble until a hit, miss, leaf or error.
         while let Some(current) = node {
             let branch = match current {
                 NodeRef::Leaf(reference) => {
@@ -1196,6 +1194,7 @@ impl Trie {
         let count = nibbles(key);
         let mut node = self.top.as_ref().map(Node::as_ref);
         let mut start = 0;
+        // Bound: follow a nibble until the prefix ends, diverges or hits a leaf, gap or error.
         while let Some(current) = node {
             let branch = match current {
                 NodeRef::Leaf(_) => {
@@ -1232,6 +1231,7 @@ impl Trie {
         let mut start = 0;
         // Deepest branch passed on the way down that has a child greater than `after`'s nibble.
         let mut successor: Option<(&Branch, usize, u8)> = None;
+        // Bound: follow one nibble until a leaf, mismatch, missing child or end of key.
         loop {
             let branch = match node {
                 NodeRef::Leaf(_) => {
@@ -1289,6 +1289,7 @@ impl Trie {
         let mut elements = Vec::new();
         let mut pending: Vec<_> =
             self.top.iter().map(|top| (top.as_ref(), Vec::new(), 0)).collect();
+        // Bound: visit each node once, queuing only children, until empty or error.
         while let Some((node, base, start)) = pending.pop() {
             let branch = match node {
                 NodeRef::Leaf(_) => {
@@ -1312,7 +1313,9 @@ impl Trie {
             let (key, end) = path(&base, start, &branch.partial, None);
             let entry = Entry::of(&key);
             let whole = match entry {
-                Key::ChildRoots => end >= nibbles(DEFAULT_CHILD_STORAGE_KEY_PREFIX),
+                Key::ChildRoots => {
+                    end >= nibbles(sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
+                }
                 Key::Prefix(prefix) => end >= nibbles(&prefix),
                 Key::Short(_) => false,
             };
@@ -1324,7 +1327,7 @@ impl Trie {
             if let Some(value) = branch.value.as_deref() {
                 elements.push(Element::try_new(entry.into_owned(), short(value))?);
             }
-            for next in (0_u8..).take(CHILDREN) {
+            for next in (0_u8..).take(crate::nodes::stored::CHILDREN) {
                 if let Some(child) = branch.child(next) {
                     let (base, _) = path(&base, start, &branch.partial, Some(next));
                     pending.push((child, base, end + 1));
@@ -1332,6 +1335,15 @@ impl Trie {
             }
         }
         Ok(MerkleValues::try_from_elements(elements)?)
+    }
+
+    fn of(made: Made) -> Self {
+        let top = made.node();
+        let root = match &top {
+            None => merkle::EMPTY_TRIE_ROOT,
+            Some(top) => top.reference().hash().expect("a root is held by its hash"),
+        };
+        Self { root, top }
     }
 }
 

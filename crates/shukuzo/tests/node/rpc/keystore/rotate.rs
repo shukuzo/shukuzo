@@ -258,7 +258,7 @@ async fn rotate_keys_preserve_sdk_unsafe_and_parameter_errors() {
     }
     for (decoded, expected) in [
         (None, None),
-        (Some(Vec::new()), Some(true)),
+        (Some(Vec::new()), None),
         (Some(vec![(vec![7_u8; 32], KeyTypeId(*b"test"))]), Some(true)),
         (Some(vec![(vec![8_u8; 32], KeyTypeId(*b"test"))]), Some(false)),
         (Some(vec![(vec![7_u8; 32], KeyTypeId(*b"babe"))]), Some(false)),

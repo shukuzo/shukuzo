@@ -1160,7 +1160,7 @@ dependencies = [
 [[package]]
 name = "binary-merkle-tree"
 version = "16.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "hash-db",
  "log",
@@ -2074,7 +2074,7 @@ dependencies = [
 [[package]]
 name = "cumulus-primitives-proof-size-hostfunction"
 version = "0.13.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "sp-externalities",
  "sp-runtime-interface",
@@ -3409,6 +3409,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0399f9d26e5191ce32c498bebd31e7a3ceabc2745f0ac54af3f335126c3f24b3"
 
 [[package]]
+name = "fips204"
+version = "0.4.6"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
+dependencies = [
+ "rand_core 0.6.4",
+ "sha2 0.10.9",
+ "sha3",
+ "zeroize",
+]
+
+[[package]]
+name = "fips205"
+version = "0.5.0"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
+dependencies = [
+ "rand_core 0.6.4",
+ "sha2 0.10.9",
+ "sha3",
+ "zeroize",
+]
+
+[[package]]
 name = "fixed-hash"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3467,7 +3489,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 [[package]]
 name = "fork-tree"
 version = "13.0.1"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "parity-scale-codec",
 ]
@@ -3500,7 +3522,7 @@ checksum = "28dd6caf6059519a65843af8fe2a3ae298b14b80179855aeb4adc2c1934ee619"
 [[package]]
 name = "frame-benchmarking"
 version = "41.0.1"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "frame-support",
  "frame-support-procedural",
@@ -3552,7 +3574,7 @@ dependencies = [
 [[package]]
 name = "frame-support"
 version = "41.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "aquamarine",
  "array-bytes",
@@ -3593,7 +3615,7 @@ dependencies = [
 [[package]]
 name = "frame-support-procedural"
 version = "34.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "Inflector",
  "cfg-expr",
@@ -3614,7 +3636,7 @@ dependencies = [
 [[package]]
 name = "frame-support-procedural-core"
 version = "34.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "cfg-expr",
  "frame-support-procedural-tools",
@@ -3626,7 +3648,7 @@ dependencies = [
 [[package]]
 name = "frame-support-procedural-tools"
 version = "13.0.1"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "frame-support-procedural-tools-derive",
  "proc-macro-crate 3.4.0",
@@ -3638,7 +3660,7 @@ dependencies = [
 [[package]]
 name = "frame-support-procedural-tools-derive"
 version = "12.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3648,7 +3670,7 @@ dependencies = [
 [[package]]
 name = "frame-system"
 version = "41.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "cfg-if",
  "docify",
@@ -3667,7 +3689,7 @@ dependencies = [
 [[package]]
 name = "frame-system-rpc-runtime-api"
 version = "37.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "docify",
  "parity-scale-codec",
@@ -4145,6 +4167,9 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "hex-conservative"
@@ -7896,7 +7921,7 @@ dependencies = [
 [[package]]
 name = "sc-allocator"
 version = "32.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "log",
  "sp-core",
@@ -7907,7 +7932,7 @@ dependencies = [
 [[package]]
 name = "sc-block-builder"
 version = "0.45.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "parity-scale-codec",
  "sp-api",
@@ -7922,7 +7947,7 @@ dependencies = [
 [[package]]
 name = "sc-chain-spec"
 version = "44.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "array-bytes",
  "docify",
@@ -7948,7 +7973,7 @@ dependencies = [
 [[package]]
 name = "sc-chain-spec-derive"
 version = "12.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "proc-macro-crate 3.4.0",
  "proc-macro2",
@@ -7959,7 +7984,7 @@ dependencies = [
 [[package]]
 name = "sc-client-api"
 version = "40.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "fnv",
  "futures",
@@ -7985,7 +8010,7 @@ dependencies = [
 [[package]]
 name = "sc-client-db"
 version = "0.47.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "hash-db",
  "kvdb",
@@ -8012,7 +8037,7 @@ dependencies = [
 [[package]]
 name = "sc-consensus"
 version = "0.50.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "async-trait",
  "futures",
@@ -8035,7 +8060,7 @@ dependencies = [
 [[package]]
 name = "sc-consensus-aura"
 version = "0.51.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "async-trait",
  "futures",
@@ -8058,13 +8083,15 @@ dependencies = [
  "sp-keystore",
  "sp-runtime",
  "substrate-prometheus-endpoint",
+ "subtensor-pq-consensus",
  "thiserror 1.0.69",
+ "tokio",
 ]
 
 [[package]]
 name = "sc-consensus-babe"
 version = "0.51.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "async-trait",
  "fork-tree",
@@ -8100,7 +8127,7 @@ dependencies = [
 [[package]]
 name = "sc-consensus-babe-rpc"
 version = "0.51.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "futures",
  "jsonrpsee",
@@ -8122,7 +8149,7 @@ dependencies = [
 [[package]]
 name = "sc-consensus-epochs"
 version = "0.50.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "fork-tree",
  "parity-scale-codec",
@@ -8135,7 +8162,7 @@ dependencies = [
 [[package]]
 name = "sc-consensus-grandpa"
 version = "0.36.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "ahash",
  "array-bytes",
@@ -8173,13 +8200,14 @@ dependencies = [
  "sp-keystore",
  "sp-runtime",
  "substrate-prometheus-endpoint",
+ "subtensor-pq-consensus",
  "thiserror 1.0.69",
 ]
 
 [[package]]
 name = "sc-consensus-slots"
 version = "0.50.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "async-trait",
  "futures",
@@ -8202,7 +8230,7 @@ dependencies = [
 [[package]]
 name = "sc-executor"
 version = "0.43.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "parity-scale-codec",
  "parking_lot 0.12.5",
@@ -8225,7 +8253,7 @@ dependencies = [
 [[package]]
 name = "sc-executor-common"
 version = "0.39.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "polkavm",
  "sc-allocator",
@@ -8238,7 +8266,7 @@ dependencies = [
 [[package]]
 name = "sc-executor-polkavm"
 version = "0.36.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "log",
  "polkavm",
@@ -8249,7 +8277,7 @@ dependencies = [
 [[package]]
 name = "sc-executor-wasmtime"
 version = "0.39.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "anyhow",
  "log",
@@ -8265,9 +8293,8 @@ dependencies = [
 [[package]]
 name = "sc-informant"
 version = "0.50.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
- "console",
  "futures",
  "futures-timer",
  "log",
@@ -8281,10 +8308,11 @@ dependencies = [
 [[package]]
 name = "sc-keystore"
 version = "36.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "array-bytes",
  "parking_lot 0.12.5",
+ "serde",
  "serde_json",
  "sp-application-crypto",
  "sp-core",
@@ -8295,7 +8323,7 @@ dependencies = [
 [[package]]
 name = "sc-mixnet"
 version = "0.21.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "array-bytes",
  "arrayvec",
@@ -8323,7 +8351,7 @@ dependencies = [
 [[package]]
 name = "sc-network"
 version = "0.51.1"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "array-bytes",
  "async-channel",
@@ -8373,7 +8401,7 @@ dependencies = [
 [[package]]
 name = "sc-network-common"
 version = "0.49.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "bitflags 1.3.2",
  "parity-scale-codec",
@@ -8383,7 +8411,7 @@ dependencies = [
 [[package]]
 name = "sc-network-gossip"
 version = "0.51.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "ahash",
  "futures",
@@ -8402,7 +8430,7 @@ dependencies = [
 [[package]]
 name = "sc-network-light"
 version = "0.50.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "array-bytes",
  "async-channel",
@@ -8423,7 +8451,7 @@ dependencies = [
 [[package]]
 name = "sc-network-sync"
 version = "0.50.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "array-bytes",
  "async-channel",
@@ -8458,7 +8486,7 @@ dependencies = [
 [[package]]
 name = "sc-network-transactions"
 version = "0.50.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "array-bytes",
  "futures",
@@ -8477,7 +8505,7 @@ dependencies = [
 [[package]]
 name = "sc-network-types"
 version = "0.17.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "bs58",
  "bytes",
@@ -8498,7 +8526,7 @@ dependencies = [
 [[package]]
 name = "sc-rpc"
 version = "46.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "futures",
  "jsonrpsee",
@@ -8530,7 +8558,7 @@ dependencies = [
 [[package]]
 name = "sc-rpc-api"
 version = "0.50.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "jsonrpsee",
  "parity-scale-codec",
@@ -8550,7 +8578,7 @@ dependencies = [
 [[package]]
 name = "sc-rpc-server"
 version = "23.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "dyn-clone",
  "forwarded-header-value",
@@ -8574,7 +8602,7 @@ dependencies = [
 [[package]]
 name = "sc-rpc-spec-v2"
 version = "0.51.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "array-bytes",
  "futures",
@@ -8607,7 +8635,7 @@ dependencies = [
 [[package]]
 name = "sc-service"
 version = "0.52.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "async-trait",
  "directories",
@@ -8671,7 +8699,7 @@ dependencies = [
 [[package]]
 name = "sc-state-db"
 version = "0.39.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "log",
  "parity-scale-codec",
@@ -8682,7 +8710,7 @@ dependencies = [
 [[package]]
 name = "sc-sysinfo"
 version = "43.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "derive_more 0.99.20",
  "futures",
@@ -8702,7 +8730,7 @@ dependencies = [
 [[package]]
 name = "sc-telemetry"
 version = "29.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "chrono",
  "futures",
@@ -8721,7 +8749,7 @@ dependencies = [
 [[package]]
 name = "sc-tracing"
 version = "40.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "chrono",
  "console",
@@ -8749,7 +8777,7 @@ dependencies = [
 [[package]]
 name = "sc-tracing-proc-macro"
 version = "11.1.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "proc-macro-crate 3.4.0",
  "proc-macro2",
@@ -8760,7 +8788,7 @@ dependencies = [
 [[package]]
 name = "sc-transaction-pool"
 version = "40.1.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "async-trait",
  "futures",
@@ -8791,7 +8819,7 @@ dependencies = [
 [[package]]
 name = "sc-transaction-pool-api"
 version = "40.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "async-trait",
  "futures",
@@ -8808,7 +8836,7 @@ dependencies = [
 [[package]]
 name = "sc-utils"
 version = "19.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "async-channel",
  "futures",
@@ -9181,12 +9209,13 @@ dependencies = [
 
 [[package]]
 name = "sha3"
-version = "0.10.8"
+version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75872d278a8f37ef87fa0ddbda7802605cb18344497949862c0d4dcb291eba60"
+checksum = "77fd7028345d415a4034cf8777cd4f8ab1851274233b45f84e3d955502d93874"
 dependencies = [
  "digest 0.10.7",
  "keccak",
+ "zeroize",
 ]
 
 [[package]]
@@ -9549,6 +9578,7 @@ dependencies = [
  "sp-version",
  "substrate-frame-rpc-system",
  "substrate-prometheus-endpoint",
+ "subtensor-pq-consensus",
  "tempfile",
  "tokio",
  "tracing",
@@ -9786,6 +9816,7 @@ dependencies = [
  "sp-version",
  "sp-wasm-interface",
  "substrate-prometheus-endpoint",
+ "subtensor-pq-consensus",
  "tempfile",
  "thread_local",
  "tokio",
@@ -10046,7 +10077,7 @@ dependencies = [
 [[package]]
 name = "sp-api"
 version = "37.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "docify",
  "hash-db",
@@ -10068,7 +10099,7 @@ dependencies = [
 [[package]]
 name = "sp-api-proc-macro"
 version = "23.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "Inflector",
  "blake2 0.10.6",
@@ -10082,7 +10113,7 @@ dependencies = [
 [[package]]
 name = "sp-application-crypto"
 version = "41.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "parity-scale-codec",
  "scale-info",
@@ -10094,7 +10125,7 @@ dependencies = [
 [[package]]
 name = "sp-arithmetic"
 version = "27.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "docify",
  "integer-sqrt",
@@ -10108,7 +10139,7 @@ dependencies = [
 [[package]]
 name = "sp-block-builder"
 version = "37.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "sp-api",
  "sp-inherents",
@@ -10118,7 +10149,7 @@ dependencies = [
 [[package]]
 name = "sp-blockchain"
 version = "40.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "futures",
  "parity-scale-codec",
@@ -10137,7 +10168,7 @@ dependencies = [
 [[package]]
 name = "sp-consensus"
 version = "0.43.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "async-trait",
  "futures",
@@ -10151,7 +10182,7 @@ dependencies = [
 [[package]]
 name = "sp-consensus-aura"
 version = "0.43.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "async-trait",
  "parity-scale-codec",
@@ -10167,7 +10198,7 @@ dependencies = [
 [[package]]
 name = "sp-consensus-babe"
 version = "0.43.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "async-trait",
  "parity-scale-codec",
@@ -10185,7 +10216,7 @@ dependencies = [
 [[package]]
 name = "sp-consensus-grandpa"
 version = "24.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "finality-grandpa",
  "log",
@@ -10197,12 +10228,13 @@ dependencies = [
  "sp-core",
  "sp-keystore",
  "sp-runtime",
+ "subtensor-pq-consensus",
 ]
 
 [[package]]
 name = "sp-consensus-slots"
 version = "0.43.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "parity-scale-codec",
  "scale-info",
@@ -10213,7 +10245,7 @@ dependencies = [
 [[package]]
 name = "sp-core"
 version = "37.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "ark-vrf",
  "array-bytes",
@@ -10261,7 +10293,7 @@ dependencies = [
 [[package]]
 name = "sp-crypto-ec-utils"
 version = "0.16.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "ark-bls12-377",
  "ark-bls12-377-ext",
@@ -10281,7 +10313,7 @@ dependencies = [
 [[package]]
 name = "sp-crypto-hashing"
 version = "0.1.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "blake2b_simd",
  "byteorder",
@@ -10294,7 +10326,7 @@ dependencies = [
 [[package]]
 name = "sp-crypto-hashing-proc-macro"
 version = "0.1.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "quote",
  "sp-crypto-hashing",
@@ -10304,7 +10336,7 @@ dependencies = [
 [[package]]
 name = "sp-database"
 version = "10.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "kvdb",
  "parking_lot 0.12.5",
@@ -10313,7 +10345,7 @@ dependencies = [
 [[package]]
 name = "sp-debug-derive"
 version = "14.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -10323,7 +10355,7 @@ dependencies = [
 [[package]]
 name = "sp-externalities"
 version = "0.30.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "environmental",
  "parity-scale-codec",
@@ -10333,7 +10365,7 @@ dependencies = [
 [[package]]
 name = "sp-genesis-builder"
 version = "0.18.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "parity-scale-codec",
  "scale-info",
@@ -10345,7 +10377,7 @@ dependencies = [
 [[package]]
 name = "sp-inherents"
 version = "37.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "async-trait",
  "impl-trait-for-tuples",
@@ -10358,7 +10390,7 @@ dependencies = [
 [[package]]
 name = "sp-io"
 version = "41.0.1"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "bytes",
  "docify",
@@ -10384,7 +10416,7 @@ dependencies = [
 [[package]]
 name = "sp-keystore"
 version = "0.43.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "parity-scale-codec",
  "parking_lot 0.12.5",
@@ -10395,7 +10427,7 @@ dependencies = [
 [[package]]
 name = "sp-maybe-compressed-blob"
 version = "11.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "thiserror 1.0.69",
  "zstd 0.12.4",
@@ -10404,7 +10436,7 @@ dependencies = [
 [[package]]
 name = "sp-metadata-ir"
 version = "0.11.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "frame-metadata",
  "parity-scale-codec",
@@ -10414,7 +10446,7 @@ dependencies = [
 [[package]]
 name = "sp-mixnet"
 version = "0.15.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "parity-scale-codec",
  "scale-info",
@@ -10425,7 +10457,7 @@ dependencies = [
 [[package]]
 name = "sp-offchain"
 version = "37.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "sp-api",
  "sp-core",
@@ -10435,7 +10467,7 @@ dependencies = [
 [[package]]
 name = "sp-panic-handler"
 version = "13.0.2"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "backtrace",
  "regex",
@@ -10444,7 +10476,7 @@ dependencies = [
 [[package]]
 name = "sp-rpc"
 version = "35.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "rustc-hash 1.1.0",
  "serde",
@@ -10454,7 +10486,7 @@ dependencies = [
 [[package]]
 name = "sp-runtime"
 version = "42.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "binary-merkle-tree",
  "docify",
@@ -10483,7 +10515,7 @@ dependencies = [
 [[package]]
 name = "sp-runtime-interface"
 version = "30.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "bytes",
  "impl-trait-for-tuples",
@@ -10502,7 +10534,7 @@ dependencies = [
 [[package]]
 name = "sp-runtime-interface-proc-macro"
 version = "19.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "Inflector",
  "expander",
@@ -10515,7 +10547,7 @@ dependencies = [
 [[package]]
 name = "sp-session"
 version = "39.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "parity-scale-codec",
  "scale-info",
@@ -10529,7 +10561,7 @@ dependencies = [
 [[package]]
 name = "sp-staking"
 version = "39.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "impl-trait-for-tuples",
  "parity-scale-codec",
@@ -10542,7 +10574,7 @@ dependencies = [
 [[package]]
 name = "sp-state-machine"
 version = "0.46.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "hash-db",
  "log",
@@ -10562,7 +10594,7 @@ dependencies = [
 [[package]]
 name = "sp-statement-store"
 version = "21.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "aes-gcm",
  "curve25519-dalek",
@@ -10586,12 +10618,12 @@ dependencies = [
 [[package]]
 name = "sp-std"
 version = "14.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 
 [[package]]
 name = "sp-storage"
 version = "22.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "impl-serde",
  "parity-scale-codec",
@@ -10603,7 +10635,7 @@ dependencies = [
 [[package]]
 name = "sp-timestamp"
 version = "37.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "async-trait",
  "parity-scale-codec",
@@ -10615,7 +10647,7 @@ dependencies = [
 [[package]]
 name = "sp-tracing"
 version = "17.1.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "parity-scale-codec",
  "tracing",
@@ -10626,7 +10658,7 @@ dependencies = [
 [[package]]
 name = "sp-transaction-pool"
 version = "37.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "sp-api",
  "sp-runtime",
@@ -10635,7 +10667,7 @@ dependencies = [
 [[package]]
 name = "sp-transaction-storage-proof"
 version = "37.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "async-trait",
  "parity-scale-codec",
@@ -10649,7 +10681,7 @@ dependencies = [
 [[package]]
 name = "sp-trie"
 version = "40.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "ahash",
  "foldhash 0.1.5",
@@ -10674,7 +10706,7 @@ dependencies = [
 [[package]]
 name = "sp-version"
 version = "40.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "impl-serde",
  "parity-scale-codec",
@@ -10691,7 +10723,7 @@ dependencies = [
 [[package]]
 name = "sp-version-proc-macro"
 version = "15.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "parity-scale-codec",
  "proc-macro-warning",
@@ -10703,7 +10735,7 @@ dependencies = [
 [[package]]
 name = "sp-wasm-interface"
 version = "22.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "anyhow",
  "impl-trait-for-tuples",
@@ -10715,7 +10747,7 @@ dependencies = [
 [[package]]
 name = "sp-weights"
 version = "32.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "bounded-collections",
  "parity-scale-codec",
@@ -10850,7 +10882,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 [[package]]
 name = "substrate-bip39"
 version = "0.6.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "hmac",
  "pbkdf2",
@@ -10862,7 +10894,7 @@ dependencies = [
 [[package]]
 name = "substrate-frame-rpc-system"
 version = "45.0.0"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "docify",
  "frame-system-rpc-runtime-api",
@@ -10882,7 +10914,7 @@ dependencies = [
 [[package]]
 name = "substrate-prometheus-endpoint"
 version = "0.17.6"
-source = "git+https://github.com/RaoFoundation/polkadot-sdk.git?rev=cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a#cacb4310f20c7cac83eb3ccd8ed5a5ad4212608a"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
 dependencies = [
  "http-body-util",
  "hyper 1.11.1",
@@ -10891,6 +10923,27 @@ dependencies = [
  "prometheus",
  "thiserror 1.0.69",
  "tokio",
+]
+
+[[package]]
+name = "subtensor-pq-consensus"
+version = "0.1.0"
+source = "git+https://github.com/RaoFoundation/subtensor.git?rev=2c5c7109cadbb1380303e6f870e5a01c26d7e495#2c5c7109cadbb1380303e6f870e5a01c26d7e495"
+dependencies = [
+ "fips204",
+ "fips205",
+ "hex",
+ "parity-scale-codec",
+ "rand_core 0.6.4",
+ "scale-info",
+ "serde",
+ "sha3",
+ "sp-application-crypto",
+ "sp-core",
+ "sp-crypto-hashing",
+ "sp-runtime",
+ "sp-std",
+ "zeroize",
 ]
 
 [[package]]

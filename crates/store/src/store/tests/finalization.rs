@@ -215,13 +215,13 @@ fn commits_in_one_transaction() {
         AuthoritySetHardFork::<shukuzo_core::block::Block> {
             set_id: 0,
             block: (header0.hash(), header0.number),
-            authorities: vec![(key.public(), 1)],
+            authorities: vec![(key.public().into(), 1)],
             last_finalized: None,
         },
         AuthoritySetHardFork::<shukuzo_core::block::Block> {
             set_id: 1,
             block: (header2.hash(), header2.number),
-            authorities: vec![(key.public(), 1)],
+            authorities: vec![(key.public().into(), 1)],
             last_finalized: None,
         },
     ];
@@ -377,7 +377,7 @@ fn commits_in_one_transaction() {
         );
         assert_eq!(
             crate::block::tests::justification(proof, store.appended()).unwrap(),
-            Some(justification.encode())
+            Some(justification::encode(justification))
         );
         let published = store.core.published.load_full();
         let branch = published.published.branch_at(header1.number);

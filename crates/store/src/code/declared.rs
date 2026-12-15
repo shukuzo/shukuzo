@@ -15,15 +15,13 @@ pub(crate) mod compile;
 pub(crate) mod definition;
 pub(crate) mod reader;
 
+pub use definition::{Arm, Constant, Definition, Domain, Method, Storage};
+use parity_scale_codec::{Decode, Encode};
 pub use reader::{
     ErrorArm, ErrorDeclarations, ErrorEntry, ErrorsAt, Resolved, Retained, UnreadError,
 };
-
-pub use definition::{Arm, Constant, Definition, Domain, Method, Storage};
-pub use shukuzo_core::extrinsic::Envelope;
-
-use parity_scale_codec::{Decode, Encode};
 use redb::{ReadableTable as _, TableDefinition, WriteTransaction};
+pub use shukuzo_core::extrinsic::Envelope;
 use shukuzo_core::merkle::{Entry, Key};
 use shukuzo_core::schema::declaration::{Address, Outer};
 use sp_core::H256;
@@ -57,8 +55,10 @@ const REVISION: ((u8, &str), (&str, u32)) = ((u8::MAX, ""), ("", 0));
 
 /// How many transactions have changed the rows of `table`: what a reader declares from them is
 /// good for one value of it.
-pub(crate) fn revision(
-    table: &impl redb::ReadableTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>,
+pub(crate) fn revision<
+    Table: redb::ReadableTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>,
+>(
+    table: &Table,
 ) -> Result<u64, StoreError> {
     match table.get(REVISION)? {
         Some(row) => Ok(shukuzo_core::scale::decode_all(row.value())?),
@@ -566,11 +566,11 @@ fn boundaries<B: AsRef<[u8]>, F: FnOnce() -> Result<Option<B>, StoreError>>(
 /// selected from that state are decided against the one before them, and the first runtime
 /// after them against theirs, so one rule serves a code recorded at the head and one recorded
 /// below another. The metadata `runtimes/3` lacks for the code is derived from `blob`.
-pub(crate) fn admit<B: AsRef<[u8]>>(
+pub(crate) fn admit<B: AsRef<[u8]>, F: FnOnce() -> Result<Option<B>, StoreError>>(
     write: &WriteTransaction,
     store: &Store,
     block: u32,
-    blob: impl FnOnce() -> Result<Option<B>, StoreError>,
+    blob: F,
 ) -> Result<(), StoreError> {
     let codes = write.open_table(history::IDENTITIES)?;
     let Some(identity) = history::recorded::<CodeHash>(&codes, block)? else {
@@ -615,8 +615,10 @@ pub(crate) fn fold(write: &WriteTransaction, store: &Store) -> Result<(), StoreE
 }
 
 /// Names declared by a readable runtime in the requested source states.
-pub(crate) fn names(
-    table: &impl redb::ReadableTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>,
+pub(crate) fn names<
+    Table: redb::ReadableTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>,
+>(
+    table: &Table,
     kind: Kind,
     states: core::ops::RangeInclusive<u32>,
 ) -> Result<BTreeMap<String, BTreeSet<String>>, StoreError> {

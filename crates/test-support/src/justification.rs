@@ -28,13 +28,26 @@ pub fn justification(
                 .iter()
                 .map(|key| SignedPrecommit {
                     precommit: precommit.clone(),
-                    signature: key.sign(&payload),
-                    id: key.public(),
+                    signature: key.sign(&payload).into(),
+                    id: key.public().into(),
                 })
                 .collect(),
         },
         votes_ancestries: Vec::new(),
     }
+}
+
+/// The SDK's wire and storage encoding of a signed justification.
+pub fn encode(proof: GrandpaJustification<Header>) -> Vec<u8> {
+    sc_consensus_grandpa::GrandpaJustification::<crate::spec::Block>::from(proof)
+        .encode_with_legacy()
+}
+
+/// The signed votes in a recorded or generated justification.
+pub fn decode(bytes: &[u8]) -> GrandpaJustification<Header> {
+    sc_consensus_grandpa::GrandpaJustification::<crate::spec::Block>::decode_with_legacy(bytes)
+        .unwrap()
+        .justification
 }
 
 /// The protected recording, under `vectors/`.

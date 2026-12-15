@@ -1,5 +1,8 @@
 //! The payload of a name row. Its key supplies the kind and the declared names.
 
+use std::sync::Arc;
+
+use frame_decode::storage;
 use frame_metadata::v14::{StorageEntryModifier, StorageHasher};
 use parity_scale_codec::{Decode, Encode};
 use shukuzo_core::extrinsic::Envelope;
@@ -7,9 +10,8 @@ use shukuzo_core::memory::Charge;
 use shukuzo_core::scale;
 use shukuzo_core::schema::declaration::{Fields, Tree, Wire};
 use shukuzo_kernel::limits::Depth;
-use std::sync::Arc;
 
-use super::{Kind, StorageName};
+use crate::code::declared::{Kind, StorageName};
 use crate::{StoreError, code};
 
 /// A storage declaration in hashing order.
@@ -39,17 +41,15 @@ impl Storage {
     }
 
     /// The key codec's hashers in the declaration's order.
-    pub fn hashers(&self) -> impl ExactSizeIterator<Item = frame_decode::storage::StorageHasher> {
-        use frame_decode::storage::StorageHasher as Hasher;
-
+    pub fn hashers(&self) -> impl ExactSizeIterator<Item = storage::StorageHasher> {
         self.hashers.iter().map(|hasher| match hasher {
-            StorageHasher::Identity => Hasher::Identity,
-            StorageHasher::Twox64Concat => Hasher::Twox64Concat,
-            StorageHasher::Blake2_128Concat => Hasher::Blake2_128Concat,
-            StorageHasher::Blake2_128 => Hasher::Blake2_128,
-            StorageHasher::Blake2_256 => Hasher::Blake2_256,
-            StorageHasher::Twox128 => Hasher::Twox128,
-            StorageHasher::Twox256 => Hasher::Twox256,
+            StorageHasher::Identity => storage::StorageHasher::Identity,
+            StorageHasher::Twox64Concat => storage::StorageHasher::Twox64Concat,
+            StorageHasher::Blake2_128Concat => storage::StorageHasher::Blake2_128Concat,
+            StorageHasher::Blake2_128 => storage::StorageHasher::Blake2_128,
+            StorageHasher::Blake2_256 => storage::StorageHasher::Blake2_256,
+            StorageHasher::Twox128 => storage::StorageHasher::Twox128,
+            StorageHasher::Twox256 => storage::StorageHasher::Twox256,
         })
     }
 }
@@ -96,6 +96,9 @@ pub struct Domain {
     pub candidates: Vec<Wire<Tree>>,
 }
 
+/// The width of a view function identifier in runtime metadata.
+const VIEW_ID_BYTES: usize = 32;
+
 /// A successful declaration in the captured name history.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Definition {
@@ -119,7 +122,7 @@ pub enum Definition {
     /// A runtime API method.
     Api(Wire<Method>),
     /// A view and its entry point identifier.
-    View(Wire<(Method, [u8; 32])>),
+    View(Wire<(Method, [u8; VIEW_ID_BYTES])>),
     /// The selected runtime's designated outer, including non-wrapping variants.
     Outer(Arc<Wire<Tree>>),
     /// The declared sources and members of an index.
@@ -127,7 +130,7 @@ pub enum Definition {
 }
 
 impl Definition {
-    pub(super) fn read(
+    pub(crate) fn read(
         kind: Kind,
         prefix: Option<[u8; code::HASH_BYTES]>,
         bytes: &[u8],
@@ -159,7 +162,7 @@ impl Definition {
                     .root
                     .versions
                     .windows(2)
-                    .all(|pair| matches!(pair, [(a, _), (b, _)] if a < b))
+                    .all(|pair| matches!(pair, [(earlier, _), (later, _)] if earlier < later))
                 {
                     return Err(StoreError::RecordMismatch);
                 }
@@ -168,7 +171,7 @@ impl Definition {
         })
     }
 
-    pub(super) fn references(&self) -> References {
+    pub(crate) fn references(&self) -> References {
         let mut references = References::default();
         match self {
             Self::Storage { entry, prefix: _ } => {
@@ -213,15 +216,15 @@ const DEPTH: u16 = 3 * scale::MAX_DEPTH + 2;
 /// The levels one body of a stored declaration may nest, root included.
 pub(crate) const WALK: Depth = Depth(DEPTH + 1);
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-pub(super) struct References {
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct References {
     pub calls: bool,
     pub events: bool,
     pub errors: bool,
 }
 
 impl References {
-    pub(super) fn reachable(tree: &Tree, definitions: &[Tree]) -> Self {
+    pub(crate) fn reachable(tree: &Tree, definitions: &[Tree]) -> Self {
         let mut references = Self::default();
         let mut visited = vec![false; definitions.len()];
         let mut pending = Vec::with_capacity(definitions.len());
@@ -235,7 +238,7 @@ impl References {
         references
     }
 
-    pub(super) fn wire_of(wire: &Wire<Tree>) -> Self {
+    pub(crate) fn wire_of(wire: &Wire<Tree>) -> Self {
         let mut references = Self::default();
         references.wire(wire);
         references
@@ -300,8 +303,8 @@ impl References {
 }
 
 impl<'tree> Extend<&'tree Tree> for References {
-    fn extend<T: IntoIterator<Item = &'tree Tree>>(&mut self, trees: T) {
-        for tree in trees {
+    fn extend<T: IntoIterator<Item = &'tree Tree>>(&mut self, iter: T) {
+        for tree in iter {
             self.add(tree);
         }
     }

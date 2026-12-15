@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use shukuzo_core::block::Header;
 use shukuzo_store::chain::Request;
 use shukuzo_test_support::raw_signer;
-use sp_consensus_grandpa::AuthorityList;
+use sp_consensus_grandpa::{LegacyAuthorityList, legacy_authority_list};
 use sp_core::crypto::{AccountId32, Ss58Codec as _};
 use sp_runtime::generic::DigestItem;
 use sp_runtime::traits::Header as _;
@@ -35,7 +35,8 @@ fn finney_vectors_fold() {
     assert_eq!(header.number, expected["number"].as_u64().unwrap() as u32);
     assert_eq!(hex::encode(header.hash()), expected["hash"].as_str().unwrap());
     let (signing_set, signing_authorities) =
-        <(u64, AuthorityList)>::decode_all(&mut decode("grandpaAuthoritySet").as_slice()).unwrap();
+        <(u64, LegacyAuthorityList)>::decode_all(&mut decode("grandpaAuthoritySet").as_slice())
+            .unwrap();
     assert_eq!(signing_set, expected["signing_set_id"].as_u64().unwrap());
     let mut document = source.clone();
     document["shukuzo"] = json!({"hardForks": []});
@@ -51,7 +52,7 @@ fn finney_vectors_fold() {
     };
     assert_eq!(fork.set_id, signing_set);
     assert_eq!(fork.block, (header.hash(), header.number));
-    assert_eq!(fork.authorities, signing_authorities);
+    assert_eq!(legacy_authority_list(&fork.authorities), signing_authorities);
     assert_eq!(fork.last_finalized, None);
     let mut headers = BTreeMap::new();
     let mut proofs = BTreeMap::<_, Vec<_>>::new();

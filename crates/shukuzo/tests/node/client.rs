@@ -523,13 +523,12 @@ fn closed_block_justifications(
     let length = u32::from_le_bytes(payload[1..5].try_into().unwrap()) as usize;
     let proofs =
         Vec::<(u64, sp_runtime::Justification)>::decode_all(&mut &payload[5..5 + length]).unwrap();
-    let expected = history
+    let fragment = history
         .fragments
         .iter()
         .find(|fragment| fragment.header.number == history.target.number)
-        .unwrap()
-        .justification
-        .encode();
+        .unwrap();
+    let expected = shukuzo_test_support::justification::encode(fragment.justification.clone());
     assert!(proofs.iter().any(|(at, (engine, bytes))| *at <= appended
         && *engine == sp_consensus_grandpa::GRANDPA_ENGINE_ID
         && *bytes == expected));
@@ -722,8 +721,7 @@ async fn prepared_genesis_refuses_other_storage() {
     assert_eq!(client.runtime_api().version(hash).unwrap(), *store.chain().code().version());
 }
 
-/// The declared runtime APIs bind no runtime: Finney's protected runtime declares every one of
-/// them, through its own `Core_version`, at the declared version.
+/// Finney's protected runtime predates both post-quantum APIs.
 #[test]
 fn client_apis_exist_in_the_finney_runtime() {
     let (blob, _, _) = support::subtensor();
@@ -741,10 +739,12 @@ fn client_apis_exist_in_the_finney_runtime() {
         )
         .unwrap();
     let version = RuntimeVersion::decode(&mut version.as_slice()).unwrap();
+    let later = ["PqConsensusApi", "PqGrandpaConsensusApi"]
+        .map(|api| sp_crypto_hashing::blake2_64(api.as_bytes()));
     for (id, declared) in service::RUNTIME_API_VERSIONS.iter() {
         assert_eq!(
             version.api_version(id),
-            Some(*declared),
+            (!later.contains(id)).then_some(*declared),
             "{} in spec {}",
             hex::encode(id),
             version.spec_version

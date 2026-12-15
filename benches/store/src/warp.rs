@@ -39,9 +39,7 @@ pub(crate) fn run() {
         (&slice.first.0, slice.first.1.as_slice()),
         (&last.header, last.justification.as_deref().unwrap()),
     ]
-    .map(|(header, mut justification)| -> Fragment {
-        (header.clone(), GrandpaJustification::decode_all(&mut justification).unwrap())
-    });
+    .map(|(header, proof)| (header.clone(), shukuzo_test_support::justification::decode(proof)));
     let proof = (fragments.to_vec(), true).encode();
     let authorities = store.authority_set();
 

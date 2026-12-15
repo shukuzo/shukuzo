@@ -54,7 +54,7 @@ fn finalized_rows()
         &proof,
         (first.hash(), first.number),
         0,
-        &VoterSet::new([(chain.key.public(), 1)]).unwrap(),
+        &VoterSet::new([(chain.key.public().into(), 1)]).unwrap(),
     )
     .unwrap();
     let from = chain.headers[0].number;
@@ -603,10 +603,7 @@ pub(crate) fn warped_later_proof()
     );
     let fragment = |header: &Header| WarpSyncFragment {
         header: header.clone(),
-        justification: sp_consensus_grandpa::GrandpaJustification::<Header>::decode_all(
-            &mut chain.justify(header).as_slice(),
-        )
-        .unwrap(),
+        justification: shukuzo_test_support::justification::decode(&chain.justify(header)),
     };
     store.warp(&[fragment(root), fragment(&target)]).unwrap();
     let mut operation = store.begin_operation().unwrap();
@@ -746,7 +743,7 @@ fn window_below_a_later_hard_fork_retires_its_rows() {
         sc_consensus_grandpa::AuthoritySetHardFork {
             set_id,
             block: (headers[number].hash(), number as u32),
-            authorities: vec![(pair.public(), 1)],
+            authorities: vec![(pair.public().into(), 1)],
             last_finalized: None,
         }
     };
@@ -964,10 +961,7 @@ fn index_closes_after_backfill_without_pre_warp_metadata() {
     );
     let fragment = |header: &Header| WarpSyncFragment {
         header: header.clone(),
-        justification: sp_consensus_grandpa::GrandpaJustification::<Header>::decode_all(
-            &mut chain.justify(header).as_slice(),
-        )
-        .unwrap(),
+        justification: shukuzo_test_support::justification::decode(&chain.justify(header)),
     };
     store.warp(&[fragment(before), fragment(&warp)]).unwrap();
     let mut operation = store.begin_operation().unwrap();
@@ -1049,10 +1043,7 @@ fn recording_history_preserves_the_warp_snapshots() {
     );
     let fragment = |header: &Header| WarpSyncFragment {
         header: header.clone(),
-        justification: sp_consensus_grandpa::GrandpaJustification::<Header>::decode_all(
-            &mut chain.justify(header).as_slice(),
-        )
-        .unwrap(),
+        justification: shukuzo_test_support::justification::decode(&chain.justify(header)),
     };
     target.warp(&[fragment(root), fragment(&warp)]).unwrap();
     let mut operation = target.begin_operation().unwrap();

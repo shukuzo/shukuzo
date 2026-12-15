@@ -100,6 +100,20 @@ sp_api::impl_runtime_apis! {
         }
     }
 
+    impl sp_consensus_aura::PqConsensusApi<Block> for Runtime {
+        fn pq_aura_from_slot() -> Option<sp_consensus_aura::Slot> {
+            unreachable!("a runtime API executes on chain")
+        }
+
+        fn pending_aura_authorities() -> Option<(sp_consensus_aura::Slot, Vec<Vec<u8>>)> {
+            unreachable!("a runtime API executes on chain")
+        }
+
+        fn aura_authorities() -> Vec<Vec<u8>> {
+            unreachable!("a runtime API executes on chain")
+        }
+    }
+
     impl sp_consensus_babe::BabeApi<Block> for Runtime {
         fn configuration() -> sp_consensus_babe::BabeConfiguration {
             unreachable!("a runtime API executes on chain")
@@ -133,7 +147,7 @@ sp_api::impl_runtime_apis! {
     }
 
     impl sp_consensus_grandpa::GrandpaApi<Block> for Runtime {
-        fn grandpa_authorities() -> sp_consensus_grandpa::AuthorityList {
+        fn grandpa_authorities() -> sp_consensus_grandpa::LegacyAuthorityList {
             unreachable!("a runtime API executes on chain")
         }
 
@@ -152,6 +166,20 @@ sp_api::impl_runtime_apis! {
         }
 
         fn current_set_id() -> sp_consensus_grandpa::SetId {
+            unreachable!("a runtime API executes on chain")
+        }
+    }
+
+    impl sp_consensus_grandpa::PqGrandpaConsensusApi<Block> for Runtime {
+        fn pq_aura_from_slot() -> Option<u64> {
+            unreachable!("a runtime API executes on chain")
+        }
+
+        fn pq_grandpa_from_set_id() -> Option<sp_consensus_grandpa::SetId> {
+            unreachable!("a runtime API executes on chain")
+        }
+
+        fn pq_grandpa_authorities() -> sp_consensus_grandpa::AuthorityList {
             unreachable!("a runtime API executes on chain")
         }
     }

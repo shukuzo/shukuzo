@@ -1,10 +1,14 @@
-use crate::StoreError;
+//! Independently retained Arrow output.
+
+use core::fmt;
+use std::sync::Arc;
+
 use arrow::array::{Array as _, ArrayRef, RecordBatch};
 use arrow_buffer::{MemoryPool, MemoryReservation};
-use core::fmt;
 use parking_lot::Mutex;
 use shukuzo_core::memory::Charge;
-use std::sync::Arc;
+
+use crate::StoreError;
 
 /// Memory admitted for a finished result, from which each of its allocations takes its share.
 pub trait Grant: fmt::Debug + Send + Sync + Sized + 'static {
@@ -55,10 +59,10 @@ pub fn array<G: Grant>(value: &ArrayRef, grant: G) -> Result<ArrayRef, StoreErro
 /// are the allocations a claim reserves at their capacities, so no share outgrows the pot; a
 /// buffer two arrays share is admitted for each and keeps one share. The pot's rest is released
 /// when the claim ends.
-fn claimed<G: Grant>(
+fn claimed<G: Grant, F: FnOnce(&dyn MemoryPool)>(
     bytes: usize,
     mut grant: G,
-    claim: impl FnOnce(&dyn MemoryPool),
+    claim: F,
 ) -> Result<(), StoreError> {
     grant.admit(bytes)?;
     claim(&Pot(Mutex::new(grant)));

@@ -16,6 +16,7 @@ pub(crate) mod view;
 use core::ops::{Bound, ControlFlow, RangeInclusive};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::{fmt, iter, slice};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions, TryLockError};
 use std::os::unix::fs::FileExt as _;
@@ -398,6 +399,19 @@ impl<'published> FileCatalogue<'published> {
     fn changes_kinds(&self) -> impl Iterator<Item = &'published Kind> {
         self.rows.kinds().filter(|kind| changes(kind))
     }
+}
+
+fn stored_fragment<'bytes>(
+    fragment: Result<(&'bytes [u8], &'bytes [u8]), parity_scale_codec::Error>,
+    form: finality::Form,
+) -> Result<(Header, Cow<'bytes, [u8]>), StoreError> {
+    let (header, proof) = fragment?;
+    let proof = if matches!(form, finality::Form::Tagged) {
+        finality::WarpSyncProof::stored(proof)?
+    } else {
+        Cow::Borrowed(proof)
+    };
+    Ok((shukuzo_core::scale::decode_all(header)?, proof))
 }
 
 /// Whether `kind` is a main or child changes kind: the rows that name a range's changes file.
@@ -2853,14 +2867,6 @@ fn finalizing(block: &Imported, finalized: Finalized) -> Result<Finalizing, Stor
     Ok(Finalizing { held: Arc::clone(held), body: None, blob: None, finalized })
 }
 
-/// The header and proof bytes of one fragment of an encoded warp proof.
-fn decode_fragment<'proof>(
-    fragment: Result<(&[u8], &'proof [u8]), parity_scale_codec::Error>,
-) -> Result<(Header, &'proof [u8]), StoreError> {
-    let (header, proof) = fragment?;
-    Ok((shukuzo_core::scale::decode_all(header)?, proof))
-}
-
 /// `key`'s value in the imported main trie `trie`, as `read` takes it, or `None` for an absent
 /// key.
 fn imported<T, Read: FnOnce(&[u8]) -> Result<T, StoreError>>(
@@ -3613,6 +3619,9 @@ impl Store {
         let produced =
             self.produced(finalized.header(), || self.imported_state(&next, finalized, &proven))?;
         blockchain::aux(&write, &produced)?;
+        let _ = write
+            .open_table(blockchain::AUX)?
+            .remove(finality::record::GRANDPA_PQ_RECOVERY_FRONTIER)?;
         let overlay = GenerationQueue::new(
             Arc::clone(self.progress.committed()),
             self.chain.blocks_per_file(),
@@ -4068,7 +4077,9 @@ impl Store {
         fragments: finality::WarpSyncProof<'_>,
         mut set_id: u64,
     ) -> Result<(), StoreError> {
-        self.warp_with(fragments.map(decode_fragment), |authorities, header, proof| {
+        let form = fragments.form();
+        let stored = fragments.map(|fragment| stored_fragment(fragment, form));
+        self.warp_with(stored, |authorities, header, proof| {
             let hash = header.hash();
             if let Some(fork) = self
                 .chain()
@@ -4080,12 +4091,7 @@ impl Store {
                 set_id = fork.set_id;
             }
             let finalized = authorities.advance_warp(header, proof, set_id)?;
-            if finality::schedules(header) {
-                let Some(following) = set_id.checked_add(1) else {
-                    return Err(StoreError::AuthoritySetOverflow);
-                };
-                set_id = following;
-            }
+            set_id = authorities.set_id();
             Ok(finalized)
         })
     }
@@ -4788,11 +4794,19 @@ impl Store {
         if head.number().checked_add(1) != Some(number) || head.hash() != block.header.parent_hash {
             return Err(StoreError::ParentMismatch { block: number });
         }
-        let finalized = Finalized::retained(&block.header, &block.hash, justification, None)?;
+        let finalized = Finalized::retained(&block.header, &block.hash, None, None)?;
         let (_, runtime) = self.state()?.execution_version()?;
         let layout = crate::verify::body(&body, &finalized, runtime)?;
         let mut authorities = self.authority_set();
-        let ((), change) = finality::enacted(&mut authorities, number, |set| set.fold(&finalized))?;
+        let (finalized, change) = finality::enacted(&mut authorities, number, |set| {
+            if let Some(proof) = justification {
+                return set
+                    .advance(slice::from_ref(&block.header), Some(proof))?
+                    .ok_or(StoreError::InvalidHeaderPath);
+            }
+            set.append(&finalized)?;
+            Ok(finalized)
+        })?;
         let blocks = Finalization {
             disposition: FinalityDisposition::Head,
             last: Finalizing {
@@ -4828,10 +4842,11 @@ impl Store {
         };
         drop(published);
         let headers: Vec<_> = path.iter().map(|block| block.header.clone()).collect();
-        let declared = (authorities.verifying(number), authorities.verifying_voters(number));
+        let declared = authorities.verifying_voters(number);
+        let declared_id = authorities.verifying(number);
         let (target, change) = finality::enacted(&mut authorities, number, |authorities| {
             for header in &committed {
-                if !authorities.settle(header, None)? {
+                if authorities.settle(header, None)?.is_break() {
                     return Ok(ControlFlow::Break(header.number));
                 }
             }
@@ -4844,7 +4859,8 @@ impl Store {
             ControlFlow::Break(at) => return Ok(Some(ControlFlow::Break(at))),
             ControlFlow::Continue(finalized) => finalized,
         };
-        if declared == self.grandpa_set()? {
+        let (id, voters) = self.grandpa_set()?;
+        if declared_id == id && declared.set() == &voters {
             return Ok(None);
         }
         let blocks = match (path.split_last(), finalized) {
@@ -5190,9 +5206,7 @@ impl Store {
             self.chain().executor(),
             &mut ext,
             &sp_core::traits::RuntimeCode {
-                code_fetcher: &sp_core::traits::WrappedRuntimeCode(std::borrow::Cow::from(
-                    code.blob(),
-                )),
+                code_fetcher: &sp_core::traits::WrappedRuntimeCode(Cow::from(code.blob())),
                 hash: Vec::from(code.hash()),
                 heap_pages,
             },

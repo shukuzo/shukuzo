@@ -4,12 +4,12 @@ use std::sync::{Arc, OnceLock};
 
 use parity_scale_codec::{Compact, Decode as _, Encode as _};
 use sc_client_api::{AuxStore as _, HeaderBackend};
-use sc_consensus_grandpa::AuthoritySetHardFork;
 use sc_consensus_grandpa::warp_proof::{self, HardForks, NetworkProvider};
+use sc_consensus_grandpa::{AuthoritySetHardFork, GrandpaJustification};
 use sc_network_sync::strategy::warp::{EncodedProof, VerificationResult, WarpSyncProvider};
 use shukuzo_core::block::Block;
-use shukuzo_store::Store;
 use shukuzo_store::finality::{self, AuthoritySet};
+use shukuzo_store::{Store, StoreError};
 use sp_blockchain::Backend as _;
 use sp_consensus_grandpa::{AuthorityList, SetId};
 use sp_core::H256;
@@ -122,7 +122,8 @@ impl WarpProvider {
                         })
                         .collect(),
                 ),
-            ),
+            )
+            .with_verified_state_import(),
             store,
             checkpoints,
             started,
@@ -188,13 +189,13 @@ impl WarpProvider {
         if fragments.finished {
             add_best(&proving, Links { changes, contiguous }, &mut fragments)?;
         }
-        encode(fragments.list, fragments.bytes, Ending::from(fragments.finished))
+        encode(fragments)
     }
 }
 
 /// The fragments of a warp proof under construction, within `bound` bytes.
 struct Fragments {
-    list: Vec<(shukuzo_core::block::Header, Vec<u8>)>,
+    list: Vec<(shukuzo_core::block::Header, Vec<u8>, Option<Vec<u8>>)>,
     bytes: usize,
     bound: usize,
     /// Whether the last fragment pushed fit, so that the proof ends with its target's.
@@ -204,13 +205,21 @@ struct Fragments {
 impl Fragments {
     /// Appends the fragment of `header` and its `justification` where it keeps the proof under
     /// its bound, and records whether it did.
-    fn push(&mut self, header: shukuzo_core::block::Header, justification: Vec<u8>) {
-        let size = header.encoded_size() + justification.len();
+    fn push(
+        &mut self,
+        header: shukuzo_core::block::Header,
+        justification: Vec<u8>,
+    ) -> Result<(), StoreError> {
+        // GRANDPA charges the canonical size even when it ultimately sends a raw proof.
+        let canonical = GrandpaJustification::<Block>::decode_with_legacy(&justification)?.encode();
+        let size = header.encoded_size() + canonical.len();
         self.finished = self.bytes + size < self.bound;
         if self.finished {
+            let converted = if canonical == justification { None } else { Some(canonical) };
             self.bytes += size;
-            self.list.push((header, justification));
+            self.list.push((header, justification, converted));
         }
+        Ok(())
     }
 }
 
@@ -283,7 +292,7 @@ fn opening<'changes, C: DoubleEndedIterator<Item = &'changes (SetId, u32)>>(
         let header = headers.header(hash)?.ok_or("Missing checkpoint header")?;
         let kept = kept_justification(store, &hash)?;
         let Some(justification) = kept else { return Err(unkept(number, &hash)) };
-        fragments.push(header, justification);
+        fragments.push(header, justification)?;
         return Ok((set_id, number));
     }
     let mut anchor = checkpoint.map(|kept| (kept.number, kept.set_id));
@@ -325,7 +334,7 @@ fn linked<'changes, C: Iterator<Item = &'changes (SetId, u32)>>(
         }
         let kept = kept_justification(store, &hash)?;
         let Some(justification) = kept else { return Err(unkept(*number, &hash)) };
-        fragments.push(header, justification);
+        fragments.push(header, justification)?;
         if !fragments.finished {
             break;
         }
@@ -344,7 +353,7 @@ fn add_best<'changes, C: Iterator<Item = &'changes (SetId, u32)>>(
     let &Proving { store, headers, fold, begin, finalized } = proving;
     let Links { changes, contiguous } = links;
     let limit = match fragments.list.last() {
-        Some((header, _)) => header.number + 1,
+        Some((header, ..)) => header.number + 1,
         None => begin,
     };
     // reason: the writer that set the head decides which record holds its justification. The
@@ -378,7 +387,7 @@ fn add_best<'changes, C: Iterator<Item = &'changes (SetId, u32)>>(
     {
         return Err(BoxError::from(warp_proof::Error::MissingData));
     }
-    fragments.push(header, best);
+    fragments.push(header, best)?;
     Ok(())
 }
 
@@ -402,38 +411,26 @@ fn justification_target(bytes: &[u8]) -> Result<(u32, H256), parity_scale_codec:
     Ok((number, hash))
 }
 
-/// Whether a warp proof ends with its target's fragment or stops where its bound did.
-#[derive(Clone, Copy)]
-enum Ending {
-    /// The last fragment is the target's.
-    Target,
-    /// The bound stopped the proof short of the target.
-    Bound,
-}
-
-impl From<bool> for Ending {
-    fn from(finished: bool) -> Self {
-        if finished { Self::Target } else { Self::Bound }
-    }
-}
-
 fn encode(
-    fragments: Vec<(shukuzo_core::block::Header, Vec<u8>)>,
-    bytes: usize,
-    ending: Ending,
+    fragments: Fragments,
     // plainstyle-allow(erased-error): the proof builder answers `WarpSyncProvider::generate`, whose error is boxed.
 ) -> Result<EncodedProof, Box<dyn core::error::Error + Send + Sync>> {
-    if fragments.is_empty() {
+    let Fragments { list, bytes, bound: _, finished } = fragments;
+    if list.is_empty() {
         return Err(BoxError::from(warp_proof::Error::MissingData));
     }
-    let finished = matches!(ending, Ending::Target);
-    let count = Compact(u32::try_from(fragments.len())?);
+    let tagged = list.iter().any(|(_, _, converted)| converted.is_none());
+    let count = Compact(u32::try_from(list.len())?);
     let length = count.encoded_size() + bytes + finished.encoded_size();
     let mut encoded = Vec::with_capacity(length);
     count.encode_to(&mut encoded);
-    for (header, justification) in fragments {
+    for (header, justification, converted) in list {
         header.encode_to(&mut encoded);
-        encoded.extend_from_slice(&justification);
+        if tagged && let Some(canonical) = converted {
+            encoded.extend_from_slice(&canonical);
+        } else {
+            encoded.extend_from_slice(&justification);
+        }
     }
     finished.encode_to(&mut encoded);
     Ok(EncodedProof(encoded))

@@ -219,7 +219,10 @@ fn an_undeclared_forced_change_ends_the_store_at_finality() {
     let forced = sp_consensus_grandpa::ConsensusLog::<u32>::ForcedChange(
         0,
         sp_consensus_grandpa::ScheduledChange {
-            next_authorities: vec![(sp_core::Pair::public(&chain.key), 1)],
+            next_authorities: vec![(
+                sp_consensus_grandpa::AuthorityId::from(sp_core::Pair::public(&chain.key)),
+                1,
+            )],
             delay: 0,
         },
     );
@@ -304,7 +307,8 @@ fn a_committed_hard_fork_keeps_the_changes_above_it() {
     let (store, headers) = forked_past_the_bound(&chain, directory.path(), 2, &[]);
     let first = &chain.headers[0];
     assert_eq!(store.finalized_head(), Some(at(first)));
-    let authorities = vec![(sp_core::Pair::public(&chain.key), 1)];
+    let authorities =
+        vec![(sp_consensus_grandpa::AuthorityId::from(sp_core::Pair::public(&chain.key)), 1)];
     let key = crate::finality::record::GRANDPA_AUTHORITY_SET;
     let mut record = Record::read(&store.get_aux(key).unwrap().unwrap()).unwrap();
     assert_eq!(record.set_id, 0);
@@ -332,7 +336,7 @@ fn a_committed_hard_fork_keeps_the_changes_above_it() {
         forced(&authorities, &headers[6], first),
         late.clone(),
     ];
-    store.insert_aux(&[(key, record.encode().as_slice())], &[]).unwrap();
+    store.insert_aux(&[(key, record.stored().as_slice())], &[]).unwrap();
     {
         let _import_guard = store.import_lock().write();
         store.cross().unwrap();
@@ -351,7 +355,7 @@ fn a_committed_hard_fork_keeps_the_changes_above_it() {
     );
     let sdk =
         <sc_consensus_grandpa::AuthoritySet<H256, u32> as parity_scale_codec::Decode>::decode(
-            &mut bytes.as_slice(),
+            &mut crossed.encode().as_slice(),
         )
         .unwrap();
     assert_eq!(
@@ -370,7 +374,8 @@ fn a_committed_hard_fork_keeps_the_changes_above_it() {
 fn a_committed_hard_fork_signal_parents_the_changes_above_it() {
     let mut chain = Signed::new();
     chain.blocks_per_file = 4096;
-    let authorities = vec![(sp_core::Pair::public(&chain.key), 1)];
+    let authorities =
+        vec![(sp_consensus_grandpa::AuthorityId::from(sp_core::Pair::public(&chain.key)), 1)];
     let scheduled = sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(
         sp_consensus_grandpa::ScheduledChange { next_authorities: authorities.clone(), delay: 16 },
     );
@@ -384,7 +389,7 @@ fn a_committed_hard_fork_signal_parents_the_changes_above_it() {
         signal(&authorities, &headers[3], Vec::new()),
         elsewhere(&authorities, &headers[4], 4),
     ];
-    store.insert_aux(&[(key, record.encode().as_slice())], &[]).unwrap();
+    store.insert_aux(&[(key, record.stored().as_slice())], &[]).unwrap();
     {
         let _import_guard = store.import_lock().write();
         store.cross().unwrap();
@@ -665,7 +670,10 @@ fn fork(
     sc_consensus_grandpa::AuthoritySetHardFork {
         set_id,
         block: *block,
-        authorities: vec![(sp_core::Pair::public(&chain.key), 1)],
+        authorities: vec![(
+            sp_consensus_grandpa::AuthorityId::from(sp_core::Pair::public(&chain.key)),
+            1,
+        )],
         last_finalized: None,
     }
 }

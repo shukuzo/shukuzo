@@ -54,7 +54,7 @@ pub(crate) fn start_code(directory: &std::path::Path, code: Vec<u8>) -> Node {
     let genesis = history::header(0, H256::zero(), root);
     let mut fork = spec::fork(0, (genesis.hash(), 0));
     fork.authorities =
-        vec![(sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED).public(), 1)];
+        vec![(sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED).public().into(), 1)];
     let document = serde_json::to_vec(&spec::document(
         "generated",
         [(sp_storage::well_known_keys::CODE.to_vec(), code)],

@@ -185,7 +185,7 @@ fn build(
         .collect();
     let signer = AuthorityPair::from_seed(&[7; 32]);
     let mut fork = spec::fork(0, (headers[0].hash(), 0));
-    fork.authorities = vec![(signer.public(), 1)];
+    fork.authorities = vec![(signer.public().into(), 1)];
     let mut document = spec::document("generated", top.clone(), &[fork]);
     if let Some((child, rows)) = child.zip(child_top.as_ref()) {
         let rows: serde_json::Map<_, _> = rows

@@ -1,12 +1,11 @@
 use core::fmt;
+use core::ops::ControlFlow;
 use std::sync::Arc;
 
-use finality_grandpa::voter_set::VoterSet;
-use parity_scale_codec::{Compact, Decode as _, DecodeAll as _, Encode as _};
+use parity_scale_codec::{Compact, Decode as _, Encode as _};
 use redb::{ReadableDatabase as _, ReadableTable as _};
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::Entry;
-use sp_consensus_grandpa::{AuthorityId, GrandpaJustification};
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
 use sp_storage::StateVersion;
@@ -14,6 +13,7 @@ use sp_trie::{LayoutV0, LayoutV1, TrieConfiguration as _};
 
 use crate::close::gap::Proved;
 use crate::file::{Chain, Kind, Storage};
+use crate::finality::Authorities;
 use crate::{Store, StoreError};
 
 /// The lowest layout that reproduces `header`'s extrinsics root, version 0 first.
@@ -458,7 +458,7 @@ pub(crate) struct Sets {
 struct Span {
     first: u32,
     set_id: u64,
-    voters: VoterSet<AuthorityId>,
+    voters: Arc<Authorities>,
     enacted: bool,
 }
 
@@ -466,7 +466,7 @@ const _: () = assert!(
     size_of::<Span>()
         <= size_of::<u32>()
             + size_of::<u64>()
-            + size_of::<VoterSet<AuthorityId>>()
+            + size_of::<Arc<Authorities>>()
             + size_of::<bool>()
             + align_of::<Span>(),
     "a span is its fields with at most one alignment of padding",
@@ -483,7 +483,7 @@ impl Sets {
     }
 
     /// The set id and voters that finalize block `number`, where derived.
-    fn at(&self, number: u32, head: u32) -> Option<(u64, &VoterSet<AuthorityId>)> {
+    fn at(&self, number: u32, head: u32) -> Option<(u64, &Authorities)> {
         if number < self.first || number > head {
             return None;
         }
@@ -594,17 +594,18 @@ impl Store {
             let Some(crate::finality::Row { header, proof: _, encoded: _ }) = row else {
                 return Err(StoreError::MissingHeader { block: number });
             };
-            ordinary.push(Proved { hash, header, proof: Vec::from(proof) });
+            ordinary.push((hash, header, proof));
         }
         let Some((head, _)) = self.head() else { return Err(StoreError::MissingHead) };
-        let verified: Vec<_> = ordinary
-            .into_iter()
-            .filter_map(|proof| judged(&sets, head, proof, *self.hasher()))
-            .collect();
-        if let Some((_, proved)) = verified.iter().find(|(valid, _)| !valid) {
-            return Ok(Settlement::InvalidJustification(proved.header.number));
+        for (hash, header, encoded) in ordinary {
+            let Some((set_id, voters)) = sets.at(header.number, head) else { continue };
+            let Ok(proof) =
+                crate::finality::finalizes(encoded, &(hash, header.number), set_id, voters)
+            else {
+                return Ok(Settlement::InvalidJustification(header.number));
+            };
+            kept.push(Proved { hash, header, proof });
         }
-        kept.extend(verified.into_iter().map(|(_, proof)| proof));
         crate::close::gap::justifications(self, &kept, |write, _, _, _, metadata| {
             crate::store::write_metadata(metadata, crate::store::JUSTIFIED, Some(below))?;
             crate::finality::record_changes(write, sets.changes())
@@ -755,8 +756,7 @@ impl Store {
         let mut fold = crate::finality::AuthoritySet::with_checkpoint(
             fork_list,
             self.chain().checkpoint().as_ref(),
-        )?
-        .with_hasher(*self.hasher());
+        )?;
         let (events, until) = crate::finality::signal_events(&signals, first, last, fork_list)?;
         drop(signals);
         let mut spans =
@@ -775,22 +775,21 @@ impl Store {
                 .get(&number)
                 .filter(|(expected, _)| *expected == hash)
                 .map(|(_, proof)| *proof);
-            let proof = match stored.as_deref() {
+            let evidence = match stored.as_deref() {
                 Some(proof) => Some(proof),
                 None => supplied,
             };
             let before = fold.verifying(number);
             let before_voters = fold.verifying_voters(number);
-            if !fold.settle(&header, proof)? {
+            let ControlFlow::Continue(verified) = fold.settle(&header, evidence)? else {
                 let sets = Sets { first, signal, fork, until, spans };
                 return Ok(Derived::Required { number, kept, changes: sets.changes().collect() });
-            }
+            };
             let enacted = fold.set_id() != before;
-            if (enacted || self.chain().checkpoint() == Some((hash, number)))
-                && stored.is_none()
-                && let Some(bytes) = supplied
+            if stored.is_none()
+                && let Some(proof) = verified
             {
-                kept.push(Proved { hash, header: header.clone(), proof: Vec::from(bytes) });
+                kept.push(Proved { hash, header: header.clone(), proof });
             }
             let fork_start =
                 number != first && fork_list.iter().any(|hard_fork| hard_fork.block.1 == number);
@@ -824,7 +823,7 @@ fn push_spans(
     fold: &crate::finality::AuthoritySet,
     number: u32,
     set_id: u64,
-    voters: VoterSet<AuthorityId>,
+    voters: Arc<Authorities>,
     starts: Starts,
 ) -> Result<(), StoreError> {
     let Starts { fork: fork_start, enacted } = starts;
@@ -1106,31 +1105,6 @@ fn holds_at(
     same_source && sets.until.is_none_or(|until| last < until)
 }
 
-/// The proof of a block and whether its justification finalizes it under the set that finalizes
-/// the block, or none where no derived set does.
-fn judged(
-    sets: &Sets,
-    head: u32,
-    block: Proved,
-    hasher: crate::SeedableRandomState,
-) -> Option<(bool, Proved)> {
-    let Proved { hash, header, proof } = block;
-    let (set_id, voters) = sets.at(header.number, head)?;
-    let valid = GrandpaJustification::<Header>::decode_all(&mut proof.as_slice()).is_ok_and(
-        |justification| {
-            crate::finality::finalizes(
-                &justification,
-                &(hash, header.number),
-                set_id,
-                voters,
-                hasher,
-            )
-            .is_ok()
-        },
-    );
-    Some((valid, Proved { hash, header, proof }))
-}
-
 /// The body row of block `number`: its extrinsic count, then the extrinsics.
 fn body_row(
     number: u32,
@@ -1158,12 +1132,11 @@ mod tests {
     use std::io::Write as _;
     use std::sync::Arc;
 
-    use parity_scale_codec::{DecodeAll as _, Encode as _};
+    use parity_scale_codec::Encode as _;
     use redb::{ReadableDatabase as _, ReadableTableMetadata as _};
     use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
     use shukuzo_core::block::Block;
     use shukuzo_test_support::generated;
-    use sp_consensus_grandpa::GrandpaJustification;
     use sp_core::Pair as _;
     use sp_runtime::traits::BlakeTwo256;
     use sp_storage::{StateVersion, well_known_keys};
@@ -1316,10 +1289,7 @@ mod tests {
         );
         let fragment = |header: &shukuzo_core::block::Header| WarpSyncFragment {
             header: header.clone(),
-            justification: GrandpaJustification::<shukuzo_core::block::Header>::decode_all(
-                &mut chain.justify(header).as_slice(),
-            )
-            .unwrap(),
+            justification: shukuzo_test_support::justification::decode(&chain.justify(header)),
         };
         backfilled.warp(&[fragment(&root), fragment(&top)]).unwrap();
         let mut operation = backfilled.begin_operation().unwrap();
@@ -1362,10 +1332,7 @@ mod tests {
             );
             let fragment = |header: &shukuzo_core::block::Header| WarpSyncFragment {
                 header: header.clone(),
-                justification: GrandpaJustification::<shukuzo_core::block::Header>::decode_all(
-                    &mut chain.justify(header).as_slice(),
-                )
-                .unwrap(),
+                justification: shukuzo_test_support::justification::decode(&chain.justify(header)),
             };
             store.warp(&[fragment(&headers[0]), fragment(&headers[5])]).unwrap();
             let mut operation = store.begin_operation().unwrap();
@@ -1437,7 +1404,7 @@ mod tests {
                     sp_consensus_grandpa::GRANDPA_ENGINE_ID,
                     sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(
                         sp_consensus_grandpa::ScheduledChange {
-                            next_authorities: vec![(keys[1].public(), 1)],
+                            next_authorities: vec![(keys[1].public().into(), 1)],
                             delay: 197,
                         },
                     )
@@ -1450,7 +1417,7 @@ mod tests {
             sc_consensus_grandpa::AuthoritySetHardFork::<Block> {
                 block: (headers[number].hash(), number as u32),
                 set_id,
-                authorities: vec![(keys[key].public(), 1)],
+                authorities: vec![(keys[key].public().into(), 1)],
                 last_finalized: None,
             }
         });
@@ -1621,7 +1588,7 @@ mod tests {
                     sp_consensus_grandpa::GRANDPA_ENGINE_ID,
                     sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(
                         sp_consensus_grandpa::ScheduledChange {
-                            next_authorities: vec![(keys[1].public(), 1)],
+                            next_authorities: vec![(keys[1].public().into(), 1)],
                             delay: 1,
                         },
                     )
@@ -1682,7 +1649,7 @@ mod tests {
             let number = finalized.header().number;
             let id = contiguous.verifying(number);
             let voters = contiguous.verifying_voters(number);
-            assert_eq!(sets.at(number, head), Some((id, &voters)), "block {number}");
+            assert_eq!(sets.at(number, head), Some((id, &*voters)), "block {number}");
             contiguous.append(finalized).unwrap();
         }
 
@@ -1719,10 +1686,7 @@ mod tests {
         );
         let fragment = |header: &shukuzo_core::block::Header| WarpSyncFragment {
             header: header.clone(),
-            justification: GrandpaJustification::<shukuzo_core::block::Header>::decode_all(
-                &mut chain.justify(header).as_slice(),
-            )
-            .unwrap(),
+            justification: shukuzo_test_support::justification::decode(&chain.justify(header)),
         };
         store.warp(&[fragment(root), fragment(&target)]).unwrap();
         let mut operation = store.begin_operation().unwrap();
@@ -1879,10 +1843,7 @@ mod tests {
         );
         let fragment = |header: &shukuzo_core::block::Header| WarpSyncFragment {
             header: header.clone(),
-            justification: GrandpaJustification::<shukuzo_core::block::Header>::decode_all(
-                &mut chain.justify(header).as_slice(),
-            )
-            .unwrap(),
+            justification: shukuzo_test_support::justification::decode(&chain.justify(header)),
         };
         store.warp(&[fragment(root), fragment(&target)]).unwrap();
         let mut operation = store.begin_operation().unwrap();
@@ -2024,10 +1985,7 @@ mod tests {
         );
         let fragment = |header: &shukuzo_core::block::Header| WarpSyncFragment {
             header: header.clone(),
-            justification: GrandpaJustification::<shukuzo_core::block::Header>::decode_all(
-                &mut chain.justify(header).as_slice(),
-            )
-            .unwrap(),
+            justification: shukuzo_test_support::justification::decode(&chain.justify(header)),
         };
         store.warp(&[fragment(first), fragment(target)]).unwrap();
         let mut operation = store.begin_operation().unwrap();
@@ -2076,10 +2034,7 @@ mod tests {
         );
         let fragment = |header: &shukuzo_core::block::Header| WarpSyncFragment {
             header: header.clone(),
-            justification: GrandpaJustification::<shukuzo_core::block::Header>::decode_all(
-                &mut chain.justify(header).as_slice(),
-            )
-            .unwrap(),
+            justification: shukuzo_test_support::justification::decode(&chain.justify(header)),
         };
         store.warp(&[fragment(root), fragment(&target)]).unwrap();
         let mut operation = store.begin_operation().unwrap();

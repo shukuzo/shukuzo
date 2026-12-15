@@ -24,7 +24,7 @@ use crate::{node, queue, sync};
 const NEXT: [u8; 32] = [3; 32];
 
 fn grandpa(seed: &[u8; 32]) -> sp_consensus_grandpa::AuthorityList {
-    vec![(sp_consensus_grandpa::AuthorityPair::from_seed(seed).public(), 1)]
+    vec![(sp_consensus_grandpa::AuthorityPair::from_seed(seed).public().into(), 1)]
 }
 
 /// The change to the set of the authority from `NEXT`, enacted at its own block.
@@ -35,7 +35,7 @@ fn handoff() -> DigestItem {
             next_authorities: grandpa(&NEXT),
             delay: 0,
         })
-        .encode(),
+        .encode_for_digest(),
     )
 }
 
@@ -46,7 +46,7 @@ fn forced_change() -> DigestItem {
             0,
             ScheduledChange { next_authorities: grandpa(&NEXT), delay: 0 },
         )
-        .encode(),
+        .encode_for_digest(),
     )
 }
 
@@ -286,7 +286,7 @@ fn agreeing_hard_fork_enacts_the_change_due_at_its_height() {
                         next_authorities: grandpa(&NEXT),
                         delay: 1,
                     })
-                    .encode(),
+                    .encode_for_digest(),
                 )],
             );
             let second = sync::aura(&first, 2, Vec::new());
@@ -426,7 +426,10 @@ fn grandpa_written_record_reads_as_the_store_record() {
         let bytes = service.parts.client.get_aux(record::GRANDPA_AUTHORITY_SET).unwrap().unwrap();
         assert_eq!(record::grandpa_set(&bytes).unwrap(), (1, grandpa(&NEXT)));
         assert_eq!(record::grandpa_reencoded(&bytes).unwrap(), bytes);
-        assert_eq!(service.parts.link.shared_authority_set().clone_inner().encode(), bytes);
+        assert_eq!(
+            service.parts.link.shared_authority_set().clone_inner().encode(),
+            record::grandpa_canonical(&bytes).unwrap()
+        );
         sync::close(service).await;
     });
 }
@@ -465,7 +468,7 @@ fn new_store_records_its_first_hard_fork() {
                 sync::open(&directory.path().join(index.to_string()), &input, args);
             assert_eq!(
                 service.parts.link.shared_authority_set().clone_inner().encode(),
-                record::grandpa(id, grandpa(seed), Vec::new())
+                record::grandpa_canonical(&record::grandpa(id, grandpa(seed), Vec::new())).unwrap()
             );
             let (tasks, network, rpc, _) = node::Running::start(config, service);
             drop((network, rpc));

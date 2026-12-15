@@ -9,7 +9,7 @@ use sc_consensus::{
     BlockCheckParams, BlockImport, BlockImportParams, ImportResult, LongestChain, StateAction,
     StorageChanges, Verifier,
 };
-use sc_consensus_aura::{BuildVerifierParams, CheckForEquivocation, CompatibilityMode};
+use sc_consensus_aura::{BuildVerifierParams, CheckForEquivocation, CompatibilityMode, PqAuraPair};
 use sc_consensus_babe::{BabeBlockImport, BabeVerifier};
 use sc_executor::error::WasmError;
 use sc_executor_common::runtime_blob::RuntimeBlob;
@@ -19,7 +19,6 @@ use shukuzo_executor::Executor;
 use shukuzo_store::Store;
 use shukuzo_store::prepare::Target;
 use sp_api::{ApiExt as _, ProvideRuntimeApi as _};
-use sp_consensus_aura::sr25519;
 use sp_consensus_babe::{BabeApi, BabeConfiguration};
 use sp_core::H256;
 use sp_runtime::DigestItem;
@@ -512,29 +511,27 @@ pub(crate) fn live(
 
 /// The Aura verifier, whose slot duration is the one the runtime at the parent's state selects.
 fn aura_verifier(client: &Arc<Client>) -> Arc<dyn Verifier<Block>> {
-    Arc::new(sc_consensus_aura::build_verifier::<sr25519::AuthorityPair, _, _, _>(
-        BuildVerifierParams {
-            client: Arc::clone(client),
-            create_inherent_data_providers: {
-                let client = Arc::clone(client);
-                move |parent, ()| {
-                    let slot_duration = client.state_at(parent).map(|state| {
-                        state
-                            .execution_code(sp_core::traits::CallContext::Offchain)
-                            .and_then(|selected| selected.code().aura_slot_duration())
-                    });
-                    async move {
-                        let duration = slot_duration?
-                            .map_err(|error| sp_blockchain::Error::Application(Box::new(error)))?;
-                        inherent_data(duration)
-                    }
+    Arc::new(sc_consensus_aura::build_verifier::<PqAuraPair, _, _, _>(BuildVerifierParams {
+        client: Arc::clone(client),
+        create_inherent_data_providers: {
+            let client = Arc::clone(client);
+            move |parent, ()| {
+                let slot_duration = client.state_at(parent).map(|state| {
+                    state
+                        .execution_code(sp_core::traits::CallContext::Offchain)
+                        .and_then(|selected| selected.code().aura_slot_duration())
+                });
+                async move {
+                    let duration = slot_duration?
+                        .map_err(|error| sp_blockchain::Error::Application(Box::new(error)))?;
+                    inherent_data(duration)
                 }
-            },
-            check_for_equivocation: CheckForEquivocation::No,
-            telemetry: None,
-            compatibility_mode: CompatibilityMode::None,
+            }
         },
-    ))
+        check_for_equivocation: CheckForEquivocation::No,
+        telemetry: None,
+        compatibility_mode: CompatibilityMode::None,
+    }))
 }
 
 #[cfg(test)]

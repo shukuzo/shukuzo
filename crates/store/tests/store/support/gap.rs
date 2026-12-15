@@ -18,7 +18,7 @@ pub(crate) const SEED: [u8; 32] = [1; 32];
 
 /// The authority from `SEED`.
 pub(crate) fn authority() -> sp_consensus_grandpa::AuthorityId {
-    sp_consensus_grandpa::AuthorityPair::from_seed(&SEED).public()
+    sp_consensus_grandpa::AuthorityPair::from_seed(&SEED).public().into()
 }
 
 /// Warp-syncs `store`, empty, to the last of `headers`, each header a hard fork of the set its

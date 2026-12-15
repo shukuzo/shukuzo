@@ -6,7 +6,6 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use parity_scale_codec::Encode as _;
 use parking_lot::RwLock;
 use redb::{ReadOnlyTable, ReadableDatabase as _, ReadableTable as _, TableHandle as _};
 use shukuzo_core::block::Header;
@@ -238,9 +237,15 @@ impl Store {
     /// Verifies decoded fragments and folds them for a state import.
     pub fn warp(&self, fragments: &[finality::WarpSyncFragment]) -> Result<(), StoreError> {
         self.warp_with(
-            fragments
-                .iter()
-                .map(|fragment| Ok((fragment.header.clone(), fragment.justification.encode()))),
+            fragments.iter().map(|fragment| {
+                Ok((
+                    fragment.header.clone(),
+                    sc_consensus_grandpa::GrandpaJustification::<shukuzo_core::block::Block>::from(
+                        fragment.justification.clone(),
+                    )
+                    .encode_with_legacy(),
+                ))
+            }),
             |authorities, header, proof| authorities.advance(slice::from_ref(header), Some(proof)),
         )
     }

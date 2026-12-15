@@ -10,7 +10,6 @@ use std::os::unix::fs::{DirEntryExt as _, FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use parity_scale_codec::DecodeAll as _;
 use parking_lot::Mutex;
 use redb::{ReadableDatabase as _, ReadableTable as _};
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
@@ -1216,10 +1215,7 @@ fn gap(
     if store.head().is_none() {
         let fragment = |header: &shukuzo_core::block::Header| crate::finality::WarpSyncFragment {
             header: header.clone(),
-            justification: sp_consensus_grandpa::GrandpaJustification::decode_all(
-                &mut chain.justify(header).as_slice(),
-            )
-            .unwrap(),
+            justification: shukuzo_test_support::justification::decode(&chain.justify(header)),
         };
         store.warp(&[fragment(&headers[0]), fragment(target)])?;
         let mut operation = store.begin_operation()?;

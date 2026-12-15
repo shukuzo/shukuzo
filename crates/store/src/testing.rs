@@ -52,10 +52,8 @@ pub fn bootstrap(store: &Store, rows: impl IntoIterator<Item = Row>, finalized: 
     if finalized.header().number > 0
         && let Some(proof) = finalized.justification()
     {
-        let justification = shukuzo_core::scale::decode_all::<
-            sp_consensus_grandpa::GrandpaJustification<Header>,
-        >(proof)
-        .expect("the test justification decodes");
+        let justification = sc_consensus_grandpa::GrandpaJustification::<shukuzo_core::block::Block>::decode_with_legacy(proof)
+            .expect("the test justification decodes").justification;
         store
             .warp(&[crate::finality::WarpSyncFragment {
                 header: finalized.header().clone(),

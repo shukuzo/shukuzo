@@ -1328,13 +1328,14 @@ async fn one_statement_keeps_gap_revision_through_file_replacement() {
     assert!(shukuzo_store::testing::close_gap_blocks(&store, 4094..=4095).unwrap());
     let before = store.pin(&Kind::Chain(file::Chain::Block), 4092).unwrap().file();
     assert!(shukuzo_store::testing::close_gap_blocks(&store, 4092..=4095).unwrap());
-    let proof = shukuzo_test_support::justification::justification(
-        &headers[2],
-        core::slice::from_ref(&key),
-        2,
-        1,
-    )
-    .encode();
+    let proof = shukuzo_test_support::justification::encode(
+        shukuzo_test_support::justification::justification(
+            &headers[2],
+            core::slice::from_ref(&key),
+            2,
+            1,
+        ),
+    );
     assert_eq!(
         store
             .settle_justifications(

@@ -5,6 +5,7 @@ use jsonrpsee::RpcModule;
 use parity_scale_codec::Encode as _;
 use sc_client_api::HeaderBackend as _;
 use sc_consensus::{BlockImport as _, Verifier as _};
+use sc_network_sync::strategy::warp::{EncodedProof, WarpSyncProvider as _};
 use serde_json::{Value, json};
 use shukuzo_store::Store;
 use shukuzo_test_support::{generated, history, runtime};
@@ -183,11 +184,22 @@ async fn babe_authorship_uses_received_state_without_constructing_consensus() {
         sp_consensus_babe::BABE_ENGINE_ID,
         pair.sign(target.hash().as_ref()).encode(),
     ));
-    store
-        .warp(&[shukuzo_store::finality::WarpSyncFragment {
-            header: target.clone(),
-            justification: crate::service::tests::justify(&target, 0),
-        }])
+    let fragments = [shukuzo_store::finality::WarpSyncFragment {
+        header: target.clone(),
+        justification: crate::service::tests::justify(&target, 0),
+    }];
+    let set = partial.parts.link.shared_authority_set();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the warp provider times its proof from this start"
+    )]
+    let started = std::time::Instant::now();
+    let _ = crate::service::proof::WarpProvider::new(Arc::clone(&store), set.clone(), started)
+        .verify(
+            &EncodedProof((fragments.as_slice(), true).encode()),
+            0,
+            store.chain().extension().hard_forks()[0].authorities.clone(),
+        )
         .unwrap();
     let pool = shukuzo_store::execution::Pool::new(&store, target.clone(), 1 << 20).unwrap();
     pool.insert(

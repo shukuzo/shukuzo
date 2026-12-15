@@ -3,10 +3,13 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use frame_metadata::{v14, v15};
+use frame_metadata::{v14, v15, v16};
 use parity_scale_codec::Encode as _;
 use redb::ReadableDatabase as _;
-use scale_info::{MetaType, TypeInfo};
+use scale_info::{
+    Field, MetaType, Path, PortableType, Type, TypeDef, TypeDefComposite, TypeDefPrimitive,
+    TypeDefVariant, TypeInfo, Variant,
+};
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::schema::OuterEnum;
 use shukuzo_core::schema::declaration::{Address, Compiler, Tree};
@@ -62,8 +65,10 @@ pub(crate) fn rows(store: &Store) -> Vec<Row> {
 
 /// Every row of the declaration history `table` holds, without the one that says how they were
 /// derived.
-fn table_rows(
-    table: &impl redb::ReadableTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>,
+fn table_rows<
+    Table: redb::ReadableTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>,
+>(
+    table: &Table,
 ) -> Vec<Row> {
     let mut rows = Vec::new();
     for row in table.iter().unwrap() {
@@ -144,13 +149,15 @@ fn variant(kind: u8, member: &str, block: u32, code: &[u8]) -> Row {
     let tree = match member {
         "Nested" => Tree::OuterCall,
         "Changed"
-            if types(&metadata).registry().types.iter().any(|ty| {
-                ty.ty.type_def == scale_info::TypeDef::Primitive(scale_info::TypeDefPrimitive::U64)
-            }) =>
+            if types(&metadata)
+                .registry()
+                .types
+                .iter()
+                .any(|ty| ty.ty.type_def == TypeDef::Primitive(TypeDefPrimitive::U64)) =>
         {
-            Tree::Primitive(scale_info::TypeDefPrimitive::U64)
+            Tree::Primitive(TypeDefPrimitive::U64)
         }
-        _ => Tree::Primitive(scale_info::TypeDefPrimitive::U32),
+        _ => Tree::Primitive(TypeDefPrimitive::U32),
     };
     let bytes =
         (0_u8, index, [(None::<String>, tree)].as_slice(), Vec::<u8>::new(), Vec::<Tree>::new())
@@ -384,7 +391,7 @@ fn calls_events_and_the_envelope_are_names_of_their_own_kind() {
                 panic!("selected runtime")
             };
             assert_eq!(*hash, BlakeTwo256::hash(bytes).0);
-            assert!(retained.is_empty());
+            assert_eq!(retained.as_slice(), [], "state {state}");
             assert!(Arc::ptr_eq(&resolved.definition, &definition.definition));
             let meta = metadata(bytes);
             let schema = types(&meta);
@@ -694,8 +701,7 @@ fn storage_resolves_the_same_event_reference_in_each_runtime() {
     pallet.index = 15;
     pallet.calls = None;
     pallet.storage = None;
-    let scale_info::TypeDef::Variant(events) = &mut next.types.types[id as usize].ty.type_def
-    else {
+    let TypeDef::Variant(events) = &mut next.types.types[id as usize].ty.type_def else {
         unreachable!()
     };
     let mut added = events.variants[0].clone();
@@ -747,7 +753,7 @@ fn storage_resolves_the_same_event_reference_in_each_runtime() {
             length: None,
             element: Box::new(Tree::Record(vec![
                 (None, Tree::OuterEvent),
-                (None, Tree::Primitive(scale_info::TypeDefPrimitive::Bool)),
+                (None, Tree::Primitive(TypeDefPrimitive::Bool)),
             ])),
         }
     );
@@ -764,7 +770,7 @@ fn storage_resolves_the_same_event_reference_in_each_runtime() {
         };
         assert_eq!(*hash, code);
         assert_eq!(&view.storage_at(source, at + 1, &mut Charge::default()).unwrap(), bound);
-        assert!(retained.is_empty());
+        assert_eq!(retained.as_slice(), [], "state {state}");
         assert!(Arc::ptr_eq(&definition.definition, &bound.definition));
         assert!(bound.outer[0].is_none());
         assert_eq!(
@@ -813,12 +819,6 @@ fn storage_resolves_the_same_event_reference_in_each_runtime() {
 
 #[test]
 fn admission_and_the_reader_have_the_same_nesting_boundary() {
-    use scale_info::{
-        Field, Path, PortableType, Type, TypeDef, TypeDefComposite, TypeDefPrimitive,
-        TypeDefVariant, Variant,
-    };
-    use shukuzo_core::scale::MAX_DEPTH;
-
     let mut native = registry::<Multi>();
     let entries = &mut native.pallets[0].storage.as_mut().unwrap().entries;
     let template = entries.pop().unwrap();
@@ -831,7 +831,7 @@ fn admission_and_the_reader_have_the_same_nesting_boundary() {
     let mut roots = Vec::new();
     for family in ["Record", "Enum"] {
         let mut inner = byte;
-        for level in 1..=MAX_DEPTH {
+        for level in 1..=shukuzo_core::scale::MAX_DEPTH {
             let name = format!("{family}{level}");
             let field = Field::new(Some("x".into()), inner.into(), None, Vec::new());
             let body = if family == "Record" {
@@ -848,7 +848,9 @@ fn admission_and_the_reader_have_the_same_nesting_boundary() {
             let id = u32::try_from(registry.len()).unwrap();
             registry.push(PortableType { id, ty });
             inner = id;
-            if [32, 33, MAX_DEPTH - 1, MAX_DEPTH].contains(&level) {
+            if [32, 33, shukuzo_core::scale::MAX_DEPTH - 1, shukuzo_core::scale::MAX_DEPTH]
+                .contains(&level)
+            {
                 entries.push(v14::StorageEntryMetadata {
                     name: name.clone(),
                     ty: v14::StorageEntryType::Plain(id.into()),
@@ -868,7 +870,7 @@ fn admission_and_the_reader_have_the_same_nesting_boundary() {
         let rows = view
             .declarations(declared::Kind::Storage, "Generated", &name, 0, &mut Charge::default())
             .unwrap();
-        if level == MAX_DEPTH {
+        if level == shukuzo_core::scale::MAX_DEPTH {
             let [(0, declared::Held::Unread(reason))] = rows.as_slice() else { panic!("{name}") };
             let source = declared::StorageName {
                 pallet: String::from("Generated"),
@@ -917,14 +919,11 @@ fn a_broken_sequence_refuses_event_discovery_on_admission_and_refold() {
     assert!(admitted(native.clone()).unwrap().event().is_some());
     let noise = &native.pallets[0].storage.as_ref().unwrap().entries[1];
     let v14::StorageEntryType::Plain(id) = &noise.ty else { panic!("sequence") };
-    let scale_info::TypeDef::Sequence(list) = &native.types.types[id.id as usize].ty.type_def
-    else {
+    let TypeDef::Sequence(list) = &native.types.types[id.id as usize].ty.type_def else {
         panic!("sequence")
     };
     let item = list.type_param.id as usize;
-    let scale_info::TypeDef::Tuple(pair) = &mut native.types.types[item].ty.type_def else {
-        panic!("tuple")
-    };
+    let TypeDef::Tuple(pair) = &mut native.types.types[item].ty.type_def else { panic!("tuple") };
     pair.fields[1] = u32::MAX.into();
 
     let fresh = admitted(native.clone());
@@ -956,7 +955,7 @@ fn a_broken_sequence_refuses_event_discovery_on_admission_and_refold() {
     assert!(written == rebuilt);
     let row =
         |entry| written.values().find(|row| row.prefix == Some(prefix("Physical", entry))).unwrap();
-    assert!(row("Records").data.is_ok());
+    let _ = row("Records").data.as_ref().unwrap();
     assert_eq!(
         row("Noise").data.as_ref().unwrap_err().to_string(),
         "portable schema is invalid: portable type 4294967295 is absent"
@@ -1090,7 +1089,7 @@ fn an_index_keeps_every_declaration_at_its_path_and_only_reversible_sources() {
     native.types.types.push(duplicate);
     let mut other = member;
     other.id = u32::try_from(native.types.types.len()).unwrap();
-    let scale_info::TypeDef::Variant(variants) = &mut other.ty.type_def else { panic!("variant") };
+    let TypeDef::Variant(variants) = &mut other.ty.type_def else { panic!("variant") };
     variants.variants[1].fields[0].ty = native.ty;
     native.types.types.push(other);
     let second = shukuzo_test_support::runtime::metadata_code(2, 1, native.clone().into());
@@ -1131,12 +1130,11 @@ fn an_index_keeps_every_declaration_at_its_path_and_only_reversible_sources() {
         let Tree::Enum(arms) = inner.as_ref() else { panic!("enum") };
         payloads.push(&arms[1].fields[0].1);
     }
-    assert!(payloads.contains(&&Tree::Primitive(scale_info::TypeDefPrimitive::U32)));
+    assert!(payloads.contains(&&Tree::Primitive(TypeDefPrimitive::U32)));
     assert!(payloads.contains(&&Tree::Record(Vec::new())));
 }
 
-fn methods() -> frame_metadata::v16::RuntimeMetadataV16 {
-    use frame_metadata::v16::{self, ItemDeprecationInfo::NotDeprecated};
+fn methods() -> v16::RuntimeMetadataV16 {
     let call = scale_info::meta_type::<Calls<u32>>();
     let number = scale_info::meta_type::<u32>();
     let unit = scale_info::meta_type::<()>();
@@ -1152,7 +1150,7 @@ fn methods() -> frame_metadata::v16::RuntimeMetadataV16 {
                 ty: number,
                 value: 31_u32.encode(),
                 docs: vec!["Ceiling"],
-                deprecation_info: NotDeprecated,
+                deprecation_info: v16::ItemDeprecationInfo::NotDeprecated,
             }],
             error: Some(v16::PalletErrorMetadata {
                 ty: scale_info::meta_type::<Seen<u32>>(),
@@ -1165,11 +1163,11 @@ fn methods() -> frame_metadata::v16::RuntimeMetadataV16 {
                 inputs: inputs.clone(),
                 output: number,
                 docs: vec!["Result"],
-                deprecation_info: NotDeprecated,
+                deprecation_info: v16::ItemDeprecationInfo::NotDeprecated,
             }],
             index: 13,
             docs: Vec::new(),
-            deprecation_info: NotDeprecated,
+            deprecation_info: v16::ItemDeprecationInfo::NotDeprecated,
         }],
         v16::ExtrinsicMetadata {
             versions: vec![4, 5],
@@ -1186,11 +1184,11 @@ fn methods() -> frame_metadata::v16::RuntimeMetadataV16 {
                 inputs,
                 output: number,
                 docs: vec!["Result"],
-                deprecation_info: NotDeprecated,
+                deprecation_info: v16::ItemDeprecationInfo::NotDeprecated,
             }],
             docs: Vec::new(),
             version: 1.into(),
-            deprecation_info: NotDeprecated,
+            deprecation_info: v16::ItemDeprecationInfo::NotDeprecated,
         }],
         v15::OuterEnums { call_enum_ty: call, event_enum_ty: unit, error_enum_ty: unit },
         v15::CustomMetadata { map: BTreeMap::new() },
@@ -1199,7 +1197,6 @@ fn methods() -> frame_metadata::v16::RuntimeMetadataV16 {
 
 #[test]
 fn selected_methods_constants_and_errors_keep_their_complete_declarations() {
-    use declared::{Definition, Kind};
     let mut native = methods();
     let _ = native.extrinsic.transaction_extensions_by_version.insert(7, Vec::new());
     let code = shukuzo_test_support::runtime::metadata_code(1, 1, native.into());
@@ -1214,29 +1211,33 @@ fn selected_methods_constants_and_errors_keep_their_complete_declarations() {
         };
         resolved
     };
-    let number = Tree::Primitive(scale_info::TypeDefPrimitive::U32);
-    let api = read(Kind::Api, "Demo", "read");
-    let view = read(Kind::View, "Demo", "read");
-    let Definition::Api(method) = api.definition.as_ref() else { panic!("API") };
-    let Definition::View(function) = view.definition.as_ref() else { panic!("view") };
+    let number = Tree::Primitive(TypeDefPrimitive::U32);
+    let api = read(declared::Kind::Api, "Demo", "read");
+    let view = read(declared::Kind::View, "Demo", "read");
+    let declared::Definition::Api(method) = api.definition.as_ref() else { panic!("API") };
+    let declared::Definition::View(function) = view.definition.as_ref() else { panic!("view") };
     assert_eq!(method.root.inputs, [("request".into(), Tree::OuterCall)]);
     assert_eq!(method.root.output, number);
     assert_eq!(method.root.docs, ["Result"]);
     assert_eq!(function.root.0, method.root);
     assert_eq!(function.root.1, [37; 32]);
-    assert!(api.outer(OuterEnum::Call).is_ok());
+    let _ = api.outer(OuterEnum::Call).unwrap();
     assert_eq!(view.outer, api.outer);
-    let constant = read(Kind::Constant, "Demo", "Limit");
-    let Definition::Constant(value) = constant.definition.as_ref() else { panic!("constant") };
+    let constant = read(declared::Kind::Constant, "Demo", "Limit");
+    let declared::Definition::Constant(value) = constant.definition.as_ref() else {
+        panic!("constant")
+    };
     assert_eq!(value.root.ty, number);
     assert_eq!(value.root.value, 31_u32.encode());
     assert_eq!(value.root.docs, ["Ceiling"]);
-    let error = read(Kind::Error, "Demo", "Changed");
-    let Definition::Error(arm) = error.definition.as_ref() else { panic!("error") };
+    let error = read(declared::Kind::Error, "Demo", "Changed");
+    let declared::Definition::Error(arm) = error.definition.as_ref() else { panic!("error") };
     assert_eq!(arm.root.indices, [13, 1]);
     assert_eq!(arm.root.fields, [(None, number)]);
-    let envelope = read(Kind::Extension, "", "");
-    let Definition::Extension(wire) = envelope.definition.as_ref() else { panic!("envelope") };
+    let envelope = read(declared::Kind::Extension, "", "");
+    let declared::Definition::Extension(wire) = envelope.definition.as_ref() else {
+        panic!("envelope")
+    };
     assert!(wire.root.general);
     assert_eq!(wire.root.versions, [(0, Vec::new()), (7, Vec::new())]);
 }
@@ -1247,13 +1248,11 @@ fn admission_keeps_ambiguous_names_as_unread() {
     let pallet = &native.pallets[0];
     let calls = pallet.calls.as_ref().unwrap().ty.id;
     let events = pallet.event.as_ref().unwrap().ty.id;
-    let scale_info::TypeDef::Variant(arms) = &mut native.types.types[calls as usize].ty.type_def
-    else {
+    let TypeDef::Variant(arms) = &mut native.types.types[calls as usize].ty.type_def else {
         panic!("calls")
     };
     arms.variants[1].name = "Kept".into();
-    let scale_info::TypeDef::Variant(arms) = &mut native.types.types[events as usize].ty.type_def
-    else {
+    let TypeDef::Variant(arms) = &mut native.types.types[events as usize].ty.type_def else {
         panic!("events")
     };
     let fields = &mut arms.variants[0].fields;
@@ -1290,7 +1289,7 @@ fn admission_keeps_ambiguous_names_as_unread() {
     let good = read(declared::Kind::Event, "Changed");
     let declared::Definition::Event(wire) = good.definition.as_ref() else { panic!("event") };
     assert_eq!(wire.root.indices, [0, 1]);
-    assert_eq!(wire.root.fields, [(None, Tree::Primitive(scale_info::TypeDefPrimitive::U32))]);
+    assert_eq!(wire.root.fields, [(None, Tree::Primitive(TypeDefPrimitive::U32))]);
     let storage = read(declared::Kind::Storage, "Records");
     assert!(
         matches!(storage.definition.as_ref(), declared::Definition::Storage { prefix: key, .. }

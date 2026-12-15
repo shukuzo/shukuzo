@@ -394,7 +394,7 @@ mod tests {
 
     fn open(path: &Path) -> Arc<Store> {
         let mut fork = spec::small_genesis();
-        fork.authorities = vec![(signer().public(), 1)];
+        fork.authorities = vec![(signer().public().into(), 1)];
         let forks = [fork];
         let store = crate::store::tests::open(path, &forks);
         if store.head().is_none() {

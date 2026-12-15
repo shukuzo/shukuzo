@@ -862,7 +862,7 @@ fn restart_keeps_pending_change() {
         sp_consensus_grandpa::GRANDPA_ENGINE_ID,
         sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(
             sp_consensus_grandpa::ScheduledChange {
-                next_authorities: vec![(next.public(), 1)],
+                next_authorities: vec![(next.public().into(), 1)],
                 delay: 1,
             },
         )
@@ -877,7 +877,7 @@ fn restart_keeps_pending_change() {
             &[AuthoritySetHardFork {
                 set_id: 0,
                 block: (change.hash(), change.number),
-                authorities: vec![(history.key.public(), 1)],
+                authorities: vec![(history.key.public().into(), 1)],
                 last_finalized: None,
             }],
         );
@@ -901,9 +901,10 @@ fn restart_keeps_pending_change() {
         }
         store.get_aux(shukuzo_store::finality::record::GRANDPA_AUTHORITY_SET).unwrap().unwrap()
     };
-    let recorded =
-        sc_consensus_grandpa::AuthoritySet::<H256, u32>::decode_all(&mut pending.as_slice())
-            .unwrap();
+    let recorded = sc_consensus_grandpa::AuthoritySet::<H256, u32>::decode_all(
+        &mut shukuzo_store::finality::record::grandpa_canonical(&pending).unwrap().as_slice(),
+    )
+    .unwrap();
     assert_eq!(
         recorded
             .enacts_standard_change(enacted.hash(), enacted.number, &|base, target| {
@@ -914,7 +915,7 @@ fn restart_keeps_pending_change() {
     );
     let settled = shukuzo_store::finality::record::grandpa(
         1,
-        vec![(next.public(), 1)],
+        vec![(next.public().into(), 1)],
         vec![(0, enacted.number)],
     );
     import(
@@ -1596,7 +1597,7 @@ fn state_import_keeps_child_roots() {
             crate::support::chain::chain(&[AuthoritySetHardFork {
                 set_id: 0,
                 block: (header.hash(), header.number),
-                authorities: vec![(history.key.public(), 1)],
+                authorities: vec![(history.key.public().into(), 1)],
                 last_finalized: None,
             }]),
             Some(shukuzo_store::pruning::Pruning::default()),

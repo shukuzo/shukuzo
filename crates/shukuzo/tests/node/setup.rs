@@ -134,7 +134,8 @@ pub(crate) fn blocks(first: u32, last: u32) -> Generated {
                 sp_consensus_grandpa::AuthorityPair::from_seed(
                     &shukuzo_test_support::generated::SEED,
                 )
-                .public(),
+                .public()
+                .into(),
                 1,
             )];
             fork

@@ -415,7 +415,7 @@ fn signed_history(
     let (directory, store, headers, mut authority, document) =
         history_from(states, first, substitutes, bodies, pruning, |headers| {
             vec![sc_consensus_grandpa::AuthoritySetHardFork {
-                authorities: vec![(key.public(), 1)],
+                authorities: vec![(key.public().into(), 1)],
                 ..spec::fork(0, (headers[0].hash(), headers[0].number))
             }]
         });

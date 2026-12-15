@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 use parity_scale_codec::{Decode, DecodeAll as _, Encode};
 use serde_json::Value;
 use shukuzo_test_utils::vectors;
-use sp_consensus_grandpa::{AuthorityPair, GrandpaJustification};
+use sp_consensus_grandpa::AuthorityPair;
 use sp_core::Pair as _;
 use sp_core::crypto::Ss58Codec as _;
 use sp_runtime::OpaqueExtrinsic;
@@ -185,14 +185,13 @@ impl Slice {
             declared["authorities"][0][0].as_str().unwrap()
         );
         let sign = |header: &Header, proof: &[u8]| {
-            let round = GrandpaJustification::<Header>::decode_all(&mut &proof[..]).unwrap().round;
-            crate::justification::justification(
+            let round = crate::justification::decode(proof).round;
+            crate::justification::encode(crate::justification::justification(
                 header,
                 core::slice::from_ref(&authority),
                 round,
                 set,
-            )
-            .encode()
+            ))
         };
         let mut first = self.first.0.clone();
         first.state_root = *backend.root();

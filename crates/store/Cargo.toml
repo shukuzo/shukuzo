@@ -26,8 +26,10 @@ sp-consensus-aura = { workspace = true, features = ["std"] }
 sp-consensus-babe = { workspace = true, features = ["std"] }
 sp-consensus-slots = { workspace = true, features = ["std"] }
 sp-consensus-grandpa = { workspace = true, features = ["std"] }
+subtensor-pq-consensus = { workspace = true, features = ["std"] }
 sp-blockchain = { workspace = true }
 sc-client-api = { workspace = true }
+sc-consensus-grandpa = { workspace = true }
 sp-database = { workspace = true }
 finality-grandpa = { workspace = true, features = ["derive-codec"] }
 sc-executor = { workspace = true }
@@ -74,7 +76,6 @@ shukuzo-test-support.workspace = true
 shukuzo-test-utils.workspace = true
 sc-chain-spec = { workspace = true }
 sc-client-db = { workspace = true, features = ["test-helpers"] }
-sc-consensus-grandpa = { workspace = true }
 sp-io = { workspace = true }
 sp-runtime-interface = { workspace = true, features = ["std"] }
 sp-wasm-interface = { workspace = true }

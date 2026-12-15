@@ -1723,7 +1723,7 @@ fn late_justification_waits_for_closing_without_changing_captured_facts() {
         &proof,
         (header.hash(), header.number),
         0,
-        &finality_grandpa::voter_set::VoterSet::new([(chain.key.public(), 1)]).unwrap(),
+        &finality_grandpa::voter_set::VoterSet::new([(chain.key.public().into(), 1)]).unwrap(),
     )
     .unwrap();
     let flushed = Arc::new(parking_lot::Mutex::new((false, false)));
@@ -1942,7 +1942,7 @@ fn head_closing_packs_entries_by_kind() {
     });
     let mut authorities = store.authority_set();
     let _ = authorities
-        .follow(headers.last().unwrap(), None, authorities.set_id(), &authorities.voters())
+        .follow(headers.last().unwrap(), None, authorities.set_id(), authorities.voters().set())
         .unwrap();
     let write = store.core().db.begin_write().unwrap();
     authorities.write(&write, crate::store::Recorder::Client).unwrap();
@@ -2949,7 +2949,7 @@ fn kept_inputs() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, u32, Ve
     let headers = advance(&store, end, &[], false);
     let mut authorities = store.authority_set();
     let _ = authorities
-        .follow(headers.last().unwrap(), None, authorities.set_id(), &authorities.voters())
+        .follow(headers.last().unwrap(), None, authorities.set_id(), authorities.voters().set())
         .unwrap();
     let write = store.core().db.begin_write().unwrap();
     authorities.write(&write, crate::store::Recorder::Client).unwrap();

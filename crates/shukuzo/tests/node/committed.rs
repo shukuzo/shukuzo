@@ -401,7 +401,7 @@ fn finality(built: &Built, blocks_per_file: u32) {
         );
         assert_eq!(kept.as_ref(), recorded, "block {}", header.number);
         let Some(kept) = kept else { continue };
-        let justification = GrandpaJustification::<Block>::decode(&mut kept.as_slice()).unwrap();
+        let justification = GrandpaJustification::<Block>::decode_with_legacy(&kept).unwrap();
         justification.verify(fork.set_id, &fork.authorities).unwrap();
         assert_eq!(
             (
@@ -416,10 +416,9 @@ fn finality(built: &Built, blocks_per_file: u32) {
     let fragment =
         |(header, justification): &(Header, Vec<u8>)| shukuzo_store::finality::WarpSyncFragment {
             header: header.clone(),
-            justification: sp_consensus_grandpa::GrandpaJustification::decode(
-                &mut justification.as_slice(),
-            )
-            .unwrap(),
+            justification: GrandpaJustification::<Block>::decode_with_legacy(justification)
+                .unwrap()
+                .justification,
         };
     let warped = |fragments: &[_]| {
         let directory = shukuzo_test_utils::directory::scratch();
@@ -779,10 +778,8 @@ fn slice_refuses_tampering() {
     let (_, value) =
         changed.get_mut(&None).unwrap().iter_mut().find(|(key, _)| key.len() >= 32).unwrap();
     value.push(0);
-    let justification = shukuzo_core::scale::decode_all::<
-        sp_consensus_grandpa::GrandpaJustification<Header>,
-    >(proof)
-    .unwrap();
+    let justification =
+        GrandpaJustification::<Block>::decode_with_legacy(proof).unwrap().justification;
     store
         .warp(&[shukuzo_store::finality::WarpSyncFragment {
             header: finalized.header().clone(),

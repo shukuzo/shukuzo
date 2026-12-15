@@ -1656,10 +1656,7 @@ fn incomplete_imported_history_returns_no_light_proofs() {
         }
         let checkpoint = sync::aura(&ancestor, 32, Vec::new());
         let encoded = sync::justify(&checkpoint, &generated::SEED, 0);
-        let justification = sp_consensus_grandpa::GrandpaJustification::<Header>::decode_all(
-            &mut encoded.as_slice(),
-        )
-        .unwrap();
+        let justification = shukuzo_test_support::justification::decode(&encoded);
         store
             .warp(&[shukuzo_store::finality::WarpSyncFragment {
                 header: checkpoint.clone(),

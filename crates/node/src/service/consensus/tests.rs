@@ -50,6 +50,46 @@ async fn close(store: Arc<shukuzo_store::Store>, service: crate::service::Servic
     shukuzo_test_support::service::closed(move |timeout| closed.wait(timeout)).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aura_checks_the_post_quantum_seal_selected_by_the_parent() {
+    let scheme = subtensor_pq_consensus::ConsensusSchemeId::MlDsa44;
+    let public = scheme.public_from_seed(&generated::SEED).unwrap();
+    let key = subtensor_pq_consensus::PqAuthorityId::new(scheme, public).unwrap();
+    let code = generated::post_quantum_aura(key.encode());
+    let genesis = generated::genesis_holding(&code);
+    let document = generated::document_holding(&code, &[(genesis.hash(), 0)]);
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (_, mut config) = crate::tests::configured(
+        &document,
+        &["--base-path", directory.path().to_str().unwrap(), "--no-prometheus"],
+    );
+    config.network.sync_mode = sc_network::config::SyncMode::Full;
+    let (store, service) = opened(&config, &document);
+    let header = history::child(&genesis, genesis.state_root);
+    let mut seal = scheme.encode();
+    seal.extend(
+        scheme
+            .sign(
+                &generated::SEED,
+                header.hash().as_ref(),
+                subtensor_pq_consensus::AURA_CONTEXT,
+                None,
+            )
+            .unwrap(),
+    );
+    for accepted in [true, false] {
+        let mut sealed = header.clone();
+        sealed
+            .digest
+            .push(sp_runtime::DigestItem::Seal(sp_consensus_aura::AURA_ENGINE_ID, seal.clone()));
+        let block = BlockImportParams::new(sp_consensus::BlockOrigin::NetworkBroadcast, sealed);
+        let answer = sc_consensus::Verifier::verify(&service.parts.consensus, block).await;
+        assert_eq!(answer.is_ok(), accepted, "{:?}", answer.err());
+        seal[1] ^= 1;
+    }
+    close(store, service).await;
+}
+
 /// A hard fork held behind the enactment its parent signals holds the next block's import until
 /// the justification enacting that change, which crosses the fork: the run ends with the held
 /// import and every later import refused and finality where the justification left it, and the
@@ -58,19 +98,19 @@ async fn close(store: Arc<shukuzo_store::Store>, service: crate::service::Servic
 async fn a_justification_releases_a_held_crossing_that_ends_the_run() {
     let directory = shukuzo_test_utils::directory::scratch();
     let genesis = generated::genesis();
-    let next = || vec![(tests::authority(1).public(), 1)];
+    let next = || vec![(tests::authority(1).public().into(), 1)];
     let mut first = history::child(&genesis, genesis.state_root);
     first.digest.push(sp_runtime::DigestItem::Consensus(
         sp_consensus_grandpa::GRANDPA_ENGINE_ID,
         sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(
             sp_consensus_grandpa::ScheduledChange { next_authorities: next(), delay: 0 },
         )
-        .encode(),
+        .encode_for_digest(),
     ));
     let second = history::child(&first, first.state_root);
     let third = history::child(&second, second.state_root);
     let mut origin = spec::fork(0, (genesis.hash(), 0));
-    origin.authorities = vec![(tests::authority(0).public(), 1)];
+    origin.authorities = vec![(tests::authority(0).public().into(), 1)];
     let mut declared = spec::fork(7, (second.hash(), 2));
     declared.authorities = next();
     let document = serde_json::to_vec(&spec::document(

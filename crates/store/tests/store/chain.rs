@@ -8,7 +8,7 @@ use shukuzo_core::merkle::StorageBytes;
 use shukuzo_store::chain::{Request, Spec};
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::{ErrorKind, Store, StoreError};
-use sp_consensus_grandpa::AuthorityList;
+use sp_consensus_grandpa::{AuthorityList, LegacyAuthorityList};
 use sp_core::{H256, ed25519};
 use sp_runtime::BuildStorage as _;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
@@ -431,7 +431,14 @@ fn extension_identity_is_typed_and_document_identity_is_exact() {
         }];
     let fields = forks
         .iter()
-        .map(|fork| (fork.set_id, fork.block, &fork.authorities, fork.last_finalized))
+        .map(|fork| {
+            (
+                fork.set_id,
+                fork.block,
+                sp_consensus_grandpa::legacy_authority_list(&fork.authorities),
+                fork.last_finalized,
+            )
+        })
         .collect::<Vec<_>>();
     assert_eq!(from_compact.extension().hash(), BlakeTwo256::hash(&fields.encode()));
     assert_eq!(from_compact.extension().hard_forks().len(), forks.len());
@@ -614,15 +621,15 @@ fn finney_chain_spec_starts_at_genesis_set_then_its_checkpoint() {
         (genesis.set_id, genesis.block, genesis.last_finalized),
         (0, (chain.genesis_hash(), 0), None)
     );
-    let (version, legacy) = <(u8, AuthorityList)>::decode_all(
+    let (version, legacy) = <(u8, LegacyAuthorityList)>::decode_all(
         &mut storage.top[b":grandpa_authorities".as_slice()].as_slice(),
     )
     .unwrap();
     assert_eq!(version, 1);
-    assert_eq!(genesis.authorities, legacy);
+    assert_eq!(sp_consensus_grandpa::legacy_authority_list(&genesis.authorities), legacy);
     assert_eq!(genesis.authorities.len(), 20);
     assert_eq!(
-        format!("{:?}", BlakeTwo256::hash_of(&genesis.authorities)),
+        format!("{:?}", BlakeTwo256::hash_of(&legacy)),
         "0xfab8a7406500f49498fb3611fbde2ab10712ad8f04e59b5aa531a522834fdaac"
     );
     assert_eq!(
@@ -651,7 +658,7 @@ fn chain_input_states_checkpoint_once() {
     input["shukuzo"] = extension();
     input["shukuzo"]["hardForks"] = json!([]);
     let stated = input["grandpaWarpSyncCheckpoint"].clone();
-    let (set_id, authorities) = <(u64, AuthorityList)>::decode_all(
+    let (set_id, authorities) = <(u64, LegacyAuthorityList)>::decode_all(
         &mut hex::decode(
             stated["grandpaAuthoritySet"].as_str().unwrap().strip_prefix("0x").unwrap(),
         )
@@ -667,7 +674,7 @@ fn chain_input_states_checkpoint_once() {
     assert_eq!(fork.block.1, checkpoint["number"].as_u64().unwrap() as u32);
     assert_eq!(fork.set_id, checkpoint["signing_set_id"].as_u64().unwrap());
     assert_eq!(fork.set_id, set_id);
-    assert_eq!(fork.authorities, authorities);
+    assert_eq!(sp_consensus_grandpa::legacy_authority_list(&fork.authorities), authorities);
     assert_eq!(fork.authorities.len() as u64, checkpoint["signing_authorities"].as_u64().unwrap());
     assert_eq!(fork.last_finalized, None);
     assert_eq!(chain.first_hard_fork(), fork.block);
@@ -734,7 +741,8 @@ fn chain_input_states_checkpoint_once() {
 
 #[test]
 fn checkpoint_documents_refuse_incomplete_bytes_and_genesis_headers() {
-    let authorities: AuthorityList = vec![(ed25519::Public::from_raw([8; 32]).into(), 1)];
+    let authorities: AuthorityList =
+        [8, 9].map(|byte| (ed25519::Public::from_raw([byte; 32]).into(), 1)).to_vec();
     let mut header =
         shukuzo_test_support::history::header(1, H256::repeat_byte(1), H256::repeat_byte(2));
     header.digest.push(sp_runtime::DigestItem::Consensus(
@@ -742,7 +750,7 @@ fn checkpoint_documents_refuse_incomplete_bytes_and_genesis_headers() {
         sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(
             sp_consensus_grandpa::ScheduledChange {
                 next_authorities: authorities.clone(),
-                delay: 1,
+                delay: 0,
             },
         )
         .encode(),

@@ -1259,10 +1259,10 @@ mod tests {
             "--flight-port=0".as_ref(),
         ]);
         // reason: a keystore path the start can check is refused before the store opens; an Aura
-        // key whose file does not decode fails only once preparation copies it to BABE.
+        // key with a tagged id is enumerated by name and its phrase read only at the BABE copy.
         let keys = directory.path().join("keys");
         fs::create_dir(&keys).unwrap();
-        fs::write(keys.join(format!("61757261{}", "ab".repeat(32))), b"not a phrase").unwrap();
+        fs::write(keys.join(format!("6175726100{}", "ab".repeat(32))), b"not a phrase").unwrap();
         config.keystore = sc_service::config::KeystoreConfig::Path { path: keys, password: None };
         let path = service::store_directory(&config.data_path);
         let (mut opened, mut tasks) = (None, None);

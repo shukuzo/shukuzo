@@ -41,7 +41,7 @@ sc-service.workspace = true
 sc-chain-spec.workspace = true
 sc-client-api.workspace = true
 sc-consensus.workspace = true
-sc-consensus-aura.workspace = true
+sc-consensus-aura = { workspace = true, features = ["full_crypto"] }
 sc-consensus-babe.workspace = true
 sc-consensus-epochs.workspace = true
 sc-consensus-grandpa.workspace = true
@@ -109,6 +109,7 @@ smallvec.workspace = true
 rustix = { workspace = true, features = ["fs", "net", "std", "time"] }
 
 [dev-dependencies]
+subtensor-pq-consensus = { workspace = true, features = ["std"] }
 nix = { workspace = true, features = ["fs", "signal", "term"] }
 wat.workspace = true
 jsonrpsee = { workspace = true, features = ["async-client", "client-ws-transport-no-tls", "macros", "server"] }

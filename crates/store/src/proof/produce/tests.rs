@@ -470,7 +470,7 @@ fn proofs_verify_on_every_side_of_each_set_change_and_the_checkpoint() {
     let value = |offset: u32| Some(offset.to_be_bytes().repeat(10));
     let change = |set: usize, delay| {
         ConsensusLog::ScheduledChange(ScheduledChange {
-            next_authorities: vec![(keys[set].public(), 1)],
+            next_authorities: vec![(keys[set].public().into(), 1)],
             delay,
         })
     };

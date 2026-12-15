@@ -1762,7 +1762,7 @@ fn scheduled_change(next: &sp_consensus_grandpa::AuthorityPair) -> sp_runtime::D
         sp_consensus_grandpa::GRANDPA_ENGINE_ID,
         sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(
             sp_consensus_grandpa::ScheduledChange {
-                next_authorities: vec![(next.public(), 1)],
+                next_authorities: vec![(next.public().into(), 1)],
                 delay: 0,
             },
         )
@@ -1833,13 +1833,13 @@ fn contradictory_checkpoint_refuses_before_recovery() {
             Vec::from(finality::record::GRANDPA_AUTHORITY_SET),
             Some(
                 finality::record::Record {
-                    current_authorities: vec![(keys[1].public(), 1)],
+                    current_authorities: vec![(keys[1].public().into(), 1)],
                     set_id: 1,
                     pending_standard_changes: finality::record::ForkTree::default(),
                     pending_forced_changes: Vec::new(),
                     authority_set_changes: Vec::new(),
                 }
-                .encode(),
+                .stored(),
             ),
         )])
         .unwrap();
@@ -2235,10 +2235,7 @@ fn flat_state_serves_backend() {
         Some(Pruning::default()),
         crate::sync::testing::observed,
     );
-    let justification = shukuzo_core::scale::decode_all::<
-        sp_consensus_grandpa::GrandpaJustification<Header>,
-    >(proof)
-    .unwrap();
+    let justification = shukuzo_test_support::justification::decode(proof);
     store.warp(&[WarpSyncFragment { header: finalized.header().clone(), justification }]).unwrap();
     let proven = {
         let _import_guard = store.import_lock().write();
@@ -2920,10 +2917,7 @@ fn bootstrap_from(
     if finalized.header().number > 0
         && let Some(proof) = finalized.justification()
     {
-        let justification = shukuzo_core::scale::decode_all::<
-            sp_consensus_grandpa::GrandpaJustification<Header>,
-        >(proof)
-        .expect("the test justification decodes");
+        let justification = shukuzo_test_support::justification::decode(proof);
         store.warp(&[WarpSyncFragment { header: finalized.header().clone(), justification }])?;
     }
     let _import_guard = store.import_lock().write();
@@ -4934,7 +4928,7 @@ pub(crate) fn advance<'write, K: redb::Key + 'static, V: redb::Value + 'static>(
 pub(crate) fn keyed_genesis()
 -> sc_consensus_grandpa::AuthoritySetHardFork<shukuzo_core::block::Block> {
     sc_consensus_grandpa::AuthoritySetHardFork {
-        authorities: vec![(Signed::new().key.public(), 1)],
+        authorities: vec![(Signed::new().key.public().into(), 1)],
         ..spec::small_genesis()
     }
 }
@@ -4987,10 +4981,7 @@ pub(crate) fn warped(path: &Path, target: u32, storage: sp_storage::Storage) -> 
     headers.push(shukuzo_test_support::history::child(headers.last().unwrap(), root));
     let fragment = |header: &Header| WarpSyncFragment {
         header: header.clone(),
-        justification: sp_consensus_grandpa::GrandpaJustification::decode_all(
-            &mut chain.justify(header).as_slice(),
-        )
-        .unwrap(),
+        justification: shukuzo_test_support::justification::decode(&chain.justify(header)),
     };
     let last = headers.last().unwrap().clone();
     store.warp(&[fragment(&headers[0]), fragment(&last)]).unwrap();

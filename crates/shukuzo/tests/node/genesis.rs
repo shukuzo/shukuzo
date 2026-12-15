@@ -247,14 +247,17 @@ fn development_genesis_matches_node_subtensor() {
         shukuzo_core::scale::decode_all(&storage.top[&storage_key(b"Aura", b"Authorities")])
             .unwrap();
     assert_eq!(aura, vec![sr25519::Pair::from_string("//One", None).unwrap().public().into()],);
-    let grandpa: sp_consensus_grandpa::AuthorityList =
+    let grandpa: sp_consensus_grandpa::LegacyAuthorityList =
         shukuzo_core::scale::decode_all(&storage.top[&storage_key(b"Grandpa", b"Authorities")])
             .unwrap();
     assert_eq!(
         grandpa,
         vec![(ed25519::Pair::from_string("//One", None).unwrap().public().into(), 1)],
     );
-    assert_eq!(chain.extension().hard_forks()[0].authorities, grandpa);
+    assert_eq!(
+        sp_consensus_grandpa::legacy_authority_list(&chain.extension().hard_forks()[0].authorities),
+        grandpa
+    );
     assert_eq!(
         shukuzo_core::scale::decode_all::<u64>(
             &storage.top[&storage_key(b"EVMChainId", b"ChainId")]

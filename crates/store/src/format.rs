@@ -8,6 +8,8 @@
 /// version and refuses every other.
 ///
 /// It covers the chain database's layout, the records it keeps and the store identity.
+/// Format 1 reserves a zero count in a chain fork's authority list or a GRANDPA signal row
+/// for a following tagged list with post-quantum keys. Classical rows need no migration.
 pub const STORE: u32 = 1;
 
 /// The version of the state database's tables and the fields derived for flat rows. Open

@@ -42,6 +42,20 @@ pub fn code() -> Vec<u8> {
     GENERATED_CODE.clone()
 }
 
+/// A generated runtime whose first slot is authored with the tagged Aura key `authority`.
+pub fn post_quantum_aura(authority: Vec<u8>) -> Vec<u8> {
+    let mut exports = exports("generated", 1);
+    let mut version = version("generated", 1);
+    version.apis.to_mut().push((sp_crypto_hashing::blake2_64(b"PqConsensusApi"), 3));
+    exports[0].1 = version.encode();
+    exports.extend([
+        ("PqConsensusApi_pq_aura_from_slot", Some(1_u64).encode()),
+        ("PqConsensusApi_pending_aura_authorities", None::<(u64, Vec<Vec<u8>>)>.encode()),
+        ("PqConsensusApi_aura_authorities", vec![authority].encode()),
+    ]);
+    runtime::module(&exports)
+}
+
 /// The generated consensus APIs, an account nonce and transaction validity selected by nonce.
 pub fn transactions(account: sp_core::crypto::AccountId32, nonce: u32, offset: usize) -> Vec<u8> {
     let mut exports = exports("generated", 1);
@@ -261,7 +275,8 @@ pub fn document(forks: &[(H256, u32)]) -> Vec<u8> {
 
 /// [`document`] with a genesis that holds `code`.
 pub fn document_holding(code: &[u8], forks: &[(H256, u32)]) -> Vec<u8> {
-    let authorities = vec![(sp_consensus_grandpa::AuthorityPair::from_seed(&SEED).public(), 1_u64)];
+    let authorities: sp_consensus_grandpa::AuthorityList =
+        vec![(sp_consensus_grandpa::AuthorityPair::from_seed(&SEED).public().into(), 1)];
     let forks: Vec<_> = forks
         .iter()
         .map(|block| {
@@ -292,7 +307,7 @@ pub fn finality(
         .enumerate()
         .map(|(index, header)| {
             let mut fork = spec::fork(index as u64, (header.hash(), header.number));
-            fork.authorities = vec![(signer.public(), 1)];
+            fork.authorities = vec![(signer.public().into(), 1)];
             fork
         })
         .collect();

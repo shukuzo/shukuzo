@@ -74,7 +74,7 @@ fn document(slots: AllowedSlots) -> (Header, Vec<u8>, BabeConfiguration) {
     );
     let mut fork = spec::fork(0, (genesis.hash(), 0));
     fork.authorities =
-        vec![(sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED).public(), 1)];
+        vec![(sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED).public().into(), 1)];
     let document = serde_json::to_vec(&spec::document("babe", top, &[fork])).unwrap();
     (genesis, document, configuration)
 }

@@ -20,12 +20,15 @@ use shukuzo_core::block::{Block, Header};
 use shukuzo_store::chain::AuthoritySetHardFork;
 use shukuzo_test_utils::allocations;
 use sp_blockchain::{Backend as _, HeaderBackend as _};
-use sp_consensus_grandpa::AuthorityList;
+use sp_consensus_grandpa::{
+    AuthorityId, AuthorityList, AuthoritySignature, ConsensusLog, ScheduledChange,
+};
 use sp_core::{H256, Pair as _};
+use subtensor_pq_consensus::{ConsensusSchemeId, PqAuthoritySignature};
 use tracing_subscriber::layer::SubscriberExt as _;
 
 use crate::service::proof::tests::Counted;
-use crate::service::proof::{self, Ending, WarpProvider};
+use crate::service::proof::{self, Fragments, WarpProvider};
 use crate::service::tests;
 
 fn empty_fragment() -> WarpSyncFragment<Block> {
@@ -83,6 +86,114 @@ fn warp_proof_byte_ranges_match_sdk_without_allocating() {
 }
 
 #[test]
+fn warp_proofs_follow_a_staged_rotation() {
+    let seed = [42; 32];
+    let scheme = ConsensusSchemeId::MlDsa44;
+    let key = AuthorityId::new(scheme, scheme.public_from_seed(&seed).unwrap()).unwrap();
+    let quantum = vec![(key.clone(), 1)];
+    let mut mixed = voters(1);
+    mixed.extend(quantum.clone());
+    let change = |parent: &Header, next_authorities| {
+        let mut header = shukuzo_test_support::history::child(parent, parent.state_root);
+        let log =
+            ConsensusLog::<u32>::ScheduledChange(ScheduledChange { next_authorities, delay: 0 });
+        header.digest.push(sp_runtime::DigestItem::Consensus(
+            sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+            log.encode_for_digest(),
+        ));
+        header
+    };
+    let genesis = shukuzo_test_support::generated::genesis();
+    let first = change(&genesis, mixed.clone());
+    let second = change(&first, quantum.clone());
+    let mut third = shukuzo_test_support::history::child(&second, second.state_root);
+    third.digest.push(sp_runtime::DigestItem::Consensus(
+        sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+        ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
+            next_authorities: voters(0),
+            delay: 0,
+        })
+        .encode_for_digest(),
+    ));
+    let record =
+        shukuzo_store::finality::record::grandpa(1, mixed.clone(), vec![(0, first.number)]);
+    let sdk = AuthoritySet::<H256, u32>::decode_all(&mut record.as_slice()).unwrap();
+    assert_eq!(shukuzo_store::finality::record::grandpa_set(&sdk.encode()).unwrap(), (1, mixed));
+    assert_eq!(sdk.encode(), record);
+    let directory = shukuzo_test_utils::directory::scratch();
+    let (store, storage) = tests::open(directory.path());
+    let serving = provider(&store);
+    let mut fold = store.authority_set();
+    let _ = fold.advance(core::slice::from_ref(&genesis), None).unwrap().unwrap();
+    let mut rows = Vec::new();
+    for (set, header) in [(0, &first), (1, &second), (2, &third)] {
+        let mut proof = tests::justify(header, set);
+        if set != 0 {
+            let mut vote = proof.commit.precommits[0].clone();
+            vote.id = key.clone();
+            let payload = sp_consensus_grandpa::localized_payload(
+                proof.round,
+                set,
+                &sp_consensus_grandpa::Message::<Header>::Precommit(vote.precommit.clone()),
+            );
+            let sign = |scheme: ConsensusSchemeId| {
+                let bytes = scheme
+                    .sign(&seed, &payload, subtensor_pq_consensus::GRANDPA_CONTEXT, None)
+                    .unwrap();
+                AuthoritySignature::Ml(PqAuthoritySignature::new(scheme, bytes).unwrap())
+            };
+            if set == 2 {
+                proof.commit.precommits.clear();
+            }
+            proof.commit.precommits.push(vote);
+            for signature in
+                [proof.commit.precommits[0].signature.clone(), sign(ConsensusSchemeId::MlDsa65)]
+            {
+                proof.commit.precommits.last_mut().unwrap().signature = signature;
+                let _ = fold
+                    .clone()
+                    .advance(core::slice::from_ref(header), Some(&proof.encode()))
+                    .unwrap_err();
+            }
+            proof.commit.precommits.last_mut().unwrap().signature = sign(scheme);
+        }
+        let row = GrandpaJustification::<Block>::from(proof).encode_with_legacy();
+        let _ = fold.advance(core::slice::from_ref(header), Some(&row)).unwrap().unwrap();
+        rows.push((header.clone(), row));
+    }
+    assert_eq!(fold.set_id(), 2);
+    for (start, end, authorities) in [(0, 1, voters(0)), (0, 3, voters(0)), (2, 3, quantum)] {
+        let mut packed =
+            Fragments { list: Vec::new(), bytes: 0, bound: usize::MAX, finished: true };
+        for (header, row) in &rows[start..end] {
+            packed.push(header.clone(), row.clone()).unwrap();
+        }
+        let size = packed.bytes;
+        let mut encoded = proof::encode(packed).unwrap();
+        assert!(encoded.0.len() <= size + 2);
+        if start == 0 && end == 3 {
+            let _ = serving.verify(&encoded, 0, authorities).unwrap();
+        } else {
+            let _ = serving.grandpa.verify(&encoded, start as u64, authorities).unwrap();
+        }
+        let ranges = shukuzo_store::finality::WarpSyncProof::new(&encoded.0).unwrap();
+        assert_eq!(ranges.tagged(), end != 1);
+        assert_eq!(ranges.collect::<Result<Vec<_>, _>>().unwrap().len(), end - start);
+        encoded.0.push(0);
+        assert!(
+            shukuzo_store::finality::WarpSyncProof::new(&encoded.0)
+                .unwrap()
+                .any(|item| item.is_err())
+        );
+    }
+    let genesis_rows = shukuzo_store::genesis::rows(storage, sp_storage::StateVersion::V1);
+    let _guard = store.import_lock().write();
+    let _ = store.bootstrap(genesis_rows.map(Ok), &third, None).unwrap();
+    let kept = store.justifications(first.hash()).unwrap().unwrap();
+    assert_eq!(kept.get(sp_consensus_grandpa::GRANDPA_ENGINE_ID), Some(&rows[0].1));
+}
+
+#[test]
 fn warp_proof_encoded_handoff_keeps_delayed_finalizing_sets() {
     for delay in [0, 2] {
         let directory = shukuzo_test_utils::directory::scratch();
@@ -93,9 +204,10 @@ fn warp_proof_encoded_handoff_keeps_delayed_finalizing_sets() {
         let mut signal = shukuzo_test_support::history::child(&genesis, genesis.state_root);
         signal.digest.push(sp_runtime::DigestItem::Consensus(
             sp_consensus_grandpa::GRANDPA_ENGINE_ID,
-            sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(
-                sp_consensus_grandpa::ScheduledChange { next_authorities: voters(1), delay },
-            )
+            ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
+                next_authorities: voters(1),
+                delay,
+            })
             .encode(),
         ));
         let target = shukuzo_test_support::history::child(&signal, signal.state_root);
@@ -105,14 +217,14 @@ fn warp_proof_encoded_handoff_keeps_delayed_finalizing_sets() {
                 header,
             });
         let proof = EncodedProof((fragments.as_slice(), true).encode());
-        let _ = serving.grandpa.verify(&proof, 0, voters(0)).unwrap();
+        assert_eq!(serving.grandpa.verify(&proof, 0, voters(0)).is_ok(), delay == 0);
         let accepted = serving.verify(&proof, 0, voters(0));
         assert_eq!(accepted.is_ok(), delay == 0);
         assert!(store.head().is_none());
         assert_eq!(shukuzo_store::sync::testing::counts(&store).root_updates, 0);
         if delay != 0 {
             let prefix = EncodedProof((&fragments[..1], false).encode());
-            let _ = serving.verify(&prefix, 0, voters(0)).unwrap();
+            assert!(serving.verify(&prefix, 0, voters(0)).is_err());
             assert!(serving.verify(&proof, 0, voters(0)).is_err());
         }
     }
@@ -182,7 +294,7 @@ fn warp_proof_success_has_zero_product_proof_decodes() {
         let mut proof = tests::justify(header, 0);
         let vote = proof.commit.precommits[0].clone();
         proof.commit.precommits.resize(votes, vote);
-        let proof = proof.encode();
+        let proof = GrandpaJustification::<Block>::from(proof).encode_with_legacy();
         let mut encoded = parity_scale_codec::Compact(1_u32).encode();
         header.encode_to(&mut encoded);
         encoded.extend_from_slice(&proof);
@@ -250,52 +362,63 @@ fn warp_proof_serving_reencodes_the_sdk_proof_bytes() {
     let (counted, _) = Counted::new(&store);
     let sdk = proof::tests::sdk_provider(&store, &counted, 2, &[(0, 3), (1, 6)]);
     assert_eq!(product.0, sdk.generate(headers[0].hash()).unwrap().0);
-    let (fragments, finished) =
-        <(Vec<WarpSyncFragment<Block>>, bool)>::decode_all(&mut product.0.as_slice()).unwrap();
-    let fragments: Vec<_> = fragments
-        .into_iter()
-        .map(|fragment| (fragment.header, fragment.justification.encode()))
-        .collect();
-    let bytes = fragments.iter().map(|(header, proof)| header.encoded_size() + proof.len()).sum();
-    let encoded = proof::encode(fragments, bytes, Ending::from(finished)).unwrap();
+    let (fragments, finished) = proof::tests::decoded(&product.0).unwrap();
+    let mut packed = Fragments { list: Vec::new(), bytes: 0, bound: usize::MAX, finished };
+    for fragment in fragments {
+        packed.push(fragment.header, fragment.justification.encode_with_legacy()).unwrap();
+    }
+    let encoded = proof::encode(packed).unwrap();
     assert_eq!(encoded.0, product.0);
 }
 
 #[test]
-fn warp_proof_encoding_preserves_opaque_justification_bytes() {
-    let directory = shukuzo_test_utils::directory::scratch();
+fn warp_proof_encoding_preserves_classical_bytes_and_refuses_damage() {
     let genesis = shukuzo_test_support::generated::genesis();
     let header = shukuzo_test_support::history::child(&genesis, genesis.state_root);
     let document = shukuzo_test_support::generated::document(&[(header.hash(), header.number)]);
-    let (store, storage) = opened(directory.path(), &document);
-    let finalized =
-        store.authority_set().advance(core::slice::from_ref(&header), None).unwrap().unwrap();
-    let rows = shukuzo_store::genesis::rows(storage, sp_storage::StateVersion::V1);
-    shukuzo_store::testing::bootstrap(&store, rows, &finalized);
-    let proof =
+    let valid = shukuzo_test_support::justification::encode(tests::justify(&header, 0));
+    let damaged =
         (0_u64, header.hash(), header.number, parity_scale_codec::Compact(u32::MAX)).encode();
-    let _ = GrandpaJustification::<Block>::decode_all(&mut proof.as_slice()).unwrap_err();
-    store
-        .append_justification(
-            header.hash(),
-            (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.clone()),
-        )
-        .unwrap();
-    let mut expected = parity_scale_codec::Compact(1_u32).encode();
-    header.encode_to(&mut expected);
-    expected.extend_from_slice(&proof);
-    expected.push(1);
-    let serving = provider(&store);
-    let before = allocations::thread().unwrap();
-    let generated = serving.generate(genesis.hash()).unwrap();
-    let generation = allocations::thread().unwrap().since(before);
-    assert_eq!(generated.0, expected);
-    writeln!(std::io::stderr(), "warp proof generation: {generation:?}").unwrap();
-
-    let bytes = header.encoded_size() + proof.len();
-    let fragments = vec![(header, proof)];
-    let encoded = proof::encode(fragments, bytes, Ending::Target).unwrap();
-    assert_eq!(encoded.0, expected);
+    for proof in [&valid, &damaged] {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let (store, storage) = opened(directory.path(), &document);
+        let finalized =
+            store.authority_set().advance(core::slice::from_ref(&header), None).unwrap().unwrap();
+        let rows = shukuzo_store::genesis::rows(storage, sp_storage::StateVersion::V1);
+        shukuzo_store::testing::bootstrap(&store, rows, &finalized);
+        store
+            .append_justification(
+                header.hash(),
+                (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.clone()),
+            )
+            .unwrap();
+        let serving = provider(&store);
+        let before = allocations::thread().unwrap();
+        let generated = serving.generate(genesis.hash());
+        let generation = allocations::thread().unwrap().since(before);
+        let mut packed =
+            Fragments { list: Vec::new(), bytes: 0, bound: usize::MAX, finished: true };
+        let pushed = packed.push(header.clone(), proof.clone());
+        if proof == &damaged {
+            let _ = GrandpaJustification::<Block>::decode_all(&mut proof.as_slice()).unwrap_err();
+            let Err(error) = generated else { panic!("served a damaged justification") };
+            assert!(matches!(
+                error.downcast_ref::<shukuzo_store::StoreError>(),
+                Some(shukuzo_store::StoreError::Decode(_))
+            ));
+            assert!(matches!(pushed, Err(shukuzo_store::StoreError::Decode(_))));
+            continue;
+        }
+        let mut expected = parity_scale_codec::Compact(1_u32).encode();
+        header.encode_to(&mut expected);
+        expected.extend_from_slice(proof);
+        expected.push(1);
+        assert_eq!(generated.unwrap().0, expected);
+        writeln!(std::io::stderr(), "warp proof generation: {generation:?}").unwrap();
+        pushed.unwrap();
+        let encoded = proof::encode(packed).unwrap();
+        assert_eq!(encoded.0, expected);
+    }
 }
 
 #[test]
@@ -341,8 +464,7 @@ fn warp_proof_packing_matches_sdk_at_its_size_limit() {
         let sdk = proof::tests::sdk_provider(&store, &counted, 2, &[(0, 1), (1, 2)]);
         let product = serving.generate(genesis.hash()).unwrap();
         assert_eq!(product.0, sdk.generate(genesis.hash()).unwrap().0);
-        let (first_response, finished) =
-            <(Vec<WarpSyncFragment<Block>>, bool)>::decode_all(&mut product.0.as_slice()).unwrap();
+        let (first_response, finished) = proof::tests::decoded(&product.0).unwrap();
         assert!(!finished);
         assert_eq!(first_response.len(), if room == 1 { 2 } else { 1 });
         assert!(product.0.len() <= proof::MAX_WARP_PROOF_BYTES);
@@ -390,7 +512,7 @@ fn signer(number: u32) -> u64 {
 }
 
 fn voters(set_id: u64) -> AuthorityList {
-    vec![(tests::authority(set_id).public(), 1)]
+    vec![(tests::authority(set_id).public().into(), 1)]
 }
 
 /// The hard fork declaring set `set_id` at `header`, the set that finalized it.
@@ -584,8 +706,7 @@ fn verify(document: &[u8], proof: Vec<u8>) -> Answer {
     let store = store(directory.path(), document);
     let (_, checkpoint) = store.chain().warp_start();
     let checkpoint = checkpoint.unwrap();
-    let (fragments, _) =
-        <(Vec<WarpSyncFragment<Block>>, bool)>::decode_all(&mut proof.as_slice()).unwrap();
+    let (fragments, _) = proof::tests::decoded(&proof).unwrap();
     let numbers = fragments.iter().map(|fragment| fragment.header.number).collect();
     match provider(&store).verify(
         &EncodedProof(proof),

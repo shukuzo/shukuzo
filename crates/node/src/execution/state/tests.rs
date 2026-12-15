@@ -231,7 +231,7 @@ fn open() -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, Storage) {
     let key =
         sp_consensus_grandpa::AuthorityPair::from_seed(&shukuzo_test_support::generated::SEED);
     let mut fork = shukuzo_test_support::spec::fork(0, (header.hash(), 0));
-    fork.authorities = vec![(key.public(), 1)];
+    fork.authorities = vec![(key.public().into(), 1)];
     let document = shukuzo_test_support::spec::document("execution-state", top, &[fork]);
     let (chain, storage) = Request::new(
         &serde_json::to_vec(&document).unwrap(),

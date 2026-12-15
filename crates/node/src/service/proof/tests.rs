@@ -18,6 +18,20 @@ mod proofs;
 type Proof =
     (Vec<sc_consensus_grandpa::warp_proof::WarpSyncFragment<shukuzo_core::block::Block>>, bool);
 
+fn decoded(bytes: &[u8]) -> Result<Proof, parity_scale_codec::Error> {
+    let mut fragments = Vec::new();
+    for fragment in shukuzo_store::finality::WarpSyncProof::new(bytes)? {
+        let (mut header, justification) = fragment?;
+        fragments.push(sc_consensus_grandpa::warp_proof::WarpSyncFragment {
+            header: shukuzo_core::block::Header::decode_all(&mut header)?,
+            justification: sc_consensus_grandpa::GrandpaJustification::decode_with_legacy(
+                justification,
+            )?,
+        });
+    }
+    Ok((fragments, bytes.last() == Some(&1)))
+}
+
 impl WarpProvider {
     fn proof(
         &self,
@@ -27,7 +41,7 @@ impl WarpProvider {
         bound: usize,
     ) -> Result<Proof, Box<dyn core::error::Error + Send + Sync>> {
         let encoded = self.encoded_proof(fold, headers, &start, bound)?;
-        Ok(Proof::decode_all(&mut encoded.0.as_slice())?)
+        Ok(decoded(&encoded.0)?)
     }
 }
 
@@ -39,7 +53,7 @@ fn changing(
     forced: bool,
 ) -> shukuzo_core::block::Header {
     let change = sp_consensus_grandpa::ScheduledChange {
-        next_authorities: vec![(tests::authority(set_id).public(), 1)],
+        next_authorities: vec![(tests::authority(set_id).public().into(), 1)],
         delay: 0,
     };
     let log = if forced {
@@ -53,6 +67,13 @@ fn changing(
         log.encode(),
     ));
     header
+}
+
+fn stored(header: &shukuzo_core::block::Header, set: u64) -> Vec<u8> {
+    sc_consensus_grandpa::GrandpaJustification::<shukuzo_core::block::Block>::from(tests::justify(
+        header, set,
+    ))
+    .encode_with_legacy()
 }
 
 /// The set finalizing block `number` of the chain `warped` generates: set 0 through block 3, set
@@ -152,7 +173,7 @@ fn changed(
                         let proof = justified.contains(&number).then(|| {
                             sp_runtime::Justifications::from((
                                 sp_consensus_grandpa::GRANDPA_ENGINE_ID,
-                                tests::justify(header, set(number)).encode(),
+                                stored(header, set(number)),
                             ))
                         });
                         (header.hash(), proof)
@@ -194,7 +215,7 @@ fn finalize(
             set_id.map(|set_id| {
                 sp_runtime::Justifications::from((
                     sp_consensus_grandpa::GRANDPA_ENGINE_ID,
-                    tests::justify(header, set_id).encode(),
+                    stored(header, set_id),
                 ))
             }),
             NewBlockState::Final,
@@ -210,7 +231,7 @@ fn finalize(
 fn best(store: &shukuzo_store::Store, header: &shukuzo_core::block::Header, set_id: u64) {
     sc_client_api::backend::AuxStore::insert_aux(
         store,
-        &[(&b"grandpa_best_justification"[..], &tests::justify(header, set_id).encode()[..])],
+        &[(&b"grandpa_best_justification"[..], &stored(header, set_id)[..])],
         &[],
     )
     .unwrap();
@@ -301,10 +322,7 @@ fn warp_proof_refuses_gaps_and_unconfigured_forced_changes() {
                     let proof = (number == 3).then(|| {
                         sp_runtime::Justifications::from((
                             sp_consensus_grandpa::GRANDPA_ENGINE_ID,
-                            parity_scale_codec::Encode::encode(&tests::justify(
-                                header,
-                                set(number),
-                            )),
+                            stored(header, set(number)),
                         ))
                     });
                     (header.hash(), proof)
@@ -446,8 +464,10 @@ fn warp_proof_ends_with_the_justification_of_the_writer_that_set_the_head() {
     let (store, headers) = warped(directory.path(), false);
     // reason: the voter's justification is of a later round than the one the block keeps.
     let voted = |header: &shukuzo_core::block::Header| {
-        justification::justification(header, core::slice::from_ref(&tests::authority(2)), 2, 2)
-            .encode()
+        sc_consensus_grandpa::GrandpaJustification::<shukuzo_core::block::Block>::from(
+            justification::justification(header, core::slice::from_ref(&tests::authority(2)), 2, 2),
+        )
+        .encode_with_legacy()
     };
     let best = |header: &shukuzo_core::block::Header| {
         sc_client_api::backend::AuxStore::insert_aux(
@@ -463,7 +483,7 @@ fn warp_proof_ends_with_the_justification_of_the_writer_that_set_the_head() {
             .unwrap();
         assert!(finished);
         let fragment = fragments.last().unwrap();
-        (fragment.header.number, fragment.justification.encode())
+        (fragment.header.number, fragment.justification.encode_with_legacy())
     };
     let target = &headers[10];
     let kept = store
@@ -775,7 +795,7 @@ impl sc_client_api::backend::Backend<shukuzo_core::block::Block> for Counted {
 
 fn sdk_set(id: u64, changes: &[(u64, u32)]) -> SharedAuthoritySet<H256, u32> {
     let encoded = (
-        vec![(tests::authority(id).public(), 1_u64)],
+        vec![(sp_consensus_grandpa::AuthorityId::from(tests::authority(id).public()), 1_u64)],
         id,
         Vec::<u8>::new(),
         None::<u32>,
@@ -862,15 +882,14 @@ fn warp_proof_reads_only_recorded_set_end_headers() {
         let (next, complete) = advance_proof_head(&store, head, &mut id, &mut followed, index);
         head = next;
         let start = chain[0].hash();
-        let product = sc_network_sync::strategy::warp::EncodedProof(
-            serving.proof(&store.authority_set(), &*counted, start, usize::MAX).unwrap().encode(),
-        );
+        let product =
+            serving.encoded_proof(&store.authority_set(), &*counted, &start, usize::MAX).unwrap();
         assert_eq!(counted.take(), complete.len() + 1, "product {index}");
         let sdk = sdk_provider(&store, &counted, id, &complete);
         let reference = sdk.generate(start).unwrap().0;
         assert_eq!(counted.take(), complete.len() + 1, "SDK {index}");
         assert_eq!(product.0, reference, "request {index}");
-        let _ = sdk.verify(&product, 0, vec![(tests::authority(0).public(), 1)]).unwrap();
+        let _ = sdk.verify(&product, 0, vec![(tests::authority(0).public().into(), 1)]).unwrap();
     }
     assert_eq!(followed.len(), 4);
 }

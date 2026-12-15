@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use parity_scale_codec::Encode as _;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
-use shukuzo_core::block::Header;
+use shukuzo_core::block::{Block, Header};
 use shukuzo_store::chain::Request;
 use shukuzo_store::finality::WarpSyncFragment;
 use shukuzo_store::{ChainInput, ErrorKind, Store, StoreError};
@@ -345,7 +345,7 @@ fn forced_reset_below_the_trust_floor_has_no_derived_set() {
     let genesis_key = AuthorityPair::from_seed(&generated::SEED);
     let (scheduled, forced, forger) = (key(11), key(12), key(13));
     let change = |pair: &AuthorityPair| ScheduledChange {
-        next_authorities: vec![(pair.public(), 1)],
+        next_authorities: vec![(pair.public().into(), 1)],
         delay: 0,
     };
     let mut headers = vec![generated::genesis()];
@@ -369,7 +369,7 @@ fn forced_reset_below_the_trust_floor_has_no_derived_set() {
     let fork = sc_consensus_grandpa::AuthoritySetHardFork {
         set_id: 5,
         block: (headers[FORK].hash(), FORK as u32),
-        authorities: vec![(forced.public(), 1)],
+        authorities: vec![(forced.public().into(), 1)],
         last_finalized: None,
     };
     let document = serde_json::to_vec(&shukuzo_test_support::spec::document(
@@ -476,7 +476,7 @@ fn first_hard_fork_is_the_finality_trust_floor() {
         let fork = sc_consensus_grandpa::AuthoritySetHardFork {
             set_id: 0,
             block: (checkpoint.hash(), checkpoint.number),
-            authorities: vec![(configured.public(), 1)],
+            authorities: vec![(configured.public().into(), 1)],
             last_finalized: None,
         };
         let document = serde_json::to_vec(&shukuzo_test_support::spec::document(
@@ -548,7 +548,14 @@ fn first_hard_fork_is_the_finality_trust_floor() {
                 store.justifications(headers[number as usize].hash()).unwrap().and_then(|proofs| {
                     proofs.into_justification(sp_consensus_grandpa::GRANDPA_ENGINE_ID)
                 });
-            let expected = if number >= CHECKPOINT { Some(proof) } else { None };
+            let expected = if number >= CHECKPOINT {
+                let verified =
+                    sc_consensus_grandpa::GrandpaJustification::<Block>::decode_with_legacy(&proof)
+                        .unwrap();
+                Some(verified.encode_with_legacy())
+            } else {
+                None
+            };
             assert_eq!(actual, expected, "block {number}, mismatch {mismatch}");
         }
         assert_eq!(store.lowest_block().unwrap().as_ref(), Some(&headers[0]));
@@ -579,7 +586,7 @@ fn genesis_first_settles_from_the_later_hard_fork_then_forward_across_a_delayed_
             header.digest.push(sp_runtime::DigestItem::Consensus(
                 sp_consensus_grandpa::GRANDPA_ENGINE_ID,
                 ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
-                    next_authorities: vec![(next.public(), 1)],
+                    next_authorities: vec![(next.public().into(), 1)],
                     delay: DELAY,
                 })
                 .encode(),
@@ -591,7 +598,7 @@ fn genesis_first_settles_from_the_later_hard_fork_then_forward_across_a_delayed_
         |set_id, number: usize, pair: &AuthorityPair| sc_consensus_grandpa::AuthoritySetHardFork {
             set_id,
             block: (headers[number].hash(), number as u32),
-            authorities: vec![(pair.public(), 1)],
+            authorities: vec![(pair.public().into(), 1)],
             last_finalized: None,
         };
     let document = serde_json::to_vec(&shukuzo_test_support::spec::document(
@@ -724,7 +731,8 @@ fn warp_change_at_a_later_hard_fork_keeps_the_forks_set() {
         let parent = &headers[headers.len() - 1];
         let mut header = shukuzo_test_support::history::child(parent, parent.state_root);
         if headers.len() == WARP_FORK {
-            let change = ScheduledChange { next_authorities: vec![(next.public(), 1)], delay: 0 };
+            let change =
+                ScheduledChange { next_authorities: vec![(next.public().into(), 1)], delay: 0 };
             header.digest.push(sp_runtime::DigestItem::Consensus(
                 sp_consensus_grandpa::GRANDPA_ENGINE_ID,
                 ConsensusLog::<u32>::ScheduledChange(change).encode(),
@@ -736,7 +744,7 @@ fn warp_change_at_a_later_hard_fork_keeps_the_forks_set() {
         sc_consensus_grandpa::AuthoritySetHardFork {
             set_id,
             block: (header.hash(), header.number),
-            authorities: vec![(pair.public(), 1)],
+            authorities: vec![(pair.public().into(), 1)],
             last_finalized: None,
         }
     };
@@ -822,7 +830,7 @@ fn genesis_first_warp_waits_for_checkpoint_ancestry() {
             header.digest.push(sp_runtime::DigestItem::Consensus(
                 sp_consensus_grandpa::GRANDPA_ENGINE_ID,
                 ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
-                    next_authorities: vec![(successor, 1)],
+                    next_authorities: vec![(successor.into(), 1)],
                     delay: 0,
                 })
                 .encode(),
@@ -834,7 +842,7 @@ fn genesis_first_warp_waits_for_checkpoint_ancestry() {
         |set_id, number: usize, pair: &AuthorityPair| sc_consensus_grandpa::AuthoritySetHardFork {
             set_id,
             block: (headers[number].hash(), number as u32),
-            authorities: vec![(pair.public(), 1)],
+            authorities: vec![(pair.public().into(), 1)],
             last_finalized: None,
         };
     let mut document = shukuzo_test_support::spec::document(
@@ -989,7 +997,7 @@ fn checkpoint_history(tampered: bool) -> (serde_json::Value, Vec<Header>, Vec<Au
             header.digest.push(sp_runtime::DigestItem::Consensus(
                 sp_consensus_grandpa::GRANDPA_ENGINE_ID,
                 ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
-                    next_authorities: vec![(next, 1)],
+                    next_authorities: vec![(next.into(), 1)],
                     delay: 0,
                 })
                 .encode(),
@@ -1361,7 +1369,7 @@ fn reopening_refuses_a_contradictory_checkpoint_origin() {
     conflicting.digest.push(sp_runtime::DigestItem::Consensus(
         sp_consensus_grandpa::GRANDPA_ENGINE_ID,
         ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
-            next_authorities: vec![(keys[2].public(), 1)],
+            next_authorities: vec![(keys[2].public().into(), 1)],
             delay: 0,
         })
         .encode(),
@@ -1420,7 +1428,7 @@ fn reopening_accepts_future_checkpoint_and_checks_its_arrival() {
     conflicting.digest.push(sp_runtime::DigestItem::Consensus(
         sp_consensus_grandpa::GRANDPA_ENGINE_ID,
         ConsensusLog::<u32>::ScheduledChange(ScheduledChange {
-            next_authorities: vec![(keys[2].public(), 1)],
+            next_authorities: vec![(keys[2].public().into(), 1)],
             delay: 0,
         })
         .encode(),
