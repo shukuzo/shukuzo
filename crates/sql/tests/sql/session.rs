@@ -264,23 +264,84 @@ async fn decimal_division_streams() {
     // A quotient keeps max(16, s1 + 4, s2) fraction digits, as Postgres's numeric division does
     // for a quotient of weight zero, so a balance in rao divided by 1e9 keeps all nine decimals.
     let tao = "218.4546098130000000";
-    let parameter = || vec![ScalarAndMetadata::new(ScalarValue::UInt64(Some(7_500_000_000)), None)];
-    for (statement, parameters, expected) in [
+    let read = async |statement: &str, parameters| {
+        let sql = statement.replace("FREE", "(CAST(block AS BIGINT UNSIGNED) * 2184546098 + 13)");
+        let session = Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).unwrap();
+        let reader = session
+            .execute(&sql, ParamValues::List(parameters))
+            .await
+            .map_err(|error| format!("{sql}: {error}"))
+            .unwrap();
+        let schema = reader.schema();
+        let batches = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
+            .await
+            .unwrap()
+            .map_err(|error| format!("{sql}: {error}"))
+            .unwrap();
+        assert_eq!(batches[0].schema(), schema, "{sql}");
+        let mut values = Vec::new();
+        for batch in batches {
+            for row in 0..batch.num_rows() {
+                values.push(ScalarValue::try_from_array(batch.column(0), row).unwrap());
+            }
+        }
+        values
+    };
+    let parameter = || vec![ScalarValue::UInt64(Some(7_500_000_000)).into()];
+    let literal = "SELECT CAST(7500000000 AS BIGINT UNSIGNED) / 1e9 AS value";
+    let quotient = "7.5000000000000000";
+    for (statement, parameters, written, expected) in [
+        (
+            "VALUES ($1), (1)",
+            vec![ScalarValue::Decimal128(Some(15), 2, 1).into()],
+            "VALUES (1.5), (1)",
+            "1.5",
+        ),
+        ("SELECT $1 / 1e9 AS value", parameter(), literal, quotient),
+        (
+            "SELECT [$1 / 1e9]",
+            parameter(),
+            "SELECT [CAST(7500000000 AS BIGINT UNSIGNED) / 1e9]",
+            "[7.5000000000000000]",
+        ),
+        (
+            "SELECT abs($1) / 1e9 AS value",
+            parameter(),
+            "SELECT abs(CAST(7500000000 AS BIGINT UNSIGNED)) / 1e9 AS value",
+            quotient,
+        ),
+        ("SELECT CAST($1 AS BIGINT UNSIGNED) / 1e9 AS value", parameter(), literal, quotient),
+        (
+            "SELECT CAST(1 AS DECIMAL(20, 0)) / $1",
+            vec![ScalarValue::Int64(Some(1_000_000_000)).into()],
+            "SELECT CAST(1 AS DECIMAL(20, 0)) / 1000000000",
+            "0.0000000010000000",
+        ),
+        (
+            "SELECT block / $1 FROM blocks WHERE block = 100",
+            vec![ScalarValue::Decimal128(Some(1_000_000_000), 10, 0).into()],
+            "SELECT block / 1e9 FROM blocks WHERE block = 100",
+            "0.0000001000000000",
+        ),
+        (
+            "SELECT COALESCE($1, $2) - block FROM blocks WHERE block = 100",
+            vec![ScalarValue::UInt64(Some(0)).into(); 2],
+            "SELECT COALESCE(CAST(0 AS BIGINT UNSIGNED), CAST(0 AS BIGINT UNSIGNED)) - block \
+             FROM blocks WHERE block = 100",
+            "-100",
+        ),
+    ] {
+        let values = read(statement, parameters).await;
+        assert_eq!(values, read(written, Vec::new()).await, "{statement}");
+        assert_eq!(values[0].to_string(), expected, "{statement}");
+    }
+    for (statement, expected) in [
         // A quotient divided again has four more digits, and a dividend of 76 digits has room
         // for none beyond Arrow's four, or for as many as 76 digits hold.
-        ("SELECT CAST(5 AS BIGINT) / 1e9 / 1e9 AS value", Vec::new(), "0.00000000000000000500"),
-        ("SELECT CAST(7 AS DECIMAL(76, 0)) / 2e0 AS value", Vec::new(), "3.5000"),
-        ("SELECT CAST(7 AS DECIMAL(70, 0)) / 2e0 AS value", Vec::new(), "3.500000"),
-        // A parameter has no type until its value is bound, after the quotient was typed.
-        ("SELECT $1 / 1e9 AS value", parameter(), "7.5000"),
-        ("SELECT abs($1) / 1e9 AS value", parameter(), "7.5000"),
-        ("SELECT CAST($1 AS BIGINT UNSIGNED) / 1e9 AS value", parameter(), "7.5000000000000000"),
-    ]
-    .into_iter()
-    .chain(
-        [
+        ("SELECT CAST(5 AS BIGINT) / 1e9 / 1e9 AS value", "0.00000000000000000500"),
+        ("SELECT CAST(7 AS DECIMAL(76, 0)) / 2e0 AS value", "3.5000"),
+        ("SELECT CAST(7 AS DECIMAL(70, 0)) / 2e0 AS value", "3.500000"),
         ("SELECT CAST(7000000000 AS BIGINT UNSIGNED) / 1000000000 AS value", "7.0000000000000000"),
-        ("SELECT CAST(7500000000 AS BIGINT UNSIGNED) / 1e9 AS value", "7.5000000000000000"),
         ("SELECT CAST(5 AS BIGINT) / 1e9 AS value", "0.0000000050000000"),
         ("SELECT arrow_typeof(1e9) AS value", "Decimal128(10, 0)"),
         ("SELECT block / 1e2 AS value FROM blocks WHERE block = 100", "1.0000000000000000"),
@@ -307,26 +368,8 @@ async fn decimal_division_streams() {
             "SELECT x / 1e9 AS value FROM (VALUES (CAST(218454609813 AS BIGINT UNSIGNED))) AS t(x)",
             tao,
         ),
-        ]
-        .map(|(statement, expected)| (statement, Vec::new(), expected)),
-    ) {
-        let sql = statement.replace("FREE", "(CAST(block AS BIGINT UNSIGNED) * 2184546098 + 13)");
-        let session =
-            Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).unwrap();
-        let reader = session
-            .execute(&sql, ParamValues::List(parameters))
-            .await
-            .map_err(|error| format!("{sql}: {error}"))
-            .unwrap();
-        let schema = reader.schema();
-        let batches = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
-            .await
-            .unwrap()
-            .map_err(|error| format!("{sql}: {error}"))
-            .unwrap();
-        assert_eq!(batches[0].schema(), schema, "{sql}");
-        let value = ScalarValue::try_from_array(batches[0].column(0), 0).unwrap();
-        assert_eq!(value.to_string(), expected, "{sql}");
+    ] {
+        assert_eq!(read(statement, Vec::new()).await[0].to_string(), expected, "{statement}");
     }
 }
 

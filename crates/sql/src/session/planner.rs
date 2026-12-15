@@ -2,21 +2,27 @@ use std::sync::Arc;
 
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
-use datafusion::common::{DFSchema, DataFusionError, Result, TableReference};
+use datafusion::common::{DFSchema, DataFusionError, ParamValues, Result, TableReference};
 use datafusion::datasource;
+use datafusion::execution::SessionState;
+use datafusion::execution::context::SQLOptions;
 use datafusion::logical_expr::expr_rewriter::FunctionRewrite;
 use datafusion::logical_expr::planner::{
-    PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning,
+    PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning, TypePlanner,
 };
-use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder};
+use datafusion::logical_expr::{
+    DescribeTable, Expr, LogicalPlan, LogicalPlanBuilder, PlanType, ToStringifiedPlan as _,
+};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use datafusion::optimizer::analyzer::function_rewrite::ApplyFunctionRewrites;
+use datafusion::sql::parser;
 use datafusion::sql::sqlparser::ast::{
-    self, FunctionArg, FunctionArgExpr, ObjectName, TableAlias, TableFactor, TableVersion, Value,
-    ValueWithSpan,
+    self, DescribeAlias, FunctionArg, FunctionArgExpr, ObjectName, TableAlias, TableFactor,
+    TableVersion, Value, ValueWithSpan,
 };
 
 use crate::block::time;
+use crate::session::discovery;
 use crate::tables::{Catalog, Statement};
 use crate::{error, relation};
 
@@ -66,6 +72,10 @@ impl VersionPlanner {
         *self.0.lock() = Some(statement);
         BoundStatement(self)
     }
+
+    fn statement(&self) -> Option<Arc<Statement>> {
+        self.0.lock().clone()
+    }
 }
 
 #[clippy::has_significant_drop]
@@ -77,14 +87,143 @@ impl Drop for BoundStatement<'_> {
     }
 }
 
+impl TypePlanner for VersionPlanner {
+    fn plan_type_field(
+        &self,
+        sql_type: &ast::DataType,
+    ) -> Result<Option<arrow::datatypes::FieldRef>> {
+        // The parser cannot produce a custom type with an empty object name.
+        if let ast::DataType::Custom(name, args) = sql_type
+            && name.0.is_empty()
+            && let [id] = args.as_slice()
+        {
+            let statement = self.statement().expect("parameter types belong to a bound statement");
+            let bound = statement.parameters.get_placeholders_with_values(id)?;
+            let mut field =
+                arrow::datatypes::Field::new(id, bound.value.data_type(), bound.value.is_null());
+            if let Some(metadata) = bound.metadata {
+                field = metadata.add_to_field(field);
+            }
+            return Ok(Some(Arc::new(field)));
+        }
+        Ok(None)
+    }
+}
+
+pub(crate) async fn plan(
+    state: &SessionState,
+    statement: parser::Statement,
+    count: usize,
+) -> Result<(LogicalPlan, Read)> {
+    let (statement, read) = if let parser::Statement::Explain(mut explain) = statement {
+        let (inner, read) = prepare(*explain.statement, count);
+        *explain.statement = inner;
+        (parser::Statement::Explain(explain), read)
+    } else {
+        prepare(statement, count)
+    };
+    Ok((state.statement_to_plan(statement).await?, read))
+}
+
+fn prepare(statement: parser::Statement, count: usize) -> (parser::Statement, Read) {
+    let parser::Statement::Statement(sql) = statement else {
+        return (statement, Read { prepared: false, describe: false });
+    };
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only DESCRIBE of a query freezes its schema"
+    )]
+    let (sql, describe) = match *sql {
+        ast::Statement::Explain {
+            describe_alias: DescribeAlias::Describe | DescribeAlias::Desc,
+            statement: query,
+            analyze: _,
+            verbose: _,
+            query_plan: _,
+            estimate: _,
+            format: _,
+            options: _,
+        } if matches!(*query, ast::Statement::Query(_)) => (query, true),
+        _ => (sql, false),
+    };
+    if count == 0 {
+        return (parser::Statement::Statement(sql), Read { prepared: false, describe });
+    }
+    let data_types = (1..=count)
+        .map(|index| ast::DataType::Custom(ObjectName(Vec::new()), vec![format!("${index}")]))
+        .collect();
+    let prepare = ast::Statement::Prepare { name: ast::Ident::new(""), data_types, statement: sql };
+    (parser::Statement::Statement(Box::new(prepare)), Read { prepared: true, describe })
+}
+
+/// The query takes its bound values before its schema or plan is shown.
+pub(crate) struct Read {
+    prepared: bool,
+    describe: bool,
+}
+
+impl Read {
+    pub(crate) fn bind(
+        self,
+        plan: LogicalPlan,
+        parameters: &ParamValues,
+        discover: Option<&SessionState>,
+    ) -> Result<LogicalPlan> {
+        if let LogicalPlan::Explain(mut explain) = plan {
+            let query = self.query(Arc::unwrap_or_clone(explain.plan), parameters, discover)?;
+            if self.prepared || self.describe {
+                explain.stringified_plans =
+                    vec![query.to_stringified(PlanType::InitialLogicalPlan)];
+            }
+            explain.plan = Arc::new(query);
+            return Ok(LogicalPlan::Explain(explain));
+        }
+        if let LogicalPlan::Analyze(mut analyze) = plan {
+            let query = self.query(Arc::unwrap_or_clone(analyze.input), parameters, discover)?;
+            analyze.input = Arc::new(query);
+            return Ok(LogicalPlan::Analyze(analyze));
+        }
+        self.query(plan, parameters, discover)
+    }
+
+    fn query(
+        &self,
+        mut plan: LogicalPlan,
+        parameters: &ParamValues,
+        discover: Option<&SessionState>,
+    ) -> Result<LogicalPlan> {
+        if self.prepared {
+            let LogicalPlan::Statement(datafusion::logical_expr::Statement::Prepare(prepare)) =
+                plan
+            else {
+                unreachable!("the planner wraps the query in PREPARE");
+            };
+            plan = Arc::unwrap_or_clone(prepare.input);
+        }
+        let plan = discovery::prune(plan, discover)?;
+        SQLOptions::new()
+            .with_allow_ddl(false)
+            .with_allow_dml(false)
+            .with_allow_statements(false)
+            .verify_plan(&plan)?;
+        let plan = plan.replace_params_with_values(parameters)?;
+        if self.describe {
+            return Ok(LogicalPlan::DescribeTable(DescribeTable {
+                schema: Arc::new(plan.schema().as_arrow().clone()),
+                output_schema: Arc::new(DFSchema::try_from(LogicalPlan::describe_schema())?),
+            }));
+        }
+        Ok(plan)
+    }
+}
+
 impl RelationPlanner for VersionPlanner {
     fn plan_relation(
         &self,
         relation: TableFactor,
         context: &mut dyn RelationPlannerContext,
     ) -> Result<RelationPlanning> {
-        let statement = self.0.lock().clone();
-        let Some(statement) = statement else {
+        let Some(statement) = self.statement() else {
             return Ok(RelationPlanning::Original(Box::new(relation)));
         };
         if let Some((name, args, alias)) = table_function(&relation) {

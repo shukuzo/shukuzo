@@ -145,18 +145,53 @@ fn at(rows: &[Row], state: u32) -> Option<&Row> {
     rows.get(end.checked_sub(1)?)
 }
 
-fn steps<Table: redb::ReadableTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>>(
-    table: &Table,
+// Unread and missing runtimes leave the previous name rows in place.
+fn readable(
+    table: &DeclarationsTable,
+    states: &RangeInclusive<u32>,
+) -> Result<Option<RangeInclusive<u32>>, StoreError> {
+    let start = *states.start();
+    if start == 0 {
+        return Ok(Some(states.clone()));
+    }
+    let mut first = None;
+    for selection in code::declared::selections(table, *states.end())?.rev() {
+        let (state, runtime) = selection?;
+        if matches!(runtime, Runtime::Read(_)) {
+            first = Some(state.max(start)..=*states.end());
+        }
+        if state <= start {
+            break;
+        }
+    }
+    Ok(first)
+}
+
+fn steps(
+    table: &DeclarationsTable,
     kind: Kind,
     pallet: &str,
     member: &str,
-    through: u32,
+    states: Option<&RangeInclusive<u32>>,
     charge: &mut Charge,
     scratch: &mut Charge,
 ) -> Result<Vec<Row>, StoreError> {
+    let Some(states) = states else { return Ok(Vec::new()) };
     let name = (kind.tag(), pallet);
     let mut rows = Vec::new();
-    for item in table.range((name, (member, 0))..=(name, (member, through)))? {
+    let mut first = *states.start();
+    let last = *states.end();
+    if first > 0 {
+        let mut input = Input::Recorded { table, state: first };
+        if let Some(row) = input.load(kind, pallet, member, charge)? {
+            history::push(&mut rows, row, scratch)?;
+        }
+        if first == last {
+            return Ok(rows);
+        }
+        first += 1;
+    }
+    for item in table.range((name, (member, first))..=(name, (member, last)))? {
         let (key, value) = item?;
         let state = key.value().1.1;
         let row = stored(kind, state, value.value(), charge, scratch)?;
@@ -288,24 +323,23 @@ fn resolve(
 }
 
 /// Every change of the name along the selections in one captured publication.
-pub(crate) fn read<
-    Table: redb::ReadableTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>,
->(
-    table: &Table,
+pub(crate) fn read(
+    table: &DeclarationsTable,
     kind: Kind,
     pallet: &str,
     member: &str,
-    through: u32,
+    states: &RangeInclusive<u32>,
     output: &mut Charge,
 ) -> Result<Vec<(u32, Held)>, StoreError> {
     let mut kept = output.split(0);
     let charge = &mut kept;
     let mut scratch = charge.split(0);
-    let names = steps(table, kind, pallet, member, through, charge, &mut scratch)?;
+    let readable = readable(table, states)?;
+    let names = steps(table, kind, pallet, member, readable.as_ref(), charge, &mut scratch)?;
     let family = if !member.is_empty()
         && matches!(kind, Kind::Call | Kind::Event | Kind::Error | Kind::Index)
     {
-        steps(table, kind, pallet, "", through, charge, &mut scratch)?
+        steps(table, kind, pallet, "", readable.as_ref(), charge, &mut scratch)?
     } else {
         Vec::new()
     };
@@ -313,17 +347,17 @@ pub(crate) fn read<
     let mut events = Vec::new();
     let direct = names.iter().any(|row| row.references.calls);
     if direct {
-        calls = steps(table, Kind::OuterCall, "", "", through, charge, &mut scratch)?;
+        calls = steps(table, Kind::OuterCall, "", "", readable.as_ref(), charge, &mut scratch)?;
     }
     if names.iter().chain(&calls).any(|row| row.references.events) {
-        events = steps(table, Kind::OuterEvent, "", "", through, charge, &mut scratch)?;
+        events = steps(table, Kind::OuterEvent, "", "", readable.as_ref(), charge, &mut scratch)?;
     }
     if !direct && events.iter().any(|row| row.references.calls) {
-        calls = steps(table, Kind::OuterCall, "", "", through, charge, &mut scratch)?;
+        calls = steps(table, Kind::OuterCall, "", "", readable.as_ref(), charge, &mut scratch)?;
     }
     let mut rows = Vec::new();
     // Name, family and retained-prefix steps are all written at selection boundaries.
-    let mut selected = code::declared::selections(table, through)?.peekable();
+    let mut selected = code::declared::selections(table, *states.end())?.peekable();
     if !matches!(selected.peek(), Some(Ok((0, _)))) {
         history::push(&mut rows, (0, Held::Untyped(None)), charge)?;
     }
@@ -350,6 +384,10 @@ pub(crate) fn read<
         if matches!(held, Held::Unread(_) | Held::Untyped(Some(_)))
             || rows.last().is_none_or(|(_, last)| last != &held)
         {
+            // Keep the code of the run already in force at the first state.
+            if state <= *states.start() {
+                rows.clear();
+            }
             history::push(&mut rows, (state, held), charge)?;
         }
     }
@@ -394,6 +432,59 @@ impl Input<'_> {
             }
         }
     }
+
+    fn take(
+        &mut self,
+        kind: Kind,
+        pallet: &str,
+        member: &str,
+        outers: &mut OuterCache,
+        charge: &mut Charge,
+    ) -> Result<Option<Resolved>, StoreError> {
+        let row = self.load(kind, pallet, member, charge)?;
+        let Some(row) = row else { return Ok(None) };
+        let definition = match row.definition {
+            Err(reason) => return Err(StoreError::UnreadDeclaration(Box::new((*reason).clone()))),
+            Ok(None) => return Ok(None),
+            Ok(Some(held)) => held,
+        };
+        let outer =
+            dependencies(row.references, |outer_kind| outers.load(self, outer_kind, charge))?;
+        Ok(Some(Resolved { definition, outer }))
+    }
+
+    fn storage(
+        &mut self,
+        name: &StorageName,
+        outers: &mut OuterCache,
+        charge: &mut Charge,
+    ) -> Result<Resolved, StoreError> {
+        let resolved = self
+            .take(Kind::Storage, &name.pallet, &name.name, outers, charge)?
+            .ok_or(StoreError::RecordMismatch)?;
+        if !matches!(
+            resolved.definition.as_ref(),
+            Definition::Storage { prefix, entry: _ } if *prefix == name.prefix
+        ) {
+            return Err(StoreError::RecordMismatch);
+        }
+        Ok(resolved)
+    }
+}
+
+pub(crate) fn storage_at(
+    table: &DeclarationsTable,
+    state: u32,
+    name: &StorageName,
+    charge: &mut Charge,
+) -> Result<Resolved, StoreError> {
+    let selected = code::declared::selections(table, state)?.next_back().transpose()?;
+    let Some((_, Runtime::Read(_))) = selected else { return Err(StoreError::RecordMismatch) };
+    let mut input = Input::Recorded { table, state };
+    let mut kept = charge.split(0);
+    let resolved = input.storage(name, &mut OuterCache::default(), &mut kept)?;
+    charge.absorb(kept);
+    Ok(resolved)
 }
 
 /// Cached shared outer-enum layouts for one point read.
@@ -522,7 +613,7 @@ impl<'read> Point<'read> {
         {
             return Err(StoreError::UnreadDeclaration(Box::new((*reason).clone())));
         }
-        self.take(Kind::Index, "", &member, charge)
+        self.input.take(Kind::Index, "", &member, &mut self.outers, charge)
     }
 
     /// Reads one storage entry declared at this point.
@@ -534,15 +625,7 @@ impl<'read> Point<'read> {
         if let Some(cached) = self.storages.get(&name.prefix) {
             return Ok(cached.clone());
         }
-        let resolved = self
-            .take(Kind::Storage, &name.pallet, &name.name, charge)?
-            .ok_or(StoreError::RecordMismatch)?;
-        if !matches!(
-            resolved.definition.as_ref(),
-            Definition::Storage { prefix, entry: _ } if *prefix == name.prefix
-        ) {
-            return Err(StoreError::RecordMismatch);
-        }
+        let resolved = self.input.storage(name, &mut self.outers, charge)?;
         self.charge
             .grow(crate::availability::tree_bytes::<([u8; code::HASH_BYTES], Resolved)>(1)?)?;
         let _ = self.storages.insert(name.prefix, resolved.clone());
@@ -579,7 +662,7 @@ impl<'read> Point<'read> {
     ) -> Result<Option<Arc<Signer>>, StoreError> {
         let Ok(address) = &self.outcomes.address else { return Ok(None) };
         let has_one = matches!(address, Address::One { path: _, id: _ });
-        let resolved = match self.take(Kind::Extension, "", "", charge) {
+        let resolved = match self.input.take(Kind::Extension, "", "", &mut self.outers, charge) {
             Ok(Some(resolved)) => resolved,
             Ok(None) | Err(StoreError::UnreadDeclaration(_)) => return Ok(None),
             Err(error) => return Err(error),
@@ -594,32 +677,6 @@ impl<'read> Point<'read> {
             .map_err(crate::import::index::extract::alignment_error)?;
         charge.grow(history::arc_bytes::<Signer>())?;
         Ok(Some(Arc::new(signer)))
-    }
-
-    fn take(
-        &mut self,
-        kind: Kind,
-        pallet: &str,
-        member: &str,
-        charge: &mut Charge,
-    ) -> Result<Option<Resolved>, StoreError> {
-        let row = self.input.load(kind, pallet, member, charge)?;
-        let Some(row) = row else { return Ok(None) };
-        let definition = match row.definition {
-            Err(reason) => return Err(StoreError::UnreadDeclaration(Box::new((*reason).clone()))),
-            Ok(None) => return Ok(None),
-            Ok(Some(held)) => held,
-        };
-        let outer = dependencies(row.references, |outer_kind| self.outer(outer_kind, charge))?;
-        Ok(Some(Resolved { definition, outer }))
-    }
-
-    fn outer(
-        &mut self,
-        kind: OuterEnum,
-        charge: &mut Charge,
-    ) -> Result<(Outer, References), StoreError> {
-        self.outers.load(&mut self.input, kind, charge)
     }
 }
 

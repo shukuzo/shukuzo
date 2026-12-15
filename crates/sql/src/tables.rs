@@ -292,7 +292,7 @@ impl TableProvider for CatalogScan {
     }
 }
 
-/// Stock `DataFusion` table function resolving its arguments against the active statement.
+/// A table function over the account bound by the relation planner.
 #[derive(Debug)]
 pub(crate) struct TableFunction {
     pub name: &'static str,
@@ -311,15 +311,8 @@ impl TableFunctionImpl for TableFunction {
                 self.name
             )));
         };
-        let resolved: Vec<Expr> = args
-            .exprs()
-            .iter()
-            .cloned()
-            .map(|expr| relation::resolve_placeholders(expr, &statement.parameters))
-            .collect::<Result<_>>()?;
-        let values = relation::simplified(state.config_options(), resolved)?;
         let last = statement.tables.head.header().number;
-        let [value] = values.as_slice() else {
+        let [Expr::Literal(value, _)] = args.exprs() else {
             return Err(DataFusionError::Plan(format!("{} takes one account", self.name)));
         };
         let schema = if self.name == "events" {
@@ -801,13 +794,13 @@ impl Statement {
         columns: Option<&str>,
     ) -> Result<Vec<storage::BodyDeclaration>> {
         let mut charge = self.declaration_charge()?;
-        let rows =
-            storage::Rows::read(&self.view, Kind::Extension, "", "", *blocks.end(), &mut charge)?;
         // reason: genesis has no body.
         let bodies = (*blocks.start()).max(1)..=*blocks.end();
+        let rows =
+            self.view.extensions(&bodies, &mut charge).map_err(error::external("declarations"))?;
         let mut selected = Vec::new();
-        for (_, span, held) in rows.typed(&bodies) {
-            let first = *span.start();
+        for (state, held) in rows {
+            let first = storage::Rows::first_block(state).max(*bodies.start());
             if let Some(written) = columns
                 && !matches!(held, Held::Typed { declared: Some(_), retained: _ })
             {
@@ -815,7 +808,7 @@ impl Statement {
                     &self.view,
                     first,
                     written,
-                    held,
+                    &held,
                     &mut charge,
                 )?);
             }
@@ -844,12 +837,8 @@ impl Statement {
             };
             let store = &self.tables.store;
             let spec =
-                store.runtime_version(code).map_err(error::external("extrinsics"))?.spec_version;
-            selected.push(storage::BodyDeclaration {
-                first,
-                spec,
-                resolved: Arc::new(resolved.clone()),
-            });
+                store.runtime_version(&code).map_err(error::external("extrinsics"))?.spec_version;
+            selected.push(storage::BodyDeclaration { first, spec, resolved: Arc::new(resolved) });
         }
         Ok(selected)
     }

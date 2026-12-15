@@ -810,7 +810,7 @@ fn records_with<
         reader.view(),
         reader.head(),
         run.source(),
-        &[(prefix.bytes(), block)],
+        &[(Some(prefix.bytes()), block)],
         shukuzo_store::availability::Provenance::Applied,
         &mut source,
         None,

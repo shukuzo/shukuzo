@@ -35,7 +35,7 @@ use shukuzo_core::merkle::{Entry, Key};
 use shukuzo_core::schema::SchemaError;
 use shukuzo_core::schema::alignment::{AlignmentError, Declaration, Domain};
 use shukuzo_store::availability::Provenance;
-use shukuzo_store::code::declared::{Definition, Held, Kind, Resolved, StorageName};
+use shukuzo_store::code::declared::{Kind, Resolved};
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::{Direction, History, Occurrence};
 use shukuzo_store::{ErrorKind, ReadView, StoreError, schema};
@@ -142,7 +142,9 @@ impl Reader {
                 let source_name =
                     outcomes.event_source().expect("the read requires one event entry");
                 let source = Entry::Main(Key::Prefix(source_name.prefix));
-                let storage = event_storage(&statement.view, source_name, first, &mut allocation)
+                let storage = statement
+                    .view
+                    .storage_at(source_name, first, &mut allocation)
                     .map_err(at_block(first))?;
                 let last = *span.end();
                 let run = Run::compile(span, &identity, source, storage, &mut allocation)
@@ -408,7 +410,7 @@ pub(crate) fn fields(
     let Some(run) = runs.pop() else { return Ok(base_schema()) };
     let Ok(outcomes) = run.resolution else { return Ok(base_schema()) };
     let Some(source) = outcomes.event_source() else { return Ok(base_schema()) };
-    let storage = match event_storage(view, source, head, charge) {
+    let storage = match view.storage_at(source, head, charge) {
         Ok(storage) => storage,
         Err(StoreError::RecordMismatch | StoreError::UnreadDeclaration(_)) => {
             return Ok(base_schema());
@@ -1485,7 +1487,7 @@ impl EventsStream {
             self.scan.input.reader.view(),
             self.scan.input.reader.head(),
             run.source(),
-            &[(prefix.bytes(), block)],
+            &[(Some(prefix.bytes()), block)],
             Provenance::Applied,
             &mut scratch,
             self.control.as_deref(),
@@ -1881,8 +1883,7 @@ fn refill_indexed_queue(
         None => 0,
     };
     let Entry::Main(prefix) = run.source() else { return Err(missing(first_block)) };
-    let pairs: Vec<(&[u8], u32)> =
-        pending.iter().map(|group| (prefix.bytes(), group.block)).collect();
+    let pairs: Vec<_> = pending.iter().map(|group| (Some(prefix.bytes()), group.block)).collect();
     let mut scratch = state.admit.split(0);
     let rows = history::as_of_pairs(
         &input.reader.view,
@@ -1944,30 +1945,6 @@ fn witness(
         return Err(mismatch(row.block, index));
     }
     Ok((row.block, Witness { index, tags: *tags }))
-}
-
-fn event_storage(
-    view: &ReadView,
-    source: &StorageName,
-    block: u32,
-    charge: &mut Charge,
-) -> Result<Resolved, StoreError> {
-    let (state, _) = shukuzo_store::code::state(block);
-    let mut rows = view.declarations(Kind::Storage, &source.pallet, &source.name, state, charge)?;
-    match rows.pop() {
-        Some((_, Held::Typed { declared: Some((storage, _)), retained: _ }))
-            if matches!(
-                storage.definition.as_ref(),
-                Definition::Storage { prefix, entry: _ } if *prefix == source.prefix
-            ) =>
-        {
-            Ok(storage)
-        }
-        Some((_, Held::Unread(reason))) => {
-            Err(StoreError::UnreadDeclaration(Box::new((*reason).clone())))
-        }
-        _ => Err(StoreError::RecordMismatch),
-    }
 }
 
 pub(crate) fn event_bytes<'record>(

@@ -365,6 +365,13 @@ fn calls_events_and_the_envelope_are_names_of_their_own_kind() {
             }
             declared::Definition::Extension(wire) => {
                 assert_eq!(kind, declared::Kind::Extension);
+                assert_eq!(
+                    view.extensions(&core::ops::RangeInclusive::new(1, 0), &mut charge).unwrap(),
+                    []
+                );
+                assert_eq!(view.extensions(&(8..=8), &mut charge).unwrap(), bound[..1]);
+                assert_eq!(view.extensions(&(8..=9), &mut charge).unwrap(), bound);
+                assert_eq!(view.extensions(&(9..=9), &mut charge).unwrap(), bound[1..]);
                 assert_eq!(wire.root.components[2], Tree::OuterCall);
                 assert_eq!(wire.root.versions, [(0, Vec::new())]);
             }
@@ -680,7 +687,8 @@ fn storage_resolves_the_same_event_reference_in_each_runtime() {
     let mut next = registry::<Multi>();
     let first = records(next.clone());
     let original = next.clone();
-    let id = admitted(next.clone()).unwrap().outer.events[0];
+    let outcomes = admitted(next.clone()).unwrap();
+    let id = outcomes.outer.events[0];
     let mut pallet = next.pallets[0].clone();
     pallet.name = "Added".into();
     pallet.index = 15;
@@ -744,6 +752,8 @@ fn storage_resolves_the_same_event_reference_in_each_runtime() {
         }
     );
     assert_eq!(rows.len(), 2);
+    let view = store.read_view();
+    let source = outcomes.event_source().unwrap();
     let [first_hash, next_hash] = codes.each_ref().map(|bytes| BlakeTwo256::hash(bytes).0);
     for ((state, held), (at, code, count)) in
         rows.iter().zip([(0, first_hash, 1), (10, next_hash, 2)])
@@ -753,6 +763,7 @@ fn storage_resolves_the_same_event_reference_in_each_runtime() {
             panic!("storage")
         };
         assert_eq!(*hash, code);
+        assert_eq!(&view.storage_at(source, at + 1, &mut Charge::default()).unwrap(), bound);
         assert!(retained.is_empty());
         assert!(Arc::ptr_eq(&definition.definition, &bound.definition));
         assert!(bound.outer[0].is_none());
@@ -766,6 +777,14 @@ fn storage_resolves_the_same_event_reference_in_each_runtime() {
     assert!(earlier.bytes() < charge.bytes());
     drop(earlier);
 
+    let held = charge.bytes();
+    let mut wrong = source.clone();
+    wrong.prefix[0] ^= 1;
+    assert!(matches!(view.storage_at(&wrong, 11, &mut charge), Err(StoreError::RecordMismatch)));
+    wrong.prefix = source.prefix;
+    wrong.name.clear();
+    assert!(matches!(view.storage_at(&wrong, 11, &mut charge), Err(StoreError::RecordMismatch)));
+
     let mut trailing = first.data.unwrap();
     trailing.push(0);
     let invalid = Declaration { prefix: first.prefix, data: Ok(trailing) };
@@ -778,7 +797,7 @@ fn storage_resolves_the_same_event_reference_in_each_runtime() {
         let _ = table.insert(((0, ""), ("", 10)), &[][..]).unwrap();
     }
     store.commit_flushed(write, store.core().facts()).unwrap();
-    let held = charge.bytes();
+    assert_eq!(view.storage_at(source, 11, &mut Charge::default()).unwrap().storage(), entry);
     assert!(matches!(
         read(10, &mut charge),
         Err(StoreError::InvalidScale(shukuzo_core::scale::ScaleError::UnexpectedBytes {
@@ -851,6 +870,13 @@ fn admission_and_the_reader_have_the_same_nesting_boundary() {
             .unwrap();
         if level == MAX_DEPTH {
             let [(0, declared::Held::Unread(reason))] = rows.as_slice() else { panic!("{name}") };
+            let source = declared::StorageName {
+                pallet: String::from("Generated"),
+                name: name.clone(),
+                prefix: prefix("Physical", &name),
+            };
+            assert!(matches!(view.storage_at(&source, 0, &mut Charge::default()),
+                Err(StoreError::UnreadDeclaration(cause)) if *cause == **reason));
             let error = shukuzo_core::schema::SchemaError::NestingTooDeep { ty: byte };
             assert_eq!(schema.tree(id).unwrap_err(), error);
             assert!(reason.to_string().contains(&error.to_string()), "{name}: {reason}");
@@ -1306,10 +1332,15 @@ fn unread_metadata_keeps_the_recorded_cause() {
     native.types.types[0].id = 99;
     let unread = admitted(native.clone()).unwrap_err();
     let code = shukuzo_test_support::runtime::metadata_code(2, 1, native.into());
+    let hash = BlakeTwo256::hash(&code).0;
     let input =
         Input { first: 0, codes: [acting::<u32>(1), code], substitutes: serde_json::json!({}) };
     let (_directory, store, _) =
         tests::coded(input, |number| usize::from(number >= 4), &[], |_| None, 8, None, 1024);
+    let budget = Arc::new(Budget::new(4 * size_of::<(u32, declared::Held)>()).unwrap());
+    let mut charge = budget.charge(0).unwrap();
+    let rows = store.read_view().extensions(&(6..=6), &mut charge).unwrap();
+    assert_eq!(rows, [(4, declared::Held::Untyped(Some(hash)))]);
     selected_metadata(&store, 4).unwrap();
     assert!(
         matches!(selected_metadata(&store, 5), Err(StoreError::UnreadDeclaration(reason)) if *reason == unread)

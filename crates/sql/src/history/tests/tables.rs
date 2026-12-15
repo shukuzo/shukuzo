@@ -1715,11 +1715,8 @@ async fn schema_bindings_use_parameters() {
         session.prepare(sql, parameters.clone(), false).await.map(|(plan, _)| plan).unwrap();
     let second = session
         .prepare(
-            r#"SELECT value FROM "Visible"."Value" VERSION AS OF 4094 WHERE value = $expected"#,
-            ParamValues::Map(std::collections::HashMap::from([(
-                "expected".into(),
-                ScalarValue::UInt32(Some(11)).into(),
-            )])),
+            r#"SELECT value FROM "Visible"."Value" VERSION AS OF 4094 WHERE value = $1"#,
+            vec![ScalarValue::UInt32(Some(11))].into(),
             false,
         )
         .await
@@ -1778,16 +1775,65 @@ async fn schema_bindings_use_parameters() {
             .unwrap_err();
         assert!(shukuzo_core::error::report(&error).contains(diagnostic), "{sql}: {error}");
     }
-    let sql = r#"SELECT * FROM "Visible"."Value" VERSION AS OF $missing"#;
+    for value in [Some(2), None] {
+        let (plan, _) = session
+            .prepare(
+                "SELECT $1 AS x UNION ALL SELECT 1 AS x",
+                vec![ScalarValue::Int64(value)].into(),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan.schema().field(0).is_nullable(), value.is_none());
+    }
+    for wrapper in ["EXPLAIN", "EXPLAIN VERBOSE", "EXPLAIN ANALYZE", "DESCRIBE", "DESC"] {
+        let (bound, _) = session
+            .prepare(
+                &format!("{wrapper} SELECT $1 AS x, [$1 / 1e9] AS y"),
+                vec![ScalarValue::Int64(Some(1))].into(),
+                false,
+            )
+            .await
+            .unwrap();
+        let (literal, _) = session
+            .prepare(
+                &format!("{wrapper} SELECT 1 AS x, [1 / 1e9] AS y"),
+                ParamValues::List(Vec::new()),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(bound, literal, "{wrapper}");
+    }
+    for id in ["?", "$", "$expected"] {
+        let error = session
+            .prepare(&format!("SELECT {id}"), vec![ScalarValue::Int64(Some(1))].into(), false)
+            .await
+            .map(|(plan, _)| plan)
+            .unwrap_err();
+        assert_eq!(crate::error::wording(&error).to_string(), format!("Unknown placeholder: {id}"));
+    }
     let error = session
-        .prepare(sql, ParamValues::Map(std::collections::HashMap::new()), false)
+        .prepare("SELECT $expected", ParamValues::Map(std::collections::HashMap::new()), false)
         .await
         .map(|(plan, _)| plan)
         .unwrap_err();
-    assert!(
-        shukuzo_core::error::report(&error).contains("No value found for placeholder"),
-        "{sql}: {error}"
+    assert_eq!(
+        crate::error::wording(&error).to_string(),
+        "parameters are bound by position, as $1, $2 and so on; a parameter bound by name has no position."
     );
+    for (sql, values) in [
+        (r#"SELECT * FROM "Visible"."Value" VERSION AS OF $1"#, Vec::new()),
+        ("DESCRIBE SELECT $2 AS x", vec![ScalarValue::Int64(Some(1))]),
+        ("DESCRIBE SELECT $1 AS x", Vec::new()),
+    ] {
+        let error =
+            session.prepare(sql, values.into(), false).await.map(|(plan, _)| plan).unwrap_err();
+        assert!(
+            shukuzo_core::error::report(&error).contains("No value found for placeholder"),
+            "{sql}: {error}"
+        );
+    }
     for (sql, parameters, expected) in [
         (
             "SELECT value FROM Visible.Value VERSION AS OF $1",

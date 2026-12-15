@@ -8,7 +8,7 @@ use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::alignment::{AlignmentError, Declaration, Domain};
 use shukuzo_core::schema::declaration::Tree;
 use shukuzo_store::ReadView;
-use shukuzo_store::code::declared::{Definition, Held, Kind, Resolved};
+use shukuzo_store::code::declared::{Definition, Held, Resolved};
 
 use crate::tables::Statement;
 use crate::{error, storage};
@@ -361,10 +361,7 @@ impl BodyDeclaration {
 
 /// The session block gives the envelope its declared types. Positions do not need an envelope.
 pub(crate) fn body_fields(view: &ReadView, head: u32, charge: &mut Charge) -> Result<SchemaRef> {
-    let (state, _) = shukuzo_store::code::state(head.max(1));
-    let mut rows = view
-        .declarations(Kind::Extension, "", "", state, charge)
-        .map_err(error::external("tables"))?;
+    let mut rows = view.extensions(&(head..=head), charge).map_err(error::external("tables"))?;
     let Some((_, Held::Typed { declared: Some((resolved, code)), retained: _ })) = rows.pop()
     else {
         let members = ["address", "extensions"].map(|name| Field::new(name, DataType::Null, true));

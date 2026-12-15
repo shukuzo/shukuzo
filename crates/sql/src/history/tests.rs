@@ -2414,6 +2414,73 @@ async fn integer_arithmetic_reports_overflow_before_returning_values() {
 }
 
 #[tokio::test]
+async fn using_columns_keep_their_common_type() {
+    let (_directory, store, _, _) = store(1, Some(42));
+    let mut session = session(&store, 64 << 20).await;
+    let joined = "FROM (VALUES (8870605, 1, 0)) AS c(block, extrinsic, call)
+                  JOIN (VALUES (8870605, 1)) AS e(block, extrinsic) USING (block, extrinsic)";
+    let address = AccountId32::new([7; 32]).to_ss58check_with_version(42_u16.into());
+    for (sql, expected) in [
+        (
+            String::from(
+                "SELECT CAST(block AS VARCHAR) AS block FROM (VALUES (1)) AS t(block)
+                 ORDER BY block = '1'",
+            ),
+            ScalarValue::Utf8View(Some(String::from("1"))),
+        ),
+        (
+            format!("SELECT block = 8870605 {joined} WHERE c.block = 8870605 AND call = 0"),
+            ScalarValue::Boolean(Some(true)),
+        ),
+        (
+            format!("SELECT block / 1e9 {joined}"),
+            ScalarValue::Decimal128(Some(88_706_050_000_000), 36, 16),
+        ),
+        (
+            format!("SELECT (block + 1) / 1e9 {joined}"),
+            ScalarValue::Decimal128(Some(88_706_060_000_000), 36, 16),
+        ),
+        (
+            String::from(
+                "WITH t AS (SELECT CAST(0 AS BIGINT UNSIGNED) AS block)
+                 SELECT block - CAST(1 AS BIGINT UNSIGNED) FROM t a JOIN t b USING (block)",
+            ),
+            ScalarValue::Decimal128(Some(-1), 20, 0),
+        ),
+        (
+            format!(
+                "WITH accounts AS (SELECT from_ss58('{address}') AS account)
+                 SELECT account = '0x{}' AND account = from_ss58('{address}')
+                 FROM accounts a JOIN accounts b USING (account)",
+                "07".repeat(32)
+            ),
+            ScalarValue::Boolean(Some(true)),
+        ),
+    ] {
+        let batch = rows(&mut session, &sql).await;
+        assert_eq!(batch.num_rows(), 1, "{sql}");
+        assert_eq!(ScalarValue::try_from_array(batch.column(0), 0).unwrap(), expected, "{sql}");
+    }
+    let mixed = "FROM (SELECT 1 AS block) a JOIN (SELECT CAST(1 AS INT) AS block) b USING (block)";
+    for sql in [
+        format!("SELECT c.block {joined} WHERE block = 8870605 AND call = 0"),
+        format!("SELECT block = 1 {mixed}"),
+        format!("SELECT block / 1e9 {mixed}"),
+        String::from(
+            "SELECT block FROM (VALUES (1)) AS c(block)
+             JOIN (VALUES (1)) AS e(block) ON c.block = e.block",
+        ),
+    ] {
+        let error = session.prepare(&sql, ParamValues::List(Vec::new()), false).await.unwrap_err();
+        assert_eq!(
+            crate::wording(&error).to_string(),
+            "column block is in more than one relation; write it with its relation, as in relation.block",
+            "{sql}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn unsigned_differences_use_the_bound_parameter_type() {
     let (_directory, store) = genesis_store(1);
     let mut results = Vec::new();

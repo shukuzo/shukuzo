@@ -131,7 +131,7 @@ pub(crate) fn as_of_pairs(
     view: &ReadView,
     head: &Finalized,
     entry: &Entry,
-    pairs: &[(&[u8], u32)],
+    pairs: &[(Option<&[u8]>, u32)],
     provenance: shukuzo_store::availability::Provenance,
     admit: &mut Charge,
     control: Option<&StatementControl>,

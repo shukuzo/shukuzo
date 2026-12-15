@@ -3043,7 +3043,7 @@ pub(crate) fn pairs(
     core: &Core,
     published: &Committed,
     entry: &Entry,
-    pairs: &[(&[u8], u32)],
+    pairs: &[(Option<&[u8]>, u32)],
     provenance: Provenance,
     admit: &mut shukuzo_core::memory::Charge,
 ) -> Result<(Vec<Option<file::Row>>, Reads), StoreError> {
@@ -3052,7 +3052,9 @@ pub(crate) fn pairs(
     }
     let mut by_key: BTreeMap<&[u8], Vec<(usize, u32)>> = BTreeMap::new();
     for (slot, &(key, block)) in pairs.iter().enumerate() {
-        push_grouped(&mut by_key, key, (slot, block));
+        if let Some(key) = key {
+            push_grouped(&mut by_key, key, (slot, block));
+        }
     }
     let mut resolved: Vec<Option<file::Row>> = vec![None; pairs.len()];
     let mut pending = PendingBatch::default();
@@ -6491,17 +6493,17 @@ pub(crate) mod tests {
         let (history, entry, [key0, key1, key2], head) = d1_d3_fixture();
         let view = history.store.read_view();
         let mut admit = shukuzo_core::memory::Charge::default();
-        let pairs: Vec<(&[u8], u32)> = vec![
-            (&key0, D1_BEFORE_FIRST),
-            (&key0, D1_FIRST_WRITE),
-            (&key0, D1_SECOND_WRITE),
-            (&key1, D1_BEFORE_SECOND),
-            (&key1, D1_SECOND_WRITE),
-            (&key2, D1_BEFORE_SECOND),
-            (&key2, D1_SECOND_WRITE),
+        let pairs: &[(Option<&[u8]>, u32)] = &[
+            (Some(&key0), D1_BEFORE_FIRST),
+            (Some(&key0), D1_FIRST_WRITE),
+            (Some(&key0), D1_SECOND_WRITE),
+            (Some(&key1), D1_BEFORE_SECOND),
+            (Some(&key1), D1_SECOND_WRITE),
+            (Some(&key2), D1_BEFORE_SECOND),
+            (Some(&key2), D1_SECOND_WRITE),
         ];
         let (rows, _) =
-            view.point_pairs(&head, &entry, &pairs, Provenance::Reported, &mut admit).unwrap();
+            view.point_pairs(&head, &entry, pairs, Provenance::Reported, &mut admit).unwrap();
         let summary: Vec<Option<(u32, Vec<u8>)>> = rows
             .into_iter()
             .map(|row| {

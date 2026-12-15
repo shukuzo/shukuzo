@@ -2,11 +2,13 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, Datum, Scalar};
-use arrow::datatypes::{DataType, Field};
+use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::types::NativeType;
-use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
+use datafusion::common::{
+    self, Column, DFSchema, DataFusionError, ExprSchema, Result, ScalarValue, SchemaError,
+};
 use datafusion::logical_expr::binary::BinaryTypeCoercer;
 use datafusion::logical_expr::expr::{BinaryExpr, ScalarFunction};
 use datafusion::logical_expr::expr_rewriter::FunctionRewrite;
@@ -18,7 +20,7 @@ use datafusion::logical_expr::{
     ExprSchemable as _, GroupsAccumulator, Operator, ReversedUDAF, ScalarFunctionArgs, ScalarUDF,
     ScalarUDFImpl, Signature, StatisticsArgs, TypeSignature, TypeSignatureClass, Volatility,
 };
-use datafusion::sql::sqlparser::ast::{self, BinaryOperator};
+use datafusion::sql::sqlparser::ast::BinaryOperator;
 
 #[derive(Debug)]
 pub(crate) struct Checked;
@@ -58,39 +60,6 @@ impl FunctionRewrite for Checked {
         }
         checked(expr, schema)
     }
-}
-
-/// Parameter substitution comes after planning fixes the result type of a difference.
-pub(crate) fn type_parameter(expr: &mut ast::Expr, parameters: &datafusion::common::ParamValues) {
-    if let ast::Expr::BinaryOp { left, op: BinaryOperator::Minus, right } = expr {
-        type_operand(left, parameters);
-        type_operand(right, parameters);
-    }
-}
-
-fn type_operand(mut expr: &mut ast::Expr, parameters: &datafusion::common::ParamValues) {
-    // Bound: each step removes one pair of parentheses.
-    while let ast::Expr::Nested(inner) = expr {
-        expr = inner;
-    }
-    let ast::Expr::Value(value) = expr else { return };
-    let ast::Value::Placeholder(id) = &value.value else { return };
-    let Ok(bound) = parameters.get_placeholders_with_values(id) else { return };
-    #[expect(clippy::wildcard_enum_match_arm, reason = "only unsigned operands widen a difference")]
-    let data_type = match bound.value {
-        ScalarValue::UInt8(_) => ast::DataType::TinyIntUnsigned(None),
-        ScalarValue::UInt16(_) => ast::DataType::SmallIntUnsigned(None),
-        ScalarValue::UInt32(_) => ast::DataType::IntUnsigned(None),
-        ScalarValue::UInt64(_) => ast::DataType::BigIntUnsigned(None),
-        _ => return,
-    };
-    *expr = ast::Expr::Cast {
-        kind: ast::CastKind::Cast,
-        expr: Box::new(ast::Expr::Value(value.clone())),
-        data_type,
-        array: false,
-        format: None,
-    };
 }
 
 const UNSIGNED_DIGITS: u8 = 20;
@@ -136,13 +105,35 @@ pub(crate) fn checked(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>
     Ok(Transformed::yes(Expr::ScalarFunction(ScalarFunction::new_udf(function, vec![left, right]))))
 }
 
-fn operand_type(expression: &Expr, schema: &DFSchema) -> Result<DataType> {
+/// Before USING resolves a bare column, its type is known if every match agrees.
+#[derive(Debug)]
+struct OperandSchema<'schema>(&'schema DFSchema);
+
+impl ExprSchema for OperandSchema<'_> {
+    fn field_from_column(&self, col: &Column) -> Result<&FieldRef> {
+        let resolved = self.0.field_from_column(col);
+        if col.relation.is_none()
+            && let Err(DataFusionError::SchemaError(source, _)) = &resolved
+            && matches!(source.as_ref(), SchemaError::AmbiguousReference { field: _ })
+        {
+            let mut fields = self.0.fields().iter().filter(|field| field.name() == &col.name);
+            if let Some(first) = fields.next()
+                && fields.all(|field| field.data_type() == first.data_type())
+            {
+                return Ok(first);
+            }
+        }
+        resolved
+    }
+}
+
+pub(crate) fn operand_type(expression: &Expr, schema: &DFSchema) -> Result<DataType> {
     if let Expr::ScalarFunction(function) = expression
         && let Some(kernel) = function.func.inner().downcast_ref::<Kernel>()
     {
         return Ok(kernel.result.clone());
     }
-    expression.get_type(schema)
+    expression.get_type(&OperandSchema(schema))
 }
 
 /// Widens unsigned differences before the projection gets its schema.
@@ -163,12 +154,8 @@ impl ExprPlanner for Quotient {
         if !matches!(expr.op, BinaryOperator::Minus | BinaryOperator::Divide) {
             return Ok(PlannerResult::Original(expr));
         }
-        // An operand whose type does not resolve fails in coercion, and an unbound parameter is
-        // typed `Null` until its value replaces it.
-        let (Ok(left), Ok(right)) = (expr.left.get_type(schema), expr.right.get_type(schema))
-        else {
-            return Ok(PlannerResult::Original(expr));
-        };
+        let left = operand_type(&expr.left, schema)?;
+        let right = operand_type(&expr.right, schema)?;
         if expr.op == BinaryOperator::Minus {
             if !left.is_unsigned_integer() || !right.is_unsigned_integer() {
                 return Ok(PlannerResult::Original(expr));
@@ -185,6 +172,7 @@ impl ExprPlanner for Quotient {
                 difference, wide,
             )));
         }
+        // An untyped NULL takes the other operand's type under native coercion.
         if left.is_null() || right.is_null() {
             return Ok(PlannerResult::Original(expr));
         }
@@ -388,7 +376,7 @@ impl IntegerSum {
             TypeSignatureClass::Native(Arc::new(decimal.clone())),
             vec![
                 TypeSignatureClass::Integer,
-                TypeSignatureClass::Native(datafusion::common::types::logical_uint64()),
+                TypeSignatureClass::Native(common::types::logical_uint64()),
             ],
             decimal,
         )]));

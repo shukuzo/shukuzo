@@ -11,12 +11,13 @@ use datafusion::logical_expr::expr_fn::SimpleScalarUDF;
 use datafusion::logical_expr::expr_rewriter::FunctionRewrite;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ExprSchemable as _, Operator, ScalarUDF, Signature, TypeSignature,
-    Volatility,
+    ColumnarValue, Expr, Operator, ScalarUDF, Signature, TypeSignature, Volatility,
 };
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator};
 use shukuzo_core::ss58::{self, DecodeError, Format};
 use sp_core::crypto::Ss58AddressFormat;
+
+use crate::session::arithmetic;
 
 /// The length of an account, in bytes.
 const ACCOUNT_LEN: i32 = 32;
@@ -186,11 +187,9 @@ const NOT_DISTINCT: &str = "IS NOT DISTINCT FROM";
 
 pub(crate) fn expressions(
     statement: &mut ast::Statement,
-    parameters: &datafusion::common::ParamValues,
     state: &datafusion::execution::SessionState,
 ) -> Result<Option<(String, String)>> {
     let visited = ast::visit_expressions_mut(statement, |expr| {
-        crate::session::arithmetic::type_parameter(expr, parameters);
         plannable(expr);
         let call = if let ast::Expr::CompoundFieldAccess { root, access_chain } = expr
             && let (ast::Expr::Identifier(owner), Some(ast::AccessExpr::Dot(call))) =
@@ -276,6 +275,28 @@ fn coordinate(udf: &ScalarUDF, args: &mut Vec<ast::FunctionArg>) -> Result<()> {
 }
 
 fn plannable(expr: &mut ast::Expr) {
+    // DataFusion's expr/value.rs:176 drops the parameter context inside array literals.
+    if let ast::Expr::Array(array) = expr {
+        let args = core::mem::take(&mut array.elem)
+            .into_iter()
+            .map(|item| ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(item)))
+            .collect();
+        *expr = ast::Expr::Function(ast::Function {
+            name: ast::ObjectName::from(vec![ast::Ident::new("make_array")]),
+            uses_odbc_syntax: false,
+            parameters: ast::FunctionArguments::None,
+            args: ast::FunctionArguments::List(ast::FunctionArgumentList {
+                duplicate_treatment: None,
+                args,
+                clauses: Vec::new(),
+            }),
+            filter: None,
+            null_treatment: None,
+            over: None,
+            within_group: Vec::new(),
+        });
+        return;
+    }
     if matches!(expr, ast::Expr::IsDistinctFrom(..) | ast::Expr::IsNotDistinctFrom(..)) {
         let written =
             core::mem::replace(expr, ast::Expr::Value(ast::Value::Null.with_empty_span()));
@@ -360,7 +381,7 @@ impl Comparisons {
 fn list_rewrite(mut input: InList, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let mut changed = false;
     if matches!(input.expr.as_ref(), Expr::Placeholder(_))
-        || input.expr.get_type(schema)?.is_string()
+        || arithmetic::operand_type(&input.expr, schema)?.is_string()
     {
         for value in &input.list {
             if let Some(width) = conversion(&input.expr, value, schema)? {
@@ -387,13 +408,13 @@ fn list_rewrite(mut input: InList, schema: &DFSchema) -> Result<Transformed<Expr
 
 fn conversion(text: &Expr, other: &Expr, schema: &DFSchema) -> Result<Option<i32>> {
     let parameter = matches!(text, Expr::Placeholder(_));
-    if !parameter && !text.get_type(schema)?.is_string() {
+    if !parameter && !arithmetic::operand_type(text, schema)?.is_string() {
         return Ok(None);
     }
     if matches!(other, Expr::Placeholder(_)) {
         return Ok(None);
     }
-    if let DataType::FixedSizeBinary(width) = other.get_type(schema)?
+    if let DataType::FixedSizeBinary(width) = arithmetic::operand_type(other, schema)?
         && width >= 0_i32
     {
         return Ok(Some(width));

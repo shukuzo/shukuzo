@@ -12,13 +12,12 @@ use datafusion::common::tree_node::Transformed;
 use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
 use datafusion::datasource;
 use datafusion::logical_expr::expr_rewriter::FunctionRewrite;
-use datafusion::logical_expr::{
-    self, ColumnarValue, Expr, ExprSchemable as _, LogicalPlanBuilder, Volatility,
-};
+use datafusion::logical_expr::{self, ColumnarValue, Expr, LogicalPlanBuilder, Volatility};
 use shukuzo_store::{Clock, ReadView, StoreError};
 
 use crate::error::{self, SqlError};
 use crate::relation::Span;
+use crate::session::arithmetic;
 
 const BATCH: usize = 1024;
 const MILLIS: i128 = 1_000_000;
@@ -319,26 +318,34 @@ impl Precision {
     }
 }
 
-fn finer(expr: &Expr, schema: &DFSchema) -> bool {
+fn finer(expr: &Expr, schema: &DFSchema) -> Result<bool> {
     if let Expr::Literal(value, _) = expr {
-        return value_nanos(value).is_some_and(|time| time % MILLIS != 0);
+        return Ok(value_nanos(value).is_some_and(|time| time % MILLIS != 0));
     }
-    matches!(
-        expr.get_type(schema),
-        Ok(DataType::Timestamp(TimeUnit::Microsecond | TimeUnit::Nanosecond, _))
-    )
+    Ok(matches!(
+        arithmetic::operand_type(expr, schema)?,
+        DataType::Timestamp(TimeUnit::Microsecond | TimeUnit::Nanosecond, _)
+    ))
 }
 
-fn widen(column: &mut Expr, bound: &Expr, schema: &DFSchema, config: &ConfigOptions) -> bool {
-    if !matches!(column, Expr::Column(_)) || !finer(bound, schema) {
-        return false;
+fn widen(
+    column: &mut Expr,
+    bound: &Expr,
+    schema: &DFSchema,
+    config: &ConfigOptions,
+) -> Result<bool> {
+    if !matches!(column, Expr::Column(_)) || !finer(bound, schema)? {
+        return Ok(false);
     }
-    if !matches!(column.get_type(schema), Ok(DataType::Timestamp(TimeUnit::Millisecond, _))) {
-        return false;
+    if !matches!(
+        arithmetic::operand_type(column, schema)?,
+        DataType::Timestamp(TimeUnit::Millisecond, _)
+    ) {
+        return Ok(false);
     }
     *column =
         datafusion::functions::datetime::to_timestamp_nanos(config).call(vec![column.clone()]);
-    true
+    Ok(true)
 }
 
 impl FunctionRewrite for Precision {
@@ -354,14 +361,14 @@ impl FunctionRewrite for Precision {
     ) -> Result<Transformed<Expr>> {
         if let Expr::BinaryExpr(binary) = &mut expr
             && binary.op.supports_propagation()
-            && (widen(&mut binary.left, &binary.right, schema, config)
-                || widen(&mut binary.right, &binary.left, schema, config))
+            && (widen(&mut binary.left, &binary.right, schema, config)?
+                || widen(&mut binary.right, &binary.left, schema, config)?)
         {
             return Ok(Transformed::yes(expr));
         }
         if let Expr::Between(range) = &mut expr
-            && (widen(&mut range.expr, &range.low, schema, config)
-                || widen(&mut range.expr, &range.high, schema, config))
+            && (widen(&mut range.expr, &range.low, schema, config)?
+                || widen(&mut range.expr, &range.high, schema, config)?)
         {
             return Ok(Transformed::yes(expr));
         }

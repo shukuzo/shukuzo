@@ -329,7 +329,10 @@ async fn flight_sql() {
             let head = Head::new(Arc::clone(&store));
             let local = Session::new(&head, heads[0].clone(), 64 << 20).unwrap();
             let refusal = local
-                .execute("SELECT * FROM \"Ledger\".\"Packets\"", HashMap::<String, _>::new().into())
+                .execute(
+                    "SELECT * FROM \"Ledger\".\"Packets\"",
+                    shukuzo_sql::ParamValues::List(Vec::new()),
+                )
                 .await
                 .err()
                 .unwrap();
@@ -342,14 +345,14 @@ async fn flight_sql() {
                 .unwrap()
                 .execute(
                     "SELECT * FROM \"Ledger\".\"Packets\" WHERE block >= 100",
-                    HashMap::<String, _>::new().into(),
+                    shukuzo_sql::ParamValues::List(Vec::new()),
                 )
                 .await
                 .unwrap();
             let table_schema = full.schema();
             let projected = Session::new(&head, heads[0].clone(), 64 << 20)
                 .unwrap()
-                .execute(sql, HashMap::<String, _>::new().into())
+                .execute(sql, shukuzo_sql::ParamValues::List(Vec::new()))
                 .await
                 .unwrap();
             let schema = projected.schema();

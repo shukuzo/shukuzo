@@ -4,7 +4,7 @@
 //! slice replayed, real values typed by the real metadata, the Index, and the justifications the
 //! declared test authority signs.
 use core::ops::RangeInclusive;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use arrow::array::AsArray as _;
@@ -443,7 +443,7 @@ async fn query_at(store: &Arc<Store>, at: Option<u32>, sql: String) -> Vec<Recor
         let head = store.finalized(block.as_ref()).unwrap().unwrap();
         let reader = Session::new(&Head::new(Arc::clone(store)), head, 64 << 20)
             .unwrap()
-            .execute(&sql, HashMap::<String, _>::new().into())
+            .execute(&sql, shukuzo_sql::ParamValues::List(Vec::new()))
             .await
             .unwrap();
         tokio::task::spawn_blocking(move || reader.map(Result::unwrap).collect()).await.unwrap()
@@ -616,7 +616,7 @@ async fn sql(built: &Built) {
         .unwrap()
         .execute(
             &format!("SELECT block FROM keys(X'{account}') WHERE block BETWEEN {from} AND {head}"),
-            HashMap::<String, _>::new().into(),
+            shukuzo_sql::ParamValues::List(Vec::new()),
         )
         .await
         .err()

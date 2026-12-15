@@ -203,14 +203,12 @@ impl Reader<'_> {
         }
         let mut pairs = Vec::new();
         work.reserve(&mut pairs, requests.len()).map_err(lookup::memory)?;
-        let selected = requests.iter().enumerate().filter_map(|(index, request)| {
-            encoded
+        for (index, request) in requests.iter().enumerate() {
+            let key = encoded
                 .get(if count == 1 { 0 } else { index })
-                .expect("each request has an encoded key")
-                .as_deref()
-                .map(|key| (request, key))
-        });
-        pairs.extend(selected.clone().map(|(request, key)| (key, request.block)));
+                .expect("each request has a key slot");
+            pairs.push((key.as_deref(), request.block));
+        }
         let rows = history::as_of_pairs(
             self.view,
             self.head,
@@ -220,10 +218,10 @@ impl Reader<'_> {
             charge,
             Some(self.control),
         )?;
-        // reason: the store returns one slot per requested key and block, in order.
-        for ((request, _), stored) in selected.zip(rows) {
+        // reason: each request has one pair and the store returns one slot per pair in order.
+        for ((request, (key, block)), stored) in requests.iter().zip(pairs).zip(rows) {
             let slot = values.get_mut(request.index).expect("one slot per input row");
-            *slot = Some(Slot { run, block: request.block, stored });
+            *slot = key.map(|_| Slot { run, block, stored });
         }
         Ok(())
     }

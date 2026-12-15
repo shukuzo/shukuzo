@@ -225,6 +225,19 @@ impl ReadView {
         crate::code::declared::reader::post_state_runtime(&self.published.read, block, head, charge)
     }
 
+    /// Resolves the storage entry typing `block` and only its required outer declarations.
+    /// Keep `charge` with the result. A failed read leaves it unchanged.
+    pub fn storage_at(
+        &self,
+        name: &crate::code::declared::StorageName,
+        block: u32,
+        charge: &mut Charge,
+    ) -> Result<crate::code::declared::Resolved, StoreError> {
+        let table = self.published.read.open_table(crate::code::declared::DECLARATIONS)?;
+        let (state, _) = crate::code::state(block);
+        crate::code::declared::reader::storage_at(&table, state, name, charge)
+    }
+
     /// The declarations of `pallet`.`member` at source states `0..=through`, in order.
     /// Keep `charge` with the returned rows. A failed read leaves it unchanged.
     pub fn declarations(
@@ -236,7 +249,28 @@ impl ReadView {
         charge: &mut Charge,
     ) -> Result<Vec<(u32, crate::code::declared::Held)>, StoreError> {
         let table = self.published.read.open_table(crate::code::declared::DECLARATIONS)?;
-        crate::code::declared::reader::read(&table, kind, pallet, member, through, charge)
+        crate::code::declared::reader::read(&table, kind, pallet, member, &(0..=through), charge)
+    }
+
+    /// The extension runs typing `blocks`, starting with the one in force at the first block.
+    /// Each run is keyed by its source state. Keep `charge` with the returned rows.
+    pub fn extensions(
+        &self,
+        blocks: &RangeInclusive<u32>,
+        charge: &mut Charge,
+    ) -> Result<Vec<(u32, crate::code::declared::Held)>, StoreError> {
+        if blocks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let table = self.published.read.open_table(crate::code::declared::DECLARATIONS)?;
+        crate::code::declared::reader::read(
+            &table,
+            crate::code::declared::Kind::Extension,
+            "",
+            "",
+            &crate::code::parents(blocks),
+            charge,
+        )
     }
 
     /// Every name of `kind` declared in `states`, grouped by pallet.
@@ -340,20 +374,22 @@ impl ReadView {
         )
     }
 
-    /// Reads each `(key, block)` pair of `entry` from this publication in input order (`None`
-    /// where absent or deleted at `block`). Distinct keys read flat state once and historical
+    /// Checks every block and returns one row per pair in input order, with `None` for a missing
+    /// key or an absent or deleted value. Distinct keys read flat state once and historical
     /// range files open at most one reader at a time across the batch.
     pub fn point_pairs(
         &self,
         head: &Finalized,
         entry: &Entry,
-        pairs: &[(&[u8], u32)],
+        pairs: &[(Option<&[u8]>, u32)],
         provenance: availability::Provenance,
         admit: &mut Charge,
     ) -> Result<(Vec<Option<crate::file::Row>>, Vec<import::cursor::FileReads>), StoreError> {
         let mut checked = BTreeSet::new();
         for &(key, block) in pairs {
-            if matches!(entry, Entry::Main(wanted) if *wanted != Entry::of(key)) {
+            if let Some(key) = key
+                && matches!(entry, Entry::Main(wanted) if *wanted != Entry::of(key))
+            {
                 return Err(StoreError::InvalidPrefix);
             }
             if checked.insert(block) {

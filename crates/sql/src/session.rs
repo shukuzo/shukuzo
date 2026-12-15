@@ -9,7 +9,7 @@ use arrow::datatypes::{DECIMAL256_MAX_PRECISION, SchemaRef};
 use arrow::error::ArrowError;
 use datafusion::catalog::{CatalogProviderList, MemoryCatalogProviderList};
 use datafusion::common::{DataFusionError, ParamValues, TableReference};
-use datafusion::execution::context::{SQLOptions, SessionConfig};
+use datafusion::execution::context::SessionConfig;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::{
     GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation,
@@ -264,8 +264,14 @@ impl Head {
             cache_manager: Arc::clone(&services.cache_manager),
             object_store_registry: Arc::clone(&services.object_store_registry),
         });
-        let mut state = self.template.clone().with_session_id(id).with_runtime_env(runtime).build();
         let versions = Arc::new(planner::VersionPlanner::default());
+        let mut state = self
+            .template
+            .clone()
+            .with_session_id(id)
+            .with_runtime_env(runtime)
+            .with_type_planner(Arc::<planner::VersionPlanner>::clone(&versions))
+            .build();
         *state.config_mut() = state.config().clone().with_extension(Arc::clone(&versions));
         state.register_relation_planner(versions)?;
         Ok(state)
@@ -832,6 +838,9 @@ impl Session {
         self.refresh_head(&view)?;
         self.state.mark_start_execution();
         let mut statement = statement(&self.state, sql, self.declared.tables.head.header().number)?;
+        let ParamValues::List(values) = &parameters else {
+            return Err(DataFusionError::External(Box::new(SqlError::NamedParameters)));
+        };
         check_function_placeholders(&statement, &parameters)?;
         let mode = if relations == Relations::Declared || describes(&statement) {
             Relations::Declared
@@ -848,8 +857,13 @@ impl Session {
             &self.state,
             mode,
         ));
-        if let Statement::Statement(statement) = &mut statement
-            && let Some((owner, member)) = ss58::expressions(statement, &parameters, &self.state)?
+        let query = if let Statement::Explain(explain) = &mut statement {
+            explain.statement.as_mut()
+        } else {
+            &mut statement
+        };
+        if let Statement::Statement(ast) = query
+            && let Some((owner, member)) = ss58::expressions(ast, &self.state)?
         {
             return Err(missing_call(&prepared, &owner, &member)?);
         }
@@ -865,12 +879,12 @@ impl Session {
             .get_extension::<planner::VersionPlanner>()
             .expect("each session registers a version planner");
         let bound = versions.bind(Arc::clone(&prepared));
-        let planned = self.state.statement_to_plan(statement).await;
+        let planned = planner::plan(&self.state, statement, values.len()).await;
         drop(bound);
         *self.state.config_mut() = original_config;
         let discover = if self.information_schema { Some(&self.state) } else { None };
-        let plan = discovery::prune(planned?, discover)?;
-        let plan = checked_read(plan, &parameters)?;
+        let (plan, read) = planned?;
+        let plan = read.bind(plan, &parameters, discover)?;
         let plan = tables::materialize(&self.state, &prepared, plan)?;
         Ok((plan, prepared))
     }
@@ -902,18 +916,6 @@ fn missing_call(
     }
     spans.sort_unstable_by_key(|span| *span.start());
     Ok(crate::error::declared::absent(&name, head, spans.into_iter()))
-}
-
-fn checked_read(
-    plan: LogicalPlan,
-    parameters: &ParamValues,
-) -> Result<LogicalPlan, DataFusionError> {
-    SQLOptions::new()
-        .with_allow_ddl(false)
-        .with_allow_dml(false)
-        .with_allow_statements(false)
-        .verify_plan(&plan)?;
-    plan.replace_params_with_values(parameters)
 }
 
 /// Whether `statement` is `DESCRIBE` or `DESC` of a table or of a statement.

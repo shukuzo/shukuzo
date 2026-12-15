@@ -624,7 +624,7 @@ fn point_rows(
             let result = view.point_pairs(
                 head,
                 entry,
-                &[(prefix.as_slice(), block)],
+                &[(Some(prefix.as_slice()), block)],
                 provenance,
                 &mut charge,
             );

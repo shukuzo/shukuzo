@@ -424,9 +424,23 @@ async fn earlier_entry_calls_refuse_the_same_change_as_the_table() {
 }
 
 #[tokio::test]
-async fn a_null_key_cannot_hide_a_future_block() {
+async fn a_null_key_cannot_hide_an_unavailable_block() {
     let (_directory, store) = maps();
-    let session = tests::session(&store, 64 << 20).await;
+    store.record_first_kept_test(4095).unwrap();
+    let mut session = tests::session(&store, 64 << 20).await;
+    let kept = tests::rows(&mut session, "SELECT Visible.Map(NULL, 2, block => 4095)").await;
+    assert!(kept.column(0).is_null(0));
+    let missing = refused(&session, "SELECT Visible.Map(1, 2, block => 4094)").await;
+    assert_eq!(
+        missing,
+        "point: no history is kept at block 4094; `shukuzo status` names the history this store keeps"
+    );
+    for sql in [
+        "SELECT Visible.Map(NULL, 2, block => 4094)",
+        "SELECT Visible.Map(k, 2, block => b) FROM (VALUES (1, 4095), (NULL, 4094)) AS t(k, b)",
+    ] {
+        assert_eq!(refused(&session, sql).await, missing, "{sql}");
+    }
     for left in ["NULL", "1"] {
         let sql = format!("SELECT Visible.Map({left}, 2, block => 4096)");
         assert_eq!(
