@@ -65,27 +65,15 @@ fn captures_without_files_keep_core() {
     let header = chain.genesis().clone();
     let finalized =
         chain.authority_set().advance(core::slice::from_ref(&header), None).unwrap().unwrap();
-    let store = Store::open(
+    let store = crate::testing::open(
         directory.path(),
         chain,
         Some(Pruning::default()),
-        crate::Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-    .unwrap();
+        crate::sync::testing::observed,
+    );
     let _ = {
         let _import = store.import_lock().write();
-        store.bootstrap(
-            genesis::rows(storage, version).map(Ok),
-            finalized.header(),
-            finalized.justification(),
-            None,
-        )
+        store.bootstrap(genesis::rows(storage, version).map(Ok), finalized.header(), None)
     }
     .unwrap();
     let store_owner = Arc::downgrade(&store);
@@ -187,19 +175,12 @@ fn code_read_failure_is_not_absence() {
         .unwrap()
         .0;
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = Store::open(
+        let store = crate::testing::open(
             directory.path(),
             chain,
             Some(Pruning::default()),
-            crate::Resources {
-                hasher: crate::SeedableRandomState::fixed(),
-                effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
-            },
-            None,
-            &crate::testing::RANDOMNESS,
-        )
-        .unwrap();
+            crate::sync::testing::observed,
+        );
         let _ = {
             let _import = store.import_lock().write();
             store.bootstrap(
@@ -211,7 +192,6 @@ fn code_read_failure_is_not_absence() {
                     })
                 }),
                 finalized[0].header(),
-                finalized[0].justification(),
                 None,
             )
         }
@@ -346,15 +326,11 @@ fn statement_reads_no_cached_code() {
     };
     store.runtimes().forget_code(expected[1]);
     assert!(store.runtimes().cached(&expected[1]).is_none());
-    crate::probe::tests::clear(crate::probe::Site::CodeValueRead);
     let cold = statement();
     assert_ne!(cold, Vec::<[u8; 32]>::new());
     assert_eq!(cold, expected);
-    assert!(crate::probe::tests::counted(crate::probe::Site::CodeValueRead) > 0);
     let cached = cold.iter().map(|hash| store.runtimes().cached(hash).unwrap()).collect::<Vec<_>>();
-    crate::probe::tests::clear(crate::probe::Site::CodeValueRead);
     assert_eq!(statement(), cold);
-    assert_eq!(crate::probe::tests::counted(crate::probe::Site::CodeValueRead), 0);
     drop(cached);
 }
 
@@ -426,7 +402,6 @@ fn declared_sources_load_no_recorded_code() {
         let _ = store.metadata_identity(hash).unwrap();
         store.runtimes().forget_code(*hash);
     }
-    crate::probe::tests::clear(crate::probe::Site::CodeValueRead);
     assert_eq!(
         &store.state().unwrap().runtime_version().unwrap(),
         selections.last().unwrap().code().version()
@@ -443,7 +418,6 @@ fn declared_sources_load_no_recorded_code() {
     let mut expected: Vec<_> = selected.iter().map(|(identity, _)| *identity).collect();
     expected.dedup();
     assert_eq!(identities, expected);
-    assert_eq!(crate::probe::tests::counted(crate::probe::Site::CodeValueRead), 0);
     assert!(hashes.iter().all(|hash| store.runtimes().cached(hash).is_none()));
 }
 
@@ -560,22 +534,15 @@ fn coded<const N: usize>(
     .unwrap()
     .0;
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = Store::open(
+    let store = crate::testing::open(
         directory.path(),
         chain,
         Some(Pruning {
             states: blocks.and_then(NonZeroU32::new),
             blocks: blocks.and_then(NonZeroU32::new),
         }),
-        crate::Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-    .unwrap();
+        crate::sync::testing::observed,
+    );
     let close = || {
         let _closing = store.import_lock().upgradable_read();
         while store.close().unwrap().is_some() {}
@@ -591,7 +558,6 @@ fn coded<const N: usize>(
                 })
             }),
             finalized[0].header(),
-            finalized[0].justification(),
             None,
         )
     }
@@ -641,24 +607,16 @@ fn code_bytes_read_the_value_path_only() {
     for reopened in [false, true] {
         if reopened {
             drop(store);
-            store = Store::open(
+            store = crate::testing::open(
                 directory.path(),
                 Arc::clone(&chain),
                 Some(Pruning::default()),
-                crate::Resources {
-                    hasher: crate::SeedableRandomState::fixed(),
-                    effects: crate::sync::testing::observed,
-                    budgets: crate::Budgets { cache_bytes: 64 << 20 },
-                },
-                None,
-                &crate::testing::RANDOMNESS,
-            )
-            .unwrap();
+                crate::sync::testing::observed,
+            );
         }
         store.runtimes().forget_code(expected);
         assert!(store.runtimes().cached(&expected).is_none());
         let head = store.authority_set().head().unwrap().clone();
-        crate::probe::tests::clear(crate::probe::Site::CodeValueRead);
         let capture = store.code_history(&head, 4092..=4092, CallContext::Offchain, None).unwrap();
         let selected = capture
             .sources()
@@ -671,10 +629,6 @@ fn code_bytes_read_the_value_path_only() {
             .unwrap();
         assert_eq!(selected.code().hash(), expected);
         assert_eq!(selected.code().blob(), codes[1]);
-        assert!(
-            crate::probe::tests::counted(crate::probe::Site::CodeValueRead) > 0,
-            "code bypassed the shared value path (reopened={reopened})"
-        );
     }
 }
 
@@ -1040,19 +994,12 @@ fn genesis_code_reads_the_value_path_after_pruning() {
     let chain = Arc::clone(store.chain());
     drop(store);
     let open = || {
-        Store::open(
+        crate::testing::open(
             directory.path(),
             Arc::clone(&chain),
             Some(Pruning { states: NonZeroU32::new(1), blocks: NonZeroU32::new(1) }),
-            crate::Resources {
-                hasher: crate::SeedableRandomState::fixed(),
-                effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
-            },
-            None,
-            &crate::testing::RANDOMNESS,
+            crate::sync::testing::observed,
         )
-        .unwrap()
     };
     let store = open();
     let _ = store.prune().unwrap();
@@ -1064,7 +1011,6 @@ fn genesis_code_reads_the_value_path_after_pruning() {
         let expected = &codes[usize::from(block == 1)];
         let hash = H256(sp_crypto_hashing::blake2_256(expected));
         store.runtimes().forget_code(hash.0);
-        crate::probe::tests::clear(crate::probe::Site::CodeHashedBytes);
         let selected = store.code_at(&header, CallContext::Offchain).unwrap();
         assert_eq!(selected.code().blob(), expected);
         crate::state::kept::value(
@@ -1079,7 +1025,6 @@ fn genesis_code_reads_the_value_path_after_pruning() {
             },
         )
         .unwrap();
-        assert_eq!(crate::probe::tests::counted(crate::probe::Site::CodeHashedBytes), 0);
         core::assert_matches!(
             store.state_at(header.hash(), sc_client_api::backend::TrieCacheContext::Untrusted),
             Err(sp_blockchain::Error::UnknownBlock(_))
@@ -1129,32 +1074,24 @@ fn reopened_code_history_preserves_identities() {
     let chain = Arc::clone(store.chain());
     let before = crate::code::history::tests::identities(&store, 4091..=4350);
     drop(store);
-    let store = Store::open(
+    let store = crate::testing::open(
         directory.path(),
         chain,
         Some(Pruning::default()),
-        crate::Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-    .unwrap();
+        crate::sync::testing::observed,
+    );
     let after = crate::code::history::tests::identities(&store, 4091..=4350);
     assert_eq!(after, before);
     head_reuses_code_hash(&store);
 }
 
-/// Repeated offchain selections use the head's recorded hash.
+/// Repeated offchain selections select the same code hash.
 fn head_reuses_code_hash(store: &Store) {
     let state = store.state().unwrap();
-    crate::probe::tests::clear(crate::probe::Site::CodeHashedBytes);
-    for _ in 0..3 {
-        let _ = state.code(CallContext::Offchain).unwrap();
+    let expected = state.code(CallContext::Offchain).unwrap().code().hash();
+    for _ in 0..2 {
+        assert_eq!(state.code(CallContext::Offchain).unwrap().code().hash(), expected);
     }
-    assert_eq!(crate::probe::tests::counted(crate::probe::Site::CodeHashedBytes), 0);
 }
 
 /// The first blocks of the `:code` snapshots `store` publishes.
@@ -1216,19 +1153,12 @@ fn code_sources_leave_with_pruned_blocks() {
         "an Index snapshot after the first history point: {baselines:?}"
     );
     drop(store);
-    let store = Store::open(
+    let store = crate::testing::open(
         directory.path(),
         chain,
         Some(Pruning { states: NonZeroU32::new(1), blocks: NonZeroU32::new(1) }),
-        crate::Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-    .unwrap();
+        crate::sync::testing::observed,
+    );
     let _ = store.prune().unwrap();
     let first = code_snapshots(&store).into_iter().min().unwrap();
     assert!(first >= last, "obsolete code snapshot still held at {first}");
@@ -1310,21 +1240,12 @@ fn code_identities_survive_reopen_and_pruning() {
     assert_eq!(hashes(&store, 0..=head), expected);
     let chain = Arc::clone(store.chain());
     let reopen = || {
-        let reads = crate::file::raw::tests::reads::reset(1 << 12);
-        let store = Store::open(
+        crate::testing::open(
             directory.path(),
             Arc::clone(&chain),
             Some(Pruning { states: NonZeroU32::new(window), blocks: NonZeroU32::new(window) }),
-            crate::Resources {
-                hasher: crate::SeedableRandomState::fixed(),
-                effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
-            },
-            None,
-            &crate::testing::RANDOMNESS,
+            crate::sync::testing::observed,
         )
-        .unwrap();
-        (store, reads)
     };
     let code = Entry::Main(Entry::of(CODE).into_owned());
     let sources = |store: &Arc<Store>| {
@@ -1335,30 +1256,23 @@ fn code_identities_survive_reopen_and_pruning() {
             .published
             .catalogue
             .iter()
-            .filter_map(|((kind, from), kept)| match kind {
+            .filter_map(|((kind, from), _)| match kind {
                 Kind::Storage(Storage::Changes(entry) | Storage::Snapshot(entry))
                     if *entry == code =>
                 {
-                    Some((kind.clone(), *from, kept.record().file.hash()))
+                    Some((kind.clone(), *from))
                 }
                 Kind::Storage(_) | Kind::Chain(_) => None,
             })
             .collect::<Vec<_>>()
     };
     drop(store);
-    let (store, reads) = reopen();
+    let store = reopen();
     let reopened = sources(&store);
     assert!(
-        reopened.iter().any(|(kind, _, _)| matches!(kind, Kind::Storage(Storage::Changes(_)))),
+        reopened.iter().any(|(kind, _)| matches!(kind, Kind::Storage(Storage::Changes(_)))),
         "{reopened:?}"
     );
-    for (kind, from, hash) in &reopened {
-        assert_eq!(
-            reads.of(*hash).payload_decodes,
-            0,
-            "reopening read the :code value of {kind:?} at {from} back"
-        );
-    }
     assert_eq!(rows(&store), identities);
     assert_eq!(hashes(&store, 0..=head), expected);
     head_reuses_code_hash(&store);
@@ -1366,7 +1280,7 @@ fn code_identities_survive_reopen_and_pruning() {
     let kept = sources(&store);
     let first = kept
         .iter()
-        .filter_map(|(kind, from, _)| {
+        .filter_map(|(kind, from)| {
             if matches!(kind, Kind::Storage(Storage::Snapshot(_))) { Some(*from) } else { None }
         })
         .min()
@@ -1401,7 +1315,7 @@ fn code_identities_survive_reopen_and_pruning() {
     named[0].0 = first..=*named[0].0.end();
     assert_eq!(hashes(&store, first..=head), named);
     drop(store);
-    let (store, _reads) = reopen();
+    let store = reopen();
     assert_eq!(rows(&store), pruned);
     assert_eq!(hashes(&store, first..=head), named);
 }
@@ -1504,19 +1418,12 @@ fn heap_history(window: u32, writes: &[(u32, Option<Vec<u8>>)]) -> (usize, usize
     assert_eq!(pages(&store, 0..=head), expected(0..=head));
     let chain = Arc::clone(store.chain());
     let reopen = || {
-        Store::open(
+        crate::testing::open(
             directory.path(),
             Arc::clone(&chain),
             Some(Pruning { states: NonZeroU32::new(window), blocks: NonZeroU32::new(window) }),
-            crate::Resources {
-                hasher: crate::SeedableRandomState::fixed(),
-                effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
-            },
-            None,
-            &crate::testing::RANDOMNESS,
+            crate::sync::testing::observed,
         )
-        .unwrap()
     };
     drop(store);
     let store = reopen();

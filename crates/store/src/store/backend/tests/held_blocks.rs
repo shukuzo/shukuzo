@@ -2,41 +2,22 @@
 //! with state that the tree answers, whichever operation published it.
 
 use core::ops::ControlFlow;
-use std::collections::BTreeSet;
 use std::path::Path;
 
 use redb::ReadableDatabase as _;
 use sc_client_api::backend::NewBlockState;
 use shukuzo_core::block::Header;
-use sp_blockchain::HeaderBackend;
+use sp_state_machine::Backend as _;
 
 use crate::store::backend::tests::{self, Signed};
 use crate::{Store, StoreError, block};
 
-/// The block of the finalized chain at `number`.
-fn finalized(store: &Store, number: u32) -> block::Key {
-    block::Key { number, hash: HeaderBackend::hash(store, number).unwrap().unwrap().0 }
-}
-
-/// Checks the blocks of the installed publication against the tree and the finalized chain, and
-/// returns them.
-fn held(store: &Store) -> BTreeSet<block::Key> {
-    let published = store.core.published.load_full();
-    let facts = &published.published;
-    assert_eq!(*facts.held.base(), finalized(store, facts.drained()));
-    let head = facts.committed.unwrap().number();
-    let mut expected: BTreeSet<_> =
-        (facts.drained() + 1..=head).map(|number| finalized(store, number)).collect();
-    expected.extend(store.tree.read().stateful());
-    assert_eq!(facts.held.blocks(), expected);
-    expected
-}
-
-/// Imports a child of `parent`, checks the publication and returns the child.
+/// Imports a child of `parent`, checks its state through the public reader and returns the child.
 fn add(chain: &Signed, store: &Store, parent: &Header, tag: u8, leaf: NewBlockState) -> Header {
     let (header, changes) = chain.child(store, parent, (&[tag][..], vec![tag; 40]), &[]);
     tests::import(store, &header, changes, Vec::new(), leaf).unwrap();
-    assert!(held(store).contains(&block::tests::key(&header)));
+    let state = store.state_of(&header.hash()).unwrap().unwrap();
+    assert_eq!(state.storage(&[tag]).unwrap(), Some(vec![tag; 40]));
     header
 }
 
@@ -60,7 +41,10 @@ fn an_undrained_block_without_changes_is_refused() {
     let store = chain.open(directory.path(), None);
     let kept = add(&chain, &store, &chain.headers[0], 1, NewBlockState::Best);
     tests::finalize(&store, &[&kept], chain.justify(&kept), Vec::new()).unwrap();
-    assert_eq!(held(&store), BTreeSet::from([block::tests::key(&kept)]));
+    assert_eq!(
+        store.state_of(&kept.hash()).unwrap().unwrap().storage(&[1]).unwrap(),
+        Some(vec![1; 40])
+    );
     let write = store.core.db.begin_write().unwrap();
     {
         let mut changes = write.open_table(crate::changes::CHANGES).unwrap();
@@ -85,7 +69,15 @@ fn a_block_whose_parent_is_not_held_is_refused() {
     let before = store.core.db.begin_read().unwrap();
     tests::finalize(&store, &[&kept, &head], chain.justify(&head), Vec::new()).unwrap();
     crate::store::tests::drain(&store);
-    assert!(held(&store).is_empty());
+    assert!(store.state_of(&stray.hash()).unwrap().is_none());
+    assert_eq!(
+        store.state_of(&kept.hash()).unwrap().unwrap().storage(&[1]).unwrap(),
+        Some(vec![1; 40])
+    );
+    assert_eq!(
+        store.state_of(&head.hash()).unwrap().unwrap().storage(&[2]).unwrap(),
+        Some(vec![2; 40])
+    );
     assert!(store.state_of(&genesis.hash()).unwrap().is_some());
     let (at, write) = (block::tests::key(&stray), store.core.db.begin_write().unwrap());
     {

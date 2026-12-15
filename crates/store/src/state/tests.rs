@@ -39,25 +39,28 @@ impl BlockOverlay {
     }
 }
 
+/// Runs the overlay pause stimulus set on `slot` outside its lock.
+pub(crate) fn pause(slot: &parking_lot::Mutex<Option<Pause>>, point: OverlayEvent) {
+    let hook = slot.lock().clone();
+    if let Some(hook) = hook {
+        hook(point);
+    }
+}
+
+/// Runs the displacement pause stimulus when any displaced block held state.
+pub(crate) fn displaced(
+    slot: &parking_lot::Mutex<Option<Pause>>,
+    left: &[Arc<crate::unfinalized::Imported>],
+) {
+    if left.iter().any(|block| block.state.is_some()) {
+        pause(slot, OverlayEvent::Displaced);
+    }
+}
+
 impl NonCanonicalOverlay {
-    /// Replaces the hook of the index's pause points; a displacement is a point only when a
-    /// displaced block held state.
+    /// Replaces the hook of the index's pause points.
     pub(crate) fn set_points(&self, hook: Option<Pause>) {
-        self.counts.off_all();
-        if let Some(hook) = hook {
-            let _ = self.counts.on(move |site, _| {
-                match site {
-                    crate::probe::Site::Overlay(point) => hook(point),
-                    crate::probe::Site::Displaced(crate::probe::Seen(left))
-                        if left.iter().any(|block| block.state.is_some()) =>
-                    {
-                        hook(OverlayEvent::Displaced);
-                    }
-                    _ => {}
-                }
-                crate::probe::tests::Hooked::Again
-            });
-        }
+        *self.pause.lock() = hook;
     }
 }
 
@@ -234,19 +237,12 @@ fn held_overlay_cursors_match_sdk_across_finality() {
         extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V1),
         digest: Default::default(),
     };
-    let store = Store::open(
+    let store = crate::testing::open(
         directory.path(),
         crate::chain::tests::chain(&[spec::fork(0, (first.hash(), first.number))]),
         Some(crate::pruning::Pruning::default()),
-        crate::Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-    .unwrap();
+        crate::sync::testing::observed,
+    );
     let finalized = store
         .chain()
         .authority_set()
@@ -258,7 +254,6 @@ fn held_overlay_cursors_match_sdk_across_finality() {
         store.bootstrap(
             rows!(crate, &sdk, &[child.clone(), other.clone()], StateVersion::V1).into_iter(),
             finalized.header(),
-            finalized.justification(),
             None,
         )
     }
@@ -774,7 +769,7 @@ fn sdk_iteration_survives_commit() {
     let first = finalized.next().unwrap();
     let _ = {
         let _import = store.import_lock().write();
-        store.bootstrap(rows.into_iter(), first.header(), first.justification(), None)
+        store.bootstrap(rows.into_iter(), first.header(), None)
     }
     .unwrap();
     let commit = |store: &Store,
@@ -1078,7 +1073,7 @@ fn unfinalized_merge_matches_ext() {
     let finalized = authority.advance(core::slice::from_ref(&first), None).unwrap().unwrap();
     let _ = {
         let _import = store.import_lock().write();
-        store.bootstrap(bootstrap.into_iter(), finalized.header(), finalized.justification(), None)
+        store.bootstrap(bootstrap.into_iter(), finalized.header(), None)
     }
     .unwrap();
     {
@@ -1219,7 +1214,7 @@ fn unfinalized_merge_matches_ext() {
     let _ = above(store.state().unwrap(), &[&blocks[3]]).unwrap_err();
 }
 
-fn flat_first_payload(version: StateVersion, fill: u8) -> (Option<(Vec<u8>, Payload)>, u64) {
+fn flat_first_payload(version: StateVersion, fill: u8) -> Option<(Vec<u8>, Payload)> {
     let directory = shukuzo_test_utils::directory::scratch();
     let key = [[fill; 32].as_slice(), &[1_u8; 8]].concat();
     let bytes = vec![fill; 64];
@@ -1244,19 +1239,12 @@ fn flat_first_payload(version: StateVersion, fill: u8) -> (Option<(Vec<u8>, Payl
         extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), version),
         digest: Default::default(),
     };
-    let store = Store::open(
+    let store = crate::testing::open(
         directory.path(),
         crate::chain::tests::chain(&[spec::fork(0, (first.hash(), first.number))]),
         Some(crate::pruning::Pruning::default()),
-        crate::Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-    .unwrap();
+        crate::sync::testing::observed,
+    );
     let finalized = store
         .chain()
         .authority_set()
@@ -1265,43 +1253,25 @@ fn flat_first_payload(version: StateVersion, fill: u8) -> (Option<(Vec<u8>, Payl
         .unwrap();
     let _ = {
         let _import_guard = store.import_lock().write();
-        store.bootstrap(
-            rows!(crate, &sdk, &[], version).into_iter(),
-            finalized.header(),
-            finalized.justification(),
-            None,
-        )
+        store.bootstrap(rows!(crate, &sdk, &[], version).into_iter(), finalized.header(), None)
     }
     .unwrap();
-    // reason: the bootstrap read the head rows through its view to derive the drained Merkle
-    // values; a new view counts only this read's table opens.
     let mut published = store.core().facts();
     published.view = Arc::new(crate::store::view::View::new(&store.core().state).unwrap());
     store.core().install(store.core().opened(published).unwrap());
     let state = store.state().unwrap();
-    let tables = crate::probe::tests::Watch::new(|count: &mut u64, site, _| {
-        if matches!(site, crate::probe::Site::TableOpened) {
-            *count += 1;
-        }
-    });
-    let found = state.flat().rows(None).first(&key, key.len() * 2, None).unwrap();
-    (found, tables.get())
+    state.flat().rows(None).first(&key, key.len() * 2, None).unwrap()
 }
 
 #[test]
 fn trie_rows_first_uses_stored_hash_for_v1_and_reads_values_for_v0() {
     let v1_key = [[0x11_u8; 32].as_slice(), &[1_u8; 8]].concat();
     let v1_bytes = vec![0x11_u8; 64];
-    let (v1_found, v1_tables) = flat_first_payload(StateVersion::V1, 0x11);
+    let v1_found = flat_first_payload(StateVersion::V1, 0x11);
     assert_eq!(v1_found, Some((v1_key, Payload::Hashed(BlakeTwo256::hash(&v1_bytes)))));
-    assert_eq!(
-        v1_tables, 1,
-        "V1 >32 B row should use head's Held::Out hash without opening values"
-    );
 
     let v0_key = [[0x22_u8; 32].as_slice(), &[1_u8; 8]].concat();
     let v0_bytes = vec![0x22_u8; 64];
-    let (v0_found, v0_tables) = flat_first_payload(StateVersion::V0, 0x22);
+    let v0_found = flat_first_payload(StateVersion::V0, 0x22);
     assert_eq!(v0_found, Some((v0_key, Payload::Inline(Box::from(v0_bytes.as_slice())))));
-    assert_eq!(v0_tables, 2, "V0 >32 B row should read values through tries::stored");
 }

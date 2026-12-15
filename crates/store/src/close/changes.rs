@@ -623,7 +623,6 @@ impl Typed<'_> {
         let mut suffixes = Vec::with_capacity(capacity);
         let mut rows = Vec::with_capacity(capacity);
         for index in self.at..end {
-            crate::probe::count(crate::probe::Site::ChangesDecoded, 1);
             let stored = self.input.value(index);
             let hashed = match stored {
                 Some(StorageBytes { hashed, mut bytes }) => {

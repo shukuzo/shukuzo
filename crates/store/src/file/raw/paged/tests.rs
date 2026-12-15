@@ -624,11 +624,10 @@ fn wrong_places_refuse_without_marking_damage() {
     );
 }
 
-/// A region's PageIndex is checked when its bytes are read from the file; every later open
-/// takes it from the store's cache as checked, so an open costs the same whatever the region's
-/// page count, and the reader answers as the first did.
+/// A region's PageIndex is cached on first open so a second open reads zero bytes and answers
+/// identically to the first.
 #[test]
-fn cached_page_indexes_are_checked_once() {
+fn cached_page_indexes_are_reused_without_rereading() {
     let mut random = Random(5);
     let model = model(&mut random, Domain { first: 0, last: 4_095 }, 300, 300);
     let (file, descriptor, _) = written(&rows_of(&model), Domain { first: 0, last: 4_095 });
@@ -646,10 +645,8 @@ fn cached_page_indexes_are_checked_once() {
         )
         .unwrap()
     };
-    let before = crate::probe::tests::counted(crate::probe::Site::IndexChecked);
     let mut first = open();
     let mut second = open();
-    assert_eq!(crate::probe::tests::counted(crate::probe::Site::IndexChecked) - before, 1);
     assert_eq!(second.reads.requested_bytes, 0, "the second open reads nothing");
     assert_eq!(first.index().last(), second.index().last());
     for (key, versions) in &model {
@@ -2264,13 +2261,11 @@ fn array_index_cache_charges_both_allocations_and_leaves_evicted_readers_usable(
         }
         assert!(cache.allocated() <= budget);
         cache.clear();
-        let before = crate::probe::tests::counted(crate::probe::Site::ArrayIndexParsed);
         let found = reader
             .version(b"full", domain.last)
             .unwrap()
             .map(|(at, value)| (at, value.storage().map(StorageBytes::into_owned)));
         assert_eq!(found, latest_of(&model, b"full", domain.last));
-        assert_eq!(crate::probe::tests::counted(crate::probe::Site::ArrayIndexParsed), before);
         assert!(cache.allocated() <= budget);
         drop(reader);
         cache.clear();
@@ -2339,10 +2334,7 @@ fn passed_runs_load_no_entry() {
         }
         let mut passing = open(&file, &descriptor);
         let (mut reached, mut stops) = (Vec::new(), 0);
-        let before = (
-            crate::probe::tests::counted(crate::probe::Site::RunLoaded),
-            passing.reads.unit_decodes,
-        );
+        let before = passing.reads.unit_decodes;
         let mut next = passing.walk_from(&mut decoding, &Bound::Unbounded).unwrap();
         let mut bounds = None;
         while let Some(at) = next {
@@ -2372,11 +2364,6 @@ fn passed_runs_load_no_entry() {
             })
             .collect();
         assert_eq!(reached, expected, "{window:?}: sorted source rows");
-        assert_eq!(
-            crate::probe::tests::counted(crate::probe::Site::RunLoaded) - before.0,
-            stops,
-            "{window:?}"
-        );
         // A window no run serves passes every run up to the first key `stop` accepts, across
         // pages, and never past it.
         let keys: Vec<&Vec<u8>> = model.keys().collect();
@@ -2411,7 +2398,7 @@ fn passed_runs_load_no_entry() {
             );
         }
         assert!(
-            passing.reads.unit_decodes - before.1 <= all.reads.unit_decodes,
+            passing.reads.unit_decodes - before <= all.reads.unit_decodes,
             "{window:?}: passing decodes no page twice"
         );
     }

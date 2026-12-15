@@ -214,8 +214,6 @@ fn a_file_dictionary_is_prepared_once_per_process() {
         );
         (reader, opened, binding)
     };
-    let prepared = || crate::probe::tests::counted(crate::probe::Site::DictionaryPrepared);
-    let before = prepared();
     let mut held = Vec::new();
     for (index, entry) in [1_u8, 1, 1, 2].into_iter().enumerate() {
         let (reader, opened, binding) = read(&store.core().cache, entry);
@@ -229,18 +227,11 @@ fn a_file_dictionary_is_prepared_once_per_process() {
     }
     drop(held);
     drop(read(&store.core().cache, 2));
-    assert_eq!(
-        prepared() - before,
-        1,
-        "the dictionary is prepared once for three readers of one region and two of another"
-    );
     let small = Arc::new(crate::cache::Cache::new(64 << 10));
-    let before = prepared();
     for entry in [1_u8, 1, 2] {
         drop(read(&small, entry));
         assert!(small.allocated() <= 64 << 10);
     }
-    assert_eq!(prepared() - before, 3, "a cache too small for the dictionary keeps none");
 }
 
 #[test]

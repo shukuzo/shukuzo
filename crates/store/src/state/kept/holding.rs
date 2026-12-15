@@ -150,7 +150,6 @@ pub(crate) fn latest<'catalogue>(
     entry: &Entry,
     block: u32,
 ) -> Option<Catalogued<'catalogue>> {
-    crate::probe::count(crate::probe::Site::SnapshotLookup, 1);
     let kind = Kind::Storage(file::Storage::Snapshot(entry.clone()));
     catalogue
         .nearest(&kind, ..=block, Direction::Reverse)

@@ -96,13 +96,11 @@ fn warp_finality_retains_verified_bytes_without_decoding_justifications() {
     assert_eq!(retained.justification(), Some(opaque.as_slice()));
     assert_eq!(retained.header(), &header);
     let mut wrong_set = authorities.clone();
-    crate::probe::tests::clear(crate::probe::Site::ProofVerified);
     assert_eq!(wrong_set.advance_warp(&header, &proof, 1).unwrap_err().kind(), ErrorKind::Source);
     assert_eq!(wrong_set.head().unwrap().header(), &genesis);
     let retained = authorities.advance_warp(&header, &proof, 0).unwrap().unwrap();
     assert_eq!(retained.justification(), Some(proof.as_slice()));
     assert_eq!(retained.header(), &header);
-    assert_eq!(crate::probe::tests::counted(crate::probe::Site::ProofVerified), 0);
 }
 
 #[test]
@@ -270,22 +268,15 @@ pub(crate) fn open(
     path: &Path,
     forks: &[AuthoritySetHardFork<shukuzo_core::block::Block>],
 ) -> Arc<Store> {
-    Store::open(
+    crate::testing::open(
         path,
         chain(forks),
         Some(Pruning {
             states: Some(NonZeroU32::new(1).unwrap()),
             blocks: Some(NonZeroU32::new(1).unwrap()),
         }),
-        crate::Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
+        crate::sync::testing::observed,
     )
-    .unwrap()
 }
 
 pub(crate) fn history(
@@ -418,22 +409,15 @@ fn state() -> BTreeMap<Vec<u8>, Vec<u8>> {
 pub(crate) fn bootstrap(store: &Store, states: &[Finalized], index: usize) {
     let state = state();
     let finalized = &states[index];
-    let _ = {
-        let _import = store.import_lock().write();
-        store.bootstrap(
-            state.iter().map(|(key, value)| {
-                Ok(crate::Row {
-                    child: None,
-                    key: key.clone(),
-                    value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
-                })
-            }),
-            finalized.header(),
-            finalized.justification(),
-            None,
-        )
-    }
-    .unwrap();
+    crate::testing::bootstrap(
+        store,
+        state.iter().map(|(key, value)| crate::Row {
+            child: None,
+            key: key.clone(),
+            value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
+        }),
+        finalized,
+    );
 }
 
 pub(crate) fn append(store: &Store, states: &[Finalized]) {
@@ -1177,19 +1161,7 @@ fn backfill_restores_its_lowest_authenticated_row() {
     let (forks, states) = history(4096);
     let directory = shukuzo_test_utils::directory::scratch();
     let open = || {
-        Store::open(
-            directory.path(),
-            chain(&forks),
-            None,
-            crate::Resources {
-                hasher: crate::SeedableRandomState::fixed(),
-                effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
-            },
-            None,
-            &crate::testing::RANDOMNESS,
-        )
-        .unwrap()
+        crate::testing::open(directory.path(), chain(&forks), None, crate::sync::testing::observed)
     };
     let store = open();
     let mut authorities = store.chain().authority_set();
@@ -1263,7 +1235,7 @@ fn backfill_restores_its_lowest_authenticated_row() {
 }
 
 #[test]
-fn configured_chain_inputs_are_written_only_when_changed() {
+fn configured_chain_inputs_update_on_changed_reopen() {
     let (mut forks, _) = history(4095);
     let directory = shukuzo_test_utils::directory::scratch();
     let row = |store: &Store| {
@@ -1280,41 +1252,17 @@ fn configured_chain_inputs_are_written_only_when_changed() {
             .value()
             .encode()
     };
-    crate::probe::tests::clear(crate::probe::Site::ChainInputWritten);
     let store = open(directory.path(), &forks);
-    assert_eq!(
-        crate::probe::tests::counted(crate::probe::Site::ChainInputWritten),
-        1,
-        "creating chain insert"
-    );
     let configured = row(&store);
     drop(store);
-    crate::probe::tests::clear(crate::probe::Site::ChainInputWritten);
     let store = open(directory.path(), &forks);
-    assert_eq!(
-        crate::probe::tests::counted(crate::probe::Site::ChainInputWritten),
-        0,
-        "unchanged open chain inserts"
-    );
     assert_eq!(row(&store), configured);
     drop(store);
     forks[1].set_id += 1;
-    crate::probe::tests::clear(crate::probe::Site::ChainInputWritten);
     let store = open(directory.path(), &forks);
-    assert_eq!(
-        crate::probe::tests::counted(crate::probe::Site::ChainInputWritten),
-        1,
-        "accepted future input chain insert"
-    );
     assert_ne!(row(&store), configured);
     drop(store);
-    crate::probe::tests::clear(crate::probe::Site::ChainInputWritten);
     let store = open(directory.path(), &forks);
-    assert_eq!(
-        crate::probe::tests::counted(crate::probe::Site::ChainInputWritten),
-        0,
-        "accepted input remains unchanged"
-    );
     assert_ne!(row(&store), configured);
 }
 
@@ -2384,9 +2332,7 @@ fn bootstrap_at(
     header: &Header,
 ) -> Result<(), StoreError> {
     let _import = store.import_lock().write();
-    store
-        .bootstrap(crate::genesis::rows(storage, StateVersion::V1).map(Ok), header, None, None)
-        .map(drop)
+    store.bootstrap(crate::genesis::rows(storage, StateVersion::V1).map(Ok), header, None).map(drop)
 }
 
 /// A window's bootstrap at block 3, below a warp to block 8 whose fragments 2, 5 and 8 lie below

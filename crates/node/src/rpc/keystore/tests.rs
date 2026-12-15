@@ -33,24 +33,3 @@ fn aura_keys_missing_under_babe_are_copied_without_overwriting() {
         assert_eq!(local.raw_public_keys(key_types::BABE).unwrap().len(), 2);
     }
 }
-
-/// A keystore directory with the earlier generational layout's `HEAD` is refused, naming it,
-/// before any key is read or written.
-#[tokio::test]
-async fn a_generational_keystore_is_refused() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let path = directory.path().join("keystore");
-    std::fs::create_dir(&path).unwrap();
-    std::fs::write(path.join("HEAD"), [1, 0, 0, 0, 1, 0, 0, 0]).unwrap();
-    let chain = directory.path().join("chain.json");
-    let document = shukuzo_test_support::generated::document(&[]);
-    std::fs::write(&chain, &document).unwrap();
-    let (_, mut config) = crate::tests::configured(
-        &document,
-        &["--chain", chain.to_str().unwrap(), "--base-path", directory.path().to_str().unwrap()],
-    );
-    config.keystore = KeystoreConfig::Path { path: path.clone(), password: None };
-    let refusal = super::prepare(&config).map(drop).unwrap_err().to_string();
-    assert!(refusal.contains(&format!("keystore {}", path.display())), "{refusal}");
-    assert_eq!(std::fs::read_dir(&path).unwrap().count(), 1);
-}

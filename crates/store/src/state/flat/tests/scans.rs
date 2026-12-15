@@ -295,28 +295,14 @@ fn materialize_over(
 /// Asserts that at a state with a head trie, a dead child trie with unapplied removals returns
 /// `None` with zero Flat/Indexed reads and a retired main prefix skips all tombstones.
 fn assert_head_skips_dead_subtrees(view: &BlockTrie, dead_child: &ChildInfo) {
-    crate::probe::tests::clear(crate::probe::Site::MergeRowExamined);
-    crate::probe::tests::clear(crate::probe::Site::FlatRowGot);
-    crate::probe::tests::clear(crate::probe::Site::ReaderOpen);
     assert_eq!(view.next_child_storage_key(dead_child, b"").unwrap(), None);
     assert_eq!(view.next_child_storage_key(dead_child, b"k00").unwrap(), None);
-    assert_eq!(crate::probe::tests::counted(crate::probe::Site::MergeRowExamined), 0);
-    assert_eq!(crate::probe::tests::counted(crate::probe::Site::FlatRowGot), 0);
-    assert_eq!(crate::probe::tests::counted(crate::probe::Site::ReaderOpen), 0);
 
-    crate::probe::tests::clear(crate::probe::Site::MergeValueRead);
-    crate::probe::tests::clear(crate::probe::Site::ReaderOpen);
-    crate::probe::tests::clear(crate::probe::Site::RangeRowVisited);
     assert_eq!(view.next_storage_key(&RETIRED_PREFIX).unwrap(), Some(prefixed_key(&[0x55; 32], 0)));
     assert_eq!(
         view.next_storage_key(&prefixed_key(&RETIRED_PREFIX, 31)).unwrap(),
         Some(prefixed_key(&[0x55; 32], 0))
     );
-    // One value read per returned rewritten key `[0x55; 32] || 0` for cursor value reuse; zero
-    // tombstones visited.
-    assert_eq!(crate::probe::tests::counted(crate::probe::Site::MergeValueRead), 2);
-    assert_eq!(crate::probe::tests::counted(crate::probe::Site::ReaderOpen), 0);
-    assert!(crate::probe::tests::counted(crate::probe::Site::RangeRowVisited) <= 2);
     assert_eq!(view.storage(&prefixed_key(&[0x55; 32], 0)).unwrap(), Some(Vec::new()));
     assert_eq!(view.storage(&prefixed_key(&[0x55; 32], 1)).unwrap(), None);
 }

@@ -4,7 +4,6 @@
 use core::num::NonZeroU32;
 use core::time::Duration;
 use std::fs;
-use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -226,75 +225,5 @@ fn hash_files_refuse_missing_or_wrong_trailer() {
         let path = scratch.path().join("hashes-0");
         fs::write(&path, &bad).unwrap();
         assert!(matches!(Hashes::open(scratch.path()), Err(WarpError::Foreign { .. })), "{bad:?}");
-    }
-}
-
-#[test]
-fn convert_appends_trailer_atomically_and_is_idempotent() {
-    let scratch = shukuzo_test_utils::directory::scratch();
-    let absent = scratch.path().join("absent-history");
-    crate::history::hashes::convert(&absent, shukuzo_store::sync::testing::observed).unwrap();
-    assert!(!absent.exists());
-
-    let directory = scratch.path().join("history");
-    let received = directory.join("received");
-    fs::create_dir_all(&received).unwrap();
-    fs::write(received.join("keep"), b"received-data").unwrap();
-    fs::write(directory.join("hashes-9.partial"), [0xAA_u8; 32]).unwrap();
-    fs::write(directory.join("hashes-2.mig.tmp"), b"interrupted").unwrap();
-
-    let run0: Vec<u8> = [1_u8, 2, 3].into_iter().flat_map(|byte| [byte; 32]).collect();
-    let run1: Vec<u8> = [4_u8, 5, 6]
-        .into_iter()
-        .flat_map(|byte| [byte; 32])
-        .chain(*crate::history::hashes::TRAILER)
-        .collect();
-    let path0 = directory.join("hashes-2");
-    let path1 = directory.join("hashes-5");
-    fs::write(&path0, &run0).unwrap();
-    fs::write(&path1, &run1).unwrap();
-    let ino0_before = fs::metadata(&path0).unwrap().ino();
-    let ino1_before = fs::metadata(&path1).unwrap().ino();
-
-    crate::history::hashes::convert(&directory, shukuzo_store::sync::testing::observed).unwrap();
-    assert!(!directory.join("hashes-2.mig.tmp").exists());
-    assert!(directory.join("hashes-9.partial").exists());
-    assert_eq!(fs::read(received.join("keep")).unwrap(), b"received-data");
-    assert_eq!(
-        fs::read(&path0).unwrap(),
-        [run0.as_slice(), crate::history::hashes::TRAILER].concat()
-    );
-    assert_eq!(fs::read(&path1).unwrap(), run1);
-    assert_ne!(fs::metadata(&path0).unwrap().ino(), ino0_before);
-    assert_eq!(fs::metadata(&path1).unwrap().ino(), ino1_before);
-
-    // Retry is a no-op and leaves already-trailed files untouched.
-    let ino0_after = fs::metadata(&path0).unwrap().ino();
-    crate::history::hashes::convert(&directory, shukuzo_store::sync::testing::observed).unwrap();
-    assert_eq!(fs::metadata(&path0).unwrap().ino(), ino0_after);
-
-    let hashes = Hashes::open(&directory).unwrap();
-    assert_eq!(hashes.top(), Some(5));
-    for (block, byte) in (0..=5_u32).zip(1..=6_u8) {
-        assert_eq!(hashes.record(block).unwrap(), sp_core::H256::repeat_byte(byte));
-    }
-
-    for (name, bytes) in [
-        ("hashes-0", Vec::new()),
-        ("hashes-0", vec![0_u8; 7]),
-        ("hashes-0", crate::history::hashes::TRAILER.to_vec()),
-        ("hashes-0", vec![0_u8; 33]),
-        ("hashes-0", vec![0_u8; 64]),
-        ("hashes-0", [&[0_u8; 32][..], b"SZHSH999"].concat()),
-        ("foreign", vec![0_u8; 32]),
-    ] {
-        let bad = shukuzo_test_utils::directory::scratch();
-        fs::write(bad.path().join(name), &bytes).unwrap();
-        assert!(
-            crate::history::hashes::convert(bad.path(), shukuzo_store::sync::testing::observed)
-                .is_err(),
-            "{name} len={}",
-            bytes.len()
-        );
     }
 }

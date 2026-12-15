@@ -110,7 +110,7 @@ impl History {
         blocks_per_file: u32,
         forks: &[AuthoritySetHardFork<Block>],
     ) -> Arc<Store> {
-        Store::open(
+        shukuzo_store::testing::open(
             path,
             shukuzo_store::chain::Request::new(
                 &shukuzo_test_support::spec::small(forks),
@@ -121,15 +121,8 @@ impl History {
             .unwrap()
             .0,
             Some(shukuzo_store::pruning::Pruning::default()),
-            shukuzo_store::Resources {
-                hasher: shukuzo_store::SeedableRandomState::fixed(),
-                effects: shukuzo_store::sync::testing::observed,
-                budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
-            },
-            None,
-            &crate::RANDOMNESS,
+            shukuzo_store::sync::testing::observed,
         )
-        .unwrap()
     }
 
     /// The encoded justification of block `index`, signed by the one authority of set 0.
@@ -166,23 +159,15 @@ impl History {
     /// Bootstraps at the first block and commits the rest, closing as an import does.
     pub(crate) fn import(&self, store: &Store) {
         let finalized = self.finalized(store);
-        {
-            let _import = store.import_lock().write();
-            let _ = store
-                .bootstrap(
-                    self.states[0].iter().map(|(key, value)| {
-                        Ok(shukuzo_store::Row {
-                            child: None,
-                            key: key.clone(),
-                            value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
-                        })
-                    }),
-                    finalized[0].header(),
-                    finalized[0].justification(),
-                    None,
-                )
-                .unwrap();
-        }
+        shukuzo_store::testing::bootstrap(
+            store,
+            self.states[0].iter().map(|(key, value)| shukuzo_store::Row {
+                child: None,
+                key: key.clone(),
+                value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
+            }),
+            &finalized[0],
+        );
         settle(store);
         for (index, finalized) in finalized.iter().enumerate().skip(1) {
             self.commit(store, index, finalized);
@@ -506,23 +491,15 @@ fn finalized_aux_survives_kill() {
     if let Some(path) = std::env::var_os(CHILD) {
         let store = history.open(Path::new(&path));
         let finalized = history.finalized(&store);
-        {
-            let _import = store.import_lock().write();
-            let _ = store
-                .bootstrap(
-                    history.states[0].iter().map(|(key, value)| {
-                        Ok(shukuzo_store::Row {
-                            child: None,
-                            key: key.clone(),
-                            value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
-                        })
-                    }),
-                    finalized[0].header(),
-                    finalized[0].justification(),
-                    None,
-                )
-                .unwrap();
-        }
+        shukuzo_store::testing::bootstrap(
+            &store,
+            history.states[0].iter().map(|(key, value)| shukuzo_store::Row {
+                child: None,
+                key: key.clone(),
+                value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
+            }),
+            &finalized[0],
+        );
         settle(&store);
         let aux = |key: &'static [u8]| [(key, b"value".as_slice())];
         AuxStore::insert_aux(&*store, &aux(b"before"), &[]).unwrap();
@@ -607,7 +584,6 @@ fn declared_at_second(history: &History, path: &Path) -> Arc<Store> {
                     })
                 }),
                 first.header(),
-                first.justification(),
                 None,
             )
             .unwrap();

@@ -75,12 +75,27 @@ fn held_state_reclamation() {
     );
 }
 
+/// Physical kept files present in `directory` (64-hex content-addressed file names).
+fn kept_files(directory: &std::path::Path) -> usize {
+    let mut count = 0;
+    for entry in std::fs::read_dir(directory).unwrap() {
+        let name = entry.unwrap().file_name();
+        if name.to_str().is_some_and(|name| {
+            name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }) {
+            count += 1;
+        }
+    }
+    count
+}
+
 /// The same close and removal sequence advances both stores through three native boundaries.
 #[test]
 fn captured_history_preserves_answers_without_holding_the_floor() {
-    let (_held_dir, held_chain, held, mut held_headers) = super::finalized_chain(Some(4), 2);
-    let (_control_dir, control_chain, control, mut control_headers) =
-        super::finalized_chain(Some(4), 2);
+    let (held_dir, held_chain, held, mut held_headers) =
+        crate::store::backend::tests::finalized_chain(Some(4), 2);
+    let (control_dir, control_chain, control, mut control_headers) =
+        crate::store::backend::tests::finalized_chain(Some(4), 2);
     for store in [&held, &control] {
         crate::store::tests::drain(store);
         super::settle(store).unwrap();
@@ -118,12 +133,17 @@ fn captured_history_preserves_answers_without_holding_the_floor() {
             held_pages.0,
             control_pages.0,
         );
-        assert!(held.footprint() <= control.footprint() + 4);
+        let (held_files, control_files) =
+            (kept_files(held_dir.path()), kept_files(control_dir.path()));
+        assert!(
+            held_files > control_files && held_files <= control_files + 4,
+            "held keeps only its captured files: held={held_files} control={control_files}"
+        );
         from = through;
     }
     drop(capture);
     crate::prune::retired(&held, &held.core().files.write()).unwrap();
-    assert_eq!(held.footprint(), control.footprint());
+    assert_eq!(kept_files(held_dir.path()), kept_files(control_dir.path()));
 }
 
 fn old_answers(

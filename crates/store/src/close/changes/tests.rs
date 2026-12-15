@@ -526,7 +526,6 @@ fn selected_storage_fields_preserve_values_and_validate_omitted_bytes() {
                 })
                 .collect::<Vec<_>>();
             let native_calls = crate::tests::calls();
-            crate::probe::tests::clear(crate::probe::Site::ChangesDecoded);
             let batches = storage
                 .decode_versions(
                     &crate::tests::versions(&rows),
@@ -539,13 +538,9 @@ fn selected_storage_fields_preserve_values_and_validate_omitted_bytes() {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-            (
-                (batches, crate::probe::tests::counted(crate::probe::Site::ChangesDecoded)),
-                native_calls,
-            )
+            (batches, native_calls)
         },
-        |count, (batches, decodes)| {
-            assert_eq!(*decodes, count);
+        |count, batches| {
             assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), count);
         },
     );

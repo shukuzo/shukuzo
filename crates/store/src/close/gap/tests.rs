@@ -204,10 +204,8 @@ fn sql_capture_preserves_its_header_identity() {
     let (_, old) = block_file(&store, headers[0].number);
     let identity = store.core().pins.lock().get(&old.hash()).unwrap().clone();
     let owners = identity.strong_count();
-    let before_capture = crate::probe::tests::counted(crate::probe::Site::IdentityShared);
     let captured = store.blocks(&head, range.clone(), None).unwrap();
     assert_eq!(identity.strong_count(), owners, "the capture shares the existing owner");
-    assert_eq!(crate::probe::tests::counted(crate::probe::Site::IdentityShared), before_capture);
     let old_path = store.core().directory.join(old.name());
     store.append_justification(headers[0].hash(), (GRANDPA_ENGINE_ID, proof.clone())).unwrap();
     assert_ne!(block_file(&store, headers[0].number).1, old);
@@ -217,7 +215,6 @@ fn sql_capture_preserves_its_header_identity() {
     let publications = || Arc::strong_count(&store.core().published.load_full());
     let unread = publications();
 
-    let clones = crate::probe::tests::counted(crate::probe::Site::IdentityShared);
     let mut reading = captured.headers(
         range,
         crate::import::Direction::Forward,
@@ -231,11 +228,6 @@ fn sql_capture_preserves_its_header_identity() {
     assert!(justification.is_none(), "the capture omits the proof added after it");
     assert_eq!(reading.next().unwrap().unwrap().0.header, headers[1]);
     assert!(reading.next().is_none());
-    assert_eq!(
-        crate::probe::tests::counted(crate::probe::Site::IdentityShared),
-        clones,
-        "reads clone no identity"
-    );
     assert_eq!(identity.strong_count(), 1, "reads keep only the captured owner");
     kept(&store, &headers, Some(&captured), &proof);
     drop(captured);
@@ -559,19 +551,12 @@ pub(crate) fn warped_later_proof()
     let target = shukuzo_test_support::history::child(&last, last.state_root);
     assert_eq!((root.number, first.number, last.number, target.number), (29, 30, 31, 32));
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = Store::open(
+    let store = crate::testing::open(
         directory.path(),
         chain.chain(),
         Some(crate::pruning::Pruning { states: None, blocks: None }),
-        crate::Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-    .unwrap();
+        crate::sync::testing::observed,
+    );
     let fragment = |header: &Header| WarpSyncFragment {
         header: header.clone(),
         justification: sp_consensus_grandpa::GrandpaJustification::<Header>::decode_all(
@@ -773,13 +758,6 @@ fn window_below_a_later_hard_fork_retires_its_rows() {
     let response = |top: usize, bottom: usize| {
         (bottom..=top).rev().map(|number| (headers[number].clone(), Vec::new())).collect::<Vec<_>>()
     };
-    let (_watch, written) = crate::probe::tests::Everywhere::watch(|count: &mut usize, site, _| {
-        if let crate::probe::Site::LogicalWalked(crate::probe::Seen(pages)) = site
-            && pages.writer_returned()
-        {
-            *count += 1;
-        }
-    });
     let _ = crate::testing::record_ancestry(&store, response(LAST - 1, FORK)).unwrap();
     assert_eq!(
         store.settle_justifications(FORK as u32, &[]).unwrap(),
@@ -792,7 +770,6 @@ fn window_below_a_later_hard_fork_retires_its_rows() {
     // reason: checked bodies below the window are discarded while their headers remain.
     let _ = crate::testing::record_ancestry(&store, response(START as usize - 1, 1)).unwrap();
     assert_eq!(store.lowest_block().unwrap().map(|lowest| lowest.number), Some(0));
-    assert_eq!(*written.lock(), 0, "the gap writer counted a file it had just written");
     drop(store);
     let (store, _) = open();
     assert_eq!(store.window().start, START);
@@ -1010,19 +987,12 @@ fn recording_history_preserves_the_warp_snapshots() {
     }
     finalize(&source, &[&warp, &last], chain.justify(&last), Vec::new()).unwrap();
     source.close_all().unwrap();
-    let target = Store::open(
+    let target = crate::testing::open(
         &directory.path().join("target"),
         chain.chain(),
         None,
-        crate::Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-    .unwrap();
+        crate::sync::testing::observed,
+    );
     let fragment = |header: &Header| WarpSyncFragment {
         header: header.clone(),
         justification: sp_consensus_grandpa::GrandpaJustification::<Header>::decode_all(

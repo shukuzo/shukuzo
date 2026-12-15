@@ -194,7 +194,6 @@ impl TrieUpdate {
                         .is_some_and(|found| found != key && found.starts_with(key)))
                 })? =>
             {
-                crate::probe::count(crate::probe::Site::ContinuedUpdate, 1);
                 previous
             }
             Some(_) | None => Self::unchanged(parent, None),
@@ -222,7 +221,6 @@ impl TrieUpdate {
                     && previous
                         .continued_by(&main, &children, |key| rows.extends_absent(key))? =>
             {
-                crate::probe::count(crate::probe::Site::ContinuedUpdate, 1);
                 previous
             }
             Some(_) | None => Self::unchanged(parent.main.root(), Some(parent.clone())),
@@ -982,7 +980,6 @@ fn lost<F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send +
     root: &H256,
     transaction: &mut BackendTransaction<BlakeTwo256>,
 ) -> Result<Lost, StoreError> {
-    crate::probe::count(crate::probe::Site::LostChild, 1);
     let mut nodes = Delta::prefixed(|hash: &H256, prefix: Prefix<'_>| read(hash, prefix));
     let space = child.keyspace();
     let mut retired = sp_trie::KeySpacedDBMut::new(transaction, space);

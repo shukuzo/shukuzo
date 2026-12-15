@@ -296,7 +296,6 @@ impl Identity {
             }
             Err(error) => return Err(error),
         };
-        crate::probe::count(crate::probe::Site::LengthChecked, 1);
         if metadata.len() != self.file.bytes() {
             self.checked.lock().damaged(&self.file.hash());
             return Err(StoreError::FileLengthMismatch { file: self.file });
@@ -311,7 +310,6 @@ impl Identity {
     /// Another owner of this identity, for a holder that outlives the publication owning it;
     /// reads borrow instead.
     fn share(self: &Arc<Self>) -> Arc<Self> {
-        crate::probe::count(crate::probe::Site::IdentityShared, 1);
         Arc::clone(self)
     }
 }
@@ -1216,7 +1214,14 @@ pub(crate) mod tests {
         let file = record(&store, b"retired identity");
         let kind = Kind::Chain(crate::file::Chain::Block);
         let first = store.pin(&kind, 1).unwrap();
-        let record = store.core().published.load_full().published.catalogue[&(kind.clone(), 1)]
+        let record = store
+            .core()
+            .published
+            .load_full()
+            .published
+            .catalogue
+            .get(&(kind.clone(), 1))
+            .unwrap()
             .record()
             .clone();
         let _files = store.core().files.write();

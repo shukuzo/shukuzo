@@ -772,11 +772,19 @@ fn slice_refuses_tampering() {
     let (_, value) =
         changed.get_mut(&None).unwrap().iter_mut().find(|(key, _)| key.len() >= 32).unwrap();
     value.push(0);
+    let justification = shukuzo_core::scale::decode_all::<
+        sp_consensus_grandpa::GrandpaJustification<Header>,
+    >(proof)
+    .unwrap();
+    store
+        .warp(&[shukuzo_store::finality::WarpSyncFragment {
+            header: finalized.header().clone(),
+            justification,
+        }])
+        .unwrap();
     {
         let _import = store.import_lock().write();
-        let _ = store
-            .bootstrap(rows(&changed).map(Ok), finalized.header(), finalized.justification(), None)
-            .unwrap_err();
+        let _ = store.bootstrap(rows(&changed).map(Ok), finalized.header(), None).unwrap_err();
     }
     drop(store);
 

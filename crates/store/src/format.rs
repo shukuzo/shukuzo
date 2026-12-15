@@ -14,12 +14,6 @@ pub const STORE: u32 = 1;
 /// requires this version in `version[()]`.
 pub const STATE: u32 = 1;
 
-/// The development chain database version the one-time converter accepts in `metadata[0]`.
-pub(crate) const SOURCE_STORE: u32 = 11;
-
-/// The development state database version the one-time converter accepts in `state_metadata[0]`.
-pub(crate) const SOURCE_STATE: u32 = 3;
-
 /// The magic opening every kept file's packed footer, file format 1; native readers refuse every
 /// other.
 pub(crate) const FILE: &[u8; 8] = b"SZPKD001";

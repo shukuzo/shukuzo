@@ -1,6 +1,4 @@
 use core::fmt;
-use core::ops::RangeInclusive;
-use std::time::Instant;
 
 /// A block rate formatted to two decimal places for tracing fields.
 struct Rate(f64);
@@ -122,29 +120,6 @@ impl Settling {
                 tracing::info!(target: "shukuzo::store", from = *from, to = *to, "Finishing")
             }
         }
-    }
-}
-
-/// The closing worker's derivation of the index files an earlier version left to a lookup or the
-/// upgrade forgot, as stated so far: when it last stated its progress.
-#[derive(Debug, Default)]
-pub struct Deriving {
-    stated: Option<Instant>,
-}
-
-impl Deriving {
-    /// States at `now` the closed blocks `remaining` the derivation has yet to reach: first as it
-    /// begins, then at most every 5 seconds, as the status line is written.
-    pub fn announce(&mut self, remaining: &RangeInclusive<u32>, now: Instant) {
-        if self
-            .stated
-            .is_some_and(|stated| now.saturating_duration_since(stated) < crate::informant::STATUS)
-        {
-            return;
-        }
-        self.stated = Some(now);
-        let (block, to) = (*remaining.start(), *remaining.end());
-        tracing::info!(target: "shukuzo::store", block, to, "Deriving");
     }
 }
 

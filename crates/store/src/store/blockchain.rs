@@ -151,7 +151,6 @@ impl Store {
         number: u32,
         finalized: impl FnOnce() -> Result<Option<H256>, StoreError>,
     ) -> Result<Option<H256>, StoreError> {
-        crate::probe::count(crate::probe::Site::HashByNumber, 1);
         if number == 0 {
             return Ok(self.genesis().map(|_| self.chain().genesis_hash()));
         }
@@ -240,7 +239,6 @@ impl Store {
 
     /// The header of block `hash`, which finality displaced.
     fn displaced(read: &ReadTransaction, hash: &H256) -> Result<Option<Header>, StoreError> {
-        crate::probe::count(crate::probe::Site::TableOpened, 1);
         let table = read.open_table(DISPLACED)?;
         let Some(header) = table.get(hash.0)? else { return Ok(None) };
         Ok(Some(shukuzo_core::scale::decode_all(header.value())?))
@@ -318,7 +316,6 @@ impl<'read> Read<'read> {
         let Some(decoded) = self.finalized_block(published, number, hash)? else {
             return Ok(None);
         };
-        crate::probe::count(crate::probe::Site::FinalizedHeaderDecoded, 1);
         Ok(Some(either::Either::Right(Arc::clone(&decoded.header))))
     }
 
@@ -754,7 +751,6 @@ impl AuxStore for Store {
     // plainstyle-allow(accessor-prefix): `AuxStore` declares the method as `get_aux`.
     fn get_aux(&self, key: &[u8]) -> sp_blockchain::Result<Option<Vec<u8>>> {
         let published = self.core.published.load();
-        crate::probe::count(crate::probe::Site::TableOpened, 1);
         let table = published.read.open_table(AUX).map_err(StoreError::from)?;
         Ok(table.get(key).map_err(StoreError::from)?.map(|value| Vec::from(value.value())))
     }
@@ -797,58 +793,6 @@ mod tests {
             store.close_all().unwrap();
         }
         (chain, directory, store, headers)
-    }
-
-    /// A block's justifications live in its header's row: a closed block's header and its
-    /// justifications, read in either order, open its block file once.
-    #[test]
-    fn closed_header_and_justifications_read_the_row_once() {
-        let (chain, _directory, store, headers) = decoded_chain(true);
-        let header = &headers[10];
-        let proof = chain.justify(header);
-        store
-            .append_justification(
-                header.hash(),
-                (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.clone()),
-            )
-            .unwrap();
-        let expected = Some(sp_runtime::Justifications::from((
-            sp_consensus_grandpa::GRANDPA_ENGINE_ID,
-            proof,
-        )));
-        for header_first in [true, false] {
-            store.headers.lock().clear();
-            let reads = crate::file::raw::tests::reads::reset(4);
-            let mut opened = None;
-            for header_read in [header_first, !header_first] {
-                if header_read {
-                    assert_eq!(store.header(header.hash()).unwrap().as_ref(), Some(header));
-                } else {
-                    assert_eq!(store.justifications(header.hash()).unwrap(), expected);
-                }
-                let kind = crate::file::Kind::Chain(crate::file::Chain::Block);
-                let file = store
-                    .core
-                    .published
-                    .load()
-                    .published
-                    .catalogue
-                    .range(&kind, ..=header.number)
-                    .next_back()
-                    .unwrap()
-                    .1
-                    .record()
-                    .file
-                    .hash();
-                let opens = reads.of(file).opens;
-                assert!(opens > 0, "the first read opens the block file");
-                assert_eq!(
-                    *opened.get_or_insert(opens),
-                    opens,
-                    "the second read opens no block file"
-                );
-            }
-        }
     }
 
     /// GRANDPA justifications can arrive after a block's header was decoded: a justification

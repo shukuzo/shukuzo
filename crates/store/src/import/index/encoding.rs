@@ -1,18 +1,23 @@
-use arrow::array::Array;
-use arrow::datatypes::FieldRef;
-use shukuzo_core::memory::Charge;
 use std::fmt;
 use std::sync::Arc;
 
-use super::boundary::Boundary;
-use super::domain::TypeDomain;
-use super::extract::alignment_error;
+use arrow::array::Array;
+use arrow::datatypes::FieldRef;
+use shukuzo_core::memory::Charge;
+
 use crate::StoreError;
+use crate::import::index::boundary::Boundary;
+use crate::import::index::domain::TypeDomain;
+use crate::import::index::extract;
 
 /// The logical value domain and encoding in force at one block.
 pub struct LookupEncoding {
     encoding: Encoding,
-    _allocation: Charge,
+    #[expect(
+        dead_code,
+        reason = "keeps the boundary encoding allocation charged while this lookup encoding lives"
+    )]
+    allocation: Charge,
 }
 
 enum Encoding {
@@ -41,10 +46,14 @@ impl LookupEncoding {
         {
             let mut owner = charge.split(0);
             owner.grow(size_of::<Boundary>())?;
-            let boundary = Boundary::new(older, current, &mut owner).map_err(alignment_error)?;
-            return Ok(Self { encoding: Encoding::Boundary(Box::new(boundary)), _allocation: owner });
+            let boundary =
+                Boundary::new(older, current, &mut owner).map_err(extract::alignment_error)?;
+            return Ok(Self {
+                encoding: Encoding::Boundary(Box::new(boundary)),
+                allocation: owner,
+            });
         }
-        Ok(Self { encoding: Encoding::Run(Arc::clone(current)), _allocation: charge.split(0) })
+        Ok(Self { encoding: Encoding::Run(Arc::clone(current)), allocation: charge.split(0) })
     }
 
     /// The field used to bind the current run's value. Its owner is this encoding.
@@ -65,10 +74,10 @@ impl LookupEncoding {
     ) -> Result<[Option<Vec<u8>>; 2], StoreError> {
         match &self.encoding {
             Encoding::Run(domain) => {
-                Ok([None, domain.seek(value, row, charge).map_err(alignment_error)?])
+                Ok([None, domain.seek(value, row, charge).map_err(extract::alignment_error)?])
             }
             Encoding::Boundary(boundary) => {
-                boundary.seeks(value, row, charge).map_err(alignment_error)
+                boundary.seeks(value, row, charge).map_err(extract::alignment_error)
             }
         }
     }

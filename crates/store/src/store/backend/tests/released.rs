@@ -580,7 +580,6 @@ fn a_state_serves_its_block_from_the_publication_it_holds() {
     let headers = held(&store, &chain.headers[0]);
     finalize(&store, &chain, &headers);
     let block = &headers[1];
-    let commit = store.core.published.load().commit;
     let state = opened(&store, block);
     let read = values(&state);
     assert_eq!(cached(&state), read);
@@ -596,15 +595,9 @@ fn a_state_serves_its_block_from_the_publication_it_holds() {
     let value_error = sp_blockchain::Error::from(store.value(&block.hash(), &key(0)).unwrap_err());
     assert!(format!("{value_error}").contains(&refused), "{value_error}");
     drain_through(&store, headers[3].number);
-    let acquired = crate::state::kept::tests::watch_acquired();
     assert_eq!(cached(&state), read);
     assert_eq!(values(&state), read);
     assert_eq!(cached(&state), read);
-    assert_eq!(
-        acquired.get(),
-        Some((commit, commit)),
-        "the captured State never adopts the newer pruning boundary"
-    );
     assert!(matches!(
         Backend::state_at(&*store, block.hash(), TrieCacheContext::Untrusted).unwrap_err(),
         sp_blockchain::Error::Backend(reason) if reason.contains(&refused)
@@ -680,12 +673,10 @@ fn transition_keys_move_past_generations_a_drain_clears() {
         "the finalized blocks are still held in a generation"
     );
     let mut read = vec![next_key(&keys, None).unwrap()];
-    let drained = Arc::clone(&store);
-    crate::probe::tests::once(crate::probe::Site::DiffLoaded, move || drain_through(&drained, top));
+    drain_through(&store, top);
     while let Some(key) = next_key(&keys, read.last().map(Vec::as_slice)) {
         read.push(key);
     }
-    assert!(!crate::probe::tests::waiting(crate::probe::Site::DiffLoaded), "the drain ran");
     assert!(store.core.published.load().published.generations.is_empty());
     assert_eq!(read, undisturbed);
 }

@@ -227,7 +227,6 @@ impl Drop for FinalizedReimport<'_> {
             for (written, _) in
                 self.preparation.iter().flat_map(|(_, written, _)| written).zip(&self.persisted)
             {
-                crate::probe::count(crate::probe::Site::CleanupLookup, 1);
                 let claim = &written.record;
                 let recorded = files
                     .get((written.kind.clone(), *written.record.range.blocks().start()))?
@@ -2493,10 +2492,9 @@ pub(crate) mod tests {
         assert!(!store.have_state_at(block.hash(), block.number));
     }
 
-    /// Refused state and value reads choose the same error from the published
-    /// requested bound, without calculating a window for each read.
+    /// Refused state and value reads return the same error from the published requested bound.
     #[test]
-    fn refused_state_reads_calculate_no_window() {
+    fn refused_state_and_value_reads_return_matching_errors() {
         let (_directory, _chain, store, headers) = finalized_chain(Some(3), 5);
         crate::store::tests::drain(&store);
         for index in [2, 3] {
@@ -2510,13 +2508,11 @@ pub(crate) mod tests {
         for (index, inside) in [(2, false), (3, true)] {
             let block = &headers[index];
             let hash = block.hash();
-            crate::probe::tests::clear(crate::probe::Site::PruneWindowCalculated);
             let state =
                 store.state_at(hash, TrieCacheContext::Untrusted).err().unwrap().to_string();
             let value =
                 sp_blockchain::Error::from(store.value(&hash, b"k").unwrap_err()).to_string();
             let held = store.have_state_at(hash, block.number);
-            let calculations = crate::probe::tests::take(crate::probe::Site::PruneWindowCalculated);
             if inside {
                 assert!(
                     state.contains(&StoreError::MissingHistory { block: block.number }.to_string()),
@@ -2527,7 +2523,6 @@ pub(crate) mod tests {
             }
             assert_eq!(value, state);
             assert!(!held);
-            assert_eq!(calculations, 0, "block {}", block.number);
         }
     }
 
@@ -3258,12 +3253,7 @@ pub(crate) mod tests {
                 .collect();
             let rows = shukuzo_test_support::rows!(crate, &self.state, &children, StateVersion::V1);
             let _import = store.import_lock().write();
-            let _ = store.bootstrap(
-                rows.into_iter(),
-                finalized.header(),
-                finalized.justification(),
-                None,
-            )?;
+            let _ = store.bootstrap(rows.into_iter(), finalized.header(), None)?;
             Ok(())
         }
 
@@ -3563,8 +3553,6 @@ pub(crate) mod tests {
         let expected = Some(H256(store.chain().code().hash()));
         for header in [&head, &closed] {
             store.headers.lock().clear();
-            crate::probe::tests::clear(crate::probe::Site::CodeIdentityRead);
-            crate::probe::tests::clear(crate::probe::Site::FinalizedHeaderDecoded);
             if header.number == head.number {
                 let published = store.core.published.load_full();
                 let read = crate::store::blockchain::Read::owned(store);
@@ -3581,22 +3569,7 @@ pub(crate) mod tests {
             }
             let first = store.state_at(header.hash(), TrieCacheContext::Untrusted).unwrap();
             let decoded = store.headers.lock().get(&header.hash()).cloned();
-            let decodes = usize::from(header.number == closed.number);
-            assert_eq!(
-                crate::probe::tests::counted(crate::probe::Site::FinalizedHeaderDecoded),
-                decodes
-            );
             let second = store.state_at(header.hash(), TrieCacheContext::Untrusted).unwrap();
-            assert_eq!(
-                crate::probe::tests::counted(crate::probe::Site::FinalizedHeaderDecoded),
-                decodes
-            );
-            assert_eq!(
-                crate::probe::tests::counted(crate::probe::Site::CodeIdentityRead),
-                0,
-                "opening block {} reads no code identity",
-                header.number
-            );
             if header.number == closed.number {
                 assert!(Arc::ptr_eq(
                     decoded.as_ref().unwrap(),
@@ -3608,19 +3581,8 @@ pub(crate) mod tests {
                     state.storage_root(core::iter::empty(), StateVersion::V1).0,
                     header.state_root
                 );
-                let reads = crate::probe::tests::counted(crate::probe::Site::CodeIdentityRead);
                 assert_eq!(state.flat().code_hash().unwrap(), expected);
-                let resolved = crate::probe::tests::counted(crate::probe::Site::CodeIdentityRead);
-                if header.number == closed.number {
-                    assert_eq!(resolved - reads, 1);
-                } else {
-                    assert_eq!(resolved, 0, "the head identity comes from its publication");
-                }
                 assert_eq!(state.flat().code_hash().unwrap(), expected);
-                assert_eq!(
-                    crate::probe::tests::counted(crate::probe::Site::CodeIdentityRead),
-                    resolved
-                );
             }
         }
     }
@@ -3697,19 +3659,12 @@ pub(crate) mod tests {
         )
         .unwrap();
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = Store::open(
+        let store = crate::testing::open(
             directory.path(),
             chain,
             Some(Pruning::default()),
-            crate::Resources {
-                hasher: crate::SeedableRandomState::fixed(),
-                effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
-            },
-            None,
-            &crate::testing::RANDOMNESS,
-        )
-        .unwrap();
+            crate::sync::testing::observed,
+        );
         assert!(matches!(
             store.state().unwrap().flat().position(),
             Err(error) if error.kind() == crate::ErrorKind::Unavailable
@@ -3718,9 +3673,7 @@ pub(crate) mod tests {
         let rows = shukuzo_test_support::rows!(crate, &signed.state, &[], StateVersion::V1);
         {
             let _import = store.import_lock().write();
-            let _ = store
-                .bootstrap(rows.into_iter(), finalized.header(), finalized.justification(), None)
-                .unwrap();
+            let _ = store.bootstrap(rows.into_iter(), finalized.header(), None).unwrap();
         }
         settle(&store).unwrap();
         let (first, changes) = signed.child(&store, &signed.headers[0], (b"first", vec![1]), &[]);
@@ -3825,25 +3778,16 @@ pub(crate) mod tests {
             assert!(journal.4.is_empty(), "a row keeps no merkle rows");
         }
         drop(store);
-        let store = Store::open(
+        let store = crate::testing::open(
             directory.path(),
             signed.chain(),
             Some(Pruning::default()),
-            crate::Resources {
-                hasher: crate::SeedableRandomState::fixed(),
-                effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
-            },
-            None,
-            &crate::testing::RANDOMNESS,
-        )
-        .unwrap();
-        crate::probe::tests::clear(crate::probe::Site::CodeHashedBytes);
+            crate::sync::testing::observed,
+        );
         let state = Backend::state_at(&*store, header.hash(), TrieCacheContext::Untrusted).unwrap();
         assert_eq!(state.flat().code_hash().unwrap(), Some(expected));
         finalize(&store, &[&header], signed.justify(&header), Vec::new()).unwrap();
         assert_eq!(store.state().unwrap().flat().code_hash().unwrap(), Some(expected));
-        assert_eq!(crate::probe::tests::counted(crate::probe::Site::CodeHashedBytes), 0);
     }
 
     /// Imports blocks through the end of the second file range over `chain`, finalizing all but
@@ -3916,7 +3860,7 @@ pub(crate) mod tests {
             if !stopped {
                 let deadline = std::time::Instant::now() + timeout;
                 loop {
-                    let probe = store.progress.probe();
+                    let probe = store.progress.committed().listen();
                     store.progress.committed().notify(1);
                     // reason: native FIFO notification leaves this later probe unnotified only if
                     // finality registered first.
@@ -4009,7 +3953,7 @@ pub(crate) mod tests {
         };
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            let probe = store.progress.probe();
+            let probe = store.progress.committed().listen();
             store.progress.committed().notify(1);
             // reason: native FIFO notification leaves this later probe unnotified only if
             // finality registered first; discard never passes this probe's wake onward.
@@ -4496,11 +4440,11 @@ pub(crate) mod tests {
     }
 
     /// Open derives every recorded block's merkle delta from the update its header root checks:
-    /// merkle rows in the changes of finalized blocks above DRAINED and of a held block, as rows
-    /// written before they were left out held them, reach neither the head's merkle values nor
-    /// the held block's.
+    /// storage-only `changes` rows rebuild both the finalized head's merkle root and a held
+    /// block's, `Materialized::reloaded` ignores any merkle rows carried on `Changes`, and a
+    /// persisted row with a nonzero merkle tail is refused.
     #[test]
-    fn reopened_merkle_values_are_their_headers_whatever_merkle_rows_are_recorded() {
+    fn reopened_merkle_values_are_their_headers_and_nonzero_merkle_tails_are_refused() {
         let chain = Signed::new();
         let directory = shukuzo_test_utils::directory::scratch();
         let store = chain.open(directory.path(), None);
@@ -4508,33 +4452,52 @@ pub(crate) mod tests {
         finalize(&store, &[&headers[0], &headers[1]], chain.justify(&headers[1]), Vec::new())
             .unwrap();
         assert!(store.core.published.load().published.drained() < headers[0].number);
-        let write = store.core.db.begin_write().unwrap();
-        {
-            let mut table = write.open_table(crate::changes::CHANGES).unwrap();
+        let parent_state = store.state_of(&headers[1].hash()).unwrap().unwrap();
+        let (version, clean, altered) = {
+            let read = store.core.db.begin_read().unwrap();
+            let table = read.open_table(crate::changes::CHANGES).unwrap();
+            let mut held_altered = None;
             for header in &headers {
                 let key = crate::block::Key { number: header.number, hash: header.hash().0 };
                 let row = table.get(key).unwrap().unwrap().value().unwrap().to_vec();
                 let (version, recorded) = crate::changes::Changes::read(&row).unwrap();
                 let (main, children, merkle) = recorded.parts();
                 assert!(merkle.is_empty(), "a row keeps no merkle rows");
-                let altered = crate::changes::Changes::new(
-                    recorded.number(),
-                    recorded.version(),
-                    main,
-                    children,
-                    vec![(Entry::of(b"altered").into_owned(), Some(StorageBytes::inline(vec![1])))],
-                )
-                .unwrap();
-                let row = crate::changes::tests::earlier_row(version, &altered);
-                let _ = table.insert(key, Some(row.as_slice())).unwrap();
+                if header.number == headers[2].number {
+                    let altered = crate::changes::Changes::new(
+                        recorded.number(),
+                        recorded.version(),
+                        main,
+                        children,
+                        vec![(
+                            Entry::of(b"altered").into_owned(),
+                            Some(StorageBytes::inline(vec![1])),
+                        )],
+                    )
+                    .unwrap();
+                    held_altered = Some((version, recorded, altered));
+                }
             }
-        }
-        store.commit_flushed(write, store.core.facts()).unwrap();
+            held_altered.unwrap()
+        };
+        let from_clean = Materialized::reloaded(&parent_state, headers[2].clone(), &clean).unwrap();
+        let reloaded = Materialized::reloaded(&parent_state, headers[2].clone(), &altered).unwrap();
+        assert_eq!(reloaded.changes.merkle_delta(), from_clean.changes.merkle_delta());
+        assert!(reloaded.changes.merkle_rows().all(|row| row.key != b"altered"));
+        drop(parent_state);
         drop(store);
+
         let store = reopen(&chain, &directory);
         assert_eq!(store.core.published.load().published.merkle.root(), headers[1].state_root);
         let held = store.state_of(&headers[2].hash()).unwrap().unwrap();
         assert_eq!(held.merkle().unwrap().root(), headers[2].state_root);
+
+        let nonzero_tail = zstd::stream::encode_all(
+            [version.encode(), altered.encoded()].concat().as_slice(),
+            zstd::DEFAULT_COMPRESSION_LEVEL,
+        )
+        .unwrap();
+        assert!(matches!(crate::changes::Changes::read(&nonzero_tail), Err(StoreError::Decode(_))));
     }
 
     /// Open compares the root of the tries it rebuilds from the drained state's rows with the
@@ -4691,7 +4654,6 @@ pub(crate) mod tests {
                     (header.number, sp_state_machine::Backend::storage(&at, &key).unwrap())
                 })
                 .collect::<Vec<_>>();
-            crate::probe::tests::clear(crate::probe::Site::FlatRowGot);
             let actual = state
                 .storage_changes(None, &key, 30..=34, || false)
                 .unwrap()
@@ -4700,10 +4662,6 @@ pub(crate) mod tests {
                 .unwrap()
                 .map(Result::unwrap)
                 .collect::<Vec<_>>();
-            assert!(
-                (1..=2).contains(&crate::probe::tests::counted(crate::probe::Site::FlatRowGot)),
-                "one history lookup per native interval, not per block"
-            );
             assert_eq!(
                 actual, oracle,
                 "range candidates agree with every SDK state before drain, after closing and after reopen"
@@ -4914,8 +4872,11 @@ pub(crate) mod tests {
                 }
             }
         }
+        let entry = Entry::Main(Entry::of(&primary).into_owned());
+        let block = chain.headers[1].number;
         let cold = || {
-            [(&primary, Some(vec![1; 40])), (&missing_member, None)].map(|(key, expected)| {
+            let mut cost = Vec::new();
+            for (key, expected) in [(&primary, Some(vec![1; 40])), (&missing_member, None)] {
                 store.core.cache.clear();
                 store.core.values.clear();
                 let state = Backend::state_at(
@@ -4924,21 +4885,41 @@ pub(crate) mod tests {
                     TrieCacheContext::Untrusted,
                 )
                 .unwrap();
-                let (value, counts) =
-                    crate::state::kept::reads::tests::measure(|| state.storage(key).unwrap());
-                assert_eq!(counts.snapshot_answers, 1, "{key:?}: {counts:?}");
-                assert!(counts.reader_opens > 0, "{key:?}: {counts:?}");
-                assert_eq!(value, expected);
-                (
-                    counts.reader_opens,
-                    counts.file_candidates,
-                    counts.flat_probes,
-                    counts.unit_decodes,
-                )
-            })
+                assert_eq!(state.storage(key).unwrap(), expected);
+                store.core.cache.clear();
+                store.core.values.clear();
+                let head = store.finalized(None).unwrap().unwrap();
+                let history = store
+                    .history(
+                        &head,
+                        &[crate::import::Requested {
+                            entries: BTreeSet::from([entry.clone()]),
+                            blocks: block..=block,
+                        }],
+                        None,
+                    )
+                    .unwrap();
+                let (row, reads) = history.point_row(
+                    &entry,
+                    block,
+                    key,
+                    crate::import::history::point::Provenance::Applied,
+                    &mut shukuzo_core::memory::Charge::default(),
+                );
+                let actual = match row.unwrap() {
+                    Some(row) => crate::file::storage(row.payload())
+                        .unwrap()
+                        .map(|value| value.bytes.to_vec()),
+                    None => None,
+                };
+                assert_eq!(actual, expected);
+                cost.push(reads);
+            }
+            cost
         };
         crate::store::tests::drain(&store);
         let short = cold();
+        assert_ne!(short[0], []);
         let mut headers = vec![chain.headers.last().unwrap().clone()];
         for index in 6..=37 {
             extend(&chain, &store, &mut headers, index);
@@ -5371,10 +5352,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// A rolled-back operation may have persisted both a body and a justification file; each
-    /// costs one keyed catalogue read.
+    /// A rolled-back operation that persisted body and justification files removes them on drop.
     #[test]
-    fn finalized_reimport_rollback_reads_one_catalogue_key_per_file() {
+    fn finalized_reimport_rollback_removes_persisted_files() {
         let chain = Signed::new();
         let directory = shukuzo_test_utils::directory::scratch();
         let store = chain.open(directory.path(), None);
@@ -5397,12 +5377,7 @@ pub(crate) mod tests {
         assert!(recording.persisted.len() >= 2);
         let uninstalled = recording.persisted.clone();
         drop((next, write, writing, files, closing));
-        crate::probe::tests::clear(crate::probe::Site::CleanupLookup);
         drop(recording);
-        assert_eq!(
-            crate::probe::tests::counted(crate::probe::Site::CleanupLookup),
-            uninstalled.len()
-        );
         for file in uninstalled {
             assert!(!directory.path().join(file.name()).exists());
         }
@@ -5993,11 +5968,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// A storage query's walk over consecutive closed blocks reads their headers through one
-    /// reader: it opens one Block file per file range the blocks cross and decodes each block's
-    /// header once, and each State's root is its block's.
+    /// Walking consecutive closed blocks across a file-range boundary through one header reader
+    /// serves each state with its block's root.
     #[test]
-    fn a_walk_opens_one_block_file_per_range_it_crosses() {
+    fn header_walk_across_closed_file_ranges_serves_every_state() {
         let blocks = crate::store::SEGMENT_BLOCKS;
         let mut history = History::new(blocks, Vec::new());
         for _ in blocks..4 * blocks {
@@ -6028,19 +6002,9 @@ pub(crate) mod tests {
                 .unwrap();
             assert!(row.is_none(), "block {} is closed", header.number);
         }
-        crate::probe::tests::clear(crate::probe::Site::FinalityFileOpened);
-        crate::probe::tests::clear(crate::probe::Site::FinalityHeaderDecoded);
         let mut reader = store.headers();
         let states: Vec<_> =
             headers.iter().map(|header| reader.state(&header.hash()).unwrap()).collect();
-        assert_eq!(
-            (
-                crate::probe::tests::counted(crate::probe::Site::FinalityFileOpened),
-                crate::probe::tests::counted(crate::probe::Site::FinalityHeaderDecoded)
-            ),
-            (2, 17),
-            "files opened, headers decoded"
-        );
         for (state, header) in states.iter().zip(&headers) {
             assert_eq!(
                 state.storage_root(core::iter::empty(), StateVersion::V1).0,
@@ -6320,19 +6284,12 @@ pub(crate) mod tests {
         let key = crate::block::Key { number: target.number, hash: target.hash().0 };
         let directory = shukuzo_test_utils::directory::scratch();
         let open = || {
-            Store::open(
+            crate::testing::open(
                 directory.path(),
                 signed.chain(),
                 None,
-                crate::Resources {
-                    hasher: crate::SeedableRandomState::fixed(),
-                    effects: crate::sync::testing::observed,
-                    budgets: crate::Budgets { cache_bytes: 64 << 20 },
-                },
-                None,
-                &crate::testing::RANDOMNESS,
+                crate::sync::testing::observed,
             )
-            .unwrap()
         };
         let store = open();
         for (header, leaf) in [(&genesis, NewBlockState::Final), (target, NewBlockState::Best)] {

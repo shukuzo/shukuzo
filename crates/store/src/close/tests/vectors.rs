@@ -10,12 +10,8 @@ use parity_scale_codec::{Compact, Decode as _, DecodeAll as _};
 use serde_json::Value;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_core::schema::OuterEnum;
-use shukuzo_test_utils::vectors::protected;
-use sp_storage::TRIE_VALUE_NODE_THRESHOLD;
+use shukuzo_test_utils::vectors;
 
-use crate::Store;
-use crate::chain::tests::finney;
-use crate::close::tests::{segment_rows, written};
 use crate::file::{Kind, Storage};
 use crate::generation::KeyRef;
 use crate::pruning::Pruning;
@@ -24,30 +20,24 @@ use crate::runtime::Metadata;
 #[test]
 fn typed_rows_follow_arrow_shape() {
     let number = 8_867_449_u32;
-    let bytes = protected("shapes/finney/metadata.scale");
+    let bytes = vectors::protected("shapes/finney/metadata.scale");
     assert_eq!(
         hex::encode(sp_crypto_hashing::blake2_256(&bytes)),
         "f606ffa18a8255a267acc5b1c5c5d7dcced8c74d35844fb8814400257a9ba6ae"
     );
     let metadata = Metadata::try_new(&bytes).unwrap();
     let directory = tempfile::tempdir().unwrap();
-    let store = Store::open(
+    let store = crate::testing::open(
         directory.path(),
-        finney(&[shukuzo_test_support::spec::finney_genesis()]),
+        crate::chain::tests::finney(&[shukuzo_test_support::spec::finney_genesis()]),
         Some(Pruning::default()),
-        crate::Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20_i32 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-    .unwrap();
+        crate::sync::testing::observed,
+    );
     let facts = store.facts(&metadata).unwrap().unwrap();
-    let recorded: Value = serde_json::from_slice(&protected("shapes/finney/closing.json")).unwrap();
+    let recorded: Value =
+        serde_json::from_slice(&vectors::protected("shapes/finney/closing.json")).unwrap();
     assert_eq!(recorded["number"], number);
-    let threshold = usize::try_from(TRIE_VALUE_NODE_THRESHOLD).unwrap();
+    let threshold = usize::try_from(sp_storage::TRIE_VALUE_NODE_THRESHOLD).unwrap();
     let mut values = BTreeMap::new();
     for row in recorded["values"].as_array().unwrap() {
         let key = hex::decode(row["key"].as_str().unwrap()).unwrap();
@@ -71,7 +61,7 @@ fn typed_rows_follow_arrow_shape() {
     }
     assert_eq!(values.len(), 2);
     assert!(values.contains_key(&metadata.resolution().as_ref().unwrap().event().unwrap()));
-    segment_rows(
+    crate::close::tests::segment_rows(
         &store,
         values
             .values()
@@ -89,8 +79,11 @@ fn typed_rows_follow_arrow_shape() {
     for (entry, (key, value)) in values {
         let storage = store.storage(&metadata, &entry).unwrap().unwrap();
         let kind = Kind::Storage(Storage::Changes(entry.clone()));
-        let raw = written(&store, &kind, number..=number).unwrap().unwrap();
-        assert_eq!(written(&store, &kind, number..=number).unwrap().unwrap(), raw);
+        let raw = crate::close::tests::written(&store, &kind, number..=number).unwrap().unwrap();
+        assert_eq!(
+            crate::close::tests::written(&store, &kind, number..=number).unwrap().unwrap(),
+            raw
+        );
         let rows = crate::close::tests::selected_native(&raw, None).2;
         let versions = crate::tests::versions(&rows);
         assert_eq!(versions.len(), 1);

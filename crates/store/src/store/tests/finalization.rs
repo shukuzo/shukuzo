@@ -30,19 +30,12 @@ fn open(
     path: &Path,
     hard_forks: &[AuthoritySetHardFork<shukuzo_core::block::Block>],
 ) -> Arc<Store> {
-    Store::open(
+    crate::testing::open(
         path,
         chain(hard_forks),
         Some(crate::pruning::Pruning::default()),
-        crate::Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
+        crate::sync::testing::observed,
     )
-    .unwrap()
 }
 
 /// The roots of the tries of every block the store holds in memory, its held blocks' and its
@@ -238,7 +231,7 @@ fn commits_in_one_transaction() {
     let finalized0 = authority.advance(slice::from_ref(&header0), None).unwrap().unwrap();
     let _ = {
         let _import = store.import_lock().write();
-        store.bootstrap(rows.into_iter(), finalized0.header(), finalized0.justification(), None)
+        store.bootstrap(rows.into_iter(), finalized0.header(), None)
     }
     .unwrap();
     {

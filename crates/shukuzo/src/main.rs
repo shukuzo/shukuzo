@@ -675,7 +675,7 @@ async fn serve(
     let (store, prepared) = blocking::run(move || {
         service::data_path(config.base_path.path(), &config.data_path)?;
         let directory = service::store_directory(&config.data_path);
-        let admission = service::admit_store(&config.data_path, shukuzo_store::sync::issue)?;
+        let admission = Store::admit_to_create(&directory, service::CACHE_BYTES)?;
         let new = !admission.exists();
         let pruning =
             cli::pruning::parse(retention, if new { Existence::New } else { Existence::Existing });

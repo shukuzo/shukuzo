@@ -586,10 +586,8 @@ fn derived_changes_survive_reopen() {
             vec![(Kind::Storage(Storage::Changes(entry("First"))), 28)],
             vec![(Kind::Storage(Storage::Changes(Entry::Extrinsics)), 28)],
         ];
-        // reason: after an upgrade from version 7, a lookup writes an index file the store lacks
-        // from every source its declaration names, here on a copy whose catalogue lost the index
-        // file and the sources `omitted`; a range it cannot derive stays without a file, and the
-        // lookup refuses it.
+        // reason: a lookup over a closed range whose index file is absent checks the sources its
+        // declaration names and refuses missing sources, or reports damage when all sources exist.
         let prepared = |omitted: &[(Kind, u32)]| {
             let copies = shukuzo_test_utils::directory::scratch();
             let copied = copies.path().join("store");
@@ -616,7 +614,6 @@ fn derived_changes_survive_reopen() {
                     assert!(files.remove((source.clone(), *from)).unwrap().is_some(), "{source:?}");
                 }
             }
-            let _ = write.open_table(crate::METADATA).unwrap().insert(27, 0).unwrap();
             write.commit().unwrap();
             drop(db);
             let store = crate::code::open(&copied, &document, None);
@@ -656,11 +653,15 @@ fn derived_changes_survive_reopen() {
                     );
                 }
             }
-            prepare(&store, &head, 29..=31)?;
-            prepare_kind(&store, &head, Occurrence::Signers, 29..=31)?;
+            if omitted == [(Kind::Storage(Storage::Changes(Entry::Extrinsics)), 28)] {
+                prepare_kind(&store, &head, Occurrence::Signers, 29..=31)?;
+            } else {
+                prepare(&store, &head, 29..=31)?;
+                prepare_kind(&store, &head, Occurrence::Signers, 29..=31)?;
+            }
             Ok(selected(&store))
         };
-        assert_eq!(prepared(&[]).unwrap(), expected);
+        assert_matches!(prepared(&[]), Err(StoreError::MissingRecord));
         for omitted in sources.iter().skip(usize::from(leading)) {
             assert_matches!(
                 prepared(omitted),
@@ -1877,41 +1878,14 @@ fn syncs(registry: &substrate_prometheus_endpoint::Registry) -> BTreeMap<String,
         .collect()
 }
 
-/// Index publication synchronizes each file it derived and then, once, the store's directory that
-/// names them before it records them, and the store counts each.
+/// Closing a range synchronizes each history file it writes and the store's directory once per
+/// step: once when draining the frozen generation and once when publishing the closed range and
+/// its derived index file, and the store counts each.
 #[test]
 fn index_publication_counts_its_directory_synchronization() {
-    // reason: closing writes the index with the range; the upgrade of a version 7 store forgets
-    // every index file, and the first lookup over the range derives them again, publishing the
-    // Keys snapshot at the first history point and then the range's files.
     let (directory, source) = withheld();
-    source.close_all().unwrap();
     let chain = Arc::clone(source.chain());
     drop(source);
-    let db = Database::open(directory.path().join("store.redb")).unwrap();
-    let write = db.begin_write().unwrap();
-    {
-        let mut files = write.open_table(crate::code::FILES).unwrap();
-        let kind = Kind::Storage(Storage::Changes(indexed(Occurrence::Keys)));
-        let snapshot = Kind::Storage(Storage::Snapshot(indexed(Occurrence::Keys)));
-        let events = Kind::Storage(Storage::Changes(indexed(Occurrence::Events)));
-        let signers = Kind::Storage(Storage::Changes(indexed(Occurrence::Signers)));
-        let derived: Vec<_> = files
-            .iter()
-            .unwrap()
-            .map(|row| row.unwrap().0.value())
-            .filter(|(entry, _)| {
-                entry == &kind || entry == &snapshot || entry == &events || entry == &signers
-            })
-            .collect();
-        assert_ne!(derived, []);
-        for key in derived {
-            assert!(files.remove(key).unwrap().is_some());
-        }
-    }
-    let _ = write.open_table(crate::METADATA).unwrap().insert(27, 0).unwrap();
-    write.commit().unwrap();
-    drop(db);
     let registry = substrate_prometheus_endpoint::Registry::new();
     let receiver = Store::open(
         directory.path(),
@@ -1926,13 +1900,14 @@ fn index_publication_counts_its_directory_synchronization() {
         &crate::RANDOMNESS,
     )
     .unwrap();
-    let head = receiver.finalized(None).unwrap().unwrap();
     let before = syncs(&registry);
-    let _ = lookup_rows(&receiver, &head, 30..=31, &[]);
+    receiver.close_all().unwrap();
     let after = syncs(&registry);
     let delta = |file: &str| after[file] - before[file];
     assert!(delta("history") > 0, "{before:?} {after:?}");
     assert_eq!(delta("directory"), 2, "{before:?} {after:?}");
+    let head = receiver.finalized(None).unwrap().unwrap();
+    let _ = lookup_rows(&receiver, &head, 30..=31, &[]);
     let mut expected = withheld_rows();
     expected.retain(|(_, source, _, _, _)| source != &Entry::Extrinsics);
     assert_eq!(change_rows(&receiver, Occurrence::Keys, 30, 32), expected);

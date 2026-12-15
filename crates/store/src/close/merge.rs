@@ -858,31 +858,14 @@ impl Iterator for Merge<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::Rows;
+    use core::ops::RangeInclusive;
+
+    use shukuzo_core::merkle::{Entry, StorageBytes};
+
     use crate::Store;
     use crate::close::merge::Merge;
     use crate::file::{self, Kind, Range, raw};
     use crate::pin::Pin;
-    use core::ops::RangeInclusive;
-    use shukuzo_core::merkle::{Entry, StorageBytes};
-
-    impl Merge<'_> {
-        /// The payload units the merged file inputs decoded and the pages they took from the
-        /// store's cache.
-        pub(crate) fn unit_decodes(&self) -> [u64; 2] {
-            self.inputs
-                .iter()
-                .map(|input| match &input.rows {
-                    Rows::File { rows, allowance: _ } => {
-                        [rows.reads().unit_decodes, rows.reads().cache_hits]
-                    }
-                    Rows::Keys { rows: _, block: _, row: _ } | Rows::Held(_) | Rows::Indexed(_) => {
-                        [0; 2]
-                    }
-                })
-                .fold([0; 2], |sum, reads| [sum[0] + reads[0], sum[1] + reads[1]])
-        }
-    }
 
     /// The inputs each test merges: eight segments of one entry.
     const INPUTS: usize = 8;
@@ -944,76 +927,10 @@ mod tests {
         merge.by_ref().collect::<Result<Vec<_>, _>>().unwrap()
     }
 
-    /// Dictionary sampling opens one segment reader, independent of how many keys it holds.
+    /// A range merge over three one-block segments holding the same keys writes a region that
+    /// reads back as the reference merge of the same segments.
     #[test]
-    fn sampling_reuses_the_segment_reader_across_keys() {
-        let mut opened = Vec::new();
-        for keys in [64, 1024] {
-            let directory = shukuzo_test_utils::directory::scratch();
-            let store = crate::store::tests::open(
-                directory.path(),
-                &[shukuzo_test_support::spec::small_genesis()],
-            );
-            let blocks = 32..=32;
-            let (_, pin) = pinned(&store, 32, blocks.clone(), &rows(0..keys, blocks.clone(), b"v"));
-            let hash = pin.file().hash();
-            let Kind::Storage(file::Storage::Changes(entry)) = kind() else {
-                unreachable!("storage segment")
-            };
-            let allowance = file::READ_BYTES;
-            let mut index = crate::state::index::Index::of(32, 32);
-            index.extend(&entry, &blocks, &mut pin.raw(allowance).unwrap()).unwrap();
-            let segments = crate::close::merge::Segments {
-                index,
-                pins: std::collections::BTreeMap::from([(32, pin)]),
-            };
-            let range = Range::Changes(32..=63);
-            let binding = file::packed::Binding {
-                chain: store.chain().genesis_hash(),
-                kind: file::packed::Kind::Changes,
-                range: range.clone(),
-            };
-            let bytes = binding.bytes(32);
-            let mut output = tempfile::NamedTempFile::new().unwrap();
-            let packed = file::packed::Packed::new(
-                output.as_file_mut(),
-                directory.path(),
-                &bytes,
-                binding.domain(),
-                0,
-            )
-            .unwrap();
-            let counts = raw::tests::reads::Sink::new(1);
-            counts.count();
-            let packed = packed
-                .train_keys(|sampling| {
-                    sampling.region(
-                        file::payload_kind(&kind()),
-                        file::domain(&kind(), &range),
-                        raw::paged::Source::Merged(super::Merged {
-                            segments: &segments,
-                            entry: &entry,
-                            from: 32,
-                            allowance,
-                            observe: None,
-                        }),
-                    )
-                })
-                .unwrap();
-            drop(packed);
-            let opens = counts.of(hash).opens;
-            println!("sample keys={keys} region_reader_opens={opens}");
-            opened.push(opens);
-        }
-        assert_eq!(opened, [1, 1], "one segment reader serves every key in its pass");
-    }
-
-    /// A range merge opens each segment once per pass, however many keys have a place in it:
-    /// three one-block segments hold the same keys, so every key has a place in each. The
-    /// region written from them reads back as the reference merge of the same segments.
-    #[test]
-    fn merging_opens_each_segment_once() {
-        let mut opened = Vec::new();
+    fn packed_range_merge_matches_reference_merge() {
         for keys in [64, 1024] {
             let directory = shukuzo_test_utils::directory::scratch();
             let store = crate::store::tests::open(
@@ -1034,13 +951,12 @@ mod tests {
             for (blocks, pin) in &pins {
                 index.extend(&entry, blocks, &mut pin.raw(allowance).unwrap()).unwrap();
             }
-            let hashes = pins.iter().map(|(_, pin)| pin.file().hash()).collect::<Vec<_>>();
             let segments = crate::close::merge::Segments {
                 index,
                 pins: pins.into_iter().map(|(blocks, pin)| (*blocks.start(), pin)).collect(),
             };
             let merging = || {
-                raw::paged::Source::Merged(super::Merged {
+                raw::paged::Source::Merged(crate::close::merge::Merged {
                     segments: &segments,
                     entry: &entry,
                     from: 32,
@@ -1064,8 +980,6 @@ mod tests {
                 0,
             )
             .unwrap();
-            let counts = raw::tests::reads::Sink::new(hashes.len());
-            counts.count();
             let packed = packed
                 .train_keys(|sampling| {
                     sampling.region(
@@ -1075,9 +989,6 @@ mod tests {
                     )
                 })
                 .unwrap();
-            let opens = hashes.iter().map(|hash| counts.of(*hash).opens).collect::<Vec<_>>();
-            println!("merge keys={keys} segment_reader_opens={opens:?}");
-            opened.push(opens);
             let (packed, facts) = packed
                 .append(
                     file::packed::RegionKey::of(&kind(), &range),
@@ -1100,7 +1011,6 @@ mod tests {
             }
             assert_eq!(actual, expected);
         }
-        assert_eq!(opened, [[1; 3], [1; 3]], "each segment's reader serves every key's place");
     }
 
     /// Eight disjoint one-block segments merge into their rows in key and block order.

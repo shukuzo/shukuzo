@@ -1,7 +1,6 @@
 mod admission;
 mod block_times;
 mod catalogue;
-mod convert;
 mod read_view;
 pub(crate) mod unsupported;
 pub use admission::Admission;
@@ -119,8 +118,6 @@ pub(crate) const APPENDED: u8 = 13;
 /// reference removal where no rows need forgetting. An open changing the window records
 /// its first kept block in the same transaction as the new block count.
 pub(crate) const FIRST_KEPT: u8 = 15;
-/// `metadata` key of the first block whose index files the fill after an upgrade has not reached.
-pub(crate) const UNFILLED: u8 = 27;
 const PRUNING: TableDefinition<'_, u8, &[u8]> = TableDefinition::new("pruning");
 /// The canonical configured genesis and interpretation inputs, including future hard forks.
 pub(crate) const CHAIN: TableDefinition<'_, u8, &[u8]> = TableDefinition::new("chain");
@@ -1158,7 +1155,6 @@ fn opened<T>(
     if let Some(table) = table.get() {
         return Ok(table);
     }
-    crate::probe::count(crate::probe::Site::TableOpened, 1);
     let opened = open()?;
     Ok(table.get_or_init(|| opened))
 }
@@ -1185,7 +1181,6 @@ fn head_code(
     identities: &impl ReadableTable<u32, Option<[u8; code::history::HASH_LEN]>>,
     number: u32,
 ) -> Result<HeadCode, StoreError> {
-    crate::probe::count(crate::probe::Site::CodeIdentityRead, 1);
     Ok(match code::history::before::<code::history::CodeHash>(identities, number)? {
         Some(identity) => HeadCode::Recorded(identity),
         None => HeadCode::Unrecorded,
@@ -1233,11 +1228,6 @@ impl Db {
 
     pub(crate) fn begin_write(&self) -> Result<WriteTransaction, StoreError> {
         Ok(self.writer()?.begin_write()?)
-    }
-
-    /// Whether a reader opened this database.
-    pub(crate) const fn reads_only(&self) -> bool {
-        matches!(self, Self::Reader(_))
     }
 }
 
@@ -1317,7 +1307,7 @@ pub(crate) struct Core {
     /// Leaf; a publication guard clears this before preparing is released.
     pub prepared: Mutex<Option<(H256, crate::prepare::Handoff)>>,
     /// The points of this store's work where its tests run their faults.
-    pub counts: crate::Counted,
+    pub faults: crate::Faults,
     /// Leaf: content identities whose bytes or checksums this process admitted.
     pub checked: Arc<Mutex<pin::Checked>>,
     /// Leaf, after pins when nested. Pop releases this guard before an identity lookup or unlink.
@@ -1437,11 +1427,11 @@ impl Core {
 
     /// Runs the hook a test set for `site` in this store's table, for the tests that run a fault
     /// at a named point.
-    pub(crate) fn reach(&self, site: crate::probe::Site<'_>) {
+    pub(crate) fn reach(&self, site: Site) {
         cfg_select! {
-            test => self.counts.reach(site),
+            test => self.faults.reach(site),
             _ => {
-                let _ = (&self.counts, site);
+                let _ = (&self.faults, site);
             }
         }
     }
@@ -1450,9 +1440,9 @@ impl Core {
     /// arms none.
     pub(crate) fn failure(&self, site: Site) -> Option<StoreError> {
         cfg_select! {
-            test => self.counts.failure(crate::probe::Site::Fault(site)),
+            test => self.faults.failure(site),
             _ => {
-                let _ = (&self.counts, site);
+                let _ = (&self.faults, site);
                 None
             }
         }
@@ -1878,31 +1868,17 @@ fn stored_version(
     Ok(rows.get(())?.map(|row| row.value()))
 }
 
-/// Refuses what `read` holds beyond `declared`, the tables its format declares: any multimap,
-/// and any other table, which is another version of one of `families`, the derived families of
-/// this database, only where it names one with a numeric version.
-pub(crate) fn undeclared(
-    read: &ReadTransaction,
-    declared: &BTreeSet<String>,
-    families: &[&str],
-) -> Result<(), StoreError> {
+/// Refuses what `read` holds beyond `declared`, the tables its format declares: any multimap
+/// and any other table.
+fn undeclared(read: &ReadTransaction, declared: &BTreeSet<String>) -> Result<(), StoreError> {
     if let Some(table) = read.list_multimap_tables()?.next() {
         return Err(StoreError::UnexpectedEntry { name: String::from(table.name()) });
     }
     for table in read.list_tables()? {
         let name = table.name();
-        if declared.contains(name) {
-            continue;
+        if !declared.contains(name) {
+            return Err(StoreError::UnexpectedEntry { name: String::from(name) });
         }
-        let versioned = name
-            .split_once('/')
-            .is_some_and(|(stem, version)| numbered(version) && families.contains(&stem));
-        let name = String::from(name);
-        return Err(if versioned {
-            StoreError::UnsupportedDerivedTable { name }
-        } else {
-            StoreError::UnexpectedEntry { name }
-        });
     }
     Ok(())
 }
@@ -1914,12 +1890,6 @@ fn alone_above(update: &crate::unfinalized::TreeUpdate, head: &H256) -> Result<(
         Some(hash) => Err(StoreError::InvalidBlock { hash }),
         None => Ok(()),
     }
-}
-
-/// Whether `version` is a family version as a writer spells it: a number without a leading zero.
-fn numbered(version: &str) -> bool {
-    let digits = !version.is_empty() && version.bytes().all(|byte| byte.is_ascii_digit());
-    digits && (version == "0" || !version.starts_with('0'))
 }
 
 /// Creates `table` in `write`.
@@ -1976,17 +1946,6 @@ fn open_chain(
     Ok((Arc::new(request.with_blocks_per_file(blocks_per_file)), pruning, changed))
 }
 
-fn admit_writable(
-    path: &Path,
-    cache_bytes: u64,
-    effects: crate::sync::Effects,
-    side: Option<&mut dyn FnMut() -> Result<(), StoreError>>,
-) -> Result<Admission, StoreError> {
-    let cache = crate::cache::split(cache_bytes).redb / 2;
-    Admission::inspect(path, cache, Roots::Opening, Some(convert::Writable { effects, side }))
-        .map_err(|error| admission::creating(path, error))
-}
-
 /// Refuses a chain database with no version or another than this binary's, or one whose tables
 /// are not exactly those its format declares.
 fn require_tables(read: &ReadTransaction) -> Result<(), StoreError> {
@@ -2000,19 +1959,7 @@ fn require_tables(read: &ReadTransaction) -> Result<(), StoreError> {
     open_required(held, runtime::PREPARED)?;
     open_required(held, runtime::DURATIONS)?;
     open_required(held, code::declared::DECLARATIONS)?;
-    undeclared(
-        read,
-        &inventory.names,
-        &[
-            "code",
-            "heappages",
-            "runtimes",
-            "slot-durations",
-            "declarations",
-            "runtime-metadata",
-            "ethereum",
-        ],
-    )
+    undeclared(read, &inventory.names)
 }
 
 /// Creates the state database's tables in `write`.
@@ -2198,7 +2145,7 @@ fn open_state_tables(read: &ReadTransaction) -> Result<(), StoreError> {
     state_tables!(held, open_required);
     open_trie(held, &crate::state::flat::MAIN)?;
     open_trie(held, &crate::state::flat::CHILDREN)?;
-    undeclared(read, &inventory.names, &[])
+    undeclared(read, &inventory.names)
 }
 
 /// Opens the store whose database file is `store_file`, checking it against `chain` and the
@@ -3291,20 +3238,8 @@ impl<'open> Accepted<'open> {
     }
 }
 
-/// Removes from the store's `directory` what an earlier layout or a crashed process left there.
+/// Removes from the store's `directory` what a crashed process left there.
 fn remove_leftovers(directory: &Path) -> Result<(), StoreError> {
-    // reason: layouts 1 and 2 kept node files in the directory `nodes`, which the state
-    // database's upgrade made unread; an open after that upgrade's commit removes them. Any
-    // other file of that name is not the store's.
-    let nodes = directory.join("nodes");
-    match fs::symlink_metadata(&nodes) {
-        Ok(found) if found.is_dir() => {
-            fs::remove_dir_all(&nodes).map_err(crate::error::access(&nodes))?;
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(crate::error::access(&nodes)(error)),
-    }
     // reason: scratch is derived data a crashed process may leave.
     let pending = directory.join("pending");
     if pending.try_exists().map_err(crate::error::access(&pending))? {
@@ -3380,7 +3315,7 @@ impl Store {
         effects: crate::sync::Effects,
     ) -> Result<Checked, StoreError> {
         let (directory, source) =
-            Admission::inspect(path, cache_bytes / 2, Roots::Verified, None)?.into_parts();
+            Admission::inspect(path, cache_bytes / 2, Roots::Verified)?.into_parts();
         let admission::Source::Existing { lock: _lock, admitted } = source else {
             return Err(StoreError::MissingStore { path: directory });
         };
@@ -3475,18 +3410,7 @@ impl Store {
     ///
     /// The refusals of [`Self::admit_directory`], with that one reported as the creation's.
     pub fn admit_to_create(path: &Path, cache_bytes: u64) -> Result<Admission, StoreError> {
-        admit_writable(path, cache_bytes, crate::sync::issue, None)
-    }
-
-    /// [`Self::admit_to_create`] with a node-owned side-file conversion callback and explicit
-    /// synchronization effects.
-    pub fn admit_to_create_with(
-        path: &Path,
-        cache_bytes: u64,
-        effects: crate::sync::Effects,
-        side: &mut dyn FnMut() -> Result<(), StoreError>,
-    ) -> Result<Admission, StoreError> {
-        admit_writable(path, cache_bytes, effects, Some(side))
+        Self::admit_directory(path, cache_bytes).map_err(|error| admission::creating(path, error))
     }
 
     /// Inspect a store without opening its databases for writing.
@@ -3495,7 +3419,7 @@ impl Store {
     /// directory by anything other than the lock's holder is outside what it decides, and damage
     /// inside a supported store is diagnosed where it is read.
     pub fn admit_directory(path: &Path, cache_bytes: u64) -> Result<Admission, StoreError> {
-        Admission::inspect(path, crate::cache::split(cache_bytes).redb / 2, Roots::Opening, None)
+        Admission::inspect(path, crate::cache::split(cache_bytes).redb / 2, Roots::Opening)
     }
 
     /// Opens the store at `path`, its scratch merges sharing `merge_descriptors` descriptors.
@@ -3511,8 +3435,7 @@ impl Store {
             reason = "callers hand over a chain or its request through the public parameter bound"
         )]
         let chain = chain.into();
-        let admission =
-            admit_writable(path, resources.budgets.cache_bytes, resources.effects, None)?;
+        let admission = Self::admit_to_create(path, resources.budgets.cache_bytes)?;
         let creating = Some(creating);
         Self::accepted(admission, chain, resources, creating, merge_descriptors)?.open()
     }
@@ -3532,7 +3455,7 @@ impl Store {
         completed: &crate::execution::Completed,
         body: &[u8],
     ) -> Result<Proven, StoreError> {
-        self.bootstrap(completed.rows()?, completed.header(), None, Some(body))
+        self.bootstrap(completed.rows()?, completed.header(), Some(body))
     }
 
     /// Commits the history cursor's top `block` with its encoded `body` through the SDK client's
@@ -3676,7 +3599,7 @@ impl Store {
             pins: Arc::new(Mutex::new(BTreeMap::new())),
             preparing: Mutex::new(()),
             prepared: Mutex::new(None),
-            counts: crate::Counted::default(),
+            faults: crate::Faults::default(),
             checked: Arc::new(Mutex::new(pin::Checked::default())),
             retired: Arc::new(Mutex::new(pin::Retired::default())),
             leases: Arc::default(),
@@ -3974,18 +3897,17 @@ impl Store {
     /// `header`, which the caller authenticated. Point n is typed by `:code` at n - 1, so above
     /// genesis history begins at the bootstrap block's successor, typed by the bootstrap state's
     /// `:code`, which its closing keeps. `body`, the block's body as the network encodes it, is
-    /// kept once its header's extrinsics root authenticates it; `justification`, where one is
-    /// given, once the fold verifies it. Above genesis the fold at the block is the held warp's,
-    /// as [`Self::warp_encoded`] verified it, folded from the set it opened with through its
-    /// fragments at or below the block, which are kept, or a configured hard fork's at the block.
+    /// kept once its header's extrinsics root authenticates it. Above genesis the fold at the block
+    /// is the held warp's, as [`Self::warp_encoded`] verified it, folded from the set it opened
+    /// with through its fragments at or below the block, which are kept, or a configured hard
+    /// fork's at the block.
     pub fn bootstrap<Stream: Iterator<Item = Result<Row, StoreError>>>(
         &self,
         rows: Stream,
         header: &Header,
-        justification: Option<&[u8]>,
         body: Option<&[u8]>,
     ) -> Result<Proven, StoreError> {
-        self.bootstrap_reading(rows, header, justification, body)
+        self.bootstrap_reading(rows, header, body)
     }
 
     /// [`Self::bootstrap`] from rows whose source fails with the caller's error: the first such
@@ -3997,10 +3919,9 @@ impl Store {
         &self,
         rows: Stream,
         header: &Header,
-        justification: Option<&[u8]>,
         body: Option<&[u8]>,
     ) -> Result<Proven, Error> {
-        let finalized = Finalized::retained(header, &header.hash(), justification, None)?;
+        let finalized = Finalized::retained(header, &header.hash(), None, None)?;
         let warp = self.warp.lock();
         let fragments = match &*warp {
             Some(warped) => warped.history.blocks.as_slice(),
@@ -4023,7 +3944,7 @@ impl Store {
             enacted.extend(change);
         }
         let ((), change) =
-            finality::enacted(&mut authorities, header.number, |set| set.fold(&finalized))?;
+            finality::enacted(&mut authorities, header.number, |set| set.append(&finalized))?;
         enacted.extend(change);
         let mut unread = None;
         let rows = rows.map(|row| row.map_err(|error| unread_row(&mut unread, error)));
@@ -4839,7 +4760,7 @@ impl Store {
             let _ = sender.send(after).unwrap_or(0);
         }
         drop(tree);
-        self.core.held.reach(crate::probe::Site::Displaced(crate::probe::Seen(&left)));
+        self.core.held.displaced(&left);
         drop(left);
     }
 
@@ -5572,7 +5493,7 @@ impl Store {
     /// Closes bootstrap snapshots before draining, then drains through the end of the complete
     /// history range awaiting closing and records it. Runs on its caller, under the closing slot.
     pub fn close(&self) -> Result<Option<RangeInclusive<u32>>, StoreError> {
-        self.core.reach(crate::probe::Site::Fault(Site::Slot));
+        self.core.reach(Site::Slot);
         let mut closing = self.closing.lock();
         // reason: commits wait on closing, so its failure is the store's own end, also during an
         // orderly stop.
@@ -5589,7 +5510,7 @@ impl Store {
         &self,
         closing: &mut MutexGuard<'_, Option<CommittedHead>>,
     ) -> Result<Option<file::Range>, StoreError> {
-        self.core.reach(crate::probe::Site::Fault(Site::Close));
+        self.core.reach(Site::Close);
         let head = self.core.published.load().published.committed;
         let bootstrap = matches!(
             close::boundary(&self.core.db.begin_read()?, self.chain.blocks_per_file())?,
@@ -5769,24 +5690,6 @@ impl Store {
             let _ = self.prune()?;
         }
         Ok(())
-    }
-
-    /// Derives the index files of the next unit, genesis or the rest of a file range as closing
-    /// writes them, that an earlier version left to a lookup or the upgrade forgot, in ascending
-    /// order after an upgrade, and returns the closed blocks the fill has yet to reach, or `None`
-    /// once it has reached them all, while closing has work, or while its next unit waits for the
-    /// finalized head.
-    pub fn fill(self: &Arc<Self>) -> Result<Option<RangeInclusive<u32>>, StoreError> {
-        let closing = self.closing.lock();
-        let published = self.core.published.load_full();
-        // reason: closing goes first, so closing, and a commit waiting on it for overlay room,
-        // waits on a fill for at most the one range a step holds the slot for; the closing worker
-        // closes and steps again after the commit that brought the work.
-        if *closing != published.published.committed || close::awaiting(self, &published)?.is_some()
-        {
-            return Ok(None);
-        }
-        import::index::fill::step(self, &published)
     }
 }
 

@@ -81,8 +81,7 @@ const FORK_GAP: u8 = 4;
 const UNDIGESTED: (u8, [u8; PREFIX]) = (6, [0; PREFIX]);
 const MAX_RUN_END: &[u8] = &[u8::MAX; size_of::<u32>()];
 type Rows<'txn> = Table<'txn, ((u8, [u8; PREFIX]), (u32, &'static [u8])), ()>;
-pub(crate) type OccurrenceTable =
-    TableDefinition<'static, ((u8, [u8; PREFIX]), (u32, &'static [u8])), ()>;
+type OccurrenceTable = TableDefinition<'static, ((u8, [u8; PREFIX]), (u32, &'static [u8])), ()>;
 pub(crate) const OCCURRENCES: OccurrenceTable = TableDefinition::new("ethereum");
 
 impl Target {
@@ -372,7 +371,7 @@ mod tests {
     use std::sync::Arc;
 
     use parity_scale_codec::Encode as _;
-    use redb::{ReadableTable as _, TableDefinition};
+    use redb::ReadableTable as _;
     use sc_client_api::backend::{
         Backend as _, BlockImportOperation as _, NewBlockState, TrieCacheContext,
     };
@@ -387,10 +386,7 @@ mod tests {
     use sp_storage::well_known_keys::CODE;
 
     use crate::Store;
-    use crate::ethereum::{
-        CANONICAL_GAP, Lookup, OCCURRENCES, OccurrenceTable, PREFIX, Scope, Target, UNDIGESTED,
-        lookup, run, undigested,
-    };
+    use crate::ethereum::{self, Lookup, Scope, Target, lookup, run, undigested};
     use crate::store::backend::tests;
 
     fn open(path: &Path) -> Arc<Store> {
@@ -464,12 +460,12 @@ mod tests {
         let store = open(directory.path());
         for order in [[1, 2, 3], [3, 2, 1], [1, 3, 2], [3, 1, 2], [2, 1, 3], [2, 3, 1]] {
             let write = store.core().db.begin_write().unwrap();
-            let mut table = write.open_table(OCCURRENCES).unwrap();
+            let mut table = write.open_table(ethereum::OCCURRENCES).unwrap();
             for number in order.into_iter().chain([2, 5, u32::MAX, u32::MAX - 1]) {
                 undigested(&mut table, number).unwrap();
             }
             let runs: Vec<_> = table
-                .range((UNDIGESTED, (0, &[][..]))..)
+                .range((ethereum::UNDIGESTED, (0, &[][..]))..)
                 .unwrap()
                 .map(|row| run(&row.unwrap().0.value().1).unwrap())
                 .collect();
@@ -516,27 +512,6 @@ mod tests {
         assert_miss(&store, Scope::Canonical, Lookup::Incomplete);
         finalize(&store, &[&uncovered]);
         assert_miss(&store, Scope::Canonical, Lookup::Incomplete);
-    }
-
-    #[test]
-    fn an_old_coverage_index_is_refused_before_writes() {
-        const OLD: OccurrenceTable = TableDefinition::new("ethereum/2");
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store = open(directory.path());
-        let first = import(&store, store.chain().genesis(), Vec::new(), None);
-        finalize(&store, &[&first]);
-        assert_miss(&store, Scope::Canonical, Lookup::Absent);
-        let write = store.core().db.begin_write().unwrap();
-        assert!(write.delete_table(OCCURRENCES).unwrap());
-        {
-            let mut old = write.open_table(OLD).unwrap();
-            let _ = old.insert(((CANONICAL_GAP, [0; PREFIX]), (0, &[][..])), ()).unwrap();
-        }
-        write.commit().unwrap();
-        let closed = store.closed();
-        drop(store);
-        assert!(closed.wait(shukuzo_test_utils::wait::START));
-        refuse_missing_occurrences(directory.path());
     }
 
     #[test]
@@ -635,7 +610,7 @@ mod tests {
         assert_miss(&store, Scope::Retained, Lookup::Absent);
         assert_miss(&store, Scope::Canonical, Lookup::Absent);
         let write = store.core().db.begin_write().unwrap();
-        assert!(write.delete_table(OCCURRENCES).unwrap());
+        assert!(write.delete_table(ethereum::OCCURRENCES).unwrap());
         write.commit().unwrap();
         let closed = store.closed();
         drop(store);

@@ -498,7 +498,7 @@ fn applied_state(
         file::Range::Snapshot(_) | file::Range::Segment(_) => Arc::clone(published),
     };
     if matches!(closing, file::Range::Changes(_)) {
-        store.core().reach(crate::probe::Site::Fault(crate::store::Site::Applied));
+        store.core().reach(crate::store::Site::Applied);
     }
     let view = Arc::clone(&viewed.published.view);
     let state = store.state_with_hash(
@@ -868,7 +868,7 @@ fn record_files(
 ) -> Result<bool, StoreError> {
     let Outputs { written, view, revisions } = outputs;
     let (removed, generated) = replaced_identities(store, &written)?;
-    store.core().reach(crate::probe::Site::Fault(crate::store::Site::Written));
+    store.core().reach(crate::store::Site::Written);
     let files_guard = store.core().files.write();
     let writing_guard = store.core().writing.lock();
     let transaction = store.core().db.begin_write()?;
@@ -894,7 +894,7 @@ fn record_files(
     parking_lot::MutexGuard::unlock_fair(writing_guard);
     drop(files_guard);
     if matches!(closing, file::Range::Changes(_)) {
-        store.core().reach(crate::probe::Site::Fault(crate::store::Site::Recorded));
+        store.core().reach(crate::store::Site::Recorded);
     }
     Ok(true)
 }
@@ -1029,7 +1029,6 @@ fn planned<'entries>(
     groups: Groups<'entries>,
 ) -> Result<(Vec<Task<'entries>>, Filed), StoreError> {
     let file_rows = published.read.open_table(FILES)?;
-    crate::probe::count(crate::probe::Site::CatalogueRead, 1);
     let body_kind = Kind::Storage(file::Storage::Changes(Entry::Extrinsics));
     let held_bodies = match bodies {
         Some(range) if holds(&file_rows, &body_kind, &range)? => Filed::Held,

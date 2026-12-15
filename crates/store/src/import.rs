@@ -63,7 +63,10 @@ pub const BATCH_BYTES: usize = 8 << 20;
 
 /// The largest byte offset a signed 32-bit Arrow binary column holds.
 const MAX_OFFSET: usize = 2_147_483_647;
-const _: () = assert!(BATCH_BYTES <= MAX_OFFSET);
+const _: () = assert!(
+    BATCH_BYTES <= MAX_OFFSET,
+    "one batch fits within an Arrow 32-bit binary column offset",
+);
 
 /// A file whose complete point or range was checked against authenticated commitments.
 #[cfg(any(test, feature = "testing"))]
@@ -265,7 +268,7 @@ fn value_len(row: &file::Version<'_>) -> usize {
     }
 }
 
-fn binary_length(lengths: impl Iterator<Item = usize>) -> Result<usize, StoreError> {
+fn binary_length<Lengths: Iterator<Item = usize>>(lengths: Lengths) -> Result<usize, StoreError> {
     let mut bytes: usize = 0;
     for length in lengths {
         let Some(total) = bytes.checked_add(length).filter(|total| *total <= MAX_OFFSET) else {

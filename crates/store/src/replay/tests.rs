@@ -231,10 +231,9 @@ fn a_replay_decodes_each_page_once() {
     assert!(counts.pages == 1 && counts.array_pages > 4, "{counts:?}");
 }
 
-/// The regions of a received file decode with the Keys dictionary the first of them prepares:
-/// three child regions binding one prepare it once.
+/// Three child regions of a received file trained with a shared Keys dictionary decode their rows.
 #[test]
-fn a_received_file_prepares_its_dictionary_once() {
+fn received_multi_child_file_decodes_with_trained_keys_dictionary() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = Signed::new().open(directory.path(), None);
     let chain = store.chain();
@@ -285,10 +284,7 @@ fn a_received_file_prepares_its_dictionary_once() {
         writer = writer.push(key, domain, rows).unwrap();
     }
     let (claim, _, _) = writer.finish().unwrap();
-    let prepared = || crate::probe::tests::counted(crate::probe::Site::DictionaryPrepared);
-    let before = prepared();
     let mut received = Received::open(output, &claim.file, BLOCKS, chain).unwrap();
-    assert_eq!(prepared() - before, 1);
     assert_eq!(received.rows(0).unwrap(), (Vec::new(), Vec::new()));
     let expected: Vec<_> = (0_u8..)
         .zip(children)

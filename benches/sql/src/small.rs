@@ -40,7 +40,7 @@ pub(crate) fn store() -> (Scratch, Arc<Store>) {
                 value: StorageBytes { hashed: value.len() >= 33, bytes: value },
             })
         });
-        let _ = store.bootstrap(rows, finalized.header(), finalized.justification(), None).unwrap();
+        let _ = store.bootstrap(rows, finalized.header(), None).unwrap();
     }
     (directory, store)
 }

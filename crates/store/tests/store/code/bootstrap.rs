@@ -185,30 +185,18 @@ fn bootstrap_is_first_snapshot() {
         }));
         let directory = shukuzo_test_utils::directory::scratch();
         let pruning = Pruning { states: None, blocks: None };
-        let store = Store::open(
+        let store = shukuzo_store::testing::open(
             directory.path(),
             chain,
             Some(pruning.clone()),
-            shukuzo_store::Resources {
-                hasher: shukuzo_store::SeedableRandomState::fixed(),
-                effects: shukuzo_store::sync::testing::observed,
-                budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
-            },
-            None,
-            &crate::RANDOMNESS,
-        )
-        .unwrap();
+            shukuzo_store::sync::testing::observed,
+        );
         let mut authority = store.authority_set();
         let finalized = authority.advance(core::slice::from_ref(&header), None).unwrap().unwrap();
         assert_eq!(crate::code::close(&store).unwrap(), None);
         let _ = {
             let _import = store.import_lock().write();
-            store.bootstrap(
-                rows.into_iter().map(Ok),
-                finalized.header(),
-                finalized.justification(),
-                None,
-            )
+            store.bootstrap(rows.into_iter().map(Ok), finalized.header(), None)
         }
         .unwrap();
         assert_eq!(

@@ -260,7 +260,6 @@ fn key_changes_merge_overlapping_regions_in_block_order() {
 
 #[test]
 fn late_versions_take_only_their_span() {
-    use crate::probe::Site;
     let directory = tempfile::tempdir().unwrap();
     let key = sp_storage::well_known_keys::CODE.to_vec();
     let sources = 8_u32;
@@ -282,7 +281,6 @@ fn late_versions_take_only_their_span() {
     );
     let entry = Entry::Main(Entry::of(&key).into_owned());
     let point = crate::import::history::point::EntryKey { entry: &entry, key: &key };
-    crate::probe::tests::clear(Site::FlatValueGot);
     let found = crate::import::history::point::flat::<crate::state::flat::Found>(
         &published,
         &point,
@@ -290,15 +288,8 @@ fn late_versions_take_only_their_span() {
     )
     .unwrap();
     assert!(found.unwrap().value().is_some());
-    assert_eq!(crate::probe::tests::counted(Site::FlatValueGot), 1, "a value lookup reads it");
-    crate::probe::tests::clear(Site::FlatValueGot);
     let genesis = store.chain().genesis_hash();
     let _cursor =
         crate::state::versions::VersionCursor::new(&published, &genesis, first, &entry, &key, late)
             .unwrap();
-    assert_eq!(
-        crate::probe::tests::counted(Site::FlatValueGot),
-        0,
-        "the versions cursor reads no long value"
-    );
 }

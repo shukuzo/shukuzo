@@ -4,12 +4,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use parity_scale_codec::Encode as _;
 use shukuzo_core::merkle::Entry;
 use sp_core::H256;
-use sp_storage::ChildInfo;
-use sp_storage::well_known_keys::{CODE, DEFAULT_CHILD_STORAGE_KEY_PREFIX};
+use sp_state_machine::Backend as _;
+use sp_state_machine::backend::AsTrieBackend as _;
+use sp_storage::{ChildInfo, well_known_keys};
 
+use crate::code::declared::{self, Runtime, reader};
 use crate::file::{self, Kind, Record};
 use crate::proof::{Proof, kind};
-use crate::{Store, StoreError, availability, code, finality};
+use crate::{Store, StoreError, availability, finality};
 
 /// Export exact raw keys, including proved absence, from kept finalized state: their values and
 /// the SDK's read proof of them over the block's state.
@@ -20,8 +22,6 @@ pub fn point(
     keys: &BTreeSet<Vec<u8>>,
     query: Option<String>,
 ) -> Result<Proof, StoreError> {
-    use sp_state_machine::Backend as _;
-    use sp_state_machine::backend::AsTrieBackend as _;
     if keys.is_empty() {
         return Err(StoreError::InvalidRange);
     }
@@ -47,7 +47,7 @@ pub fn point(
     let entries = match &child {
         Some(child) => BTreeSet::from([
             Entry::Child(Box::<[u8]>::from(child.storage_key())),
-            Entry::Main(Entry::of(DEFAULT_CHILD_STORAGE_KEY_PREFIX).into_owned()),
+            Entry::Main(Entry::of(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX).into_owned()),
         ]),
         None => keys.iter().map(|key| Entry::Main(Entry::of(key).into_owned())).collect(),
     };
@@ -108,6 +108,7 @@ pub fn interval(
         files: BTreeMap::new(),
         pending: entries.iter().map(|entry| (entry.clone(), blocks.clone())).collect(),
     };
+    // Bound: each pass pops one pending entry and only enqueues work for newly inserted catalogue files.
     while let Some((entry, span)) = gathered.pending.pop_front() {
         let physical;
         let file_entry = if matches!(entry, Entry::Index(_)) {
@@ -272,12 +273,17 @@ fn follow(
         }
         if matches!(entry, Entry::Child(_)) {
             pending.push_back((
-                Entry::Main(Entry::of(DEFAULT_CHILD_STORAGE_KEY_PREFIX).into_owned()),
+                Entry::Main(
+                    Entry::of(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX).into_owned(),
+                ),
                 point..=*range.end(),
             ));
         }
         if matches!(entry, Entry::Index(_) | Entry::Extrinsics) {
-            pending.push_back((Entry::Main(Entry::of(CODE).into_owned()), code::parents(&range)));
+            pending.push_back((
+                Entry::Main(Entry::of(well_known_keys::CODE).into_owned()),
+                crate::code::parents(&range),
+            ));
         }
         if matches!(entry, Entry::Index(_)) {
             index_sources(store, current, entry, point, &range, budget, pending)?;
@@ -307,8 +313,6 @@ fn index_sources(
     budget: Option<&std::sync::Arc<shukuzo_core::memory::Budget>>,
     pending: &mut VecDeque<(Entry, RangeInclusive<u32>)>,
 ) -> Result<(), StoreError> {
-    use crate::code::declared::{self, Runtime, reader};
-
     let Entry::Index(path) = entry else { unreachable!("only index entries declare sources") };
     let span = point..=*range.end();
     let mut charge = crate::import::charge(budget, 0)?;
@@ -316,25 +320,27 @@ fn index_sources(
     let table = current.read.open_table(declared::DECLARATIONS)?;
     let prepared = current.read.open_table(crate::runtime::PREPARED)?;
     reader::visit(&current.read, &span, *span.end(), |interval, runtime| {
-        let Runtime::Read(code) = runtime else {
-            return Err(StoreError::RecordMismatch);
-        };
+        let Runtime::Read(code) = runtime else { return Err(StoreError::RecordMismatch) };
         let blocks = (*interval.start()).max(*span.start())..=(*interval.end()).min(*span.end());
-        let state = code::state(*blocks.start()).0;
-        let mut point = reader::Point::recorded(&table, &prepared, state, code, charge.split(0))?;
+        let state = crate::code::state(*blocks.start()).0;
+        let mut declared_point =
+            reader::Point::recorded(&table, &prepared, state, code, charge.split(0))?;
         let mut scratch = charge.split(0);
-        let _ = point.event_storage(&mut scratch)?;
-        if let Some(resolved) = point.index(path, &mut scratch)? {
-            for (source, positions) in &resolved.domain().sources {
-                if !positions.is_empty() {
-                    pending.push_back((
-                        Entry::Main(shukuzo_core::merkle::Key::Prefix(source.prefix)),
-                        blocks.clone(),
-                    ));
-                }
+        let _ = declared_point.event_storage(&mut scratch)?;
+        if let Some(resolved) = declared_point.index(path, &mut scratch)? {
+            for (source, _) in
+                resolved.domain().sources.iter().filter(|(_, positions)| !positions.is_empty())
+            {
+                pending.push_back((
+                    Entry::Main(shukuzo_core::merkle::Key::Prefix(source.prefix)),
+                    blocks.clone(),
+                ));
             }
         }
-        pending.push_back((Entry::Main(Entry::of(CODE).into_owned()), code::parents(&blocks)));
+        pending.push_back((
+            Entry::Main(Entry::of(well_known_keys::CODE).into_owned()),
+            crate::code::parents(&blocks),
+        ));
         Ok(true)
     })
 }

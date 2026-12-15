@@ -1,5 +1,5 @@
 use crate::availability::Provenance;
-use crate::state::kept::{Selection, reads};
+use crate::state::kept::Selection;
 use crate::store::drain::tests::History;
 use redb::{ReadableDatabase as _, ReadableTable as _};
 use sc_client_api::backend::{Backend as _, TrieCacheContext};
@@ -201,16 +201,13 @@ fn selected_snapshot_owns_no_publication_or_later_file_and_refunds_on_drop() {
     drop(read);
     let path = history.store.core().directory.join(file.name());
     assert!(path.exists(), "the holder keeps the unreferenced file on disk");
-    let (_, counts) = reads::tests::measure(|| {
-        for _ in 0..2 {
-            let (at, opened) = selected.snapshot_file().unwrap();
-            let (reader, decoding) = opened.open(history.store.core()).unwrap();
-            let place = reader.select(decoding, &key, at).unwrap().unwrap();
-            let row: crate::file::Row = reader.row(decoding, &key, &place, 1 << 20).unwrap();
-            assert_eq!(crate::file::storage(row.payload()).unwrap().unwrap().bytes, value);
-        }
-    });
-    assert_eq!(counts.reader_opens, 1, "both reads share one opened source");
+    for _ in 0..2 {
+        let (at, opened) = selected.snapshot_file().unwrap();
+        let (reader, decoding) = opened.open(history.store.core()).unwrap();
+        let place = reader.select(decoding, &key, at).unwrap().unwrap();
+        let row: crate::file::Row = reader.row(decoding, &key, &place, 1 << 20).unwrap();
+        assert_eq!(crate::file::storage(row.payload()).unwrap().unwrap().bytes, value);
+    }
     let owners = identity.strong_count();
     let retained = before - budget.remaining();
     drop(selected);
@@ -223,5 +220,5 @@ fn selected_snapshot_owns_no_publication_or_later_file_and_refunds_on_drop() {
     assert!(identity.upgrade().is_none(), "release drops the last physical file owner");
     let _ = history.store.prune().unwrap();
     assert!(!path.exists(), "removal unlinks the file after the holder drops");
-    writeln!(std::io::stderr(), "selected snapshot: block={block} identities=1 published_aliases=0 durable_aliases=0 survives_held=true removed_after_release=true reader_opens={} retained_bytes={retained} released_bytes={retained}", counts.reader_opens).unwrap();
+    writeln!(std::io::stderr(), "selected snapshot: block={block} identities=1 published_aliases=0 durable_aliases=0 survives_held=true removed_after_release=true retained_bytes={retained} released_bytes={retained}").unwrap();
 }

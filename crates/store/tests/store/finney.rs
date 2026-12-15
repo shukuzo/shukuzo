@@ -10,18 +10,15 @@ use serde_json::{Value, json};
 use shukuzo_core::block::Header;
 use shukuzo_store::chain::Request;
 use shukuzo_test_support::raw_signer;
-use shukuzo_test_utils::vectors::protected;
-use sp_consensus_grandpa::{AuthorityList, GRANDPA_ENGINE_ID};
+use sp_consensus_grandpa::AuthorityList;
 use sp_runtime::generic::DigestItem;
 use sp_runtime::traits::Header as _;
-
-use shukuzo_test_support::runtime::executor;
 
 #[test]
 fn finney_vectors_fold() {
     let mut inputs = BTreeMap::new();
     let mut read = |path: &str| {
-        let bytes = protected(path);
+        let bytes = shukuzo_test_utils::vectors::protected(path);
         let _ = inputs.insert(path.to_owned(), sp_crypto_hashing::sha2_256(&bytes));
         serde_json::from_slice::<Value>(&bytes).unwrap()
     };
@@ -43,7 +40,7 @@ fn finney_vectors_fold() {
     document["shukuzo"] = json!({"hardForks": []});
     let (chain, _) = Request::new(
         &serde_json::to_vec(&document).unwrap(),
-        &executor(),
+        &shukuzo_test_support::runtime::executor(),
         core::num::NonZeroU32::new(4096),
         None,
     )
@@ -93,7 +90,7 @@ fn finney_vectors_fold() {
                 if let Some(justifications) = result["justifications"].as_array() {
                     for justification in justifications {
                         let id: [u8; 4] = serde_json::from_value(justification[0].clone()).unwrap();
-                        if id == GRANDPA_ENGINE_ID {
+                        if id == sp_consensus_grandpa::GRANDPA_ENGINE_ID {
                             let bytes: Vec<u8> =
                                 serde_json::from_value(justification[1].clone()).unwrap();
                             proofs.entry(captured.number).or_default().push(bytes);
@@ -168,9 +165,11 @@ const FORWARD: &str = "finality/finney/finality-forward-5614592-8867349.json";
 /// head and set 6. The four earliest justifications were received over the SDK block protocol.
 #[test]
 fn finney_finalizes_forward_from_genesis_across_its_set_changes() {
-    let manifest: Value =
-        serde_json::from_slice(&protected("finality/finney/provenance.json")).unwrap();
-    let bytes = protected(FORWARD);
+    let manifest: Value = serde_json::from_slice(&shukuzo_test_utils::vectors::protected(
+        "finality/finney/provenance.json",
+    ))
+    .unwrap();
+    let bytes = shukuzo_test_utils::vectors::protected(FORWARD);
     assert_eq!(
         hex::encode(sp_crypto_hashing::sha2_256(&bytes)),
         manifest["records"]["finality-forward-5614592-8867349.json"]["sha256"].as_str().unwrap()
@@ -198,7 +197,9 @@ fn finney_finalizes_forward_from_genesis_across_its_set_changes() {
         if let Some(justifications) = result["justifications"].as_array() {
             for justification in justifications {
                 let id: [u8; 4] = serde_json::from_value(justification[0].clone()).unwrap();
-                if id == GRANDPA_ENGINE_ID && !proofs.contains_key(&header.number) {
+                if id == sp_consensus_grandpa::GRANDPA_ENGINE_ID
+                    && !proofs.contains_key(&header.number)
+                {
                     let _ = proofs.insert(
                         header.number,
                         serde_json::from_value(justification[1].clone()).unwrap(),
@@ -208,11 +209,13 @@ fn finney_finalizes_forward_from_genesis_across_its_set_changes() {
         }
         let _ = headers.insert(header.number, header);
     }
-    let source: Value = serde_json::from_slice(&protected("chain/finney/source.json")).unwrap();
+    let source: Value =
+        serde_json::from_slice(&shukuzo_test_utils::vectors::protected("chain/finney/source.json"))
+            .unwrap();
     let checkpoint = shukuzo_test_support::spec::checkpoint(&source);
     let _ = proofs.insert(
         checkpoint.number,
-        shukuzo_test_support::justification::recorded(&protected(
+        shukuzo_test_support::justification::recorded(&shukuzo_test_utils::vectors::protected(
             shukuzo_test_support::justification::RECORDING,
         )),
     );
@@ -237,7 +240,7 @@ fn finney_finalizes_forward_from_genesis_across_its_set_changes() {
         }
         let (chain, _) = Request::new(
             &serde_json::to_vec(&document).unwrap(),
-            &executor(),
+            &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(4096),
             None,
         )
@@ -277,39 +280,39 @@ fn finney_finalizes_forward_from_genesis_across_its_set_changes() {
     assert_eq!(heads[0], heads[1]);
 }
 
+/// Each account-typed value under the selected variants of `array`'s `row`, with the names
+/// of the variants and the field leading to it.
+fn accounts(
+    array: &StructArray,
+    row: usize,
+    names: &mut Vec<String>,
+    found: &mut Vec<(Vec<String>, Vec<u8>)>,
+) {
+    for (field, column) in array.fields().iter().zip(array.columns()) {
+        if column.is_null(row) {
+            continue;
+        }
+        let named = !matches!(field.name().as_str(), "variants" | "_0");
+        if named {
+            names.push(field.name().clone());
+        }
+        if let DataType::Struct(_) = column.data_type() {
+            accounts(column.as_struct(), row, names, found);
+        } else if field.metadata().contains_key(shukuzo_core::schema::ACCOUNT) {
+            let value = column.as_fixed_size_binary().value(row).to_vec();
+            found.push((names.clone(), value));
+        }
+        if named {
+            let _ = names.pop();
+        }
+    }
+}
+
 /// Finney's own events hold the account at the start of a `Raw` address. Block
 /// 9,495,815's `System.Events`, proven under its state root, name the account of extrinsic 9's
 /// address, its first 32 bytes, as that extrinsic's payer and sender.
 #[test]
 fn finney_events_name_the_raw_signers_account() {
-    /// Each account-typed value under the selected variants of `array`'s `row`, with the names
-    /// of the variants and the field leading to it.
-    fn accounts(
-        array: &StructArray,
-        row: usize,
-        names: &mut Vec<String>,
-        found: &mut Vec<(Vec<String>, Vec<u8>)>,
-    ) {
-        for (field, column) in array.fields().iter().zip(array.columns()) {
-            if column.is_null(row) {
-                continue;
-            }
-            let named = !matches!(field.name().as_str(), "variants" | "_0");
-            if named {
-                names.push(field.name().clone());
-            }
-            if let DataType::Struct(_) = column.data_type() {
-                accounts(column.as_struct(), row, names, found);
-            } else if field.metadata().contains_key(shukuzo_core::schema::ACCOUNT) {
-                let value = column.as_fixed_size_binary().value(row).to_vec();
-                found.push((names.clone(), value));
-            }
-            if named {
-                let _ = names.pop();
-            }
-        }
-    }
-
     let (header, extrinsics, metadata) = raw_signer::block();
     // reason: the parent's runtime executed the block, so the parent's metadata types its events.
     assert!(

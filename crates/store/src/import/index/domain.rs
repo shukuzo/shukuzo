@@ -8,14 +8,18 @@ use shukuzo_core::schema::alignment::{AlignmentError, Declaration, Domain};
 use shukuzo_core::schema::declaration::{Fields, Tree, Wire};
 
 use crate::StoreError;
-use crate::code::declared::{Domain as DeclaredDomain, Resolved};
-use crate::import::index::{IndexRun, extract::alignment_error};
+use crate::code::declared::{self, Resolved};
+use crate::import::index::{IndexRun, extract};
 
 /// The declarations at one path, in their recorded order.
 pub(crate) struct TypeDomain {
     pub(crate) declarations: Vec<Declaration>,
     pub(crate) domain: Domain,
-    _charge: Charge,
+    #[expect(
+        dead_code,
+        reason = "keeps the compiled declarations and domain charged while this type domain lives"
+    )]
+    charge: Charge,
 }
 
 impl TypeDomain {
@@ -26,11 +30,11 @@ impl TypeDomain {
         charge.reserve(&mut declarations, candidates.len())?;
         for candidate in candidates {
             let bound = index.bind(&candidate.root, &candidate.definitions)?;
-            let declaration =
-                Declaration::bound("member", bound, &mut charge).map_err(alignment_error)?;
+            let declaration = Declaration::bound("member", bound, &mut charge)
+                .map_err(extract::alignment_error)?;
             declarations.push(declaration);
         }
-        Self::compile(declarations, charge).map_err(alignment_error)
+        Self::compile(declarations, charge).map_err(extract::alignment_error)
     }
 
     /// The single-declaration domain for SDK account signers.
@@ -40,9 +44,9 @@ impl TypeDomain {
         charge.reserve(&mut declarations, 1)?;
         let tree = Tree::Account;
         let declaration = Declaration::bound("member", Binding::from(&tree), &mut charge)
-            .map_err(alignment_error)?;
+            .map_err(extract::alignment_error)?;
         declarations.push(declaration);
-        Self::compile(declarations, charge).map_err(alignment_error)
+        Self::compile(declarations, charge).map_err(extract::alignment_error)
     }
 
     pub(crate) fn compile(
@@ -51,7 +55,7 @@ impl TypeDomain {
     ) -> Result<Arc<Self>, AlignmentError> {
         charge.grow(crate::code::history::arc_bytes::<Self>())?;
         let domain = Domain::new_charged(&declarations, &mut charge)?;
-        Ok(Arc::new(Self { declarations, domain, _charge: charge }))
+        Ok(Arc::new(Self { declarations, domain, charge }))
     }
 
     pub(crate) fn field(&self) -> &arrow::datatypes::FieldRef {
@@ -66,7 +70,10 @@ impl TypeDomain {
     ) -> Result<Option<Vec<u8>>, AlignmentError> {
         let mut scratch = admit.split(0);
         let encoded = self.domain.literal(value, row, &mut scratch)?;
-        encoded.as_deref().map(|bytes| super::boundary::prefix(bytes, None, admit)).transpose()
+        encoded
+            .as_deref()
+            .map(|bytes| crate::import::index::boundary::prefix(bytes, None, admit))
+            .transpose()
     }
 
     pub(crate) fn same_encoding(&self, other: &Self) -> bool {
@@ -85,8 +92,8 @@ impl TypeDomain {
 
 /// The position in `domain.candidates` that matches `site`, if any.
 pub(crate) fn position(
-    domain: &DeclaredDomain,
-    site: Binding<'_>,
+    domain: &declared::Domain,
+    site: &Binding<'_>,
     charge: &mut Charge,
 ) -> Result<Option<usize>, AlignmentError> {
     for (slot, candidate) in domain.candidates.iter().enumerate() {
@@ -99,7 +106,7 @@ pub(crate) fn position(
 
 pub(crate) fn same_wire(
     candidate: &Wire<Tree>,
-    site: Binding<'_>,
+    site: &Binding<'_>,
     charge: &mut Charge,
 ) -> Result<bool, AlignmentError> {
     if candidate.definitions.is_empty() && !matches!(site.tree, Tree::Recursive(_)) {
@@ -128,8 +135,9 @@ fn same_fields(
     if left.len() != right.len() {
         return Ok(false);
     }
-    for ((a, old), (b, new)) in left.iter().zip(right) {
-        if a != b || !same_tree(old, left_defs, new, right_defs, seen, charge)? {
+    // reason: `left` and `right` have the same field count, checked above.
+    for ((left_name, old), (right_name, new)) in left.iter().zip(right) {
+        if left_name != right_name || !same_tree(old, left_defs, new, right_defs, seen, charge)? {
             return Ok(false);
         }
     }
@@ -151,32 +159,37 @@ fn same_tree(
         }
         charge.reserve(seen, 1)?;
         seen.push(pair);
-        let left = match left {
-            Tree::Recursive(slot) => {
-                let Ok(index) = usize::try_from(*slot) else { return Ok(false) };
-                let Some(body) = left_defs.get(index) else { return Ok(false) };
-                body
-            }
-            other => other,
+        let left = if let Tree::Recursive(slot) = left {
+            let Ok(index) = usize::try_from(*slot) else { return Ok(false) };
+            let Some(body) = left_defs.get(index) else { return Ok(false) };
+            body
+        } else {
+            left
         };
-        let right = match right {
-            Tree::Recursive(slot) => {
-                let Ok(index) = usize::try_from(*slot) else { return Ok(false) };
-                let Some(body) = right_defs.get(index) else { return Ok(false) };
-                body
-            }
-            other => other,
+        let right = if let Tree::Recursive(slot) = right {
+            let Ok(index) = usize::try_from(*slot) else { return Ok(false) };
+            let Some(body) = right_defs.get(index) else { return Ok(false) };
+            body
+        } else {
+            right
         };
         return same_tree(left, left_defs, right, right_defs, seen, charge);
     }
     match (left, right) {
-        (Tree::Named { path: a, inner: old }, Tree::Named { path: b, inner: new })
-        | (Tree::Wrapper { path: a, inner: old }, Tree::Wrapper { path: b, inner: new }) => {
-            Ok(a == b && same_tree(old, left_defs, new, right_defs, seen, charge)?)
+        (
+            Tree::Named { path: left_path, inner: old },
+            Tree::Named { path: right_path, inner: new },
+        )
+        | (
+            Tree::Wrapper { path: left_path, inner: old },
+            Tree::Wrapper { path: right_path, inner: new },
+        ) => {
+            Ok(left_path == right_path && same_tree(old, left_defs, new, right_defs, seen, charge)?)
         }
-        (Tree::List { length: a, element: old }, Tree::List { length: b, element: new }) => {
-            Ok(a == b && same_tree(old, left_defs, new, right_defs, seen, charge)?)
-        }
+        (
+            Tree::List { length: left_len, element: old },
+            Tree::List { length: right_len, element: new },
+        ) => Ok(left_len == right_len && same_tree(old, left_defs, new, right_defs, seen, charge)?),
         (Tree::Option(old), Tree::Option(new)) | (Tree::Compact(old), Tree::Compact(new)) => {
             same_tree(old, left_defs, new, right_defs, seen, charge)
         }
@@ -187,10 +200,18 @@ fn same_tree(
             if old.len() != new.len() {
                 return Ok(false);
             }
-            for (a, b) in old.iter().zip(new) {
-                if a.index != b.index
-                    || a.name != b.name
-                    || !same_fields(&a.fields, left_defs, &b.fields, right_defs, seen, charge)?
+            // reason: `old` and `new` have the same variant count, checked above.
+            for (left_variant, right_variant) in old.iter().zip(new) {
+                if left_variant.index != right_variant.index
+                    || left_variant.name != right_variant.name
+                    || !same_fields(
+                        &left_variant.fields,
+                        left_defs,
+                        &right_variant.fields,
+                        right_defs,
+                        seen,
+                        charge,
+                    )?
                 {
                     return Ok(false);
                 }

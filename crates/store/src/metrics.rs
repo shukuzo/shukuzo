@@ -556,10 +556,10 @@ mod tests {
             directory.path(),
             crate::pruning::Pruning { states: None, blocks: None },
         );
-        crate::probe::tests::clear(crate::probe::Site::FinalityPointRead);
-        crate::probe::tests::clear(crate::probe::Site::LengthChecked);
 
+        assert_eq!(store.core().open_files.get(), 0);
         let status = crate::metrics::Status::capture(&store);
+        assert_eq!(store.core().open_files.get(), 0);
 
         assert_eq!(status.info.best_hash, chain.headers[0].hash());
         assert_eq!(status.info.finalized_hash, chain.headers[0].hash());
@@ -567,13 +567,6 @@ mod tests {
         assert_eq!(status.first_state, Some(chain.headers[0].number));
         assert_eq!(status.lowest_block, Some(chain.headers[0].number));
         assert_eq!(status.window.head, Some(status.info.finalized_number));
-        assert_eq!(
-            (
-                crate::probe::tests::counted(crate::probe::Site::FinalityPointRead),
-                crate::probe::tests::counted(crate::probe::Site::LengthChecked),
-            ),
-            (0, 0)
-        );
     }
 
     #[test]
@@ -672,7 +665,6 @@ mod tests {
             .bootstrap(
                 crate::genesis::rows(storage, sp_storage::StateVersion::V1).map(Ok),
                 finalized.header(),
-                finalized.justification(),
                 None,
             )
             .unwrap();

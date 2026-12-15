@@ -376,19 +376,12 @@ fn a_plain_list_of_records_selects_by_its_outer_event_alone() {
 }
 
 fn open(directory: &std::path::Path) -> std::sync::Arc<Store> {
-    Store::open(
+    shukuzo_store::testing::open(
         directory,
         crate::chain::new(&serde_json::to_vec(&crate::chain::document()).unwrap()).unwrap().0,
         Some(Pruning::default()),
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            effects: shukuzo_store::sync::testing::observed,
-            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::RANDOMNESS,
+        shukuzo_store::sync::testing::observed,
     )
-    .unwrap()
 }
 
 #[test]

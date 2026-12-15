@@ -310,11 +310,6 @@ impl Store {
         u64::from(self.core.published.load().published.appended)
     }
 
-    /// The pin registry's entries.
-    pub fn footprint(&self) -> usize {
-        self.core.pins.lock().len()
-    }
-
     /// The files lock, which a reader holds from its snapshot through counting its pins; tests
     /// park a reader's work by holding it.
     pub fn files_lock(&self) -> &RwLock<()> {

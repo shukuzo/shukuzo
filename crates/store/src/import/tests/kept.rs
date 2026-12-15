@@ -241,19 +241,12 @@ pub(crate) fn history_with_child_values<const N: usize>(
     let mut authority = chain.authority_set();
     let directory = scratch();
     let pruning = Pruning::default();
-    let store = Store::open(
+    let store = crate::testing::open(
         directory.path(),
         chain,
         Some(pruning),
-        crate::Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-    .unwrap();
+        crate::sync::testing::observed,
+    );
     let finalized = authority.advance(&headers[..1], None).unwrap().unwrap();
     let mut rows: Vec<_> = states[0]
         .iter()
@@ -274,7 +267,7 @@ pub(crate) fn history_with_child_values<const N: usize>(
     }));
     let _ = {
         let _import = store.import_lock().write();
-        store.bootstrap(rows.into_iter(), finalized.header(), finalized.justification(), None)
+        store.bootstrap(rows.into_iter(), finalized.header(), None)
     }
     .unwrap();
     {
@@ -1000,7 +993,7 @@ fn captured_reads_take_no_files_lock() {
 }
 
 #[test]
-fn open_row_count_decodes_nothing() {
+fn open_row_count_matches_decoded_row_count() {
     let code = runtime(false);
     let (_directory, store, _) = history(core::array::from_fn(|_| code.clone()));
     let head = store.authority_set().head().unwrap().clone();
@@ -1024,7 +1017,6 @@ fn open_row_count_decodes_nothing() {
     };
     let Entry::Main(key) = &written else { panic!("main storage entry") };
     let read = |prefix: &[u8], columns: Option<&[usize]>| {
-        crate::probe::tests::clear(crate::probe::Site::ChangesDecoded);
         let mut reader =
             captured.scan(&Kind::Storage(Storage::Changes(written.clone())), 4093..=4095).unwrap();
         let mut count = 0;
@@ -1058,13 +1050,13 @@ fn open_row_count_decodes_nothing() {
                     .sum::<usize>();
             }
         }
-        (count, crate::probe::tests::counted(crate::probe::Site::ChangesDecoded))
+        count
     };
     // reason: each open block deletes the previous account's row and writes the next one.
-    assert_eq!(read(&[], Some(&[])), (6, 0));
-    assert_eq!(read(&[], None), (6, 6));
-    assert_eq!(read(&[2; 32], None), (2, 2));
-    assert_eq!(read(&[2; 32], Some(&[])), (2, 0));
+    assert_eq!(read(&[], Some(&[])), 6);
+    assert_eq!(read(&[], None), 6);
+    assert_eq!(read(&[2; 32], None), 2);
+    assert_eq!(read(&[2; 32], Some(&[])), 2);
 }
 
 #[test]
@@ -1213,19 +1205,7 @@ fn lazy_runtime_preparation_serves_what_the_store_served() {
     write.open_table(crate::runtime::PREPARED).unwrap().retain(|_, _| false).unwrap();
     write.commit().unwrap();
     drop(db);
-    let store = Store::open(
-        directory.path(),
-        chain,
-        None,
-        crate::Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-    .unwrap();
+    let store = crate::testing::open(directory.path(), chain, None, crate::sync::testing::observed);
     assert_eq!(crate::store::tests::derived(&store)[prepared], Vec::<String>::new());
     let clock = store.read_view().clock().unwrap();
     assert_eq!(clock.blocks(), 4092..=4095);

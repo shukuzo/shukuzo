@@ -3,17 +3,17 @@ use core::ops::RangeInclusive;
 use core::{fmt, slice};
 use std::sync::{Arc, OnceLock};
 
+use shukuzo_core::memory::{Budget, Charge};
 use sp_core::H256;
 use sp_core::traits::CallContext;
-use sp_storage::well_known_keys::{CODE, HEAP_PAGES};
+use sp_storage::well_known_keys;
 
 use crate::chain::Chain;
 use crate::finality::Finalized;
-use crate::runtime::Code;
+use crate::runtime::{self, Code};
 use crate::state::FlatStorage;
 use crate::store::Lease;
-use crate::{Store, StoreError, runtime};
-use shukuzo_core::memory::{Budget, Charge};
+use crate::{Store, StoreError};
 
 /// The bytes of a runtime code hash.
 pub(crate) const HASH_BYTES: usize = 32;
@@ -174,12 +174,12 @@ impl Source {
 /// state `number` under any context; none where `content` is absent or the code has no Metadata
 /// API. `runtimes/3` answers by the hash, so `content` is read only where it records no metadata,
 /// and only code read for it derives its metadata.
-fn selected_declaration(
+fn selected_declaration<F: FnOnce() -> Result<Option<history::Content>, StoreError>>(
     chain: &Chain,
     runtimes: &runtime::Cache,
     number: u32,
     hash: &H256,
-    content: impl FnOnce() -> Result<Option<history::Content>, StoreError>,
+    content: F,
 ) -> Result<Option<([u8; HASH_BYTES], u32)>, StoreError> {
     if let Some(held) = runtimes.declarer(&hash.0)? {
         return match replaced(chain, number, held.spec) {
@@ -230,8 +230,10 @@ pub fn project<
     let mut rows = Vec::new();
     let mut previous = None;
     for (states, source) in sources {
-        let selection =
-            source.map(|source| source.borrow().prepare(context)).transpose()?.flatten();
+        let selection = match source {
+            Some(source) => source.borrow().prepare(context)?,
+            None => None,
+        };
         let run = Run { states, selection };
         if previous.as_mut().is_some_and(|kept| merge(&run, kept)) {
             continue;
@@ -273,7 +275,10 @@ pub fn identities<S: Borrow<Source>, I: IntoIterator<Item = (RangeInclusive<u32>
 ) -> Result<Vec<Identified>, StoreError> {
     let mut runs: Vec<Identified> = Vec::new();
     for (states, source) in sources {
-        let code = source.map(|source| source.borrow().identity()).transpose()?.flatten();
+        let code = match source {
+            Some(source) => source.borrow().identity()?,
+            None => None,
+        };
         match runs.last_mut() {
             Some(last) if last.code == code => last.states = *last.states.start()..=*states.end(),
             Some(_) | None => history::push(&mut runs, Identified { states, code }, charge)?,
@@ -544,11 +549,11 @@ impl<T: Clone, I: Iterator<Item = (RangeInclusive<u32>, T)>> Iterator for Typing
     fn next(&mut self) -> Option<Typed<T>> {
         // Bound: every pass that does not return takes one run from `runs`.
         loop {
-            if let Some(typed) = self.front.iter_mut().find_map(Option::take) {
+            if let Some(typed) = self.front.iter_mut().filter_map(Option::take).next() {
                 return Some(typed);
             }
             let Some((states, value)) = self.runs.next() else {
-                return self.back.iter_mut().find_map(Option::take);
+                return self.back.iter_mut().filter_map(Option::take).next();
             };
             self.front = typed(&states, value, &self.blocks);
         }
@@ -561,11 +566,11 @@ impl<T: Clone, I: DoubleEndedIterator<Item = (RangeInclusive<u32>, T)>> DoubleEn
     fn next_back(&mut self) -> Option<Typed<T>> {
         // Bound: every pass that does not return takes one run from `runs`.
         loop {
-            if let Some(typed) = self.back.iter_mut().rev().find_map(Option::take) {
+            if let Some(typed) = self.back.iter_mut().rev().filter_map(Option::take).next() {
                 return Some(typed);
             }
             let Some((states, value)) = self.runs.next_back() else {
-                return self.front.iter_mut().rev().find_map(Option::take);
+                return self.front.iter_mut().rev().filter_map(Option::take).next();
             };
             self.back = typed(&states, value, &self.blocks);
         }
@@ -594,6 +599,17 @@ fn typed<T: Clone>(
 }
 
 impl Selection {
+    pub(crate) fn new(
+        chain: &Chain,
+        runtimes: &runtime::Cache,
+        at: &(u32, H256),
+        context: CallContext,
+        code: Arc<Code>,
+    ) -> Self {
+        let kind = Kind::new(chain, runtimes, at.0, code);
+        Self { at: *at, context, kind }
+    }
+
     /// The number and hash of the state whose `:code` was selected.
     pub fn at(&self) -> (u32, H256) {
         self.at
@@ -615,17 +631,6 @@ impl Selection {
             Kind::Storage(_) => None,
             Kind::Substitute { from, code: _ } => Some(from),
         }
-    }
-
-    pub(crate) fn new(
-        chain: &Chain,
-        runtimes: &runtime::Cache,
-        at: &(u32, H256),
-        context: CallContext,
-        code: Arc<Code>,
-    ) -> Self {
-        let kind = Kind::new(chain, runtimes, at.0, code);
-        Self { at: *at, context, kind }
     }
 }
 
@@ -690,7 +695,7 @@ pub(crate) fn execution_code(
     context: CallContext,
 ) -> Result<Selection, StoreError> {
     let (at, code) = original(runtimes, state)?;
-    let value = state.get(None, HEAP_PAGES)?;
+    let value = state.get(None, well_known_keys::HEAP_PAGES)?;
     code.validate_execution(heap_pages(value.as_ref().map(|value| value.bytes.as_slice())))?;
     Ok(Selection::new(chain, runtimes, &at, context, code))
 }
@@ -704,13 +709,17 @@ pub(crate) fn prepare_written(
     identity: &H256,
 ) -> Result<(), StoreError> {
     // reason: `identity` is that of the block's own `:code` write, which sets a value.
-    let at = crate::generation::written(changes, None, CODE).expect("the block writes its code");
+    let at = crate::generation::written(changes, None, well_known_keys::CODE)
+        .expect("the block writes its code");
     let (_, Some(blob)) = changes.storage_row(at) else { unreachable!("the written code is set") };
     let heap_pages = match history::heap_pages_changed(changes) {
         Some(heap_pages) => heap_pages,
-        None => {
-            heap_pages(parent.get(None, HEAP_PAGES)?.as_ref().map(|value| value.bytes.as_slice()))
-        }
+        None => heap_pages(
+            parent
+                .get(None, well_known_keys::HEAP_PAGES)?
+                .as_ref()
+                .map(|value| value.bytes.as_slice()),
+        ),
     };
     runtimes.prepare(identity, blob, heap_pages)
 }
@@ -722,9 +731,11 @@ pub(crate) fn prepare_held(
 ) -> Result<(), StoreError> {
     let Some(identity) = state.code_hash()? else { return Ok(()) };
     // reason: a state's code identity is that of the `:code` value it holds.
-    let Some(blob) = state.get(None, CODE)? else { unreachable!("an identified code is held") };
-    let heap_pages =
-        heap_pages(state.get(None, HEAP_PAGES)?.as_ref().map(|value| value.bytes.as_slice()));
+    let blob = state.get(None, well_known_keys::CODE)?;
+    let Some(blob) = blob else { unreachable!("an identified code is held") };
+    let heap_pages = heap_pages(
+        state.get(None, well_known_keys::HEAP_PAGES)?.as_ref().map(|value| value.bytes.as_slice()),
+    );
     runtimes.prepare(&identity, &blob.bytes, heap_pages)
 }
 
@@ -757,7 +768,8 @@ fn source(state: &FlatStorage) -> Result<(crate::block::Key, H256), StoreError> 
 }
 
 fn blob(state: &FlatStorage, block: u32) -> Result<Vec<u8>, StoreError> {
-    let Some(value) = state.get(None, CODE)? else { return Err(StoreError::MissingCode { block }) };
+    let value = state.get(None, well_known_keys::CODE)?;
+    let Some(value) = value else { return Err(StoreError::MissingCode { block }) };
     Ok(value.bytes)
 }
 

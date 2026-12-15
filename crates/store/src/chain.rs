@@ -284,11 +284,6 @@ impl Persisted {
     pub(crate) const fn genesis(&self) -> &H256 {
         &self.genesis
     }
-
-    /// The persisted code substitutes `(spec_version, from_block, code_hash)`.
-    pub(crate) fn substitutes(&self) -> &[(u32, u32, [u8; CODE_HASH_BYTES])] {
-        &self.substitutes
-    }
 }
 
 fn declared_ss58_format(spec: &Document<'_>) -> Result<Option<Ss58AddressFormat>, StoreError> {
@@ -420,15 +415,12 @@ fn hard_fork_extension(
         // (`sc_consensus_grandpa::aux_schema::load_persistent`).
         let authorities = match stored.and_then(|stored| stored.inputs.first()) {
             Some(fork) if fork.block == (*genesis_hash, 0) => fork.authorities.clone(),
-            _ => {
-                crate::probe::count(crate::probe::Site::GenesisAuthoritiesCalled, 1);
-                shukuzo_core::scale::decode_all(&code.call_over(
-                    storage.clone(),
-                    &crate::runtime::OFFCHAIN,
-                    "GrandpaApi_grandpa_authorities",
-                    &[],
-                )?)?
-            }
+            _ => shukuzo_core::scale::decode_all(&code.call_over(
+                storage.clone(),
+                &crate::runtime::OFFCHAIN,
+                "GrandpaApi_grandpa_authorities",
+                &[],
+            )?)?,
         };
         hard_forks.push(AuthoritySetHardFork {
             set_id: 0,
@@ -768,7 +760,6 @@ impl Chain {
             return Ok(false);
         }
         let _ = table.insert(0, bytes.as_slice())?;
-        crate::probe::count(crate::probe::Site::ChainInputWritten, 1);
         Ok(true)
     }
 

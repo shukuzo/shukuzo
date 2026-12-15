@@ -1,28 +1,21 @@
 use core::num::NonZeroU32;
-use std::collections::BTreeMap;
 
-use parity_scale_codec::Encode as _;
-use shukuzo_core::merkle::Entry;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::{ErrorKind, Store, StoreError};
 
 use crate::support::chain::chain;
 
 #[test]
-fn a_stored_entry_selection_is_refused_before_recovery() {
+fn a_malformed_pruning_record_is_refused_before_recovery() {
     let directory = shukuzo_test_utils::directory::scratch();
     drop(crate::open(directory.path()).unwrap());
-    let selection = BTreeMap::from([(
-        Entry::Main(Entry::of(b"selected").into_owned()),
-        "Storage.Item".to_owned(),
-    )]);
-    let bytes = (Some(selection), None::<NonZeroU32>).encode();
+    let malformed = [1_u8, 0, 0, 0, 0, 0];
     let db = redb::Database::open(directory.path().join("store.redb")).unwrap();
     let write = db.begin_write().unwrap();
     let _ = write
         .open_table(redb::TableDefinition::<u8, &[u8]>::new("pruning"))
         .unwrap()
-        .insert(0, bytes.as_slice())
+        .insert(0, malformed.as_slice())
         .unwrap();
     write.commit().unwrap();
     drop(db);
@@ -30,12 +23,9 @@ fn a_stored_entry_selection_is_refused_before_recovery() {
     std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
     std::fs::write(&pending, b"keep").unwrap();
     let error = crate::open(directory.path()).err().unwrap();
-    assert_eq!(error.kind(), ErrorKind::Damaged);
-    assert!(matches!(error, StoreError::UnsupportedPruning), "{error:?}");
-    assert_eq!(
-        error.to_string(),
-        "the store's pruning record is not one this binary reads; keep it and sync into a new base path"
-    );
+    assert_eq!(error.kind(), ErrorKind::Backend);
+    assert!(matches!(error, StoreError::MalformedRecord), "{error:?}");
+    assert_eq!(error.to_string(), "database record does not decode");
     assert_eq!(std::fs::read(&pending).unwrap(), b"keep");
 }
 

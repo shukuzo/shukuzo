@@ -613,19 +613,6 @@ fn fill(store: &Arc<crate::Store>) -> Result<(), StoreError> {
     crate::import::index::fill::fill(store, &(0..=u32::MAX))
 }
 
-/// The first block the fill after an upgrade has not reached.
-fn unfilled(store: &crate::Store) -> Option<u32> {
-    crate::import::index::fill::mark(&store.core().published.load_full()).unwrap()
-}
-
-/// Runs the fill after an upgrade to its end, a unit a step after closing, as the closing worker
-/// does.
-fn filled(store: &Arc<crate::Store>) {
-    store.close_all().unwrap();
-    while store.fill().unwrap().is_some() {}
-    assert_eq!(unfilled(store), None);
-}
-
 fn chunk_history(store: &Arc<crate::Store>, entry: &Entry) -> Arc<crate::import::History> {
     let head = store.finalized(None).unwrap().unwrap();
     Arc::new(
@@ -734,12 +721,10 @@ fn a_closed_range_without_its_index_file_is_damage() {
     assert_eq!(index_files(&store, &index), held);
 }
 
-/// A range whose index file closing refused has none after the upgrade either: a lookup over it
-/// returns the derivation's refusal, before the fill and after it, which passes the range and so
-/// reaches its end. Before the fill the lookup publishes, as a fill step does, the Keys snapshot
-/// at the first history point and the range's other files, which the upgrade forgot.
+/// A range whose index file closing refused returns the derivation's refusal on lookup and after
+/// reopen without modifying the store.
 #[test]
-fn a_range_closing_refused_keeps_its_refusal_through_the_upgrade() {
+fn a_range_closing_refused_returns_its_refusal_on_lookup() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, index) = open_chunk_source(directory.path(), Some(20), true);
     assert_eq!(ready_chunks(&store, &index), []);
@@ -754,20 +739,8 @@ fn a_range_closing_refused_keeps_its_refusal_through_the_upgrade() {
     refused(&store);
     assert_eq!(listing(directory.path()), files);
     assert_eq!(store.revision(), revision);
-    let derived: Vec<_> = catalogued(&store)
-        .into_iter()
-        .filter(|((kind, _), _)| kind.is_derived())
-        .map(|(key, _)| key)
-        .collect();
-    forget(&store, &derived);
-    record_metadata(&store, crate::store::UNFILLED, 0);
     drop(store);
     let (store, index) = open_chunk_source(directory.path(), None, false);
-    assert_eq!(unfilled(&store), Some(0));
-    let revision = store.revision();
-    refused(&store);
-    assert_eq!((ready_chunks(&store, &index), store.revision()), (Vec::new(), revision + 2));
-    filled(&store);
     assert_eq!(ready_chunks(&store, &index), []);
     refused(&store);
 }
@@ -816,13 +789,6 @@ fn a_derive_error_fails_the_fill_and_the_next_fill_derives() {
     let budget = Arc::new(Budget::new(64 << 20).unwrap());
     let pinned = lookup(&store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap();
     assert_eq!(all_rows(&pinned), 5);
-}
-
-/// Records a metadata row.
-fn record_metadata(store: &crate::Store, key: u8, value: u32) {
-    let write = store.core().db.begin_write().unwrap();
-    let _ = write.open_table(crate::store::METADATA).unwrap().insert(key, value).unwrap();
-    store.commit_flushed(write, store.core().facts()).unwrap();
 }
 
 #[test]
@@ -931,11 +897,10 @@ fn pruned(
 
 /// A store keeping the last 40 states, whose four accounts each block writes again, reads its
 /// indices from the pruning floor, above its first history point, through the Keys snapshot
-/// pruning kept below the floor. Without its index files and with the fill mark at genesis it has
-/// the Keys snapshot at the floor once the fill ends, from which an index proof of the block after
-/// it verifies against the chain's roots.
+/// pruning kept below the floor. Filling a pruned store derives the Keys snapshot at the pruning
+/// floor, from which an index proof of the block after it verifies against the chain's roots.
 #[test]
-fn an_upgrade_derives_the_keys_snapshot_at_the_pruning_floor() {
+fn fill_derives_the_keys_snapshot_at_the_pruning_floor() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (chain, store, pruning) = pruned(directory.path(), paired(), &[]);
     let floor = store.core().facts().first_kept;
@@ -946,10 +911,9 @@ fn an_upgrade_derives_the_keys_snapshot_at_the_pruning_floor() {
     let held = index_files(&store, &index);
     assert!(held.iter().all(|(key, _, _)| *key != snapshot), "{held:?}");
     forget(&store, &held.into_iter().map(|(key, _, _)| key).collect::<Vec<_>>());
-    record_metadata(&store, crate::store::UNFILLED, 0);
     drop(store);
     let store = chain.reopen_pruned(directory.path(), pruning);
-    filled(&store);
+    fill(&store).unwrap();
     let held = index_files(&store, &index);
     assert!(held.iter().any(|(key, _, _)| *key == snapshot), "{held:?}");
     let budget = crate::store::tests::budget();
@@ -985,58 +949,6 @@ fn paired_store(directory: &Path, last: u8) -> Arc<crate::Store> {
     store
 }
 
-/// A fill stopped within a range resumes at its mark: the next step writes that range's Index file
-/// and removes the mark in one commit, rewriting nothing of the range before it, so the files are
-/// those closing wrote.
-#[test]
-fn an_interrupted_fill_resumes_at_its_mark_and_rewrites_nothing_below() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = paired_store(directory.path(), 66);
-    let held = catalogued(&store);
-    let mut files = BTreeSet::new();
-    for index in
-        [AccountId32::type_info(), Number::type_info()].map(|ty| Entry::Index(tests::path(ty)))
-    {
-        for occurrence in Occurrence::ALL {
-            let physical = occurrence.entry(&index).unwrap();
-            let kind = Kind::Storage(Storage::Changes(physical));
-            let changes = held.iter().filter(|((held, _), _)| *held == kind);
-            files.extend(changes.map(|(_, record)| record.file.hash()));
-        }
-    }
-    let written: Vec<_> =
-        held.into_iter().filter(|(_, record)| files.contains(&record.file.hash())).collect();
-    assert_eq!(files.len(), 2, "one Index file for each closed range: {written:?}");
-    forget(&store, &written.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>());
-    record_metadata(&store, crate::store::UNFILLED, 0);
-    store.close_all().unwrap();
-    assert_eq!(store.fill().unwrap(), Some(32..=63));
-    assert_eq!(unfilled(&store), Some(32));
-    store.inject(crate::store::Site::Derive, || {});
-    let _ = store.fill().unwrap_err();
-    assert_eq!(unfilled(&store), Some(32));
-    let revision = store.revision();
-    assert_eq!(store.fill().unwrap(), None);
-    assert_eq!((store.revision(), unfilled(&store)), (revision + 1, None));
-    let filled =
-        catalogued(&store).into_iter().filter(|(_, record)| files.contains(&record.file.hash()));
-    assert_eq!(filled.collect::<Vec<_>>(), written);
-}
-
-/// A fill takes no step while closing has work, here the drain of the blocks committed after the
-/// last closing, and steps once closing has done it.
-#[test]
-fn no_fill_step_runs_while_closing_has_work() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = paired_store(directory.path(), 66);
-    record_metadata(&store, crate::store::UNFILLED, 0);
-    let (files, revision) = (listing(directory.path()), store.revision());
-    assert_eq!((store.fill().unwrap(), unfilled(&store)), (None, Some(0)));
-    assert_eq!((listing(directory.path()), store.revision()), (files, revision));
-    store.close_all().unwrap();
-    assert_eq!((store.fill().unwrap(), unfilled(&store)), (Some(32..=63), Some(32)));
-}
-
 /// The Events lookup of the `AccountId32` index over `blocks` at the finalized head.
 fn events_at(
     store: &Arc<crate::Store>,
@@ -1059,11 +971,9 @@ fn events_at(
     )
 }
 
-/// While the fill after an upgrade has not reached block 32, a lookup lacking an index file at or
-/// above it derives and publishes the file, as version 6 did, and one lacking a file below it
-/// finds damage and writes nothing.
+/// A lookup lacking an index file in any closed range finds damage and writes nothing.
 #[test]
-fn a_lookup_derives_a_missing_file_from_the_mark_and_finds_one_below_it_damaged() {
+fn a_lookup_finds_every_missing_index_file_damaged_and_writes_nothing() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = paired_store(directory.path(), 98);
     let index = Entry::Index(tests::path(AccountId32::type_info()));
@@ -1073,15 +983,13 @@ fn a_lookup_derives_a_missing_file_from_the_mark_and_finds_one_below_it_damaged(
     let keys: Vec<_> = catalogue.range(&events, ..).map(|(key, _)| key.clone()).collect();
     assert_eq!(keys.len(), 3, "{keys:?}");
     forget(&store, &keys);
-    record_metadata(&store, crate::store::UNFILLED, 32);
     let (files, revision) = (listing(directory.path()), store.revision());
-    let error = events_at(&store, 10..=12).unwrap_err();
-    assert!(matches!(error, StoreError::MissingRecord), "{error}");
+    for span in [10..=12, 40..=44, 70..=74] {
+        let error = events_at(&store, span.clone()).unwrap_err();
+        assert!(matches!(error, StoreError::MissingRecord), "{span:?}: {error}");
+    }
     assert_eq!((listing(directory.path()), store.revision()), (files, revision));
-    assert_eq!(all_rows(&events_at(&store, 40..=44).unwrap()), 5);
-    assert_eq!(all_rows(&events_at(&store, 70..=74).unwrap()), 5);
-    assert_eq!(ready_chunks(&store, &index), [(32, 63), (64, 95)]);
-    assert_eq!(unfilled(&store), Some(32));
+    assert_eq!(ready_chunks(&store, &index), []);
 }
 
 /// A reader of a store with closed files and blocks above its last close derives runtime metadata,
@@ -1101,30 +1009,6 @@ fn a_reader_leaves_the_store_byte_identical() {
     let pinned = lookup(&store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap();
     assert_eq!(all_rows(&pinned), 5);
     drop((pinned, history, store));
-    assert!(crate::store::tests::tree(directory.path()) == before, "the reader changed the store");
-}
-
-/// While the fill has not reached block 32, a reader's lookup lacking an index file at or above it
-/// refuses, naming the fill, and one lacking a file below it finds damage, and neither writes.
-#[test]
-fn a_reader_refuses_a_lookup_the_fill_has_not_reached() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = paired_store(directory.path(), 98);
-    let index = Entry::Index(tests::path(AccountId32::type_info()));
-    let events = Kind::Storage(Storage::Changes(Occurrence::Events.entry(&index).unwrap()));
-    let keys: Vec<_> =
-        store.core().facts().catalogue.range(&events, ..).map(|(key, _)| key.clone()).collect();
-    forget(&store, &keys);
-    record_metadata(&store, crate::store::UNFILLED, 32);
-    let chain = Arc::clone(store.chain());
-    drop(store);
-    let before = crate::store::tests::tree(directory.path());
-    let store = crate::store::tests::reader(directory.path(), chain).unwrap();
-    let error = events_at(&store, 40..=44).unwrap_err();
-    assert!(matches!(error, StoreError::FillingIndex { mark: 32, block: 40 }), "{error}");
-    let error = events_at(&store, 10..=12).unwrap_err();
-    assert!(matches!(error, StoreError::MissingRecord), "{error}");
-    drop(store);
     assert!(crate::store::tests::tree(directory.path()) == before, "the reader changed the store");
 }
 
@@ -1310,26 +1194,19 @@ fn genesis_open(directory: &Path, document: &[u8]) -> Arc<crate::Store> {
     let blocks_per_file = core::num::NonZeroU32::new(32);
     let (chain, storage) =
         crate::chain::Request::new(document, &executor, blocks_per_file, None).unwrap();
-    let store = crate::Store::open(
+    let store = crate::testing::open(
         directory,
         chain,
         Some(crate::pruning::Pruning::default()),
-        crate::Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20_u32 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-    .unwrap();
+        crate::sync::testing::observed,
+    );
     if store.head().is_none() {
         let genesis = store.chain().genesis().clone();
         let finalized =
             store.authority_set().advance(core::slice::from_ref(&genesis), None).unwrap().unwrap();
         let _import = store.import_lock().write();
         let rows = crate::genesis::rows(storage, StateVersion::V1).map(Ok);
-        let _ = store.bootstrap(rows, finalized.header(), finalized.justification(), None).unwrap();
+        let _ = store.bootstrap(rows, finalized.header(), None).unwrap();
     }
     store
 }
@@ -1372,10 +1249,9 @@ fn a_from_genesis_store_holds_its_genesis_index_files_after_its_first_close() {
     assert!(genesis.iter().all(|(_, blocks, _)| *blocks == (0, 0)), "{genesis:?}");
     assert_eq!(keys_at(&store, &index, 0), 1);
     forget(&store, &genesis.iter().map(|(key, _, _)| key.clone()).collect::<Vec<_>>());
-    record_metadata(&store, crate::store::UNFILLED, 0);
     drop(store);
     let store = genesis_open(directory.path(), &document);
-    filled(&store);
+    fill(&store).unwrap();
     assert_eq!(index_files(&store, &index), genesis);
     assert_eq!(keys_at(&store, &index, 0), 1);
 }

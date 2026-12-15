@@ -10,9 +10,7 @@ use std::path::PathBuf;
 
 /// The SDK's keystore at the configured path, or at the data directory's `keystore` where the
 /// configuration keeps keys in memory, with every Aura key that BABE lacks copied to BABE, as
-/// Subtensor's move from Aura to BABE signs with the same keys. A directory holding a `HEAD`
-/// file has the earlier generational layout, whose keys the SDK's flat layout cannot see, and is
-/// refused.
+/// Subtensor's move from Aura to BABE signs with the same keys.
 pub(crate) fn prepare(config: &Configuration) -> Result<KeystoreContainer, io::Error> {
     let (path, password) = location(config)?;
     let container = KeystoreContainer::new(&KeystoreConfig::Path { path, password })
@@ -21,8 +19,7 @@ pub(crate) fn prepare(config: &Configuration) -> Result<KeystoreContainer, io::E
     Ok(container)
 }
 
-/// The keystore path of `config` and its password, refused where the path names a file or a
-/// directory of the earlier generational layout.
+/// The keystore path of `config` and its password, refused where the path names a file.
 pub(crate) fn location(
     config: &Configuration,
 ) -> Result<(PathBuf, Option<SecretString>), io::Error> {
@@ -36,12 +33,6 @@ pub(crate) fn location(
             io::ErrorKind::InvalidData,
             "keystore path must be a directory",
         ));
-    }
-    if path.join("HEAD").exists() {
-        return Err(io::Error::other(format!(
-            "keystore {} has the generational layout of a development release; move its keys into the SDK's flat layout or remove the directory",
-            path.display()
-        )));
     }
     Ok((path, password))
 }

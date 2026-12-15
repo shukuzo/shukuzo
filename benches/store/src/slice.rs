@@ -103,17 +103,14 @@ pub(crate) fn bootstrapped_with(slice: &Slice, cache_bytes: u64) -> (Bootstrappe
     let rows = slice.state.iter().flat_map(|(child, trie)| {
         trie.iter().map(move |(key, value)| {
             let hashed = threshold.is_some_and(|threshold| value.len() >= threshold as usize);
-            Ok(shukuzo_store::Row {
+            shukuzo_store::Row {
                 child: child.as_deref().map(ChildInfo::new_default),
                 key: key.clone(),
                 value: StorageBytes { hashed, bytes: value.clone() },
-            })
+            }
         })
     });
-    {
-        let _import = store.import_lock().write();
-        let _ = store.bootstrap(rows, finalized.header(), finalized.justification(), None).unwrap();
-    }
+    shukuzo_store::testing::bootstrap(&store, rows, &finalized);
     store.close_all().unwrap();
     // A justification finalizes its block and every unjustified block below it.
     let (mut finalized, mut unjustified) = (Vec::new(), Vec::new());

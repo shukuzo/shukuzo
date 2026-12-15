@@ -201,14 +201,7 @@ pub(crate) fn bootstrapped_with(inputs: &Inputs, pruning: Pruning) -> Held {
                 value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
             })
         });
-        let _ = store
-            .bootstrap(
-                rows,
-                inputs.finalized[0].header(),
-                inputs.finalized[0].justification(),
-                None,
-            )
-            .unwrap();
+        let _ = store.bootstrap(rows, inputs.finalized[0].header(), None).unwrap();
     }
     Held { store, directory }
 }

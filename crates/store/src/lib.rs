@@ -53,7 +53,7 @@
 //! });
 //! {
 //!     let _import = store.import_lock().write();
-//!     store.bootstrap(rows, head.header(), head.justification(), None)?;
+//!     store.bootstrap(rows, head.header(), None)?;
 //! }
 //!
 //! let (key, value) = storage.top.first_key_value().expect("genesis holds storage");
@@ -154,11 +154,11 @@ mod tests;
 
 cfg_select! {
     test => {
-        /// The counts and hooks of one value, which the tests read and set.
-        type Counted = probe::tests::Table;
+        /// One-shot per-store faults armed by tests.
+        type Faults = store::tests::Faults;
     }
     _ => {
-        /// Nothing: production counts nothing.
-        type Counted = ();
+        /// Nothing: production arms no faults.
+        type Faults = ();
     }
 }

@@ -879,7 +879,6 @@ fn restart_keeps_pending_change() {
                         })
                     }),
                     finalized.header(),
-                    finalized.justification(),
                     None,
                 )
                 .unwrap();
@@ -1570,7 +1569,7 @@ fn state_import_keeps_child_roots() {
         ..history.headers[0].clone()
     };
     let open = |path: &std::path::Path| {
-        Store::open(
+        shukuzo_store::testing::open(
             path,
             crate::support::chain::chain(&[AuthoritySetHardFork {
                 set_id: 0,
@@ -1579,15 +1578,8 @@ fn state_import_keeps_child_roots() {
                 last_finalized: None,
             }]),
             Some(shukuzo_store::pruning::Pruning::default()),
-            shukuzo_store::Resources {
-                hasher: shukuzo_store::SeedableRandomState::fixed(),
-                effects: shukuzo_store::sync::testing::observed,
-                budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
-            },
-            None,
-            &crate::RANDOMNESS,
+            shukuzo_store::sync::testing::observed,
         )
-        .unwrap()
     };
     let directory = shukuzo_test_utils::directory::scratch();
     let store = open(directory.path());

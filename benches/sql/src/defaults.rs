@@ -156,7 +156,6 @@ fn build() -> (Scratch, Arc<Store>, BTreeMap<Vec<u8>, Vec<u8>>) {
                     })
                 }),
                 first.header(),
-                first.justification(),
                 Some(&body),
             )
             .unwrap();

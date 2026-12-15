@@ -408,13 +408,7 @@ impl Builder {
     }
 }
 
-/// Whether a decoded merkle key's bytes were stored in `keys` or are `Key::ChildRoots`.
-enum MerkleKeyKind {
-    Stored,
-    ChildRoots,
-}
-
-/// Buffered reader enforcing the `u32::MAX` inner format-3 SCALE byte limit without an
+/// Buffered reader enforcing the `u32::MAX` inner SCALE byte limit without an
 /// intermediate full-frame buffer.
 struct Limited<R> {
     inner: R,
@@ -566,67 +560,6 @@ fn read_storage_rows<R: std::io::Read>(
         match u8::decode(input)? {
             0 => mark_bit(&mut builder.absent, item),
             1 => {
-                let value_len = read_length(input)?;
-                input.read_bytes_into(&mut builder.values, value_len)?;
-            }
-            _ => return Err(parity_scale_codec::Error::from("invalid Option discriminant")),
-        }
-        builder.ends.push((narrow(builder.keys.len()), narrow(builder.values.len())));
-    }
-    Ok(())
-}
-
-/// Reads one canonical merkle key into `keys` or reports `ChildRoots`.
-fn read_merkle_key<R: std::io::Read>(
-    input: &mut Limited<R>,
-    keys: &mut Vec<u8>,
-) -> Result<MerkleKeyKind, parity_scale_codec::Error> {
-    let child_prefix = sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
-    match u8::decode(input)? {
-        0 => {
-            let start = keys.len();
-            input.read_bytes_into(keys, 32)?;
-            let prefix = keys.get(start..).expect("merkle prefix was appended");
-            if prefix.starts_with(child_prefix) {
-                return Err(parity_scale_codec::Error::from("noncanonical main-trie entry"));
-            }
-            Ok(MerkleKeyKind::Stored)
-        }
-        1 => {
-            let length = read_length(input)?;
-            if widen(length) >= PREFIX_BYTES {
-                return Err(parity_scale_codec::Error::from("noncanonical main-trie entry"));
-            }
-            let start = keys.len();
-            input.read_bytes_into(keys, length)?;
-            let short = keys.get(start..).expect("short merkle key was appended");
-            if short.starts_with(child_prefix) {
-                return Err(parity_scale_codec::Error::from("noncanonical main-trie entry"));
-            }
-            Ok(MerkleKeyKind::Stored)
-        }
-        2 => Ok(MerkleKeyKind::ChildRoots),
-        _ => Err(parity_scale_codec::Error::from("invalid Key variant")),
-    }
-}
-
-/// Reads `count` legacy format-3 merkle rows directly into `builder`.
-fn read_merkle_rows<R: std::io::Read>(
-    input: &mut Limited<R>,
-    count: u32,
-    builder: &mut Builder,
-) -> Result<(), parity_scale_codec::Error> {
-    for merkle_index in 0..widen(count) {
-        let item = builder.ends.len();
-        if matches!(read_merkle_key(input, &mut builder.keys)?, MerkleKeyKind::ChildRoots) {
-            mark_bit(&mut builder.merkle_flags, 2 * merkle_index + 1);
-        }
-        match u8::decode(input)? {
-            0 => mark_bit(&mut builder.absent, item),
-            1 => {
-                if bool::decode(input)? {
-                    mark_bit(&mut builder.merkle_flags, 2 * merkle_index);
-                }
                 let value_len = read_length(input)?;
                 input.read_bytes_into(&mut builder.values, value_len)?;
             }
@@ -796,8 +729,9 @@ impl Changes {
             read_storage_rows(input, row_count, &mut builder)?;
         }
         let merkle_start = narrow(builder.ends.len());
-        let merkle_count = read_length(input)?;
-        read_merkle_rows(input, merkle_count, &mut builder)?;
+        if read_length(input)? != 0 {
+            return Err(parity_scale_codec::Error::from("unexpected merkle rows"));
+        }
         input.ensure_eof()?;
         let base = narrow(builder.keys.len());
         builder.keys.extend_from_slice(&child_keys);
@@ -1023,16 +957,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The `changes` row an earlier build wrote: the version, then the changes' whole SCALE encoding
-    /// with their merkle rows, which reads still decode and reload ignores.
-    pub(crate) fn earlier_row(version: StateVersion, changes: &Changes) -> Vec<u8> {
-        zstd::stream::encode_all(
-            [version.encode(), changes.encoded()].concat().as_slice(),
-            zstd::DEFAULT_COMPRESSION_LEVEL,
-        )
-        .expect("an in-memory zstd frame")
-    }
-
     impl Changes {
         /// Reconstructs canonical format-3 SCALE bytes for equality and wire-format checks.
         pub(crate) fn encoded(&self) -> Vec<u8> {
@@ -1113,12 +1037,18 @@ pub(crate) mod tests {
 
     #[test]
     fn changes_reading_refuses_what_decoding_refused() {
-        let encoded = sample().encoded();
+        let storage_only = {
+            let changes = sample();
+            let (main, children, _) = changes.parts();
+            (7u32, StateVersion::V1, &main, &children, Vec::<()>::new()).encode()
+        };
         let refused = |bytes: Vec<u8>| {
             assert!(Changes::walked(&bytes).is_err(), "{bytes:?}");
         };
-        refused(encoded[..encoded.len() - 1].to_vec());
-        refused([&encoded[..], &[0]].concat());
+        let _ = Changes::walked(&storage_only).unwrap();
+        refused(storage_only[..storage_only.len() - 1].to_vec());
+        refused([&storage_only[..], &[0]].concat());
+        refused(sample().encoded());
         let empty = |merkle: &[u8]| {
             [
                 &7u32.encode()[..],
@@ -1130,18 +1060,9 @@ pub(crate) mod tests {
             .concat()
         };
         let _ = Changes::walked(&empty(&Compact(0u32).encode())).unwrap();
-        let one = |row: &[u8]| empty(&[&Compact(1u32).encode()[..], row].concat());
-        refused(one(&[3, 0]));
-        refused(one(&[2, 2]));
-        refused(one(&[2, 1, 2, 0]));
-        refused(one(&[&[1u8][..], &vec![7u8; 32].encode(), &[0]].concat()));
-        refused(one(&[
-            &[1u8][..],
-            &sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX.to_vec().encode(),
-            &[0],
-        ]
-        .concat()));
-        refused([&7u32.encode()[..], &[2], &encoded[5..]].concat());
+        refused(empty(&[&Compact(1u32).encode()[..], &[2, 0]].concat()));
+        refused(empty(&Compact(1u32).encode()));
+        refused([&7u32.encode()[..], &[2], &storage_only[5..]].concat());
         let storage = |row: &[u8]| {
             [
                 &7u32.encode()[..],
@@ -1155,13 +1076,6 @@ pub(crate) mod tests {
         };
         let _ = Changes::walked(&storage(&[&b"k".to_vec().encode()[..], &[0]].concat())).unwrap();
         refused(storage(&[&b"k".to_vec().encode()[..], &[2]].concat()));
-        let mut bad_prefix = [0_u8; 32];
-        let child_prefix = sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
-        bad_prefix[..child_prefix.len()].copy_from_slice(child_prefix);
-        refused(one(&[&[0_u8][..], &bad_prefix, &[0]].concat()));
-        let mut bad_short = child_prefix.to_vec();
-        bad_short.push(b'x');
-        refused(one(&[&[1_u8][..], &bad_short.encode(), &[0]].concat()));
     }
 
     #[test]
@@ -1274,12 +1188,6 @@ pub(crate) mod tests {
                     value.clone(),
                 );
             }
-
-            let legacy = earlier_row(version, &changes);
-            let (legacy_ver, legacy_decoded) = Changes::read(&legacy).unwrap();
-            assert_eq!(legacy_ver, version);
-            assert_eq!(legacy_decoded.encoded(), expected_full);
-            assert_eq!(legacy_decoded.parts(), (main.clone(), children.clone(), merkle));
 
             for outer in [StateVersion::V0, StateVersion::V1] {
                 let streamed = row(outer, &changes).unwrap();

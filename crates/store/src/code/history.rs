@@ -135,7 +135,6 @@ pub(crate) fn at(
     published: &crate::store::Committed,
     block: u32,
 ) -> Result<Option<Option<H256>>, StoreError> {
-    crate::probe::count(crate::probe::Site::CodeIdentityRead, 1);
     before::<CodeHash>(published.identities()?, block)
 }
 
@@ -672,7 +671,6 @@ pub(crate) fn heap_pages_changed(changes: &crate::changes::Changes) -> Option<Op
 
 /// The hash of `:code` value `bytes`, the identity its runtime is cached by.
 pub(crate) fn hash(bytes: &[u8]) -> H256 {
-    crate::probe::count(crate::probe::Site::CodeHashedBytes, bytes.len());
     BlakeTwo256::hash(bytes)
 }
 

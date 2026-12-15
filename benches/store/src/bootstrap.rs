@@ -104,14 +104,8 @@ pub(crate) fn run() {
                 let (store, rows, _) = awaiting.next().unwrap();
                 let rows = core::mem::take(rows);
                 let _import = store.import_lock().write();
-                let proven = store
-                    .bootstrap(
-                        rows.into_iter().map(Ok),
-                        finalized.header(),
-                        finalized.justification(),
-                        None,
-                    )
-                    .unwrap();
+                let proven =
+                    store.bootstrap(rows.into_iter().map(Ok), finalized.header(), None).unwrap();
                 assert_eq!(proven.values().root(), finalized.header().state_root);
                 proven
             },
@@ -127,12 +121,7 @@ pub(crate) fn run() {
                 let rows = core::mem::take(rows);
                 let _import = store.import_lock().write();
                 let error = store
-                    .bootstrap(
-                        rows.into_iter().map(Ok),
-                        finalized.header(),
-                        finalized.justification(),
-                        None,
-                    )
+                    .bootstrap(rows.into_iter().map(Ok), finalized.header(), None)
                     .unwrap_err();
                 assert_eq!(error.kind(), ErrorKind::Source);
                 assert!(
@@ -176,8 +165,7 @@ pub(crate) fn run() {
                     value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
                 })
             });
-            let _ =
-                store.bootstrap(rows, finalized.header(), finalized.justification(), None).unwrap();
+            let _ = store.bootstrap(rows, finalized.header(), None).unwrap();
         }
         for (store, rows, _) in native.iter().chain(rejected.iter()) {
             assert_eq!(rows.as_slice(), []);

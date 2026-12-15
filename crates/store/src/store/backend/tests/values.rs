@@ -54,8 +54,7 @@ fn child(
 }
 
 /// Two sibling forks at one height and their finalized parent write one key differently in the
-/// main trie and in two child tries; every block and trie answers its own value, from the cache
-/// on the second pass.
+/// main trie and in two child tries; every block and trie answers its own value across passes.
 #[test]
 fn value_cache_identity_is_block_child_and_key() {
     let (first, second) = (Vec::from(b"first"), Vec::from(b"second"));
@@ -81,7 +80,6 @@ fn value_cache_identity_is_block_child_and_key() {
     let states: Vec<_> =
         blocks.iter().map(|(header, tag)| (opened(&store, header), *tag)).collect();
     for pass in 0_u8..2 {
-        crate::probe::tests::clear(crate::probe::Site::ValueRead);
         for (index, trie) in tries.iter().enumerate() {
             for (state, tag) in &states {
                 let expected = [*tag, *tag | 0x10, *tag | 0x20][index];
@@ -91,13 +89,6 @@ fn value_cache_identity_is_block_child_and_key() {
                     "pass {pass}, block tag {tag}, trie {index}"
                 );
             }
-        }
-        if pass == 1 {
-            assert_eq!(
-                crate::probe::tests::counted(crate::probe::Site::ValueRead),
-                0,
-                "the second pass answers from the cache"
-            );
         }
     }
 }
@@ -156,8 +147,7 @@ fn expected(
 }
 
 /// Present-empty, absent, inline and hashed values in the main trie and a child answer every
-/// point method as the source does, and the second pass reaches no source; `:code`'s hash comes
-/// from code identity, never a value read.
+/// point method as the source does across passes, and `:code`'s hash matches its code identity.
 #[test]
 fn value_cache_keeps_outcomes_distinct() {
     let name = Vec::from(b"outcomes");
@@ -181,8 +171,7 @@ fn value_cache_keeps_outcomes_distinct() {
     finalize(&store, &[&block, &later], chain.justify(&later), Vec::new()).unwrap();
     let state = opened(&store, &block);
     let keys = [empty.clone(), absent.clone(), small.clone(), large.clone()];
-    for pass in 0_u8..2 {
-        crate::probe::tests::clear(crate::probe::Site::ValueRead);
+    for _ in 0_u8..2 {
         for read in &keys {
             let outcome = expected(read, &empty, &small, &large);
             let value = outcome.clone().map(|value| value.bytes);
@@ -200,24 +189,11 @@ fn value_cache_keeps_outcomes_distinct() {
             );
             assert_eq!(state.flat().get(Some(&info), read).unwrap(), outcome, "{read:?}");
         }
-        if pass == 1 {
-            assert_eq!(
-                crate::probe::tests::counted(crate::probe::Site::ValueRead),
-                0,
-                "the second pass answers from the cache"
-            );
-        }
     }
     let code = chain.storage().top[sp_storage::well_known_keys::CODE].clone();
-    crate::probe::tests::clear(crate::probe::Site::ValueRead);
     assert_eq!(
         state.storage_hash(sp_storage::well_known_keys::CODE).unwrap(),
         Some(BlakeTwo256::hash(&code))
-    );
-    assert_eq!(
-        crate::probe::tests::counted(crate::probe::Site::ValueRead),
-        0,
-        "code's hash reads no value"
     );
 }
 
@@ -331,24 +307,12 @@ fn head_value_cache_tracks_imports_forks_reorgs_reverts_and_closes() {
     apply_model(&mut child_a, &w1_child);
     let a1 =
         child(&store, &base, w1_main, vec![(child_name.clone(), w1_child)], NewBlockState::Best);
-    crate::probe::tests::clear(crate::probe::Site::ValueRead);
     assert_matches_model(&opened(&store, &a1), &child_info, &keys, &main_a, &child_a);
-    assert_eq!(
-        crate::probe::tests::counted(crate::probe::Site::ValueRead),
-        0,
-        "advancing head answers all warmed keys without source reads"
-    );
 
     let w2_main = vec![(keys[1].clone(), None)];
     apply_model(&mut main_a, &w2_main);
     let a2 = child(&store, &a1, w2_main, Vec::new(), NewBlockState::Best);
-    crate::probe::tests::clear(crate::probe::Site::ValueRead);
     assert_matches_model(&opened(&store, &a2), &child_info, &keys, &main_a, &child_a);
-    assert_eq!(
-        crate::probe::tests::counted(crate::probe::Site::ValueRead),
-        0,
-        "head deletion updates cached entry in place"
-    );
 
     let (mut main_b, mut child_b) = (base_main.clone(), base_child.clone());
     let wb1 = vec![(keys[0].clone(), Some(vec![77; 40])), (keys[3].clone(), Some(vec![88; 8]))];

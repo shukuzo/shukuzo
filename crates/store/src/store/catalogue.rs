@@ -674,19 +674,7 @@ mod tests {
     use crate::import::Direction;
     use crate::pin::Kept;
 
-    impl core::ops::Index<&(Kind, u32)> for Catalogue {
-        type Output = Kept;
-
-        fn index(&self, index: &(Kind, u32)) -> &Self::Output {
-            self.get(index).expect("the test supplies a present row")
-        }
-    }
-
     impl Catalogue {
-        pub(crate) fn size(&self) -> usize {
-            self.kinds.values().map(|rows| rows.public().len() + rows.replay().len()).sum()
-        }
-
         pub(crate) fn contains_key(&self, key: &(Kind, u32)) -> bool {
             self.get(key).is_some()
         }

@@ -260,7 +260,6 @@ impl<'store> Headers<'store> {
             Some((blocks, opened)) if blocks.contains(&number) => opened,
             held => {
                 let Some((row, kept)) = block_file(catalogue, number) else { return Ok(None) };
-                crate::probe::count(crate::probe::Site::FinalityFileOpened, 1);
                 let opened = crate::state::kept::Opened::new(row.clone(), kept.clone());
                 &mut held.insert((kept.record().range.blocks(), opened)).1
             }
@@ -274,7 +273,6 @@ impl<'store> Headers<'store> {
             None,
         )?;
         let (header, _) = payload_header(&payload, number)?;
-        crate::probe::count(crate::probe::Site::FinalityHeaderDecoded, 1);
         Ok(Some(header))
     }
 }
@@ -334,7 +332,6 @@ impl<'read> HeaderWalk<'read> {
                         .map(|(_, row)| self.open(number, row, admit))
                         .transpose();
                 };
-                crate::probe::count(crate::probe::Site::FinalityFileOpened, 1);
                 let pin = kept.held(&self.chain, kind);
                 let (region, opening) = pin.region()?;
                 let workspace = pin.region_bytes(&region)?;
@@ -503,7 +500,6 @@ pub(crate) fn read_at(
     number: u32,
     hash: Option<&H256>,
 ) -> Result<Option<Row>, StoreError> {
-    crate::probe::count(crate::probe::Site::FinalityPointRead, 1);
     let row = if hash.is_some_and(|hash| number == 0 && *hash != store.chain().genesis_hash()) {
         None
     } else if number == 0 {
@@ -1344,7 +1340,6 @@ impl AuthoritySet {
     /// A peer's justification is foreign SCALE, decoded once within `MAX_DECODE_BYTES` and
     /// `MAX_DEPTH`, then verified as the pinned SDK verifies it.
     fn verify(&self, proof: &[u8], target: &(H256, u32)) -> Result<(), StoreError> {
-        crate::probe::count(crate::probe::Site::ProofVerified, 1);
         let decoded: Result<GrandpaJustification<Header>, _> =
             shukuzo_core::scale::decode_all(proof);
         let Ok(justification) = decoded else {

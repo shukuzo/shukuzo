@@ -1,233 +1,28 @@
-//! The points of the store that its tests observe. Production code reaches them through
-//! [`count`], [`reach`] and [`held`], and through the `reach` method of a value with a [`Counted`]
-//! field; outside the tests their bodies are empty and the field holds nothing.
+//! The points of the store that its tests pause at. Production code reaches them through
+//! [`reach`]; outside the tests its body is empty.
 
-use core::fmt;
-
-/// A point of this crate that the tests observe. A variant carries what a test tells its points
-/// apart by, or what the hook at that point inspects.
+/// A point of this crate that the tests observe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Site<'at> {
-    /// A point read answered absent.
-    AbsentAnswer,
-    /// A read that acquired the publication of a commit, before it reads through it.
-    Acquired(u64),
-    /// A point read answered by a file of this kind.
-    Answered(crate::import::history::point::Answering),
-    /// An `ArrayIndex` parsed.
-    ArrayIndexParsed,
-    /// A page a reader took from the store's cache instead of decompressing it.
-    CacheHit(Seen<'at, crate::file::raw::paged::Pages<'at>>),
-    /// A closing's read of the catalogue.
-    CatalogueRead,
-    /// A chain input inserted.
-    ChainInputWritten,
-    /// A changes file's batch decoded by a close.
-    ChangesDecoded,
-    /// A file row looked up while a reimport drops its files.
-    CleanupLookup,
-    /// Bytes of runtime code hashed, counted in bytes.
-    CodeHashedBytes,
-    /// A read of the code history.
-    CodeIdentityRead,
-    /// A read of the runtime code's value.
-    CodeValueRead,
-    /// A trie update that continued the held update of an earlier request.
-    ContinuedUpdate,
-    /// A derivation's source cursor that finished, with the reads it made.
-    CursorFinished(Seen<'at, crate::import::cursor::Rows>),
-    /// A point read that selected its source, after it released the publication and before it reads the file.
-    Detached(Option<Seen<'at, crate::import::history::point::Selected<'at, 'at>>>),
-    /// A keys dictionary prepared for decoding.
-    DictionaryPrepared,
-    /// An entry a diff opened.
-    DiffEntryOpened,
-    /// A file a diff opened.
-    DiffFileOpened,
-    /// A diff's step through one file, alive while it runs.
-    DiffFileStep,
-    /// A read of transition keys that loaded its publication, before it reads it.
-    DiffLoaded,
-    /// The blocks a tree update displaced, after the writer published it.
-    Displaced(Seen<'at, Vec<std::sync::Arc<crate::unfinalized::Imported>>>),
-    /// The blocks of one generation a drain prepared, counted in blocks.
-    DrainBlocks,
-    /// The outputs of one generation a drain prepared, counted in outputs.
-    DrainOutputs,
-    /// A drain that prepared its blocks and outputs, before it synchronizes them.
-    DrainPreparing,
-    /// The generations a drain selected, counted in generations.
-    DrainSelected,
-    /// A point of store work where a test runs its fault.
-    Fault(crate::store::Site),
-    /// A changes file a point read's fence excluded.
-    FenceExclusion,
-    /// A changes file a point read examined.
-    FileCandidate,
-    /// The reads of a point read from one file.
-    FileRead(Seen<'at, crate::file::raw::Reads>),
-    /// The reads of a point read from one file that no caller collects.
-    FileReads(Seen<'at, crate::file::raw::Reads>),
-    /// A block file opened by a finality header reader.
-    FinalityFileOpened,
-    /// A header decoded by a finality header reader.
-    FinalityHeaderDecoded,
-    /// A point read by a finality lookup or a span walk.
-    FinalityPointRead,
-    /// A finalized header decoded by a blockchain read.
-    FinalizedHeaderDecoded,
-    /// A point read answered by a flat row.
-    FlatAnswer,
-    /// A flat table a point read probed.
-    FlatProbe,
-    /// A flat row got by a point read or a version walk.
-    FlatRowGot,
-    /// A long value's `values` row got by a flat read.
-    FlatValueGot,
-    /// A call of the genesis code for the authorities its GRANDPA set starts with.
-    GenesisAuthoritiesCalled,
-    /// A block's hash looked up by its number.
-    HashByNumber,
-    /// A point read that probed the held blocks.
-    HeldProbe,
-    /// A seek of a held cursor.
-    HeldSeek,
-    /// Another owner of a file identity, for a holder that outlives its publication.
-    IdentityShared,
-    /// A `PageIndex` checked, once per region read from its file.
-    IndexChecked,
-    /// A key-order run decoded.
-    KeyRunDecoded,
-    /// A version a key-order reader walked.
-    KeyVersionWalked,
-    /// A length check of an open.
-    LengthChecked,
-    /// A logical-count walk of a reader.
-    LogicalWalked(Seen<'at, crate::file::raw::paged::Pages<'at>>),
-    /// A child trie whose root a removal took, walked to retire its nodes.
-    LostChild,
-    /// A source merge of a derivation, with the units it decoded and the pages it took from the cache.
-    MergeDecoded(Seen<'at, crate::close::merge::Merge<'at>>),
-    /// A row a merge source yielded.
-    MergeRowExamined,
-    /// A value a merge read.
-    MergeValueRead,
-    /// The reads of a batch of range reads from files.
-    NativeReads(Seen<'at, crate::import::history::point::Reads>),
-    /// A pause point of the held blocks' index.
-    Overlay(crate::state::OverlayEvent),
-    /// A page a reader decompressed, with the part it holds.
-    PageDecoded {
-        /// The reader that decompressed it.
-        pages: Seen<'at, crate::file::raw::paged::Pages<'at>>,
-        /// The part the page holds; `None` for an array page.
-        part: Option<crate::file::raw::paged::Part>,
-    },
-    /// A region reader opened through the store's cache.
-    PagesOpened(Seen<'at, crate::file::raw::paged::Pages<'at>>),
+pub(crate) enum Site {
+    /// A point read that selected a file source, after it released the publication and before it
+    /// reads the file.
+    Detached,
     /// A pin that holds its lease and has not yet taken writing.
     PinLeased,
-    /// A changes file a point read positioned directly, and so examined.
-    PositionedCandidate,
-    /// Key bytes of a processed index group, counted in bytes.
-    ProcessedKeyBytes,
-    /// A finality proof verified.
-    ProofVerified,
-    /// A file the prune selection visits.
-    PruneCandidate,
     /// A prune about to publish.
     PrunePublishing,
     /// A prune between its selection and its transaction.
-    PruneSelected(Seen<'at, crate::Store>),
-    /// A prune selection of the catalogue.
-    PruneSelection,
-    /// A calculation of the prune window.
-    PruneWindowCalculated,
-    /// A range of files a point read probed.
-    RangeProbe,
-    /// A row a range read examined.
-    RangeRowVisited,
-    /// A reader a point read opened.
-    ReaderOpen,
-    /// A row of a derivation's merge, by the role of its input.
-    RowReplayed(crate::close::merge::Role),
-    /// A row a derivation took from a source, by the role of that source.
-    RowTaken(crate::close::merge::Role),
-    /// A run loaded into an entry.
-    RunLoaded,
-    /// A selection a read made.
-    Selection,
-    /// A catalogue lookup of a holding selection.
-    SnapshotLookup,
-    /// An old value read by a state backend.
-    StateOldValueRead,
-    /// A table opened by a read.
-    TableOpened,
+    PruneSelected,
     /// A point read that captured its publication's tables, before it reads them.
     TablesCaptured,
-    /// Bytes of a term written by an index merge, counted in bytes.
-    TermBytesWritten,
-    /// A value read.
-    ValueRead,
-    /// A diff's workspace moved between files.
-    WorkspaceMoved,
-}
-
-/// A value a hook at a site inspects. A site renders it as `Seen` whatever it holds, so the tests
-/// count every value a site sees under one key, and two sites are equal when they see the same
-/// value.
-pub(crate) struct Seen<'at, T>(pub &'at T);
-
-impl<T> Clone for Seen<'_, T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<T> Copy for Seen<'_, T> {}
-
-impl<T> fmt::Debug for Seen<'_, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Seen")
-    }
-}
-
-impl<T> PartialEq for Seen<'_, T> {
-    fn eq(&self, other: &Self) -> bool {
-        core::ptr::eq(self.0, other.0)
-    }
-}
-
-impl<T> Eq for Seen<'_, T> {}
-
-/// Adds `amount` to the count of `site`, and runs the hooks a test set, for the tests that prove
-/// a cost.
-pub(crate) fn count(site: Site<'_>, amount: usize) {
-    cfg_select! {
-        test => tests::count(site, amount),
-        _ => {
-            let _ = (site, amount);
-        }
-    }
 }
 
 /// Runs the hooks a test set for `site`, for the tests that run another thread at a named point.
-pub(crate) fn reach(site: Site<'_>) {
+pub(crate) fn reach(site: Site) {
     cfg_select! {
         test => tests::reach(site),
         _ => {
             let _ = site;
-        }
-    }
-}
-
-/// Counts `amount` of `site` alive until the returned guard drops, for the tests that bound what
-/// lives at once.
-pub(crate) fn held(site: Site<'_>, amount: usize) -> impl Sized {
-    cfg_select! {
-        test => tests::held(site, amount),
-        _ => {
-            let _ = (site, amount);
         }
     }
 }

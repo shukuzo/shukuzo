@@ -270,7 +270,6 @@ fn build(
                             },
                         )),
                     finalized.header(),
-                    finalized.justification(),
                     None,
                 )
                 .unwrap();

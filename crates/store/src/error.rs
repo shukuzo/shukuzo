@@ -49,8 +49,6 @@ pub enum VersionedArtifact {
     GrandpaAux,
     /// BABE's SDK auxiliary records.
     BabeAux,
-    /// The kind of an index file a catalogue records.
-    IndexKind,
 }
 
 impl fmt::Display for VersionedArtifact {
@@ -59,7 +57,6 @@ impl fmt::Display for VersionedArtifact {
             Self::RequestLedger => "request ledger",
             Self::GrandpaAux => "GRANDPA aux record",
             Self::BabeAux => "BABE aux record",
-            Self::IndexKind => "index file kind",
         })
     }
 }
@@ -272,14 +269,6 @@ pub enum StoreError {
     FileLengthMismatch {
         /// The kept file.
         file: File,
-    },
-    /// A reader's lookup reads `block`, at or above `mark`, the first block the node's fill of
-    /// index files after an upgrade has not reached.
-    FillingIndex {
-        /// The first block the fill has not reached.
-        mark: u32,
-        /// The block the lookup reads.
-        block: u32,
     },
     /// The genesis is `found`, another than the chain's.
     GenesisMismatch {
@@ -709,19 +698,11 @@ pub enum StoreError {
         /// The version this binary opens.
         expected: u32,
     },
-    /// A derived table has an unrecognized identity.
-    UnsupportedDerivedTable {
-        /// The persisted table name.
-        name: String,
-    },
     /// The proof's version `version` is not 1.
     UnsupportedProofVersion {
         /// The proof's version.
         version: u32,
     },
-    /// The store records its pruning as an earlier development layout did, one window with a
-    /// selection of items, which this release does not open.
-    UnsupportedPruning,
     /// The event's outer variant does not wrap one pallet event.
     UnsupportedEventShape,
     /// The store serves no such request.
@@ -733,16 +714,6 @@ pub enum StoreError {
         found: Option<u32>,
         /// The version this release keeps in that database.
         opens: u32,
-    },
-    /// A development-layout store version other than the single source version this build converts.
-    UnsupportedSourceVersion {
-        /// The version recorded in the development database's `metadata[0]`.
-        found: u32,
-    },
-    /// The store's format predates this binary's, and only the node's open upgrades it.
-    UpgradePending {
-        /// The store's version, below this binary's, which only the node's open upgrades.
-        found: u32,
     },
     /// The operating system refused a write.
     Write(io::Error),
@@ -791,9 +762,6 @@ impl StoreError {
             | Self::UnsupportedVersion { found, opens: newest }
                 if *found > Some(*newest) =>
             {
-                ErrorKind::Newer
-            }
-            Self::UnsupportedSourceVersion { found } if *found > crate::format::SOURCE_STORE => {
                 ErrorKind::Newer
             }
             Self::AccessPath { path: _, source: _ }
@@ -859,9 +827,7 @@ impl StoreError {
             | Self::UnsupportedRequest
             | Self::Unpreparable(_)
             | Self::Unsupported(_)
-            | Self::UnfinishedClose { first: _, last: _ }
-            | Self::UnsupportedSourceVersion { found: _ }
-            | Self::UpgradePending { found: _ } => ErrorKind::Request,
+            | Self::UnfinishedClose { first: _, last: _ } => ErrorKind::Request,
             Self::FileLengthMismatch { file: _ }
             | Self::MalformedFile { file: _ }
             | Self::MissingEntry { name: _ }
@@ -872,8 +838,6 @@ impl StoreError {
             | Self::StoreEmpty
             | Self::UnexpectedEntry { name: _ }
             | Self::UnsupportedArtifactVersion { artifact: _, found: _, expected: _ }
-            | Self::UnsupportedDerivedTable { name: _ }
-            | Self::UnsupportedPruning
             | Self::UnsupportedVersion { found: _, opens: _ }
             | Self::ReadOnly => ErrorKind::Damaged,
             Self::AuthoritySetMismatch { block: _ }
@@ -957,8 +921,7 @@ impl StoreError {
             | Self::UnclosedHistory { last: _ }
             | Self::UnknownBlock { hash: _ }
             | Self::UnknownCode { hash: _ }
-            | Self::UnknownJustification { block: _ }
-            | Self::FillingIndex { mark: _, block: _ } => ErrorKind::Unavailable,
+            | Self::UnknownJustification { block: _ } => ErrorKind::Unavailable,
             Self::BuildBatch(source) => {
                 if matches!(
                     source,
@@ -1127,10 +1090,6 @@ impl StoreError {
                 write!(out, "extrinsics root at block {block} is {found:#x}, another than its header's")
             }
             Self::FileLengthMismatch { file } => write!(out, "kept file {} has another length than catalogued", file.name()),
-            Self::FillingIndex { mark, block } => write!(
-                out,
-                "the node is still filling index files from block {mark} and this lookup reads block {block}; run the node until its fill passes that block, then read again"
-            ),
             Self::GenesisMismatch { found } => {
                 write!(out, "genesis {found:#x} differs from the chain's")
             }
@@ -1263,7 +1222,6 @@ impl StoreError {
             Self::NonCanonicalValue => {
                 out.write_str("value is stored hashed below the SDK's threshold")
             }
-            Self::UnsupportedPruning => out.write_str("the store's pruning record is not one this binary reads"),
             Self::OccupiedPath { path } => write!(
                 out,
                 "{} is taken; a new store needs an absent path or an empty directory",
@@ -1375,10 +1333,6 @@ impl StoreError {
                     write!(out, "{artifact} version {version} is not version {expected}, the one this binary opens")
                 }
             },
-            Self::UnsupportedDerivedTable { name } => write!(
-                out,
-                "derived table {name} is another version than the one this binary keeps"
-            ),
             Self::UnsupportedProofVersion { version } => {
                 write!(out, "proof version {version} is unsupported, expected {}", crate::proof::VERSION)
             }
@@ -1390,16 +1344,6 @@ impl StoreError {
             Self::UnsupportedVersion { found: Some(version), opens } => {
                 write!(out, "store version {version} is not one this binary opens, up to version {opens}")
             }
-            Self::UnsupportedSourceVersion { found } => write!(
-                out,
-                "store version {found} cannot be converted by this build, which converts version {} only",
-                crate::format::SOURCE_STORE
-            ),
-            Self::UpgradePending { found } => write!(
-                out,
-                "store version {found} predates this binary's {}; start this binary's node once and it upgrades the store in place",
-                crate::format::STORE
-            ),
             Self::Write(_) => out.write_str("file write failed"),
         }
     }
@@ -1594,19 +1538,14 @@ impl error::Error for StoreError {
             | Self::UnsupportedMetadata
             | Self::UnsupportedEventShape
             | Self::UnsupportedProofVersion { version: _ }
-            | Self::UnsupportedPruning
             | Self::UnsupportedRequest
             | Self::UnsupportedArtifactVersion { artifact: _, found: _, expected: _ }
             | Self::MissingEntry { name: _ }
             | Self::UnexpectedEntry { name: _ }
             | Self::MistypedEntry { name: _ }
-            | Self::UnsupportedDerivedTable { name: _ }
             | Self::UnsupportedVersion { found: _, opens: _ }
-            | Self::UnsupportedSourceVersion { found: _ }
-            | Self::FillingIndex { mark: _, block: _ }
             | Self::ReadOnly
-            | Self::UnfinishedClose { first: _, last: _ }
-            | Self::UpgradePending { found: _ } => None,
+            | Self::UnfinishedClose { first: _, last: _ } => None,
         }
     }
 }

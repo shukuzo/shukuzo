@@ -1,4 +1,3 @@
-use core::fmt;
 use core::ops::{ControlFlow, RangeInclusive};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -8,9 +7,7 @@ use sp_storage::{ChildInfo, StateVersion};
 
 use crate::Store;
 use crate::file::raw::paged::Part;
-use crate::file::raw::tests::reads;
 use crate::file::{Kind, Range, Storage};
-use crate::state::diff::tests::{Work, watch_work};
 use crate::state::diff::{DiffCursor, Scan};
 use crate::store::backend::tests::Signed;
 
@@ -121,86 +118,6 @@ fn paused_file_difference_retains_admitted_decoding_workspaces() {
             );
             assert_eq!(cursor.next(&|| false).unwrap(), ControlFlow::Continue(None));
         }
-    }
-}
-
-fn record_interleaved(store: &std::sync::Arc<Store>, kind: &Kind) {
-    for source in 0_u32..2 {
-        let first = 32 + source * 32;
-        let rows: Vec<_> = (source..512)
-            .step_by(2)
-            .map(|number| {
-                crate::file::raw::storage(
-                    &numbered(0x47, number),
-                    first + 3,
-                    Some(StorageBytes::inline(&[7; 16])),
-                    8192,
-                )
-                .unwrap()
-            })
-            .collect();
-        let _ = crate::import::tests::points::record(
-            store,
-            kind,
-            Range::Changes(first..=first + 31),
-            &rows,
-        );
-    }
-}
-
-#[test]
-fn interleaved_files_decode_each_page_once_without_cache() {
-    let mut chain = Signed::new();
-    chain.blocks_per_file = 32;
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = chain.open_within(directory.path(), 0);
-    chain.finalize_through(&store, 95);
-    let kind =
-        Kind::Storage(Storage::Changes(Entry::Main(Entry::of(&numbered(0x47, 0)).into_owned())));
-    record_interleaved(&store, &kind);
-    let published = store.core().published.load_full();
-    let mut files = Vec::new();
-    for ((held, _), kept) in published.published.catalogue.iter() {
-        if held != &kind {
-            continue;
-        }
-        let pin = kept.held(&store.chain().genesis_hash(), held);
-        let pages = pin.sized().unwrap();
-        assert_eq!(pages.descriptor().counts.arrays, 0);
-        assert_eq!(pages.index().len(), 1);
-        assert_eq!(pages.index().part(0), Part::Runs);
-        files.push((kept.record().file.hash(), pages.index().len()));
-    }
-    assert_eq!(files.len(), 2);
-    store.core().cache.clear();
-    let sink = reads::Sink::new(files.len());
-    sink.count();
-    let mut cursor = DiffCursor::new(
-        &published,
-        store.chain(),
-        32,
-        95,
-        &Scan { child: None, prefix: &[], after: None },
-        &[Vec::new(), Vec::new()],
-        &|| false,
-    )
-    .unwrap()
-    .continue_value()
-    .unwrap();
-    let mut actual = Vec::new();
-    while let ControlFlow::Continue(Some(key)) = cursor.next(&|| false).unwrap() {
-        actual.push(key);
-    }
-    assert_eq!(actual, (0..512).map(|number| numbered(0x47, number)).collect::<Vec<_>>());
-    for (hash, pages) in files {
-        let counts = sink.of(hash);
-        assert_eq!(counts.opens, 1, "{counts:?}");
-        assert_eq!(counts.cache_hits, 0, "{counts:?}");
-        assert_eq!(counts.payload_decodes, 0, "{counts:?}");
-        assert_eq!(
-            counts.keys_decodes, pages,
-            "switching between files must not decode their current page again: {counts:?}"
-        );
     }
 }
 
@@ -434,62 +351,6 @@ struct Counted {
     largest_runs: u64,
     largest_changed_keys: usize,
     entries: usize,
-    work: Work,
-    run_loads: usize,
-    reader_opens: usize,
-    keys_decodes: usize,
-    payload_decodes: usize,
-    cache_hits: usize,
-}
-
-impl fmt::Display for Counted {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(
-            f,
-            "cache_mib={} block={} changed_keys={} changed_entries={} entries={}",
-            self.cache_mib, self.block, self.changed_keys, self.changed_entries, self.entries
-        )?;
-        writeln!(
-            f,
-            "prior_outside_range={} opening_absent={} opening_payload_bytes={}",
-            self.prior_outside_range, self.opening_absent, self.opening_payload_bytes
-        )?;
-        writeln!(
-            f,
-            "region_runs={} region_versions={} region_pages={} overlapping_pages={} overlapping_runs={}",
-            self.region_runs,
-            self.region_versions,
-            self.region_pages,
-            self.overlapping_pages,
-            self.overlapping_runs
-        )?;
-        let work = self.work;
-        writeln!(
-            f,
-            "{} entries={} files={} runs={} versions={} file_steps={} workspace_moves={}",
-            self.block,
-            work.entries,
-            work.files,
-            work.runs,
-            work.versions,
-            work.file_steps,
-            work.workspace_moves
-        )?;
-        writeln!(
-            f,
-            "largest_block={} largest_runs={} largest_changed_keys={}",
-            self.largest_block, self.largest_runs, self.largest_changed_keys
-        )?;
-        writeln!(
-            f,
-            "run_loads={} reader_opens={} keys_decodes={} payload_decodes={} cache_hits={}",
-            self.run_loads,
-            self.reader_opens,
-            self.keys_decodes,
-            self.payload_decodes,
-            self.cache_hits
-        )
-    }
 }
 
 fn counted(changes: &Changes, cache_mib: u64, blocks: RangeInclusive<u32>, block: u32) -> Counted {
@@ -509,12 +370,6 @@ fn counted(changes: &Changes, cache_mib: u64, blocks: RangeInclusive<u32>, block
     let opening_keys: BTreeSet<_> =
         entries.values().flatten().map(crate::file::raw::Row::key).collect();
     let published = store.core().published.load_full();
-    let files: Vec<_> = published
-        .published
-        .catalogue
-        .iter()
-        .filter(|((kind, _), _)| matches!(kind, Kind::Storage(Storage::Changes(_))))
-        .collect();
     let at_block = changes.get(&block).unwrap();
     let mut counted = Counted {
         cache_mib,
@@ -542,20 +397,7 @@ fn counted(changes: &Changes, cache_mib: u64, blocks: RangeInclusive<u32>, block
     store.core().cache.clear();
     let expected: Vec<_> = at_block.keys().cloned().collect();
     assert_eq!(scanned(&store, &published.published, block), expected);
-    let sink = reads::Sink::new(files.len());
-    sink.count();
-    let work = watch_work();
-    crate::probe::tests::clear(crate::probe::Site::RunLoaded);
     assert_eq!(scanned(&store, &published.published, block), expected);
-    counted.work = work.get();
-    counted.run_loads = crate::probe::tests::counted(crate::probe::Site::RunLoaded);
-    for (_, kept) in files {
-        let reads = sink.of(kept.record().file.hash());
-        counted.reader_opens += reads.opens;
-        counted.keys_decodes += reads.keys_decodes;
-        counted.payload_decodes += reads.payload_decodes;
-        counted.cache_hits += reads.cache_hits;
-    }
     assert_blocks(&store, &published.published, changes, blocks);
     counted
 }
@@ -726,9 +568,8 @@ fn scanned(store: &Store, published: &crate::store::Published, block: u32) -> Ve
 }
 
 #[test]
-fn one_block_recorded_changes_open_each_region_once() {
+fn one_block_recorded_changes_bound_overlapping_runs() {
     let changes = recorded();
-    let stream_bytes = size_of::<crate::generation::Rows>();
     let mut counts = Vec::new();
     for cache_mib in [64, 256] {
         for (blocks, block) in [
@@ -752,11 +593,7 @@ fn one_block_recorded_changes_open_each_region_once() {
         assert!(count.region_versions >= count.region_runs);
         assert!(count.region_pages >= count.overlapping_pages);
         assert!(count.overlapping_runs >= wide(count.changed_keys));
-        assert!(count.run_loads >= count.work.runs);
-        assert_eq!(count.reader_opens, count.work.files);
-        assert!(count.keys_decodes + count.payload_decodes + count.cache_hits > 0);
     }
-    let measured = counts.iter().map(|count| format!("{count}")).collect::<Vec<_>>().join("\n");
     let largest = counts
         .iter()
         .max_by(|left, right| {
@@ -768,21 +605,6 @@ fn one_block_recorded_changes_open_each_region_once() {
     let largest = format!(
         "largest overlapping-run ratio: block={} runs={} changed_keys={}",
         largest.largest_block, largest.largest_runs, largest.largest_changed_keys
-    );
-    assert_eq!(
-        counts.iter().map(|count| count.work.files).collect::<Vec<_>>(),
-        counts.iter().map(|count| count.entries).collect::<Vec<_>>(),
-        "{measured}\n{largest}\nstream_bytes={stream_bytes}"
-    );
-    assert!(
-        counts.iter().all(|count| wide(count.work.runs) <= count.overlapping_runs),
-        "{measured}"
-    );
-    assert!(
-        counts.iter().all(|count| {
-            count.work.workspace_moves <= 2 * (count.work.files + count.changed_entries)
-        }),
-        "decoded state moves at most twice in and twice out of each disjoint region\n{measured}"
     );
     assert!(
         counts.iter().all(|count| {

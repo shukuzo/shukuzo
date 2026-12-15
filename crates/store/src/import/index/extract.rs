@@ -7,18 +7,16 @@ use arrow::datatypes::{DataType, Field};
 use parity_scale_codec::{Compact, Decode as _, Encode as _};
 use shukuzo_core::decode::program::{Binding, Program, ScannedMember, Selection};
 use shukuzo_core::extrinsic::table::Signer;
-use shukuzo_core::memory::Charge;
+use shukuzo_core::memory::{Charge, MemoryError};
 use shukuzo_core::merkle::Entry;
 use shukuzo_core::schema::OuterEnum;
 use shukuzo_core::schema::alignment::AlignmentError;
 use shukuzo_core::schema::declaration::{Tree, Wire};
 
-use crate::code::declared::{Domain as DeclaredDomain, Resolved};
-use crate::{ErrorKind, IndexInput, StoreError};
-
+use crate::code::declared::{self, Resolved};
 use crate::import::index::boundary::Member;
 use crate::import::index::domain::{self, TypeDomain};
-use crate::import::index::{PALLET_COUNT, event_suffix};
+use crate::{ErrorKind, IndexInput, StoreError};
 
 /// Visits the selected parts of a whole key after verifying every selected and unselected part.
 pub(crate) fn storage_members<'key>(
@@ -91,18 +89,23 @@ struct Target {
     slots: Vec<(u32, usize)>,
 }
 
+const _: () = assert!(
+    size_of::<Target>() == 40,
+    "an event target holds its index, shared domain and slot bindings",
+);
+
 /// The complete event record and the extent of its unique direct event member, for every Events
 /// index `domains` names by its wanted file, one walk serving them all.
 pub(crate) struct Events {
     program: Program,
-    keyed: [bool; PALLET_COUNT],
+    keyed: [bool; crate::import::index::PALLET_COUNT],
     targets: Vec<Target>,
 }
 
 impl Events {
     pub(crate) fn new(
         storage: &Resolved,
-        domains: &[(usize, &DeclaredDomain, &Arc<TypeDomain>)],
+        domains: &[(usize, &declared::Domain, &Arc<TypeDomain>)],
         admit: &mut Charge,
     ) -> Result<Self, StoreError> {
         let (record, direct, _) = storage.event_record()?;
@@ -115,24 +118,8 @@ impl Events {
             let mut slots = Vec::new();
             admit.reserve(&mut slots, declared.candidates.len())?;
             for (slot, candidate) in declared.candidates.iter().enumerate() {
-                let mut found = None;
-                for (position, seen) in candidates.iter().enumerate() {
-                    if domain::same_wire(seen, Binding::from(candidate), &mut scratch)
-                        .map_err(alignment_error)?
-                    {
-                        found = Some(position);
-                        break;
-                    }
-                }
-                let id = match found {
-                    Some(position) => position,
-                    None => {
-                        scratch.reserve(&mut candidates, 1)?;
-                        candidates.push(candidate);
-                        candidates.len() - 1
-                    }
-                };
-                let report = u32::try_from(id + 1).map_err(|_| StoreError::SizeOverflow)?;
+                let id = candidate_id(&mut candidates, candidate, &mut scratch)?;
+                let report = u32::try_from(id + 1).ok().ok_or(StoreError::SizeOverflow)?;
                 slots.push((report, slot));
             }
             targets.push(Target { at, domain: Arc::clone(domain), slots });
@@ -146,9 +133,10 @@ impl Events {
                     return Ok(Some(0));
                 }
                 for (id, candidate) in candidates.iter().enumerate() {
-                    if domain::same_wire(candidate, site, &mut scratch)? {
+                    if domain::same_wire(candidate, &site, &mut scratch)? {
                         let report = u32::try_from(id + 1)
-                            .map_err(|_| shukuzo_core::memory::MemoryError::Overflow)?;
+                            .ok()
+                            .ok_or(AlignmentError::Memory(MemoryError::Overflow))?;
                         return Ok(Some(report));
                     }
                 }
@@ -163,14 +151,16 @@ impl Events {
     /// Walks the event records of `value` once, handing each of the wanted files `takers` its
     /// rows through `emit`, or the failure of a member only its index reads. A failure of the walk
     /// itself is returned, the same input failing for every taker.
-    pub(crate) fn values(
+    pub(crate) fn values<
+        F: FnMut(usize, Result<crate::file::Row, StoreError>) -> Result<bool, StoreError>,
+    >(
         &self,
         entry: &Entry,
         block: u32,
         value: &[u8],
         takers: &[usize],
         admit: &mut Charge,
-        mut emit: impl FnMut(usize, Result<crate::file::Row, StoreError>) -> Result<bool, StoreError>,
+        mut emit: F,
     ) -> Result<bool, StoreError> {
         let mut input = value;
         let count = Compact::<u32>::decode(&mut input)
@@ -206,23 +196,24 @@ impl Events {
         Ok(true)
     }
 
-    fn record(
+    fn record<F: FnMut(usize, Result<crate::file::Row, StoreError>) -> Result<bool, StoreError>>(
         &self,
         source: &Record<'_>,
         found: &[ScannedMember],
         takers: &[usize],
         admit: &mut Charge,
-        emit: &mut impl FnMut(usize, Result<crate::file::Row, StoreError>) -> Result<bool, StoreError>,
+        emit: &mut F,
     ) -> Result<bool, StoreError> {
         let Record { entry, block, position, bytes: record } = *source;
-        let invalid = || {
-            at_input(block, IndexInput::Event(Some(position)), StoreError::UnsupportedEventShape)
-        };
         let mut reports = found.iter();
-        let event = reports.find(|member| member.ty() == 0).ok_or_else(invalid)?;
-        let members = reports.as_slice().get(..event.descendants()).ok_or_else(invalid)?;
-        let encoded = record.get(event.range().clone()).ok_or_else(invalid)?;
-        let (suffix, used) = event_suffix(encoded, &self.keyed, position).ok_or_else(invalid)?;
+        let event = reports.find(|member| member.ty() == 0);
+        let Some(event) = event else { return Err(unsupported_event(block, position)) };
+        let members = reports.as_slice().get(..event.descendants());
+        let Some(members) = members else { return Err(unsupported_event(block, position)) };
+        let encoded = record.get(event.range().clone());
+        let Some(encoded) = encoded else { return Err(unsupported_event(block, position)) };
+        let suffix = crate::import::index::event_suffix(encoded, &self.keyed, position);
+        let Some((suffix, used)) = suffix else { return Err(unsupported_event(block, position)) };
         let suffix = suffix.get(..used).expect("a compact position fits its suffix");
         let payload = event.range().start + 2;
         for Target { at, domain, slots } in &self.targets {
@@ -232,7 +223,7 @@ impl Events {
             let mut scratch = admit.split(0);
             let values = match occurrences(domain, slots, source, members, payload, &mut scratch) {
                 Ok(values) => values,
-                Err(error @ StoreError::InvalidIndexInput { .. }) => {
+                Err(error @ StoreError::InvalidIndexInput { block: _, input: _, cause: _ }) => {
                     if !emit(*at, Err(error))? {
                         return Ok(false);
                     }
@@ -247,7 +238,11 @@ impl Events {
                         + crate::file::raw::PRESENCE_BYTES
                         + 3 * size_of::<crate::file::Row>(),
                 )?;
-                let row = super::indexed(&term, block, crate::file::raw::Presence::Present);
+                let row = crate::import::index::indexed(
+                    &term,
+                    block,
+                    crate::file::raw::Presence::Present,
+                );
                 if !emit(*at, Ok(row))? {
                     return Ok(false);
                 }
@@ -277,9 +272,8 @@ fn occurrences<'record>(
         if range.start < payload {
             continue;
         }
-        let raw = record.get(range.clone()).ok_or_else(|| {
-            at_input(block, IndexInput::Event(Some(position)), StoreError::UnsupportedEventShape)
-        })?;
+        let raw = record.get(range.clone());
+        let Some(raw) = raw else { return Err(unsupported_event(block, position)) };
         let mut integer = [0; size_of::<u128>()];
         let plain = member.plain(record, &mut integer).map_err(|error| {
             at_input(block, IndexInput::Event(Some(position)), StoreError::from(error))
@@ -311,6 +305,25 @@ struct Record<'event> {
     block: u32,
     position: u32,
     bytes: &'event [u8],
+}
+
+fn candidate_id<'tree>(
+    candidates: &mut Vec<&'tree Wire<Tree>>,
+    candidate: &'tree Wire<Tree>,
+    scratch: &mut Charge,
+) -> Result<usize, StoreError> {
+    for (position, seen) in candidates.iter().enumerate() {
+        if domain::same_wire(seen, &Binding::from(candidate), scratch).map_err(alignment_error)? {
+            return Ok(position);
+        }
+    }
+    scratch.reserve(candidates, 1)?;
+    candidates.push(candidate);
+    Ok(candidates.len() - 1)
+}
+
+fn unsupported_event(block: u32, position: u32) -> StoreError {
+    at_input(block, IndexInput::Event(Some(position)), StoreError::UnsupportedEventShape)
 }
 
 pub(crate) fn at_input(block: u32, input: IndexInput, error: StoreError) -> StoreError {

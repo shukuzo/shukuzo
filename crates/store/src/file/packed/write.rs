@@ -421,8 +421,7 @@ impl<'writer> Packed<'writer> {
         self.file.write_all(&bytes).map_err(StoreError::Write)?;
         let (identity, mut file) = self.file.finish();
         file.flush().map_err(StoreError::Write)?;
-        let finished =
-            Finished { dictionary: self.keys, input: std::sync::Arc::new(self.input), identity };
+        let finished = Finished { dictionary: self.keys, input: std::sync::Arc::new(self.input) };
         Ok((
             Claim { file: identity, footer_crc },
             Directory { footer: self.footer, budget: self.budget, reads: Reads::default() },
@@ -436,7 +435,6 @@ pub(crate) struct Finished {
     /// Where the file's Keys dictionary starts.
     dictionary: Option<u64>,
     input: std::sync::Arc<File>,
-    identity: crate::File,
 }
 
 impl Finished {
@@ -444,7 +442,7 @@ impl Finished {
     pub(crate) fn reader(&self, region: &Region) -> Result<Pages<'static>, StoreError> {
         let descriptor = region.descriptor()?;
         let budget = size(descriptor.workspace()?)?;
-        let mut reader = Pages::open(
+        let reader = Pages::open(
             crate::file::Input::Shared(std::sync::Arc::clone(&self.input)),
             region.base,
             descriptor.clone(),
@@ -455,7 +453,6 @@ impl Finished {
             budget,
             None,
         )?;
-        reader.mark_written(&self.identity.hash());
         Ok(reader)
     }
 }

@@ -306,19 +306,12 @@ fn history_from_headers(
     .0;
     let directory = shukuzo_test_utils::directory::scratch();
     let pruning = pruning(&chain);
-    let store = Store::open(
+    let store = shukuzo_store::testing::open(
         directory.path(),
         chain,
         Some(pruning),
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            effects: shukuzo_store::sync::testing::observed,
-            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::RANDOMNESS,
-    )
-    .unwrap();
+        shukuzo_store::sync::testing::observed,
+    );
     let mut authority = store.authority_set();
     let finalized = authority.advance(&headers[..1], None).unwrap().unwrap();
     {
@@ -333,7 +326,6 @@ fn history_from_headers(
                     })
                 }),
                 finalized.header(),
-                finalized.justification(),
                 None,
             )
             .unwrap();
@@ -653,23 +645,15 @@ fn bootstrapped_from(
         Some(finalized) => finalized[at].clone(),
         None => authority.advance(core::slice::from_ref(&headers[at]), None).unwrap().unwrap(),
     };
-    {
-        let _import = store.import_lock().write();
-        let _ = store
-            .bootstrap(
-                states[at].iter().map(|(key, value)| {
-                    Ok(shukuzo_store::Row {
-                        child: None,
-                        key: key.clone(),
-                        value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
-                    })
-                }),
-                bootstrap.header(),
-                bootstrap.justification(),
-                None,
-            )
-            .unwrap();
-    }
+    shukuzo_store::testing::bootstrap(
+        &store,
+        states[at].iter().map(|(key, value)| shukuzo_store::Row {
+            child: None,
+            key: key.clone(),
+            value: StorageBytes { hashed: value.len() >= 33, bytes: value.clone() },
+        }),
+        &bootstrap,
+    );
     for index in at + 1..states.len() {
         if let Some(finalized) = finalized {
             commit_body(
@@ -2827,19 +2811,12 @@ fn code_pruning_is_required() {
     .unwrap()
     .0;
     let directory = shukuzo_test_utils::directory::scratch();
-    let receiver = Store::open(
+    let receiver = shukuzo_store::testing::open(
         directory.path(),
         chain,
         None,
-        shukuzo_store::Resources {
-            hasher: shukuzo_store::SeedableRandomState::fixed(),
-            effects: shukuzo_store::sync::testing::observed,
-            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::RANDOMNESS,
-    )
-    .unwrap();
+        shukuzo_store::sync::testing::observed,
+    );
     {
         let _import = receiver.import_lock().write();
         let _ = receiver
@@ -2852,7 +2829,6 @@ fn code_pruning_is_required() {
                     })
                 }),
                 proven.blocks()[0].header(),
-                proven.blocks()[0].justification(),
                 None,
             )
             .unwrap();

@@ -65,7 +65,7 @@ pub(crate) fn revision(
     }
 }
 
-pub(crate) type Declarations =
+type Declarations =
     TableDefinition<'static, ((u8, &'static str), (&'static str, u32)), &'static [u8]>;
 
 type Table<'transaction> =
@@ -611,58 +611,6 @@ pub(crate) fn fold(write: &WriteTransaction, store: &Store) -> Result<(), StoreE
         }
     }
     history.write(&mut write.open_table(DECLARATIONS)?)
-}
-
-/// Refolds `declarations` from surviving `codes` and already-prepared `prepared` rows during the
-/// one-time version-11 conversion when retired pending-only code identities were removed.
-pub(crate) fn fold_prepared(
-    write: &WriteTransaction,
-    codes: &[(u32, Option<H256>)],
-    prepared_table: TableDefinition<'_, [u8; code::HASH_BYTES], &[u8]>,
-    declarations_table: Declarations,
-    substitutes: &[(u32, u32, [u8; code::HASH_BYTES])],
-) -> Result<(), StoreError> {
-    let prepared = write.open_table(prepared_table)?;
-    let mut history = History::default();
-    let mut later = codes.iter().skip(1);
-    for &(block, identity) in codes {
-        let until = later.next().map(|(next, _)| *next);
-        let Some(hash) = identity else {
-            history.select(block, Admission::missing(), None);
-            continue;
-        };
-        let (spec, admission) = admit_prepared(&prepared, &hash.0)?;
-        let replacement = substitutes
-            .iter()
-            .find(|&&(version, from, _)| version == spec && until.is_none_or(|until| from < until))
-            .copied();
-        if replacement.is_none_or(|(_, from, _)| from > block) {
-            history.select(block, admission, None);
-        }
-        if let Some((_, from, replacement_hash)) = replacement {
-            let (_, substituted) = admit_prepared(&prepared, &replacement_hash)?;
-            history.select(block.max(from), substituted, None);
-        }
-    }
-    drop(prepared);
-    history.write(&mut write.open_table(declarations_table)?)
-}
-
-fn admit_prepared(
-    prepared: &redb::Table<'_, [u8; code::HASH_BYTES], &[u8]>,
-    hash: &[u8; code::HASH_BYTES],
-) -> Result<(u32, Admission), StoreError> {
-    let Some(row) = prepared.get(*hash)? else { return Err(StoreError::MissingRecord) };
-    let (version, selected) = crate::runtime::head::<(Resolution, Vec<u8>), _>(&mut row.value())?;
-    let Some(selected) = selected else { return Err(StoreError::MissingRecord) };
-    let mut names = compile::Names::new();
-    if let Ok((resolution, bytes)) = selected
-        && resolution.is_ok()
-    {
-        let _ =
-            crate::runtime::Metadata::decode(&bytes, Some(Arc::new(resolution)), Some(&mut names))?;
-    }
-    Ok((version.spec_version, Admission::new(hash, names)))
 }
 
 /// Every name of `kind` in `table` that a runtime selected at or below state `through`

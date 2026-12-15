@@ -52,7 +52,7 @@
 //! });
 //! {
 //!     let _import = store.import_lock().write();
-//!     store.bootstrap(rows, head.header(), head.justification(), None)?;
+//!     store.bootstrap(rows, head.header(), None)?;
 //! }
 //!
 //! // A session plans on Tokio; its reader blocks, so it is consumed on a blocking thread.

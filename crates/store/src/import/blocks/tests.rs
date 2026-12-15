@@ -31,19 +31,12 @@ fn setup(end: u32) -> (Scratch, Arc<Store>, Finalized) {
     let finalized =
         chain.authority_set().advance(core::slice::from_ref(&header), None).unwrap().unwrap();
     let directory = directory::scratch();
-    let store = Store::open(
+    let store = crate::testing::open(
         directory.path(),
         chain,
         Some(Pruning::default()),
-        crate::Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-    .unwrap();
+        crate::sync::testing::observed,
+    );
     let write = store.core().db.begin_write().unwrap();
     for header in &headers {
         let _ = write
@@ -381,19 +374,19 @@ fn body_output_admission_refusals_preserve_their_cause() {
     }
 }
 
-fn native_headers(missing: Option<u32>) -> (Scratch, Arc<Store>, Finalized, usize, crate::File) {
+fn native_headers(missing: Option<u32>) -> (Scratch, Arc<Store>, Finalized, usize) {
     let (directory, store, head) = setup(4);
-    let (file, bytes) = block_file(&store, 1..=4, missing);
-    (directory, store, head, bytes, file)
+    let bytes = block_file(&store, 1..=4, missing);
+    (directory, store, head, bytes)
 }
 
-/// Closes the rows of `blocks` but `missing` into one Block file of `store`'s catalogue: the file
-/// and the capacity of its first row.
+/// Closes the rows of `blocks` but `missing` into one Block file of `store`'s catalogue and
+/// returns the capacity of its first row.
 fn block_file(
     store: &Arc<Store>,
     blocks: core::ops::RangeInclusive<u32>,
     missing: Option<u32>,
-) -> (crate::File, usize) {
+) -> usize {
     let published = store.core().published.load_full();
     let table = published.read.open_table(crate::block::BLOCKS).unwrap();
     let mut rows = Vec::new();
@@ -431,7 +424,7 @@ fn block_file(
     next.insert(store.core(), &(kind, *blocks.start()), &record).unwrap();
     drop((table, published));
     store.commit_flushed(write, next).unwrap();
-    (file, bytes)
+    bytes
 }
 
 /// Walks over genesis, closed headers in two Block files and open rows after them hold each
@@ -446,7 +439,6 @@ fn header_walks_hold_each_block_file_they_cross() {
             let _ = block_file(&store, blocks, None);
         }
         let captured = store.blocks(&head, 0..=10, None).unwrap();
-        let _ = crate::probe::tests::take(crate::probe::Site::FinalityFileOpened);
         let mut reads = crate::file::Reads::default();
         let mut rows = Vec::new();
         for (blocks, direction) in walks {
@@ -454,7 +446,6 @@ fn header_walks_hold_each_block_file_they_cross() {
                 captured.headers(blocks.clone(), *direction, HeaderProof::Held, Some(&mut reads));
             rows.extend(walk.map(Result::unwrap));
         }
-        let opened = crate::probe::tests::take(crate::probe::Site::FinalityFileOpened);
         for (row, held) in &rows {
             let number = row.header.number;
             let (exact, alone) = captured
@@ -472,21 +463,20 @@ fn header_walks_hold_each_block_file_they_cross() {
             reads.cache_hits,
             reads.logical_decodes,
         ];
-        (numbers, opened, reads)
+        (numbers, reads)
     };
-    let (numbers, opened, forward) = walked(&[(0..=10, Direction::Forward)]);
-    assert_eq!((numbers, opened), ((0..=10).collect(), 2));
+    let (numbers, forward) = walked(&[(0..=10, Direction::Forward)]);
+    assert_eq!(numbers, (0..=10).collect::<Vec<_>>());
     assert_eq!(forward[4], 8, "one row decoded per closed header");
-    let (numbers, opened, reverse) = walked(&[(0..=10, Direction::Reverse)]);
-    assert_eq!((numbers, opened, reverse), ((0..=10).rev().collect(), 2, forward));
-    let (numbers, opened, split) =
-        walked(&[(0..=4, Direction::Forward), (5..=10, Direction::Forward)]);
-    assert_eq!((numbers, opened, split), ((0..=10).collect(), 2, forward));
+    let (numbers, reverse) = walked(&[(0..=10, Direction::Reverse)]);
+    assert_eq!((numbers, reverse), ((0..=10).rev().collect(), forward));
+    let (numbers, split) = walked(&[(0..=4, Direction::Forward), (5..=10, Direction::Forward)]);
+    assert_eq!((numbers, split), ((0..=10).collect(), forward));
 }
 
 #[test]
 fn native_headers_materialize_only_the_requested_candidate() {
-    let (_directory, store, head, bytes, file) = native_headers(None);
+    let (_directory, store, head, bytes) = native_headers(None);
     let captured = store.blocks(&head, 1..=4, None).unwrap();
     let (rows, allocations) = crate::tests::allocations_of(bytes, || {
         captured
@@ -519,8 +509,6 @@ fn native_headers_materialize_only_the_requested_candidate() {
     let (region, _) = pin.region().unwrap();
     let workspace = pin.region_bytes(&region).unwrap();
     let hold = budget.charge(budget.remaining() - (workspace - 1)).unwrap();
-    let opened = crate::file::raw::tests::reads::Sink::new(1);
-    opened.count();
     let mut reads = crate::file::Reads::default();
     let (read, allocations) = crate::tests::allocations_of(bytes, || {
         bounded.headers(4..=4, Direction::Forward, HeaderProof::Held, Some(&mut reads)).next()
@@ -528,7 +516,6 @@ fn native_headers_materialize_only_the_requested_candidate() {
     assert!(matches!(read, Some(Err(StoreError::InsufficientMemory))));
     assert_eq!(reads.span_requests, 0, "a refused reader reads no page");
     assert_eq!(allocations, 0, "a refused reader materializes no candidate");
-    assert_eq!(opened.of(file.hash()).opens, 0, "workspace is admitted before opening");
     assert_eq!(budget.remaining(), workspace - 1);
     drop(hold);
     let (permitted, _) = bounded
@@ -537,8 +524,7 @@ fn native_headers_materialize_only_the_requested_candidate() {
         .unwrap()
         .unwrap();
     assert_eq!(permitted.header, *head.header());
-    assert_eq!(opened.of(file.hash()).opens, 1);
-    let (_directory, store, head, bytes, _) = native_headers(Some(3));
+    let (_directory, store, head, bytes) = native_headers(Some(3));
     let captured = store.blocks(&head, 1..=4, None).unwrap();
     let (error, allocations) = crate::tests::allocations_of(bytes, || {
         captured

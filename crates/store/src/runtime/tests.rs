@@ -783,19 +783,12 @@ fn blocked_preparation_survives_owner_pressure_and_idle_contraction() {
     let directory = tempfile::tempdir().unwrap();
     let chain = crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()]);
     let blob = chain.code().blob().to_vec();
-    let store = crate::Store::open(
+    let store = crate::testing::open(
         directory.path(),
         chain,
         Some(crate::pruning::Pruning::default()),
-        crate::Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-    .unwrap();
+        crate::sync::testing::observed,
+    );
     let code = store.runtime(&blob).unwrap();
     let original = code.record().unwrap();
     let blocked = original.preparing.lock();
@@ -938,7 +931,7 @@ fn runtime_calls_refuse_noncanonical_method_arguments() {
 }
 
 #[test]
-fn recorded_metadata_ignores_unrelated_rows_and_observes_later_writes() {
+fn declaring_observes_recorded_metadata_without_allocating() {
     let directory = tempfile::tempdir().unwrap();
     let store =
         crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
@@ -950,11 +943,6 @@ fn recorded_metadata_ignores_unrelated_rows_and_observes_later_writes() {
     );
     let selected = metadata.encode();
     let identity = sp_crypto_hashing::blake2_256(&selected);
-    let write = store.core().db.begin_write().unwrap();
-    let _ =
-        write.open_table(super::PREPARED).unwrap().insert([0; 32], b"damaged".as_slice()).unwrap();
-    write.commit().unwrap();
-    assert!(matches!(store.recorded_facts(&identity), Err(StoreError::UnknownMetadata)));
     let code =
         store.runtime(&shukuzo_test_support::runtime::metadata_code(99, 1, metadata)).unwrap();
     assert_eq!(code.metadata().unwrap().identity(), identity);

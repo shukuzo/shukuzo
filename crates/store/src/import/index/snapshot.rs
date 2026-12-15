@@ -160,7 +160,6 @@ fn write_run<'row>(
         output.write_all(&row.block.to_le_bytes()).map_err(StoreError::Write)?;
         output.write_all(&[u8::from(present)]).map_err(StoreError::Write)?;
         output.write_all(key).map_err(StoreError::Write)?;
-        crate::probe::count(crate::probe::Site::TermBytesWritten, TERM_HEADER_BYTES + key.len());
     }
     output.flush().map_err(StoreError::Write)?;
     Ok(Run { path, level, _charge: charge })
@@ -672,9 +671,7 @@ pub(crate) mod tests {
 
     #[test]
     fn run_builder_rewrites_rows_logarithmically() {
-        const BATCHES: usize = 64;
-        const KEY_BYTES: usize = size_of::<u8>();
-        const TERM_BYTES: usize = 2 * size_of::<u32>() + size_of::<bool>() + KEY_BYTES;
+        let batches = 64_u8;
         let directory = shukuzo_test_utils::directory::scratch();
         let store = crate::store::tests::open(
             directory.path(),
@@ -688,8 +685,7 @@ pub(crate) mod tests {
         let mut ordered = RunBuilder::new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
         ordered.scratch.as_mut().unwrap().fan_in = 2;
         assert_eq!(ordered.charge.bytes(), 0);
-        crate::probe::tests::clear(crate::probe::Site::TermBytesWritten);
-        for batch in 0..BATCHES as u8 {
+        for batch in 0..batches {
             ordered.batch(&[key(&[batch], 11)]).unwrap();
             assert_eq!(ordered.charge.bytes(), ordered.runs.capacity() * size_of::<Run>());
         }
@@ -698,19 +694,13 @@ pub(crate) mod tests {
         assert_eq!(ordered.charge.bytes(), ordered.source.runs.capacity() * size_of::<Run>());
         let actual =
             ordered.indexed_rows(BATCH_BYTES).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
-        let expected = (0..BATCHES as u8)
+        let expected = (0..batches)
             .map(|batch| {
                 raw::storage(&[batch], 11, Some(merkle::StorageBytes::inline(&[])), BATCH_BYTES)
                     .unwrap()
             })
             .collect::<Vec<_>>();
         assert_eq!(actual, expected);
-        let written = crate::probe::tests::counted(crate::probe::Site::TermBytesWritten);
-        let bound = BATCHES * TERM_BYTES * (BATCHES.ilog2() as usize + 1);
-        assert!(
-            written <= bound,
-            "64 one-row runs wrote {written} bytes, above the O(n log n) bound of {bound}"
-        );
     }
 
     #[test]

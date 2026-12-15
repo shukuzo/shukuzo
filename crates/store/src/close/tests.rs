@@ -1507,7 +1507,6 @@ fn merkle_replacement_preserves_one_block_predecessor() {
                     },
                 ),
                 finalized.header(),
-                finalized.justification(),
                 None,
             )
             .unwrap();
@@ -1601,8 +1600,14 @@ fn merkle_replacement_preserves_one_block_predecessor() {
 
     let store = crate::store::tests::open(directory.path(), &forks);
     let published = store.core().published.load_full();
-    assert_eq!(published.published.catalogue[&(kind.clone(), 31)].record().file, snapshot_file);
-    assert_eq!(published.published.catalogue[&(kind, 32)].record().file, record.file);
+    assert_eq!(
+        published.published.catalogue.get(&(kind.clone(), 31)).unwrap().record().file,
+        snapshot_file
+    );
+    assert_eq!(
+        published.published.catalogue.get(&(kind, 32)).unwrap().record().file,
+        record.file
+    );
     let (recovered, _charge) = crate::state::kept::merkle(
         &crate::state::kept::Publication::new(store.core(), Arc::clone(&published)),
         30,
@@ -1807,19 +1812,12 @@ fn gap_body_closing_preserves_pending_bootstrap_snapshot() {
     chain.headers[0].number = BLOCKS_PER_FILE - 2;
     let header =
         shukuzo_test_support::history::child(&chain.headers[0], chain.headers[0].state_root);
-    let store = Store::open(
+    let store = crate::testing::open(
         directory.path(),
         chain.chain(),
         None,
-        crate::Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-    .unwrap();
+        crate::sync::testing::observed,
+    );
     let mut authorities = store.authority_set().clone();
     let _ = authorities.advance(&chain.headers, None).unwrap().unwrap();
     let finalized = authorities
@@ -2213,7 +2211,7 @@ fn closing_continues_after_a_refused_prune() {
         },
     );
     let mut closed = Vec::new();
-    let left = crate::prune::tests::change_revisions();
+    let left = crate::prune::tests::change_revisions(&store);
     let _ = close_behind_finality(
         &chain,
         &store,

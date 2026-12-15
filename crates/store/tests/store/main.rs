@@ -412,9 +412,7 @@ fn bootstrap(path: &Path, input: &Value) -> Arc<Store> {
         .unwrap();
     {
         let _import = store.import_lock().write();
-        let _ = store
-            .bootstrap(rows.map(Ok), finalized.header(), finalized.justification(), None)
-            .unwrap();
+        let _ = store.bootstrap(rows.map(Ok), finalized.header(), None).unwrap();
     }
     store
 }
@@ -716,7 +714,7 @@ fn admission_refuses_an_older_store_with_a_positive_pruning_floor() {
         assert!(write.delete_table(VERSION).unwrap());
         write.commit().unwrap();
     }
-    for version in [2, 3, 5, 6, 10] {
+    for version in [2, 3, 5, 6, 10, 11] {
         let db = Database::open(path.join("store.redb")).unwrap();
         let write = db.begin_write().unwrap();
         let mut metadata = write.open_table(METADATA).unwrap();
@@ -727,10 +725,10 @@ fn admission_refuses_an_older_store_with_a_positive_pruning_floor() {
         drop(db);
         let before = store_image(path);
         let opened = open_input(path, &input);
-        assert!(matches!(
-            opened,
-            Err(StoreError::UnsupportedSourceVersion { found }) if found == version
-        ));
+        assert!(
+            matches!(opened, Err(StoreError::MissingEntry { ref name }) if name == "version"),
+            "version {version}: {opened:?}"
+        );
         assert!(store_image(path) == before, "the older store changed before refusal");
     }
 }

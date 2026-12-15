@@ -137,19 +137,12 @@ fn imports_are_chain_bound() {
             }));
         }
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = Store::open(
+        let store = shukuzo_store::testing::open(
             directory.path(),
             chain,
             Some(Pruning::default()),
-            shukuzo_store::Resources {
-                hasher: shukuzo_store::SeedableRandomState::fixed(),
-                effects: shukuzo_store::sync::testing::observed,
-                budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
-            },
-            None,
-            &crate::RANDOMNESS,
-        )
-        .unwrap();
+            shukuzo_store::sync::testing::observed,
+        );
         let finalized = store
             .authority_set()
             .advance(core::slice::from_ref(store.chain().genesis()), None)
@@ -159,9 +152,7 @@ fn imports_are_chain_bound() {
         assert_eq!(store.chain().hash(), BlakeTwo256::hash(&document));
         {
             let _import = store.import_lock().write();
-            let _ = store
-                .bootstrap(rows.into_iter(), finalized.header(), finalized.justification(), None)
-                .unwrap();
+            let _ = store.bootstrap(rows.into_iter(), finalized.header(), None).unwrap();
         }
         documents.push(document);
         stores.push(store);

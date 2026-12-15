@@ -11,13 +11,8 @@ pub(crate) use crate::store::tests::faults::PowerLoss;
 /// The process-wide logger registration.
 static INSTALLED: std::sync::Once = std::sync::Once::new();
 
-/// Whether the tests' logger writes the records no [`logged`] keeps to stderr.
+/// Whether the tests' logger writes records to stderr.
 static STDERR: AtomicBool = AtomicBool::new(false);
-
-thread_local! {
-    /// The lines [`logged`] keeps while it runs on this thread.
-    static KEPT: core::cell::RefCell<Option<Vec<String>>> = const { core::cell::RefCell::new(None) };
-}
 
 /// The tests' logger: each record as one line, `LEVEL message`.
 struct Lines;
@@ -28,19 +23,9 @@ impl log::Log for Lines {
     }
 
     fn log(&self, record: &log::Record<'_>) {
-        let line = || format!("{} {}", record.level(), record.args());
-        KEPT.with_borrow_mut(|kept| match kept {
-            Some(lines) => {
-                if record.level() <= log::Level::Info {
-                    lines.push(line());
-                }
-            }
-            None => {
-                if STDERR.load(Ordering::Relaxed) {
-                    eprintln!("{}", line());
-                }
-            }
-        });
+        if STDERR.load(Ordering::Relaxed) {
+            eprintln!("{} {}", record.level(), record.args());
+        }
     }
 
     fn flush(&self) {}
@@ -53,14 +38,6 @@ pub(crate) fn install(level: log::LevelFilter) {
     }
     INSTALLED.call_once(|| log::set_logger(&Lines).unwrap());
     log::set_max_level(log::max_level().max(level));
-}
-
-/// `run`'s result and the lines this thread logged at Info and above while it ran.
-pub(crate) fn logged<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
-    install(log::LevelFilter::Info);
-    KEPT.set(Some(Vec::new()));
-    let result = run();
-    (result, KEPT.take().expect("only logged takes the lines it keeps"))
 }
 
 thread_local! {
@@ -84,6 +61,41 @@ fn held(blocks: &[Arc<crate::changes::Changes>]) -> Vec<crate::state::BlockOverl
         .collect()
 }
 
+/// A one-shot fault armed on one store.
+type Fault = Box<dyn FnOnce() + Send>;
+
+/// Per-store one-shot faults armed by tests.
+#[derive(Default)]
+pub(crate) struct Faults(Mutex<Vec<(Site, Fault)>>);
+
+impl Faults {
+    /// Arms `fault` to run once at the next pass through `site`.
+    pub(crate) fn once<F: FnOnce() + Send + 'static>(&self, site: Site, fault: F) {
+        self.0.lock().push((site, Box::new(fault)));
+    }
+
+    /// Runs the next fault armed for `site` outside the lock, if any.
+    pub(crate) fn reach(&self, site: Site) {
+        if let Some(fault) = self.take(site) {
+            fault();
+        }
+    }
+
+    /// Runs the next fault armed for `site` outside the lock and returns an interrupted read
+    /// error when one was armed.
+    pub(crate) fn failure(&self, site: Site) -> Option<StoreError> {
+        let fault = self.take(site)?;
+        fault();
+        Some(StoreError::Read(std::io::Error::from(std::io::ErrorKind::Interrupted)))
+    }
+
+    fn take(&self, site: Site) -> Option<Fault> {
+        let mut armed = self.0.lock();
+        let index = armed.iter().position(|(at, _)| *at == site)?;
+        Some(armed.remove(index).1)
+    }
+}
+
 #[expect(
     clippy::multiple_inherent_impl,
     reason = "the methods only the tests call live beside them, not among the store's own"
@@ -91,7 +103,7 @@ fn held(blocks: &[Arc<crate::changes::Changes>]) -> Vec<crate::state::BlockOverl
 impl Store {
     /// Arms `fault` to run once at the next pass through `site`, as a panic or a pause there.
     pub(crate) fn inject(&self, site: Site, fault: impl FnOnce() + Send + 'static) {
-        self.core.counts.once(crate::probe::Site::Fault(site), fault);
+        self.core.faults.once(site, fault);
     }
 
     pub(crate) fn replace_authorities(&self, authorities: AuthoritySet) {
@@ -289,19 +301,7 @@ fn read_small(path: &Path) -> Vec<u8> {
 
 /// Opens the store at `path` over `chain`, leaving the pruning undecided.
 fn open_arc(path: &Path, chain: Arc<crate::chain::Request>) -> Arc<Store> {
-    Store::open(
-        path,
-        chain,
-        None,
-        Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            effects: crate::sync::testing::observed,
-            budgets: Budgets { cache_bytes: 64 << 20_u32 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-    .unwrap()
+    crate::testing::open(path, chain, None, crate::sync::testing::observed)
 }
 
 /// Opens the store at `path` over the test chain asking for `requested` blocks per file.
@@ -665,7 +665,6 @@ fn archive_coverage_survives_empty_generations_drain_and_reopen() {
                     Ok(Row { child: None, key, value: StorageBytes { hashed, bytes: value } })
                 }),
                 finalized.header(),
-                finalized.justification(),
                 None,
             )
             .unwrap();
@@ -1453,17 +1452,14 @@ fn commit_ids_are_never_reused() {
     );
 }
 
-/// Work an open's recovery removes, seeded in the store at `directory`: scratch in `pending`, an
-/// unreferenced file and an earlier layout's node file, each with its bytes.
-fn disposable(directory: &Path) -> [(PathBuf, &'static [u8]); 3] {
+/// Work an open's recovery removes, seeded in the store at `directory`: scratch in `pending` and
+/// an unreferenced file, each with its bytes.
+fn disposable(directory: &Path) -> [(PathBuf, &'static [u8]); 2] {
     let pending = directory.join("pending");
     fs::create_dir_all(&pending).unwrap();
-    let nodes = directory.join("nodes");
-    fs::create_dir_all(&nodes).unwrap();
     let seeded = [
         (pending.join("sentinel"), b"pending bytes".as_slice()),
         (directory.join("a".repeat(64)), b"unreferenced bytes".as_slice()),
-        (nodes.join("32"), b"node file bytes".as_slice()),
     ];
     for (path, bytes) in &seeded {
         fs::write(path, bytes).unwrap();
@@ -1571,7 +1567,7 @@ fn opening_the_fold_layout_preserves_the_recorded_policy() {
         &crate::testing::RANDOMNESS,
     )
     .expect_err("layout 1 must be refused");
-    assert!(matches!(error, StoreError::UnsupportedSourceVersion { found: 1 }));
+    assert!(matches!(error, StoreError::MissingEntry { ref name } if name == "version"));
     assert_eq!(recorded_policy(directory.path()), before);
 
     let db = Database::open(directory.path().join("store.redb")).unwrap();
@@ -1692,27 +1688,20 @@ fn incompatible_pruning_refuses_before_recovery() {
     drop(open(directory.path(), &forks));
     assert!(removed(&seeded), "an accepted open keeps disposable work");
     let seeded = disposable(directory.path());
-    // reason: an earlier release stored a selection of items beside the window; this one
-    // refuses that store whatever the request.
-    let selected = (
-        Some(BTreeMap::from([(
-            Entry::Main(Entry::of(b"First").into_owned()),
-            String::from("Public.First"),
-        )])),
-        None::<core::num::NonZeroU32>,
-    );
+    // reason: a malformed pruning record is refused before recovery whatever the request.
+    let malformed = [1_u8, 0, 0, 0, 0, 0];
     {
         let db = Database::open(directory.path().join("store.redb")).unwrap();
         let write = db.begin_write().unwrap();
-        let _ = write.open_table(PRUNING).unwrap().insert(0, selected.encode().as_slice()).unwrap();
+        let _ = write.open_table(PRUNING).unwrap().insert(0, malformed.as_slice()).unwrap();
         write.commit().unwrap();
     }
-    let selected_before = stored_tables(directory.path());
+    let malformed_before = stored_tables(directory.path());
     for requested in [None, Some(Pruning::default())] {
         let refused = reopen_refused(directory.path(), &forks, requested);
-        assert!(matches!(refused, StoreError::UnsupportedPruning), "{refused:?}");
+        assert!(matches!(refused, StoreError::MalformedRecord), "{refused:?}");
         assert!(
-            stored_tables(directory.path()) == selected_before,
+            stored_tables(directory.path()) == malformed_before,
             "recovery mutated the store before refusing"
         );
         assert!(kept(&seeded), "a refused open removed disposable work");
@@ -2128,19 +2117,12 @@ pub(crate) fn open_pruned(
     blocks_per_file: u32,
     pruning: Pruning,
 ) -> Arc<Store> {
-    Store::open(
+    crate::testing::open(
         path,
         crate::chain::tests::chain_with_blocks_per_file(forks, blocks_per_file),
         Some(pruning),
-        Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            effects: crate::sync::testing::observed,
-            budgets: Budgets { cache_bytes: 64 << 20_u32 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
+        crate::sync::testing::observed,
     )
-    .unwrap()
 }
 
 /// A dropped store releases its directory although another descriptor still refers to the
@@ -2189,14 +2171,7 @@ fn state_owns_snapshot_resources() {
     let store = open(directory.path(), &forks);
     {
         let _import_guard = store.import_lock().write();
-        let _ = store
-            .bootstrap(
-                rows.iter().cloned().map(Ok),
-                finalized.header(),
-                finalized.justification(),
-                None,
-            )
-            .unwrap();
+        let _ = store.bootstrap(rows.iter().cloned().map(Ok), finalized.header(), None).unwrap();
     }
     let state = store.state().unwrap();
     let owner = Arc::downgrade(&store);
@@ -2249,29 +2224,20 @@ fn flat_state_serves_backend() {
     sdk.insert(groups, StateVersion::V1);
     assert_eq!(*sdk.root(), header.state_root);
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = Store::open(
+    let store = crate::testing::open(
         directory.path(),
         slice_chain(),
         Some(Pruning::default()),
-        Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            effects: crate::sync::testing::observed,
-            budgets: Budgets { cache_bytes: 64 << 20_u32 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
-    )
+        crate::sync::testing::observed,
+    );
+    let justification = shukuzo_core::scale::decode_all::<
+        sp_consensus_grandpa::GrandpaJustification<Header>,
+    >(proof)
     .unwrap();
+    store.warp(&[WarpSyncFragment { header: finalized.header().clone(), justification }]).unwrap();
     let proven = {
         let _import_guard = store.import_lock().write();
-        store
-            .bootstrap(
-                rows.iter().cloned().map(Ok),
-                finalized.header(),
-                finalized.justification(),
-                None,
-            )
-            .unwrap()
+        store.bootstrap(rows.iter().cloned().map(Ok), finalized.header(), None).unwrap()
     };
     assert_eq!(proven.blocks().len(), 1);
     assert_eq!(proven.blocks()[0].header(), header);
@@ -2469,7 +2435,7 @@ fn finalization_keeps_head_readers() {
     let finalized = authority.advance(slice::from_ref(&first), None).unwrap().unwrap();
     let _ = {
         let _import_guard = store.import_lock().write();
-        store.bootstrap(rows.into_iter(), finalized.header(), finalized.justification(), None)
+        store.bootstrap(rows.into_iter(), finalized.header(), None)
     }
     .unwrap();
     {
@@ -2608,7 +2574,7 @@ fn head_names_a_point_of_the_publication_readers_read() {
     let finalized = authority.advance(slice::from_ref(&first), None).unwrap().unwrap();
     let _ = {
         let _import_guard = store.import_lock().write();
-        store.bootstrap(rows.into_iter(), finalized.header(), finalized.justification(), None)
+        store.bootstrap(rows.into_iter(), finalized.header(), None)
     }
     .unwrap();
     {
@@ -2867,8 +2833,7 @@ fn measure_bootstrap(child: Option<&ChildInfo>, count: u32) -> (u32, usize) {
         .chain(children);
     let ((proven, entries), peak) = crate::tests::allocated(|| {
         let _import_guard = store.import_lock().write();
-        let proven =
-            store.bootstrap(rows, finalized.header(), finalized.justification(), None).unwrap();
+        let proven = store.bootstrap(rows, finalized.header(), None).unwrap();
         let entries = proven.values().elements().len();
         (proven, entries)
     });
@@ -2947,8 +2912,17 @@ fn bootstrap_from(
     rows: &mut dyn Iterator<Item = Result<Row, StoreError>>,
     finalized: &Finalized,
 ) -> Result<Proven, StoreError> {
+    if finalized.header().number > 0
+        && let Some(proof) = finalized.justification()
+    {
+        let justification = shukuzo_core::scale::decode_all::<
+            sp_consensus_grandpa::GrandpaJustification<Header>,
+        >(proof)
+        .expect("the test justification decodes");
+        store.warp(&[WarpSyncFragment { header: finalized.header().clone(), justification }])?;
+    }
     let _import_guard = store.import_lock().write();
-    store.bootstrap(rows, finalized.header(), finalized.justification(), None)
+    store.bootstrap(rows, finalized.header(), None)
 }
 
 /// Bootstraps `store` from the rows `rows`, all of which are readable.
@@ -3212,14 +3186,7 @@ fn root_error_names_entry() {
             store.chain().authority_set().advance(slice::from_ref(&header), None).unwrap().unwrap();
         {
             let _import_guard = store.import_lock().write();
-            let _ = store
-                .bootstrap(
-                    rows.into_iter().map(Ok),
-                    finalized.header(),
-                    finalized.justification(),
-                    None,
-                )
-                .unwrap();
+            let _ = store.bootstrap(rows.into_iter().map(Ok), finalized.header(), None).unwrap();
         }
         let expected = store.state().unwrap().merkle().unwrap().clone();
         let state = store.state().unwrap();
@@ -3889,10 +3856,9 @@ fn admission_refuses_a_packed_file_by_its_format_alone() {
     refuse_before_recovery(directory.path(), &chain);
 }
 
-/// A format-3 store that lacks the replay markers' table is refused by that table's name before
-/// recovery.
+/// A store that lacks the replay markers' table is refused by that table's name before recovery.
 #[test]
-fn admission_refuses_a_format_3_store_without_replay_markers() {
+fn admission_refuses_a_store_without_replay_markers() {
     let chain = Signed::new();
     let directory = shukuzo_test_utils::directory::scratch();
     let store = chain.open(directory.path(), Some(100));
@@ -3974,26 +3940,6 @@ fn served(store: &Store) -> Vec<((Kind, u32), File, Range)> {
     let catalogue = store.core().facts().catalogue;
     let served = catalogue.iter().map(|(key, kept)| (key, kept.record()));
     served.map(|(key, record)| (key.clone(), record.file, record.range.clone())).collect()
-}
-
-/// A reader refuses a version 11 store that the node converts, and leaves it as it found it.
-#[test]
-fn a_reader_refuses_a_store_the_node_upgrades() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path(), &[spec::small_genesis()]);
-    let chain = Arc::clone(store.chain());
-    let write = store.core().db.begin_write().unwrap();
-    assert!(write.delete_table(VERSION).unwrap());
-    let _ = write.open_table(METADATA).unwrap().insert(0, crate::format::SOURCE_STORE).unwrap();
-    store.commit_flushed(write, store.core().facts()).unwrap();
-    drop(store);
-    let before = tree(directory.path());
-    let refused = reader(directory.path(), chain).map(drop);
-    assert!(
-        matches!(refused, Err(StoreError::UpgradePending { found: crate::format::SOURCE_STORE })),
-        "{refused:?}"
-    );
-    assert!(tree(directory.path()) == before, "the refusal changed the store");
 }
 
 /// A warped window store's complete start governs readers and continued import.
@@ -4504,14 +4450,9 @@ fn admission_refuses_an_unrecognized_versioned_table_family() {
         refused
     };
 
-    for table in ["runtimes/99", "code/0"] {
-        let refused = refuse_table_family(table);
-        assert!(
-            matches!(refused, StoreError::UnsupportedDerivedTable { ref name } if name == table),
-            "{refused:?}"
-        );
-    }
-    for table in ["unfamiliar/1", "branches/1", "code/x", "code/01", "rebuild"] {
+    for table in
+        ["runtimes/99", "code/0", "unfamiliar/1", "branches/1", "code/x", "code/01", "rebuild"]
+    {
         let refused = refuse_table_family(table);
         assert!(
             matches!(refused, StoreError::UnexpectedEntry { ref name } if name == table),
@@ -5016,7 +4957,6 @@ pub(crate) fn keyed_through(path: &Path, last: u32) -> Arc<Store> {
             .bootstrap(
                 crate::genesis::rows(storage, StateVersion::V1).map(Ok),
                 finalized.header(),
-                finalized.justification(),
                 None,
             )
             .unwrap();

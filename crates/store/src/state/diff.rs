@@ -119,7 +119,6 @@ impl TransitionKeys<'_> {
             return Ok(ControlFlow::Break(()));
         }
         let after = after.filter(|after| *after >= prefix);
-        crate::probe::reach(crate::probe::Site::DiffLoaded);
         let flat = self.state.flat();
         let mut cursor =
             match self.cursor.take().filter(|cursor| cursor.matches(child, prefix, after)) {
@@ -273,13 +272,11 @@ impl DiffCursor {
             if cancelled() {
                 return Ok(ControlFlow::Break(()));
             }
-            crate::probe::count(crate::probe::Site::DiffEntryOpened, 1);
             let changes = crate::file::Kind::Storage(crate::file::Storage::Changes(entry));
             for ((kind, _), kept) in published.catalogue.overlapping(&changes, blocks) {
                 if cancelled() {
                     return Ok(ControlFlow::Break(()));
                 }
-                crate::probe::count(crate::probe::Site::DiffFileOpened, 1);
                 self.park_file();
                 let pin = kept.held(&chain, kind).owned();
                 let mut rows = crate::file::raw::paged::rows::KeyRows::new(
@@ -312,7 +309,6 @@ impl DiffCursor {
             // reason: a file stays open until its last advance parks it before dropping it.
             let rows = self.slot(file).as_mut().expect("an active file is open");
             self.decoder = rows.take_decoder();
-            crate::probe::count(crate::probe::Site::WorkspaceMoved, 1);
         }
     }
 
@@ -328,14 +324,10 @@ impl DiffCursor {
             let rows = self.slot(file).as_mut().expect("a selected file is open");
             rows.restore_decoder(decoder);
             self.active_file = Some(file);
-            crate::probe::count(crate::probe::Site::WorkspaceMoved, 1);
         }
         // reason: only a newly opened file or one whose key was popped reaches this call.
         let rows = self.slot(file).as_mut().expect("a selected file is open");
-        let next = {
-            let _step_guard = crate::probe::held(crate::probe::Site::DiffFileStep, 1);
-            rows.changed_key(cancelled)
-        }?;
+        let next = rows.changed_key(cancelled)?;
         match next {
             ControlFlow::Break(()) => return Ok(ControlFlow::Break(())),
             ControlFlow::Continue(Some(key)) => self.keys.push(Reverse((key, file))),
@@ -436,38 +428,6 @@ pub(crate) mod tests {
     use shukuzo_core::merkle;
     mod counts;
     mod generated;
-
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-    pub(crate) struct Work {
-        entries: usize,
-        files: usize,
-        runs: usize,
-        versions: usize,
-        file_steps: usize,
-        workspace_moves: usize,
-    }
-
-    /// The work of the diffs of this thread while the watch lives.
-    pub(crate) fn watch_work() -> crate::probe::tests::Watch<Work> {
-        use crate::probe::Site;
-        crate::probe::tests::Watch::new(|work: &mut Work, site, amount| match site {
-            Site::DiffEntryOpened => work.entries += amount,
-            Site::DiffFileOpened => work.files += amount,
-            Site::WorkspaceMoved => work.workspace_moves += amount,
-            Site::DiffFileStep => work.file_steps += amount,
-            Site::KeyRunDecoded
-                if crate::probe::tests::here().live_here(Site::DiffFileStep) > 0 =>
-            {
-                work.runs += amount;
-            }
-            Site::KeyVersionWalked
-                if crate::probe::tests::here().live_here(Site::DiffFileStep) > 0 =>
-            {
-                work.versions += amount;
-            }
-            _ => {}
-        })
-    }
 
     use super::*;
 

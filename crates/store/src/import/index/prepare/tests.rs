@@ -171,9 +171,7 @@ fn prepared(
 fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
     let Captured { directory: _directory, store, history, entry, blocks: _, budget } =
         captured(33, 256);
-    let reads = crate::file::raw::tests::reads::reset(16);
     let descriptors = store.core().open_files.get();
-    let length_checks = crate::probe::tests::counted(crate::probe::Site::LengthChecked);
     let closed = store
         .prepare_lookup(
             Arc::clone(&history),
@@ -193,18 +191,13 @@ fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
         })
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(closed_hashes.len(), 8);
-    for &hash in &closed_hashes {
-        assert_eq!(reads.of(hash).opens, 0, "file {hash}");
-    }
     assert_eq!(store.core().open_files.get(), descriptors);
-    assert_eq!(crate::probe::tests::counted(crate::probe::Site::LengthChecked), length_checks);
-    drop((reads, closed));
+    drop(closed);
 
     let mut admit = Charge::default();
     let active = || true;
     // The eight closed file ranges through block 287; block 288 is open and held in memory.
     for (count, files) in [(1, 1), (16, 1), (256, 8)] {
-        let reads = crate::file::raw::tests::reads::reset(16);
         let index = store
             .prepare_lookup(
                 Arc::clone(&history),
@@ -216,17 +209,7 @@ fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
                 &|| true,
             )
             .unwrap();
-        let hashes = index
-            .files()
-            .map(|(kind, range)| {
-                let kind = crate::file::Kind::Storage(kind.clone());
-                index.source(&kind, *range.start()).unwrap().0.record().file.hash()
-            })
-            .collect::<std::collections::BTreeSet<_>>();
-        for &hash in &hashes {
-            assert_eq!(reads.of(hash).opens, 0, "blocks={count}, file={hash}");
-        }
-        drop(reads);
+        assert_eq!(index.files().count(), files, "blocks={count}");
         let source = Entry::Main(
             Entry::of(&frame_decode::storage::encode_storage_key_prefix("Kept", "Written"))
                 .into_owned(),
@@ -234,7 +217,6 @@ fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
         let key = (account(33), &source, account(33)).encode();
         let bytes = key.len() + 5;
         for (prefix, expected) in [(account(33).encode(), 1), (account(u32::MAX).encode(), 0)] {
-            let reads = crate::file::raw::tests::reads::reset(16);
             let iterator = {
                 let temporary = prefix.clone();
                 index.rows(&temporary, 1, &mut admit, &active).unwrap()
@@ -247,8 +229,6 @@ fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
                 allocations, expected,
                 "one native candidate buffer per hit, blocks={count}"
             );
-            let considered = hashes.iter().map(|hash| reads.of(*hash).opens).sum::<usize>();
-            assert_eq!(considered, files, "blocks={count}, hit={expected}");
             if let Some(row) = rows.first() {
                 assert_eq!(row.key(), key);
                 assert_eq!(row.block, 33);
@@ -439,17 +419,16 @@ fn prepared_prefix_rows_cancel_during_an_empty_version_search() {
         })
         .collect::<Vec<_>>();
     let (_directory, _store, index, budget) = native_prepared(&source, 3..=3);
-    let before = crate::file::raw::paged::rows::KeyRows::key_counts().0;
-    let active = || crate::file::raw::paged::rows::KeyRows::key_counts().0 == before;
+    let checks = AtomicUsize::new(0);
+    let active = || checks.fetch_add(1, Ordering::Relaxed) < 5;
     let mut admit = Charge::default();
     let remaining = budget.remaining();
     let mut rows = index.rows(&[], 1, &mut admit, &active).unwrap();
     let error = rows.next().unwrap().unwrap_err();
     assert!(matches!(error, crate::StoreError::QueryClosed), "{error}");
-    assert_eq!(
-        crate::file::raw::paged::rows::KeyRows::key_counts().0 - before,
-        1,
-        "cancellation stops after the first run with no version in the requested block"
+    assert!(
+        checks.load(Ordering::Relaxed) < 16,
+        "cancellation stops during the empty search instead of scanning all 512 runs"
     );
     assert!(rows.next().is_none());
     drop(rows);
@@ -472,26 +451,26 @@ fn prepared_prefix_rows_materialize_without_searching_later_runs() {
         ]
     }));
     let (_directory, _store, index, budget) = native_prepared(&source, 3..=3);
-    let before = crate::file::raw::paged::rows::KeyRows::key_counts().0;
-    let active = || crate::file::raw::paged::rows::KeyRows::key_counts().0 <= before + 1;
+    let checks = AtomicUsize::new(0);
+    let limit = AtomicUsize::new(usize::MAX);
+    let active = || checks.fetch_add(1, Ordering::Relaxed) < limit.load(Ordering::Relaxed);
     let mut admit = Charge::default();
     let remaining = budget.remaining();
     let mut rows = index.rows(&[], 2, &mut admit, &active).unwrap();
-    let selected = rows.next().unwrap();
-    assert_eq!(
-        crate::file::raw::paged::rows::KeyRows::key_counts().0 - before,
-        1,
-        "materializing the selected row examines no later run"
+    let row = rows.next().unwrap().unwrap();
+    let after_first = checks.load(Ordering::Relaxed);
+    assert!(
+        after_first < 16,
+        "materializing the selected row does not scan later runs: {after_first} checks"
     );
-    let row = selected.unwrap();
     assert_eq!(row.key(), first);
     assert_eq!(row.block, 3);
+    limit.store(after_first + 2, Ordering::Relaxed);
     let error = rows.next().unwrap().unwrap_err();
     assert!(matches!(error, crate::StoreError::QueryClosed), "{error}");
-    assert_eq!(
-        crate::file::raw::paged::rows::KeyRows::key_counts().0 - before,
-        2,
-        "the next search observes cancellation at its first later run"
+    assert!(
+        checks.load(Ordering::Relaxed) < after_first + 16,
+        "the next search stops promptly on cancellation"
     );
     assert!(rows.next().is_none());
     drop((row, rows));

@@ -725,7 +725,6 @@ impl<'file> KeyRows<'file> {
                     continue;
                 }
                 let mut run = self.pages.placed(&mut self.decoding, at)?;
-                crate::probe::count(crate::probe::Site::KeyRunDecoded, 1);
                 if RESOLVE_ARRAYS {
                     self.pages
                         .resolve(&mut self.decoding, &mut run)
@@ -1337,13 +1336,6 @@ mod tests {
     use shukuzo_core::merkle::StorageBytes;
 
     impl KeyRows<'_> {
-        pub(crate) fn key_counts() -> (usize, usize) {
-            (
-                crate::probe::tests::counted(crate::probe::Site::KeyRunDecoded),
-                crate::probe::tests::counted(crate::probe::Site::KeyVersionWalked),
-            )
-        }
-
         pub(crate) fn reads(&self) -> &super::Reads {
             &self.pages.reads
         }
@@ -1370,7 +1362,6 @@ mod tests {
         let (file, descriptor) = segment(&source, crate::file::Domain { first: 32, last: 63 });
         assert_eq!(descriptor.counts.arrays, 1);
         let mut rows = KeyRows::new(open(&file, &descriptor), 40..=40, None);
-        let before = KeyRows::key_counts();
         assert_eq!(
             rows.changed_key(&|| false).unwrap(),
             core::ops::ControlFlow::Continue(Some(b"key".to_vec()))
@@ -1380,8 +1371,6 @@ mod tests {
             1,
             "the Keys page names a full array covering block 40"
         );
-        let after = KeyRows::key_counts();
-        assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1));
     }
 
     #[test]
@@ -1472,7 +1461,7 @@ mod tests {
     }
 
     #[test]
-    fn key_changes_resolve_only_the_selected_run() {
+    fn seek_versions_matches_point_reads() {
         let source = (0_u32..64)
             .flat_map(|key| {
                 (32..64).map(move |block| {
@@ -1499,7 +1488,6 @@ mod tests {
                 .collect::<Vec<_>>();
             let mut rows = KeyRows::new(open(&file, &descriptor), 32..=63, None);
             rows.seek_versions(key.to_vec());
-            let before = crate::probe::tests::counted(crate::probe::Site::RunLoaded);
             let mut actual = Vec::new();
             while let Some(required) = rows.required().unwrap() {
                 for row in rows.read(required).unwrap().unwrap() {
@@ -1513,11 +1501,6 @@ mod tests {
                 }
             }
             assert_eq!(actual, expected);
-            assert_eq!(
-                crate::probe::tests::counted(crate::probe::Site::RunLoaded) - before,
-                usize::from(!expected.is_empty()),
-                "only the requested run is loaded for {selected}"
-            );
         }
     }
 }

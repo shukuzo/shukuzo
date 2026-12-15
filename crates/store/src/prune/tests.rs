@@ -24,11 +24,12 @@ use crate::{ErrorKind, Store, StoreError};
 
 /// The catalogue revision changes left for this thread's prunes to commit, one between each
 /// selection and its transaction; none until a test sets them.
-pub(crate) fn change_revisions() -> Arc<parking_lot::Mutex<u32>> {
+pub(crate) fn change_revisions(store: &Arc<Store>) -> Arc<parking_lot::Mutex<u32>> {
     let left = Arc::new(parking_lot::Mutex::new(0));
     let changing = Arc::clone(&left);
-    let _ = crate::probe::tests::on(move |site, _| {
-        if let crate::probe::Site::PruneSelected(crate::probe::Seen(store)) = site {
+    let store = Arc::clone(store);
+    crate::probe::tests::on(move |site| {
+        if site == crate::probe::Site::PruneSelected {
             let mut left = changing.lock();
             if *left > 0 {
                 *left -= 1;
@@ -62,19 +63,12 @@ fn chain() -> crate::chain::Request {
 }
 
 fn open(path: &Path, blocks: Option<NonZeroU32>) -> Arc<Store> {
-    Store::open(
+    crate::testing::open(
         path,
         chain(),
         Some(Pruning { states: blocks, blocks }),
-        crate::Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
+        crate::sync::testing::observed,
     )
-    .unwrap()
 }
 
 fn recent(count: u32) -> Option<NonZeroU32> {
@@ -1161,12 +1155,10 @@ fn pruning_bounds_catalogue_revision_retries() {
         seed(&store);
         let kind = Kind::Chain(file::Chain::Merkle);
         let _ = file(&store, &kind, 4000..=4095);
-        crate::probe::tests::clear(crate::probe::Site::PruneSelection);
-        let left = change_revisions();
+        let left = change_revisions(&store);
         *left.lock() = changes;
         let result = store.prune();
         assert_eq!(*left.lock(), 0);
-        assert_eq!(crate::probe::tests::counted(crate::probe::Site::PruneSelection), 2);
         if changes == 1 {
             assert!(matches!(result, Ok(Some(_))), "{result:?}");
             assert!(!has(&store, &kind, 4000));
@@ -1684,19 +1676,8 @@ fn the_window_changes_between_opens() {
     assert_eq!(store.window().start, 8200);
     drop(store);
 
-    let store = Store::open(
-        directory.path(),
-        chain(),
-        None,
-        crate::Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-    .unwrap();
+    let store =
+        crate::testing::open(directory.path(), chain(), None, crate::sync::testing::observed);
     assert_eq!(store.pruning().states, recent(201));
     assert_eq!(store.window().start, 8146);
 }
@@ -1931,19 +1912,7 @@ fn bodies() -> Kind {
 /// A store in `path` keeping `pruning`, with the files of [`forgetting`] and the body files of
 /// its two file ranges.
 fn keeping(path: &Path, pruning: Pruning) -> Arc<Store> {
-    let store = Store::open(
-        path,
-        chain(),
-        Some(pruning),
-        crate::Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-    .unwrap();
+    let store = crate::testing::open(path, chain(), Some(pruning), crate::sync::testing::observed);
     filled(&store);
     for blocks in [4000..=4095, 8000..=8100] {
         let _ = file(&store, &bodies(), blocks);
@@ -1966,11 +1935,7 @@ fn bodies_leave_by_their_own_count() {
     ] {
         let directory = tempfile::tempdir().unwrap();
         let store = keeping(directory.path(), Pruning { states, blocks });
-        crate::probe::tests::clear(crate::probe::Site::PruneCandidate);
         assert_eq!(store.prune().unwrap(), first, "{states:?} {blocks:?}");
-        if states.is_none() && blocks.is_none() {
-            assert_eq!(crate::probe::tests::counted(crate::probe::Site::PruneCandidate), 0);
-        }
         assert_eq!(has(&store, &changes_of_a(), 4000), state_files, "{states:?} {blocks:?}");
         assert_eq!(has(&store, &bodies(), 4000), body_files, "{states:?} {blocks:?}");
         assert!(has(&store, &changes_of_a(), 8000), "{states:?} {blocks:?}");

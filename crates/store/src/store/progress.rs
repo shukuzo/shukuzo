@@ -212,13 +212,6 @@ mod tests {
     use crate::StoreError;
     use crate::store::progress::{Cause, End, Progress};
 
-    impl Progress {
-        /// A bare listener, for tests that observe whether a waiter has registered.
-        pub(crate) fn probe(&self) -> super::EventListener {
-            self.committed.listen()
-        }
-    }
-
     struct Woken(AtomicBool);
 
     impl std::task::Wake for Woken {

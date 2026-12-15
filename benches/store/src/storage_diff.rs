@@ -48,17 +48,14 @@ pub(crate) fn run() {
     let rows = slice.state.iter().flat_map(|(child, trie)| {
         trie.iter().map(move |(key, value)| {
             let hashed = threshold.is_some_and(|threshold| value.len() >= threshold as usize);
-            Ok(shukuzo_store::Row {
+            shukuzo_store::Row {
                 child: child.as_deref().map(ChildInfo::new_default),
                 key: key.clone(),
                 value: StorageBytes { hashed, bytes: value.clone() },
-            })
+            }
         })
     });
-    {
-        let _import = store.import_lock().write();
-        let _ = store.bootstrap(rows, finalized.header(), finalized.justification(), None).unwrap();
-    }
+    shukuzo_store::testing::bootstrap(&store, rows, &finalized);
 
     let justified = slice.blocks.iter().position(|block| block.justification.is_some()).unwrap();
     let blocks = &slice.blocks[..=justified];

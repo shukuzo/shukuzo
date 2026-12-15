@@ -105,7 +105,6 @@ pub(crate) fn prepared_bytes(dictionary: u64) -> u64 {
 /// The decoder dictionary prepared from a Keys dictionary's checked `bytes`; zstd refuses
 /// entropy tables it cannot load, which damage the file as a refused page does.
 fn prepare(bytes: &[u8]) -> Result<zstd::zstd_safe::DDict<'static>, StoreError> {
-    crate::probe::count(crate::probe::Site::DictionaryPrepared, 1);
     let tables = zstd::zstd_safe::DDict::try_create(bytes);
     let Some(prepared) = tables else { return Err(StoreError::MalformedPage) };
     Ok(prepared)
@@ -596,7 +595,6 @@ impl PageIndex {
 
     /// Checks the `PageIndex` bytes of the region `descriptor` declares.
     fn check(bytes: Arc<[u8]>, descriptor: &Descriptor) -> Result<Self, StoreError> {
-        crate::probe::count(crate::probe::Site::IndexChecked, 1);
         let index = Self::checked(bytes, descriptor)?;
         let count = index.count;
         let fences = index.bytes.len() - count * ROW;
@@ -1161,10 +1159,7 @@ impl Header {
 
     /// The first inline version at or after block offset `offset`.
     fn from(&self, bytes: &[u8], offset: u32) -> usize {
-        partition(self.count(), |version| {
-            crate::probe::count(crate::probe::Site::KeyVersionWalked, 1);
-            self.block(bytes, version) < offset
-        })
+        partition(self.count(), |version| self.block(bytes, version) < offset)
     }
 }
 
@@ -1380,7 +1375,6 @@ impl ArrayIndex {
     /// pages, a page above [`ARRAY_PAGE`], a segment past the region's and slots that do not start
     /// at 0 and increase in each segment.
     fn parse(bytes: Arc<[u8]>, descriptor: &Descriptor) -> Result<Self, StoreError> {
-        crate::probe::count(crate::probe::Site::ArrayIndexParsed, 1);
         let count = size(descriptor.counts.array_pages)?;
         let mut offsets: Arc<[u64]> = core::iter::repeat_n(0, count).collect();
         // reason: the offsets were just allocated and have one owner.
@@ -1525,8 +1519,6 @@ pub(crate) struct Pages<'file> {
     /// order reaches a segment's arrays in slot order, so it decodes each array page once.
     last_array: Vec<Option<(usize, Arc<[u8]>)>>,
     reads: Reads,
-    /// The identity of the file whose writer returned this reader over the region it just wrote.
-    written: Option<sp_core::H256>,
 }
 
 /// The file identity a reader's pages and sections are cached under, the store cache, and the
@@ -1833,9 +1825,7 @@ impl<'file> Pages<'file> {
                     last: None,
                     last_array: Vec::new(),
                     reads: opened.reads,
-                    written: None,
                 };
-                crate::probe::reach(crate::probe::Site::PagesOpened(crate::probe::Seen(&pages)));
                 Ok(pages)
             }
             Err(error) => Err(match &cached {
@@ -1865,11 +1855,6 @@ impl<'file> Pages<'file> {
             Some(Cached { file: *identity, cache, checked: Some(checked) }),
             Some(region),
         )
-    }
-
-    /// Marks this reader as the one the writer returned over the region it just wrote.
-    pub(crate) fn mark_written(&mut self, hash: &sp_core::H256) {
-        self.written = Some(*hash);
     }
 
     /// The read counters of this reader.
@@ -1953,16 +1938,11 @@ impl<'file> Pages<'file> {
 
     /// Counts a page share taken from the store's cache.
     fn count_hit(&mut self) {
-        crate::probe::reach(crate::probe::Site::CacheHit(crate::probe::Seen(self)));
         self.reads.cache_hits += 1;
     }
 
     /// Counts page `page`'s decompression; `None` names an array page.
     fn count_decoded(&mut self, page: Option<usize>) {
-        crate::probe::reach(crate::probe::Site::PageDecoded {
-            pages: crate::probe::Seen(self),
-            part: page.map(|page| self.index.part(page)),
-        });
         if let Some(page) = page {
             self.reads.requested_bytes += u64::from(self.index.len_of(page));
         }
@@ -2386,7 +2366,6 @@ impl<'file> Pages<'file> {
         bytes: Arc<[u8]>,
         runs: &[Header],
     ) -> Option<Loaded> {
-        crate::probe::count(crate::probe::Site::RunLoaded, 1);
         let header = *runs.get(run)?;
         let end = extent(&bytes, run, runs.len());
         let next = if run + 1 < runs.len() {
@@ -2461,7 +2440,6 @@ impl<'file> Pages<'file> {
 
     /// The long run whose header starts on the fenced page `page`, its arrays unresolved.
     fn load_long(&mut self, decoding: &mut Decoding, page: usize) -> Result<Loaded, StoreError> {
-        crate::probe::count(crate::probe::Site::RunLoaded, 1);
         let (bytes, runs) = self.page(decoding, page)?.payload();
         // reason: the decode of a long header's pages kept its checked header.
         let runs = runs.expect("a long header's frame keeps it");
@@ -3070,7 +3048,6 @@ impl<'file> Pages<'file> {
         &mut self,
         mut add: impl FnMut(u32, u32) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
-        crate::probe::reach(crate::probe::Site::LogicalWalked(crate::probe::Seen(self)));
         let mut runs = self.runs(&Bound::Unbounded);
         while let Some(mut run) = runs.next()? {
             for version in 0..run.versions()? {
@@ -3508,17 +3485,13 @@ impl Loaded {
     /// Version `version`'s block offset in the region over `domain` and value length, a
     /// deletion's zero.
     fn version(&self, version: usize, domain: Domain) -> (u32, u64) {
-        crate::probe::count(crate::probe::Site::KeyVersionWalked, 1);
         let at = self.at(version);
         (self.offset(at, domain), self.len(at))
     }
 
     /// The first version whose block offset is not below `offset`.
     fn from(&self, offset: u64, domain: Domain) -> usize {
-        partition(self.count(), |version| {
-            crate::probe::count(crate::probe::Site::KeyVersionWalked, 1);
-            u64::from(self.offset(self.at(version), domain)) < offset
-        })
+        partition(self.count(), |version| u64::from(self.offset(self.at(version), domain)) < offset)
     }
 
     fn changed(
@@ -3536,7 +3509,6 @@ impl Loaded {
         let bytes = self.held.bytes();
         let version = header.from(bytes, low - domain.first);
         let inline = if version < header.count() {
-            crate::probe::count(crate::probe::Site::KeyVersionWalked, 1);
             header.block(bytes, version) <= high - domain.first
         } else {
             false
@@ -3554,7 +3526,6 @@ impl Loaded {
             if first > high {
                 break;
             }
-            crate::probe::count(crate::probe::Site::KeyVersionWalked, 1);
             if place.full || low <= first || high >= last {
                 let checked = match pages.arrays.as_ref() {
                     Some(arrays) => arrays.page(place),

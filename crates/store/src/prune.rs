@@ -76,7 +76,6 @@ pub(crate) fn first(
     states: Option<core::num::NonZeroU32>,
     first_kept: u32,
 ) -> u32 {
-    crate::probe::count(crate::probe::Site::PruneWindowCalculated, 1);
     let count = states.map(core::num::NonZeroU32::get).unwrap_or(0);
     shukuzo_kernel::blocks::floor(head.number(), count, first_kept)
 }
@@ -455,7 +454,6 @@ fn removals(
         let upper = if index { Bound::Included(u32::MAX) } else { Bound::Excluded(start) };
         for ((_, from), record) in files.range(kind, (Bound::Included(0), upper)) {
             let file::Record { file, range, crc: _, writes: _ } = record.record();
-            crate::probe::count(crate::probe::Site::PruneCandidate, 1);
             let file::Domain { first: _, last: to } = file::domain(kind, range);
             if !retains(kind, *from, range, start, floors, runtime_code, closing) {
                 remove.push(Removal {
@@ -522,7 +520,6 @@ fn merkle_ranges(
 }
 
 fn selected(store: &Store) -> Result<Option<u32>, StoreError> {
-    crate::probe::count(crate::probe::Site::PruneSelection, 1);
     let published = store.core().published.load_full();
     let Some(window) = window(store, &published.published) else {
         return Err(StoreError::MissingHead);
@@ -561,7 +558,7 @@ fn selected(store: &Store) -> Result<Option<u32>, StoreError> {
         .map(|key| Entry::Main(Entry::of(key).into_owned()));
     let floors = snapshot_floors(store, &published, start, bodies, closing, head)?;
     let (mut remove, indices) = removals(&files, start, bodies, &floors, &runtime_code, closing);
-    crate::probe::reach(crate::probe::Site::PruneSelected(crate::probe::Seen(store)));
+    crate::probe::reach(crate::probe::Site::PruneSelected);
     // Dependencies are prepared before excluding file readers; the revision is checked below.
     if remove.is_empty() {
         return settled(store, revision, start);
@@ -1046,7 +1043,7 @@ pub(crate) fn retired(
         unowned.extend(rows);
         return requeue(store, unowned, error);
     }
-    store.core().reach(crate::probe::Site::Fault(crate::store::Site::Unlink));
+    store.core().reach(crate::store::Site::Unlink);
     if let Err(error) = unlink(store, unowned.iter().map(|row| row.hash)) {
         return requeue(store, unowned, error);
     }

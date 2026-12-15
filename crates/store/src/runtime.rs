@@ -57,33 +57,6 @@ impl Metadata {
         Self::decode(bytes, None, None)
     }
 
-    pub(crate) fn decode(
-        bytes: &[u8],
-        known: Option<Arc<Resolution>>,
-        names: Option<&mut Names>,
-    ) -> Result<Self, StoreError> {
-        let metadata: Arc<RuntimeMetadataPrefixed> =
-            Arc::new(shukuzo_core::scale::decode_all(bytes)?);
-        let identity = sp_crypto_hashing::blake2_256(bytes);
-        if metadata.0 != frame_metadata::META_RESERVED {
-            return Err(StoreError::from(parity_scale_codec::Error::from(
-                "invalid metadata prefix",
-            )));
-        }
-        let declarations = crate::schema::pallets(&metadata.1).map(Arc::new);
-        let resolution = match (known, declarations.as_deref()) {
-            (Some(held), _) if names.is_none() || held.is_err() => held,
-            (_, None) => Arc::new(Err(Unread::Version(metadata.1.version()))),
-            (held, Some(pallets)) => {
-                match compile::resolve(&metadata, &identity, pallets, held, names) {
-                    Ok(outcome) => outcome,
-                    Err(error) => Arc::new(Err(compile::unread(error))),
-                }
-            }
-        };
-        Ok(Self { original: (metadata, identity), resolution, declarations })
-    }
-
     /// The structural outcome recorded with this metadata.
     pub fn resolution(&self) -> &Resolution {
         &self.resolution
@@ -117,6 +90,33 @@ impl Metadata {
             Some(&mut names),
         )?;
         Ok(names)
+    }
+
+    fn decode(
+        bytes: &[u8],
+        known: Option<Arc<Resolution>>,
+        names: Option<&mut Names>,
+    ) -> Result<Self, StoreError> {
+        let metadata: Arc<RuntimeMetadataPrefixed> =
+            Arc::new(shukuzo_core::scale::decode_all(bytes)?);
+        let identity = sp_crypto_hashing::blake2_256(bytes);
+        if metadata.0 != frame_metadata::META_RESERVED {
+            return Err(StoreError::from(parity_scale_codec::Error::from(
+                "invalid metadata prefix",
+            )));
+        }
+        let declarations = crate::schema::pallets(&metadata.1).map(Arc::new);
+        let resolution = match (known, declarations.as_deref()) {
+            (Some(held), _) if names.is_none() || held.is_err() => held,
+            (_, None) => Arc::new(Err(Unread::Version(metadata.1.version()))),
+            (held, Some(pallets)) => {
+                match compile::resolve(&metadata, &identity, pallets, held, names) {
+                    Ok(outcome) => outcome,
+                    Err(error) => Arc::new(Err(compile::unread(error))),
+                }
+            }
+        };
+        Ok(Self { original: (metadata, identity), resolution, declarations })
     }
 }
 
@@ -218,9 +218,8 @@ impl core::fmt::Debug for Code {
     }
 }
 
-/// Distinct runtimes the cache keeps derived: a head, its recent upgrades and the historical
-/// runtimes one query spans.
-const RUNTIMES: u32 = 16;
+/// Distinct codes kept by the store and runtimes kept linked by the executor.
+pub const RUNTIMES: u32 = 16;
 /// Successful runtime preparations, keyed by the executed code hash. Raw code discovery never
 /// promises a metadata API. Bump the table suffix whenever its row encoding changes.
 pub(crate) const PREPARED: TableDefinition<'_, [u8; 32], &[u8]> = TableDefinition::new("runtimes");
@@ -228,11 +227,6 @@ pub(crate) const PREPARED: TableDefinition<'_, [u8; 32], &[u8]> = TableDefinitio
 /// Admission records the consensus outcome by executed code hash, even for untyped code.
 pub(crate) const DURATIONS: TableDefinition<'_, [u8; 32], &[u8]> =
     TableDefinition::new("slot-durations");
-
-/// The codes recording each metadata identity, ordered by identity and then code hash. Bump the
-/// suffix when its layout changes.
-pub(crate) const METADATA_IDENTITIES: TableDefinition<'_, ([u8; 32], [u8; 32]), ()> =
-    TableDefinition::new("runtime-metadata/1");
 
 /// Metadata and exact successful code-constant call results belong to the executed code hash.
 /// API 2 selected typing metadata can differ from the original `Metadata_metadata` response.
@@ -591,26 +585,13 @@ impl Store {
     }
 
     /// The metadata identity and spec version of the code `hash` names, which the declaration
-    /// history records with every declaration it holds; refused where `runtimes/3` holds none.
+    /// history records with every declaration it holds; refused where `runtimes` holds none.
     pub fn declaring(
         &self,
         hash: &[u8; DIGEST_BYTES],
     ) -> Result<([u8; DIGEST_BYTES], u32), StoreError> {
         let held = self.runtimes().declarer(hash)?.ok_or(StoreError::UnknownMetadata)?;
         Ok((held.identity.ok_or(StoreError::UnsupportedMetadata)?, held.spec))
-    }
-
-    /// The schema the code `hash` names declares for `entry`, with the code's spec version;
-    /// `None` where it declares no such entry. The code's metadata is read only where its
-    /// identity or the schema is not derived yet.
-    pub fn declared(
-        &self,
-        hash: &[u8; DIGEST_BYTES],
-        entry: &Entry,
-    ) -> Result<Option<(u32, Arc<Storage>)>, StoreError> {
-        let (identity, spec) = self.declaring(hash)?;
-        let storage = self.recorded_storage(&identity, entry)?;
-        Ok(storage.map(|storage| (spec, storage)))
     }
 
     /// The version named by an authenticated code hash, from its facts or its kept storage value.
@@ -635,37 +616,9 @@ impl Store {
         let _ = code.recorded(found);
         Ok(code.metadata()?.identity())
     }
-
-    /// The facts of the metadata `identity` names, as a typed reader recorded it with its code in
-    /// `runtimes/3`; refused naming the identity where no recorded code returned that metadata.
-    pub fn recorded_facts(&self, identity: &[u8; DIGEST_BYTES]) -> Result<Arc<Facts>, StoreError> {
-        self.runtimes().recorded_facts(identity)?.ok_or(StoreError::UnknownMetadata)
-    }
-
-    /// The extrinsic table of the metadata `identity` names, as a typed reader recorded it;
-    /// `None` without portable metadata.
-    pub fn recorded_table(
-        &self,
-        identity: &[u8; DIGEST_BYTES],
-    ) -> Result<Option<Arc<Table>>, StoreError> {
-        let runtimes = self.runtimes();
-        runtimes.table(identity, || runtimes.recorded_facts(identity))
-    }
-
-    /// The schema the metadata `identity` names declares for `entry`, as a typed reader
-    /// recorded it; `None` where the entry is undeclared.
-    pub fn recorded_storage(
-        &self,
-        identity: &[u8; DIGEST_BYTES],
-        entry: &Entry,
-    ) -> Result<Option<Arc<Storage>>, StoreError> {
-        let runtimes = self.runtimes();
-        runtimes.storage(identity, entry, || runtimes.recorded_facts(identity))
-    }
 }
 
-/// The metadata `identity` names among the runtimes `runtimes/3` records in `read`, without
-/// consulting the legacy `runtime-metadata/1` reverse index.
+/// The metadata `identity` names among the runtimes `runtimes` records in `read`.
 pub(crate) fn metadata_for_identity(
     read: &redb::ReadTransaction,
     identity: &[u8; DIGEST_BYTES],
@@ -686,37 +639,6 @@ pub(crate) fn metadata_for_identity(
         }
     }
     Ok(None)
-}
-
-/// The metadata `identity` names among the runtimes `runtimes/3` records; refused where no
-/// recorded code returned it.
-fn recorded(store: &Store, identity: &[u8; DIGEST_BYTES]) -> Result<Metadata, StoreError> {
-    let read = store.core().db.begin_read()?;
-    let identities = match read.open_table(METADATA_IDENTITIES) {
-        Ok(table) => table,
-        Err(redb::TableError::TableDoesNotExist(_)) => return Err(StoreError::UnknownMetadata),
-        Err(error) => return Err(StoreError::from(error)),
-    };
-    let Some(indexed) = identities
-        .range((*identity, [0; DIGEST_BYTES])..=(*identity, [u8::MAX; DIGEST_BYTES]))?
-        .next()
-    else {
-        return Err(StoreError::UnknownMetadata);
-    };
-    let (key, _) = indexed?;
-    let (_, hash) = key.value();
-    let table = read.open_table(PREPARED)?;
-    let Some(row) = table.get(hash)? else { return Err(StoreError::UnsupportedMetadata) };
-    let mut bytes = row.value();
-    let (_, Some(Ok(resolution))) = head::<Arc<Resolution>, _>(&mut bytes)? else {
-        return Err(StoreError::UnsupportedMetadata);
-    };
-    let selected = Vec::<u8>::decode(&mut bytes)?;
-    let metadata = Metadata::decode(&selected, Some(resolution), None)?;
-    if metadata.identity() != *identity {
-        return Err(StoreError::UnsupportedMetadata);
-    }
-    Ok(metadata)
 }
 
 fn stored(store: &Store, hash: &[u8; DIGEST_BYTES]) -> Result<Option<Arc<Prepared>>, StoreError> {
@@ -747,7 +669,6 @@ fn row<T>(
     decode: impl FnOnce(&[u8]) -> Result<T, StoreError>,
 ) -> Result<Option<T>, StoreError> {
     let read = store.core().db.begin_read()?;
-    crate::probe::count(crate::probe::Site::TableOpened, 1);
     let table = match read.open_table(PREPARED) {
         Ok(table) => table,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
@@ -978,18 +899,6 @@ impl Cache {
         let _ = facts.insert(*identity, derived.clone());
         trim(&mut facts, RUNTIMES, idle_facts);
         Ok(derived)
-    }
-
-    /// The facts of the metadata `identity` names, read from `runtimes/3` on a miss; refused
-    /// where no recorded code returned it, so no absence is kept and a later recording finds it.
-    pub(crate) fn recorded_facts(
-        &self,
-        identity: &[u8; DIGEST_BYTES],
-    ) -> Result<Option<Arc<Facts>>, StoreError> {
-        self.facts(identity, || {
-            let Some(store) = self.store.upgrade() else { return Err(StoreError::UnknownMetadata) };
-            recorded(&store, identity).map(Some)
-        })
     }
 
     /// The settled declaration at the head of the row for `hash`. Only a selected

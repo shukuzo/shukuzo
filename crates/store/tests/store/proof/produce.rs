@@ -192,14 +192,7 @@ fn closed() -> Closed {
     }
     {
         let _import = store.import_lock().write();
-        let _ = store
-            .bootstrap(
-                rows.into_iter().map(Ok),
-                finalized[&4087].header(),
-                finalized[&4087].justification(),
-                None,
-            )
-            .unwrap();
+        let _ = store.bootstrap(rows.into_iter().map(Ok), finalized[&4087].header(), None).unwrap();
     }
     let initial =
         proof::produce::point(&store, 4087, None, &BTreeSet::from([b"empty".to_vec()]), None)

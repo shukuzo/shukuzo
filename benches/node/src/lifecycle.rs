@@ -108,7 +108,6 @@ pub(crate) fn run() {
                             })
                         }),
                         finalized.header(),
-                        finalized.justification(),
                         None,
                     )
                     .unwrap();

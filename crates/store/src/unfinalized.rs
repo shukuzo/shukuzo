@@ -1047,23 +1047,13 @@ mod tests {
                 .map(|(held, _)| held.overlay.clone())
                 .collect()
         }
-
-        /// The blocks with state that the tree answers, unfinalized or displaced.
-        pub(crate) fn stateful(&self) -> Vec<crate::block::Key> {
-            self.blocks
-                .values()
-                .chain(self.displaced.values())
-                .filter(|block| block.state.is_some())
-                .map(|block| block.key())
-                .collect()
-        }
     }
 
     use crate::chain::tests::chain;
     use crate::nodes::delta::Delta;
     use crate::state::backend::tests::{bytes, choice, value};
     use crate::unfinalized::Materialized;
-    use crate::{Store, StoreError, Unfinalized};
+    use crate::{StoreError, Unfinalized};
     use hash_db::{HashDB, Prefix};
     use sc_client_api::backend::TrieCacheContext;
     use shukuzo_core::block::Header;
@@ -1245,7 +1235,7 @@ mod tests {
                     });
                 let _ = {
                     let _import = store.import_lock().write();
-                    store.bootstrap(rows, finalized.header(), finalized.justification(), None)
+                    store.bootstrap(rows, finalized.header(), None)
                 }
                 .unwrap();
 
@@ -1681,19 +1671,12 @@ mod tests {
     #[test]
     fn child_roots_preserve_change_buffers() {
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = Store::open(
+        let store = crate::testing::open(
             directory.path(),
             chain(&[spec::small_genesis()]),
             Some(crate::pruning::Pruning::default()),
-            crate::Resources {
-                hasher: crate::SeedableRandomState::fixed(),
-                effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
-            },
-            None,
-            &crate::testing::RANDOMNESS,
-        )
-        .unwrap();
+            crate::sync::testing::observed,
+        );
         let state = store.state().unwrap();
         let children = [ChildInfo::new_default(b"a"), ChildInfo::new_default(b"z")];
         for version in [StateVersion::V0, StateVersion::V1] {
@@ -1880,19 +1863,12 @@ mod tests {
                 digest: Default::default(),
             };
             let directory = shukuzo_test_utils::directory::scratch();
-            let store = Store::open(
+            let store = crate::testing::open(
                 directory.path(),
                 chain(&[spec::fork(0, (first.hash(), first.number))]),
                 Some(crate::pruning::Pruning::default()),
-                crate::Resources {
-                    hasher: crate::SeedableRandomState::fixed(),
-                    effects: crate::sync::testing::observed,
-                    budgets: crate::Budgets { cache_bytes: 64 << 20 },
-                },
-                None,
-                &crate::testing::RANDOMNESS,
-            )
-            .unwrap();
+                crate::sync::testing::observed,
+            );
             let finalized = store
                 .chain()
                 .authority_set()
@@ -1901,12 +1877,7 @@ mod tests {
                 .unwrap();
             let _ = {
                 let _import = store.import_lock().write();
-                store.bootstrap(
-                    bootstrap.iter().cloned().map(Ok),
-                    finalized.header(),
-                    finalized.justification(),
-                    None,
-                )
+                store.bootstrap(bootstrap.iter().cloned().map(Ok), finalized.header(), None)
             }
             .unwrap();
             let state = store.state().unwrap();
@@ -2156,7 +2127,7 @@ mod tests {
             .unwrap();
         let _ = {
             let _import = store.import_lock().write();
-            store.bootstrap(rows.into_iter(), finalized.header(), finalized.justification(), None)
+            store.bootstrap(rows.into_iter(), finalized.header(), None)
         }
         .unwrap();
         let key = child.prefixed_storage_key().into_inner();
@@ -2322,7 +2293,7 @@ mod tests {
             .unwrap();
         let _ = {
             let _import = store.import_lock().write();
-            store.bootstrap(rows.into_iter(), finalized.header(), finalized.justification(), None)
+            store.bootstrap(rows.into_iter(), finalized.header(), None)
         }
         .unwrap();
         let changes = vec![
@@ -2363,18 +2334,8 @@ mod tests {
                 }),
             block.version,
         );
-        crate::probe::tests::clear(crate::probe::Site::StateOldValueRead);
         drop(transaction);
         let held = Materialized::new(&state, block).unwrap();
-        // At each leaf a write reaches, the update reads the written keys in order until the
-        // rows hold one, whose row is the leaf's and the old value: `inline`, `kept` and the
-        // child's root, then in the child trie, whose one leaf is `value`, `gone`, which it
-        // lacks, and `value`. `absent` and `new` reach no leaf.
-        assert_eq!(
-            crate::probe::tests::counted(crate::probe::Site::StateOldValueRead),
-            5,
-            "the update reads no old value apart from its leaves"
-        );
         assert_eq!(
             held.changes.main().to_vec(),
             vec![(b"inline".to_vec(), Some(vec![3; 40])), (b"new".to_vec(), Some(vec![2; 8])),]

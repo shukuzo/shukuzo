@@ -471,7 +471,6 @@ impl Map {
     /// The newest write of `key` in `trie`, a deletion included, found by one descent.
     fn get(&self, trie: Trie<'_>, key: &[u8]) -> Option<&Write> {
         let mut node = self.root(trie)?;
-        crate::probe::count(crate::probe::Site::HeldProbe, 1);
         loop {
             match node {
                 Node::Leaf(writes) => {
@@ -495,7 +494,6 @@ impl Map {
         };
         let mut cursor = Cursor { path: Vec::new(), leaf: None };
         let Some(root) = self.root(trie) else { return cursor };
-        crate::probe::count(crate::probe::Site::HeldSeek, 1);
         cursor.path.reserve_exact(MAX_LEVELS);
         let mut node = root.clone();
         let writes = loop {

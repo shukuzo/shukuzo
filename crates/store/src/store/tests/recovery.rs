@@ -158,7 +158,6 @@ impl Recovery {
             store.bootstrap(
                 self.bootstrap.iter().cloned().map(Ok),
                 self.finalized[0].header(),
-                self.finalized[0].justification(),
                 None,
             )
         }?;
@@ -878,22 +877,15 @@ mod tests {
     fn logical_cursor_keeps_its_position_across_drain_and_closing() {
         let recovery = Recovery::new();
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = Store::open(
+        let store = crate::testing::open(
             directory.path(),
             Arc::clone(&recovery.chain),
             Some(crate::pruning::Pruning {
                 states: NonZeroU32::new(2),
                 blocks: NonZeroU32::new(2),
             }),
-            crate::Resources {
-                hasher: crate::SeedableRandomState::fixed(),
-                effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
-            },
-            None,
-            &crate::testing::RANDOMNESS,
-        )
-        .unwrap();
+            crate::sync::testing::observed,
+        );
         recovery.bootstrap(&store).unwrap();
         for index in 0..2 {
             recovery.commit(&store, index).unwrap();
@@ -991,7 +983,7 @@ mod tests {
         let store = recovery.open(directory.path()).unwrap();
         recovery.bootstrap(&store).unwrap();
         recovery.operate_open(&store, 0).unwrap();
-        let changed = store.progress.probe();
+        let changed = store.progress.committed().listen();
         store
             .append_justification(
                 recovery.headers[1].hash(),
@@ -1243,10 +1235,6 @@ mod tests {
             let (resolution, bytes) = selected.unwrap().unwrap();
             let identity = sp_core::blake2_256(&bytes);
             assert_eq!(resolution.unwrap().identity, identity);
-            assert!(matches!(
-                read.open_table(crate::runtime::METADATA_IDENTITIES),
-                Err(redb::TableError::TableDoesNotExist(_))
-            ));
         } else {
             assert_eq!(selected, None);
         }

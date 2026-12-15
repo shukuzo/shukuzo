@@ -8,9 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use parity_scale_codec::DecodeAll as _;
-use redb::{
-    ReadOnlyDatabase, ReadTransaction, ReadableDatabase as _, ReadableTable as _, TableHandle as _,
-};
+use redb::{ReadOnlyDatabase, ReadTransaction, ReadableDatabase as _, ReadableTable as _};
 use rustix::fs::OFlags;
 use shukuzo_core::merkle::Entry;
 use sp_core::H256;
@@ -20,7 +18,7 @@ use crate::chain::Persisted;
 use crate::file::{self, Kind, Range, Storage};
 use crate::import::index::identity;
 use crate::pruning::Pruning;
-use crate::store::{self, Lock, convert, view};
+use crate::store::{self, Lock, view};
 
 pub(crate) const CREATING: &str = "creating";
 
@@ -113,12 +111,7 @@ impl fmt::Debug for Admission {
 }
 
 impl Admission {
-    pub(crate) fn inspect(
-        path: &Path,
-        cache_bytes: u64,
-        roots: Roots,
-        writable: Option<convert::Writable<'_>>,
-    ) -> Result<Self, StoreError> {
+    pub(crate) fn inspect(path: &Path, cache_bytes: u64, roots: Roots) -> Result<Self, StoreError> {
         let (directory, held) = match store::lock(path) {
             Ok(locked) => locked,
             Err(StoreError::MissingStore { path: _ }) => {
@@ -128,12 +121,6 @@ impl Admission {
         };
         let main = store::database(&directory);
         let source = if present(&main)? {
-            let access = if writable.is_some() { Access::Writable } else { Access::ReadOnly };
-            if dispatch_source(&main, cache_bytes, roots, access)?
-                && let Some(writable) = writable
-            {
-                convert::convert(&directory, cache_bytes, writable)?;
-            }
             Source::Existing {
                 lock: held,
                 admitted: Box::new(existing(&directory, &main, cache_bytes, roots)?),
@@ -341,51 +328,7 @@ fn existing(
 /// names does not open as the directory it names.
 const OWNED: [&str; 2] = ["pending", "executions"];
 
-#[derive(Clone, Copy)]
-enum Access {
-    ReadOnly,
-    Writable,
-}
-
-/// Inspects a published chain database's version carrier read-only before ordinary admission.
-///
-/// Returns `Ok(false)` when `version` exists (proceed directly to format-1 admission; never falls
-/// back on an invalid `version` table). Returns `Ok(true)` when `version` is absent and
-/// `metadata[0] == 11` on a writable open. Refuses version 11 on a read-only open with
-/// `UpgradePending { found: 11 }`, refuses every other development version unchanged, and returns
-/// `MissingEntry { name: "version" }` when neither carrier table exists.
-fn dispatch_source(
-    main: &Path,
-    cache_bytes: u64,
-    roots: Roots,
-    access: Access,
-) -> Result<bool, StoreError> {
-    let db = read_only(main, cache_bytes, roots)?;
-    let read = db.begin_read()?;
-    match read.open_table(store::VERSION) {
-        Ok(_) => return Ok(false),
-        Err(redb::TableError::TableDoesNotExist(_)) => {}
-        Err(error) => return Err(store::required(store::VERSION.name(), error)),
-    }
-    let metadata = match read.open_table(store::METADATA) {
-        Ok(table) => table,
-        Err(redb::TableError::TableDoesNotExist(_)) => {
-            return Err(StoreError::MissingEntry { name: String::from(store::VERSION.name()) });
-        }
-        Err(error) => return Err(store::required(store::METADATA.name(), error)),
-    };
-    let found = metadata.get(0)?.map(|row| row.value());
-    match found {
-        Some(crate::format::SOURCE_STORE) if matches!(access, Access::Writable) => Ok(true),
-        Some(crate::format::SOURCE_STORE) => {
-            Err(StoreError::UpgradePending { found: crate::format::SOURCE_STORE })
-        }
-        Some(other) => Err(StoreError::UnsupportedSourceVersion { found: other }),
-        None => Err(StoreError::MissingEntry { name: String::from(store::VERSION.name()) }),
-    }
-}
-
-pub(crate) fn owned_directories(directory: &Path) -> Result<(), StoreError> {
+fn owned_directories(directory: &Path) -> Result<(), StoreError> {
     for name in OWNED {
         let path = directory.join(name);
         match fs::symlink_metadata(&path) {
@@ -600,11 +543,7 @@ fn catalogue_kind(encoded: &[u8]) -> Result<Kind, StoreError> {
     Ok(kind)
 }
 
-pub(crate) fn read_only(
-    path: &Path,
-    cache_bytes: u64,
-    roots: Roots,
-) -> Result<ReadOnlyDatabase, StoreError> {
+fn read_only(path: &Path, cache_bytes: u64, roots: Roots) -> Result<ReadOnlyDatabase, StoreError> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => {

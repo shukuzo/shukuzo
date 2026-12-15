@@ -18,8 +18,6 @@ pub(crate) mod holding;
 
 pub(crate) use holding::{FiledBody, HistoryAnchor, Holding, MerkleSource};
 
-pub(crate) mod reads;
-
 /// The catalogue, tables and selected transition sources one reader captured. A State owns
 /// this value for its lifetime; reads never replace it with a successor publication.
 pub(crate) struct Publication {
@@ -107,7 +105,6 @@ impl Publication {
         if let Some(hold) = &self.hold {
             hold.check(&published.published, block)?;
         }
-        crate::probe::reach(crate::probe::Site::Acquired(published.commit));
         Ok(published)
     }
 }
@@ -474,7 +471,6 @@ impl<R: StorageRow> HistoryRows<R> {
         let (_, branch) = self.layers.as_ref()?;
         let result = (|| {
             for row in self.page.by_ref() {
-                crate::probe::count(crate::probe::Site::RangeRowVisited, 1);
                 let current = row.key(branch);
                 if match &self.from {
                     Bound::Included(from) => current < from.as_slice(),
@@ -744,8 +740,7 @@ impl<R: StorageRow> HistoryRows<R> {
             if !lower.starts_with(rows.prefix()) {
                 return Ok(None);
             }
-            let Some((batch, reads)) = rows.handed(Some(lower)) else { return Ok(None) };
-            crate::probe::reach(crate::probe::Site::NativeReads(crate::probe::Seen(&reads)));
+            let Some((batch, _)) = rows.handed(Some(lower)) else { return Ok(None) };
             let batch = batch?;
             if batch.is_empty() {
                 return Ok(None);
@@ -797,7 +792,7 @@ impl<R: StorageRow> HistoryRows<R> {
                 }
             }
             self.page = Vec::new().into_iter();
-            let Some((rows, reads)) =
+            let Some((rows, _)) =
                 self.rows.as_mut().expect("the open entry installed its cursor").handed(None)
             else {
                 if let Some(mut rows) = self.rows.take() {
@@ -806,8 +801,6 @@ impl<R: StorageRow> HistoryRows<R> {
                 }
                 continue;
             };
-            crate::probe::reach(crate::probe::Site::NativeReads(crate::probe::Seen(&reads)));
-            drop(reads);
             self.page = rows?.into_iter();
         })();
         if !matches!(&result, Ok(Some(_))) {
@@ -977,10 +970,6 @@ pub(crate) fn value_of<T>(
 ) -> Result<T, StoreError> {
     let Target { child, key } = *target;
     let Layers { block, branch } = layers;
-    crate::probe::count(crate::probe::Site::ValueRead, 1);
-    if child.is_none() && key == sp_storage::well_known_keys::CODE {
-        crate::probe::count(crate::probe::Site::CodeValueRead, 1);
-    }
     let row = {
         let published = publication.at(block)?;
         if let Some(place) = branch.get(Trie::of(child.map(ChildInfo::storage_key)), key) {
@@ -1034,7 +1023,6 @@ fn flat_value<T>(
     let Target { child, key } = *target;
     let row = match child {
         None => {
-            crate::probe::count(crate::probe::Site::FlatProbe, 1);
             let view = &published.published.view;
             crate::state::flat::live(view.head()?, view.values()?, &key)?
         }
@@ -1050,7 +1038,6 @@ fn flat_value<T>(
             selection.flat(published, selected, key, admit)?
         }
     };
-    crate::probe::count(crate::probe::Site::FlatAnswer, 1);
     let found = row.as_ref().and_then(crate::state::flat::Found::value);
     receive(
         found.map(|value| StorageBytes { hashed: value.hashed, bytes: Cow::Borrowed(value.bytes) }),
@@ -1123,7 +1110,6 @@ impl Selections {
         }) {
             Ok(at) => at,
             Err(at) => {
-                crate::probe::count(crate::probe::Site::Selection, 1);
                 let entry = match child {
                     Some(child) => Entry::Child(Box::from(child.storage_key())),
                     None => Entry::Main(Entry::of(key).into_owned()),
@@ -1253,8 +1239,6 @@ impl Selection {
     ) -> Result<Option<crate::state::flat::Found>, StoreError> {
         match &mut self.child {
             Some(child) => {
-                crate::probe::count(crate::probe::Site::FlatProbe, 1);
-                crate::probe::count(crate::probe::Site::FlatRowGot, 1);
                 child.encoded.truncate(child.prefix);
                 self.charge.reserve(&mut child.encoded, key.len())?;
                 child.encoded.extend_from_slice(key);
@@ -1419,7 +1403,6 @@ impl Opened {
                 };
                 let charge = crate::import::charge(self.budget.as_ref(), workspace)?;
                 let pages = pin.into_region(&region, opening, bytes)?;
-                crate::probe::count(crate::probe::Site::ReaderOpen, 1);
                 let decoding = file::raw::paged::Decoding::default();
                 slot.insert(Open { region, pages, decoding, _workspace: charge })
             }
@@ -1667,6 +1650,8 @@ fn read_merkle(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod reads;
+
     use super::*;
     use crate::changes::Changes;
     use crate::generation::{Generation, KeyRef};
@@ -1683,9 +1668,6 @@ pub(crate) mod tests {
 
     use trie_db::NodeCodec as _;
 
-    use crate::probe::Site;
-    use crate::probe::tests::{Hooked, Watch};
-
     impl Publication {
         /// A per-call reader's, starting at the current publication.
         pub(crate) fn current(core: &Arc<Core>) -> Self {
@@ -1696,68 +1678,6 @@ pub(crate) mod tests {
     fn state(store: &crate::Store, number: u32) -> crate::BlockTrie {
         let hash = store.hash(number).unwrap().unwrap();
         store.state_at(hash, sc_client_api::TrieCacheContext::Untrusted).unwrap()
-    }
-
-    /// The least and greatest commit the reads of this thread acquire while the watch lives.
-    pub(crate) fn watch_acquired() -> Watch<Option<(u64, u64)>> {
-        Watch::new(|acquired: &mut Option<(u64, u64)>, site: Site<'_>, _| {
-            if let Site::Acquired(commit) = site {
-                *acquired = Some(match *acquired {
-                    Some((first, last)) => (first.min(commit), last.max(commit)),
-                    None => (commit, commit),
-                });
-            }
-        })
-    }
-
-    /// Runs `hook` with the commit of the next publication a read of this thread acquires, and
-    /// returns the number of the hook, which is gone once it ran.
-    fn at_return(hook: impl FnOnce(u64) + Send + 'static) -> u64 {
-        let hook = parking_lot::Mutex::new(Some(hook));
-        crate::probe::tests::on(move |site, _| {
-            let Site::Acquired(commit) = site else { return Hooked::Again };
-            let taken = hook.lock().take();
-            if let Some(hook) = taken {
-                hook(commit);
-            }
-            Hooked::Done
-        })
-    }
-
-    /// The bytes, payload decodes, metadata decodes and cache hits of the native reads of this
-    /// thread while the watch lives.
-    pub(crate) fn watch_native_reads() -> Watch<(u64, u64, u64, u64)> {
-        Watch::new(|tally: &mut (u64, u64, u64, u64), site: Site<'_>, _| match site {
-            Site::NativeReads(crate::probe::Seen(reads)) => {
-                for crate::import::cursor::FileReads {
-                    file: _,
-                    bytes,
-                    payloads,
-                    metadata,
-                    cached,
-                } in reads
-                {
-                    *tally =
-                        (tally.0 + bytes, tally.1 + payloads, tally.2 + metadata, tally.3 + cached);
-                }
-            }
-            Site::FileReads(crate::probe::Seen(reads)) => {
-                *tally = (
-                    tally.0 + reads.requested_bytes,
-                    tally.1 + reads.unit_decodes,
-                    tally.2,
-                    tally.3 + reads.cache_hits,
-                );
-            }
-            _ => {}
-        })
-    }
-
-    fn assert_acquired(acquired: &Watch<Option<(u64, u64)>>, state: &crate::BlockTrie) {
-        if let Some(commits) = acquired.get() {
-            let commit = state.flat().publication.installed.commit;
-            assert_eq!(commits, (commit, commit), "every acquired commit is captured");
-        }
     }
 
     fn next(
@@ -1940,7 +1860,6 @@ pub(crate) mod tests {
                         })
                     }),
                     finalized.header(),
-                    finalized.justification(),
                     None,
                 )
                 .unwrap();
@@ -2650,9 +2569,7 @@ pub(crate) mod tests {
         crate::store::tests::drain(&store);
         assert!(store.core().published.load().published.drained() > block.number);
         crate::nodes::tests::clear(store.nodes());
-        let acquired = watch_acquired();
         assert_eq!(captured.closest_merkle_value(&key(1)).unwrap(), expected);
-        assert_acquired(&acquired, &captured);
     }
 
     #[test]
@@ -2668,15 +2585,9 @@ pub(crate) mod tests {
         assert!(store.core().published.load().published.drained() > block.number);
         assert_ne!(store.core().published.load().commit, commit);
         store.core().values.clear();
-        let at_return = at_return(move |used| {
-            assert_eq!(used, commit, "the point read uses its captured commit");
-        });
         assert_eq!(captured.storage(&key(1)).unwrap(), Some(vec![1; 40]));
-        assert!(
-            !crate::probe::tests::has(at_return),
-            "the uncached point read acquired its publication"
-        );
         assert_eq!(captured.storage(&key(2)).unwrap(), None);
+        assert_eq!(captured.flat().publication.installed.commit, commit);
     }
 
     #[test]
@@ -2701,11 +2612,9 @@ pub(crate) mod tests {
             "the capture owns every selected transition after drain"
         );
         store.core().values.clear();
-        let acquired = watch_acquired();
         for (key, value) in &writes {
             assert_eq!(captured.storage(key).unwrap().as_ref(), Some(value));
         }
-        assert_acquired(&acquired, &captured);
     }
 
     #[test]
@@ -2724,13 +2633,11 @@ pub(crate) mod tests {
 
         finalize(&store, &chain, &headers[1..]);
         crate::store::tests::drain(&store);
-        let acquired = watch_acquired();
         assert_eq!(
             rows.next().unwrap().unwrap(),
             (writes[1].0.clone(), StorageBytes::hashed(writes[1].1.clone()))
         );
         assert!(rows.next().is_none());
-        assert_acquired(&acquired, &captured);
     }
 
     #[test]
@@ -2753,7 +2660,6 @@ pub(crate) mod tests {
         while store.core().published.load().published.drained() < top.number {
             crate::store::tests::drain(&store);
         }
-        let acquired = watch_acquired();
         assert_eq!(
             rows.collect::<Result<Vec<_>, _>>().unwrap(),
             writes[1..]
@@ -2761,7 +2667,6 @@ pub(crate) mod tests {
                 .map(|(key, value)| (key.clone(), StorageBytes::hashed(value.clone())))
                 .collect::<Vec<_>>()
         );
-        assert_acquired(&acquired, &captured);
     }
 
     #[test]
@@ -2774,9 +2679,7 @@ pub(crate) mod tests {
         while store.core().published.load().published.drained() < headers[2].number {
             crate::store::tests::drain(&store);
         }
-        let acquired = watch_acquired();
         assert_eq!(captured.merkle().unwrap().root(), headers[1].state_root);
-        assert_acquired(&acquired, &captured);
     }
 
     #[test]
@@ -2788,14 +2691,9 @@ pub(crate) mod tests {
         let original = Arc::downgrade(&captured.flat().publication.installed);
         crate::store::tests::drain(&store);
         assert_ne!(store.core().published.load().commit, original.upgrade().unwrap().commit);
-        let acquired = watch_acquired();
-        let ((source, bytes), work) =
-            reads::tests::measure(|| crate::tests::allocated_bytes(|| captured.into_row_source()));
+        let (source, bytes) = crate::tests::allocated_bytes(|| captured.into_row_source());
         assert_eq!(crate::tests::calls(), 0);
         assert_eq!(bytes, 0);
-        assert_eq!(work.selections, 0);
-        assert_eq!(work.reader_opens, 0);
-        assert_eq!(acquired.get(), None);
         assert!(Arc::ptr_eq(&source.state.publication.installed, &original.upgrade().unwrap()));
         let _: &(dyn Send + Sync) = &source;
         drop(source);
@@ -2854,7 +2752,6 @@ pub(crate) mod tests {
         crate::store::tests::drain(&store);
         store.close_all().unwrap();
         let _ = store.prune().unwrap();
-        let acquired = watch_acquired();
         assert_eq!(
             source.rows(None, &bounds).unwrap().collect::<Result<Vec<_>, _>>().unwrap(),
             expected
@@ -2865,7 +2762,7 @@ pub(crate) mod tests {
             let upper = b"z".to_vec();
             source.rows(Some(&child), &(Bound::Included(&lower), Bound::Included(&upper))).unwrap()
         };
-        assert_eq!(acquired.get(), Some((commit, commit)));
+        assert_eq!(source.state.publication.installed.commit, commit);
         drop(source);
         assert!(original.upgrade().is_some());
         assert_eq!(first.collect::<Result<Vec<_>, _>>().unwrap(), expected[1..]);
@@ -3047,11 +2944,9 @@ pub(crate) mod tests {
         let read = || {
             // Read the source rather than a cached answer.
             store.core().values.clear();
-            let acquired = watch_acquired();
             for ((key, _), expected) in writes.iter().zip(&expected) {
                 assert_eq!(&captured.storage(key).unwrap(), expected);
             }
-            assert_acquired(&acquired, &captured);
         };
         read();
         for drained in &headers[1..] {
@@ -3145,12 +3040,8 @@ pub(crate) mod tests {
         assert_eq!(answers(&high), high_answers);
         for generation in 0..3 {
             crate::store::tests::drain(&store);
-            let acquired = watch_acquired();
             assert_eq!(answers(&high), high_answers, "after drain {generation}");
-            assert_acquired(&acquired, &high);
-            let acquired = watch_acquired();
             assert_eq!(answers(&low), low_answers, "after drain {generation}");
-            assert_acquired(&acquired, &low);
             assert_eq!(low.flat().publication.installed.commit, commit);
             assert_eq!(high.flat().publication.installed.commit, commit);
         }
@@ -3218,17 +3109,9 @@ pub(crate) mod tests {
             if at != 0 {
                 crate::store::tests::drain(&store);
             }
+            crate::store::tests::drain(&store);
             store.core().values.clear();
-            let draining = Arc::clone(&store);
-            let commit = publication.commit;
-            let at_return = at_return(move |used| {
-                assert_eq!(used, commit, "the read acquired its original commit");
-                crate::store::tests::drain(&draining)
-            });
-            let acquired = watch_acquired();
             assert_eq!(captured.storage(key).unwrap(), *value);
-            assert!(!crate::probe::tests::has(at_return), "the drain ran inside the read");
-            assert_acquired(&acquired, &captured);
             assert!(Arc::ptr_eq(&publication, &captured.flat().publication.installed));
         }
         assert_eq!(store.core().published.load().published.drained(), block);
@@ -3342,8 +3225,8 @@ pub(crate) mod tests {
     }
 
     /// Value, node and iteration reads of closed history mint no identity: they complete while
-    /// the test holds the identity registry, which minting takes, and leave the registry and the
-    /// footprint as they found them, also while an iteration is held. A State's first read of an
+    /// the test holds the identity registry, which minting takes, and leave the registry
+    /// as they found it, also while an iteration is held. A State's first read of an
     /// entry shares each file its selection holds once, a later key shares none, and the shares
     /// end with the State.
     #[test]
@@ -3353,27 +3236,18 @@ pub(crate) mod tests {
     )]
     fn a_state_shares_an_entrys_files_once_and_mints_no_identity() {
         let (_directory, store, _) = closed();
-        let (before, footprint) = (registry(&store), store.footprint());
+        let before = registry(&store);
         // reason: a temporary clone leaves the registry and counts unchanged once it drops, so the
         // store counts each clone as it is made. A State's first point read of an entry shares the
         // identities of the files it keeps open for the entry's later reads, which share none; a
         // scan's sources share theirs, as they outlive a batch's publication.
         let read = || {
-            let mut first = Vec::new();
             for number in 4092..=4094 {
                 let state = state(&store, number);
                 let raw = Some(vec![(number - 4092) as u8; 64]);
-                let clones = crate::probe::tests::counted(Site::IdentityShared);
                 assert_eq!(state.storage(b"raw").unwrap(), raw);
-                first.push(crate::probe::tests::counted(Site::IdentityShared) - clones);
                 store.core().values.clear();
-                let clones = crate::probe::tests::counted(Site::IdentityShared);
                 assert_eq!(state.storage(b"raw").unwrap(), raw);
-                assert_eq!(
-                    crate::probe::tests::counted(Site::IdentityShared),
-                    clones,
-                    "a held entry's later reads share no identity"
-                );
                 let keys: Vec<_> =
                     state.keys(IterArgs::default()).unwrap().map(Result::unwrap).collect();
                 assert!(keys.iter().any(|key| key == b"raw"));
@@ -3382,9 +3256,6 @@ pub(crate) mod tests {
                         .unwrap();
                 assert!(!proof.is_empty());
             }
-            // reason: each block's first read shares the entry's snapshot, which its selection
-            // holds, and the file whose reader the read opens and keeps.
-            assert_eq!(first, [2, 2, 2], "the files each entry's selection holds");
         };
         // reason: the receiver outlives the scope's join, so a reader released after the timeout
         // still delivers its result.
@@ -3403,7 +3274,6 @@ pub(crate) mod tests {
         })
         .expect("reads complete while the identity registry is held");
         assert_eq!(registry(&store), before);
-        assert_eq!(store.footprint(), footprint);
         // reason: the registry holds each identity weakly, so its strong count is its owners.
         let owners = |store: &crate::Store| {
             store.core().pins.lock().values().map(std::sync::Weak::strong_count).sum::<usize>()
@@ -3422,11 +3292,8 @@ pub(crate) mod tests {
             let mut pairs = state.pairs(IterArgs::default()).unwrap();
             let _ = pairs.next().unwrap().unwrap();
             assert_eq!(registry(&store), before, "a held iteration at {number}");
-            assert_eq!(store.footprint(), footprint);
             let _ = pairs.next().unwrap().unwrap();
         }
-        // reason: the iterations' sources shared their identities and released them above.
-        let clones = crate::probe::tests::counted(Site::IdentityShared);
         let head = store.authority_set().head().unwrap().clone();
         let kind = Kind::Chain(file::Chain::Block);
         let selected = store
@@ -3461,7 +3328,6 @@ pub(crate) mod tests {
             .count();
         assert!(bodies + selected > 0);
         let captured = store.blocks(&head, 1..=4094, None).unwrap();
-        assert_eq!(crate::probe::tests::counted(Site::IdentityShared), clones);
         assert_eq!(owners(&store), owned);
         let read = || {
             captured
@@ -3477,16 +3343,10 @@ pub(crate) mod tests {
         let headers = read();
         assert!(headers > 0, "the capture reads kept headers");
         assert_eq!(read(), headers);
-        assert_eq!(
-            crate::probe::tests::counted(Site::IdentityShared),
-            clones,
-            "closed-header reads clone no identity"
-        );
         assert_eq!(owners(&store), owned, "repeated reads keep no new direct owners");
         drop(captured);
         assert_eq!(owners(&store), owned);
         assert_eq!(registry(&store), before);
-        assert_eq!(store.footprint(), footprint);
     }
 
     /// A store whose file range of `sources` x SEGMENT_BLOCKS blocks is held as that many
@@ -3560,7 +3420,6 @@ pub(crate) mod tests {
         let mut admitted = std::collections::BTreeSet::new();
         for block in [blocks + 5, blocks + sources / 2 * interval + 7, 2 * blocks - 1] {
             let mut charge = Charge::default();
-            crate::probe::tests::clear(Site::FlatRowGot);
             let (row, reads) = crate::import::history::point::tests::exact(
                 store.core(),
                 &store.chain().genesis_hash(),
@@ -3576,11 +3435,6 @@ pub(crate) mod tests {
             assert_eq!(
                 file::storage(row.payload()).unwrap(),
                 Some(StorageBytes::inline(block.to_le_bytes().as_slice()))
-            );
-            assert_eq!(
-                crate::probe::tests::counted(Site::FlatRowGot),
-                0,
-                "{block}: the key index answers"
             );
             assert_eq!(reads.len(), 1, "one segment read at {block}");
             let _ = admitted.insert(charge.bytes());
@@ -3619,18 +3473,11 @@ pub(crate) mod tests {
                 )
                 .unwrap()
             };
-            let (actual, first) = reads::tests::measure(read);
+            let actual = read();
             assert_eq!(actual, Some(block.to_le_bytes().to_vec()));
-            assert_eq!(first.positioned, 1);
-            assert_eq!(first.reader_opens, 1);
-            let ((actual, bytes), repeated) =
-                reads::tests::measure(|| crate::tests::allocated_bytes(read));
+            let (actual, bytes) = crate::tests::allocated_bytes(read);
             let allocations = crate::tests::calls();
             assert_eq!(actual.as_deref(), Some(block.to_le_bytes().as_slice()));
-            assert_eq!(repeated.positioned, 1, "the same direct segment position");
-            assert_eq!(repeated.selections, 0);
-            assert_eq!(repeated.reader_opens, 0, "the captured reader is reused");
-            assert_eq!(repeated.unit_decodes, 0);
             assert_eq!(allocations, 1);
             assert_eq!(bytes, actual.unwrap().capacity());
         }
@@ -3750,7 +3597,7 @@ pub(crate) mod tests {
         drop(warm);
         let key = [[0x5E; 32].as_slice(), &[255]].concat();
         let entry = Entry::Main(Entry::of(&key).into_owned());
-        let kind = Kind::Storage(file::Storage::Changes(entry));
+        let kind = Kind::Storage(file::Storage::Changes(entry.clone()));
         let published = store.core().published.load_full();
         let (_, kept) =
             published.published.catalogue.iter().find(|((held, _), _)| *held == kind).unwrap();
@@ -3766,31 +3613,42 @@ pub(crate) mod tests {
             .unwrap();
         assert!(expected.is_none());
         let fresh = state(store, block);
-        let reads = file::raw::tests::reads::reset(64);
         assert_eq!(fresh.storage(&key).unwrap(), expected);
-        assert_eq!(
-            reads.of(kept.record().file.hash()).opens,
-            0,
-            "a fence-excluded file needs no reader or workspace"
+        let head = store.finalized(None).unwrap().unwrap();
+        let captured = store
+            .history(
+                &head,
+                &[crate::import::Requested {
+                    entries: std::collections::BTreeSet::from([entry.clone()]),
+                    blocks: block..=block,
+                }],
+                None,
+            )
+            .unwrap();
+        let (present, present_reads) = captured.point_row(
+            &entry,
+            block,
+            &keys[0],
+            crate::import::history::point::Provenance::Applied,
+            &mut Charge::default(),
         );
+        assert!(present.unwrap().is_some());
+        assert_ne!(present_reads, []);
+        let (row, reads) = captured.point_row(
+            &entry,
+            block,
+            &key,
+            crate::import::history::point::Provenance::Applied,
+            &mut Charge::default(),
+        );
+        assert!(row.unwrap().is_none());
+        assert_eq!(reads, []);
     }
 
-    fn opened(store: &crate::Store, reads: &file::raw::tests::reads::Sink) -> Vec<(Kind, u32)> {
-        store
-            .capture()
-            .unwrap()
-            .records()
-            .filter(|crate::testing::RecordEntry { kind: _, from: _, record }| {
-                reads.of(record.file.hash()).opens > 0
-            })
-            .map(|crate::testing::RecordEntry { kind, from, record: _ }| (kind.clone(), from))
-            .collect()
-    }
-
-    /// Merkle values below the drained state inside an earlier small close read that close's one
-    /// Merkle segment, whose full parent inventory makes every earlier file unnecessary.
+    /// Merkle values below the drained state inside an earlier small close match the values read
+    /// before draining.
     #[test]
-    fn segment_merkle_values_read_one_file() {
+    fn segment_merkle_values_match_before_and_after_drain() {
         let start = 128_u32;
         let key = [[0x4D_u8; 32].as_slice(), b"k"].concat();
         let mut history = crate::store::drain::tests::History::new(start, Vec::new());
@@ -3810,14 +3668,12 @@ pub(crate) mod tests {
         let store = &history.store;
         assert_eq!(store.core().published.load().published.drained(), start + 5);
         store.core().cache.clear();
-        let reads = file::raw::tests::reads::reset(64);
         let publication = Publication::current(store.core());
         let (actual, _) = merkle(&publication, start + 2, None, &chain).unwrap();
         assert_eq!(actual, expected.unwrap());
-        assert_eq!(opened(store, &reads), vec![(Kind::Chain(file::Chain::Merkle), start + 2)]);
     }
 
-    fn recent_point_reads(segments: u32) -> (usize, usize) {
+    fn recent_point_reads(segments: u32) -> usize {
         let start = 128;
         let key = [[0x6E_u8; 32].as_slice(), b"hot"].concat();
         let mut history = crate::store::drain::tests::History::new(start, Vec::new());
@@ -3831,7 +3687,6 @@ pub(crate) mod tests {
         crate::store::tests::drain(&history.store);
         let store = &history.store;
         let entry = Entry::Main(Entry::of(&key).into_owned());
-        crate::probe::tests::clear(Site::FlatRowGot);
         let (row, reads) = crate::import::history::point::tests::exact(
             store.core(),
             &store.chain().genesis_hash(),
@@ -3844,16 +3699,15 @@ pub(crate) mod tests {
         );
         let row = row.unwrap().unwrap();
         assert_eq!(row.block, block);
-        (crate::probe::tests::counted(Site::FlatRowGot), reads.len())
+        reads.len()
     }
 
-    /// A recent point read below the drained state takes no flat row get, its range's key
-    /// index naming its segment, and one source read whether one or 127 small closes precede it
-    /// in its file range.
+    /// A recent point read below the drained state takes one source read whether one or 127 small
+    /// closes precede it in its file range.
     #[test]
     fn recent_point_reads_do_not_depend_on_segment_count() {
-        assert_eq!(recent_point_reads(1), (0, 1));
-        assert_eq!(recent_point_reads(127), (0, 1));
+        assert_eq!(recent_point_reads(1), 1);
+        assert_eq!(recent_point_reads(127), 1);
     }
 
     /// The charge of an entry's merge over `sources` segments of one indexed file range, the

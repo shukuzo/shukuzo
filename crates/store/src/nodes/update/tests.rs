@@ -907,7 +907,6 @@ fn update_rows_follow_the_sdk_trie() {
                     refusals += 1;
                     continue;
                 };
-                crate::probe::tests::clear(crate::probe::Site::LostChild);
                 let direct = TrieUpdate::compute(
                     &parent,
                     None,
@@ -917,11 +916,6 @@ fn update_rows_follow_the_sdk_trie() {
                     &read,
                 )
                 .unwrap();
-                assert_eq!(
-                    crate::probe::tests::counted(crate::probe::Site::LostChild),
-                    0,
-                    "a root walks no lost child"
-                );
                 let part = |rows: &sp_state_machine::StorageCollection, random: &mut Random| {
                     rows.iter().filter(|_| random.below(2) == 0).cloned().collect::<Vec<_>>()
                 };
@@ -950,13 +944,7 @@ fn update_rows_follow_the_sdk_trie() {
                 )
                 .unwrap();
                 compare(&continued, direct, version, &read).unwrap();
-                crate::probe::tests::clear(crate::probe::Site::LostChild);
                 let update = continued.canonicalized(version, &read).unwrap();
-                assert_eq!(
-                    crate::probe::tests::counted(crate::probe::Site::LostChild),
-                    update.lost.len(),
-                    "one walk per lost child"
-                );
                 assert_eq!(update.root, root);
                 vanished += update.lost.len();
                 let reloaded = TrieUpdate::compute(

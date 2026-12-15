@@ -30,7 +30,6 @@ impl Store {
             return Ok(false);
         };
         let (first, end, ordinal) = (*oldest.blocks.start(), *newest.blocks.end(), newest.ordinal);
-        crate::probe::count(crate::probe::Site::DrainSelected, frozen.len());
         let published = self.core.published.load_full();
         let mut drained = published.published.drained_merkle.clone();
         let mut written = Vec::new();
@@ -41,14 +40,11 @@ impl Store {
                 .payloads()
                 .expect("a frozen generation keeps its payloads until its drain");
             let segment = crate::close::segment::write(self, &payloads, &drained)?;
-            crate::probe::count(crate::probe::Site::DrainBlocks, payloads.len());
-            crate::probe::count(crate::probe::Site::DrainOutputs, segment.len());
             written.extend(segment);
             for changes in &payloads {
                 drained = crate::state::successor(&drained, changes.merkle_delta())?;
             }
         }
-        crate::probe::reach(crate::probe::Site::DrainPreparing);
         crate::close::synced(&self.core.directory, &self.core.writes);
         let removed = self.removals(&written)?;
         // reason: minting the segments' identities needs the files lock; readers hold their

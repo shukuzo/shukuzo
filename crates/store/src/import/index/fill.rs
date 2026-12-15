@@ -1,11 +1,8 @@
 //! Index files closing wants that the catalogue lacks: the Keys snapshot where kept history
 //! starts, at the first history point or the pruning floor above it, which no changes closing
-//! covers, and those of ranges closed before their index's derivation existed, which the closing
-//! worker derives after the upgrade to version 7, in ascending units behind a mark. Each unit's
-//! files are written as its closing writes them, through its writer, into one Index file holding
-//! every index's regions. A lookup at or above the mark that lacks a file fills its unit first, as
-//! before the fill; a lookup still without its file derives the file in memory only to return its
-//! refusal: one that derives is missing by damage.
+//! covers. Each unit's files are written as its closing writes them, through its writer, into one
+//! Index file holding every index's regions. A lookup without its file derives the file in memory
+//! only to return its refusal: one that derives is missing by damage.
 
 use core::ops::RangeInclusive;
 use std::collections::BTreeSet;
@@ -18,7 +15,7 @@ use shukuzo_core::merkle::Entry;
 use crate::file::{self, Kind};
 use crate::import::index::identity::Occurrence;
 use crate::import::index::{IndexRun, RunBuilder, Runs, Wanted};
-use crate::store::{Committed, ReadView};
+use crate::store::Committed;
 use crate::{Store, StoreError, close};
 use close::changes::{BodyRun, Indices};
 
@@ -185,116 +182,42 @@ fn kept(store: &Store, published: &Committed) -> Result<Option<(u32, u32)>, Stor
     Ok(Some((point.max(start).max(published.published.first_kept), origin.changes())))
 }
 
-/// The first block the fill after an upgrade has not reached in `published`, `None` once it has
-/// reached the closed history.
-pub(crate) fn mark(published: &Committed) -> Result<Option<u32>, StoreError> {
-    crate::store::metadata_row(published.metadata()?, crate::store::UNFILLED)
-}
-
-/// Fills the unit at the mark, as [`fill`] fills a unit, and records its changes file with
-/// the mark advanced past it in one transaction, removing the mark with the range that reaches
-/// the blocks closing has closed. Returns the closed blocks the fill has yet to reach, or `None`
-/// once it has reached them all or while its range waits for the finalized head. The caller holds
-/// the closing slot, under which closing has nothing to close in `published`.
-pub(crate) fn step(
-    store: &Arc<Store>,
-    published: &Committed,
-) -> Result<Option<RangeInclusive<u32>>, StoreError> {
-    let Some(mark) = mark(published)? else { return Ok(None) };
-    let Some((first, frontier)) = kept(store, published)?
-        .map(|(history, frontier)| (history.max(mark), frontier))
-        .filter(|(first, frontier)| first < frontier)
-    else {
-        record(store, Vec::new(), None)?;
-        return Ok(None);
-    };
-    let unit = unit(first, store.chain().blocks_per_file());
-    let end = (*unit.end()).min(frontier - 1);
-    if published.published.finalized().is_none_or(|head| head.number() < end) {
-        return Ok(None);
-    }
-    let written = range(store, &unit, Some(&store.read_view()))?;
-    // reason: `end` lies below the first block closing has not closed.
-    let next = end + 1;
-    let left = Some(next..=frontier - 1).filter(|left| !left.is_empty());
-    record(store, written, left.as_ref().map(|left| *left.start()))?;
-    Ok(left)
-}
-
 /// Derives and publishes each index file closing wants within the units `span` meets that the
-/// catalogue lacks, leaving unwritten each whose derivation refuses, as closing does. The
-/// caller holds the closing slot.
+/// catalogue lacks, publishing the Keys snapshot where kept history starts before the unit's
+/// changes file and leaving unwritten each whose derivation refuses, as closing does. The caller
+/// holds the closing slot.
 pub(crate) fn fill(store: &Store, span: &RangeInclusive<u32>) -> Result<(), StoreError> {
-    let published = store.core().published.load_full();
-    let Some((_, blocks)) = Closed::blocks(store, &published, span)? else { return Ok(()) };
+    let Some((_, blocks)) =
+        Closed::blocks(store, &store.core().published.load_full(), span)?
+    else {
+        return Ok(());
+    };
     let blocks_per_file = store.chain().blocks_per_file();
     let mut next = Some(*blocks.start());
+    // Bound: next advances past each file unit's end block until past blocks.end().
     while let Some(from) = next.filter(|from| from <= blocks.end()) {
         let unit = unit(from, blocks_per_file);
-        publish(store, range(store, &unit, None)?)?;
         next = unit.end().checked_add(1);
+        let published = store.core().published.load_full();
+        let Some((history, unit_blocks)) = Closed::blocks(store, &published, &unit)? else {
+            continue;
+        };
+        let closed = Closed::typed(store, &published, history, unit_blocks.clone(), None, None)?;
+        let mut point = Vec::new();
+        let mut rest = Vec::new();
+        for one in closed.missing(store)? {
+            if one.snapshot(closed.history) {
+                point.push(one);
+            } else {
+                rest.push(one);
+            }
+        }
+        let snapshot = derived(store, &closed, &file::Range::Snapshot(closed.history), &point);
+        publish(store, unrefused(snapshot)?.unwrap_or(Vec::new()))?;
+        let changes = derived(store, &closed, &file::Range::Changes(unit_blocks), &rest);
+        publish(store, unrefused(changes)?.unwrap_or(Vec::new()))?;
     }
     Ok(())
-}
-
-/// Derives and publishes the files of the unit holding `from` for a lookup at or above the mark,
-/// as a fill step derives the unit. The caller holds the closing slot.
-pub(crate) fn lookup(store: &Arc<Store>, from: u32) -> Result<(), StoreError> {
-    let unit = unit(from, store.chain().blocks_per_file());
-    publish(store, range(store, &unit, Some(&store.read_view()))?)
-}
-
-/// Derives each index file closing wants within the unit `span` that the catalogue lacks,
-/// publishing the Keys snapshot where kept history starts, which the range's changes derive from,
-/// and returning the range's changes file for the caller to record, leaving unwritten each whose
-/// derivation refuses and, after the fact, each whose sources `view` lacks.
-fn range(
-    store: &Store,
-    span: &RangeInclusive<u32>,
-    view: Option<&ReadView>,
-) -> Result<Vec<close::Replacement>, StoreError> {
-    let published = store.core().published.load_full();
-    let Some((history, blocks)) = Closed::blocks(store, &published, span)? else {
-        return Ok(Vec::new());
-    };
-    let closed = Closed::typed(store, &published, history, blocks.clone(), None, None)?;
-    let (point, rest): (Vec<_>, Vec<_>) =
-        closed.missing(store)?.into_iter().partition(|one| one.snapshot(closed.history));
-    let snapshot = derived(store, &closed, &file::Range::Snapshot(closed.history), &point);
-    publish(store, unrefused(snapshot)?.unwrap_or(Vec::new()))?;
-    let rest = match view {
-        Some(view) => sourced(view, &blocks, rest)?,
-        None => rest,
-    };
-    let changes = derived(store, &closed, &file::Range::Changes(blocks), &rest);
-    Ok(unrefused(changes)?.unwrap_or(Vec::new()))
-}
-
-/// The files of `missing` within `blocks` whose sources `view` holds, as a lookup of each
-/// requires them before it derives the file: a derivation reads its sources as the catalogue
-/// names them, so one it lacks would derive wrong rows rather than refuse.
-fn sourced<'closed>(
-    view: &ReadView,
-    blocks: &RangeInclusive<u32>,
-    missing: Vec<Missing<'closed>>,
-) -> Result<Vec<Missing<'closed>>, StoreError> {
-    if missing.is_empty() {
-        return Ok(missing);
-    }
-    let store = view.store();
-    let head = store.finalized(None)?.ok_or(StoreError::MissingHead)?;
-    let entries = missing.iter().map(|one| one.index.clone()).collect();
-    let requested = crate::import::Requested { entries, blocks: blocks.clone() };
-    let captured = view.history(&head, &[requested], None);
-    let Some(history) = unrefused(captured)? else { return Ok(Vec::new()) };
-    let mut held = Vec::with_capacity(missing.len());
-    for one in missing {
-        let sources = history.lookup_sources(store, one.index, one.occurrence, &one.blocks, None);
-        if unrefused(sources)?.is_some() {
-            held.push(one);
-        }
-    }
-    Ok(held)
 }
 
 /// The value of `result`, `None` where it refuses.
@@ -463,7 +386,7 @@ fn derived(
         let built = wanted.iter().zip(builders).peekable();
         indexing.file(unit.clone(), built)?
     };
-    store.core().reach(crate::probe::Site::Fault(crate::store::Site::Written));
+    store.core().reach(crate::store::Site::Written);
     let mut replacements = Vec::with_capacity(written.len());
     for region in written {
         let (kind, record) = region.into_record();
@@ -479,20 +402,6 @@ fn publish(store: &Store, written: Vec<close::Replacement>) -> Result<(), StoreE
         return Ok(());
     }
     if !close::gap::record(store, written, None, |_, _, _, _, _| Ok(()))? {
-        return Err(StoreError::CatalogueMismatch);
-    }
-    Ok(())
-}
-
-/// Records `written` with the mark set to `unfilled`, or removed for none, in one transaction.
-fn record(
-    store: &Store,
-    written: Vec<close::Replacement>,
-    unfilled: Option<u32>,
-) -> Result<(), StoreError> {
-    if !close::gap::record(store, written, None, |_, _, _, _, metadata| {
-        crate::store::write_metadata(metadata, crate::store::UNFILLED, unfilled)
-    })? {
         return Err(StoreError::CatalogueMismatch);
     }
     Ok(())

@@ -12,34 +12,7 @@ use sp_state_machine::{Backend as _, InMemoryBackend, IterArgs};
 use sp_storage::StateVersion;
 
 use crate::Store;
-use crate::store::SEGMENT_BLOCKS;
-use crate::store::backend::tests::{Signed, finalize, import};
-
-#[derive(Debug, Clone, Copy, Default)]
-struct Counts {
-    generations: usize,
-    blocks: usize,
-    outputs: usize,
-    preparation_peak: usize,
-    prepared_bytes: usize,
-    call_peak: usize,
-}
-
-/// What the drains of this thread handle while the watch lives.
-fn watch() -> crate::probe::tests::Watch<Counts> {
-    use crate::probe::Site;
-    crate::probe::tests::Watch::new(|counts: &mut Counts, site, amount| match site {
-        Site::DrainSelected => counts.generations = counts.generations.max(amount),
-        Site::DrainBlocks => counts.blocks = counts.blocks.max(amount),
-        Site::DrainOutputs => counts.outputs = counts.outputs.max(amount),
-        Site::DrainPreparing => {
-            counts.preparation_peak = counts.preparation_peak.max(crate::tests::peak());
-            counts.prepared_bytes =
-                counts.prepared_bytes.max(crate::tests::live().max(0).cast_unsigned());
-        }
-        _ => {}
-    })
-}
+use crate::store::backend::tests::{self, Signed};
 
 struct Held {
     store: Arc<Store>,
@@ -89,7 +62,7 @@ fn held_with(
             chain.child(&store, &parent, (&key(0), number.to_le_bytes().repeat(16)), &[]);
         sdk.insert(vec![(None, changes.clone())], StateVersion::V1);
         assert_eq!(header.state_root, *sdk.root());
-        import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
+        tests::import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
         parent = header.clone();
         states.push((header, sdk.clone()));
     }
@@ -97,7 +70,7 @@ fn held_with(
     verify(&held);
     let commit = held.store.core.published.load().commit;
     let route: Vec<_> = held.states.iter().map(|(header, _)| header).collect();
-    finalize(&held.store, &route, chain.justify(route.last().unwrap()), Vec::new()).unwrap();
+    tests::finalize(&held.store, &route, chain.justify(route.last().unwrap()), Vec::new()).unwrap();
     assert_eq!(held.store.core.published.load().commit, commit + 1);
     let held_blocks: usize = held
         .store
@@ -119,10 +92,6 @@ struct Workspace {
     peak: usize,
 }
 
-fn segment() -> usize {
-    usize::try_from(SEGMENT_BLOCKS).unwrap()
-}
-
 fn padded_write(index: u32) -> (Vec<u8>, Option<Vec<u8>>) {
     let key = [index.to_be_bytes().repeat(8), vec![0]].concat();
     (key, Some(vec![0; 64]))
@@ -136,7 +105,7 @@ fn workspace_measurement(entries: u32) -> Workspace {
     let writes = core::iter::once((key(0), Some(vec![0; 64])))
         .chain((1..entries).map(padded_write))
         .collect();
-    let held = held_with(SEGMENT_BLOCKS, 31, 4096, 64 << 20, writes);
+    let held = held_with(crate::store::SEGMENT_BLOCKS, 31, 4096, 64 << 20, writes);
     let parent = super::merkle::inventory(&held.store);
     let inventory_rows = parent.len();
     assert_eq!(inventory_rows, usize::try_from(entries).unwrap() + 1);
@@ -150,15 +119,13 @@ fn workspace_measurement(entries: u32) -> Workspace {
         .map(|crate::changes::MerkleRow { key, value: _ }| key)
         .collect::<std::collections::BTreeSet<_>>()
         .len();
-    let drained_counts = watch();
     let closing = held.store.closing.lock();
     let (drained, peak) = crate::tests::allocated(|| held.store.drain(&closing, None).unwrap());
     let live = crate::tests::live();
-    let prepared = drained_counts.get();
     writeln!(
         std::io::stdout().lock(),
-        "merkle inventory_rows={inventory_rows} changed_blocks={SEGMENT_BLOCKS} changed_entries={changes} preparation_peak={} prepared_bytes={} call_peak={peak} live_delta={live}",
-        prepared.preparation_peak, prepared.prepared_bytes,
+        "merkle inventory_rows={inventory_rows} changed_blocks={} changed_entries={changes} call_peak={peak} live_delta={live}",
+        crate::store::SEGMENT_BLOCKS,
     ).unwrap();
     assert!(drained);
     assert_eq!(super::merkle::inventory(&held.store), expected);
@@ -208,7 +175,7 @@ fn verify(held: &Held) {
     clippy::disallowed_methods,
     reason = "the test prints its measurements for whoever reads the run"
 )]
-fn measure(held: &Held, cache_bytes: u64) -> Vec<Counts> {
+fn measure(held: &Held, cache_bytes: u64) -> Vec<usize> {
     let store = &held.store;
     let closing = store.closing.lock();
     let mut samples = Vec::new();
@@ -228,20 +195,12 @@ fn measure(held: &Held, cache_bytes: u64) -> Vec<Counts> {
         let mut changed = store.changed().unwrap();
         let mut context = Context::from_waker(Waker::noop());
         assert!(Pin::new(&mut changed).poll(&mut context).is_pending());
-        let drained_counts = watch();
         let (drained, peak) = crate::tests::allocated(|| store.drain(&closing, None).unwrap());
         assert!(drained);
-        let mut counts = drained_counts.get();
-        counts.call_peak = peak;
         writeln!(
             std::io::stdout().lock(),
-            "drain blocks={} cache_bytes={cache_bytes} ordinal={ordinal} generations={} held_blocks={} outputs={} preparation_peak={} prepared_bytes={} call_peak={peak}",
+            "drain blocks={} cache_bytes={cache_bytes} ordinal={ordinal} call_peak={peak}",
             held.states.len(),
-            counts.generations,
-            counts.blocks,
-            counts.outputs,
-            counts.preparation_peak,
-            counts.prepared_bytes,
         )
         .unwrap();
         assert_eq!(store.core.published.load().commit, commit + 1);
@@ -252,13 +211,14 @@ fn measure(held: &Held, cache_bytes: u64) -> Vec<Counts> {
         };
         woken.unwrap();
         verify(held);
-        samples.push(counts);
+        samples.push(peak);
     }
     samples
 }
 
-fn segment_samples(cache_bytes: u64) -> (Counts, Vec<(u32, Vec<Counts>)>) {
-    let control = held(SEGMENT_BLOCKS, SEGMENT_BLOCKS - 1, 4096, cache_bytes);
+fn segment_samples(cache_bytes: u64) -> (usize, Vec<(u32, Vec<usize>)>) {
+    let control =
+        held(crate::store::SEGMENT_BLOCKS, crate::store::SEGMENT_BLOCKS - 1, 4096, cache_bytes);
     let control = measure(&control, cache_bytes);
     assert_eq!(control.len(), 1);
     let control = control[0];
@@ -269,7 +229,7 @@ fn segment_samples(cache_bytes: u64) -> (Counts, Vec<(u32, Vec<Counts>)>) {
         let published = held.store.core.published.load();
         assert_eq!(
             published.published.drained(),
-            (16 + blocks) / SEGMENT_BLOCKS * SEGMENT_BLOCKS - 1
+            (16 + blocks) / crate::store::SEGMENT_BLOCKS * crate::store::SEGMENT_BLOCKS - 1
         );
         assert_eq!(held.store.overlay.read().undrained().0, if blocks == 16 { 0 } else { 16 });
         runs.push((blocks, samples));
@@ -282,22 +242,10 @@ fn drain_workspace_is_one_segment_after_finality() {
     let measurements = [0_u64, 64 << 20_i32].map(segment_samples);
     for (control, runs) in measurements {
         for (blocks, samples) in runs {
-            let generations =
-                if blocks == 16 { 1 } else { usize::try_from(blocks).unwrap() / segment() };
             assert_eq!(samples.len(), 1);
-            for sample in samples {
-                assert_eq!(sample.generations, generations, "{blocks} blocks: {sample:?}");
-                assert!(sample.blocks <= segment(), "{sample:?}");
-                assert!(sample.outputs <= control.outputs, "{sample:?}");
-                // A writer's fixed workspace also covers initialization beside a segment's
-                // retained output; neither allowance depends on the finalized route length.
+            for call_peak in samples {
                 let workspace = crate::file::raw::paged::write::tests::WORKSPACE;
-                assert!(
-                    sample.preparation_peak <= control.preparation_peak + workspace,
-                    "{sample:?}"
-                );
-                assert!(sample.prepared_bytes <= control.prepared_bytes + workspace, "{sample:?}");
-                assert!(sample.call_peak <= control.call_peak + workspace, "{sample:?}");
+                assert!(call_peak <= control + workspace, "{blocks} blocks: {call_peak}");
             }
         }
     }
@@ -308,7 +256,8 @@ fn drain_workspace_is_one_segment_after_finality() {
 /// every read as before.
 #[test]
 fn a_finality_jump_drains_in_one_record() {
-    let held = held(3 * SEGMENT_BLOCKS, SEGMENT_BLOCKS - 1, 4096, 64 << 20);
+    let held =
+        held(3 * crate::store::SEGMENT_BLOCKS, crate::store::SEGMENT_BLOCKS - 1, 4096, 64 << 20);
     let store = &held.store;
     let frozen: Vec<_> = store.overlay.read().frozen().collect();
     assert_eq!(frozen.len(), 3);

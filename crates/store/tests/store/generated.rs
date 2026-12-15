@@ -98,9 +98,7 @@ pub(crate) fn store(last: u32) -> (Scratch, Arc<Store>, Vec<Header>) {
             })
         });
         let first = finalizations.next().expect("a bootstrap header exists");
-        let _ = store
-            .bootstrap(rows, first.header(), first.justification(), None)
-            .expect("the bootstrap commits");
+        let _ = store.bootstrap(rows, first.header(), None).expect("the bootstrap commits");
     }
     for ((header, writes), finalized) in headers.iter().skip(1).zip(changes).zip(finalizations) {
         store.close_all().expect("a complete range closes");

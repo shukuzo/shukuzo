@@ -106,9 +106,15 @@ const KADEMLIA_REPLICATION: NonZeroUsize = NonZeroUsize::new(20).unwrap();
 /// The SDK's database cache, in MiB, which the configuration states and the store does not read.
 const SDK_DATABASE_CACHE: usize = 1024;
 
-/// The SDK's limit for concurrent calls of one runtime and its default runtime cache size.
+/// The SDK's limit for concurrent calls of one runtime.
 const HEAD_INSTANCES: usize = 64;
-const RUNTIME_CACHE: u8 = 2;
+/// Linked runtimes kept by the executor, matching the store's code bound.
+const RUNTIME_CACHE: u8 = {
+    let [runtimes @ 1..=u8::MAX, 0, 0, 0] = shukuzo_store::runtime::RUNTIMES.to_le_bytes() else {
+        panic!("the store runtime bound fits in 1..=u8::MAX");
+    };
+    runtimes
+};
 
 /// The data directory's names for the peer key and the keystore, as the SDK's node names them.
 const NETWORK_DIRECTORY: &str = "network";

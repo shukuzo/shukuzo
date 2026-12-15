@@ -1018,7 +1018,6 @@ fn index_closing_source_rows(with_events: bool, key_count: u32, birth: bool, car
                         })
                     }),
                     finalized.header(),
-                    finalized.justification(),
                     None,
                 )
                 .unwrap();
@@ -1411,19 +1410,12 @@ fn closing_and_kept_file_index_rows_are_equal() {
     .0;
     let mut authority = chain.authority_set();
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = crate::Store::open(
+    let store = crate::testing::open(
         directory.path(),
         chain,
         Some(crate::pruning::Pruning { states: None, blocks: None }),
-        crate::Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
-    )
-    .unwrap();
+        crate::sync::testing::observed,
+    );
     let finalized = authority.advance(&headers[..1], None).unwrap().unwrap();
     let _ = {
         let _import = store.import_lock().write();
@@ -1436,7 +1428,6 @@ fn closing_and_kept_file_index_rows_are_equal() {
                 })
             }),
             finalized.header(),
-            finalized.justification(),
             None,
         )
     }

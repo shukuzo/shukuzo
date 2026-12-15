@@ -9,12 +9,10 @@ use shukuzo_core::merkle::Entry;
 
 use crate::StoreError;
 use crate::code::declared::Resolved;
-use crate::import::index::Source;
-use crate::import::index::boundary::{Boundary, Member, prefix};
-use crate::import::index::domain::TypeDomain;
-use crate::import::index::extract::{alignment_error, storage_members};
-
 use crate::file::raw::Presence;
+use crate::import::index::boundary::{self, Boundary, Member};
+use crate::import::index::domain::TypeDomain;
+use crate::import::index::{Source, extract};
 
 #[derive(Clone, Copy)]
 pub(crate) struct KeyDeclaration<'source> {
@@ -47,32 +45,6 @@ enum WriteCheck {
 }
 
 impl Transition<'_> {
-    fn inputs<'key>(
-        &self,
-        state: &KeyPresence<'_>,
-        key: &'key [u8],
-        validate_write: WriteCheck,
-        admit: &mut Charge,
-    ) -> Result<Vec<Member<'key>>, StoreError> {
-        let Some(declared) = state.declaration else { return Ok(Vec::new()) };
-        if !state.present && matches!(validate_write, WriteCheck::Present) {
-            return Ok(Vec::new());
-        }
-        let mut members = storage_members(
-            declared.storage,
-            declared.keys,
-            declared.positions,
-            self.entry,
-            key,
-            self.block,
-            admit,
-        )?;
-        if !state.present {
-            members.clear();
-        }
-        Ok(members)
-    }
-
     pub(crate) fn rows(
         &self,
         admit: &mut Charge,
@@ -92,7 +64,7 @@ impl Transition<'_> {
         let after = self.inputs(&self.after, self.key, verify, &mut scratch)?;
         let changes = match self.boundary {
             Some(boundary) => {
-                boundary.changes(&before, &after, &mut scratch).map_err(alignment_error)?
+                boundary.changes(&before, &after, &mut scratch).map_err(extract::alignment_error)?
             }
             None => unframed(&self.before, &self.after, &before, &after, &mut scratch)?,
         };
@@ -116,6 +88,32 @@ impl Transition<'_> {
         }
         Ok(())
     }
+
+    fn inputs<'key>(
+        &self,
+        state: &KeyPresence<'_>,
+        key: &'key [u8],
+        validate_write: WriteCheck,
+        admit: &mut Charge,
+    ) -> Result<Vec<Member<'key>>, StoreError> {
+        let Some(declared) = state.declaration else { return Ok(Vec::new()) };
+        if !state.present && matches!(validate_write, WriteCheck::Present) {
+            return Ok(Vec::new());
+        }
+        let mut members = extract::storage_members(
+            declared.storage,
+            declared.keys,
+            declared.positions,
+            self.entry,
+            key,
+            self.block,
+            admit,
+        )?;
+        if !state.present {
+            members.clear();
+        }
+        Ok(members)
+    }
 }
 
 fn unframed(
@@ -134,7 +132,10 @@ fn unframed(
                 let additional = changes.len().max(1);
                 admit.reserve(&mut changes, additional)?;
             }
-            changes.push((prefix(member.as_ref(), None, admit).map_err(alignment_error)?, present));
+            changes.push((
+                boundary::prefix(member.as_ref(), None, admit).map_err(extract::alignment_error)?,
+                present,
+            ));
         }
     }
     Ok(changes)
@@ -152,7 +153,7 @@ fn values<'key>(
         let encoded = declared
             .domain
             .encoded(member.declaration, member.bytes, admit)
-            .map_err(alignment_error)?;
+            .map_err(extract::alignment_error)?;
         let _ = values.insert(encoded);
     }
     Ok(values)
@@ -162,7 +163,11 @@ fn values<'key>(
 pub(crate) struct Domains {
     runs: Vec<Option<Arc<TypeDomain>>>,
     boundaries: Vec<Option<Boundary>>,
-    _charge: Charge,
+    #[expect(
+        dead_code,
+        reason = "keeps the run domains and boundary tables charged while the fold holds them"
+    )]
+    charge: Charge,
 }
 
 impl Domains {
@@ -178,15 +183,15 @@ impl Domains {
         for run in runs {
             let local = run.sources.map(|run| run.domain().map(Arc::clone)).transpose()?;
             let boundary = match (current.last().and_then(Option::as_ref), local.as_ref()) {
-                (Some(older), Some(newer)) if !older.same_encoding(newer) => {
-                    Some(Boundary::new(older, newer, &mut charge).map_err(alignment_error)?)
-                }
+                (Some(older), Some(newer)) if !older.same_encoding(newer) => Some(
+                    Boundary::new(older, newer, &mut charge).map_err(extract::alignment_error)?,
+                ),
                 _ => None,
             };
             current.push(local);
             boundaries.push(boundary);
         }
-        Ok(Self { runs: current, boundaries, _charge: charge })
+        Ok(Self { runs: current, boundaries, charge })
     }
 
     pub(crate) fn state<'source>(

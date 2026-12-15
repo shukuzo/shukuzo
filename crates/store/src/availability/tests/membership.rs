@@ -10,7 +10,8 @@ use crate::store::tests::open;
 
 /// A seeded history over three file ranges in which `a` changes at every block, `b` is removed
 /// at block 40 and `c` is created at block 70.
-fn seeded(store: &Store) {
+fn seeded(store: &Store) -> tests::Seeded {
+    let mut changes = tests::Seeded::new();
     let mut previous = BTreeMap::new();
     for block in 1..3 * tests::BLOCKS_PER_FILE {
         let mut state = BTreeMap::from([(b"a".to_vec(), vec![u8::try_from(block % 7).unwrap()])]);
@@ -20,14 +21,15 @@ fn seeded(store: &Store) {
         if block >= 70 {
             let _ = state.insert(b"c".to_vec(), vec![2]);
         }
-        tests::seed_from(store, block, &previous, &state);
+        tests::seed_from(store, &mut changes, block, &previous, &state);
         previous = state;
     }
     // The tests install and remove the three ranges independently. Record the empty
     // snapshots at the sampled points even when the preceding range is missing.
     for (key, block) in [(b'b', 40), (b'b', 69), (b'b', 70), (b'c', 39), (b'c', 40), (b'c', 69)] {
-        apply(store, &Write::Snapshot(key, block));
+        apply(store, &changes, &Write::Snapshot(key, block));
     }
+    changes
 }
 
 /// Checks literal seeded membership where an authenticated source owns the block.
@@ -81,18 +83,26 @@ fn entry(key: u8) -> Entry {
     Entry::Main(Entry::of(&[key]).into_owned())
 }
 
-fn apply(store: &Store, write: &Write) {
+fn apply(store: &Store, seeded: &tests::Seeded, write: &Write) {
     match write {
         Write::Merkle(range) => {
-            let _ = tests::file(store, &Kind::Chain(Chain::Merkle), blocks(*range));
+            let _ = tests::file(store, seeded, &Kind::Chain(Chain::Merkle), blocks(*range));
         }
         Write::Changes(key, range) => {
-            let _ =
-                tests::file(store, &Kind::Storage(Storage::Changes(entry(*key))), blocks(*range));
+            let _ = tests::file(
+                store,
+                seeded,
+                &Kind::Storage(Storage::Changes(entry(*key))),
+                blocks(*range),
+            );
         }
         Write::Snapshot(key, block) => {
-            let _ =
-                tests::file(store, &Kind::Storage(Storage::Snapshot(entry(*key))), *block..=*block);
+            let _ = tests::file(
+                store,
+                seeded,
+                &Kind::Storage(Storage::Snapshot(entry(*key))),
+                *block..=*block,
+            );
         }
         Write::Remove(kind, from) => tests::remove(store, kind, *from),
     }
@@ -103,7 +113,7 @@ fn apply(store: &Store, write: &Write) {
 fn source_projection_follows_out_of_order_writes() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
-    seeded(&store);
+    let changes = seeded(&store);
     let point = |key: u8, block| {
         let published = store.core().published.load_full();
         point::select_files(
@@ -148,7 +158,7 @@ fn source_projection_follows_out_of_order_writes() {
         Write::Remove(Kind::Storage(Storage::Changes(entry(b'a'))), *blocks(0).start()),
     ];
     for (at, write) in script.iter().enumerate() {
-        apply(&store, write);
+        apply(&store, &changes, write);
         assert_seeded_inventory(&store, &format!("write {at}: {write:?}"));
     }
     // The changes file for 65..=95 spans the empty snapshot at 69. Only its later
@@ -177,7 +187,7 @@ fn seeded_removals_preserve_authenticated_points() {
     for seed_value in 1..=4_u64 {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
-        seeded(&store);
+        let changes = seeded(&store);
         let mut state = seed_value;
         let mut next = |bound: u32| {
             state = state
@@ -216,7 +226,7 @@ fn seeded_removals_preserve_authenticated_points() {
             if let Some(key) = key.filter(|key| !installed.contains(key)) {
                 installed.push(key);
             }
-            apply(&store, &write);
+            apply(&store, &changes, &write);
             done.push(write);
             assert_seeded_inventory(&store, &format!("seed {seed_value}: {done:?}"));
         }
@@ -229,7 +239,7 @@ fn seeded_removals_preserve_authenticated_points() {
 fn bounded_projection_answers_as_the_walk_from_the_first_block() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
-    seeded(&store);
+    let changes = seeded(&store);
     let end = 3 * tests::BLOCKS_PER_FILE - 1;
     let requested = BTreeSet::from([entry(b'a'), entry(b'b'), entry(b'c')]);
     let script = [
@@ -248,7 +258,7 @@ fn bounded_projection_answers_as_the_walk_from_the_first_block() {
         Write::Remove(Kind::Chain(Chain::Merkle), *blocks(0).start()),
     ];
     for (at, write) in script.iter().enumerate() {
-        apply(&store, write);
+        apply(&store, &changes, write);
         let published = store.core().published.load_full();
         let whole = super::read(&store, &published, 1..=end, end, &requested).unwrap();
         for start in 2..=end {
@@ -272,10 +282,10 @@ fn merkle_admission_refuses_at_the_first_unheld_block() {
 
     let directory = shukuzo_test_utils::directory::scratch();
     let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
-    seeded(&store);
+    let changes = seeded(&store);
     let merkle = Kind::Chain(Chain::Merkle);
     for range in [blocks(0), 8..=15, blocks(2), 70..=75] {
-        let _ = tests::file(&store, &merkle, range);
+        let _ = tests::file(&store, &changes, &merkle, range);
     }
     let published = store.core().published.load_full();
     let catalogue = published.file_catalogue(crate::store::FileAccess::Physical);

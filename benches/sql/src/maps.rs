@@ -141,7 +141,6 @@ fn build<F: Fn(u32) -> Vec<u8>>(
                     })
                 }),
                 first.header(),
-                first.justification(),
                 Some(&body),
             )
             .unwrap();

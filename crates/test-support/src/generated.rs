@@ -379,7 +379,7 @@ pub fn storage(
 /// each materialized over its parent by `$materialize`.
 #[macro_export]
 macro_rules! commit_history {
-    ($store:expr, $headers:expr, $justifications:expr, $rows:expr, $transitions:expr, $materialize:expr) => {{
+    ($crate_path:ident, $store:expr, $headers:expr, $justifications:expr, $rows:expr, $transitions:expr, $materialize:expr) => {{
         let headers = $headers;
         let justifications = $justifications;
         let finalized = $store
@@ -390,9 +390,18 @@ macro_rules! commit_history {
             )
             .unwrap()
             .unwrap();
-        $store
-            .bootstrap($rows.into_iter(), finalized.header(), finalized.justification(), None)
-            .unwrap();
+        if headers[0].number > 0 {
+            let justification: &sp_consensus_grandpa::GrandpaJustification<
+                shukuzo_core::block::Header,
+            > = core::borrow::Borrow::borrow(&justifications[0]);
+            $store
+                .warp(&[$crate_path::finality::WarpSyncFragment {
+                    header: headers[0].clone(),
+                    justification: justification.clone(),
+                }])
+                .unwrap();
+        }
+        $store.bootstrap($rows.into_iter(), finalized.header(), None).unwrap();
         $store.close_all().unwrap();
         for ((header, justification), changes) in
             headers[1..].iter().zip(&justifications[1..]).zip($transitions)

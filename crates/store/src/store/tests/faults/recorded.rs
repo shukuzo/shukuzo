@@ -382,19 +382,12 @@ fn import_and_close_recover_at_every_sync() {
 }
 
 fn open_gap(chain: impl Into<crate::chain::Request>, path: &Path) -> Arc<Store> {
-    Store::open(
+    crate::testing::open(
         path,
         chain,
         Some(crate::pruning::Pruning::default()),
-        crate::Resources {
-            hasher: crate::SeedableRandomState::fixed(),
-            effects: crate::sync::testing::observed,
-            budgets: crate::Budgets { cache_bytes: 64 << 20 },
-        },
-        None,
-        &crate::testing::RANDOMNESS,
+        crate::sync::testing::observed,
     )
-    .unwrap()
 }
 
 fn gap_prefix(store: &Store, headers: &[Header], seed: u64) -> Option<usize> {
@@ -664,7 +657,10 @@ fn history_prefix(chain: &Signed, headers: &[Header], store: &Store, maximum: u3
         assert!(record.writes.iter().all(|write| held.contains(write)));
         assert!(held.is_subset(shared.get(&role(&key.value().0, &record)).unwrap()));
     }
-    assert_eq!(files.len().unwrap() as usize, published.published.catalogue.size());
+    assert_eq!(
+        usize::try_from(files.len().unwrap()).unwrap(),
+        published.published.catalogue.iter().count()
+    );
     assert!(
         store
             .core
@@ -765,7 +761,6 @@ fn history(
             .bootstrap(
                 crate::genesis::rows(chain.storage(), StateVersion::V1).map(Ok),
                 first.header(),
-                first.justification(),
                 None,
             )
             .unwrap();
@@ -1119,7 +1114,6 @@ fn open_range(chain: &Signed, headers: &[Header], path: &Path, apart: bool) -> A
             .bootstrap(
                 crate::genesis::rows(chain.storage(), StateVersion::V1).map(Ok),
                 first.header(),
-                first.justification(),
                 None,
             )
             .unwrap();

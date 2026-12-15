@@ -25,12 +25,10 @@ fn pruning_display_names_all_or_its_window() {
     }
 }
 
-/// The record names both counts and is refused where it carries a tag, an entry selection, a
-/// zero window, truncation or trailing bytes.
+/// The record names both counts and is refused where it is empty, short, carries a zero window or
+/// trailing bytes.
 #[test]
-fn pruning_record_holds_two_counts_and_refuses_malformed_or_tagged_records() {
-    use parity_scale_codec::Encode as _;
-
+fn pruning_record_holds_two_counts_and_refuses_malformed_records() {
     let count = core::num::NonZeroU32::new;
     for pruning in [
         Pruning { states: None, blocks: None },
@@ -44,24 +42,10 @@ fn pruning_record_holds_two_counts_and_refuses_malformed_or_tagged_records() {
     let bytes = [1, 0, 1, 0, 0, 1, 4, 0, 0, 0];
     assert_eq!(pruning.encode(), bytes);
     assert_eq!(Pruning::decode(&bytes).unwrap(), pruning);
-    let tagged = [2, 1, 0, 1, 0, 0, 1, 4, 0, 0, 0];
-    assert_eq!(Pruning::decode_source(&tagged).unwrap(), pruning);
-    assert!(matches!(Pruning::decode_source(&bytes), Err(StoreError::UnsupportedPruning)));
-    let selected = Some(BTreeMap::from([(entry("First"), String::from("Public.First"))]));
-    for earlier in [
-        (selected, count(1)).encode(),
-        vec![2, 0, 1, 0, 0, 0, 0],
-        vec![2, 0],
-        tagged.to_vec(),
-        vec![3, 1, 0, 1, 0, 0, 1, 4, 0, 0, 0],
-        vec![1, 0, 0, 0, 0, 0],
-        vec![0, 0, 0],
-        vec![0],
-        Vec::new(),
-    ] {
-        let refused = Pruning::decode(&earlier).unwrap_err();
-        assert!(matches!(refused, StoreError::UnsupportedPruning), "{earlier:?}: {refused:?}");
-        assert_eq!(refused.kind(), ErrorKind::Damaged);
+    for malformed in [Vec::new(), vec![0], vec![1, 0, 0, 0, 0, 0], vec![0, 0, 0]] {
+        let refused = Pruning::decode(&malformed).unwrap_err();
+        assert!(matches!(refused, StoreError::MalformedRecord), "{malformed:?}: {refused:?}");
+        assert_eq!(refused.kind(), ErrorKind::Backend);
     }
 }
 

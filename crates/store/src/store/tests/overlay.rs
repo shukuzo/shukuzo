@@ -107,7 +107,7 @@ fn head_read_merges_pending_writes() {
     let finalized = authority.advance(core::slice::from_ref(&headers[0]), None).unwrap().unwrap();
     let _ = {
         let _import = store.import_lock().write();
-        store.bootstrap(bootstrap.into_iter(), finalized.header(), finalized.justification(), None)
+        store.bootstrap(bootstrap.into_iter(), finalized.header(), None)
     }
     .unwrap();
     {

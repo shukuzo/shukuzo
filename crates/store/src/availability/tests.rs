@@ -4,7 +4,6 @@ use std::fs;
 use std::io::{Read as _, Seek as _};
 use std::sync::Arc;
 
-use redb::{ReadableDatabase as _, ReadableTable as _};
 use sc_client_api::backend::{
     Backend as _, BlockImportOperation as _, NewBlockState, TrieCacheContext,
 };
@@ -161,24 +160,9 @@ fn install(
     claim.file
 }
 
-fn changes(store: &Store) -> Vec<crate::changes::Changes> {
-    store
-        .core()
-        .db
-        .begin_read()
-        .unwrap()
-        .open_table(crate::changes::CHANGES)
-        .unwrap()
-        .iter()
-        .unwrap()
-        .map(|row| {
-            let (_, value) = row.unwrap();
-            crate::changes::Changes::read(value.value().unwrap()).unwrap().1
-        })
-        .collect()
-}
+type Seeded = BTreeMap<u32, crate::changes::Changes>;
 
-fn file(store: &Store, kind: &Kind, blocks: RangeInclusive<u32>) -> File {
+fn file(store: &Store, seeded: &Seeded, kind: &Kind, blocks: RangeInclusive<u32>) -> File {
     let snapshot = matches!(kind, Kind::Storage(Storage::Snapshot(_)));
     if snapshot {
         head(store, *blocks.start());
@@ -194,15 +178,14 @@ fn file(store: &Store, kind: &Kind, blocks: RangeInclusive<u32>) -> File {
             rows.push(crate::file::raw::storage(key, number, value, 1 << 20).unwrap());
         }
     };
-    let mut all = changes(store);
     if let Kind::Chain(Chain::Merkle) = kind {
         let parent = blocks.start().saturating_sub(1);
-        if let Some(parent_state) = all.iter().rev().find(|change| change.number() <= parent) {
+        if let Some((_, parent_state)) = seeded.range(..=parent).next_back() {
             for row in parent_state.merkle_rows() {
                 push(row.key, parent, row.value);
             }
         }
-        for change in all.iter().filter(|change| blocks.contains(&change.number())) {
+        for (_, change) in seeded.range(blocks.clone()) {
             // seed records full canonical inventories; native later rows carry suffix roots.
             let merkle = change.merkle_delta();
             let depths = merkle::descendant_depths(merkle.iter().map(|(key, _)| key.bytes()));
@@ -235,10 +218,8 @@ fn file(store: &Store, kind: &Kind, blocks: RangeInclusive<u32>) -> File {
             }
         }
     } else if let Kind::Storage(Storage::Snapshot(entry) | Storage::Changes(entry)) = kind {
-        if snapshot {
-            all.retain(|change| change.number() == *blocks.start());
-        }
-        for change in all.iter().filter(|change| blocks.contains(&change.number())) {
+        let span = if snapshot { *blocks.start()..=*blocks.start() } else { blocks };
+        for (_, change) in seeded.range(span) {
             match entry {
                 Entry::Main(entry) => {
                     for (key, value) in change.main().iter() {
@@ -288,25 +269,8 @@ fn remove(store: &Store, kind: &Kind, from: u32) {
     store.commit_flushed(write, publication).unwrap();
 }
 
-/// Keeps `changes` with their merkle rows in the changes table, which these tests read their
-/// merkle values back from: the row form an earlier build wrote, which reads still decode.
-fn carry(
-    write: &redb::WriteTransaction,
-    key: crate::block::Key,
-    changes: &crate::changes::Changes,
-) {
-    let _ = write
-        .open_table(crate::changes::CHANGES)
-        .unwrap()
-        .insert(
-            key,
-            Some(crate::changes::tests::earlier_row(changes.version(), changes).as_slice()),
-        )
-        .unwrap();
-}
-
-fn seed(store: &Store, block: u32, state: &BTreeMap<Vec<u8>, Vec<u8>>) {
-    seed_from(store, block, &BTreeMap::new(), state);
+fn seed(store: &Store, seeded: &mut Seeded, block: u32, state: &BTreeMap<Vec<u8>, Vec<u8>>) {
+    seed_from(store, seeded, block, &BTreeMap::new(), state);
 }
 
 /// Seeds `state` at `block` over `previous`, the state of the block before: a key `previous`
@@ -314,6 +278,7 @@ fn seed(store: &Store, block: u32, state: &BTreeMap<Vec<u8>, Vec<u8>>) {
 /// commitments, as a block that deletes it records it.
 fn seed_from(
     store: &Store,
+    seeded: &mut Seeded,
     block: u32,
     previous: &BTreeMap<Vec<u8>, Vec<u8>>,
     state: &BTreeMap<Vec<u8>, Vec<u8>>,
@@ -366,7 +331,6 @@ fn seed_from(
         )
     }));
     delta.sort_unstable_by(|first, second| first.0.bytes().cmp(second.0.bytes()));
-    let write = store.core().db.begin_write().unwrap();
     let changes = crate::changes::Changes::new(
         block,
         sp_storage::StateVersion::V1,
@@ -375,44 +339,71 @@ fn seed_from(
         delta,
     )
     .unwrap();
-    carry(&write, crate::block::Key { number: block, hash: [0; 32] }, &changes);
-    store.commit_flushed(write, store.core().facts()).unwrap();
+    let _ = seeded.insert(block, changes);
 }
 
 #[test]
 fn availability_is_computed_across_missing_ranges() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let mut seeded = Seeded::new();
     let base = BLOCKS_PER_FILE - 7;
     let entry = Entry::Main(Entry::of(b"a").into_owned());
     let absent = Entry::Main(Entry::of(b"absent").into_owned());
-    seed(&store, base + 1, &BTreeMap::from([(b"a".to_vec(), vec![1])]));
-    let _ = file(&store, &Kind::Storage(Storage::Snapshot(entry.clone())), base + 1..=base + 1);
-    let _ = file(&store, &Kind::Storage(Storage::Snapshot(absent.clone())), base + 1..=base + 1);
+    seed(&store, &mut seeded, base + 1, &BTreeMap::from([(b"a".to_vec(), vec![1])]));
+    let _ = file(
+        &store,
+        &seeded,
+        &Kind::Storage(Storage::Snapshot(entry.clone())),
+        base + 1..=base + 1,
+    );
+    let _ = file(
+        &store,
+        &seeded,
+        &Kind::Storage(Storage::Snapshot(absent.clone())),
+        base + 1..=base + 1,
+    );
     for block in 2..=6 {
-        seed(&store, base + block, &BTreeMap::from([(b"a".to_vec(), vec![block as u8])]));
+        seed(
+            &store,
+            &mut seeded,
+            base + block,
+            &BTreeMap::from([(b"a".to_vec(), vec![block as u8])]),
+        );
     }
-    let _ = file(&store, &Kind::Storage(Storage::Changes(entry.clone())), base + 2..=base + 2);
-    let _ = file(&store, &Kind::Storage(Storage::Changes(entry.clone())), base + 4..=base + 6);
-    let _ = file(&store, &Kind::Chain(Chain::Merkle), base + 2..=base + 6);
+    let _ =
+        file(&store, &seeded, &Kind::Storage(Storage::Changes(entry.clone())), base + 2..=base + 2);
+    let _ =
+        file(&store, &seeded, &Kind::Storage(Storage::Changes(entry.clone())), base + 4..=base + 6);
+    let _ = file(&store, &seeded, &Kind::Chain(Chain::Merkle), base + 2..=base + 6);
     let availability = store.availability(base..=base + 7, base + 1).unwrap();
     for block in base..=base + 7 {
         assert_eq!(has(&availability, block, &entry), (base + 1..=base + 2).contains(&block));
         assert_eq!(has(&availability, block, &absent), (base + 1..=base + 6).contains(&block));
     }
-    let _ = file(&store, &Kind::Storage(Storage::Snapshot(entry.clone())), base + 6..=base + 6);
+    let _ = file(
+        &store,
+        &seeded,
+        &Kind::Storage(Storage::Snapshot(entry.clone())),
+        base + 6..=base + 6,
+    );
     assert!(has(&store.availability(base + 3..=base + 6, base + 6).unwrap(), base + 6, &entry));
     // reason: a merkle file ends at its file range's last block, so the gap lies between the snapshot
     // and a later merkle file whose first block's parent it proves.
     remove(&store, &Kind::Chain(Chain::Merkle), base + 2);
-    let _ = file(&store, &Kind::Chain(Chain::Merkle), base + 5..=base + 6);
+    let _ = file(&store, &seeded, &Kind::Chain(Chain::Merkle), base + 5..=base + 6);
     let availability = store.availability(base..=base + 7, base + 6).unwrap();
     for block in base + 2..=base + 7 {
         assert!(!has(&availability, block, &absent));
         assert!(!at(&availability, block).absent.contains(&absent));
     }
     // A file beyond the gap can extend a new snapshot, but cannot supply it.
-    let _ = file(&store, &Kind::Storage(Storage::Snapshot(absent.clone())), base + 4..=base + 4);
+    let _ = file(
+        &store,
+        &seeded,
+        &Kind::Storage(Storage::Snapshot(absent.clone())),
+        base + 4..=base + 4,
+    );
     let availability = store.availability(base..=base + 7, base + 6).unwrap();
     assert!(has(&availability, base + 1, &absent));
     for block in base + 2..=base + 7 {
@@ -421,7 +412,12 @@ fn availability_is_computed_across_missing_ranges() {
     assert!(!at(&availability, base + 3).absent.contains(&absent));
     let last = store.availability(u32::MAX..=u32::MAX, base + 6).unwrap();
     assert_eq!(last.as_slice()[0].at, u32::MAX);
-    let _ = file(&store, &Kind::Storage(Storage::Changes(Entry::Extrinsics)), base + 1..=base + 2);
+    let _ = file(
+        &store,
+        &seeded,
+        &Kind::Storage(Storage::Changes(Entry::Extrinsics)),
+        base + 1..=base + 2,
+    );
     let index = Entry::Index(scale_info::Path::from_segments_unchecked([
         "sp_core".into(),
         "crypto".into(),
@@ -446,22 +442,38 @@ fn availability_is_computed_across_missing_ranges() {
 fn availability_is_computed_from_authenticated_absence() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let mut seeded = Seeded::new();
     let base = BLOCKS_PER_FILE - 5;
     let existing = Entry::Main(Entry::of(b"a").into_owned());
     let created = Entry::Main(Entry::of(b"created").into_owned());
-    seed(&store, base + 1, &BTreeMap::from([(b"a".to_vec(), vec![1])]));
-    let _ = file(&store, &Kind::Storage(Storage::Snapshot(existing.clone())), base + 1..=base + 1);
+    seed(&store, &mut seeded, base + 1, &BTreeMap::from([(b"a".to_vec(), vec![1])]));
+    let _ = file(
+        &store,
+        &seeded,
+        &Kind::Storage(Storage::Snapshot(existing.clone())),
+        base + 1..=base + 1,
+    );
     for block in 2..=4 {
         let mut state = BTreeMap::from([(b"a".to_vec(), vec![1])]);
         if block >= 3 {
             let _ = state.insert(b"created".to_vec(), vec![block as u8]);
         }
-        seed(&store, base + block, &state);
+        seed(&store, &mut seeded, base + block, &state);
     }
     let child = Entry::Child((b"absent").to_vec().into_boxed_slice());
-    let _ = file(&store, &Kind::Storage(Storage::Snapshot(child.clone())), base + 4..=base + 4);
-    let _ = file(&store, &Kind::Storage(Storage::Changes(created.clone())), base + 2..=base + 4);
-    let _ = file(&store, &Kind::Chain(Chain::Merkle), base + 2..=base + 4);
+    let _ = file(
+        &store,
+        &seeded,
+        &Kind::Storage(Storage::Snapshot(child.clone())),
+        base + 4..=base + 4,
+    );
+    let _ = file(
+        &store,
+        &seeded,
+        &Kind::Storage(Storage::Changes(created.clone())),
+        base + 2..=base + 4,
+    );
+    let _ = file(&store, &seeded, &Kind::Chain(Chain::Merkle), base + 2..=base + 4);
     let availability = store.availability(base..=base + 5, base + 4).unwrap();
     for block in base..=base + 5 {
         let row = at(&availability, block);
@@ -473,10 +485,10 @@ fn availability_is_computed_from_authenticated_absence() {
     let initial = Kind::Storage(Storage::Snapshot(created.clone()));
     let empty_child = Kind::Storage(Storage::Snapshot(child.clone()));
     for block in base + 1..=base + 2 {
-        let _ = file(&store, &initial, block..=block);
+        let _ = file(&store, &seeded, &initial, block..=block);
     }
     for block in base + 1..=base + 3 {
-        let _ = file(&store, &empty_child, block..=block);
+        let _ = file(&store, &seeded, &empty_child, block..=block);
     }
     let availability = store.availability(base..=base + 5, base + 4).unwrap();
     for block in base..=base + 5 {
@@ -505,6 +517,7 @@ fn availability_is_computed_from_authenticated_absence() {
     }
     let directory = shukuzo_test_utils::directory::scratch();
     let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let mut seeded = Seeded::new();
     let base = BLOCKS_PER_FILE - 3;
     let present = ChildInfo::new_default(b"present");
     let root = LayoutV1::<BlakeTwo256>::trie_root([(b"key".as_slice(), [1])]);
@@ -512,17 +525,22 @@ fn availability_is_computed_from_authenticated_absence() {
         (b"a".to_vec(), vec![1]),
         (present.prefixed_storage_key().to_vec(), root.as_bytes().to_vec()),
     ]);
-    seed(&store, base + 1, &state);
-    seed(&store, base + 2, &state);
-    let _ = file(&store, &Kind::Storage(Storage::Snapshot(created.clone())), base + 2..=base + 2);
-    let _ = file(&store, &Kind::Chain(Chain::Merkle), base + 2..=base + 2);
+    seed(&store, &mut seeded, base + 1, &state);
+    seed(&store, &mut seeded, base + 2, &state);
+    let _ = file(
+        &store,
+        &seeded,
+        &Kind::Storage(Storage::Snapshot(created.clone())),
+        base + 2..=base + 2,
+    );
+    let _ = file(&store, &seeded, &Kind::Chain(Chain::Merkle), base + 2..=base + 2);
     let availability = store.availability(base + 1..=base + 2, base + 2).unwrap();
     for block in base + 1..=base + 2 {
         let row = at(&availability, block);
         assert_eq!(row.available.contains(&created), block == base + 2);
         assert_eq!(row.absent.contains(&created), block == base + 2);
     }
-    let _ = file(&store, &initial, base + 1..=base + 1);
+    let _ = file(&store, &seeded, &initial, base + 1..=base + 1);
     let availability = store.availability(base + 1..=base + 2, base + 2).unwrap();
     for interval in &availability {
         assert!(interval.absent.contains(&created));
@@ -552,6 +570,7 @@ fn availability_is_computed_from_authenticated_absence() {
 fn availability_is_computed_from_child_roots() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let mut seeded = Seeded::new();
     let base = BLOCKS_PER_FILE - 5;
     let child = ChildInfo::new_default(b"child");
     let key = child.prefixed_storage_key().to_vec();
@@ -560,7 +579,12 @@ fn availability_is_computed_from_child_roots() {
     for block in 1..=4 {
         let value = if block < 3 { vec![1] } else { vec![2] };
         let root = LayoutV1::<BlakeTwo256>::trie_root([(b"a".to_vec(), value.clone())]);
-        seed(&store, base + block, &BTreeMap::from([(key.clone(), root.as_bytes().to_vec())]));
+        seed(
+            &store,
+            &mut seeded,
+            base + block,
+            &BTreeMap::from([(key.clone(), root.as_bytes().to_vec())]),
+        );
         crate::store::tests::stated(&store, |write| {
             crate::state::flat::tests::insert(
                 write,
@@ -570,31 +594,38 @@ fn availability_is_computed_from_child_roots() {
                 base + block,
             );
         });
-        let write = store.core().db.begin_write().unwrap();
-        let change =
-            changes(&store).into_iter().find(|change| change.number() == base + block).unwrap();
+        let change = seeded.get(&(base + block)).unwrap();
         let (main, mut children, merkle) = change.parts();
         children.push((child.storage_key().to_vec(), vec![(b"a".to_vec(), Some(value.clone()))]));
         let change =
             crate::changes::Changes::new(change.number(), change.version(), main, children, merkle)
                 .unwrap();
-        carry(&write, crate::block::Key { number: base + block, hash: [0; 32] }, &change);
-        store.commit_flushed(write, store.core().facts()).unwrap();
+        let _ = seeded.insert(base + block, change);
         if block == 1 {
-            let _ =
-                file(&store, &Kind::Storage(Storage::Snapshot(roots.clone())), base + 1..=base + 1);
-            let _ =
-                file(&store, &Kind::Storage(Storage::Snapshot(entry.clone())), base + 1..=base + 1);
+            let _ = file(
+                &store,
+                &seeded,
+                &Kind::Storage(Storage::Snapshot(roots.clone())),
+                base + 1..=base + 1,
+            );
+            let _ = file(
+                &store,
+                &seeded,
+                &Kind::Storage(Storage::Snapshot(entry.clone())),
+                base + 1..=base + 1,
+            );
         }
     }
-    let _ = file(&store, &Kind::Storage(Storage::Changes(roots.clone())), base + 2..=base + 4);
-    let _ = file(&store, &Kind::Chain(Chain::Merkle), base + 2..=base + 4);
+    let _ =
+        file(&store, &seeded, &Kind::Storage(Storage::Changes(roots.clone())), base + 2..=base + 4);
+    let _ = file(&store, &seeded, &Kind::Chain(Chain::Merkle), base + 2..=base + 4);
     let availability = store.availability(base + 1..=base + 4, base + 1).unwrap();
     for block in base + 1..=base + 4 {
         assert!(has(&availability, block, &roots));
         assert_eq!(has(&availability, block, &entry), block < base + 3);
     }
-    let _ = file(&store, &Kind::Storage(Storage::Changes(entry.clone())), base + 3..=base + 4);
+    let _ =
+        file(&store, &seeded, &Kind::Storage(Storage::Changes(entry.clone())), base + 3..=base + 4);
     remove(&store, &Kind::Chain(Chain::Merkle), base + 2);
     let availability = store.availability(base + 1..=base + 4, base + 1).unwrap();
     for block in base + 1..=base + 4 {
@@ -641,8 +672,9 @@ fn block_capture_ignores_unrelated_state_inventory() {
     let header = shukuzo_test_support::history::child(&genesis, root);
     let directory = shukuzo_test_utils::directory::scratch();
     let store = open(directory.path(), &[shukuzo_test_support::spec::fork(0, (header.hash(), 1))]);
-    seed(&store, 1, &state);
-    let merkle_file = file(&store, &Kind::Chain(Chain::Merkle), 1..=1);
+    let mut seeded = Seeded::new();
+    seed(&store, &mut seeded, 1, &state);
+    let merkle_file = file(&store, &seeded, &Kind::Chain(Chain::Merkle), 1..=1);
     let write = store.core().db.begin_write().unwrap();
     {
         let mut blocks = write.open_table(BLOCKS).unwrap();
@@ -1087,20 +1119,23 @@ fn availability_carries_unwritten_entries_across_missing_merkle_values() {
             (b"c".to_vec(), vec![5 + u8::from(block >= changed)]),
         ])
     };
+    let mut seeded = Seeded::new();
     let first = BLOCKS_PER_FILE - 2;
-    seed(&store, first, &state(first));
+    seed(&store, &mut seeded, first, &state(first));
     for entry in [&kept, &rewritten, &written] {
-        let _ = file(&store, &Kind::Storage(Storage::Snapshot(entry.clone())), first..=first);
+        let _ =
+            file(&store, &seeded, &Kind::Storage(Storage::Snapshot(entry.clone())), first..=first);
     }
-    seed(&store, first + 1, &state(first + 1));
-    let _ = file(&store, &Kind::Chain(Chain::Merkle), first..=first + 1);
-    seed(&store, changed, &state(changed));
-    let _ = file(&store, &Kind::Storage(Storage::Changes(written.clone())), changed..=changed);
+    seed(&store, &mut seeded, first + 1, &state(first + 1));
+    let _ = file(&store, &seeded, &Kind::Chain(Chain::Merkle), first..=first + 1);
+    seed(&store, &mut seeded, changed, &state(changed));
+    let _ =
+        file(&store, &seeded, &Kind::Storage(Storage::Changes(written.clone())), changed..=changed);
     let last = 3 * BLOCKS_PER_FILE - 1;
     for block in last - 2..=last {
-        seed(&store, block, &state(block));
+        seed(&store, &mut seeded, block, &state(block));
     }
-    let _ = file(&store, &Kind::Chain(Chain::Merkle), last - 1..=last);
+    let _ = file(&store, &seeded, &Kind::Chain(Chain::Merkle), last - 1..=last);
     let availability = store.availability(first..=last, first).unwrap();
     for block in [first, first + 1, first + 2, changed, last - 3, last - 2, last - 1, last] {
         let carried = block <= first + 1 || block >= last - 2;
@@ -1108,7 +1143,8 @@ fn availability_carries_unwritten_entries_across_missing_merkle_values() {
         assert_eq!(has(&availability, block, &rewritten), block <= first + 1, "{block}");
         assert_eq!(has(&availability, block, &written), block <= first + 1, "{block}");
     }
-    let _ = file(&store, &Kind::Storage(Storage::Snapshot(kept.clone())), changed..=changed);
+    let _ =
+        file(&store, &seeded, &Kind::Storage(Storage::Snapshot(kept.clone())), changed..=changed);
     let availability = store.availability(first..=last, changed).unwrap();
     assert!(has(&availability, changed, &kept));
     assert!(!has(&availability, last, &kept));

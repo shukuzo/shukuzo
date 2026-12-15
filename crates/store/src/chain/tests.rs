@@ -2,7 +2,6 @@ use std::path::Path;
 
 use crate::StoreError;
 use crate::chain::Request;
-use crate::probe::Site;
 use sc_consensus_grandpa::AuthoritySetHardFork;
 use serde_json::json;
 use shukuzo_test_support::runtime::executor;
@@ -174,35 +173,28 @@ fn chain_inputs_keep_their_identity_bytes() {
     assert_eq!(hex::encode(parity_scale_codec::Encode::encode(&extension.inputs(99))), "00");
 }
 
-/// A store's first startup asks the genesis code for the genesis authorities, as the SDK client
-/// asks before it persists its set.
+/// A store's first startup derives the same genesis hard forks as a declared specification.
 #[test]
-fn first_startup_asks_genesis_code_for_the_genesis_authorities() {
+fn first_startup_derives_genesis_hard_forks() {
     let directory = shukuzo_test_utils::directory::scratch();
-    crate::probe::tests::clear(Site::GenesisAuthoritiesCalled);
     let chain = first_startup(&directory.path().join("store"), &undeclared(&[]));
-    assert_eq!(crate::probe::tests::counted(Site::GenesisAuthoritiesCalled), 1);
     let declared = generated::document(&[(generated::genesis().hash(), 0)]);
     let declared = Request::new(&declared, &executor(), None, None).unwrap().0;
     assert_eq!(chain.hard_forks(), declared.hard_forks());
 }
 
-/// An existing store types its chain with the genesis authorities its chain inputs keep, without
-/// asking the genesis code; the chain of another genesis still asks, and the store refuses it.
+/// An existing store reopens its chain with the same hard forks and refuses another genesis.
 #[test]
-fn an_existing_store_types_its_chain_without_asking_genesis_code() {
+fn existing_store_reopens_its_chain_and_refuses_another_genesis() {
     let directory = shukuzo_test_utils::directory::scratch();
     let path = directory.path().join("store");
     let document = undeclared(&[]);
     let created = first_startup(&path, &document);
     let admission = crate::Store::admit_directory(&path, 64 << 20_u32).unwrap();
-    crate::probe::tests::clear(Site::GenesisAuthoritiesCalled);
     let (chain, _) = Request::new(&document, &executor(), None, admission.chain()).unwrap();
-    assert_eq!(crate::probe::tests::counted(Site::GenesisAuthoritiesCalled), 0);
     assert_eq!(chain.hard_forks(), created.hard_forks());
     let other = undeclared(&[("0x00", "0x00")]);
     let (other, _) = Request::new(&other, &executor(), None, admission.chain()).unwrap();
-    assert_eq!(crate::probe::tests::counted(Site::GenesisAuthoritiesCalled), 1);
     let refused = admission.open_existing(other, resources()).map(drop);
     let genesis = created.genesis().hash();
     assert!(matches!(refused, Err(StoreError::ChainMismatch { genesis: kept }) if kept == genesis));

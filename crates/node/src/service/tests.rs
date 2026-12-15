@@ -694,8 +694,7 @@ async fn a_store_behind_a_link_below_the_base_path_starts() {
     assert!(std::fs::symlink_metadata(&chains).unwrap().is_symlink());
 }
 
-/// A start whose keystore path is a file, or holds the earlier generational layout, is refused
-/// before any directory is made.
+/// A start whose keystore path is a file is refused before any directory is made.
 #[tokio::test]
 async fn an_unusable_keystore_refuses_a_start_before_any_directory_is_made() {
     let directory = shukuzo_test_utils::directory::scratch();
@@ -703,18 +702,11 @@ async fn an_unusable_keystore_refuses_a_start_before_any_directory_is_made() {
     let base = root.join("base");
     let file = root.join("keystore-file");
     std::fs::write(&file, b"file").unwrap();
-    let layout = root.join("keystore");
-    std::fs::create_dir(&layout).unwrap();
-    std::fs::write(layout.join("HEAD"), b"").unwrap();
-    for (path, expected) in
-        [(file, "keystore path must be a directory"), (layout, "has the generational layout")]
-    {
-        let (mut config, document) = configured(&root, &base);
-        config.keystore = sc_service::config::KeystoreConfig::Path { path, password: None };
-        let Err(refused) = started(&config, &document) else { panic!("a start over the keystore") };
-        assert!(refused.contains(expected), "{refused}");
-        assert!(!base.exists(), "{refused}");
-    }
+    let (mut config, document) = configured(&root, &base);
+    config.keystore = sc_service::config::KeystoreConfig::Path { path: file, password: None };
+    let Err(refused) = started(&config, &document) else { panic!("a start over the keystore") };
+    assert!(refused.contains("keystore path must be a directory"), "{refused}");
+    assert!(!base.exists(), "{refused}");
 }
 
 /// A file where a new store's executor cache goes is refused before the store is created.
@@ -862,38 +854,4 @@ async fn opening_prepares_the_head_runtime_the_client_runs() {
         shukuzo_test_support::service::shutdown(partial.task_manager).await;
         drop(store);
     }
-}
-
-#[test]
-fn convert_node_files_converts_hashes_and_cleans_offchain_only() {
-    let scratch = shukuzo_test_utils::directory::scratch();
-    let data = scratch.path().join("data");
-    let history = data.join("history");
-    let received = history.join("received");
-    let offchain = data.join("offchain");
-    std::fs::create_dir_all(&received).unwrap();
-    std::fs::create_dir_all(&offchain).unwrap();
-    std::fs::write(received.join("chunk"), b"kept").unwrap();
-    std::fs::write(history.join("hashes-1"), [0x22_u8; 64]).unwrap();
-    std::fs::write(offchain.join("1"), b"legacy-offchain").unwrap();
-    std::fs::write(offchain.join("1.next"), b"legacy-offchain-next").unwrap();
-
-    crate::service::convert_node_files(&data, shukuzo_store::sync::testing::observed).unwrap();
-    assert_eq!(
-        std::fs::read(history.join("hashes-1")).unwrap(),
-        [&[0x22_u8; 64][..], b"SZHSH001"].concat()
-    );
-    assert_eq!(std::fs::read(received.join("chunk")).unwrap(), b"kept");
-    assert!(!offchain.exists(), "empty offchain directory is removed");
-
-    // Retry is idempotent when offchain is already absent.
-    crate::service::convert_node_files(&data, shukuzo_store::sync::testing::observed).unwrap();
-
-    // Non-empty offchain directory retains unrelated entries while removing 1 and 1.next.
-    std::fs::create_dir_all(&offchain).unwrap();
-    std::fs::write(offchain.join("1"), b"stale").unwrap();
-    std::fs::write(offchain.join("other"), b"keep").unwrap();
-    crate::service::convert_node_files(&data, shukuzo_store::sync::testing::observed).unwrap();
-    assert!(!offchain.join("1").exists());
-    assert_eq!(std::fs::read(offchain.join("other")).unwrap(), b"keep");
 }

@@ -49,11 +49,23 @@ pub fn open(
 
 /// Bootstraps `store` at `finalized` from `rows`, without a body, holding the import lock.
 pub fn bootstrap(store: &Store, rows: impl IntoIterator<Item = Row>, finalized: &Finalized) {
+    if finalized.header().number > 0
+        && let Some(proof) = finalized.justification()
+    {
+        let justification = shukuzo_core::scale::decode_all::<
+            sp_consensus_grandpa::GrandpaJustification<Header>,
+        >(proof)
+        .expect("the test justification decodes");
+        store
+            .warp(&[crate::finality::WarpSyncFragment {
+                header: finalized.header().clone(),
+                justification,
+            }])
+            .expect("the test warp verifies");
+    }
     let _import = store.import_lock().write();
     let rows = rows.into_iter().map(Ok);
-    let _ = store
-        .bootstrap(rows, finalized.header(), finalized.justification(), None)
-        .expect("the test store bootstraps");
+    let _ = store.bootstrap(rows, finalized.header(), None).expect("the test store bootstraps");
 }
 
 /// Commits `header` with `main` and `children` as received and `body`, holding the import lock.

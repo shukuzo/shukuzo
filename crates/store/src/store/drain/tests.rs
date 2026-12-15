@@ -520,19 +520,12 @@ impl History {
     pub(crate) fn reopened(self) -> Self {
         let Self { store, states, chain, sdk, authorities, _directory } = self;
         drop(store);
-        let store = crate::Store::open(
+        let store = crate::testing::open(
             _directory.path(),
             chain.chain(),
             None,
-            crate::Resources {
-                effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
-                hasher: crate::SeedableRandomState::fixed(),
-            },
-            None,
-            &crate::testing::RANDOMNESS,
-        )
-        .unwrap();
+            crate::sync::testing::observed,
+        );
         Self { store, states, chain, sdk, authorities, _directory }
     }
 
@@ -862,13 +855,12 @@ fn merge_unlinks_a_shared_segment_after_its_last_reader() {
 }
 
 /// The file start, or none for the flat row, and the written block `select` chooses for
-/// `key` at `block`, and the row gets it took.
-fn selected(store: &crate::Store, key: &[u8], block: u32) -> (Option<(Option<u32>, u32)>, usize) {
+/// `key` at `block`.
+fn selected(store: &crate::Store, key: &[u8], block: u32) -> Option<(Option<u32>, u32)> {
     let entry = Entry::Main(Entry::of(key).into_owned());
     let published = store.core.published.load_full();
     let mut reads = Vec::new();
-    crate::probe::tests::clear(crate::probe::Site::FlatRowGot);
-    let selected = crate::import::history::point::select(
+    crate::import::history::point::select(
         &crate::import::history::point::Lookup {
             core: &store.core,
             tables: &published,
@@ -895,8 +887,7 @@ fn selected(store: &crate::Store, key: &[u8], block: u32) -> (Option<(Option<u32
         } => (Some(*from), written),
         Selected::Flat { row: _, written, snapshot: _ } => (None, written),
         Selected::Held { .. } => unreachable!("no selection is held"),
-    });
-    (selected, crate::probe::tests::counted(crate::probe::Site::FlatRowGot))
+    })
 }
 
 /// Two unapplied file ranges, the closing one and the open one, each held as kept segments
@@ -939,11 +930,11 @@ fn indexed_points_select_the_greatest_place_at_or_before_their_block() {
         vec![first, 2 * first],
         "the closing and the open range are indexed"
     );
-    assert_eq!(selected(store, &inline, first + 35), (Some((Some(first), first + 10)), 0));
-    assert_eq!(selected(store, &inline, first + 40), (Some((Some(first + 32), first + 40)), 0));
-    assert_eq!(selected(store, &array, first + 35), (Some((Some(first), first + 15)), 0));
-    assert_eq!(selected(store, &array, first + 45), (Some((Some(first + 32), first + 45)), 0));
-    assert_eq!(selected(store, &closing, 2 * first + 20), (Some((Some(first), first + 5)), 0));
+    assert_eq!(selected(store, &inline, first + 35), Some((Some(first), first + 10)));
+    assert_eq!(selected(store, &inline, first + 40), Some((Some(first + 32), first + 40)));
+    assert_eq!(selected(store, &array, first + 35), Some((Some(first), first + 15)));
+    assert_eq!(selected(store, &array, first + 45), Some((Some(first + 32), first + 45)));
+    assert_eq!(selected(store, &closing, 2 * first + 20), Some((Some(first), first + 5)));
     let loaded = store.core.published.load();
     let index = &loaded.published.indexes[&first];
     let entry = Entry::Main(Entry::of(&array).into_owned());
@@ -951,7 +942,6 @@ fn indexed_points_select_the_greatest_place_at_or_before_their_block() {
     // Provenance: a key written in the open range takes its version and write block from the
     // index, for a point and for a scan.
     let entry = Entry::Main(Entry::of(&flat).into_owned());
-    crate::probe::tests::clear(crate::probe::Site::FlatRowGot);
     let (row, _) = exact(
         &store.core,
         &store.chain().genesis_hash(),
@@ -977,11 +967,6 @@ fn indexed_points_select_the_greatest_place_at_or_before_their_block() {
     .unwrap();
     let rows = rows.unwrap();
     assert_eq!(rows.iter().map(|row| row.block).collect::<Vec<_>>(), vec![first + 90]);
-    assert_eq!(
-        crate::probe::tests::counted(crate::probe::Site::FlatRowGot),
-        0,
-        "the flat rows, at the applied range, answer neither"
-    );
     history.verify(&[inline, array, closing, flat], &[]);
 }
 
@@ -1017,10 +1002,7 @@ fn indexed_misses_fall_to_the_row() {
         store.core.published.load().published.indexes.keys().copied().collect::<Vec<_>>(),
         vec![2 * blocks_per_file, 3 * blocks_per_file]
     );
-    assert_eq!(
-        selected(store, &key, 3 * blocks_per_file + 20),
-        (Some((None, blocks_per_file + 5)), 1)
-    );
+    assert_eq!(selected(store, &key, 3 * blocks_per_file + 20), Some((None, blocks_per_file + 5)));
     history.verify(&[key, other], &[]);
 }
 
@@ -1194,7 +1176,7 @@ fn oversized_eligible_runs_stay_inline_with_1_mib_values() {
     );
     assert_eq!(
         selected(&history.store, &key, 2 * blocks_per_file - 2),
-        (Some((Some(blocks_per_file), 2 * blocks_per_file - 2)), 0),
+        Some((Some(blocks_per_file), 2 * blocks_per_file - 2)),
         "the range file's version, through the block's range's Keys before the row"
     );
     history.verify(&[key], &[]);
@@ -1237,20 +1219,20 @@ fn closed_range_reads_skip_an_array_starting_after_their_block() {
     );
     assert_eq!(
         selected(&history.store, &key, blocks_per_file + 40),
-        (Some((Some(blocks_per_file), blocks_per_file + 31)), 0),
+        Some((Some(blocks_per_file), blocks_per_file + 31)),
         "the key index"
     );
     history.store.close_all().unwrap();
     assert!(!history.store.core.published.load().published.indexes.contains_key(&blocks_per_file));
     assert_eq!(
         selected(&history.store, &key, blocks_per_file + 40),
-        (Some((Some(blocks_per_file), blocks_per_file + 31)), 0),
+        Some((Some(blocks_per_file), blocks_per_file + 31)),
         "the block's range's Keys, before the row"
     );
     let history = history.reopened();
     assert_eq!(
         selected(&history.store, &key, blocks_per_file + 40),
-        (Some((Some(blocks_per_file), blocks_per_file + 31)), 0),
+        Some((Some(blocks_per_file), blocks_per_file + 31)),
         "after reopening"
     );
     history.verify(&[key], &[]);

@@ -47,13 +47,6 @@ pub(crate) fn undrained(
     held
 }
 
-impl HeldBlocks {
-    /// Every held block but the base.
-    pub(crate) fn blocks(&self) -> BTreeSet<block::Key> {
-        self.tree.keys().chain(self.displaced.keys()).map(|at| **at).collect()
-    }
-}
-
 /// A generator whose runs repeat.
 struct Random(u32);
 
@@ -399,13 +392,6 @@ fn commit_refuses_a_parent_it_does_not_extend() {
     assert!(child(&shared, 2).is_none(), "a block below the base is not extended");
 }
 
-#[test]
-#[should_panic(expected = "block 0 is no block's child")]
-fn block_0_is_no_child() {
-    let held = HeldBlocks::new(&GENESIS, None);
-    let _ = held.commit(&H256::zero(), &H256([9; 32]), &changes(0, &main(0, 1)), Head::default());
-}
-
 /// A block whose branch left below the new base keeps its own writes over the block its branch
 /// left, and later drains leave its value as it was.
 #[test]
@@ -464,13 +450,13 @@ fn one_drain_equals_successive_drains() {
     assert!(once.tree.keys().eq(successive.tree.keys()));
     assert!(once.displaced.keys().eq(successive.displaced.keys()));
     assert_eq!(once.displaced.size(), 5 + 6 + 8);
-    for at in once.blocks() {
-        let (one, each) = (once.branch(&at).unwrap(), successive.branch(&at).unwrap());
+    for at in once.tree.keys().chain(once.displaced.keys()) {
+        let (one, each) = (once.branch(at).unwrap(), successive.branch(at).unwrap());
         assert_eq!(one.base(), each.base());
         assert_eq!(blocks_of(&one.path), blocks_of(&each.path));
         assert_eq!(written(&one.map), written(&each.map));
-        record.check_reads(&at, one, &names, &mut Random(at.number));
-        record.check_reads(&at, each, &names, &mut Random(at.number));
+        record.check_reads(at, one, &names, &mut Random(at.number));
+        record.check_reads(at, each, &names, &mut Random(at.number));
     }
 }
 

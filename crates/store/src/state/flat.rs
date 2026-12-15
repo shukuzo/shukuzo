@@ -414,7 +414,6 @@ impl Lookup for Found {
     ) -> Result<Self, StoreError> {
         let out = match &row {
             Kept::Head(head) if matches!(head.value().held, Held::Out(_)) => {
-                crate::probe::count(crate::probe::Site::FlatValueGot, 1);
                 Some(values.get(key)?.ok_or(StoreError::MissingRecord)?)
             }
             Kept::Head(_) | Kept::Grave(_) => None,

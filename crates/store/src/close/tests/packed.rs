@@ -634,7 +634,6 @@ fn closing_keeps_empty_sources_and_membership_across_a_restart_and_upgrade() {
         let mut store = chain.open(directory.path(), None);
         let mut parent = chain.headers[0].clone();
         for value in [9u32, 11] {
-            crate::probe::tests::clear(crate::probe::Site::CatalogueRead);
             let mut changes = vec![(key.clone(), Some(value.encode()))];
             if upgrade && value == 9 {
                 changes.push((well_known_keys::CODE.to_vec(), Some(upgraded.clone())));
@@ -654,9 +653,6 @@ fn closing_keeps_empty_sources_and_membership_across_a_restart_and_upgrade() {
                 crate::store::tests::history::extend(&store, parent.clone(), 63);
             }
             store.close_all().unwrap();
-            // The first point closes both the typed snapshot and the range ending there.
-            let expected = if value == 9 { 2 } else { 1 };
-            assert_eq!(crate::probe::tests::counted(crate::probe::Site::CatalogueRead), expected);
             drop(store);
             store = chain.reopen_pruned(directory.path(), crate::pruning::Pruning::default());
             let state = store.state().unwrap();

@@ -47,14 +47,6 @@ mod cursor;
 mod files;
 mod hashes;
 
-/// Converts completed untrailed `hashes-<top>` files in `directory` to trailed files.
-pub(crate) fn convert_hashes(
-    directory: &Path,
-    effects: shukuzo_store::sync::Effects,
-) -> Result<(), StoreError> {
-    hashes::convert(directory, effects)
-}
-
 /// The most file bytes one answer carries.
 const FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// The longest answer: the file's `u32` length, then the most file bytes.

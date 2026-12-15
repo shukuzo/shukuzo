@@ -3,18 +3,14 @@ use core::{fmt, slice};
 use std::sync::Arc;
 
 use arrow::array::Array;
-
+use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::Entry;
 
-use crate::file::Storage;
+use crate::file::{self, Storage};
 use crate::import::index::identity::Occurrence;
 use crate::import::index::{RunBuilder, Runs, fill};
-use crate::import::{History, require_active};
-use crate::{Store, StoreError, availability, file};
-use shukuzo_core::memory::{Budget, Charge};
-
-/// How long a lookup waits for the closing slot before it checks its cancellation again.
-const CLOSING_POLL: core::time::Duration = core::time::Duration::from_millis(50);
+use crate::import::History;
+use crate::{Store, StoreError, availability};
 
 // The single-row batch's Vec reserves four slots for this row type.
 const ROW_SLOTS: usize = 4;
@@ -299,7 +295,7 @@ impl Index {
         admission: &'index mut Charge,
         active: &'index dyn Fn() -> bool,
     ) -> Result<Candidates<'index>, StoreError> {
-        require_active(Some(active))?;
+        crate::import::require_active(Some(active))?;
         let charge = self.workspace(admission, prefix.len())?;
         Ok(Candidates {
             index: self,
@@ -361,7 +357,7 @@ impl<'index> Candidates<'index> {
         rows: &mut file::raw::paged::rows::KeyRows<'index>,
         required: usize,
     ) -> Result<(file::Row, Charge), StoreError> {
-        require_active(Some(self.active))?;
+        crate::import::require_active(Some(self.active))?;
         if self.left == 0 {
             return Err(StoreError::TooManyRows);
         }
@@ -370,7 +366,7 @@ impl<'index> Candidates<'index> {
         let sized = required.checked_sub(scanned).and_then(|bytes| bytes.checked_add(slots));
         let output = sized.ok_or(StoreError::SizeOverflow)?;
         let held = self.index.workspace(self.admission, output)?;
-        require_active(Some(self.active))?;
+        crate::import::require_active(Some(self.active))?;
         // reason: required sizes exactly the next row; read cannot fit another.
         let mut page = rows.read(required)?.expect("a selected row is sized");
         // reason: a sized key-order read returns its selected row.
@@ -394,8 +390,9 @@ impl<'index> Candidates<'index> {
     }
 
     fn read(&mut self) -> Result<Option<(file::Row, Charge)>, StoreError> {
+        // Bound: each pass yields a row or consumes one piece from self.files until exhausted.
         loop {
-            require_active(Some(self.active))?;
+            crate::import::require_active(Some(self.active))?;
             match self.current.take() {
                 Some(Reading::File(mut rows)) => {
                     let required = rows.required_with(Some(&|| !(self.active)()))?;
@@ -404,7 +401,7 @@ impl<'index> Candidates<'index> {
                         self.current = Some(Reading::File(rows));
                         return Ok(Some(row));
                     }
-                    require_active(Some(self.active))?;
+                    crate::import::require_active(Some(self.active))?;
                     self.working = None;
                 }
                 Some(Reading::Open { mut rows, blocks }) => {
@@ -435,7 +432,7 @@ impl<'index> Candidates<'index> {
                     let bytes =
                         workspace.checked_add(self.prefix.len()).ok_or(StoreError::SizeOverflow)?;
                     let mut working = self.index.workspace(self.admission, bytes)?;
-                    require_active(Some(self.active))?;
+                    crate::import::require_active(Some(self.active))?;
                     let pages = pin.into_region(&region, opening, workspace)?;
                     let rows = file::raw::paged::rows::KeyRows::new(
                         pages,
@@ -447,7 +444,7 @@ impl<'index> Candidates<'index> {
                     if let Some(prepared) = &mut working.prepared {
                         prepared.grow(cursor)?;
                     }
-                    require_active(Some(self.active))?;
+                    crate::import::require_active(Some(self.active))?;
                     self.current = Some(Reading::File(rows));
                     self.working = Some(working);
                 }
@@ -508,7 +505,7 @@ pub(crate) fn prepare(
         return Err(StoreError::InvalidSource);
     }
     history.lookup_bounds(&entry, &blocks)?;
-    require_active(Some(active))?;
+    crate::import::require_active(Some(active))?;
     let mut charge = budget
         .charge(availability::entry_bytes(&entry)? + size_of::<Index>() + 2 * size_of::<usize>())?;
     let open = history
@@ -533,7 +530,6 @@ pub(crate) fn prepare(
             open,
             tail: Vec::new(),
         };
-        ensure(store, &coverage, &blocks, active)?;
         kinds.push(coverage);
     }
     let latest = store.core().published.load_full();
@@ -542,8 +538,9 @@ pub(crate) fn prepare(
     for coverage in &mut kinds {
         let occurrence = coverage.occurrence;
         let mut next = Some(*blocks.start());
+        // Bound: next advances past each covering file's end block until past blocks or unfiled.
         while let Some(from) = next.filter(|from| blocks.contains(from) && coverage.filed(*from)) {
-            require_active(Some(active))?;
+            crate::import::require_active(Some(active))?;
             let Some((binding, held)) = covered(&catalogue, coverage.at(from), from) else {
                 history.lookup_sources(store, &entry, occurrence, &(from..=from), Some(budget))?;
                 return Err(fill::refusal(store, &entry, occurrence, from, budget, active));
@@ -557,50 +554,8 @@ pub(crate) fn prepare(
                 tail(store, &history, &entry, occurrence, open, prefixes, budget, active)?;
         }
     }
-    require_active(Some(active))?;
+    crate::import::require_active(Some(active))?;
     Ok(Index { history, entry, blocks, catalogue, kinds, charge })
-}
-
-/// Derives the files of each closed unit of `blocks` at or above the fill's mark where `coverage`
-/// lacks one, as the fill derives the unit, one unit per hold of the closing slot. A file below
-/// the mark, or one whose sources or derivation refuse, is left for the caller to refuse. A
-/// reader, which writes nothing, refuses a unit the fill has yet to derive.
-fn ensure(
-    store: &Arc<Store>,
-    coverage: &Coverage,
-    blocks: &RangeInclusive<u32>,
-    active: &dyn Fn() -> bool,
-) -> Result<(), StoreError> {
-    let mut next = Some(*blocks.start());
-    let mut derived = None;
-    while let Some(from) = next.filter(|from| blocks.contains(from) && coverage.filed(*from)) {
-        let latest = store.core().published.load_full();
-        let Some(mark) = fill::mark(&latest)? else { return Ok(()) };
-        if let Some((_, held)) = covered(&latest.published.catalogue, coverage.at(from), from) {
-            next = held.record().range.blocks().end().checked_add(1);
-        } else if from < mark || derived.replace(from) == Some(from) {
-            return Ok(());
-        } else if store.core().db.reads_only() {
-            return Err(StoreError::FillingIndex { mark, block: from });
-        } else {
-            let _closing_guard = producer(store, active)?;
-            fill::lookup(store, from)?;
-        }
-    }
-    Ok(())
-}
-
-/// The next publisher owns the same slot as closing and pruning.
-fn producer<'store>(
-    store: &'store Store,
-    active: &dyn Fn() -> bool,
-) -> Result<parking_lot::MutexGuard<'store, Option<crate::store::CommittedHead>>, StoreError> {
-    loop {
-        require_active(Some(active))?;
-        if let Some(slot) = store.closing().try_lock_for(CLOSING_POLL) {
-            return Ok(slot);
-        }
-    }
 }
 
 pub(crate) fn covered<'catalogue>(
@@ -633,8 +588,9 @@ fn tail(
     let mut pieces = Vec::new();
     let mut charge = budget.charge(0)?;
     let mut next = Some(*blocks.start());
+    // Bound: next advances past each piece's end block until past blocks.end().
     while let Some(from) = next.filter(|from| blocks.contains(from)) {
-        require_active(Some(active))?;
+        crate::import::require_active(Some(active))?;
         let through = match occurrence {
             Occurrence::Keys => key_end(history, entry, from, *blocks.end())?,
             Occurrence::Events | Occurrence::Signers => *blocks.end(),
@@ -715,7 +671,7 @@ pub(crate) fn derive(
         budget,
         active,
         &mut |rows, _held| {
-            require_active(active)?;
+            crate::import::require_active(active)?;
             for row in rows {
                 if prefixes.iter().any(|prefix| row.key().starts_with(prefix)) {
                     ordered.push(row)?;

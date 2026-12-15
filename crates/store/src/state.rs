@@ -98,11 +98,22 @@ fn widen(slot: u32) -> usize {
     usize::try_from(slot).expect("a slot fits in a pointer width")
 }
 
+cfg_select! {
+    test => {
+        /// The pause stimulus set by overlay race tests.
+        type OverlayPause = parking_lot::Mutex<Option<tests::Pause>>;
+    }
+    _ => {
+        /// Nothing: production pauses nothing.
+        type OverlayPause = ();
+    }
+}
+
 /// The store's held blocks, as the point the tests pause their reads at.
 #[derive(Default)]
 pub(crate) struct NonCanonicalOverlay {
-    /// The pause points, which the tests hook.
-    counts: crate::Counted,
+    /// The pause stimulus, which the overlay race tests set.
+    pause: OverlayPause,
 }
 
 /// The points of a retirement and of the reads that race it, at which a test pauses one side.
@@ -118,12 +129,22 @@ pub(crate) enum OverlayEvent {
 }
 
 impl NonCanonicalOverlay {
-    /// Runs the hook a test set for `site`, one of the held blocks' pause points.
-    pub(crate) fn reach(&self, site: crate::probe::Site<'_>) {
+    /// Runs the pause stimulus a test set for `point`.
+    pub(crate) fn pause(&self, point: OverlayEvent) {
         cfg_select! {
-            test => self.counts.reach(site),
+            test => tests::pause(&self.pause, point),
             _ => {
-                let _ = (&self.counts, site);
+                let _ = (&self.pause, point);
+            }
+        }
+    }
+
+    /// Runs the displacement pause stimulus when any displaced block held state.
+    pub(crate) fn displaced(&self, left: &[Arc<crate::unfinalized::Imported>]) {
+        cfg_select! {
+            test => tests::displaced(&self.pause, left),
+            _ => {
+                let _ = (&self.pause, left);
             }
         }
     }
@@ -209,10 +230,9 @@ impl BlockOverlay {
     /// it. Previously captured lineages keep their payloads.
     pub(crate) fn release(&self) {
         // reason: a block is drained once, while its generation still holds its payload.
-        let changes =
+        let _changes_guard =
             self.0.changes.swap(None).expect("a drained block keeps its payload until its release");
-        self.0.rows.reach(crate::probe::Site::Overlay(OverlayEvent::Taken));
-        drop(changes);
+        self.0.rows.pause(OverlayEvent::Taken);
     }
 
     /// A block with its payload and the tries of its state.
@@ -922,7 +942,7 @@ impl FlatStorage {
         hash: &H256,
         prefix: &Prefix<'_>,
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        self.overlay().reach(crate::probe::Site::Overlay(OverlayEvent::Classified));
+        self.overlay().pause(OverlayEvent::Classified);
         let position = match child {
             Some(child) => (
                 // reason: KeySpacedDBMut prepends child.keyspace() to every child node prefix.

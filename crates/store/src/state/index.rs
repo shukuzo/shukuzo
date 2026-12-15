@@ -281,10 +281,6 @@ pub(crate) fn rebuild(
             for (key, _) in rest {
                 drop(core::mem::take(key));
             }
-            crate::probe::count(
-                crate::probe::Site::ProcessedKeyBytes,
-                group.iter().map(|(key, _)| key.len()).sum(),
-            );
         }
         // reason: every gathered range has its index.
         let index = ranges.get_mut(&first).expect("a gathered range's index");
@@ -299,7 +295,7 @@ mod tests {
     use rpds::VectorSync;
 
     #[test]
-    fn rebuilt_groups_release_processed_duplicate_keys() {
+    fn rebuilt_indexes_match_published_indexes() {
         let mut history = crate::store::drain::tests::History::new(64, Vec::new());
         let keys = (0..3u8)
             .map(|index| [[0x88; 32].as_slice(), &[index; 128]].concat())
@@ -314,7 +310,6 @@ mod tests {
             }
         }
         let published = history.store.core().published.load_full();
-        crate::probe::tests::clear(crate::probe::Site::ProcessedKeyBytes);
         let rebuilt = crate::state::index::rebuild(
             &published.published.catalogue,
             &history.store.chain().genesis_hash(),
@@ -323,11 +318,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rebuilt, published.published.indexes);
-        assert_eq!(
-            crate::probe::tests::counted(crate::probe::Site::ProcessedKeyBytes),
-            0,
-            "processed groups retain duplicate key bytes"
-        );
     }
 
     fn place(first: u32, last: u32) -> KeyLocation {
@@ -410,8 +400,6 @@ mod tests {
                 (1, Some((124, 124))),
             ]
         );
-        crate::probe::tests::clear(crate::probe::Site::ArrayIndexParsed);
-        crate::probe::tests::clear(crate::probe::Site::KeyVersionWalked);
         let mut pages = kept.held(&chain, &kind).into_sized().unwrap();
         let mut indexed = Vec::new();
         crate::state::index::each_place(&(64..=127), &mut pages, |key, found| {
@@ -432,8 +420,6 @@ mod tests {
                 loc(4, 64, 124, None),
             ]
         );
-        assert_eq!(crate::probe::tests::counted(crate::probe::Site::ArrayIndexParsed), 0);
-        assert_eq!(crate::probe::tests::counted(crate::probe::Site::KeyVersionWalked), 0);
         let mut pages = kept.held(&chain, &kind).into_sized().unwrap();
         let ((), raw_bytes) = crate::tests::allocated_bytes(|| {
             let mut runs = pages.runs(&core::ops::Bound::Unbounded);

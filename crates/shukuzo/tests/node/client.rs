@@ -250,6 +250,7 @@ fn commit_source(
     let source_directory = shukuzo_test_utils::directory::scratch();
     let source = history.open(source_directory.path());
     shukuzo_test_support::commit_history!(
+        shukuzo_store,
         source,
         [parent, target, following],
         fragments.iter().map(|fragment| &fragment.justification).collect::<Vec<_>>(),
@@ -1803,10 +1804,11 @@ fn runtime_calls_share_the_head_cache_across_upgrades() {
             &[spec::fork(0, (genesis.hash(), 0))],
         ))
         .unwrap();
-        let (config, command) =
+        let (mut config, command) =
             node::configuration(&document, directory.path(), &["--sync=full"], 32);
-        assert_eq!(config.executor.runtime_cache_size, 2);
+        assert_eq!(config.executor.runtime_cache_size, 16);
         assert_eq!(config.executor.max_runtime_instances, 64);
+        config.executor.runtime_cache_size = 2;
         let (store, storage) = node::store(&config, &command, &document).unwrap();
         let mut service =
             service::new_partial(&config, Arc::clone(&store), storage.clone()).unwrap();

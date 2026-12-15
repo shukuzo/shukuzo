@@ -89,23 +89,12 @@ impl Request {
     }
 }
 
-/// The first byte of the development-format pruning record converted from version 11.
-const SOURCE_RECORD: u8 = 2;
-
 impl Pruning {
     /// Reads a stored record; SCALE refuses a zero count and any trailing bytes as it decodes.
     pub(crate) fn decode(mut stored: &[u8]) -> Result<Self, StoreError> {
         match <(Option<NonZeroU32>, Option<NonZeroU32>)>::decode_all(&mut stored) {
             Ok((states, blocks)) => Ok(Self { states, blocks }),
-            Err(_) => Err(StoreError::UnsupportedPruning),
-        }
-    }
-
-    /// Reads the version-11 tagged pruning record during one-time conversion.
-    pub(crate) fn decode_source(mut stored: &[u8]) -> Result<Self, StoreError> {
-        match <(u8, Option<NonZeroU32>, Option<NonZeroU32>)>::decode_all(&mut stored) {
-            Ok((SOURCE_RECORD, states, blocks)) => Ok(Self { states, blocks }),
-            Ok(_) | Err(_) => Err(StoreError::UnsupportedPruning),
+            Err(_) => Err(StoreError::MalformedRecord),
         }
     }
 
