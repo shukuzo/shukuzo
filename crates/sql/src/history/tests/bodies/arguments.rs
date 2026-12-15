@@ -12,7 +12,6 @@ use shukuzo_test_support::runtime;
 use sp_runtime::{MultiAddress, OpaqueExtrinsic};
 use sp_storage::well_known_keys;
 
-use crate::arguments;
 use crate::history::tests::{self, bodies};
 
 #[derive(Encode, TypeInfo)]
@@ -155,7 +154,7 @@ async fn query_arguments_reencode_exactly() {
                     [prefix.clone(), encoded([3, 5][row])].concat()
                 );
                 let field = index_domain.field();
-                let array = arguments::array(&parameter, field).unwrap();
+                let array = crate::relation::array(&parameter, field).unwrap();
                 let bytes =
                     index_domain.literal(array.as_ref(), 0, None, &mut charge).unwrap().unwrap();
                 assert_eq!(bytes, encoded([3, 5][row]), "index");
@@ -231,7 +230,7 @@ async fn a_fixed_width_key_accepts_only_values_in_its_domain() {
     }
     let short =
         session.prepare(sql, vec![ScalarValue::Binary(Some(vec![7; 31]))].into(), false).await;
-    let error = short.err().expect("a wrong-width binary key must be refused");
+    let error = short.expect_err("a wrong-width binary key must be refused");
     assert_eq!(
         crate::wording(&error).to_string(),
         "Byte slice does not have the same length as FixedSizeBinaryBuilder value lengths"
@@ -243,11 +242,11 @@ async fn a_fixed_width_key_accepts_only_values_in_its_domain() {
             false,
         )
         .await;
-    let error = account_binary.err().expect("raw binary must not bind an account key");
+    let error = account_binary.expect_err("raw binary must not bind an account key");
     assert_eq!(crate::wording(&error).to_string(), "argument cannot convert Binary to Utf8View");
     let text = session
         .prepare(sql, vec![ScalarValue::Utf8(Some(String::from("text")))].into(), false)
         .await;
-    let error = text.err().expect("a text value does not bind a binary key");
+    let error = text.expect_err("a text value does not bind a binary key");
     assert!(error.to_string().contains("fixed binary of 32 bytes requires 0x"), "{error}");
 }

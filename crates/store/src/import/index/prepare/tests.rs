@@ -7,6 +7,8 @@ use scale_info::TypeInfo as _;
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use sp_core::crypto::AccountId32;
 
+use crate::import::Occurrence;
+
 #[test]
 fn index_preparation_refuses_foreign_history_and_non_index_entries_without_writes() {
     use crate::store::tests::Signed;
@@ -56,7 +58,7 @@ fn index_preparation_refuses_foreign_history_and_non_index_entries_without_write
             .prepare_lookup(
                 capture,
                 entry,
-                super::Occurrence::Keys,
+                Occurrence::Keys,
                 blocks.clone(),
                 &[&[]],
                 &budget,
@@ -74,7 +76,7 @@ fn index_preparation_refuses_foreign_history_and_non_index_entries_without_write
         assert_eq!(budget.remaining(), budget.limit());
     }
     let error = store
-        .prepare_lookup(history, index, super::Occurrence::Keys, blocks, &[&[]], &budget, &|| false)
+        .prepare_lookup(history, index, Occurrence::Keys, blocks, &[&[]], &budget, &|| false)
         .unwrap_err();
     assert!(matches!(error, crate::StoreError::QueryClosed), "{error}");
     assert_eq!((snapshot(&store), snapshot(&foreign)), before);
@@ -162,7 +164,7 @@ fn prepared(
 ) -> (shukuzo_test_utils::directory::Scratch, Arc<crate::Store>, super::Index, Arc<Budget>) {
     let Captured { directory, store, history, entry, blocks, budget } = captured(first, count);
     let index = store
-        .prepare_lookup(history, entry, super::Occurrence::Keys, blocks, &[&[]], &budget, &|| true)
+        .prepare_lookup(history, entry, Occurrence::Keys, blocks, &[&[]], &budget, &|| true)
         .unwrap();
     (directory, store, index, budget)
 }
@@ -176,7 +178,7 @@ fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
         .prepare_lookup(
             Arc::clone(&history),
             entry.clone(),
-            super::Occurrence::Keys,
+            Occurrence::Keys,
             33..=287,
             &[&[]],
             &budget,
@@ -202,7 +204,7 @@ fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
             .prepare_lookup(
                 Arc::clone(&history),
                 entry.clone(),
-                super::Occurrence::Keys,
+                Occurrence::Keys,
                 33..=33 + count - 1,
                 &[&[]],
                 &budget,
@@ -294,7 +296,7 @@ fn prepared_prefix_rows_release_partial_reservations_on_external_refusal() {
         .prepare_lookup(
             captured.history(),
             captured.entry().clone(),
-            super::Occurrence::Keys,
+            Occurrence::Keys,
             captured.blocks(),
             &[&[]],
             &prepared,
@@ -376,7 +378,7 @@ fn native_prepared(
 ) -> (shukuzo_test_utils::directory::Scratch, Arc<crate::Store>, crate::import::Index, Arc<Budget>)
 {
     let (directory, store, mut index, budget) = prepared(3, 4);
-    let physical = super::Occurrence::Keys.entry(index.entry()).unwrap();
+    let physical = Occurrence::Keys.entry(index.entry()).unwrap();
     let kind = crate::file::Storage::Changes(physical);
     let file_kind = crate::file::Kind::Storage(kind.clone());
     let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
@@ -542,14 +544,14 @@ fn lookups_before_the_start_refuse_as_unavailable() {
     let head = store.finalized(None).unwrap().unwrap();
     let index = Entry::Index(crate::import::index::tests::path(AccountId32::type_info()));
     let lookups = [
-        (super::Occurrence::Keys, 4093..=4095),
-        (super::Occurrence::Events, 4093..=4095),
-        (super::Occurrence::Signers, 4093..=4095),
-        (super::Occurrence::Keys, 4092..=4095),
-        (super::Occurrence::Keys, 4091..=4095),
-        (super::Occurrence::Events, 4091..=4095),
-        (super::Occurrence::Keys, 4090..=4095),
-        (super::Occurrence::Events, 4090..=4095),
+        (Occurrence::Keys, 4093..=4095),
+        (Occurrence::Events, 4093..=4095),
+        (Occurrence::Signers, 4093..=4095),
+        (Occurrence::Keys, 4092..=4095),
+        (Occurrence::Keys, 4091..=4095),
+        (Occurrence::Events, 4091..=4095),
+        (Occurrence::Keys, 4090..=4095),
+        (Occurrence::Events, 4090..=4095),
     ];
     assert_eq!(
         crate::import::index::tests::lookup_outcomes(&store, &head, &index, &lookups),
@@ -564,4 +566,36 @@ fn lookups_before_the_start_refuse_as_unavailable() {
             "Events 4090..=4095: Unavailable MissingCode { block: 4089 }",
         ]
     );
+}
+
+#[test]
+fn owned_cursor_steps_across_closed_and_open_pieces_and_releases_on_drop() {
+    let Captured { directory: _directory, store, history, entry, blocks: _, budget } =
+        captured(33, 256);
+    let index = store
+        .prepare_lookup(history, entry, Occurrence::Keys, 33..=288, &[&[]], &budget, &|| true)
+        .unwrap();
+    let before = budget.remaining();
+    let admit = budget.charge(0).unwrap();
+    let mut cursor = index.cursor_in(Occurrence::Keys, 33..=288, &[], usize::MAX, &admit).unwrap();
+    let mut blocks = Vec::new();
+    let mut piece_end = index.piece_end(Occurrence::Keys, 33, 288).unwrap();
+    assert_eq!(piece_end, 63);
+    assert_eq!(index.piece_start(Occurrence::Keys, 33, 288).unwrap(), 288);
+    assert_eq!(index.piece_start(Occurrence::Keys, 33, 287).unwrap(), 256);
+    while let Some(row) = cursor.advance(&index, &admit) {
+        let (row, _charge) = row.unwrap();
+        blocks.push(row.block);
+        if blocks.len() == 2 {
+            // Pausing mid-scan keeps the cursor alive with its charge, then dropping releases all.
+            piece_end = row.block;
+            break;
+        }
+    }
+    assert_eq!(blocks.len(), 2);
+    assert!(piece_end >= 33);
+    assert!(budget.remaining() < before);
+    drop(cursor);
+    assert_eq!(admit.bytes(), 0);
+    assert_eq!(budget.remaining(), before);
 }

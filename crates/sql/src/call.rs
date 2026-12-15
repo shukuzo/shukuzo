@@ -1,6 +1,6 @@
 use crate::error::{SqlError, external};
 use crate::tables::Statement;
-use crate::{arguments, status, table};
+use crate::{status, table};
 use arrow::array::{ArrayRef, NullArray, RecordBatch, UInt32Array};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use core::ops::RangeInclusive;
@@ -146,16 +146,22 @@ struct Pin {
     hash: H256,
 }
 
+fn require_state(
+    statement: &Statement,
+    request: &Request,
+    blocks: &RangeInclusive<u32>,
+) -> Result<()> {
+    statement
+        .view
+        .require_state_range(&statement.tables.head, blocks)
+        .map_err(external("runtime call state coverage"))
+        .map_err(|error| error.context(format!("{request} over blocks {blocks:?}")))
+}
+
 impl Pin {
     fn new(statement: &Statement, request: &Request) -> Result<Self> {
         let tables = &statement.tables;
-        statement
-            .view
-            .require_state_range(&tables.head, &request.blocks)
-            .map_err(external("runtime call state coverage"))
-            .map_err(|error| {
-                error.context(format!("{request} over blocks {:?}", request.blocks))
-            })?;
+        require_state(statement, request, &request.blocks)?;
         let first = *request.blocks.start();
         let finalized = statement
             .view
@@ -372,7 +378,7 @@ impl PartitionStream for Relation {
             "runtime call decode",
             Arc::clone(&source.views),
             ctx,
-            move |output, _active| {
+            move |output| {
                 let MemoryLimit::Finite(limit) = limit else {
                     return Err(DataFusionError::ResourcesExhausted(String::from(
                         "runtime calls require a finite query memory limit",
@@ -413,11 +419,32 @@ fn publish(
     schema::output::owned(batch, allocation).map_err(external("runtime call result"))
 }
 
+pub(crate) fn fields(
+    statement: &Statement,
+    request: &Request,
+    layout_block: u32,
+) -> Result<SchemaRef> {
+    let range = layout_block..=layout_block;
+    require_state(statement, request, &range)?;
+    let allocation = MemoryConsumer::new("runtime call declarations").register(&statement.pool);
+    let mut charge = table::charge(Arc::new(allocation))?;
+    let (_, domain) = declared::compile(&statement.view, request, range, &mut charge)?;
+    let value = if let Some(domain) = &domain {
+        let (field, owner) = domain.field_with_owner();
+        statement.retain_field(owner);
+        field
+    } else {
+        Arc::new(Field::new("value", DataType::Null, true))
+    };
+    let schema =
+        Arc::new(Schema::new(vec![Arc::new(Field::new("block", DataType::UInt32, false)), value]));
+    Ok(table::views(&schema))
+}
+
 pub(crate) fn table(
     statement: &Statement,
     executor: Arc<Executor>,
     request: &Request,
-    columns: &arguments::Columns,
     layout_block: u32,
 ) -> Result<ViewTable> {
     let (pin, declarations) = if request.blocks.is_empty() {
@@ -428,8 +455,7 @@ pub(crate) fn table(
     };
     let allocation = MemoryConsumer::new("runtime call declarations").register(&statement.pool);
     let mut charge = table::charge(Arc::new(allocation))?;
-    let (runs, domain) =
-        declared::compile(&statement.view, request, declarations, columns, &mut charge)?;
+    let (runs, domain) = declared::compile(&statement.view, request, declarations, &mut charge)?;
     let value = if let Some(domain) = &domain {
         let (field, owner) = domain.field_with_owner();
         statement.retain_field(owner);

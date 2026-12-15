@@ -25,6 +25,27 @@ const MILLIS: i128 = 1_000_000;
 
 pub(crate) fn literal(expr: &Expr) -> Option<i128> {
     let Expr::Literal(value, _) = expr else { return None };
+    value_nanos(value)
+}
+
+pub(crate) fn value(value: &ScalarValue) -> Option<i128> {
+    value_nanos(value)
+}
+
+fn value_nanos(value: &ScalarValue) -> Option<i128> {
+    if let ScalarValue::Utf8(Some(text))
+    | ScalarValue::LargeUtf8(Some(text))
+    | ScalarValue::Utf8View(Some(text)) = value
+    {
+        let time = match text.parse::<chrono::NaiveDate>() {
+            Ok(date) => date.and_time(chrono::NaiveTime::MIN).and_utc(),
+            Err(_) => chrono::DateTime::parse_from_rfc3339(text).ok()?.to_utc(),
+        };
+        return Some(
+            i128::from(time.timestamp()) * 1_000_000_000
+                + i128::from(time.timestamp_subsec_nanos()),
+        );
+    }
     instant(value)
 }
 
@@ -108,6 +129,53 @@ pub(crate) fn resolve(clock: &Clock, head: u32, time: i128, written: &str) -> Re
 pub(crate) struct Filter {
     pub span: Span<i128>,
     pub written: String,
+}
+
+/// Extracts the combined `timestamp` span and a human-readable written predicate from pushed-down
+/// `filters`.
+pub(crate) fn filter(filters: &[Expr]) -> Option<Filter> {
+    let mut combined: Option<Span<i128>> = None;
+    let mut written: Option<String> = None;
+    for expr in filters {
+        if let Some((span, _)) =
+            crate::relation::span(expr, "timestamp", literal, crate::session::STATEMENT)
+        {
+            combined = Some(match combined {
+                Some(current) => current.intersect(span),
+                None => span,
+            });
+            if written.is_none() {
+                written = Some(format_filter(expr));
+            }
+        }
+    }
+    let written = match written {
+        Some(text) => text,
+        None => String::from("timestamp"),
+    };
+    Some(Filter { span: combined?, written })
+}
+
+fn format_nanos(nanos: i128) -> String {
+    let Ok(nanos) = i64::try_from(nanos) else { return format!("{nanos}") };
+    chrono::DateTime::from_timestamp_nanos(nanos)
+        .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+}
+
+fn format_filter(expr: &Expr) -> String {
+    if let Expr::BinaryExpr(binary) = expr
+        && let Some((op, other)) = crate::relation::time_comparison(binary)
+        && let Some(nanos) = literal(other)
+    {
+        return format!("timestamp {op} '{}'", format_nanos(nanos));
+    }
+    if let Expr::Between(between) = expr
+        && !between.negated
+        && let (Some(low), Some(high)) = (literal(&between.low), literal(&between.high))
+    {
+        return format!("timestamp BETWEEN '{}' AND '{}'", format_nanos(low), format_nanos(high));
+    }
+    String::from("timestamp")
 }
 
 fn cut<F: Fn(i128) -> bool>(clock: &Clock, range: RangeInclusive<u32>, test: F) -> Result<u32> {
@@ -248,7 +316,7 @@ impl Precision {
 
 fn finer(expr: &Expr, schema: &DFSchema) -> bool {
     if let Expr::Literal(value, _) = expr {
-        return crate::arguments::time_value(value).is_some_and(|time| time % MILLIS != 0);
+        return value_nanos(value).is_some_and(|time| time % MILLIS != 0);
     }
     matches!(
         expr.get_type(schema),

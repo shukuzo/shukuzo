@@ -360,7 +360,7 @@ fn fixed_hex_operand(arguments: &[ColumnarValue], width: i32) -> Result<Columnar
         let (input, shape) = argument(arguments, &DataType::FixedSizeBinary(width))?;
         return shaped(input, shape);
     }
-    if !crate::arguments::is_binary(&value.data_type()) {
+    if !crate::relation::is_binary(&value.data_type()) {
         return Err(DataFusionError::Plan(format!(
             "fixed binary comparison requires 0x hex text or bytes, got {}",
             value.data_type()

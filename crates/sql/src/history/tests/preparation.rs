@@ -103,13 +103,42 @@ async fn versions_bind_to_their_authored_sources() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prepared_tables_end_with_statement() {
-    let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Left").to_vec();
+    let key = [
+        frame_decode::storage::encode_storage_key_prefix("Physical", "Left").as_slice(),
+        &1_u32.encode(),
+    ]
+    .concat();
+    let map_declaration = |value| {
+        metadata_code(
+            value,
+            1,
+            shukuzo_test_support::runtime::pallets_metadata(vec![v14::PalletMetadata {
+                name: "Measure",
+                storage: Some(v14::PalletStorageMetadata {
+                    prefix: "Physical",
+                    entries: vec![v14::StorageEntryMetadata {
+                        name: "Left",
+                        modifier: v14::StorageEntryModifier::Optional,
+                        ty: v14::StorageEntryType::Map {
+                            hashers: vec![v14::StorageHasher::Identity],
+                            key: meta_type::<u32>(),
+                            value: meta_type::<u32>(),
+                        },
+                        default: Vec::new(),
+                        docs: Vec::new(),
+                    }],
+                }),
+                calls: None,
+                event: None,
+                constants: Vec::new(),
+                error: None,
+                index: 7,
+            }]),
+        )
+    };
     let states: Vec<_> = (7_u32..=8)
         .map(|value| {
-            BTreeMap::from([
-                (CODE.to_vec(), metadata_code(value, 1, declaration::<u32>())),
-                (key.clone(), value.encode()),
-            ])
+            BTreeMap::from([(CODE.to_vec(), map_declaration(value)), (key.clone(), value.encode())])
         })
         .collect();
     let (directory, store, headers, mut authority, document) = setup_keeping(
@@ -140,7 +169,7 @@ async fn prepared_tables_end_with_statement() {
         )
         .await
         .unwrap();
-    let captured = Arc::downgrade(statement.captured.as_ref().unwrap());
+    let captured = Arc::downgrade(statement.captured.get().unwrap());
     drop(statement);
     append(&store, &mut authority, &headers[1], &states[0], &states[1]);
     assert_eq!(tests::close(&store), Some(4095..=4095));

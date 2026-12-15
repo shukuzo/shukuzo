@@ -1,5 +1,5 @@
+use core::fmt;
 use core::ops::RangeInclusive;
-use core::{fmt, slice};
 use std::sync::Arc;
 
 use arrow::array::Array;
@@ -27,7 +27,10 @@ pub struct Index {
 }
 
 /// The source files of an [`Index`] with the blocks each serves.
-pub struct Files<'index>(Covered<'index>);
+pub struct Files<'index> {
+    index: &'index Index,
+    state: CoverageCursor,
+}
 
 impl fmt::Debug for Files<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -39,15 +42,19 @@ impl<'index> Iterator for Files<'index> {
     type Item = (&'index Storage, RangeInclusive<u32>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.0.find_map(|piece| match piece {
-            Piece::File { kind: file::Kind::Storage(kind), kept: _, blocks } => {
-                Some((kind, blocks))
+        // Bound: each pass consumes one piece from the finite covered intervals until a file is found.
+        while let Some(piece) = self.state.next(self.index) {
+            match piece {
+                Piece::File { kind: file::Kind::Storage(kind), kept: _, blocks } => {
+                    return Some((kind, blocks));
+                }
+                Piece::File { kind: _, kept: _, blocks: _ } => {
+                    unreachable!("a lookup reads storage regions");
+                }
+                Piece::Open { kind_index: _, tail_index: _, rows: _, blocks: _ } => {}
             }
-            Piece::File { kind: _, kept: _, blocks: _ } => {
-                unreachable!("a lookup reads storage regions")
-            }
-            Piece::Open { rows: _, blocks: _ } => None,
-        })
+        }
+        None
     }
 }
 
@@ -80,43 +87,58 @@ impl Coverage {
 
 /// One source of an [`Index`]: a closed range's file or open rows held in memory.
 enum Piece<'index> {
-    File { kind: &'index file::Kind, kept: &'index crate::pin::Kept, blocks: RangeInclusive<u32> },
-    Open { rows: &'index [file::Row], blocks: RangeInclusive<u32> },
+    File {
+        kind: &'index file::Kind,
+        kept: &'index crate::pin::Kept,
+        blocks: RangeInclusive<u32>,
+    },
+    Open {
+        kind_index: usize,
+        tail_index: usize,
+        rows: &'index [file::Row],
+        blocks: RangeInclusive<u32>,
+    },
 }
 
-struct Covered<'index> {
-    index: &'index Index,
-    remaining: slice::Iter<'index, Coverage>,
-    current: Option<(&'index Coverage, u32)>,
+struct CoverageCursor {
+    kind: usize,
+    from: Option<u32>,
     blocks: RangeInclusive<u32>,
     occurrence: Option<Occurrence>,
 }
 
-impl<'index> Covered<'index> {
-    fn new(
-        index: &'index Index,
-        blocks: RangeInclusive<u32>,
-        occurrence: Option<Occurrence>,
-    ) -> Self {
-        Self { index, remaining: index.kinds.iter(), current: None, blocks, occurrence }
+impl CoverageCursor {
+    const fn new(blocks: RangeInclusive<u32>, occurrence: Option<Occurrence>) -> Self {
+        Self { kind: 0, from: None, blocks, occurrence }
     }
-}
 
-impl<'index> Iterator for Covered<'index> {
-    type Item = Piece<'index>;
+    const fn is_exhausted(&self, index: &Index) -> bool {
+        self.from.is_none() && self.kind >= index.kinds.len()
+    }
 
-    fn next(&mut self) -> Option<Self::Item> {
-        let (coverage, from) = match self.current {
-            Some(current) => current,
+    const fn clear(&mut self, index: &Index) {
+        self.from = None;
+        self.kind = index.kinds.len();
+    }
+
+    fn next<'index>(&mut self, index: &'index Index) -> Option<Piece<'index>> {
+        if self.blocks.is_empty() {
+            return None;
+        }
+        let (kind_index, coverage, from) = match self.from {
+            Some(from) => (self.kind, index.kinds.get(self.kind)?, from),
             None => {
-                let coverage = self.remaining.find(|coverage| {
+                let offset = index.kinds.get(self.kind..)?.iter().position(|coverage| {
                     self.occurrence.is_none_or(|one| coverage.occurrence == one)
                 })?;
-                (coverage, *self.blocks.start())
+                let kind_index = self.kind + offset;
+                let coverage = index.kinds.get(kind_index)?;
+                self.kind = kind_index;
+                (kind_index, coverage, *self.blocks.start())
             }
         };
         let (piece, last) = if coverage.filed(from) {
-            let ((kind, _), kept) = covered(&self.index.catalogue, coverage.at(from), from)
+            let ((kind, _), kept) = covered(&index.catalogue, coverage.at(from), from)
                 .expect("preparation validated this immutable cover");
             let mut last = (*kept.record().range.blocks().end()).min(*self.blocks.end());
             if let Some(open) = coverage.open {
@@ -124,18 +146,21 @@ impl<'index> Iterator for Covered<'index> {
             }
             (Piece::File { kind, kept, blocks: from..=last }, last)
         } else {
-            let (range, runs) = coverage
+            let (tail_index, (range, runs)) = coverage
                 .tail
                 .iter()
-                .find(|(range, _)| range.contains(&from))
+                .enumerate()
+                .find(|(_, (range, _))| range.contains(&from))
                 .expect("preparation derived every open block");
             let last = (*range.end()).min(*self.blocks.end());
-            (Piece::Open { rows: runs.rows(), blocks: from..=last }, last)
+            (Piece::Open { kind_index, tail_index, rows: runs.rows(), blocks: from..=last }, last)
         };
-        self.current = last
-            .checked_add(1)
-            .filter(|next| self.blocks.contains(next))
-            .map(|next| (coverage, next));
+        if let Some(next) = last.checked_add(1).filter(|next| self.blocks.contains(next)) {
+            self.from = Some(next);
+        } else {
+            self.from = None;
+            self.kind = kind_index + 1;
+        }
         Some(piece)
     }
 }
@@ -164,7 +189,7 @@ impl Index {
 
     /// Each source file with the blocks it serves.
     pub fn files(&self) -> Files<'_> {
-        Files(Covered::new(self, self.blocks(), None))
+        Files { index: self, state: CoverageCursor::new(self.blocks(), None) }
     }
 
     /// The pallet and entry name of a posting source prefix at `block`, when declared.
@@ -198,6 +223,89 @@ impl Index {
         )?;
         rows.prepared(Arc::clone(self));
         Ok(rows)
+    }
+
+    /// Opens an owned cursor over one occurrence kind and covered interval, borrowing the index
+    /// only during each advance.
+    pub fn cursor_in(
+        &self,
+        occurrence: Occurrence,
+        blocks: RangeInclusive<u32>,
+        prefix: &[u8],
+        limit: usize,
+        admission: &Charge,
+    ) -> Result<Candidates<(), (), ()>, StoreError> {
+        self.validate_in(occurrence, &blocks)?;
+        let state = self.open_scan(
+            CoverageCursor::new(blocks, Some(occurrence)),
+            prefix,
+            limit,
+            admission,
+            None,
+        )?;
+        Ok(Candidates { state, source: (), admission: (), active: () })
+    }
+
+    /// The last block of the single closed file or open piece covering `from` within `from..=end`.
+    pub fn piece_end(
+        &self,
+        occurrence: Occurrence,
+        from: u32,
+        end: u32,
+    ) -> Result<u32, StoreError> {
+        if from > end || from < *self.blocks.start() || end > *self.blocks.end() {
+            return Err(StoreError::InvalidRange);
+        }
+        let coverage = self
+            .kinds
+            .iter()
+            .find(|coverage| coverage.occurrence == occurrence)
+            .ok_or(StoreError::InvalidRange)?;
+        if coverage.filed(from) {
+            let (_, kept) = covered(&self.catalogue, coverage.at(from), from)
+                .expect("preparation validated this immutable cover");
+            let mut last = (*kept.record().range.blocks().end()).min(end);
+            if let Some(open) = coverage.open {
+                last = last.min(open - 1);
+            }
+            Ok(last)
+        } else {
+            let (range, _) = coverage
+                .tail
+                .iter()
+                .find(|(range, _)| range.contains(&from))
+                .expect("preparation derived every open block");
+            Ok((*range.end()).min(end))
+        }
+    }
+
+    /// The first block of the single closed file or open piece covering `to` within `start..=to`.
+    pub fn piece_start(
+        &self,
+        occurrence: Occurrence,
+        start: u32,
+        to: u32,
+    ) -> Result<u32, StoreError> {
+        if start > to || start < *self.blocks.start() || to > *self.blocks.end() {
+            return Err(StoreError::InvalidRange);
+        }
+        let coverage = self
+            .kinds
+            .iter()
+            .find(|coverage| coverage.occurrence == occurrence)
+            .ok_or(StoreError::InvalidRange)?;
+        if coverage.filed(to) {
+            let (_, kept) = covered(&self.catalogue, coverage.at(to), to)
+                .expect("preparation validated this immutable cover");
+            Ok((*kept.record().range.blocks().start()).max(start))
+        } else {
+            let (range, _) = coverage
+                .tail
+                .iter()
+                .find(|(range, _)| range.contains(&to))
+                .expect("preparation derived every open block");
+            Ok((*range.start()).max(start))
+        }
     }
 
     pub(crate) fn source(
@@ -260,9 +368,12 @@ impl Index {
         prefix: &[u8],
         limit: usize,
         admission: &'index mut Charge,
-        active: &'index dyn Fn() -> bool,
-    ) -> Result<Candidates<'index>, StoreError> {
-        self.candidates(Covered::new(self, self.blocks(), None), prefix, limit, admission, active)
+        active: &'index (dyn Fn() -> bool + Sync),
+    ) -> Result<
+        Candidates<&'index Self, &'index mut Charge, &'index (dyn Fn() -> bool + Sync)>,
+        StoreError,
+    > {
+        self.candidates(CoverageCursor::new(self.blocks(), None), prefix, limit, admission, active)
     }
 
     /// Reads one occurrence kind over a covered interval that uses the same prefix encoding.
@@ -273,17 +384,14 @@ impl Index {
         prefix: &[u8],
         limit: usize,
         admission: &'index mut Charge,
-        active: &'index dyn Fn() -> bool,
-    ) -> Result<Candidates<'index>, StoreError> {
-        availability::nonempty(&blocks)?;
-        if blocks.start() < self.blocks.start()
-            || blocks.end() > self.blocks.end()
-            || !self.kinds.iter().any(|coverage| coverage.occurrence == occurrence)
-        {
-            return Err(StoreError::InvalidRange);
-        }
+        active: &'index (dyn Fn() -> bool + Sync),
+    ) -> Result<
+        Candidates<&'index Self, &'index mut Charge, &'index (dyn Fn() -> bool + Sync)>,
+        StoreError,
+    > {
+        self.validate_in(occurrence, &blocks)?;
         self.candidates(
-            Covered::new(self, blocks, Some(occurrence)),
+            CoverageCursor::new(blocks, Some(occurrence)),
             prefix,
             limit,
             admission,
@@ -291,25 +399,53 @@ impl Index {
         )
     }
 
+    fn validate_in(
+        &self,
+        occurrence: Occurrence,
+        blocks: &RangeInclusive<u32>,
+    ) -> Result<(), StoreError> {
+        availability::nonempty(blocks)?;
+        if blocks.start() < self.blocks.start()
+            || blocks.end() > self.blocks.end()
+            || !self.kinds.iter().any(|coverage| coverage.occurrence == occurrence)
+        {
+            return Err(StoreError::InvalidRange);
+        }
+        Ok(())
+    }
+
     fn candidates<'index>(
         &'index self,
-        files: Covered<'index>,
+        files: CoverageCursor,
         prefix: &[u8],
         limit: usize,
         admission: &'index mut Charge,
-        active: &'index dyn Fn() -> bool,
-    ) -> Result<Candidates<'index>, StoreError> {
-        crate::import::require_active(Some(active))?;
+        active: &'index (dyn Fn() -> bool + Sync),
+    ) -> Result<
+        Candidates<&'index Self, &'index mut Charge, &'index (dyn Fn() -> bool + Sync)>,
+        StoreError,
+    > {
+        let state = self.open_scan(files, prefix, limit, admission, Some(active))?;
+        Ok(Candidates { state, source: self, admission, active })
+    }
+
+    fn open_scan(
+        &self,
+        files: CoverageCursor,
+        prefix: &[u8],
+        limit: usize,
+        admission: &Charge,
+        active: Option<&dyn Fn() -> bool>,
+    ) -> Result<PostingScan, StoreError> {
+        crate::import::require_active(active)?;
         let charge = self.workspace(admission, prefix.len())?;
-        Ok(Candidates {
-            index: self,
+        Ok(PostingScan {
             prefix: Vec::from(prefix),
             files,
             current: None,
             working: None,
             left: limit,
-            admission,
-            active,
+            completed_bytes: 0,
             _charge: charge,
         })
     }
@@ -321,17 +457,23 @@ struct Workspace {
     prepared: Option<Charge>,
 }
 
-/// The prepared rows of an [`Index`] under one key prefix.
-pub struct Candidates<'index> {
-    index: &'index Index,
+/// Owned cursor state for a prefix scan over an [`Index`].
+struct PostingScan {
     prefix: Vec<u8>,
-    files: Covered<'index>,
-    current: Option<Reading<'index>>,
+    files: CoverageCursor,
+    current: Option<Reading>,
     working: Option<Workspace>,
     left: usize,
-    admission: &'index mut Charge,
-    active: &'index dyn Fn() -> bool,
+    completed_bytes: u64,
     _charge: Workspace,
+}
+
+/// The prepared rows of an [`Index`] under one key prefix.
+pub struct Candidates<Source, Admission, Active> {
+    state: PostingScan,
+    source: Source,
+    admission: Admission,
+    active: Active,
 }
 
 /// The piece a [`Candidates`] reads: a file's rows under the prefix, or the open rows from the
@@ -340,28 +482,31 @@ pub struct Candidates<'index> {
     clippy::large_enum_variant,
     reason = "a candidate list holds one reading at a time, so boxing the file cursor would save no space and add an allocation per file"
 )]
-enum Reading<'index> {
-    File(file::raw::paged::rows::KeyRows<'index>),
-    Open { rows: slice::Iter<'index, file::Row>, blocks: RangeInclusive<u32> },
+enum Reading {
+    File(file::raw::paged::rows::KeyRows<'static>),
+    Open { kind: usize, tail: usize, row: usize, blocks: RangeInclusive<u32> },
 }
 
-impl fmt::Debug for Candidates<'_> {
+impl<Source, Admission, Active> fmt::Debug for Candidates<Source, Admission, Active> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Candidates")
-            .field("prefix", &self.prefix)
-            .field("left", &self.left)
+            .field("prefix", &self.state.prefix)
+            .field("left", &self.state.left)
             .finish_non_exhaustive()
     }
 }
 
-impl<'index> Candidates<'index> {
+impl PostingScan {
     /// Reads the row `rows` sized as `required`, charging its output.
     fn selected(
         &mut self,
-        rows: &mut file::raw::paged::rows::KeyRows<'index>,
+        index: &Index,
+        admission: &Charge,
+        active: Option<&dyn Fn() -> bool>,
+        rows: &mut file::raw::paged::rows::KeyRows<'static>,
         required: usize,
     ) -> Result<(file::Row, Charge), StoreError> {
-        crate::import::require_active(Some(self.active))?;
+        crate::import::require_active(active)?;
         if self.left == 0 {
             return Err(StoreError::TooManyRows);
         }
@@ -369,8 +514,8 @@ impl<'index> Candidates<'index> {
         let scanned = rows.key_scan_bytes()?;
         let sized = required.checked_sub(scanned).and_then(|bytes| bytes.checked_add(slots));
         let output = sized.ok_or(StoreError::SizeOverflow)?;
-        let held = self.index.workspace(self.admission, output)?;
-        crate::import::require_active(Some(self.active))?;
+        let held = index.workspace(admission, output)?;
+        crate::import::require_active(active)?;
         // reason: required sizes exactly the next row; read cannot fit another.
         let mut page = rows.read(required)?.expect("a selected row is sized");
         // reason: a sized key-order read returns its selected row.
@@ -380,7 +525,12 @@ impl<'index> Candidates<'index> {
     }
 
     /// Copies the open row `row` out under the recipient's reservation.
-    fn open_row(&mut self, row: &file::Row) -> Result<(file::Row, Charge), StoreError> {
+    fn open_row(
+        &mut self,
+        index: &Index,
+        admission: &Charge,
+        row: &file::Row,
+    ) -> Result<(file::Row, Charge), StoreError> {
         if self.left == 0 {
             return Err(StoreError::TooManyRows);
         }
@@ -388,100 +538,208 @@ impl<'index> Candidates<'index> {
             .bytes()
             .checked_add(ROW_SLOTS * size_of::<file::Row>())
             .ok_or(StoreError::SizeOverflow)?;
-        let held = self.index.workspace(self.admission, output)?;
+        let held = index.workspace(admission, output)?;
         self.left -= 1;
         Ok((row.clone(), held.output))
     }
 
-    fn read(&mut self) -> Result<Option<(file::Row, Charge)>, StoreError> {
-        // Bound: each pass yields a row or consumes one piece from self.files until exhausted.
-        loop {
-            crate::import::require_active(Some(self.active))?;
-            match self.current.take() {
-                Some(Reading::File(mut rows)) => {
-                    let required = rows.required_with(Some(&|| !(self.active)()))?;
-                    if let Some(required) = required {
-                        let row = self.selected(&mut rows, required)?;
-                        self.current = Some(Reading::File(rows));
-                        return Ok(Some(row));
-                    }
-                    crate::import::require_active(Some(self.active))?;
-                    self.working = None;
+    fn read_open(
+        &mut self,
+        index: &Index,
+        admission: &Charge,
+        kind: usize,
+        tail: usize,
+        mut row: usize,
+        blocks: RangeInclusive<u32>,
+    ) -> Result<Option<(file::Row, Charge)>, StoreError> {
+        let all = index
+            .kinds
+            .get(kind)
+            .and_then(|coverage| coverage.tail.get(tail))
+            .expect("open piece indexes the prepared index")
+            .1
+            .rows();
+        let prefix = self.prefix.as_slice();
+        // Bound: advances `row` across the finite open rows matching `prefix`.
+        while let Some(candidate) = all.get(row) {
+            if !candidate.key().starts_with(prefix) {
+                break;
+            }
+            row += 1;
+            if blocks.contains(&candidate.block) {
+                let found = self.open_row(index, admission, candidate)?;
+                self.current = Some(Reading::Open { kind, tail, row, blocks });
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    fn open_piece(
+        &mut self,
+        index: &Index,
+        admission: &Charge,
+        active: Option<&dyn Fn() -> bool>,
+    ) -> Result<bool, StoreError> {
+        match self.files.next(index) {
+            None => Ok(false),
+            Some(Piece::Open { kind_index, tail_index, rows, blocks }) => {
+                let first = rows.partition_point(|row| row.key() < self.prefix.as_slice());
+                self.current =
+                    Some(Reading::Open { kind: kind_index, tail: tail_index, row: first, blocks });
+                Ok(true)
+            }
+            Some(Piece::File { kind, kept, blocks }) => {
+                let pin = kept.held(&index.history.core().chain.genesis_hash(), kind).owned();
+                let finding = crate::pin::finding_bytes(kind, &kept.record().range)?;
+                let _finding_guard = index.workspace(admission, finding)?;
+                let (region, opening) = pin.region()?;
+                let workspace = pin.region_bytes(&region)?;
+                let bytes =
+                    workspace.checked_add(self.prefix.len()).ok_or(StoreError::SizeOverflow)?;
+                let mut working = index.workspace(admission, bytes)?;
+                crate::import::require_active(active)?;
+                let pages = pin.into_region(&region, opening, workspace)?;
+                let rows =
+                    file::raw::paged::rows::KeyRows::new(pages, blocks, Some(self.prefix.clone()));
+                let cursor = rows.key_scan_bytes()?.saturating_sub(workspace);
+                working.output.grow(cursor)?;
+                if let Some(prepared) = &mut working.prepared {
+                    prepared.grow(cursor)?;
                 }
-                Some(Reading::Open { mut rows, blocks }) => {
-                    let prefix = self.prefix.as_slice();
-                    let mut matching =
-                        rows.by_ref().take_while(|row| row.key().starts_with(prefix));
-                    if let Some(row) = matching.find(|row| blocks.contains(&row.block)) {
-                        let row = self.open_row(row)?;
-                        self.current = Some(Reading::Open { rows, blocks });
-                        return Ok(Some(row));
+                crate::import::require_active(active)?;
+                self.current = Some(Reading::File(rows));
+                self.working = Some(working);
+                Ok(true)
+            }
+        }
+    }
+
+    fn read_file(
+        &mut self,
+        index: &Index,
+        admission: &Charge,
+        active: Option<&dyn Fn() -> bool>,
+        mut rows: file::raw::paged::rows::KeyRows<'static>,
+    ) -> Result<Option<(file::Row, Charge)>, StoreError> {
+        let required = match active {
+            Some(active) => rows.required_with(Some(&|| !active())),
+            None => rows.required_with(None),
+        };
+        let required = match required {
+            Ok(required) => required,
+            Err(error) => {
+                self.completed_bytes =
+                    self.completed_bytes.saturating_add(rows.reads().requested_bytes);
+                return Err(error);
+            }
+        };
+        if let Some(required) = required {
+            let row = match self.selected(index, admission, active, &mut rows, required) {
+                Ok(row) => row,
+                Err(error) => {
+                    self.completed_bytes =
+                        self.completed_bytes.saturating_add(rows.reads().requested_bytes);
+                    return Err(error);
+                }
+            };
+            self.current = Some(Reading::File(rows));
+            return Ok(Some(row));
+        }
+        self.completed_bytes = self.completed_bytes.saturating_add(rows.reads().requested_bytes);
+        crate::import::require_active(active)?;
+        self.working = None;
+        Ok(None)
+    }
+
+    fn read(
+        &mut self,
+        index: &Index,
+        admission: &Charge,
+        active: Option<&dyn Fn() -> bool>,
+    ) -> Result<Option<(file::Row, Charge)>, StoreError> {
+        // Bound: each pass consumes one row from the active piece or opens one of the finite pieces.
+        loop {
+            crate::import::require_active(active)?;
+            match self.current.take() {
+                Some(Reading::File(rows)) => {
+                    let found = self.read_file(index, admission, active, rows)?;
+                    if let Some(found) = found {
+                        return Ok(Some(found));
+                    }
+                }
+                Some(Reading::Open { kind, tail, row, blocks }) => {
+                    let found = self.read_open(index, admission, kind, tail, row, blocks)?;
+                    if let Some(found) = found {
+                        return Ok(Some(found));
                     }
                 }
                 None => {}
             }
-            match self.files.next() {
-                None => return Ok(None),
-                Some(Piece::Open { rows, blocks }) => {
-                    let first = rows.partition_point(|row| row.key() < self.prefix.as_slice());
-                    let rows = rows.get(first..).expect("a partition point lies within its slice");
-                    self.current = Some(Reading::Open { rows: rows.iter(), blocks });
-                }
-                Some(Piece::File { kind, kept, blocks }) => {
-                    let pin = kept.held(&self.index.history.core().chain.genesis_hash(), kind);
-                    let finding = crate::pin::finding_bytes(kind, &kept.record().range)?;
-                    let _finding_guard = self.index.workspace(self.admission, finding)?;
-                    let (region, opening) = pin.region()?;
-                    let workspace = pin.region_bytes(&region)?;
-                    let bytes =
-                        workspace.checked_add(self.prefix.len()).ok_or(StoreError::SizeOverflow)?;
-                    let mut working = self.index.workspace(self.admission, bytes)?;
-                    crate::import::require_active(Some(self.active))?;
-                    let pages = pin.into_region(&region, opening, workspace)?;
-                    let rows = file::raw::paged::rows::KeyRows::new(
-                        pages,
-                        blocks,
-                        Some(self.prefix.clone()),
-                    );
-                    let cursor = rows.key_scan_bytes()?.saturating_sub(workspace);
-                    working.output.grow(cursor)?;
-                    if let Some(prepared) = &mut working.prepared {
-                        prepared.grow(cursor)?;
-                    }
-                    crate::import::require_active(Some(self.active))?;
-                    self.current = Some(Reading::File(rows));
-                    self.working = Some(working);
-                }
+            if !self.open_piece(index, admission, active)? {
+                return Ok(None);
             }
         }
     }
-}
 
-impl Candidates<'_> {
-    /// Reads the next row with its reservation, which can drop with the row before the scan ends.
-    pub fn next_charged(&mut self) -> Option<Result<(file::Row, Charge), StoreError>> {
-        if self.current.is_none()
-            && self.files.current.is_none()
-            && self.files.remaining.as_slice().is_empty()
-        {
+    fn next_charged(
+        &mut self,
+        index: &Index,
+        admission: &Charge,
+        active: Option<&dyn Fn() -> bool>,
+    ) -> Option<Result<(file::Row, Charge), StoreError>> {
+        if self.current.is_none() && self.files.is_exhausted(index) {
             return None;
         }
-        let row = self.read();
+        let row = self.read(index, admission, active);
         if !matches!(row, Ok(Some(_))) {
-            self.files.remaining = slice::Iter::default();
-            self.files.current = None;
-            self.current = None;
+            self.files.clear(index);
+            if let Some(Reading::File(rows)) = self.current.take() {
+                self.completed_bytes =
+                    self.completed_bytes.saturating_add(rows.reads().requested_bytes);
+            }
             self.working = None;
         }
         row.transpose()
     }
 }
 
-impl Iterator for Candidates<'_> {
+impl<Source, Admission, Active> Candidates<Source, Admission, Active> {
+    /// Total storage bytes requested from closed index files by this cursor so far.
+    pub fn read_bytes(&self) -> u64 {
+        let active = match &self.state.current {
+            Some(Reading::File(rows)) => rows.reads().requested_bytes,
+            Some(Reading::Open { kind: _, tail: _, row: _, blocks: _ }) | None => 0,
+        };
+        self.state.completed_bytes.saturating_add(active)
+    }
+}
+
+impl Candidates<(), (), ()> {
+    /// Advances an owned cursor by one row, borrowing `index` and `admission` for this step only.
+    pub fn advance(
+        &mut self,
+        index: &Index,
+        admission: &Charge,
+    ) -> Option<Result<(file::Row, Charge), StoreError>> {
+        self.state.next_charged(index, admission, None)
+    }
+}
+
+impl<'index> Candidates<&'index Index, &'index mut Charge, &'index (dyn Fn() -> bool + Sync)> {
+    /// Reads the next row with its reservation, which can drop with the row before the scan ends.
+    pub fn next_charged(&mut self) -> Option<Result<(file::Row, Charge), StoreError>> {
+        self.state.next_charged(self.source, self.admission, Some(self.active))
+    }
+}
+
+impl<'index> Iterator
+    for Candidates<&'index Index, &'index mut Charge, &'index (dyn Fn() -> bool + Sync)>
+{
     type Item = Result<file::Row, StoreError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let selected = self.next_charged()?;
+        let selected = self.state.next_charged(self.source, self.admission, Some(self.active))?;
         let (row, charge) = match selected {
             Ok(row) => row,
             Err(error) => return Some(Err(error)),

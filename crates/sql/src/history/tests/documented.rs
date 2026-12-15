@@ -225,7 +225,7 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
             let key_domain =
                 shukuzo_core::schema::alignment::Domain::new_charged(&[key_decl], &mut charge)
                     .unwrap();
-            let array = crate::arguments::array(
+            let array = crate::relation::array(
                 &datafusion::common::ScalarValue::UInt32(Some(id)),
                 key_domain.field(),
             )
@@ -351,12 +351,9 @@ async fn scans_keep_sql_rows_and_global_limits(built: &slice::Built) {
         "SELECT block, array_length(value) AS size FROM table_changes('System.Events', {first}, {last}) ORDER BY block"
     );
     let mut ordered = Vec::new();
-    for (sql, source) in [
-        (&wide, "History"),
-        (&events, "StreamingTableExec"),
-        (&history, "History"),
-        (&lists, "History"),
-    ] {
+    for (sql, source) in
+        [(&wide, "History"), (&events, "Events"), (&history, "History"), (&lists, "History")]
+    {
         let (rows, physical) = observed(&session, sql).await;
         let plan = nodes(&physical);
         assert!(plan.contains(&(String::from(source), 1)), "{plan:?}");

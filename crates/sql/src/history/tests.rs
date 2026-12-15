@@ -52,7 +52,7 @@ pub(crate) const FILES: redb::TableDefinition<'_, (Kind, u32), file::Record> =
     redb::TableDefinition::new("files");
 
 mod blocks;
-mod bodies;
+pub(crate) mod bodies;
 mod captures;
 mod chains;
 mod defaults;
@@ -244,13 +244,26 @@ fn close(store: &Store) -> Option<core::ops::RangeInclusive<u32>> {
 }
 
 fn reopen(directory: &Path, document: &[u8]) -> Arc<Store> {
-    reopen_with_blocks_per_file(directory, document, 32)
+    reopen_with_cache(directory, document, 32, 64 << 20)
+}
+
+pub(crate) fn reopen_uncached(directory: &Path, document: &[u8]) -> Arc<Store> {
+    reopen_with_cache(directory, document, 32, 0)
 }
 
 fn reopen_with_blocks_per_file(
     directory: &Path,
     document: &[u8],
     blocks_per_file: u32,
+) -> Arc<Store> {
+    reopen_with_cache(directory, document, blocks_per_file, 64 << 20)
+}
+
+fn reopen_with_cache(
+    directory: &Path,
+    document: &[u8],
+    blocks_per_file: u32,
+    cache_bytes: u64,
 ) -> Arc<Store> {
     let chain = Request::new(
         document,
@@ -267,7 +280,7 @@ fn reopen_with_blocks_per_file(
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
             effects: shukuzo_store::sync::testing::observed,
-            budgets: shukuzo_store::Budgets { cache_bytes: 64 << 20 },
+            budgets: shukuzo_store::Budgets { cache_bytes },
         },
         None,
         &shukuzo_store::testing::RANDOMNESS,
@@ -1987,6 +2000,7 @@ fn slices_of_one_raw_history_batch_keep_one_reservation() {
             ss58: None,
             errors: None,
             point_block: None,
+            view: None,
         },
     )
     .unwrap();
@@ -2052,7 +2066,7 @@ async fn typed_output_releases_finished_decoder_workspace() {
         "typed output",
         Arc::clone(&fields),
         Arc::new(context),
-        move |output, _active| {
+        move |output| {
             let stored = versions(&Entry::Child(Box::default()), &rows);
             let batches = history::decode::versions(
                 &stored,
@@ -2066,6 +2080,7 @@ async fn typed_output_releases_finished_decoder_workspace() {
                     ss58: None,
                     errors: None,
                     point_block: None,
+                    view: None,
                 },
             )?;
             let mut exported = 0;

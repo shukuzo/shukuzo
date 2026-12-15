@@ -65,8 +65,14 @@ fn scanned(inputs: &[Input], plan: &LogicalPlan) -> Result<Vec<usize>> {
 pub(crate) fn read(statement: &Statement, plan: &LogicalPlan) -> Result<Vec<Value>> {
     let inputs = statement.inputs.lock();
     let mut values = Vec::new();
+    let mut seen: Vec<(&RangeInclusive<u32>, Option<&BTreeSet<Entry>>)> = Vec::new();
     for index in scanned(&inputs, plan)? {
         let input = inputs.get(index).expect("a scanned position names an input of the statement");
+        let key = (&input.blocks, input.entries.as_ref());
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
         values.push(json!({
             "from_block": input.blocks.start(),
             "to_block": u64::from(*input.blocks.end()) + 1,

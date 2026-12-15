@@ -384,6 +384,7 @@ async fn preserve_closed_bodies() {
                     active.set((second, false));
                     first
                 }),
+                None,
             ),
             Err(error) if error.kind() == ErrorKind::Request
         ));
@@ -682,6 +683,8 @@ async fn block_timestamps_follow_slots_across_closing() {
             "timestamp BETWEEN to_timestamp_nanos(10000001) AND to_timestamp_nanos(20000001)",
             vec![2],
         ),
+        ("concat(number, 1) = '11'", vec![1]),
+        ("number = 1 + 1 OR number = 2 + 1", vec![2, 3]),
     ] {
         let sql = format!("SELECT number FROM blocks WHERE {predicate} ORDER BY number");
         let rows = tests::rows(&mut session, &sql).await;
@@ -691,6 +694,13 @@ async fn block_timestamps_follow_slots_across_closing() {
             "{sql}"
         );
     }
+    let mut bounded = tests::session(&reopened, 64 << 20).await;
+    let _ = tests::rows(
+        &mut bounded,
+        "SELECT number, parent_hash FROM blocks WHERE number = 1 + 1 OR number = 2 + 1 ORDER BY number",
+    )
+    .await;
+    assert_eq!(bounded.control().blocks_read(), 2);
 
     let states = [10_u64, 20, 5]
         .map(|time| BTreeMap::from([(CODE.to_vec(), code.clone()), (key.clone(), time.encode())]));
@@ -1792,10 +1802,12 @@ async fn temporal_block_coverage_follows_the_authored_number() {
     let mut session = tests::session(&store, 64 << 20).await;
     let sql = "SELECT count(*) FROM blocks LIMIT 0";
     let error = session.prepare(sql, ParamValues::List(Vec::new()), false).await.err().unwrap();
-    assert!(
-        shukuzo_core::error::report(&error).contains("no header is kept at block 1"),
-        "{error}"
+    let wording = crate::error::wording(&error);
+    assert_eq!(
+        wording.to_string(),
+        "blocks: this node keeps blocks 4092 to 4095. Bound number at or after 4092."
     );
+    assert_eq!(tonic::Status::from(wording).code(), tonic::Code::NotFound);
     let rows = tests::rows(
         &mut session,
         "WITH held AS (SELECT number AS height FROM blocks) SELECT height FROM held WHERE height BETWEEN 4093 AND 4094 ORDER BY height",
@@ -1812,9 +1824,12 @@ async fn the_first_timed_block_bounds_a_window_before_capture() {
     });
     let (_directory, store, _, _) = tests::closed(Vec::from(states), Default::default(), None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
-    for (first, instant) in [(4093, "1970-01-01T01:08:13Z"), (4094, "1970-01-01T01:08:14Z")] {
-        let sql =
-            format!("SELECT number FROM blocks WHERE timestamp >= '{instant}' ORDER BY number");
+    for (first, literal) in [
+        (4093, "'1970-01-01T01:08:13Z'"),
+        (4093, "TIMESTAMP '1970-01-01 01:08:13'"),
+        (4094, "'1970-01-01T01:08:14Z'"),
+    ] {
+        let sql = format!("SELECT number FROM blocks WHERE timestamp >= {literal} ORDER BY number");
         let rows = tests::rows(&mut session, &sql).await;
         let expected: Vec<u32> = (first..=4095).collect();
         assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), expected.as_slice());
@@ -1834,16 +1849,55 @@ async fn the_first_timed_block_bounds_a_window_before_capture() {
     assert_eq!(at, version);
     let span = "this node keeps blocks from 1970-01-01T01:08:13Z (block 4093) to 1970-01-01T01:08:15Z (block 4095).";
     let remedy = "this node holds the runtime from block 4093. Blocks 1..=4092 are headers whose time it cannot state. Write WHERE number >= 4093, or select the columns without timestamp.";
-    for (source, condition, written, reason) in [
-        ("blocks", "WHERE ", "timestamp >= '1970-01-01T01:08:12.999Z'", remedy),
-        ("blocks", "WHERE ", "timestamp < '1970-01-01T01:08:15Z'", remedy),
-        ("Timestamp.Now", "", "TIMESTAMP AS OF '1970-01-01T01:08:12.999Z'", span),
+    for (source, condition, clause, written, reason) in [
+        (
+            "blocks",
+            "WHERE ",
+            "timestamp >= '1970-01-01T01:08:12.999Z'",
+            "timestamp >= '1970-01-01T01:08:12.999Z'",
+            remedy,
+        ),
+        (
+            "blocks",
+            "WHERE ",
+            "timestamp < '1970-01-01T01:08:15Z'",
+            "timestamp < '1970-01-01T01:08:15Z'",
+            remedy,
+        ),
+        (
+            "blocks",
+            "WHERE ",
+            "timestamp BETWEEN '1970-01-01T01:08:12Z' AND '1970-01-01T01:08:15Z'",
+            "timestamp BETWEEN '1970-01-01T01:08:12Z' AND '1970-01-01T01:08:15Z'",
+            remedy,
+        ),
+        (
+            "Timestamp.Now",
+            "",
+            "TIMESTAMP AS OF '1970-01-01T01:08:12.999Z'",
+            "TIMESTAMP AS OF '1970-01-01T01:08:12.999Z'",
+            span,
+        ),
     ] {
-        let sql = format!("SELECT * FROM {source} {condition}{written}");
+        let sql = format!("SELECT * FROM {source} {condition}{clause}");
         let error =
             session.prepare(&sql, ParamValues::List(Vec::new()), false).await.err().unwrap();
         assert_eq!(crate::wording(&error).to_string(), format!("{written}: {reason}"));
     }
+    let bad_date = session
+        .prepare(
+            "SELECT number FROM blocks WHERE timestamp >= TIMESTAMP '2024-02-30 00:00:00'",
+            ParamValues::List(Vec::new()),
+            false,
+        )
+        .await
+        .err()
+        .unwrap();
+    let bad_date_text = crate::wording(&bad_date).to_string();
+    assert!(
+        bad_date_text.contains("2024-02-30") && !bad_date_text.contains("holds the runtime"),
+        "{bad_date_text}"
+    );
 }
 
 #[tokio::test]

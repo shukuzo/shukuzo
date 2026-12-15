@@ -1,62 +1,161 @@
-//! Statement cancellation and the statement's panic boundary.
+//! Statement scope and the statement's panic boundary.
 
-use arrow::array::RecordBatch;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::fmt;
+use core::ops::RangeInclusive;
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::Poll;
-use datafusion::common::runtime::{JoinSetTracer, set_join_set_tracer};
-use datafusion::common::{DataFusionError, Result};
-use futures::future::BoxFuture;
-use futures::{Stream, StreamExt as _};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// One statement's cancellation.
+use arrow::array::RecordBatch;
+use datafusion::common::runtime::{JoinSetTracer, set_join_set_tracer};
+use datafusion::common::{DataFusionError, Result};
+use datafusion::execution::memory_pool::MemoryPool;
+use futures::future::BoxFuture;
+use futures::{Stream, StreamExt as _};
+use parking_lot::Mutex;
+
+/// Disjoint, non-adjacent inclusive block intervals holding the distinct blocks one statement read.
 #[derive(Default)]
-pub struct StatementControl {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "any thread cancels while the statement's tasks poll"
-    )]
-    cancelled: AtomicBool,
+struct BlockSet {
+    ranges: BTreeMap<u32, u32>,
+    count: u64,
 }
 
-impl core::fmt::Debug for StatementControl {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("StatementControl").field("cancelled", &self.cancelled).finish()
+impl BlockSet {
+    fn insert_range(&mut self, range: RangeInclusive<u32>) {
+        if range.is_empty() {
+            return;
+        }
+        let mut start = *range.start();
+        let mut end = *range.end();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "..=start has an unbounded lower bound, so BTreeMap::range cannot panic"
+        )]
+        let previous = self.ranges.range(..=start).next_back().map(|(&first, &last)| (first, last));
+        if let Some((previous_start, previous_end)) = previous {
+            if previous_end >= end {
+                return;
+            }
+            if u64::from(previous_end) + 1 >= u64::from(start) {
+                start = previous_start;
+                self.count -= u64::from(previous_end) - u64::from(previous_start) + 1;
+                let _ = self.ranges.remove(&previous_start);
+            }
+        }
+        let limit = end.saturating_add(1);
+        // Bound: each pass removes one overlapping or right-adjacent interval from the finite map.
+        while let Some((next_start, next_end)) = self.next_overlapping(start, limit) {
+            end = end.max(next_end);
+            self.count -= u64::from(next_end) - u64::from(next_start) + 1;
+            let _ = self.ranges.remove(&next_start);
+        }
+        self.count += u64::from(end) - u64::from(start) + 1;
+        let _ = self.ranges.insert(start, end);
+    }
+
+    fn next_overlapping(&self, start: u32, limit: u32) -> Option<(u32, u32)> {
+        if start > limit {
+            return None;
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "start <= limit is checked on the line above"
+        )]
+        self.ranges.range(start..=limit).next().map(|(&first, &last)| (first, last))
+    }
+}
+
+/// One statement's per-request scope: actual read counts and the selected memory pool.
+pub struct StatementControl {
+    blocks: Mutex<BlockSet>,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "readers across operators accumulate one statement's byte read total"
+    )]
+    bytes_read: AtomicU64,
+    pool: Arc<dyn MemoryPool>,
+}
+
+impl fmt::Debug for StatementControl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StatementControl")
+            .field("blocks_read", &self.blocks_read())
+            .field("bytes_read", &self.bytes_read())
+            .finish_non_exhaustive()
     }
 }
 
 impl StatementControl {
-    /// Signals cancellation to the statement's planning and readers.
-    pub fn cancel(&self) {
-        // reason: the cancelling thread's earlier writes are visible to the statement that sees the flag.
-        self.cancelled.store(true, Ordering::Release);
-    }
-
-    pub(crate) fn check(&self) -> Result<()> {
-        // reason: pairs with the release in `cancel`.
-        if self.cancelled.load(Ordering::Acquire) {
-            return Err(DataFusionError::External(Box::new(tonic::Status::cancelled(
-                "SQL statement cancelled",
-            ))));
+    /// A fresh statement scope bound to `pool` with zero read counts.
+    pub fn new(pool: Arc<dyn MemoryPool>) -> Self {
+        Self {
+            blocks: Mutex::new(BlockSet::default()),
+            #[expect(
+                clippy::disallowed_types,
+                reason = "matches the `bytes_read` counter declared on this type"
+            )]
+            bytes_read: AtomicU64::new(0),
+            pool,
         }
-        Ok(())
     }
-}
 
-/// Cancels its statement when dropped: the result stream holds it, so a reader that drops the
-/// stream stops the statement's tasks.
-#[clippy::has_significant_drop]
-pub(crate) struct Cancellation(Arc<StatementControl>);
-
-impl Cancellation {
-    pub(crate) const fn new(control: Arc<StatementControl>) -> Self {
-        Self(control)
+    /// Records every block in `range` as read by an operator of this statement; duplicates count
+    /// once.
+    pub fn record_range(&self, range: RangeInclusive<u32>) {
+        if !range.is_empty() {
+            self.blocks.lock().insert_range(range);
+        }
     }
-}
 
-impl Drop for Cancellation {
-    fn drop(&mut self) {
-        self.0.cancel();
+    /// Records every block yielded by `blocks` as read by an operator of this statement; duplicates
+    /// count once across all operators, deliveries and slices.
+    pub fn record_blocks<I: IntoIterator<Item = u32>>(&self, blocks: I) {
+        let mut iter = blocks.into_iter();
+        let Some(first) = iter.next() else { return };
+        let mut set = self.blocks.lock();
+        let mut run_start = first;
+        let mut run_end = first;
+        for block in iter {
+            if (run_start..=run_end).contains(&block) {
+                continue;
+            }
+            if u64::from(block) == u64::from(run_end) + 1 {
+                run_end = block;
+            } else if u64::from(block) + 1 == u64::from(run_start) {
+                run_start = block;
+            } else {
+                set.insert_range(run_start..=run_end);
+                run_start = block;
+                run_end = block;
+            }
+        }
+        set.insert_range(run_start..=run_end);
+    }
+
+    /// Adds `bytes` requested from storage by an operator of this statement.
+    pub fn add_bytes(&self, bytes: u64) {
+        if bytes != 0 {
+            // reason: read counters are pure totals read after stream completion.
+            let _ = self.bytes_read.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    /// The total distinct blocks whose data this statement actually read.
+    pub fn blocks_read(&self) -> u64 {
+        self.blocks.lock().count
+    }
+
+    /// The total storage bytes requested by this statement.
+    pub fn bytes_read(&self) -> u64 {
+        // reason: read counters are pure totals synchronized by stream completion.
+        self.bytes_read.load(Ordering::Relaxed)
+    }
+
+    /// The memory pool selected for this statement.
+    pub const fn pool(&self) -> &Arc<dyn MemoryPool> {
+        &self.pool
     }
 }
 

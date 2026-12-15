@@ -14,7 +14,7 @@ pub trait Grant: fmt::Debug + Send + Sync + Sized + 'static {
     fn take(&mut self, bytes: usize) -> Self;
     /// The bytes held.
     fn held(&self) -> usize;
-    /// Holds `bytes` where the admission allows it, and keeps its size where it does not.
+    /// Records the bytes the allocation now holds.
     fn settle(&mut self, bytes: usize);
 }
 
@@ -32,8 +32,7 @@ impl Grant for Charge {
     }
 
     fn settle(&mut self, bytes: usize) {
-        // reason: a refused growth keeps the bytes this result was charged for.
-        self.resize(bytes).unwrap_or(());
+        self.record(bytes);
     }
 }
 

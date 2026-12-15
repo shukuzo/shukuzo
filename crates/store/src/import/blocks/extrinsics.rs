@@ -10,7 +10,7 @@ use crate::{StoreError, file, finality};
 /// the blocks it read. The following body's payload remains unread; an accepted body can exceed
 /// the byte target. The caller holds the reader's workspace.
 pub(crate) fn read_batch(
-    mut input: file::raw::paged::rows::BlockRows<'_>,
+    input: &mut file::raw::paged::rows::BlockRows<'_>,
     walk: &BodyWalk<'_>,
     budget: Option<&Arc<shukuzo_core::memory::Budget>>,
     active: Option<&dyn Fn() -> bool>,
@@ -187,7 +187,7 @@ mod tests {
                 None,
             )
             .unwrap();
-            let input = file::raw::paged::rows::BlockRows::new(reader, 1..=2, None, direction);
+            let mut input = file::raw::paged::rows::BlockRows::new(reader, 1..=2, None, direction);
             let (max_blocks, max_bytes) =
                 if iteration % 4 < 2 { (1, usize::MAX) } else { (usize::MAX, 1) };
             let mut decoded = BTreeMap::new();
@@ -198,7 +198,7 @@ mod tests {
                 max_bytes,
             };
             let covered = crate::import::blocks::extrinsics::read_batch(
-                input,
+                &mut input,
                 &walk,
                 Some(&budget),
                 None,
@@ -266,7 +266,8 @@ mod tests {
         )
         .unwrap();
         let workspace = reader.row_required().unwrap();
-        let input = file::raw::paged::rows::BlockRows::new(reader, 1..=2, None, Direction::Forward);
+        let mut input =
+            file::raw::paged::rows::BlockRows::new(reader, 1..=2, None, Direction::Forward);
         let pass = input.block_scan_bytes().unwrap() - workspace;
         let largest = std::sync::Arc::new(parking_lot::Mutex::new(0_usize));
         let seen = std::sync::Arc::clone(&largest);
@@ -285,7 +286,7 @@ mod tests {
         };
         let mut admit = shukuzo_core::memory::Charge::default();
         let read = crate::import::blocks::extrinsics::read_batch(
-            input,
+            &mut input,
             &walk,
             Some(&budget),
             None,
@@ -335,7 +336,7 @@ mod tests {
                 None,
             )
             .unwrap();
-            let input = file::raw::paged::rows::BlockRows::new(
+            let mut input = file::raw::paged::rows::BlockRows::new(
                 reader,
                 blocks.clone(),
                 None,
@@ -349,7 +350,7 @@ mod tests {
                 max_bytes: usize::MAX,
             };
             let read = crate::import::blocks::extrinsics::read_batch(
-                input,
+                &mut input,
                 &walk,
                 Some(&budget),
                 None,

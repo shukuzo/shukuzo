@@ -302,7 +302,7 @@ impl Blocks {
                 max_blocks: usize::MAX,
                 max_bytes: usize::MAX,
             };
-            let covered = self.fill_bodies(&walk, admit, None, &mut kept)?;
+            let covered = self.fill_bodies(&walk, admit, None, &mut kept, None)?;
             let Some(first) = covered.end().checked_add(1) else { break };
             next = first..=*next.end();
         }
@@ -315,6 +315,10 @@ impl Blocks {
         clippy::type_complexity,
         reason = "one read must return both traversal progress and its native body map"
     )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "carries optional read counters alongside the existing batch walk parameters"
+    )]
     pub fn bodies_batch(
         &self,
         blocks: RangeInclusive<u32>,
@@ -323,6 +327,7 @@ impl Blocks {
         max_bytes: NonZeroUsize,
         admit: &mut shukuzo_core::memory::Charge,
         active: Option<&dyn Fn() -> bool>,
+        reads: Option<&mut file::Reads>,
     ) -> Result<Option<(RangeInclusive<u32>, BTreeMap<u32, Vec<Vec<u8>>>)>, StoreError> {
         if blocks.is_empty() {
             return Ok(None);
@@ -334,7 +339,7 @@ impl Blocks {
             max_blocks: max_blocks.get(),
             max_bytes: max_bytes.get(),
         };
-        let covered = self.fill_bodies(&walk, admit, active, &mut kept)?;
+        let covered = self.fill_bodies(&walk, admit, active, &mut kept, reads)?;
         Ok(Some((covered, kept)))
     }
 
@@ -453,6 +458,7 @@ impl Blocks {
         admit: &mut shukuzo_core::memory::Charge,
         active: Option<&dyn Fn() -> bool>,
         kept: &mut BTreeMap<u32, Vec<Vec<u8>>>,
+        reads: Option<&mut file::Reads>,
     ) -> Result<RangeInclusive<u32>, StoreError> {
         let BodyWalk { blocks: requested, direction, max_blocks, max_bytes } = *walk;
         crate::import::require_active(active)?;
@@ -472,10 +478,10 @@ impl Blocks {
         match source {
             crate::import::cursor::Source::File { kind: file, record } => {
                 let pin = record.held(&self.chain.genesis_hash(), &file);
-                bodies_batch(&pin, &part, self.budget.as_ref(), active, admit, kept)
+                bodies_batch(&pin, &part, self.budget.as_ref(), active, admit, reads, kept)
             }
             crate::import::cursor::Source::Bodies => {
-                let last = self.read_body_rows(bodies, &part, kept, admit, active)?;
+                let last = self.read_body_rows(bodies, &part, kept, admit, active, reads)?;
                 Ok(last.map(|last| cover(requested, direction, last)).unwrap_or(selected))
             }
             crate::import::cursor::Source::Generation(_)
@@ -542,6 +548,7 @@ impl Blocks {
         kept: &mut BTreeMap<u32, Vec<Vec<u8>>>,
         admit: &mut shukuzo_core::memory::Charge,
         active: Option<&dyn Fn() -> bool>,
+        mut reads: Option<&mut file::Reads>,
     ) -> Result<Option<u32>, StoreError> {
         let BodyWalk { blocks: selected, direction, max_blocks, max_bytes } = *walk;
         let reverse = direction == Direction::Reverse;
@@ -566,6 +573,9 @@ impl Blocks {
                 return Err(StoreError::MissingBody { block: key.number });
             }
             let Some(body) = tables.bodies.get(key)? else { return Err(StoreError::MissingRecord) };
+            if let Some(reads) = reads.as_deref_mut() {
+                reads.requested_bytes += u64::try_from(body.value().len()).unwrap_or(u64::MAX);
+            }
             let extrinsics = crate::block::extrinsics(body.value(), crate::block::damaged)?;
             let length = usize::try_from(extrinsics.left()).expect("a block count fits in usize");
             let extrinsics = extrinsics.map(|extrinsic| extrinsic.map(|(encoded, _)| encoded));
@@ -711,6 +721,7 @@ fn bodies_batch(
     budget: Option<&Arc<shukuzo_core::memory::Budget>>,
     active: Option<&dyn Fn() -> bool>,
     admit: &mut shukuzo_core::memory::Charge,
+    reads: Option<&mut file::Reads>,
     output: &mut BTreeMap<u32, Vec<Vec<u8>>>,
 ) -> Result<RangeInclusive<u32>, StoreError> {
     let (region, opening) = pin.region()?;
@@ -719,11 +730,20 @@ fn bodies_batch(
     let selected = walk.blocks;
     let single = selected.start() == selected.end();
     let _prefix_guard = crate::import::charge(budget, usize::from(single) * size_of::<u32>())?;
-    let rows = file::raw::paged::rows::BlockRows::new(
+    let mut rows = file::raw::paged::rows::BlockRows::new(
         pin.opened(&region, opening, workspace)?,
         selected.clone(),
         if single { Some(Vec::from(selected.start().to_be_bytes())) } else { None },
         walk.direction,
     );
-    extrinsics::read_batch(rows, walk, budget, active, admit, output)
+    let covered = extrinsics::read_batch(&mut rows, walk, budget, active, admit, output);
+    if let Some(reads) = reads {
+        let seen = rows.reads();
+        reads.span_requests += seen.span_requests;
+        reads.requested_bytes += seen.requested_bytes;
+        reads.unit_decodes += seen.unit_decodes;
+        reads.cache_hits += seen.cache_hits;
+        reads.logical_decodes += seen.logical_decodes;
+    }
+    covered
 }

@@ -2,13 +2,13 @@
 //! demand. Each row decodes under the declaration its runtime carries, aligned across the
 //! declarations the statement reads.
 
-use crate::error::external;
-use crate::storage::{self, Disagreement};
-use crate::tables::FieldOwners;
-use arrow::array::{Array as _, AsArray as _, new_null_array};
-use arrow::compute::cast;
-use arrow::datatypes::{DataType, FieldRef, Schema, UInt32Type};
 use core::ops::RangeInclusive;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use arrow::array::{self, Array as _, AsArray as _};
+use arrow::compute;
+use arrow::datatypes::{DataType, FieldRef, Schema, UInt32Type};
 use datafusion::common::tree_node::{
     Transformed, TransformedResult as _, TreeNode as _, TreeNodeRecursion,
 };
@@ -28,12 +28,14 @@ use shukuzo_core::decode::program::{Binding, Program};
 use shukuzo_core::schema::alignment::{Declaration, Domain};
 use shukuzo_core::schema::declaration::{Fields, Tree, Wire};
 use shukuzo_store::{ReadView, SeedableRandomState};
-use std::collections::HashMap;
-use std::sync::Arc;
+
+use crate::error::external;
+use crate::storage::{self, Disagreement};
+use crate::tables::FieldOwners;
 
 mod binding;
 
-pub(crate) use binding::{OuterShape, bind};
+pub(crate) use binding::bind;
 
 /// One declared call or event arm together with the reachable outer declarations of its runtime.
 pub(crate) struct Arm {
@@ -390,15 +392,15 @@ impl ScalarUDFImpl for Variant {
         let first = args.args.first().expect("the signature admits three arguments");
         let values = first.to_array(args.number_rows)?;
         let values = values.as_struct();
-        let encoded_column = values
-            .column_by_name("encoded")
-            .ok_or_else(|| refuse("the first argument is not a call or event value"))?;
-        let encoded = cast(encoded_column, &DataType::BinaryView)?;
+        let Some(encoded_column) = values.column_by_name("encoded") else {
+            return Err(refuse("the first argument is not a call or event value"));
+        };
+        let encoded = compute::cast(encoded_column, &DataType::BinaryView)?;
         let encoded = encoded.as_binary_view();
         let Some(block_argument) = args.args.get(4) else {
             return Err(DataFusionError::Internal(String::from("variant block")));
         };
-        let blocks = cast(&block_argument.to_array(args.number_rows)?, &DataType::UInt32)?;
+        let blocks = compute::cast(&block_argument.to_array(args.number_rows)?, &DataType::UInt32)?;
         let blocks = blocks.as_primitive::<UInt32Type>();
 
         let mut any_match = false;
@@ -415,7 +417,7 @@ impl ScalarUDFImpl for Variant {
             }
         }
         if !any_match {
-            return Ok(ColumnarValue::Array(new_null_array(
+            return Ok(ColumnarValue::Array(array::new_null_array(
                 compiled.field.data_type(),
                 values.len(),
             )));
@@ -487,7 +489,7 @@ impl ScalarUDFImpl for Variant {
 
 fn select_run<'runs>(
     runs: &'runs [CompiledRun],
-    blocks: &arrow::array::UInt32Array,
+    blocks: &array::UInt32Array,
     row: usize,
 ) -> Result<Option<&'runs CompiledRun>> {
     if blocks.is_null(row) {

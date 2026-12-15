@@ -550,6 +550,10 @@ impl<'file> KeyRows<'file> {
         self.pages.row_required()
     }
 
+    pub(crate) fn reads(&self) -> &Reads {
+        &self.pages.reads
+    }
+
     pub(crate) fn seek_key(&mut self, from: Bound<Vec<u8>>) {
         self.exact = false;
         self.from_key = from;
@@ -1394,10 +1398,6 @@ mod tests {
     use crate::file::raw::paged::rows::KeyRows;
 
     impl KeyRows<'_> {
-        pub(crate) fn reads(&self) -> &crate::file::raw::paged::rows::Reads {
-            &self.pages.reads
-        }
-
         pub(crate) fn decoded_bytes(&self) -> usize {
             self.decoding.context.iter().map(zstd::zstd_safe::DCtx::sizeof).sum::<usize>()
                 + self.pages.dictionary.iter().map(|dictionary| dictionary.sizeof()).sum::<usize>()

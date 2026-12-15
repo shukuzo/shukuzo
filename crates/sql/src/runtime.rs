@@ -164,7 +164,7 @@ impl PartitionStream for VersionRows {
         let version = self.version.clone();
         let source = Arc::clone(&self.rows);
         let batch_size = ctx.session_config().batch_size();
-        table::stream("runtime", Arc::clone(&self.version.schema), ctx, move |output, _active| {
+        table::stream("runtime", Arc::clone(&self.version.schema), ctx, move |output| {
             let runs = Arc::clone(&source);
             let mut previous = None;
             let mut at = 0;
@@ -357,7 +357,7 @@ impl PartitionStream for Code {
         let source = Arc::clone(&self.source);
         let schema = Arc::clone(&self.schema);
         let batch_size = ctx.session_config().batch_size();
-        table::stream("runtime", Arc::clone(&schema), ctx, move |output, _active| {
+        table::stream("runtime", Arc::clone(&schema), ctx, move |output| {
             let mut charge = table::charge(Arc::new(output.new_empty()))?;
             let hashes = source.held(&mut charge).map_err(external("runtime"))?.into_iter();
             Ok(Held { hashes, rows: batch_size, schema, _charge: charge })

@@ -83,6 +83,7 @@ fn direct(store: &Arc<Store>, head: &Finalized, range: RangeInclusive<u32>) -> R
                 NonZeroUsize::new(shukuzo_store::import::BATCH_BYTES).unwrap(),
                 &mut admit,
                 None,
+                None,
             )
             .unwrap()
             .unwrap();

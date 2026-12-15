@@ -357,3 +357,78 @@ fn owned_budget_spends_through_its_reservation_pool() {
         assert_eq!(*mirrored.lock(), 0);
     }
 }
+
+#[test]
+fn recorded_over_limit_growth_tracks_backing_account_across_partial_shrink_and_release() {
+    let mirrored = Arc::new(Mutex::new(0));
+    let admit_pool = Arc::clone(&mirrored);
+    let record_pool = Arc::clone(&mirrored);
+    let budget = Arc::new(
+        Budget::with_account(
+            16,
+            move |bytes| {
+                if bytes > 12 {
+                    return Err(MemoryError::Reservation(Box::new(std::io::Error::other(
+                        "pool limit",
+                    ))));
+                }
+                *admit_pool.lock() = bytes;
+                Ok(())
+            },
+            move |bytes| {
+                *record_pool.lock() = bytes;
+            },
+        )
+        .unwrap(),
+    );
+    let mut charge = budget.charge(10).unwrap();
+    assert_eq!(*mirrored.lock(), 10);
+    assert_eq!(budget.remaining(), 6);
+
+    // Post-allocation growth past both the backing pool limit (12) and the budget limit (16).
+    charge.record(20);
+    assert_eq!(charge.bytes(), 20);
+    assert_eq!(*mirrored.lock(), 20);
+    assert_eq!(budget.remaining(), 0);
+
+    // Next fallible admission refuses in the backing pool without altering recorded bytes.
+    let error = charge.grow(1).unwrap_err();
+    let MemoryError::Reservation(source) = error else { panic!("expected pool refusal") };
+    assert_eq!(format!("{source}"), "pool limit");
+    assert_eq!(*mirrored.lock(), 20);
+    assert_eq!(budget.remaining(), 0);
+
+    // Partial shrink that remains above the backing pool limit still succeeds and updates both.
+    charge.record(15);
+    assert_eq!(charge.bytes(), 15);
+    assert_eq!(*mirrored.lock(), 15);
+    assert_eq!(budget.remaining(), 1);
+    charge.shrink(2);
+    assert_eq!(charge.bytes(), 13);
+    assert_eq!(*mirrored.lock(), 13);
+    assert!(matches!(charge.grow(1), Err(MemoryError::Reservation(_))));
+
+    // Full release returns both accounts to zero and restores admission.
+    drop(charge);
+    assert_eq!(*mirrored.lock(), 0);
+    assert_eq!(budget.remaining(), 16);
+    let admitted = budget.charge(12).unwrap();
+    assert_eq!(*mirrored.lock(), 12);
+    drop(admitted);
+    assert_eq!(*mirrored.lock(), 0);
+}
+
+#[test]
+fn plain_budget_recorded_over_limit_sets_remaining_zero_and_refuses_next_admission() {
+    let budget = Arc::new(Budget::new(16).unwrap());
+    let mut charge = budget.charge(12).unwrap();
+    charge.record(24);
+    assert_eq!(budget.remaining(), 0);
+    assert!(matches!(charge.grow(1), Err(MemoryError::Exhausted)));
+    charge.shrink(6);
+    assert_eq!(charge.bytes(), 18);
+    assert_eq!(budget.remaining(), 0);
+    assert!(matches!(budget.charge(1), Err(MemoryError::Exhausted)));
+    drop(charge);
+    assert_eq!(budget.remaining(), 16);
+}

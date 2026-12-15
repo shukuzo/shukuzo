@@ -400,11 +400,8 @@ async fn point_schema_and_rows_refuse_the_same_unread_declaration() {
         tests::imported(Vec::from(states), Default::default(), None, &[], false);
     let session = tests::session(&store, 64 << 20).await;
     let sql = r#"SELECT * FROM "Ledger"."Invalid""#;
-    let rows = session
-        .prepare(sql, ParamValues::List(Vec::new()), false)
-        .await
-        .err()
-        .expect("unread point");
+    let rows =
+        session.prepare(sql, ParamValues::List(Vec::new()), false).await.expect_err("unread point");
     let filtered = session
         .prepare(
             "SELECT value FROM table_changes('Ledger.Invalid', 4094, 4095) WHERE block = 4095",
@@ -412,8 +409,7 @@ async fn point_schema_and_rows_refuse_the_same_unread_declaration() {
             false,
         )
         .await
-        .err()
-        .expect("filtered unread range");
+        .expect_err("filtered unread range");
     let fields = session
         .schema(sql, ParamValues::List(Vec::new()))
         .await
@@ -466,8 +462,7 @@ async fn an_unreadable_envelope_allows_session_opening_and_positions_and_names_i
         let error = session
             .prepare(sql, ParamValues::List(Vec::new()), false)
             .await
-            .err()
-            .expect("unreadable envelope refuses typed reads");
+            .expect_err("unreadable envelope refuses typed reads");
         let text = crate::error::wording(&error).to_string();
         assert!(
             text.contains("4294967295") && !text.contains("holds no sp_core::crypto::AccountId32"),
@@ -499,8 +494,7 @@ async fn an_unreadable_envelope_allows_session_opening_and_positions_and_names_i
             false,
         )
         .await
-        .err()
-        .expect("history refuses unreadable envelope before signer");
+        .expect_err("history refuses unreadable envelope before signer");
     let text = crate::error::wording(&error).to_string();
     assert!(text.contains("4294967295") && text.contains("Read blocks from 4095 on."), "{text}");
 }
@@ -533,8 +527,7 @@ async fn table_changes_reports_the_unread_declaration_of_the_filtered_block() {
             false,
         )
         .await
-        .err()
-        .expect("filtered unread range");
+        .expect_err("filtered unread range");
     let expected = "Ledger.Invalid over blocks 4095 to 4095: the runtime of these blocks (spec 8) declares a storage entry this node does not read (runtime metadata does not describe its storage: Cannot find type ID 4294967295 for Ledger.Invalid).";
     assert_eq!(crate::error::wording(&error).to_string(), expected);
 }
@@ -1473,8 +1466,7 @@ async fn extrinsics_drops_signed_account_and_accelerates_address_id_equality() {
             false,
         )
         .await
-        .err()
-        .expect("signed_account is removed");
+        .expect_err("signed_account is removed");
     assert!(error.to_string().contains("signed_account"), "{error}");
 
     let owner = AccountId32::new([3; 32]);

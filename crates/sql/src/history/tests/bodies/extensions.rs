@@ -99,8 +99,7 @@ async fn extension_alignment_follows_the_version_and_projected_member() {
     let error = session
         .prepare(&read(4096), ParamValues::List(Vec::new()), false)
         .await
-        .err()
-        .expect("the selected extension member changes incompatibly");
+        .expect_err("the selected extension member changes incompatibly");
     let message = shukuzo_core::error::report(&error);
     for expected in ["extensions.0.Probe.amount", "block 4096", "spec 2", "spec 3"] {
         assert!(message.contains(expected), "{message}");

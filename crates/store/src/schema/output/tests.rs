@@ -1,5 +1,6 @@
-use super::{Grant, array, owned};
-use crate::StoreError;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
 use arrow::array::{
     Array as _, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, DictionaryArray,
     FixedSizeListArray, Int32Array, Int64Array, LargeBinaryArray, ListArray, RecordBatch,
@@ -7,9 +8,12 @@ use arrow::array::{
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::datatypes::{DataType, Field, Int32Type};
-use core::sync::atomic::{AtomicUsize, Ordering};
-use shukuzo_core::memory::Budget;
-use std::sync::Arc;
+use arrow_buffer::MemoryReservation as _;
+use parking_lot::Mutex;
+use shukuzo_core::memory::{Budget, MemoryError};
+
+use crate::StoreError;
+use crate::schema::output::{self, Grant, Share};
 
 /// A grant that records how much its claims took against what was admitted.
 #[derive(Debug)]
@@ -117,7 +121,7 @@ fn a_claim_takes_no_more_than_the_admitted_size_of_any_layout() {
     for batch in batches() {
         let admitted = batch.get_array_memory_size();
         let taken = Arc::new(AtomicUsize::new(0));
-        let batch = owned(batch, Ledger { bytes: 0, taken: Arc::clone(&taken) }).unwrap();
+        let batch = output::owned(batch, Ledger { bytes: 0, taken: Arc::clone(&taken) }).unwrap();
         let taken = taken.load(Ordering::Relaxed);
         assert!(taken <= admitted, "{taken} taken of {admitted} admitted for {:?}", batch.schema());
         assert!(taken > 0);
@@ -125,7 +129,7 @@ fn a_claim_takes_no_more_than_the_admitted_size_of_any_layout() {
     for column in columns() {
         let admitted = column.get_array_memory_size();
         let taken = Arc::new(AtomicUsize::new(0));
-        let _ = array(&column, Ledger { bytes: 0, taken: Arc::clone(&taken) }).unwrap();
+        let _ = output::array(&column, Ledger { bytes: 0, taken: Arc::clone(&taken) }).unwrap();
         assert!(taken.load(Ordering::Relaxed) <= admitted);
     }
 }
@@ -137,7 +141,7 @@ fn a_budget_of_exactly_the_admitted_size_charges_every_layout() {
         let batch = batches().swap_remove(index);
         let admitted = batch.get_array_memory_size();
         let budget = Arc::new(Budget::new(admitted).unwrap());
-        let charged = owned(batch, budget.charge(0).unwrap()).unwrap();
+        let charged = output::owned(batch, budget.charge(0).unwrap()).unwrap();
         assert!(budget.remaining() < budget.limit());
         drop(charged);
         assert_eq!(budget.remaining(), budget.limit());
@@ -154,7 +158,7 @@ fn a_buffer_kept_after_its_batch_stays_charged_until_it_drops() {
     let batch = batch(vec![Arc::new(strings), Arc::clone(&integers)]);
     drop(integers);
     let budget = Arc::new(Budget::new(64 << 10).unwrap());
-    let batch = owned(batch, budget.charge(0).unwrap()).unwrap();
+    let batch = output::owned(batch, budget.charge(0).unwrap()).unwrap();
     let held = budget.limit() - budget.remaining();
     assert!(held < batch.get_array_memory_size());
 
@@ -176,7 +180,50 @@ fn a_buffer_kept_after_its_batch_stays_charged_until_it_drops() {
 fn a_refused_admission_charges_nothing() {
     let batch = batch(columns());
     let budget = Arc::new(Budget::new(batch.get_array_memory_size() - 1).unwrap());
-    let error = owned(batch, budget.charge(0).unwrap()).unwrap_err();
+    let error = output::owned(batch, budget.charge(0).unwrap()).unwrap_err();
     assert!(matches!(error, StoreError::InsufficientMemory), "{error:?}");
     assert_eq!(budget.remaining(), budget.limit());
+}
+
+#[test]
+fn settle_records_over_limit_growth_through_partial_shrink_and_release() {
+    let mirrored = Arc::new(Mutex::new(0));
+    let admit_pool = Arc::clone(&mirrored);
+    let record_pool = Arc::clone(&mirrored);
+    let budget = Arc::new(
+        Budget::with_account(
+            64,
+            move |bytes| {
+                if bytes > 64 {
+                    return Err(MemoryError::Exhausted);
+                }
+                *admit_pool.lock() = bytes;
+                Ok(())
+            },
+            move |bytes| {
+                *record_pool.lock() = bytes;
+            },
+        )
+        .unwrap(),
+    );
+    let mut share = Share(budget.charge(48).unwrap());
+    assert_eq!(*mirrored.lock(), 48);
+
+    // Arrow settles an already-reallocated buffer past the pool limit.
+    share.resize(96);
+    assert_eq!(share.size(), 96);
+    assert_eq!(*mirrored.lock(), 96);
+    assert_eq!(budget.remaining(), 0);
+    assert!(matches!(budget.charge(1), Err(MemoryError::Exhausted)));
+
+    // Partial shrink while still above the limit succeeds and keeps the account exact.
+    share.resize(80);
+    assert_eq!(share.size(), 80);
+    assert_eq!(*mirrored.lock(), 80);
+    assert_eq!(budget.remaining(), 0);
+    assert!(matches!(budget.charge(1), Err(MemoryError::Exhausted)));
+
+    drop(share);
+    assert_eq!(*mirrored.lock(), 0);
+    assert_eq!(budget.remaining(), 64);
 }

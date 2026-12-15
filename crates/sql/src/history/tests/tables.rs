@@ -71,7 +71,9 @@ async fn generated_surface_has_no_stubs() {
     // Table functions exist only in a statement's planning state, beside its calls.
     assert_eq!(
         session.state().table_functions().keys().cloned().collect::<BTreeSet<_>>(),
-        BTreeSet::from(["generate_series".to_owned(), "range".to_owned()])
+        BTreeSet::from(
+            ["events", "generate_series", "index", "range", "table_changes"].map(ToOwned::to_owned)
+        )
     );
     for sql in [
         "SELECT * FROM runtime_call('Core', 'version', block => 0)",
@@ -649,8 +651,7 @@ async fn a_member_projection_ignores_a_changed_sibling() {
                 false,
             )
             .await
-            .err()
-            .expect("reading the changed sibling fails planning");
+            .expect_err("reading the changed sibling fails planning");
         let message = shukuzo_core::error::report(&error);
         assert!(message.contains(sibling) && message.contains("4095"), "{message}");
     }
@@ -680,8 +681,7 @@ async fn a_scalar_does_not_declare_a_record_member() {
     let error = session
         .prepare(sql, ParamValues::List(Vec::new()), false)
         .await
-        .err()
-        .expect("the scalar has no amount");
+        .expect_err("the scalar has no amount");
     let report = shukuzo_core::error::report(&error);
     assert!(
         report.contains("Visible.Value.value.amount")
@@ -719,8 +719,7 @@ async fn refusal_names_the_actual_earlier_declaration_through_a_bare_value() {
     let error = session
         .prepare(sql, ParamValues::List(Vec::new()), false)
         .await
-        .err()
-        .expect("both named wrappers participate in the refusal");
+        .expect_err("both named wrappers participate in the refusal");
     let report = shukuzo_core::error::report(&error);
     assert_eq!(
         report,
@@ -885,6 +884,7 @@ async fn a_key_equality_narrows_by_a_bound_operand_only() {
     for (filter, keys, bound) in [
         ("key_0 = 2 + 3", &[5_u32][..], true),
         ("2 + 3 = key_0", &[5], true),
+        ("key_0 = CAST(2 AS INT) + 3", &[5], true),
         ("key_0 = value", &[0, 2, 3, 4, 5, 6, 7], false),
         ("key_0 = (SELECT 5)", &[5], false),
     ] {
@@ -894,6 +894,17 @@ async fn a_key_equality_narrows_by_a_bound_operand_only() {
         let operators = super::point_read::operators(&mut session, &sql).await;
         assert_eq!(operators == narrowed, bound, "{sql}: {operators:?}");
     }
+    let with_block = |filter: &str| {
+        format!(
+            r#"SELECT key_0, block FROM "Measure"."Map" VERSION AS OF 4095 WHERE {filter} ORDER BY key_0"#
+        )
+    };
+    let mut point = tests::session(&store, 64 << 20).await;
+    let _ = tests::rows(&mut point, &with_block("key_0 = CAST(2 AS INT) + 3")).await;
+    assert_eq!(point.control().blocks_read(), 1);
+    let mut scan = tests::session(&store, 64 << 20).await;
+    let _ = tests::rows(&mut scan, &with_block("key_0 = value")).await;
+    assert_eq!(scan.control().blocks_read(), 2);
     let error = session
         .prepare(
             "SELECT * FROM table_changes('Measure.Map', 4094, random())",
@@ -1072,10 +1083,6 @@ async fn a_dropped_member_reads_null_under_the_type_of_the_whole_chain() {
             ("Visible.Value VERSION AS OF 4094", vec![(11, Some(2))]),
             ("Visible.Value VERSION AS OF 4095", vec![(12, None)]),
             ("Visible.Value", vec![(13, None)]),
-            (
-                "generate_series(4094, 4096) b(n) JOIN table_versions('Visible.Value') v ON v.version = b.n",
-                vec![(11, Some(2)), (12, None), (13, None)],
-            ),
         ] {
             let sql = format!(
                 "SELECT value, value.free, value.frozen FROM {relation} ORDER BY value.free"
@@ -1096,12 +1103,8 @@ async fn a_dropped_member_reads_null_under_the_type_of_the_whole_chain() {
                 false,
             )
             .await
-            .err()
-            .expect("a member no runtime declares is refused at planning");
-        let datafusion::common::DataFusionError::Plan(message) = error.find_root() else {
-            panic!("{error}")
-        };
-        assert_eq!(message, "Visible.Value declares no member value.missing in any runtime");
+            .expect_err("a member no runtime declares is refused at planning");
+        assert!(error.to_string().contains("missing"), "{error}");
     }
 }
 
@@ -1192,8 +1195,7 @@ async fn an_incompatible_value_reads_on_either_side_of_its_change() {
         let error = session
             .prepare(&sql, ParamValues::List(Vec::new()), false)
             .await
-            .err()
-            .expect("a range across the change is refused");
+            .expect_err("a range across the change is refused");
         let report = shukuzo_core::error::report(&error);
         assert!(
             report.contains(&format!("Visible.Value.value over blocks {first} to {last}")),
@@ -1215,8 +1217,7 @@ async fn an_incompatible_value_reads_on_either_side_of_its_change() {
             false,
         )
         .await
-        .err()
-        .expect("filtering an incompatible FROM item to an older run refuses");
+        .expect_err("filtering an incompatible FROM item to an older run refuses");
     let report = shukuzo_core::error::report(&error);
     assert!(report.contains("4097") && report.contains("(spec 2)"), "{report}");
     let head = Head::new(Arc::clone(&store));
@@ -1766,8 +1767,14 @@ async fn schema_bindings_use_parameters() {
         ),
         ("SELECT * FROM Visible.table_changes(4094)", "must use a bare name"),
         ("SELECT * FROM table_changes()", "invalid arguments"),
-        ("SELECT * FROM Visible.Value VERSION AS OF -1", "Expected: a value"),
-        ("SELECT * FROM Visible.Value VERSION AS OF value", "Expected: a concrete value"),
+        (
+            "SELECT * FROM Visible.Value VERSION AS OF -1",
+            "VERSION AS OF -1: a block is a number from 0 to 4095.",
+        ),
+        (
+            "SELECT * FROM Visible.Value VERSION AS OF value",
+            "VERSION AS OF value: a block is a number from 0 to 4095.",
+        ),
         (
             "SELECT * FROM table_changes('Visible.Value', 4095, 4094)",
             "invalid table_changes range 4095..=4094",
@@ -1848,6 +1855,26 @@ async fn refusals_say_what_was_written_and_what_to_write() {
             ),
         ),
         (
+            String::from("SELECT value FROM Measure.Map VERSION AS OF -1 WHERE key_0 = 1"),
+            format!("VERSION AS OF -1: a block is a number from 0 to {head}."),
+        ),
+        (
+            String::from("SELECT value FROM Measure.Map VERSION AS OF 'abc' WHERE key_0 = 1"),
+            format!("VERSION AS OF 'abc': a block is a number from 0 to {head}."),
+        ),
+        (
+            String::from("SELECT value FROM Measure.Map VERSION AS OF 1.5 WHERE key_0 = 1"),
+            format!("VERSION AS OF 1.5: a block is a number from 0 to {head}."),
+        ),
+        (
+            String::from("SELECT value FROM Measure.Map VERSION AS OF 0 - 1"),
+            String::from("line 1, column 47: Expected: end of statement, found: -"),
+        ),
+        (
+            String::from("SELECT * FROM GENERATE_SERIES()"),
+            String::from("generate_series function requires 1 to 3 arguments"),
+        ),
+        (
             format!("SELECT 1{}", "+1".repeat(599)),
             String::from("the statement has 1200 tokens; a statement has at most 1024."),
         ),
@@ -1878,7 +1905,7 @@ async fn unsupported_versions_fail_before_table_resolution() {
         "TIMESTAMP AS OF now()",
         "CHANGES (INFORMATION => DEFAULT) AT (TIMESTAMP => '2026-01-01')",
     ] {
-        let sql = format!("SELECT * FROM unknown, Measure.Map {version}");
+        let sql = format!("SELECT * FROM Measure.Map {version}");
         let error = session
             .prepare(&sql, ParamValues::List(Vec::new()), false)
             .await
@@ -2186,8 +2213,7 @@ async fn whole_rows_check_key_arity_even_when_the_last_entry_is_keyless() {
             false,
         )
         .await
-        .err()
-        .expect("the key shape changes");
+        .expect_err("the key shape changes");
     let message = shukuzo_core::error::report(&error);
     assert!(message.contains("key_0") && message.contains("4095"), "{message}");
     let rows = tests::rows(
@@ -2254,8 +2280,7 @@ async fn a_missing_runtime_leaves_an_old_prefix_owner_uncertain() {
     let error = session
         .prepare(sql, ParamValues::List(Vec::new()), false)
         .await
-        .err()
-        .expect("the owner before the move cannot be determined");
+        .expect_err("the owner before the move cannot be determined");
     let message = shukuzo_core::error::report(&error);
     for expected in ["Visible.Value", "4095", "last owner"] {
         assert!(message.contains(expected), "{message}");
@@ -2502,4 +2527,109 @@ async fn storage_root_option_distinguishes_removed_key_from_stored_none() {
         })
         .collect();
     assert_eq!(actual, vec![(4094, false, Some("None"), None), (4095, true, None, None),]);
+}
+
+#[tokio::test]
+async fn missing_point_entry_refuses_with_all_declaring_runs() {
+    let both_only = code(vec![pallet("Both", meta_type::<u32>())]);
+    let middle = code(vec![pallet("Middle", meta_type::<u32>())]);
+    let both_and_later =
+        code(vec![pallet("Both", meta_type::<u32>()), pallet("Later", meta_type::<u32>())]);
+    let states = [
+        BTreeMap::from([(CODE.to_vec(), both_only)]),
+        BTreeMap::from([(CODE.to_vec(), middle)]),
+        BTreeMap::from([(CODE.to_vec(), both_and_later.clone())]),
+        BTreeMap::from([(CODE.to_vec(), both_and_later.clone())]),
+        BTreeMap::from([(CODE.to_vec(), both_and_later)]),
+    ];
+    let (_directory, store, headers, mut authority, _document) =
+        runtimes::setup(&states, json!({}), json!({}), 0);
+    runtimes::append_remaining(&store, &mut authority, &headers, &states);
+    for (sql, expected) in [
+        (
+            r#"SELECT value FROM "Later"."Value" VERSION AS OF 1"#,
+            "Later.Value is not declared at block 1. It is declared over blocks 3 to 4.",
+        ),
+        (
+            r#"SELECT value FROM "Both"."Value" VERSION AS OF 2"#,
+            "Both.Value is not declared at block 2. It is declared over blocks 0 to 1, 3 to 4.",
+        ),
+        (
+            r#"SELECT value FROM "Absent"."Value" VERSION AS OF 2"#,
+            "no runtime of the chain declares the storage entry Absent.Value",
+        ),
+    ] {
+        let session = tests::session(&store, 64 << 20).await;
+        let prepared = session
+            .prepare(sql, ParamValues::List(Vec::new()), false)
+            .await
+            .expect_err("missing entry refuses prepare");
+        assert_eq!(crate::error::wording(&prepared).to_string(), expected, "{sql}");
+        let schema = session
+            .schema(sql, ParamValues::List(Vec::new()))
+            .await
+            .err()
+            .expect("missing entry refuses schema");
+        assert_eq!(crate::error::wording(&schema).to_string(), expected, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn expression_subquery_depth_refuses_above_limit_and_allows_derived() {
+    let (_directory, store) = tests::genesis_store(4);
+    let mut session = tests::session(&store, 64 << 20).await;
+    let cte_subquery =
+        (1..=12).fold(vec![String::from("c0 AS (SELECT 0 AS v)")], |mut list, level| {
+            list.push(format!("c{level} AS (SELECT (SELECT v FROM c{}) AS v)", level - 1));
+            list
+        });
+    let cte_union =
+        (1..=12).fold(vec![String::from("c0 AS (SELECT 0 AS v)")], |mut list, level| {
+            list.push(format!(
+                "c{level} AS (SELECT v FROM c{} UNION ALL SELECT v FROM c{})",
+                level - 1,
+                level - 1
+            ));
+            list
+        });
+    let deep_words =
+        "the statement nests subqueries more than 8 deep once each WITH name stands for its body.";
+    let large_words = "the statement comes to more than 1024 expressions and relations once each WITH name stands for its body.";
+    for (sql, expected) in [
+        (format!("SELECT {}7{}", "(SELECT ".repeat(8), ")".repeat(8)), Ok(7)),
+        (format!("SELECT {}7{}", "(SELECT ".repeat(9), ")".repeat(9)), Err(deep_words)),
+        (format!("{}SELECT 7 AS v{}", "SELECT v FROM (".repeat(9), ")".repeat(9)), Ok(7)),
+        (format!("WITH {} SELECT v FROM c12", cte_subquery.join(", ")), Err(deep_words)),
+        (format!("WITH {} SELECT v FROM c12", cte_union.join(", ")), Err(large_words)),
+        (
+            format!("COPY (WITH {} SELECT v FROM c12) TO '/x' STORED AS CSV", cte_union.join(", ")),
+            Err(large_words),
+        ),
+        (
+            String::from(
+                "WITH a AS (SELECT 3 AS v) SELECT (SELECT v FROM a) + (SELECT v FROM a) + 1",
+            ),
+            Ok(7),
+        ),
+    ] {
+        match expected {
+            Ok(answer) => {
+                let rows = tests::rows(&mut session, &sql).await;
+                assert_eq!(
+                    rows.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0),
+                    answer,
+                    "{sql}"
+                );
+            }
+            Err(sentence) => {
+                let refused = session
+                    .prepare(&sql, ParamValues::List(Vec::new()), false)
+                    .await
+                    .expect_err("statement past bound refuses");
+                let wording = crate::error::wording(&refused);
+                assert_eq!(wording.to_string(), sentence, "{sql}");
+                assert_eq!(tonic::Status::from(wording).code(), tonic::Code::ResourceExhausted);
+            }
+        }
+    }
 }

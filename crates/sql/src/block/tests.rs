@@ -1,9 +1,11 @@
 use std::sync::Arc;
 
-use arrow::datatypes::Schema;
+use arrow::array::AsArray as _;
+use arrow::datatypes::{DataType, Schema, UInt32Type};
 use datafusion::catalog::TableProvider as _;
-use datafusion::common::ScalarValue;
+use datafusion::common::{ParamValues, ScalarValue};
 use datafusion::logical_expr::{self, TableProviderFilterPushDown};
+use futures::TryStreamExt as _;
 
 use crate::block::{BlocksColumn, BlocksTable};
 
@@ -266,4 +268,132 @@ fn selected_numbers_follow_the_reading_order_and_the_limit() {
         assert_eq!(scan(0..=u32::MAX, reverse).selected(None), Some(0..=u32::MAX));
     }
     assert_eq!(scan(0..=u32::MAX, true).selected(Some(1)), Some(u32::MAX..=u32::MAX));
+}
+
+#[test]
+fn widening_casts_and_single_side_and_narrow_block_spans() {
+    let cast_i64 = logical_expr::cast(logical_expr::col("block"), DataType::Int64);
+    let cast_u64 = logical_expr::cast(logical_expr::col("block"), DataType::UInt64);
+    for (filter, expected) in [
+        (cast_i64.clone().between(logical_expr::lit(4_i64), logical_expr::lit(9_i64)), 4..=9),
+        (cast_i64.clone().eq(logical_expr::lit(-1_i64)), core::ops::RangeInclusive::new(1, 0)),
+        (
+            cast_i64.clone().gt(logical_expr::lit(5_000_000_000_i64)),
+            core::ops::RangeInclusive::new(1, 0),
+        ),
+        (
+            cast_i64.gt_eq(logical_expr::lit(-5_i64)).and(
+                logical_expr::cast(logical_expr::col("block"), DataType::Int64)
+                    .lt_eq(logical_expr::lit(9_i64)),
+            ),
+            0..=9,
+        ),
+        (cast_u64.between(logical_expr::lit(2_u64), logical_expr::lit(6_u64)), 2..=6),
+    ] {
+        assert_eq!(crate::block::exact_bounds(&filter, "block", 0..=u32::MAX), Some(expected));
+    }
+    let mixed = logical_expr::col("block")
+        .between(logical_expr::lit(4_u32), logical_expr::lit(9_u32))
+        .and(logical_expr::col("timestamp").gt(logical_expr::lit(0_u64)));
+    assert!(!crate::block::exact_number_filter(&mixed, "block"));
+    assert_eq!(crate::block::narrowed_bounds(&mixed, "block", 0..=u32::MAX), Some(4..=9));
+}
+
+#[tokio::test]
+async fn hash_column_from_parent_hash_matches_headers() {
+    let (_directory, store, proven, _) = crate::history::tests::store(5, None);
+    let first = proven.blocks()[0].header().number;
+    let head = crate::session::Head::new(Arc::clone(&store));
+    let session = head.session(None, 64 << 20).unwrap().unwrap();
+    let batches = session
+        .stream(
+            &format!(
+                "SELECT number, hash, parent_hash FROM blocks WHERE number >= {first} ORDER BY number"
+            ),
+            ParamValues::List(Vec::new()),
+        )
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
+    let numbers = batch.column(0).as_primitive::<UInt32Type>();
+    let hashes = batch.column(1).as_fixed_size_binary();
+    let parents = batch.column(2).as_fixed_size_binary();
+    assert_eq!(batch.num_rows(), proven.blocks().len());
+    for (row, expected) in proven.blocks().iter().enumerate() {
+        assert_eq!(numbers.value(row), expected.header().number);
+        assert_eq!(hashes.value(row), expected.hash().as_bytes());
+        if row > 0 {
+            assert_eq!(parents.value(row), hashes.value(row - 1));
+        }
+    }
+}
+
+#[tokio::test]
+async fn hash_equality_pushes_down_to_single_block_or_empty() {
+    let (_directory, store, proven, _) = crate::history::tests::store(5, None);
+    let head = crate::session::Head::new(Arc::clone(&store));
+    let target = &proven.blocks()[2];
+    let hit_session = head.session(None, 64 << 20).unwrap().unwrap();
+    let hit_control = Arc::clone(hit_session.control());
+    let hit_batches = hit_session
+        .stream(
+            &format!(
+                "SELECT number, hash FROM blocks WHERE number >= {} AND hash = X'{}'",
+                proven.blocks()[0].header().number,
+                hex::encode(target.hash().as_bytes())
+            ),
+            ParamValues::List(Vec::new()),
+        )
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let hit = arrow::compute::concat_batches(&hit_batches[0].schema(), &hit_batches).unwrap();
+    assert_eq!(hit.num_rows(), 1);
+    assert_eq!(hit.column(0).as_primitive::<UInt32Type>().value(0), target.header().number);
+    assert_eq!(hit.column(1).as_fixed_size_binary().value(0), target.hash().as_bytes());
+    assert_eq!(hit_control.blocks_read(), 1);
+
+    let other = proven.blocks()[0].header().number;
+    let clipped_session = head.session(None, 64 << 20).unwrap().unwrap();
+    let clipped_control = Arc::clone(clipped_session.control());
+    let clipped_batches = clipped_session
+        .stream(
+            &format!(
+                "SELECT number, hash FROM blocks WHERE number = {other} AND hash = X'{}'",
+                hex::encode(target.hash().as_bytes())
+            ),
+            ParamValues::List(Vec::new()),
+        )
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert!(clipped_batches.iter().all(|batch| batch.num_rows() == 0));
+    assert_eq!(clipped_control.blocks_read(), 0);
+    assert_eq!(clipped_control.bytes_read(), 0);
+
+    let miss_session = head.session(None, 64 << 20).unwrap().unwrap();
+    let miss_control = Arc::clone(miss_session.control());
+    let miss_batches = miss_session
+        .stream(
+            &format!(
+                "SELECT number FROM blocks WHERE number >= {} AND hash = \
+                 X'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff'",
+                proven.blocks()[0].header().number
+            ),
+            ParamValues::List(Vec::new()),
+        )
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert!(miss_batches.iter().all(|batch| batch.num_rows() == 0));
+    assert_eq!(miss_control.blocks_read(), 0);
 }

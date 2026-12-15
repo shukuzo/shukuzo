@@ -18,16 +18,32 @@ pub(crate) mod declared;
 /// `DataFusion` as an external error, which the Flight server answers by its [`SqlError::kind`].
 #[derive(Debug)]
 pub(crate) enum SqlError {
+    /// A scan of `blocks` reaches below the lowest block this node keeps.
+    BlockNotKept {
+        /// The lowest kept block.
+        from: u32,
+        /// The session's block.
+        head: u32,
+    },
     /// A batch of the answer does not build.
     BuildBatch(ArrowError),
     /// A count of runtime runs does not fit its type.
     CountOverflow,
+    /// Expanding `WITH` names exceeds the expression and relation limit.
+    ExpandedTooLarge,
     /// Call inputs do not select a schema; the inner error says why.
     InvalidSchema(SchemaError),
     /// A `TIMESTAMP AS OF` argument is not a time.
     MalformedTime {
         /// The argument as the statement wrote it.
         written: String,
+    },
+    /// A `VERSION AS OF` argument is not a block number.
+    MalformedVersion {
+        /// The argument as the statement wrote it.
+        written: String,
+        /// The session's block.
+        head: u32,
     },
     /// The allocator refused a request.
     OutOfMemory,
@@ -44,6 +60,8 @@ pub(crate) enum SqlError {
         /// The statement's bytes.
         bytes: usize,
     },
+    /// The statement nests expression subqueries past the allowed depth.
+    SubqueriesTooDeep,
     /// A scan would need a runtime before the first executing code this store holds.
     TimeBound {
         /// The requested projection or predicate.
@@ -96,13 +114,17 @@ impl SqlError {
                     ErrorKind::Source
                 }
             }
+            Self::BlockNotKept { from: _, head: _ } => ErrorKind::Unavailable,
             Self::CountOverflow
+            | Self::ExpandedTooLarge
             | Self::OutOfMemory
             | Self::Reserve(_)
             | Self::SizeOverflow
             | Self::StatementTooLong { bytes: _ }
+            | Self::SubqueriesTooDeep
             | Self::TooManyTokens { tokens: _ } => ErrorKind::Exhausted,
             Self::MalformedTime { written: _ }
+            | Self::MalformedVersion { written: _, head: _ }
             | Self::TimeRange { written: _, span: _, head: _ }
             | Self::TimeBound { written: _, column: _, from: _, first: _, last: _ }
             | Self::Undeclared { written: _, first: _, last: _, spec: _, outcome: _ }
@@ -123,13 +145,25 @@ impl SqlError {
 impl fmt::Display for SqlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::BlockNotKept { from, head } => write!(
+                f,
+                "blocks: this node keeps blocks {from} to {head}. Bound number at or after {from}."
+            ),
             Self::BuildBatch(_) => f.write_str("a batch of the answer does not build"),
             Self::CountOverflow => f.write_str("run count overflows"),
+            Self::ExpandedTooLarge => write!(
+                f,
+                "the statement comes to more than {} expressions and relations once each WITH name stands for its body.",
+                session::MAX_STATEMENT_TOKENS
+            ),
             Self::InvalidSchema(_) => f.write_str("call inputs do not select a schema"),
             Self::MalformedTime { written } => write!(
                 f,
                 "TIMESTAMP AS OF {written}: not a time. Write a date ('2024-03-01') or a time with its offset ('2024-03-01T12:00:00Z')."
             ),
+            Self::MalformedVersion { written, head } => {
+                write!(f, "VERSION AS OF {written}: a block is a number from 0 to {head}.")
+            }
             Self::TimeBound { written, column, from, first, last } => write!(
                 f,
                 "{written}: this node holds the runtime from block {from}. Blocks {first}..={last} are headers whose time it cannot state. Write WHERE {column} >= {from}, or select the columns without timestamp."
@@ -154,6 +188,11 @@ impl fmt::Display for SqlError {
                 f,
                 "the statement is {bytes} bytes; a statement has at most {}. Pass long values as parameters.",
                 session::max_statement_bytes()
+            ),
+            Self::SubqueriesTooDeep => write!(
+                f,
+                "the statement nests subqueries more than {} deep once each WITH name stands for its body.",
+                session::MAX_SUBQUERY_DEPTH
             ),
             Self::TooManyTokens { tokens } => write!(
                 f,
@@ -182,11 +221,15 @@ impl error::Error for SqlError {
             Self::PinBlock(source) => Some(source.as_ref()),
             Self::Read(source) => Some(source),
             Self::Reserve(source) => Some(source.as_ref()),
-            Self::CountOverflow
+            Self::BlockNotKept { from: _, head: _ }
+            | Self::CountOverflow
+            | Self::ExpandedTooLarge
             | Self::MalformedTime { written: _ }
+            | Self::MalformedVersion { written: _, head: _ }
             | Self::OutOfMemory
             | Self::SizeOverflow
             | Self::StatementTooLong { bytes: _ }
+            | Self::SubqueriesTooDeep
             | Self::TooManyTokens { tokens: _ }
             | Self::TimeRange { written: _, span: _, head: _ }
             | Self::TimeBound { written: _, column: _, from: _, first: _, last: _ }

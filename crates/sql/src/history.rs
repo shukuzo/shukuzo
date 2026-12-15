@@ -1,13 +1,8 @@
-mod batches;
-mod decode;
-mod native;
-mod projection;
-use futures::TryStreamExt as _;
-pub(crate) use projection::ValuePaths;
+use core::ops::RangeInclusive;
+use std::collections::BTreeSet;
+use std::fmt;
+use std::sync::Arc;
 
-use crate::error::{self, SqlError};
-use crate::tables::Statement;
-use crate::{session, status, table};
 use arrow::array::{AsArray as _, BooleanArray};
 use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, SchemaRef};
@@ -42,16 +37,28 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
     SortOrderPushdownResult,
 };
-
-use core::ops::RangeInclusive;
+use futures::TryStreamExt as _;
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_core::merkle::Entry;
 use shukuzo_kernel::limits::Depth;
+use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::History;
-use shukuzo_store::{StoreError, file};
-use std::collections::BTreeSet;
-use std::fmt;
-use std::sync::Arc;
+use shukuzo_store::{ReadView, StoreError, file};
+
+use crate::error::{self, SqlError};
+use crate::relation::{self, Exact};
+use crate::session::control::StatementControl;
+use crate::tables::Statement;
+use crate::{block, session, status, table};
+
+mod batches;
+mod decode;
+mod native;
+mod projection;
+
+pub(crate) use decode::timestamp_column;
+pub(crate) use native::{KeyWrite, KeyWriteSpec, KeyWrites, key_writes};
+pub(crate) use projection::ValuePaths;
 
 pub(crate) fn changes(
     statement: &Statement,
@@ -79,20 +86,67 @@ pub(crate) fn changes(
             crate::storage::Lookup::Scan => Vec::new(),
             crate::storage::Lookup::Missing => continue,
         };
-        let relation = Relation::Changes { aligned: Arc::clone(aligned), prefix, removed };
-        let Inputs { files, open, allocation } = capture_sources(
-            &captured,
-            entry,
-            span.clone(),
-            *span.start(),
-            relation.input_history(),
-        )?;
+        let relation =
+            Relation::Changes { aligned: Arc::clone(aligned), prefix: prefix.clone(), removed };
+        let exact_key = declared.hasher_count() == 0
+            || (0..declared.hasher_count())
+                .all(|part| keys.iter().any(|(index, _)| *index == part));
+        let sub_spans = if exact_key {
+            let mut range_charge = charge(&captured, 0).map_err(error::external("history"))?;
+            let full_key = slot(entry, &prefix);
+            statement
+                .view
+                .key_write_ranges(
+                    &statement.tables.head,
+                    entry,
+                    &full_key,
+                    &span,
+                    &mut range_charge,
+                )
+                .map_err(error::external("history"))?
+        } else {
+            vec![span.clone()]
+        };
         let typed = typed(&span, &relation, Some(Arc::clone(&declared)))?;
-        reads.extend(inputs(&captured, entry, &span, typed.as_ref(), files, open, &allocation));
+        for part in sub_spans {
+            let Inputs { files, open, allocation } = capture_sources(
+                &captured,
+                entry,
+                part.clone(),
+                *part.start(),
+                relation.input_history(),
+            )?;
+            reads.extend(inputs(&captured, entry, &part, typed.as_ref(), files, open, &allocation));
+        }
     }
     // Each run's rows decode under its own declaration; one scan reads them all.
-    let plan = scan(statement, &table::views(&aligned.fields()), reads)?;
+    let schema = block::time::fields(&table::views(&aligned.fields()));
+    let plan = scan(statement, &schema, reads)?;
     status::table(statement, plan, Some(entries), blocks)
+}
+
+/// Batched D1 `AsOf` point lookup over `(key, block)` pairs, recording reads into `control`.
+pub(crate) fn as_of_pairs(
+    view: &ReadView,
+    head: &Finalized,
+    entry: &Entry,
+    pairs: &[(&[u8], u32)],
+    provenance: shukuzo_store::availability::Provenance,
+    admit: &mut Charge,
+    control: Option<&StatementControl>,
+) -> Result<Vec<Option<file::Row>>> {
+    let (rows, reads) = view
+        .point_pairs(head, entry, pairs, provenance, admit)
+        .map_err(error::external("point"))?;
+    if let Some(control) = control {
+        let mut bytes: u64 = 0;
+        for read in reads {
+            bytes = bytes.saturating_add(read.bytes);
+        }
+        control.add_bytes(bytes);
+        control.record_blocks(rows.iter().flatten().map(|row| row.block));
+    }
+    Ok(rows)
 }
 
 pub(crate) enum Relation {
@@ -109,13 +163,14 @@ pub(crate) enum Relation {
 
 impl Relation {
     fn fields(&self) -> SchemaRef {
-        match self {
+        let base = match self {
             Self::BodyPositions => table::views(&shukuzo_store::schema::extrinsics(
                 &arrow::datatypes::Field::new("value", DataType::Binary, true),
             )),
             Self::Changes { aligned, prefix: _, removed: _ }
             | Self::AlignedBodies { aligned, declarations: _ } => table::views(&aligned.fields()),
-        }
+        };
+        if base.index_of("block").is_ok() { block::time::fields(&base) } else { base }
     }
 
     /// The versions a read of this relation captures: the writes for committed changes, every
@@ -148,38 +203,34 @@ pub(crate) fn point(
     };
     let pool = Arc::clone(&statement.pool);
     let ss58 = crate::ss58::format(statement.tables.store.chain().ss58_format());
-    let table = if exact {
-        let (view, head) = (statement.view.clone(), statement.tables.head.clone());
-        Slots { view, head, pool, schema, ss58 }.table(&entry, &key, block, typed)?
-    } else {
-        let captured = statement.captured();
-        captured
-            .require(&BTreeSet::from([entry.clone()]), block..=block, None)
-            .map_err(error::external("storage"))?;
-        let inputs = charge(&captured, POINT_BYTES).map_err(error::external("point"))?;
-        let read = Read::Point {
-            history: Some(captured),
-            sources: None,
-            entry,
-            block,
-            prefix: key,
-            exact,
-            provenance: shukuzo_store::availability::Provenance::Reported,
-            _inputs: Arc::new(inputs),
-        };
-        let view = if typed.as_deref().is_some_and(Typed::uses_errors) {
-            Some(statement.view.clone())
-        } else {
-            None
-        };
-        HistoryTable {
-            inputs: vec![Input { typed, read }],
-            schema,
-            selection: None,
-            pool,
-            ss58,
-            view,
-        }
+    let head = Arc::new(statement.tables.head.clone());
+    let sources = statement
+        .view
+        .require_point(&statement.tables.head, &entry, block)
+        .map_err(error::external("storage"))?;
+    let inputs = query(&pool)?
+        .charge(POINT_BYTES)
+        .map_err(StoreError::from)
+        .map_err(error::external("point"))?;
+    let read = Read::Point {
+        view: statement.view.clone(),
+        head: Arc::clone(&head),
+        sources: if exact { Some(Arc::new(sources)) } else { None },
+        entry,
+        block,
+        blocks: 0..=block,
+        prefix: key,
+        exact,
+        provenance: shukuzo_store::availability::Provenance::Reported,
+        _inputs: Arc::new(inputs),
+    };
+    let table = HistoryTable {
+        inputs: vec![Input { typed, read }],
+        schema,
+        selection: None,
+        pool,
+        ss58,
+        view: Some(statement.view.clone()),
     };
     LogicalPlanBuilder::scan("point", provider_as_source(Arc::new(table)), None)?.build()
 }
@@ -187,88 +238,6 @@ pub(crate) fn point(
 /// What the inputs of one point read hold beside its rows.
 const POINT_BYTES: usize =
     3 * size_of::<Input>() + size_of::<Charge>() + 2 * size_of::<usize>() + 2 * HISTORY_TABLE_BYTES;
-
-/// A statement's reads of complete storage keys at any block the store keeps: a complete key, or
-/// a value without key parts, is one key the store reads at the block, which needs no capture of
-/// the entry's history.
-pub(crate) struct Slots {
-    view: shukuzo_store::ReadView,
-    head: shukuzo_store::finality::Finalized,
-    pool: Arc<dyn MemoryPool>,
-    schema: SchemaRef,
-    ss58: Option<shukuzo_core::ss58::Format>,
-}
-
-impl Slots {
-    /// The reads of `statement` in the columns of `aligned`.
-    pub(crate) fn new(statement: &Statement, aligned: &crate::storage::Aligned) -> Self {
-        Self {
-            view: statement.view.clone(),
-            head: statement.tables.head.clone(),
-            pool: Arc::clone(&statement.pool),
-            schema: table::views(&aligned.fields()),
-            ss58: crate::ss58::format(statement.tables.store.chain().ss58_format()),
-        }
-    }
-
-    /// The read of `key` of `entry` at `block` with its value typed by `typed`, refused where the
-    /// store keeps no state of it there.
-    fn table(
-        &self,
-        entry: &Entry,
-        key: &[u8],
-        block: u32,
-        typed: Option<Arc<Typed>>,
-    ) -> Result<HistoryTable> {
-        let sources = self
-            .view
-            .require_point(&self.head, entry, block)
-            .map_err(error::external("storage"))?;
-        let inputs = query(&self.pool)?
-            .charge(POINT_BYTES)
-            .map_err(StoreError::from)
-            .map_err(error::external("point"))?;
-        let read = Read::Point {
-            history: None,
-            sources: Some(Arc::new(sources)),
-            entry: entry.clone(),
-            block,
-            prefix: Vec::from(key),
-            exact: true,
-            provenance: shukuzo_store::availability::Provenance::Reported,
-            _inputs: Arc::new(inputs),
-        };
-        let view = if typed.as_deref().is_some_and(Typed::uses_errors) {
-            Some(self.view.clone())
-        } else {
-            None
-        };
-        Ok(HistoryTable {
-            inputs: vec![Input { typed, read }],
-            schema: Arc::clone(&self.schema),
-            selection: None,
-            pool: Arc::clone(&self.pool),
-            ss58: self.ss58,
-            view,
-        })
-    }
-
-    /// The plan of the `projection` of the row of `key` at `block`, which `declared` types in the
-    /// columns of `aligned`; its metadata identity is read here, for the blocks a statement reads.
-    pub(crate) fn at(
-        &self,
-        declared: &Arc<crate::storage::Declaration>,
-        key: &[u8],
-        aligned: &Arc<crate::storage::Aligned>,
-        block: u32,
-        projection: Option<&Vec<usize>>,
-        context: &TaskContext,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        let typed = point_typed(Arc::clone(declared), Some(Arc::clone(aligned)));
-        let table = self.table(&declared.entry, key, block, Some(typed))?;
-        table.plan(context.memory_pool(), projection, &[], None)
-    }
-}
 
 /// The key of `entry` that `suffix` completes.
 pub(crate) fn slot(entry: &Entry, suffix: &[u8]) -> Vec<u8> {
@@ -296,7 +265,7 @@ fn point_schema(
         )?,
     };
     let fields = aligned.fields();
-    Ok((table::views(&fields), Some(point_typed(declared, Some(aligned)))))
+    Ok((block::time::fields(&table::views(&fields)), Some(point_typed(declared, Some(aligned)))))
 }
 
 /// What types the values of a point read.
@@ -511,19 +480,13 @@ fn append(
 
 /// A scan of `inputs` under `schema`.
 fn scan(statement: &Statement, schema: &SchemaRef, inputs: Vec<Input>) -> Result<LogicalPlan> {
-    let view = if inputs.iter().any(|input| input.typed.as_deref().is_some_and(Typed::uses_errors))
-    {
-        Some(statement.view.clone())
-    } else {
-        None
-    };
     let source = Arc::new(HistoryTable {
         inputs,
         schema: Arc::clone(schema),
         selection: None,
         pool: Arc::clone(&statement.pool),
         ss58: crate::ss58::format(statement.tables.store.chain().ss58_format()),
-        view,
+        view: Some(statement.view.clone()),
     });
     LogicalPlanBuilder::scan("history", provider_as_source(source), None)?.build()
 }
@@ -603,10 +566,13 @@ fn capture_sources(
     let mut files = Vec::new();
     captured
         .scan_sources(entry, required, |kind, span| {
-            if history == InputHistory::Writes
-                && matches!(kind, file::Storage::Snapshot(_))
-                && *span.start() != 0
-            {
+            let skip_snapshot = match history {
+                InputHistory::Writes => {
+                    matches!(kind, file::Storage::Snapshot(_)) && *span.start() != 0
+                }
+                InputHistory::All => false,
+            };
+            if skip_snapshot {
                 return Ok(());
             }
             // Source partitions and three recipe copies coexist through execution.
@@ -683,7 +649,7 @@ struct HistoryTable {
     /// The statement's pool, which admits the narrowed schema of a selection.
     pool: Arc<dyn MemoryPool>,
     ss58: Option<shukuzo_core::ss58::Format>,
-    view: Option<shukuzo_store::ReadView>,
+    view: Option<ReadView>,
 }
 
 /// One read of a scan, and the metadata that types its values where they are typed.
@@ -697,17 +663,18 @@ struct Input {
 #[derive(Clone)]
 enum Read {
     Point {
-        /// The statement's capture, which a scan of the entry's keys reads; none where the input
-        /// reads one complete key, which the store reads as a client reads one value.
-        history: Option<Arc<History>>,
+        /// The pinned publication used on poll for bounded `AsOf` scans and exact lookups.
+        view: ReadView,
+        head: Arc<Finalized>,
         /// The store's proof that it keeps the entry at the block and its read of one key there,
         /// where planning read one key.
         sources: Option<Arc<shukuzo_store::availability::Sources>>,
         entry: Entry,
         block: u32,
+        blocks: RangeInclusive<u32>,
         prefix: Vec<u8>,
         exact: bool,
-        /// Whether the statement selects `block`, whose write a flat row derives.
+        /// Whether the statement selects `block` or `timestamp`, whose write a flat row derives.
         provenance: shukuzo_store::availability::Provenance,
         _inputs: Arc<Charge>,
     },
@@ -821,6 +788,7 @@ impl HistoryTable {
         let projection_memory = projection::memory(projection, pool)?;
         let typed_columns: Option<Arc<[usize]>> =
             projection.filter(|_| decoded).map(|columns| Arc::from(columns.as_slice()));
+        let include_timestamp = self.needs_timestamp(projection);
         let mut inputs =
             self.prepared(projection, filters, typed_columns.as_ref(), &projection_memory)?;
         let schema = match projection.filter(|_| decoded || inputs.is_empty()) {
@@ -835,13 +803,16 @@ impl HistoryTable {
             reason = "inputs that start at the same block keep the order their sources were selected in"
         )]
         inputs.sort_by_key(|input| input.blocks().map(|blocks| *blocks.start()));
+        let uses_errors =
+            inputs.iter().any(|input| input.typed.as_deref().is_some_and(Typed::uses_errors));
+        let view = if include_timestamp || uses_errors { self.view.clone() } else { None };
         let source = Arc::new(Self {
             inputs,
             schema,
             selection: self.selection.clone(),
             pool: Arc::clone(&self.pool),
             ss58: self.ss58,
-            view: self.view.clone(),
+            view,
         });
         let properties = source.properties();
         let plan: Arc<dyn ExecutionPlan> = Arc::new(Scan {
@@ -888,10 +859,16 @@ impl HistoryTable {
         let mut shapes = decode::Shapes::new(Arc::clone(memory), self.ss58);
         // reason: the inputs of one group are adjacent and share their typing.
         let mut group: Option<(&Arc<Typed>, Arc<Typed>)> = None;
+        let needs_time = self.needs_timestamp(projection);
+        let has_time_filter = filters.iter().any(|filter| {
+            relation::span(filter, "timestamp", block::time::literal, session::STATEMENT).is_some()
+        });
         for original in &self.inputs {
             let mut input = original.clone();
             self.provenance(&mut input, projection);
-            if emptied(&mut input, filters) {
+            let time_check =
+                if needs_time || has_time_filter { TimeCheck::Needed } else { TimeCheck::Unused };
+            if self.narrow_input(&mut input, filters, time_check)? {
                 continue;
             }
             if let Some(typed) = &original.typed {
@@ -967,36 +944,127 @@ impl HistoryTable {
         Ok(typed)
     }
 
-    /// Sets the provenance a point read reports: only a statement reading `block` needs a flat
-    /// row's write, which the held files' version metadata name.
+    fn needs_timestamp(&self, projection: Option<&Vec<usize>>) -> bool {
+        let Ok(index) = self.schema.index_of("timestamp") else { return false };
+        match projection {
+            Some(columns) => columns.contains(&index),
+            None => true,
+        }
+    }
+
+    /// Narrows `input` by `block` and `timestamp` filters, checking clock coverage whenever
+    /// `timestamp` is projected or filtered; returns true when no blocks remain.
+    fn narrow_input(
+        &self,
+        input: &mut Input,
+        filters: &[Expr],
+        check_time: TimeCheck,
+    ) -> Result<bool> {
+        match &mut input.read {
+            Read::File { blocks, view: _, kind: _, _allocation: _ }
+            | Read::Indexed { blocks, postings: _, bodies: _ } => {
+                if blocks.is_empty() {
+                    return Ok(false);
+                }
+                let mut selected = narrowed(blocks.clone(), filters);
+                if check_time == TimeCheck::Needed
+                    && let Some(view) = &self.view
+                {
+                    let clock = view.clock().map_err(error::external("timestamp"))?;
+                    selected = narrow_by_time(clock.as_ref(), selected, filters)?;
+                    block::time::require(clock.as_ref(), &selected, "block")?;
+                }
+                *blocks = selected;
+                Ok(blocks.is_empty())
+            }
+            Read::Point {
+                blocks,
+                view: _,
+                head: _,
+                sources: _,
+                entry: _,
+                block: _,
+                prefix: _,
+                exact: _,
+                provenance: _,
+                _inputs: _,
+            } => {
+                let mut selected = narrowed(blocks.clone(), filters);
+                if selected.is_empty() {
+                    return Ok(true);
+                }
+                if let Some(view) = &self.view
+                    && filters.iter().any(|filter| {
+                        relation::span(
+                            filter,
+                            "timestamp",
+                            block::time::literal,
+                            session::STATEMENT,
+                        )
+                        .is_some()
+                    })
+                {
+                    let clock = view.clock().map_err(error::external("timestamp"))?;
+                    selected = narrow_by_time(clock.as_ref(), selected, filters)?;
+                    block::time::require(clock.as_ref(), &selected, "block")?;
+                    if selected.is_empty() {
+                        return Ok(true);
+                    }
+                }
+                *blocks = selected;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Sets the provenance a point read reports: a statement reading `block` or `timestamp` needs
+    /// a flat row's write, which the held files' version metadata name.
     fn provenance(&self, input: &mut Input, projection: Option<&Vec<usize>>) {
         if let Read::Point {
             provenance,
-            history: _,
+            view: _,
+            head: _,
             sources: _,
             entry: _,
             block: _,
+            blocks: _,
             prefix: _,
             exact: _,
             _inputs: _,
         } = &mut input.read
         {
-            *provenance = match (projection, self.schema.index_of("block")) {
-                (Some(columns), Ok(index)) if columns.contains(&index) => {
-                    shukuzo_store::availability::Provenance::Reported
+            let needs_block = match projection {
+                Some(columns) => {
+                    let block_column = self.schema.index_of("block").ok();
+                    let time = self.schema.index_of("timestamp").ok();
+                    block_column.is_some_and(|index| columns.contains(&index))
+                        || time.is_some_and(|index| columns.contains(&index))
                 }
-                (None, Ok(_)) => shukuzo_store::availability::Provenance::Reported,
-                _ => shukuzo_store::availability::Provenance::Applied,
+                None => {
+                    self.schema.index_of("block").is_ok()
+                        || self.schema.index_of("timestamp").is_ok()
+                }
+            };
+            *provenance = if needs_block {
+                shukuzo_store::availability::Provenance::Reported
+            } else {
+                shukuzo_store::availability::Provenance::Applied
             };
         }
     }
 
-    /// Whether the source answers `filter` exactly: a block number over inputs read over block
-    /// ranges, or the presence of an element index where absent rows are dropped.
+    /// Whether the source answers `filter` exactly: a block or timestamp bound over inputs read
+    /// over block ranges, or the presence of an element index where absent rows are dropped.
     fn pushdown(&self, filter: &Expr) -> TableProviderFilterPushDown {
         let ranged = self.inputs.iter().all(|input| input.blocks().is_some());
-        let by_block = ranged && crate::block::exact_number_filter(filter, "block");
-        if by_block || self.drops_absent() && present_index(filter) {
+        let by_block = ranged && block::exact_number_filter(filter, "block");
+        let by_time = ranged
+            && matches!(
+                relation::span(filter, "timestamp", block::time::literal, session::STATEMENT),
+                Some((_, Exact::Yes))
+            );
+        let by_index = self.drops_absent() && present_index(filter);
+        if by_block || by_time || by_index {
             TableProviderFilterPushDown::Exact
         } else {
             TableProviderFilterPushDown::Inexact
@@ -1078,9 +1146,9 @@ impl HistoryTable {
         let fields = Arc::clone(&self.schema);
         let source = Arc::clone(self);
         let scan = scan.cloned();
-        table::published_stream("history", fields, Arc::clone(&context), move |output, active| {
+        table::published_stream("history", fields, Arc::clone(&context), move |output| {
             let charge = table::charge(Arc::clone(output))?;
-            batches::batches(source, context, scan, counters, charge, active)
+            batches::batches(source, context, scan, counters, charge)
         })
     }
 }
@@ -1092,24 +1160,31 @@ fn declares_value(input: &Input) -> bool {
     })
 }
 
-/// Narrows an input read over a block range to the blocks `filters` select; true when none are
-/// left.
-fn emptied(input: &mut Input, filters: &[Expr]) -> bool {
-    let (Read::File { blocks, view: _, kind: _, _allocation: _ }
-    | Read::Indexed { blocks, postings: _, bodies: _ }) = &mut input.read
-    else {
-        return false;
-    };
-    if blocks.is_empty() {
-        return false;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TimeCheck {
+    Needed,
+    Unused,
+}
+
+fn narrow_by_time(
+    clock: &shukuzo_store::Clock,
+    mut selected: RangeInclusive<u32>,
+    filters: &[Expr],
+) -> Result<RangeInclusive<u32>> {
+    for filter in filters {
+        if let Some((times, _)) =
+            relation::span(filter, "timestamp", block::time::literal, session::STATEMENT)
+            && !selected.is_empty()
+        {
+            selected = block::time::narrowed(clock, selected, &times, filter, "block")?;
+        }
     }
-    *blocks = narrowed(blocks.clone(), filters);
-    blocks.is_empty()
+    Ok(selected)
 }
 
 fn narrowed(mut blocks: RangeInclusive<u32>, filters: &[Expr]) -> RangeInclusive<u32> {
     for filter in filters {
-        if let Some(selected) = crate::block::narrowed_bounds(filter, "block", blocks.clone()) {
+        if let Some(selected) = block::narrowed_bounds(filter, "block", blocks.clone()) {
             blocks = selected;
         }
     }
@@ -1147,10 +1222,12 @@ impl DisplayAs for Scan {
                     typed: _,
                     read:
                         Read::Point {
-                            history: _,
+                            view: _,
+                            head: _,
                             sources: _,
                             entry: _,
                             block: _,
+                            blocks: _,
                             prefix: _,
                             exact: _,
                             provenance: _,
@@ -1466,7 +1543,7 @@ fn selected(input: &Input, admitting: &[Arc<dyn PhysicalExpr>]) -> Result<bool> 
     let schema = self::blocks();
     for filter in admitting {
         if datafusion::physical_expr::intervals::utils::check_support(filter, &schema)
-            && crate::block::physical_bounds(filter, &schema, "block", blocks.clone())?.is_none()
+            && block::physical_bounds(filter, &schema, "block", blocks.clone())?.is_none()
         {
             return Ok(false);
         }
@@ -1530,40 +1607,17 @@ impl Input {
         matches!(self.read, Read::Indexed { postings: _, bodies: _, blocks: _ })
     }
 
-    /// The version a read of one key answers with where the state does not hold the key: the
-    /// value its entry declares for an absent key, under that key. None for a read of many
-    /// keys, which lists those the state holds, and for an entry that declares no such value.
-    fn default(&self) -> Option<file::Version<'_>> {
-        let Read::Point {
-            prefix,
-            block,
-            exact: true,
-            history: _,
-            sources: _,
-            entry: _,
-            provenance: _,
-            _inputs: _,
-        } = &self.read
-        else {
-            return None;
-        };
-        let bytes = self.typed.as_ref()?.declared.storage.as_ref()?.storage().default_value()?;
-        Some(file::Version {
-            key: prefix,
-            block: *block,
-            value: Some(shukuzo_core::merkle::StorageBytes::inline(bytes)),
-        })
-    }
-
     fn blocks(&self) -> Option<&RangeInclusive<u32>> {
         match &self.read {
             Read::File { blocks, view: _, kind: _, _allocation: _ }
             | Read::Indexed { blocks, postings: _, bodies: _ } => Some(blocks),
             Read::Point {
-                history: _,
+                view: _,
+                head: _,
                 sources: _,
                 entry: _,
                 block: _,
+                blocks: _,
                 prefix: _,
                 exact: _,
                 provenance: _,
@@ -1585,10 +1639,15 @@ pub(crate) fn query_for(pool: &Arc<dyn MemoryPool>, name: &'static str) -> Resul
             "store reads require a finite query memory limit",
         )));
     };
-    let memory = MemoryConsumer::new(name).register(pool);
-    let budget = Budget::with_reservation(limit, move |bytes| {
-        memory.try_resize(bytes).map_err(|error| MemoryError::Reservation(Box::new(error)))
-    })
+    let memory = Arc::new(MemoryConsumer::new(name).register(pool));
+    let record = Arc::clone(&memory);
+    let budget = Budget::with_account(
+        limit,
+        move |bytes| {
+            memory.try_resize(bytes).map_err(|error| MemoryError::Reservation(Box::new(error)))
+        },
+        move |bytes| record.resize(bytes),
+    )
     .map_err(StoreError::from)
     .map_err(error::external("tables"))?;
     Ok(Arc::new(budget))

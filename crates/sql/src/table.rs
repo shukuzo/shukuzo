@@ -1,10 +1,11 @@
-use crate::tables::Tables;
+use core::pin::Pin;
+use std::sync::Arc;
+
 use arrow::array::{
     ArrayRef, FixedSizeBinaryArray, RecordBatch, RecordBatchOptions, StringArray, UInt16Array,
 };
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, SchemaRef};
-use core::pin::Pin;
 use datafusion::catalog::MemTable;
 use datafusion::catalog::view::ViewTable;
 use datafusion::common::Result;
@@ -18,17 +19,23 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::prelude::col;
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 
-use std::sync::Arc;
+use crate::tables::Tables;
 
-pub(crate) use shukuzo_store::import::BATCH_BYTES;
+pub(crate) const BATCH_BYTES: usize = shukuzo_store::import::BATCH_BYTES;
 
-/// A decoder's account in its own `DataFusion` reservation. The pool decides each growth.
+/// A decoder's account in its own `DataFusion` reservation. The pool decides each growth, and
+/// post-allocation adjustments record their actual size into the same reservation.
 pub(crate) fn budget(
     memory: Arc<MemoryReservation>,
 ) -> Result<Arc<Budget>, shukuzo_store::StoreError> {
-    let budget = Budget::with_reservation(usize::MAX, move |bytes| {
-        memory.try_resize(bytes).map_err(|error| MemoryError::Reservation(Box::new(error)))
-    })?;
+    let record = Arc::clone(&memory);
+    let budget = Budget::with_account(
+        usize::MAX,
+        move |bytes| {
+            memory.try_resize(bytes).map_err(|error| MemoryError::Reservation(Box::new(error)))
+        },
+        move |bytes| record.resize(bytes),
+    )?;
     Ok(Arc::new(budget))
 }
 
@@ -68,9 +75,7 @@ impl shukuzo_store::schema::output::Grant for Reserved {
     }
 
     fn settle(&mut self, bytes: usize) {
-        if self.0.try_resize(bytes).is_err() {
-            // A refused growth keeps the bytes this result was charged for.
-        }
+        self.0.resize(bytes);
     }
 }
 
@@ -127,16 +132,17 @@ impl<S: futures::Stream + Unpin, G: Unpin> futures::Stream for Held<S, G> {
 }
 
 /// Transfers each freshly produced batch from the producer reservation to its Arrow buffers.
-pub(crate) fn stream<I: Iterator<Item = Result<RecordBatch>> + Send + 'static>(
+pub(crate) fn stream<
+    I: Iterator<Item = Result<RecordBatch>> + Send + 'static,
+    F: FnOnce(&Arc<MemoryReservation>) -> Result<I> + Send + 'static,
+>(
     name: &'static str,
     schema: SchemaRef,
     context: Arc<TaskContext>,
-    initialize: impl FnOnce(&Arc<MemoryReservation>, Arc<dyn Fn() -> bool + Send + Sync>) -> Result<I>
-    + Send
-    + 'static,
+    initialize: F,
 ) -> SendableRecordBatchStream {
-    published_stream(name, schema, context, move |pending, active| {
-        let rows = initialize(pending, active)?;
+    published_stream(name, schema, context, move |pending| {
+        let rows = initialize(pending)?;
         let pending = Arc::clone(pending);
         Ok(rows.map(move |row| publish(row, &pending)))
     })
@@ -151,13 +157,14 @@ fn publish(row: Result<RecordBatch>, pending: &MemoryReservation) -> Result<Reco
 }
 
 /// Advances an iterator whose output already owns its reservation, including across slices.
-pub(crate) fn published_stream<I: Iterator<Item = Result<RecordBatch>> + Send + 'static>(
+pub(crate) fn published_stream<
+    I: Iterator<Item = Result<RecordBatch>> + Send + 'static,
+    F: FnOnce(&Arc<MemoryReservation>) -> Result<I> + Send + 'static,
+>(
     name: &'static str,
     schema: SchemaRef,
     context: Arc<TaskContext>,
-    initialize: impl FnOnce(&Arc<MemoryReservation>, Arc<dyn Fn() -> bool + Send + Sync>) -> Result<I>
-    + Send
-    + 'static,
+    initialize: F,
 ) -> SendableRecordBatchStream {
     let pending = Arc::new(MemoryConsumer::new(name).register(context.memory_pool()));
     let initial: Batches<_, I> = Batches {
@@ -171,19 +178,15 @@ pub(crate) fn published_stream<I: Iterator<Item = Result<RecordBatch>> + Send + 
     Box::pin(RecordBatchStreamAdapter::new(schema, batches))
 }
 
-impl<
-    F: FnOnce(&Arc<MemoryReservation>, Arc<dyn Fn() -> bool + Send + Sync>) -> Result<I>,
-    I: Iterator<Item = Result<RecordBatch>>,
-> Batches<F, I>
+impl<F: FnOnce(&Arc<MemoryReservation>) -> Result<I>, I: Iterator<Item = Result<RecordBatch>>>
+    Batches<F, I>
 {
     /// The next batch, made in the poll that asks for it, and the state after it.
     fn advance(mut self) -> Result<Option<(RecordBatch, Self)>> {
         let mut source = match self.source {
             Source::New(start) => {
                 self.observation = observe_start(&self.context);
-                // reason: each batch is made inside its reader's poll, so the reader is there
-                // for as long as the source runs.
-                start(&self.pending, Arc::new(|| true))?
+                start(&self.pending)?
             }
             Source::Rows(source) => source,
         };
@@ -220,19 +223,6 @@ impl<F, I> Batches<F, I> {
 pub(crate) fn views(schema: &SchemaRef) -> SchemaRef {
     Arc::new(arrow::datatypes::Schema::new_with_metadata(
         schema.fields().iter().map(|field| shukuzo_core::schema::view(field)).collect::<Vec<_>>(),
-        schema.metadata().clone(),
-    ))
-}
-
-/// `schema` for a read at one block, where the row that answers an absent key with its declared
-/// value is of no write: `block` is nullable.
-pub(crate) fn unwritten(schema: &SchemaRef) -> SchemaRef {
-    let fields = schema.fields().iter().map(|field| match field.name().as_str() {
-        "block" => Arc::new(field.as_ref().clone().with_nullable(true)),
-        _ => Arc::clone(field),
-    });
-    Arc::new(arrow::datatypes::Schema::new_with_metadata(
-        fields.collect::<Vec<_>>(),
         schema.metadata().clone(),
     ))
 }
@@ -277,7 +267,11 @@ pub(crate) fn chains(tables: &Tables) -> Result<MemTable> {
 }
 
 pub(crate) fn extrinsics(plan: LogicalPlan) -> Result<ViewTable> {
-    let mut columns = vec![col("block"), col("index")];
+    let mut columns = vec![col("block")];
+    if plan.schema().has_column_with_unqualified_name("timestamp") {
+        columns.push(col("timestamp"));
+    }
+    columns.push(col("index"));
     let field = plan.schema().field_with_unqualified_name("value")?;
     if let DataType::Struct(fields) = field.data_type() {
         columns.extend(

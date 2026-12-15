@@ -7,9 +7,8 @@ use datafusion::execution::SessionState;
 use datafusion::prelude::SessionContext;
 use futures::StreamExt as _;
 
-use crate::arguments;
 use crate::history::tests;
-use crate::session::{Session, discovery};
+use crate::session::Session;
 
 #[tokio::test]
 async fn unbound_table_functions_in_bound_constants_are_refused() {
@@ -227,60 +226,14 @@ async fn the_catalogue_describes_the_functions_it_binds() {
         .await
         .unwrap();
     assert_eq!(plan.schema().fields().len(), 1);
-    let mut functions: Vec<_> = arguments::described(arguments::executed(None)).collect();
-    functions.sort_unstable_by_key(|function| function.name);
-    // A session without an executor calls no runtime, and its catalogue lists no such call.
-    let names = functions
-        .iter()
-        .map(|function| format!("'{}'", function.name))
-        .chain(["'runtime_call'", "'view_function'"].map(String::from))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let described = printed(
+    let routines = printed(
         &mut session,
-        &format!(
-            "SELECT routine_name, description, syntax_example FROM information_schema.routines \
-             WHERE routine_name IN ({names}) ORDER BY routine_name"
-        ),
+        "SELECT routine_name FROM information_schema.routines \
+         WHERE function_type = 'TABLE' AND routine_name IN ('table_changes', 'events', 'index', 'runtime_call', 'view_function') \
+         ORDER BY routine_name",
     )
     .await;
-    let expected: Vec<_> = functions
-        .iter()
-        .map(|function| [function.name, function.text, function.example].map(String::from).to_vec())
-        .collect();
-    assert_eq!(described, expected);
-    let parameters = printed(
-        &mut session,
-        &format!(
-            "SELECT specific_name, ordinal_position, parameter_name, data_type, is_variadic \
-             FROM information_schema.parameters \
-             WHERE parameter_mode = 'IN' AND specific_name IN ({names}) ORDER BY 1, 2"
-        ),
-    )
-    .await;
-    let mut expected = Vec::new();
-    for function in functions {
-        let listed = function.positional.iter().chain(function.named);
-        for (position, parameter) in listed.enumerate() {
-            expected.push(vec![
-                function.name.into(),
-                format!("{}", position + 1),
-                parameter.name.into(),
-                parameter.kind.into(),
-                format!("{}", parameter.variadic),
-            ]);
-        }
-    }
-    assert_eq!(parameters, expected);
-    assert_eq!(
-        parameters[4..7],
-        [
-            ["from_ss58", "1", "address", "Utf8", "false"],
-            ["index", "1", "type_path", "Utf8", "false"],
-            ["index", "2", "value", "Any", "false"],
-        ]
-    );
-    // The engine's rows stay: its results, and its own functions with their own texts.
+    assert_eq!(routines, [["events"], ["index"], ["table_changes"]]);
     let engine = printed(
         &mut session,
         "SELECT (SELECT count(*) > 0 FROM information_schema.parameters \
@@ -305,7 +258,7 @@ async fn the_catalogue_describes_the_functions_it_binds() {
 }
 
 #[tokio::test]
-async fn the_catalogue_says_what_a_row_of_each_relation_is() {
+async fn the_catalogue_lists_its_declared_relations() {
     let (_directory, store) = tests::demand::closed_history(
         &scale_info::meta_type::<u32>(),
         [7_u32.to_le_bytes().to_vec()],
@@ -313,31 +266,22 @@ async fn the_catalogue_says_what_a_row_of_each_relation_is() {
     let mut session = tests::session(&store, 64 << 20).await;
     let relations = printed(
         &mut session,
-        "SELECT table_name, description FROM information_schema.tables \
+        "SELECT table_name FROM information_schema.tables \
          WHERE table_schema = 'public' ORDER BY table_name",
     )
     .await;
-    let expected: Vec<_> = discovery::RELATIONS
-        .iter()
-        .map(|&(name, text)| vec![String::from(name), String::from(text)])
-        .collect();
-    assert_eq!(relations, expected);
-    let [before, after] = discovery::ENTRY;
+    assert_eq!(
+        relations,
+        [["blocks"], ["chains"], ["events"], ["extrinsics"], ["runtime_history"], ["runtimes"]]
+    );
     let others = printed(
         &mut session,
-        "SELECT tables.table_schema, t.description, \
-                (SELECT count(*) FROM information_schema.tables \
-                 WHERE description IS NULL AND table_schema <> 'information_schema') AS bare \
-         FROM information_schema.tables JOIN information_schema.tables t USING (table_name) \
-         WHERE t.table_schema = 'Measure' AND t.table_name = 'Writes' \
-           AND tables.table_schema = 'Measure'",
+        "SELECT table_schema, table_name FROM information_schema.tables \
+         WHERE table_schema = 'Measure' ORDER BY table_name",
     )
     .await;
-    assert_eq!(
-        others,
-        [[String::from("Measure"), format!("{before}Measure.Writes{after}"), String::from("0")]]
-    );
+    assert_eq!(others, [["Measure", "Writes"]]);
     let whole = tests::rows(&mut session, "SELECT * FROM information_schema.tables LIMIT 1").await;
     let names: Vec<_> = whole.schema().fields().iter().map(|field| field.name().clone()).collect();
-    assert_eq!(names, ["table_catalog", "table_schema", "table_name", "table_type", "description"]);
+    assert_eq!(names, ["table_catalog", "table_schema", "table_name", "table_type"]);
 }

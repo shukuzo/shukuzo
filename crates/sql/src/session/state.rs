@@ -52,12 +52,15 @@ impl Reuse {
         for name in super::series::NAMES {
             drop(state.deregister_udf(name));
         }
+        for name in crate::tables::CALL_FUNCTIONS {
+            drop(state.deregister_udtf(name));
+        }
+        state.register_catalog_list(Arc::new(MemoryCatalogProviderList::new()));
+        *state.config_mut() = self.original;
         let pool = &state.runtime_env().memory_pool;
         if Arc::strong_count(pool) != 1 || Arc::weak_count(pool) != 0 || pool.reserved() != 0 {
             return;
         }
-        state.register_catalog_list(Arc::new(MemoryCatalogProviderList::new()));
-        *state.config_mut() = self.original;
         state.execution_props_mut().alias_generator = Arc::new(AliasGenerator::new());
         let Some(mut idle) = slot.0.try_lock() else { return };
         let previous = idle.replace(state);
@@ -73,6 +76,10 @@ pub(crate) struct Return(pub Option<Session>);
 impl Drop for Return {
     fn drop(&mut self) {
         let Some(session) = self.0.take() else { return };
+        {
+            let control = session.control;
+            let _ = control;
+        }
         if let Some(reuse) = session.reuse {
             reuse.put(session.state);
         }

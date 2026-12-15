@@ -74,7 +74,6 @@
     clippy::pub_use,
     reason = "the crates that run statements name the parser and the parameter values through this crate and depend on no DataFusion crate"
 )]
-mod arguments;
 mod block;
 mod call;
 mod error;
@@ -101,7 +100,6 @@ mod relation;
 mod runtime;
 /// A query session at one finalized block.
 pub mod session;
-mod signers;
 mod ss58;
 /// The schema metadata key that carries a relation's status.
 pub mod status;
@@ -109,4 +107,3 @@ mod storage;
 mod table;
 mod tables;
 mod variant;
-mod versions;

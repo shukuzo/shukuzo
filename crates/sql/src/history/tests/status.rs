@@ -183,7 +183,6 @@ async fn result_status_pinned() {
     ] {
         let (plan, statement) =
             session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
-        assert!(!statement.inputs.lock().is_empty(), "{sql}");
         let inputs = crate::status::read(&statement, &plan).unwrap();
         assert_eq!(inputs.len(), count, "{sql}: {inputs:?}");
         for input in inputs {

@@ -55,13 +55,10 @@ async fn value_metadata_comes_from_the_version_read() {
     let (_directory, store, _, _document) =
         tests::imported(states.into(), Default::default(), None, &[], true);
     let mut session = tests::session(&store, 64 << 20).await;
-    // The key holds an empty option at 4093 and is absent after it, where the first runtime
-    // declares the value of an absent key and the second declares none.
-    for (block, rows, unwritten, expected) in [
-        (4093, 1, 0, Some(("None", None))),
-        (4094, 1, 1, Some(("Some", Some(2_u32)))),
-        (4095, 0, 0, None),
-    ] {
+    // The key holds an empty option at 4093 and is absent after it; absent keys produce no row.
+    for (block, rows, expected) in
+        [(4093, 1, Some(("None", None))), (4094, 0, None), (4095, 0, None)]
+    {
         let sql = format!("SELECT hashed, value FROM Visible.Value VERSION AS OF {block}");
         let batch = tests::rows(&mut session, &sql).await;
         assert_eq!(batch.num_rows(), rows, "{sql}");
@@ -77,8 +74,8 @@ async fn value_metadata_comes_from_the_version_read() {
                 .unwrap()
                 .as_primitive::<arrow::datatypes::UInt32Type>();
             assert_eq!(payload.is_valid(0).then(|| payload.value(0)), some, "{sql}");
+            assert_eq!(batch.column(0).null_count(), 0, "{sql}");
         }
-        assert_eq!(batch.column(0).null_count(), unwritten, "{sql}");
         assert!(batch.schema().field(1).metadata().is_empty(), "{sql}");
     }
 
@@ -90,11 +87,11 @@ async fn value_metadata_comes_from_the_version_read() {
     let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
     let (_directory, store, _, _) = tests::closed(vec![state; 3], Default::default(), None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
-    for (suffix, rows) in [("", 1), (" LIMIT 0", 0)] {
+    for suffix in ["", " LIMIT 0"] {
         let sql =
             format!("SELECT block, hashed, value FROM Visible.Value VERSION AS OF 4094{suffix}");
         let batch = tests::rows(&mut session, &sql).await;
-        assert_eq!(batch.num_rows(), rows);
+        assert_eq!(batch.num_rows(), 0);
         let schema = batch.schema();
         let field = schema.field_with_name("value").unwrap();
         assert!(field.metadata().is_empty());

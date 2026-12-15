@@ -1,119 +1,29 @@
-use crate::arguments;
-use crate::call::Executor;
-use crate::session::discovery;
-use crate::tables::{Function, PreparedCall, PreparedStatement};
-use core::pin::Pin;
-use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider, TableProvider};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
-use datafusion::common::{DataFusionError, Result, TableReference};
-use datafusion::datasource::provider_as_source;
-use datafusion::execution::SessionState;
+use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue, TableReference};
+use datafusion::datasource;
 use datafusion::logical_expr::expr_rewriter::FunctionRewrite;
 use datafusion::logical_expr::planner::{
     PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning,
 };
-use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, TableType};
+use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use datafusion::optimizer::analyzer::function_rewrite::ApplyFunctionRewrites;
-use datafusion::sql::parser::Statement;
-use datafusion::sql::sqlparser::ast::{Spanned as _, TableFactor};
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use datafusion::sql::sqlparser::ast::{
+    self, FunctionArg, FunctionArgExpr, FunctionArgOperator, ObjectName, TableAlias, TableFactor,
+    TableVersion, Value, ValueWithSpan,
+};
 
-/// Installs prepared inputs just for this statement. The shared declarations remain available
-/// to `information_schema` and where a statement needs only a table's declared fields.
-pub(crate) async fn statement(
-    state: &mut SessionState,
-    statement: Statement,
-    prepared: PreparedStatement,
-    points_by_location: BTreeSet<TableReference>,
-    executor: Option<&Arc<Executor>>,
-) -> Result<LogicalPlan> {
-    // reason: the engine first fetches one provider by name. The relation hook still
-    // selects the prepared provider of each authored occurrence.
-    let body = prepared.calls.iter().find(|call| call.body).and_then(|call| call.table.as_ref());
-    let overrides =
-        !prepared.relations.is_empty() || !points_by_location.is_empty() || body.is_some();
-    let base = if !overrides && prepared.catalogs.is_empty() {
-        None
-    } else {
-        let relations: Option<Relations> =
-            if prepared.relations.is_empty() { None } else { Some(Arc::from(prepared.relations)) };
-        let base = Arc::clone(state.catalog_list());
-        let options = state.config_options();
-        let config = &options.catalog;
-        let mut catalogs = prepared.catalogs;
-        let mut hidden = BTreeSet::new();
-        for name in points_by_location {
-            let name = name.resolve(&config.default_catalog, &config.default_schema);
-            if !catalogs.contains_key(&name.catalog)
-                && let Some(catalog) = base.catalog(&name.catalog)
-            {
-                let _ = catalogs.insert(Arc::clone(&name.catalog), catalog);
-            }
-            let _ = hidden.insert(name);
-        }
-        let hidden = if hidden.is_empty() { None } else { Some(Arc::new(hidden)) };
-        if overrides {
-            catalog_overrides(&mut catalogs, relations.as_ref(), hidden.as_ref(), body, options);
-        }
-        state.register_catalog_list(Arc::new(Catalogs {
-            base: Arc::clone(&base),
-            selected: catalogs,
-        }));
-        Some(base)
-    };
-    let mut registered = Vec::new();
-    if state.config().information_schema() {
-        for function in arguments::functions(executor) {
-            let name = function.name;
-            let original = state.deregister_udtf(name)?;
-            state.register_udtf(
-                name,
-                Arc::new(Function { name, calls: Arc::clone(&prepared.calls) }),
-            );
-            registered.push((name, original));
-        }
-    }
-    let calls =
-        state.config().get_extension::<Calls>().expect("each session registers a relation planner");
-    let calls = calls.bind(prepared.calls, arguments::executed(executor));
-    let plan = state.statement_to_plan(statement).await;
-    drop(calls);
-    for (name, original) in registered {
-        if let Some(original) = original {
-            state.register_udtf(name, original);
-        } else {
-            let _ = state.deregister_udtf(name)?;
-        }
-    }
-    if let Some(base) = base {
-        state.register_catalog_list(base);
-    }
-    plan
-}
+use crate::block::time;
+use crate::tables::Statement;
+use crate::{error, relation};
 
-fn catalog_overrides(
-    catalogs: &mut BTreeMap<Arc<str>, Arc<dyn CatalogProvider>>,
-    relations: Option<&Relations>,
-    hidden: Option<&Arc<BTreeSet<datafusion::common::ResolvedTableReference>>>,
-    body: Option<&Arc<dyn TableProvider>>,
-    options: &Arc<ConfigOptions>,
-) {
-    for (name, catalog) in catalogs {
-        let body =
-            if name.as_ref() == options.catalog.default_catalog { body.cloned() } else { None };
-        *catalog = Arc::new(Catalog {
-            base: Arc::clone(catalog),
-            name: Arc::clone(name),
-            relations: relations.cloned(),
-            hidden: hidden.cloned(),
-            body,
-            options: Arc::clone(options),
-        });
-    }
-}
+const CHANGES_NAMED: &[&str] = &["source", "block_start", "block_end"];
+const INDEXED_NAMED: &[&str] = &["type_path", "value", "block_start", "block_end"];
+const CALL_NAMED: &[&str] = &["block", "block_start", "block_end", "timestamp"];
 
 /// Applies a native expression rewrite when the plan contains its expression shape.
 #[derive(Debug)]
@@ -152,212 +62,496 @@ impl AnalyzerRule for Rewrite {
     }
 }
 
-/// Prepared table calls of the statement that currently owns this session.
+/// Plans `VERSION AS OF`, `TIMESTAMP AS OF`, bare-name checks on table functions, and named
+/// arguments (`name => value`), leaving positional table functions and ordinary relations to
+/// stock `DataFusion`.
 #[derive(Debug, Default)]
-pub(crate) struct Calls(parking_lot::Mutex<Option<Bound>>);
+pub(crate) struct VersionPlanner(parking_lot::Mutex<Option<Arc<Statement>>>);
 
-/// What the statement being planned brings: its calls, and the functions its session executes
-/// in the runtime.
-#[derive(Debug)]
-struct Bound {
-    calls: Arc<[PreparedCall]>,
-    executed: &'static [arguments::Function],
-}
-
-impl Calls {
-    fn bind(
-        &self,
-        calls: Arc<[PreparedCall]>,
-        executed: &'static [arguments::Function],
-    ) -> BoundCalls<'_> {
-        *self.0.lock() = Some(Bound { calls, executed });
-        BoundCalls(self)
+impl VersionPlanner {
+    pub(crate) fn bind(&self, statement: Arc<Statement>) -> BoundStatement<'_> {
+        *self.0.lock() = Some(statement);
+        BoundStatement(self)
     }
 }
 
 #[clippy::has_significant_drop]
-struct BoundCalls<'session>(&'session Calls);
+pub(crate) struct BoundStatement<'session>(&'session VersionPlanner);
 
-impl Drop for BoundCalls<'_> {
+impl Drop for BoundStatement<'_> {
     fn drop(&mut self) {
-        let _calls_guard = self.0.0.lock().take();
+        let _ = self.0.0.lock().take();
     }
 }
 
-impl RelationPlanner for Calls {
+impl RelationPlanner for VersionPlanner {
     fn plan_relation(
         &self,
         relation: TableFactor,
         context: &mut dyn RelationPlannerContext,
     ) -> Result<RelationPlanning> {
-        let (name, alias, function) =
-            if let Some((name, _, alias)) = arguments::table_function(&relation) {
-                (name, alias, true)
-            } else if let Some(arguments::TableName { name, alias, arguments: _, version: _ }) =
-                arguments::named_table(&relation)
-            {
-                (name, alias, false)
-            } else {
-                return Ok(RelationPlanning::Original(Box::new(relation)));
-            };
-        let statement = self.0.lock();
-        let Some(call) = statement.as_ref().and_then(|bound| {
-            bound.calls.iter().find(|call| call.locations.contains(&name.span().start))
-        }) else {
-            if arguments::named_table(&relation).is_some_and(|table| table.version.is_some()) {
-                return Err(DataFusionError::Plan(format!(
-                    "versioned relation {name} cannot be used in subqueries inside bound constants"
-                )));
-            }
-            if let Some(bound) = statement.as_ref()
-                && !function
-                && let Some(plan) = discovery::described(
-                    &context.object_name_to_table_reference(name.clone())?,
-                    context.context_provider(),
-                    bound.executed,
-                )?
-            {
-                let planned = PlannedRelation::new(plan, alias.cloned());
-                return Ok(RelationPlanning::Planned(Box::new(planned)));
-            }
+        let statement = self.0.lock().clone();
+        let Some(statement) = statement else {
             return Ok(RelationPlanning::Original(Box::new(relation)));
         };
-        let source = match &call.table {
-            Some(table) => provider_as_source(Arc::clone(table)),
-            None => context.context_provider().get_table_function_source(
-                call.name.table(),
-                call.args.iter().cloned().map(|value| Expr::Literal(value, None)).collect(),
-            )?,
-        };
-        let reference = if function {
-            TableReference::bare(format!("{}()", call.name.table()))
-        } else {
-            call.name.clone()
-        };
-        let plan = LogicalPlanBuilder::scan(reference, source, None)?.build()?;
-        Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(plan, alias.cloned()))))
-    }
-}
-
-#[derive(Debug)]
-struct Catalogs {
-    base: Arc<dyn CatalogProviderList>,
-    selected: BTreeMap<Arc<str>, Arc<dyn CatalogProvider>>,
-}
-
-impl CatalogProviderList for Catalogs {
-    fn register_catalog(
-        &self,
-        name: String,
-        catalog: Arc<dyn CatalogProvider>,
-    ) -> Option<Arc<dyn CatalogProvider>> {
-        self.base.register_catalog(name, catalog)
-    }
-
-    fn catalog_names(&self) -> Vec<String> {
-        self.base.catalog_names()
-    }
-
-    fn catalog(&self, name: &str) -> Option<Arc<dyn CatalogProvider>> {
-        if let Some(catalog) = self.selected.get(name) {
-            return Some(Arc::clone(catalog));
+        if let Some((name, args, alias)) = table_function(&relation) {
+            return plan_function(&statement, name, args, alias, &relation, context);
         }
-        self.base.catalog(name)
-    }
-}
-
-type Relations = Arc<[(datafusion::common::ResolvedTableReference, Arc<dyn TableProvider>)]>;
-
-#[derive(Debug)]
-struct Catalog {
-    base: Arc<dyn CatalogProvider>,
-    name: Arc<str>,
-    relations: Option<Relations>,
-    hidden: Option<Arc<BTreeSet<datafusion::common::ResolvedTableReference>>>,
-    body: Option<Arc<dyn TableProvider>>,
-    options: Arc<ConfigOptions>,
-}
-
-impl CatalogProvider for Catalog {
-    fn schema_names(&self) -> Vec<String> {
-        self.base.schema_names()
-    }
-
-    fn schema(&self, name: &str) -> Option<Arc<dyn SchemaProvider>> {
-        let base = self.base.schema(name)?;
-        let tables: Vec<_> = self
-            .relations
-            .iter()
-            .flat_map(|relations| relations.iter())
-            .filter(|(key, _)| key.catalog == self.name && key.schema.as_ref() == name)
-            .map(|(key, table)| (Arc::clone(&key.table), Arc::clone(table)))
-            .collect();
-        let hidden: BTreeSet<_> = self
-            .hidden
-            .iter()
-            .flat_map(|hidden| hidden.iter())
-            .filter(|key| key.catalog == self.name && key.schema.as_ref() == name)
-            .map(|key| Arc::clone(&key.table))
-            .collect();
-        let body =
-            if name == self.options.catalog.default_schema { self.body.clone() } else { None };
-        if tables.is_empty() && hidden.is_empty() && body.is_none() {
-            Some(base)
-        } else {
-            Some(Arc::new(Schema { base, tables, hidden, body }))
-        }
-    }
-}
-
-#[derive(Debug)]
-struct Schema {
-    base: Arc<dyn SchemaProvider>,
-    tables: Vec<(Arc<str>, Arc<dyn TableProvider>)>,
-    hidden: BTreeSet<Arc<str>>,
-    body: Option<Arc<dyn TableProvider>>,
-}
-
-impl SchemaProvider for Schema {
-    fn owner_name(&self) -> Option<&str> {
-        self.base.owner_name()
-    }
-
-    fn table_names(&self) -> Vec<String> {
-        self.base.table_names()
-    }
-
-    fn table<'schema: 'async_trait, 'name: 'async_trait, 'async_trait>(
-        &'schema self,
-        name: &'name str,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<Arc<dyn TableProvider>>>> + Send + 'async_trait>>
-    where
-        Self: 'async_trait,
-    {
-        if name == "extrinsics"
-            && let Some(body) = &self.body
+        if let TableFactor::Table {
+            name,
+            alias,
+            args: None,
+            with_hints: _,
+            version: Some(version),
+            with_ordinality: _,
+            partitions: _,
+            json_path: _,
+            sample: _,
+            index_hints: _,
+        } = &relation
         {
-            return Box::pin(core::future::ready(Ok(Some(Arc::clone(body)))));
+            return plan_version(&statement, name, version, alias.as_ref(), context);
         }
-        if let Some((_, table)) = self.tables.iter().find(|(key, _)| key.as_ref() == name) {
-            return Box::pin(core::future::ready(Ok(Some(Arc::clone(table)))));
+        if let TableFactor::Table {
+            name,
+            alias: _,
+            args: Some(_),
+            with_hints: _,
+            version: Some(_),
+            with_ordinality: _,
+            partitions: _,
+            json_path: _,
+            sample: _,
+            index_hints: _,
+        } = &relation
+        {
+            return Err(DataFusionError::Plan(format!(
+                "unsupported table version on {name}: this relation has no block coordinate"
+            )));
         }
-        if self.hidden.contains(name) {
-            return Box::pin(core::future::ready(Ok(None)));
+        if let TableFactor::Table {
+            name,
+            alias: _,
+            args: None,
+            with_hints: _,
+            version: None,
+            with_ordinality: _,
+            partitions: _,
+            json_path: _,
+            sample: _,
+            index_hints: _,
+        } = &relation
+        {
+            check_missing_point_table(&statement, name, context)?;
         }
-        self.base.table(name)
+        Ok(RelationPlanning::Original(Box::new(relation)))
     }
+}
 
-    fn table_type<'schema: 'async_trait, 'name: 'async_trait, 'async_trait>(
-        &'schema self,
-        name: &'name str,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<TableType>>> + Send + 'async_trait>>
-    where
-        Self: 'async_trait,
+fn check_missing_point_table(
+    statement: &Statement,
+    name: &ObjectName,
+    context: &dyn RelationPlannerContext,
+) -> Result<()> {
+    let reference = context.object_name_to_table_reference(name.clone())?;
+    let catalog = &context.context_provider().options().catalog;
+    let is_local =
+        reference.catalog().is_none_or(|catalog_name| catalog_name == catalog.default_catalog);
+    let is_point = is_local
+        && reference.schema().is_some_and(|schema_name| {
+            schema_name != catalog.default_schema && schema_name != "information_schema"
+        });
+    if is_point && context.context_provider().get_table_source(reference.clone()).is_err() {
+        let entry = TableReference::partial(reference.schema().unwrap_or(""), reference.table());
+        let head = statement.tables.head.header().number;
+        let mut charge = statement.declaration_charge()?;
+        let _ = statement.storage_declarations(&entry, head)?.point(&entry, head, &mut charge)?;
+        return Err(error::declared::unknown_storage(&entry));
+    }
+    Ok(())
+}
+
+fn table_function(
+    relation: &TableFactor,
+) -> Option<(&ObjectName, &[FunctionArg], Option<&TableAlias>)> {
+    #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
+    match relation {
+        TableFactor::Table {
+            name,
+            alias,
+            args: Some(args),
+            with_hints: _,
+            version: None,
+            with_ordinality: _,
+            partitions: _,
+            json_path: _,
+            sample: _,
+            index_hints: _,
+        } => Some((name, &args.args, alias.as_ref())),
+        TableFactor::Function { lateral: _, name, args, with_ordinality: _, alias } => {
+            Some((name, args, alias.as_ref()))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallForm {
+    Relation,
+    RuntimeCall,
+}
+
+fn plan_function(
+    statement: &Statement,
+    name: &ObjectName,
+    args: &[FunctionArg],
+    alias: Option<&TableAlias>,
+    relation: &TableFactor,
+    context: &mut dyn RelationPlannerContext,
+) -> Result<RelationPlanning> {
+    let [part] = name.0.as_slice() else {
+        return Err(DataFusionError::Plan(format!(
+            "table function {name} must use a bare name; pass a storage entry as source text"
+        )));
+    };
+    let Some(ident) = part.as_ident() else {
+        return Err(DataFusionError::Plan(format!("invalid table function {name}")));
+    };
+    let bound = match ident.quote_style {
+        Some(_) => ident.value.clone(),
+        None => ident.value.to_ascii_lowercase(),
+    };
+    let (names, form) = match bound.as_str() {
+        "table_changes" => (CHANGES_NAMED, CallForm::Relation),
+        "events" | "index" => (INDEXED_NAMED, CallForm::Relation),
+        "runtime_call" | "view_function" => {
+            if statement.executor.is_none() {
+                return Err(DataFusionError::Plan(format!("table function '{bound}' not found")));
+            }
+            (CALL_NAMED, CallForm::RuntimeCall)
+        }
+        _ => {
+            return plan_builtin_function(ident, &bound, args, alias, relation, context);
+        }
+    };
+    if args.iter().any(|argument| {
+        matches!(
+            argument,
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(ast::Expr::Subquery(_)))
+                | FunctionArg::Named {
+                    name: _,
+                    arg: FunctionArgExpr::Expr(ast::Expr::Subquery(_)),
+                    operator: _,
+                }
+        )
+    }) {
+        return Err(DataFusionError::Plan(String::from(
+            "table-function arguments must be bound constants",
+        )));
+    }
+    let exprs = bind_arguments(statement, &bound, names, form, args, context)?;
+    if bound == "events" {
+        let written = format!(
+            "{name}({})",
+            args.iter().map(|argument| format!("{argument}")).collect::<Vec<_>>().join(", ")
+        );
+        *statement.event_written.lock() = Some(written.into_boxed_str());
+    }
+    let source = context.context_provider().get_table_function_source(&bound, exprs);
+    if bound == "events" {
+        let _ = statement.event_written.lock().take();
+    }
+    let source = source?;
+    let reference = TableReference::bare(format!("{bound}()"));
+    let plan = LogicalPlanBuilder::scan(reference, source, None)?.build()?;
+    Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(plan, alias.cloned()))))
+}
+
+fn plan_builtin_function(
+    ident: &ast::Ident,
+    bound: &str,
+    args: &[FunctionArg],
+    alias: Option<&TableAlias>,
+    relation: &TableFactor,
+    context: &mut dyn RelationPlannerContext,
+) -> Result<RelationPlanning> {
+    if ident.quote_style.is_some() || ident.value != bound {
+        let mut exprs = Vec::with_capacity(args.len());
+        for argument in args {
+            #[expect(
+                clippy::wildcard_enum_match_arm,
+                reason = "only unnamed expression arguments bind to builtin table functions"
+            )]
+            match argument {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => {
+                    exprs.push(context.sql_to_expr(expr.clone(), &DFSchema::empty())?);
+                }
+                _ => {
+                    return Err(DataFusionError::Plan(format!(
+                        "Unsupported function argument: {argument}"
+                    )));
+                }
+            }
+        }
+        let source = context.context_provider().get_table_function_source(bound, exprs)?;
+        let reference = TableReference::bare(format!("{bound}()"));
+        let plan = LogicalPlanBuilder::scan(reference, source, None)?.build()?;
+        return Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(plan, alias.cloned()))));
+    }
+    Ok(RelationPlanning::Original(Box::new(relation.clone())))
+}
+
+fn bind_arguments(
+    statement: &Statement,
+    name: &str,
+    names: &[&str],
+    form: CallForm,
+    args: &[FunctionArg],
+    context: &mut dyn RelationPlannerContext,
+) -> Result<Vec<Expr>> {
+    let mut positional = Vec::with_capacity(args.len());
+    let mut named: BTreeMap<usize, Expr> = BTreeMap::new();
+    for argument in args {
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "the binder accepts expression arguments with the named argument arrow"
+        )]
+        match argument {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) if named.is_empty() => {
+                positional.push(plan_expr(statement, expr, context)?);
+            }
+            FunctionArg::Named {
+                name: arg_name,
+                arg: FunctionArgExpr::Expr(expr),
+                operator: FunctionArgOperator::RightArrow,
+            } => {
+                let is_time = form == CallForm::RuntimeCall && arg_name.value == "timestamp";
+                let parameter = if is_time { "block" } else { arg_name.value.as_str() };
+                let Some(position) = names.iter().position(|candidate| *candidate == parameter)
+                else {
+                    return Err(DataFusionError::Plan(format!(
+                        "unknown argument {arg_name} for {name}"
+                    )));
+                };
+                if (form == CallForm::Relation && position < positional.len())
+                    || named.contains_key(&position)
+                {
+                    return Err(DataFusionError::Plan(format!(
+                        "repeated argument {arg_name} for {name}"
+                    )));
+                }
+                let value = if is_time {
+                    datafusion::logical_expr::lit(at_time(
+                        statement,
+                        expr,
+                        "timestamp =>",
+                        context,
+                    )?)
+                } else {
+                    plan_expr(statement, expr, context)?
+                };
+                let _ = named.insert(position, value);
+            }
+            _ => {
+                return Err(DataFusionError::Plan(format!(
+                    "Unsupported function argument: {argument}"
+                )));
+            }
+        }
+    }
+    if form == CallForm::RuntimeCall {
+        bind_call_blocks(name, &mut named, &mut positional, context)?;
+        return Ok(positional);
+    }
+    for (position, value) in named {
+        if position != positional.len() {
+            let missing =
+                names.get(positional.len()).expect("an omitted argument precedes a named one");
+            return Err(DataFusionError::Plan(format!("missing argument {missing} for {name}")));
+        }
+        positional.push(value);
+    }
+    Ok(positional)
+}
+
+fn bind_call_blocks(
+    name: &str,
+    named: &mut BTreeMap<usize, Expr>,
+    positional: &mut Vec<Expr>,
+    context: &dyn RelationPlannerContext,
+) -> Result<()> {
+    let options = Arc::new(context.context_provider().options().clone());
+    for (position, argument) in
+        CALL_NAMED.iter().take_while(|argument| **argument != "timestamp").enumerate()
     {
-        self.base.table_type(name)
+        let block = match named.remove(&position) {
+            Some(expr) => {
+                let values = relation::simplified(&options, vec![expr])?;
+                let [value] = values.as_slice() else {
+                    return Err(DataFusionError::Internal(String::from(
+                        "argument simplification lost its value",
+                    )));
+                };
+                let parsed = relation::block_number(value)
+                    .map_err(|failure| failure.context(format!("invalid {argument} for {name}")))?;
+                Some(parsed)
+            }
+            None => None,
+        };
+        positional.push(Expr::Literal(ScalarValue::UInt32(block), None));
     }
+    Ok(())
+}
 
-    fn table_exist(&self, name: &str) -> bool {
-        self.base.table_exist(name)
+fn plan_version(
+    statement: &Statement,
+    name: &ObjectName,
+    version: &TableVersion,
+    alias: Option<&TableAlias>,
+    context: &mut dyn RelationPlannerContext,
+) -> Result<RelationPlanning> {
+    let reference = context.object_name_to_table_reference(name.clone())?;
+    let catalog = &context.context_provider().options().catalog;
+    let is_local =
+        reference.catalog().is_none_or(|catalog_name| catalog_name == catalog.default_catalog);
+    let fixed_name = if is_local
+        && reference.schema().is_none_or(|schema_name| schema_name == catalog.default_schema)
+        && matches!(reference.table(), "blocks" | "events" | "extrinsics")
+    {
+        Some(reference.table())
+    } else {
+        None
+    };
+    let is_point = is_local
+        && reference.schema().is_some_and(|schema_name| {
+            schema_name != catalog.default_schema && schema_name != "information_schema"
+        });
+    if fixed_name.is_none() && !is_point {
+        return Err(DataFusionError::Plan(format!(
+            "unsupported table version on {name}: this relation has no block coordinate"
+        )));
     }
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "only two parser versions are SQL storage versions"
+    )]
+    let block = match version {
+        TableVersion::VersionAsOf(expression) => block_version(statement, expression, context)?,
+        TableVersion::TimestampAsOf(expression) => time_version(statement, expression, context)?,
+        _ => {
+            return Err(DataFusionError::Plan(format!(
+                "unsupported table version on {name}: {version}"
+            )));
+        }
+    };
+    let provider = match fixed_name {
+        Some(fixed) => statement.fixed_version_provider(fixed, block)?,
+        None => statement.point_provider(reference.clone(), block)?,
+    };
+    let plan = LogicalPlanBuilder::scan(reference, datasource::provider_as_source(provider), None)?
+        .build()?;
+    Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(plan, alias.cloned()))))
+}
+
+fn block_version(
+    statement: &Statement,
+    expression: &ast::Expr,
+    context: &mut dyn RelationPlannerContext,
+) -> Result<u32> {
+    let head = statement.tables.head.header().number;
+    if !matches!(
+        expression,
+        ast::Expr::Value(ValueWithSpan {
+            value: Value::Number(_, _) | Value::Placeholder(_),
+            span: _,
+        })
+    ) {
+        return Err(invalid_block_version(format!("{expression}"), head));
+    }
+    let expr = plan_expr(statement, expression, context)?;
+    let options = Arc::new(context.context_provider().options().clone());
+    let values = relation::simplified(&options, vec![expr])?;
+    let [value] = values.as_slice() else {
+        return Err(DataFusionError::Internal(String::from(
+            "version simplification lost its value",
+        )));
+    };
+    match relation::block_number(value) {
+        Ok(block) => Ok(block),
+        Err(_failure) => {
+            let written = if matches!(
+                expression,
+                ast::Expr::Value(ValueWithSpan { value: Value::Placeholder(_), span: _ })
+            ) {
+                format!("{value}")
+            } else {
+                format!("{expression}")
+            };
+            Err(invalid_block_version(written, head))
+        }
+    }
+}
+
+fn invalid_block_version(written: String, head: u32) -> DataFusionError {
+    DataFusionError::External(Box::new(error::SqlError::MalformedVersion { written, head }))
+}
+
+fn time_version(
+    statement: &Statement,
+    expression: &ast::Expr,
+    context: &mut dyn RelationPlannerContext,
+) -> Result<u32> {
+    let allowed = matches!(
+        expression,
+        ast::Expr::Value(ValueWithSpan {
+            value: Value::SingleQuotedString(_) | Value::Placeholder(_),
+            span: _,
+        })
+    ) || matches!(
+        expression,
+        ast::Expr::TypedString(typed) if matches!(typed.data_type, ast::DataType::Timestamp(_, _))
+    );
+    if !allowed {
+        return Err(invalid_time_version(expression));
+    }
+    at_time(statement, expression, "TIMESTAMP AS OF", context)
+}
+
+fn at_time(
+    statement: &Statement,
+    expression: &ast::Expr,
+    written: &str,
+    context: &mut dyn RelationPlannerContext,
+) -> Result<u32> {
+    let expr = plan_expr(statement, expression, context)?;
+    let options = Arc::new(context.context_provider().options().clone());
+    let values = relation::simplified(&options, vec![expr])?;
+    let [value] = values.as_slice() else { return Err(invalid_time_version(expression)) };
+    let Some(instant) = time::value(value) else { return Err(invalid_time_version(expression)) };
+    let clock = statement.view.clock().map_err(error::external("timestamp"))?;
+    let head = statement.tables.head.header().number;
+    time::resolve(&clock, head, instant, &format!("{written} {expression}"))
+}
+
+fn invalid_time_version(expression: &ast::Expr) -> DataFusionError {
+    DataFusionError::External(Box::new(error::SqlError::MalformedTime {
+        written: format!("{expression}"),
+    }))
+}
+
+fn plan_expr(
+    statement: &Statement,
+    expression: &ast::Expr,
+    context: &mut dyn RelationPlannerContext,
+) -> Result<Expr> {
+    let expr = context.sql_to_expr(expression.clone(), &DFSchema::empty())?;
+    let resolved = relation::resolve_placeholders(expr, &statement.parameters)?;
+    let options = Arc::new(context.context_provider().options().clone());
+    let values = relation::simplified(&options, vec![resolved])?;
+    let [value] = values.as_slice() else {
+        return Err(DataFusionError::Internal(String::from(
+            "argument simplification lost its value",
+        )));
+    };
+    Ok(Expr::Literal(value.clone(), None))
 }

@@ -1,12 +1,28 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
 use arrow::array::{AsArray as _, RecordBatch};
 use datafusion::common::ParamValues;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
+use frame_metadata::v15;
 use futures::TryStreamExt as _;
+use parity_scale_codec::Encode as _;
+use shukuzo_store::schema::output::Grant as _;
+use shukuzo_test_utils::directory::Scratch;
+use sp_core::crypto::{AccountId32, Ss58Codec as _};
+use sp_runtime::generic::Preamble;
+use sp_runtime::{MultiAddress, OpaqueExtrinsic};
+use sp_storage::well_known_keys;
 
+use crate::history::tests::{self, bodies};
 use crate::session::Head;
+use crate::session::control::StatementControl;
+use crate::session::pool::Pool;
 
 #[tokio::test]
 async fn recursive_work_tables_preserve_native_answers() {
-    let (_directory, store, _, _) = crate::history::tests::store(0, None);
+    let (_directory, store, _, _) = tests::store(0, None);
     let head = Head::new(store);
     let sql =
         "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE n<3) SELECT * FROM t";
@@ -38,7 +54,7 @@ fn explain_text(batches: &[RecordBatch]) -> String {
 
 #[tokio::test]
 async fn explain_analyze_preserves_operator_metrics() {
-    let (_directory, store, _, _) = crate::history::tests::store(0, None);
+    let (_directory, store, _, _) = tests::store(0, None);
     let head = Head::new(store);
     let sql = "EXPLAIN ANALYZE SELECT 1";
     let expected =
@@ -58,4 +74,296 @@ async fn explain_analyze_preserves_operator_metrics() {
         assert!(text.contains("output_rows=1"), "{name}: {text}");
         assert!(text.contains("elapsed_compute="), "{name}: {text}");
     }
+}
+
+#[test]
+fn a_refusal_says_what_holds_the_statement_and_which_reader_asked() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(Pool::new(64 << 20));
+    let first = MemoryConsumer::new("history input").register(&pool);
+    first.try_grow(21 << 20).unwrap();
+    let second = MemoryConsumer::new("history input").register(&pool);
+    second.try_grow(21 << 20).unwrap();
+    let output = MemoryConsumer::new("state output").register(&pool);
+    output.try_grow(20 << 20).unwrap();
+    let refusal = output.try_grow(4 << 20).unwrap_err();
+    assert_eq!(
+        crate::error::wording(&refusal).to_string(),
+        "the statement held 65011712 of the 67108864 bytes a statement holds, 44040192 of them in \
+         history input, when state output asked for 4194304 more. Read fewer blocks or fewer \
+         columns."
+    );
+    assert_eq!(pool.reserved(), 62 << 20);
+}
+
+#[test]
+fn reserved_settle_records_over_limit_growth_and_refuses_next_admission() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(Pool::new(1024));
+    let mut reserved = crate::table::Reserved::new(MemoryConsumer::new("output").register(&pool));
+    reserved.admit(768).unwrap();
+    assert_eq!(pool.reserved(), 768);
+
+    // Arrow settles an already-reallocated buffer above the pool limit.
+    reserved.settle(1280);
+    assert_eq!(reserved.held(), 1280);
+    assert_eq!(pool.reserved(), 1280);
+
+    // Next fallible admission refuses in words with the recorded total.
+    let next = MemoryConsumer::new("reader").register(&pool);
+    let refusal = next.try_grow(1).unwrap_err();
+    assert_eq!(
+        crate::error::wording(&refusal).to_string(),
+        "the statement held 1280 of the 1024 bytes a statement holds, 1280 of them in output, \
+         when reader asked for 1 more. Read fewer blocks or fewer columns."
+    );
+
+    // Partial shrink while still over limit succeeds and keeps pool exact.
+    reserved.settle(1100);
+    assert_eq!(reserved.held(), 1100);
+    assert_eq!(pool.reserved(), 1100);
+    assert!(next.try_grow(1).is_err());
+
+    // Dropping releases the full recorded reservation.
+    drop(reserved);
+    assert_eq!(pool.reserved(), 0);
+    next.try_grow(512).unwrap();
+    assert_eq!(pool.reserved(), 512);
+    drop(next);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[tokio::test]
+async fn statement_control_counts_actual_reads_and_resets_per_statement() {
+    let (_directory, store, proven, _) = tests::store(3, None);
+    let first = proven.blocks()[0].header().number;
+    let head = Head::new(store);
+
+    let numbers_only = head.session(None, 64 << 20).unwrap().unwrap();
+    let numbers_control = Arc::clone(numbers_only.control());
+    let _ = numbers_only
+        .stream(
+            &format!("SELECT number FROM blocks WHERE number >= {first}"),
+            ParamValues::List(Vec::new()),
+        )
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(numbers_control.blocks_read(), 0);
+    assert_eq!(numbers_control.bytes_read(), 0);
+
+    let with_headers = head.session(None, 64 << 20).unwrap().unwrap();
+    let headers_control = Arc::clone(with_headers.control());
+    let _ = with_headers
+        .stream(
+            &format!("SELECT number, hash FROM blocks WHERE number >= {first}"),
+            ParamValues::List(Vec::new()),
+        )
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(headers_control.blocks_read(), u64::try_from(proven.blocks().len()).unwrap());
+
+    let fresh = head.session(None, 64 << 20).unwrap().unwrap();
+    let fresh_control = Arc::clone(fresh.control());
+    let _ = fresh
+        .stream(
+            &format!("SELECT number FROM blocks WHERE number >= {first} LIMIT 1"),
+            ParamValues::List(Vec::new()),
+        )
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(fresh_control.blocks_read(), 0);
+    assert_eq!(fresh_control.bytes_read(), 0);
+}
+
+fn signed_extrinsic(who: &AccountId32, amount: u64) -> OpaqueExtrinsic {
+    let mut bytes = Preamble::<MultiAddress<AccountId32, u32>, [u8; 64], ()>::Signed(
+        MultiAddress::Id(who.clone()),
+        [9; 64],
+        (),
+    )
+    .encode();
+    bytes.extend(bodies::Call::Ledger(bodies::Ledger::Store(amount)).encode());
+    OpaqueExtrinsic::from_bytes(&bytes.encode()).unwrap()
+}
+
+fn closed_reads_fixture() -> (Scratch, Vec<u8>, AccountId32) {
+    let storage = ["First", "Second"]
+        .into_iter()
+        .map(|name| v15::StorageEntryMetadata {
+            name,
+            modifier: v15::StorageEntryModifier::Optional,
+            ty: v15::StorageEntryType::Map {
+                hashers: vec![v15::StorageHasher::Identity],
+                key: scale_info::meta_type::<AccountId32>(),
+                value: scale_info::meta_type::<u32>(),
+            },
+            default: Vec::new(),
+            docs: Vec::new(),
+        })
+        .collect();
+    let code = shukuzo_test_support::runtime::metadata_code(
+        1,
+        1,
+        bodies::metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>(), storage).into(),
+    );
+    let first_prefix = frame_decode::storage::encode_storage_key_prefix("Storage", "First");
+    let second_prefix = frame_decode::storage::encode_storage_key_prefix("Storage", "Second");
+    let alice = AccountId32::new([3; 32]);
+    let bob = AccountId32::new([5; 32]);
+    let base = BTreeMap::from([
+        (Vec::from(well_known_keys::CODE), code),
+        (
+            [second_prefix.as_slice(), <[u8; 32]>::from(bob.clone()).as_slice()].concat(),
+            1_u32.encode(),
+        ),
+    ]);
+    let state_4093 = base.clone();
+    let mut state_4094 = base.clone();
+    let mut state_4095 = base;
+    for id in 0_u8..6 {
+        let key = [first_prefix.as_slice(), &[id; 32]].concat();
+        let _ = state_4094.insert(key.clone(), u32::from(id).encode());
+        let _ = state_4095.insert(key, (u32::from(id) + 100).encode());
+    }
+    let (directory, store, _, document) = tests::closed(
+        vec![state_4093, state_4094, state_4095],
+        [
+            Vec::new(),
+            vec![
+                signed_extrinsic(&alice, 1),
+                signed_extrinsic(&alice, 2),
+                signed_extrinsic(&alice, 3),
+            ],
+            vec![signed_extrinsic(&bob, 4)],
+        ],
+        Some(42),
+        &[],
+    );
+    assert!(shukuzo_store::testing::close_gap_blocks(&store, 4092..=4095).unwrap());
+    drop(store);
+    (directory, document, alice)
+}
+
+async fn run_cold(
+    directory: &Path,
+    document: &[u8],
+    sql: &str,
+    batch_size: usize,
+) -> (usize, Arc<StatementControl>) {
+    let store = tests::reopen_uncached(directory, document);
+    let head = Head::new(store);
+    let mut session = head.session(None, 64 << 20).unwrap().unwrap();
+    *session.state_mut().config_mut() =
+        session.state().config().clone().with_batch_size(batch_size);
+    let control = Arc::clone(session.control());
+    let batches = session
+        .stream(sql, ParamValues::List(Vec::new()))
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let rows = batches.iter().map(RecordBatch::num_rows).sum();
+    (rows, control)
+}
+
+#[tokio::test]
+async fn statement_control_counts_closed_block_and_indexed_bytes() {
+    let (directory, document, alice) = closed_reads_fixture();
+    let (rows, headers_only) = run_cold(
+        directory.path(),
+        &document,
+        "SELECT number, hash FROM blocks WHERE number >= 4093",
+        64,
+    )
+    .await;
+    assert_eq!(rows, 3);
+    assert_eq!(headers_only.blocks_read(), 3);
+    assert!(headers_only.bytes_read() > 0);
+
+    let (rows, with_bodies) = run_cold(
+        directory.path(),
+        &document,
+        "SELECT number, hash, body FROM blocks WHERE number >= 4093",
+        64,
+    )
+    .await;
+    assert_eq!(rows, 3);
+    assert_eq!(with_bodies.blocks_read(), 3);
+    assert!(with_bodies.bytes_read() > headers_only.bytes_read());
+
+    let alice_ss58 = alice.to_ss58check_with_version(42_u16.into());
+    let (rows, postings_only) = run_cold(
+        directory.path(),
+        &document,
+        &format!(
+            "SELECT block, pallet, entry FROM index('sp_core::crypto::AccountId32', from_ss58('{alice_ss58}'), 4094, 4095)"
+        ),
+        64,
+    )
+    .await;
+    assert_eq!(rows, 1);
+    assert_eq!(postings_only.blocks_read(), 0);
+    assert!(postings_only.bytes_read() > 0);
+
+    let (rows, indexed_whole) = run_cold(
+        directory.path(),
+        &document,
+        &format!(
+            "SELECT call FROM extrinsics WHERE block BETWEEN 4093 AND 4095 AND address.\"Id\" = '{alice_ss58}'"
+        ),
+        64,
+    )
+    .await;
+    assert_eq!(rows, 3);
+    assert_eq!(indexed_whole.blocks_read(), 1);
+    assert!(indexed_whole.bytes_read() > postings_only.bytes_read());
+}
+
+#[tokio::test]
+async fn statement_control_deduplicates_split_blocks_across_deliveries() {
+    let (directory, document, alice) = closed_reads_fixture();
+    let alice_ss58 = alice.to_ss58check_with_version(42_u16.into());
+
+    let (rows, indexed_sliced) = run_cold(
+        directory.path(),
+        &document,
+        &format!(
+            "SELECT call FROM extrinsics WHERE block BETWEEN 4093 AND 4095 AND address.\"Id\" = '{alice_ss58}'"
+        ),
+        2,
+    )
+    .await;
+    assert_eq!(rows, 3);
+    assert_eq!(indexed_sliced.blocks_read(), 1);
+    assert!(indexed_sliced.bytes_read() > 0);
+
+    let (rows, point_multi) = run_cold(
+        directory.path(),
+        &document,
+        "SELECT key_0, value FROM Ledger.First VERSION AS OF 4094",
+        2,
+    )
+    .await;
+    assert_eq!(rows, 6);
+    assert_eq!(point_multi.blocks_read(), 1);
+    assert!(point_multi.bytes_read() > 0);
+
+    let (rows, changes_multi) = run_cold(
+        directory.path(),
+        &document,
+        "SELECT key_0, value FROM table_changes('Ledger.First', 4094, 4094)",
+        2,
+    )
+    .await;
+    assert_eq!(rows, 6);
+    assert_eq!(changes_multi.blocks_read(), 1);
+    assert!(changes_multi.bytes_read() > 0);
 }

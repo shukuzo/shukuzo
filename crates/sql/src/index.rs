@@ -1,5 +1,6 @@
 use crate::error::external;
 use crate::lookup::{self, Prepared};
+use crate::session::control::StatementControl;
 use crate::status;
 use crate::tables::Statement;
 use arrow::array::{
@@ -24,19 +25,23 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
+pub(crate) fn fields() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("block", DataType::UInt32, false),
+        Field::new("pallet", DataType::Utf8View, false),
+        Field::new("entry", DataType::Utf8View, false),
+        Field::new("key", DataType::BinaryView, false),
+        Field::new("present", DataType::Boolean, false),
+    ]))
+}
+
 pub(crate) fn table(
     statement: &Statement,
     entry: Entry,
     value: &ScalarValue,
     blocks: RangeInclusive<u32>,
 ) -> Result<ViewTable> {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("block", DataType::UInt32, false),
-        Field::new("pallet", DataType::Utf8View, false),
-        Field::new("entry", DataType::Utf8View, false),
-        Field::new("key", DataType::BinaryView, false),
-        Field::new("present", DataType::Boolean, false),
-    ]));
+    let schema = fields();
     let operator = if blocks.is_empty() {
         return Ok(ViewTable::new(crate::table::empty(schema)?, None));
     } else {
@@ -70,49 +75,84 @@ impl PartitionStream for Relation {
         let schema = Arc::clone(&self.schema);
         let prepared = Arc::clone(&self.prepared);
         let batch_rows = ctx.session_config().batch_size().max(1);
-        lookup::stream("indexed storage keys", Arc::clone(&schema), &ctx, move |active, emit| {
-            let mut rows = Rows::default();
-            let complete = prepared.visit(active, |row, prefix, admit| {
-                let (source, suffix) = lookup::source(&row, prefix)?;
-                let Entry::Main(key) = &source else {
-                    return Err(external("index key")(StoreError::UnexpectedKey));
-                };
-                let present = shukuzo_store::file::storage(row.payload())
-                    .map_err(external("index posting"))?
-                    .is_some();
-                let state = row.block.saturating_sub(u32::from(!present));
-                let Some((pallet, name)) =
-                    prepared.source_name(state, key.bytes()).map_err(external("index key name"))?
-                else {
-                    return Err(DataFusionError::Execution(format!(
-                        "index source {source:?} has no storage name at block {}",
-                        row.block
-                    )));
-                };
-                rows.push(
-                    &KeyRow {
-                        block: row.block,
-                        pallet,
-                        name,
-                        prefix: key.bytes(),
-                        suffix,
-                        present,
-                    },
-                    admit,
-                )?;
-                if rows.block.len() >= batch_rows {
-                    let more = emit(rows.finish(&schema)?)?;
-                    admit.resize(rows.joined.capacity()).map_err(lookup::memory)?;
-                    Ok(more)
-                } else {
-                    Ok(true)
-                }
-            })?;
-            if complete && !rows.block.is_empty() {
-                let _ = emit(rows.finish(&schema)?)?;
-            }
-            Ok(())
+        let control = ctx.session_config().get_extension::<StatementControl>();
+        crate::table::stream("indexed storage keys", Arc::clone(&schema), ctx, move |_output| {
+            let cursor = prepared.cursor(control)?;
+            let admit = cursor.charge()?;
+            Ok(KeyBatches { cursor, schema, rows: Rows::default(), admit, batch_rows, done: false })
         })
+    }
+}
+
+struct KeyBatches {
+    cursor: lookup::PostingCursor,
+    schema: SchemaRef,
+    rows: Rows,
+    admit: Charge,
+    batch_rows: usize,
+    done: bool,
+}
+
+impl KeyBatches {
+    fn push_matched(&mut self, matched: &lookup::MatchedRow) -> Result<usize> {
+        let prefix = self.cursor.prefix(matched.seek, matched.slot);
+        let (source, suffix) = lookup::source(&matched.row, prefix)?;
+        let Entry::Main(key) = &source else {
+            return Err(external("index key")(StoreError::UnexpectedKey));
+        };
+        let present = shukuzo_store::file::storage(matched.row.payload())
+            .map_err(external("index posting"))?
+            .is_some();
+        let state = matched.row.block.saturating_sub(u32::from(!present));
+        let Some((pallet, name)) =
+            self.cursor.source_name(state, key.bytes()).map_err(external("index key name"))?
+        else {
+            return Err(DataFusionError::Execution(format!(
+                "index source {source:?} has no storage name at block {}",
+                matched.row.block
+            )));
+        };
+        let key_row =
+            KeyRow { block: matched.row.block, pallet, name, prefix: key.bytes(), suffix, present };
+        self.rows.push(&key_row, &mut self.admit)
+    }
+
+    fn advance(&mut self) -> Result<Option<RecordBatch>> {
+        if self.done {
+            return Ok(None);
+        }
+        let mut batch_bytes: usize = 0;
+        // Bound: each pass consumes one posting row up to batch_rows or BATCH_BYTES.
+        while self.rows.block.len() < self.batch_rows && batch_bytes < crate::table::BATCH_BYTES {
+            let Some(next) = self.cursor.next_row() else {
+                self.done = true;
+                break;
+            };
+            let matched = next?;
+            let bytes = self.push_matched(&matched)?;
+            drop(matched.charge);
+            batch_bytes = batch_bytes.saturating_add(bytes);
+        }
+        if self.rows.block.is_empty() {
+            return Ok(None);
+        }
+        let batch = self.rows.finish(&self.schema)?;
+        self.admit.resize(self.rows.joined.capacity()).map_err(lookup::memory)?;
+        Ok(Some(batch))
+    }
+}
+
+impl Iterator for KeyBatches {
+    type Item = Result<RecordBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.advance() {
+            Ok(batch) => batch.map(Ok),
+            Err(error) => {
+                self.done = true;
+                Some(Err(error))
+            }
+        }
     }
 }
 
@@ -137,7 +177,7 @@ struct KeyRow<'key> {
 }
 
 impl Rows {
-    fn push(&mut self, row: &KeyRow<'_>, admit: &mut Charge) -> Result<()> {
+    fn push(&mut self, row: &KeyRow<'_>, admit: &mut Charge) -> Result<usize> {
         let KeyRow { block, pallet, name, prefix, suffix, present } = *row;
         self.joined.clear();
         admit.reserve(&mut self.joined, prefix.len() + suffix.len()).map_err(lookup::memory)?;
@@ -155,7 +195,7 @@ impl Rows {
         self.entry.append_value(name);
         self.key.append_value(&self.joined);
         self.present.append_value(present);
-        Ok(())
+        Ok(bytes)
     }
 
     fn finish(&mut self, schema: &SchemaRef) -> Result<RecordBatch> {

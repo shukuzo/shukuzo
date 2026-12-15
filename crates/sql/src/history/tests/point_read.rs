@@ -963,13 +963,10 @@ fn cells(batch: &RecordBatch) -> Vec<Vec<String>> {
     rows
 }
 
-/// `table_versions` reads one key as it stood at each block the other side of a join on
-/// `version` names: whichever side the statement writes first, whichever rows the join keeps,
-/// and each block once. A block at which the key is absent reads the value its entry declares,
-/// or no row. A statement that names no blocks, a block after the session's and a key left
-/// incomplete are refused.
+/// Point reads return only present keys, identically under equality, `IN`, and full scan;
+/// absent keys and removed keys return zero rows.
 #[tokio::test]
-async fn a_join_names_the_blocks_a_key_is_read_at() {
+async fn absent_keys_return_zero_rows_identically_across_predicates() {
     let map = v14::StorageEntryType::Map {
         hashers: vec![v14::StorageHasher::Blake2_128Concat],
         key: meta_type::<u32>(),
@@ -1031,10 +1028,6 @@ async fn a_join_names_the_blocks_a_key_is_read_at() {
     while tests::close(&store).is_some() {}
     let mut session = tests::session(&store, 64 << 20).await;
     let map = r#""Measure"."Map""#;
-    let absent =
-        tests::rows(&mut session, &format!("SELECT block, timestamp FROM {map} WHERE key_0 = 5"))
-            .await;
-    assert_eq!(cells(&absent), [["", ""]]);
     let written =
         tests::rows(&mut session, &format!("SELECT block, timestamp FROM {map} WHERE key_0 = 1"))
             .await;
@@ -1044,23 +1037,17 @@ async fn a_join_names_the_blocks_a_key_is_read_at() {
         &[1000]
     );
     for (sql, expected) in [
-        (
-            format!("SELECT key_0, block, hashed, value FROM {map} WHERE key_0 = 5"),
-            vec![vec!["5", "", "", "7"]],
-        ),
+        (format!("SELECT key_0, block, hashed, value FROM {map} WHERE key_0 = 5"), Vec::new()),
+        (format!("SELECT key_0, block, value FROM {map} WHERE key_0 IN (5)"), Vec::new()),
         (
             format!("SELECT key_0, block, value FROM {map} VERSION AS OF 1 WHERE key_0 = 0"),
             vec![vec!["0", "0", "10"]],
         ),
-        (
-            format!("SELECT key_0, block, value FROM {map} WHERE key_0 = 0"),
-            vec![vec!["0", "", "7"]],
-        ),
+        (format!("SELECT key_0, block, value FROM {map} WHERE key_0 = 0"), Vec::new()),
         (format!("SELECT block, value FROM {map} WHERE key_0 = 1"), vec![vec!["1", "21"]]),
-        (format!("SELECT count(*) FROM {map} WHERE key_0 = 5"), vec![vec!["1"]]),
-        (format!("SELECT value FROM {map} WHERE key_0 = 5 AND value = 7"), vec![vec!["7"]]),
-        (format!("SELECT value FROM {map} WHERE key_0 = 5 AND value = 8"), Vec::new()),
-        (String::from(r#"SELECT block, value FROM "Measure"."Plain""#), vec![vec!["", "9"]]),
+        (format!("SELECT count(*) FROM {map} WHERE key_0 = 5"), vec![vec!["0"]]),
+        (format!("SELECT value FROM {map} WHERE key_0 = 5 AND value = 7"), Vec::new()),
+        (String::from(r#"SELECT block, value FROM "Measure"."Plain""#), Vec::new()),
         (String::from(r#"SELECT value FROM "Measure"."Optional" WHERE key_0 = 6"#), Vec::new()),
         (format!("SELECT key_0 FROM {map}"), vec![vec!["1"]]),
         (
@@ -1069,98 +1056,6 @@ async fn a_join_names_the_blocks_a_key_is_read_at() {
         ),
     ] {
         assert_eq!(cells(&tests::rows(&mut session, &sql).await), expected, "{sql}");
-    }
-    let map = "table_versions('Measure.Map')";
-    let optional =
-        "(SELECT version, value FROM table_versions('Measure.Optional') WHERE key_0 = 5)";
-    let twice = format!(
-        "SELECT b.n, v.value FROM (VALUES (1), (1), (2)) AS b(n) JOIN {map} v ON v.version = b.n AND v.value > 20 WHERE v.key_0 = 1 ORDER BY b.n"
-    );
-    for (sql, expected) in [
-        (
-            format!(
-                "SELECT v.version, v.block, v.value FROM (VALUES (0), (1), (2)) AS b(n) JOIN {map} v ON v.version = b.n WHERE v.key_0 = 1 ORDER BY v.version"
-            ),
-            vec![vec!["0", "0", "11"], vec!["1", "1", "21"], vec!["2", "1", "21"]],
-        ),
-        (
-            format!(
-                "SELECT b.number, v.block, v.value FROM {map} v JOIN blocks b ON b.number = v.version WHERE v.key_0 = 0 ORDER BY b.number"
-            ),
-            vec![vec!["0", "0", "10"], vec!["1", "0", "10"], vec!["2", "", "7"]],
-        ),
-        (twice.clone(), vec![vec!["1", "21"], vec!["1", "21"], vec!["2", "21"]]),
-        (
-            format!(
-                "SELECT b.n, v.value FROM (VALUES (0), (1), (2)) AS b(n) LEFT JOIN {optional} v ON v.version = b.n ORDER BY b.n"
-            ),
-            vec![vec!["0", ""], vec!["1", "50"], vec!["2", ""]],
-        ),
-        (
-            format!(
-                "SELECT number FROM blocks WHERE number IN (SELECT version FROM {optional}) ORDER BY number"
-            ),
-            vec![vec!["1"]],
-        ),
-        (
-            String::from(
-                "SELECT b.number FROM blocks b WHERE NOT EXISTS (SELECT 1 FROM table_versions('Measure.Optional') v WHERE v.key_0 = 5 AND v.version = b.number) ORDER BY b.number",
-            ),
-            vec![vec!["0"], vec!["2"]],
-        ),
-        (
-            format!(
-                "SELECT v.version, v.value FROM {map} v WHERE v.key_0 = 1 AND v.version IN (SELECT n FROM (VALUES (0), (2)) AS b(n)) ORDER BY v.version"
-            ),
-            vec![vec!["0", "11"], vec!["2", "21"]],
-        ),
-        (
-            String::from(
-                "SELECT count(*), max(v.value) FROM blocks b JOIN table_versions('Measure.Plain') v ON v.version = b.number",
-            ),
-            vec![vec!["3", "9"]],
-        ),
-        (
-            String::from(
-                "SELECT count(*) FROM blocks b JOIN table_versions('Measure.Plain') v ON v.version = b.number",
-            ),
-            vec![vec!["3"]],
-        ),
-    ] {
-        assert_eq!(cells(&tests::rows(&mut session, &sql).await), expected, "{sql}");
-    }
-    assert_eq!(metric(&mut session, &twice, "blocks_read").await, [2.0]);
-    for (sql, message) in [
-        (format!("SELECT value FROM {map} WHERE key_0 = 1"), "this statement names none"),
-        (
-            format!(
-                "SELECT v.value FROM (VALUES (1)) AS b(n) FULL JOIN {map} v ON v.version = b.n WHERE v.key_0 = 1"
-            ),
-            "this statement names none",
-        ),
-        (
-            format!(
-                "SELECT v.value FROM (VALUES (1), (3)) AS b(n) JOIN {map} v ON v.version = b.n WHERE v.key_0 = 1"
-            ),
-            "Measure.Map requested block 3 above session block 2",
-        ),
-        (
-            format!("SELECT v.value FROM (VALUES (1)) AS b(n) JOIN {map} v ON v.version = b.n"),
-            "give each of the 1 key parts of Measure.Map a value",
-        ),
-    ] {
-        let planned =
-            session.prepare(&sql, ParamValues::List(Vec::new()), false).await.map(|(plan, _)| plan);
-        let error = match planned {
-            Ok(plan) => DataFrame::new(session.state().clone(), plan)
-                .collect()
-                .await
-                .map(|_| ())
-                .unwrap_err(),
-            Err(error) => error,
-        };
-        let error = shukuzo_core::error::report(&error);
-        assert!(error.contains(message), "{sql}: {error}");
     }
 }
 

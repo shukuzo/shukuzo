@@ -187,6 +187,7 @@ fn captured_bodies_survive_replacement_of_open_rows() {
                 core::num::NonZeroUsize::new(1).unwrap(),
                 &mut charge,
                 None,
+                None,
             )
             .unwrap()
             .unwrap();
@@ -229,6 +230,7 @@ fn body_batches_stop_before_the_following_open_body() {
                     core::num::NonZeroUsize::new(max_bytes).unwrap(),
                     &mut Charge::default(),
                     None,
+                    None,
                 )
                 .unwrap()
                 .unwrap();
@@ -261,6 +263,7 @@ fn body_batch_reads_bodies_in_either_order() {
                 core::num::NonZeroUsize::new(usize::MAX).unwrap(),
                 &mut Charge::default(),
                 None,
+                None,
             )
             .unwrap()
             .unwrap();
@@ -279,6 +282,7 @@ fn body_batch_reads_bodies_in_either_order() {
                         max_bytes,
                         &mut Charge::default(),
                         None,
+                        None,
                     )
                     .unwrap()
                     .unwrap();
@@ -294,7 +298,8 @@ fn body_batch_reads_bodies_in_either_order() {
                         max_blocks,
                         max_bytes,
                         &mut Charge::default(),
-                        None
+                        None,
+                        None,
                     )
                     .unwrap()
                     .is_none()

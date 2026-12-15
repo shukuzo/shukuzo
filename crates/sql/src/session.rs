@@ -1,15 +1,13 @@
-use crate::call::Executor;
-use crate::error::SqlError;
-use crate::session::control::StatementControl;
-use crate::session::dialect::SqlDialect;
-use crate::session::pool::Pool;
-use crate::session::requirements::EnsureRequirements;
-use crate::tables::Tables;
-use crate::{arguments, history, ss58, status, table, tables, versions};
+use core::hash::BuildHasherDefault;
+use core::ops::ControlFlow;
+use std::collections::HashMap;
+use std::hash::DefaultHasher;
+use std::sync::{Arc, OnceLock, Weak};
+
 use arrow::array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
 use arrow::datatypes::{DECIMAL256_MAX_PRECISION, SchemaRef};
 use arrow::error::ArrowError;
-use datafusion::catalog::MemoryCatalogProvider;
+use datafusion::catalog::{CatalogProviderList, MemoryCatalogProviderList};
 use datafusion::common::{DataFusionError, ParamValues};
 use datafusion::execution::context::{SQLOptions, SessionConfig};
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
@@ -24,27 +22,33 @@ use datafusion::execution::{
 use datafusion::logical_expr::planner::ExprPlanner;
 use datafusion::logical_expr::{AggregateUDF, LogicalPlan, ScalarUDF};
 use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
-use datafusion::physical_optimizer::join_selection::JoinSelection;
 use datafusion::physical_optimizer::sanity_checker::SanityCheckPlan;
+use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
-use datafusion::sql::parser::{DFParserBuilder, Statement};
-use datafusion::sql::sqlparser::ast::{self, DescribeAlias};
+use datafusion::sql::parser::{CopyToSource, CreateExternalTable, DFParserBuilder, Statement};
+use datafusion::sql::planner::IdentNormalizer;
+use datafusion::sql::sqlparser::ast::{
+    self, ArrayElemTypeDef, DescribeAlias, TypedString, Visit as _, Visitor,
+};
+use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::parser::ParserError;
-use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
+use datafusion::sql::sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 use futures::StreamExt as _;
 use futures::future::Either;
-
-use core::hash::BuildHasherDefault;
-
 use shukuzo_core::block::Block;
 use shukuzo_kernel::limits::Depth;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::{ReadView, Store};
 use sp_runtime::generic::BlockId;
-use std::collections::HashMap;
-use std::hash::DefaultHasher;
-use std::sync::{Arc, OnceLock, Weak};
+
+use crate::call::Executor;
+use crate::error::SqlError;
+use crate::session::control::StatementControl;
+use crate::session::dialect::SqlDialect;
+use crate::session::pool::Pool;
+use crate::session::requirements::EnsureRequirements;
+use crate::tables::{self, Tables};
+use crate::{history, ss58, status, table};
 
 pub(crate) mod arithmetic;
 pub mod control;
@@ -53,7 +57,6 @@ pub(crate) mod discovery;
 mod execution;
 mod exported;
 pub(crate) mod planner;
-pub(crate) mod planning;
 pub(crate) mod pool;
 mod requirements;
 mod series;
@@ -61,10 +64,16 @@ mod state;
 #[cfg(test)]
 pub(crate) mod tests;
 
+/// Maximum distinct build keys pushed as an IN-list dynamic filter into probe scans.
+const JOIN_INLIST_MAX_VALUES: usize = 8192;
+/// Maximum byte budget for build-side IN-list dynamic filters pushed into probe scans.
+const JOIN_INLIST_MAX_BYTES: usize = 512 * 1024;
+
 /// One authenticated declaration head and the `DataFusion` runtime whose pool bounds its query.
 ///
 pub struct Session {
     state: SessionState,
+    control: Arc<StatementControl>,
     information_schema: bool,
     tables: Arc<Tables>,
     executor: Option<Arc<Executor>>,
@@ -111,23 +120,19 @@ impl core::fmt::Debug for Head {
     reason = "declarations are dropped with their last holder, which a head or session holds at its own time"
 )]
 type Runtimes = parking_lot::Mutex<
-    HashMap<tables::CatalogKey, Weak<MemoryCatalogProvider>, BuildHasherDefault<DefaultHasher>>,
+    HashMap<tables::CatalogKey, Weak<MemoryCatalogProviderList>, BuildHasherDefault<DefaultHasher>>,
 >;
 
 /// A finalized head's tables and the declarations of its metadata.
 pub(crate) struct Declaration {
     pub tables: Arc<Tables>,
-    pub catalog: Arc<MemoryCatalogProvider>,
+    pub catalogs: Arc<dyn CatalogProviderList>,
     /// The store's catalogue revision before the tables were read: the history and code they
     /// select change only with it.
     pub revision: u64,
 }
 
 impl Head {
-    pub(crate) const fn catalog(&self) -> &str {
-        self.catalog.as_str()
-    }
-
     /// The owner of what sessions over `store` derive per head and per metadata identity.
     #[expect(
         clippy::disallowed_types,
@@ -187,18 +192,16 @@ impl Head {
             None => self.build_state(id, pool)?,
         };
         let original = state.config().clone();
-        *state.config_mut() =
-            original.clone().with_extension(Arc::new(StatementControl::default()));
-        let catalog = Arc::clone(&declared.catalog);
-        let _ = state
-            .catalog_list()
-            .register_catalog(state.config_options().catalog.default_catalog.clone(), catalog);
+        let control = Arc::new(StatementControl::new(Arc::clone(&state.runtime_env().memory_pool)));
+        *state.config_mut() = original.clone().with_extension(Arc::clone(&control));
+        state.register_catalog_list(Arc::clone(&declared.catalogs));
         let _ = state.register_udf(variant(&declared.tables, &state.runtime_env().memory_pool))?;
         for function in series::functions(&state.runtime_env().memory_pool) {
             let _ = state.register_udf(function)?;
         }
         let session = Session {
             state,
+            control,
             information_schema: false,
             tables: Arc::clone(&declared.tables),
             executor: None,
@@ -239,9 +242,9 @@ impl Head {
             object_store_registry: Arc::clone(&services.object_store_registry),
         });
         let mut state = self.template.clone().with_session_id(id).with_runtime_env(runtime).build();
-        let calls = Arc::new(planner::Calls::default());
-        *state.config_mut() = state.config().clone().with_extension(Arc::clone(&calls));
-        state.register_relation_planner(calls)?;
+        let versions = Arc::new(planner::VersionPlanner::default());
+        *state.config_mut() = state.config().clone().with_extension(Arc::clone(&versions));
+        state.register_relation_planner(versions)?;
         Ok(state)
     }
 
@@ -286,7 +289,9 @@ impl Head {
 
     /// Reads the declarations at `head` from `view` and holds them when they are the latest.
     fn read(&self, view: &ReadView, head: Finalized) -> Result<Arc<Declaration>, DataFusionError> {
-        let declared = control::contained(|| declare(view, &self.runtimes, &self.naming, head))??;
+        let declared = control::contained(|| {
+            declare(view, &self.runtimes, &self.catalog, &self.naming, head)
+        })??;
         self.hold(&declared);
         Ok(declared)
     }
@@ -325,6 +330,7 @@ fn position(declared: &Declaration) -> (u64, u32) {
 fn declare(
     view: &ReadView,
     runtimes: &Runtimes,
+    default_catalog: &str,
     naming: &str,
     head: Finalized,
 ) -> Result<Arc<Declaration>, DataFusionError> {
@@ -338,10 +344,11 @@ fn declare(
         reason = "a catalogue expires with the last head or session holding it"
     )]
     let held = runtimes.lock().get(&declared).and_then(Weak::upgrade);
-    let catalog = match held {
-        Some(catalog) => catalog,
+    let catalogs: Arc<MemoryCatalogProviderList> = match held {
+        Some(catalogs) => catalogs,
         None => {
-            let catalog = Arc::new(tables::declare(naming, &tables, view, declared)?);
+            let catalogs =
+                Arc::new(tables::declare(default_catalog, naming, &tables, view, declared)?);
             let mut runtimes = runtimes.lock();
             let mut expired: Vec<_> = runtimes
                 .iter()
@@ -352,11 +359,11 @@ fn declare(
             for key in expired {
                 let _ = runtimes.remove(&key);
             }
-            let _ = runtimes.insert(declared, Arc::downgrade(&catalog));
-            catalog
+            let _ = runtimes.insert(declared, Arc::downgrade(&catalogs));
+            catalogs
         }
     };
-    Ok(Arc::new(Declaration { tables, catalog, revision }))
+    Ok(Arc::new(Declaration { tables, catalogs, revision }))
 }
 
 impl core::fmt::Debug for Session {
@@ -378,6 +385,9 @@ pub(crate) fn template(store: &Store) -> SessionStateBuilder {
     config.options_mut().execution.sort_in_place_threshold_bytes = usize::MAX;
     // reason: a sort above a union sorts once after the gather, not once per input.
     config.options_mut().optimizer.repartition_sorts = false;
+    config.options_mut().optimizer.hash_join_inlist_pushdown_max_distinct_values =
+        JOIN_INLIST_MAX_VALUES;
+    config.options_mut().optimizer.hash_join_inlist_pushdown_max_size = JOIN_INLIST_MAX_BYTES;
     config.options_mut().sql_parser.parse_float_as_decimal = true;
     config.options_mut().sql_parser.enable_ident_normalization = false;
     let mut aggregates = SessionStateDefaults::default_aggregate_functions();
@@ -399,30 +409,40 @@ pub(crate) fn template(store: &Store) -> SessionStateBuilder {
         .with_file_formats(SessionStateDefaults::default_file_formats())
         .with_expr_planners(planners)
         .with_scalar_functions(bounded_scalars(encode, decode));
+    let mut table_functions = SessionStateDefaults::default_table_functions();
+    table_functions.extend(tables::FUNCTIONS.into_iter().map(|name| {
+        Arc::new(datafusion::catalog::TableFunction::new(
+            String::from(name),
+            Arc::new(tables::TableFunction { name }),
+        ))
+    }));
     let mut state = state
         .with_aggregate_functions(aggregates)
         .with_window_functions(SessionStateDefaults::default_window_functions())
-        .with_table_function_list(SessionStateDefaults::default_table_functions())
+        .with_table_function_list(table_functions)
         .with_optimizer_rule(Arc::new(history::ValuePaths));
+    install_physical_rules(&mut state);
+    install_analyzer_rules(&mut state, comparisons);
+    state
+}
+
+fn install_physical_rules(state: &mut SessionStateBuilder) {
     let physical = &mut state.physical_optimizers().get_or_insert_default().rules;
     for rule in physical.iter_mut() {
         if rule.name() == EnsureRequirements.name() {
             *rule = Arc::new(EnsureRequirements);
         }
     }
-    // A join's sides are chosen before `table_versions` takes the side the join probes, and
-    // before any rule depends on which side that is.
     let sanity = SanityCheckPlan::new();
     for rule in core::mem::take(physical) {
-        let chooses = rule.name() == JoinSelection::new().name();
         if rule.name() == sanity.name() {
             physical.push(Arc::new(crate::variant::Share));
         }
         physical.push(rule);
-        if chooses {
-            physical.push(Arc::new(versions::Bind));
-        }
     }
+}
+
+fn install_analyzer_rules(state: &mut SessionStateBuilder, comparisons: Arc<ss58::Comparisons>) {
     let analyzer = state.analyzer().get_or_insert_default();
     let mut rules: Vec<Arc<dyn datafusion::optimizer::analyzer::AnalyzerRule + Send + Sync>> =
         Vec::with_capacity(analyzer.rules.len() + 3);
@@ -439,7 +459,6 @@ pub(crate) fn template(store: &Store) -> SessionStateBuilder {
         arithmetic::Checked::needed,
     )));
     analyzer.rules = rules;
-    state
 }
 
 /// `DataFusion`'s scalar functions whose results their arguments bound, plus `ss58` and
@@ -565,7 +584,7 @@ struct Flight;
 
 /// The relations a statement is prepared over.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Relations {
+pub(crate) enum Relations {
     /// The relations the statement names.
     Named,
     /// None: the statement is planned over the metadata's declarations alone.
@@ -573,22 +592,6 @@ enum Relations {
 }
 
 impl Session {
-    /// Uses Flight's SQL string format and result compaction.
-    pub(crate) fn with_flight_options(mut self, at: Option<&BlockId<Block>>) -> Self {
-        self.follow_head = at.is_none();
-        let mut config = self.state.config().clone().with_extension(Arc::new(Flight));
-        config.options_mut().sql_parser.map_string_types_to_utf8view = false;
-        *self.state.config_mut() = config;
-        self
-    }
-
-    fn control(&self) -> Arc<StatementControl> {
-        self.state
-            .config()
-            .get_extension::<StatementControl>()
-            .expect("every session carries a statement control")
-    }
-
     /// A session at the finalized block `at` whose query alone holds a pool of `bytes`, without
     /// spilling. It shares `head`'s tables when `at` is the head `head` holds, and the
     /// declarations of its metadata identity with every head and session that holds them.
@@ -597,28 +600,19 @@ impl Session {
         head.served(&declared, Arc::new(Pool::new(bytes)))
     }
 
+    /// The per-statement scope holding actual read totals and the selected pool.
+    pub const fn control(&self) -> &Arc<StatementControl> {
+        &self.control
+    }
+
     /// Declares `runtime_call` and `view_function`, which execute through `executor`, the executing
     /// node's client executor, at every block whose state that client holds in full.
     pub fn with_executor(mut self, executor: Arc<Executor>) -> Self {
         self.executor = Some(executor);
-        self
-    }
-
-    pub(crate) fn task_context(&self) -> Arc<TaskContext> {
-        if self.information_schema {
-            return self.state.task_ctx();
+        for name in tables::CALL_FUNCTIONS {
+            self.state.register_udtf(name, Arc::new(tables::TableFunction { name }));
         }
-        // reason: planned expressions hold their UDFs. Only information_schema reads registry maps.
-        Arc::new(TaskContext::new(
-            None,
-            String::from(self.state.session_id()),
-            self.state.config().clone(),
-            HashMap::default(),
-            HashMap::default(),
-            HashMap::default(),
-            HashMap::default(),
-            Arc::clone(self.state.runtime_env()),
-        ))
+        self
     }
 
     /// The reader's schema states `shukuzo.status` once as JSON metadata, and its batches share
@@ -654,6 +648,32 @@ impl Session {
         Ok(Box::new(RecordBatchIterator::new(batches, schema)))
     }
 
+    pub(crate) fn task_context(&self) -> Arc<TaskContext> {
+        if self.information_schema {
+            return self.state.task_ctx();
+        }
+        // reason: planned expressions hold their UDFs. Only information_schema reads registry maps.
+        Arc::new(TaskContext::new(
+            None,
+            String::from(self.state.session_id()),
+            self.state.config().clone(),
+            HashMap::default(),
+            HashMap::default(),
+            HashMap::default(),
+            HashMap::default(),
+            Arc::clone(self.state.runtime_env()),
+        ))
+    }
+
+    /// Uses Flight's SQL string format and result compaction.
+    pub(crate) fn with_flight_options(mut self, at: Option<&BlockId<Block>>) -> Self {
+        self.follow_head = at.is_none();
+        let mut config = self.state.config().clone().with_extension(Arc::new(Flight));
+        config.options_mut().sql_parser.map_string_types_to_utf8view = false;
+        *self.state.config_mut() = config;
+        self
+    }
+
     pub(crate) async fn stream(
         self,
         sql: &str,
@@ -668,20 +688,17 @@ impl Session {
         parameters: ParamValues,
     ) -> Result<SendableRecordBatchStream, DataFusionError> {
         let (plan, statement) = self.prepare_inner(sql, parameters, Relations::Named).await?;
-        let planning = Arc::clone(&statement.control);
         let inputs = status::read(&statement, &plan)?;
         let field_owners = statement.field_owners();
         // reason: providers hold what they read; status was the statement's last reader.
         drop(statement);
         let context = self.task_context();
-        let physical = physical_plan(&mut self.state, &plan, &planning).await?;
+        let physical = execution::physical_plan(&mut self.state, &plan).await?;
         // reason: native information-schema sources do not reserve their output batches.
         let output = MemoryConsumer::new("SQL output").register(context.memory_pool());
         let status = status::value(&self.tables, &inputs);
         let schema = physical.schema();
         let schema = status::attach(&schema, &status);
-        // reason: CoalescePartitionsExec starts its partition tasks when execute creates the stream.
-        let cancellation = control::Cancellation::new(self.control());
         let stream = execution::stream(physical, context);
         let fields = Arc::clone(&schema);
         let rows = stream.map(move |batch| attach(batch, &output, &fields));
@@ -693,8 +710,7 @@ impl Session {
             Either::Right(rows)
         };
         // reason: every output reservation ends before the session can be returned.
-        let rows =
-            table::holding(rows, (plan, field_owners, (cancellation, state::Return(Some(self)))));
+        let rows = table::holding(rows, (plan, field_owners, state::Return(Some(self))));
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, control::contained_stream(rows))))
     }
 
@@ -712,7 +728,7 @@ impl Session {
         parameters: ParamValues,
     ) -> Result<exported::SchemaResult, DataFusionError> {
         let (plan, statement) = self.prepare_inner(sql, parameters, Relations::Declared).await?;
-        let schema = physical_plan(&mut self.state, &plan, &statement.control).await?.schema();
+        let schema = execution::physical_plan(&mut self.state, &plan).await?.schema();
         Ok(exported::SchemaResult::new(schema, statement.field_owners(), state::Return(Some(self))))
     }
 
@@ -736,10 +752,9 @@ impl Session {
             head
         };
         let options = &self.state.config_options().catalog;
-        let declared = declare(view, &self.runtimes, &options.default_schema, head)?;
-        let catalog = Arc::clone(&declared.catalog);
-        let _ =
-            self.state.catalog_list().register_catalog(options.default_catalog.clone(), catalog);
+        let declared =
+            declare(view, &self.runtimes, &options.default_catalog, &options.default_schema, head)?;
+        self.state.register_catalog_list(Arc::clone(&declared.catalogs));
         let _ = self
             .state
             .register_udf(variant(&declared.tables, &self.state.runtime_env().memory_pool))?;
@@ -755,130 +770,66 @@ impl Session {
         parameters: ParamValues,
         relations: Relations,
     ) -> Result<(LogicalPlan, Arc<tables::Statement>), DataFusionError> {
-        self.control().check()?;
         let view = self.tables.store.read_view();
         self.refresh_head(&view)?;
-        let mut statement = statement(&self.state, sql)?;
-        let declarations = relations == Relations::Declared || describes(&statement);
-        let executor = self.executor.as_ref();
-        let head = self.tables.head.header().number;
-        let (control, mut bindings) = planning::Planning::controlled_statement(
-            &statement,
-            self.control(),
-            Some(arguments::Arguments::new(&self.state, executor, &parameters, head, &|| {
-                view.clock().map_err(crate::error::external("timestamp"))
-            })),
-        )?;
-        let mut references = self.state.resolve_table_references(&statement)?;
+        let mut statement = statement(&self.state, sql, self.tables.head.header().number)?;
+        check_function_placeholders(&statement, &parameters)?;
+        let mode = if relations == Relations::Declared || describes(&statement) {
+            Relations::Declared
+        } else {
+            Relations::Named
+        };
+        let references = self.state.resolve_table_references(&statement)?;
         let catalog = &self.state.config_options().catalog;
         self.information_schema = discovery::requested(&references, &catalog.default_catalog);
-        let points = if declarations && !bindings.variants.used() {
-            tables::Points::Fields
-        } else {
-            tables::Points::Rows
-        };
-        if declarations {
-            references.retain(|name| needs_declared_relation(name, catalog));
-            bindings.calls.retain(|call| {
-                // The catalogue already owns the fields of an unversioned point.
-                if points == tables::Points::Fields
-                    && let arguments::Source::Point { name, block: None } = &call.source
-                {
-                    let _ = bindings.points_by_location.remove(name);
-                    return false;
-                }
-                !matches!(call.source, arguments::Source::Blocks { name: _, end: _ })
-            });
-        }
-        references.retain(|name| !bindings.points_by_location.contains(name));
-        let tables = Arc::clone(&self.tables);
-        // reason: a statement naming no relation or call prepares nothing and reads no store.
-        let (prepared, providers) = tables::Statement::new(
-            tables,
+        let prepared = Arc::new(tables::Statement::new(
+            Arc::clone(&self.tables),
             view,
-            executor,
+            parameters.clone(),
+            self.executor.clone(),
             &self.state,
-            (references, points),
-            bindings.calls,
-            Arc::clone(&control),
-        )?;
-        let prepared = Arc::new(prepared);
-        if bindings.variants.used() {
-            let inputs =
-                crate::variant::bind(&mut statement, &prepared, &providers, bindings.variants)?;
+            mode,
+        ));
+        let bound_variants = crate::variant::bind(&mut statement, &prepared, &self.state)?;
+        if let Some(inputs) = bound_variants {
             let _ = self.state.register_udf(scoped_variant(&prepared, inputs))?;
-        }
-        let configured = self.state.config().information_schema();
-        if configured != self.information_schema {
-            self.state.config_mut().options_mut().catalog.information_schema =
-                self.information_schema;
         }
         if let Statement::Statement(statement) = &mut statement {
             ss58::comparisons(statement);
         }
-        let plan = planner::statement(
-            &mut self.state,
-            statement,
-            providers,
-            bindings.points_by_location,
-            executor,
-        )
-        .await;
-        if configured != self.information_schema {
-            self.state.config_mut().options_mut().catalog.information_schema = configured;
+        let original_config = self.state.config().clone();
+        let mut planning_config = original_config.clone().with_extension(Arc::clone(&prepared));
+        if planning_config.information_schema() != self.information_schema {
+            planning_config.options_mut().catalog.information_schema = self.information_schema;
         }
+        *self.state.config_mut() = planning_config;
+        let versions = self
+            .state
+            .config()
+            .get_extension::<planner::VersionPlanner>()
+            .expect("each session registers a version planner");
+        let bound = versions.bind(Arc::clone(&prepared));
+        let planned = self.state.statement_to_plan(statement).await;
+        drop(bound);
+        *self.state.config_mut() = original_config;
         let discover = if self.information_schema { Some(&self.state) } else { None };
-        let plan = discovery::prune(plan?, discover)?;
-        let plan = checked_read(plan, &control, &ParamValues::Map(bindings.parameters))?;
+        let plan = discovery::prune(planned?, discover)?;
+        let plan = checked_read(plan, &parameters)?;
+        let plan = tables::materialize(&self.state, &prepared, plan)?;
         Ok((plan, prepared))
     }
 }
 
 fn checked_read(
     plan: LogicalPlan,
-    control: &planning::Planning,
     parameters: &ParamValues,
 ) -> Result<LogicalPlan, DataFusionError> {
-    control.check(&plan)?;
     SQLOptions::new()
         .with_allow_ddl(false)
         .with_allow_dml(false)
         .with_allow_statements(false)
         .verify_plan(&plan)?;
-    // reason: substitution swaps each placeholder for a literal and may alias the expression
-    // holding it, which at most doubles the checked weight; physical_plan checks the optimized
-    // plan again.
     plan.replace_params_with_values(parameters)
-}
-
-fn needs_declared_relation(
-    name: &datafusion::common::TableReference,
-    catalog: &datafusion::common::config::CatalogOptions,
-) -> bool {
-    let local = name.catalog().is_none_or(|name| name == catalog.default_catalog);
-    let body = name.table() == "extrinsics"
-        && name.schema().is_none_or(|name| name == catalog.default_schema);
-    let typed = name
-        .schema()
-        .is_some_and(|name| name != catalog.default_schema && name != "information_schema");
-    local && (body || typed)
-}
-
-/// Checks the optimized logical shape before physical planning; `checked_read` has checked `plan`.
-async fn physical_plan(
-    state: &mut SessionState,
-    plan: &LogicalPlan,
-    control: &planning::Planning,
-) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
-    // reason: without the statement's options DataFusion gives each function expression default
-    // options of its own, and every comparison of two such expressions renders both in full.
-    let options = Arc::clone(state.config_options());
-    state.execution_props_mut().config_options = Some(options);
-    let optimized = state.optimize(plan)?;
-    control.check(&optimized)?;
-    let physical = state.query_planner().create_physical_plan(&optimized, state).await?;
-    control.authority().check()?;
-    Ok(physical)
 }
 
 fn scoped_variant(
@@ -943,7 +894,11 @@ pub(crate) const STATEMENT: Depth = Depth(2 * MAX_STATEMENT_TOKENS);
 /// Parses `sql` in the node's dialect, [`SqlDialect`], refusing input over
 /// [`max_statement_bytes`] bytes before tokenizing and counting tokens first so a statement with
 /// more than [`MAX_STATEMENT_TOKENS`] is refused before any of its tree exists.
-pub(crate) fn statement(state: &SessionState, sql: &str) -> Result<Statement, DataFusionError> {
+pub(crate) fn statement(
+    state: &SessionState,
+    sql: &str,
+    head: u32,
+) -> Result<Statement, DataFusionError> {
     if sql.len() > max_statement_bytes() {
         return Err(DataFusionError::External(Box::new(SqlError::StatementTooLong {
             bytes: sql.len(),
@@ -965,12 +920,21 @@ pub(crate) fn statement(state: &SessionState, sql: &str) -> Result<Statement, Da
         }
     }
     let recursion = state.config_options().sql_parser.recursion_limit.get();
-    let parsed = DFParserBuilder::new(tokens)
+    let mut parser = DFParserBuilder::new(tokens)
         .with_dialect(dialect)
         .with_recursion_limit(recursion)
-        .build()?
-        .parse_statements();
-    let mut statements = parsed.map_err(|error| parser_error(error, recursion))?;
+        .build()?;
+    let mut statements = match parser.parse_statements() {
+        Ok(statements) => statements,
+        Err(error) => {
+            let index = parser.parser.index();
+            let parsed_tokens = parser.parser.into_tokens();
+            if let Some(malformed) = malformed_version(&parsed_tokens, index, head) {
+                return Err(DataFusionError::External(Box::new(malformed)));
+            }
+            return Err(parser_error(error, recursion));
+        }
+    };
     if statements.len() > 1 {
         return Err(DataFusionError::NotImplemented(String::from(
             "The context currently only supports a single SQL statement",
@@ -981,7 +945,384 @@ pub(crate) fn statement(state: &SessionState, sql: &str) -> Result<Statement, Da
             "No SQL statements were provided in the query string",
         )));
     };
+    check_statement_bounds(state, &statement)?;
     Ok(statement)
+}
+
+/// Recognizes a parse error immediately after `VERSION AS OF`, using the same parse's tokens.
+fn malformed_version(tokens: &[TokenWithSpan], index: usize, head: u32) -> Option<SqlError> {
+    let significant: Vec<&Token> = tokens
+        .iter()
+        .filter(|token| !matches!(token.token, Token::Whitespace(_)))
+        .map(|token| &token.token)
+        .collect();
+    let position = tokens
+        .iter()
+        .take(index)
+        .filter(|token| !matches!(token.token, Token::Whitespace(_)))
+        .count();
+    let start = if is_version_as_of(significant.get(..position)?) {
+        position
+    } else if let Some(previous) = position.checked_sub(1)
+        && is_version_as_of(significant.get(..previous)?)
+        && !matches!(significant.get(previous), Some(Token::Number(_, _) | Token::Placeholder(_)))
+    {
+        previous
+    } else {
+        return None;
+    };
+    let first = significant.get(start)?;
+    let written = if matches!(first, Token::Minus | Token::Plus)
+        && let Some(Token::Number(digits, _)) = significant.get(start + 1)
+    {
+        format!("{first}{digits}")
+    } else {
+        format!("{first}")
+    };
+    Some(SqlError::MalformedVersion { written, head })
+}
+
+fn is_version_as_of(tokens: &[&Token]) -> bool {
+    matches!(
+        tokens,
+        [.., Token::Word(version), Token::Word(as_kw), Token::Word(of_kw)]
+            if version.keyword == Keyword::VERSION
+                && as_kw.keyword == Keyword::AS
+                && of_kw.keyword == Keyword::OF
+    )
+}
+
+fn check_function_placeholders(
+    statement: &Statement,
+    parameters: &ParamValues,
+) -> Result<(), DataFusionError> {
+    let mut current = statement;
+    // Bound: unwraps one Explain wrapper per pass until reaching the inner statement.
+    while let Statement::Explain(explain) = current {
+        current = &explain.statement;
+    }
+    if let Statement::Statement(ast) = current
+        && let ControlFlow::Break(error) =
+            ast.visit(&mut FunctionPlaceholders { parameters, inside: 0 })
+    {
+        return Err(error);
+    }
+    Ok(())
+}
+
+struct FunctionPlaceholders<'params> {
+    parameters: &'params ParamValues,
+    inside: usize,
+}
+
+impl Visitor for FunctionPlaceholders<'_> {
+    type Break = DataFusionError;
+
+    fn pre_visit_table_factor(&mut self, table: &ast::TableFactor) -> ControlFlow<Self::Break> {
+        if matches!(
+            table,
+            ast::TableFactor::Table {
+                name: _,
+                alias: _,
+                args: Some(_),
+                with_hints: _,
+                version: _,
+                with_ordinality: _,
+                partitions: _,
+                json_path: _,
+                sample: _,
+                index_hints: _,
+            } | ast::TableFactor::Function {
+                lateral: _,
+                name: _,
+                args: _,
+                with_ordinality: _,
+                alias: _,
+            }
+        ) {
+            self.inside += 1;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_table_factor(&mut self, table: &ast::TableFactor) -> ControlFlow<Self::Break> {
+        if matches!(
+            table,
+            ast::TableFactor::Table {
+                name: _,
+                alias: _,
+                args: Some(_),
+                with_hints: _,
+                version: _,
+                with_ordinality: _,
+                partitions: _,
+                json_path: _,
+                sample: _,
+                index_hints: _,
+            } | ast::TableFactor::Function {
+                lateral: _,
+                name: _,
+                args: _,
+                with_ordinality: _,
+                alias: _,
+            }
+        ) {
+            self.inside = self.inside.saturating_sub(1);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_value(&mut self, value: &ast::ValueWithSpan) -> ControlFlow<Self::Break> {
+        if self.inside > 0
+            && let ast::Value::Placeholder(id) = &value.value
+            && let Err(error) = self.parameters.get_placeholders_with_values(id)
+        {
+            return ControlFlow::Break(error);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Deepest expression-subquery nesting after expanding each `WITH` name to its body.
+/// `DataFusion`'s invariant check validates each expression subquery once from every enclosing
+/// level's walk, doubling work per level (`datafusion-expr` 55.0.0
+/// `logical_plan/invariants.rs:129-162`, three times per statement in release).
+pub(crate) const MAX_SUBQUERY_DEPTH: usize = 8;
+
+fn check_statement_bounds(
+    state: &SessionState,
+    statement: &Statement,
+) -> Result<(), DataFusionError> {
+    let mut bounds = StatementBounds {
+        normalize: state.config_options().sql_parser.enable_ident_normalization,
+        subquery_depth: 0,
+        ctes: Vec::new(),
+        bodies: vec![BodyBounds { size: 0, max_depth: 0, base_depth: 0 }],
+        scopes: Vec::new(),
+    };
+    let mut current = statement;
+    // Bound: unwraps one Explain wrapper per pass until reaching the inner statement.
+    let flow = loop {
+        match current {
+            Statement::Explain(explain) => current = &explain.statement,
+            Statement::Statement(ast) => break ast.visit(&mut bounds),
+            Statement::CopyTo(copy) => match &copy.source {
+                CopyToSource::Query(query) => break query.visit(&mut bounds),
+                CopyToSource::Relation(_) => break ControlFlow::Continue(()),
+            },
+            Statement::CreateExternalTable(create) => {
+                break visit_external_table(create, &mut bounds);
+            }
+            Statement::Reset(_) => break ControlFlow::Continue(()),
+        }
+    };
+    if let ControlFlow::Break(error) = flow {
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn visit_external_table(
+    create: &CreateExternalTable,
+    bounds: &mut StatementBounds,
+) -> ControlFlow<DataFusionError> {
+    check_type_widths(create.columns.iter().map(|column| &column.data_type))?;
+    for column in &create.columns {
+        column.visit(bounds)?;
+    }
+    for ordering in &create.order_exprs {
+        for item in ordering {
+            item.expr.visit(bounds)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+struct BodyBounds {
+    size: usize,
+    max_depth: usize,
+    base_depth: usize,
+}
+const _: () = assert!(size_of::<BodyBounds>() <= 24, "a body bound entry holds three words");
+
+struct QueryScope {
+    saved_ctes: usize,
+    pending_ctes: Vec<String>,
+    cte_name: Option<String>,
+}
+const _: () = assert!(size_of::<QueryScope>() <= 64, "a query scope stays compact on the stack");
+
+struct StatementBounds {
+    normalize: bool,
+    subquery_depth: usize,
+    ctes: Vec<(String, usize, usize)>,
+    bodies: Vec<BodyBounds>,
+    scopes: Vec<QueryScope>,
+}
+
+impl StatementBounds {
+    fn add_size(&mut self, amount: usize) -> ControlFlow<DataFusionError> {
+        let body = self.bodies.last_mut().expect("root body stays on stack");
+        body.size = body.size.saturating_add(amount);
+        if body.size > usize::from(MAX_STATEMENT_TOKENS) {
+            return ControlFlow::Break(DataFusionError::External(Box::new(
+                SqlError::ExpandedTooLarge,
+            )));
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn record_depth(&mut self, extra: usize) -> ControlFlow<DataFusionError> {
+        let total = self.subquery_depth.saturating_add(extra);
+        if total > MAX_SUBQUERY_DEPTH {
+            return ControlFlow::Break(DataFusionError::External(Box::new(
+                SqlError::SubqueriesTooDeep,
+            )));
+        }
+        let body = self.bodies.last_mut().expect("root body stays on stack");
+        body.max_depth = body.max_depth.max(total - body.base_depth);
+        ControlFlow::Continue(())
+    }
+}
+
+impl Visitor for StatementBounds {
+    type Break = DataFusionError;
+
+    fn pre_visit_statement(&mut self, statement: &ast::Statement) -> ControlFlow<Self::Break> {
+        if let ast::Statement::Prepare { name: _, data_types, statement: _ } = statement {
+            return check_type_widths(data_types);
+        }
+        if let ast::Statement::CreateTable(create) = statement {
+            return check_type_widths(create.columns.iter().map(|column| &column.data_type));
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_query(&mut self, query: &ast::Query) -> ControlFlow<Self::Break> {
+        let cte_name = self.scopes.last_mut().and_then(|scope| scope.pending_ctes.pop());
+        if cte_name.is_some() {
+            self.bodies.push(BodyBounds { size: 0, max_depth: 0, base_depth: self.subquery_depth });
+        }
+        let normalizer = IdentNormalizer::new(self.normalize);
+        let pending_ctes = match &query.with {
+            Some(with) => with
+                .cte_tables
+                .iter()
+                .rev()
+                .map(|cte| normalizer.normalize(cte.alias.name.clone()))
+                .collect(),
+            None => Vec::new(),
+        };
+        self.scopes.push(QueryScope { saved_ctes: self.ctes.len(), pending_ctes, cte_name });
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &ast::Query) -> ControlFlow<Self::Break> {
+        let scope = self.scopes.pop().expect("every query scope closes once");
+        self.ctes.truncate(scope.saved_ctes);
+        if let Some(name) = scope.cte_name {
+            let body = self.bodies.pop().expect("every CTE body matches its scope");
+            self.ctes.push((name, body.size.max(1), body.max_depth));
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, table: &ast::TableFactor) -> ControlFlow<Self::Break> {
+        if let ast::TableFactor::Table {
+            name,
+            alias: _,
+            args: None,
+            with_hints: _,
+            version: _,
+            with_ordinality: _,
+            partitions: _,
+            json_path: _,
+            sample: _,
+            index_hints: _,
+        } = table
+            && let Ok(reference) = datafusion::sql::planner::object_name_to_table_reference(
+                name.clone(),
+                self.normalize,
+            )
+        {
+            let target = format!("{reference}");
+            if let Some(&(_, size, depth)) =
+                self.ctes.iter().rev().find(|(cte, _, _)| *cte == target)
+            {
+                self.record_depth(depth)?;
+                return self.add_size(size);
+            }
+        }
+        self.add_size(1)
+    }
+
+    fn pre_visit_expr(&mut self, expression: &ast::Expr) -> ControlFlow<Self::Break> {
+        if is_expression_subquery(expression) {
+            self.subquery_depth += 1;
+            self.record_depth(0)?;
+        }
+        self.add_size(1)?;
+        if let ast::Expr::Cast { kind: _, expr: _, data_type, array: _, format: _ }
+        | ast::Expr::TypedString(TypedString { data_type, value: _, uses_odbc_syntax: _ }) =
+            expression
+        {
+            return check_type_widths([data_type]);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expression: &ast::Expr) -> ControlFlow<Self::Break> {
+        if is_expression_subquery(expression) {
+            self.subquery_depth -= 1;
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+const fn is_expression_subquery(expression: &ast::Expr) -> bool {
+    matches!(
+        expression,
+        ast::Expr::Subquery(_)
+            | ast::Expr::InSubquery { expr: _, subquery: _, negated: _ }
+            | ast::Expr::Exists { subquery: _, negated: _ }
+    )
+}
+
+/// Fixed widths in written types can allocate before any reservation is available.
+fn check_type_widths<'types, I: IntoIterator<Item = &'types ast::DataType>>(
+    types: I,
+) -> ControlFlow<DataFusionError> {
+    if let Some(written) = types.into_iter().find(|written| sized(written, STATEMENT)) {
+        return ControlFlow::Break(DataFusionError::Plan(format!(
+            "the type {written} has a width the statement fixes, which is not served"
+        )));
+    }
+    ControlFlow::Continue(())
+}
+
+/// Whether `written` or a type within it has a width the statement writes.
+fn sized(written: &ast::DataType, depth: Depth) -> bool {
+    let Some(below) = depth.descend() else { return true };
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "this match reads one upstream enum's nesting forms"
+    )]
+    match written {
+        ast::DataType::Array(ArrayElemTypeDef::SquareBracket(_, Some(_))) => true,
+        ast::DataType::Array(
+            ArrayElemTypeDef::SquareBracket(item, None)
+            | ArrayElemTypeDef::AngleBracket(item)
+            | ArrayElemTypeDef::Parenthesis(item),
+        )
+        | ast::DataType::Nullable(item)
+        | ast::DataType::LowCardinality(item) => sized(item, below),
+        ast::DataType::Map(key, value) => sized(key, below) || sized(value, below),
+        ast::DataType::Struct(fields, _) => {
+            fields.iter().any(|field| sized(&field.field_type, below))
+        }
+        ast::DataType::Union(fields) => fields.iter().any(|field| sized(&field.field_type, below)),
+        _ => false,
+    }
 }
 
 /// Writes a number literal whose exponent exceeds its fraction digits as the digits it denotes:

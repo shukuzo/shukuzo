@@ -249,7 +249,6 @@ fn unread_post_state_api_reports_its_own_spec_and_interval() {
         &view,
         &request,
         4094..=4094,
-        &crate::arguments::Columns::default(),
         &mut shukuzo_core::memory::Charge::default(),
     )
     .err()

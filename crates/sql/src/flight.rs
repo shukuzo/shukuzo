@@ -1,8 +1,8 @@
-use crate::error::Refusal;
-use crate::flight::slots::{Claim, Reading, Slots};
-use crate::session::pool::Pool;
-use crate::session::{self, Declaration, Head, Session};
-use crate::{status, table};
+use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use arrow::array::{
     Array as _, ArrayRef, AsArray as _, FixedSizeListArray, GenericByteViewArray, ListArray,
     RecordBatch, StringArray, StructArray,
@@ -26,13 +26,8 @@ use arrow_flight::{
     Empty, FlightData, FlightDescriptor, FlightEndpoint, FlightInfo, HandshakeRequest,
     HandshakeResponse, PollInfo, PutResult, SchemaAsIpc, SchemaResult,
 };
-use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use datafusion::catalog::information_schema::InformationSchemaProvider;
-use datafusion::catalog::{
-    CatalogProvider, CatalogProviderList as _, MemoryCatalogProvider, MemoryCatalogProviderList,
-    SchemaProvider,
-};
+use datafusion::catalog::{CatalogProviderList, SchemaProvider};
 use datafusion::common::metadata::{FieldMetadata, ScalarAndMetadata};
 use datafusion::common::{DataFusionError, ParamValues, ScalarValue};
 use datafusion::execution::memory_pool::{
@@ -49,12 +44,16 @@ use prost::bytes::Bytes;
 use shukuzo_core::block::Block;
 use shukuzo_kernel::limits::Depth;
 use sp_runtime::generic::BlockId;
-use std::collections::BTreeMap;
-use std::sync::Arc;
 use substrate_prometheus_endpoint::prometheus::HistogramTimer;
 use substrate_prometheus_endpoint::{Histogram, PrometheusError, Registry};
 use tonic::metadata::KeyRef;
 use tonic::{Request, Response, Status, Streaming};
+
+use crate::error::Refusal;
+use crate::flight::slots::{Claim, Reading, Slots};
+use crate::session::pool::Pool;
+use crate::session::{self, Declaration, Head, Session};
+use crate::{status, table};
 
 mod slots;
 #[cfg(test)]
@@ -395,7 +394,7 @@ impl Server {
                 | Command::CommandGetDbSchemas(_)
                 | Command::CommandGetTables(_)) => {
                     let declared = self.declared(at)?;
-                    (catalog(&declared.catalog, self.head.catalog(), listing).await?, declared)
+                    (catalog(&declared.catalogs, listing).await?, declared)
                 }
                 other => return Err(Status::from(Refusal::unanswered(other.type_url()))),
             }
@@ -413,40 +412,51 @@ impl Server {
 /// The answer to a catalog `command` from the head's declarations.
 #[expect(clippy::wildcard_enum_match_arm, reason = "this match consumes an upstream enum")]
 async fn catalog(
-    declared: &Arc<MemoryCatalogProvider>,
-    name: &str,
+    catalogs: &Arc<dyn CatalogProviderList>,
     command: Command,
 ) -> Result<Result<RecordBatch, FlightError>, Status> {
+    let mut catalog_names = catalogs.catalog_names();
+    catalog_names.sort_unstable();
     Ok(match command {
         Command::CommandGetCatalogs(command) => {
             let mut builder = command.into_builder();
-            builder.append(name);
+            for name in catalog_names {
+                builder.append(&name);
+            }
             builder.build()
         }
         Command::CommandGetDbSchemas(command) => {
             let mut builder = command.into_builder();
-            for schema in declared.schema_names() {
-                builder.append(name, &schema);
+            for name in catalog_names {
+                let Some(declared) = catalogs.catalog(&name) else { continue };
+                for schema in declared.schema_names() {
+                    builder.append(&name, &schema);
+                }
+                builder.append(&name, "information_schema");
             }
-            builder.append(name, "information_schema");
             builder.build()
         }
         Command::CommandGetTables(mut command) => {
             // reason: every Shukuzo relation is a view over imported history, as
             // GetTableTypes states.
             let columns = if command.include_schema { Columns::Included } else { Columns::Omitted };
-            let catalog_matches = command.catalog.take().is_none_or(|catalog| catalog == name);
+            let catalog_filter = command.catalog.take();
             let views_match = command.table_types.is_empty()
                 || command.table_types.iter().any(|table| table == "VIEW");
             let schema_pattern = command.db_schema_filter_pattern.take();
             let table_pattern = command.table_name_filter_pattern.take();
             let mut builder = command.into_builder();
-            if catalog_matches && views_match {
-                let mut names = declared.schema_names();
-                names.push(String::from("information_schema"));
-                let names = matching(names, schema_pattern.as_deref())?;
-                list_tables(&mut builder, declared, name, names, columns, table_pattern.as_deref())
-                    .await?;
+            if views_match {
+                append_catalog_tables(
+                    &mut builder,
+                    catalogs,
+                    &catalog_names,
+                    catalog_filter.as_deref(),
+                    schema_pattern.as_deref(),
+                    table_pattern.as_deref(),
+                    columns,
+                )
+                .await?;
             }
             builder.build()
         }
@@ -454,9 +464,33 @@ async fn catalog(
     })
 }
 
+async fn append_catalog_tables(
+    builder: &mut GetTablesBuilder,
+    catalogs: &Arc<dyn CatalogProviderList>,
+    catalog_names: &[String],
+    catalog_filter: Option<&str>,
+    schema_pattern: Option<&str>,
+    table_pattern: Option<&str>,
+    columns: Columns,
+) -> Result<(), Status> {
+    for name in catalog_names {
+        if catalog_filter.is_some_and(|filter| filter != name) {
+            continue;
+        }
+        let Some(declared) = catalogs.catalog(name) else { continue };
+        let mut names = declared.schema_names();
+        names.push(String::from("information_schema"));
+        let names = matching(names, schema_pattern)?;
+        list_tables(builder, catalogs, declared.as_ref(), name, names, columns, table_pattern)
+            .await?;
+    }
+    Ok(())
+}
+
 async fn list_tables(
     builder: &mut GetTablesBuilder,
-    declared: &Arc<MemoryCatalogProvider>,
+    catalogs: &Arc<dyn CatalogProviderList>,
+    declared: &dyn datafusion::catalog::CatalogProvider,
     catalog_name: &str,
     schema_names: Vec<String>,
     columns: Columns,
@@ -464,11 +498,8 @@ async fn list_tables(
 ) -> Result<(), Status> {
     for schema_name in schema_names {
         let schema = if schema_name == "information_schema" {
-            let catalogs = MemoryCatalogProviderList::new();
-            let catalog: Arc<dyn CatalogProvider> = Arc::<MemoryCatalogProvider>::clone(declared);
-            let _ = catalogs.register_catalog(String::from(catalog_name), catalog);
             let schema: Arc<dyn SchemaProvider> =
-                Arc::new(InformationSchemaProvider::new(Arc::new(catalogs)));
+                Arc::new(InformationSchemaProvider::new(Arc::clone(catalogs)));
             Some(schema)
         } else {
             declared.schema(&schema_name)

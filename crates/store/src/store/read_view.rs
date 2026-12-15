@@ -79,6 +79,11 @@ impl ReadView {
             .ok_or(StoreError::MissingHead)
     }
 
+    /// The imported starting state block of this publication.
+    pub fn starting_state(&self) -> Result<u32, StoreError> {
+        self.published.starting_state()
+    }
+
     /// The selected authenticated header from this publication.
     pub fn finalized(&self, at: Option<&BlockId<Block>>) -> Result<Option<Finalized>, StoreError> {
         let store = &self.store;
@@ -294,6 +299,103 @@ impl ReadView {
         block: u32,
     ) -> Result<availability::Sources, StoreError> {
         availability::sources_in(&self.store, entry, block, head, &self.published)
+    }
+
+    /// The finalized block number of `hash` through this publication's head, or `None` when
+    /// unknown or above the head.
+    pub fn finalized_number(&self, hash: &H256) -> Result<Option<u32>, StoreError> {
+        let Some((head, _)) = self.head() else { return Ok(None) };
+        if *hash == self.store.chain().genesis_hash() {
+            return Ok(Some(0));
+        }
+        let Some(number) = self.published.finalized_number(hash)? else { return Ok(None) };
+        Ok(if number <= head { Some(number) } else { None })
+    }
+
+    /// The connected block ranges in `blocks` where `key` of `entry` may have been written,
+    /// derived from one flat lookup, unapplied key indexes and the open branch.
+    pub fn key_write_ranges(
+        &self,
+        head: &Finalized,
+        entry: &Entry,
+        key: &[u8],
+        blocks: &RangeInclusive<u32>,
+        admit: &mut Charge,
+    ) -> Result<Vec<RangeInclusive<u32>>, StoreError> {
+        if matches!(entry, Entry::Main(wanted) if *wanted != Entry::of(key)) {
+            return Err(StoreError::InvalidPrefix);
+        }
+        import::history::point::key_write_ranges(
+            &self.store.core,
+            &self.published,
+            head.header().number,
+            entry,
+            key,
+            blocks,
+            admit,
+        )
+    }
+
+    /// Reads each `(key, block)` pair of `entry` from this publication in input order (`None`
+    /// where absent or deleted at `block`). Distinct keys read flat state once and historical
+    /// range files open at most one reader at a time across the batch.
+    pub fn point_pairs(
+        &self,
+        head: &Finalized,
+        entry: &Entry,
+        pairs: &[(&[u8], u32)],
+        provenance: availability::Provenance,
+        admit: &mut Charge,
+    ) -> Result<(Vec<Option<crate::file::Row>>, Vec<import::cursor::FileReads>), StoreError> {
+        let mut checked = BTreeSet::new();
+        for &(key, block) in pairs {
+            if matches!(entry, Entry::Main(wanted) if *wanted != Entry::of(key)) {
+                return Err(StoreError::InvalidPrefix);
+            }
+            if checked.insert(block) {
+                let _ = self.require_point(head, entry, block)?;
+            }
+        }
+        import::history::point::pairs(
+            &self.store.core,
+            &self.published,
+            entry,
+            pairs,
+            provenance,
+            admit,
+        )
+    }
+
+    /// Streams all live rows of `entry` under `prefix` at `block` in key order, bounded by
+    /// `max_rows` and `max_bytes`. Historical blocks resolve through flat state and open at most
+    /// one range file at a time.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the stream accepts the head, entry, block, prefix, batch bounds, provenance and memory charge"
+    )]
+    pub fn as_of_rows(
+        &self,
+        head: &Finalized,
+        entry: Entry,
+        block: u32,
+        prefix: Vec<u8>,
+        max_rows: usize,
+        max_bytes: usize,
+        provenance: availability::Provenance,
+        admit: Charge,
+    ) -> Result<import::Rows<crate::file::Row>, StoreError> {
+        let _ = self.require_point(head, &entry, block)?;
+        import::history::point::as_of_rows(
+            Arc::clone(&self.store.core),
+            Arc::clone(&self.published),
+            entry,
+            block,
+            prefix,
+            max_rows,
+            max_bytes,
+            provenance,
+            admit,
+        )
     }
 }
 

@@ -116,8 +116,8 @@ async fn session_planning_is_read_only() {
             "table 'missing_table' not found",
         ),
         (
-            "COPY (SELECT * FROM table_changes('System.Number', 0, 1)) TO '/x' STORED AS CSV",
-            "table function 'table_changes' not found",
+            "COPY (SELECT * FROM missing_function(1)) TO '/x' STORED AS CSV",
+            "table function 'missing_function' not found",
         ),
         (
             "COPY missing_table TO '/x' STORED AS CSV",

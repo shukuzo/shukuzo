@@ -6,6 +6,7 @@ use arrow::array::AsArray as _;
 use arrow::datatypes::UInt32Type;
 use datafusion::common::ParamValues;
 use frame_metadata::v15;
+use futures::{StreamExt as _, TryStreamExt as _};
 use parity_scale_codec::{Compact, Encode};
 use scale_info::form::PortableForm;
 use scale_info::{Path, TypeInfo, meta_type};
@@ -745,13 +746,12 @@ async fn an_answer_passes_once_over_a_block_and_reads_the_events_the_walk_reads(
     assert_eq!(arrow::compute::filter_record_batch(&walked, &mask).unwrap(), keyed);
 
     let statement = events_statement(&session);
-    let reader = crate::events::Reader::new(&statement, 4093..=4095, "events").unwrap();
+    let reader = crate::events::Reader::open(&statement, 4093..=4095, "events").unwrap();
     let budget = Arc::new(Budget::new(256 << 20).unwrap());
     let mut charge = budget.charge(0).unwrap();
     for (block, records) in (4093..).zip(&values) {
         let mut walk = Vec::new();
-        reader
-            .records(block, None, &mut charge, |records, _| records.walk(read(&mut walk)))
+        records_with(&reader, block, None, &mut charge, |records, _| records.walk(read(&mut walk)))
             .unwrap();
         assert_eq!(walk.len(), records.len());
         let witness = |index: u32| {
@@ -763,11 +763,10 @@ async fn an_answer_passes_once_over_a_block_and_reads_the_events_the_walk_reads(
         for witnesses in [vec![witness(0)], vec![witness(last / 2)], vec![witness(last)], all] {
             let watch = crate::probe::tests::Watch::new(records.encode());
             let mut at = Vec::new();
-            reader
-                .records(block, Some(&witnesses), &mut charge, |records, _| {
-                    records.walk(read(&mut at))
-                })
-                .unwrap();
+            records_with(&reader, block, Some(&witnesses), &mut charge, |records, _| {
+                records.walk(read(&mut at))
+            })
+            .unwrap();
             let wanted: Vec<_> = witnesses
                 .iter()
                 .map(|(_, witness)| walk[usize::try_from(witness.index).unwrap()].clone())
@@ -778,17 +777,21 @@ async fn an_answer_passes_once_over_a_block_and_reads_the_events_the_walk_reads(
         let past = crate::events::Witness { index: last + 1, ..middle };
         let other = crate::events::Witness { tags: [middle.tags[0], middle.tags[1] ^ 1], ..middle };
         for witness in [past, other] {
-            let refused =
-                reader.records(block, Some(&[(block, witness)]), &mut charge, |records, _| {
-                    records.walk(|_| Ok(()))
-                });
+            let refused = records_with(
+                &reader,
+                block,
+                Some(&[(block, witness)]),
+                &mut charge,
+                |records, _| records.walk(|_| Ok(())),
+            );
             damaged(refused, &format!("event {} at block {block}", witness.index));
         }
     }
     let witness = crate::events::Witness { index: 0, tags: [9, 4] };
-    let refused = reader.records(4095, Some(&[(4095, witness)]), &mut charge, |records, _| {
-        records.walk(|_| Ok(()))
-    });
+    let refused =
+        records_with(&reader, 4095, Some(&[(4095, witness)]), &mut charge, |records, _| {
+            records.walk(|_| Ok(()))
+        });
     damaged(refused, "event 0 at block 4095");
 }
 
@@ -817,20 +820,22 @@ async fn a_posted_event_needs_a_stored_value() {
         let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
         let session = tests::session(&store, 64 << 20).await;
         let statement = events_statement(&session);
-        let reader = crate::events::Reader::new(&statement, 4093..=4095, "events").unwrap();
+        let reader = crate::events::Reader::open(&statement, 4093..=4095, "events").unwrap();
         let mut charge = Arc::new(Budget::new(64 << 20).unwrap()).charge(0).unwrap();
         let mut walk = Vec::new();
-        reader
-            .records(4094, None, &mut charge, |records, _| records.walk(read(&mut walk)))
+        records_with(&reader, 4094, None, &mut charge, |records, _| records.walk(read(&mut walk)))
             .unwrap();
         let witness = crate::events::Witness { index: 0, tags: [walk[0].2[0], walk[0].2[1]] };
         let decoded = crate::probe::tests::Watch::new(stored.clone());
         for block in [4093, 4095] {
             let mut delivered = Vec::new();
-            let refused =
-                reader.records(block, Some(&[(block, witness)]), &mut charge, |records, _| {
-                    records.walk(read(&mut delivered))
-                });
+            let refused = records_with(
+                &reader,
+                block,
+                Some(&[(block, witness)]),
+                &mut charge,
+                |records, _| records.walk(read(&mut delivered)),
+            );
             damaged(refused, &format!("event 0 at block {block}"));
             assert!(delivered.is_empty(), "{default:?} at {block}");
         }
@@ -858,15 +863,19 @@ async fn a_last_posted_event_checks_the_end_of_its_value() {
         tests::imported(vec![valid, junk.clone(), junk], Default::default(), None, &[], false);
     let session = tests::session(&store, 64 << 20).await;
     let statement = events_statement(&session);
-    let reader = crate::events::Reader::new(&statement, 4093..=4094, "events").unwrap();
+    let reader = crate::events::Reader::open(&statement, 4093..=4094, "events").unwrap();
     let mut charge = Arc::new(Budget::new(64 << 20).unwrap()).charge(0).unwrap();
     let mut walk = Vec::new();
-    reader.records(4093, None, &mut charge, |records, _| records.walk(read(&mut walk))).unwrap();
+    records_with(&reader, 4093, None, &mut charge, |records, _| records.walk(read(&mut walk)))
+        .unwrap();
     let witness = crate::events::Witness { index: 0, tags: [walk[0].2[0], walk[0].2[1]] };
     let walked =
-        reader.records(4094, None, &mut charge, |records, _| records.walk(|_| Ok(()))).unwrap_err();
-    let posted = reader
-        .records(4094, Some(&[(4094, witness)]), &mut charge, |records, _| records.walk(|_| Ok(())))
+        records_with(&reader, 4094, None, &mut charge, |records, _| records.walk(|_| Ok(())))
+            .unwrap_err();
+    let posted =
+        records_with(&reader, 4094, Some(&[(4094, witness)]), &mut charge, |records, _| {
+            records.walk(|_| Ok(()))
+        })
         .unwrap_err();
     let report = shukuzo_core::error::report(&walked);
     assert!(report.contains("block 4094"), "{report}");
@@ -875,6 +884,45 @@ async fn a_last_posted_event_checks_the_end_of_its_value() {
 
 /// The fields of one event read, owned.
 type Read = (u32, Vec<u8>, Vec<u8>);
+
+fn records_with<
+    R,
+    F: FnOnce(
+        crate::events::Records<'_>,
+        &mut shukuzo_core::memory::Charge,
+    ) -> datafusion::common::Result<R>,
+>(
+    reader: &crate::events::Reader,
+    block: u32,
+    witnesses: Option<&[(u32, crate::events::Witness)]>,
+    charge: &mut shukuzo_core::memory::Charge,
+    body: F,
+) -> datafusion::common::Result<R> {
+    let run = reader.run(block).ok_or_else(|| {
+        crate::error::external("events")(shukuzo_store::StoreError::MissingHistory { block })
+    })?;
+    let Entry::Main(prefix) = run.source() else {
+        return Err(crate::error::external("events")(shukuzo_store::StoreError::MissingHistory {
+            block,
+        }));
+    };
+    let mut source = charge.split(0);
+    let mut rows = crate::history::as_of_pairs(
+        reader.view(),
+        reader.head(),
+        run.source(),
+        &[(prefix.bytes(), block)],
+        shukuzo_store::availability::Provenance::Applied,
+        &mut source,
+        None,
+    )
+    .map_err(|failure| failure.context(format!("events at block {block}")))?;
+    let row = match rows.pop() {
+        Some(row) => row,
+        None => None,
+    };
+    crate::events::records_from_row(run, block, row.as_ref(), witnesses, charge, body)
+}
 
 /// Collects each event read into `records`.
 fn read(
@@ -1761,4 +1809,286 @@ fn events_statement(session: &Session) -> crate::tables::Statement {
     let key = frame_decode::storage::encode_storage_key_prefix("System", "Events");
     let events = Entry::Main(Entry::of(&key).into_owned());
     tests::statement(session, [events])
+}
+
+#[tokio::test]
+async fn lookup_streams_pause_and_release_all_memory_when_dropped_early() {
+    let (_directory, store, _document) = store();
+    let head = Head::new(Arc::clone(&store));
+    let mut session = head.session(None, 64 << 20).unwrap().unwrap();
+    *session.state_mut().config_mut() = session.state().config().clone().with_batch_size(1);
+    let pool = Arc::clone(&session.state().runtime_env().memory_pool);
+    let mut stream = session
+        .stream(
+            "SELECT block, key FROM index('sp_core::crypto::AccountId32', \
+             X'0303030303030303030303030303030303030303030303030303030303030303', 4094, 4095)",
+            ParamValues::List(Vec::new()),
+        )
+        .await
+        .unwrap();
+    let first = stream.next().await.unwrap().unwrap();
+    assert_eq!(first.num_rows(), 1);
+    assert!(pool.reserved() > 0, "live batch and cursor hold memory while paused");
+    drop(stream);
+    assert!(pool.reserved() > 0, "owned output batch keeps its charge after stream drops");
+    drop(first);
+    assert_eq!(pool.reserved(), 0, "dropping the batch releases every lookup byte");
+}
+
+#[tokio::test]
+async fn events_skip_absent_storage_defaults_and_surface_upstream_decode_failure() {
+    let event_key = frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();
+    let default_event = vec![AccountRecord {
+        phase: Phase::ApplyExtrinsic(0),
+        event: RuntimeEvent::Balances(Transfers::Transfer {
+            from: AccountId32::new([1; 32]),
+            to: AccountId32::new([2; 32]),
+            amount: 9,
+        }),
+        topics: Vec::new(),
+    }]
+    .encode();
+    let code = events_runtime(1, "Events", Some(default_event));
+    let absent = BTreeMap::from([(CODE.to_vec(), code.clone())]);
+    let (_directory, store, _, _) = closed(
+        vec![absent.clone(), absent.clone(), absent],
+        [Vec::new(), Vec::new(), Vec::new()],
+        None,
+        &[],
+    );
+    let mut session = tests::session(&store, 64 << 20).await;
+    let empty =
+        tests::rows(&mut session, "SELECT block, index FROM events WHERE block >= 4093").await;
+    assert_eq!(empty.num_rows(), 0, "absent System.Events must never fabricate metadata defaults");
+
+    let valid = BTreeMap::from([
+        (CODE.to_vec(), code.clone()),
+        (event_key.clone(), Vec::<AccountRecord>::new().encode()),
+    ]);
+    let corrupt = BTreeMap::from([(CODE.to_vec(), code), (event_key, vec![0xFF, 0xFF])]);
+    let (_corrupt_dir, corrupt_store, _, _) = closed(
+        vec![valid.clone(), corrupt, valid],
+        [Vec::new(), Vec::new(), Vec::new()],
+        None,
+        &[],
+    );
+    let head = Head::new(Arc::clone(&corrupt_store));
+    let session = head.session(None, 64 << 20).unwrap().unwrap();
+    let pool = Arc::clone(&session.state().runtime_env().memory_pool);
+    let stream = session
+        .stream(
+            "SELECT block, index FROM events WHERE block >= 4093",
+            ParamValues::List(Vec::new()),
+        )
+        .await
+        .unwrap();
+    let error = futures::TryStreamExt::try_collect::<Vec<_>>(stream).await.unwrap_err();
+    let text = format!("{}", crate::error::wording(&error));
+    assert!(text.contains("block 4094"), "unexpected upstream error: {text}");
+    assert_eq!(pool.reserved(), 0, "upstream failure must release all pool memory");
+}
+
+fn equal_events_fixture() -> (Scratch, Arc<Store>, Vec<u8>, AccountId32) {
+    let event_key = frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();
+    let code = events_code();
+    let alice = AccountId32::new([7; 32]);
+    let bob = AccountId32::new([9; 32]);
+    let transfer = |amount| AccountRecord {
+        phase: Phase::ApplyExtrinsic(0),
+        event: RuntimeEvent::Balances(Transfers::Transfer {
+            from: alice.clone(),
+            to: bob.clone(),
+            amount,
+        }),
+        topics: Vec::new(),
+    };
+    let before = vec![transfer(1)].encode();
+    let repeated = vec![
+        transfer(2),
+        AccountRecord {
+            phase: Phase::ApplyExtrinsic(1),
+            event: RuntimeEvent::Balances(Transfers::Endowed(Some(alice.clone()))),
+            topics: Vec::new(),
+        },
+    ]
+    .encode();
+    let after = vec![transfer(3)].encode();
+    let tail = vec![transfer(4)].encode();
+    let block_state = |value: Option<&Vec<u8>>| {
+        let mut map = BTreeMap::from([(CODE.to_vec(), code.clone())]);
+        if let Some(bytes) = value {
+            let _ = map.insert(event_key.clone(), bytes.clone());
+        }
+        map
+    };
+    // Blocks 4093..=4099: 4094..=4096 carry identical events (store elides 4095 and 4096),
+    // 4098 deletes the entry, and 4099 writes a fresh value.
+    let states = vec![
+        block_state(Some(&before)),
+        block_state(Some(&repeated)),
+        block_state(Some(&repeated)),
+        block_state(Some(&repeated)),
+        block_state(Some(&after)),
+        block_state(None),
+        block_state(Some(&tail)),
+    ];
+    let (directory, store, headers, mut authority, _) = runtimes::setup_with_blocks_per_file(
+        &states,
+        serde_json::json!({}),
+        serde_json::json!({}),
+        4093,
+        32,
+    );
+    for block in 1..states.len() {
+        runtimes::append(
+            &store,
+            &mut authority,
+            &headers[block],
+            &states[block - 1],
+            &states[block],
+        );
+    }
+    for _ in 0..8 {
+        if tests::close(&store).is_none() {
+            break;
+        }
+    }
+    (directory, store, repeated, alice)
+}
+
+fn event_block_indices(batch: &arrow::record_batch::RecordBatch) -> Vec<(u32, u32)> {
+    let blocks = batch.column(0).as_primitive::<UInt32Type>().values();
+    let indices = batch.column(1).as_primitive::<UInt32Type>().values();
+    // reason: both columns belong to the same RecordBatch and share its row count.
+    blocks.iter().copied().zip(indices.iter().copied()).collect()
+}
+
+async fn assert_events_watch(
+    session: &mut Session,
+    sql: &str,
+    repeated: &[u8],
+    expected_passes: usize,
+    expected: &[(u32, u32)],
+) {
+    let watch = crate::probe::tests::Watch::new(repeated.to_vec());
+    let rows = tests::rows(session, sql).await;
+    assert_eq!(watch.passes(), expected_passes, "{sql}");
+    assert_eq!(event_block_indices(&rows), expected, "{sql}");
+}
+
+#[tokio::test]
+async fn events_as_of_repeats_equal_runs_once_and_matches_indexed() {
+    let (_directory, store, repeated, alice) = equal_events_fixture();
+    let mut session = tests::session(&store, 64 << 20).await;
+    let full_expected = [
+        (4093, 0),
+        (4094, 0),
+        (4094, 1),
+        (4095, 0),
+        (4095, 1),
+        (4096, 0),
+        (4096, 1),
+        (4097, 0),
+        (4099, 0),
+    ];
+    let desc_expected = [
+        (4099, 0),
+        (4097, 0),
+        (4096, 0),
+        (4096, 1),
+        (4095, 0),
+        (4095, 1),
+        (4094, 0),
+        (4094, 1),
+        (4093, 0),
+    ];
+    assert_events_watch(
+        &mut session,
+        "SELECT block, index FROM events WHERE block BETWEEN 4093 AND 4099 ORDER BY block, index",
+        &repeated,
+        1,
+        &full_expected,
+    )
+    .await;
+    assert_events_watch(
+        &mut session,
+        "SELECT block, index FROM events WHERE block = 4095",
+        &repeated,
+        1,
+        &[(4095, 0), (4095, 1)],
+    )
+    .await;
+    let removed =
+        tests::rows(&mut session, "SELECT block, index FROM events WHERE block = 4098").await;
+    assert_eq!(removed.num_rows(), 0, "removal at 4098 ends the preceding run");
+    assert_events_watch(
+        &mut session,
+        "SELECT block, index FROM events WHERE block BETWEEN 4095 AND 4097 ORDER BY block, index",
+        &repeated,
+        1,
+        &[(4095, 0), (4095, 1), (4096, 0), (4096, 1), (4097, 0)],
+    )
+    .await;
+    assert_events_watch(
+        &mut session,
+        "SELECT block, index FROM events WHERE block BETWEEN 4093 AND 4095 ORDER BY block, index",
+        &repeated,
+        1,
+        &[(4093, 0), (4094, 0), (4094, 1), (4095, 0), (4095, 1)],
+    )
+    .await;
+    assert_events_watch(
+        &mut session,
+        "SELECT block, index FROM events WHERE block BETWEEN 4093 AND 4099 ORDER BY block DESC, index ASC",
+        &repeated,
+        1,
+        &desc_expected,
+    )
+    .await;
+    let walked = tests::rows(
+        &mut session,
+        "SELECT * FROM events WHERE block BETWEEN 4093 AND 4099 ORDER BY block, index",
+    )
+    .await;
+    let alice_hex = hex::encode(<[u8; 32]>::from(alice));
+    let keyed = tests::rows(
+        &mut session,
+        &format!(
+            "SELECT * FROM events('sp_core::crypto::AccountId32', X'{alice_hex}', 4093, 4099) \
+             ORDER BY block, index"
+        ),
+    )
+    .await;
+    assert_eq!(walked, keyed, "ordinary events and indexed events must match row for row");
+}
+
+#[tokio::test]
+async fn statement_control_counts_events_blocks_read_across_equal_runs() {
+    let (_directory, store, _repeated, alice) = equal_events_fixture();
+    let head = Head::new(Arc::clone(&store));
+    let alice_hex = hex::encode(<[u8; 32]>::from(alice));
+
+    for (sql, expected_rows, expected_blocks) in [
+        ("SELECT block, index FROM events WHERE block BETWEEN 4093 AND 4095", 5, 2),
+        (
+            &format!(
+                "SELECT block, index FROM events('sp_core::crypto::AccountId32', X'{alice_hex}', 4093, 4095)"
+            ),
+            5,
+            2,
+        ),
+    ] {
+        let session = head.session(None, 64 << 20).unwrap().unwrap();
+        let control = Arc::clone(session.control());
+        let batches = session
+            .stream(sql, ParamValues::List(Vec::new()))
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let rows: usize = batches.iter().map(arrow::array::RecordBatch::num_rows).sum();
+        assert_eq!(rows, expected_rows, "{sql}");
+        assert_eq!(control.blocks_read(), expected_blocks, "{sql}");
+    }
 }

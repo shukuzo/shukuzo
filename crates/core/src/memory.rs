@@ -50,13 +50,36 @@ impl error::Error for MemoryError {
 }
 
 type Resize = dyn Fn(usize) -> Result<(), MemoryError> + Send + Sync;
+type Record = dyn Fn(usize) + Send + Sync;
+
+enum Backing {
+    Admit(Box<Resize>),
+    Account { admit: Box<Resize>, record: Box<Record> },
+}
+
+impl Backing {
+    fn admit(&self, bytes: usize) -> Result<(), MemoryError> {
+        match self {
+            Self::Admit(callback) | Self::Account { admit: callback, record: _ } => callback(bytes),
+        }
+    }
+
+    fn record(&self, bytes: usize) {
+        match self {
+            Self::Admit(callback) => {
+                assert!(callback(bytes).is_ok(), "a reservation accepts shrink");
+            }
+            Self::Account { admit: _, record: callback } => callback(bytes),
+        }
+    }
+}
 
 /// The byte limit of one operation and the memory its results retain.
 #[clippy::has_significant_drop]
 pub struct Budget {
     limit: usize,
     used: Mutex<usize>,
-    resize: Option<Box<Resize>>,
+    backing: Option<Backing>,
     released: Event,
     /// Charges parked until released bytes admit them.
     waiting: Mutex<usize>,
@@ -71,7 +94,7 @@ impl Budget {
         Ok(Self {
             limit,
             used: Mutex::new(0),
-            resize: None,
+            backing: None,
             released: Event::new(),
             waiting: Mutex::new(0),
         })
@@ -86,7 +109,27 @@ impl Budget {
         resize: F,
     ) -> Result<Self, MemoryError> {
         let mut budget = Self::new(limit)?;
-        budget.resize = Some(Box::new(resize));
+        budget.backing = Some(Backing::Admit(Box::new(resize)));
+        Ok(budget)
+    }
+
+    /// An independent budget backed by an external reservation that separates fallible admission
+    /// from infallible post-allocation recording.
+    ///
+    /// Both callbacks run under this budget's account lock with the new absolute byte count.
+    /// `admit` decides growth before allocation; `record` updates the backing reservation after an
+    /// allocation has already changed size, on shrink and on rollback.
+    pub fn with_account<
+        A: Fn(usize) -> Result<(), MemoryError> + Send + Sync + 'static,
+        R: Fn(usize) + Send + Sync + 'static,
+    >(
+        limit: usize,
+        admit: A,
+        record: R,
+    ) -> Result<Self, MemoryError> {
+        let mut budget = Self::new(limit)?;
+        budget.backing =
+            Some(Backing::Account { admit: Box::new(admit), record: Box::new(record) });
         Ok(budget)
     }
 
@@ -95,10 +138,10 @@ impl Budget {
         self.limit
     }
 
-    /// The remaining capacity within this budget. The resize hook may impose another limit when
-    /// bytes are charged.
+    /// The remaining capacity within this budget, or zero while recorded memory exceeds the limit.
+    /// The backing hook may impose another limit when bytes are charged.
     pub fn remaining(&self) -> usize {
-        self.limit - *self.used.lock()
+        self.limit.saturating_sub(*self.used.lock())
     }
 
     /// The charges parked on this account until released bytes admit them.
@@ -123,7 +166,7 @@ impl Budget {
     /// or allocation.
     pub fn spend(&mut self, bytes: usize) -> Result<(), MemoryError> {
         let used = self.used.get_mut();
-        *used = Self::next(self.limit, self.resize.as_deref(), *used, bytes)?;
+        *used = Self::next(self.limit, self.backing.as_ref(), *used, bytes)?;
         Ok(())
     }
 
@@ -134,35 +177,55 @@ impl Budget {
 
     fn reserve(&self, bytes: usize) -> Result<(), MemoryError> {
         let mut used = self.used.lock();
-        *used = Self::next(self.limit, self.resize.as_deref(), *used, bytes)?;
+        *used = Self::next(self.limit, self.backing.as_ref(), *used, bytes)?;
         Ok(())
     }
 
     fn next(
         limit: usize,
-        resize: Option<&Resize>,
+        backing: Option<&Backing>,
         used: usize,
         bytes: usize,
     ) -> Result<usize, MemoryError> {
         let next = used.checked_add(bytes).ok_or(MemoryError::Overflow)?;
-        if let Some(resize) = resize {
-            resize(next)?;
+        if let Some(backing) = backing {
+            backing.admit(next)?;
         }
         if next > limit {
-            if let Some(resize) = resize {
-                assert!(resize(used).is_ok(), "a reservation accepts rollback");
+            if let Some(backing) = backing {
+                backing.record(used);
             }
             return Err(MemoryError::Exhausted);
         }
         Ok(next)
     }
 
+    fn record(&self, old: usize, new: usize) {
+        if old == new {
+            return;
+        }
+        let mut used = self.used.lock();
+        let next = if new > old {
+            used.checked_add(new - old).expect("recorded memory fits in usize")
+        } else {
+            used.checked_sub(old - new).expect("the charge owns the released bytes")
+        };
+        *used = next;
+        if let Some(backing) = &self.backing {
+            backing.record(next);
+        }
+        drop(used);
+        if new < old {
+            self.released.notify_relaxed(usize::MAX);
+        }
+    }
+
     fn release(&self, bytes: usize) {
         if bytes > 0 {
             let mut used = self.used.lock();
             *used = used.checked_sub(bytes).expect("the charge owns the released bytes");
-            if let Some(resize) = &self.resize {
-                assert!(resize(*used).is_ok(), "a reservation accepts shrink");
+            if let Some(backing) = &self.backing {
+                backing.record(*used);
             }
             drop(used);
             // The waiter's second lock check follows registration; waking after unlock lets
@@ -172,7 +235,7 @@ impl Budget {
     }
 
     async fn reserve_wait(&self, bytes: usize) -> Result<(), MemoryError> {
-        if self.resize.is_some() {
+        if self.backing.is_some() {
             return Err(MemoryError::CannotWait);
         }
         if bytes > self.limit {
@@ -214,9 +277,9 @@ impl Drop for Budget {
     fn drop(&mut self) {
         let spent = *self.used.get_mut();
         if spent > 0
-            && let Some(resize) = &self.resize
+            && let Some(backing) = &self.backing
         {
-            assert!(resize(0).is_ok(), "a reservation accepts shrink");
+            backing.record(0);
         }
     }
 }
@@ -292,6 +355,15 @@ impl Charge {
         }
         self.bytes = grown;
         Ok(())
+    }
+
+    /// Records the bytes this charge now holds after an allocation already changed size.
+    pub fn record(&mut self, bytes: usize) {
+        let old = self.bytes;
+        if let Some(budget) = &self.budget {
+            budget.record(old, bytes);
+        }
+        self.bytes = bytes;
     }
 
     /// Reserves room for `additional` items. Refusal by the budget or the allocator

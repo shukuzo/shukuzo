@@ -2,6 +2,7 @@ mod corpus;
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
@@ -98,4 +99,42 @@ async fn partitions_and_aggregates_preserve_answers() {
 
 async fn collect(stream: SendableRecordBatchStream) -> Vec<RecordBatch> {
     tokio::time::timeout(Duration::from_secs(5), stream.try_collect()).await.unwrap().unwrap()
+}
+
+#[test]
+fn statement_control_deduplicates_blocks_and_sums_bytes_across_deliveries() {
+    let pool = Arc::new(crate::session::pool::Pool::new(1 << 20));
+    let control = crate::session::control::StatementControl::new(pool);
+    let mut reference = BTreeSet::new();
+    let mut expected_bytes: u64 = 0;
+
+    control.record_range(core::ops::RangeInclusive::new(5, 3));
+    assert_eq!(control.blocks_read(), 0);
+    assert_eq!(control.bytes_read(), 0);
+
+    let deliveries: &[(&[u32], u64)] = &[
+        (&[10, 11, 12], 120),
+        (&[12, 13, 14], 0),
+        (&[14, 13, 12, 11, 10], 85),
+        (&[0, 2, 1, 20, 19, 18], 310),
+        (&[u32::MAX - 1, u32::MAX, u32::MAX - 1], 45),
+    ];
+    for &(blocks, bytes) in deliveries {
+        control.record_blocks(blocks.iter().copied());
+        control.add_bytes(bytes);
+        reference.extend(blocks.iter().copied());
+        expected_bytes += bytes;
+        assert_eq!(control.blocks_read(), u64::try_from(reference.len()).unwrap());
+        assert_eq!(control.bytes_read(), expected_bytes);
+    }
+
+    for range in [3..=9, 15..=17, 0..=20, (u32::MAX - 2)..=u32::MAX] {
+        control.record_range(range.clone());
+        reference.extend(range);
+        assert_eq!(control.blocks_read(), u64::try_from(reference.len()).unwrap());
+    }
+    control.record_range(10..=10);
+    control.record_range(u32::MAX..=u32::MAX);
+    assert_eq!(control.blocks_read(), u64::try_from(reference.len()).unwrap());
+    assert_eq!(control.bytes_read(), expected_bytes);
 }

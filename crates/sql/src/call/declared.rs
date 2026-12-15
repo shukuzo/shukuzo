@@ -1,10 +1,8 @@
-use super::{Function, Request};
-use crate::arguments;
-use crate::error::{SqlError, external};
-use crate::storage::{self, Disagreement};
+use core::ops::RangeInclusive;
+use std::sync::Arc;
+
 use arrow::array::ArrayRef;
 use arrow::datatypes::Field;
-use core::ops::RangeInclusive;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use parity_scale_codec::{Compact, Encode as _};
 use shukuzo_core::decode::program::{Binding, Program};
@@ -13,7 +11,11 @@ use shukuzo_core::schema::alignment::{AlignmentError, Declaration, Domain};
 use shukuzo_core::schema::declaration::Tree;
 use shukuzo_store::code::declared::{Definition, Held, Kind, Method, Resolved};
 use shukuzo_store::{ReadView, StoreError};
-use std::sync::Arc;
+
+use crate::call::{Function, Request};
+use crate::error::{self, SqlError};
+use crate::relation;
+use crate::storage::{self, Disagreement};
 
 /// Width in bytes of a view function identifier.
 const VIEW_ID_BYTES: usize = 32;
@@ -58,7 +60,7 @@ impl Signature {
     }
 
     fn binding<'tree>(&'tree self, tree: &'tree Tree) -> Result<Binding<'tree>> {
-        self.resolved.bind(tree, self.definitions()).map_err(external("call declarations"))
+        self.resolved.bind(tree, self.definitions()).map_err(error::external("call declarations"))
     }
 
     fn output_binding(&self) -> Result<Binding<'_>> {
@@ -70,7 +72,6 @@ pub(crate) fn compile(
     view: &ReadView,
     request: &Request,
     blocks: RangeInclusive<u32>,
-    columns: &arguments::Columns,
     charge: &mut Charge,
 ) -> Result<(Vec<Call>, Option<Domain>)> {
     let kind = match request.function {
@@ -80,7 +81,7 @@ pub(crate) fn compile(
     let mut workspace = charge.split(0);
     let raw = view
         .declarations(kind, &request.owner, &request.name, *blocks.end(), &mut workspace)
-        .map_err(external("call declarations"))?;
+        .map_err(error::external("call declarations"))?;
     let store = view.store();
     let ends = raw
         .iter()
@@ -103,7 +104,7 @@ pub(crate) fn compile(
                 )));
             }
             Held::Unread(_) | Held::Untyped(Some(_)) => {
-                return Err(crate::error::declared::failed_post_state(
+                return Err(error::declared::failed_post_state(
                     view,
                     block,
                     &request.to_string(),
@@ -118,7 +119,8 @@ pub(crate) fn compile(
                 )));
             }
         };
-        let spec = store.runtime_version(code).map_err(external("call declarations"))?.spec_version;
+        let spec =
+            store.runtime_version(code).map_err(error::external("call declarations"))?.spec_version;
         let view_id = match resolved.definition.as_ref() {
             Definition::Api(_) => None,
             Definition::View(wire) => Some(wire.root.1),
@@ -159,19 +161,13 @@ pub(crate) fn compile(
         }
         let _ = align(request, name, &declarations, &types, &[], charge)?;
     }
-    let paths = columns.paths("value");
-    let result = if columns.uses("value") {
-        let mut types = Vec::with_capacity(declarations.len());
-        for declaration in &declarations {
-            let binding = declaration.output_binding()?;
-            types.push(
-                Declaration::bound("value", binding, &mut workspace).map_err(declaration_error)?,
-            );
-        }
-        Some(align(request, "value", &declarations, &types, &paths, charge)?)
-    } else {
-        None
-    };
+    let mut types = Vec::with_capacity(declarations.len());
+    for declaration in &declarations {
+        let binding = declaration.output_binding()?;
+        types
+            .push(Declaration::bound("value", binding, &mut workspace).map_err(declaration_error)?);
+    }
+    let result = Some(align(request, "value", &declarations, &types, &[], charge)?);
     let format = crate::ss58::format(store.chain().ss58_format());
     let mut calls = Vec::new();
     charge.reserve(&mut calls, declarations.len()).map_err(memory_error)?;
@@ -264,7 +260,7 @@ fn disagreement(
         &path,
         charge,
     )
-    .map_err(external("call alignment"))?;
+    .map_err(error::external("call alignment"))?;
     Ok(storage::changed(
         &format!("{request}.{member}"),
         &path,
@@ -358,10 +354,10 @@ enum InputShape {
 }
 
 fn array(value: &ScalarValue, field: &Field, shape: InputShape) -> Result<ArrayRef> {
-    if shape == InputShape::Account && arguments::is_binary(&value.data_type()) {
+    if shape == InputShape::Account && relation::is_binary(&value.data_type()) {
         let fixed =
             Field::new(field.name(), arrow::datatypes::DataType::FixedSizeBinary(32), false);
-        return arguments::array(value, &fixed);
+        return relation::array(value, &fixed);
     }
     if let Some(Some(text)) = value.try_as_str()
         && let arrow::datatypes::DataType::FixedSizeBinary(width) = field.data_type()
@@ -372,18 +368,18 @@ fn array(value: &ScalarValue, field: &Field, shape: InputShape) -> Result<ArrayR
         )?;
         return ScalarValue::FixedSizeBinary(*width, Some(bytes)).to_array();
     }
-    arguments::call_array(value, field)
+    relation::call_array(value, field)
 }
 
 fn memory_error(error: MemoryError) -> DataFusionError {
-    external("runtime call declarations")(StoreError::from(error))
+    error::external("runtime call declarations")(StoreError::from(error))
 }
 
 fn declaration_error(error: AlignmentError) -> DataFusionError {
     match error {
         AlignmentError::Memory(error) => memory_error(error),
         AlignmentError::Schema(error) => {
-            external("runtime call input")(SqlError::InvalidSchema(error))
+            error::external("runtime call input")(SqlError::InvalidSchema(error))
         }
         AlignmentError::InvalidAccount { text: _, error: _, format: _ }
         | AlignmentError::MissingSs58Format => DataFusionError::Plan(format!("{error}")),
@@ -395,7 +391,7 @@ fn declaration_error(error: AlignmentError) -> DataFusionError {
         | AlignmentError::Decode(_)
         | AlignmentError::UnexpectedTrailingBytes
         | AlignmentError::Arrow(_)
-        | AlignmentError::OutsideDomain => external("runtime call declarations")(error),
+        | AlignmentError::OutsideDomain => error::external("runtime call declarations")(error),
     }
 }
 

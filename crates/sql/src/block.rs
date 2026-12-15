@@ -1,5 +1,5 @@
 use core::num::NonZeroUsize;
-use core::ops::{Bound, ControlFlow, RangeInclusive};
+use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
@@ -41,10 +41,10 @@ use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_store::{ReadView, code, import};
 use sp_core::H256;
 
-use crate::error::{SqlError, external};
-use crate::preparation::overlap;
-use crate::relation::{self, Exact, Span};
-use crate::{session, table};
+use crate::error::{self, SqlError};
+use crate::relation::{self, Exact};
+use crate::session::control::StatementControl;
+use crate::{preparation, session, table};
 
 pub(crate) mod time;
 
@@ -53,7 +53,7 @@ mod tests;
 
 /// A stored `blocks` column, in table order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BlocksColumn {
+pub(crate) enum BlocksColumn {
     Number,
     Hash,
     ParentHash,
@@ -116,7 +116,7 @@ impl BlocksColumn {
         Self::Justification,
     ];
 
-    fn field(self) -> Field {
+    pub(crate) fn field(self) -> Field {
         match self {
             Self::Number => Field::new("number", DataType::UInt32, false),
             Self::Hash => hash_field("hash"),
@@ -157,13 +157,13 @@ pub(crate) fn fields() -> SchemaRef {
 }
 
 pub(crate) fn table(
-    preparation: &Arc<crate::preparation::Preparation>,
+    preparation: &Arc<preparation::Preparation>,
     blocks: RangeInclusive<u32>,
 ) -> Result<ViewTable> {
     shukuzo_store::availability::requested(&blocks, preparation.head())
-        .map_err(external("blocks"))?;
-    let source = preparation.blocks().map_err(external("blocks"))?;
-    source.require_headers(&blocks).map_err(external("blocks"))?;
+        .map_err(error::external("blocks"))?;
+    let source = preparation.blocks().map_err(error::external("blocks"))?;
+    source.require_headers(&blocks).map_err(error::external("blocks"))?;
     let source = BlocksTable {
         view: preparation.view().clone(),
         source,
@@ -209,10 +209,15 @@ impl TableProvider for BlocksTable {
     ) -> Result<Vec<TableProviderFilterPushDown>> {
         let mut pushdown = Vec::with_capacity(filters.len());
         for filter in filters {
-            let exact = match relation::span(filter, "number", literal, session::STATEMENT) {
+            let exact = match relation::block_span(filter, "number", session::STATEMENT) {
                 Some((_, exact)) => Some(exact),
-                None => relation::span(filter, "timestamp", time::literal, session::STATEMENT)
-                    .map(|(_, exact)| exact),
+                None => {
+                    match relation::span(filter, "timestamp", time::literal, session::STATEMENT) {
+                        Some((_, exact)) => Some(exact),
+                        None => relation::hash_equality(filter, "hash", session::STATEMENT)
+                            .map(|(_, exact)| exact),
+                    }
+                }
             };
             pushdown.push(match exact {
                 Some(Exact::Yes) => TableProviderFilterPushDown::Exact,
@@ -243,16 +248,10 @@ impl TableProvider for BlocksTable {
         };
         let schema =
             Arc::new(Schema::new(columns.iter().map(|column| column.field()).collect::<Vec<_>>()));
-        let mut range = self.range.clone();
-        for filter in filters {
-            if let Some(selected) = narrowed_bounds(filter, "number", range.clone()) {
-                range = selected;
-            }
-        }
-        range = self.timed(filters, range)?;
+        let range = self.narrow_range(filters)?;
         if columns.contains(&BlocksColumn::Timestamp) {
             time::require(
-                self.view.clock().map_err(external("timestamp"))?.as_ref(),
+                self.view.clock().map_err(error::external("timestamp"))?.as_ref(),
                 &range,
                 "number",
             )?;
@@ -424,6 +423,26 @@ impl ExecutionPlan for Scan {
 }
 
 impl BlocksTable {
+    /// `range` narrowed by pushed number, hash, and timestamp filters.
+    fn narrow_range(&self, filters: &[Expr]) -> Result<RangeInclusive<u32>> {
+        let mut range = self.range.clone();
+        for filter in filters {
+            if let Some(selected) = narrowed_bounds(filter, "number", range.clone()) {
+                range = selected;
+            }
+            if !range.is_empty()
+                && let Some((hash, _)) = relation::hash_equality(filter, "hash", session::STATEMENT)
+            {
+                range =
+                    match self.view.finalized_number(&hash).map_err(error::external("blocks"))? {
+                        Some(number) if range.contains(&number) => number..=number,
+                        Some(_) | None => RangeInclusive::new(1, 0),
+                    };
+            }
+        }
+        self.timed(filters, range)
+    }
+
     /// `range` cut to the blocks whose time each timestamp bound of `filters` admits.
     fn timed(
         &self,
@@ -436,7 +455,7 @@ impl BlocksTable {
                 && !range.is_empty()
             {
                 range = time::narrowed(
-                    self.view.clock().map_err(external("timestamp"))?.as_ref(),
+                    self.view.clock().map_err(error::external("timestamp"))?.as_ref(),
                     range,
                     &times,
                     filter,
@@ -458,17 +477,18 @@ impl BlocksTable {
         });
         let source = self.clone();
         let batch_size = context.session_config().batch_size();
+        let control = context.session_config().get_extension::<StatementControl>();
         let pool = Arc::clone(context.memory_pool());
         let memory = Arc::new(MemoryConsumer::new("blocks producer").register(&pool));
-        table::stream("block", Arc::clone(&self.schema), context, move |_output, active| {
+        table::stream("block", Arc::clone(&self.schema), context, move |_output| {
             let reading = Arc::new(memory.new_empty());
             if let Some(columns) = source.numbered() {
                 return Ok(Either::Left(source.numbers(columns, batch_size, memory)));
             }
             source
-                .batches(batch_size, memory, reading, counters, Some(active))
+                .batches(batch_size, memory, reading, counters, control)
                 .map(Either::Right)
-                .map_err(external("block"))
+                .map_err(error::external("block"))
         })
     }
 
@@ -479,6 +499,7 @@ impl BlocksTable {
         &self,
         batch_size: usize,
         counters: Option<[Count; COUNTERS]>,
+        control: Option<Arc<StatementControl>>,
     ) -> impl Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>> + use<> {
         let source = Arc::clone(&self.source);
         let direction =
@@ -488,7 +509,7 @@ impl BlocksTable {
         } else {
             import::HeaderProof::Omit
         };
-        let chunk = Chunk { direction, proof, batch_size, counters };
+        let chunk = Chunk { direction, proof, batch_size, counters, control };
         let mut remaining = self.selected(self.limit);
         let mut read = VecDeque::new();
         core::iter::from_fn(move || {
@@ -614,11 +635,11 @@ impl BlocksTable {
                         Either::Right(numbers.clone())
                     };
                     time::array(
-                        self.view.clock().map_err(external("timestamp"))?.as_ref(),
+                        self.view.clock().map_err(error::external("timestamp"))?.as_ref(),
                         rows,
                         blocks.map(Some),
                     )
-                    .map_err(external("timestamp"))?
+                    .map_err(error::external("timestamp"))?
                 }
             });
         }
@@ -635,14 +656,14 @@ impl BlocksTable {
         memory: Arc<MemoryReservation>,
         reading: Arc<MemoryReservation>,
         counters: Option<[Count; COUNTERS]>,
-        active: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+        control: Option<Arc<StatementControl>>,
     ) -> Result<impl Iterator<Item = Result<RecordBatch>> + Send + 'static, SqlError> {
         let blocks =
             u64::from(*self.range.end()).saturating_sub(u64::from(*self.range.start())) + 1;
         let blocks = usize::try_from(blocks).expect("a block count fits the address space");
         let batch_size = batch_size.min(blocks);
         let reading = table::budget(reading)?;
-        let headers = self.headers(batch_size, counters);
+        let headers = self.headers(batch_size, counters, control.clone());
         let state_needed =
             self.has(BlocksColumn::StateCodeHash) || self.has(BlocksColumn::StateCodeSource);
         let execution_needed = self.has(BlocksColumn::ExecutionCodeHash)
@@ -670,10 +691,10 @@ impl BlocksTable {
                 table: self,
                 memory,
                 reading,
-                active,
                 batch_size,
                 state_needed,
                 execution_needed,
+                control,
             },
             queue: Queue {
                 headers,
@@ -730,10 +751,10 @@ pub(crate) fn exact_bounds(
     name: &str,
     blocks: RangeInclusive<u32>,
 ) -> Option<RangeInclusive<u32>> {
-    let (span, Exact::Yes) = relation::span(filter, name, literal, session::STATEMENT)? else {
+    let (span, Exact::Yes) = relation::block_span(filter, name, session::STATEMENT)? else {
         return None;
     };
-    Some(clamp(&span, blocks))
+    Some(relation::clamp_blocks(&span, blocks))
 }
 
 /// The integer range covering every block `filter` can admit, including inexact hulls.
@@ -742,29 +763,8 @@ pub(crate) fn narrowed_bounds(
     name: &str,
     blocks: RangeInclusive<u32>,
 ) -> Option<RangeInclusive<u32>> {
-    let (span, _) = relation::span(filter, name, literal, session::STATEMENT)?;
-    Some(clamp(&span, blocks))
-}
-
-fn clamp(span: &Span<u32>, blocks: RangeInclusive<u32>) -> RangeInclusive<u32> {
-    let first = match span.low {
-        Bound::Unbounded => 0_i128,
-        Bound::Included(value) => i128::from(value),
-        Bound::Excluded(value) => i128::from(value) + 1,
-    };
-    let last = match span.high {
-        Bound::Unbounded => i128::from(u32::MAX),
-        Bound::Included(value) => i128::from(value),
-        Bound::Excluded(value) => i128::from(value) - 1,
-    };
-    let first = first.max(i128::from(*blocks.start()));
-    let last = last.min(i128::from(*blocks.end()));
-    if first > last {
-        return RangeInclusive::new(1, 0);
-    }
-    let first = u32::try_from(first).expect("the first bound is clamped to the block range");
-    let last = u32::try_from(last).expect("the last bound is clamped to the block range");
-    first..=last
+    let (span, _) = relation::block_span(filter, name, session::STATEMENT)?;
+    Some(relation::clamp_blocks(&span, blocks))
 }
 
 /// The count of numbers in a range that holds one.
@@ -784,11 +784,6 @@ fn nulls(column: BlocksColumn) -> ColumnStatistics {
     }
 }
 
-fn literal(expr: &Expr) -> Option<u32> {
-    let Expr::Literal(ScalarValue::UInt32(Some(value)), _) = expr else { return None };
-    Some(*value)
-}
-
 struct Input {
     row: shukuzo_store::finality::Row,
     body: Option<Vec<Vec<u8>>>,
@@ -801,19 +796,15 @@ struct Reader {
     table: BlocksTable,
     memory: Arc<MemoryReservation>,
     reading: Arc<Budget>,
-    active: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     batch_size: usize,
     state_needed: bool,
     execution_needed: bool,
+    control: Option<Arc<StatementControl>>,
 }
 
 impl Reader {
     fn has(&self, column: BlocksColumn) -> bool {
         self.table.columns.contains(&column)
-    }
-
-    fn continuing(&self) -> bool {
-        self.active.as_ref().is_none_or(|active| active())
     }
 }
 
@@ -845,14 +836,10 @@ impl<H: Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>>>
         context.memory.try_grow(slots)?;
         let mut rows = Vec::with_capacity(capacity);
         let mut bytes = [0_usize; BUFFERS];
-        let mut admitted = 0_usize;
+        let mut admitted: usize = 0;
+        // Bound: each pass consumes one header input until capacity, remaining or batch bytes stop it.
         while rows.len() < capacity && self.remaining != 0 {
-            let step = self.next(context, rows.len(), capacity)?;
-            let input = match step {
-                ControlFlow::Continue(Some(input)) => input,
-                ControlFlow::Continue(None) => break,
-                ControlFlow::Break(()) => return Ok(None),
-            };
+            let Some(input) = self.next(context, rows.len(), capacity)? else { break };
             let total = added(bytes, &input, &context.table.columns)?;
             let Some(held) = admitted
                 .checked_add(input.memory.bytes())
@@ -886,35 +873,24 @@ impl<H: Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>>>
         if rows.is_empty() { Ok(None) } else { Ok(Some((rows, bytes))) }
     }
 
-    /// The next input, nothing when the headers end or the batch must close first, or a break when
-    /// the scan is cancelled.
-    fn next(
-        &mut self,
-        context: &Reader,
-        rows: usize,
-        capacity: usize,
-    ) -> Result<ControlFlow<(), Option<Input>>> {
+    /// The next input, or nothing when the headers end or the batch must close first.
+    fn next(&mut self, context: &Reader, rows: usize, capacity: usize) -> Result<Option<Input>> {
         if let Some(input) = self.pending.take() {
-            return Ok(ControlFlow::Continue(Some(input)));
+            return Ok(Some(input));
         }
         if !context.has(BlocksColumn::Body) {
-            let Some(input) = self.headers.next().transpose().map_err(external("block"))? else {
-                return Ok(ControlFlow::Continue(None));
-            };
-            return Ok(ControlFlow::Continue(Some(input)));
+            return self.headers.next().transpose().map_err(error::external("block"));
         }
         if self.waiting.is_empty() {
             let wanted = capacity.saturating_sub(rows).min(self.remaining);
-            if !self.refill(context, wanted)? {
-                return Ok(ControlFlow::Break(()));
-            }
+            self.refill(wanted)?;
         }
-        let Some(first) = self.waiting.front() else { return Ok(ControlFlow::Continue(None)) };
+        let Some(first) = self.waiting.front() else { return Ok(None) };
         let fetched =
             self.covered.as_ref().is_some_and(|range| range.contains(&first.row.header.number));
         if !fetched {
             if rows != 0 {
-                return Ok(ControlFlow::Continue(None));
+                return Ok(None);
             }
             self.load_bodies(context, capacity)?;
         }
@@ -923,7 +899,9 @@ impl<H: Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>>>
         let block = input.row.header.number;
         input.body = self.bodies.remove(&block);
         if block != 0 && input.body.is_none() {
-            return Err(external("blocks")(shukuzo_store::StoreError::MissingBody { block }));
+            return Err(error::external("blocks")(shukuzo_store::StoreError::MissingBody {
+                block,
+            }));
         }
         let bytes = match &input.body {
             Some(body) => {
@@ -933,19 +911,16 @@ impl<H: Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>>>
             None => 0,
         };
         input.body_memory = self.body_memory.split(bytes);
-        Ok(ControlFlow::Continue(Some(input)))
+        Ok(Some(input))
     }
 
-    /// Reads headers into the queue until it holds `wanted` or a batch's bytes, and says whether
-    /// the scan is still active.
-    fn refill(&mut self, context: &Reader, wanted: usize) -> Result<bool> {
-        let mut held = 0_usize;
+    /// Reads headers into the queue until it holds `wanted` or a batch's bytes.
+    fn refill(&mut self, wanted: usize) -> Result<()> {
+        let mut held: usize = 0;
+        // Bound: each pass consumes one header from the finite source up to wanted or batch bytes.
         while self.waiting.len() < wanted {
-            if !context.continuing() {
-                return Ok(false);
-            }
             let Some(row) = self.headers.next() else { break };
-            let input = row.map_err(external("block"))?;
+            let input = row.map_err(error::external("block"))?;
             let Some(sum) = held.checked_add(input.memory.bytes()) else {
                 return Err(DataFusionError::ResourcesExhausted(String::from(
                     "header queue overflow",
@@ -957,7 +932,7 @@ impl<H: Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>>>
                 break;
             }
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Fetches the bodies of the range the queued headers span.
@@ -976,6 +951,8 @@ impl<H: Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>>>
         };
         // reason: BATCH_BYTES is the positive native batch target.
         let bytes = NonZeroUsize::new(table::BATCH_BYTES).expect("positive native batch target");
+        let mut reads = shukuzo_store::file::Reads::default();
+        let metrics = if context.control.is_some() { Some(&mut reads) } else { None };
         let next = context
             .table
             .source
@@ -989,9 +966,13 @@ impl<H: Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>>>
                 targets,
                 bytes,
                 &mut self.body_memory,
-                Some(&|| context.continuing()),
+                None,
+                metrics,
             )
-            .map_err(external("block"))?;
+            .map_err(error::external("block"))?;
+        if let Some(control) = &context.control {
+            control.add_bytes(reads.requested_bytes);
+        }
         // reason: the first and last queue rows construct a nonempty range.
         let (range, bodies) = next.expect("queue rows construct a range");
         self.bodies = bodies;
@@ -1063,6 +1044,7 @@ struct Chunk {
     proof: import::HeaderProof,
     batch_size: usize,
     counters: Option<[Count; COUNTERS]>,
+    control: Option<Arc<StatementControl>>,
 }
 
 impl Chunk {
@@ -1077,9 +1059,12 @@ impl Chunk {
     ) -> Option<RangeInclusive<u32>> {
         let reverse = self.direction == import::Direction::Reverse;
         let mut reads = shukuzo_store::file::Reads::default();
-        let metrics = self.counters.as_ref().map(|_| &mut reads);
+        let metrics =
+            if self.counters.is_some() || self.control.is_some() { Some(&mut reads) } else { None };
         let mut steps = source.headers(range.clone(), self.direction, self.proof, metrics);
         let mut bytes = 0;
+        let mut read_bounds: Option<(u32, u32)> = None;
+        // Bound: each pass reads one header from the finite block range up to batch limits.
         while read.len() < self.batch_size && bytes < table::BATCH_BYTES {
             let Some(required) = (if reverse { range.next_back() } else { range.next() }) else {
                 break;
@@ -1087,6 +1072,10 @@ impl Chunk {
             let input = match steps.next() {
                 Some(Ok((row, memory))) if row.header.number == required => {
                     bytes += memory.bytes();
+                    read_bounds = Some(match read_bounds {
+                        Some((low, high)) => (low.min(required), high.max(required)),
+                        None => (required, required),
+                    });
                     Ok(Input { row, body: None, memory, body_memory: Charge::default() })
                 }
                 Some(Ok(_)) | None => {
@@ -1101,6 +1090,12 @@ impl Chunk {
             }
         }
         drop(steps);
+        if let Some(control) = &self.control {
+            if let Some((low, high)) = read_bounds {
+                control.record_range(low..=high);
+            }
+            control.add_bytes(reads.requested_bytes);
+        }
         if let Some(counters) = &self.counters {
             // reason: both sides hold three values, so `zip` visits every counter.
             for (counter, amount) in counters.iter().zip([
@@ -1117,9 +1112,6 @@ impl Chunk {
 
 impl<H: Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>>> Producer<H> {
     fn next_batch(&mut self) -> Option<Result<RecordBatch>> {
-        if !self.context.continuing() {
-            return None;
-        }
         let _ = self.context.memory.free();
         let (headers, bytes) = match self.queue.gather(&self.context) {
             Ok(Some(rows)) => rows,
@@ -1133,12 +1125,12 @@ impl<H: Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>>>
         let _held_guard = match self.context.reading.charge(held) {
             Ok(charge) => charge,
             Err(error) => {
-                return Some(Err(external("block")(shukuzo_store::StoreError::from(error))));
+                return Some(Err(error::external("block")(shukuzo_store::StoreError::from(error))));
             }
         };
         match self.batch(&headers, &bytes, blocks) {
             Ok(batch) => Some(Ok(batch)),
-            Err(error) => Some(Err(external("block")(error))),
+            Err(error) => Some(Err(error::external("block")(error))),
         }
     }
 
@@ -1177,7 +1169,8 @@ impl<H: Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>>>
     fn prepare_state(&mut self, blocks: &RangeInclusive<u32>) -> Result<(), SqlError> {
         let direction = self.context.table.direction();
         let runs = self.context.table.state.sources().filter(|(range, _)| {
-            beyond(&self.state, range, direction) && overlap(range.clone(), blocks).is_some()
+            beyond(&self.state, range, direction)
+                && preparation::overlap(range.clone(), blocks).is_some()
         });
         let runs = match direction {
             Direction::Descending => Either::Left(runs.rev()),
@@ -1196,7 +1189,8 @@ impl<H: Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>>>
         let direction = self.context.table.direction();
         let parents = code::parents(blocks);
         let runs = captured.sources().filter(|(range, _)| {
-            beyond(&self.execution, range, direction) && overlap(range.clone(), &parents).is_some()
+            beyond(&self.execution, range, direction)
+                && preparation::overlap(range.clone(), &parents).is_some()
         });
         let runs = match direction {
             Direction::Descending => Either::Left(runs.rev()),
@@ -1216,11 +1210,16 @@ impl<H: Iterator<Item = core::result::Result<Input, shukuzo_store::StoreError>>>
             BlocksColumn::Number => Arc::new(UInt32Array::from_iter_values(
                 rows.iter().map(|input| &input.row).map(|row| row.header.number),
             )),
-            // reason: the header's hash is the hash of the bytes the store kept, so it is not
-            // encoded again.
-            BlocksColumn::Hash => {
-                hashes(rows, &|row| Some(H256(sp_core::hashing::blake2_256(&row.encoded))))?
-            }
+            // reason: each header's hash equals its child header's parent_hash; only a batch
+            // boundary or non-adjacent header hashes its encoded bytes.
+            BlocksColumn::Hash => block_hashes(
+                rows,
+                if self.context.table.reverse {
+                    import::Direction::Reverse
+                } else {
+                    import::Direction::Forward
+                },
+            )?,
             BlocksColumn::ParentHash => hashes(rows, &|row| Some(row.header.parent_hash))?,
             BlocksColumn::StateRoot => hashes(rows, &|row| Some(row.header.state_root))?,
             BlocksColumn::ExtrinsicsRoot => hashes(rows, &|row| Some(row.header.extrinsics_root))?,
@@ -1317,6 +1316,28 @@ fn output_size(columns: &[BlocksColumn], rows: usize, bytes: &[usize; BUFFERS]) 
         size = size.checked_add(held.checked_add(workspace)?.checked_add(ROUNDING)?)?;
     }
     Some(size)
+}
+
+fn block_hashes(rows: &[Input], direction: import::Direction) -> Result<ArrayRef, SqlError> {
+    let mut values = FixedSizeBinaryBuilder::with_capacity(rows.len(), HASH_WIDTH);
+    for (index, input) in rows.iter().enumerate() {
+        let number = input.row.header.number;
+        let adjacent = if direction == import::Direction::Reverse {
+            index.checked_sub(1).and_then(|previous| rows.get(previous))
+        } else {
+            rows.get(index + 1)
+        };
+        let hash = match adjacent {
+            Some(next)
+                if number != u32::MAX && next.row.header.number == number.saturating_add(1) =>
+            {
+                next.row.header.parent_hash
+            }
+            _ => H256(sp_core::hashing::blake2_256(&input.row.encoded)),
+        };
+        values.append_value(hash.as_bytes())?;
+    }
+    Ok(Arc::new(values.finish()))
 }
 
 fn hashes(

@@ -129,6 +129,7 @@ impl<T> Rows<T> {
 /// A storage name's rows of the declaration history, each declaration loaded.
 pub(crate) struct Declared {
     view: ReadView,
+    session_head: u32,
     rows: Rows<Row>,
 }
 
@@ -181,15 +182,7 @@ impl Declared {
                 retained.into_iter().map(|held| Entry::Main(Key::Prefix(held.prefix))).collect();
             rows.push((state, Row::Typed { declared, retained }));
         }
-        Ok(Self { view: view.clone(), rows: Rows(rows) })
-    }
-
-    /// The last typed declaration of the name in the captured history, if any.
-    pub(crate) fn latest_typed(&self) -> Option<&Arc<Declaration>> {
-        self.rows.0.iter().rev().find_map(|(_, row)| match row {
-            Row::Typed { declared: Some(declared), retained: _ } => Some(declared),
-            _ => None,
-        })
+        Ok(Self { view: view.clone(), session_head: head, rows: Rows(rows) })
     }
 
     /// The history through the selected block and the declaration that types that block.
@@ -200,23 +193,16 @@ impl Declared {
         charge: &mut Charge,
     ) -> Result<(Vec<Arc<Declaration>>, Arc<Declaration>)> {
         let Some(own) = self.at(name, block, charge)? else {
-            let through = 0..=block;
-            let spans = self.rows.typed(&through).filter_map(|(_, span, row)| {
-                matches!(row, Row::Typed { declared: Some(_), .. }).then_some(span)
-            });
+            let Some(pallet) = name.schema() else {
+                return Err(error::declared::unknown_storage(name));
+            };
+            let head = self.session_head;
+            let held = Rows::read(&self.view, Kind::Storage, pallet, name.table(), head, charge)?;
+            let through = 0..=head;
+            let spans = held.typed(&through).filter_map(span);
             return Err(error::declared::absent(name, block, spans));
         };
         Ok((self.declarations(), own))
-    }
-
-    fn declarations(&self) -> Vec<Arc<Declaration>> {
-        let mut chain = Vec::new();
-        for (_, row) in &self.rows.0 {
-            if let Row::Typed { declared: Some(declared), retained: _ } = row {
-                chain.push(Arc::clone(declared));
-            }
-        }
-        chain
     }
 
     /// Every declaration of the name in block order, and the last of them; refused where no
@@ -237,6 +223,13 @@ impl Declared {
             }
         }
         Err(error::declared::unknown_storage(name))
+    }
+
+    /// Whether `blocks` holds an unread declaration while no runtime through the head declares the
+    /// name.
+    pub(crate) fn has_unread(&self, blocks: &RangeInclusive<u32>) -> bool {
+        self.declarations().is_empty()
+            && self.rows.typed(blocks).any(|(_, _, row)| matches!(row, Row::Unread(_)))
     }
 
     /// The declaration typing `name` at `block`; none where its runtime declares no such name.
@@ -288,6 +281,21 @@ impl Declared {
             }
         }
         Ok(runs)
+    }
+
+    pub(crate) const fn with_session_head(mut self, head: u32) -> Self {
+        self.session_head = head;
+        self
+    }
+
+    fn declarations(&self) -> Vec<Arc<Declaration>> {
+        let mut chain = Vec::new();
+        for (_, row) in &self.rows.0 {
+            if let Row::Typed { declared: Some(declared), retained: _ } = row {
+                chain.push(Arc::clone(declared));
+            }
+        }
+        chain
     }
 
     fn unread(
@@ -346,6 +354,11 @@ fn first(state: u32) -> u32 {
         .next()
         .map(|typed| *typed.blocks.start())
         .unwrap_or(state)
+}
+
+fn span(typed: (usize, RangeInclusive<u32>, &Held)) -> Option<RangeInclusive<u32>> {
+    let (_, range, row) = typed;
+    if matches!(row, Held::Typed { declared: Some(_), retained: _ }) { Some(range) } else { None }
 }
 
 fn unknown(name: &TableReference, block: u32) -> DataFusionError {

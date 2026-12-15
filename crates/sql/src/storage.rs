@@ -11,12 +11,12 @@ use shukuzo_core::schema::alignment::Domain;
 
 use crate::error::external;
 use crate::tables::Statement;
-use crate::{arguments, history, status};
+use crate::{history, relation, status};
 
 mod alignment;
 mod declared;
 pub(crate) use alignment::{
-    Aligned, BodyDeclaration, Disagreement, bodies, body_fields, changed, disagreement,
+    Aligned, BodyDeclaration, Disagreement, Projection, bodies, body_fields, changed, disagreement,
 };
 pub(crate) use declared::{Declaration, Declared, Rows, Run};
 
@@ -25,12 +25,6 @@ pub(crate) enum Lookup {
     Scan,
     Missing,
     Key(Vec<u8>),
-}
-
-impl Lookup {
-    pub(crate) const fn is_key(&self) -> bool {
-        !matches!(self, Self::Scan)
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -51,7 +45,7 @@ pub(crate) fn lookup(
         if let Some(hasher) = hashers.get(*root)
             && !hasher.ends_with_key()
             && !value.is_null()
-            && !arguments::is_binary(&value.data_type())
+            && !relation::is_binary(&value.data_type())
             && !value.data_type().is_string()
         {
             return Err(DataFusionError::Plan(format!(
@@ -86,7 +80,7 @@ pub(crate) fn lookup(
             }
             let width = i32::try_from(width).expect("a hasher's digest length fits in i32");
             let field = Field::new(&col_name, DataType::FixedSizeBinary(width), false);
-            let array = arguments::array(value, &field)?;
+            let array = relation::array(value, &field)?;
             key.extend_from_slice(array.as_fixed_size_binary().value(0));
             continue;
         }
@@ -103,8 +97,7 @@ pub(crate) fn lookup(
             .map_err(external("storage key declaration"))?;
         let field = domain.field();
         let array = if value.data_type().is_nested()
-            || (arguments::is_integer(&value.data_type())
-                && arguments::is_integer(field.data_type()))
+            || (relation::is_integer(&value.data_type()) && relation::is_integer(field.data_type()))
         {
             value.to_array()?
         } else if let Some(Some(text)) = value.try_as_str()
@@ -116,7 +109,7 @@ pub(crate) fn lookup(
             )?;
             ScalarValue::FixedSizeBinary(*width, Some(bytes)).to_array()?
         } else {
-            arguments::array(value, field)?
+            relation::array(value, field)?
         };
         let Some(encoded) = key_decl
             .native_literal(array.as_ref(), 0, ss58, &mut charge)
@@ -138,7 +131,7 @@ pub(crate) fn align(
     from_range: &RangeInclusive<u32>,
     blocks: &RangeInclusive<u32>,
     chain: &[Arc<Declaration>],
-    columns: &arguments::Columns,
+    projection: &Projection,
 ) -> Result<Arc<Aligned>> {
     Ok(Arc::new(alignment::columns(
         Some(statement),
@@ -147,7 +140,7 @@ pub(crate) fn align(
         Some(blocks),
         from_range,
         chain,
-        columns,
+        projection,
     )?))
 }
 
@@ -166,23 +159,29 @@ pub(crate) fn point_shape(
         Some(&span),
         &span,
         chain,
-        &arguments::Columns::default(),
+        &Projection::default(),
     )?;
-    Ok(Arc::new(columns.at_one_block()))
+    Ok(Arc::new(columns))
 }
 
-/// The columns of `table_versions(name)` through `last`, folding backwards from `last`; blocks
-/// before `compatible_from` are refused at the row.
+/// The columns of `name` through `last`, folding backwards from `last`.
 pub(crate) fn chain_shape(
     statement: &Statement,
     name: &TableReference,
     last: u32,
     chain: &[Arc<Declaration>],
-    columns: &arguments::Columns,
 ) -> Result<Arc<Aligned>> {
     let blocks = 0..=last;
-    let aligned = alignment::columns(Some(statement), name, last, None, &blocks, chain, columns)?;
-    Ok(Arc::new(aligned.at_one_block()))
+    let aligned = alignment::columns(
+        Some(statement),
+        name,
+        last,
+        None,
+        &blocks,
+        chain,
+        &Projection::default(),
+    )?;
+    Ok(Arc::new(aligned))
 }
 
 pub(crate) fn table(
