@@ -1,5 +1,5 @@
 use crate::arguments::{Arguments, Bindings};
-use crate::session::Depth;
+use crate::session;
 use crate::session::control::StatementControl;
 use core::ops::ControlFlow;
 use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion, TreeNodeVisitor};
@@ -10,6 +10,7 @@ use datafusion::sql::sqlparser::ast::{
     self, ArrayElemTypeDef, Expr, Query, Select, SetExpr, TableFactor, TypedString, Visit as _,
     Visitor,
 };
+use shukuzo_kernel::limits::Depth;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -360,7 +361,7 @@ impl Visitor for StatementShape<'_> {
 fn check_type_widths<'types>(
     types: impl IntoIterator<Item = &'types ast::DataType>,
 ) -> ControlFlow<DataFusionError> {
-    if let Some(written) = types.into_iter().find(|written| sized(written, Depth::ROOT)) {
+    if let Some(written) = types.into_iter().find(|written| sized(written, session::STATEMENT)) {
         return ControlFlow::Break(DataFusionError::Plan(format!(
             "the type {written} has a width the statement fixes, which is not served"
         )));

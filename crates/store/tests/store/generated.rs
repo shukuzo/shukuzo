@@ -3,6 +3,9 @@
 //! ranges after it are 32..=63, 64..=95 and so on.
 
 use core::num::NonZeroU32;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use parity_scale_codec::Encode as _;
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::StorageBytes;
@@ -11,12 +14,8 @@ use shukuzo_store::pruning::Pruning;
 use shukuzo_store::{Materialized, Store};
 use shukuzo_test_support::{runtime, spec};
 use shukuzo_test_utils::directory::Scratch;
-use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
-use sp_storage::well_known_keys::CODE;
 use sp_trie::{LayoutV1, TrieConfiguration as _};
-use std::collections::BTreeMap;
-use std::sync::Arc;
 
 const BLOCKS_PER_FILE: u32 = shukuzo_store::SEGMENT_BLOCKS;
 const BOOTSTRAP: u32 = 30;
@@ -42,7 +41,10 @@ pub(crate) fn written(number: u32) -> impl Iterator<Item = Vec<u8>> {
 pub(crate) fn store(last: u32) -> (Scratch, Arc<Store>, Vec<Header>) {
     let mut state: BTreeMap<Vec<u8>, Vec<u8>> =
         (0..KEYS).map(|index| (key(index), 0_u32.encode())).collect();
-    let _ = state.insert(Vec::from(CODE), runtime::metadata_code(1, 1, runtime::empty_metadata()));
+    let _ = state.insert(
+        Vec::from(sp_storage::well_known_keys::CODE),
+        runtime::metadata_code(1, 1, runtime::empty_metadata()),
+    );
     let bootstrap = state.clone();
     let mut changes = Vec::new();
     let mut roots = vec![LayoutV1::<BlakeTwo256>::trie_root(&state)];
@@ -52,7 +54,7 @@ pub(crate) fn store(last: u32) -> (Scratch, Arc<Store>, Vec<Header>) {
         roots.push(LayoutV1::<BlakeTwo256>::trie_root(&state));
         changes.push(writes);
     }
-    let headers = shukuzo_test_support::history::chain(BOOTSTRAP, H256::default(), roots);
+    let headers = shukuzo_test_support::history::chain(BOOTSTRAP, sp_core::H256::default(), roots);
     let forks: Vec<_> = headers
         .iter()
         .zip(0..)

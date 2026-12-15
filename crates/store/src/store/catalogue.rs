@@ -10,7 +10,6 @@ use crate::StoreError;
 use crate::file::{self, Domain, Kind, Storage};
 use crate::import::Direction;
 use crate::pin::{Kept, RangeFile};
-use crate::store::blockchain::HASH_LEN;
 
 #[derive(Clone)]
 enum FileRow {
@@ -121,7 +120,7 @@ fn window<'map>(rows: &'map [Row], last_key: u32, blocks: &RangeInclusive<u32>) 
 }
 
 fn refresh_reach(rows: &mut [Row]) {
-    let mut best = 0_u32;
+    let mut best: u32 = 0;
     for row in rows {
         best = best.max(row.blocks.last);
         row.reach = best;
@@ -278,10 +277,10 @@ impl Catalogue {
     /// the replay partition.
     pub(crate) fn build<I: IntoIterator<Item = ((Kind, u32), Kept)>>(
         rows: I,
-        replays: &BTreeMap<(Kind, u32), [u8; HASH_LEN]>,
+        replays: &BTreeMap<(Kind, u32), [u8; crate::store::blockchain::HASH_LEN]>,
     ) -> Self {
         let mut grouped = BTreeMap::<Kind, (Vec<Row>, Vec<Row>)>::new();
-        let mut per_file = 1_u32;
+        let mut per_file: u32 = 1;
         for (key, kept) in rows {
             per_file = kept.blocks_per_file();
             let private = replays
@@ -309,11 +308,6 @@ impl Catalogue {
         Self { kinds: Arc::new(kinds), per_file }
     }
 
-    fn found(&self, key: &(Kind, u32)) -> Option<&Row> {
-        let rows = self.kinds.get(&key.0)?;
-        find(rows.public(), key.1).or_else(|| find(rows.replay(), key.1))
-    }
-
     pub(crate) fn row(&self, key: &(Kind, u32)) -> Option<(&(Kind, u32), &Kept)> {
         self.found(key).map(Row::pair)
     }
@@ -327,61 +321,6 @@ impl Catalogue {
 
     pub(crate) fn get(&self, key: &(Kind, u32)) -> Option<&Kept> {
         self.row(key).map(|(_, row)| row)
-    }
-
-    pub(crate) fn insert(&mut self, key: (Kind, u32), kept: Kept) {
-        let (has_replay, private) = match self.kinds.get(&key.0) {
-            Some(rows) => {
-                let previous = find(rows.replay(), key.1);
-                let private =
-                    previous.is_some_and(|row| row.kept().record().file == kept.record().file);
-                (previous.is_some(), private)
-            }
-            None => (false, false),
-        };
-        let per_file = kept.blocks_per_file();
-        let kind = key.0.clone();
-        let from = key.1;
-        let row = Row::new(key, kept);
-        let rows = Arc::make_mut(&mut self.kinds).entry(kind).or_insert(Partitions::default());
-        if private {
-            insert_into(&mut rows.replay, row);
-        } else {
-            if has_replay {
-                let _ = remove_from(&mut rows.replay, from);
-            }
-            insert_into(&mut rows.public, row);
-        }
-        self.per_file = per_file;
-    }
-
-    pub(crate) fn remove_mut(&mut self, key: &(Kind, u32)) -> bool {
-        if self.found(key).is_none() {
-            return false;
-        }
-        let kinds = Arc::make_mut(&mut self.kinds);
-        let Some(rows) = kinds.get_mut(&key.0) else { return false };
-        let removed = remove_from(&mut rows.public, key.1).is_some()
-            || remove_from(&mut rows.replay, key.1).is_some();
-        if removed && rows.is_empty() {
-            let _ = kinds.remove(&key.0);
-        }
-        removed
-    }
-
-    pub(crate) fn retire(&mut self, key: &(Kind, u32), hash: &[u8; HASH_LEN]) {
-        let matches = self
-            .kinds
-            .get(&key.0)
-            .and_then(|rows| find(rows.public(), key.1))
-            .is_some_and(|found| found.kept().record().file.hash().as_fixed_bytes() == hash);
-        if !matches {
-            return;
-        }
-        let Some(rows) = Arc::make_mut(&mut self.kinds).get_mut(&key.0) else { return };
-        if let Some(row) = remove_from(&mut rows.public, key.1) {
-            insert_into(&mut rows.replay, row);
-        }
     }
 
     /// Whether `row` is the identity the replay partition holds at `key`.
@@ -578,6 +517,73 @@ impl Catalogue {
         }
         Self { kinds: Arc::new(selected), per_file: self.per_file }
     }
+
+    pub(crate) fn insert(&mut self, key: (Kind, u32), kept: Kept) {
+        let (has_replay, private) = match self.kinds.get(&key.0) {
+            Some(rows) => {
+                let previous = find(rows.replay(), key.1);
+                let private =
+                    previous.is_some_and(|row| row.kept().record().file == kept.record().file);
+                (previous.is_some(), private)
+            }
+            None => (false, false),
+        };
+        let per_file = kept.blocks_per_file();
+        let kind = key.0.clone();
+        let from = key.1;
+        let row = Row::new(key, kept);
+        let rows = Arc::make_mut(&mut self.kinds).entry(kind).or_insert(Partitions::default());
+        if private {
+            insert_into(&mut rows.replay, row);
+        } else {
+            if has_replay {
+                let _ = remove_from(&mut rows.replay, from);
+            }
+            insert_into(&mut rows.public, row);
+        }
+        self.per_file = per_file;
+    }
+
+    pub(crate) fn remove_mut(&mut self, key: &(Kind, u32)) -> bool {
+        if self.found(key).is_none() {
+            return false;
+        }
+        let kinds = Arc::make_mut(&mut self.kinds);
+        let Some(rows) = kinds.get_mut(&key.0) else { return false };
+        let removed = remove_from(&mut rows.public, key.1).is_some()
+            || remove_from(&mut rows.replay, key.1).is_some();
+        if removed && rows.is_empty() {
+            let _ = kinds.remove(&key.0);
+        }
+        removed
+    }
+
+    pub(crate) fn retire(
+        &mut self,
+        key: &(Kind, u32),
+        hash: &[u8; crate::store::blockchain::HASH_LEN],
+    ) {
+        let matches = self
+            .kinds
+            .get(&key.0)
+            .and_then(|rows| find(rows.public(), key.1))
+            .is_some_and(|found| found.kept().record().file.hash().as_fixed_bytes() == hash);
+        if !matches {
+            return;
+        }
+        let Some(rows) = Arc::make_mut(&mut self.kinds).get_mut(&key.0) else { return };
+        if let Some(row) = remove_from(&mut rows.public, key.1) {
+            insert_into(&mut rows.replay, row);
+        }
+    }
+
+    fn found(&self, key: &(Kind, u32)) -> Option<&Row> {
+        let rows = self.kinds.get(&key.0)?;
+        match find(rows.public(), key.1) {
+            Some(row) => Some(row),
+            None => find(rows.replay(), key.1),
+        }
+    }
 }
 
 struct Merged<'map> {
@@ -642,6 +648,7 @@ impl<'map> Iterator for Iter<'map> {
     type Item = (&'map (Kind, u32), &'map Kept);
 
     fn next(&mut self) -> Option<Self::Item> {
+        // Bound: Return a row or take the next kind until no kinds remain.
         loop {
             if let Some(row) = self.rows.next() {
                 return Some(row.pair());
@@ -669,10 +676,10 @@ mod tests {
     use shukuzo_core::merkle::{Entry, Key};
     use sp_core::H256;
 
-    use super::Catalogue;
     use crate::file::{self, Domain, File, Kind, Range, Record, Storage};
     use crate::import::Direction;
     use crate::pin::Kept;
+    use crate::store::catalogue::Catalogue;
 
     impl Catalogue {
         pub(crate) fn contains_key(&self, key: &(Kind, u32)) -> bool {

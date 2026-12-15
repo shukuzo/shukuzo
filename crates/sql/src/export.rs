@@ -1,4 +1,4 @@
-use crate::session::Depth;
+use crate::session;
 use arrow::array::{
     Array, ArrayAccessor, ArrayRef, AsArray as _, BinaryArray, BinaryViewArray,
     FixedSizeBinaryArray, LargeBinaryArray,
@@ -20,6 +20,7 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 use shukuzo_core::scale;
+use shukuzo_kernel::limits::Depth;
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::sync::Arc;
@@ -91,7 +92,7 @@ impl<W: Write + Send> Writer<W> {
                     )));
                 }
                 for field in schema.fields() {
-                    parquet(field.data_type(), field.name(), Depth::new(scale::MAX_DEPTH))?;
+                    parquet(field.data_type(), field.name(), PARQUET)?;
                 }
                 let properties = WriterProperties::builder()
                     .set_max_row_group_bytes(Some(EXPORT_ROW_GROUP_BYTES))
@@ -165,7 +166,7 @@ impl Text {
     pub fn try_new(schema: &Schema) -> Result<Self, ArrowError> {
         let mut kinds = Vec::with_capacity(schema.fields().len());
         for field in schema.fields() {
-            let Some(kind) = plain(field.data_type(), Depth::ROOT) else {
+            let Some(kind) = plain(field.data_type(), session::STATEMENT) else {
                 return Err(ArrowError::SchemaError(format!(
                     "the column {} nests too deeply to print; select the fields below it",
                     field.name()
@@ -552,6 +553,8 @@ fn escape(field: &mut String, text: &str) {
         field.push_str(part);
     }
 }
+
+const PARQUET: Depth = Depth(scale::MAX_DEPTH);
 
 fn parquet(kind: &DataType, path: &str, depth: Depth) -> Result<(), ArrowError> {
     let Some(below) = depth.descend() else {

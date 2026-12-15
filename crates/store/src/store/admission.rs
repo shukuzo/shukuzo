@@ -144,10 +144,6 @@ impl Admission {
 
     /// Refuses `requested` where the admitted store records a pruning its open would not change
     /// to it; a store not yet made takes any.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::PruningMismatch`].
     pub fn check_pruning(&self, requested: crate::pruning::Request) -> Result<(), StoreError> {
         match &self.source {
             Source::Existing { lock: _, admitted } | Source::Unnamed { lock: _, admitted } => {
@@ -168,12 +164,14 @@ impl Admission {
         }
     }
 
+    /// The admitted directory and what it holds.
+    /// Whether the open creates the store: its directory holds nothing an earlier run kept.
+    pub(crate) const fn fresh(&self) -> bool {
+        matches!(self.source, Source::Fresh(_))
+    }
+
     /// Opens the admitted store, which already exists, for reading only: the open writes neither
     /// database nor any other file, and refuses a store only the node's open can serve.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::MissingStore`] where nothing is admitted, and the refusals of the open.
     pub fn open_existing(
         self,
         chain: crate::chain::Request,
@@ -185,10 +183,7 @@ impl Admission {
 
     /// Accepts the inputs of a creating open of the admitted store and its resources, making and
     /// changing nothing.
-    ///
-    /// # Errors
-    ///
-    /// The failure to build the store's write metrics.
+    /// Building the store's write metrics can fail.
     pub fn accept<'open>(
         self,
         chain: crate::chain::Request,
@@ -244,12 +239,6 @@ impl Admission {
         // durable only when its parent is synchronized.
         synced_parent(&locked.directory, writes);
         Ok(locked)
-    }
-
-    /// The admitted directory and what it holds.
-    /// Whether the open creates the store: its directory holds nothing an earlier run kept.
-    pub(crate) const fn fresh(&self) -> bool {
-        matches!(self.source, Source::Fresh(_))
     }
 
     pub(crate) fn into_parts(self) -> (PathBuf, Source) {
@@ -477,11 +466,9 @@ fn packed_binding(
     crc: u32,
     chain: &Persisted,
 ) -> Result<file::packed::Binding, StoreError> {
-    use std::collections::btree_map::Entry;
-
     let admitted = match packed.entry(file.hash()) {
-        Entry::Occupied(entry) => entry.into_mut(),
-        Entry::Vacant(entry) => {
+        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::btree_map::Entry::Vacant(entry) => {
             let binding = admit_binding(directory, file, crc, chain)?;
             entry.insert(AdmittedBinding { file: *file, crc, binding })
         }

@@ -1,8 +1,9 @@
+use std::path::Path;
+
 use sc_service::KeystoreContainer;
 use sc_service::config::KeystoreConfig;
 use sp_core::crypto::{KeyTypeId, key_types};
 use sp_keystore::Keystore as _;
-use std::path::Path;
 
 fn container(path: &Path) -> KeystoreContainer {
     KeystoreContainer::new(&KeystoreConfig::Path { path: path.to_path_buf(), password: None })
@@ -22,7 +23,7 @@ fn aura_keys_missing_under_babe_are_copied_without_overwriting() {
     }
     keys.keystore().insert(key_types::BABE, "existing", &[8; 32]).unwrap();
     for _ in 0..2 {
-        super::copy_aura(&keys).unwrap();
+        crate::rpc::keystore::copy_aura(&keys).unwrap();
         let local = keys.local_keystore();
         for (public, phrase) in [([7; 32], "copied"), ([8; 32], "existing")] {
             assert_eq!(

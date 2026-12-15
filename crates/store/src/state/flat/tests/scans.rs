@@ -1,12 +1,12 @@
 //! Key-order reads across closing and subtree changes.
 
-use crate::state::BlockTrie;
-use crate::state::flat::tests::reads::{N, Writes, commit, value};
-use crate::state::tests::above;
-use crate::store::drain::tests::{History, drain_frozen};
 use sp_runtime::traits::Hash as _;
 use sp_state_machine::Backend as _;
 use sp_storage::ChildInfo;
+
+use crate::state::BlockTrie;
+use crate::state::flat::tests::reads::{self, N, Writes};
+use crate::store::drain::tests::History;
 
 /// The large map's keys.
 const MAP: u16 = 1_500;
@@ -27,9 +27,9 @@ fn handed_values_are_the_blocks_while_ranges_close() {
         N,
         vec![(None, (0..MAP).map(|index| (map_key(index), Some(vec![7; 40]))).collect())],
     );
-    commit(&mut history, N..=4 * N - 1, rewrite_writes, &child);
+    reads::commit(&mut history, N..=4 * N - 1, rewrite_writes, &child);
     history.store.close_all().unwrap();
-    commit(&mut history, 4 * N..=4 * N + 40, rewrite_writes, &child);
+    reads::commit(&mut history, 4 * N..=4 * N + 40, rewrite_writes, &child);
     let prefix = [0x52; 32];
     // The head range's generation, its drained segment, and a closed range.
     let blocks = [4 * N + 39, 4 * N + 10, 3 * N + 30];
@@ -61,7 +61,7 @@ fn handed_values_are_the_blocks_while_ranges_close() {
         // The open range closes and later blocks join: the next steps resume after the
         // publication moved.
         let next = 4 * N + 41 + round * N;
-        commit(&mut history, next..=next + N - 1, rewrite_writes, &child);
+        reads::commit(&mut history, next..=next + N - 1, rewrite_writes, &child);
         history.store.close_all().unwrap();
     }
     assert_eq!(found, [600, 600, 600]);
@@ -74,7 +74,7 @@ fn rewrite_writes(block: u32) -> Writes {
     });
 
     Writes {
-        main: vec![(map_key(written), Some(value(block))), (map_key(deleted), None)],
+        main: vec![(map_key(written), Some(reads::value(block))), (map_key(deleted), None)],
         children: Vec::new(),
     }
 }
@@ -121,6 +121,7 @@ fn assert_matches_oracle(
         assert_eq!(got, expected, "sdk mismatch at probe {probe:?}");
     }
     let mut at = Vec::new();
+    // Bound: each SDK successor advances past the last key until the trie ends.
     loop {
         let got = match child {
             None => view.next_storage_key(&at).unwrap(),
@@ -196,7 +197,7 @@ fn differential_fixture() -> DifferentialFixture {
         };
         let _ = history.commit(writes, children);
     }
-    drain_frozen(&history.store);
+    crate::store::drain::tests::drain_frozen(&history.store);
     let head = N + crate::store::SEGMENT_BLOCKS - 1;
     let published = history.store.core().published.load_full();
     assert_eq!(published.published.view.applied, N - 1);
@@ -289,7 +290,7 @@ fn materialize_over(
         sp_storage::StateVersion::V1,
     );
     let materialized = crate::unfinalized::Materialized::new(&parent_state, unfinalized).unwrap();
-    (above(parent_state, &[&materialized]).unwrap(), sdk)
+    (crate::state::tests::above(parent_state, &[&materialized]).unwrap(), sdk)
 }
 
 /// Asserts that at a state with a head trie, a dead child trie with unapplied removals returns

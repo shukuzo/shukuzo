@@ -1,26 +1,18 @@
-use crate::code::metadata_code;
-use crate::code::written::open;
 use core::assert_matches;
-use shukuzo_test_support::runtime::executor;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use frame_decode::storage::encode_storage_key_prefix;
 use frame_metadata::{RuntimeMetadataPrefixed, v14};
 use parity_scale_codec::Encode as _;
-use scale_info::meta_type;
 use serde_json::json;
-
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_store::chain::Request;
 use shukuzo_store::file::{Kind, Storage};
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::{ErrorKind, Store, genesis};
 use shukuzo_test_support::spec;
-use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use sp_storage::well_known_keys::{CODE, DEFAULT_CHILD_STORAGE_KEY_PREFIX, HEAP_PAGES};
-use sp_storage::{ChildInfo, StateVersion};
-use std::collections::{BTreeMap, BTreeSet};
+use sp_storage::{ChildInfo, StateVersion, well_known_keys};
 
 #[test]
 fn bootstrap_is_first_snapshot() {
@@ -35,7 +27,7 @@ fn bootstrap_is_first_snapshot() {
                         .map(|name| v14::StorageEntryMetadata {
                             name,
                             modifier: v14::StorageEntryModifier::Optional,
-                            ty: v14::StorageEntryType::Plain(meta_type::<u32>()),
+                            ty: v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
                             default: Vec::new(),
                             docs: Vec::new(),
                         })
@@ -47,10 +39,10 @@ fn bootstrap_is_first_snapshot() {
                 error: None,
                 index: 0,
             }]);
-        let code = metadata_code(1, version, metadata);
-        let prefix = encode_storage_key_prefix("Physical", "Rows");
+        let code = crate::code::metadata_code(1, version, metadata);
+        let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Rows");
         let main = BTreeMap::from([
-            (CODE.to_vec(), code),
+            (well_known_keys::CODE.to_vec(), code),
             (prefix.to_vec(), 42_u32.encode()),
             (b"short".to_vec(), vec![9; 80]),
         ]);
@@ -67,10 +59,10 @@ fn bootstrap_is_first_snapshot() {
                 "0x656d707479": {}
             }}}
         });
-        spec::extension(&mut document, &[spec::fork(0, (H256::zero(), 1))]);
+        spec::extension(&mut document, &[spec::fork(0, (sp_core::H256::zero(), 1))]);
         let chain = Request::new(
             &serde_json::to_vec(&document).unwrap(),
-            &executor(),
+            &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(32),
             None,
         )
@@ -89,15 +81,20 @@ fn bootstrap_is_first_snapshot() {
             ],
         );
         let document = serde_json::to_vec(&document).unwrap();
-        let (chain, storage) =
-            Request::new(&document, &executor(), core::num::NonZeroU32::new(32), None).unwrap();
+        let (chain, storage) = Request::new(
+            &document,
+            &shukuzo_test_support::runtime::executor(),
+            core::num::NonZeroU32::new(32),
+            None,
+        )
+        .unwrap();
         let child = ChildInfo::new_default(b"child");
         let entries = vec![
-            Entry::Main(Entry::of(CODE).into_owned()),
-            Entry::Main(Entry::of(HEAP_PAGES).into_owned()),
+            Entry::Main(Entry::of(well_known_keys::CODE).into_owned()),
+            Entry::Main(Entry::of(well_known_keys::HEAP_PAGES).into_owned()),
             Entry::Main(Entry::of(&prefix).into_owned()),
             Entry::Main(Entry::of(b"short").into_owned()),
-            Entry::Main(Entry::of(DEFAULT_CHILD_STORAGE_KEY_PREFIX).into_owned()),
+            Entry::Main(Entry::of(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX).into_owned()),
             Entry::Child(child.storage_key().into()),
         ];
         let child_values =
@@ -251,7 +248,7 @@ fn bootstrap_is_first_snapshot() {
             let rows = crate::code::native_rows(&changes).unwrap();
             assert_eq!(
                 rows.len(),
-                if *entry == Entry::Main(Entry::of(HEAP_PAGES).into_owned()) {
+                if *entry == Entry::Main(Entry::of(well_known_keys::HEAP_PAGES).into_owned()) {
                     0
                 } else if *entry == Entry::Child(child.storage_key().into()) {
                     2
@@ -273,7 +270,13 @@ fn bootstrap_is_first_snapshot() {
                     .unwrap();
                 assert!(matches!(
                     rows.last(),
-                    Some((_, shukuzo_store::code::declared::Held::Typed { declared: Some(_), .. }))
+                    Some((
+                        _,
+                        shukuzo_store::code::declared::Held::Typed {
+                            declared: Some(_),
+                            retained: _
+                        }
+                    ))
                 ));
             }
         }
@@ -306,7 +309,7 @@ fn bootstrap_is_first_snapshot() {
             }
         }
         let received = shukuzo_test_utils::directory::scratch();
-        let remote = open(received.path(), &document);
+        let remote = crate::code::written::open(received.path(), &document);
         // reason: the snapshots at the bootstrap block keep its state, and its `:code` types the
         // first history point.
         let mut ordered: Vec<_> = files.iter().collect();
@@ -335,7 +338,10 @@ fn bootstrap_is_first_snapshot() {
             let _ = expected_kept.remove(&Entry::Extrinsics);
             assert_eq!(&**kept, &expected_kept, "block {block}");
             if block == number || block == point {
-                assert_eq!(absent.as_slice(), [Entry::Main(Entry::of(HEAP_PAGES).into_owned())]);
+                assert_eq!(
+                    absent.as_slice(),
+                    [Entry::Main(Entry::of(well_known_keys::HEAP_PAGES).into_owned())]
+                );
             } else {
                 assert_eq!(absent.as_slice(), []);
             }

@@ -2,18 +2,17 @@
 //! damage refuses through it, which pages it decodes and how either order resumes.
 
 use core::ops::Bound;
-use shukuzo_core::merkle::StorageBytes;
 use std::os::unix::fs::FileExt as _;
 
+use shukuzo_core::merkle::StorageBytes;
+
 use crate::file::Domain;
-use crate::file::raw::paged::rows::{BATCH_BYTES, BlockRows, KeyRows};
-use crate::file::raw::paged::tests::{
-    BUDGET, PART, Random, model, open, read_all, region, rewritten, rows_of, written,
-};
-use crate::file::raw::paged::{Decoding, Descriptor, INDEX, PAGE, Pages, Source};
-use crate::file::raw::{PayloadKind, Row, storage};
+use crate::file::raw::paged::rows::{BlockRows, KeyRows};
+use crate::file::raw::paged::tests::Random;
+use crate::file::raw::paged::{Decoding, Descriptor, Pages, Source};
+use crate::file::raw::{PayloadKind, Row};
 use crate::generation::Direction;
-use crate::tests::{RowReader, allocated};
+use crate::tests::RowReader;
 use crate::{ErrorKind, StoreError};
 
 type Breaking<'b> = &'b dyn Fn(&mut Vec<u8>);
@@ -24,7 +23,11 @@ fn key_ordered(
     descriptor: &Descriptor,
     prefix: Option<&[u8]>,
 ) -> KeyRows<'static> {
-    KeyRows::new(open(file, descriptor), descriptor.domain.blocks(), prefix.map(<[u8]>::to_vec))
+    KeyRows::new(
+        crate::file::raw::paged::tests::open(file, descriptor),
+        descriptor.domain.blocks(),
+        prefix.map(<[u8]>::to_vec),
+    )
 }
 
 fn block_ordered(
@@ -34,7 +37,7 @@ fn block_ordered(
     direction: Direction,
 ) -> BlockRows<'static> {
     BlockRows::new(
-        open(file, descriptor),
+        crate::file::raw::paged::tests::open(file, descriptor),
         descriptor.domain.blocks(),
         prefix.map(<[u8]>::to_vec),
         direction,
@@ -50,7 +53,13 @@ fn next(rows: &mut impl RowReader) -> Option<Vec<Row>> {
 /// A row whose value names its key and block.
 fn versioned(key: &[u8], block: u32) -> Row {
     let value = [key, &block.to_le_bytes()].concat();
-    storage(key, block, Some(StorageBytes::inline(&value)), BUDGET).unwrap()
+    crate::file::raw::storage(
+        key,
+        block,
+        Some(StorageBytes::inline(&value)),
+        crate::file::raw::paged::tests::BUDGET,
+    )
+    .unwrap()
 }
 
 /// The rows of `file` after the key-order position (key, block), as a reader resumes in a file
@@ -59,13 +68,17 @@ fn after_in(file: &std::fs::File, descriptor: &Descriptor, key: &[u8], block: u3
     let last = descriptor.domain.last;
     let mut rows = Vec::new();
     if block < last {
-        let mut versions = KeyRows::new(open(file, descriptor), block + 1..=last, None);
+        let mut versions = KeyRows::new(
+            crate::file::raw::paged::tests::open(file, descriptor),
+            block + 1..=last,
+            None,
+        );
         versions.seek_versions(key.to_vec());
-        rows.extend(read_all(versions));
+        rows.extend(crate::file::raw::paged::tests::read_all(versions));
     }
     let mut later = key_ordered(file, descriptor, None);
     later.seek_key(Bound::Excluded(key.to_vec()));
-    rows.extend(read_all(later));
+    rows.extend(crate::file::raw::paged::tests::read_all(later));
     rows
 }
 
@@ -76,26 +89,39 @@ fn after_in(file: &std::fs::File, descriptor: &Descriptor, key: &[u8], block: u3
 fn key_reads_charge_each_payload_before_allocating_it() {
     let value = vec![7; 512 << 10];
     let source = [
-        storage(b"a", 1, Some(StorageBytes::inline(b"small")), BUDGET).unwrap(),
-        storage(b"b", 1, Some(StorageBytes::inline(&value)), BUDGET).unwrap(),
+        crate::file::raw::storage(
+            b"a",
+            1,
+            Some(StorageBytes::inline(b"small")),
+            crate::file::raw::paged::tests::BUDGET,
+        )
+        .unwrap(),
+        crate::file::raw::storage(
+            b"b",
+            1,
+            Some(StorageBytes::inline(&value)),
+            crate::file::raw::paged::tests::BUDGET,
+        )
+        .unwrap(),
     ];
-    let (file, descriptor, _) = written(&source, Domain { first: 1, last: 1 });
+    let (file, descriptor, _) =
+        crate::file::raw::paged::tests::written(&source, Domain { first: 1, last: 1 });
     let mut rows = key_ordered(&file, &descriptor, None);
     let row_bytes = |row: &Row| row.bytes() + size_of::<Row>();
     let required = rows.required().unwrap().unwrap();
-    let (error, peak) = allocated(|| rows.read(required - 1).unwrap_err());
+    let (error, peak) = crate::tests::allocated(|| rows.read(required - 1).unwrap_err());
     assert_eq!(error.kind(), ErrorKind::Exhausted);
     assert!(peak < value.len(), "a refused read allocated {peak} bytes");
     let allowance = required + row_bytes(&source[1]) - 1;
-    let (page, peak) = allocated(|| rows.read(allowance).unwrap().unwrap());
+    let (page, peak) = crate::tests::allocated(|| rows.read(allowance).unwrap().unwrap());
     assert_eq!(page, source[..1]);
     assert!(peak < value.len(), "the unread payload allocated {peak} bytes");
     let required = rows.required().unwrap().unwrap();
     assert!(required >= rows.key_scan_bytes().unwrap() + row_bytes(&source[1]));
-    let (error, peak) = allocated(|| rows.read(required - 1).unwrap_err());
+    let (error, peak) = crate::tests::allocated(|| rows.read(required - 1).unwrap_err());
     assert_eq!(error.kind(), ErrorKind::Exhausted);
     assert!(peak < value.len(), "a refused read allocated {peak} bytes");
-    let (page, peak) = allocated(|| rows.read(required).unwrap().unwrap());
+    let (page, peak) = crate::tests::allocated(|| rows.read(required).unwrap().unwrap());
     assert_eq!(page, source[1..]);
     assert!(peak <= required, "a read of {required} bytes peaked at {peak}");
     assert!(rows.required().unwrap().is_none());
@@ -108,42 +134,51 @@ fn key_reads_charge_each_payload_before_allocating_it() {
 #[test]
 fn block_order_passes_build_values_within_their_charged_workspace() {
     let count = 24_u32;
-    let value = PAGE / 2;
+    let value = crate::file::raw::paged::PAGE / 2;
     let source: Vec<Row> = (1..=count)
         .map(|block| {
             let mut bytes = vec![6; value];
             bytes[..4].copy_from_slice(&block.to_le_bytes());
-            storage(b"key", block, Some(StorageBytes::inline(&bytes)), BUDGET).unwrap()
+            crate::file::raw::storage(
+                b"key",
+                block,
+                Some(StorageBytes::inline(&bytes)),
+                crate::file::raw::paged::tests::BUDGET,
+            )
+            .unwrap()
         })
         .collect();
-    let (file, descriptor, _) = written(&source, Domain { first: 1, last: count });
+    let (file, descriptor, _) =
+        crate::file::raw::paged::tests::written(&source, Domain { first: 1, last: count });
     let mut rows = block_ordered(&file, &descriptor, None, Direction::Forward);
     let workspace = rows.block_scan_bytes().unwrap();
     assert!(workspace >= count as usize * value, "{workspace}");
-    let (next, peak) = allocated(|| rows.next_bytes(&|| false).unwrap().unwrap());
+    let (next, peak) = crate::tests::allocated(|| rows.next_bytes(&|| false).unwrap().unwrap());
     let required = workspace + next;
     assert!(peak <= workspace, "building a pass peaked at {peak} of {workspace}");
-    let (short, refused) = allocated(|| rows.read(workspace - 1).unwrap_err());
+    let (short, refused) = crate::tests::allocated(|| rows.read(workspace - 1).unwrap_err());
     assert_eq!(short.kind(), ErrorKind::Exhausted);
     assert!(refused < value, "a read short of its pass allocated {refused} bytes");
-    let (error, peak) = allocated(|| rows.read(required - 1).unwrap_err());
+    let (error, peak) = crate::tests::allocated(|| rows.read(required - 1).unwrap_err());
     assert_eq!(error.kind(), ErrorKind::Exhausted);
     assert!(peak < value, "a refused read allocated {peak} bytes");
-    let (page, peak) = allocated(|| rows.read(required).unwrap().unwrap());
+    let (page, peak) = crate::tests::allocated(|| rows.read(required).unwrap().unwrap());
     assert_eq!(page, source[..1]);
     assert!(peak <= required, "a read of {required} bytes peaked at {peak}");
 
-    let mut pages = open(&file, &descriptor);
+    let mut pages = crate::file::raw::paged::tests::open(&file, &descriptor);
     let mut decoding = Decoding::default();
     let selected = pages.select(&mut decoding, b"key", count / 2).unwrap().unwrap();
     assert_eq!(selected.block, count / 2);
     let exact = b"key".len() + selected.payload;
-    let (error, peak) =
-        allocated(|| pages.row::<Row>(&mut decoding, b"key", &selected, exact - 1).unwrap_err());
+    let (error, peak) = crate::tests::allocated(|| {
+        pages.row::<Row>(&mut decoding, b"key", &selected, exact - 1).unwrap_err()
+    });
     assert_eq!(error.kind(), ErrorKind::Exhausted);
     assert!(peak < value, "a refused row allocated {peak} bytes");
-    let (row, peak) =
-        allocated(|| pages.row::<Row>(&mut decoding, b"key", &selected, exact).unwrap());
+    let (row, peak) = crate::tests::allocated(|| {
+        pages.row::<Row>(&mut decoding, b"key", &selected, exact).unwrap()
+    });
     assert_eq!(row, source[count as usize / 2 - 1]);
     let charged = exact + pages.required().unwrap();
     assert!(peak <= charged, "a point row peaked at {peak} of {charged}");
@@ -174,7 +209,7 @@ fn delivered(mut rows: impl RowReader) -> Result<usize, StoreError> {
 /// error through either order's reads, never as a panic, and dropping the reader and its error
 /// leaves no Rust heap allocation live: a run table naming no run, unknown entry flags, an
 /// unknown end width, a version past the domain, an unknown value tag, keys that do not increase, a last run that is
-/// not the region's last key, and an unknown page part in the PageIndex. A key-order walk at the
+/// not the region's last key, and an unknown page part in the `PageIndex`. A key-order walk at the
 /// first versions' block refuses each before it returns a row of the damaged page. The same page
 /// written again unchanged reads every row.
 #[test]
@@ -183,12 +218,18 @@ fn damaged_pages_refuse_through_the_reader() {
         .into_iter()
         .flat_map(|key| {
             [2_u32, 3].map(|block| {
-                storage(key, block, Some(StorageBytes::inline(&[key[0], block as u8])), BUDGET)
-                    .unwrap()
+                crate::file::raw::storage(
+                    key,
+                    block,
+                    Some(StorageBytes::inline(&[key[0], block as u8])),
+                    crate::file::raw::paged::tests::BUDGET,
+                )
+                .unwrap()
             })
         })
         .collect();
-    let (file, descriptor, _) = written(&source, Domain { first: 1, last: 9 });
+    let (file, descriptor, _) =
+        crate::file::raw::paged::tests::written(&source, Domain { first: 1, last: 9 });
     let read = |file: &std::fs::File, descriptor: &Descriptor, direction| {
         let pages = Pages::open(
             crate::file::Input::Shared(std::sync::Arc::new(
@@ -197,7 +238,7 @@ fn damaged_pages_refuse_through_the_reader() {
             0,
             descriptor.clone(),
             None,
-            BUDGET,
+            crate::file::raw::paged::tests::BUDGET,
             None,
         )?;
         match direction {
@@ -213,7 +254,7 @@ fn damaged_pages_refuse_through_the_reader() {
             0,
             descriptor.clone(),
             None,
-            BUDGET,
+            crate::file::raw::paged::tests::BUDGET,
             None,
         )?;
         let mut decoding = Decoding::default();
@@ -223,7 +264,11 @@ fn damaged_pages_refuse_through_the_reader() {
             let walked = pages.walk(&mut decoding, at, 2)?;
             next = walked.next;
             if walked.chosen().is_some() {
-                rows.push(pages.walked_row::<Row>(&mut decoding, &walked, BUDGET)?);
+                rows.push(pages.walked_row::<Row>(
+                    &mut decoding,
+                    &walked,
+                    crate::file::raw::paged::tests::BUDGET,
+                )?);
             }
         }
         Ok::<Vec<Row>, StoreError>(rows)
@@ -232,18 +277,19 @@ fn damaged_pages_refuse_through_the_reader() {
     let entry = |page: &[u8], run: usize| {
         usize::from(u16::from_le_bytes([page[2 + 2 * run], page[3 + 2 * run]]))
     };
-    let (clean, declared) = rewritten(&file, &descriptor, 0, |page| {
-        assert_eq!(page[..2], [3, 0], "three runs");
-        let offset = entry(page, 0);
-        assert_eq!(
-            page[offset..offset + 5],
-            [4, b'a', 0, 8, 4],
-            "`a`'s key, no arrays, two versions and four-byte ends"
-        );
-        assert_eq!(page[offset + 17], 1, "`a`'s first value starts with its tag");
-    });
+    let (clean, declared) =
+        crate::file::raw::paged::tests::rewritten(&file, &descriptor, 0, |page| {
+            assert_eq!(page[..2], [3, 0], "three runs");
+            let offset = entry(page, 0);
+            assert_eq!(
+                page[offset..offset + 5],
+                [4, b'a', 0, 8, 4],
+                "`a`'s key, no arrays, two versions and four-byte ends"
+            );
+            assert_eq!(page[offset + 17], 1, "`a`'s first value starts with its tag");
+        });
     for (order, name) in orders {
-        let (delivered, peak) = allocated(|| read(&clean, &declared, order).unwrap());
+        let (delivered, peak) = crate::tests::allocated(|| read(&clean, &declared, order).unwrap());
         assert_eq!(delivered, source.len(), "{name}");
         assert!(peak > 0, "{name}");
         assert_eq!(crate::tests::live(), 0, "{name}");
@@ -309,23 +355,24 @@ fn damaged_pages_refuse_through_the_reader() {
     ];
     let mut cases = Vec::new();
     for (name, breaking, message) in broken {
-        let (damaged, declared) = rewritten(&file, &descriptor, 0, breaking);
+        let (damaged, declared) =
+            crate::file::raw::paged::tests::rewritten(&file, &descriptor, 0, breaking);
         cases.push((name, damaged, declared, message));
     }
     let mut bytes = vec![0; file.metadata().unwrap().len() as usize];
     file.read_exact_at(&mut bytes, 0).unwrap();
-    let at = descriptor.start(INDEX) as usize;
-    let index = &mut bytes[at..at + descriptor.sections[INDEX].0 as usize];
-    index[PART] = 9;
+    let at = descriptor.start(crate::file::raw::paged::INDEX) as usize;
+    let index = &mut bytes[at..at + descriptor.sections[crate::file::raw::paged::INDEX].0 as usize];
+    index[crate::file::raw::paged::tests::PART] = 9;
     let mut declared = descriptor.clone();
-    declared.sections[INDEX].1 = crate::file::raw::checksum(index);
+    declared.sections[crate::file::raw::paged::INDEX].1 = crate::file::raw::checksum(index);
     let damaged = tempfile::tempfile().unwrap();
     damaged.write_all_at(&bytes, 0).unwrap();
     cases.push(("an unknown page part", damaged, declared, StoreError::MalformedPage));
 
     for (name, damaged, declared, message) in cases {
         for (order, label) in orders {
-            let ((), peak) = allocated(|| {
+            let ((), peak) = crate::tests::allocated(|| {
                 let refused = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
                     read(&damaged, &declared, order)
                 }));
@@ -343,7 +390,7 @@ fn damaged_pages_refuse_through_the_reader() {
             assert!(peak > 0, "{name} in {label} order");
             assert_eq!(crate::tests::live(), 0, "{name} in {label} order");
         }
-        let ((), peak) = allocated(|| {
+        let ((), peak) = crate::tests::allocated(|| {
             let refused = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
                 walk(&damaged, &declared)
             }));
@@ -364,7 +411,7 @@ fn damaged_pages_refuse_through_the_reader() {
 }
 
 /// A block-order read of one block of a body file, with or without the block as its key prefix
-/// and in either direction, decodes only the pages whose PageIndex block span holds the block,
+/// and in either direction, decodes only the pages whose `PageIndex` block span holds the block,
 /// for a block of elements and for an available-empty body's marker.
 #[test]
 fn one_block_reads_decode_only_the_pages_holding_it() {
@@ -377,18 +424,23 @@ fn one_block_reads_decode_only_the_pages_holding_it() {
             .collect();
         let encoded = crate::block::tests::encode(body.iter()).unwrap();
         source.push(
-            crate::file::raw::body(number, sp_storage::StateVersion::V1, &[&encoded], BUDGET)
-                .unwrap(),
+            crate::file::raw::body(
+                number,
+                sp_storage::StateVersion::V1,
+                &[&encoded],
+                crate::file::raw::paged::tests::BUDGET,
+            )
+            .unwrap(),
         );
     }
-    let (file, descriptor) = region(
+    let (file, descriptor) = crate::file::raw::paged::tests::region(
         &[],
         PayloadKind::Extrinsic,
         domain,
         false,
         Source::Rows(&mut |sink| source.iter().cloned().try_for_each(&mut *sink)),
     );
-    let index = open(&file, &descriptor).index().clone();
+    let index = crate::file::raw::paged::tests::open(&file, &descriptor).index().clone();
     for block in [1_024_u32, 1_025] {
         let holding = (0..index.len())
             .filter(|&page| {
@@ -409,11 +461,15 @@ fn one_block_reads_decode_only_the_pages_holding_it() {
             };
             for prefix in [None, Some(block.to_be_bytes().to_vec())] {
                 let prefixed = prefix.is_some();
-                let mut rows =
-                    BlockRows::new(open(&file, &descriptor), block..=block, prefix, reverse);
+                let mut rows = BlockRows::new(
+                    crate::file::raw::paged::tests::open(&file, &descriptor),
+                    block..=block,
+                    prefix,
+                    reverse,
+                );
                 assert_eq!(rows.block().unwrap(), Some(block));
                 let mut found = Vec::new();
-                while let Some(page) = rows.read(BUDGET).unwrap() {
+                while let Some(page) = rows.read(crate::file::raw::paged::tests::BUDGET).unwrap() {
                     found.extend(page);
                 }
                 assert_eq!(found, expected, "block {block}, reverse {reverse:?}");
@@ -436,10 +492,17 @@ fn reverse_single_block_reads_decode_each_page_once() {
     let value = [7_u8; 128];
     let source: Vec<Row> = (0_u32..2_048)
         .map(|key| {
-            storage(&key.to_be_bytes(), 1, Some(StorageBytes::inline(&value)), BUDGET).unwrap()
+            crate::file::raw::storage(
+                &key.to_be_bytes(),
+                1,
+                Some(StorageBytes::inline(&value)),
+                crate::file::raw::paged::tests::BUDGET,
+            )
+            .unwrap()
         })
         .collect();
-    let (file, descriptor, _) = written(&source, Domain { first: 1, last: 1 });
+    let (file, descriptor, _) =
+        crate::file::raw::paged::tests::written(&source, Domain { first: 1, last: 1 });
     let pages = descriptor.counts.pages;
     assert!(pages > 1);
     let expected: Vec<Row> = source.iter().rev().cloned().collect();
@@ -473,8 +536,13 @@ fn reverse_single_block_reads_decode_each_page_once() {
 fn block_order_resumes_inside_a_block() {
     let domain = Domain { first: 1, last: 6 };
     let mut random = Random(43);
-    let source = rows_of(&model(&mut random, domain, 12, 300));
-    let (file, descriptor, _) = written(&source, domain);
+    let source = crate::file::raw::paged::tests::rows_of(&crate::file::raw::paged::tests::model(
+        &mut random,
+        domain,
+        12,
+        300,
+    ));
+    let (file, descriptor, _) = crate::file::raw::paged::tests::written(&source, domain);
     let mut forward = source.clone();
     forward.sort_by_key(|row| row.block);
     for reverse in [Direction::Forward, Direction::Reverse] {
@@ -511,8 +579,9 @@ fn key_order_readers_continue_their_file_and_logical_seeks_another() {
         [(b"a", 5), (b"k", 20), (b"k", 40), (b"z", 7)].map(|(key, block)| versioned(key, block));
     let added = [(b"a", 5), (b"k", 10), (b"k", 20), (b"k", 30), (b"k", 40), (b"z", 7)]
         .map(|(key, block)| versioned(key, block));
-    let (original_file, original_descriptor, _) = written(&original, domain);
-    let (added_file, added_descriptor, _) = written(&added, domain);
+    let (original_file, original_descriptor, _) =
+        crate::file::raw::paged::tests::written(&original, domain);
+    let (added_file, added_descriptor, _) = crate::file::raw::paged::tests::written(&added, domain);
     let mut rows = key_ordered(&original_file, &original_descriptor, None);
     let mut found = Vec::new();
     while found.last().is_none_or(|row: &Row| row.block != 20) {
@@ -539,16 +608,17 @@ fn key_order_readers_continue_their_file_and_logical_seeks_another() {
 fn logical_key_seeks_resume_after_every_row_in_a_merged_file() {
     let mut random = Random(0xC0DE);
     let halves = [Domain { first: 1, last: 30 }, Domain { first: 31, last: 60 }]
-        .map(|domain| model(&mut random, domain, 10, 300));
+        .map(|domain| crate::file::raw::paged::tests::model(&mut random, domain, 10, 300));
     let mut merged = halves[0].clone();
     for (key, versions) in &halves[1] {
         merged.entry(key.clone()).or_default().extend(versions.iter().cloned());
     }
     let domain = Domain { first: 1, last: 60 };
-    let first = rows_of(&halves[0]);
-    let (first_file, first_descriptor, _) = written(&first, domain);
-    let merged = rows_of(&merged);
-    let (merged_file, merged_descriptor, _) = written(&merged, domain);
+    let first = crate::file::raw::paged::tests::rows_of(&halves[0]);
+    let (first_file, first_descriptor, _) = crate::file::raw::paged::tests::written(&first, domain);
+    let merged = crate::file::raw::paged::tests::rows_of(&merged);
+    let (merged_file, merged_descriptor, _) =
+        crate::file::raw::paged::tests::written(&merged, domain);
     for stop in 1..=first.len() {
         let mut rows = key_ordered(&first_file, &first_descriptor, None);
         let mut found = Vec::new();
@@ -572,13 +642,14 @@ fn latest_readers_keep_the_next_run_found() {
     let keys = [b"a", b"b", b"c"];
     let source: Vec<Row> =
         keys.iter().flat_map(|key| [versioned(*key, 1), versioned(*key, 2)]).collect();
-    let (file, descriptor, _) = written(&source, Domain { first: 1, last: 4_096 });
+    let (file, descriptor, _) =
+        crate::file::raw::paged::tests::written(&source, Domain { first: 1, last: 4_096 });
     let mut initial = key_ordered(&file, &descriptor, None);
     initial.latest();
     let mut found = next(&mut initial).unwrap();
     assert_eq!(found, [versioned(b"a", 2)]);
     assert!(initial.required().unwrap().is_some());
-    found.extend(read_all(initial));
+    found.extend(crate::file::raw::paged::tests::read_all(initial));
     assert_eq!(found, keys.map(|key| versioned(key, 2)));
 }
 
@@ -591,7 +662,7 @@ fn block_order_reads_end_at_the_last_block_number() {
         .into_iter()
         .flat_map(|key| domain.blocks().map(move |block| versioned(key, block)))
         .collect();
-    let (file, descriptor, _) = written(&source, domain);
+    let (file, descriptor, _) = crate::file::raw::paged::tests::written(&source, domain);
     let mut chronological = source.clone();
     chronological.sort_by_key(|row| row.block);
     for reverse in [Direction::Forward, Direction::Reverse] {
@@ -600,7 +671,7 @@ fn block_order_reads_end_at_the_last_block_number() {
             Direction::Forward => chronological.clone(),
             Direction::Reverse => chronological.iter().rev().cloned().collect(),
         };
-        assert_eq!(read_all(rows), expected, "reverse {reverse:?}");
+        assert_eq!(crate::file::raw::paged::tests::read_all(rows), expected, "reverse {reverse:?}");
     }
 }
 
@@ -619,23 +690,41 @@ fn prefixed_reads_resume_without_decoding_completed_pages() {
     let mut source = Vec::new();
     for index in 0_u16..30 {
         source.push(
-            storage(&key(0x10, index), 64, Some(StorageBytes::inline(b"before")), BUDGET).unwrap(),
+            crate::file::raw::storage(
+                &key(0x10, index),
+                64,
+                Some(StorageBytes::inline(b"before")),
+                crate::file::raw::paged::tests::BUDGET,
+            )
+            .unwrap(),
         );
     }
     for index in 0_u16..2_000 {
         let block = 64 + u32::from(index) * 32 / 2_000;
         let value = random.bytes(100);
         source.push(
-            storage(&key(0x20, index), block, Some(StorageBytes::inline(&value)), BUDGET).unwrap(),
+            crate::file::raw::storage(
+                &key(0x20, index),
+                block,
+                Some(StorageBytes::inline(&value)),
+                crate::file::raw::paged::tests::BUDGET,
+            )
+            .unwrap(),
         );
     }
     for index in 0_u16..30 {
         source.push(
-            storage(&key(0x30, index), 95, Some(StorageBytes::inline(b"after")), BUDGET).unwrap(),
+            crate::file::raw::storage(
+                &key(0x30, index),
+                95,
+                Some(StorageBytes::inline(b"after")),
+                crate::file::raw::paged::tests::BUDGET,
+            )
+            .unwrap(),
         );
     }
-    let (file, descriptor, _) = written(&source, domain);
-    let index = open(&file, &descriptor).index().clone();
+    let (file, descriptor, _) = crate::file::raw::paged::tests::written(&source, domain);
+    let index = crate::file::raw::paged::tests::open(&file, &descriptor).index().clone();
     assert!(index.len() > 3, "{} pages", index.len());
     let prefix = [0x20_u8];
     let expected: Vec<Row> =
@@ -694,10 +783,16 @@ fn long_runs_read_in_key_order_within_their_largest_charge() {
     let source: Vec<Row> = (1..=24)
         .map(|block| {
             let value = random.bytes(200 << 10);
-            storage(b"k", block, Some(StorageBytes::inline(&value)), BUDGET).unwrap()
+            crate::file::raw::storage(
+                b"k",
+                block,
+                Some(StorageBytes::inline(&value)),
+                crate::file::raw::paged::tests::BUDGET,
+            )
+            .unwrap()
         })
         .collect();
-    let (file, descriptor) = region(
+    let (file, descriptor) = crate::file::raw::paged::tests::region(
         &[],
         PayloadKind::Storage,
         Domain { first: 1, last: 24 },
@@ -706,7 +801,7 @@ fn long_runs_read_in_key_order_within_their_largest_charge() {
     );
     assert!(descriptor.counts.pages > 3 * 24, "every version spans value pages");
     let mut largest = 0_usize;
-    let (returned, peak) = allocated(|| {
+    let (returned, peak) = crate::tests::allocated(|| {
         let mut rows = key_ordered(&file, &descriptor, None);
         let mut returned = 0;
         while let Some(required) = rows.required().unwrap() {
@@ -730,7 +825,11 @@ fn long_runs_read_in_key_order_within_their_largest_charge() {
 #[test]
 fn values_spanning_pages_are_read_within_their_charges() {
     let mut random = Random(59);
-    let mut value = || (0..12 * PAGE + PAGE / 2).map(|_| random.next() as u8).collect::<Vec<u8>>();
+    let mut value = || {
+        (0..12 * crate::file::raw::paged::PAGE + crate::file::raw::paged::PAGE / 2)
+            .map(|_| random.next() as u8)
+            .collect::<Vec<u8>>()
+    };
     // Three keys' versions at every block fill a block-order pass past its byte bound while it
     // still meets rows that precede the ones it keeps.
     let count = 2_u32;
@@ -738,11 +837,19 @@ fn values_spanning_pages_are_read_within_their_charges() {
         .into_iter()
         .flat_map(|key| (1..=count).map(move |block| (key, block)))
         .map(|(key, block)| {
-            storage(key, block, Some(StorageBytes::inline(&value())), BUDGET).unwrap()
+            crate::file::raw::storage(
+                key,
+                block,
+                Some(StorageBytes::inline(&value())),
+                crate::file::raw::paged::tests::BUDGET,
+            )
+            .unwrap()
         })
         .collect();
-    assert!(source.iter().map(Row::bytes).sum::<usize>() > BATCH_BYTES);
-    let (file, descriptor) = region(
+    assert!(
+        source.iter().map(Row::bytes).sum::<usize>() > crate::file::raw::paged::rows::BATCH_BYTES
+    );
+    let (file, descriptor) = crate::file::raw::paged::tests::region(
         &[],
         PayloadKind::Storage,
         Domain { first: 1, last: count },
@@ -759,7 +866,7 @@ fn values_spanning_pages_are_read_within_their_charges() {
             expected.reverse();
         }
         let mut largest = 0_usize;
-        let (returned, peak) = allocated(|| match direction {
+        let (returned, peak) = crate::tests::allocated(|| match direction {
             Some(direction) => {
                 let rows = block_ordered(&file, &descriptor, None, direction);
                 largest = rows.block_scan_bytes().unwrap();
@@ -771,7 +878,11 @@ fn values_spanning_pages_are_read_within_their_charges() {
         assert!(peak <= largest, "{direction:?}: peak {peak} exceeds the largest charge {largest}");
         // A pass's byte bound holds rows of any length, so a block-order charge also counts the
         // part of it that these whole rows cannot fill.
-        let unfilled = if direction.is_some() { BATCH_BYTES % source[0].bytes() } else { 0 };
+        let unfilled = if direction.is_some() {
+            crate::file::raw::paged::rows::BATCH_BYTES % source[0].bytes()
+        } else {
+            0
+        };
         assert!(
             4 * (largest - unfilled) <= 5 * peak,
             "{direction:?}: the largest charge {largest}, less {unfilled} no row fills, is over a quarter above the peak {peak}"
@@ -780,9 +891,14 @@ fn values_spanning_pages_are_read_within_their_charges() {
 
     let body = value();
     let number = 7_u32;
-    let row =
-        storage(&number.to_be_bytes(), number, Some(StorageBytes::inline(&body)), BUDGET).unwrap();
-    let (file, descriptor) = region(
+    let row = crate::file::raw::storage(
+        &number.to_be_bytes(),
+        number,
+        Some(StorageBytes::inline(&body)),
+        crate::file::raw::paged::tests::BUDGET,
+    )
+    .unwrap();
+    let (file, descriptor) = crate::file::raw::paged::tests::region(
         &[],
         PayloadKind::Storage,
         Domain { first: number, last: number },
@@ -790,8 +906,8 @@ fn values_spanning_pages_are_read_within_their_charges() {
         Source::Rows(&mut |sink| sink(row.clone())),
     );
     let workspace = descriptor.workspace().unwrap() as usize;
-    let (read, peak) = allocated(|| {
-        let mut pages = open(&file, &descriptor);
+    let (read, peak) = crate::tests::allocated(|| {
+        let mut pages = crate::file::raw::paged::tests::open(&file, &descriptor);
         let mut decoding = Decoding::default();
         pages
             .written(&mut decoding, &number.to_be_bytes(), number, |stored| {

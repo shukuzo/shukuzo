@@ -4,29 +4,30 @@ use std::fs;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::sync::Arc;
 
+use frame_metadata::v14;
 use parity_scale_codec::{Decode as _, Encode};
 use redb::{
     ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _, TableDefinition,
 };
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
-use scale_info::meta_type;
+use scale_info::TypeInfo as _;
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::testing::RawRow;
 use shukuzo_core::merkle::{Entry, MerkleValues, StorageBytes};
 use sp_core::Pair as _;
+use sp_runtime::generic::Preamble;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_runtime::{MultiAddress, OpaqueExtrinsic};
 use sp_state_machine::Backend as _;
-use sp_storage::well_known_keys::{CODE, DEFAULT_CHILD_STORAGE_KEY_PREFIX, HEAP_PAGES};
-use sp_storage::{ChildInfo, StateVersion};
+use sp_storage::{ChildInfo, StateVersion, well_known_keys};
 
 use crate::availability::Provenance;
 use crate::availability::tests::caused_by;
-use crate::block::BLOCKS;
+use crate::code::history::{CodeHash, Family as _, HeapPages};
+use crate::file::packed::{Packed, RegionKey, RegionRole};
 use crate::file::{self, File, Kind};
 use crate::generation::KeyRef;
-use crate::store::tests::{Signed, finalize, import, update_storage};
-use crate::store::{FILES, RESUME};
+use crate::store::tests::Signed;
 use crate::{Store, StoreError, close};
 
 const BLOCKS_PER_FILE: u32 = 32;
@@ -48,7 +49,7 @@ fn replacement_captures_partial_sources_without_retiring_them() {
         let write = store.core().db.begin_write().unwrap();
         let mut next = store.core().facts();
         next.insert(store.core(), &(kind.clone(), 1), &record).unwrap();
-        let _ = crate::store::tests::advance(&write, FILES)
+        let _ = crate::store::tests::advance(&write, crate::store::FILES)
             .unwrap()
             .insert((kind.clone(), 1), record)
             .unwrap();
@@ -77,7 +78,7 @@ fn replacement_captures_partial_sources_without_retiring_them() {
     );
     let mut same_start = close::removed(store.core(), &kind, 1..=4).unwrap();
     let write = store.core().db.begin_write().unwrap();
-    let mut files = write.open_table(FILES).unwrap();
+    let mut files = write.open_table(crate::store::FILES).unwrap();
     let before = files.get((kind.clone(), 1)).unwrap().unwrap().value();
     let mut next = store.core().facts();
     let error =
@@ -95,7 +96,10 @@ fn replacement_captures_partial_sources_without_retiring_them() {
     let held = capture();
     assert!(held.keys().next().is_none(), "a partial source is not replaced");
     assert!(
-        held.matches(&store.core().db.begin_read().unwrap().open_table(FILES).unwrap()).unwrap(),
+        held.matches(
+            &store.core().db.begin_read().unwrap().open_table(crate::store::FILES).unwrap()
+        )
+        .unwrap(),
         "an unchanged partial source is a lawful overlapping history input"
     );
     held.retire();
@@ -116,7 +120,11 @@ fn replacement_captures_partial_sources_without_retiring_them() {
     );
     install(changed);
     assert!(
-        !held.matches(&store.core().db.begin_read().unwrap().open_table(FILES).unwrap()).unwrap(),
+        !held
+            .matches(
+                &store.core().db.begin_read().unwrap().open_table(crate::store::FILES).unwrap()
+            )
+            .unwrap(),
         "a changed partial source requires preparation again"
     );
 }
@@ -276,7 +284,7 @@ fn segments(store: &Store, changes: Vec<Change>, end: Option<u32>) -> Result<(),
                     None => children.push((child, vec![(change.key, value)])),
                 }
             } else {
-                if change.key == CODE {
+                if change.key == well_known_keys::CODE {
                     identities
                         .push((change.block, value.as_deref().map(crate::code::history::hash)));
                 }
@@ -315,9 +323,7 @@ fn segments(store: &Store, changes: Vec<Change>, end: Option<u32>) -> Result<(),
         close::record(store, write, written, removed, None, |write, _, _, _| {
             let mut table = write.open_table(crate::code::history::IDENTITIES)?;
             for (block, hash) in identities {
-                crate::code::history::record::<crate::code::history::CodeHash>(
-                    &mut table, block, hash,
-                )?;
+                crate::code::history::record::<CodeHash>(&mut table, block, hash)?;
             }
             Ok(Vec::new())
         })?;
@@ -373,7 +379,7 @@ fn body_reader_is_bounded() {
     let body = [OpaqueExtrinsic::from_bytes(&vec![7_u8].encode()).unwrap()];
     let transaction = database.begin_write().unwrap();
     crate::block::insert(
-        &mut transaction.open_table(BLOCKS).unwrap(),
+        &mut transaction.open_table(crate::block::BLOCKS).unwrap(),
         &mut transaction.open_table(crate::block::BODIES).unwrap(),
         &sp_core::H256::zero(),
         &header,
@@ -384,7 +390,7 @@ fn body_reader_is_bounded() {
     .unwrap();
     transaction.commit().unwrap();
     let read = database.begin_read().unwrap();
-    let block_rows = read.open_table(BLOCKS).unwrap();
+    let block_rows = read.open_table(crate::block::BLOCKS).unwrap();
     let body_rows = read.open_table(crate::block::BODIES).unwrap();
     let mut reader =
         close::extrinsics::rows(&block_rows, &body_rows, 1..=1, 1, &[], file::READ_BYTES).unwrap();
@@ -449,7 +455,7 @@ fn merkle(rows: &[RawRow]) -> MerkleValues {
 }
 fn seeded_headers() -> Vec<Header> {
     let mut parent = sp_core::H256::zero();
-    (28u32..=31)
+    (28_u32..=31)
         .map(|number| {
             let first = if number == 28 { b"old".to_vec() } else { number.to_le_bytes().to_vec() };
             let body =
@@ -514,7 +520,7 @@ pub(crate) fn snapshot(store: &Store, kind: Kind, range: file::Range, rows: Vec<
         let first = file::domain(&kind, &range).first;
         let value = rows
             .iter()
-            .find(|row| row.block == first && row.key() == CODE)
+            .find(|row| row.block == first && row.key() == well_known_keys::CODE)
             .and_then(|row| file::storage(row.payload()).unwrap());
         Some((first, crate::code::history::authenticated_value(value.as_ref())))
     } else {
@@ -524,7 +530,7 @@ pub(crate) fn snapshot(store: &Store, kind: Kind, range: file::Range, rows: Vec<
     let from = *record.range.blocks().start();
     let write = store.core().db.begin_write().unwrap();
     if let Some((block, hash)) = code {
-        crate::code::history::record::<crate::code::history::CodeHash>(
+        crate::code::history::record::<CodeHash>(
             &mut write.open_table(crate::code::history::IDENTITIES).unwrap(),
             block,
             hash,
@@ -535,7 +541,10 @@ pub(crate) fn snapshot(store: &Store, kind: Kind, range: file::Range, rows: Vec<
     let mut publication = store.core().facts();
     let key = (kind.clone(), from);
     publication.insert(store.core(), &key, &record).unwrap();
-    let _ = crate::store::tests::advance(&write, FILES).unwrap().insert(key, record).unwrap();
+    let _ = crate::store::tests::advance(&write, crate::store::FILES)
+        .unwrap()
+        .insert(key, record)
+        .unwrap();
     store.commit_flushed(write, publication).unwrap();
 }
 
@@ -544,7 +553,11 @@ pub(crate) fn snapshot(store: &Store, kind: Kind, range: file::Range, rows: Vec<
 /// close applies its segments to.
 fn install_drained(store: &Store, number: u32, rows: &[RawRow], header: &Header) {
     let write = store.core().db.begin_write().unwrap();
-    let _ = write.open_table(RESUME).unwrap().insert(0, (number, header.hash().0)).unwrap();
+    let _ = write
+        .open_table(crate::store::RESUME)
+        .unwrap()
+        .insert(0, (number, header.hash().0))
+        .unwrap();
     crate::store::tests::seed_slots(store, &write, 28..=header.number);
     let _ = write.open_table(crate::store::DRAINED).unwrap().insert((), (number, 0)).unwrap();
     let mut facts = store.core().facts();
@@ -557,7 +570,6 @@ fn install_drained(store: &Store, number: u32, rows: &[RawRow], header: &Header)
 }
 /// Names the absent `:code` and `:heappages` of the state at `block` in code history.
 pub(crate) fn absent_runtime_code(write: &redb::WriteTransaction, block: u32) {
-    use crate::code::history::{CodeHash, Family as _, HeapPages};
     close::testing::publish::<CodeHash>(
         &mut write.open_table(CodeHash::TABLE).unwrap(),
         close::testing::Sourced::Snapshot { from: block, identity: None },
@@ -581,7 +593,7 @@ pub(crate) fn seed(store: &Store) {
             OpaqueExtrinsic::from_bytes(&header.number.to_le_bytes().to_vec().encode()).unwrap(),
         ];
         crate::block::insert(
-            &mut write.open_table(BLOCKS).unwrap(),
+            &mut write.open_table(crate::block::BLOCKS).unwrap(),
             &mut write.open_table(crate::block::BODIES).unwrap(),
             &header.hash(),
             header,
@@ -644,7 +656,7 @@ pub(crate) fn seed(store: &Store) {
         vec![file::raw::block(28, &headers[0].encode(), None, file::READ_BYTES).unwrap()],
     );
     let mut rows = Vec::new();
-    for number in 29u32..=31 {
+    for number in 29_u32..=31 {
         for key in [KeyRef::Storage { child: None, key: b"a" }, KeyRef::Merkle(b"a")] {
             rows.push(
                 change(key, number, Some(StorageBytes::inline(&number.to_le_bytes()))).unwrap(),
@@ -662,20 +674,20 @@ pub(crate) fn seed(store: &Store) {
         )
         .unwrap(),
     );
-    let child = values(30, Some(&30u32.to_le_bytes()))
+    let child = values(30, Some(&30_u32.to_le_bytes()))
         .into_iter()
-        .find(|row| row.key.starts_with(DEFAULT_CHILD_STORAGE_KEY_PREFIX))
+        .find(|row| row.key.starts_with(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX))
         .unwrap();
     rows.push(
         change(KeyRef::Storage { child: None, key: &child.key }, 30, Some(child.value.as_slice()))
             .unwrap(),
     );
-    let committed = merkle(&values(30, Some(&30u32.to_le_bytes())));
+    let committed = merkle(&values(30, Some(&30_u32.to_le_bytes())));
     let (index, commitment) = committed
         .elements()
         .iter()
         .enumerate()
-        .find(|(_, element)| element.key() == DEFAULT_CHILD_STORAGE_KEY_PREFIX)
+        .find(|(_, element)| element.key() == well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
         .unwrap();
     // reason: segment Merkle deltas carry standalone suffix roots, as State::apply produces;
     // a positioned ChildRoots node would reconstruct a different historical state.
@@ -690,7 +702,7 @@ pub(crate) fn seed(store: &Store) {
         change(KeyRef::Merkle(commitment.key()), 30, Some(StorageBytes::inline(&changed))).unwrap(),
     );
     segment_rows(store, rows).unwrap();
-    install_drained(store, 31, &values(31, Some(&31u32.to_le_bytes())), &headers[3]);
+    install_drained(store, 31, &values(31, Some(&31_u32.to_le_bytes())), &headers[3]);
 }
 
 fn records(store: &Store) -> BTreeMap<(Kind, u32), File> {
@@ -699,7 +711,7 @@ fn records(store: &Store) -> BTreeMap<(Kind, u32), File> {
         .db
         .begin_read()
         .unwrap()
-        .open_table(FILES)
+        .open_table(crate::store::FILES)
         .unwrap()
         .iter()
         .unwrap()
@@ -714,9 +726,9 @@ fn records(store: &Store) -> BTreeMap<(Kind, u32), File> {
 fn unchanged(store: &Store) {
     assert!(records(store).is_empty());
     let read = store.core().db.begin_read().unwrap();
-    assert_eq!(read.open_table(BLOCKS).unwrap().len().unwrap(), 3);
+    assert_eq!(read.open_table(crate::block::BLOCKS).unwrap().len().unwrap(), 3);
     assert_eq!(
-        read.open_table(FILES)
+        read.open_table(crate::store::FILES)
             .unwrap()
             .iter()
             .unwrap()
@@ -736,7 +748,7 @@ fn closed(store: &Store) {
     for entry in [
         Entry::Main(Entry::of(b"a").into_owned()),
         Entry::Main(Entry::of(b"d").into_owned()),
-        Entry::Main(Entry::of(DEFAULT_CHILD_STORAGE_KEY_PREFIX).into_owned()),
+        Entry::Main(Entry::of(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX).into_owned()),
         Entry::Child(b"child".as_slice().into()),
         Entry::Extrinsics,
     ] {
@@ -768,14 +780,14 @@ fn closed(store: &Store) {
             Kind::Storage(file::Storage::Changes(_)) => 1,
             Kind::Storage(file::Storage::Snapshot(entry)) => usize::from(
                 *entry != Entry::Main(Entry::of(b"d").into_owned())
-                    && *entry != Entry::Main(Entry::of(CODE).into_owned())
-                    && *entry != Entry::Main(Entry::of(HEAP_PAGES).into_owned()),
+                    && *entry != Entry::Main(Entry::of(well_known_keys::CODE).into_owned())
+                    && *entry != Entry::Main(Entry::of(well_known_keys::HEAP_PAGES).into_owned()),
             ),
         };
         assert_eq!(rows.len(), expected, "{kind:?}");
     }
     let read = store.core().db.begin_read().unwrap();
-    assert_eq!(read.open_table(BLOCKS).unwrap().len().unwrap(), 0);
+    assert_eq!(read.open_table(crate::block::BLOCKS).unwrap().len().unwrap(), 0);
     assert_eq!(crate::store::resume(&read).unwrap().committed.unwrap().number(), 31);
     assert!(match fs::read_dir(store.core().directory.join("pending")) {
         Ok(mut entries) => entries.next().is_none(),
@@ -957,14 +969,15 @@ fn bootstrap_point_is_due_once_reached() {
             .unwrap();
         let _ = write.open_table(crate::store::DRAINED).unwrap().insert((), (5, 0)).unwrap();
         let _ = write
-            .open_table(BLOCKS)
+            .open_table(crate::block::BLOCKS)
             .unwrap()
             .insert(
                 crate::block::Key { number: 5, hash: [0; 32] },
                 crate::block::Row { header: &[][..], body: None, proofs: None, revision: 0 },
             )
             .unwrap();
-        let _ = write.open_table(RESUME).unwrap().insert(0, (number, [0; 32])).unwrap();
+        let _ =
+            write.open_table(crate::store::RESUME).unwrap().insert(0, (number, [0; 32])).unwrap();
         write.commit().unwrap();
         close::boundary(&store.core().db.begin_read().unwrap(), store.chain().blocks_per_file())
     };
@@ -983,7 +996,7 @@ fn closing_frontier_survives_late_headers_and_an_empty_interval() {
     let header = seeded_headers().pop().unwrap();
     let write = store.core().db.begin_write().unwrap();
     crate::block::insert(
-        &mut write.open_table(BLOCKS).unwrap(),
+        &mut write.open_table(crate::block::BLOCKS).unwrap(),
         &mut write.open_table(crate::block::BODIES).unwrap(),
         &header.hash(),
         &header,
@@ -997,7 +1010,7 @@ fn closing_frontier_survives_late_headers_and_an_empty_interval() {
     let read = store.core().db.begin_read().unwrap();
     assert!(
         crate::block::at(
-            &read.open_table(BLOCKS).unwrap(),
+            &read.open_table(crate::block::BLOCKS).unwrap(),
             31,
             crate::store::resume(&read).unwrap().committed.map(|head| head.number())
         )
@@ -1012,7 +1025,7 @@ fn closing_frontier_survives_late_headers_and_an_empty_interval() {
     let read = store.core().db.begin_read().unwrap();
     // reason: an interval without changes still has its Merkle segment, and no Changes one.
     assert!(segment(&store, &Kind::Chain(file::Chain::Merkle), 32));
-    assert!(!read.open_table(FILES).unwrap().iter().unwrap().any(|row| {
+    assert!(!read.open_table(crate::store::FILES).unwrap().iter().unwrap().any(|row| {
         let (kind, from) = row.unwrap().0.value();
         kind != Kind::Chain(file::Chain::Merkle) && segment(&store, &kind, from)
     }));
@@ -1028,7 +1041,7 @@ fn closing_frontier_handles_the_last_block_and_refuses_overflow() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
     let write = store.core().db.begin_write().unwrap();
-    let _ = write.open_table(RESUME).unwrap().insert(0, (u32::MAX, [0; 32])).unwrap();
+    let _ = write.open_table(crate::store::RESUME).unwrap().insert(0, (u32::MAX, [0; 32])).unwrap();
     let _ = write.open_table(crate::store::DRAINED).unwrap().insert((), (u32::MAX, 0)).unwrap();
     let open = u32::MAX / BLOCKS_PER_FILE + 1;
     crate::store::write_metadata(
@@ -1060,33 +1073,35 @@ fn closing_frontier_handles_the_last_block_and_refuses_overflow() {
     assert!(matches!(error, StoreError::BlockNumberOverflow), "{error:?}");
 }
 
+macro_rules! rows {
+    ($read:ident, $table:expr) => {
+        $read
+            .open_table($table)
+            .unwrap()
+            .iter()
+            .unwrap()
+            .map(|row| {
+                let (key, value) = row.unwrap();
+                (key.value().encode(), value.value().encode())
+            })
+            .collect::<Vec<_>>()
+            .encode()
+    };
+}
+
 #[test]
 fn reopen_refuses_drained_above_the_finalized_head() {
     let records = |database: &dyn redb::ReadableDatabase| {
         let read = database.begin_read().unwrap();
-        macro_rules! rows {
-            ($table:expr) => {
-                read.open_table($table)
-                    .unwrap()
-                    .iter()
-                    .unwrap()
-                    .map(|row| {
-                        let (key, value) = row.unwrap();
-                        (key.value().encode(), value.value().encode())
-                    })
-                    .collect::<Vec<_>>()
-                    .encode()
-            };
-        }
         [
-            rows!(crate::store::DRAINED),
-            rows!(RESUME),
-            rows!(crate::store::METADATA),
-            rows!(BLOCKS),
-            rows!(crate::block::BODIES),
-            rows!(crate::changes::CHANGES),
-            rows!(FILES),
-            rows!(crate::finality::AUTHORITY_SET),
+            rows!(read, crate::store::DRAINED),
+            rows!(read, crate::store::RESUME),
+            rows!(read, crate::store::METADATA),
+            rows!(read, crate::block::BLOCKS),
+            rows!(read, crate::block::BODIES),
+            rows!(read, crate::changes::CHANGES),
+            rows!(read, crate::store::FILES),
+            rows!(read, crate::finality::AUTHORITY_SET),
         ]
     };
     for (with_head, ahead, accepted) in [(false, 5, false), (true, 0, true), (true, 1, false)] {
@@ -1102,7 +1117,7 @@ fn reopen_refuses_drained_above_the_finalized_head() {
         };
         let read = store.core().db.begin_read().unwrap();
         assert_eq!(
-            read.open_table(RESUME).unwrap().get(0).unwrap().map(|row| {
+            read.open_table(crate::store::RESUME).unwrap().get(0).unwrap().map(|row| {
                 let (number, hash) = row.value();
                 (number, sp_core::H256::from(hash))
             }),
@@ -1196,7 +1211,8 @@ fn advance_with(
     let mut value = state.storage(b"a").unwrap();
     drop(state);
     let transaction = store.core().db.begin_write().unwrap();
-    let (previous, hash) = transaction.open_table(RESUME).unwrap().get(0).unwrap().unwrap().value();
+    let (previous, hash) =
+        transaction.open_table(crate::store::RESUME).unwrap().get(0).unwrap().unwrap().value();
     let mut parent = sp_core::H256::from(hash);
     let body = vec![OpaqueExtrinsic::from_bytes(&vec![42_u8].encode()).unwrap()];
     let mut headers = Vec::new();
@@ -1216,7 +1232,7 @@ fn advance_with(
         };
         parent = header.hash();
         crate::block::insert(
-            &mut transaction.open_table(BLOCKS).unwrap(),
+            &mut transaction.open_table(crate::block::BLOCKS).unwrap(),
             &mut transaction.open_table(crate::block::BODIES).unwrap(),
             &parent,
             &header,
@@ -1361,7 +1377,7 @@ fn closing_keeps_head_readers() {
         closing.join().unwrap().unwrap();
     });
     assert!(!records(&store).is_empty());
-    assert_eq!(read.storage(b"a").unwrap(), Some(31u32.to_le_bytes().to_vec()));
+    assert_eq!(read.storage(b"a").unwrap(), Some(31_u32.to_le_bytes().to_vec()));
     assert_eq!(read.storage(b"d").unwrap(), None);
     assert_eq!(read.merkle().unwrap(), &before);
     drop(read);
@@ -1383,7 +1399,7 @@ fn closing_keeps_head_readers() {
     let fact = |key: &[u8]| {
         crate::state::flat::tests::fact(&stated, crate::state::flat::MAIN, key).unwrap().value
     };
-    assert_eq!(fact(b"a"), Some(StorageBytes::inline(31u32.to_le_bytes().to_vec())));
+    assert_eq!(fact(b"a"), Some(StorageBytes::inline(31_u32.to_le_bytes().to_vec())));
     // A deleted key keeps its grave, naming its deletion.
     assert_eq!(fact(b"d"), None);
     let child = ChildInfo::new_default(b"child").prefixed_storage_key();
@@ -1398,19 +1414,19 @@ fn closing_keeps_head_readers() {
         Some(StorageBytes::inline(b"child".to_vec()))
     );
     let current = store.core().db.begin_read().unwrap();
-    assert_eq!(current.open_table(BLOCKS).unwrap().len().unwrap(), 1);
+    assert_eq!(current.open_table(crate::block::BLOCKS).unwrap().len().unwrap(), 1);
     assert_eq!(store.state().unwrap().storage(b"a").unwrap(), Some(b"later".to_vec()));
     let drained = &store.core().published.load().published.drained_merkle;
     let at = drained.position(b"a").unwrap();
     assert_eq!(drained.elements()[at].value(), StorageBytes::inline(b"later".as_slice()));
     assert_eq!(
-        current.open_table(RESUME).unwrap().get(0).unwrap().unwrap().value(),
+        current.open_table(crate::store::RESUME).unwrap().get(0).unwrap().unwrap().value(),
         (
             32,
             crate::finality::header(
                 &store,
                 crate::finality::HeaderTables {
-                    blocks: &current.open_table(BLOCKS).unwrap(),
+                    blocks: &current.open_table(crate::block::BLOCKS).unwrap(),
                     published: &store.core().published.load_full().published
                 },
                 32,
@@ -1432,7 +1448,7 @@ fn closing_keeps_head_readers() {
     )
     .2;
     assert_eq!(rows.len(), 1);
-    assert_eq!(&rows[0].payload()[5..], 31u32.to_le_bytes());
+    assert_eq!(&rows[0].payload()[5..], 31_u32.to_le_bytes());
 }
 
 #[test]
@@ -1445,7 +1461,10 @@ fn merkle_replacement_preserves_one_block_predecessor() {
         .to_vec();
     let state_rows = |value: &[u8]| {
         vec![
-            RawRow { key: CODE.to_vec(), value: StorageBytes::hashed(code.clone()) },
+            RawRow {
+                key: well_known_keys::CODE.to_vec(),
+                value: StorageBytes::hashed(code.clone()),
+            },
             RawRow { key: b"a".to_vec(), value: StorageBytes::inline(value.to_vec()) },
         ]
     };
@@ -1541,7 +1560,7 @@ fn merkle_replacement_preserves_one_block_predecessor() {
                 native_record(&store, &kind, file::Range::Changes(31..=31), merkle_rows(0, 1));
             let mut removed = close::removed(store.core(), &kind, 31..=31).unwrap();
             let write = store.core().db.begin_write().unwrap();
-            let mut files = crate::store::tests::advance(&write, FILES).unwrap();
+            let mut files = crate::store::tests::advance(&write, crate::store::FILES).unwrap();
             assert!(removed.matches(&files).unwrap());
             let mut publication = store.core().facts();
             close::replace(
@@ -1560,7 +1579,7 @@ fn merkle_replacement_preserves_one_block_predecessor() {
     }
     let published = store.core().published.load_full();
     let read = &published.read;
-    let files = read.open_table(FILES).unwrap();
+    let files = read.open_table(crate::store::FILES).unwrap();
     assert_eq!(
         files.get((kind.clone(), 30)).unwrap().unwrap().value().range,
         file::Range::Snapshot(30)
@@ -1573,7 +1592,7 @@ fn merkle_replacement_preserves_one_block_predecessor() {
     let mut removed = close::removed(store.core(), &kind, 32..=63).unwrap();
     assert!(removed.rows.is_empty());
     let write = store.core().db.begin_write().unwrap();
-    let mut files = crate::store::tests::advance(&write, FILES).unwrap();
+    let mut files = crate::store::tests::advance(&write, crate::store::FILES).unwrap();
     assert!(removed.matches(&files).unwrap());
     let mut publication = store.core().facts();
     close::replace(store.core(), &mut files, &mut publication, &kind, &record, &mut removed)
@@ -1588,7 +1607,7 @@ fn merkle_replacement_preserves_one_block_predecessor() {
     let snapshot_file = snapshot.file;
     let mut removed = close::removed(store.core(), &kind, 31..=31).unwrap();
     let write = store.core().db.begin_write().unwrap();
-    let mut files = crate::store::tests::advance(&write, FILES).unwrap();
+    let mut files = crate::store::tests::advance(&write, crate::store::FILES).unwrap();
     assert!(removed.matches(&files).unwrap());
     let mut publication = store.core().facts();
     close::replace(store.core(), &mut files, &mut publication, &kind, &snapshot, &mut removed)
@@ -1604,10 +1623,7 @@ fn merkle_replacement_preserves_one_block_predecessor() {
         published.published.catalogue.get(&(kind.clone(), 31)).unwrap().record().file,
         snapshot_file
     );
-    assert_eq!(
-        published.published.catalogue.get(&(kind, 32)).unwrap().record().file,
-        record.file
-    );
+    assert_eq!(published.published.catalogue.get(&(kind, 32)).unwrap().record().file, record.file);
     let (recovered, _charge) = crate::state::kept::merkle(
         &crate::state::kept::Publication::new(store.core(), Arc::clone(&published)),
         30,
@@ -1647,33 +1663,40 @@ pub(crate) fn observe_closing(
 /// A capture from before them keeps its original bodies and omits the new proof.
 #[test]
 fn late_justification_waits_for_closing_without_changing_captured_facts() {
-    use sp_core::crypto::AccountId32;
-    use sp_runtime::generic::Preamble;
-
     let directory = shukuzo_test_utils::directory::scratch();
     let chain = Signed::bootstrapped(vec![(
         None,
-        vec![(CODE.to_vec(), Some(crate::import::tests::kept::runtime(false)))],
+        vec![(well_known_keys::CODE.to_vec(), Some(crate::import::tests::kept::runtime(false)))],
     )]);
     let store = chain.open(directory.path(), None);
     let point =
         shukuzo_test_support::history::child(&chain.headers[0], chain.headers[0].state_root);
-    import(&store, &point, Vec::new(), Vec::new(), NewBlockState::Best).unwrap();
-    finalize(&store, &[&point], chain.justify(&point), Vec::new()).unwrap();
+    crate::store::tests::import(&store, &point, Vec::new(), Vec::new(), NewBlockState::Best)
+        .unwrap();
+    crate::store::tests::finalize(&store, &[&point], chain.justify(&point), Vec::new()).unwrap();
     assert_eq!(store.close().unwrap(), Some(point.number..=point.number));
-    let mut encoded = Preamble::<MultiAddress<AccountId32, u32>, [u8; 64], ()>::Signed(
-        MultiAddress::Id(AccountId32::new([3; 32])),
-        [7; 64],
-        (),
-    )
-    .encode();
+    let mut encoded =
+        Preamble::<MultiAddress<sp_core::crypto::AccountId32, u32>, [u8; 64], ()>::Signed(
+            MultiAddress::Id(sp_core::crypto::AccountId32::new([3; 32])),
+            [7; 64],
+            (),
+        )
+        .encode();
     encoded.extend((0_u8, 5_u32).encode());
     let body = vec![OpaqueExtrinsic::from_bytes(&encoded.encode()).unwrap()];
     let (header, changes) = chain.child(&store, &point, (b"late", vec![1]), &body);
-    import(&store, &header, changes, body.clone(), NewBlockState::Best).unwrap();
+    crate::store::tests::import(&store, &header, changes, body.clone(), NewBlockState::Best)
+        .unwrap();
     let (successor, changes) = chain.child(&store, &header, (b"late", vec![2]), &[]);
-    import(&store, &successor, changes, Vec::new(), NewBlockState::Best).unwrap();
-    finalize(&store, &[&header, &successor], chain.justify(&successor), Vec::new()).unwrap();
+    crate::store::tests::import(&store, &successor, changes, Vec::new(), NewBlockState::Best)
+        .unwrap();
+    crate::store::tests::finalize(
+        &store,
+        &[&header, &successor],
+        chain.justify(&successor),
+        Vec::new(),
+    )
+    .unwrap();
     let key = crate::block::Key { number: header.number, hash: header.hash().0 };
     let head = store.finalized(None).unwrap().unwrap();
     let before = store.blocks(&head, header.number..=header.number, None).unwrap();
@@ -1713,7 +1736,7 @@ fn late_justification_waits_for_closing_without_changing_captured_facts() {
             .db
             .begin_read()
             .unwrap()
-            .open_table(BLOCKS)
+            .open_table(crate::block::BLOCKS)
             .unwrap()
             .get(key)
             .unwrap()
@@ -1723,7 +1746,7 @@ fn late_justification_waits_for_closing_without_changing_captured_facts() {
     sc_client_api::backend::Backend::append_justification(
         store.as_ref(),
         header.hash(),
-        (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.to_vec()),
+        (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.clone()),
     )
     .unwrap();
     assert_eq!(*flushed.lock(), (true, true));
@@ -1769,7 +1792,7 @@ fn late_justification_waits_for_closing_without_changing_captured_facts() {
             .unwrap()
             .0
             .proof,
-        Some(proof.to_vec())
+        Some(proof.clone())
     );
     let index = Entry::Index(scale_info::Path {
         segments: vec!["sp_core".into(), "crypto".into(), "AccountId32".into()],
@@ -1807,17 +1830,13 @@ fn gap_body_closing_preserves_pending_bootstrap_snapshot() {
     let directory = shukuzo_test_utils::directory::scratch();
     let mut chain = Signed::bootstrapped(vec![(
         None,
-        vec![(CODE.to_vec(), Some(crate::import::tests::kept::runtime(false)))],
+        vec![(well_known_keys::CODE.to_vec(), Some(crate::import::tests::kept::runtime(false)))],
     )]);
     chain.headers[0].number = BLOCKS_PER_FILE - 2;
     let header =
         shukuzo_test_support::history::child(&chain.headers[0], chain.headers[0].state_root);
-    let store = crate::testing::open(
-        directory.path(),
-        chain.chain(),
-        None,
-        crate::sync::testing::observed,
-    );
+    let store =
+        crate::testing::open(directory.path(), chain.chain(), None, crate::sync::testing::observed);
     let mut authorities = store.authority_set().clone();
     let _ = authorities.advance(&chain.headers, None).unwrap().unwrap();
     let finalized = authorities
@@ -1858,7 +1877,9 @@ fn gap_body_closing_preserves_pending_bootstrap_snapshot() {
     assert_eq!(store.close().unwrap(), Some(header.number..=header.number));
     let files = store.files(None, header.number, header.number + 1).unwrap();
     assert!(files.iter().any(|crate::testing::KeptFile { kind, from, file: _ }| *kind
-        == Kind::Storage(file::Storage::Snapshot(Entry::Main(Entry::of(CODE).into_owned())))
+        == Kind::Storage(file::Storage::Snapshot(Entry::Main(
+            Entry::of(well_known_keys::CODE).into_owned()
+        )))
         && *from == header.number));
 }
 
@@ -1966,7 +1987,7 @@ fn head_closing_packs_entries_by_kind() {
     }
     {
         let read = store.core().db.begin_read().unwrap();
-        let files = read.open_table(FILES).unwrap();
+        let files = read.open_table(crate::store::FILES).unwrap();
         let mut physical = BTreeSet::new();
         for key in &keys {
             let entry = Entry::Main(Entry::of(key).into_owned());
@@ -2043,11 +2064,11 @@ fn head_closing_packs_entries_by_kind() {
 /// finality's next commit has frozen generations past the end of the range awaiting closing.
 /// `closed` sees the store after each closing, before pruning. The first history point and
 /// every closed block's header, in order.
-fn close_behind_finality(
+fn close_behind_finality<F: Fn(u32) -> Vec<(Vec<u8>, Option<Vec<u8>>)>>(
     chain: &Signed,
     store: &Store,
     ranges: u32,
-    written: impl Fn(u32) -> Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    written: F,
     closed: impl FnMut(&Store, RangeInclusive<u32>),
 ) -> (u32, Vec<Header>) {
     let period = store.chain().blocks_per_file() / 8;
@@ -2063,15 +2084,14 @@ fn close_behind_finality(
 
 /// [`close_behind_finality`] finalizing every `period` blocks, each block also writing the child
 /// trie changes `written` returns.
-fn close_behind_finality_every(
+fn close_behind_finality_every<
+    F: Fn(u32) -> (sp_state_machine::StorageCollection, sp_state_machine::ChildStorageCollection),
+>(
     chain: &Signed,
     store: &Store,
     ranges: u32,
     period: u32,
-    written: impl Fn(
-        u32,
-    )
-        -> (sp_state_machine::StorageCollection, sp_state_machine::ChildStorageCollection),
+    written: F,
     mut closed: impl FnMut(&Store, RangeInclusive<u32>),
 ) -> (u32, Vec<Header>) {
     let mut close = |store: &Store| {
@@ -2124,7 +2144,8 @@ fn close_behind_finality_every(
         drop(state);
         let mut operation = store.begin_operation().unwrap();
         store.begin_state_operation(&mut operation, header.parent_hash).unwrap();
-        update_storage(&mut operation, changes, children, StateVersion::V1).unwrap();
+        crate::store::tests::update_storage(&mut operation, changes, children, StateVersion::V1)
+            .unwrap();
         operation
             .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Best)
             .unwrap();
@@ -2132,7 +2153,8 @@ fn close_behind_finality_every(
         held.push(header.clone());
         if block.is_multiple_of(period) {
             let route: Vec<_> = held.iter().collect();
-            finalize(store, &route, chain.justify(&header), Vec::new()).unwrap();
+            crate::store::tests::finalize(store, &route, chain.justify(&header), Vec::new())
+                .unwrap();
             headers.append(&mut held);
             if store.boundary().unwrap() == Some(first..=first) {
                 close(store);
@@ -2158,8 +2180,7 @@ fn close_behind_finality_every(
 
 /// The key of the `System` storage value `name`.
 fn system(name: &[u8]) -> Vec<u8> {
-    use sp_crypto_hashing::twox_128;
-    [twox_128(b"System"), twox_128(name)].concat()
+    [sp_crypto_hashing::twox_128(b"System"), sp_crypto_hashing::twox_128(name)].concat()
 }
 
 /// The `System.Account` key of the account whose bytes are all one.
@@ -2283,8 +2304,10 @@ fn kept_key(name: &str) -> Vec<u8> {
 
 /// A runtime whose `Kept` pallet declares maps keyed by `AccountId32` named `names`.
 fn kept_runtime(names: &[&'static str]) -> Vec<u8> {
-    let entries: Vec<_> =
-        names.iter().map(|&name| (name, meta_type::<sp_core::crypto::AccountId32>())).collect();
+    let entries: Vec<_> = names
+        .iter()
+        .map(|&name| (name, scale_info::meta_type::<sp_core::crypto::AccountId32>()))
+        .collect();
     crate::import::tests::kept::runtime_for(false, &entries)
 }
 
@@ -2332,10 +2355,10 @@ fn code_history_follows_the_intervals_before_and_after_pruning() {
                         || block == per_file + 3
                         || block == 2 * per_file + per_file / 2 =>
                 {
-                    vec![(CODE.to_vec(), Some(new.clone()))]
+                    vec![(well_known_keys::CODE.to_vec(), Some(new.clone()))]
                 }
                 block if block == first + 2 || block == 2 * per_file => {
-                    vec![(CODE.to_vec(), Some(old.clone()))]
+                    vec![(well_known_keys::CODE.to_vec(), Some(old.clone()))]
                 }
                 _ => Vec::new(),
             },
@@ -2358,7 +2381,7 @@ fn unchanged_code_across_pruned_witnesses_is_proven_in_the_window() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = chain.open(directory.path(), Some(per_file / 2));
     let _ = close_behind_finality(&chain, &store, 3, |_| Vec::new(), |_, _| {});
-    let code = Entry::Main(Entry::of(CODE).into_owned());
+    let code = Entry::Main(Entry::of(well_known_keys::CODE).into_owned());
     let published = store.core().published.load_full();
     let snapshot = Kind::Storage(file::Storage::Snapshot(code.clone()));
     let window = crate::prune::window(&store, &published.published).unwrap();
@@ -2412,12 +2435,10 @@ enum KeptEvent {
 }
 
 pub(crate) fn kept_event_runtime(name: &'static str) -> Vec<u8> {
-    use frame_metadata::v14;
-
     let mut entries = vec![v14::StorageEntryMetadata {
         name,
         modifier: v14::StorageEntryModifier::Default,
-        ty: v14::StorageEntryType::Plain(meta_type::<Vec<KeptEventRecord>>()),
+        ty: v14::StorageEntryType::Plain(scale_info::meta_type::<Vec<KeptEventRecord>>()),
         default: vec![0],
         docs: Vec::new(),
     }];
@@ -2426,8 +2447,8 @@ pub(crate) fn kept_event_runtime(name: &'static str) -> Vec<u8> {
         modifier: v14::StorageEntryModifier::Default,
         ty: v14::StorageEntryType::Map {
             hashers: vec![v14::StorageHasher::Identity],
-            key: meta_type::<sp_core::crypto::AccountId32>(),
-            value: meta_type::<u32>(),
+            key: scale_info::meta_type::<sp_core::crypto::AccountId32>(),
+            value: scale_info::meta_type::<u32>(),
         },
         default: 0_u32.encode(),
         docs: Vec::new(),
@@ -2439,7 +2460,7 @@ pub(crate) fn kept_event_runtime(name: &'static str) -> Vec<u8> {
             name: "Kept",
             storage: Some(v14::PalletStorageMetadata { prefix: "Kept", entries }),
             calls: None,
-            event: Some(v14::PalletEventMetadata { ty: meta_type::<KeptEvent>() }),
+            event: Some(v14::PalletEventMetadata { ty: scale_info::meta_type::<KeptEvent>() }),
             constants: Vec::new(),
             error: None,
             index: 0,
@@ -2457,17 +2478,12 @@ pub(crate) fn kept_account_index() -> Entry {
 
 #[test]
 fn packed_index_keeps_disconnected_declaration_domains() {
-    use crate::file::packed::{Packed, RegionKey, RegionRole};
-    use scale_info::TypeInfo as _;
-    let index = Entry::Index(crate::import::index::tests::path(
-        sp_core::crypto::AccountId32::type_info(),
-    ));
-    let declared = crate::import::index::tests::schema(
-        &crate::import::index::tests::metadata(false),
-        &index,
-    )
-    .unwrap()
-    .unwrap();
+    let index =
+        Entry::Index(crate::import::index::tests::path(sp_core::crypto::AccountId32::type_info()));
+    let declared =
+        crate::import::index::tests::schema(&crate::import::index::tests::metadata(false), &index)
+            .unwrap()
+            .unwrap();
     let declarations =
         [(32..=39, Some(declared.clone())), (40..=47, None), (48..=63, Some(declared))];
     let ranges = crate::import::index::ranges(&declarations);
@@ -2521,7 +2537,7 @@ fn ranges_below_a_risen_window_still_close() {
         names
             .map(|name| (kept_key(name), Some(0_u32.encode())))
             .into_iter()
-            .chain([(CODE.to_vec(), Some(kept_runtime(&names[..1])))])
+            .chain([(well_known_keys::CODE.to_vec(), Some(kept_runtime(&names[..1])))])
             .collect(),
     )]);
     let per_file = chain.blocks_per_file;
@@ -2537,7 +2553,7 @@ fn ranges_below_a_risen_window_still_close() {
         |block| {
             let mut changes = Vec::new();
             if block == per_file + per_file / 2 {
-                changes.push((CODE.to_vec(), Some(upgrade.clone())));
+                changes.push((well_known_keys::CODE.to_vec(), Some(upgrade.clone())));
             }
             if block.is_multiple_of(per_file / 4) {
                 changes.extend(names.map(|name| (kept_key(name), Some(block.encode()))));
@@ -2566,7 +2582,7 @@ fn index_answers_every_window_block_across_closes_and_pruning() {
         names
             .map(|name| (kept_key(name), Some(0_u32.encode())))
             .into_iter()
-            .chain([(CODE.to_vec(), Some(kept_runtime(&names)))])
+            .chain([(well_known_keys::CODE.to_vec(), Some(kept_runtime(&names)))])
             .collect(),
     )]);
     let first = chain.headers[0].number + 1;
@@ -2653,7 +2669,7 @@ fn kept_index_store(directory: &std::path::Path, window: Option<u32>) -> (Arc<St
         names
             .map(|name| (kept_key(name), Some(0_u32.encode())))
             .into_iter()
-            .chain([(CODE.to_vec(), Some(kept_runtime(&names)))])
+            .chain([(well_known_keys::CODE.to_vec(), Some(kept_runtime(&names)))])
             .collect(),
     )]);
     let per_file = chain.blocks_per_file;
@@ -2699,10 +2715,10 @@ fn keys_rows(
 }
 
 /// The catalogue keys of the Keys files of `index` in `store` that `outside` selects by blocks.
-fn keys_files(
+fn keys_files<F: Fn(&RangeInclusive<u32>) -> bool>(
     store: &Store,
     index: &Entry,
-    outside: impl Fn(&RangeInclusive<u32>) -> bool,
+    outside: F,
 ) -> Vec<(Kind, u32)> {
     let physical = crate::import::Occurrence::Keys.entry(index).unwrap();
     let published = store.core().facts();
@@ -2757,7 +2773,7 @@ fn index_lookups_over_a_band_read_only_its_files() {
     assert!(outside.iter().any(|(_, from)| *from < *band.start()), "{outside:?}");
     let mut published = store.core().facts();
     let write = store.core().db.begin_write().unwrap();
-    let mut files = crate::store::tests::advance(&write, FILES).unwrap();
+    let mut files = crate::store::tests::advance(&write, crate::store::FILES).unwrap();
     for key in &outside {
         assert!(files.remove(key).unwrap().is_some());
         published.remove(key);
@@ -2803,7 +2819,9 @@ fn an_index_interval_proof_names_only_the_changes_over_its_span() {
     assert_eq!(over.len(), 2, "{over:?}");
     let proof =
         crate::proof::produce::interval(&store, span, &BTreeSet::from([index]), None).unwrap();
-    let crate::proof::kind::Kind::Interval { files, .. } = &proof.kind else {
+    let crate::proof::kind::Kind::Interval { files, blocks: _, entries: _, merkle: _ } =
+        &proof.kind
+    else {
         panic!("interval proof")
     };
     let named = files.iter().map(File::hash).filter(|hash| indexed.contains(hash));
@@ -2822,7 +2840,7 @@ fn one_state_window_keeps_no_index_file_below_it() {
         names
             .map(|name| (kept_key(name), Some(0_u32.encode())))
             .into_iter()
-            .chain([(CODE.to_vec(), Some(kept_runtime(&names)))])
+            .chain([(well_known_keys::CODE.to_vec(), Some(kept_runtime(&names)))])
             .collect(),
     )]);
     let directory = shukuzo_test_utils::directory::scratch();
@@ -2870,7 +2888,7 @@ fn one_state_window_keeps_no_index_file_below_it() {
     {
         let key = key.clone();
         let write = reopened.core().db.begin_write().unwrap();
-        let mut files = crate::store::tests::advance(&write, FILES).unwrap();
+        let mut files = crate::store::tests::advance(&write, crate::store::FILES).unwrap();
         let _ = files.remove(&key).unwrap();
         drop(files);
         published.remove(&key);
@@ -2953,7 +2971,7 @@ fn packed_files_are_identical_across_closings() {
             close::close(&store).unwrap(),
             Some(file::Range::Changes(BLOCKS_PER_FILE..=end))
         );
-        let files = store.core().db.begin_read().unwrap().open_table(FILES).unwrap();
+        let files = store.core().db.begin_read().unwrap().open_table(crate::store::FILES).unwrap();
         files
             .iter()
             .unwrap()
@@ -2987,7 +3005,7 @@ fn closing_decodes_within_slice_intersections() {
         );
     }
     let read = store.core().db.begin_read().unwrap();
-    let files = read.open_table(FILES).unwrap();
+    let files = read.open_table(crate::store::FILES).unwrap();
     for key in &keys {
         let entry = Entry::Main(Entry::of(key).into_owned());
         let record = files
@@ -3103,7 +3121,7 @@ fn historical_values_survive_two_file_ranges() {
         .db
         .begin_read()
         .unwrap()
-        .open_table(FILES)
+        .open_table(crate::store::FILES)
         .unwrap()
         .range((kind.clone(), bootstrap)..=(kind, last))
         .unwrap()
@@ -3168,18 +3186,36 @@ fn appended_proofs_close_the_same_whenever_the_preceding_range_closes() {
             for number in first..2 * chain.blocks_per_file {
                 let parent = headers.last().unwrap();
                 let (header, changes) = chain.child(&store, parent, (b"key", number.encode()), &[]);
-                import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
+                crate::store::tests::import(
+                    &store,
+                    &header,
+                    changes,
+                    Vec::new(),
+                    NewBlockState::Best,
+                )
+                .unwrap();
                 headers.push(header);
             }
             let headers = headers[1..].iter().collect::<Vec<_>>();
             let (preceding, range) = headers.split_at((chain.blocks_per_file - first) as usize);
             let (justified, rest) = range.split_at(2);
-            finalize(&store, preceding, chain.justify(preceding[preceding.len() - 1]), Vec::new())
-                .unwrap();
+            crate::store::tests::finalize(
+                &store,
+                preceding,
+                chain.justify(preceding[preceding.len() - 1]),
+                Vec::new(),
+            )
+            .unwrap();
             if early {
                 store.close_all().unwrap();
             }
-            finalize(&store, justified, chain.justify(justified[1]), Vec::new()).unwrap();
+            crate::store::tests::finalize(
+                &store,
+                justified,
+                chain.justify(justified[1]),
+                Vec::new(),
+            )
+            .unwrap();
             if appended {
                 store
                     .append_justification(
@@ -3189,12 +3225,18 @@ fn appended_proofs_close_the_same_whenever_the_preceding_range_closes() {
                     .unwrap();
             }
             store.close_all().unwrap();
-            finalize(&store, rest, chain.justify(rest[rest.len() - 1]), Vec::new()).unwrap();
+            crate::store::tests::finalize(
+                &store,
+                rest,
+                chain.justify(rest[rest.len() - 1]),
+                Vec::new(),
+            )
+            .unwrap();
             store.close_all().unwrap();
             crate::availability::tests::assert_intervals(&store);
             let read = store.core().db.begin_read().unwrap();
             let files = read
-                .open_table(FILES)
+                .open_table(crate::store::FILES)
                 .unwrap()
                 .iter()
                 .unwrap()
@@ -3317,7 +3359,7 @@ fn closing_merge(sources: u32) -> (usize, u64) {
             file::Range::Changes(per_file..=2 * per_file - 1),
         )
         .unwrap()
-        .write(None, &mut file, None)
+        .write(None, None, &mut file)
         .unwrap()
     });
     assert!(written.is_some());
@@ -3334,7 +3376,6 @@ pub(crate) fn drained_rows(
     storage: &file::Storage,
     from: u32,
 ) -> Result<(), StoreError> {
-    use crate::close::testing::{Newest, applied, newer};
     let kind = Kind::Storage(storage.clone());
     let Some(entry) = published.catalogue.get(&(kind.clone(), from)) else {
         return Err(StoreError::CatalogueMismatch);
@@ -3342,13 +3383,13 @@ pub(crate) fn drained_rows(
     let pin = entry.held(&store.chain().genesis_hash(), &kind);
     let domain = file::domain(&kind, pin.declared_range());
     let mut scan = file::raw::paged::rows::KeyRows::new(pin.sized()?, domain.blocks(), None);
-    let mut newest = Newest::new();
+    let mut newest = close::testing::Newest::new();
     while let Some(required) = scan.required()? {
         for row in scan.read(required)?.into_iter().flatten() {
-            newer(&mut newest, &row)?;
+            close::testing::newer(&mut newest, &row)?;
         }
     }
-    applied(
+    close::testing::applied(
         &mut crate::state::flat::Tables::open(write)?,
         &kind,
         from,

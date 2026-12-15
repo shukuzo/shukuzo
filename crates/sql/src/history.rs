@@ -3,13 +3,11 @@ mod decode;
 mod native;
 mod projection;
 use futures::TryStreamExt as _;
-
 pub(crate) use projection::ValuePaths;
 
-use crate::error::{SqlError, external};
-use crate::session::Depth;
+use crate::error::{self, SqlError};
 use crate::tables::Statement;
-use crate::{status, table};
+use crate::{session, status, table};
 use arrow::array::{AsArray as _, BooleanArray};
 use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, SchemaRef};
@@ -48,6 +46,7 @@ use datafusion::physical_plan::{
 use core::ops::RangeInclusive;
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_core::merkle::Entry;
+use shukuzo_kernel::limits::Depth;
 use shukuzo_store::import::History;
 use shukuzo_store::{StoreError, file};
 use std::collections::BTreeSet;
@@ -156,8 +155,8 @@ pub(crate) fn point(
         let captured = statement.captured();
         captured
             .require(&BTreeSet::from([entry.clone()]), block..=block, None)
-            .map_err(external("storage"))?;
-        let inputs = charge(&captured, POINT_BYTES).map_err(external("point"))?;
+            .map_err(error::external("storage"))?;
+        let inputs = charge(&captured, POINT_BYTES).map_err(error::external("point"))?;
         let read = Read::Point {
             history: Some(captured),
             sources: None,
@@ -221,12 +220,14 @@ impl Slots {
         block: u32,
         typed: Option<Arc<Typed>>,
     ) -> Result<HistoryTable> {
-        let sources =
-            self.view.require_point(&self.head, entry, block).map_err(external("storage"))?;
+        let sources = self
+            .view
+            .require_point(&self.head, entry, block)
+            .map_err(error::external("storage"))?;
         let inputs = query(&self.pool)?
             .charge(POINT_BYTES)
             .map_err(StoreError::from)
-            .map_err(external("point"))?;
+            .map_err(error::external("point"))?;
         let read = Read::Point {
             history: None,
             sources: Some(Arc::new(sources)),
@@ -547,11 +548,11 @@ fn entry_bytes(entry: &Entry) -> Result<usize> {
         Entry::Main(shukuzo_core::merkle::Key::Short(key)) | Entry::Child(key) => key.len(),
         Entry::Index(path) => {
             let Some(mut bytes) = path.segments.len().checked_mul(size_of::<String>()) else {
-                return Err(external("history")(SqlError::SizeOverflow));
+                return Err(error::external("history")(SqlError::SizeOverflow));
             };
             for segment in &path.segments {
                 let Some(total) = bytes.checked_add(segment.len()) else {
-                    return Err(external("history")(SqlError::SizeOverflow));
+                    return Err(error::external("history")(SqlError::SizeOverflow));
                 };
                 bytes = total;
             }
@@ -591,14 +592,14 @@ fn capture_sources(
         blocks.clone()
     };
     let plan_bytes = size_of::<Charge>() + 2 * size_of::<usize>() + 4 * HISTORY_TABLE_BYTES;
-    let mut allocation = charge(captured, plan_bytes).map_err(external("history"))?;
+    let mut allocation = charge(captured, plan_bytes).map_err(error::external("history"))?;
     let entry_bytes = entry_bytes(entry)?;
     let Some(grown) =
         entry_bytes.checked_mul(3).and_then(|bytes| bytes.checked_add(3 * size_of::<Input>()))
     else {
-        return Err(external("history")(SqlError::SizeOverflow));
+        return Err(error::external("history")(SqlError::SizeOverflow));
     };
-    allocation.grow(grown).map_err(StoreError::from).map_err(external("history"))?;
+    allocation.grow(grown).map_err(StoreError::from).map_err(error::external("history"))?;
     let mut files = Vec::new();
     captured
         .scan_sources(entry, required, |kind, span| {
@@ -619,7 +620,7 @@ fn capture_sources(
             files.push(Source { kind: kind.clone(), blocks: span });
             Ok(())
         })
-        .map_err(external("history"))?;
+        .map_err(error::external("history"))?;
     let allocation = Arc::new(allocation);
     Ok(select_sources(entry, blocks, from, files, allocation, captured.open_blocks()))
 }
@@ -1347,7 +1348,7 @@ fn admitting(filters: &[Arc<dyn PhysicalExpr>]) -> Result<Vec<Arc<dyn PhysicalEx
                 })
             })?
             .data;
-        if let Some(implied) = implied(&filter, &schema, Depth::ROOT)? {
+        if let Some(implied) = implied(&filter, &schema, session::STATEMENT)? {
             admitting.extend(
                 datafusion::physical_expr::split_conjunction(&implied).into_iter().cloned(),
             );
@@ -1589,7 +1590,7 @@ pub(crate) fn query_for(pool: &Arc<dyn MemoryPool>, name: &'static str) -> Resul
         memory.try_resize(bytes).map_err(|error| MemoryError::Reservation(Box::new(error)))
     })
     .map_err(StoreError::from)
-    .map_err(external("tables"))?;
+    .map_err(error::external("tables"))?;
     Ok(Arc::new(budget))
 }
 

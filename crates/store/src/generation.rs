@@ -1,11 +1,10 @@
 use core::cmp::Ordering;
 use core::ops::{Bound, RangeInclusive};
-use shukuzo_core::merkle::StorageBytes;
 use std::sync::{Arc, Weak};
 
 use arc_swap::ArcSwapOption;
 use event_listener::Event;
-use shukuzo_core::merkle;
+use shukuzo_core::merkle::{self, StorageBytes};
 
 use crate::StoreError;
 use crate::changes::Changes;
@@ -118,14 +117,17 @@ impl Generation {
 }
 
 /// The next row of immutable payloads in block and key order.
-pub(crate) fn lineage_next<T>(
+pub(crate) fn lineage_next<
+    T,
+    F: FnOnce(&[u8], u32, Option<StorageBytes<&[u8]>>) -> Result<T, StoreError>,
+>(
     indexed: &[Arc<Changes>],
     entry: Option<&merkle::Entry>,
     prefix: Option<&[u8]>,
     blocks: RangeInclusive<u32>,
     after: Option<&Resume<'_>>,
     direction: Direction,
-    receive: impl FnOnce(&[u8], u32, Option<StorageBytes<&[u8]>>) -> Result<T, StoreError>,
+    receive: F,
 ) -> Result<Option<T>, StoreError> {
     let Some((changes, index)) = lineage_start(indexed, entry, prefix, blocks, after, direction)
     else {
@@ -159,19 +161,16 @@ fn lineage_start<'held>(
     }
     let first = indexed.partition_point(|changes| changes.number() < *selected.start());
     let last = indexed.partition_point(|changes| changes.number() <= *selected.end());
-    let mut range = indexed
+    let range = indexed
         .get(first..last)
         .expect("the selected blocks are a nonempty range, so the partition points are ordered")
         .iter();
-    if direction == Direction::Reverse {
-        range.rev().find_map(|changes| {
-            find_row(changes, entry, prefix, after, direction).map(|index| (&**changes, index))
-        })
-    } else {
-        range.find_map(|changes| {
-            find_row(changes, entry, prefix, after, direction).map(|index| (&**changes, index))
-        })
+    for changes in crate::import::cursor::ordered(range, direction) {
+        if let Some(index) = find_row(changes, entry, prefix, after, direction) {
+            return Some((changes, index));
+        }
     }
+    None
 }
 
 /// The next bounded group of versions from one captured block, in the cursor's order.
@@ -206,7 +205,7 @@ pub(crate) fn lineage_storage<'held>(
         at..end.min(at.saturating_add(limit))
     };
     let indices = crate::import::cursor::ordered(extent, direction);
-    let mut used = 0_usize;
+    let mut used: usize = 0;
     let mut count = 0;
     let mut last = None;
     for index in indices.clone() {
@@ -328,8 +327,9 @@ fn find_row(
 }
 
 /// The first position of `changes`' merkle rows that `before` does not hold for.
-fn merkle_point(changes: &Changes, before: impl Fn(&[u8]) -> bool) -> usize {
+fn merkle_point<F: Fn(&[u8]) -> bool>(changes: &Changes, before: F) -> usize {
     let (mut low, mut high) = (0, changes.merkle_len());
+    // Bound: each comparison excludes the midpoint until the search range is empty.
     while low < high {
         let middle = low + (high - low) / 2;
         if before(changes.merkle_key(middle)) {
@@ -361,6 +361,7 @@ pub(crate) fn namespace<'changes>(
         Some(child) => {
             let children = changes.children_len();
             let (mut low, mut high) = (0, children);
+            // Bound: each comparison finds the child or shrinks the range until empty.
             while low < high {
                 let middle = low + (high - low) / 2;
                 match changes.child(middle).0.cmp(child) {
@@ -503,10 +504,10 @@ fn before_reverse(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::merkle::{Entry, Key};
     use sp_storage::StateVersion;
 
     use super::*;
+    use crate::generation::merkle::{Entry, Key};
 
     /// What a lookup in a generation finds.
     #[derive(Debug, PartialEq, Eq)]

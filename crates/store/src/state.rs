@@ -7,15 +7,12 @@ pub(crate) mod kept;
 pub(crate) mod tries;
 pub(crate) mod versions;
 
-use crate::nodes::head::Source as _;
 use core::ops::{Bound, ControlFlow, RangeInclusive};
 use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
 use hash_db::Prefix;
-use shukuzo_core::error::report;
-use shukuzo_core::merkle;
-use shukuzo_core::merkle::{Element, Entry, Key, MerkleValues, StorageBytes, closest_descendant};
+use shukuzo_core::merkle::{self, Element, Entry, Key, MerkleValues, StorageBytes};
 use sp_core::H256;
 use sp_core::traits::CallContext;
 use sp_runtime::traits::BlakeTwo256;
@@ -28,14 +25,15 @@ use trie_db::DBValue;
 
 use crate::chain::Chain;
 use crate::changes::Changes;
-use crate::code::Selection;
+use crate::code::{self, Selection};
 use crate::nodes::SharedCache;
+use crate::nodes::head::Source as _;
 use crate::nodes::stored::StoredRow;
 use crate::state::diff::TransitionKeys;
 use crate::state::held::{Branch, HeldBlocks};
-use crate::store::{Core, Reconstructed, inverted};
+use crate::store::{Core, Reconstructed};
 use crate::unfinalized::{Materialized, MerkleDelta};
-use crate::{StoreError, block, code, runtime};
+use crate::{StoreError, block, runtime};
 
 /// The redb tuple codec and type stamp of stored Merkle bytes.
 #[derive(Debug)]
@@ -176,10 +174,6 @@ pub(crate) struct Lineage {
 }
 
 impl Lineage {
-    pub(crate) fn overlays(&self) -> &[BlockOverlay] {
-        &self.blocks
-    }
-
     pub(crate) fn new(blocks: Box<[BlockOverlay]>) -> Self {
         let mut payloads = Vec::with_capacity(blocks.len());
         for block in &blocks {
@@ -189,6 +183,10 @@ impl Lineage {
             payloads.push(payload);
         }
         Self { blocks, payloads: payloads.into_boxed_slice() }
+    }
+
+    pub(crate) fn overlays(&self) -> &[BlockOverlay] {
+        &self.blocks
     }
 
     /// Restricts the selected generation to the blocks through the capture's end.
@@ -217,6 +215,21 @@ impl Lineage {
 }
 
 impl BlockOverlay {
+    /// A block with its payload and the tries of its state.
+    pub(crate) fn new(
+        rows: Arc<NonCanonicalOverlay>,
+        changes: Arc<Changes>,
+        head: Option<crate::nodes::head::Head>,
+    ) -> Self {
+        Self(Arc::new(OverlayEntry {
+            number: changes.number(),
+            slot: Arc::downgrade(&changes),
+            changes: arc_swap::ArcSwapOption::from(Some(changes)),
+            head,
+            rows,
+        }))
+    }
+
     /// The tries of the block's state.
     pub(crate) fn head(&self) -> Option<&crate::nodes::head::Head> {
         self.0.head.as_ref()
@@ -234,21 +247,6 @@ impl BlockOverlay {
             self.0.changes.swap(None).expect("a drained block keeps its payload until its release");
         self.0.rows.pause(OverlayEvent::Taken);
     }
-
-    /// A block with its payload and the tries of its state.
-    pub(crate) fn new(
-        rows: Arc<NonCanonicalOverlay>,
-        changes: Arc<Changes>,
-        head: Option<crate::nodes::head::Head>,
-    ) -> Self {
-        Self(Arc::new(OverlayEntry {
-            number: changes.number(),
-            slot: Arc::downgrade(&changes),
-            changes: arc_swap::ArcSwapOption::from(Some(changes)),
-            head,
-            rows,
-        }))
-    }
 }
 
 /// The state at one block, served through the SDK trie backend over [`FlatStorage`].
@@ -256,7 +254,8 @@ pub struct BlockTrie {
     trie: TrieBackend<FlatStorage, BlakeTwo256>,
     /// Observes the state's lifetime as an imported block's execution, where the client asked
     /// for it to execute one.
-    _executing: Option<HistogramTimer>,
+    #[expect(dead_code, reason = "the timer records execution time when the state drops")]
+    executing: Option<HistogramTimer>,
     computed: Option<Arc<crate::prepare::Results>>,
 }
 
@@ -345,9 +344,9 @@ impl ReadCursor {
         }
     }
 
-    fn advance(
+    fn advance<F: FnOnce() -> Result<MerkleValues, StoreError>>(
         &mut self,
-        listed: impl FnOnce() -> Result<MerkleValues, StoreError>,
+        listed: F,
     ) -> Result<Option<Vec<u8>>, StoreError> {
         if let Some(kept::PositionedRow::Ready { key: _, value }) = self.position.take() {
             self.rows.recycle(value.bytes);
@@ -375,10 +374,10 @@ struct LineageHead {
 
 /// The entries a read of a base lists within `bounds`: `child`'s trie, the one main entry the
 /// bounds lie in, or every main entry of the base's merkle values.
-pub(crate) fn entries(
+pub(crate) fn entries<F: FnOnce() -> Result<MerkleValues, StoreError>>(
     child: Option<&ChildInfo>,
     bounds: &(Bound<&[u8]>, Bound<&[u8]>),
-    listed: impl FnOnce() -> Result<MerkleValues, StoreError>,
+    listed: F,
 ) -> Result<kept::Entries, StoreError> {
     Ok(match child {
         Some(child) => kept::Entries::Child(child.clone()),
@@ -431,9 +430,9 @@ pub(crate) fn node_bounds(prefix: &Prefix<'_>) -> (Vec<u8>, Bound<Vec<u8>>) {
 
 /// The least key above every key with `prefix`, copied into its caller's storage.
 /// Empty and all-FF prefixes have no upper bound.
-pub(crate) fn prefix_end<'bytes, B: AsMut<[u8]>>(
+pub(crate) fn prefix_end<'bytes, B: AsMut<[u8]>, F: FnOnce(&'bytes [u8]) -> B>(
     prefix: &'bytes [u8],
-    copy: impl FnOnce(&'bytes [u8]) -> B,
+    copy: F,
 ) -> Option<B> {
     let last = prefix.iter().rposition(|byte| *byte != u8::MAX)?;
     let mut end = copy(prefix.get(..=last)?);
@@ -480,7 +479,7 @@ fn descend<'node>(
             if partial.is_empty() {
                 return Descent::Here;
             }
-            let Some(next) = children.get(usize::from(partial.at(0))).copied().flatten() else {
+            let Some(Some(next)) = children.get(usize::from(partial.at(0))).copied() else {
                 return Descent::Absent;
             };
             *partial = partial.mid(1);
@@ -498,7 +497,7 @@ fn descend<'node>(
             if partial.len() == slice.len() {
                 return Descent::Here;
             }
-            let Some(next) = children.get(usize::from(partial.at(slice.len()))).copied().flatten()
+            let Some(Some(next)) = children.get(usize::from(partial.at(slice.len()))).copied()
             else {
                 return Descent::Absent;
             };
@@ -530,116 +529,12 @@ pub(crate) fn hashed(version: StateVersion, length: usize) -> bool {
     reason = "the backend's reads over the SDK's `Backend` are in `state/backend.rs`"
 )]
 impl BlockTrie {
-    pub(crate) fn flat(&self) -> &FlatStorage {
-        self.trie.backend_storage()
-    }
-
-    /// The authenticated header root captured by this state.
-    pub fn root(&self) -> &H256 {
-        self.trie.root()
-    }
-
-    /// The merkle values of this state.
-    pub fn merkle(&self) -> Result<&MerkleValues, StoreError> {
-        self.flat().merkle()
-    }
-
-    /// The version of the selected runtime, including any chain substitute.
-    pub fn runtime_version(&self) -> Result<sp_version::RuntimeVersion, StoreError> {
-        let flat = self.flat();
-        code::version(&flat.chain, &flat.runtimes, flat)
-    }
-
     pub(crate) fn over(flat: FlatStorage) -> Self {
         let root = match &flat.unfinalized {
             Some(applied) => applied.header_root,
             None => flat.root,
         };
-        Self { trie: TrieBackendBuilder::new(flat, root).build(), _executing: None, computed: None }
-    }
-
-    pub(crate) const fn computed_mut(&mut self) -> &mut Option<Arc<crate::prepare::Results>> {
-        &mut self.computed
-    }
-
-    pub(crate) fn executing(self, executing: Option<HistogramTimer>) -> Self {
-        Self { trie: self.trie, _executing: executing, computed: self.computed }
-    }
-
-    /// The state and extrinsics-root versions of the next block, with configured substitutes.
-    pub fn execution_version(&self) -> Result<(StateVersion, StateVersion), StoreError> {
-        let selected = self.code(CallContext::Onchain)?;
-        let version = selected.code().version();
-        Ok((version.state_version(), version.extrinsics_root_state_version()))
-    }
-
-    /// The selected runtime admitted by the SDK under this state's execution settings.
-    pub fn execution_code(&self, context: CallContext) -> Result<Selection, StoreError> {
-        let flat = self.flat();
-        code::execution_code(&flat.chain, &flat.runtimes, flat, context)
-    }
-
-    /// The runtime code selected for this state and call context.
-    pub fn code(&self, context: CallContext) -> Result<Selection, StoreError> {
-        let flat = self.flat();
-        code::select(&flat.chain, &flat.runtimes, flat, context)
-    }
-
-    /// Prepares the code `identity` that a child's `changes` write over this state.
-    pub(crate) fn prepare_written(
-        &self,
-        changes: &Changes,
-        identity: &H256,
-    ) -> Result<(), StoreError> {
-        let flat = self.flat();
-        code::prepare_written(&flat.runtimes, flat, changes, identity)
-    }
-
-    /// Prepares the code this state holds, if it holds any.
-    pub(crate) fn prepare_code(&self) -> Result<(), StoreError> {
-        let flat = self.flat();
-        code::prepare_held(&flat.runtimes, flat)
-    }
-
-    /// Whether this parent state supplies a producing runtime proved to lack the Ethereum API.
-    pub(crate) fn before_ethereum(&self) -> bool {
-        let flat = self.flat();
-        code::original(&flat.runtimes, flat).is_ok_and(|((number, _), code)| {
-            code::before_ethereum(&flat.chain, &flat.runtimes, number, code)
-        })
-    }
-
-    /// Consumes this State into a reusable row source without acquiring another publication.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn into_row_source(self) -> RowSource {
-        let mut state = self.trie.into_storage();
-        state.cursor.clear();
-        RowSource { state }
-    }
-
-    /// Ascending value-change candidates on this State's held lineage.
-    /// Construction checks semantic transition coverage before yielding; `Break(block)`
-    /// identifies its first unknown incoming transition. `Continue(None)` is cancellation.
-    /// One interval keeps its captured history sources and logical positions between calls.
-    pub fn storage_changes<'read, F: FnMut() -> bool + 'read>(
-        &'read self,
-        child: Option<&'read ChildInfo>,
-        key: &'read [u8],
-        blocks: RangeInclusive<u32>,
-        cancelled: F,
-    ) -> Result<ControlFlow<u32, Option<versions::Versions<'read, F>>>, StoreError> {
-        versions::read(self, child.map(ChildInfo::storage_key), key, blocks, cancelled)
-    }
-
-    /// Selects transition candidates before reading keys, or reports incomplete transitions.
-    /// The caller supplies the actual common ancestor's number, excluded from both paths.
-    pub fn transition_keys<'states>(
-        &'states self,
-        previous: &'states Self,
-        ancestor: u32,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<ControlFlow<(), Option<TransitionKeys<'states>>>, StoreError> {
-        TransitionKeys::new(self, previous, ancestor, cancelled)
+        Self { trie: TrieBackendBuilder::new(flat, root).build(), executing: None, computed: None }
     }
 
     /// The state after the finalized block `at`, whose header commits to `root`, under the hold
@@ -699,6 +594,110 @@ impl BlockTrie {
             reads: crate::metrics::ReadTiming::new(reads),
             cursor: ThreadLocal::new(),
         }))
+    }
+
+    pub(crate) fn flat(&self) -> &FlatStorage {
+        self.trie.backend_storage()
+    }
+
+    /// The authenticated header root captured by this state.
+    pub fn root(&self) -> &H256 {
+        self.trie.root()
+    }
+
+    /// The merkle values of this state.
+    pub fn merkle(&self) -> Result<&MerkleValues, StoreError> {
+        self.flat().merkle()
+    }
+
+    /// The version of the selected runtime, including any chain substitute.
+    pub fn runtime_version(&self) -> Result<sp_version::RuntimeVersion, StoreError> {
+        let flat = self.flat();
+        code::version(&flat.chain, &flat.runtimes, flat)
+    }
+
+    /// The state and extrinsics-root versions of the next block, with configured substitutes.
+    pub fn execution_version(&self) -> Result<(StateVersion, StateVersion), StoreError> {
+        let selected = self.code(CallContext::Onchain)?;
+        let version = selected.code().version();
+        Ok((version.state_version(), version.extrinsics_root_state_version()))
+    }
+
+    /// The selected runtime admitted by the SDK under this state's execution settings.
+    pub fn execution_code(&self, context: CallContext) -> Result<Selection, StoreError> {
+        let flat = self.flat();
+        code::execution_code(&flat.chain, &flat.runtimes, flat, context)
+    }
+
+    /// The runtime code selected for this state and call context.
+    pub fn code(&self, context: CallContext) -> Result<Selection, StoreError> {
+        let flat = self.flat();
+        code::select(&flat.chain, &flat.runtimes, flat, context)
+    }
+
+    /// Prepares the code `identity` that a child's `changes` write over this state.
+    pub(crate) fn prepare_written(
+        &self,
+        changes: &Changes,
+        identity: &H256,
+    ) -> Result<(), StoreError> {
+        let flat = self.flat();
+        code::prepare_written(&flat.runtimes, flat, changes, identity)
+    }
+
+    /// Prepares the code this state holds, if it holds any.
+    pub(crate) fn prepare_code(&self) -> Result<(), StoreError> {
+        let flat = self.flat();
+        code::prepare_held(&flat.runtimes, flat)
+    }
+
+    /// Whether this parent state supplies a producing runtime proved to lack the Ethereum API.
+    pub(crate) fn before_ethereum(&self) -> bool {
+        let flat = self.flat();
+        code::original(&flat.runtimes, flat).is_ok_and(|((number, _), code)| {
+            code::before_ethereum(&flat.chain, &flat.runtimes, number, code)
+        })
+    }
+
+    /// Ascending value-change candidates on this State's held lineage.
+    /// Construction checks semantic transition coverage before yielding; `Break(block)`
+    /// identifies its first unknown incoming transition. `Continue(None)` is cancellation.
+    /// One interval keeps its captured history sources and logical positions between calls.
+    pub fn storage_changes<'read, F: FnMut() -> bool + 'read>(
+        &'read self,
+        child: Option<&'read ChildInfo>,
+        key: &'read [u8],
+        blocks: RangeInclusive<u32>,
+        cancelled: F,
+    ) -> Result<ControlFlow<u32, Option<versions::Versions<'read, F>>>, StoreError> {
+        versions::read(self, child.map(ChildInfo::storage_key), key, blocks, cancelled)
+    }
+
+    /// Selects transition candidates before reading keys, or reports incomplete transitions.
+    /// The caller supplies the actual common ancestor's number, excluded from both paths.
+    pub fn transition_keys<'states>(
+        &'states self,
+        previous: &'states Self,
+        ancestor: u32,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<ControlFlow<(), Option<TransitionKeys<'states>>>, StoreError> {
+        TransitionKeys::try_new(self, previous, ancestor, cancelled)
+    }
+
+    pub(crate) const fn computed_mut(&mut self) -> &mut Option<Arc<crate::prepare::Results>> {
+        &mut self.computed
+    }
+
+    pub(crate) fn executing(self, executing: Option<HistogramTimer>) -> Self {
+        Self { trie: self.trie, executing, computed: self.computed }
+    }
+
+    /// Consumes this State into a reusable row source without acquiring another publication.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn into_row_source(self) -> RowSource {
+        let mut state = self.trie.into_storage();
+        state.cursor.clear();
+        RowSource { state }
     }
 
     /// The state after `blocks` over this state, the last of which `held` holds.
@@ -772,7 +771,7 @@ impl crate::nodes::head::Rows for TrieRows<'_> {
     ) -> Result<Option<(Vec<u8>, crate::nodes::head::Payload)>, StoreError> {
         let (start, end) = crate::nodes::head::bounds(path, nibbles, after);
         let bounds = (start.as_ref().map(Vec::as_slice), end.as_ref().map(Vec::as_slice));
-        if inverted(&bounds.0, &bounds.1) {
+        if crate::store::inverted(&bounds.0, &bounds.1) {
             return Ok(None);
         }
         self.state.pair_rows(self.child, &bounds, self.state.branch())?.next_payload().transpose()
@@ -801,7 +800,7 @@ impl crate::nodes::head::Source for FlatStorage {
 
 impl sp_state_machine::TrieBackendStorage<BlakeTwo256> for FlatStorage {
     fn get(&self, key: &H256, prefix: Prefix<'_>) -> Result<Option<DBValue>, DefaultError> {
-        self.node(None, key, &prefix).map_err(|error| report(&error))
+        self.node(None, key, &prefix).map_err(|error| shukuzo_core::error::report(&error))
     }
 }
 
@@ -810,6 +809,57 @@ impl sp_state_machine::TrieBackendStorage<BlakeTwo256> for FlatStorage {
     reason = "the backend's reads of the flat state are in `state/backend.rs`"
 )]
 impl FlatStorage {
+    pub(crate) fn closest_merkle_value<
+        L: sp_trie::TrieConfiguration<Hash = BlakeTwo256, Codec = sp_trie::NodeCodec<BlakeTwo256>>,
+        F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send + Sync + ?Sized,
+    >(
+        transaction: &sp_state_machine::BackendTransaction<BlakeTwo256>,
+        read: &F,
+        root: &H256,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let mut hash = *root;
+        let mut key_nibbles = 0;
+        let mut partial = trie_db::NibbleSlice::new(key);
+        let mut inline = None;
+        // Bound: each branch consumes a key nibble until the path matches or diverges.
+        let (encoded, depth) = loop {
+            let data = match inline {
+                Some(data) => data,
+                None => {
+                    let nibbles = trie_db::NibbleSlice::new(key);
+                    let suffix = nibbles.mid(key_nibbles);
+                    let prefix = suffix.left();
+                    match transaction.raw(&hash, prefix).filter(|(_, count)| *count > 0_i32) {
+                        Some((node, _)) => node.clone(),
+                        None => match read(&hash, prefix)? {
+                            Some(data) => data,
+                            None => {
+                                return Err(StoreError::MissingNode { hash });
+                            }
+                        },
+                    }
+                }
+            };
+            let node = <L::Codec as trie_db::NodeCodec>::decode(&data)
+                .map_err(|error| StoreError::InvalidMerkle(merkle::MerkleError::Decode(error)))?;
+            let next = match descend(&node, &mut partial, &mut key_nibbles) {
+                Descent::Here => break (data, key_nibbles),
+                Descent::Absent => return Ok(None),
+                Descent::Child(next) => next,
+            };
+            match next {
+                trie_db::node::NodeHandle::Hash(next) => {
+                    hash = H256::from_slice(next);
+                    inline = None;
+                }
+                trie_db::node::NodeHandle::Inline(next) => inline = Some(Vec::from(next)),
+            }
+        };
+        let (value, _) = merkle::closest_descendant(key, depth, key.len() * 2, &encoded)?;
+        Ok(Some(value))
+    }
+
     pub(crate) fn overlay(&self) -> &Arc<NonCanonicalOverlay> {
         &self.core().held
     }
@@ -834,12 +884,6 @@ impl FlatStorage {
             Some(applied) => &applied.branch,
             None => &self.branch,
         }
-    }
-
-    /// The layers of this state, or of the finalized state beneath any held chain where `branch`
-    /// is that state's, and none before the first block.
-    fn layers<'state>(&self, branch: &'state Arc<Branch>) -> Option<kept::Layers<'state>> {
-        self.at.map(|at| kept::Layers { block: at.number, branch })
     }
 
     pub(crate) fn merkle(&self) -> Result<&MerkleValues, StoreError> {
@@ -867,41 +911,6 @@ impl FlatStorage {
         (self.at.map(|at| at.number), payloads)
     }
 
-    /// The finalized block's merkle values, reconstructed on first use.
-    fn held(&self) -> Result<&MerkleValues, StoreError> {
-        if let Some(held) = self.merkle.get() {
-            return Ok(held);
-        }
-        // reason: these are the values of the finalized state at `at`; a held chain's top is not
-        // its block.
-        let Some(block::Key { number, hash: _ }) = self.at else {
-            return Err(StoreError::MissingHead);
-        };
-        let slot = &self.core().reconstructed;
-        let last = slot
-            .lock()
-            .as_ref()
-            .filter(|held| held.number == number && held.root == self.root)
-            .map(|held| held.values.clone());
-        let values = match last {
-            Some(values) => values,
-            None => {
-                let values = kept::reconstructed(
-                    &self.publication,
-                    &self.chain.genesis_hash(),
-                    number,
-                    &self.root,
-                )?;
-                *slot.lock() =
-                    Some(Reconstructed { number, root: self.root, values: values.clone() });
-                values
-            }
-        };
-        // reason: a concurrent first use may have filled the slot; the losing values are
-        // released here.
-        Ok(self.merkle.get_or_init(|| values))
-    }
-
     /// The merkle values held without reconstruction: an unfinalized block's or the head's.
     pub(crate) fn held_merkle(&self) -> Option<&MerkleValues> {
         match &self.unfinalized {
@@ -919,21 +928,6 @@ impl FlatStorage {
         }
     }
 
-    fn finalized_code(&self) -> Result<Option<H256>, StoreError> {
-        if let Some(code) = self.code.get() {
-            return Ok(*code);
-        }
-        let _resolving_guard = self.resolving_code.lock();
-        if let Some(code) = self.code.get() {
-            return Ok(*code);
-        }
-        let Some(block::Key { number, hash: _ }) = self.at else {
-            return Err(StoreError::MissingRecord);
-        };
-        let code = self.publication.code_hash(number)?;
-        Ok(*self.code.get_or_init(|| code))
-    }
-
     /// The node at `hash` and `prefix` in `child`, or in the main trie if absent: from this
     /// state's tries where the store keeps them, from drained up, else rebuilt from its rows.
     pub(crate) fn node(
@@ -945,7 +939,7 @@ impl FlatStorage {
         self.overlay().pause(OverlayEvent::Classified);
         let position = match child {
             Some(child) => (
-                // reason: KeySpacedDBMut prepends child.keyspace() to every child node prefix.
+                // reason: the `KeySpacedDBMut` wrapper prepends `child.keyspace()` to each prefix.
                 prefix
                     .0
                     .strip_prefix(child.keyspace())
@@ -989,6 +983,118 @@ impl FlatStorage {
             Some(applied) => applied.source.overlays().last().and_then(BlockOverlay::head),
             None => self.branch.head(),
         }
+    }
+
+    /// The value at `key`: the unfinalized blocks' or the overlay's entry where one holds it,
+    /// otherwise the flat row.
+    #[expect(
+        clippy::same_name_method,
+        reason = "readers across the store read a value by this name; the trait's `get` reads a trie node"
+    )]
+    pub(crate) fn get(
+        &self,
+        child: Option<&ChildInfo>,
+        key: &[u8],
+    ) -> Result<Option<StorageBytes<StorageValue>>, StoreError> {
+        self.with_storage(child, key, &mut |value| {
+            Ok(value.map(|value| StorageBytes {
+                hashed: value.hashed,
+                bytes: value.bytes.into_owned(),
+            }))
+        })
+    }
+
+    /// The root of `child`, `None` where the main trie holds none.
+    pub(crate) fn child_root(&self, child: &ChildInfo) -> Result<Option<H256>, StoreError> {
+        // reason: a stored child root is the 32-byte root the store computed for it.
+        self.with_storage(None, &child.prefixed_storage_key(), &mut |value| {
+            Ok(value.map(|value| H256::from_slice(value.bytes.as_ref())))
+        })
+    }
+
+    /// Borrows the current row where the same reader asks for the key it reached.
+    pub(crate) fn with_position<
+        T,
+        F: FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
+    >(
+        &self,
+        child: Option<&ChildInfo>,
+        key: &[u8],
+        receive: &mut F,
+    ) -> Option<Result<T, StoreError>> {
+        let slot = self.cursor.get()?;
+        let cursor = slot.take()?;
+        let answer = Self::positioned(&cursor, child, key, receive);
+        if let Some(newer) = slot.replace(Some(cursor)) {
+            slot.set(Some(newer));
+        }
+        answer
+    }
+
+    /// The rows of the main trie or of `child` within `bounds`, read through this State's
+    /// publication.
+    pub(crate) fn owned_rows(
+        &self,
+        child: Option<&ChildInfo>,
+        bounds: &(Bound<&[u8]>, Bound<&[u8]>),
+    ) -> Result<Rows, StoreError> {
+        self.rows_of(child, bounds, self.branch())
+    }
+
+    /// The layers of this state, or of the finalized state beneath any held chain where `branch`
+    /// is that state's, and none before the first block.
+    fn layers<'state>(&self, branch: &'state Arc<Branch>) -> Option<kept::Layers<'state>> {
+        self.at.map(|at| kept::Layers { block: at.number, branch })
+    }
+
+    /// The finalized block's merkle values, reconstructed on first use.
+    fn held(&self) -> Result<&MerkleValues, StoreError> {
+        if let Some(held) = self.merkle.get() {
+            return Ok(held);
+        }
+        // reason: these are the values of the finalized state at `at`; a held chain's top is not
+        // its block.
+        let Some(block::Key { number, hash: _ }) = self.at else {
+            return Err(StoreError::MissingHead);
+        };
+        let slot = &self.core().reconstructed;
+        let last = slot
+            .lock()
+            .as_ref()
+            .filter(|held| held.number == number && held.root == self.root)
+            .map(|held| held.values.clone());
+        let values = match last {
+            Some(values) => values,
+            None => {
+                let values = kept::reconstructed(
+                    &self.publication,
+                    &self.chain.genesis_hash(),
+                    number,
+                    &self.root,
+                )?;
+                *slot.lock() =
+                    Some(Reconstructed { number, root: self.root, values: values.clone() });
+                values
+            }
+        };
+        // reason: a concurrent first use may have filled the slot; the losing values are
+        // released here.
+        Ok(self.merkle.get_or_init(|| values))
+    }
+
+    fn finalized_code(&self) -> Result<Option<H256>, StoreError> {
+        if let Some(code) = self.code.get() {
+            return Ok(*code);
+        }
+        let _resolving_guard = self.resolving_code.lock();
+        if let Some(code) = self.code.get() {
+            return Ok(*code);
+        }
+        let Some(block::Key { number, hash: _ }) = self.at else {
+            return Err(StoreError::MissingRecord);
+        };
+        let code = self.publication.code_hash(number)?;
+        Ok(*self.code.get_or_init(|| code))
     }
 
     /// Rebuilds a node of a state the store keeps no tries of from its own authenticated inputs:
@@ -1080,104 +1186,11 @@ impl FlatStorage {
         Ok(None)
     }
 
-    pub(crate) fn closest_merkle_value<
-        L: sp_trie::TrieConfiguration<Hash = BlakeTwo256, Codec = sp_trie::NodeCodec<BlakeTwo256>>,
-        F: Fn(&H256, Prefix<'_>) -> Result<Option<Vec<u8>>, StoreError> + Send + Sync + ?Sized,
-    >(
-        transaction: &sp_state_machine::BackendTransaction<BlakeTwo256>,
-        read: &F,
-        root: &H256,
-        key: &[u8],
-    ) -> Result<Option<Vec<u8>>, StoreError> {
-        let mut hash = *root;
-        let mut key_nibbles = 0;
-        let mut partial = trie_db::NibbleSlice::new(key);
-        let mut inline = None;
-        let (encoded, depth) = loop {
-            let data = match inline {
-                Some(data) => data,
-                None => {
-                    let nibbles = trie_db::NibbleSlice::new(key);
-                    let suffix = nibbles.mid(key_nibbles);
-                    let prefix = suffix.left();
-                    match transaction.raw(&hash, prefix).filter(|(_, count)| *count > 0_i32) {
-                        Some((node, _)) => node.clone(),
-                        None => match read(&hash, prefix)? {
-                            Some(data) => data,
-                            None => {
-                                return Err(StoreError::MissingNode { hash });
-                            }
-                        },
-                    }
-                }
-            };
-            let node = <L::Codec as trie_db::NodeCodec>::decode(&data)
-                .map_err(|error| StoreError::InvalidMerkle(merkle::MerkleError::Decode(error)))?;
-            let next = match descend(&node, &mut partial, &mut key_nibbles) {
-                Descent::Here => break (data, key_nibbles),
-                Descent::Absent => return Ok(None),
-                Descent::Child(next) => next,
-            };
-            match next {
-                trie_db::node::NodeHandle::Hash(next) => {
-                    hash = H256::from_slice(next);
-                    inline = None;
-                }
-                trie_db::node::NodeHandle::Inline(next) => inline = Some(Vec::from(next)),
-            }
-        };
-        let (value, _) = closest_descendant(key, depth, key.len() * 2, &encoded)?;
-        Ok(Some(value))
-    }
-
-    /// The value at `key`: the unfinalized blocks' or the overlay's entry where one holds it,
-    /// otherwise the flat row.
-    #[expect(
-        clippy::same_name_method,
-        reason = "readers across the store read a value by this name; the trait's `get` reads a trie node"
-    )]
-    pub(crate) fn get(
-        &self,
-        child: Option<&ChildInfo>,
-        key: &[u8],
-    ) -> Result<Option<StorageBytes<StorageValue>>, StoreError> {
-        self.with_storage(child, key, &mut |value| {
-            Ok(value.map(|value| StorageBytes {
-                hashed: value.hashed,
-                bytes: value.bytes.into_owned(),
-            }))
-        })
-    }
-
-    /// The root of `child`, `None` where the main trie holds none.
-    pub(crate) fn child_root(&self, child: &ChildInfo) -> Result<Option<H256>, StoreError> {
-        // reason: a stored child root is the 32-byte root the store computed for it.
-        self.with_storage(None, &child.prefixed_storage_key(), &mut |value| {
-            Ok(value.map(|value| H256::from_slice(value.bytes.as_ref())))
-        })
-    }
-
-    /// Borrows the current row where the same reader asks for the key it reached.
-    pub(crate) fn with_position<T>(
-        &self,
-        child: Option<&ChildInfo>,
-        key: &[u8],
-        receive: &mut impl FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
-    ) -> Option<Result<T, StoreError>> {
-        let slot = self.cursor.get()?;
-        let cursor = slot.take()?;
-        let answer = Self::positioned(&cursor, child, key, receive);
-        if let Some(newer) = slot.replace(Some(cursor)) {
-            slot.set(Some(newer));
-        }
-        answer
-    }
-
-    fn positioned<T>(
+    fn positioned<T, F: FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>>(
         cursor: &ReadCursor,
         child: Option<&ChildInfo>,
         key: &[u8],
-        receive: &mut impl FnMut(Option<StorageBytes<Cow<'_, [u8]>>>) -> Result<T, StoreError>,
+        receive: &mut F,
     ) -> Option<Result<T, StoreError>> {
         let flat;
         let value = match cursor.at(child, key)? {
@@ -1204,15 +1217,15 @@ impl FlatStorage {
         child: Option<&ChildInfo>,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        let prev =
+        let previous =
             self.cursor.get_or_default().take().filter(|cursor| cursor.at(child, key).is_some());
         if let Some(head) = self.head() {
-            return match prev {
+            return match previous {
                 Some(cursor) if cursor.rows.has_live_buffered() => self.advance_cursor(cursor),
                 other => self.head_next_key(head, child, key, other),
             };
         }
-        match prev {
+        match previous {
             Some(cursor) => self.advance_cursor(cursor),
             None => self.open_next_key(child, &(Bound::Excluded(key), Bound::Unbounded)),
         }
@@ -1223,7 +1236,7 @@ impl FlatStorage {
         head: &crate::nodes::head::Head,
         child: Option<&ChildInfo>,
         key: &[u8],
-        prev: Option<Box<ReadCursor>>,
+        previous: Option<Box<ReadCursor>>,
     ) -> Result<Option<Vec<u8>>, StoreError> {
         let trie = match child {
             None => &head.main,
@@ -1236,7 +1249,7 @@ impl FlatStorage {
             None => return Ok(None),
             Some(crate::nodes::head::NextKey::Strict(strict)) => (None, Some(strict)),
             Some(crate::nodes::head::NextKey::UnresolvedLeaf { path, nibbles, successor }) => {
-                (if prev.is_none() { Some((path, nibbles)) } else { None }, successor)
+                (if previous.is_none() { Some((path, nibbles)) } else { None }, successor)
             }
         };
         if let Some((path, nibbles)) = unresolved {
@@ -1251,7 +1264,7 @@ impl FlatStorage {
             crate::nodes::head::NextStrict::Exact(found) => return Ok(Some(found)),
             crate::nodes::head::NextStrict::Leaf(lower) => lower,
         };
-        if let Some(cursor) = prev {
+        if let Some(cursor) = previous {
             let ReadCursor { child: cursor_child, rows, position } = *cursor;
             let next = rows.continue_at(&lower)?;
             if let Some(continued) = next {
@@ -1290,16 +1303,6 @@ impl FlatStorage {
         Ok(next)
     }
 
-    /// The rows of the main trie or of `child` within `bounds`, read through this State's
-    /// publication.
-    pub(crate) fn owned_rows(
-        &self,
-        child: Option<&ChildInfo>,
-        bounds: &(Bound<&[u8]>, Bound<&[u8]>),
-    ) -> Result<Rows, StoreError> {
-        self.rows_of(child, bounds, self.branch())
-    }
-
     /// The rows within `bounds` of the state whose held part is `branch`: this state, or the
     /// finalized state beneath any held chain.
     fn rows_of(
@@ -1309,7 +1312,7 @@ impl FlatStorage {
         branch: &Arc<Branch>,
     ) -> Result<Rows, StoreError> {
         let current = self.pair_rows(child, bounds, branch)?;
-        let ended = inverted(&bounds.0, &bounds.1);
+        let ended = crate::store::inverted(&bounds.0, &bounds.1);
         Ok(Rows { current: Some(Current::Pairs { rows: current, next: None }), last: None, ended })
     }
 
@@ -1383,10 +1386,13 @@ enum ReadMode {
 impl Current {
     fn next(&mut self) -> Result<Option<ReadRow>, StoreError> {
         Ok(match self {
-            Self::Pairs { rows, next } => match next.take().or_else(|| rows.next()) {
-                Some(row) => row.map(|(key, value)| Some(ReadRow { key, value: Some(value) }))?,
-                None => None,
-            },
+            Self::Pairs { rows, next } => {
+                let row = match next.take() {
+                    row @ Some(_) => row,
+                    None => rows.next(),
+                };
+                row.transpose()?.map(|(key, value)| ReadRow { key, value: Some(value) })
+            }
             Self::Keys(rows) => {
                 rows.next().transpose()?.map(|(key, ())| ReadRow { key, value: None })
             }
@@ -1395,6 +1401,10 @@ impl Current {
 }
 
 impl Rows {
+    pub(crate) fn next_key(&mut self) -> Option<Result<Vec<u8>, StoreError>> {
+        self.step(ReadMode::Keys).map(|row| row.map(|step| step.key))
+    }
+
     /// Projects the rows to pairs for `Pairs`, or to keys once no pair is buffered.
     fn project(&mut self, projection: ReadMode) -> Result<(), StoreError> {
         let projected = match &mut self.current {
@@ -1447,10 +1457,6 @@ impl Rows {
             }
             None => self.last = Some(Vec::from(key)),
         }
-    }
-
-    pub(crate) fn next_key(&mut self) -> Option<Result<Vec<u8>, StoreError>> {
-        self.step(ReadMode::Keys).map(|row| row.map(|step| step.key))
     }
 }
 

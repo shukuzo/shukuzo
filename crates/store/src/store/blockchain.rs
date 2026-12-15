@@ -1,8 +1,5 @@
-use crate::file::Kind;
-use crate::state::kept::FiledBody;
-use crate::store::Committed;
-use crate::unfinalized::{DISPLACED, Finality, Tree};
-use crate::{Store, StoreError, finality};
+use std::sync::Arc;
+
 use redb::{ReadTransaction, TableDefinition, WriteTransaction};
 use sc_client_api::backend::AuxStore;
 use shukuzo_core::block::{Block, Header};
@@ -10,7 +7,12 @@ use shukuzo_core::merkle::Entry;
 use sp_blockchain::{BlockStatus, CachedHeaderMetadata, HeaderBackend, HeaderMetadata, Info};
 use sp_core::H256;
 use sp_runtime::{Justifications, OpaqueExtrinsic};
-use std::sync::Arc;
+
+use crate::file::Kind;
+use crate::state::kept::FiledBody;
+use crate::store::Committed;
+use crate::unfinalized::{Finality, Tree};
+use crate::{Store, StoreError, finality};
 
 /// The SDK's auxiliary data, which consensus writes beside blocks: GRANDPA's authority set and
 /// voter state.
@@ -21,9 +23,9 @@ pub(crate) const AUX: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("
 pub(crate) const HASH_LEN: usize = size_of::<H256>();
 
 /// Applies `writes` in order within `write`; `None` deletes.
-pub(crate) fn aux<'writes>(
+pub(crate) fn aux<'writes, I: IntoIterator<Item = &'writes (Vec<u8>, Option<Vec<u8>>)>>(
     write: &WriteTransaction,
-    writes: impl IntoIterator<Item = &'writes (Vec<u8>, Option<Vec<u8>>)>,
+    writes: I,
 ) -> Result<(), StoreError> {
     let mut table = write.open_table(AUX)?;
     for (key, value) in writes {
@@ -77,6 +79,68 @@ impl Store {
             }
             Ok(mapped)
         })
+    }
+
+    /// `chain_info`'s answer from `tree`, read under its guard.
+    pub(crate) fn info_in(&self, tree: &Tree, published: &Committed) -> Info<Block> {
+        let head = published.published.finalized().map(|head| (head.hash(), head.number()));
+        // reason: the pruning window starts at the finalized head, so its state is kept once
+        // the store has committed state.
+        let finalized_state = match published.published.committed {
+            Some(_) => head,
+            None => None,
+        };
+        let Some((finalized_hash, finalized_number)) = head else {
+            if tree.genesis() {
+                let genesis = self.chain().genesis_hash();
+                return Info {
+                    best_hash: genesis,
+                    best_number: 0,
+                    genesis_hash: genesis,
+                    finalized_hash: genesis,
+                    finalized_number: 0,
+                    finalized_state: None,
+                    number_leaves: 1,
+                    block_gap: None,
+                };
+            }
+            return Info {
+                best_hash: H256::zero(),
+                best_number: 0,
+                genesis_hash: H256::zero(),
+                finalized_hash: H256::zero(),
+                finalized_number: 0,
+                finalized_state: None,
+                number_leaves: 0,
+                block_gap: None,
+            };
+        };
+        let base = published.published.base().unwrap_or((finalized_number, finalized_hash));
+        let (best_number, best_hash) = Self::best_above(tree, &base);
+        let number_leaves = tree.leaves().count();
+        Info {
+            best_hash,
+            best_number,
+            genesis_hash: self.chain().genesis_hash(),
+            finalized_hash,
+            finalized_number,
+            finalized_state,
+            number_leaves,
+            // reason: backfill fills below the warp target newest first, so the SDK's gap sync,
+            // which only a reported gap starts (`chain_sync.rs:1716`), never runs.
+            block_gap: None,
+        }
+    }
+
+    /// The best-head identity from the same inputs and precedence as SDK chain info.
+    pub(crate) fn best_in(&self, tree: &Tree, published: &Committed) -> (u32, H256) {
+        if let Some(base) = published.published.base() {
+            Self::best_above(tree, &base)
+        } else if tree.genesis() {
+            (0, self.chain().genesis_hash())
+        } else {
+            (0, H256::zero())
+        }
     }
 
     /// Whether the store holds genesis, from its first finalized block on or while the tree holds
@@ -146,10 +210,10 @@ impl Store {
     /// `finalized`'s, the committed block's. One tree guard decides and reads the tree, as a commit
     /// installs its head under the tree's write guard: a block above the guard's base is in its
     /// tree.
-    fn hash_by(
+    fn hash_by<F: FnOnce() -> Result<Option<H256>, StoreError>>(
         &self,
         number: u32,
-        finalized: impl FnOnce() -> Result<Option<H256>, StoreError>,
+        finalized: F,
     ) -> Result<Option<H256>, StoreError> {
         if number == 0 {
             return Ok(self.genesis().map(|_| self.chain().genesis_hash()));
@@ -170,65 +234,6 @@ impl Store {
         self.info_in(&self.tree.read(), &self.core.published.load())
     }
 
-    /// `chain_info`'s answer from `tree`, read under its guard.
-    pub(crate) fn info_in(&self, tree: &Tree, published: &Committed) -> Info<Block> {
-        let head = published.published.finalized().map(|head| (head.hash(), head.number()));
-        // reason: the pruning window starts at the finalized head, so its state is kept once
-        // the store has committed state.
-        let finalized_state = published.published.committed.and(head);
-        let Some((finalized_hash, finalized_number)) = head else {
-            if tree.genesis() {
-                let genesis = self.chain().genesis_hash();
-                return Info {
-                    best_hash: genesis,
-                    best_number: 0,
-                    genesis_hash: genesis,
-                    finalized_hash: genesis,
-                    finalized_number: 0,
-                    finalized_state: None,
-                    number_leaves: 1,
-                    block_gap: None,
-                };
-            }
-            return Info {
-                best_hash: H256::zero(),
-                best_number: 0,
-                genesis_hash: H256::zero(),
-                finalized_hash: H256::zero(),
-                finalized_number: 0,
-                finalized_state: None,
-                number_leaves: 0,
-                block_gap: None,
-            };
-        };
-        let base = published.published.base().unwrap_or((finalized_number, finalized_hash));
-        let (best_number, best_hash) = Self::best_above(tree, &base);
-        let number_leaves = tree.leaves().count();
-        Info {
-            best_hash,
-            best_number,
-            genesis_hash: self.chain().genesis_hash(),
-            finalized_hash,
-            finalized_number,
-            finalized_state,
-            number_leaves,
-            // reason: backfill fills below the warp target newest first, so the SDK's gap sync,
-            // which only a reported gap starts (`chain_sync.rs:1716`), never runs.
-            block_gap: None,
-        }
-    }
-
-    /// The best-head identity from the same inputs and precedence as SDK chain info.
-    pub(crate) fn best_in(&self, tree: &Tree, published: &Committed) -> (u32, H256) {
-        if let Some(base) = published.published.base() {
-            Self::best_above(tree, &base)
-        } else if tree.genesis() {
-            (0, self.chain().genesis_hash())
-        } else {
-            (0, H256::zero())
-        }
-    }
-
     fn best_above(tree: &Tree, base: &(u32, H256)) -> (u32, H256) {
         #[expect(
             clippy::disallowed_methods,
@@ -239,7 +244,7 @@ impl Store {
 
     /// The header of block `hash`, which finality displaced.
     fn displaced(read: &ReadTransaction, hash: &H256) -> Result<Option<Header>, StoreError> {
-        let table = read.open_table(DISPLACED)?;
+        let table = read.open_table(crate::unfinalized::DISPLACED)?;
         let Some(header) = table.get(hash.0)? else { return Ok(None) };
         Ok(Some(shukuzo_core::scale::decode_all(header.value())?))
     }
@@ -261,13 +266,6 @@ impl<'read> Read<'read> {
     /// A read under writing, or of the publication the caller holds, without the files lock.
     pub(crate) const fn owned(store: &'read Store) -> Self {
         Self { store, files: None }
-    }
-
-    fn unlocked<T>(&self, read: impl FnOnce() -> T) -> T {
-        match &self.files {
-            Some(files) => parking_lot::RwLockReadGuard::unlocked(&mut files.lock(), read),
-            None => read(),
-        }
     }
 
     /// The kept header at `number`.
@@ -319,6 +317,42 @@ impl<'read> Read<'read> {
         Ok(Some(either::Either::Right(Arc::clone(&decoded.header))))
     }
 
+    /// `read` over the body of block `hash` as the network encodes it, where the store keeps one,
+    /// with the refusal of a malformed body where it is held: a body file's refusal marks the file
+    /// damaged.
+    pub(crate) fn encoded_body<
+        T,
+        F: FnOnce(&[u8], crate::block::Refuse) -> Result<T, StoreError>,
+    >(
+        &self,
+        hash: &H256,
+        read: F,
+    ) -> Result<Option<T>, StoreError> {
+        let unfinalized = self.store.tree.read().get(hash).map(Arc::clone);
+        if let Some(block) = unfinalized {
+            return self.unlocked(|| {
+                block.body.as_deref().map(|body| read(body, crate::block::damaged)).transpose()
+            });
+        }
+        let published = self.store.core.published.load_full();
+        // reason: the tree guard above found no unfinalized block, so the number is genesis's or a
+        // finalized block's.
+        let genesis = self.store.chain().genesis_hash() == *hash && self.store.genesis().is_some();
+        let number = if genesis { Some(0) } else { published.finalized_number(hash)? };
+        let Some(number) = number else { return Ok(None) };
+        if !crate::availability::holds_body(self.store, &published.published, number) {
+            return Ok(None);
+        }
+        self.body_at(&published, number, Some(hash), read)
+    }
+
+    fn unlocked<T, F: FnOnce() -> T>(&self, read: F) -> T {
+        match &self.files {
+            Some(files) => parking_lot::RwLockReadGuard::unlocked(&mut files.lock(), read),
+            None => read(),
+        }
+    }
+
     /// The finalized block `hash` above genesis at `number`, which `KEY_LOOKUP` gave, decoded from
     /// its open row by key, else from the Block file holding `number`, with the proofs a read at
     /// `published`'s appended count holds; the store keeps it decoded.
@@ -348,42 +382,16 @@ impl<'read> Read<'read> {
         Ok(Some(decoded))
     }
 
-    /// `read` over the body of block `hash` as the network encodes it, where the store keeps one,
-    /// with the refusal of a malformed body where it is held: a body file's refusal marks the file
-    /// damaged.
-    pub(crate) fn encoded_body<T>(
-        &self,
-        hash: &H256,
-        read: impl FnOnce(&[u8], crate::block::Refuse) -> Result<T, StoreError>,
-    ) -> Result<Option<T>, StoreError> {
-        let unfinalized = self.store.tree.read().get(hash).map(Arc::clone);
-        if let Some(block) = unfinalized {
-            return self.unlocked(|| {
-                block.body.as_deref().map(|body| read(body, crate::block::damaged)).transpose()
-            });
-        }
-        let published = self.store.core.published.load_full();
-        // reason: the tree guard above found no unfinalized block, so the number is genesis's or a
-        // finalized block's.
-        let genesis = self.store.chain().genesis_hash() == *hash && self.store.genesis().is_some();
-        let number = if genesis { Some(0) } else { published.finalized_number(hash)? };
-        let Some(number) = number else { return Ok(None) };
-        if !crate::availability::holds_body(self.store, &published.published, number) {
-            return Ok(None);
-        }
-        self.body_at(&published, number, Some(hash), read)
-    }
-
     /// `read` over the kept body at block `number`, finalized, whose hash a read by hash names, as
     /// the network encodes it; `None` where the store holds none, including the bootstrap's
     /// unavailable body. Genesis has the empty body the SDK's genesis block builder gives it
     /// (`substrate/client/chain-spec/src/genesis_block.rs:61-78`).
-    fn body_at<T>(
+    fn body_at<T, F: FnOnce(&[u8], crate::block::Refuse) -> Result<T, StoreError>>(
         &self,
         published: &Committed,
         number: u32,
         hash: Option<&H256>,
-        read: impl FnOnce(&[u8], crate::block::Refuse) -> Result<T, StoreError>,
+        read: F,
     ) -> Result<Option<T>, StoreError> {
         let chain = self.store.chain();
         let holding = published.holding(number);
@@ -500,7 +508,10 @@ impl Read<'_> {
                 None => None,
             },
         };
-        Ok(decoded.map(|decoded| decoded.justifications(appended)).transpose()?.flatten())
+        match decoded {
+            Some(decoded) => decoded.justifications(appended),
+            None => Ok(None),
+        }
     }
 
     /// The kept child of `parent_hash`, which has no unfinalized child.
@@ -767,6 +778,7 @@ mod tests {
         Backend as _, CachedHeaderMetadata, HeaderBackend as _, HeaderMetadata as _,
     };
 
+    use crate::ErrorKind;
     use crate::store::backend::tests::{self, Signed};
 
     /// A finalized chain of 40 blocks, the last justified, closed into block files when `closed`.
@@ -824,7 +836,7 @@ mod tests {
         }
     }
 
-    /// A decoded genesis, which a justifications read keeps where KEY_LOOKUP names genesis,
+    /// A decoded genesis, which a justifications read keeps where `KEY_LOOKUP` names genesis,
     /// names no block as its parent: the header read of its parent hash answers none, as it does
     /// before genesis is decoded.
     #[test]
@@ -834,7 +846,7 @@ mod tests {
         assert_eq!(store.header(genesis.parent_hash).unwrap(), None);
         let _ = store.headers.lock().insert(
             genesis.hash(),
-            Arc::new(super::Decoded {
+            Arc::new(crate::store::blockchain::Decoded {
                 header: Arc::new(genesis.clone()),
                 proofs: None,
                 appended: 0,
@@ -845,10 +857,6 @@ mod tests {
 
     #[test]
     fn finality_header_backend_failure_keeps_its_class() {
-        use crate::ErrorKind;
-        use crate::store::KEY_LOOKUP;
-        use sp_core::H256;
-
         let signed = Signed::new();
         let directory = shukuzo_test_utils::directory::scratch();
         let store = signed.open(directory.path(), None);
@@ -881,10 +889,10 @@ mod tests {
         )
         .unwrap();
         let mut metadata = CachedHeaderMetadata::from(&tip);
-        metadata.parent = H256::repeat_byte(99);
+        metadata.parent = sp_core::H256::repeat_byte(99);
         store.insert_header_metadata(tip.hash(), metadata);
         let write = store.core.db.begin_write().unwrap();
-        let _ = write.delete_table(KEY_LOOKUP).unwrap();
+        let _ = write.delete_table(crate::store::KEY_LOOKUP).unwrap();
         write.commit().unwrap();
         // reason: the table is deleted outside a store commit, so reads see it once published.
         store.core.install(store.core.opened(store.core.facts()).unwrap());
@@ -898,8 +906,6 @@ mod tests {
     #[test]
     #[expect(clippy::disallowed_methods, reason = "the test bounds waiting for a committed row")]
     fn info_and_hash_pair_the_finalized_head_with_its_tree() {
-        use sp_consensus_grandpa::GRANDPA_ENGINE_ID;
-
         let signed = Signed::new();
         let directory = shukuzo_test_utils::directory::scratch();
         let store = signed.open(directory.path(), None);
@@ -934,7 +940,10 @@ mod tests {
             let _import = writer.import_lock().write();
             let mut operation = writer.begin_operation().unwrap();
             operation
-                .mark_finalized(finalized.hash(), Some((GRANDPA_ENGINE_ID, justification)))
+                .mark_finalized(
+                    finalized.hash(),
+                    Some((sp_consensus_grandpa::GRANDPA_ENGINE_ID, justification)),
+                )
                 .unwrap();
             operation.mark_head(finalized.hash()).unwrap();
             committed.send(writer.commit_operation(operation)).unwrap();

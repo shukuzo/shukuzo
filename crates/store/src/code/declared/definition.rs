@@ -6,6 +6,7 @@ use shukuzo_core::extrinsic::Envelope;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::scale;
 use shukuzo_core::schema::declaration::{Fields, Tree, Wire};
+use shukuzo_kernel::limits::Depth;
 use std::sync::Arc;
 
 use super::{Kind, StorageName};
@@ -205,6 +206,13 @@ impl Definition {
     }
 }
 
+/// Maximum SCALE nesting of a stored declaration: named enums nest a box, arms and fields, inside
+/// the domain and definition directory.
+const DEPTH: u16 = 3 * scale::MAX_DEPTH + 2;
+
+/// The levels one body of a stored declaration may nest, root included.
+pub(crate) const WALK: Depth = Depth(DEPTH + 1);
+
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct References {
     pub calls: bool,
@@ -216,7 +224,14 @@ impl References {
     pub(super) fn reachable(tree: &Tree, definitions: &[Tree]) -> Self {
         let mut references = Self::default();
         let mut visited = vec![false; definitions.len()];
-        references.visit(tree, Some((definitions, &mut visited)));
+        let mut pending = Vec::with_capacity(definitions.len());
+        references.visit(tree, Some((&mut visited, &mut pending)), WALK);
+        // Bound: each definition slot enters `pending` at most once.
+        while let Some(index) = pending.pop() {
+            if let Some(body) = definitions.get(index) {
+                references.visit(body, Some((&mut visited, &mut pending)), WALK);
+            }
+        }
         references
     }
 
@@ -226,38 +241,42 @@ impl References {
         references
     }
 
-    fn visit(&mut self, tree: &Tree, mut local: Option<(&[Tree], &mut [bool])>) {
+    fn visit(
+        &mut self,
+        tree: &Tree,
+        mut local: Option<(&mut [bool], &mut Vec<usize>)>,
+        depth: Depth,
+    ) {
+        let below = depth.descend().expect("a declaration tree nests within WALK");
         match tree {
             Tree::OuterCall => self.calls = true,
             Tree::OuterEvent => self.events = true,
             Tree::ModuleError => self.errors = true,
             Tree::Recursive(slot) => {
-                if let Some((definitions, visited)) = &mut local
+                if let Some((visited, pending)) = &mut local
                     && let Ok(index) = usize::try_from(*slot)
                     && let Some(seen) = visited.get_mut(index)
                     && !*seen
                 {
                     *seen = true;
-                    if let Some(body) = definitions.get(index) {
-                        self.visit(body, Some((definitions, visited)));
-                    }
+                    pending.push(index);
                 }
             }
             Tree::List { element: inner, length: _ }
             | Tree::Option(inner)
             | Tree::Compact(inner)
             | Tree::Wrapper { inner, path: _ }
-            | Tree::Named { inner, path: _ } => self.visit(inner, local),
+            | Tree::Named { inner, path: _ } => self.visit(inner, local, below),
             Tree::Record(fields) => {
                 for (_, field) in fields {
-                    let next = local.as_mut().map(|(defs, seen)| (*defs, &mut **seen));
-                    self.visit(field, next);
+                    let next = local.as_mut().map(|(seen, pending)| (&mut **seen, &mut **pending));
+                    self.visit(field, next, below);
                 }
             }
             Tree::Enum(arms) => {
                 for (_, field) in arms.iter().flat_map(|arm| &arm.fields) {
-                    let next = local.as_mut().map(|(defs, seen)| (*defs, &mut **seen));
-                    self.visit(field, next);
+                    let next = local.as_mut().map(|(seen, pending)| (&mut **seen, &mut **pending));
+                    self.visit(field, next, below);
                 }
             }
             Tree::Primitive(_) | Tree::Account | Tree::Bytes(_) | Tree::Bits(_) => {}
@@ -276,7 +295,7 @@ impl References {
     }
 
     fn add(&mut self, tree: &Tree) {
-        self.visit(tree, None);
+        self.visit(tree, None, WALK);
     }
 }
 
@@ -289,11 +308,9 @@ impl<'tree> Extend<&'tree Tree> for References {
 }
 
 fn decode<T: Decode>(bytes: &[u8], charge: &mut Charge) -> Result<T, StoreError> {
-    // Named enums nest a box, arms and fields, inside the domain and definition directory.
-    const DEPTH: usize = 3 * scale::MAX_DEPTH + 2;
     scale::decode_all_with_depth(
         bytes,
-        u32::try_from(DEPTH).expect("the declaration depth fits in u32"),
+        u32::from(DEPTH),
         |bytes| Ok(charge.grow(bytes)?),
         StoreError::from,
     )

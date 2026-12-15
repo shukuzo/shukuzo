@@ -1,4 +1,7 @@
-use crate::support::chain::chain;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
 use parity_scale_codec::Encode;
 use parking_lot::RwLock;
 use sc_client_api::backend::{AuxStore, Backend as _, BlockImportOperation as _, NewBlockState};
@@ -6,22 +9,19 @@ use sc_client_api::in_mem;
 use sc_consensus_grandpa::AuthoritySetHardFork;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_core::merkle::{Entry, StorageBytes};
-use shukuzo_store::{Store, StoreError};
-const BLOCKS_PER_FILE: u32 = 32;
 use shukuzo_store::file::{self, Kind};
 use shukuzo_store::finality::Finalized;
+use shukuzo_store::{Store, StoreError};
 use shukuzo_test_support::justification::justification;
 use sp_blockchain::{Backend as _, BlockStatus, HeaderBackend as _, HeaderMetadata, Info};
-use sp_consensus_grandpa::{AuthorityPair, GRANDPA_ENGINE_ID};
+use sp_consensus_grandpa::AuthorityPair;
 use sp_core::{H256, Pair as _};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_runtime::{Justifications, OpaqueExtrinsic};
 use sp_storage::StateVersion;
-use sp_storage::well_known_keys::CODE;
 use sp_trie::{LayoutV1, TrieConfiguration as _};
-use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::Arc;
+
+const BLOCKS_PER_FILE: u32 = 32;
 
 /// Five finalized blocks, from `BLOCKS_PER_FILE - 3` in `new`, crossing a file boundary: the bootstrap block
 /// and two justified blocks, one with a body and one with an empty body, which a block file holds,
@@ -53,10 +53,16 @@ impl History {
 
     /// The five blocks from `first`, the blocks after the bootstrap block with `bodies`.
     pub(crate) fn with(first: u32, bodies: [Vec<OpaqueExtrinsic>; 4]) -> Self {
-        let code = chain(&[shukuzo_test_support::spec::small_genesis()]).code().blob().to_vec();
+        let code = crate::support::chain::chain(&[shukuzo_test_support::spec::small_genesis()])
+            .code()
+            .blob()
+            .to_vec();
         let states: Vec<_> = (0..5_u8)
             .map(|index| {
-                BTreeMap::from([(CODE.to_vec(), code.clone()), (b"a".to_vec(), vec![index; 8])])
+                BTreeMap::from([
+                    (sp_storage::well_known_keys::CODE.to_vec(), code.clone()),
+                    (b"a".to_vec(), vec![index; 8]),
+                ])
             })
             .collect();
         let bodies: Vec<_> = [None].into_iter().chain(bodies.map(Some)).collect();
@@ -203,8 +209,9 @@ impl History {
                 .insert(
                     header.hash(),
                     header.clone(),
-                    self.justification(index)
-                        .map(|proof| Justifications::from((GRANDPA_ENGINE_ID, proof))),
+                    self.justification(index).map(|proof| {
+                        Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof))
+                    }),
                     self.bodies[index].clone().filter(|_| index > 0),
                     NewBlockState::Final,
                 )

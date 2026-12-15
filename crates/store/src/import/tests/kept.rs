@@ -3,29 +3,27 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use frame_decode::storage::encode_storage_key_prefix;
 use frame_metadata::{v14, v15};
 use parity_scale_codec::{Encode, Output};
 use redb::TableHandle as _;
-use scale_info::{MetaType, TypeInfo, meta_type};
+use sc_client_api::backend::Backend as _;
+use scale_info::{MetaType, TypeInfo};
 use shukuzo_core::merkle::{Entry, StorageBytes};
-use shukuzo_test_support::runtime::metadata_code;
 use shukuzo_test_support::spec;
-use shukuzo_test_utils::directory::{Scratch, scratch};
+use shukuzo_test_utils::directory::Scratch;
 use sp_blockchain::{Backend as _, HeaderBackend as _};
 use sp_core::crypto::AccountId32;
 use sp_runtime::generic::Preamble;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_runtime::{MultiAddress, OpaqueExtrinsic};
-use sp_storage::well_known_keys::CODE;
-use sp_storage::{ChildInfo, StateVersion};
+use sp_state_machine::Backend as _;
+use sp_storage::{ChildInfo, StateVersion, well_known_keys};
 use sp_trie::{LayoutV1, TrieConfiguration as _};
 
 use crate::availability::Provenance;
 use crate::chain::Request;
 use crate::file::{File, Kind, Storage};
 use crate::pruning::Pruning;
-use crate::store::FILES;
 use crate::{ErrorKind, Store, StoreError};
 
 /// A runtime's call enum: one pallet's calls at that pallet's index.
@@ -56,17 +54,23 @@ impl Encode for KeptCall {
 }
 
 fn entry(name: &str) -> Entry {
-    Entry::Main(Entry::of(&encode_storage_key_prefix("Kept", name)).into_owned())
+    Entry::Main(
+        Entry::of(&frame_decode::storage::encode_storage_key_prefix("Kept", name)).into_owned(),
+    )
 }
 
 fn key(name: &str, account: u8) -> Vec<u8> {
-    [encode_storage_key_prefix("Kept", name).as_slice(), &[account; 32]].concat()
+    [frame_decode::storage::encode_storage_key_prefix("Kept", name).as_slice(), &[account; 32]]
+        .concat()
 }
 
 pub(crate) fn runtime(raw: bool) -> Vec<u8> {
     runtime_for(
         raw,
-        &[("Written", meta_type::<AccountId32>()), ("Second", meta_type::<AccountId32>())],
+        &[
+            ("Written", scale_info::meta_type::<AccountId32>()),
+            ("Second", scale_info::meta_type::<AccountId32>()),
+        ],
     )
 }
 
@@ -92,7 +96,7 @@ pub(crate) fn runtime_for(raw: bool, entries: &[(&'static str, MetaType)]) -> Ve
                     ty: v14::StorageEntryType::Map {
                         hashers: vec![v14::StorageHasher::Identity],
                         key: *key,
-                        value: meta_type::<u32>(),
+                        value: scale_info::meta_type::<u32>(),
                     },
                     default: 0_u32.encode(),
                     docs: Vec::new(),
@@ -124,24 +128,24 @@ pub(crate) fn runtime_for(raw: bool, entries: &[(&'static str, MetaType)]) -> Ve
                 .collect(),
             v15::ExtrinsicMetadata {
                 version: 4,
-                address_ty: meta_type::<MultiAddress<AccountId32, u32>>(),
-                call_ty: meta_type::<Call>(),
-                signature_ty: meta_type::<[u8; 64]>(),
-                extra_ty: meta_type::<()>(),
+                address_ty: scale_info::meta_type::<MultiAddress<AccountId32, u32>>(),
+                call_ty: scale_info::meta_type::<Call>(),
+                signature_ty: scale_info::meta_type::<[u8; 64]>(),
+                extra_ty: scale_info::meta_type::<()>(),
                 signed_extensions: Vec::new(),
             },
-            meta_type::<()>(),
+            scale_info::meta_type::<()>(),
             Vec::new(),
             v15::OuterEnums {
-                call_enum_ty: meta_type::<Call>(),
-                event_enum_ty: meta_type::<()>(),
-                error_enum_ty: meta_type::<()>(),
+                call_enum_ty: scale_info::meta_type::<Call>(),
+                event_enum_ty: scale_info::meta_type::<()>(),
+                error_enum_ty: scale_info::meta_type::<()>(),
             },
             v15::CustomMetadata { map: BTreeMap::new() },
         )
         .into()
     };
-    metadata_code(1, 1, metadata)
+    shukuzo_test_support::runtime::metadata_code(1, 1, metadata)
 }
 
 /// A store holding a closed bootstrap and first history point and the three blocks after them,
@@ -167,7 +171,7 @@ pub(crate) fn history_with_child_values<const N: usize>(
     let states: Vec<_> = (0..4)
         .map(|index| {
             let mut state = BTreeMap::from([
-                (CODE.to_vec(), codes[index].clone()),
+                (well_known_keys::CODE.to_vec(), codes[index].clone()),
                 (b"raw".to_vec(), vec![index as u8; 64]),
                 (key("Written", index as u8), (index as u32).encode()),
                 (key("Second", 9), 9_u32.encode()),
@@ -226,7 +230,7 @@ pub(crate) fn history_with_child_values<const N: usize>(
         .collect();
     let document = serde_json::to_vec(&spec::document(
         "generated",
-        [(CODE.to_vec(), codes[0].clone())],
+        [(well_known_keys::CODE.to_vec(), codes[0].clone())],
         &forks,
     ))
     .unwrap();
@@ -239,7 +243,7 @@ pub(crate) fn history_with_child_values<const N: usize>(
     .unwrap()
     .0;
     let mut authority = chain.authority_set();
-    let directory = scratch();
+    let directory = shukuzo_test_utils::directory::scratch();
     let pruning = Pruning::default();
     let store = crate::testing::open(
         directory.path(),
@@ -315,7 +319,7 @@ fn replace(store: &Store, kind: &Kind, from: u32, file: Option<File>) -> Option<
     let write = store.core().db.begin_write().unwrap();
     let mut publication = store.core().facts();
     let previous = {
-        let mut table = crate::store::tests::advance(&write, FILES).unwrap();
+        let mut table = crate::store::tests::advance(&write, crate::store::FILES).unwrap();
         let key = (kind.clone(), from);
         if let Some(file) = file {
             let record = crate::file::tests::record(store, file, kind, from);
@@ -340,7 +344,10 @@ fn unknown_block_names_the_block() {
     }
     .unwrap();
     let head = store.authority_set().head().unwrap().clone();
-    let entries = BTreeSet::from([entry("Written"), Entry::Main(Entry::of(CODE).into_owned())]);
+    let entries = BTreeSet::from([
+        entry("Written"),
+        Entry::Main(Entry::of(well_known_keys::CODE).into_owned()),
+    ]);
     let history = |range: core::ops::RangeInclusive<u32>| {
         store
             .history(
@@ -389,14 +396,10 @@ fn unknown_block_names_the_block() {
 
 #[test]
 fn captured_reads_before_an_entrys_first_file_equal_the_sdk() {
-    use crate::store::tests::{Signed, finalize, import};
-    use sc_client_api::backend::{Backend as _, NewBlockState, TrieCacheContext};
-    use sp_state_machine::Backend as _;
-
-    let mut chain = Signed::new();
+    let mut chain = crate::store::tests::Signed::new();
     chain.blocks_per_file = 32;
     chain.headers[0].number = 1;
-    let directory = scratch();
+    let directory = shukuzo_test_utils::directory::scratch();
     let store = chain.open(directory.path(), None);
     let key = [vec![0x91; 32], vec![1]].concat();
     let entry = Entry::Main(Entry::of(&key).into_owned());
@@ -407,8 +410,16 @@ fn captured_reads_before_an_entrys_first_file_equal_the_sdk() {
         } else {
             (shukuzo_test_support::history::child(parent, parent.state_root), Vec::new())
         };
-        import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
-        finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
+        crate::store::tests::import(
+            &store,
+            &header,
+            changes,
+            Vec::new(),
+            sc_client_api::backend::NewBlockState::Best,
+        )
+        .unwrap();
+        crate::store::tests::finalize(&store, &[&header], chain.justify(&header), Vec::new())
+            .unwrap();
         chain.headers.push(header);
         store.close_all().unwrap();
     }
@@ -422,7 +433,7 @@ fn captured_reads_before_an_entrys_first_file_equal_the_sdk() {
         matches!(kind, Kind::Storage(Storage::Changes(current)) if current == &entry) && *from > 2
     }));
     let expected = store
-        .state_at(chain.headers[1].hash(), TrieCacheContext::Untrusted)
+        .state_at(chain.headers[1].hash(), sc_client_api::backend::TrieCacheContext::Untrusted)
         .unwrap()
         .storage(&key)
         .unwrap();
@@ -474,7 +485,7 @@ fn captured_history_keeps_its_original_sources() {
     let entries = BTreeSet::from([entry("Written")]);
     let absent = BTreeSet::from([entry("Absent")]);
     let range = 4092..=4095;
-    let snapshots: Vec<_> = [CODE]
+    let snapshots: Vec<_> = [well_known_keys::CODE]
         .into_iter()
         .map(|key| {
             let kind = Kind::Storage(Storage::Snapshot(Entry::Main(Entry::of(key).into_owned())));
@@ -500,7 +511,7 @@ fn captured_history_keeps_its_original_sources() {
         store.close().map(|closed| assert_eq!(closed, Some(4093..=4095)))
     }
     .unwrap();
-    super::record_written(
+    crate::import::tests::record_written(
         &store,
         Storage::Snapshot(Entry::Extrinsics),
         crate::file::Range::Snapshot(4095),
@@ -525,7 +536,7 @@ fn captured_history_keeps_its_original_sources() {
     let rows = captured.rows(&absent, 4093..=4095, None).unwrap();
     crate::availability::require(&rows, &absent).unwrap();
     assert!(rows.as_slice().iter().all(
-        |crate::availability::Row { available, absent: empty, .. }| {
+        |crate::availability::Row { available, absent: empty, at: _ }| {
             absent.iter().all(|entry| available.contains(entry) && empty.contains(entry))
         }
     ));
@@ -827,7 +838,7 @@ fn point_read_counters_survive_admission_failure_and_empty_output() {
     let mut between = key("Written", 1);
     between.extend_from_slice(b"absent point counter control");
     assert_ne!(searched(4093, between), []);
-    let mut past = encode_storage_key_prefix("Kept", "Written").to_vec();
+    let mut past = frame_decode::storage::encode_storage_key_prefix("Kept", "Written").to_vec();
     past.extend_from_slice(b"absent point counter control");
     let skipped = searched(4092, past);
     assert!(skipped.is_empty(), "{skipped:?}");
@@ -936,7 +947,8 @@ fn captured_reads_take_no_files_lock() {
             );
             assert!(value.unwrap().is_some(), "point at {block}");
         }
-        let mut prefix = encode_storage_key_prefix("Kept", "Written").to_vec();
+        let mut prefix =
+            frame_decode::storage::encode_storage_key_prefix("Kept", "Written").to_vec();
         prefix.extend_from_slice(b"absent point counter control");
         for (rows, _) in history
             .point_rows(
@@ -1050,11 +1062,11 @@ fn open_row_count_matches_decoded_row_count() {
 #[test]
 fn history_point_reads_refuse_invalid_limits_entries_and_keys() {
     let chain = crate::store::tests::Signed::new();
-    let directory = scratch();
+    let directory = shukuzo_test_utils::directory::scratch();
     let store = chain.open(directory.path(), None);
     let head = store.finalized(None).unwrap().unwrap();
     let number = head.header().number;
-    let code = Entry::Main(Entry::of(CODE).into_owned());
+    let code = Entry::Main(Entry::of(well_known_keys::CODE).into_owned());
     let captured = store
         .history(
             &head,
@@ -1068,7 +1080,7 @@ fn history_point_reads_refuse_invalid_limits_entries_and_keys() {
     let (value, _) = captured.point_row(
         &code,
         number,
-        CODE,
+        well_known_keys::CODE,
         Provenance::Applied,
         &mut shukuzo_core::memory::Charge::default(),
     );
@@ -1089,8 +1101,8 @@ fn history_point_reads_refuse_invalid_limits_entries_and_keys() {
         assert!(Arc::ptr_eq(&store.core().published.load_full(), &published));
     };
     for (entry, prefix, rows, bytes, cause) in [
-        (code.clone(), CODE.to_vec(), 0, 1024, StoreError::InvalidLimit),
-        (code.clone(), CODE.to_vec(), 1, 0, StoreError::InvalidLimit),
+        (code.clone(), well_known_keys::CODE.to_vec(), 0, 1024, StoreError::InvalidLimit),
+        (code.clone(), well_known_keys::CODE.to_vec(), 1, 0, StoreError::InvalidLimit),
         (code.clone(), b":other".to_vec(), 1, 1024, StoreError::InvalidPrefix),
         (code.clone(), Vec::new(), 1, 1024, StoreError::InvalidPrefix),
         (Entry::Extrinsics, Vec::new(), 1, 1024, StoreError::InvalidSource),

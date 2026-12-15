@@ -10,20 +10,14 @@
     reason = "`pool`, `prepared`, `rpc`, `consensus`, `engines` and `runtime_apis` have their external interface at the service path, which main, the benches and the integration tests use"
 )]
 
-pub use crate::informant::Moment;
-pub use crate::pool::TransactionPool;
-pub use crate::pool::validation::Valid;
-pub use crate::prepared::{HeadExecuting, Import};
-pub use crate::rpc::{Listeners, reserve};
-pub use consensus::{Consensus, ConsensusMode, GRANDPA_VOTER, Shutdown};
-pub use engines::Engines;
-
 use core::num::NonZeroU32;
 use core::time::Duration;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub use consensus::{Consensus, ConsensusMode, GRANDPA_VOTER, Shutdown};
+pub use engines::Engines;
 use futures::future::{BoxFuture, Shared};
 use futures::{FutureExt as _, StreamExt as _};
 use parking_lot::Mutex;
@@ -63,10 +57,14 @@ use sp_core::crypto::AccountId32;
 use sp_core::traits::{SpawnEssentialNamed, SpawnNamed};
 use sp_storage::Storage;
 use substrate_frame_rpc_system::{System, SystemApiServer};
+use substrate_prometheus_endpoint::PrometheusError;
 use substrate_prometheus_endpoint::prometheus::HistogramTimer;
-use substrate_prometheus_endpoint::{PrometheusError, register};
 
-use crate::service::engines::client_error;
+pub use crate::informant::Moment;
+pub use crate::pool::TransactionPool;
+pub use crate::pool::validation::Valid;
+pub use crate::prepared::{HeadExecuting, Import};
+pub use crate::rpc::{Listeners, reserve};
 use crate::service::proof::WarpProvider;
 
 pub(crate) mod consensus;
@@ -248,6 +246,7 @@ pub const CALL_MEMO_BYTES: usize = crate::rpc::memo::CALL_MEMO_BYTES;
 /// (`rayon-core-1.13.0/src/registry.rs:162,324-334`), and rayon would otherwise build it lazily
 /// at the machine's width. Drand's pulse verification passes that loop one chunk.
 pub fn global_pool() -> Result<(), std::io::Error> {
+    // plainstyle-allow(io-error-constructor): a pool enum changes the public result type.
     rayon::ThreadPoolBuilder::new().num_threads(1).build_global().map_err(std::io::Error::other)
 }
 
@@ -278,7 +277,10 @@ pub fn chain(
 /// the family.
 fn phase(config: &Configuration, phase: &str) -> Result<Option<HistogramTimer>, PrometheusError> {
     let Some(registry) = config.prometheus_registry() else { return Ok(None) };
-    Ok(Some(register(shukuzo_store::metrics::phase(phase)?, registry)?.start_timer()))
+    Ok(Some(
+        substrate_prometheus_endpoint::register(shukuzo_store::metrics::phase(phase)?, registry)?
+            .start_timer(),
+    ))
 }
 
 /// Shukuzo's executor for sc-cli's runtime settings, with `HEAP_PAGES`: `max_runtime_instances`
@@ -377,6 +379,7 @@ fn levels(base: &Path, data: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
     let Some(below) = data.strip_prefix(base).ok().filter(|below| {
         below.components().all(|component| matches!(component, std::path::Component::Normal(_)))
     }) else {
+        // plainstyle-allow(io-error-constructor): a path enum still needs InvalidInput and both paths.
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("{} is not under the base path {}", data.display(), base.display()),
@@ -418,6 +421,7 @@ fn existing_directory(path: &Path) -> Result<bool, std::io::Error> {
 /// there leads nowhere and is refused by its path.
 fn absent(path: &Path) -> Result<bool, std::io::Error> {
     match std::fs::symlink_metadata(path) {
+        // plainstyle-allow(io-error-constructor): a link enum still needs NotFound and the link path.
         Ok(_) => Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
             format!("{} is a link whose target is missing", path.display()),
@@ -429,11 +433,13 @@ fn absent(path: &Path) -> Result<bool, std::io::Error> {
 
 /// The error `error` at `path`, naming the path.
 fn at(path: &Path, error: &std::io::Error) -> std::io::Error {
+    // plainstyle-allow(io-error-constructor): the OS error alone loses the path.
     std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
 }
 
 /// The refusal of `path`, which is not a directory where the node keeps its data.
 fn not_a_directory(path: &Path) -> std::io::Error {
+    // plainstyle-allow(io-error-constructor): a path enum still needs NotADirectory and the path.
     std::io::Error::new(
         std::io::ErrorKind::NotADirectory,
         format!("{} is not a directory", path.display()),
@@ -537,6 +543,7 @@ pub fn open_admitted(
     let mut opening = admission
         .accept(chain, pruning, resources, config.prometheus_registry(), randomness)?
         .opening()?;
+    // Bound: run at most two pieces, recovery then one unfinished close, until ready or failed.
     let store = loop {
         match opening {
             shukuzo_store::Opening::Ready(store) => break store,
@@ -572,6 +579,8 @@ pub fn identify(
     Ok(())
 }
 
+const KEY_BYTES: usize = 32;
+const HEX_BYTES: usize = 2 * KEY_BYTES;
 /// Read an existing SDK node key without creating one where the path is absent.
 ///
 /// # Errors
@@ -579,14 +588,13 @@ pub fn identify(
 /// Returns the key file's read error, an unresolved link at its name, or a key that does not
 /// decode.
 pub fn existing_node_key(config: &NodeKeyConfig) -> Result<Option<NodeKeyConfig>, std::io::Error> {
-    const KEY_BYTES: usize = 32;
-    const HEX_BYTES: usize = 2 * KEY_BYTES;
     let NodeKeyConfig::Ed25519(Secret::File(path)) = config else { return Ok(None) };
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // reason: an unresolved link already occupies the name and prevents SDK generation.
             return match std::fs::symlink_metadata(path) {
+                // plainstyle-allow(io-error-constructor): an enum still needs conversion to AlreadyExists.
                 Ok(_) => Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists)),
                 Err(metadata) if metadata.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(metadata) => Err(metadata),
@@ -607,6 +615,7 @@ pub fn existing_node_key(config: &NodeKeyConfig) -> Result<Option<NodeKeyConfig>
     bytes.fill(0);
     raw.fill(0);
     let secret =
+        // plainstyle-allow(io-error-constructor): an enum would rewrap the decoder in InvalidData.
         result.map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     Ok(Some(NodeKeyConfig::Ed25519(Secret::Input(secret))))
 }
@@ -746,7 +755,8 @@ pub fn new_partial(
         grandpa.clone(),
     )?;
     let engines = engines::live(&client, &store, select_chain, prepared, &transaction_pool);
-    let consensus = Consensus::new(Arc::clone(&store), engines, grandpa).map_err(client_error)?;
+    let consensus =
+        Consensus::new(Arc::clone(&store), engines, grandpa).map_err(engines::client_error)?;
     let import_queue = BasicQueue::new(
         consensus.clone(),
         Box::new(consensus.clone()),
@@ -822,6 +832,7 @@ fn build_pool(
                 .fuse();
             let finality = finalized.map(sc_transaction_pool_api::ChainEvent::from).fuse();
             let mut events = futures::stream::select(imports, finality);
+            // Bound: consume one event per pass until both import and finality streams end.
             while let Some(event) = events.next().await {
                 sc_transaction_pool_api::MaintainedTransactionPool::maintain(&*pool, event).await;
             }
@@ -1044,7 +1055,7 @@ fn new_full(
         Some("networking"),
         supervised(Arc::downgrade(&store), "best-block", async move {
             let mut last = best.info().best_hash;
-            // reason: a wait's error is an end the store already holds.
+            // Bound: await one commit per pass until `changed` or the wait reports the store's end.
             while let Ok(committed) = best.changed() {
                 let info = best.info();
                 if info.best_hash != last {
@@ -1292,6 +1303,7 @@ fn closing(store: std::sync::Weak<Store>) -> impl Future<Output = ()> {
     });
     async move {
         let Some(store) = store.upgrade() else { return };
+        // Bound: close and await one commit per pass until closing fails or the store ends.
         loop {
             // reason: a wait's error is an end the store already holds.
             let Ok(committed) = store.changed() else { break };

@@ -1,7 +1,7 @@
 //! What the kernel promises for every input.
 
 use shukuzo_kernel::blocks::{advance, floor};
-use shukuzo_kernel::limits::changes_end;
+use shukuzo_kernel::limits::{Depth, changes_end};
 
 /// A changes record is admitted exactly while its end fits the format's 32-bit offsets.
 pub fn a_record_is_admitted_exactly_within_its_offsets(used: u64, added: u64) {
@@ -13,6 +13,18 @@ pub fn a_record_is_admitted_exactly_within_its_offsets(used: u64, added: u64) {
 pub fn an_admitted_end_counts_every_byte_once(used: u64, added: u64) {
     if let Some(end) = changes_end(used, added) {
         assert_eq!(end - used, added);
+    }
+}
+
+/// A path with no level left alone refuses a child.
+pub fn only_an_exhausted_path_refuses_a_child(parent: Depth) {
+    assert_eq!(parent.descend().is_none(), parent.0 == 0);
+}
+
+/// A child has exactly one level fewer than its parent.
+pub fn a_child_has_one_level_fewer(parent: Depth) {
+    if let Some(child) = parent.descend() {
+        assert_eq!(child.0 + 1, parent.0);
     }
 }
 

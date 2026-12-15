@@ -1,5 +1,4 @@
-use crate::arguments;
-use crate::session::Depth;
+use crate::{arguments, session};
 use arrow::array::{AsArray as _, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::information_schema::InformationSchemaProvider;
@@ -19,6 +18,7 @@ use datafusion::logical_expr::{
     binary_expr, col, lit,
 };
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
+use shukuzo_kernel::limits::Depth;
 use std::sync::Arc;
 
 /// What a row of each relation of the default schema is.
@@ -202,7 +202,7 @@ impl TableProvider for Columns {
     ) -> Result<Vec<TableProviderFilterPushDown>> {
         let mut supported = Vec::with_capacity(filters.len());
         for filter in filters {
-            supported.push(if name_filter(filter, Depth::ROOT) {
+            supported.push(if name_filter(filter, session::STATEMENT) {
                 TableProviderFilterPushDown::Exact
             } else {
                 TableProviderFilterPushDown::Unsupported

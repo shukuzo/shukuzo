@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use arrow::array::{Array as _, AsArray as _, RecordBatch};
 use arrow::datatypes::{DataType, SchemaRef};
-use frame_decode::storage::encode_storage_key_prefix;
 use frame_metadata::v14;
 use parity_scale_codec::Encode as _;
 use serde_json::json;
@@ -27,7 +26,7 @@ fn imported_batches_use_checked_fields() {
         scale_info::meta_type::<Option<u32>>(),
         v14::StorageHasher::Identity,
     );
-    let key = encode_storage_key_prefix("Physical", "Encoded");
+    let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Encoded");
     let values = [Some(7_u32), None, Some(11_u32)];
     let states = values.map(|value| {
         BTreeMap::from([

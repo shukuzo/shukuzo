@@ -6,12 +6,13 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, FieldRef};
 use scale_bits::scale::format::Format;
 use scale_info::TypeDefPrimitive;
+use shukuzo_kernel::limits::Depth;
 
 use crate::decode::program::{
     self, Compiler, Layout, Leaf, Node, Op, Program, Region, Sequence, Skip, Tag, Tags, Variant,
     Walk,
 };
-use crate::decode::{self, DecodeError, Depth, admission};
+use crate::decode::{self, DecodeError, admission};
 use crate::memory::Charge;
 use crate::schema::alignment::AlignmentError;
 use crate::schema::declaration::{Choice, Fields, Payload, Tree, Variants, Wire};
@@ -214,17 +215,17 @@ pub(crate) fn compile_payload<'tree>(
         &mut compiler.schema.allocation,
         size_of::<Layout>() + 2 * size_of::<usize>(),
     )?;
-    let root = compiler.output(None, field, Some(&selection.nulls), Some(1), Depth::ROOT)?;
+    let root = compiler.output(None, field, Some(&selection.nulls), Some(1), decode::ARROW)?;
     let part = match payload {
-        Payload::Single(tree) => compiler.part(tree, Some(root), place, Depth::ROOT)?,
+        Payload::Single(tree) => compiler.part(tree, Some(root), place, decode::ARROW)?,
         Payload::Record(fields) => compiler.record(
             fields,
             Some(root),
             place,
-            Depth::ROOT.descend().ok_or(AlignmentError::Nesting)?,
+            decode::ARROW.descend().ok_or(AlignmentError::Nesting)?,
         )?,
         Payload::Unit => {
-            compiler.part(&Tree::Record(Vec::new()), Some(root), place, Depth::ROOT)?
+            compiler.part(&Tree::Record(Vec::new()), Some(root), place, decode::ARROW)?
         }
     };
     let recursive = compiler.resolve()?;
@@ -282,7 +283,7 @@ impl Compiler<Target<'_>> {
         // A body is enqueued once per local definition, even when it refers back to itself.
         while let Some(&(scope, tree)) = self.schema.pending.get(bodies.len()) {
             self.schema.scope = scope;
-            bodies.push(self.part(tree, None, Place::Ordinary, Depth::ROOT)?.pass);
+            bodies.push(self.part(tree, None, Place::Ordinary, decode::ARROW)?.pass);
         }
         for &(walk, recursive) in &self.schema.references {
             let inner = *program::entry(&bodies, recursive);
@@ -624,7 +625,7 @@ impl Compiler<Target<'_>> {
         let Some(node) = output else { return Ok(Part { pass, write: None, direct: false }) };
         let child = program::first_child(program::entry(&self.nodes, node));
         let item = self.operation(&part);
-        let growth = admission::coefficient(self.data(child), Depth::ROOT);
+        let growth = admission::coefficient(self.data(child), decode::ARROW);
         let fixed = if part.direct {
             decode::fixed::fixed(&self.ops, &self.nodes, item, child)
         } else {

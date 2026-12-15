@@ -1,31 +1,32 @@
 use core::assert_matches;
 use core::num::NonZeroU32;
 use core::ops::ControlFlow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::sync::Arc;
+
 use either::Either;
-use frame_decode::storage::encode_storage_key_prefix;
 use frame_metadata::v14;
 use parity_scale_codec::Encode as _;
-use scale_info::meta_type;
+use redb::{ReadableDatabase as _, TableHandle as _};
+use sc_client_api::backend::Backend as _;
 use serde_json::json;
 use shukuzo_core::block::Header;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::chain::{Request, Spec};
 use shukuzo_store::finality::Finalized;
-use shukuzo_store::proof::Proof;
 use shukuzo_store::proof::kind::Kind;
+use shukuzo_store::proof::{self, Proof};
 use shukuzo_store::pruning::Pruning;
-use shukuzo_store::{ErrorKind, Store, StoreError, proof};
+use shukuzo_store::{ErrorKind, Store, StoreError};
 use shukuzo_test_support::justification;
-use shukuzo_test_support::runtime::{executor, metadata_code, storage_metadata};
+use shukuzo_test_support::runtime::executor;
 use sp_consensus_grandpa::AuthorityPair;
-use sp_core::{H256, Pair as _};
+use sp_core::Pair as _;
 use sp_runtime::traits::BlakeTwo256;
-use sp_storage::well_known_keys::CODE;
+use sp_state_machine::backend::AsTrieBackend as _;
 use sp_storage::{ChildInfo, StateVersion};
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::sync::Arc;
 
 fn decode(
     proof: &Proof,
@@ -51,7 +52,7 @@ struct Closed {
 const KEPT: [u32; 8] = [4087, 4088, 4089, 4090, 4091, 4092, 4094, 4095];
 
 fn prefix() -> Vec<u8> {
-    encode_storage_key_prefix("Proof", "Value").to_vec()
+    frame_decode::storage::encode_storage_key_prefix("Proof", "Value").to_vec()
 }
 
 fn keys() -> BTreeSet<Vec<u8>> {
@@ -80,16 +81,19 @@ fn narrow(store: &Store) -> Result<Proof, StoreError> {
 }
 
 fn closed() -> Closed {
-    let metadata = storage_metadata(
+    let metadata = shukuzo_test_support::runtime::storage_metadata(
         ("Proof", 0),
         "Proof",
         "Value",
-        v14::StorageEntryType::Plain(meta_type::<u32>()),
+        v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
     );
     let prefix = prefix();
     let child = child();
     let top = [
-        (CODE.to_vec(), metadata_code(1, 1, metadata)),
+        (
+            sp_storage::well_known_keys::CODE.to_vec(),
+            shukuzo_test_support::runtime::metadata_code(1, 1, metadata),
+        ),
         (prefix.clone(), 10_u32.encode()),
         (b"short".to_vec(), vec![9; 80]),
         (b"empty".to_vec(), vec![]),
@@ -103,7 +107,7 @@ fn closed() -> Closed {
         "name": "generated", "id": "generated", "bootNodes": [],
         "genesis": {"raw": {"top": top, "childrenDefault": {"0x6368696c64": {"0x": "0x", "0x6b6579": format!("0x{}", hex::encode([3;80]))}}}},
         "shukuzo": {
-            "hardForks": [{"setId": 9, "block": [H256::zero(),1], "authorities": [[first_key.public(),1]], "lastFinalized": null}]
+            "hardForks": [{"setId": 9, "block": [sp_core::H256::zero(),1], "authorities": [[first_key.public(),1]], "lastFinalized": null}]
         }
     });
     let executor = executor();
@@ -343,8 +347,6 @@ fn proves_as_the_sdk(
     identity: Option<ChildInfo>,
     selected: &BTreeSet<Vec<u8>>,
 ) {
-    use sc_client_api::backend::Backend as _;
-    use sp_state_machine::backend::AsTrieBackend as _;
     let produced = proof::produce::point(store, at, identity.clone(), selected, None).unwrap();
     let Kind::Point { proof, block: _, child: _, rows: _ } = &produced.kind else {
         panic!("point")
@@ -416,7 +418,9 @@ fn proofs_offline_verified() {
     let justified = kept
         .iter()
         .rev()
-        .find(|proof| matches!(proof.kind, Kind::Point { block: 4095, .. }))
+        .find(|proof| {
+            matches!(proof.kind, Kind::Point { block: 4095, child: _, rows: _, proof: _ })
+        })
         .unwrap();
     assert!(matches!(
         justified.verify(&wrong_authority, &budget),
@@ -511,7 +515,6 @@ fn full_row_history_answers_without_commitment_table() {
     );
     drop(store);
     let tables = || {
-        use redb::{ReadableDatabase as _, TableHandle as _};
         let db = redb::Database::open(directory.path().join("store.redb")).unwrap();
         let read = db.begin_read().unwrap();
         read.list_tables()

@@ -1,7 +1,7 @@
 use crate::error::Refusal;
 use crate::flight::slots::{Claim, Reading, Slots};
 use crate::session::pool::Pool;
-use crate::session::{Declaration, Depth, Head, Session};
+use crate::session::{self, Declaration, Head, Session};
 use crate::{status, table};
 use arrow::array::{
     Array as _, ArrayRef, AsArray as _, FixedSizeListArray, GenericByteViewArray, ListArray,
@@ -47,6 +47,7 @@ use parking_lot::Mutex;
 use prost::Message as _;
 use prost::bytes::Bytes;
 use shukuzo_core::block::Block;
+use shukuzo_kernel::limits::Depth;
 use sp_runtime::generic::BlockId;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -576,7 +577,7 @@ impl FlightService for Server {
         let query = query(&request)?;
         let claim = self.slots.claim(self.bytes)?;
         let batches = Box::pin(self.execute(query, at.as_ref())).await?;
-        representable(batches.schema().fields(), "", Depth::ROOT)?;
+        representable(batches.schema().fields(), "", session::STATEMENT)?;
         let mut schema = batches.schema().as_ref().clone();
         // reason: Session and discovery attach result status before a stream enters Flight; the
         // FlightInfo states it once, as its application metadata.
@@ -628,7 +629,7 @@ impl FlightService for Server {
                 (Arc::new(schema), None)
             }
         };
-        representable(schema.fields(), "", Depth::ROOT)?;
+        representable(schema.fields(), "", session::STATEMENT)?;
         let result = SchemaResult::try_from(SchemaAsIpc::new(&schema, &self.ipc_options))
             .map_err(|error| Status::internal(format!("{error}")))?;
         Ok(Response::new(result))
@@ -1124,7 +1125,7 @@ pub(crate) fn compact(
         let Some(batch) = input.try_next().await? else { return Ok(None) };
         let (parts, mut columns, rows) = batch.into_parts();
         for column in &mut columns {
-            *column = compact_array(column, &reservation, Depth::ROOT)?;
+            *column = compact_array(column, &reservation, session::STATEMENT)?;
         }
         let compacted = RecordBatch::try_new_with_options(
             parts,

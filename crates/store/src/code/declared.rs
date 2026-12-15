@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub(crate) mod compile;
-mod definition;
+pub(crate) mod definition;
 pub(crate) mod reader;
 
 pub use reader::{

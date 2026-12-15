@@ -1,14 +1,17 @@
 //! Index sources are derived from each runtime's metadata, so these tests exercise the one
 //! derivation that closing, import and pruning share.
 
-use crate::pruning::{Count, Pruning, Request, indices};
-use crate::{ErrorKind, StoreError, schema};
-use frame_decode::storage::encode_storage_key_prefix;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
 use frame_metadata::{RuntimeMetadata, v14, v15, v16};
 use scale_info::form::PortableForm;
-use scale_info::{Path, TypeInfo, meta_type};
+use scale_info::{Path, TypeInfo};
 use shukuzo_core::merkle::Entry;
-use std::collections::{BTreeMap, BTreeSet};
+
+use crate::pruning::{Count, Pruning, Request};
+use crate::{ErrorKind, StoreError, schema};
 
 pub(crate) mod retention;
 
@@ -78,25 +81,28 @@ fn type_path<T: TypeInfo>() -> Path<PortableForm> {
 }
 
 fn entry(name: &str) -> Entry {
-    Entry::Main(Entry::of(&encode_storage_key_prefix("ActualStorage", name)).into_owned())
+    Entry::Main(
+        Entry::of(&frame_decode::storage::encode_storage_key_prefix("ActualStorage", name))
+            .into_owned(),
+    )
 }
 
 fn metadata() -> [RuntimeMetadata; 3] {
     let entries = [
-        ("First", meta_type::<Key>(), vec![v14::StorageHasher::Identity]),
-        ("Second", meta_type::<Key>(), vec![v14::StorageHasher::Twox64Concat]),
-        ("Counted", meta_type::<Key>(), vec![v14::StorageHasher::Blake2_128Concat]),
-        ("Opaque", meta_type::<Key>(), vec![v14::StorageHasher::Blake2_256]),
-        ("Alias", meta_type::<OtherKey>(), vec![v14::StorageHasher::Identity]),
+        ("First", scale_info::meta_type::<Key>(), vec![v14::StorageHasher::Identity]),
+        ("Second", scale_info::meta_type::<Key>(), vec![v14::StorageHasher::Twox64Concat]),
+        ("Counted", scale_info::meta_type::<Key>(), vec![v14::StorageHasher::Blake2_128Concat]),
+        ("Opaque", scale_info::meta_type::<Key>(), vec![v14::StorageHasher::Blake2_256]),
+        ("Alias", scale_info::meta_type::<OtherKey>(), vec![v14::StorageHasher::Identity]),
         (
             "Tuple",
-            meta_type::<(u16, Key)>(),
+            scale_info::meta_type::<(u16, Key)>(),
             vec![v14::StorageHasher::Blake2_256, v14::StorageHasher::Twox64Concat],
         ),
-        ("WholeTuple", meta_type::<(u16, Key)>(), vec![v14::StorageHasher::Identity]),
+        ("WholeTuple", scale_info::meta_type::<(u16, Key)>(), vec![v14::StorageHasher::Identity]),
         (
             "Repeated",
-            meta_type::<(Key, Key)>(),
+            scale_info::meta_type::<(Key, Key)>(),
             vec![v14::StorageHasher::Identity, v14::StorageHasher::Twox64Concat],
         ),
     ]
@@ -104,14 +110,14 @@ fn metadata() -> [RuntimeMetadata; 3] {
     .map(|(name, key, hashers)| v14::StorageEntryMetadata {
         name,
         modifier: v14::StorageEntryModifier::Default,
-        ty: v14::StorageEntryType::Map { hashers, key, value: meta_type::<u32>() },
+        ty: v14::StorageEntryType::Map { hashers, key, value: scale_info::meta_type::<u32>() },
         default: vec![0; 4],
         docs: vec![],
     })
     .chain([v14::StorageEntryMetadata {
         name: "Counter",
         modifier: v14::StorageEntryModifier::Default,
-        ty: v14::StorageEntryType::Plain(meta_type::<u32>()),
+        ty: v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
         default: vec![0; 4],
         docs: vec![],
     }])
@@ -126,8 +132,12 @@ fn metadata() -> [RuntimeMetadata; 3] {
             error: None,
             index: 0,
         }],
-        v14::ExtrinsicMetadata { ty: meta_type::<()>(), version: 4, signed_extensions: vec![] },
-        meta_type::<()>(),
+        v14::ExtrinsicMetadata {
+            ty: scale_info::meta_type::<()>(),
+            version: 4,
+            signed_extensions: vec![],
+        },
+        scale_info::meta_type::<()>(),
     );
     let outer_enums =
         v15::OuterEnums { call_enum_ty: v14.ty, event_enum_ty: v14.ty, error_enum_ty: v14.ty };
@@ -213,8 +223,8 @@ type Sources = BTreeMap<Entry, BTreeMap<Entry, Vec<usize>>>;
 fn sources(metadata: &RuntimeMetadata) -> Result<Sources, StoreError> {
     let pallets = schema::pallets(metadata).expect("portable metadata");
     let types = shukuzo_core::schema::registry(metadata).expect("portable metadata");
-    let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(1 << 24).unwrap());
-    indices(types, &pallets, None, &mut budget.charge(0)?)
+    let budget = Arc::new(shukuzo_core::memory::Budget::new(1 << 24).unwrap());
+    crate::pruning::indices(types, &pallets, None, &mut budget.charge(0)?)
 }
 
 #[test]
@@ -329,20 +339,22 @@ fn index_candidates_release_discarded_sources() {
     for metadata in metadata() {
         let pallets = schema::pallets(&metadata).unwrap();
         let registry = shukuzo_core::schema::registry(&metadata).unwrap();
-        let budget = std::sync::Arc::new(shukuzo_core::memory::Budget::new(1 << 20).unwrap());
+        let budget = Arc::new(shukuzo_core::memory::Budget::new(1 << 20).unwrap());
         let before = budget.remaining();
         let mut charge = budget.charge(0).unwrap();
-        let candidates = indices(registry, &pallets, Some(&selected), &mut charge).unwrap();
+        let candidates =
+            crate::pruning::indices(registry, &pallets, Some(&selected), &mut charge).unwrap();
         assert!(candidates.is_empty(), "a single source is not an index candidate");
         assert_eq!(charge.bytes(), 0, "discarded candidates retain no charge");
         assert_eq!(budget.remaining(), before);
 
         let selected = BTreeSet::from([Entry::Index(type_path::<Key>())]);
-        let kept = indices(registry, &pallets, Some(&selected), &mut charge).unwrap();
+        let kept =
+            crate::pruning::indices(registry, &pallets, Some(&selected), &mut charge).unwrap();
         let retained = charge.bytes();
         assert!(retained > 0);
         let mut all_charge = budget.charge(0).unwrap();
-        let all = indices(registry, &pallets, None, &mut all_charge).unwrap();
+        let all = crate::pruning::indices(registry, &pallets, None, &mut all_charge).unwrap();
         assert_eq!(all, kept);
         assert_eq!(all_charge.bytes(), retained);
         drop((all, kept));
@@ -353,9 +365,6 @@ fn index_candidates_release_discarded_sources() {
 
 #[test]
 fn index_candidates_refuse_and_release_query_admission() {
-    use core::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
     for metadata in metadata() {
         let pallets = schema::pallets(&metadata).unwrap();
         let registry = shukuzo_core::schema::registry(&metadata).unwrap();
@@ -379,7 +388,7 @@ fn index_candidates_refuse_and_release_query_admission() {
         for maximum in [1, 2048] {
             limit.store(maximum, Ordering::Relaxed);
             assert_eq!(
-                indices(registry, &pallets, None, &mut charge).unwrap_err().kind(),
+                crate::pruning::indices(registry, &pallets, None, &mut charge).unwrap_err().kind(),
                 ErrorKind::Exhausted,
             );
             assert_eq!(charge.bytes(), 0);
@@ -387,7 +396,7 @@ fn index_candidates_refuse_and_release_query_admission() {
             assert_eq!(budget.remaining(), budget.limit());
         }
         limit.store(usize::MAX, Ordering::Relaxed);
-        let candidates = indices(registry, &pallets, None, &mut charge).unwrap();
+        let candidates = crate::pruning::indices(registry, &pallets, None, &mut charge).unwrap();
         assert!(candidates.contains_key(&Entry::Index(type_path::<Key>())));
         assert!(charge.bytes() > 0);
         assert_eq!(current.load(Ordering::Relaxed), charge.bytes());

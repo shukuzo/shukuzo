@@ -24,12 +24,11 @@ use serde_json::{Value, json};
 use shukuzo_store::chain::Request;
 use shukuzo_store::{ChainInput, Checked, ErrorKind, Store, StoreError, genesis};
 use shukuzo_test_utils::allocations::Counting;
-use sp_core::{H256, ed25519};
+use sp_core::ed25519;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::StateVersion;
 
 use crate::support::chain::chain;
-use shukuzo_test_support::runtime::executor;
 
 /// The caller-drawn values of every store these tests create.
 pub(crate) const RANDOMNESS: shukuzo_store::Randomness =
@@ -71,9 +70,14 @@ fn blocks_per_file_is_recorded_and_refused_before_recovery() {
     for stored in [32, 64, 4096] {
         let path = root.path().join(stored.to_string());
         let configured = |blocks| {
-            Request::new(&document, &executor(), Some(NonZeroU32::new(blocks).unwrap()), None)
-                .unwrap()
-                .0
+            Request::new(
+                &document,
+                &shukuzo_test_support::runtime::executor(),
+                Some(NonZeroU32::new(blocks).unwrap()),
+                None,
+            )
+            .unwrap()
+            .0
         };
         let identity = configured(stored).identity(0);
         drop(open_chain(&path, configured(stored)).unwrap());
@@ -112,7 +116,12 @@ fn a_declared_file_range_is_the_new_stores() {
         if let Some(blocks) = blocks {
             input["shukuzo"]["blocksPerFile"] = json!(blocks);
         }
-        Request::new(&serde_json::to_vec(&input).unwrap(), &executor(), None, None)
+        Request::new(
+            &serde_json::to_vec(&input).unwrap(),
+            &shukuzo_test_support::runtime::executor(),
+            None,
+            None,
+        )
     };
     let store = open_chain(&path, declared(Some(64)).unwrap().0).unwrap();
     assert_eq!(store.chain().blocks_per_file(), 64);
@@ -379,7 +388,12 @@ fn input() -> Value {
 }
 
 fn chain_of(input: &Value) -> Result<(Request, sp_storage::Storage), StoreError> {
-    Request::new(&serde_json::to_vec(input).unwrap(), &executor(), NonZeroU32::new(32), None)
+    Request::new(
+        &serde_json::to_vec(input).unwrap(),
+        &shukuzo_test_support::runtime::executor(),
+        NonZeroU32::new(32),
+        None,
+    )
 }
 
 fn open_chain(path: &Path, chain: Request) -> Result<Arc<Store>, StoreError> {
@@ -443,7 +457,13 @@ fn cosmetic_chain_spec_edit_opens() {
     assert_eq!(store.chain().name(), "renamed chain");
     drop(store);
     let pretty = serde_json::to_vec_pretty(&edited).unwrap();
-    let (chain, _) = Request::new(&pretty, &executor(), NonZeroU32::new(32), None).unwrap();
+    let (chain, _) = Request::new(
+        &pretty,
+        &shukuzo_test_support::runtime::executor(),
+        NonZeroU32::new(32),
+        None,
+    )
+    .unwrap();
     assert_eq!(chain.identity(0), identity);
     drop(open_input(directory.path(), &original).unwrap());
 }
@@ -484,14 +504,14 @@ fn code_substitute_above_the_head_binds_nothing() {
 fn fork_and_bad_blocks_are_read_from_the_document_at_each_start() {
     let directory = shukuzo_test_utils::directory::scratch();
     let mut document = input();
-    let (fork, bad) = ((7, H256::repeat_byte(7)), H256::repeat_byte(9));
+    let (fork, bad) = ((7, sp_core::H256::repeat_byte(7)), sp_core::H256::repeat_byte(9));
     document["forkBlocks"] = json!([fork]);
     document["badBlocks"] = json!([bad]);
     let store = bootstrap(directory.path(), &document);
     assert_eq!(store.chain().fork_blocks(), &Some(vec![fork]));
     assert_eq!(store.chain().bad_blocks(), &Some([bad].into()));
     drop(store);
-    let (fork, bad) = ((8, H256::repeat_byte(8)), H256::repeat_byte(10));
+    let (fork, bad) = ((8, sp_core::H256::repeat_byte(8)), sp_core::H256::repeat_byte(10));
     document["forkBlocks"] = json!([fork]);
     document["badBlocks"] = json!([bad]);
     let store = open_input(directory.path(), &document).unwrap();
@@ -668,9 +688,13 @@ fn interpretation_changes_refused_before_recovery() {
     let stored_genesis = store.chain().genesis().hash();
     drop(store);
     future["genesis"]["raw"]["top"]["0x61"] = json!("0x6368616e676564");
-    let (changed, _) =
-        Request::new(&serde_json::to_vec(&future).unwrap(), &executor(), NonZeroU32::new(32), None)
-            .unwrap();
+    let (changed, _) = Request::new(
+        &serde_json::to_vec(&future).unwrap(),
+        &shukuzo_test_support::runtime::executor(),
+        NonZeroU32::new(32),
+        None,
+    )
+    .unwrap();
     assert_ne!(changed.identity(0).0, identity.0);
     assert_eq!(changed.identity(0).1, identity.1);
     assert!(

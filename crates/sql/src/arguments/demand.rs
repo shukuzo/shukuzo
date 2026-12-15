@@ -3,7 +3,7 @@
 use crate::arguments::{
     Arguments, ColumnNames, Columns, column_path, qualifier, select_sources, table_function,
 };
-use crate::session::Depth;
+use crate::session;
 use datafusion::sql::sqlparser::ast::{
     Query, Select, SelectItem, SetExpr, Spanned as _, TableAlias, TableFactor, Visit as _,
 };
@@ -85,7 +85,7 @@ fn projected<'query>(query: &'query Query, alias: &TableAlias) -> Option<&'query
     }
     if select.projection.iter().all(|item| match item {
         SelectItem::ExprWithAlias { expr, alias: _ } | SelectItem::UnnamedExpr(expr) => {
-            column_path(expr, Depth::ROOT).is_some()
+            column_path(expr, session::STATEMENT).is_some()
         }
         SelectItem::ExprWithAliases { expr: _, aliases: _ }
         | SelectItem::Wildcard(_)
@@ -99,13 +99,13 @@ fn projected<'query>(query: &'query Query, alias: &TableAlias) -> Option<&'query
 
 fn projected_alias(item: &SelectItem) -> Option<(&str, Vec<String>)> {
     let SelectItem::ExprWithAlias { expr, alias } = item else { return None };
-    Some((alias.value.as_str(), column_path(expr, Depth::ROOT)?))
+    Some((alias.value.as_str(), column_path(expr, session::STATEMENT)?))
 }
 
 fn exposed_without_alias(select: &Select, source: &[String]) -> bool {
     for item in &select.projection {
         if let SelectItem::UnnamedExpr(expr) = item
-            && column_path(expr, Depth::ROOT).as_deref() == Some(source)
+            && column_path(expr, session::STATEMENT).as_deref() == Some(source)
         {
             return true;
         }

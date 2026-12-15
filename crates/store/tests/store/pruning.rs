@@ -3,8 +3,6 @@ use core::num::NonZeroU32;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::{ErrorKind, Store, StoreError};
 
-use crate::support::chain::chain;
-
 #[test]
 fn a_malformed_pruning_record_is_refused_before_recovery() {
     let directory = shukuzo_test_utils::directory::scratch();
@@ -34,7 +32,7 @@ fn pruning_is_a_store_fact() {
     let open = |path: &std::path::Path, pruning: Option<Pruning>| {
         Store::open(
             path,
-            chain(&[shukuzo_test_support::spec::small_genesis()]),
+            crate::support::chain::chain(&[shukuzo_test_support::spec::small_genesis()]),
             pruning,
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),

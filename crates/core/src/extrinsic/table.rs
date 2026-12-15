@@ -12,7 +12,7 @@ use parity_scale_codec::Decode as _;
 use sp_runtime::generic::Preamble;
 
 use crate::decode::program::{Binding, Decoder, Program, Selection};
-use crate::decode::{Column, Depth, admission};
+use crate::decode::{Column, admission};
 use crate::extrinsic::{Envelope, ExtrinsicError};
 use crate::memory::Charge;
 use crate::schema::declaration::{Runtime, Tree};
@@ -446,7 +446,7 @@ impl DeclaredBody {
             }
             match member.name().as_str() {
                 "preamble" => {
-                    admission::builder(admit, &DataType::UInt8, Depth::ROOT)?;
+                    admission::builder(admit, &DataType::UInt8, crate::decode::ARROW)?;
                     admission::rows(admit, &DataType::UInt8, rows)?;
                     values.push(Arc::new(UInt8Array::from_iter(headers.iter().copied())));
                 }
@@ -493,7 +493,7 @@ impl DeclaredBody {
         let mut parts: Vec<ArrayRef> = Vec::with_capacity(fields.len());
         for field in fields {
             if field.name() == "tag" {
-                admission::builder(admit, &DataType::Utf8View, Depth::ROOT)?;
+                admission::builder(admit, &DataType::Utf8View, crate::decode::ARROW)?;
                 admission::rows(admit, &DataType::Utf8View, versions.len())?;
                 let mut builder = StringViewBuilder::with_capacity(versions.len());
                 for version in versions {

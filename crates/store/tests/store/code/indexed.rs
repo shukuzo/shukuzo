@@ -4,16 +4,15 @@ use std::sync::Arc;
 use arrow::array::{Array as _, AsArray as _, BooleanArray, ListArray, RecordBatch, UInt32Array};
 use frame_metadata::{RuntimeMetadataPrefixed, v14, v15};
 use parity_scale_codec::Encode;
-use scale_info::{TypeInfo, meta_type};
+use scale_info::TypeInfo;
 use serde_json::json;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::Store;
 use shukuzo_store::file::Kind;
 use sp_runtime::generic::UncheckedExtrinsic;
-use sp_storage::StateVersion;
-use sp_storage::well_known_keys::CODE;
+use sp_storage::{StateVersion, well_known_keys};
 
-use crate::code::{Phase, advance, file, history, metadata_code, metadata_runtime, written};
+use crate::code::{Phase, written};
 
 #[expect(trivial_numeric_casts, reason = "the derived encoder casts each variant index")]
 mod shapes;
@@ -62,7 +61,7 @@ fn metadata_version_keeps_schema_range() {
                 entries: vec![v14::StorageEntryMetadata {
                     name: "Encoded",
                     modifier: v14::StorageEntryModifier::Optional,
-                    ty: v14::StorageEntryType::Plain(meta_type::<Vec<Record>>()),
+                    ty: v14::StorageEntryType::Plain(scale_info::meta_type::<Vec<Record>>()),
                     default: Vec::new(),
                     docs: Vec::new(),
                 }],
@@ -76,18 +75,18 @@ fn metadata_version_keeps_schema_range() {
         }],
         v15::ExtrinsicMetadata {
             version: 4,
-            address_ty: meta_type::<()>(),
-            signature_ty: meta_type::<()>(),
-            call_ty: meta_type::<Call>(),
-            extra_ty: meta_type::<()>(),
+            address_ty: scale_info::meta_type::<()>(),
+            signature_ty: scale_info::meta_type::<()>(),
+            call_ty: scale_info::meta_type::<Call>(),
+            extra_ty: scale_info::meta_type::<()>(),
             signed_extensions: Vec::new(),
         },
-        meta_type::<()>(),
+        scale_info::meta_type::<()>(),
         Vec::new(),
         v15::OuterEnums {
-            call_enum_ty: meta_type::<Call>(),
-            event_enum_ty: meta_type::<()>(),
-            error_enum_ty: meta_type::<()>(),
+            call_enum_ty: scale_info::meta_type::<Call>(),
+            event_enum_ty: scale_info::meta_type::<()>(),
+            error_enum_ty: scale_info::meta_type::<()>(),
         },
         // V15 declares no aggregate extrinsic type, so a custom value registers the V14
         // declaration's SDK extrinsic in the registry both versions share.
@@ -95,7 +94,7 @@ fn metadata_version_keeps_schema_range() {
             map: BTreeMap::from([(
                 "extrinsic",
                 v15::CustomValueMetadata {
-                    ty: meta_type::<UncheckedExtrinsic<(), Call, (), ()>>(),
+                    ty: scale_info::meta_type::<UncheckedExtrinsic<(), Call, (), ()>>(),
                     value: Vec::new(),
                 },
             )]),
@@ -124,13 +123,16 @@ fn metadata_version_keeps_schema_range() {
         ty: v15.ty,
     };
     assert_eq!(v14.types, v15.types);
-    let codes = [metadata_code(1, 1, v14.clone().into()), metadata_code(1, 1, v15.clone().into())];
+    let codes = [
+        crate::code::metadata_code(1, 1, v14.clone().into()),
+        crate::code::metadata_code(1, 1, v15.clone().into()),
+    ];
     let declarations = [RuntimeMetadataPrefixed::from(v14), v15.into()];
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Encoded");
     let states: Vec<_> = (0..4)
         .map(|block| {
             BTreeMap::from([
-                (CODE.to_vec(), codes[usize::from(block >= 2)].clone()),
+                (well_known_keys::CODE.to_vec(), codes[usize::from(block >= 2)].clone()),
                 (
                     key.to_vec(),
                     vec![
@@ -145,11 +147,12 @@ fn metadata_version_keeps_schema_range() {
     let states = crate::code::after_bootstrap(&states);
     let first = crate::code::first_before_file_end(states.len());
     let states = crate::code::through_file_range(&states, first);
-    let (_directory, source, headers, mut authority, document) = history(&states, first, json!({}));
+    let (_directory, source, headers, mut authority, document) =
+        crate::code::history(&states, first, json!({}));
     crate::code::advance_through(&source, &mut authority, &headers, &states);
     let snapshots = crate::code::bootstrap_snapshots(&source, &key, first);
     let snapshot = &snapshots[1];
-    let changes = file(
+    let changes = crate::code::file(
         &source,
         &Kind::Storage(shukuzo_store::file::Storage::Changes(Entry::Main(
             Entry::of(&key).into_owned(),
@@ -197,7 +200,7 @@ fn metadata_version_keeps_schema_range() {
 fn list_and_binary_values_decode_by_block() {
     let cases = [
         (
-            meta_type::<Vec<Item>>(),
+            scale_info::meta_type::<Vec<Item>>(),
             vec![
                 vec![Item::Branch(vec![11]), Item::Leaf(3)].encode(),
                 vec![Item::Leaf(5), Item::Branch(vec![]), Item::Leaf(7)].encode(),
@@ -206,7 +209,7 @@ fn list_and_binary_values_decode_by_block() {
             ],
         ),
         (
-            meta_type::<Vec<Vec<u32>>>(),
+            scale_info::meta_type::<Vec<Vec<u32>>>(),
             vec![
                 vec![vec![3_u32], vec![]].encode(),
                 vec![vec![], vec![7_u32, 9]].encode(),
@@ -215,7 +218,7 @@ fn list_and_binary_values_decode_by_block() {
             ],
         ),
         (
-            meta_type::<Vec<u8>>(),
+            scale_info::meta_type::<Vec<u8>>(),
             vec![
                 vec![3_u8, 5].encode(),
                 vec![7_u8, 9, 11].encode(),
@@ -225,21 +228,24 @@ fn list_and_binary_values_decode_by_block() {
         ),
     ];
     for (shape, values) in cases {
-        let code = metadata_runtime(1, shape, v14::StorageHasher::Identity);
+        let code = crate::code::metadata_runtime(1, shape, v14::StorageHasher::Identity);
         let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Encoded");
         let states: Vec<_> = values
             .iter()
             .map(|value| {
-                BTreeMap::from([(CODE.to_vec(), code.clone()), (key.to_vec(), value.clone())])
+                BTreeMap::from([
+                    (well_known_keys::CODE.to_vec(), code.clone()),
+                    (key.to_vec(), value.clone()),
+                ])
             })
             .collect();
         let states = crate::code::after_bootstrap(&states);
         let bootstrap = crate::code::first_before_file_end(states.len());
         let states = crate::code::through_file_range(&states, bootstrap);
         let (_directory, source, headers, mut authority, _) =
-            history(&states, bootstrap, json!({}));
+            crate::code::history(&states, bootstrap, json!({}));
         crate::code::advance_through(&source, &mut authority, &headers, &states);
-        let bytes = file(
+        let bytes = crate::code::file(
             &source,
             &Kind::Storage(shukuzo_store::file::Storage::Changes(Entry::Main(
                 Entry::of(&key).into_owned(),
@@ -262,12 +268,12 @@ fn list_and_binary_values_decode_by_block() {
         assert_eq!(blocks.values().as_ref(), &[2, 3, 4].map(|block| bootstrap + block));
         let value = batch.column_by_name("value").unwrap();
         assert_eq!(value.null_count(), 0);
-        if shape == meta_type::<Vec<u8>>() {
+        if shape == scale_info::meta_type::<Vec<u8>>() {
             assert_eq!(value.data_type(), &arrow::datatypes::DataType::BinaryView);
             let actual: Vec<&[u8]> =
                 (0..value.len()).map(|row| value.as_binary_view().value(row)).collect();
             assert_eq!(actual, [&[7_u8, 9, 11][..], &[][..], &[13_u8, 17][..]]);
-        } else if shape == meta_type::<Vec<Vec<u32>>>() {
+        } else if shape == scale_info::meta_type::<Vec<Vec<u32>>>() {
             let lists = value.as_any().downcast_ref::<ListArray>().unwrap();
             assert_eq!(
                 nested_u32_lists(lists),
@@ -344,7 +350,11 @@ fn decoded_item_lists(lists: &ListArray) -> Vec<Vec<DecodedItem>> {
 
 #[test]
 fn indexed_empty_values_are_distinct() {
-    let code = metadata_runtime(1, meta_type::<Vec<Option<u32>>>(), v14::StorageHasher::Identity);
+    let code = crate::code::metadata_runtime(
+        1,
+        scale_info::meta_type::<Vec<Option<u32>>>(),
+        v14::StorageHasher::Identity,
+    );
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Encoded");
     let values = [
         Some(vec![]),
@@ -360,7 +370,7 @@ fn indexed_empty_values_are_distinct() {
     let states: Vec<_> = values
         .iter()
         .map(|value| {
-            let mut state = BTreeMap::from([(CODE.to_vec(), code.clone())]);
+            let mut state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code.clone())]);
             if let Some(value) = value {
                 let _ = state.insert(key.to_vec(), value.encode());
             }
@@ -370,13 +380,20 @@ fn indexed_empty_values_are_distinct() {
     let states = crate::code::after_bootstrap(&states);
     let first = crate::code::first_before_file_end(states.len());
     let states = crate::code::through_file_range(&states, first);
-    let (_directory, source, headers, mut authority, document) = history(&states, first, json!({}));
+    let (_directory, source, headers, mut authority, document) =
+        crate::code::history(&states, first, json!({}));
     for index in 1..states.len() {
-        advance(&source, &mut authority, &headers[index], &states[index - 1], &states[index]);
+        crate::code::advance(
+            &source,
+            &mut authority,
+            &headers[index],
+            &states[index - 1],
+            &states[index],
+        );
     }
     let snapshots = crate::code::bootstrap_snapshots(&source, &key, first);
     let snapshot = &snapshots[1];
-    let changes = file(
+    let changes = crate::code::file(
         &source,
         &Kind::Storage(shukuzo_store::file::Storage::Changes(Entry::Main(
             Entry::of(&key).into_owned(),

@@ -9,7 +9,7 @@ use parity_scale_codec::{Compact, Decode as _};
 
 use crate::decode::program::{self, Leaf, Padded};
 use crate::decode::{DecodeError, admission};
-use crate::memory::Charge;
+use crate::memory::{Charge, MemoryError};
 
 /// The view for each arm in declaration order. Long names share one immutable block.
 pub(super) struct Tags {
@@ -120,7 +120,23 @@ impl Views {
 
     pub(super) fn append(&mut self, bytes: &[u8], admit: &mut Charge) -> Result<(), DecodeError> {
         if bytes.len() > program::INLINE_NAME_BYTES {
-            admission::vector::<u8>(admit, bytes.len())?;
+            program::extent(self.bytes.len(), program::to_u64(bytes.len()))?;
+            let needed = self
+                .bytes
+                .len()
+                .checked_add(bytes.len())
+                .ok_or(DecodeError::Memory(MemoryError::Overflow))?;
+            if needed > self.bytes.capacity() {
+                let limit = program::to_usize(i32::MAX.unsigned_abs());
+                let next = self.bytes.capacity().saturating_mul(2).min(limit).max(needed);
+                let grow = next - self.bytes.capacity();
+                let before = admit.bytes();
+                admission::vector::<u8>(admit, grow)?;
+                if self.bytes.try_reserve_exact(next - self.bytes.len()).is_err() {
+                    admit.shrink(admit.bytes() - before);
+                    return Err(DecodeError::Memory(MemoryError::Allocation));
+                }
+            }
         }
         self.rows.push(view(&mut self.bytes, bytes)?);
         self.valid.append_non_null();

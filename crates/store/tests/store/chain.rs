@@ -8,9 +8,9 @@ use shukuzo_core::merkle::StorageBytes;
 use shukuzo_store::chain::{Request, Spec};
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::{ErrorKind, Store, StoreError};
-use shukuzo_test_support::runtime::{executor, module, version};
 use sp_consensus_grandpa::AuthorityList;
 use sp_core::{H256, ed25519};
+use sp_runtime::BuildStorage as _;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, IterArgs};
 use sp_storage::{ChildInfo, StateVersion, StorageData, StorageKey};
@@ -27,12 +27,21 @@ fn extension() -> Value {
 }
 
 fn runtime(state_version: u8) -> Vec<u8> {
-    module(&[("Core_version", version("generated", 1, state_version, &[("Core", 4)]).encode())])
+    shukuzo_test_support::runtime::module(&[(
+        "Core_version",
+        shukuzo_test_support::runtime::version("generated", 1, state_version, &[("Core", 4)])
+            .encode(),
+    )])
 }
 
 /// The chain `document` declares, under the test executor.
 fn new(document: &[u8]) -> Result<(Request, sp_storage::Storage), StoreError> {
-    Request::new(document, &executor(), core::num::NonZeroU32::new(32), None)
+    Request::new(
+        document,
+        &shukuzo_test_support::runtime::executor(),
+        core::num::NonZeroU32::new(32),
+        None,
+    )
 }
 
 fn document() -> Value {
@@ -216,8 +225,6 @@ fn imports_are_chain_bound() {
 
 #[test]
 fn genesis_matches_sdk() {
-    use sp_runtime::BuildStorage as _;
-
     for name in ["finney", "asset-hub"] {
         let expected: Value = serde_json::from_slice(&shukuzo_test_utils::vectors::protected(
             format!("chain/{name}/expected.json"),
@@ -235,7 +242,7 @@ fn genesis_matches_sdk() {
                 );
                 serde_json::from_slice(&bytes).unwrap()
             };
-            // reason: Subtensor's chain spec has none of the parachain keys asset-hub's carries.
+            // reason: only the asset-hub chain spec carries parachain keys.
             for key in ["relay_chain", "para_id"] {
                 let _ = input.as_object_mut().unwrap().remove(key);
             }

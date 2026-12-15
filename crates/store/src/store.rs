@@ -137,9 +137,8 @@ pub(crate) const KEY_LOOKUP: TableDefinition<'_, [u8; 32], u32> =
 /// by hash on every call, and a redb lookup costs it about 3.5k instructions.
 const NUMBERS: usize = 1024;
 
-use crate::store::blockchain::HASH_LEN;
-
 pub use crate::store::backend::BlockImportOperation;
+use crate::store::blockchain::HASH_LEN;
 
 /// One storage write.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -348,31 +347,6 @@ impl<'published> FileCatalogue<'published> {
         Err(StoreError::MissingHistory { block: key.1 })
     }
 
-    /// A row naming the changes file of file range `range`, held whole and visible to this
-    /// reader. Every changes row of one range names the same packed file, so the first is it.
-    fn changes_file(
-        &self,
-        chain: &Chain,
-        range: u32,
-    ) -> Option<(&'published Kind, &'published pin::Kept)> {
-        let blocks = chain.changes_range(range)?;
-        let first = *blocks.start();
-        let declared = file::Range::Changes(blocks);
-        for kind in self.changes_kinds() {
-            if let Ok(row) = self.row(&(kind.clone(), first))
-                && row.record().range == declared
-            {
-                return Some((kind, row));
-            }
-        }
-        None
-    }
-
-    /// The kinds whose rows are changes files.
-    fn changes_kinds(&self) -> impl Iterator<Item = &'published Kind> {
-        self.rows.kinds().filter(|kind| changes(kind))
-    }
-
     /// The latest visible snapshot at or below the requested point.
     pub(crate) fn first_visible<R: core::ops::RangeBounds<u32>>(
         &self,
@@ -399,6 +373,31 @@ impl<'published> FileCatalogue<'published> {
         };
         latest.map(|(key, held)| import::history::point::Catalogued { key, held })
     }
+
+    /// A row naming the changes file of file range `range`, held whole and visible to this
+    /// reader. Every changes row of one range names the same packed file, so the first is it.
+    fn changes_file(
+        &self,
+        chain: &Chain,
+        range: u32,
+    ) -> Option<(&'published Kind, &'published pin::Kept)> {
+        let blocks = chain.changes_range(range)?;
+        let first = *blocks.start();
+        let declared = file::Range::Changes(blocks);
+        for kind in self.changes_kinds() {
+            if let Ok(row) = self.row(&(kind.clone(), first))
+                && row.record().range == declared
+            {
+                return Some((kind, row));
+            }
+        }
+        None
+    }
+
+    /// The kinds whose rows are changes files.
+    fn changes_kinds(&self) -> impl Iterator<Item = &'published Kind> {
+        self.rows.kinds().filter(|kind| changes(kind))
+    }
 }
 
 /// Whether `kind` is a main or child changes kind: the rows that name a range's changes file.
@@ -423,19 +422,9 @@ pub(crate) struct FinalHead {
 }
 
 impl FinalHead {
-    const fn at(number: u32, hash: &H256) -> Self {
-        Self { number, hash: *hash }
-    }
-
     /// The header `authorities`' fold finalized, none while it stands at a hard fork.
     pub(crate) fn of(authorities: &AuthoritySet) -> Option<Self> {
         authorities.head().map(|head| Self::at(head.header().number, &head.hash()))
-    }
-
-    /// The committed head standing as the finalized one: while GRANDPA's fold stands at a hard
-    /// fork with no header, and where an upgraded store's one head was both.
-    const fn at_fork(committed: &CommittedHead) -> Self {
-        Self::at(committed.number, &committed.hash)
     }
 
     pub(crate) const fn number(&self) -> u32 {
@@ -444,6 +433,16 @@ impl FinalHead {
 
     pub(crate) const fn hash(&self) -> H256 {
         self.hash
+    }
+
+    const fn at(number: u32, hash: &H256) -> Self {
+        Self { number, hash: *hash }
+    }
+
+    /// The committed head standing as the finalized one: while GRANDPA's fold stands at a hard
+    /// fork with no header, and where an upgraded store's one head was both.
+    const fn at_fork(committed: &CommittedHead) -> Self {
+        Self::at(committed.number, &committed.hash)
     }
 }
 
@@ -482,7 +481,10 @@ impl Heads {
     /// GRANDPA's finalized head as [`Published::finalized`] reads it: the [`FINALIZED`] row, or
     /// the committed head while the fold stands at its first hard fork.
     pub(crate) fn final_head(&self) -> Option<FinalHead> {
-        self.finalized.or_else(|| self.committed.as_ref().map(FinalHead::at_fork))
+        match self.finalized {
+            Some(head) => Some(head),
+            None => self.committed.as_ref().map(FinalHead::at_fork),
+        }
     }
 }
 
@@ -553,38 +555,6 @@ impl Published {
         Some(first..=end)
     }
 
-    fn empty(
-        read: &ReadTransaction,
-        chain: &Chain,
-        view: Arc<view::View>,
-        hasher: crate::SeedableRandomState,
-    ) -> Result<Self, StoreError> {
-        let revision = catalogue_revision(&read.open_table(CATALOGUE_REVISION)?)?;
-        // reason: recovery restores the finalized head and its proof before `opened` reads the
-        // store's facts, so it selects proofs at the durable count.
-        let appended = metadata(&read.open_table(METADATA)?, APPENDED)?;
-        Ok(Self {
-            generations: Arc::default(),
-            authorities: Arc::new(chain.authority_set().with_hasher(hasher)),
-            committed: None,
-            merkle: MerkleValues::new(Vec::new())?,
-            drained_merkle: MerkleValues::new(Vec::new())?,
-            held: HeldBlocks::new(
-                &crate::block::Key { number: 0, hash: chain.genesis_hash().0 },
-                None,
-            ),
-            revision,
-            appended,
-            catalogue: Catalogue::new_sync(),
-            indexes: crate::state::index::Indexes::new(),
-            view,
-            complete: None,
-            lowest: None,
-            requested_first: None,
-            first_kept: 0,
-        })
-    }
-
     /// The number of the last drained block.
     pub(crate) fn drained(&self) -> u32 {
         self.held.base().number
@@ -593,7 +563,10 @@ impl Published {
     /// The head every finalized reader and the pruning window take: GRANDPA's, or the committed
     /// head while its fold stands at a hard fork with no header.
     pub(crate) fn finalized(&self) -> Option<FinalHead> {
-        FinalHead::of(&self.authorities).or_else(|| self.committed.as_ref().map(FinalHead::at_fork))
+        match FinalHead::of(&self.authorities) {
+            Some(head) => Some(head),
+            None => self.committed.as_ref().map(FinalHead::at_fork),
+        }
     }
 
     /// The block the held blocks extend: the committed head, or GRANDPA's before the first commit.
@@ -651,6 +624,38 @@ impl Published {
             crate::state::index::forget(&mut self.indexes, entry, key.1);
         }
         let _ = self.catalogue.remove_mut(key);
+    }
+
+    fn empty(
+        read: &ReadTransaction,
+        chain: &Chain,
+        view: Arc<view::View>,
+        hasher: crate::SeedableRandomState,
+    ) -> Result<Self, StoreError> {
+        let revision = catalogue_revision(&read.open_table(CATALOGUE_REVISION)?)?;
+        // reason: recovery restores the finalized head and its proof before `opened` reads the
+        // store's facts, so it selects proofs at the durable count.
+        let appended = metadata(&read.open_table(METADATA)?, APPENDED)?;
+        Ok(Self {
+            generations: Arc::default(),
+            authorities: Arc::new(chain.authority_set().with_hasher(hasher)),
+            committed: None,
+            merkle: MerkleValues::new(Vec::new())?,
+            drained_merkle: MerkleValues::new(Vec::new())?,
+            held: HeldBlocks::new(
+                &crate::block::Key { number: 0, hash: chain.genesis_hash().0 },
+                None,
+            ),
+            revision,
+            appended,
+            catalogue: Catalogue::new_sync(),
+            indexes: crate::state::index::Indexes::new(),
+            view,
+            complete: None,
+            lowest: None,
+            requested_first: None,
+            first_kept: 0,
+        })
     }
 }
 
@@ -712,65 +717,6 @@ impl Committed {
         metadata(self.metadata()?, HISTORY_HEAD)
     }
 
-    /// The one constructor, so every publication counts itself among `publications` until it
-    /// drops.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the constructor creates the tables' once-cells and takes the store's live total of publications"
-    )]
-    fn new(
-        published: Published,
-        read: ReadTransaction,
-        commit: u64,
-        db: &Arc<Db>,
-        publications: &Arc<AtomicU64>,
-    ) -> Result<Self, StoreError> {
-        let code = match published.committed {
-            Some(head) => head_code(&read.open_table(code::history::IDENTITIES)?, head.number())?,
-            None => HeadCode::Unrecorded,
-        };
-        let sources = undrained(&published);
-        Ok(Self::with_sources(published, sources, Arc::new(read), &code, commit, db, publications))
-    }
-
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the constructor creates the tables' once-cells and takes the store's live total of publications"
-    )]
-    fn with_sources(
-        published: Published,
-        sources: IndexedRanges,
-        read: Arc<ReadTransaction>,
-        code: &HeadCode,
-        commit: u64,
-        db: &Arc<Db>,
-        publications: &Arc<AtomicU64>,
-    ) -> Self {
-        // reason: the count is a statistic; no other memory is published through it.
-        let _ = publications.fetch_add(1, Ordering::Relaxed);
-        let numbers =
-            Mutex::new(std::collections::HashMap::with_hasher(*published.authorities.hasher()));
-        Self {
-            published,
-            sources,
-            held_roots: None,
-            read,
-            blocks: OnceLock::new(),
-            bodies: OnceLock::new(),
-            key_lookup: OnceLock::new(),
-            numbers,
-            metadata: OnceLock::new(),
-            identities: OnceLock::new(),
-            history_start: OnceLock::new(),
-            clock: OnceLock::new(),
-            code: *code,
-            commit,
-            source_charge: None,
-            publications: Arc::clone(publications),
-            db: Arc::clone(db),
-        }
-    }
-
     /// Opens the public file catalogue for a reader of this publication.
     pub(crate) fn public_catalogue(&self) -> FileCatalogue<'_> {
         let floor = self.published.first_kept;
@@ -826,82 +772,6 @@ impl Committed {
         budget: Option<&Arc<shukuzo_core::memory::Budget>>,
     ) -> Result<Self, StoreError> {
         self.history_scope(self.published.clone(), through, import::charge(budget, 0)?)
-    }
-
-    /// Holds the canonical roots and generation sources a history read can name.
-    fn history_scope(
-        &self,
-        mut facts: Published,
-        through: u32,
-        mut charge: shukuzo_core::memory::Charge,
-    ) -> Result<Self, StoreError> {
-        let roots = self.history_roots(through, &mut charge)?;
-        facts.held = self.published.held.only_base();
-        let kept = self.sources.partition_point(|(_, range, _)| *range.start() <= through);
-        let mut sources = Vec::new();
-        charge.reserve(&mut sources, kept)?;
-        sources.extend(self.sources.iter().take(kept).cloned());
-        let clips_last = match sources.last_mut() {
-            Some((_, range, lineage)) if through < *range.end() => {
-                *lineage = lineage.through(through, &mut charge)?;
-                *range = *range.start()..=through;
-                true
-            }
-            Some(_) | None => false,
-        };
-        // reason: the publication captures one lineage for each generation. Share the list
-        // whenever the capture needs every generation through its end.
-        if clips_last || kept < facts.generations.len() {
-            let mut generations = Vec::new();
-            charge.reserve(&mut generations, kept)?;
-            generations.extend(facts.generations.iter().take(kept).cloned());
-            if let Some(last) = generations.last_mut() {
-                last.blocks = *last.blocks.start()..=(*last.blocks.end()).min(through);
-            }
-            facts.generations = Arc::new(generations);
-        }
-        charge.grow(
-            size_of::<Self>() + size_of::<shukuzo_core::memory::Charge>() + 2 * size_of::<usize>(),
-        )?;
-        let mut captured = Self::with_sources(
-            facts,
-            sources,
-            Arc::clone(&self.read),
-            &self.code,
-            self.commit,
-            &self.db,
-            &self.publications,
-        );
-        captured.held_roots = Some(roots);
-        if charge.budget().is_some() {
-            captured.source_charge = Some(Box::new(charge));
-        }
-        Ok(captured)
-    }
-
-    /// The finalized held roots a scoped history can name, in block order.
-    fn history_roots(
-        &self,
-        through: u32,
-        charge: &mut shukuzo_core::memory::Charge,
-    ) -> Result<Box<[Arc<Branch>]>, StoreError> {
-        let drained = self.published.drained();
-        let mut roots = Vec::new();
-        let through = match self.published.committed {
-            Some(head) => through.min(head.number()),
-            None => drained,
-        };
-        if through > drained {
-            // reason: the finalized path through the requested end is held before it drains.
-            let _ = self.published.branch_at(through);
-            let count =
-                usize::try_from(through - drained).expect("the held block count fits usize");
-            charge.reserve(&mut roots, count)?;
-            for block in drained + 1..=through {
-                roots.push(Arc::clone(self.published.branch_at(block)));
-            }
-        }
-        Ok(roots.into_boxed_slice())
     }
 
     /// The held part of a finalized block within this publication's read scope.
@@ -1018,6 +888,141 @@ impl Committed {
         let Some(code) = code else { return Err(StoreError::MissingRecord) };
         Ok(code)
     }
+
+    /// The one constructor, so every publication counts itself among `publications` until it
+    /// drops.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the constructor creates the tables' once-cells and takes the store's live total of publications"
+    )]
+    fn try_new(
+        published: Published,
+        read: ReadTransaction,
+        commit: u64,
+        db: &Arc<Db>,
+        publications: &Arc<AtomicU64>,
+    ) -> Result<Self, StoreError> {
+        let code = match published.committed {
+            Some(head) => head_code(&read.open_table(code::history::IDENTITIES)?, head.number())?,
+            None => HeadCode::Unrecorded,
+        };
+        let sources = undrained(&published);
+        Ok(Self::with_sources(published, sources, Arc::new(read), &code, commit, db, publications))
+    }
+
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the constructor creates the tables' once-cells and takes the store's live total of publications"
+    )]
+    fn with_sources(
+        published: Published,
+        sources: IndexedRanges,
+        read: Arc<ReadTransaction>,
+        code: &HeadCode,
+        commit: u64,
+        db: &Arc<Db>,
+        publications: &Arc<AtomicU64>,
+    ) -> Self {
+        // reason: the count is a statistic; no other memory is published through it.
+        let _ = publications.fetch_add(1, Ordering::Relaxed);
+        let numbers =
+            Mutex::new(std::collections::HashMap::with_hasher(*published.authorities.hasher()));
+        Self {
+            published,
+            sources,
+            held_roots: None,
+            read,
+            blocks: OnceLock::new(),
+            bodies: OnceLock::new(),
+            key_lookup: OnceLock::new(),
+            numbers,
+            metadata: OnceLock::new(),
+            identities: OnceLock::new(),
+            history_start: OnceLock::new(),
+            clock: OnceLock::new(),
+            code: *code,
+            commit,
+            source_charge: None,
+            publications: Arc::clone(publications),
+            db: Arc::clone(db),
+        }
+    }
+
+    /// Holds the canonical roots and generation sources a history read can name.
+    fn history_scope(
+        &self,
+        mut facts: Published,
+        through: u32,
+        mut charge: shukuzo_core::memory::Charge,
+    ) -> Result<Self, StoreError> {
+        let roots = self.history_roots(through, &mut charge)?;
+        facts.held = self.published.held.only_base();
+        let kept = self.sources.partition_point(|(_, range, _)| *range.start() <= through);
+        let mut sources = Vec::new();
+        charge.reserve(&mut sources, kept)?;
+        sources.extend(self.sources.iter().take(kept).cloned());
+        let clips_last = match sources.last_mut() {
+            Some((_, range, lineage)) if through < *range.end() => {
+                *lineage = lineage.through(through, &mut charge)?;
+                *range = *range.start()..=through;
+                true
+            }
+            Some(_) | None => false,
+        };
+        // reason: the publication captures one lineage for each generation. Share the list
+        // whenever the capture needs every generation through its end.
+        if clips_last || kept < facts.generations.len() {
+            let mut generations = Vec::new();
+            charge.reserve(&mut generations, kept)?;
+            generations.extend(facts.generations.iter().take(kept).cloned());
+            if let Some(last) = generations.last_mut() {
+                last.blocks = *last.blocks.start()..=(*last.blocks.end()).min(through);
+            }
+            facts.generations = Arc::new(generations);
+        }
+        charge.grow(
+            size_of::<Self>() + size_of::<shukuzo_core::memory::Charge>() + 2 * size_of::<usize>(),
+        )?;
+        let mut captured = Self::with_sources(
+            facts,
+            sources,
+            Arc::clone(&self.read),
+            &self.code,
+            self.commit,
+            &self.db,
+            &self.publications,
+        );
+        captured.held_roots = Some(roots);
+        if charge.budget().is_some() {
+            captured.source_charge = Some(Box::new(charge));
+        }
+        Ok(captured)
+    }
+
+    /// The finalized held roots a scoped history can name, in block order.
+    fn history_roots(
+        &self,
+        through: u32,
+        charge: &mut shukuzo_core::memory::Charge,
+    ) -> Result<Box<[Arc<Branch>]>, StoreError> {
+        let drained = self.published.drained();
+        let mut roots = Vec::new();
+        let through = match self.published.committed {
+            Some(head) => through.min(head.number()),
+            None => drained,
+        };
+        if through > drained {
+            // reason: the finalized path through the requested end is held before it drains.
+            let _ = self.published.branch_at(through);
+            let count =
+                usize::try_from(through - drained).expect("the held block count fits usize");
+            charge.reserve(&mut roots, count)?;
+            for block in drained + 1..=through {
+                roots.push(Arc::clone(self.published.branch_at(block)));
+            }
+        }
+        Ok(roots.into_boxed_slice())
+    }
 }
 
 /// Each leased block's count, the blocks a removal claim excludes leases from, and the
@@ -1040,6 +1045,7 @@ pub(crate) struct Leases {
 impl Leases {
     fn lease(self: &Arc<Self>, number: u32) -> Lease {
         let mut held = self.held.lock();
+        // Bound: Each release wakes the waiter until no claim covers this block.
         while held.claimed.is_some_and(|below| number < below) {
             held.waiting += 1;
             self.released.wait(&mut held);
@@ -1085,14 +1091,6 @@ impl Hold {
         }
     }
 
-    /// Releases a client's selection lease once it owns its committed sources.
-    pub(crate) fn captured(self) -> Self {
-        match self {
-            Self::Read(lease) => Self::Captured(lease.number),
-            Self::Work(_) | Self::Captured(_) => self,
-        }
-    }
-
     /// Refuses `block`, the lowest block this reader's call reaches, where `published`, the
     /// publication the call reads files from, no longer holds the block it serves there: `block`,
     /// or the hold's own where `block` is one of its prerequisites.
@@ -1101,6 +1099,14 @@ impl Hold {
             Self::Work(_) => Ok(()),
             Self::Read(lease) => published.kept_from(block.max(lease.number)),
             Self::Captured(first) => published.kept_from(block.max(*first)),
+        }
+    }
+
+    /// Releases a client's selection lease once it owns its committed sources.
+    pub(crate) fn captured(self) -> Self {
+        match self {
+            Self::Read(lease) => Self::Captured(lease.number),
+            Self::Work(_) | Self::Captured(_) => self,
         }
     }
 }
@@ -1142,9 +1148,9 @@ pub(crate) type Pins = BTreeMap<H256, Weak<pin::Identity>>;
     clippy::disallowed_types,
     reason = "the table opens on the first read that needs it and stays open for the publication's life"
 )]
-fn opened<T>(
+fn opened<T, Open: FnOnce() -> Result<T, StoreError>>(
     table: &OnceLock<T>,
-    open: impl FnOnce() -> Result<T, StoreError>,
+    open: Open,
 ) -> Result<&T, StoreError> {
     if let Some(table) = table.get() {
         return Ok(table);
@@ -1171,8 +1177,8 @@ fn undrained(published: &Published) -> IndexedRanges {
 }
 
 /// The code identity at the finalized head `number` that `identities` records.
-fn head_code(
-    identities: &impl ReadableTable<u32, Option<[u8; code::history::HASH_LEN]>>,
+fn head_code<Identities: ReadableTable<u32, Option<[u8; code::history::HASH_LEN]>>>(
+    identities: &Identities,
     number: u32,
 ) -> Result<HeadCode, StoreError> {
     Ok(match code::history::before::<code::history::CodeHash>(identities, number)? {
@@ -1403,22 +1409,6 @@ impl Drop for Closing {
 }
 
 impl Core {
-    /// Return allocator-free blocks of the chain and state databases to the filesystem.
-    fn release_unused(&self) -> Result<(), StoreError> {
-        for (name, db) in [("state", &self.state), ("chain", &self.db)] {
-            match db.writer()?.release_unused_space()? {
-                redb::StorageRelease::Inactive | redb::StorageRelease::Released => {}
-                redb::StorageRelease::Unsupported => {
-                    log::warn!("{name} database filesystem cannot release unused blocks");
-                }
-                redb::StorageRelease::Failed(error) => {
-                    log::error!("could not release unused {name} database blocks: {error}");
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Runs the hook a test set for `site` in this store's table, for the tests that run a fault
     /// at a named point.
     pub(crate) fn reach(&self, site: Site) {
@@ -1445,11 +1435,6 @@ impl Core {
     /// Reports `event` of this store through the effects it was opened with.
     pub(crate) fn report(&self, event: &crate::sync::Event) {
         crate::sync::report(self.writes.effects, &self.directory, event);
-    }
-
-    /// The finalized position committed with the committed open rows.
-    fn head(&self) -> Result<Option<(u32, H256)>, StoreError> {
-        Ok(resume(&self.db.begin_read()?)?.committed.map(|head| (head.number, head.hash)))
     }
 
     /// Leases `number`, waiting out a claimed removal until it installs or fails; the caller then
@@ -1479,15 +1464,6 @@ impl Core {
         }
         held.claimed = Some(start);
         Some(Claim { leases: Arc::clone(&self.leases) })
-    }
-
-    /// The next commit identifier, consumed whether or not the commit it names succeeds.
-    fn identifier(&self) -> Result<u64, StoreError> {
-        // reason: identifiers are handed out in one total order, and no other memory depends on them.
-        let last =
-            self.commits.try_update(Ordering::SeqCst, Ordering::SeqCst, |last| last.checked_add(1));
-        let Ok(last) = last else { return Err(StoreError::OrdinalOverflow) };
-        Ok(last + 1)
     }
 
     /// The writer holds writing until install. A failed commit installs nothing. A poisoned
@@ -1545,34 +1521,6 @@ impl Core {
         if error.storage_failed() { self.closed.signal.progress.fail(error) } else { error }
     }
 
-    /// The caller holds writing. No write transaction is opened without unflushed commits.
-    fn flush(&self) -> Result<(), StoreError> {
-        // reason: the caller holds writing, which orders this load after the store of the flag.
-        if self.unflushed.load(Ordering::SeqCst) {
-            self.publish(self.db.begin_write()?, self.facts(), Durability::Flushed)?;
-        }
-        Ok(())
-    }
-
-    fn restore_facts(
-        &self,
-        published: &mut Published,
-        read: &ReadTransaction,
-    ) -> Result<(), StoreError> {
-        self.read_facts(published, &read.open_table(METADATA)?)
-    }
-
-    /// The writer excludes every other commit from its commit through `read`, so `read` is
-    /// exactly the snapshot `published` was prepared from.
-    fn publication(
-        &self,
-        published: Published,
-        commit: u64,
-        read: ReadTransaction,
-    ) -> Result<Committed, StoreError> {
-        Committed::new(published, read, commit, &self.db, &self.publications)
-    }
-
     /// Commits `write`, whose final mutation the caller applied, with `next`'s facts, and
     /// installs the publication.
     pub(crate) fn publish(
@@ -1588,38 +1536,6 @@ impl Core {
     /// The installed publication's facts, for the next commit to change.
     pub(crate) fn facts(&self) -> Published {
         self.published.load().published.clone()
-    }
-
-    /// The scalar publication facts of `write`, after its final mutation.
-    fn next_facts(
-        &self,
-        mut published: Published,
-        write: &WriteTransaction,
-    ) -> Result<Published, StoreError> {
-        published.revision = catalogue_revision(&write.open_table(CATALOGUE_REVISION)?)?;
-        published.committed = heads(&write.open_table(RESUME)?)?.committed;
-        let metadata = write.open_table(METADATA)?;
-        self.read_facts(&mut published, &metadata)?;
-        Ok(published)
-    }
-
-    /// Derives the facts reads decide by from a commit's `metadata`, at the head `published`
-    /// names, or the authority set's head before the first finalized one.
-    fn read_facts(
-        &self,
-        published: &mut Published,
-        metadata: &impl ReadableTable<u8, u32>,
-    ) -> Result<(), StoreError> {
-        published.appended = self::metadata(metadata, APPENDED)?;
-        published.complete = metadata_row(metadata, COMPLETE)?;
-        if published.complete.is_some() {
-            let _ = self::metadata(metadata, HISTORY_HEAD)?;
-        }
-        published.lowest = metadata.get(LOWEST)?.map(|row| row.value());
-        published.requested_first =
-            published.finalized().map(|head| prune::first(&head, self.pruning.states, 0));
-        published.first_kept = self::metadata(metadata, FIRST_KEPT)?;
-        Ok(())
     }
 
     pub(crate) fn install(&self, committed: Committed) {
@@ -1663,6 +1579,96 @@ impl Core {
         viewed.view = view;
         let commit = self.identifier()?;
         Ok(Arc::new(self.publication(viewed, commit, self.db.begin_read()?)?))
+    }
+
+    /// Return allocator-free blocks of the chain and state databases to the filesystem.
+    fn release_unused(&self) -> Result<(), StoreError> {
+        for (name, db) in [("state", &self.state), ("chain", &self.db)] {
+            match db.writer()?.release_unused_space()? {
+                redb::StorageRelease::Inactive | redb::StorageRelease::Released => {}
+                redb::StorageRelease::Unsupported => {
+                    log::warn!("{name} database filesystem cannot release unused blocks");
+                }
+                redb::StorageRelease::Failed(error) => {
+                    log::error!("could not release unused {name} database blocks: {error}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The finalized position committed with the committed open rows.
+    fn head(&self) -> Result<Option<(u32, H256)>, StoreError> {
+        Ok(resume(&self.db.begin_read()?)?.committed.map(|head| (head.number, head.hash)))
+    }
+
+    /// The next commit identifier, consumed whether or not the commit it names succeeds.
+    fn identifier(&self) -> Result<u64, StoreError> {
+        // reason: identifiers are handed out in one total order, and no other memory depends on them.
+        let last =
+            self.commits.try_update(Ordering::SeqCst, Ordering::SeqCst, |last| last.checked_add(1));
+        let Ok(last) = last else { return Err(StoreError::OrdinalOverflow) };
+        Ok(last + 1)
+    }
+
+    /// The caller holds writing. No write transaction is opened without unflushed commits.
+    fn flush(&self) -> Result<(), StoreError> {
+        // reason: the caller holds writing, which orders this load after the store of the flag.
+        if self.unflushed.load(Ordering::SeqCst) {
+            self.publish(self.db.begin_write()?, self.facts(), Durability::Flushed)?;
+        }
+        Ok(())
+    }
+
+    fn restore_facts(
+        &self,
+        published: &mut Published,
+        read: &ReadTransaction,
+    ) -> Result<(), StoreError> {
+        self.read_facts(published, &read.open_table(METADATA)?)
+    }
+
+    /// The writer excludes every other commit from its commit through `read`, so `read` is
+    /// exactly the snapshot `published` was prepared from.
+    fn publication(
+        &self,
+        published: Published,
+        commit: u64,
+        read: ReadTransaction,
+    ) -> Result<Committed, StoreError> {
+        Committed::try_new(published, read, commit, &self.db, &self.publications)
+    }
+
+    /// The scalar publication facts of `write`, after its final mutation.
+    fn next_facts(
+        &self,
+        mut published: Published,
+        write: &WriteTransaction,
+    ) -> Result<Published, StoreError> {
+        published.revision = catalogue_revision(&write.open_table(CATALOGUE_REVISION)?)?;
+        published.committed = heads(&write.open_table(RESUME)?)?.committed;
+        let metadata = write.open_table(METADATA)?;
+        self.read_facts(&mut published, &metadata)?;
+        Ok(published)
+    }
+
+    /// Derives the facts reads decide by from a commit's `metadata`, at the head `published`
+    /// names, or the authority set's head before the first finalized one.
+    fn read_facts<Metadata: ReadableTable<u8, u32>>(
+        &self,
+        published: &mut Published,
+        metadata: &Metadata,
+    ) -> Result<(), StoreError> {
+        published.appended = self::metadata(metadata, APPENDED)?;
+        published.complete = metadata_row(metadata, COMPLETE)?;
+        if published.complete.is_some() {
+            let _ = self::metadata(metadata, HISTORY_HEAD)?;
+        }
+        published.lowest = metadata.get(LOWEST)?.map(|row| row.value());
+        published.requested_first =
+            published.finalized().map(|head| prune::first(&head, self.pruning.states, 0));
+        published.first_kept = self::metadata(metadata, FIRST_KEPT)?;
+        Ok(())
     }
 }
 
@@ -2009,6 +2015,7 @@ impl FileBackend {
     // reaches the operator only inside the io error's own message; its kind is kept.
     fn failed(&self, operation: &str) -> impl FnOnce(std::io::Error) -> std::io::Error {
         move |error| {
+            // plainstyle-allow(io-error-constructor): redb would need this message in five trait methods.
             std::io::Error::new(
                 error.kind(),
                 format!("{operation} {}: {error}", self.path.display()),
@@ -2030,7 +2037,7 @@ impl redb::StorageBackend for FileBackend {
         Ok(())
     }
 
-    // claim(accessor-prefix): redb's `StorageBackend` names this method.
+    // plainstyle-allow(accessor-prefix): redb's `StorageBackend` names this method.
     fn set_len(&self, len: u64) -> std::io::Result<()> {
         self.file.set_len(len).map_err(self.failed("resize"))
     }
@@ -2045,7 +2052,7 @@ impl redb::StorageBackend for FileBackend {
         ) {
             Ok(()) => Ok(true),
             Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS) => Ok(false),
-            Err(err) => Err(self.failed("release unused pages of")(std::io::Error::from(err))),
+            Err(error) => Err(self.failed("release unused pages of")(std::io::Error::from(error))),
         }
     }
 
@@ -2112,8 +2119,6 @@ const RAW_REPLAY_FILES: TableDefinition<'_, (Stored<Kind>, u32), [u8; HASH_LEN]>
 
 /// Borrows writes from the redb tuple and decodes its SCALE range without trusting a typed guard.
 fn catalogue_record(mut bytes: &[u8]) -> Result<file::RecordOf<&[u8]>, StoreError> {
-    use file::raw::{field, u32le};
-
     let Some((&length, body)) = bytes.split_first() else {
         return Err(StoreError::MalformedRecord);
     };
@@ -2121,9 +2126,9 @@ fn catalogue_record(mut bytes: &[u8]) -> Result<file::RecordOf<&[u8]>, StoreErro
     bytes = body;
     let width = <file::File as redb::Value>::fixed_width()
         .expect("a file record holds a fixed hash and length");
-    let file = <file::File as redb::Value>::from_bytes(field(&mut bytes, width)?);
-    let range = file::Range::decode_all(&mut field(&mut bytes, usize::from(length))?)?;
-    let crc = u32le(&mut bytes)?;
+    let file = <file::File as redb::Value>::from_bytes(file::raw::field(&mut bytes, width)?);
+    let range = file::Range::decode_all(&mut file::raw::field(&mut bytes, usize::from(length))?)?;
+    let crc = file::raw::u32le(&mut bytes)?;
     Ok(file::RecordOf { file, range, crc, writes: bytes })
 }
 
@@ -2400,6 +2405,7 @@ pub(crate) fn open_leaf(path: &Path, access: OFlags) -> Result<Option<fs::File>,
     match rustix::fs::open(path, flags, mode) {
         Ok(descriptor) => Ok(Some(fs::File::from(descriptor))),
         Err(rustix::io::Errno::LOOP) => Ok(None),
+        // plainstyle-allow(io-error-constructor): a second access helper would have to take rustix Errno.
         Err(error) => Err(crate::error::access(path)(std::io::Error::from(error))),
     }
 }
@@ -2436,6 +2442,7 @@ fn lock(path: &Path) -> Result<(PathBuf, Lock), StoreError> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let lock = match rustix::fs::open(&directory, flags, rustix::fs::Mode::empty()) {
         Ok(descriptor) => fs::File::from(descriptor),
+        // plainstyle-allow(io-error-constructor): a second access helper would have to take rustix Errno.
         Err(error) => return Err(crate::error::access(&directory)(std::io::Error::from(error))),
     };
     // reason: the lock is the directory's advisory lock, which records no holder.
@@ -2455,7 +2462,10 @@ fn builder(cache_bytes: u64) -> redb::Builder {
 }
 
 /// The `metadata` row `key` of `table`, which `initialize` writes.
-pub(crate) fn metadata(table: &impl ReadableTable<u8, u32>, key: u8) -> Result<u32, StoreError> {
+pub(crate) fn metadata<Rows: ReadableTable<u8, u32>>(
+    table: &Rows,
+    key: u8,
+) -> Result<u32, StoreError> {
     let Some(row) = table.get(key)? else { return Err(StoreError::MissingRecord) };
     Ok(row.value())
 }
@@ -2469,15 +2479,15 @@ pub(crate) fn catalogue_changed(revisions: &mut Table<'_, (), u64>) -> Result<()
 }
 
 /// The catalogue revision `revisions` records, which `initialize` writes.
-pub(crate) fn catalogue_revision(
-    revisions: &impl ReadableTable<(), u64>,
+pub(crate) fn catalogue_revision<Revisions: ReadableTable<(), u64>>(
+    revisions: &Revisions,
 ) -> Result<u64, StoreError> {
     let Some(revision) = revisions.get(())? else { return Err(StoreError::MissingRecord) };
     Ok(revision.value())
 }
 
 /// The heads `rows`, a [`RESUME`] table, records.
-fn heads(rows: &impl ReadableTable<u8, (u32, [u8; HASH_LEN])>) -> Result<Heads, StoreError> {
+fn heads<Rows: ReadableTable<u8, (u32, [u8; HASH_LEN])>>(rows: &Rows) -> Result<Heads, StoreError> {
     let committed = rows.get(COMMITTED)?.map(|row| row.value());
     let finalized = rows.get(FINALIZED)?.map(|row| row.value());
     Ok(Heads {
@@ -2510,8 +2520,8 @@ pub(crate) fn record_finalized(
 }
 
 /// The `metadata` row `key` of `table`, none while it is absent.
-pub(crate) fn metadata_row(
-    table: &impl ReadableTable<u8, u32>,
+pub(crate) fn metadata_row<Rows: ReadableTable<u8, u32>>(
+    table: &Rows,
     key: u8,
 ) -> Result<Option<u32>, StoreError> {
     Ok(table.get(key)?.map(|row| row.value()))
@@ -2634,43 +2644,6 @@ impl GenerationQueue {
         (active, self.generations.len() - active, borrowed)
     }
 
-    /// A copy of this overlay with room for `blocks` more generations, and for each of them to
-    /// retire, so queuing and draining them allocates nothing after the commit.
-    fn reserved(&self, blocks: usize) -> Result<Self, StoreError> {
-        let Some(capacity) = self.generations.len().checked_add(blocks) else {
-            return Err(StoreError::SizeOverflow);
-        };
-        // reason: each queued generation can retire once before another preparation reserves
-        // its successor slot, so a drain after the commit pushes without allocating.
-        let Some(borrowed_capacity) = self
-            .borrowed
-            .iter()
-            .filter(|roots| roots.strong_count() != 0)
-            .count()
-            .checked_add(capacity)
-        else {
-            return Err(StoreError::SizeOverflow);
-        };
-        let mut generations = VecDeque::new();
-        let Ok(()) = generations.try_reserve_exact(capacity) else {
-            return Err(StoreError::OutOfMemory);
-        };
-        generations.extend(self.generations.iter().cloned());
-        let mut borrowed = Vec::new();
-        let Ok(()) = borrowed.try_reserve_exact(borrowed_capacity) else {
-            return Err(StoreError::OutOfMemory);
-        };
-        borrowed.extend(self.borrowed.iter().filter(|roots| roots.strong_count() != 0).cloned());
-        Ok(Self {
-            generations,
-            blocks_per_file: self.blocks_per_file,
-            active: self.active,
-            next: self.next,
-            borrowed,
-            released: Arc::clone(&self.released),
-        })
-    }
-
     /// Prepares every generation's complete batch without changing a live root, range or ordinal.
     pub(crate) fn prepare(
         &self,
@@ -2679,6 +2652,7 @@ impl GenerationQueue {
         let mut next = self.reserved(blocks.len())?;
         let mut replacement = None;
         let mut rest = blocks;
+        // Bound: Each pass takes a nonempty batch from the remaining blocks.
         while let Some(changes) = rest.first() {
             if let Some(LiveGeneration { ordinal, blocks: range, generation: _ }) =
                 next.generations.back()
@@ -2745,6 +2719,11 @@ impl GenerationQueue {
         Ok((next, replacement))
     }
 
+    /// Every generation before the active one, oldest first.
+    pub(crate) fn frozen(&self) -> impl Iterator<Item = LiveGeneration> {
+        self.generations.iter().take_while(|live| self.active != Some(live.ordinal)).cloned()
+    }
+
     /// Only infallible owner installation remains after the transaction commits.
     pub(crate) fn install(&mut self, next: Self, replacement: Option<Replacement>) {
         if let Some(Replacement { generation, candidate }) = replacement {
@@ -2752,11 +2731,6 @@ impl GenerationQueue {
         }
         *self = next;
         self.released.notify(usize::MAX);
-    }
-
-    /// Every generation before the active one, oldest first.
-    pub(crate) fn frozen(&self) -> impl Iterator<Item = LiveGeneration> {
-        self.generations.iter().take_while(|live| self.active != Some(live.ordinal)).cloned()
     }
 
     /// The caller has installed the matching current catalogue before retiring its map.
@@ -2769,6 +2743,43 @@ impl GenerationQueue {
         // drain since popped one of them, so this push allocates nothing after the commit.
         self.borrowed.push(generation.clear());
         self.released.notify(usize::MAX);
+    }
+
+    /// A copy of this overlay with room for `blocks` more generations, and for each of them to
+    /// retire, so queuing and draining them allocates nothing after the commit.
+    fn reserved(&self, blocks: usize) -> Result<Self, StoreError> {
+        let Some(capacity) = self.generations.len().checked_add(blocks) else {
+            return Err(StoreError::SizeOverflow);
+        };
+        // reason: each queued generation can retire once before another preparation reserves
+        // its successor slot, so a drain after the commit pushes without allocating.
+        let Some(borrowed_capacity) = self
+            .borrowed
+            .iter()
+            .filter(|roots| roots.strong_count() != 0)
+            .count()
+            .checked_add(capacity)
+        else {
+            return Err(StoreError::SizeOverflow);
+        };
+        let mut generations = VecDeque::new();
+        let Ok(()) = generations.try_reserve_exact(capacity) else {
+            return Err(StoreError::OutOfMemory);
+        };
+        generations.extend(self.generations.iter().cloned());
+        let mut borrowed = Vec::new();
+        let Ok(()) = borrowed.try_reserve_exact(borrowed_capacity) else {
+            return Err(StoreError::OutOfMemory);
+        };
+        borrowed.extend(self.borrowed.iter().filter(|roots| roots.strong_count() != 0).cloned());
+        Ok(Self {
+            generations,
+            blocks_per_file: self.blocks_per_file,
+            active: self.active,
+            next: self.next,
+            borrowed,
+            released: Arc::clone(&self.released),
+        })
     }
 }
 
@@ -2804,6 +2815,7 @@ fn crossing_path(
     let root = base.map(|&(_, root)| root);
     let mut path = vec![Arc::clone(fork)];
     let mut parent = fork.header.parent_hash;
+    // Bound: Each parent steps back one held ancestor until the base or a missing block.
     while Some(parent) != root {
         let Some(block) = tree.unfinalized(&parent) else {
             return Err(StoreError::ParentMismatch { block: number });
@@ -2851,10 +2863,10 @@ fn decode_fragment<'proof>(
 
 /// `key`'s value in the imported main trie `trie`, as `read` takes it, or `None` for an absent
 /// key.
-fn imported<T>(
+fn imported<T, Read: FnOnce(&[u8]) -> Result<T, StoreError>>(
     trie: &crate::state::flat::Trie<'_, crate::state::flat::MainKey>,
     key: &[u8],
-    read: impl FnOnce(&[u8]) -> Result<T, StoreError>,
+    read: Read,
 ) -> Result<Option<T>, StoreError> {
     let Some(row) = trie.head.get(key)? else { return Ok(None) };
     let value = crate::state::flat::value(&trie.values, key, &row.value())?;
@@ -2863,8 +2875,8 @@ fn imported<T>(
 
 /// Writes `rows` into the state tables of a state import, each value as of block `imported`: the
 /// main rows, the child rows and the counts of the live entries.
-fn import_rows(
-    rows: impl Iterator<Item = Result<Row, StoreError>>,
+fn import_rows<Rows: Iterator<Item = Result<Row, StoreError>>>(
+    rows: Rows,
     imported: u32,
     flat: &mut crate::state::flat::Tables<'_>,
     live: &mut Table<'_, &'static [u8], u64>,
@@ -2874,7 +2886,7 @@ fn import_rows(
     // holds an earlier version.
     for row in rows {
         let Row { child, key, value } = row?;
-        // reason: LayoutV1 inlines a value below the threshold whatever its claimed form,
+        // reason: the LayoutV1 trie inlines a value below the threshold whatever its claimed form,
         // so the root cannot refuse a short value claimed hashed.
         if value.hashed && !crate::state::hashed(StateVersion::V1, value.bytes.len()) {
             return Err(StoreError::NonCanonicalValue);
@@ -3121,10 +3133,6 @@ impl<'open> Work<'open> {
     }
 
     /// Does this piece, then finds the next.
-    ///
-    /// # Errors
-    ///
-    /// The failures of the piece's work.
     pub fn run(self) -> Result<Opening<'open>, StoreError> {
         match self.0 {
             Piece::Recovering(accepted) => accepted.load(),
@@ -3140,12 +3148,9 @@ impl<'open> Accepted<'open> {
     /// Opens the store, taking over its admission lock until it closes; a creating open makes the
     /// store's own directory, in a parent its caller made. The open runs every piece of its long
     /// work without stating it.
-    ///
-    /// # Errors
-    ///
-    /// The refusals of the stored inputs, and the failures of creation, open and recovery.
     pub fn open(self) -> Result<Arc<Store>, StoreError> {
         let mut opening = self.opening()?;
+        // Bound: Recovery and at most one unfinished close precede readiness or failure.
         loop {
             opening = match opening {
                 Opening::Ready(store) => return Ok(store),
@@ -3156,10 +3161,6 @@ impl<'open> Accepted<'open> {
 
     /// [`Self::open`] up to its first piece of long work: an existing store's recovery, or none
     /// for a store this open creates.
-    ///
-    /// # Errors
-    ///
-    /// The refusals of the stored inputs, and the failures of creation, open and recovery.
     pub fn opening(self) -> Result<Opening<'open>, StoreError> {
         let mut created = self;
         if created.randomness.is_some() {
@@ -3354,6 +3355,11 @@ impl Store {
             Some(pruning) => pruning::Request::from(&pruning),
             None => pruning::Request::default(),
         };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "callers hand over a chain or its request through the public parameter bound"
+        )]
+        let chain = chain.into();
         Self::open_at(
             path,
             chain,
@@ -3399,10 +3405,6 @@ impl Store {
 
     /// [`Self::admit_directory`] for an open that may create the store at `path`, which refuses a
     /// path naming something other than a directory as one its creation finds taken.
-    ///
-    /// # Errors
-    ///
-    /// The refusals of [`Self::admit_directory`], with that one reported as the creation's.
     pub fn admit_to_create(path: &Path, cache_bytes: u64) -> Result<Admission, StoreError> {
         Self::admit_directory(path, cache_bytes).map_err(|error| admission::creating(path, error))
     }
@@ -3417,18 +3419,13 @@ impl Store {
     }
 
     /// Opens the store at `path`, its scratch merges sharing `merge_descriptors` descriptors.
-    pub(crate) fn open_at<Source: Into<crate::chain::Request>>(
+    pub(crate) fn open_at(
         path: &Path,
-        chain: Source,
+        chain: crate::chain::Request,
         resources: Resources,
         creating: &Creating<'_>,
         merge_descriptors: u64,
     ) -> Result<Arc<Self>, StoreError> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "callers hand over a chain or its request through the public parameter bound"
-        )]
-        let chain = chain.into();
         let admission = Self::admit_to_create(path, resources.budgets.cache_bytes)?;
         let creating = Some(creating);
         Self::accepted(admission, chain, resources, creating, merge_descriptors)?.open()
@@ -3478,6 +3475,794 @@ impl Store {
         let records =
             AuthorityRecords { authorities, step: Step::Handoff, recorded: change.as_slice() };
         self.write_blocks(&blocks, aux, None, None, Some(records), None)
+    }
+
+    /// The caller holds `import_lock().write()` while establishing the initial state at
+    /// `header`, which the caller authenticated. Point n is typed by `:code` at n - 1, so above
+    /// genesis history begins at the bootstrap block's successor, typed by the bootstrap state's
+    /// `:code`, which its closing keeps. `body`, the block's body as the network encodes it, is
+    /// kept once its header's extrinsics root authenticates it. Above genesis the fold at the block
+    /// is the held warp's, as [`Self::warp_encoded`] verified it, folded from the set it opened
+    /// with through its fragments at or below the block, which are kept, or a configured hard
+    /// fork's at the block.
+    pub fn bootstrap<Stream: Iterator<Item = Result<Row, StoreError>>>(
+        &self,
+        rows: Stream,
+        header: &Header,
+        body: Option<&[u8]>,
+    ) -> Result<Proven, StoreError> {
+        self.bootstrap_reading(rows, header, body)
+    }
+
+    /// [`Self::bootstrap`] from rows whose source fails with the caller's error: the first such
+    /// error stops the import and is returned in place of the store's.
+    pub fn bootstrap_reading<
+        Error: From<StoreError>,
+        Stream: Iterator<Item = Result<Row, Error>>,
+    >(
+        &self,
+        rows: Stream,
+        header: &Header,
+        body: Option<&[u8]>,
+    ) -> Result<Proven, Error> {
+        let finalized = Finalized::retained(header, &header.hash(), None, None)?;
+        let warp = self.warp.lock();
+        let fragments = match &*warp {
+            Some(warped) => warped.history.blocks.as_slice(),
+            None => &[],
+        };
+        let mut authorities = match fragments.first() {
+            Some(first) => self.opening(&(first.hash(), first.header().number))?,
+            None => self.authority_set(),
+        };
+        let kept: Vec<_> = (fragments.iter())
+            .take_while(|block| block.header().number <= header.number)
+            .cloned()
+            .collect();
+        drop(warp);
+        let mut enacted = Vec::new();
+        for block in &kept {
+            let ((), change) = finality::enacted(&mut authorities, block.header().number, |set| {
+                set.append(block)
+            })?;
+            enacted.extend(change);
+        }
+        let ((), change) =
+            finality::enacted(&mut authorities, header.number, |set| set.append(&finalized))?;
+        enacted.extend(change);
+        let mut unread = None;
+        let rows = rows.map(|row| row.map_err(|error| unread_row(&mut unread, error)));
+        let imported = self.import_state(
+            rows,
+            StateImport {
+                finalized: &finalized,
+                authorities,
+                recorder: Recorder::Store,
+                kept: &kept,
+                enacted,
+                aux: &[],
+                body,
+            },
+        );
+        match unread {
+            Some(error) => Err(error),
+            None => imported.map_err(Error::from),
+        }
+    }
+
+    /// `bootstrap` with the auxiliary writes of the SDK client operation importing the state,
+    /// displacing every unfinalized block that does not descend from the imported block, as finality
+    /// displaces them; `authorities` holds `finalized` as its head. The imported block's header,
+    /// supplied body and justification are kept. `kept`, the authenticated blocks below it its warp
+    /// proof finalized, are kept with their justifications as backfill keeps them, and `enacted`, the
+    /// set changes the store's verification of `finalized` enacted, are recorded.
+    pub(crate) fn import_state<
+        Rows: Iterator<Item = Result<Row, StoreError>>,
+        Enacted: IntoIterator<Item = (u64, u32)>,
+    >(
+        &self,
+        rows: Rows,
+        import: StateImport<'_, Enacted>,
+    ) -> Result<Proven, StoreError> {
+        let finalized = import.finalized;
+        let writing = self.core.writing.lock();
+        let hash = finalized.hash();
+        let body = import
+            .body
+            .map(|body| {
+                gap::opaque_version(finalized.header(), body).map(|version| (version, body))
+            })
+            .transpose()?;
+        let mut update = self.tree.read().update(
+            None,
+            Finality::Head { finalized: &[hash], header: finalized.header() },
+            Some(&hash),
+            None,
+        )?;
+        if import.recorder == Recorder::Store {
+            alone_above(&update, &hash)?;
+        }
+        let number = finalized.header().number;
+        let mut next = self.core.facts();
+        let received = FinalHead::at(number, &hash);
+        let floor = Some(if number == 0 { 1 } else { number }).filter(|floor| {
+            prune::first(&received, self.pruning().states, next.first_kept) <= *floor
+        });
+        let write = self.core.db.begin_write()?;
+        let ((proven, head), authorities, recorder) =
+            self.write_imported(&write, &mut update, rows, import, floor, body.as_ref())?;
+        // reason: write_state verifies exactly one header and keeps its merkle values.
+        next.merkle = proven.values().clone();
+        let at = crate::block::Key { number, hash: hash.0 };
+        next.held = HeldBlocks::new(&at, None);
+        next.view = Arc::new(view::View::new(&self.core.state)?);
+        next.generations = Arc::default();
+        let (tries, merkle) = crate::state::tries::drained(
+            head,
+            &next,
+            &self.chain.genesis_hash(),
+            finalized.header().number,
+        )?;
+        if *tries.main.root() != finalized.header().state_root {
+            return Err(StoreError::RecordMismatch);
+        }
+        next.drained_merkle = merkle;
+        next.held = HeldBlocks::new(&at, Some(tries));
+        // reason: the state database already holds the imported state, so the block's BABE
+        // epochs derive from it before the chain database records the block.
+        let produced =
+            self.produced(finalized.header(), || self.imported_state(&next, finalized, &proven))?;
+        blockchain::aux(&write, &produced)?;
+        let overlay = GenerationQueue::new(
+            Arc::clone(self.progress.committed()),
+            self.chain.blocks_per_file(),
+        );
+        let committed = self.commit_transaction(
+            write,
+            Some((authorities, recorder)),
+            &[finalized],
+            next,
+            Durability::Flushed,
+        )?;
+        *self.overlay.write() = overlay;
+        self.install_tree(update, committed, None);
+        self.progress.notify();
+        drop(writing);
+        Ok(proven)
+    }
+
+    /// Commits `block`, the committed head's child, with its encoded `body` and the `justification`
+    /// that proves it final where one came with it: the history cursor's write. The store's fold
+    /// verifies a justification under the set it holds at the block and folds the block without
+    /// one where its set needs none. The caller holds the import lock. A block ending a file
+    /// range waits until the range before it is closed; a block ending a segment is flushed.
+    pub fn commit(
+        &self,
+        block: Materialized,
+        body: Vec<u8>,
+        justification: Option<&[u8]>,
+    ) -> Result<(), StoreError> {
+        let _commit_guard = self.timer(|metrics| &metrics.commit);
+        let CursorBlock { blocks, authorities, change } =
+            self.committing(Arc::new(block), body, justification)?;
+        self.until_closable(&blocks)?;
+        self.write_store_finality(
+            &blocks,
+            AuthorityRecords { authorities, step: Step::Commit, recorded: change.as_slice() },
+        )
+    }
+
+    /// The next held hard fork: Break names the earlier enactment still awaiting finality;
+    /// Continue names the set and block ready to record. Nothing is written.
+    #[expect(
+        clippy::type_complexity,
+        reason = "A held fork yields the earlier enactment height or the ready set and block."
+    )]
+    pub fn crossing(&self) -> Result<Option<ControlFlow<u32, (u64, u32)>>, StoreError> {
+        let _import_guard = self.import_lock.read();
+        Ok(self.prepare_crossing()?.map(|crossing| {
+            crossing.map_continue(|crossing| (crossing.authorities.set_id(), crossing.at))
+        }))
+    }
+
+    /// Records the hard fork's finalized path and declared GRANDPA set. The caller holds
+    /// the import write guard before the service's importers and voter exist. An earlier
+    /// authority enactment leaves the crossing pending.
+    pub fn cross(&self) -> Result<(), StoreError> {
+        let Some(ControlFlow::Continue(Crossing { authorities, at: _, blocks, enacted })) =
+            self.prepare_crossing()?
+        else {
+            return Ok(());
+        };
+        match blocks {
+            Some((last, prefix)) => self.write_store_finality(
+                &Finalization { disposition: FinalityDisposition::Held, last, prefix },
+                AuthorityRecords { authorities, step: Step::HardFork, recorded: &enacted },
+            ),
+            None => {
+                let records =
+                    AuthorityRecords { authorities, step: Step::HardFork, recorded: &enacted };
+                self.write_held(&[], None, Some(records), |tree, head| {
+                    tree.update(None, Finality::None, None, head.as_ref().map(|(_, hash)| hash))
+                })
+            }
+        }
+    }
+
+    /// What GRANDPA's finality of `head` displaces, as `sc-client-db` removes it
+    /// (`lib.rs:1901-1903`). Without a `step`, a bound commit's, the forks it cuts lose their
+    /// held blocks but keep their leaves, which GRANDPA's next finality displaces and the client
+    /// reports as stale heads, as `sc-client-db` keeps a leaf until finality removes it.
+    pub(crate) fn displacing(
+        &self,
+        head: &Finalized,
+        step: Option<Step>,
+    ) -> Result<
+        sp_blockchain::DisplacedLeavesAfterFinalization<shukuzo_core::block::Block>,
+        StoreError,
+    > {
+        let mut displaced = sp_blockchain::Backend::displaced_leaves_after_finalizing(
+            &blockchain::Read::owned(self),
+            head.hash(),
+            head.header().number,
+        )?;
+        if step.is_none() {
+            displaced.displaced_leaves.clear();
+        }
+        Ok(displaced)
+    }
+
+    /// Waits while the finalized blocks the drain has not applied and the held blocks together
+    /// reach `BACKLOG_BLOCKS` with a generation frozen: the drain lowers them, and a commit
+    /// notifies the listener finality's admission waits on too. With nothing frozen nothing
+    /// drains, and the bound commit freezes a segment past the held limit. A held import waits here holding
+    /// only the import lock, which closing never takes.
+    pub(crate) fn held_admission(&self) -> Result<(), StoreError> {
+        self.until_closing(|| {
+            let (finalized, frozen) = self.overlay.read().undrained();
+            let admitted = !frozen || finalized + self.tree.read().len() < BACKLOG_BLOCKS;
+            if !admitted {
+                self.core.import_waits.inc();
+            }
+            Ok(admitted)
+        })
+    }
+
+    /// Waits until `done` holds, rechecking it after each commit, or returns the store's end: a
+    /// failure at once, an orderly stop only when `done` does not hold. Every wait on what
+    /// closing makes possible ends with the worker that would make it. The listener is registered before each check, so no commit or failure
+    /// between the check and the wait is missed.
+    pub(crate) fn until_closing<Done: FnMut() -> Result<bool, StoreError>>(
+        &self,
+        mut done: Done,
+    ) -> Result<(), StoreError> {
+        // Bound: Each progress notification prompts a recheck until done, failure or stop.
+        // A satisfied check wins over an orderly stop, but the wait itself can return the stop.
+        loop {
+            let changed = match self.progress.changed() {
+                Ok(changed) => Ok(changed),
+                // reason: an orderly stop refuses only work that would wait; what is admissible
+                // now completes.
+                Err(stopped) if stopped.kind() == crate::ErrorKind::Ended => Err(stopped),
+                Err(failed) => return Err(failed),
+            };
+            if done()? {
+                return Ok(());
+            }
+            changed?.wait()?;
+        }
+    }
+
+    /// Prepares catalogue facts, flushes, and installs the matching catalogue.
+    pub(crate) fn commit_flushed(
+        &self,
+        write: WriteTransaction,
+        next: Published,
+    ) -> Result<(), StoreError> {
+        self.core.publish(write, next, Durability::Flushed)
+    }
+
+    /// Captures the current native best head and registers for subsequent committed changes
+    /// under the same guard. The receiver reports lag if more than 16 updates are pending.
+    pub fn subscribe_best_heads(
+        &self,
+    ) -> ((u32, H256), tokio::sync::broadcast::Receiver<(u32, H256)>) {
+        let read = self.tree.read();
+        if let Some(sender) = read.best_head_sender() {
+            return (self.best_in(&read, &self.core.published.load()), sender.subscribe());
+        }
+        drop(read);
+        let mut tree = self.tree.write();
+        let head = self.best_in(&tree, &self.core.published.load());
+        (head, tree.subscribe_best_heads())
+    }
+
+    /// The next commit, or the closing worker's failure once it has failed: a waiter's loop
+    /// registers with this before it checks what it waits for, and returns the failure from either.
+    pub fn changed(&self) -> Result<Changed, StoreError> {
+        self.progress.changed()
+    }
+
+    /// The store's hold on import.
+    pub const fn holding(&self) -> &Holding {
+        &self.holding
+    }
+
+    /// Finishes a multi-block SDK input, including its successful prefix when a later block failed.
+    /// `count` is the original input length; singleton inputs add no completion flush.
+    /// The writer's existing unflushed flag makes this a no-op after finality or another flush.
+    /// May block on database I/O; a failure ends store progress with that same error.
+    pub fn finish_import_batch(&self, count: usize) -> Result<(), StoreError> {
+        if count <= 1 {
+            return Ok(());
+        }
+        let _writing_guard = self.core.writing.lock();
+        self.core.flush().map_err(|error| self.progress.fail(error))
+    }
+
+    /// One observation of `operation`'s histogram, from now to the timer's drop, where the store
+    /// opened with a registry.
+    pub(crate) fn timer(&self, operation: fn(&Metrics) -> &Histogram) -> Option<HistogramTimer> {
+        self.metrics.as_ref().map(|metrics| operation(metrics).start_timer())
+    }
+
+    /// The histogram a state's reads observe, where the store opened with a registry.
+    pub(crate) fn reads(&self, block: fn(&Metrics) -> &Histogram) -> Option<Histogram> {
+        self.metrics.as_ref().map(|metrics| block(metrics).clone())
+    }
+
+    /// The committed head of the publication readers read, so a reader can read its point. A
+    /// commit is in the database before its publication installs, and the database's head would
+    /// name a point no reader can read until then.
+    pub fn head(&self) -> Option<(u32, H256)> {
+        self.core.published.load().published.committed.map(|head| (head.number(), head.hash()))
+    }
+
+    /// The finalized head of the publication readers read, at or below [`Self::head`]: the head
+    /// every finalized view reads.
+    pub fn finalized_head(&self) -> Option<(u32, H256)> {
+        self.core.published.load().published.finalized().map(|head| (head.number(), head.hash()))
+    }
+
+    /// The selected authenticated header, or the current committed or received head.
+    pub fn finalized(
+        self: &Arc<Self>,
+        at: Option<&sp_runtime::generic::BlockId<shukuzo_core::block::Block>>,
+    ) -> Result<Option<Finalized>, StoreError> {
+        self.read_view().finalized(at)
+    }
+
+    /// The state at the current finalized head, for the node's own work.
+    pub fn state(&self) -> Result<BlockTrie, StoreError> {
+        let hold = Hold::Work(self.head_lease());
+        self.head_state(&self.core.published.load_full(), hold)
+    }
+
+    /// A lease at the current head's block, or at genesis before the first, below every block a
+    /// later head names, taken before any other guard; the caller loads the publication it reads
+    /// after this returns, whichever head that publication carries.
+    pub(crate) fn head_lease(&self) -> Lease {
+        let committed = self.core.published.load().published.committed;
+        let number = match committed {
+            Some(head) => head.number(),
+            None => 0,
+        };
+        self.core.lease(number)
+    }
+
+    /// The head state of `published`, under `hold`, which was taken before `published` loaded.
+    pub(crate) fn head_state(
+        &self,
+        published: &Arc<Committed>,
+        hold: Hold,
+    ) -> Result<BlockTrie, StoreError> {
+        let root = match published.published.committed {
+            Some(at) => {
+                let Some(header) = blockchain::Read::owned(self).finalized_header(
+                    published,
+                    at.number(),
+                    &at.hash(),
+                )?
+                else {
+                    return Err(StoreError::MissingRecord);
+                };
+                header.state_root
+            }
+            None => shukuzo_core::merkle::EMPTY_TRIE_ROOT,
+        };
+        BlockTrie::new(
+            crate::state::FinalizedView {
+                core: Arc::clone(&self.core),
+                published: Arc::clone(published),
+                hold: Some(hold),
+                at: published
+                    .published
+                    .committed
+                    .map(|head| crate::block::Key { number: head.number(), hash: head.hash().0 }),
+                root,
+                merkle: Some(published.published.merkle.clone()),
+                code: None,
+            },
+            Arc::clone(&self.chain),
+            Arc::clone(&self.nodes),
+            Arc::clone(&self.runtimes),
+            self.reads(|metrics| &metrics.head),
+        )
+    }
+
+    /// Opens the state at an already captured finalized header through the same publication.
+    pub(crate) fn state_with_header(
+        &self,
+        published: &Arc<Committed>,
+        header: &Header,
+        hold: Hold,
+        reads: fn(&Metrics) -> &Histogram,
+    ) -> Result<BlockTrie, StoreError> {
+        self.state_with_hash(published, header, &header.hash(), hold, reads)
+    }
+
+    pub(crate) fn state_with_hash(
+        &self,
+        published: &Arc<Committed>,
+        header: &Header,
+        hash: &H256,
+        hold: Hold,
+        reads: fn(&Metrics) -> &Histogram,
+    ) -> Result<BlockTrie, StoreError> {
+        let merkle =
+            if published.published.committed == Some(CommittedHead::new(header.number, hash)) {
+                Some(published.published.merkle.clone())
+            } else {
+                None
+            };
+        BlockTrie::new(
+            crate::state::FinalizedView {
+                core: Arc::clone(&self.core),
+                published: Arc::clone(published),
+                hold: Some(hold),
+                at: Some(crate::block::Key { number: header.number, hash: hash.0 }),
+                root: header.state_root,
+                merkle,
+                code: None,
+            },
+            Arc::clone(&self.chain),
+            Arc::clone(&self.nodes),
+            Arc::clone(&self.runtimes),
+            self.reads(reads),
+        )
+    }
+
+    /// Import callers hold the write side; commit, bootstrap and closing never take it, as the
+    /// SDK Backend contract requires, and neither do readers and the other writers of files.
+    pub fn import_lock(&self) -> &RwLock<()> {
+        &self.import_lock
+    }
+
+    /// The configured pruning of state and history.
+    pub fn pruning(&self) -> &Pruning {
+        &self.core.pruning
+    }
+
+    /// The chain inputs the store was opened with.
+    pub fn chain(&self) -> &Arc<Chain> {
+        &self.chain
+    }
+
+    /// The state the store's readers and writers share.
+    pub(crate) const fn core(&self) -> &Arc<Core> {
+        &self.core
+    }
+
+    /// The closing slot, holding the last finalized head whose drain work was probed.
+    pub(crate) const fn closing(&self) -> &Mutex<Option<CommittedHead>> {
+        &self.closing
+    }
+
+    /// The writer's generation builder.
+    pub(crate) const fn overlay(&self) -> &RwLock<GenerationQueue> {
+        &self.overlay
+    }
+
+    /// The blocks imported above the finalized head and the pins the SDK client counts.
+    pub(crate) const fn tree(&self) -> &RwLock<Tree> {
+        &self.tree
+    }
+
+    /// The node cache.
+    pub(crate) const fn nodes(&self) -> &Arc<SharedCache> {
+        &self.nodes
+    }
+
+    /// The lowest block a pin holds.
+    pub(crate) fn lowest_pin(&self) -> u64 {
+        // reason: the pin floor is stored with Release when the SDK pin moves, so this load sees
+        // the pin that was published with it.
+        self.lowest_pin.load(Ordering::Acquire)
+    }
+
+    /// A scratch directory under the store's `pending` directory, which the process holding the
+    /// store's lock empties at open, so one a killed process leaves goes with the next open.
+    pub fn pending(&self) -> Result<tempfile::TempDir, StoreError> {
+        let pending = self.core.directory.join("pending");
+        fs::create_dir_all(&pending).map_err(crate::error::access(&pending))?;
+        tempfile::tempdir_in(&pending).map_err(crate::error::access(&pending))
+    }
+
+    /// Loads the publication a query's separate source captures share.
+    pub fn read_view(self: &Arc<Self>) -> ReadView {
+        ReadView::new(self)
+    }
+
+    /// Captures kept block sources without reading file payloads.
+    pub fn blocks(
+        self: &Arc<Self>,
+        head: &Finalized,
+        blocks: RangeInclusive<u32>,
+        query: Option<&Arc<shukuzo_core::memory::Budget>>,
+    ) -> Result<import::Blocks, StoreError> {
+        self.read_view().blocks(head, blocks, query)
+    }
+
+    /// Captures authenticated code-history facts without compiling code.
+    pub fn code_history(
+        self: &Arc<Self>,
+        head: &Finalized,
+        states: RangeInclusive<u32>,
+        context: CallContext,
+        query: Option<&Arc<shukuzo_core::memory::Budget>>,
+    ) -> Result<code::Capture, StoreError> {
+        code::capture(self, head, states, context, query)?.check(self)
+    }
+
+    /// Captures availability and reconstruction files for the requested inputs.
+    /// The inputs keep their entries' union and dependencies; other entry reads refuse
+    /// availability. Named Index inputs also keep their runtime inputs.
+    pub fn history(
+        self: &Arc<Self>,
+        head: &Finalized,
+        inputs: &[import::Requested],
+        query: Option<&Arc<shukuzo_core::memory::Budget>>,
+    ) -> Result<import::History, StoreError> {
+        self.read_view().history(head, inputs, query)
+    }
+
+    /// The connected ranges of retained writes through the finalized block.
+    pub fn write_ranges(&self, head: &Finalized) -> Vec<RangeInclusive<u32>> {
+        read_view::retained_writes(&self.core.published.load(), head)
+    }
+
+    /// The proof a point read of `entry` at `block` takes, refused where the store keeps no
+    /// state at `block` through `head`.
+    pub fn require_point(
+        &self,
+        head: &Finalized,
+        entry: &Entry,
+        block: u32,
+    ) -> Result<availability::Sources, StoreError> {
+        availability::sources(self, entry, block, head)
+    }
+
+    /// The store's import head (`IMPORT_HEAD`): the finalized head its own import set last, the
+    /// block whose state it imported or the last block its own commit finalized; none before
+    /// either. SDK finality moves the finalized head past it.
+    pub fn import_head(&self) -> Result<Option<u32>, StoreError> {
+        metadata_row(self.core.published.load().metadata()?, IMPORT_HEAD)
+    }
+
+    /// The caller's hasher state for this open, also used by attached tables.
+    pub fn hasher(&self) -> &crate::SeedableRandomState {
+        &self.core.hasher
+    }
+
+    /// The GRANDPA authority set at the current finalized head.
+    pub fn authority_set(&self) -> AuthoritySet {
+        (*self.core.published.load().published.authorities).clone()
+    }
+
+    /// Folds the encoded fragments the SDK verified, retaining their justification bytes.
+    /// `set_id` is the trusted starting set supplied to that verification. Each fragment's
+    /// authenticated signing set must also be the set the store's finality fold requires.
+    /// A refused proof leaves the fold of earlier proofs unchanged.
+    pub fn warp_encoded(
+        &self,
+        fragments: finality::WarpSyncProof<'_>,
+        mut set_id: u64,
+    ) -> Result<(), StoreError> {
+        self.warp_with(fragments.map(decode_fragment), |authorities, header, proof| {
+            let hash = header.hash();
+            if let Some(fork) = self
+                .chain()
+                .extension()
+                .hard_forks()
+                .iter()
+                .find(|fork| fork.block == (hash, header.number))
+            {
+                set_id = fork.set_id;
+            }
+            let finalized = authorities.advance_warp(header, proof, set_id)?;
+            if finality::schedules(header) {
+                let Some(following) = set_id.checked_add(1) else {
+                    return Err(StoreError::AuthoritySetOverflow);
+                };
+                set_id = following;
+            }
+            Ok(finalized)
+        })
+    }
+
+    /// Ends this store's progress: `End::Failed` when a worker the node cannot run without
+    /// stopped with its error (closing, which this store's commits wait on, and each task whose
+    /// end stops the node, the informant and Flight SQL among them), `End::Stopping` before an
+    /// orderly stop cancels them. Every wait on this store then returns the end, and the node's
+    /// stop names the same value. Returns the end in effect: `End`'s transitions keep a first
+    /// failure, and keep an orderly stop against another worker's failure, which is its fallout.
+    pub fn end(&self, end: End) -> End {
+        self.progress.end(end)
+    }
+
+    /// The end `end` set, once set.
+    pub fn ended(&self) -> Option<End> {
+        self.progress.ended()
+    }
+
+    /// Closes bootstrap snapshots before draining, then drains through the end of the complete
+    /// history range awaiting closing and records it. Runs on its caller, under the closing slot.
+    pub fn close(&self) -> Result<Option<RangeInclusive<u32>>, StoreError> {
+        self.core.reach(Site::Slot);
+        let mut closing = self.closing.lock();
+        // reason: commits wait on closing, so its failure is the store's own end, also during an
+        // orderly stop.
+        let closed = self.close_held(&mut closing).map_err(|error| self.progress.fail(error))?;
+        drop(closing);
+        if closed.is_some() {
+            self.progress.notify();
+        }
+        Ok(closed.map(|range| range.blocks()))
+    }
+
+    /// The first block whose state the store keeps in full, where it keeps one.
+    pub fn first_complete_block(&self) -> Option<u32> {
+        self.core.published.load().published.complete
+    }
+
+    /// The close of this store's database, after its last owner, this store or a capture of it,
+    /// drops.
+    pub fn closed(&self) -> Closed {
+        self.core.closed.signal.clone()
+    }
+
+    /// The complete file range awaiting closing; the commit of the block ending the next file
+    /// range waits for it to close.
+    pub fn unclosed(&self) -> Result<Option<RangeInclusive<u32>>, StoreError> {
+        close::unclosed(&self.core.db.begin_read()?, self.chain.blocks_per_file())
+    }
+
+    /// The length of the head's state database.
+    pub fn state_bytes(&self) -> Result<u64, StoreError> {
+        let path = self.core.directory.join(view::FILE);
+        Ok(fs::metadata(&path).map_err(crate::error::access(&path))?.len())
+    }
+
+    /// Bytes held by the database and its referenced immutable files.
+    pub fn bytes(&self) -> Result<u64, StoreError> {
+        let published = self.core.published.load_full();
+        let mut counted = BTreeSet::new();
+        let path = self.core.directory.join("store.redb");
+        let mut bytes = fs::metadata(&path).map_err(crate::error::access(&path))?.len();
+        for (_, record) in &published.published.catalogue {
+            if !counted.insert(record.record().file.hash()) {
+                continue;
+            }
+            let Some(total) = bytes.checked_add(record.record().file.bytes()) else {
+                return Err(StoreError::SizeOverflow);
+            };
+            bytes = total;
+        }
+        Ok(bytes)
+    }
+
+    /// The current publication's catalogue revision, which every change to the files or the
+    /// history they record advances; a non-blocking load.
+    pub fn revision(&self) -> u64 {
+        self.core.published.load().published.revision
+    }
+
+    /// The first history point recorded by bootstrap or state import.
+    /// No code this store keeps types an earlier post-state.
+    pub fn first_history_point(&self) -> Result<u32, StoreError> {
+        let published = self.core.published.load();
+        metadata_row(published.metadata()?, FIRST)?.ok_or(StoreError::MissingHead)
+    }
+
+    /// The changes file this store holds whole for file range `range`, as peers are served it.
+    pub fn history_file(&self, range: u32) -> Option<pin::Pin<'static>> {
+        let published = self.core.published.load();
+        let catalogue = published.public_catalogue();
+        let (kind, row) = catalogue.changes_file(self.chain(), range)?;
+        Some(row.held(&self.chain().genesis_hash(), kind).owned())
+    }
+
+    /// The first and last file ranges for which [`Self::history_file`] holds a file.
+    pub fn history_files(&self) -> Option<RangeInclusive<u32>> {
+        let published = self.core.published.load();
+        let catalogue = published.public_catalogue();
+        let rows = catalogue.candidates();
+        let blocks_per_file = self.chain().blocks_per_file();
+        let low = catalogue
+            .changes_kinds()
+            .filter_map(|kind| rows.first_public(kind, ..))
+            .map(|((_, first), _)| first / blocks_per_file)
+            .min()?;
+        let high = catalogue
+            .changes_kinds()
+            .filter_map(|kind| rows.last_public(kind, ..))
+            .map(|((_, first), _)| first / blocks_per_file)
+            .max()?;
+        let first =
+            (low..=high).find(|range| catalogue.changes_file(self.chain(), *range).is_some())?;
+        let last = (first..=high)
+            .rev()
+            .find(|range| catalogue.changes_file(self.chain(), *range).is_some())?;
+        Some(first..=last)
+    }
+
+    /// Recovers a pinned changes proof from the imported files.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn changes(self: &Arc<Self>, kind: &Kind, from: u32) -> Result<Changes, StoreError> {
+        let held = {
+            let _files_guard = self.core.files.read();
+            import::held(self, kind, from)?
+        };
+        Changes::open(held)
+    }
+
+    /// Prepares and pins complete coverage of one kind of typed occurrence. Rows of blocks no
+    /// closing has filed yet are kept only under `prefixes`, the only ones the lookup reads.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one lookup's capture, entry, occurrence, blocks and prefixes, with its budget and cancellation"
+    )]
+    pub fn prepare_lookup(
+        self: &Arc<Self>,
+        history: Arc<import::History>,
+        entry: Entry,
+        occurrence: import::Occurrence,
+        blocks: RangeInclusive<u32>,
+        prefixes: &[&[u8]],
+        budget: &Arc<shukuzo_core::memory::Budget>,
+        active: &dyn Fn() -> bool,
+    ) -> Result<import::Index, StoreError> {
+        let occurrences = &[occurrence];
+        import::index::prepare::prepare(
+            self,
+            history,
+            entry,
+            occurrences,
+            blocks,
+            prefixes,
+            budget,
+            active,
+        )
+    }
+
+    /// Removes unpinned files outside pruning, committing each reference before unlinking, and
+    /// returns the pruning window's first block. A catalogue changing during both selections
+    /// returns `None`, pruning nothing and releasing closing; the next closing prunes again.
+    pub fn prune(&self) -> Result<Option<u32>, StoreError> {
+        let _closing_guard = self.closing.lock();
+        let Some(start) = prune::prune(self)? else { return Ok(None) };
+        close::gap::prune(self, start).map(|()| Some(start))
+    }
+
+    /// Closes every committed snapshot and complete file range awaiting closing, pruning after
+    /// each. Closing takes no import lock, so commits and readers can continue through its file
+    /// I/O.
+    pub fn close_all(&self) -> Result<(), StoreError> {
+        // Bound: Close one snapshot or range per pass until none awaits or closing or pruning fails.
+        while self.close()?.is_some() {
+            let _ = self.prune()?;
+        }
+        Ok(())
     }
 
     fn accepted<'open>(
@@ -3565,7 +4350,7 @@ impl Store {
         let state = Arc::new(state);
         let view = Arc::new(view::View::new(&state)?);
         let publications = Arc::new(AtomicU64::new(0));
-        let opened = Committed::new(
+        let opened = Committed::try_new(
             Published::empty(read, chain, view, hasher)?,
             db.begin_read()?,
             0,
@@ -3893,157 +4678,6 @@ impl Store {
         Ok(Opening::Ready(Arc::clone(self)))
     }
 
-    /// The caller holds `import_lock().write()` while establishing the initial state at
-    /// `header`, which the caller authenticated. Point n is typed by `:code` at n - 1, so above
-    /// genesis history begins at the bootstrap block's successor, typed by the bootstrap state's
-    /// `:code`, which its closing keeps. `body`, the block's body as the network encodes it, is
-    /// kept once its header's extrinsics root authenticates it. Above genesis the fold at the block
-    /// is the held warp's, as [`Self::warp_encoded`] verified it, folded from the set it opened
-    /// with through its fragments at or below the block, which are kept, or a configured hard
-    /// fork's at the block.
-    pub fn bootstrap<Stream: Iterator<Item = Result<Row, StoreError>>>(
-        &self,
-        rows: Stream,
-        header: &Header,
-        body: Option<&[u8]>,
-    ) -> Result<Proven, StoreError> {
-        self.bootstrap_reading(rows, header, body)
-    }
-
-    /// [`Self::bootstrap`] from rows whose source fails with the caller's error: the first such
-    /// error stops the import and is returned in place of the store's.
-    pub fn bootstrap_reading<
-        Error: From<StoreError>,
-        Stream: Iterator<Item = Result<Row, Error>>,
-    >(
-        &self,
-        rows: Stream,
-        header: &Header,
-        body: Option<&[u8]>,
-    ) -> Result<Proven, Error> {
-        let finalized = Finalized::retained(header, &header.hash(), None, None)?;
-        let warp = self.warp.lock();
-        let fragments = match &*warp {
-            Some(warped) => warped.history.blocks.as_slice(),
-            None => &[],
-        };
-        let mut authorities = match fragments.first() {
-            Some(first) => self.opening(&(first.hash(), first.header().number))?,
-            None => self.authority_set(),
-        };
-        let kept: Vec<_> = (fragments.iter())
-            .take_while(|block| block.header().number <= header.number)
-            .cloned()
-            .collect();
-        drop(warp);
-        let mut enacted = Vec::new();
-        for block in &kept {
-            let ((), change) = finality::enacted(&mut authorities, block.header().number, |set| {
-                set.append(block)
-            })?;
-            enacted.extend(change);
-        }
-        let ((), change) =
-            finality::enacted(&mut authorities, header.number, |set| set.append(&finalized))?;
-        enacted.extend(change);
-        let mut unread = None;
-        let rows = rows.map(|row| row.map_err(|error| unread_row(&mut unread, error)));
-        let imported = self.import_state(
-            rows,
-            StateImport {
-                finalized: &finalized,
-                authorities,
-                recorder: Recorder::Store,
-                kept: &kept,
-                enacted,
-                aux: &[],
-                body,
-            },
-        );
-        match unread {
-            Some(error) => Err(error),
-            None => imported.map_err(Error::from),
-        }
-    }
-
-    /// `bootstrap` with the auxiliary writes of the SDK client operation importing the state,
-    /// displacing every unfinalized block that does not descend from the imported block, as finality
-    /// displaces them; `authorities` holds `finalized` as its head. The imported block's header,
-    /// supplied body and justification are kept. `kept`, the authenticated blocks below it its warp
-    /// proof finalized, are kept with their justifications as backfill keeps them, and `enacted`, the
-    /// set changes the store's verification of `finalized` enacted, are recorded.
-    pub(crate) fn import_state(
-        &self,
-        rows: impl Iterator<Item = Result<Row, StoreError>>,
-        import: StateImport<'_, impl IntoIterator<Item = (u64, u32)>>,
-    ) -> Result<Proven, StoreError> {
-        let finalized = import.finalized;
-        let writing = self.core.writing.lock();
-        let hash = finalized.hash();
-        let body = import
-            .body
-            .map(|body| {
-                gap::opaque_version(finalized.header(), body).map(|version| (version, body))
-            })
-            .transpose()?;
-        let mut update = self.tree.read().update(
-            None,
-            Finality::Head { finalized: &[hash], header: finalized.header() },
-            Some(&hash),
-            None,
-        )?;
-        if import.recorder == Recorder::Store {
-            alone_above(&update, &hash)?;
-        }
-        let number = finalized.header().number;
-        let mut next = self.core.facts();
-        let received = FinalHead::at(number, &hash);
-        let floor = Some(if number == 0 { 1 } else { number }).filter(|floor| {
-            prune::first(&received, self.pruning().states, next.first_kept) <= *floor
-        });
-        let write = self.core.db.begin_write()?;
-        let ((proven, head), authorities, recorder) =
-            self.write_imported(&write, &mut update, rows, import, floor, body.as_ref())?;
-        // reason: write_state verifies exactly one header and keeps its merkle values.
-        next.merkle = proven.values().clone();
-        let at = crate::block::Key { number, hash: hash.0 };
-        next.held = HeldBlocks::new(&at, None);
-        next.view = Arc::new(view::View::new(&self.core.state)?);
-        next.generations = Arc::default();
-        let (tries, merkle) = crate::state::tries::drained(
-            head,
-            &next,
-            &self.chain.genesis_hash(),
-            finalized.header().number,
-        )?;
-        if *tries.main.root() != finalized.header().state_root {
-            return Err(StoreError::RecordMismatch);
-        }
-        next.drained_merkle = merkle;
-        next.held = HeldBlocks::new(&at, Some(tries));
-        // reason: the state database already holds the imported state, so the block's BABE
-        // epochs derive from it before the chain database records the block.
-        let produced =
-            self.produced(finalized.header(), || self.imported_state(&next, finalized, &proven))?;
-        blockchain::aux(&write, &produced)?;
-        let overlay = GenerationQueue::new(
-            Arc::clone(self.progress.committed()),
-            self.chain.blocks_per_file(),
-        );
-        let committed = self.commit_transaction(
-            write,
-            Some((authorities, recorder)),
-            &[finalized],
-            next,
-            Durability::Flushed,
-        )?;
-        *self.overlay.write() = overlay;
-        self.install_tree(update, committed, None);
-        self.progress.notify();
-        drop(writing);
-        Ok(proven)
-    }
-
     fn imported_state(
         &self,
         next: &Published,
@@ -4071,12 +4705,15 @@ impl Store {
         )
     }
 
-    fn write_imported(
+    fn write_imported<
+        Rows: Iterator<Item = Result<Row, StoreError>>,
+        Enacted: IntoIterator<Item = (u64, u32)>,
+    >(
         &self,
         write: &WriteTransaction,
         update: &mut crate::unfinalized::TreeUpdate,
-        rows: impl Iterator<Item = Result<Row, StoreError>>,
-        imported: StateImport<'_, impl IntoIterator<Item = (u64, u32)>>,
+        rows: Rows,
+        imported: StateImport<'_, Enacted>,
         floor: Option<u32>,
         body: Option<&(StateVersion, &[u8])>,
     ) -> Result<((Proven, crate::nodes::head::Head), AuthoritySet, Recorder), StoreError> {
@@ -4137,27 +4774,6 @@ impl Store {
         Ok((written, authorities, recorder))
     }
 
-    /// Commits `block`, the committed head's child, with its encoded `body` and the `justification`
-    /// that proves it final where one came with it: the history cursor's write. The store's fold
-    /// verifies a justification under the set it holds at the block and folds the block without
-    /// one where its set needs none. The caller holds the import lock. A block ending a file
-    /// range waits until the range before it is closed; a block ending a segment is flushed.
-    pub fn commit(
-        &self,
-        block: Materialized,
-        body: Vec<u8>,
-        justification: Option<&[u8]>,
-    ) -> Result<(), StoreError> {
-        let _commit_guard = self.timer(|metrics| &metrics.commit);
-        let CursorBlock { blocks, authorities, change } =
-            self.committing(Arc::new(block), body, justification)?;
-        self.until_closable(&blocks)?;
-        self.write_store_finality(
-            &blocks,
-            AuthorityRecords { authorities, step: Step::Commit, recorded: change.as_slice() },
-        )
-    }
-
     /// The finality of `block`, the committed head's child, with its encoded `body`: its body
     /// verified against its header, and the fold advanced over it, verifying the `justification`
     /// that came with it under the set the fold holds there.
@@ -4188,43 +4804,6 @@ impl Store {
             prefix: Vec::new(),
         };
         Ok(CursorBlock { blocks, authorities, change })
-    }
-
-    /// The next held hard fork: Break names the earlier enactment still awaiting finality;
-    /// Continue names the set and block ready to record. Nothing is written.
-    #[expect(
-        clippy::type_complexity,
-        reason = "A held fork yields the earlier enactment height or the ready set and block."
-    )]
-    pub fn crossing(&self) -> Result<Option<ControlFlow<u32, (u64, u32)>>, StoreError> {
-        let _import_guard = self.import_lock.read();
-        Ok(self.prepare_crossing()?.map(|crossing| {
-            crossing.map_continue(|crossing| (crossing.authorities.set_id(), crossing.at))
-        }))
-    }
-
-    /// Records the hard fork's finalized path and declared GRANDPA set. The caller holds
-    /// the import write guard before the service's importers and voter exist. An earlier
-    /// authority enactment leaves the crossing pending.
-    pub fn cross(&self) -> Result<(), StoreError> {
-        let Some(ControlFlow::Continue(Crossing { authorities, at: _, blocks, enacted })) =
-            self.prepare_crossing()?
-        else {
-            return Ok(());
-        };
-        match blocks {
-            Some((last, prefix)) => self.write_store_finality(
-                &Finalization { disposition: FinalityDisposition::Held, last, prefix },
-                AuthorityRecords { authorities, step: Step::HardFork, recorded: &enacted },
-            ),
-            None => {
-                let records =
-                    AuthorityRecords { authorities, step: Step::HardFork, recorded: &enacted };
-                self.write_held(&[], None, Some(records), |tree, head| {
-                    tree.update(None, Finality::None, None, head.as_ref().map(|(_, hash)| hash))
-                })
-            }
-        }
     }
 
     /// The crossing of the next configured hard fork: the committed blocks after the finalized
@@ -4376,36 +4955,13 @@ impl Store {
         )
     }
 
-    /// What GRANDPA's finality of `head` displaces, as `sc-client-db` removes it
-    /// (`lib.rs:1901-1903`). Without a `step`, a bound commit's, the forks it cuts lose their
-    /// held blocks but keep their leaves, which GRANDPA's next finality displaces and the client
-    /// reports as stale heads, as `sc-client-db` keeps a leaf until finality removes it.
-    pub(crate) fn displacing(
-        &self,
-        head: &Finalized,
-        step: Option<Step>,
-    ) -> Result<
-        sp_blockchain::DisplacedLeavesAfterFinalization<shukuzo_core::block::Block>,
-        StoreError,
-    > {
-        let mut displaced = sp_blockchain::Backend::displaced_leaves_after_finalizing(
-            &blockchain::Read::owned(self),
-            head.hash(),
-            head.header().number,
-        )?;
-        if step.is_none() {
-            displaced.displaced_leaves.clear();
-        }
-        Ok(displaced)
-    }
-
-    fn write_finalized<'aux>(
+    fn write_finalized<'aux, Aux: Iterator<Item = &'aux (Vec<u8>, Option<Vec<u8>>)>>(
         &self,
         write: &WriteTransaction,
         update: &mut crate::unfinalized::TreeUpdate,
         blocks: &Finalization,
         records: Option<&AuthorityRecords<'_>>,
-        aux: impl Iterator<Item = &'aux (Vec<u8>, Option<Vec<u8>>)>,
+        aux: Aux,
         first_kept: u32,
     ) -> Result<(), StoreError> {
         let mut rows = write.open_table(crate::block::BLOCKS)?;
@@ -4536,45 +5092,6 @@ impl Store {
         Ok(())
     }
 
-    /// Waits while the finalized blocks the drain has not applied and the held blocks together
-    /// reach `BACKLOG_BLOCKS` with a generation frozen: the drain lowers them, and a commit
-    /// notifies the listener finality's admission waits on too. With nothing frozen nothing
-    /// drains, and the bound commit freezes a segment past the held limit. A held import waits here holding
-    /// only the import lock, which closing never takes.
-    pub(crate) fn held_admission(&self) -> Result<(), StoreError> {
-        self.until_closing(|| {
-            let (finalized, frozen) = self.overlay.read().undrained();
-            let admitted = !frozen || finalized + self.tree.read().len() < BACKLOG_BLOCKS;
-            if !admitted {
-                self.core.import_waits.inc();
-            }
-            Ok(admitted)
-        })
-    }
-
-    /// Waits until `done` holds, rechecking it after each commit, or returns the store's end: a
-    /// failure at once, an orderly stop only when `done` does not hold. Every wait on what
-    /// closing makes possible ends with the worker that would make it. The listener is registered before each check, so no commit or failure
-    /// between the check and the wait is missed.
-    pub(crate) fn until_closing(
-        &self,
-        mut done: impl FnMut() -> Result<bool, StoreError>,
-    ) -> Result<(), StoreError> {
-        loop {
-            let changed = match self.progress.changed() {
-                Ok(changed) => Ok(changed),
-                // reason: an orderly stop refuses only work that would wait; what is admissible
-                // now completes.
-                Err(stopped) if stopped.kind() == crate::ErrorKind::Ended => Err(stopped),
-                Err(failed) => return Err(failed),
-            };
-            if done()? {
-                return Ok(());
-            }
-            changed?.wait()?;
-        }
-    }
-
     /// Waits until the overlay has room for `blocks`, then holds the guards their commit takes. A
     /// finalized reimport prepares under closing, which stays held through the commit, so the
     /// sources and the catalogue revision it prepared from are the ones that commit advances.
@@ -4583,6 +5100,8 @@ impl Store {
         blocks: usize,
         recording: &mut Option<backend::FinalizedReimport<'_>>,
     ) -> Result<WriteGuards<'store>, StoreError> {
+        // Bound: Retry only if another writer took capacity before the locks. Admission under
+        // the locks succeeds or the wait, preparation or admission check fails.
         loop {
             self.until_closing(|| self.overlay.read().admitted(blocks))?;
             let closing = recording.as_ref().map(|_| self.closing.lock());
@@ -4600,24 +5119,15 @@ impl Store {
         }
     }
 
-    /// Prepares catalogue facts, flushes, and installs the matching catalogue.
-    pub(crate) fn commit_flushed(
-        &self,
-        write: WriteTransaction,
-        next: Published,
-    ) -> Result<(), StoreError> {
-        self.core.publish(write, next, Durability::Flushed)
-    }
-
     /// BABE's epochs and chain weight at `header`, as BABE's own state import resets them
     /// (`babe/src/lib.rs:1384-1426`), derived from its verified state, which `state` reads, to
     /// be written in the transaction that records `header` as the finalized head, with the
     /// weight of the head before it removed. Nothing at a block BABE did not author or whose
     /// post-state runtime does not declare `BabeApi`.
-    fn produced(
+    fn produced<State: FnOnce() -> Result<BlockTrie, StoreError>>(
         &self,
         header: &Header,
-        state: impl FnOnce() -> Result<BlockTrie, StoreError>,
+        state: State,
     ) -> Result<Writes, StoreError> {
         let babe = header.digest.logs().iter().any(|item| {
             matches!(item, sp_runtime::DigestItem::PreRuntime(engine, _) if *engine == finality::record::BABE_ENGINE)
@@ -4719,21 +5229,6 @@ impl Store {
         self.core.commit(write, next, durability)
     }
 
-    /// Captures the current native best head and registers for subsequent committed changes
-    /// under the same guard. The receiver reports lag if more than 16 updates are pending.
-    pub fn subscribe_best_heads(
-        &self,
-    ) -> ((u32, H256), tokio::sync::broadcast::Receiver<(u32, H256)>) {
-        let read = self.tree.read();
-        if let Some(sender) = read.best_head_sender() {
-            return (self.best_in(&read, &self.core.published.load()), sender.subscribe());
-        }
-        drop(read);
-        let mut tree = self.tree.write();
-        let head = self.best_in(&tree, &self.core.published.load());
-        (head, tree.subscribe_best_heads())
-    }
-
     /// Installs a committed tree and publication together, while the caller holds writing. The
     /// publication holds no block that the tree's update did not keep.
     fn install_tree(
@@ -4822,34 +5317,11 @@ impl Store {
         true
     }
 
-    /// The next commit, or the closing worker's failure once it has failed: a waiter's loop
-    /// registers with this before it checks what it waits for, and returns the failure from either.
-    pub fn changed(&self) -> Result<Changed, StoreError> {
-        self.progress.changed()
-    }
-
-    /// The store's hold on import.
-    pub const fn holding(&self) -> &Holding {
-        &self.holding
-    }
-
-    /// Finishes a multi-block SDK input, including its successful prefix when a later block failed.
-    /// `count` is the original input length; singleton inputs add no completion flush.
-    /// The writer's existing unflushed flag makes this a no-op after finality or another flush.
-    /// May block on database I/O; a failure ends store progress with that same error.
-    pub fn finish_import_batch(&self, count: usize) -> Result<(), StoreError> {
-        if count <= 1 {
-            return Ok(());
-        }
-        let _writing_guard = self.core.writing.lock();
-        self.core.flush().map_err(|error| self.progress.fail(error))
-    }
-
-    fn write_state(
+    fn write_state<Rows: Iterator<Item = Result<Row, StoreError>>>(
         &self,
         write: &WriteTransaction,
         tables: StateTables<'_, '_>,
-        rows: impl Iterator<Item = Result<Row, StoreError>>,
+        rows: Rows,
         finalized: &Finalized,
         floor: Option<u32>,
     ) -> Result<(Proven, crate::nodes::head::Head), StoreError> {
@@ -4879,11 +5351,14 @@ impl Store {
                 1,
                 shukuzo_core::memory::Charge::default(),
             )?;
-            let heap_pages =
+            let stored_pages =
                 imported(&flat.main, sp_storage::well_known_keys::HEAP_PAGES, |stored| {
                     Ok(HeapPages::identity(stored))
-                })?
-                .flatten();
+                })?;
+            let heap_pages = match stored_pages {
+                Some(pages) => pages,
+                None => None,
+            };
             let identity = proven.code_hash(header.number)?;
             if let Some(identity) = &identity {
                 let prepared = imported(&flat.main, sp_storage::well_known_keys::CODE, |blob| {
@@ -4922,56 +5397,6 @@ impl Store {
         };
         crate::sync::commit(stated, &self.core.state_writes)?;
         Ok(result)
-    }
-
-    /// One observation of `operation`'s histogram, from now to the timer's drop, where the store
-    /// opened with a registry.
-    pub(crate) fn timer(&self, operation: fn(&Metrics) -> &Histogram) -> Option<HistogramTimer> {
-        self.metrics.as_ref().map(|metrics| operation(metrics).start_timer())
-    }
-
-    /// The histogram a state's reads observe, where the store opened with a registry.
-    pub(crate) fn reads(&self, block: fn(&Metrics) -> &Histogram) -> Option<Histogram> {
-        self.metrics.as_ref().map(|metrics| block(metrics).clone())
-    }
-
-    /// The committed head of the publication readers read, so a reader can read its point. A
-    /// commit is in the database before its publication installs, and the database's head would
-    /// name a point no reader can read until then.
-    pub fn head(&self) -> Option<(u32, H256)> {
-        self.core.published.load().published.committed.map(|head| (head.number(), head.hash()))
-    }
-
-    /// The finalized head of the publication readers read, at or below [`Self::head`]: the head
-    /// every finalized view reads.
-    pub fn finalized_head(&self) -> Option<(u32, H256)> {
-        self.core.published.load().published.finalized().map(|head| (head.number(), head.hash()))
-    }
-
-    /// The selected authenticated header, or the current committed or received head.
-    pub fn finalized(
-        self: &Arc<Self>,
-        at: Option<&sp_runtime::generic::BlockId<shukuzo_core::block::Block>>,
-    ) -> Result<Option<Finalized>, StoreError> {
-        self.read_view().finalized(at)
-    }
-
-    /// The state at the current finalized head, for the node's own work.
-    pub fn state(&self) -> Result<BlockTrie, StoreError> {
-        let hold = Hold::Work(self.head_lease());
-        self.head_state(&self.core.published.load_full(), hold)
-    }
-
-    /// A lease at the current head's block, or at genesis before the first, below every block a
-    /// later head names, taken before any other guard; the caller loads the publication it reads
-    /// after this returns, whichever head that publication carries.
-    pub(crate) fn head_lease(&self) -> Lease {
-        let committed = self.core.published.load().published.committed;
-        let number = match committed {
-            Some(head) => head.number(),
-            None => 0,
-        };
-        self.core.lease(number)
     }
 
     /// The drained state's tries, from `dense` and the segments after the applied block, then
@@ -5133,254 +5558,14 @@ impl Store {
         Ok(Some((header, changes)))
     }
 
-    /// The head state of `published`, under `hold`, which was taken before `published` loaded.
-    pub(crate) fn head_state(
+    fn warp_with<
+        Proof: AsRef<[u8]>,
+        Fragments: Iterator<Item = Result<(Header, Proof), StoreError>>,
+        Advance: FnMut(&mut AuthoritySet, &Header, &[u8]) -> Result<Option<Finalized>, StoreError>,
+    >(
         &self,
-        published: &Arc<Committed>,
-        hold: Hold,
-    ) -> Result<BlockTrie, StoreError> {
-        let root = match published.published.committed {
-            Some(at) => {
-                let Some(header) = blockchain::Read::owned(self).finalized_header(
-                    published,
-                    at.number(),
-                    &at.hash(),
-                )?
-                else {
-                    return Err(StoreError::MissingRecord);
-                };
-                header.state_root
-            }
-            None => shukuzo_core::merkle::EMPTY_TRIE_ROOT,
-        };
-        BlockTrie::new(
-            crate::state::FinalizedView {
-                core: Arc::clone(&self.core),
-                published: Arc::clone(published),
-                hold: Some(hold),
-                at: published
-                    .published
-                    .committed
-                    .map(|head| crate::block::Key { number: head.number(), hash: head.hash().0 }),
-                root,
-                merkle: Some(published.published.merkle.clone()),
-                code: None,
-            },
-            Arc::clone(&self.chain),
-            Arc::clone(&self.nodes),
-            Arc::clone(&self.runtimes),
-            self.reads(|metrics| &metrics.head),
-        )
-    }
-
-    /// Opens the state at an already captured finalized header through the same publication.
-    pub(crate) fn state_with_header(
-        &self,
-        published: &Arc<Committed>,
-        header: &Header,
-        hold: Hold,
-        reads: fn(&Metrics) -> &Histogram,
-    ) -> Result<BlockTrie, StoreError> {
-        self.state_with_hash(published, header, &header.hash(), hold, reads)
-    }
-
-    pub(crate) fn state_with_hash(
-        &self,
-        published: &Arc<Committed>,
-        header: &Header,
-        hash: &H256,
-        hold: Hold,
-        reads: fn(&Metrics) -> &Histogram,
-    ) -> Result<BlockTrie, StoreError> {
-        let merkle =
-            if published.published.committed == Some(CommittedHead::new(header.number, hash)) {
-                Some(published.published.merkle.clone())
-            } else {
-                None
-            };
-        BlockTrie::new(
-            crate::state::FinalizedView {
-                core: Arc::clone(&self.core),
-                published: Arc::clone(published),
-                hold: Some(hold),
-                at: Some(crate::block::Key { number: header.number, hash: hash.0 }),
-                root: header.state_root,
-                merkle,
-                code: None,
-            },
-            Arc::clone(&self.chain),
-            Arc::clone(&self.nodes),
-            Arc::clone(&self.runtimes),
-            self.reads(reads),
-        )
-    }
-
-    /// Import callers hold the write side; commit, bootstrap and closing never take it, as the
-    /// SDK Backend contract requires, and neither do readers and the other writers of files.
-    pub fn import_lock(&self) -> &RwLock<()> {
-        &self.import_lock
-    }
-
-    /// The configured pruning of state and history.
-    pub fn pruning(&self) -> &Pruning {
-        &self.core.pruning
-    }
-
-    /// The chain inputs the store was opened with.
-    pub fn chain(&self) -> &Arc<Chain> {
-        &self.chain
-    }
-
-    /// The state the store's readers and writers share.
-    pub(crate) const fn core(&self) -> &Arc<Core> {
-        &self.core
-    }
-
-    /// The closing slot, holding the last finalized head whose drain work was probed.
-    pub(crate) const fn closing(&self) -> &Mutex<Option<CommittedHead>> {
-        &self.closing
-    }
-
-    /// The writer's generation builder.
-    pub(crate) const fn overlay(&self) -> &RwLock<GenerationQueue> {
-        &self.overlay
-    }
-
-    /// The blocks imported above the finalized head and the pins the SDK client counts.
-    pub(crate) const fn tree(&self) -> &RwLock<Tree> {
-        &self.tree
-    }
-
-    /// The node cache.
-    pub(crate) const fn nodes(&self) -> &Arc<SharedCache> {
-        &self.nodes
-    }
-
-    /// The lowest block a pin holds.
-    pub(crate) fn lowest_pin(&self) -> u64 {
-        // reason: the pin floor is stored with Release when the SDK pin moves, so this load sees
-        // the pin that was published with it.
-        self.lowest_pin.load(Ordering::Acquire)
-    }
-
-    /// A scratch directory under the store's `pending` directory, which the process holding the
-    /// store's lock empties at open, so one a killed process leaves goes with the next open.
-    pub fn pending(&self) -> Result<tempfile::TempDir, StoreError> {
-        let pending = self.core.directory.join("pending");
-        fs::create_dir_all(&pending).map_err(crate::error::access(&pending))?;
-        tempfile::tempdir_in(&pending).map_err(crate::error::access(&pending))
-    }
-
-    /// Loads the publication a query's separate source captures share.
-    pub fn read_view(self: &Arc<Self>) -> ReadView {
-        ReadView::new(self)
-    }
-
-    /// Captures kept block sources without reading file payloads.
-    pub fn blocks(
-        self: &Arc<Self>,
-        head: &Finalized,
-        blocks: RangeInclusive<u32>,
-        query: Option<&Arc<shukuzo_core::memory::Budget>>,
-    ) -> Result<import::Blocks, StoreError> {
-        self.read_view().blocks(head, blocks, query)
-    }
-
-    /// Captures authenticated code-history facts without compiling code.
-    pub fn code_history(
-        self: &Arc<Self>,
-        head: &Finalized,
-        states: RangeInclusive<u32>,
-        context: CallContext,
-        query: Option<&Arc<shukuzo_core::memory::Budget>>,
-    ) -> Result<code::Capture, StoreError> {
-        code::capture(self, head, states, context, query)?.check(self)
-    }
-
-    /// Captures availability and reconstruction files for the requested inputs.
-    /// The inputs keep their entries' union and dependencies; other entry reads refuse
-    /// availability. Named Index inputs also keep their runtime inputs.
-    pub fn history(
-        self: &Arc<Self>,
-        head: &Finalized,
-        inputs: &[import::Requested],
-        query: Option<&Arc<shukuzo_core::memory::Budget>>,
-    ) -> Result<import::History, StoreError> {
-        self.read_view().history(head, inputs, query)
-    }
-
-    /// The connected ranges of retained writes through the finalized block.
-    pub fn write_ranges(&self, head: &Finalized) -> Vec<RangeInclusive<u32>> {
-        read_view::retained_writes(&self.core.published.load(), head)
-    }
-
-    /// The proof a point read of `entry` at `block` takes, refused where the store keeps no
-    /// state at `block` through `head`.
-    pub fn require_point(
-        &self,
-        head: &Finalized,
-        entry: &Entry,
-        block: u32,
-    ) -> Result<availability::Sources, StoreError> {
-        availability::sources(self, entry, block, head)
-    }
-
-    /// The store's import head (`IMPORT_HEAD`): the finalized head its own import set last, the
-    /// block whose state it imported or the last block its own commit finalized; none before
-    /// either. SDK finality moves the finalized head past it.
-    pub fn import_head(&self) -> Result<Option<u32>, StoreError> {
-        metadata_row(self.core.published.load().metadata()?, IMPORT_HEAD)
-    }
-
-    /// The caller's hasher state for this open, also used by attached tables.
-    pub fn hasher(&self) -> &crate::SeedableRandomState {
-        &self.core.hasher
-    }
-
-    /// The GRANDPA authority set at the current finalized head.
-    pub fn authority_set(&self) -> AuthoritySet {
-        (*self.core.published.load().published.authorities).clone()
-    }
-
-    /// Folds the encoded fragments the SDK verified, retaining their justification bytes.
-    /// `set_id` is the trusted starting set supplied to that verification. Each fragment's
-    /// authenticated signing set must also be the set the store's finality fold requires.
-    /// A refused proof leaves the fold of earlier proofs unchanged.
-    pub fn warp_encoded(
-        &self,
-        fragments: finality::WarpSyncProof<'_>,
-        mut set_id: u64,
-    ) -> Result<(), StoreError> {
-        self.warp_with(fragments.map(decode_fragment), |authorities, header, proof| {
-            let hash = header.hash();
-            if let Some(fork) = self
-                .chain()
-                .extension()
-                .hard_forks()
-                .iter()
-                .find(|fork| fork.block == (hash, header.number))
-            {
-                set_id = fork.set_id;
-            }
-            let finalized = authorities.advance_warp(header, proof, set_id)?;
-            if finality::schedules(header) {
-                let Some(following) = set_id.checked_add(1) else {
-                    return Err(StoreError::AuthoritySetOverflow);
-                };
-                set_id = following;
-            }
-            Ok(finalized)
-        })
-    }
-
-    fn warp_with<Proof: AsRef<[u8]>>(
-        &self,
-        mut fragments: impl Iterator<Item = Result<(Header, Proof), StoreError>>,
-        mut advance: impl FnMut(
-            &mut AuthoritySet,
-            &Header,
-            &[u8],
-        ) -> Result<Option<Finalized>, StoreError>,
+        mut fragments: Fragments,
+        mut advance: Advance,
     ) -> Result<(), StoreError> {
         let Some(first) = fragments.next().transpose()? else { return Ok(()) };
         let mut warp = self.warp.lock();
@@ -5430,36 +5615,6 @@ impl Store {
         }
     }
 
-    /// Ends this store's progress: `End::Failed` when a worker the node cannot run without
-    /// stopped with its error (closing, which this store's commits wait on, and each task whose
-    /// end stops the node, the informant and Flight SQL among them), `End::Stopping` before an
-    /// orderly stop cancels them. Every wait on this store then returns the end, and the node's
-    /// stop names the same value. Returns the end in effect: `End`'s transitions keep a first
-    /// failure, and keep an orderly stop against another worker's failure, which is its fallout.
-    pub fn end(&self, end: End) -> End {
-        self.progress.end(end)
-    }
-
-    /// The end `end` set, once set.
-    pub fn ended(&self) -> Option<End> {
-        self.progress.ended()
-    }
-
-    /// Closes bootstrap snapshots before draining, then drains through the end of the complete
-    /// history range awaiting closing and records it. Runs on its caller, under the closing slot.
-    pub fn close(&self) -> Result<Option<RangeInclusive<u32>>, StoreError> {
-        self.core.reach(Site::Slot);
-        let mut closing = self.closing.lock();
-        // reason: commits wait on closing, so its failure is the store's own end, also during an
-        // orderly stop.
-        let closed = self.close_held(&mut closing).map_err(|error| self.progress.fail(error))?;
-        drop(closing);
-        if closed.is_some() {
-            self.progress.notify();
-        }
-        Ok(closed.map(|range| range.blocks()))
-    }
-
     /// One pass of `close` under the closing slot that `closing` holds.
     fn close_held(
         &self,
@@ -5476,9 +5631,12 @@ impl Store {
             // which an item first written within the range awaiting closing has only once its
             // closing writes it from the range's last block; generations end at file range
             // ends, so the drain stops there until that range closes.
-            let end = close::unclosed(&self.core.db.begin_read()?, self.chain.blocks_per_file())?
-                .map(|range| *range.end())
-                .or_else(|| head.map(|head| head.number()));
+            let end =
+                match close::unclosed(&self.core.db.begin_read()?, self.chain.blocks_per_file())? {
+                    Some(range) => Some(*range.end()),
+                    None => head.map(|head| head.number()),
+                };
+            // Bound: Each drain removes frozen generations until none qualifies through the cutoff.
             while self.drain(closing, end)? {}
             **closing = head;
         }
@@ -5502,149 +5660,6 @@ impl Store {
         let files = self.core.files.write();
         prune::retired(self, &files)?;
         Ok(closed)
-    }
-
-    /// The first block whose state the store keeps in full, where it keeps one.
-    pub fn first_complete_block(&self) -> Option<u32> {
-        self.core.published.load().published.complete
-    }
-
-    /// The close of this store's database, after its last owner, this store or a capture of it,
-    /// drops.
-    pub fn closed(&self) -> Closed {
-        self.core.closed.signal.clone()
-    }
-
-    /// The complete file range awaiting closing; the commit of the block ending the next file
-    /// range waits for it to close.
-    pub fn unclosed(&self) -> Result<Option<RangeInclusive<u32>>, StoreError> {
-        close::unclosed(&self.core.db.begin_read()?, self.chain.blocks_per_file())
-    }
-
-    /// The length of the head's state database.
-    pub fn state_bytes(&self) -> Result<u64, StoreError> {
-        let path = self.core.directory.join(view::FILE);
-        Ok(fs::metadata(&path).map_err(crate::error::access(&path))?.len())
-    }
-
-    /// Bytes held by the database and its referenced immutable files.
-    pub fn bytes(&self) -> Result<u64, StoreError> {
-        let published = self.core.published.load_full();
-        let mut counted = BTreeSet::new();
-        let path = self.core.directory.join("store.redb");
-        let mut bytes = fs::metadata(&path).map_err(crate::error::access(&path))?.len();
-        for (_, record) in &published.published.catalogue {
-            if !counted.insert(record.record().file.hash()) {
-                continue;
-            }
-            let Some(total) = bytes.checked_add(record.record().file.bytes()) else {
-                return Err(StoreError::SizeOverflow);
-            };
-            bytes = total;
-        }
-        Ok(bytes)
-    }
-
-    /// The current publication's catalogue revision, which every change to the files or the
-    /// history they record advances; a non-blocking load.
-    pub fn revision(&self) -> u64 {
-        self.core.published.load().published.revision
-    }
-
-    /// The first history point recorded by bootstrap or state import.
-    /// No code this store keeps types an earlier post-state.
-    pub fn first_history_point(&self) -> Result<u32, StoreError> {
-        let published = self.core.published.load();
-        metadata_row(published.metadata()?, FIRST)?.ok_or(StoreError::MissingHead)
-    }
-
-    /// The changes file this store holds whole for file range `range`, as peers are served it.
-    pub fn history_file(&self, range: u32) -> Option<pin::Pin<'static>> {
-        let published = self.core.published.load();
-        let catalogue = published.public_catalogue();
-        let (kind, row) = catalogue.changes_file(self.chain(), range)?;
-        Some(row.held(&self.chain().genesis_hash(), kind).owned())
-    }
-
-    /// The first and last file ranges for which [`Self::history_file`] holds a file.
-    pub fn history_files(&self) -> Option<RangeInclusive<u32>> {
-        let published = self.core.published.load();
-        let catalogue = published.public_catalogue();
-        let rows = catalogue.candidates();
-        let blocks_per_file = self.chain().blocks_per_file();
-        let low = catalogue
-            .changes_kinds()
-            .filter_map(|kind| rows.first_public(kind, ..))
-            .map(|((_, first), _)| first / blocks_per_file)
-            .min()?;
-        let high = catalogue
-            .changes_kinds()
-            .filter_map(|kind| rows.last_public(kind, ..))
-            .map(|((_, first), _)| first / blocks_per_file)
-            .max()?;
-        let first =
-            (low..=high).find(|range| catalogue.changes_file(self.chain(), *range).is_some())?;
-        let last =
-            (first..=high).rfind(|range| catalogue.changes_file(self.chain(), *range).is_some())?;
-        Some(first..=last)
-    }
-
-    /// Recovers a pinned changes proof from the imported files.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn changes(self: &Arc<Self>, kind: &Kind, from: u32) -> Result<Changes, StoreError> {
-        let held = {
-            let _files_guard = self.core.files.read();
-            import::held(self, kind, from)?
-        };
-        Changes::open(held)
-    }
-
-    /// Prepares and pins complete coverage of one kind of typed occurrence. Rows of blocks no
-    /// closing has filed yet are kept only under `prefixes`, the only ones the lookup reads.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one lookup's capture, entry, occurrence, blocks and prefixes, with its budget and cancellation"
-    )]
-    pub fn prepare_lookup(
-        self: &Arc<Self>,
-        history: Arc<import::History>,
-        entry: Entry,
-        occurrence: import::Occurrence,
-        blocks: RangeInclusive<u32>,
-        prefixes: &[&[u8]],
-        budget: &Arc<shukuzo_core::memory::Budget>,
-        active: &dyn Fn() -> bool,
-    ) -> Result<import::Index, StoreError> {
-        let occurrences = &[occurrence];
-        import::index::prepare::prepare(
-            self,
-            history,
-            entry,
-            occurrences,
-            blocks,
-            prefixes,
-            budget,
-            active,
-        )
-    }
-
-    /// Removes unpinned files outside pruning, committing each reference before unlinking, and
-    /// returns the pruning window's first block. A catalogue changing during both selections
-    /// returns `None`, pruning nothing and releasing closing; the next closing prunes again.
-    pub fn prune(&self) -> Result<Option<u32>, StoreError> {
-        let _closing_guard = self.closing.lock();
-        let Some(start) = prune::prune(self)? else { return Ok(None) };
-        close::gap::prune(self, start).map(|()| Some(start))
-    }
-
-    /// Closes every committed snapshot and complete file range awaiting closing, pruning after
-    /// each. Closing takes no import lock, so commits and readers can continue through its file
-    /// I/O.
-    pub fn close_all(&self) -> Result<(), StoreError> {
-        while self.close()?.is_some() {
-            let _ = self.prune()?;
-        }
-        Ok(())
     }
 }
 

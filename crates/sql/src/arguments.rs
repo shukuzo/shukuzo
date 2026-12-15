@@ -1,5 +1,5 @@
 use crate::call::Executor;
-use crate::session::Depth;
+use crate::session;
 use arrow::array::ArrayRef;
 use arrow::datatypes::{DataType, Field, Fields};
 use datafusion::common::metadata::ScalarAndMetadata;
@@ -18,6 +18,7 @@ use datafusion::sql::sqlparser::ast::{
     Visit as _,
 };
 use datafusion::sql::sqlparser::tokenizer::Location;
+use shukuzo_kernel::limits::Depth;
 
 use core::ops::{ControlFlow, RangeInclusive};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -425,7 +426,7 @@ impl ast::Visitor for ColumnNames {
     fn pre_visit_expr(&mut self, expression: &ast::Expr) -> ControlFlow<Self::Break> {
         if self.nested != 0 {
             self.nested += 1;
-        } else if let Some(path) = column_path(expression, Depth::ROOT) {
+        } else if let Some(path) = column_path(expression, session::STATEMENT) {
             let _ = self.paths.insert(path);
             self.nested = 1;
         }
@@ -554,7 +555,7 @@ impl<'call> Arguments<'call> {
 
     fn variant(&mut self, expression: &ast::Expr) {
         let mut path = Vec::new();
-        if let Some(function) = projected_variant(expression, &mut path, Depth::ROOT)
+        if let Some(function) = projected_variant(expression, &mut path, session::STATEMENT)
             && !path.is_empty()
         {
             let location = function.name.span().start;
@@ -1087,7 +1088,7 @@ fn group_columns(source: &TableFactor) -> impl Iterator<Item = &TableFactor> {
     let mut nested = Vec::new();
     let group = matches!(source, TableFactor::NestedJoin { table_with_joins: _, alias: None });
     if group {
-        joined_columns(source, Depth::ROOT, &mut nested);
+        joined_columns(source, session::STATEMENT, &mut nested);
     }
     let outer = if group { None } else { Some(source) };
     outer.into_iter().chain(nested)
@@ -1307,7 +1308,7 @@ fn key_operand<'sql>(
     column: &'sql ast::Expr,
     value: &'sql ast::Expr,
 ) -> Option<(Vec<String>, &'sql ast::Expr)> {
-    let parts = column_path(column, Depth::ROOT)?;
+    let parts = column_path(column, session::STATEMENT)?;
     let is_key = parts.last().is_some_and(|field| field.starts_with("key_"));
     let is_address = parts.iter().any(|part| part == "address");
     if !is_key && !is_address {
@@ -1402,7 +1403,7 @@ fn fold_constant(
     }
     let schema = DFSchema::empty();
     let expression =
-        expression.transform_up(|expr| crate::session::arithmetic::checked(expr, &schema))?.data;
+        expression.transform_up(|expr| session::arithmetic::checked(expr, &schema))?.data;
     let simplify = simplify.get_or_insert_with(|| {
         ExprSimplifier::new(
             SimplifyContext::builder()
@@ -1411,7 +1412,7 @@ fn fold_constant(
         )
     });
     let expression = simplify.simplify(simplify.coerce(expression, &schema)?)?;
-    let _ = expression.apply(crate::session::arithmetic::check_constant)?;
+    let _ = expression.apply(session::arithmetic::check_constant)?;
     Ok(expression)
 }
 
@@ -1460,7 +1461,7 @@ pub(crate) fn call_array(value: &ScalarValue, field: &Field) -> Result<ArrayRef>
     let source = value.data_type();
     let named = source.is_nested()
         || (source.is_string() && matches!(field.data_type(), DataType::Struct(_)));
-    if named && coercion(&source, field.data_type(), Depth::ROOT).is_err() {
+    if named && coercion(&source, field.data_type(), session::STATEMENT).is_err() {
         return value.to_array();
     }
     array(value, field)
@@ -1471,7 +1472,7 @@ fn cast(
     field: &Field,
     options: &arrow::compute::CastOptions<'_>,
 ) -> Result<ArrayRef> {
-    coercion(&value.data_type(), field.data_type(), Depth::ROOT)?;
+    coercion(&value.data_type(), field.data_type(), session::STATEMENT)?;
 
     if let ScalarValue::FixedSizeBinary(length, Some(bytes)) = value
         && usize::try_from(*length) != Ok(bytes.len())

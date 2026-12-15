@@ -28,6 +28,7 @@ frame-decode = { workspace = true }
 scale-bits = { workspace = true }
 parking_lot.workspace = true
 event-listener.workspace = true
+shukuzo-kernel.workspace = true
 
 [features]
 # The trie rebuild that tests and benches build expected tries with.

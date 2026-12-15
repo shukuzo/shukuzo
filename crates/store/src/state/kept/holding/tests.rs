@@ -1,14 +1,16 @@
-use crate::availability::Provenance;
-use crate::state::kept::Selection;
-use crate::store::drain::tests::History;
+use std::collections::BTreeSet;
+use std::io::Write as _;
+use std::sync::Arc;
+
 use redb::{ReadableDatabase as _, ReadableTable as _};
 use sc_client_api::backend::{Backend as _, TrieCacheContext};
 use shukuzo_core::merkle::Entry;
 use sp_state_machine::Backend as _;
 use sp_storage::ChildInfo;
-use std::collections::BTreeSet;
-use std::io::Write as _;
-use std::sync::Arc;
+
+use crate::availability::Provenance;
+use crate::state::kept::Selection;
+use crate::store::drain::tests::History;
 
 fn key(index: u8) -> Vec<u8> {
     [[0x73; 32].as_slice(), &[index]].concat()

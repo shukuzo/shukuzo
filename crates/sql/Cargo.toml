@@ -16,6 +16,7 @@ parking_lot.workspace = true
 datafusion = { workspace = true, features = ["sql", "nested_expressions", "encoding_expressions", "datetime_expressions", "recursive_protection"] }
 shukuzo-core = { path = "../core" }
 shukuzo-executor.workspace = true
+shukuzo-kernel.workspace = true
 shukuzo-store = { path = "../store" }
 arrow.workspace = true
 chrono.workspace = true

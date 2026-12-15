@@ -1,51 +1,26 @@
 //! The packed container of SHUKUZO 3.11: a file's binding, its regions, their directory and
 //! the footer that declares them.
 
-use crate::StoreError;
-use crate::file::raw::paged::Descriptor;
-use crate::file::raw::{
-    PayloadKind, Reads, Workspace, add, checksum, field, local_error, mul, read, size, u32le, u64le,
-};
-use crate::file::{Chain, Domain, Kind, Range, Storage};
+use std::fs::File;
+use std::io::{Read as _, Write as _};
+use std::sync::Arc;
+
 use parity_scale_codec::{
     Decode, DecodeWithMemLimit as _, DecodeWithMemTracking, Encode, EncodeLike, Input, Output,
 };
 use shukuzo_core::merkle::Entry;
-use std::fs::File;
-use std::io::{Read as _, Write as _};
-use std::sync::Arc;
+use shukuzo_kernel::limits::Depth;
+
+use crate::StoreError;
+use crate::file::raw::paged::Descriptor;
+use crate::file::raw::{PayloadKind, Reads, Workspace, checksum, local_error, read};
+use crate::file::{Chain, Domain, Kind, Range, Storage};
 
 #[cfg(test)]
 mod tests;
 
 pub(crate) const PACKED_FOOTER: usize = 128;
 const DIRECTORY_HEIGHT: usize = 64;
-
-/// Remaining levels of a walk down a directory, from its root page to its leaves.
-#[derive(Debug, Clone, Copy)]
-struct Depth {
-    /// Levels that may still be entered.
-    remaining: usize,
-}
-
-impl Depth {
-    /// The budget of a walk at the root page of the highest directory a footer declares.
-    const ROOT: Self = Self { remaining: DIRECTORY_HEIGHT };
-
-    /// Spends one level, or returns `None` when the budget is used up.
-    const fn descend(self) -> Option<Self> {
-        match self.remaining.checked_sub(1) {
-            Some(remaining) => Some(Self { remaining }),
-            None => None,
-        }
-    }
-
-    /// The height of the page the walk is at, a leaf's being one, in a directory whose root page
-    /// is `top` levels high: what remains, less the levels a lower directory never has.
-    fn height(self, top: u8) -> usize {
-        self.remaining - (DIRECTORY_HEIGHT - usize::from(top))
-    }
-}
 
 /// The bytes a directory page fills before the writer starts the next one.
 pub(crate) const DIRECTORY_PAGE: usize = 4 << 10;
@@ -73,14 +48,6 @@ pub(crate) struct DirectoryRoot {
 }
 
 impl DirectoryRoot {
-    pub(crate) fn write(self, file: &mut File, fence: &[u8]) -> Result<(), StoreError> {
-        file.write_all(&self.encode()).map_err(StoreError::Write)?;
-        file.write_all(&crate::file::raw::length(fence.len())?.to_le_bytes())
-            .map_err(StoreError::Write)?;
-        file.write_all(fence).map_err(StoreError::Write)?;
-        Ok(())
-    }
-
     pub(crate) fn read(
         file: &mut File,
         fence: &mut Vec<u8>,
@@ -91,7 +58,7 @@ impl DirectoryRoot {
         let root = Self::decode(&mut bytes.as_slice())?;
         let mut length = [0; size_of::<u32>()];
         file.read_exact(&mut length).map_err(StoreError::Read)?;
-        let length = size(u64::from(u32::from_le_bytes(length)))?;
+        let length = crate::file::raw::size(u64::from(u32::from_le_bytes(length)))?;
         if length > limit {
             return Err(StoreError::InvalidExtent);
         }
@@ -99,6 +66,14 @@ impl DirectoryRoot {
         fence.resize(length, 0);
         file.read_exact(fence).map_err(StoreError::Read)?;
         Ok(root)
+    }
+
+    pub(crate) fn write(self, file: &mut File, fence: &[u8]) -> Result<(), StoreError> {
+        file.write_all(&self.encode()).map_err(StoreError::Write)?;
+        file.write_all(&crate::file::raw::length(fence.len())?.to_le_bytes())
+            .map_err(StoreError::Write)?;
+        file.write_all(fence).map_err(StoreError::Write)?;
+        Ok(())
     }
 }
 
@@ -149,16 +124,16 @@ impl Footer {
 
     fn decode(bytes: &[u8], data: u64) -> Result<(Self, u32), StoreError> {
         let (mut input, crc) = Self::checksum(bytes)?;
-        if field(&mut input, 8)? != crate::format::FILE {
+        if crate::file::raw::field(&mut input, 8)? != crate::format::FILE {
             return Err(StoreError::MalformedPage);
         }
         let footer = Self {
             domain: Domain::decode(&mut input)?,
             binding: <(u64, u32)>::decode(&mut input)?,
-            payload: u64le(&mut input)?,
-            directory: u64le(&mut input)?,
-            count: u64le(&mut input)?,
-            largest: u32le(&mut input)?,
+            payload: crate::file::raw::u64le(&mut input)?,
+            directory: crate::file::raw::u64le(&mut input)?,
+            count: crate::file::raw::u64le(&mut input)?,
+            largest: crate::file::raw::u32le(&mut input)?,
             root: DirectoryRoot::decode(&mut input)?,
             height: u8::decode(&mut input)?,
         };
@@ -166,7 +141,10 @@ impl Footer {
             return Err(StoreError::MalformedPage);
         }
         if footer.domain.first > footer.domain.last
-            || add(add(footer.binding.0, footer.payload)?, footer.directory)? != data
+            || crate::file::raw::add(
+                crate::file::raw::add(footer.binding.0, footer.payload)?,
+                footer.directory,
+            )? != data
         {
             return Err(StoreError::InvalidExtent);
         }
@@ -182,7 +160,8 @@ impl Footer {
                 && usize::from(footer.height) <= DIRECTORY_HEIGHT;
             if !shaped
                 || footer.root.len == 0
-                || add(footer.root.at, u64::from(footer.root.len))? != footer.directory
+                || crate::file::raw::add(footer.root.at, u64::from(footer.root.len))?
+                    != footer.directory
             {
                 return Err(StoreError::MalformedPage);
             }
@@ -276,14 +255,14 @@ impl RegionRole {
 
     /// The physical file kind a region of this role belongs to; the dictionary belongs to the
     /// file of any role.
-    pub(crate) fn physical(self) -> Option<super::Kind> {
+    pub(crate) fn physical(self) -> Option<crate::file::packed::Kind> {
         match self {
-            Self::Changes => Some(super::Kind::Changes),
-            Self::Snapshot => Some(super::Kind::Snapshot),
-            Self::Merkle => Some(super::Kind::Merkle),
-            Self::Bodies => Some(super::Kind::Bodies),
-            Self::Block => Some(super::Kind::Block),
-            Self::IndexChanges | Self::IndexSnapshot => Some(super::Kind::Index),
+            Self::Changes => Some(crate::file::packed::Kind::Changes),
+            Self::Snapshot => Some(crate::file::packed::Kind::Snapshot),
+            Self::Merkle => Some(crate::file::packed::Kind::Merkle),
+            Self::Bodies => Some(crate::file::packed::Kind::Bodies),
+            Self::Block => Some(crate::file::packed::Kind::Block),
+            Self::IndexChanges | Self::IndexSnapshot => Some(crate::file::packed::Kind::Index),
             Self::Dictionary => None,
         }
     }
@@ -387,6 +366,28 @@ pub(crate) enum Format {
 }
 
 impl Region {
+    pub(crate) fn read(input: &mut &[u8]) -> Result<Self, StoreError> {
+        // reason: the descriptor allocation bound is checked before SCALE can allocate an entry.
+        let limit = descriptor_memory(input.len())?;
+        let key = RegionKey::decode_with_mem_limit(input, limit)?;
+        if key.role == RegionRole::Dictionary {
+            let base = crate::file::raw::u64le(input)?;
+            let length = crate::file::raw::u64le(input)?;
+            let domain = Domain::decode(input)?;
+            let crc = u32::decode(input)?;
+            return Ok(Self {
+                key,
+                base,
+                length,
+                format: Format::Dictionary { domain, sections: [(length, crc)] },
+            });
+        }
+        let base = crate::file::raw::u64le(input)?;
+        let length = crate::file::raw::u64le(input)?;
+        let descriptor = Descriptor::read(input, key.role.payload())?;
+        Ok(Self { key, base, length, format: Format::Paged { descriptor } })
+    }
+
     pub(crate) fn encode_to(&self, bytes: &mut Vec<u8>) {
         self.key.encode_to(bytes);
         match &self.format {
@@ -403,7 +404,6 @@ impl Region {
             }
         }
     }
-
     pub(crate) fn key(&self) -> &RegionKey {
         &self.key
     }
@@ -413,6 +413,7 @@ impl Region {
     pub(crate) fn format(&self) -> &Format {
         &self.format
     }
+
     pub(crate) fn domain(&self) -> Domain {
         match &self.format {
             Format::Paged { descriptor } => descriptor.domain(),
@@ -430,12 +431,12 @@ impl Region {
 
     /// The workspace one reader of this region holds.
     pub(crate) fn read_bytes(&self) -> Result<usize, StoreError> {
-        size(self.descriptor()?.workspace()?)
+        crate::file::raw::size(self.descriptor()?.workspace()?)
     }
 
     /// What one reader of this region holds between reads, without the decoding lent to it.
     pub(crate) fn held_bytes(&self) -> Result<usize, StoreError> {
-        size(self.descriptor()?.held_workspace()?)
+        crate::file::raw::size(self.descriptor()?.held_workspace()?)
     }
 
     fn decode(mut input: &[u8], domain: Domain) -> Result<Self, StoreError> {
@@ -448,7 +449,7 @@ impl Region {
         if own.first < domain.first || own.last > domain.last {
             return Err(StoreError::MalformedPage);
         }
-        let _ = add(region.base, region.length)?;
+        let _ = crate::file::raw::add(region.base, region.length)?;
         match &region.format {
             Format::Paged { descriptor } => descriptor.validate(region.length)?,
             Format::Dictionary { domain: _, sections: [(length, _)] } => {
@@ -462,34 +463,12 @@ impl Region {
         }
         Ok(region)
     }
-
-    pub(crate) fn read(input: &mut &[u8]) -> Result<Self, StoreError> {
-        // reason: the descriptor allocation bound is checked before SCALE can allocate an entry.
-        let limit = descriptor_memory(input.len())?;
-        let key = RegionKey::decode_with_mem_limit(input, limit)?;
-        if key.role == RegionRole::Dictionary {
-            let base = u64le(input)?;
-            let length = u64le(input)?;
-            let domain = Domain::decode(input)?;
-            let crc = u32::decode(input)?;
-            return Ok(Self {
-                key,
-                base,
-                length,
-                format: Format::Dictionary { domain, sections: [(length, crc)] },
-            });
-        }
-        let base = u64le(input)?;
-        let length = u64le(input)?;
-        let descriptor = Descriptor::read(input, key.role.payload())?;
-        Ok(Self { key, base, length, format: Format::Paged { descriptor } })
-    }
 }
 
 /// The memory decoding a descriptor of `encoded` bytes may hold, [`FIND_BYTES`]'s bound per byte.
 pub(crate) fn descriptor_memory(encoded: usize) -> Result<usize, StoreError> {
     // reason: an Index path may have one String owner per encoded segment byte.
-    size(mul(wide(encoded), wide(size_of::<String>() + 1))?)
+    crate::file::raw::size(crate::file::raw::mul(wide(encoded), wide(size_of::<String>() + 1))?)
 }
 
 /// A length or index as 64 bits.
@@ -510,8 +489,8 @@ fn leaf_region(
     charge: &mut Workspace,
 ) -> Result<Option<Region>, StoreError> {
     for _ in 0..count {
-        let len = widen(u32le(input)?);
-        let mut encoded = field(input, len)?;
+        let len = widen(crate::file::raw::u32le(input)?);
+        let mut encoded = crate::file::raw::field(input, len)?;
         let memory = descriptor_memory(len)?;
         charge.hold(memory)?;
         let region = Region::read(&mut encoded)?;
@@ -534,8 +513,8 @@ fn branch_child(
     let mut chosen = None;
     for _ in 0..count {
         let child = DirectoryRoot::decode(input)?;
-        let len = widen(u32le(input)?);
-        let mut encoded = field(input, len)?;
+        let len = widen(crate::file::raw::u32le(input)?);
+        let mut encoded = crate::file::raw::field(input, len)?;
         let memory = descriptor_memory(len)?;
         charge.hold(memory)?;
         let fence = RegionKey::decode_with_mem_limit(&mut encoded, memory)?;
@@ -582,6 +561,59 @@ impl Directory {
         crate::file::packed::Binding::read(&bytes, chain, blocks_per_file)
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.footer.count == 0
+    }
+
+    /// Finds the descriptor for one complete directory key, reading one page per level.
+    pub(crate) fn get(
+        &mut self,
+        file: &File,
+        key: &RegionKey,
+    ) -> Result<Option<Region>, StoreError> {
+        if self.is_empty() {
+            return Ok(None);
+        }
+        let mut charge = Workspace::bounded(self.budget);
+        charge.hold(PACKED_FOOTER)?;
+        let mut root = self.footer.root;
+        for height in (1..=self.footer.height).rev() {
+            let page = self.page(file, root, &mut charge)?;
+            let mut input = page.as_slice();
+            let _ = crate::file::raw::field(&mut input, 1)?;
+            let count = crate::file::raw::u32le(&mut input)?;
+            if height == 1 {
+                return leaf_region(&mut input, count, key, &mut charge);
+            }
+            let Some(child) = branch_child(&mut input, count, key, &mut charge)? else {
+                return Ok(None);
+            };
+            root = child;
+            charge.release(page.len());
+        }
+        Ok(None)
+    }
+
+    /// Visits descriptors from the opened directory, checking page CRCs on read.
+    pub(crate) fn visit<F: FnMut(Region) -> Result<(), StoreError>>(
+        &mut self,
+        file: &File,
+        mut visit: F,
+    ) -> Result<(), StoreError> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        let mut charge = Workspace::bounded(self.budget);
+        charge.hold(PACKED_FOOTER)?;
+        self.visit_page(
+            file,
+            self.footer.root,
+            Depth(u16::from(self.footer.height)),
+            &mut charge,
+            &mut visit,
+        )
+    }
+
     fn read_declaration(
         file: &File,
         identity: &crate::File,
@@ -616,48 +648,17 @@ impl Directory {
                 ..Reads::default()
             },
         };
-        Workspace::bounded(budget)
-            .hold(size(add(wide(PACKED_FOOTER), directory.footer.binding.0)?)?)?;
-        let binding = read(file, 0, size(directory.footer.binding.0)?)?;
+        Workspace::bounded(budget).hold(crate::file::raw::size(crate::file::raw::add(
+            wide(PACKED_FOOTER),
+            directory.footer.binding.0,
+        )?)?)?;
+        let binding = read(file, 0, crate::file::raw::size(directory.footer.binding.0)?)?;
         directory.reads.span_requests += 1;
         directory.reads.requested_bytes += directory.footer.binding.0;
         if checksum(&binding) != directory.footer.binding.1 {
             return Err(StoreError::MalformedPage);
         }
         Ok((directory, binding))
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.footer.count == 0
-    }
-
-    /// Finds the descriptor for one complete directory key, reading one page per level.
-    pub(crate) fn get(
-        &mut self,
-        file: &File,
-        key: &RegionKey,
-    ) -> Result<Option<Region>, StoreError> {
-        if self.is_empty() {
-            return Ok(None);
-        }
-        let mut charge = Workspace::bounded(self.budget);
-        charge.hold(PACKED_FOOTER)?;
-        let mut root = self.footer.root;
-        for height in (1..=self.footer.height).rev() {
-            let page = self.page(file, root, &mut charge)?;
-            let mut input = page.as_slice();
-            let _ = field(&mut input, 1)?;
-            let count = u32le(&mut input)?;
-            if height == 1 {
-                return leaf_region(&mut input, count, key, &mut charge);
-            }
-            let Some(child) = branch_child(&mut input, count, key, &mut charge)? else {
-                return Ok(None);
-            };
-            root = child;
-            charge.release(page.len());
-        }
-        Ok(None)
     }
 
     fn page(
@@ -671,7 +672,10 @@ impl Directory {
         self.reads.requested_bytes += u64::from(root.len);
         let page = read(
             file,
-            add(add(self.footer.binding.0, self.footer.payload)?, root.at)?,
+            crate::file::raw::add(
+                crate::file::raw::add(self.footer.binding.0, self.footer.payload)?,
+                root.at,
+            )?,
             widen(root.len),
         )?;
         if checksum(&page) != root.crc {
@@ -680,38 +684,24 @@ impl Directory {
         Ok(page)
     }
 
-    /// Visits descriptors from the opened directory, checking page CRCs on read.
-    pub(crate) fn visit(
-        &mut self,
-        file: &File,
-        mut visit: impl FnMut(Region) -> Result<(), StoreError>,
-    ) -> Result<(), StoreError> {
-        if self.is_empty() {
-            return Ok(());
-        }
-        let mut charge = Workspace::bounded(self.budget);
-        charge.hold(PACKED_FOOTER)?;
-        self.visit_page(file, self.footer.root, Depth::ROOT, &mut charge, &mut visit)
-    }
-
-    fn visit_page(
+    fn visit_page<F: FnMut(Region) -> Result<(), StoreError>>(
         &mut self,
         file: &File,
         root: DirectoryRoot,
         depth: Depth,
         charge: &mut Workspace,
-        visit: &mut impl FnMut(Region) -> Result<(), StoreError>,
+        visit: &mut F,
     ) -> Result<(), StoreError> {
         let below = depth.descend().ok_or(StoreError::MalformedPage)?;
-        let height = depth.height(self.footer.height);
+        let height = usize::from(depth.0);
         let page = self.page(file, root, charge)?;
         let mut input = page.as_slice();
-        let _ = field(&mut input, 1)?;
-        let count = u32le(&mut input)?;
+        let _ = crate::file::raw::field(&mut input, 1)?;
+        let count = crate::file::raw::u32le(&mut input)?;
         for _ in 0..count {
             if height == 1 {
-                let len = widen(u32le(&mut input)?);
-                let mut encoded = field(&mut input, len)?;
+                let len = widen(crate::file::raw::u32le(&mut input)?);
+                let mut encoded = crate::file::raw::field(&mut input, len)?;
                 let memory = descriptor_memory(len)?;
                 charge.hold(memory)?;
                 let region = Region::read(&mut encoded)?;
@@ -719,8 +709,8 @@ impl Directory {
                 charge.release(memory);
             } else {
                 let child = DirectoryRoot::decode(&mut input)?;
-                let len = widen(u32le(&mut input)?);
-                let _ = field(&mut input, len)?;
+                let len = widen(crate::file::raw::u32le(&mut input)?);
+                let _ = crate::file::raw::field(&mut input, len)?;
                 self.visit_page(file, child, below, charge, visit)?;
             }
         }
@@ -732,19 +722,19 @@ impl Directory {
         let mut charge = Workspace::bounded(self.budget);
         charge.hold(PACKED_FOOTER)?;
         let mut region_end = self.footer.binding.0;
-        let mut count = 0_u64;
-        let mut bytes = 0_u64;
-        let mut largest = 0_u32;
+        let mut count: u64 = 0;
+        let mut bytes: u64 = 0;
+        let mut largest: u32 = 0;
         let mut levels = [None; DIRECTORY_HEIGHT];
         let mut previous: Option<RegionKey> = None;
-        let mut key_bytes = 0_usize;
+        let mut key_bytes: usize = 0;
         if self.footer.count != 0 {
             let domain = self.footer.domain;
-            let payload_end = add(self.footer.binding.0, self.footer.payload)?;
+            let payload_end = crate::file::raw::add(self.footer.binding.0, self.footer.payload)?;
             self.validate_pages(
                 file,
                 self.footer.root,
-                Depth::ROOT,
+                Depth(u16::from(self.footer.height)),
                 None,
                 &mut charge,
                 &mut bytes,
@@ -753,7 +743,7 @@ impl Directory {
                     let decoded = descriptor_memory(encoded.len())?;
                     page_charge.hold(decoded)?;
                     let region = Region::decode(encoded, domain)?;
-                    let first = field(&mut &*encoded, region.key.encoded_size())?;
+                    let first = crate::file::raw::field(&mut &*encoded, region.key.encoded_size())?;
                     if expected.is_some_and(|fence| fence != first) {
                         return Err(StoreError::MalformedPage);
                     }
@@ -765,7 +755,7 @@ impl Directory {
                     if region.base != region_end {
                         return Err(StoreError::InvalidExtent);
                     }
-                    region_end = add(region_end, region.length)?;
+                    region_end = crate::file::raw::add(region_end, region.length)?;
                     if region_end > payload_end {
                         return Err(StoreError::InvalidExtent);
                     }
@@ -773,7 +763,7 @@ impl Directory {
                     key_bytes = decoded;
                     previous = Some(region.key);
                     largest = largest.max(crate::file::raw::length(encoded.len())?);
-                    count = add(count, 1)?;
+                    count = crate::file::raw::add(count, 1)?;
                     Ok(())
                 },
             )?;
@@ -788,7 +778,10 @@ impl Directory {
         }
         let tiled = page_end == self.footer.directory && bytes == self.footer.directory;
         let counted = count == self.footer.count && largest == self.footer.largest;
-        if !tiled || !counted || region_end != add(self.footer.binding.0, self.footer.payload)? {
+        if !tiled
+            || !counted
+            || region_end != crate::file::raw::add(self.footer.binding.0, self.footer.payload)?
+        {
             return Err(StoreError::MalformedPage);
         }
         Ok(())
@@ -798,7 +791,7 @@ impl Directory {
         clippy::too_many_arguments,
         reason = "bounded directory traversal shares its resource and byte totals"
     )]
-    fn validate_pages(
+    fn validate_pages<F: FnMut(&[u8], Option<&[u8]>, &mut Workspace) -> Result<(), StoreError>>(
         &mut self,
         file: &File,
         root: DirectoryRoot,
@@ -807,17 +800,17 @@ impl Directory {
         charge: &mut Workspace,
         bytes: &mut u64,
         levels: &mut [Option<(u64, u64)>; DIRECTORY_HEIGHT],
-        visit: &mut impl FnMut(&[u8], Option<&[u8]>, &mut Workspace) -> Result<(), StoreError>,
+        visit: &mut F,
     ) -> Result<(), StoreError> {
         let below = depth.descend().ok_or(StoreError::MalformedPage)?;
-        let height = depth.height(self.footer.height);
+        let height = usize::from(depth.0);
         if u64::from(root.len) > self.page_limit(height)?
             || widen(root.len) < DIRECTORY_PAGE_HEADER
-            || add(root.at, u64::from(root.len))? > self.footer.directory
+            || crate::file::raw::add(root.at, u64::from(root.len))? > self.footer.directory
         {
             return Err(StoreError::InvalidExtent);
         }
-        let end = add(root.at, u64::from(root.len))?;
+        let end = crate::file::raw::add(root.at, u64::from(root.len))?;
         let Some(level) = levels.get_mut(height - 1) else {
             return Err(StoreError::MalformedPage);
         };
@@ -830,37 +823,37 @@ impl Directory {
             *level = Some((root.at, end));
         }
         let page = self.page(file, root, charge)?;
-        *bytes = add(*bytes, u64::from(root.len))?;
+        *bytes = crate::file::raw::add(*bytes, u64::from(root.len))?;
         let mut input = page.as_slice();
         if usize::from(u8::decode(&mut input)?) != height - 1 {
             return Err(StoreError::MalformedPage);
         }
-        let count = u32le(&mut input)?;
+        let count = crate::file::raw::u32le(&mut input)?;
         if count == 0 || (height > 1 && count < 2) {
             return Err(StoreError::MalformedPage);
         }
         for ordinal in 0..count {
             if height == 1 {
-                let len = u32le(&mut input)?;
+                let len = crate::file::raw::u32le(&mut input)?;
                 if len == 0 || len > self.footer.largest {
                     return Err(StoreError::InvalidExtent);
                 }
                 visit(
-                    field(&mut input, widen(len))?,
+                    crate::file::raw::field(&mut input, widen(len))?,
                     if ordinal == 0 { expected } else { None },
                     charge,
                 )?;
             } else {
                 let child = DirectoryRoot::decode(&mut input)?;
-                let len = u32le(&mut input)?;
+                let len = crate::file::raw::u32le(&mut input)?;
                 if len == 0 || len > self.footer.largest {
                     return Err(StoreError::InvalidExtent);
                 }
-                let fence = field(&mut input, widen(len))?;
+                let fence = crate::file::raw::field(&mut input, widen(len))?;
                 if ordinal == 0 && expected.is_some_and(|expected| expected != fence) {
                     return Err(StoreError::MalformedPage);
                 }
-                if add(child.at, u64::from(child.len))? > root.at {
+                if crate::file::raw::add(child.at, u64::from(child.len))? > root.at {
                     return Err(StoreError::InvalidExtent);
                 }
                 self.validate_pages(file, child, below, Some(fence), charge, bytes, levels, visit)?;
@@ -875,14 +868,20 @@ impl Directory {
 
     /// The most bytes a directory page of `height` may hold, given the footer's largest record.
     fn page_limit(&self, height: usize) -> Result<u64, StoreError> {
-        let child_bound =
-            add(u64::from(self.footer.largest), wide(DIRECTORY_CHILD_BYTES + size_of::<u32>()))?;
+        let child_bound = crate::file::raw::add(
+            u64::from(self.footer.largest),
+            wide(DIRECTORY_CHILD_BYTES + size_of::<u32>()),
+        )?;
         Ok(if height == 1 {
-            wide(DIRECTORY_PAGE)
-                .max(add(u64::from(self.footer.largest), wide(DIRECTORY_LEAF_HEADER))?)
+            wide(DIRECTORY_PAGE).max(crate::file::raw::add(
+                u64::from(self.footer.largest),
+                wide(DIRECTORY_LEAF_HEADER),
+            )?)
         } else {
-            add(wide(DIRECTORY_PAGE), child_bound)?
-                .max(add(mul(child_bound, 3)?, wide(DIRECTORY_PAGE_HEADER))?)
+            crate::file::raw::add(wide(DIRECTORY_PAGE), child_bound)?.max(crate::file::raw::add(
+                crate::file::raw::mul(child_bound, 3)?,
+                wide(DIRECTORY_PAGE_HEADER),
+            )?)
         })
     }
 }

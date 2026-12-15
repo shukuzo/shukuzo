@@ -10,11 +10,11 @@ use crate::error::ErrorKind;
 pub const MAX_DECODE_BYTES: usize = 1 << 30;
 
 /// Accepted nesting ceiling; first-party traversals count their root as one.
-pub const MAX_DEPTH: usize = 64;
+pub const MAX_DEPTH: u16 = 64;
 
 /// Nesting of one recursive type's values beyond its first, as
 /// `frame_support::MAX_EXTRINSIC_DEPTH` bounds nested calls; the validated graph bounds acyclic depth.
-pub(crate) const MAX_RECURSION: usize = 256;
+pub(crate) const MAX_RECURSION: u16 = 256;
 
 /// Reasons a bounded SCALE decode is refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,7 +190,7 @@ fn complete<T>(value: T, bytes: &[u8]) -> Result<T, ScaleError> {
 }
 
 fn depth() -> u32 {
-    u32::try_from(MAX_DEPTH).expect("MAX_DEPTH fits in u32")
+    u32::from(MAX_DEPTH)
 }
 
 struct Admitted<'call, I, A> {

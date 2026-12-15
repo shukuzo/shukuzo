@@ -8,6 +8,7 @@ use core::ops::RangeInclusive;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use close::changes::{BodyRun, Indices};
 use parking_lot::Mutex;
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::Entry;
@@ -17,7 +18,6 @@ use crate::import::index::identity::Occurrence;
 use crate::import::index::{IndexRun, RunBuilder, Runs, Wanted};
 use crate::store::Committed;
 use crate::{Store, StoreError, close};
-use close::changes::{BodyRun, Indices};
 
 /// One index file closing wants.
 struct Missing<'index> {
@@ -44,7 +44,8 @@ struct Closed {
     history: u32,
     indices: Indices,
     bodies: Vec<BodyRun>,
-    _charge: Charge,
+    #[expect(dead_code, reason = "Keeps index declarations and body runs charged while held.")]
+    charge: Charge,
 }
 
 impl Closed {
@@ -95,7 +96,7 @@ impl Closed {
         let span = typing(history, &blocks);
         let (bodies, indices, charge) =
             close::changes::schemas(store, published, selected, span, budget)?;
-        Ok(Self { blocks, history, indices, bodies, _charge: charge })
+        Ok(Self { blocks, history, indices, bodies, charge })
     }
 
     /// The declarations of `one`'s index over these blocks.
@@ -120,7 +121,7 @@ impl Closed {
                     &mut wanted,
                     index,
                     sources,
-                    &super::ranges(sources),
+                    &crate::import::index::ranges(sources),
                     from..=closed,
                     occurrence,
                 )?;
@@ -132,7 +133,9 @@ impl Closed {
             for (index, sources) in &self.indices {
                 let physical = Occurrence::Keys.entry(index)?;
                 let snapshot = Kind::Storage(file::Storage::Snapshot(physical));
-                if super::ranges(sources).first().is_some_and(|range| range.contains(&point))
+                if crate::import::index::ranges(sources)
+                    .first()
+                    .is_some_and(|range| range.contains(&point))
                     && catalogue.range(&snapshot, ..=point).next_back().is_none()
                 {
                     let blocks = point..=point;
@@ -223,7 +226,7 @@ pub(crate) fn fill(store: &Store, span: &RangeInclusive<u32>) -> Result<(), Stor
 fn unrefused<T>(result: Result<T, StoreError>) -> Result<Option<T>, StoreError> {
     match result {
         Ok(value) => Ok(Some(value)),
-        Err(error) if super::fold::refuses(error.kind()) => Ok(None),
+        Err(error) if crate::import::index::fold::refuses(error.kind()) => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -273,7 +276,7 @@ fn rederive(
     });
     if one.snapshot(closed.history) {
         let builder = RunBuilder::in_memory(start, Some(budget), lease)?;
-        return from_state(store, builder, one.index, declarations, Some(lookup)).map(drop);
+        return try_from_state(store, builder, one.index, declarations, Some(lookup)).map(drop);
     }
     let wanted = [Wanted::new(one.index, declarations, one.blocks.clone(), one.occurrence)];
     let builders = [Mutex::new(RunBuilder::in_memory(start, Some(budget), lease)?)];
@@ -285,19 +288,22 @@ fn rederive(
 /// The snapshot of `index` into `builder` from the state after the builder's block, which pruning
 /// keeps with the block, as closing derives a full one from the state it closes to, under a
 /// lookup's budget and cancellation where `lookup` holds them.
-fn from_state(
+fn try_from_state(
     store: &Store,
     builder: RunBuilder,
     index: &Entry,
     declarations: &[(RangeInclusive<u32>, Option<IndexRun>)],
     lookup: Option<&(&Arc<Budget>, &dyn Fn() -> bool)>,
 ) -> Result<Runs, StoreError> {
-    let (budget, active) = lookup.copied().unzip();
+    let (budget, active) = match lookup {
+        Some(&(budget, active)) => (Some(budget), Some(active)),
+        None => (None, None),
+    };
     let point = builder.point();
     let absent = StoreError::MissingHistory { block: point };
     let Some(hash) = sp_blockchain::HeaderBackend::hash(store, point)? else { return Err(absent) };
     let Some(state) = store.state_of(&hash)? else { return Err(absent) };
-    super::snapshot_from_state(builder, &state, index, declarations, budget, active)
+    crate::import::index::snapshot_from_state(builder, &state, index, declarations, budget, active)
 }
 
 /// Derives the rows of each changes file `wanted` of `closed` into its builder in `builders`, in
@@ -316,8 +322,11 @@ fn runs(
     let Ok(batch_rows) = usize::try_from(file::PAGE_ROWS) else {
         return Err(StoreError::CountOverflow);
     };
-    let (budget, active) = lookup.copied().unzip();
-    super::stream::rows(
+    let (budget, active) = match lookup {
+        Some(&(budget, active)) => (Some(budget), Some(active)),
+        None => (None, None),
+    };
+    crate::import::index::stream::rows(
         store.core(),
         None,
         store.chain(),
@@ -327,7 +336,7 @@ fn runs(
         budget,
         batch_rows,
         active,
-        &mut super::closing::insert(builders),
+        &mut crate::import::index::closing::insert(builders),
     )?;
     Ok(())
 }
@@ -380,7 +389,7 @@ fn derived(
                     declarations: &[(RangeInclusive<u32>, Option<IndexRun>)],
                     end| {
                 let builder = RunBuilder::new(store, end, None, Arc::clone(&lease))?;
-                from_state(store, builder, index, declarations, None)
+                try_from_state(store, builder, index, declarations, None)
             },
         };
         // reason: one builder was made for each wanted file, in the same order.

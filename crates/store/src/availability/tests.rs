@@ -10,16 +10,14 @@ use sc_client_api::backend::{
 use shukuzo_core::merkle::testing::RawRow;
 use shukuzo_core::merkle::{self, Entry, Key, StorageBytes};
 use sp_blockchain::HeaderBackend as _;
+use sp_core::Pair as _;
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::Backend as _;
 use sp_storage::ChildInfo;
-use sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
 use sp_trie::{LayoutV0, LayoutV1, MemoryDB, TrieConfiguration as _};
 
 use crate::availability::{Provenance, Row, Rows};
 use crate::file::{Chain, Kind, Storage};
-use crate::store::RESUME;
-use crate::store::tests::{entry_key, merkle_from_trie, open};
 use crate::{ErrorKind, File, Store, StoreError};
 
 mod membership;
@@ -77,7 +75,7 @@ fn read_budget(
     requested: &BTreeSet<Entry>,
     budget: Option<&Arc<shukuzo_core::memory::Budget>>,
 ) -> Result<Rows, StoreError> {
-    super::nonempty(&blocks)?;
+    crate::availability::nonempty(&blocks)?;
     let origin = crate::close::start_at(
         &published.read,
         published.published.committed.as_ref(),
@@ -93,13 +91,13 @@ fn read_budget(
         (head, origin),
         budget,
     )?;
-    super::states(store, &published.published, &mut rows, *blocks.end())?;
+    crate::availability::states(store, &published.published, &mut rows, *blocks.end())?;
     Ok(rows)
 }
 
 fn head(store: &Store, block: u32) {
     let write = store.core().db.begin_write().unwrap();
-    let _ = write.open_table(RESUME).unwrap().insert(0, (block, [0; 32])).unwrap();
+    let _ = write.open_table(crate::store::RESUME).unwrap().insert(0, (block, [0; 32])).unwrap();
     store.commit_flushed(write, store.core().facts()).unwrap();
 }
 
@@ -178,7 +176,7 @@ fn file(store: &Store, seeded: &Seeded, kind: &Kind, blocks: RangeInclusive<u32>
             rows.push(crate::file::raw::storage(key, number, value, 1 << 20).unwrap());
         }
     };
-    if let Kind::Chain(Chain::Merkle) = kind {
+    if matches!(kind, Kind::Chain(Chain::Merkle)) {
         let parent = blocks.start().saturating_sub(1);
         if let Some((_, parent_state)) = seeded.range(..=parent).next_back() {
             for row in parent_state.merkle_rows() {
@@ -295,8 +293,13 @@ fn seed_from(
             .collect::<Vec<_>>(),
     )
     .unwrap();
-    let entries: BTreeSet<_> = state.keys().map(|key| entry_key(key)).collect();
-    let values = merkle_from_trie(&nodes, &root, &entries.iter().cloned().collect::<Vec<_>>());
+    let entries: BTreeSet<_> =
+        state.keys().map(|key| crate::store::tests::entry_key(key)).collect();
+    let values = crate::store::tests::merkle_from_trie(
+        &nodes,
+        &root,
+        &entries.iter().cloned().collect::<Vec<_>>(),
+    );
     let main: BTreeMap<_, _> = previous
         .keys()
         .chain(state.keys())
@@ -318,7 +321,7 @@ fn seed_from(
     });
     let removed: BTreeSet<_> = previous
         .keys()
-        .map(|key| entry_key(key))
+        .map(|key| crate::store::tests::entry_key(key))
         .filter(|entry| !entries.contains(entry))
         .collect();
     let mut delta: Vec<_> =
@@ -345,7 +348,8 @@ fn seed_from(
 #[test]
 fn availability_is_computed_across_missing_ranges() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let store =
+        crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
     let mut seeded = Seeded::new();
     let base = BLOCKS_PER_FILE - 7;
     let entry = Entry::Main(Entry::of(b"a").into_owned());
@@ -441,7 +445,8 @@ fn availability_is_computed_across_missing_ranges() {
 #[test]
 fn availability_is_computed_from_authenticated_absence() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let store =
+        crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
     let mut seeded = Seeded::new();
     let base = BLOCKS_PER_FILE - 5;
     let existing = Entry::Main(Entry::of(b"a").into_owned());
@@ -516,7 +521,8 @@ fn availability_is_computed_from_authenticated_absence() {
         assert_eq!(absent.as_slice().len(), usize::from(block == base + 4));
     }
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let store =
+        crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
     let mut seeded = Seeded::new();
     let base = BLOCKS_PER_FILE - 3;
     let present = ChildInfo::new_default(b"present");
@@ -569,13 +575,16 @@ fn availability_is_computed_from_authenticated_absence() {
 #[test]
 fn availability_is_computed_from_child_roots() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let store =
+        crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
     let mut seeded = Seeded::new();
     let base = BLOCKS_PER_FILE - 5;
     let child = ChildInfo::new_default(b"child");
     let key = child.prefixed_storage_key().to_vec();
     let entry = Entry::Child(child.storage_key().into());
-    let roots = Entry::Main(Entry::of(DEFAULT_CHILD_STORAGE_KEY_PREFIX).into_owned());
+    let roots = Entry::Main(
+        Entry::of(sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX).into_owned(),
+    );
     for block in 1..=4 {
         let value = if block < 3 { vec![1] } else { vec![2] };
         let root = LayoutV1::<BlakeTwo256>::trie_root([(b"a".to_vec(), value.clone())]);
@@ -594,7 +603,7 @@ fn availability_is_computed_from_child_roots() {
                 base + block,
             );
         });
-        let change = seeded.get(&(base + block)).unwrap();
+        let change = &seeded[&(base + block)];
         let (main, mut children, merkle) = change.parts();
         children.push((child.storage_key().to_vec(), vec![(b"a".to_vec(), Some(value.clone()))]));
         let change =
@@ -642,7 +651,8 @@ fn availability_is_computed_from_child_roots() {
 #[test]
 fn availability_errors_are_exact() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let store =
+        crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
     assert!(
         matches!(store.availability(RangeInclusive::new(3, 2), 0), Err(ref error) if same(error, &StoreError::InvalidRange))
     );
@@ -650,9 +660,6 @@ fn availability_errors_are_exact() {
 
 #[test]
 fn block_capture_ignores_unrelated_state_inventory() {
-    use crate::block::BLOCKS;
-    use crate::chain::tests::chain;
-
     let state: BTreeMap<Vec<u8>, Vec<u8>> = (0_u32..1024)
         .map(|number| ([number.to_be_bytes().as_slice(), &[0; 28]].concat(), vec![1]))
         .collect();
@@ -668,16 +675,21 @@ fn block_capture_ignores_unrelated_state_inventory() {
             .collect::<Vec<_>>(),
     )
     .unwrap();
-    let genesis = chain(&[shukuzo_test_support::spec::small_genesis()]).genesis().clone();
+    let genesis = crate::chain::tests::chain(&[shukuzo_test_support::spec::small_genesis()])
+        .genesis()
+        .clone();
     let header = shukuzo_test_support::history::child(&genesis, root);
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path(), &[shukuzo_test_support::spec::fork(0, (header.hash(), 1))]);
+    let store = crate::store::tests::open(
+        directory.path(),
+        &[shukuzo_test_support::spec::fork(0, (header.hash(), 1))],
+    );
     let mut seeded = Seeded::new();
     seed(&store, &mut seeded, 1, &state);
     let merkle_file = file(&store, &seeded, &Kind::Chain(Chain::Merkle), 1..=1);
     let write = store.core().db.begin_write().unwrap();
     {
-        let mut blocks = write.open_table(BLOCKS).unwrap();
+        let mut blocks = write.open_table(crate::block::BLOCKS).unwrap();
         let mut bodies = write.open_table(crate::block::BODIES).unwrap();
         crate::block::insert(
             &mut blocks,
@@ -693,7 +705,8 @@ fn block_capture_ignores_unrelated_state_inventory() {
         )
         .unwrap();
     }
-    let _ = write.open_table(RESUME).unwrap().insert(0, (1, header.hash().0)).unwrap();
+    let _ =
+        write.open_table(crate::store::RESUME).unwrap().insert(0, (1, header.hash().0)).unwrap();
     let mut published = store.core().facts();
     published.committed = Some(crate::store::CommittedHead::new(1, &header.hash()));
     store.commit_flushed(write, published).unwrap();
@@ -820,7 +833,8 @@ fn state_reads_and_proofs_begin_at_the_imported_state() {
         }
         let proof = crate::proof::produce::point(&store, number, None, &keys, None).unwrap();
         let _ = proof.verify(store.chain(), &budget).unwrap();
-        let crate::proof::kind::Kind::Point { rows, .. } = proof.kind else {
+        let crate::proof::kind::Kind::Point { rows, block: _, child: _, proof: _ } = proof.kind
+        else {
             panic!("a point proof")
         };
         assert_eq!(rows, expected);
@@ -829,7 +843,8 @@ fn state_reads_and_proofs_begin_at_the_imported_state() {
         let proof =
             crate::proof::produce::point(&store, number, Some(child.clone()), &keys, None).unwrap();
         let _ = proof.verify(store.chain(), &budget).unwrap();
-        let crate::proof::kind::Kind::Point { rows, .. } = proof.kind else {
+        let crate::proof::kind::Kind::Point { rows, block: _, child: _, proof: _ } = proof.kind
+        else {
             panic!("a child point proof")
         };
         assert_eq!(
@@ -858,10 +873,6 @@ fn state_reads_and_proofs_begin_at_the_imported_state() {
 /// Generated intervals answer exactly the held blocks through history points and the SDK.
 #[test]
 fn generated_state_intervals_answer_as_the_sdk_backend() {
-    use shukuzo_test_support::{generated, history, justification};
-    use sp_core::Pair as _;
-    use sp_storage::{StateVersion, well_known_keys::CODE};
-
     let mut random = 0x64A3_812D_u32;
     let mut next = || {
         random ^= random << 13;
@@ -876,7 +887,10 @@ fn generated_state_intervals_answer_as_the_sdk_backend() {
         let first_kept = next() % (head + 3);
         let directory = shukuzo_test_utils::directory::scratch();
         let (chain, lower) = crate::chain::Request::new(
-            &generated::document(&[(generated::genesis().hash(), 0)]),
+            &shukuzo_test_support::generated::document(&[(
+                shukuzo_test_support::generated::genesis().hash(),
+                0,
+            )]),
             &shukuzo_test_support::runtime::executor(),
             core::num::NonZeroU32::new(32),
             None,
@@ -889,7 +903,7 @@ fn generated_state_intervals_answer_as_the_sdk_backend() {
         let mut headers = vec![chain.genesis().clone()];
         for number in 1..=head + 1 {
             let root = if number < complete { headers[0].state_root } else { root };
-            headers.push(history::child(headers.last().unwrap(), root));
+            headers.push(shukuzo_test_support::history::child(headers.last().unwrap(), root));
         }
         let store = crate::testing::open(
             directory.path(),
@@ -900,11 +914,12 @@ fn generated_state_intervals_answer_as_the_sdk_backend() {
             }),
             crate::sync::testing::observed,
         );
-        let signer = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
+        let signer =
+            sp_consensus_grandpa::AuthorityPair::from_seed(&shukuzo_test_support::generated::SEED);
         store
             .warp(&[crate::finality::WarpSyncFragment {
                 header: headers[complete as usize].clone(),
-                justification: justification::justification(
+                justification: shukuzo_test_support::justification::justification(
                     &headers[complete as usize],
                     &[signer],
                     1,
@@ -913,7 +928,7 @@ fn generated_state_intervals_answer_as_the_sdk_backend() {
             }])
             .unwrap();
         let mut operation = store.begin_operation().unwrap();
-        let _ = operation.reset_storage(upper.clone(), StateVersion::V1).unwrap();
+        let _ = operation.reset_storage(upper.clone(), sp_storage::StateVersion::V1).unwrap();
         operation
             .set_block_data(
                 headers[complete as usize].clone(),
@@ -977,7 +992,11 @@ fn generated_state_intervals_answer_as_the_sdk_backend() {
                 expected,
                 "{parameters:?}: block {number}"
             );
-            for key in [CODE, b"upper".as_slice(), b"never written".as_slice()] {
+            for key in [
+                sp_storage::well_known_keys::CODE,
+                b"upper".as_slice(),
+                b"never written".as_slice(),
+            ] {
                 let entry = Entry::Main(Entry::of(key).into_owned());
                 let sources = store.require_point(&finalized, &entry, number);
                 if !expected {
@@ -1053,7 +1072,7 @@ pub(crate) fn proven_or_refused<T>(
                 match unclosed {
                     Some(last) =>
                         matches!(error, StoreError::UnclosedHistory { last: named } if named == last),
-                    None => matches!(error, StoreError::MissingHistory { .. }),
+                    None => matches!(error, StoreError::MissingHistory { block: _ }),
                 },
                 "{} fails with another error kind: {error:?}",
                 request()
@@ -1063,11 +1082,11 @@ pub(crate) fn proven_or_refused<T>(
     }
 }
 
+type TrieRoot = fn(Vec<(Vec<u8>, Vec<u8>)>) -> sp_core::H256;
 /// The main-trie values `store` reads at finalized block `number`, asserted to form the block's
 /// state root under one state version, child tries included: where the first complete block admits
 /// a block, no timeline vouches for its state.
 fn values_forming_root(store: &Store, number: u32) -> Vec<(Vec<u8>, Vec<u8>)> {
-    type TrieRoot = fn(Vec<(Vec<u8>, Vec<u8>)>) -> sp_core::H256;
     let hash = store.hash(number).unwrap().unwrap();
     let header = store.header(hash).unwrap().unwrap();
     let state = store.state_at(hash, TrieCacheContext::Trusted).unwrap();
@@ -1079,14 +1098,18 @@ fn values_forming_root(store: &Store, number: u32) -> Vec<(Vec<u8>, Vec<u8>)> {
     let main = pairs(None);
     let children = main
         .iter()
-        .filter_map(|(key, _)| key.strip_prefix(DEFAULT_CHILD_STORAGE_KEY_PREFIX))
+        .filter_map(|(key, _)| {
+            key.strip_prefix(sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
+        })
         .map(|child| (child.to_vec(), pairs(Some(ChildInfo::new_default(child)))))
         .collect::<BTreeMap<_, _>>();
     let root = |trie_root: TrieRoot| {
         trie_root(
             main.iter()
                 .map(|(key, value)| {
-                    let value = match key.strip_prefix(DEFAULT_CHILD_STORAGE_KEY_PREFIX) {
+                    let value = match key
+                        .strip_prefix(sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
+                    {
                         Some(child) => trie_root(children[child].clone()).as_bytes().to_vec(),
                         None => value.clone(),
                     };
@@ -1108,7 +1131,8 @@ fn values_forming_root(store: &Store, number: u32) -> Vec<(Vec<u8>, Vec<u8>)> {
 #[test]
 fn availability_carries_unwritten_entries_across_missing_merkle_values() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let store =
+        crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
     let [kept, rewritten, written] =
         [b"a", b"b", b"c"].map(|key| Entry::Main(Entry::of(key).into_owned()));
     let changed = BLOCKS_PER_FILE + 4;

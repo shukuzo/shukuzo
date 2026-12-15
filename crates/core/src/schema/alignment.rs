@@ -10,9 +10,10 @@ use arrow::array::{Array, ArrayRef, AsArray as _, StringArray, StringViewArray, 
 use arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use parity_scale_codec::{Compact, Encode as _};
 use scale_info::TypeDefPrimitive;
+use shukuzo_kernel::limits::Depth;
 
-use crate::decode::program::{Binding, Leaf as ProgramLeaf, Program, Selection};
-use crate::decode::{DecodeError, Depth};
+use crate::decode::program::{self, Binding, Program, Selection};
+use crate::decode::{self, DecodeError};
 use crate::memory::{Charge, MemoryError};
 use crate::schema::declaration::{Bits, Tree};
 use crate::schema::{OuterEnum, Place, SchemaError};
@@ -105,9 +106,9 @@ impl Declaration {
         charge: &mut Charge,
     ) -> Result<Self, AlignmentError> {
         let mut allocation = charge.split(0);
-        let root = Node::read_bound(name, source.tree, place, Depth::ROOT, &mut allocation)?;
+        let root = Node::read_bound(name, source.tree, place, decode::ARROW, &mut allocation)?;
         let mut owner = FieldOwner { allocation: charge.split(0) };
-        let field = Arc::new(root.field(FieldMode::Wire, Depth::ROOT, &mut owner)?);
+        let field = Arc::new(root.field(FieldMode::Wire, decode::ARROW, &mut owner)?);
         let mut selection = Selection::new(field);
         let mut path = Vec::new();
         root.mark_reserved(&mut path, false, &mut selection);
@@ -340,7 +341,7 @@ impl Domain {
 
     /// Whether this aligned domain contains any SDK `ModuleError`.
     pub fn uses_errors(&self) -> bool {
-        self.root.uses_errors(Depth::ROOT)
+        self.root.uses_errors(decode::ARROW)
     }
 
     /// The aligned Arrow field, with enum arms named by the declarations.
@@ -355,7 +356,7 @@ impl Domain {
 
     /// Whether both domains admit the same values with the same encoded keys.
     pub fn same_encoding(&self, other: &Self) -> bool {
-        self.root.same(&other.root, Depth::ROOT)
+        self.root.same(&other.root, decode::ARROW)
     }
 
     /// Decodes exactly one value of a local declaration and writes its aligned key.
@@ -423,31 +424,31 @@ impl Domain {
         let mut remaining = declarations.clone();
         let Some(first) = remaining.next() else { return Err(AlignmentError::Empty) };
         let mut allocation = charge.split(0);
-        allocation.grow(first.root.recipe_bytes(Depth::ROOT, RecipeSize::Clone)?)?;
+        allocation.grow(first.root.recipe_bytes(decode::ARROW, RecipeSize::Clone)?)?;
         let mut root = first.root.clone();
         let projected = !paths.is_empty() && paths.iter().all(|path| !path.is_empty());
         if projected {
-            root.focus(paths, &mut allocation, Depth::ROOT)?;
-            allocation.resize(root.recipe_bytes(Depth::ROOT, RecipeSize::Retained)?)?;
+            root.focus(paths, &mut allocation, decode::ARROW)?;
+            allocation.resize(root.recipe_bytes(decode::ARROW, RecipeSize::Retained)?)?;
         }
         for declaration in remaining {
-            allocation.grow(declaration.root.recipe_bytes(Depth::ROOT, RecipeSize::Clone)?)?;
+            allocation.grow(declaration.root.recipe_bytes(decode::ARROW, RecipeSize::Clone)?)?;
             let mut next = declaration.root.clone();
             if projected {
-                next.focus(paths, &mut allocation, Depth::ROOT)?;
+                next.focus(paths, &mut allocation, decode::ARROW)?;
             }
-            root.merge(next, Depth::ROOT, &mut allocation)?;
-            allocation.resize(root.recipe_bytes(Depth::ROOT, RecipeSize::Retained)?)?;
+            root.merge(next, decode::ARROW, &mut allocation)?;
+            allocation.resize(root.recipe_bytes(decode::ARROW, RecipeSize::Retained)?)?;
         }
         let mut field_owner = FieldOwner { allocation: charge.split(0) };
         field_owner.allocation.grow(ARC_HEADER + size_of::<FieldOwner>())?;
-        let field = Arc::new(root.field(FieldMode::Public, Depth::ROOT, &mut field_owner)?);
+        let field = Arc::new(root.field(FieldMode::Public, decode::ARROW, &mut field_owner)?);
         let mut sources = Vec::new();
         allocation.reserve(&mut sources, declarations.clone().count())?;
         sources.extend(declarations.map(|declaration| Source {
             program: declaration.program.clone(),
-            native: declaration.root.native(Depth::ROOT)
-                && root.same(&declaration.root, Depth::ROOT),
+            native: declaration.root.native(decode::ARROW)
+                && root.same(&declaration.root, decode::ARROW),
         }));
         Ok(Self { root, field, sources, field_owner: Arc::new(field_owner), allocation })
     }
@@ -1059,7 +1060,7 @@ impl Node {
 
     fn describe_type(&self, charge: &mut Charge) -> Result<String, AlignmentError> {
         let mut owner = FieldOwner { allocation: charge.split(0) };
-        let datatype = self.datatype(FieldMode::Public, Depth::ROOT, &mut owner)?;
+        let datatype = self.datatype(FieldMode::Public, decode::ARROW, &mut owner)?;
         Ok(format!("{datatype}"))
     }
 
@@ -1075,7 +1076,7 @@ impl Node {
         let mut allocation = charge.split(0);
         let mut sink =
             LiteralOutput { input, format, charge: &mut allocation, output: &mut output };
-        if self.write(array, row, Depth::ROOT, &mut sink)? {
+        if self.write(array, row, decode::ARROW, &mut sink)? {
             charge.absorb(allocation);
             Ok(Some(output))
         } else {
@@ -1291,7 +1292,7 @@ impl Leaf {
                 if !matches_leaf_type(primitive, array.data_type()) {
                     return Ok(false);
                 }
-                encode::write_leaf(ProgramLeaf::primitive(primitive), array, row, &mut scratch)
+                encode::write_leaf(program::Leaf::primitive(primitive), array, row, &mut scratch)
             }
             Self::Account => {
                 if let Some(value) = text(array, row) {
@@ -1316,7 +1317,7 @@ impl Leaf {
                 if !matches!(array.data_type(), DataType::Binary | DataType::BinaryView) {
                     return Ok(false);
                 }
-                encode::write_leaf(ProgramLeaf::Bytes(None), array, row, &mut scratch)
+                encode::write_leaf(program::Leaf::Bytes(None), array, row, &mut scratch)
             }
             Self::Bits(bits) => {
                 let Some(list) = array.as_list_opt::<i32>() else { return Ok(false) };

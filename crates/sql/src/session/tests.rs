@@ -393,7 +393,7 @@ async fn the_last_admitted_shape_bounds_native_validation() {
             .into_iter()
             .filter(|token| !matches!(token, Token::Whitespace(_)))
             .count()
-            <= crate::session::MAX_STATEMENT_TOKENS
+            <= usize::from(crate::session::MAX_STATEMENT_TOKENS)
     );
     let plan = state.create_logical_plan(&sql).await.unwrap();
     assert!(Shape::plan(&plan).unwrap().work() <= planning::MAX_WORK);
@@ -438,7 +438,7 @@ fn nesting_limit(
 
 #[test]
 fn token_bound_statements_fit_the_work_budget() {
-    let bound = crate::session::MAX_STATEMENT_TOKENS;
+    let bound = usize::from(crate::session::MAX_STATEMENT_TOKENS);
     let at_bound = |head: &str, step: &str, tail: &str, filler: &str| {
         let steps = (bound - tokens(&format!("{head}{tail}"))) / tokens(step);
         let mut sql = format!("{head}{}{tail}", step.repeat(steps));
@@ -632,7 +632,7 @@ async fn a_value_past_its_type_is_the_statements_refusal() {
 #[test]
 fn statement_bytes_are_bounded_before_tokenizing() {
     let state = SessionStateBuilder::new().build();
-    let limit = crate::session::MAX_STATEMENT_BYTES;
+    let limit = crate::session::max_statement_bytes();
     let exact = format!("SELECT 1{}", " ".repeat(limit - "SELECT 1".len()));
     assert_eq!(exact.len(), limit);
     let _ = crate::session::statement(&state, &exact).unwrap();
@@ -688,7 +688,7 @@ fn number_literals_read_positionally() {
 /// subqueries nested to that limit are refused by the planning bound before planning.
 #[test]
 fn token_bound_statements_run_on_the_serving_stacks() {
-    let bound = crate::session::MAX_STATEMENT_TOKENS;
+    let bound = usize::from(crate::session::MAX_STATEMENT_TOKENS);
     let at_bound = |head: &str, step: &str, tail: &str| {
         let steps = (bound - tokens(&format!("{head}{tail}"))) / tokens(step);
         format!("{head}{}{tail}", step.repeat(steps))

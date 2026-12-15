@@ -7,10 +7,10 @@
 //! name the file holding the version.
 
 use core::ops::RangeInclusive;
-use shukuzo_core::merkle::StorageBytes;
 
 use parity_scale_codec::{Compact, Decode as _, Encode as _};
 use redb::{ReadableTable, TableDefinition, TableHandle as _};
+use shukuzo_core::merkle::StorageBytes;
 
 use crate::StoreError;
 use crate::store::Stored;
@@ -251,12 +251,12 @@ impl<'bytes> Row<'bytes> {
     }
 
     fn encode(&self) -> Vec<u8> {
-        let (out, payload) = match self.held {
+        let (flag, payload) = match self.held {
             Held::Inline(bytes) => (0, bytes),
             Held::Out(hash) => (OUT, hash.as_slice()),
         };
         let mut bytes = Vec::with_capacity(1 + 4 + self.history.ranges.len() + payload.len());
-        bytes.push(if self.hashed { HASHED | out } else { out });
+        bytes.push(if self.hashed { HASHED | flag } else { flag });
         self.history.encode_to(&mut bytes);
         bytes.extend_from_slice(payload);
         bytes
@@ -367,7 +367,7 @@ fn check_graves_in<K: redb::Key + 'static>(
 /// grave.
 pub(crate) struct Found {
     row: Kept,
-    out: Option<redb::AccessGuard<'static, &'static [u8]>>,
+    external: Option<redb::AccessGuard<'static, &'static [u8]>>,
 }
 
 /// The row a key's flat state is kept in.
@@ -412,20 +412,20 @@ impl Lookup for Found {
         values: &redb::ReadOnlyTable<K, &'static [u8]>,
         key: &K::SelfType<'_>,
     ) -> Result<Self, StoreError> {
-        let out = match &row {
+        let external = match &row {
             Kept::Head(head) if matches!(head.value().held, Held::Out(_)) => {
                 Some(values.get(key)?.ok_or(StoreError::MissingRecord)?)
             }
             Kept::Head(_) | Kept::Grave(_) => None,
         };
-        Ok(Self { row, out })
+        Ok(Self { row, external })
     }
 }
 
 impl Found {
     /// A dead key's state, its grave.
     pub(crate) const fn dead(grave: redb::AccessGuard<'static, History<'static>>) -> Self {
-        Self { row: Kept::Grave(grave), out: None }
+        Self { row: Kept::Grave(grave), external: None }
     }
 
     pub(crate) fn history(&self) -> History<'_> {
@@ -436,8 +436,8 @@ impl Found {
     pub(crate) fn value(&self) -> Option<StorageBytes<&[u8]>> {
         let Kept::Head(head) = &self.row else { return None };
         let row = head.value();
-        Some(match &self.out {
-            Some(out) => StorageBytes { hashed: row.hashed, bytes: out.value() },
+        Some(match &self.external {
+            Some(external) => StorageBytes { hashed: row.hashed, bytes: external.value() },
             // reason: `read` reads the `values` row of every row that does not hold its value.
             None => row.inline().expect("a head row without a read long value holds its value"),
         })
@@ -469,15 +469,15 @@ pub(crate) fn find<T: Lookup, K: redb::Key + 'static>(
 /// A live key's value: in its head row, or in `values`.
 pub(crate) struct Value<'row> {
     hashed: bool,
-    /// The value its head row holds, empty where `out` holds it.
+    /// The value its head row holds, empty where `external` holds it.
     inline: &'row [u8],
-    out: Option<redb::AccessGuard<'row, &'static [u8]>>,
+    external: Option<redb::AccessGuard<'row, &'static [u8]>>,
 }
 
 impl Value<'_> {
     pub(crate) fn get(&self) -> StorageBytes<&[u8]> {
-        let bytes = match &self.out {
-            Some(out) => out.value(),
+        let bytes = match &self.external {
+            Some(external) => external.value(),
             None => self.inline,
         };
         StorageBytes { hashed: self.hashed, bytes }
@@ -485,25 +485,28 @@ impl Value<'_> {
 }
 
 /// The value of `key`, whose head row is `row`: the row's own, or read from `values`.
-pub(crate) fn value<'row, 'key, K: redb::Key + 'static>(
-    values: &'row impl ReadableTable<K, &'static [u8]>,
-    key: impl core::borrow::Borrow<K::SelfType<'key>>,
+pub(crate) fn value<'row, K: redb::Key + 'static, V: ReadableTable<K, &'static [u8]>>(
+    values: &'row V,
+    key: K::SelfType<'_>,
     row: &Row<'row>,
 ) -> Result<Value<'row>, StoreError> {
     held(row, || Ok(values.get(key)?))
 }
 
-/// The value of the head row `row`: the row's own, or its `values` row, which `out` finds. A long
-/// value without one is missing.
-pub(crate) fn held<'row>(
+/// The value in `row` or the one `read_external` finds in `values`. A long value without a
+/// corresponding row is missing.
+pub(crate) fn held<
+    'row,
+    F: FnOnce() -> Result<Option<redb::AccessGuard<'row, &'static [u8]>>, StoreError>,
+>(
     row: &Row<'row>,
-    out: impl FnOnce() -> Result<Option<redb::AccessGuard<'row, &'static [u8]>>, StoreError>,
+    read_external: F,
 ) -> Result<Value<'row>, StoreError> {
     let hashed = row.hashed;
     match row.held {
-        Held::Inline(inline) => Ok(Value { hashed, inline, out: None }),
-        Held::Out(_) => match out()? {
-            Some(bytes) => Ok(Value { hashed, inline: &[], out: Some(bytes) }),
+        Held::Inline(inline) => Ok(Value { hashed, inline, external: None }),
+        Held::Out(_) => match read_external()? {
+            Some(bytes) => Ok(Value { hashed, inline: &[], external: Some(bytes) }),
             None => Err(StoreError::MissingRecord),
         },
     }
@@ -514,7 +517,7 @@ fn decode_runs(mut ranges: &[u8]) -> impl Iterator<Item = RangeInclusive<u32>> {
     let count = Compact::<u32>::decode(&mut ranges).expect("a stored run count").0;
     let count = usize::try_from(count).expect("a run count fits in usize");
     core::iter::repeat_with(move || {
-        // reason: as above.
+        // reason: each run encoded by `Ranges::of` has a compact start and length minus one.
         let first = Compact::<u32>::decode(&mut ranges).expect("a stored run start").0;
         let more = Compact::<u32>::decode(&mut ranges).expect("a stored run length").0;
         first..=first + more
@@ -530,7 +533,7 @@ pub(crate) struct Ranges(Vec<u8>);
 
 impl Ranges {
     /// The runs of `ranges`, ascending and each at least one range from the next.
-    pub(crate) fn of(ranges: impl Iterator<Item = RangeInclusive<u32>>) -> Self {
+    pub(crate) fn of<Input: Iterator<Item = RangeInclusive<u32>>>(ranges: Input) -> Self {
         let mut joined: Vec<RangeInclusive<u32>> = Vec::new();
         for run in ranges {
             match joined.last_mut() {
@@ -627,22 +630,25 @@ pub(crate) fn write<K: redb::Key + 'static>(
     block: u32,
     range: u32,
 ) -> Result<bool, StoreError> {
-    let live = trie.head.get(key)?.map(|row| {
-        let row = row.value();
-        (matches!(row.held, Held::Out(_)), Ranges::with(Some(&row.history), range))
-    });
-    let was_live = live.is_some();
-    let (out, dead, ranges) = match live {
-        Some((out, ranges)) => (out, false, ranges),
-        None => match trie.graves.get(key)? {
-            Some(grave) => (false, true, Ranges::with(Some(&grave.value()), range)),
-            None => (false, false, Ranges::with(None, range)),
-        },
+    let was_live;
+    let (external, dead, ranges) = match trie.head.get(key)? {
+        Some(row) => {
+            was_live = true;
+            let row = row.value();
+            (matches!(row.held, Held::Out(_)), false, Ranges::with(Some(&row.history), range))
+        }
+        None => {
+            was_live = false;
+            match trie.graves.get(key)? {
+                Some(grave) => (false, true, Ranges::with(Some(&grave.value()), range)),
+                None => (false, false, Ranges::with(None, range)),
+            }
+        }
     };
     let history = History::new(block, &ranges);
     match value {
         Some(value) => {
-            if !put(trie, key, value, &history)? && out {
+            if !put(trie, key, value, &history)? && external {
                 let _ = trie.values.remove(key)?;
             }
             if dead {
@@ -653,7 +659,7 @@ pub(crate) fn write<K: redb::Key + 'static>(
             if was_live {
                 let _ = trie.head.remove(key)?;
             }
-            if out {
+            if external {
                 let _ = trie.values.remove(key)?;
             }
             let _ = trie.graves.insert(key, history)?;
@@ -665,19 +671,18 @@ pub(crate) fn write<K: redb::Key + 'static>(
 /// Writes `key`'s head row again with the ranges `change` derives from its history, its value
 /// and block kept; `change` answering `None` leaves the row as it is. The row's value or hash is
 /// copied once, to release the table's borrow. Returns whether the key has a head row.
-fn rehead<K: redb::Key + 'static>(
+fn rehead<K: redb::Key + 'static, F: FnOnce(&History<'_>) -> Option<Ranges>>(
     head: &mut redb::Table<'_, K, Row<'static>>,
     key: &K::SelfType<'_>,
-    change: impl FnOnce(&History<'_>) -> Option<Ranges>,
+    change: F,
 ) -> Result<bool, StoreError> {
-    let (hashed, out, payload, block, ranges) = {
-        let Some(guard) = head.get(key)? else { return Ok(false) };
-        let row = guard.value();
-        let Some(ranges) = change(&row.history) else { return Ok(true) };
-        let out = matches!(row.held, Held::Out(_));
-        (row.hashed, out, Vec::from(row.payload()), row.history.block, ranges)
-    };
-    let held = if out {
+    let Some(guard) = head.get(key)? else { return Ok(false) };
+    let row = guard.value();
+    let Some(ranges) = change(&row.history) else { return Ok(true) };
+    let external = matches!(row.held, Held::Out(_));
+    let (hashed, payload, block) = (row.hashed, Vec::from(row.payload()), row.history.block);
+    drop(guard);
+    let held = if external {
         Held::Out(
             <&[u8; HASH]>::try_from(payload.as_slice()).expect("a hash copied from a head row"),
         )
@@ -734,9 +739,10 @@ pub(crate) mod testing;
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use crate::state::flat::{History, Ranges, Row, Trie};
     use redb::{ReadableTable as _, ReadableTableMetadata as _, Value as _};
     use shukuzo_core::merkle::StorageBytes;
+
+    use crate::state::flat::{History, Ranges, Row, Trie};
 
     mod reads;
     mod scans;
@@ -755,20 +761,20 @@ pub(crate) mod tests {
         value: Option<StorageBytes<&[u8]>>,
         history: History<'_>,
     ) {
-        let out = trie
+        let external = trie
             .head
             .remove(key)
             .unwrap()
-            .is_some_and(|row| matches!(row.value().held, super::Held::Out(_)));
+            .is_some_and(|row| matches!(row.value().held, crate::state::flat::Held::Out(_)));
         match value {
             Some(value) => {
-                if !super::put(trie, key, &value, &history).unwrap() && out {
+                if !crate::state::flat::put(trie, key, &value, &history).unwrap() && external {
                     let _ = trie.values.remove(key).unwrap();
                 }
                 let _ = trie.graves.remove(key).unwrap();
             }
             None => {
-                if out {
+                if external {
                     let _ = trie.values.remove(key).unwrap();
                 }
                 let _ = trie.graves.insert(key, history).unwrap();
@@ -780,7 +786,7 @@ pub(crate) mod tests {
     /// range, or with `None` a grave at `block`.
     pub(crate) fn insert<K: redb::Key + 'static>(
         write: &redb::WriteTransaction,
-        tables: super::Definitions<K>,
+        tables: crate::state::flat::Definitions<K>,
         key: K::SelfType<'_>,
         value: Option<StorageBytes<&[u8]>>,
         block: u32,
@@ -809,10 +815,10 @@ pub(crate) mod tests {
     /// `key`'s flat state in `tables` of `read`: its head row with its value, or its grave.
     pub(crate) fn fact<K: redb::Key + 'static>(
         read: &redb::ReadTransaction,
-        tables: super::Definitions<K>,
+        tables: crate::state::flat::Definitions<K>,
         key: K::SelfType<'_>,
     ) -> Option<Fact> {
-        let found = super::find::<super::Found, _>(
+        let found = crate::state::flat::find::<crate::state::flat::Found, _>(
             &read.open_table(tables.head).unwrap(),
             &read.open_table(tables.values).unwrap(),
             &read.open_table(tables.graves).unwrap(),
@@ -826,16 +832,16 @@ pub(crate) mod tests {
     /// head row names.
     pub(crate) fn facts<K: redb::Key + 'static>(
         read: &redb::ReadTransaction,
-        tables: super::Definitions<K>,
+        tables: crate::state::flat::Definitions<K>,
     ) -> (std::collections::BTreeMap<Vec<u8>, Fact>, usize) {
         let head = read.open_table(tables.head).unwrap();
         let values = read.open_table(tables.values).unwrap();
         let mut facts = std::collections::BTreeMap::new();
-        let mut out = 0;
+        let mut referenced = 0;
         for row in head.iter().unwrap() {
             let (key, row) = row.unwrap();
-            let value = super::value(&values, key.value(), &row.value()).unwrap();
-            out += usize::from(value.out.is_some());
+            let value = crate::state::flat::value(&values, key.value(), &row.value()).unwrap();
+            referenced += usize::from(value.external.is_some());
             let encoded = K::as_bytes(&key.value()).as_ref().to_vec();
             let _ = facts.insert(encoded, fact_of(Some(value.get()), &row.value().history));
         }
@@ -844,7 +850,7 @@ pub(crate) mod tests {
             let encoded = K::as_bytes(&key.value()).as_ref().to_vec();
             assert!(facts.insert(encoded, fact_of(None, &grave.value())).is_none());
         }
-        let stray = usize::try_from(values.len().unwrap()).unwrap() - out;
+        let stray = usize::try_from(values.len().unwrap()).unwrap() - referenced;
         (facts, stray)
     }
 
@@ -854,7 +860,7 @@ pub(crate) mod tests {
 
     #[test]
     fn rows_round_trip_their_value_block_and_ranges() {
-        let hash = [0xAB; super::HASH];
+        let hash = [0xAB; crate::state::flat::HASH];
         let cases = [
             Ranges::ascending([1, 2, 3, 9, 4_000]),
             Ranges::ascending([]),
@@ -874,8 +880,8 @@ pub(crate) mod tests {
                     for held in [
                         crate::state::flat::Held::Inline(&[][..]),
                         crate::state::flat::Held::Inline(&b"value"[..]),
-                        super::Held::Inline(&[0x5A; super::BOUND][..]),
-                        super::Held::Out(&hash),
+                        crate::state::flat::Held::Inline(&[0x5A; crate::state::flat::BOUND][..]),
+                        crate::state::flat::Held::Out(&hash),
                     ] {
                         let row = Row { hashed, held, history: grave };
                         let encoded = Row::as_bytes(&row);
@@ -899,23 +905,26 @@ pub(crate) mod tests {
     #[test]
     fn admission_refuses_a_long_inline_value_and_a_short_hash() {
         let ranges = Ranges::ascending([1]);
-        let long = [1; super::BOUND + 1];
+        let long = [1; crate::state::flat::BOUND + 1];
         let row = Row {
             hashed: true,
-            held: super::Held::Inline(&long),
+            held: crate::state::flat::Held::Inline(&long),
             history: History::new(1, &ranges),
         };
         assert!(matches!(
-            super::admitted(&Row::as_bytes(&row)),
+            crate::state::flat::admitted(&Row::as_bytes(&row)),
             Err(crate::StoreError::MalformedRecord)
         ));
         let mut short = Row::as_bytes(&Row {
             hashed: true,
-            held: super::Held::Out(&[1; 32]),
+            held: crate::state::flat::Held::Out(&[1; 32]),
             history: History::new(1, &ranges),
         });
         let _ = short.pop();
-        assert!(matches!(super::admitted(&short), Err(crate::StoreError::MalformedRecord)));
+        assert!(matches!(
+            crate::state::flat::admitted(&short),
+            Err(crate::StoreError::MalformedRecord)
+        ));
     }
 
     #[test]
@@ -950,19 +959,20 @@ pub(crate) mod tests {
     fn check_store_refuses_a_grave_with_bytes_past_its_ranges() {
         let directory = tempfile::tempdir().unwrap();
         let db = redb::Database::create(directory.path().join("state.redb")).unwrap();
-        let graves =
-            redb::TableDefinition::<super::MainKey, crate::store::Stored<History<'_>>>::new(
-                redb::TableHandle::name(&super::MAIN.graves),
-            );
+        let graves = redb::TableDefinition::<
+            crate::state::flat::MainKey,
+            crate::store::Stored<History<'_>>,
+        >::new(redb::TableHandle::name(&crate::state::flat::MAIN.graves));
         let ranges = Ranges::ascending([1, 5]);
         let grave = History::as_bytes(&History::new(1, &ranges));
         let long = [grave.as_slice(), &[0]].concat();
         for (bytes, refused) in [(grave.as_slice(), false), (long.as_slice(), true)] {
             let write = db.begin_write().unwrap();
-            super::create(&write).unwrap();
+            crate::state::flat::create(&write).unwrap();
             let _ = write.open_table(graves).unwrap().insert(&b"key"[..], bytes).unwrap();
             write.commit().unwrap();
-            let checked = super::check_graves(&redb::ReadableDatabase::begin_read(&db).unwrap());
+            let checked =
+                crate::state::flat::check_graves(&redb::ReadableDatabase::begin_read(&db).unwrap());
             assert!(matches!(
                 (checked, refused),
                 (Ok(()), false) | (Err(crate::StoreError::MalformedRecord), true)
@@ -983,7 +993,7 @@ pub(crate) mod tests {
         let first = Ranges::with(None, 2_166);
         let written = Row::as_bytes(&Row {
             hashed: true,
-            held: super::Held::Inline(b"value"),
+            held: crate::state::flat::Held::Inline(b"value"),
             history: history(&first),
         });
         assert_eq!(written.len(), 1 + 4 + 1 + 2 + 1 + b"value".len());

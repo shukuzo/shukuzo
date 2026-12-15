@@ -69,49 +69,54 @@ pub(crate) fn schemas(
     let held = history::kept(store.chain(), current, &crate::code::parents(&blocks), &mut working)?;
     let table = current.read.open_table(crate::code::declared::DECLARATIONS)?;
     let prepared = current.read.open_table(crate::runtime::PREPARED)?;
-    crate::code::declared::reader::visit(&current.read, &blocks, *blocks.end(), |interval, runtime| {
-        let start = (*interval.start()).max(*blocks.start());
-        let end = (*interval.end()).min(*blocks.end());
-        if start > end {
-            return Ok(true);
-        }
-        for (sub, is_kept) in split_kept(start..=end, &held, &mut working)? {
-            let point = match (is_kept, &runtime) {
-                (true, Runtime::Read(code)) => {
-                    let state = crate::code::state(*sub.start()).0;
-                    Some(Point::recorded(
-                        &table,
-                        &prepared,
-                        state,
-                        *code,
-                        crate::import::charge(budget, 0)?,
-                    )?)
-                }
-                _ => None,
-            };
-            record_run(
-                &blocks,
-                sub,
-                point,
-                selected,
-                &mut bodies,
-                &mut indices,
-                &mut charge,
-                budget,
-            )?;
-        }
-        Ok(true)
-    })?;
+    crate::code::declared::reader::visit(
+        &current.read,
+        &blocks,
+        *blocks.end(),
+        |interval, runtime| {
+            let start = (*interval.start()).max(*blocks.start());
+            let end = (*interval.end()).min(*blocks.end());
+            if start > end {
+                return Ok(true);
+            }
+            for (sub, is_kept) in split_kept(start..=end, &held, &mut working)? {
+                let point = match (is_kept, &runtime) {
+                    (true, Runtime::Read(code)) => {
+                        let state = crate::code::state(*sub.start()).0;
+                        Some(Point::recorded(
+                            &table,
+                            &prepared,
+                            state,
+                            *code,
+                            crate::import::charge(budget, 0)?,
+                        )?)
+                    }
+                    _ => None,
+                };
+                record_run(
+                    &blocks,
+                    sub,
+                    point,
+                    selected,
+                    &mut bodies,
+                    &mut indices,
+                    &mut charge,
+                    budget,
+                )?;
+            }
+            Ok(true)
+        },
+    )?;
     Ok((bodies, indices, charge))
 }
 
 /// The schemas typing `blocks`: genesis by its own code, and each block by the code that executed
 /// it, whose metadata is derived where `runtimes/3` lacks it on the instance that executed the
 /// run's last block in `blocks`, under the `:heappages` that `heap_pages` reads at its parent.
-pub(crate) fn prepared(
+pub(crate) fn prepared<F: Fn(u32) -> Result<Option<u64>, StoreError>>(
     state: &[crate::code::Run],
     execution: &[crate::code::Run],
-    heap_pages: impl Fn(u32) -> Result<Option<u64>, StoreError>,
+    heap_pages: F,
     blocks: RangeInclusive<u32>,
 ) -> Result<(Vec<BodyRun>, Indices), StoreError> {
     let mut charge = Charge::default();
@@ -143,10 +148,10 @@ pub(crate) fn prepared(
     Ok((bodies, indices))
 }
 
-fn fresh_point(
+fn fresh_point<F: Fn(u32) -> Result<Option<u64>, StoreError>>(
     selected: Option<&crate::code::Selection>,
     executed: Option<u32>,
-    heap_pages: &impl Fn(u32) -> Result<Option<u64>, StoreError>,
+    heap_pages: &F,
 ) -> Result<Option<Point<'static>>, StoreError> {
     let Some(selected) = selected else { return Ok(None) };
     if selected.code().version().api_version(&crate::runtime::METADATA_API).is_none() {
@@ -186,9 +191,7 @@ pub(crate) fn split_kept(
         }
         let through = last.min(end);
         push(&mut parts, (cursor..=through, true), charge)?;
-        let Some(next) = through.checked_add(1) else {
-            return Ok(parts);
-        };
+        let Some(next) = through.checked_add(1) else { return Ok(parts) };
         cursor = next;
         if cursor > end {
             return Ok(parts);
@@ -233,15 +236,17 @@ fn record_run(
     charge: &mut Charge,
     budget: Option<&Arc<Budget>>,
 ) -> Result<(), StoreError> {
-    if range.contains(&0) {
+    let genesis = range.contains(&0);
+    if genesis {
         push(bodies, (0..=0, None), charge)?;
-        if *range.end() >= 1 {
-            let signer = point.as_mut().map(|point| point.signer(charge)).transpose()?.flatten();
-            push(bodies, (1..=*range.end(), signer), charge)?;
-        }
-    } else {
-        let signer = point.as_mut().map(|point| point.signer(charge)).transpose()?.flatten();
-        push(bodies, (range.clone(), signer), charge)?;
+    }
+    if !genesis || *range.end() >= 1 {
+        let signer = match point.as_mut() {
+            Some(point) => point.signer(charge)?,
+            None => None,
+        };
+        let signed = if genesis { 1..=*range.end() } else { range.clone() };
+        push(bodies, (signed, signer), charge)?;
     }
     let indexed = selected.is_none() || !indices.is_empty();
     if indexed {

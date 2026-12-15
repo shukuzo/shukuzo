@@ -44,8 +44,7 @@ use sp_core::H256;
 use crate::error::{SqlError, external};
 use crate::preparation::overlap;
 use crate::relation::{self, Exact, Span};
-use crate::session::Depth;
-use crate::table;
+use crate::{session, table};
 
 pub(crate) mod time;
 
@@ -210,9 +209,9 @@ impl TableProvider for BlocksTable {
     ) -> Result<Vec<TableProviderFilterPushDown>> {
         let mut pushdown = Vec::with_capacity(filters.len());
         for filter in filters {
-            let exact = match relation::span(filter, "number", literal, Depth::ROOT) {
+            let exact = match relation::span(filter, "number", literal, session::STATEMENT) {
                 Some((_, exact)) => Some(exact),
-                None => relation::span(filter, "timestamp", time::literal, Depth::ROOT)
+                None => relation::span(filter, "timestamp", time::literal, session::STATEMENT)
                     .map(|(_, exact)| exact),
             };
             pushdown.push(match exact {
@@ -433,7 +432,7 @@ impl BlocksTable {
     ) -> Result<RangeInclusive<u32>> {
         for filter in filters {
             if let Some((times, _)) =
-                relation::span(filter, "timestamp", time::literal, Depth::ROOT)
+                relation::span(filter, "timestamp", time::literal, session::STATEMENT)
                 && !range.is_empty()
             {
                 range = time::narrowed(
@@ -731,7 +730,7 @@ pub(crate) fn exact_bounds(
     name: &str,
     blocks: RangeInclusive<u32>,
 ) -> Option<RangeInclusive<u32>> {
-    let (span, Exact::Yes) = relation::span(filter, name, literal, Depth::ROOT)? else {
+    let (span, Exact::Yes) = relation::span(filter, name, literal, session::STATEMENT)? else {
         return None;
     };
     Some(clamp(&span, blocks))
@@ -743,7 +742,7 @@ pub(crate) fn narrowed_bounds(
     name: &str,
     blocks: RangeInclusive<u32>,
 ) -> Option<RangeInclusive<u32>> {
-    let (span, _) = relation::span(filter, name, literal, Depth::ROOT)?;
+    let (span, _) = relation::span(filter, name, literal, session::STATEMENT)?;
     Some(clamp(&span, blocks))
 }
 

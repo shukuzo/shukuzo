@@ -46,13 +46,14 @@ pub(crate) struct View {
     pub child_values: OnceLock<ValueTable<crate::state::flat::ChildKey>>,
     pub child_graves: OnceLock<GraveTable<crate::state::flat::ChildKey>>,
     /// After `read` and its tables: redb's database drop closes the memory they use.
-    pub _db: Arc<super::Db>,
+    #[expect(dead_code, reason = "keeps the database open until the read and its tables drop")]
+    pub database: Arc<crate::store::Db>,
 }
 
 impl View {
     /// The current snapshot of `db` with the applied block it records: an open's, a state
     /// import's, or the one a range's close takes before its record publishes it.
-    pub(crate) fn new(db: &Arc<super::Db>) -> Result<Self, StoreError> {
+    pub(crate) fn new(db: &Arc<crate::store::Db>) -> Result<Self, StoreError> {
         let read = db.begin_read()?;
         #[expect(
             clippy::disallowed_methods,
@@ -66,15 +67,57 @@ impl View {
     /// forget apply no range, so they publish the range the installed view names:
     /// a range whose close applied it and then failed before its record stays open, with its key
     /// index, until that close records it.
-    pub(crate) fn again(&self, db: &Arc<super::Db>) -> Result<Self, StoreError> {
+    pub(crate) fn again(&self, db: &Arc<crate::store::Db>) -> Result<Self, StoreError> {
         Ok(Self::at(db.begin_read()?, self.applied, db))
+    }
+
+    pub(crate) fn head(&self) -> Result<&HeadTable<crate::state::flat::MainKey>, StoreError> {
+        crate::store::opened(&self.head, || {
+            Ok(self.read.open_table(crate::state::flat::MAIN.head)?)
+        })
+    }
+
+    pub(crate) fn values(&self) -> Result<&ValueTable<crate::state::flat::MainKey>, StoreError> {
+        crate::store::opened(&self.values, || {
+            Ok(self.read.open_table(crate::state::flat::MAIN.values)?)
+        })
+    }
+
+    pub(crate) fn graves(&self) -> Result<&GraveTable<crate::state::flat::MainKey>, StoreError> {
+        crate::store::opened(&self.graves, || {
+            Ok(self.read.open_table(crate::state::flat::MAIN.graves)?)
+        })
+    }
+
+    pub(crate) fn child_head(
+        &self,
+    ) -> Result<&HeadTable<crate::state::flat::ChildKey>, StoreError> {
+        crate::store::opened(&self.child_head, || {
+            Ok(self.read.open_table(crate::state::flat::CHILDREN.head)?)
+        })
+    }
+
+    pub(crate) fn child_values(
+        &self,
+    ) -> Result<&ValueTable<crate::state::flat::ChildKey>, StoreError> {
+        crate::store::opened(&self.child_values, || {
+            Ok(self.read.open_table(crate::state::flat::CHILDREN.values)?)
+        })
+    }
+
+    pub(crate) fn child_graves(
+        &self,
+    ) -> Result<&GraveTable<crate::state::flat::ChildKey>, StoreError> {
+        crate::store::opened(&self.child_graves, || {
+            Ok(self.read.open_table(crate::state::flat::CHILDREN.graves)?)
+        })
     }
 
     #[expect(
         clippy::disallowed_types,
         reason = "each table opens on the first read that needs it and stays open for the view's life"
     )]
-    fn at(read: ReadTransaction, applied: u32, db: &Arc<super::Db>) -> Self {
+    fn at(read: ReadTransaction, applied: u32, db: &Arc<crate::store::Db>) -> Self {
         Self {
             applied,
             read,
@@ -84,44 +127,8 @@ impl View {
             child_head: OnceLock::new(),
             child_values: OnceLock::new(),
             child_graves: OnceLock::new(),
-            _db: Arc::clone(db),
+            database: Arc::clone(db),
         }
-    }
-
-    pub(crate) fn head(&self) -> Result<&HeadTable<crate::state::flat::MainKey>, StoreError> {
-        super::opened(&self.head, || Ok(self.read.open_table(crate::state::flat::MAIN.head)?))
-    }
-
-    pub(crate) fn values(&self) -> Result<&ValueTable<crate::state::flat::MainKey>, StoreError> {
-        super::opened(&self.values, || Ok(self.read.open_table(crate::state::flat::MAIN.values)?))
-    }
-
-    pub(crate) fn graves(&self) -> Result<&GraveTable<crate::state::flat::MainKey>, StoreError> {
-        super::opened(&self.graves, || Ok(self.read.open_table(crate::state::flat::MAIN.graves)?))
-    }
-
-    pub(crate) fn child_head(
-        &self,
-    ) -> Result<&HeadTable<crate::state::flat::ChildKey>, StoreError> {
-        super::opened(&self.child_head, || {
-            Ok(self.read.open_table(crate::state::flat::CHILDREN.head)?)
-        })
-    }
-
-    pub(crate) fn child_values(
-        &self,
-    ) -> Result<&ValueTable<crate::state::flat::ChildKey>, StoreError> {
-        super::opened(&self.child_values, || {
-            Ok(self.read.open_table(crate::state::flat::CHILDREN.values)?)
-        })
-    }
-
-    pub(crate) fn child_graves(
-        &self,
-    ) -> Result<&GraveTable<crate::state::flat::ChildKey>, StoreError> {
-        super::opened(&self.child_graves, || {
-            Ok(self.read.open_table(crate::state::flat::CHILDREN.graves)?)
-        })
     }
 }
 
@@ -150,17 +157,17 @@ pub(crate) fn open(
 pub(crate) fn create(
     directory: &Path,
     builder: &redb::Builder,
-    identity: &[u8; super::STORE_ID_BYTES],
+    identity: &[u8; crate::store::STORE_ID_BYTES],
     writes: &crate::metrics::Writes,
 ) -> Result<Database, StoreError> {
     let path = directory.join(FILE);
     let writes = writes.database("state");
     let creating = directory.join("pending").join(FILE);
-    let db = super::created(&creating, path.clone(), builder, writes.clone())?;
+    let db = crate::store::created(&creating, path.clone(), builder, writes.clone())?;
     let write = db.begin_write()?;
     crate::store::create_state_tables(&write)?;
     let _ = write.open_table(crate::store::VERSION)?.insert((), crate::format::STATE)?;
-    let _ = write.open_table(super::STORE_ID)?.insert((), *identity)?;
+    let _ = write.open_table(crate::store::STORE_ID)?.insert((), *identity)?;
     crate::sync::commit(write, &writes)?;
     fs::rename(&creating, &path).map_err(crate::error::access(&path))?;
     crate::sync::directory(writes.effects, directory);

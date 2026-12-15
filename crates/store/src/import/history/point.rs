@@ -961,7 +961,7 @@ fn open_held(
     let cursor = match cursor {
         Some(cursor) => cursor,
         None => {
-            reserve(Cursor::BYTES)?;
+            reserve(Cursor::bytes())?;
             let from = match frame.from {
                 Bound::Unbounded => Bound::Included(frame.prefix),
                 bound @ (Bound::Included(_) | Bound::Excluded(_)) => {

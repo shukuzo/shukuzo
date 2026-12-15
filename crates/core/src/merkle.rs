@@ -9,6 +9,7 @@ use hash_db::{HashDB, Prefix};
 use parity_scale_codec::{Compact, Decode, DecodeWithMemTracking, Encode, Input};
 use scale_info::Path;
 use scale_info::form::PortableForm;
+use shukuzo_kernel::limits::Depth;
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
 use sp_storage::well_known_keys;
@@ -19,7 +20,6 @@ use trie_db::{
     TrieRoot,
 };
 
-use crate::decode::Depth;
 use crate::error::ErrorKind;
 use crate::scale::ScaleError;
 
@@ -583,7 +583,7 @@ fn neighbor_depth(element: &Element, before: Option<&Element>, after: Option<&El
 /// Levels a node and the inline children inside it nest: an inline child is shorter than a hash,
 /// and each child inside it is shorter than its parent, so a chain of them ends within the bytes
 /// of one hash.
-const MAX_INLINE_NESTING: usize = 32;
+const INLINE: Depth = Depth(32);
 
 /// Whether `data` is `node`'s own encoding. sp-trie's codec decodes every child other than a
 /// 32-byte hash as inline, and writes every node of 32 bytes or more by its hash, so a canonical
@@ -621,7 +621,7 @@ fn boundary_node(value: StorageBytes<Vec<u8>>) -> Result<Arc<OwnedNode<Vec<u8>>>
     let node = OwnedNode::new::<sp_trie::NodeCodec<BlakeTwo256>>(
         value.bytes.into_boxed_slice().into_vec(),
     )?;
-    if !canonical(node.node(), node.data(), Depth::new(MAX_INLINE_NESTING))? {
+    if !canonical(node.node(), node.data(), INLINE)? {
         return Err(MerkleError::NonCanonicalNode);
     }
     Ok(Arc::new(node))

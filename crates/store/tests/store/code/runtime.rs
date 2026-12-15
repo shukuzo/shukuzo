@@ -10,7 +10,7 @@ use serde_json::json;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::ErrorKind;
 use shukuzo_store::file::{self, Kind};
-use shukuzo_test_support::levels::logged_calls;
+use shukuzo_test_support::levels;
 use sp_core::traits::CallContext;
 use sp_runtime::traits::BlakeTwo256;
 use sp_storage::well_known_keys;
@@ -59,9 +59,9 @@ fn counting(target: &str) -> Vec<u8> {
 
 #[test]
 fn typed_open_derives_nothing() {
-    const TARGET: &str = "typed_open_derives_nothing";
-    assert_eq!(logged_calls(TARGET), 0);
-    let code = counting(TARGET);
+    let target = "typed_open_derives_nothing";
+    assert_eq!(levels::logged_calls(target), 0);
+    let code = counting(target);
     let stable = frame_decode::storage::encode_storage_key_prefix("Physical", "Stable").to_vec();
     let states: Vec<_> = (0..4_u32)
         .map(|value| {
@@ -85,7 +85,7 @@ fn typed_open_derives_nothing() {
     }
     .unwrap();
     drop(store);
-    let closed = logged_calls(TARGET);
+    let closed = levels::logged_calls(target);
     let store = code::written::open(directory.path(), &document);
     let entry = Entry::Main(Entry::of(&stable).into_owned());
     // reason: the bootstrap state's `:code` executed block 4093, so it types the snapshot there
@@ -106,26 +106,30 @@ fn typed_open_derives_nothing() {
     for _ in 0..4 {
         open();
     }
-    assert_eq!(logged_calls(TARGET) - closed, 0, "persisted facts serve reopened typed files");
+    assert_eq!(
+        levels::logged_calls(target) - closed,
+        0,
+        "persisted facts serve reopened typed files"
+    );
 }
 
 #[test]
 fn prepared_runtime_survives_reopen_and_store_drop() {
-    const TARGET: &str = "prepared_runtime_survives_reopen_and_store_drop";
-    assert_eq!(logged_calls(TARGET), 0);
-    let blob = counting(TARGET);
+    let target = "prepared_runtime_survives_reopen_and_store_drop";
+    assert_eq!(levels::logged_calls(target), 0);
+    let blob = counting(target);
     let states = [BTreeMap::from([(well_known_keys::CODE.to_vec(), blob.clone())])];
     let (directory, store, _, _, document) = code::history(&states, 0, json!({}));
     let code = store.runtime(&blob).unwrap();
     let metadata = code.metadata().unwrap();
-    assert_eq!(logged_calls(TARGET), 1);
+    assert_eq!(levels::logged_calls(target), 1);
     drop(store);
     // reason: reopening proves the returned Code kept neither Store nor its directory lock.
     let reopened = code::written::open(directory.path(), &document);
     assert_eq!(code.metadata().unwrap().identity(), metadata.identity());
     let loaded = reopened.runtime(&blob).unwrap();
     assert_eq!(loaded.metadata().unwrap().identity(), metadata.identity());
-    assert_eq!(logged_calls(TARGET), 1, "reopen reads successful persisted facts");
+    assert_eq!(levels::logged_calls(target), 1, "reopen reads successful persisted facts");
 }
 
 /// The version and metadata identity of code named by its hash come from one call: `runtimes`
@@ -133,44 +137,51 @@ fn prepared_runtime_survives_reopen_and_store_drop() {
 /// derived.
 #[test]
 fn version_and_identity_are_read_by_hash_or_derived() {
-    const TARGET: &str = "version_and_identity_are_read_by_hash_or_derived";
-    assert_eq!(logged_calls(TARGET), 0);
-    let blob = counting(TARGET);
+    let target = "version_and_identity_are_read_by_hash_or_derived";
+    assert_eq!(levels::logged_calls(target), 0);
+    let blob = counting(target);
     let hash = sp_crypto_hashing::blake2_256(&blob);
     let states = [BTreeMap::from([(well_known_keys::CODE.to_vec(), blob.clone())])];
     let (directory, store, _, _, document) = code::history(&states, 0, json!({}));
-    assert_eq!(logged_calls(TARGET), 1, "recording the code derives what it declares");
+    assert_eq!(levels::logged_calls(target), 1, "recording the code derives what it declares");
     let version = store.runtime_version(&hash).unwrap();
     let identity = store.prepared(&hash).unwrap().unwrap().1;
-    assert_eq!(logged_calls(TARGET), 1, "recorded code executes no Metadata API again");
+    assert_eq!(levels::logged_calls(target), 1, "recorded code executes no Metadata API again");
     drop(store);
     let reopened = code::written::open(directory.path(), &document);
     assert_eq!(reopened.runtime_version(&hash).unwrap(), version);
     assert_eq!(reopened.prepared(&hash).unwrap().unwrap().1, identity);
-    assert_eq!(logged_calls(TARGET), 1, "prepared code is read by its hash");
+    assert_eq!(levels::logged_calls(target), 1, "prepared code is read by its hash");
 }
 
 #[test]
 fn unprepared_runtime_survives_store_drop() {
-    const TARGET: &str = "unprepared_runtime_survives_store_drop";
-    assert_eq!(logged_calls(TARGET), 0);
-    let blob = counting(TARGET);
+    let target = "unprepared_runtime_survives_store_drop";
+    assert_eq!(levels::logged_calls(target), 0);
+    let blob = counting(target);
     let states = [BTreeMap::from([(well_known_keys::CODE.to_vec(), blob.clone())])];
     let (_directory, store, _, _, _) = code::history(&states, 0, json!({}));
     let code = store.runtime(&blob).unwrap();
-    assert_eq!(logged_calls(TARGET), 1, "recording the code derives what it declares");
+    assert_eq!(levels::logged_calls(target), 1, "recording the code derives what it declares");
     drop(store);
     let _ = code.metadata().unwrap();
-    assert_eq!(logged_calls(TARGET), 2, "an owned unprepared Code keeps its native executor");
+    assert_eq!(
+        levels::logged_calls(target),
+        2,
+        "an owned unprepared Code keeps its native executor"
+    );
 }
 
 #[test]
 fn executed_substitute_owns_persisted_facts() {
-    const ORIGINAL: &str = "executed_substitute_original";
-    const EXECUTED: &str = "executed_substitute_selected";
-    assert_eq!((logged_calls(ORIGINAL), logged_calls(EXECUTED)), (0, 0));
-    let original = counting(ORIGINAL);
-    let substitute = counting(EXECUTED);
+    let original_target = "executed_substitute_original";
+    let executed_target = "executed_substitute_selected";
+    assert_eq!(
+        (levels::logged_calls(original_target), levels::logged_calls(executed_target)),
+        (0, 0)
+    );
+    let original = counting(original_target);
+    let substitute = counting(executed_target);
     let states = [BTreeMap::from([(well_known_keys::CODE.to_vec(), original.clone())])];
     let (directory, store, _, authority, _) =
         code::history(&states, 0, json!({"0": format!("0x{}", hex::encode(&substitute))}));
@@ -210,14 +221,17 @@ fn executed_substitute_owns_persisted_facts() {
     assert_eq!(method, "Metadata_metadata");
     assert_eq!(input, b"");
     assert_eq!(*original_response, sp_core::OpaqueMetadata::new(typed).encode());
-    assert_eq!((logged_calls(ORIGINAL), logged_calls(EXECUTED)), (0, 1));
+    assert_eq!(
+        (levels::logged_calls(original_target), levels::logged_calls(executed_target)),
+        (0, 1)
+    );
 }
 
 #[test]
 fn aborted_runtime_row_keeps_successful_facts() {
-    const TARGET: &str = "aborted_runtime_row_keeps_successful_facts";
-    assert_eq!(logged_calls(TARGET), 0);
-    let blob = counting(TARGET);
+    let target = "aborted_runtime_row_keeps_successful_facts";
+    assert_eq!(levels::logged_calls(target), 0);
+    let blob = counting(target);
     let states = [BTreeMap::from([(well_known_keys::CODE.to_vec(), blob.clone())])];
     let (directory, store, _, _, document) = code::history(&states, 0, json!({}));
     let identity = store.runtime(&blob).unwrap().metadata().unwrap().identity();
@@ -233,7 +247,7 @@ fn aborted_runtime_row_keeps_successful_facts() {
     drop(db);
     let reopened = code::written::open(directory.path(), &document);
     assert_eq!(reopened.runtime(&blob).unwrap().metadata().unwrap().identity(), identity);
-    assert_eq!(logged_calls(TARGET), 1, "uncommitted derived bytes are never published");
+    assert_eq!(levels::logged_calls(target), 1, "uncommitted derived bytes are never published");
 }
 
 fn aura_counting(target: &str, spec: u32, slot: &[u8], metadata: bool) -> Vec<u8> {
@@ -279,13 +293,13 @@ fn aura_counting(target: &str, spec: u32, slot: &[u8], metadata: bool) -> Vec<u8
     .unwrap()
 }
 
+const OLD: &str = "aura_slot_duration_old";
+const NEW: &str = "aura_slot_duration_new";
 #[test]
 fn aura_slot_duration_is_kept_per_selected_code() {
-    const OLD: &str = "aura_slot_duration_old";
-    const NEW: &str = "aura_slot_duration_new";
     let old = aura_counting(OLD, 1, &6000_u64.encode(), false);
     let new = aura_counting(NEW, 2, &12000_u64.encode(), false);
-    assert_eq!((logged_calls(OLD), logged_calls(NEW)), (0, 0));
+    assert_eq!((levels::logged_calls(OLD), levels::logged_calls(NEW)), (0, 0));
     let states = [old.clone(), old.clone(), new.clone(), new.clone()]
         .map(|blob| BTreeMap::from([(well_known_keys::CODE.to_vec(), blob)]));
     let (directory, store, headers, mut authority, document) = code::history(&states, 0, json!({}));
@@ -306,7 +320,11 @@ fn aura_slot_duration_is_kept_per_selected_code() {
         code::advance(&store, &mut authority, &headers[index], &states[index - 1], &states[index]);
         check(&store, if index < 2 { 6000 } else { 12000 });
     }
-    assert_eq!((logged_calls(OLD), logged_calls(NEW)), (1, 1), "one execution per code hash");
+    assert_eq!(
+        (levels::logged_calls(OLD), levels::logged_calls(NEW)),
+        (1, 1),
+        "one execution per code hash"
+    );
     drop(store);
     let reopened = code::written::open(directory.path(), &document);
     check(&reopened, 12000);
@@ -316,14 +334,18 @@ fn aura_slot_duration_is_kept_per_selected_code() {
             expected
         );
     }
-    assert_eq!((logged_calls(OLD), logged_calls(NEW)), (1, 1), "reopening executes no Aura API");
+    assert_eq!(
+        (levels::logged_calls(OLD), levels::logged_calls(NEW)),
+        (1, 1),
+        "reopening executes no Aura API"
+    );
 }
 
 #[test]
 fn aura_slot_duration_survives_metadata_preparation() {
-    const TARGET: &str = "aura_slot_duration_survives_metadata_preparation";
-    let blob = aura_counting(TARGET, 1, &6000_u64.encode(), true);
-    assert_eq!(logged_calls(TARGET), 0);
+    let target = "aura_slot_duration_survives_metadata_preparation";
+    let blob = aura_counting(target, 1, &6000_u64.encode(), true);
+    assert_eq!(levels::logged_calls(target), 0);
     let states = [BTreeMap::from([(well_known_keys::CODE.to_vec(), blob.clone())])];
     let (directory, store, _, _, document) = code::history(&states, 0, json!({}));
     let code = store.runtime(&blob).unwrap();
@@ -334,16 +356,19 @@ fn aura_slot_duration_survives_metadata_preparation() {
     let code = reopened.runtime(&blob).unwrap();
     assert_eq!(code.aura_slot_duration().unwrap().as_millis(), 6000);
     let _ = code.metadata().unwrap();
-    assert_eq!(logged_calls(TARGET), 1, "metadata persistence preserves the Aura fact");
+    assert_eq!(levels::logged_calls(target), 1, "metadata persistence preserves the Aura fact");
 }
 
 #[test]
 fn aura_slot_duration_uses_the_executed_substitute() {
-    const ORIGINAL: &str = "aura_slot_duration_substituted_original";
-    const EXECUTED: &str = "aura_slot_duration_substitute";
-    let original = aura_counting(ORIGINAL, 1, &6000_u64.encode(), false);
-    let substitute = aura_counting(EXECUTED, 1, &12000_u64.encode(), false);
-    assert_eq!((logged_calls(ORIGINAL), logged_calls(EXECUTED)), (0, 0));
+    let original_target = "aura_slot_duration_substituted_original";
+    let executed_target = "aura_slot_duration_substitute";
+    let original = aura_counting(original_target, 1, &6000_u64.encode(), false);
+    let substitute = aura_counting(executed_target, 1, &12000_u64.encode(), false);
+    assert_eq!(
+        (levels::logged_calls(original_target), levels::logged_calls(executed_target)),
+        (0, 0)
+    );
     let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), original.clone())]);
     let (directory, store, headers, mut authority, document) = code::history(
         &[state.clone(), state.clone()],
@@ -359,17 +384,20 @@ fn aura_slot_duration_uses_the_executed_substitute() {
     drop(store);
     let reopened = code::written::open(directory.path(), &document);
     assert_eq!(reopened.read_view().clock().unwrap().at(1).unwrap(), 12000);
-    assert_eq!((logged_calls(ORIGINAL), logged_calls(EXECUTED)), (0, 1));
+    assert_eq!(
+        (levels::logged_calls(original_target), levels::logged_calls(executed_target)),
+        (0, 1)
+    );
 }
 
 #[test]
 fn aura_slot_duration_does_not_memoize_malformed_results() {
     for (target, slot) in [("aura_invalid_short", vec![1]), ("aura_invalid_long", vec![0; 9])] {
         let blob = aura_counting(target, 1, &slot, false);
-        assert_eq!(logged_calls(target), 0);
+        assert_eq!(levels::logged_calls(target), 0);
         let states = [BTreeMap::from([(well_known_keys::CODE.to_vec(), blob.clone())])];
         let (_directory, store, _, _, _) = code::history(&states, 0, json!({}));
-        assert_eq!(logged_calls(target), 1, "admission asks once");
+        assert_eq!(levels::logged_calls(target), 1, "admission asks once");
         let code = store.runtime(&blob).unwrap();
         for _ in 0..2 {
             assert_matches!(
@@ -377,13 +405,13 @@ fn aura_slot_duration_does_not_memoize_malformed_results() {
                 Err(ref error) if error.kind() == ErrorKind::Source
             );
         }
-        assert_eq!(logged_calls(target), 3, "malformed Aura results are never memoized");
+        assert_eq!(levels::logged_calls(target), 3, "malformed Aura results are never memoized");
     }
 }
 
 #[test]
 fn slot_starts_use_the_executing_codes_duration() {
-    assert_eq!((logged_calls("old_slots"), logged_calls("new_slots")), (0, 0));
+    assert_eq!((levels::logged_calls("old_slots"), levels::logged_calls("new_slots")), (0, 0));
     let old = aura_counting("old_slots", 1, &6000_u64.encode(), false);
     let new = aura_counting("new_slots", 2, &12000_u64.encode(), false);
     let states = [old.clone(), old, new.clone(), new]
@@ -445,7 +473,7 @@ fn slot_starts_use_the_executing_codes_duration() {
     let opened = code::written::open(directory.path(), &document);
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     assert_eq!(opened.read_view().clock().unwrap().at(3).unwrap(), 60000);
-    assert_eq!((logged_calls("old_slots"), logged_calls("new_slots")), (1, 1));
+    assert_eq!((levels::logged_calls("old_slots"), levels::logged_calls("new_slots")), (1, 1));
 }
 
 #[test]

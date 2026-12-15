@@ -1,6 +1,8 @@
-use crate::blockchain::{History, settle};
 use core::assert_matches;
 use core::num::NonZeroU32;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use parity_scale_codec::{DecodeAll as _, Encode};
 use sc_client_api::backend::{Backend, BlockImportOperation as _, NewBlockState, TrieCacheContext};
 use sc_client_api::in_mem;
@@ -8,10 +10,10 @@ use sc_client_api::leaves::LeafSet;
 use sc_consensus_grandpa::AuthoritySetHardFork;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_core::merkle::StorageBytes;
-use shukuzo_store::{Store, StoreError, UNFINALIZED_BLOCKS};
+use shukuzo_store::{Store, StoreError};
 use shukuzo_test_support::justification::justification;
 use sp_blockchain::{Backend as _, HeaderBackend as _, HeaderMetadata, Info};
-use sp_consensus_grandpa::{AuthorityPair, GRANDPA_ENGINE_ID};
+use sp_consensus_grandpa::AuthorityPair;
 use sp_core::traits::{CallContext, CodeExecutor as _, RuntimeCode, WrappedRuntimeCode};
 use sp_core::{H256, Pair as _};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
@@ -19,8 +21,9 @@ use sp_runtime::{Justifications, OpaqueExtrinsic};
 use sp_state_machine::{Backend as _, Ext, OverlayedChanges};
 use sp_storage::{ChildInfo, StateVersion, Storage};
 use sp_trie::{LayoutV1, TrieConfiguration as _};
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use tokio::sync::broadcast::error::TryRecvError;
+
+use crate::blockchain::History;
 
 type Entries = BTreeMap<Vec<u8>, Vec<u8>>;
 
@@ -98,15 +101,14 @@ fn finalize<B: Backend<Block>>(
     for hash in route {
         operation.mark_finalized(*hash, None)?;
     }
-    operation.mark_finalized(*last, Some((GRANDPA_ENGINE_ID, justification)))?;
+    operation
+        .mark_finalized(*last, Some((sp_consensus_grandpa::GRANDPA_ENGINE_ID, justification)))?;
     operation.insert_aux(aux.iter().map(|(key, value)| (key.to_vec(), Some(value.to_vec()))))?;
     Ok(backend.commit_operation(operation)?)
 }
 
 #[test]
 fn committed_best_heads_report_forks_and_lag() {
-    use tokio::sync::broadcast::error::TryRecvError;
-
     let history = History::new();
     let directory = shukuzo_test_utils::directory::scratch();
     let store = history.open(directory.path());
@@ -219,7 +221,7 @@ fn a_registration_racing_a_commit_observes_the_new_head_once() {
     } else {
         assert_eq!(initial, committed);
     }
-    assert_eq!(updates.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty));
+    assert_eq!(updates.try_recv(), Err(TryRecvError::Empty));
 }
 
 /// What a header-metadata answer carries, comparable across backends: an error by its variant,
@@ -446,12 +448,15 @@ fn backend_matches_sdk_contract() {
     // A justification is appended only to a known block of the finalized chain.
     assert_eq!(
         store
-            .append_justification(unknown, (GRANDPA_ENGINE_ID, vec![1]))
+            .append_justification(unknown, (sp_consensus_grandpa::GRANDPA_ENGINE_ID, vec![1]))
             .map_err(|error| error.to_string()),
         Err(format!("UnknownBlock: Expect header: {unknown}"))
     );
     assert!(matches!(
-        store.append_justification(headers[3].hash(), (GRANDPA_ENGINE_ID, vec![1])),
+        store.append_justification(
+            headers[3].hash(),
+            (sp_consensus_grandpa::GRANDPA_ENGINE_ID, vec![1])
+        ),
         Err(sp_blockchain::Error::NotInFinalizedChain)
     ));
     assert_eq!(
@@ -557,11 +562,17 @@ fn backend_matches_sdk_contract() {
     // The store keeps the GRANDPA justification its fold verified and accepts no other.
     assert_eq!(
         store
-            .append_justification(headers[2].hash(), (GRANDPA_ENGINE_ID, vec![1]))
+            .append_justification(
+                headers[2].hash(),
+                (sp_consensus_grandpa::GRANDPA_ENGINE_ID, vec![1])
+            )
             .err()
             .map(|error| error.to_string()),
         reference
-            .append_justification(headers[2].hash(), (GRANDPA_ENGINE_ID, vec![1]))
+            .append_justification(
+                headers[2].hash(),
+                (sp_consensus_grandpa::GRANDPA_ENGINE_ID, vec![1])
+            )
             .err()
             .map(|error| error.to_string()),
     );
@@ -670,10 +681,12 @@ fn append_justification_revises_a_closed_block_without_a_justification() {
         .blocks(&store.authority_set().head().unwrap().clone(), header.number..=header.number, None)
         .unwrap();
     let proof = justification(header, core::slice::from_ref(&history.key), 1, 0).encode();
-    store.append_justification(hash, (GRANDPA_ENGINE_ID, proof.clone())).unwrap();
+    store
+        .append_justification(hash, (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.clone()))
+        .unwrap();
     assert_eq!(
         store.justifications(hash).unwrap(),
-        Some(Justifications::from((GRANDPA_ENGINE_ID, proof)))
+        Some(Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof)))
     );
     assert!(
         old.headers(
@@ -719,11 +732,16 @@ fn client_finality_trusts_sdk_grandpa() {
     assert_eq!(store.info().finalized_hash, headers[1].hash());
     assert_eq!(store.justifications(headers[1].hash()).unwrap(), None);
     let received = justification(&headers[2], &[AuthorityPair::from_seed(&[2; 32])], 1, 0).encode();
-    store.finalize_block(headers[2].hash(), Some((GRANDPA_ENGINE_ID, received.clone()))).unwrap();
+    store
+        .finalize_block(
+            headers[2].hash(),
+            Some((sp_consensus_grandpa::GRANDPA_ENGINE_ID, received.clone())),
+        )
+        .unwrap();
     assert_eq!(store.info().finalized_hash, headers[2].hash());
     assert_eq!(
         store.justifications(headers[2].hash()).unwrap(),
-        Some(Justifications::from((GRANDPA_ENGINE_ID, received)))
+        Some(Justifications::from((sp_consensus_grandpa::GRANDPA_ENGINE_ID, received)))
     );
 }
 
@@ -736,7 +754,7 @@ fn finality_stall_is_bounded() {
     let history = History::new();
     let directory = shukuzo_test_utils::directory::scratch();
     let store = history.open_with_blocks_per_file(directory.path(), 2048);
-    assert!(store.chain().blocks_per_file() as usize > UNFINALIZED_BLOCKS + 32);
+    assert!(store.chain().blocks_per_file() as usize > shukuzo_store::UNFINALIZED_BLOCKS + 32);
     let _ = bootstrap(&*store, &history.headers[0], &history.states[0]);
     let mut states = vec![history.states[0].clone()];
     let mut headers = vec![history.headers[0].clone()];
@@ -760,7 +778,7 @@ fn finality_stall_is_bounded() {
         )
     };
     let at = |header: &Header| Some((header.number, header.hash()));
-    for _ in 0..UNFINALIZED_BLOCKS {
+    for _ in 0..shukuzo_store::UNFINALIZED_BLOCKS {
         executed(&mut headers, &mut states).unwrap();
     }
     assert_eq!(store.head(), at(&headers[0]));
@@ -770,7 +788,7 @@ fn finality_stall_is_bounded() {
     assert_eq!(headers[end].number, shukuzo_store::SEGMENT_BLOCKS - 1);
     assert_eq!((store.head(), store.finalized_head()), (at(&headers[end]), at(&headers[0])));
     assert_eq!(store.info().finalized_hash, headers[0].hash());
-    assert_eq!(store.info().best_hash, headers[UNFINALIZED_BLOCKS + 1].hash());
+    assert_eq!(store.info().best_hash, headers[shukuzo_store::UNFINALIZED_BLOCKS + 1].hash());
     for _ in 1..end {
         executed(&mut headers, &mut states).unwrap();
     }
@@ -823,7 +841,7 @@ fn finality_stall_is_bounded() {
             .unwrap(),
         states[index - 1].get(&b"a"[..]).cloned()
     );
-    settle(&store);
+    crate::blockchain::settle(&store);
 }
 
 /// A block's import operation commits the block with the auxiliary writes it carries, as
@@ -833,8 +851,6 @@ fn finality_stall_is_bounded() {
 /// enacted.
 #[test]
 fn restart_keeps_pending_change() {
-    use shukuzo_store::finality::record::GRANDPA_AUTHORITY_SET;
-
     let history = History::new();
     let directory = shukuzo_test_utils::directory::scratch();
     let (headers, states) = (&history.headers, &history.states);
@@ -843,7 +859,7 @@ fn restart_keeps_pending_change() {
     let next = AuthorityPair::from_seed(&[3; 32]);
     let mut change = child(&headers[0], &states[1], &[]);
     change.digest.push(sp_runtime::generic::DigestItem::Consensus(
-        GRANDPA_ENGINE_ID,
+        sp_consensus_grandpa::GRANDPA_ENGINE_ID,
         sp_consensus_grandpa::ConsensusLog::<u32>::ScheduledChange(
             sp_consensus_grandpa::ScheduledChange {
                 next_authorities: vec![(next.public(), 1)],
@@ -883,7 +899,7 @@ fn restart_keeps_pending_change() {
                 )
                 .unwrap();
         }
-        store.get_aux(GRANDPA_AUTHORITY_SET).unwrap().unwrap()
+        store.get_aux(shukuzo_store::finality::record::GRANDPA_AUTHORITY_SET).unwrap().unwrap()
     };
     let recorded =
         sc_consensus_grandpa::AuthoritySet::<H256, u32>::decode_all(&mut pending.as_slice())
@@ -908,7 +924,7 @@ fn restart_keeps_pending_change() {
         &states[0],
         &states[1],
         NewBlockState::Best,
-        &[(GRANDPA_AUTHORITY_SET, &pending)],
+        &[(shukuzo_store::finality::record::GRANDPA_AUTHORITY_SET, &pending)],
     )
     .unwrap();
     import(
@@ -929,7 +945,10 @@ fn restart_keeps_pending_change() {
     assert_eq!(store.info().best_hash, enacted.hash());
     assert_eq!(store.leaves().unwrap(), [enacted.hash()]);
     assert!(store.have_state_at(enacted.hash(), enacted.number));
-    assert_eq!(store.get_aux(GRANDPA_AUTHORITY_SET).unwrap(), Some(pending));
+    assert_eq!(
+        store.get_aux(shukuzo_store::finality::record::GRANDPA_AUTHORITY_SET).unwrap(),
+        Some(pending)
+    );
     assert_eq!(store.get_aux(b"imported").unwrap(), Some(b"2".to_vec()));
     finalize(
         &*store,
@@ -942,7 +961,7 @@ fn restart_keeps_pending_change() {
         &*store,
         &[enacted.hash()],
         justification(&enacted, core::slice::from_ref(&history.key), 1, 0).encode(),
-        &[(GRANDPA_AUTHORITY_SET, &settled)],
+        &[(shukuzo_store::finality::record::GRANDPA_AUTHORITY_SET, &settled)],
     )
     .unwrap();
     drop(store);
@@ -952,7 +971,10 @@ fn restart_keeps_pending_change() {
         store.state_at(enacted.hash(), TrieCacheContext::Untrusted).unwrap().storage(b"a").unwrap(),
         states[2].get(&b"a"[..]).cloned()
     );
-    assert_eq!(store.get_aux(GRANDPA_AUTHORITY_SET).unwrap(), Some(settled));
+    assert_eq!(
+        store.get_aux(shukuzo_store::finality::record::GRANDPA_AUTHORITY_SET).unwrap(),
+        Some(settled)
+    );
     assert_eq!(store.authority_set().set_id(), 1);
 }
 
@@ -1594,12 +1616,12 @@ fn state_import_keeps_child_roots() {
     assert_eq!(state.storage_root(core::iter::empty(), StateVersion::V1).0, header.state_root);
 }
 
+const CALLERS: u32 = 4;
+
 #[test]
 fn concurrent_runtime_reads_exceed_the_read_cache() {
     // reason: caller completion is the event; the enclosing process bounds a genuinely stuck call.
     shukuzo_test_utils::process::alone(|| {
-        const CALLERS: u32 = 4;
-
         let mut history = History::new();
         let mut parent = H256::zero();
         for (state, header) in history.states.iter_mut().zip(&mut history.headers) {

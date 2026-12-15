@@ -6,9 +6,10 @@ use shukuzo_core::decode::program::Binding;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::alignment::{AlignmentError, Declaration, Domain};
 use shukuzo_core::schema::declaration::{Fields, Tree, Wire};
+use shukuzo_kernel::limits::Depth;
 
 use crate::StoreError;
-use crate::code::declared::{self, Resolved};
+use crate::code::declared::{self, Resolved, definition};
 use crate::import::index::{IndexRun, extract};
 
 /// The declarations at one path, in their recorded order.
@@ -119,66 +120,70 @@ pub(crate) fn same_wire(
     }
     let mut scratch = charge.split(0);
     let mut seen = Vec::new();
-    same_tree(
-        &candidate.root,
-        &candidate.definitions,
-        site.tree,
-        site.definitions,
-        &mut seen,
-        &mut scratch,
-    )
-}
-
-fn same_fields(
-    left: &Fields,
-    left_defs: &[Tree],
-    right: &Fields,
-    right_defs: &[Tree],
-    seen: &mut Vec<(*const Tree, *const Tree)>,
-    charge: &mut Charge,
-) -> Result<bool, AlignmentError> {
-    if left.len() != right.len() {
+    if !same_tree(&candidate.root, site.tree, &mut seen, &mut scratch, definition::WALK)? {
         return Ok(false);
     }
-    // reason: `left` and `right` have the same field count, checked above.
-    for ((left_name, old), (right_name, new)) in left.iter().zip(right) {
-        if left_name != right_name || !same_tree(old, left_defs, new, right_defs, seen, charge)? {
+    let mut index = 0;
+    // Bound: each distinct reference pair of the finite declarations enters `seen` once.
+    while let Some(&(left, right)) = seen.get(index) {
+        index += 1;
+        let left = if let Tree::Recursive(slot) = left {
+            let Ok(at) = usize::try_from(*slot) else { return Ok(false) };
+            let Some(body) = candidate.definitions.get(at) else { return Ok(false) };
+            body
+        } else {
+            left
+        };
+        let right = if let Tree::Recursive(slot) = right {
+            let Ok(at) = usize::try_from(*slot) else { return Ok(false) };
+            let Some(body) = site.definitions.get(at) else { return Ok(false) };
+            body
+        } else {
+            right
+        };
+        if !same_tree(left, right, &mut seen, &mut scratch, definition::WALK)? {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-fn same_tree(
-    left: &Tree,
-    left_defs: &[Tree],
-    right: &Tree,
-    right_defs: &[Tree],
-    seen: &mut Vec<(*const Tree, *const Tree)>,
+fn same_fields<'left, 'right>(
+    left: &'left Fields,
+    right: &'right Fields,
+    seen: &mut Vec<(&'left Tree, &'right Tree)>,
     charge: &mut Charge,
+    depth: Depth,
 ) -> Result<bool, AlignmentError> {
-    let pair = (core::ptr::from_ref(left), core::ptr::from_ref(right));
+    if left.len() != right.len() {
+        return Ok(false);
+    }
+    // reason: `left` and `right` have the same field count, checked above.
+    for ((left_name, old), (right_name, new)) in left.iter().zip(right) {
+        if left_name != right_name || !same_tree(old, new, seen, charge, depth)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn same_tree<'left, 'right>(
+    left: &'left Tree,
+    right: &'right Tree,
+    seen: &mut Vec<(&'left Tree, &'right Tree)>,
+    charge: &mut Charge,
+    depth: Depth,
+) -> Result<bool, AlignmentError> {
+    let below = depth.descend().ok_or(AlignmentError::Nesting)?;
     if matches!(left, Tree::Recursive(_)) || matches!(right, Tree::Recursive(_)) {
-        if seen.contains(&pair) {
+        if seen.iter().any(|&(seen_left, seen_right)| {
+            core::ptr::eq(seen_left, left) && core::ptr::eq(seen_right, right)
+        }) {
             return Ok(true);
         }
         charge.reserve(seen, 1)?;
-        seen.push(pair);
-        let left = if let Tree::Recursive(slot) = left {
-            let Ok(index) = usize::try_from(*slot) else { return Ok(false) };
-            let Some(body) = left_defs.get(index) else { return Ok(false) };
-            body
-        } else {
-            left
-        };
-        let right = if let Tree::Recursive(slot) = right {
-            let Ok(index) = usize::try_from(*slot) else { return Ok(false) };
-            let Some(body) = right_defs.get(index) else { return Ok(false) };
-            body
-        } else {
-            right
-        };
-        return same_tree(left, left_defs, right, right_defs, seen, charge);
+        seen.push((left, right));
+        return Ok(true);
     }
     match (left, right) {
         (
@@ -188,19 +193,15 @@ fn same_tree(
         | (
             Tree::Wrapper { path: left_path, inner: old },
             Tree::Wrapper { path: right_path, inner: new },
-        ) => {
-            Ok(left_path == right_path && same_tree(old, left_defs, new, right_defs, seen, charge)?)
-        }
+        ) => Ok(left_path == right_path && same_tree(old, new, seen, charge, below)?),
         (
             Tree::List { length: left_len, element: old },
             Tree::List { length: right_len, element: new },
-        ) => Ok(left_len == right_len && same_tree(old, left_defs, new, right_defs, seen, charge)?),
+        ) => Ok(left_len == right_len && same_tree(old, new, seen, charge, below)?),
         (Tree::Option(old), Tree::Option(new)) | (Tree::Compact(old), Tree::Compact(new)) => {
-            same_tree(old, left_defs, new, right_defs, seen, charge)
+            same_tree(old, new, seen, charge, below)
         }
-        (Tree::Record(old), Tree::Record(new)) => {
-            same_fields(old, left_defs, new, right_defs, seen, charge)
-        }
+        (Tree::Record(old), Tree::Record(new)) => same_fields(old, new, seen, charge, below),
         (Tree::Enum(old), Tree::Enum(new)) => {
             if old.len() != new.len() {
                 return Ok(false);
@@ -211,11 +212,10 @@ fn same_tree(
                     || left_variant.name != right_variant.name
                     || !same_fields(
                         &left_variant.fields,
-                        left_defs,
                         &right_variant.fields,
-                        right_defs,
                         seen,
                         charge,
+                        below,
                     )?
                 {
                     return Ok(false);
@@ -232,4 +232,55 @@ pub(crate) fn cuts(older: Option<&IndexRun>, newer: Option<&IndexRun>) -> bool {
     let (Some(older), Some(newer)) = (older, newer) else { return false };
     let (Ok(older), Ok(newer)) = (&older.domain, &newer.domain) else { return false };
     !older.same_encoding(newer)
+}
+
+#[cfg(test)]
+mod tests {
+    use scale_info::TypeDefPrimitive;
+    use shukuzo_core::decode::program::Binding;
+    use shukuzo_core::memory::Charge;
+    use shukuzo_core::schema::alignment::AlignmentError;
+    use shukuzo_core::schema::declaration::{Tree, Wire};
+
+    use crate::code::declared::definition;
+    use crate::import::index::domain::same_wire;
+
+    #[test]
+    fn same_wire_compares_recursive_chains_deeper_than_walk_and_bounds_single_body() {
+        let count = usize::from(definition::WALK.0) + 2;
+        let definitions = |last: Tree| {
+            let mut defs = Vec::with_capacity(count);
+            for slot in 0..count - 1 {
+                let next = u32::try_from(slot + 1).expect("chain length fits in u32");
+                defs.push(Tree::Option(Box::new(Tree::Recursive(next))));
+            }
+            defs.push(last);
+            defs
+        };
+        let left = Wire {
+            root: Tree::Recursive(0),
+            definitions: definitions(Tree::Option(Box::new(Tree::Recursive(0)))),
+        };
+        let same = Wire {
+            root: Tree::Recursive(0),
+            definitions: definitions(Tree::Option(Box::new(Tree::Recursive(0)))),
+        };
+        let different = Wire {
+            root: Tree::Recursive(0),
+            definitions: definitions(Tree::Compact(Box::new(Tree::Recursive(0)))),
+        };
+        let mut charge = Charge::default();
+        assert!(same_wire(&left, &Binding::from(&same), &mut charge).unwrap());
+        assert!(!same_wire(&left, &Binding::from(&different), &mut charge).unwrap());
+
+        let mut deep = Tree::Primitive(TypeDefPrimitive::U8);
+        for _ in 0..=definition::WALK.0 {
+            deep = Tree::Option(Box::new(deep));
+        }
+        let nested = Wire { root: deep, definitions: vec![Tree::Primitive(TypeDefPrimitive::U8)] };
+        assert!(matches!(
+            same_wire(&nested, &Binding::from(&nested), &mut charge),
+            Err(AlignmentError::Nesting)
+        ));
+    }
 }

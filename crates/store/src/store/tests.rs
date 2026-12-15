@@ -1,3 +1,6 @@
+use tokio::sync::broadcast::error::TryRecvError;
+use trie_db::TrieDBNodeIterator;
+use trie_db::node::{Node, Value};
 mod faults;
 pub(crate) mod finalization;
 mod format;
@@ -320,27 +323,26 @@ fn open_requested(path: &Path, requested: u32) -> Result<Arc<Store>, StoreError>
     )
 }
 
-use super::*;
 use core::sync::atomic::AtomicUsize;
+use std::io::Read as _;
 
 use hash_db::HashDB as _;
 use sc_client_api::TrieCacheContext;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
+use shukuzo_core::merkle::Key;
 use shukuzo_core::merkle::testing::RawRow;
-use shukuzo_core::merkle::{EMPTY_TRIE_ROOT, Key};
 use shukuzo_test_support::{generated, spec};
 use sp_core::Pair as _;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, IterArgs};
 use sp_trie::{LayoutV0, LayoutV1, MemoryDB, TrieConfiguration as _, TrieDBBuilder};
 
+use super::*;
 use crate::chain::tests::chain;
 use crate::execution::Requests;
 use crate::file::{File, Range, Storage};
 use crate::finality::WarpSyncFragment;
-pub(crate) use crate::store::backend::tests::{
-    Signed, finalize, held_chain, import, update_storage,
-};
+pub(crate) use crate::store::backend::tests::{Signed, finalize, import, update_storage};
 
 impl Store {
     pub(crate) fn commit_unfinalized(&self, write: WriteTransaction) -> Result<(), StoreError> {
@@ -590,11 +592,10 @@ fn minimum_blocks_per_file_prepares_a_bounded_finality_batch() {
     reason = "the test owns the reader thread that holds a root across finality and drain."
 )]
 fn reader_holding_a_root_still_bounds_the_overlay() {
-    use crate::generation::{Direction, tests::changes};
-
     let entry = Entry::Main(Entry::of(b"a").into_owned());
     let mut overlay = GenerationQueue::new(Arc::new(Event::new()), SEGMENT_BLOCKS);
-    let (first_next, first_replacement) = overlay.prepare(&held(&[changes(0)])).unwrap();
+    let (first_next, first_replacement) =
+        overlay.prepare(&held(&[crate::generation::tests::changes(0)])).unwrap();
     overlay.install(first_next, first_replacement);
     let LiveGeneration { ordinal, blocks: _, generation } =
         overlay.generations.front().cloned().unwrap();
@@ -608,20 +609,29 @@ fn reader_holding_a_root_still_bounds_the_overlay() {
         // Only the reader holds the generation: the overlay keeps none once drained.
         let reader = scope.spawn(move || {
             generation
-                .ordered_next(Some(&entry), None, 0..=0, None, Direction::Forward, |_, _, _| {
-                    let _ = parked.wait();
-                    let _ = release.wait();
-                    Ok(())
-                })
+                .ordered_next(
+                    Some(&entry),
+                    None,
+                    0..=0,
+                    None,
+                    crate::generation::Direction::Forward,
+                    |_, _, _| {
+                        let _ = parked.wait();
+                        let _ = release.wait();
+                        Ok(())
+                    },
+                )
                 .unwrap()
         });
         let _ = parked.wait();
-        let (successor, successor_root) = overlay.prepare(&held(&[changes(1)])).unwrap();
+        let (successor, successor_root) =
+            overlay.prepare(&held(&[crate::generation::tests::changes(1)])).unwrap();
         assert!(successor_root.is_some(), "finality installs a successor root");
         overlay.install(successor, successor_root);
         overlay.active = None;
         overlay.drained(ordinal);
-        let (last_next, last_replacement) = overlay.prepare(&held(&[changes(2)])).unwrap();
+        let (last_next, last_replacement) =
+            overlay.prepare(&held(&[crate::generation::tests::changes(2)])).unwrap();
         overlay.install(last_next, last_replacement);
         overlay.active = None;
         // The reader is released before any assertion, so a failure never leaves it parked.
@@ -1167,12 +1177,10 @@ fn failed_commit_keeps_the_last_publication() {
 
 #[test]
 fn failed_best_head_commit_sends_nothing() {
-    use tokio::sync::broadcast::error::TryRecvError;
-
     let directory = shukuzo_test_utils::directory::scratch();
     let signed = Signed::bootstrapped(Vec::new());
     let store = signed.open(directory.path(), None);
-    let held = held_chain(&signed, &store, 2);
+    let held = backend::tests::held_chain(&signed, &store, 2);
     let (store, io, _, _) = with_backend(store);
     let (current, mut updates) = store.subscribe_best_heads();
     assert_eq!(current, (held[1].number, held[1].hash()));
@@ -1222,7 +1230,7 @@ fn failed_block_commit_ends_store_progress_with_its_error() {
         let directory = shukuzo_test_utils::directory::scratch();
         let signed = Signed::new();
         let store = signed.open(directory.path(), None);
-        let held = held_chain(&signed, &store, 2);
+        let held = backend::tests::held_chain(&signed, &store, 2);
         let (store, io, _, _) = with_backend(store);
         let error = if revert {
             refuse_writes(&io);
@@ -1255,7 +1263,7 @@ fn failed_slot_commit_ends_store_progress_with_its_error() {
     let directory = shukuzo_test_utils::directory::scratch();
     let chain = Signed::new();
     let store = chain.open(directory.path(), None);
-    let held = held_chain(&chain, &store, 1);
+    let held = backend::tests::held_chain(&chain, &store, 1);
     let head = store.head();
     let (store, io, _, _) = with_backend(store);
     refuse_writes(&io);
@@ -1711,9 +1719,9 @@ fn incompatible_pruning_refuses_before_recovery() {
 /// A files row as bytes: its kind, first block and record.
 type FileRow = (Vec<u8>, u32, Vec<u8>);
 
+const STORED: TableDefinition<'_, (Stored<Kind>, u32), Record> = TableDefinition::new("files");
 /// The files rows of the store at `directory`, as bytes.
 fn stored_tables(directory: &Path) -> Vec<FileRow> {
-    const STORED: TableDefinition<'_, (Stored<Kind>, u32), Record> = TableDefinition::new("files");
     let db = Database::open(directory.join("store.redb")).unwrap();
     let read = db.begin_read().unwrap();
     let files_table = read.open_table(STORED).unwrap();
@@ -1959,9 +1967,6 @@ pub(crate) fn merkle_from_trie(
     root: &H256,
     entries: &[Vec<u8>],
 ) -> MerkleValues {
-    use trie_db::TrieDBNodeIterator;
-    use trie_db::node::{Node, Value};
-
     let trie = TrieDBBuilder::<LayoutV1<BlakeTwo256>>::new(db, root).build();
     let mut rows = Vec::new();
     for key in entries {
@@ -2765,10 +2770,10 @@ fn memory_value(number: u32) -> Vec<u8> {
     [Vec::from(number.to_be_bytes()), vec![7; 508]].concat()
 }
 
+const CACHE_BYTES: u64 = 1 << 20;
 /// Bootstraps a store from `count` main rows, and from as many rows of `child` when it is
 /// given, and returns the number of child rows and the peak of live bytes.
 fn measure_bootstrap(child: Option<&ChildInfo>, count: u32) -> (u32, usize) {
-    const CACHE_BYTES: u64 = 1 << 20;
     let child_root = child.map(|_| {
         LayoutV1::<BlakeTwo256>::trie_root(
             (0..count).map(|number| (memory_key(number), memory_value(number))),
@@ -3502,7 +3507,7 @@ fn storage_root_matches_delta_trie_root() {
                     version,
                 );
                 assert_eq!(actual, wanted);
-                assert_eq!(empty, actual == EMPTY_TRIE_ROOT);
+                assert_eq!(empty, actual == shukuzo_core::merkle::EMPTY_TRIE_ROOT);
                 drop(transaction);
                 let top_delta = [(
                     Vec::from(child.prefixed_storage_key().as_slice()),
@@ -3543,7 +3548,7 @@ fn storage_root_matches_delta_trie_root() {
             let absent = ChildInfo::new_default(b"absent");
             let (actual, empty, _) = state.child_storage_root(&absent, iter::empty(), version);
             assert!(empty);
-            assert_eq!(actual, EMPTY_TRIE_ROOT);
+            assert_eq!(actual, shukuzo_core::merkle::EMPTY_TRIE_ROOT);
         }
         assert!(expected.get(&root, hash_db::EMPTY_PREFIX).is_some());
     }
@@ -3557,7 +3562,7 @@ fn recovery_close_removes_replaced_segments_before_open_returns() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = chain.open(directory.path(), None);
     store.close_all().unwrap();
-    let headers = held_chain(&chain, &store, 64);
+    let headers = backend::tests::held_chain(&chain, &store, 64);
     finalize(&store, &headers.iter().collect::<Vec<_>>(), chain.justify(&headers[63]), Vec::new())
         .unwrap();
     drain(&store);
@@ -3618,7 +3623,7 @@ fn open_refuses_a_kept_segment_its_key_index_rebuild_cannot_read() {
     let chain = Signed::new();
     let directory = shukuzo_test_utils::directory::scratch();
     let store = chain.open(directory.path(), None);
-    let headers = held_chain(&chain, &store, 3);
+    let headers = backend::tests::held_chain(&chain, &store, 3);
     finalize(&store, &headers.iter().collect::<Vec<_>>(), chain.justify(&headers[2]), Vec::new())
         .unwrap();
     drain(&store);
@@ -3734,14 +3739,11 @@ fn admission_refuses_a_paired_state_database_applied_on_another_history() {
 /// A consensus version without the record it versions is refused at admission.
 #[test]
 fn admission_refuses_a_consensus_version_without_its_record() {
-    use crate::finality::record::{
-        BABE_EPOCH_CHANGES, BABE_EPOCH_CHANGES_VERSION, GRANDPA_AUTHORITY_SET,
-    };
-
     let chain = Signed::new();
-    for (removed, versioned) in
-        [(GRANDPA_AUTHORITY_SET, None), (BABE_EPOCH_CHANGES, Some(BABE_EPOCH_CHANGES_VERSION))]
-    {
+    for (removed, versioned) in [
+        (finality::record::GRANDPA_AUTHORITY_SET, None),
+        (finality::record::BABE_EPOCH_CHANGES, Some(finality::record::BABE_EPOCH_CHANGES_VERSION)),
+    ] {
         let directory = shukuzo_test_utils::directory::scratch();
         let path = directory.path();
         drop(chain.open(path, None));
@@ -4051,7 +4053,6 @@ pub(crate) fn link_outside(named: &Path, outside: &Path) -> (PathBuf, Vec<u8>) {
 
 /// Confirms that the target still contains the test's bytes, then restores the regular name.
 pub(crate) fn restore_link(named: &Path, target: &Path, bytes: &[u8]) {
-    use std::io::Read as _;
     let mut actual = vec![0; bytes.len()];
     let mut input = fs::File::open(target).unwrap();
     input.read_exact(&mut actual).unwrap();
@@ -4069,7 +4070,7 @@ fn a_cold_historical_read_refuses_a_linked_packed_file() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = chain.open(directory.path(), None);
     store.close_all().unwrap();
-    let headers = held_chain(&chain, &store, 3);
+    let headers = backend::tests::held_chain(&chain, &store, 3);
     finalize(&store, &headers.iter().collect::<Vec<_>>(), chain.justify(&headers[2]), Vec::new())
         .unwrap();
     drain(&store);
@@ -4493,20 +4494,22 @@ fn admission_refuses_an_undeclared_table_in_either_database() {
     }
 }
 
+fn declared<K: redb::Key + 'static, V: redb::Value + 'static>(
+    names: &mut BTreeSet<String>,
+    table: TableDefinition<'_, K, V>,
+) -> Result<(), String> {
+    if names.insert(String::from(table.name())) {
+        Ok(())
+    } else {
+        Err(format!("{} is declared twice", table.name()))
+    }
+}
+
 /// Each database's format declares each of its tables once, so the inventory of a database is
 /// the set of the names it declares.
 #[test]
+// plainstyle-allow(test-result): both table macros use `?`, so a unit test would only unwrap a second function holding the same body.
 fn each_format_declares_each_table_once() -> Result<(), String> {
-    fn declared<K: redb::Key + 'static, V: redb::Value + 'static>(
-        names: &mut BTreeSet<String>,
-        table: TableDefinition<'_, K, V>,
-    ) -> Result<(), String> {
-        if names.insert(String::from(table.name())) {
-            Ok(())
-        } else {
-            Err(format!("{} is declared twice", table.name()))
-        }
-    }
     let chain = &mut BTreeSet::new();
     chain_tables!(chain, declared);
     let state = &mut BTreeSet::new();

@@ -1,13 +1,14 @@
 //! Source boundaries selected from one committed catalogue and its published intervals.
 
+use shukuzo_core::merkle::Entry;
+use sp_core::H256;
+
+use crate::StoreError;
 use crate::block::Key;
-use crate::file::Kind;
+use crate::file::{self, Kind};
 use crate::import::Direction;
 use crate::import::history::point::Catalogued;
 use crate::store::{Committed, Published};
-use crate::{StoreError, file};
-use shukuzo_core::merkle::Entry;
-use sp_core::H256;
 
 #[cfg(test)]
 mod tests;

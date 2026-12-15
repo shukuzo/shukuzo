@@ -8,17 +8,18 @@ use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockSt
 use sc_consensus_grandpa::GrandpaJustification;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_core::merkle::Entry;
+use shukuzo_test_support::generated;
 use sp_blockchain::HeaderBackend as _;
-use sp_consensus_grandpa::GRANDPA_ENGINE_ID;
 use sp_core::Pair as _;
-use sp_storage::StateVersion;
-use sp_storage::well_known_keys::CODE;
+use sp_runtime::traits::BlakeTwo256;
+use sp_storage::{StateVersion, well_known_keys};
+use sp_trie::{LayoutV1, TrieConfiguration as _};
 
 use crate::Store;
 use crate::close::{Revisions, gap};
 use crate::file::{self, Kind};
 use crate::finality::WarpSyncFragment;
-use crate::store::tests::{Signed, finalize, import};
+use crate::store::tests::{Signed, import};
 
 fn proof_source()
 -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, [Header; 2], crate::import::Blocks, Vec<u8>)
@@ -36,7 +37,7 @@ fn finalized_rows()
 -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, Signed, u32, [Header; 2], Vec<u8>) {
     let chain = Signed::bootstrapped(vec![(
         None,
-        vec![(CODE.to_vec(), Some(crate::import::tests::kept::runtime(false)))],
+        vec![(well_known_keys::CODE.to_vec(), Some(crate::import::tests::kept::runtime(false)))],
     )]);
     let directory = shukuzo_test_utils::directory::scratch();
     let store = chain.open(directory.path(), None);
@@ -46,7 +47,8 @@ fn finalized_rows()
     for header in [&first, &last] {
         import(&store, header, Vec::new(), Vec::new(), NewBlockState::Best).unwrap();
     }
-    finalize(&store, &[&first, &last], chain.justify(&last), Vec::new()).unwrap();
+    crate::store::tests::finalize(&store, &[&first, &last], chain.justify(&last), Vec::new())
+        .unwrap();
     let proof = chain.justify(&first);
     let _ = GrandpaJustification::<Block>::decode_and_verify_finalizes(
         &proof,
@@ -99,7 +101,12 @@ fn appended_proofs_record_their_appended_count() {
     let head = store.authority_set().head().unwrap().clone();
     let captured = store.blocks(&head, headers[0].number..=headers[1].number, None).unwrap();
     let held = u64::from(store.core().published.load().published.appended);
-    store.append_justification(headers[0].hash(), (GRANDPA_ENGINE_ID, proof.clone())).unwrap();
+    store
+        .append_justification(
+            headers[0].hash(),
+            (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.clone()),
+        )
+        .unwrap();
     let appended = u64::from(store.core().published.load().published.appended);
     assert!(appended > held, "a proof appended to a finalized row advances the appended count");
     let read = store.core().db.begin_read().unwrap();
@@ -122,7 +129,12 @@ fn appended_proofs_record_their_appended_count() {
 
     let (_directory, store, headers, captured, proof) = proof_source();
     let held = u64::from(store.core().published.load().published.appended);
-    store.append_justification(headers[0].hash(), (GRANDPA_ENGINE_ID, proof.clone())).unwrap();
+    store
+        .append_justification(
+            headers[0].hash(),
+            (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.clone()),
+        )
+        .unwrap();
     let appended = u64::from(store.core().published.load().published.appended);
     assert!(appended > held);
     assert_eq!(
@@ -145,7 +157,8 @@ fn reimported_proofs_beside_finality_record_their_commit_count() {
         for header in [&next, &after, &beyond] {
             import(&store, header, Vec::new(), Vec::new(), NewBlockState::Best).unwrap();
         }
-        finalize(&store, &[&next, &after], chain.justify(&after), Vec::new()).unwrap();
+        crate::store::tests::finalize(&store, &[&next, &after], chain.justify(&after), Vec::new())
+            .unwrap();
         if closed {
             assert!(crate::testing::close_gap_blocks(&store, from..=last.number).unwrap());
         }
@@ -161,17 +174,28 @@ fn reimported_proofs_beside_finality_record_their_commit_count() {
                 first.clone(),
                 None,
                 None,
-                Some(sp_runtime::Justifications::from((GRANDPA_ENGINE_ID, proof))),
+                Some(sp_runtime::Justifications::from((
+                    sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+                    proof,
+                ))),
                 NewBlockState::Normal,
             )
             .unwrap();
         operation
-            .mark_finalized(beyond.hash(), Some((GRANDPA_ENGINE_ID, chain.justify(&beyond))))
+            .mark_finalized(
+                beyond.hash(),
+                Some((sp_consensus_grandpa::GRANDPA_ENGINE_ID, chain.justify(&beyond))),
+            )
             .unwrap();
         store.commit_operation(operation).unwrap();
         assert_eq!(core::mem::take(&mut *flushed.lock()), (closed, true));
         assert_eq!(u64::from(store.core().published.load().published.appended), held + 1);
-        store.append_justification(next.hash(), (GRANDPA_ENGINE_ID, chain.justify(&next))).unwrap();
+        store
+            .append_justification(
+                next.hash(),
+                (sp_consensus_grandpa::GRANDPA_ENGINE_ID, chain.justify(&next)),
+            )
+            .unwrap();
         assert_eq!(*flushed.lock(), (append_closed, true));
         drop(observing);
         let reimported =
@@ -207,7 +231,12 @@ fn sql_capture_preserves_its_header_identity() {
     let captured = store.blocks(&head, range.clone(), None).unwrap();
     assert_eq!(identity.strong_count(), owners, "the capture shares the existing owner");
     let old_path = store.core().directory.join(old.name());
-    store.append_justification(headers[0].hash(), (GRANDPA_ENGINE_ID, proof.clone())).unwrap();
+    store
+        .append_justification(
+            headers[0].hash(),
+            (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.clone()),
+        )
+        .unwrap();
     assert_ne!(block_file(&store, headers[0].number).1, old);
     assert_eq!(identity.strong_count(), 1, "the capture alone holds the old file");
     crate::prune::retired(&store, &store.core().files.write()).unwrap();
@@ -221,7 +250,7 @@ fn sql_capture_preserves_its_header_identity() {
         crate::import::HeaderProof::Held,
         None,
     );
-    let (crate::finality::Row { header, proof: justification, .. }, _) =
+    let (crate::finality::Row { header, proof: justification, encoded: _ }, _) =
         reading.next().unwrap().unwrap();
     assert_eq!(publications(), unread, "an iterator parked between rows holds no publication");
     assert_eq!(header, headers[0]);
@@ -240,7 +269,12 @@ fn later_proof()
 -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, [Header; 2], crate::import::Blocks, Vec<u8>)
 {
     let (directory, store, headers, captured, proof) = proof_source();
-    store.append_justification(headers[0].hash(), (GRANDPA_ENGINE_ID, proof.clone())).unwrap();
+    store
+        .append_justification(
+            headers[0].hash(),
+            (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.clone()),
+        )
+        .unwrap();
     (directory, store, headers, captured, proof)
 }
 
@@ -305,7 +339,9 @@ fn bodies_refresh_later_proofs_before_removing_rows() {
 
     let published = store.core().facts();
     let appended = published.appended + 1;
-    let expected = vec![(u64::from(appended), (GRANDPA_ENGINE_ID, proof.clone()))].encode();
+    let expected =
+        vec![(u64::from(appended), (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.clone()))]
+            .encode();
     let write = store.core().db.begin_write().unwrap();
     crate::block::insert(
         &mut write.open_table(crate::block::BLOCKS).unwrap(),
@@ -313,7 +349,7 @@ fn bodies_refresh_later_proofs_before_removing_rows() {
         &headers[0].hash(),
         &headers[0],
         None,
-        [(GRANDPA_ENGINE_ID, proof.as_slice())],
+        [(sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.as_slice())],
         u64::from(appended),
     )
     .unwrap();
@@ -392,7 +428,9 @@ fn body_refresh_preserves_a_broader_header_file() {
 
     let published = store.core().facts();
     let appended = published.appended + 1;
-    let facts = vec![(u64::from(appended), (GRANDPA_ENGINE_ID, proof.clone()))].encode();
+    let facts =
+        vec![(u64::from(appended), (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.clone()))]
+            .encode();
     let write = store.core().db.begin_write().unwrap();
     crate::block::insert(
         &mut write.open_table(crate::block::BLOCKS).unwrap(),
@@ -400,7 +438,7 @@ fn body_refresh_preserves_a_broader_header_file() {
         &headers[0].hash(),
         &headers[0],
         None,
-        [(GRANDPA_ENGINE_ID, proof.as_slice())],
+        [(sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.as_slice())],
         u64::from(appended),
     )
     .unwrap();
@@ -486,7 +524,7 @@ fn captured_header_rows_remove_only_the_selected_range() {
 fn pruning_preserves_closed_proofs_without_header_rows() {
     let chain = Signed::bootstrapped(vec![(
         None,
-        vec![(CODE.to_vec(), Some(crate::import::tests::kept::runtime(false)))],
+        vec![(well_known_keys::CODE.to_vec(), Some(crate::import::tests::kept::runtime(false)))],
     )]);
     let directory = shukuzo_test_utils::directory::scratch();
     let store = chain.open(directory.path(), Some(2));
@@ -496,14 +534,20 @@ fn pruning_preserves_closed_proofs_without_header_rows() {
     for header in [&first, &last] {
         import(&store, header, Vec::new(), Vec::new(), NewBlockState::Best).unwrap();
     }
-    finalize(&store, &[&first, &last], chain.justify(&last), Vec::new()).unwrap();
+    crate::store::tests::finalize(&store, &[&first, &last], chain.justify(&last), Vec::new())
+        .unwrap();
     assert!(
         crate::testing::close_gap_blocks(&store, chain.headers[0].number..=last.number).unwrap()
     );
     let head = store.authority_set().head().unwrap().clone();
     let captured = store.blocks(&head, first.number..=last.number, None).unwrap();
     let proof = chain.justify(&first);
-    store.append_justification(first.hash(), (GRANDPA_ENGINE_ID, proof.clone())).unwrap();
+    store
+        .append_justification(
+            first.hash(),
+            (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.clone()),
+        )
+        .unwrap();
     let headers = [first, last];
     let (_, file) = block_file(&store, headers[0].number);
     let kind = Kind::Storage(file::Storage::Changes(Entry::Child(b"old".as_slice().into())));
@@ -543,7 +587,7 @@ pub(crate) fn warped_later_proof()
 -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, [Header; 2], Vec<u8>) {
     let chain = Signed::bootstrapped(vec![(
         None,
-        vec![(CODE.to_vec(), Some(crate::import::tests::kept::runtime(false)))],
+        vec![(well_known_keys::CODE.to_vec(), Some(crate::import::tests::kept::runtime(false)))],
     )]);
     let root = &chain.headers[0];
     let first = shukuzo_test_support::history::child(root, root.state_root);
@@ -586,7 +630,7 @@ pub(crate) fn warped_later_proof()
                 &[(
                     last.hash(),
                     Some(sp_runtime::Justifications::from((
-                        GRANDPA_ENGINE_ID,
+                        sp_consensus_grandpa::GRANDPA_ENGINE_ID,
                         chain.justify(&last),
                     ))),
                 )]
@@ -631,7 +675,10 @@ pub(crate) fn warped_later_proof()
                 first.number,
                 &[(
                     first.hash(),
-                    Some(sp_runtime::Justifications::from((GRANDPA_ENGINE_ID, proof.clone())))
+                    Some(sp_runtime::Justifications::from((
+                        sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+                        proof.clone()
+                    )))
                 )]
             )
             .unwrap(),
@@ -647,7 +694,7 @@ pub(crate) fn warped_later_proof()
             sp_blockchain::Backend::justifications(&*store, first.hash())
                 .unwrap()
                 .unwrap()
-                .into_justification(GRANDPA_ENGINE_ID)
+                .into_justification(sp_consensus_grandpa::GRANDPA_ENGINE_ID)
                 .as_deref(),
             Some(proof.as_slice())
         );
@@ -662,7 +709,12 @@ fn header_capture_excludes_replacement_before_pinning() {
     let (blocks, old) = block_file(&store, headers[0].number);
     let old_path = store.core().directory.join(old.name());
     let pin = store.pin(&Kind::Chain(file::Chain::Block), *blocks.start()).unwrap();
-    store.append_justification(headers[0].hash(), (GRANDPA_ENGINE_ID, proof.clone())).unwrap();
+    store
+        .append_justification(
+            headers[0].hash(),
+            (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.clone()),
+        )
+        .unwrap();
     assert_ne!(block_file(&store, headers[0].number).1, old);
     assert!(old_path.is_file(), "the captured identity is still owned");
     kept(&store, &headers, Some(&captured), &proof);
@@ -672,6 +724,9 @@ fn header_capture_excludes_replacement_before_pinning() {
     assert_eq!(store.header(headers[1].hash()).unwrap(), Some(headers[1].clone()));
 }
 
+const FORK: usize = 9;
+const LAST: usize = 12;
+const START: u32 = 5;
 /// A pruning window that starts between genesis and a later hard fork bounds history, while the
 /// hard fork bounds only GRANDPA verification: no set derives below that hard fork, so once
 /// backfill has kept the window the rows below it are settled with their justifications
@@ -680,10 +735,6 @@ fn header_capture_excludes_replacement_before_pinning() {
 /// settled rows.
 #[test]
 fn window_below_a_later_hard_fork_retires_its_rows() {
-    use shukuzo_test_support::generated;
-    const FORK: usize = 9;
-    const LAST: usize = 12;
-    const START: u32 = 5;
     let genesis_key = sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED);
     let next = sp_consensus_grandpa::AuthorityPair::from_seed(&[11; 32]);
     let mut headers = vec![generated::genesis()];
@@ -701,7 +752,7 @@ fn window_below_a_later_hard_fork_retires_its_rows() {
     };
     let document = serde_json::to_vec(&shukuzo_test_support::spec::document(
         "generated",
-        [(CODE.to_vec(), generated::code())],
+        [(well_known_keys::CODE.to_vec(), generated::code())],
         &[fork(0, 0, &genesis_key), fork(1, FORK, &next)],
     ))
     .unwrap();
@@ -886,17 +937,19 @@ fn late_justification_is_a_new_file_revision() {
 /// state after historical recording advances the global first history point.
 #[test]
 fn index_closes_after_backfill_without_pre_warp_metadata() {
-    use sp_runtime::traits::BlakeTwo256;
-    use sp_trie::{LayoutV1, TrieConfiguration as _};
-
     let mut chain = Signed::bootstrapped(vec![(
         None,
-        vec![(CODE.to_vec(), Some(crate::import::tests::kept::runtime_for(false, &[])))],
+        vec![(
+            well_known_keys::CODE.to_vec(),
+            Some(crate::import::tests::kept::runtime_for(false, &[])),
+        )],
     )]);
     chain.headers[0].number = 3;
     let before = &chain.headers[0];
     let mut warped = chain.storage();
-    let _ = warped.top.insert(CODE.to_vec(), crate::import::tests::kept::runtime(false));
+    let _ = warped
+        .top
+        .insert(well_known_keys::CODE.to_vec(), crate::import::tests::kept::runtime(false));
     let warp = shukuzo_test_support::history::child(
         before,
         LayoutV1::<BlakeTwo256>::trie_root(&warped.top),
@@ -936,12 +989,12 @@ fn index_closes_after_backfill_without_pre_warp_metadata() {
         import(&store, header, Vec::new(), Vec::new(), NewBlockState::Best).unwrap();
     }
     let first = &headers[1];
-    finalize(&store, &[first], chain.justify(first), Vec::new()).unwrap();
+    crate::store::tests::finalize(&store, &[first], chain.justify(first), Vec::new()).unwrap();
     assert_eq!(store.close().unwrap(), Some(first.number..=first.number));
 
     let last = headers.last().unwrap();
     let finalized: Vec<_> = headers.iter().skip(2).collect();
-    finalize(&store, &finalized, chain.justify(last), Vec::new()).unwrap();
+    crate::store::tests::finalize(&store, &finalized, chain.justify(last), Vec::new()).unwrap();
     let read = store.core().db.begin_read().unwrap();
     let metadata = read.open_table(crate::store::METADATA).unwrap();
     assert_eq!(crate::import::index::first_point(&metadata).unwrap(), first.number);
@@ -963,7 +1016,7 @@ fn index_closes_after_backfill_without_pre_warp_metadata() {
     let keys = kind(crate::import::Occurrence::Keys);
     assert!(matches!(
         store.pin(&keys, first.number),
-        Err(crate::StoreError::MissingHistory { .. })
+        Err(crate::StoreError::MissingHistory { block: _ })
     ));
     assert_eq!(store.pin(&keys, first.number + 1).unwrap().range(), first.number + 1..=last.number);
     assert!(store.ended().is_none());
@@ -975,7 +1028,7 @@ fn index_closes_after_backfill_without_pre_warp_metadata() {
 fn recording_history_preserves_the_warp_snapshots() {
     let chain = Signed::bootstrapped(vec![(
         None,
-        vec![(CODE.to_vec(), Some(crate::import::tests::kept::runtime(false)))],
+        vec![(well_known_keys::CODE.to_vec(), Some(crate::import::tests::kept::runtime(false)))],
     )]);
     let root = &chain.headers[0];
     let warp = shukuzo_test_support::history::child(root, root.state_root);
@@ -985,7 +1038,8 @@ fn recording_history_preserves_the_warp_snapshots() {
     for header in [&warp, &last] {
         import(&source, header, Vec::new(), Vec::new(), NewBlockState::Best).unwrap();
     }
-    finalize(&source, &[&warp, &last], chain.justify(&last), Vec::new()).unwrap();
+    crate::store::tests::finalize(&source, &[&warp, &last], chain.justify(&last), Vec::new())
+        .unwrap();
     source.close_all().unwrap();
     let target = crate::testing::open(
         &directory.path().join("target"),
@@ -1008,7 +1062,7 @@ fn recording_history_preserves_the_warp_snapshots() {
         .unwrap();
     target.commit_operation(operation).unwrap();
     import(&target, &last, Vec::new(), Vec::new(), NewBlockState::Best).unwrap();
-    finalize(&target, &[&last], chain.justify(&last), Vec::new()).unwrap();
+    crate::store::tests::finalize(&target, &[&last], chain.justify(&last), Vec::new()).unwrap();
     let _ = crate::testing::record_ancestry(&target, vec![(root.clone(), Vec::new())]).unwrap();
     target.close_all().unwrap();
     let merkle = Kind::Chain(file::Chain::Merkle);
@@ -1021,7 +1075,7 @@ fn recording_history_preserves_the_warp_snapshots() {
         &crate::store::tests::budget(),
     )
     .unwrap();
-    let entry = Entry::Main(Entry::of(CODE).into_owned());
+    let entry = Entry::Main(Entry::of(well_known_keys::CODE).into_owned());
     let kind = Kind::Storage(file::Storage::Snapshot(entry.clone()));
     let written = crate::import::tests::written(
         &source,
@@ -1101,7 +1155,10 @@ fn live_and_reopened_stores_serve_the_proof_appended_to_the_finalized_head() {
     for (reimported, closed) in [(false, false), (false, true), (true, false), (true, true)] {
         let chain = Signed::bootstrapped(vec![(
             None,
-            vec![(CODE.to_vec(), Some(crate::import::tests::kept::runtime(false)))],
+            vec![(
+                well_known_keys::CODE.to_vec(),
+                Some(crate::import::tests::kept::runtime(false)),
+            )],
         )]);
         let directory = shukuzo_test_utils::directory::scratch();
         let store = chain.open(directory.path(), None);
@@ -1125,13 +1182,21 @@ fn live_and_reopened_stores_serve_the_proof_appended_to_the_finalized_head() {
                     head.clone(),
                     None,
                     None,
-                    Some(sp_runtime::Justifications::from((GRANDPA_ENGINE_ID, proof.clone()))),
+                    Some(sp_runtime::Justifications::from((
+                        sp_consensus_grandpa::GRANDPA_ENGINE_ID,
+                        proof.clone(),
+                    ))),
                     NewBlockState::Normal,
                 )
                 .unwrap();
             store.commit_operation(operation).unwrap();
         } else {
-            store.append_justification(head.hash(), (GRANDPA_ENGINE_ID, proof.clone())).unwrap();
+            store
+                .append_justification(
+                    head.hash(),
+                    (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.clone()),
+                )
+                .unwrap();
         }
         assert_eq!(
             store.finalized(None).unwrap().unwrap().justification(),
@@ -1178,7 +1243,7 @@ fn replacement_block_files_preserve_neighboring_justifications() {
                 None,
             )
             .map(|row| {
-                let (crate::finality::Row { header, proof, .. }, _) = row.unwrap();
+                let (crate::finality::Row { header, proof, encoded: _ }, _) = row.unwrap();
                 (header, proof)
             })
             .collect::<Vec<_>>()
@@ -1186,7 +1251,12 @@ fn replacement_block_files_preserve_neighboring_justifications() {
     let expected = vec![(headers[0].clone(), None), (headers[1].clone(), Some(neighbor.clone()))];
     assert_eq!(read(&captured), expected);
     let (_, before) = block_file(&store, headers[0].number);
-    store.append_justification(headers[0].hash(), (GRANDPA_ENGINE_ID, proof.clone())).unwrap();
+    store
+        .append_justification(
+            headers[0].hash(),
+            (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.clone()),
+        )
+        .unwrap();
     assert_ne!(block_file(&store, headers[0].number).1, before);
     assert_eq!(file_proofs(&store, headers[1].number), original);
     assert_eq!(read(&captured), expected);
@@ -1197,17 +1267,15 @@ fn replacement_block_files_preserve_neighboring_justifications() {
     );
 }
 
+enum Mutation {
+    Proof,
+    Inserted,
+    Removed,
+    Outside,
+}
+
 #[test]
 fn stale_gap_rows_are_not_recorded() {
-    use crate::store::tests::finalization::snapshot;
-
-    enum Mutation {
-        Proof,
-        Inserted,
-        Removed,
-        Outside,
-    }
-
     for mutation in [Mutation::Proof, Mutation::Inserted, Mutation::Removed, Mutation::Outside] {
         let (_directory, store, _chain, _, headers, proof) = finalized_rows();
         let range = headers[0].number..=headers[1].number;
@@ -1226,7 +1294,10 @@ fn stale_gap_rows_are_not_recorded() {
         let retry = matches!(mutation, Mutation::Proof);
         match mutation {
             Mutation::Proof => store
-                .append_justification(headers[0].hash(), (GRANDPA_ENGINE_ID, proof.clone()))
+                .append_justification(
+                    headers[0].hash(),
+                    (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof.clone()),
+                )
                 .unwrap(),
             Mutation::Inserted | Mutation::Outside => {
                 let write = store.core().db.begin_write().unwrap();
@@ -1269,7 +1340,7 @@ fn stale_gap_rows_are_not_recorded() {
                 .unwrap()
                 .map(|row| row.value())
         };
-        let before = (snapshot(&store), catalogue_revision());
+        let before = (crate::store::tests::finalization::snapshot(&store), catalogue_revision());
         let published = store.core().published.load_full();
         let recorded = gap::record(
             &store,
@@ -1287,7 +1358,10 @@ fn stale_gap_rows_are_not_recorded() {
         .unwrap();
         assert_eq!(recorded, !refused);
         if refused {
-            assert_eq!((snapshot(&store), catalogue_revision()), before);
+            assert_eq!(
+                (crate::store::tests::finalization::snapshot(&store), catalogue_revision()),
+                before
+            );
             assert!(Arc::ptr_eq(&store.core().published.load_full(), &published));
         }
         if retry {
@@ -1323,7 +1397,8 @@ fn failed_proof_commit_ends_store_progress_with_its_error() {
     let (_directory, store, _, _, headers, proof) = finalized_rows();
     let (store, io, _, _) = crate::store::tests::with_backend(store);
     crate::store::tests::refuse_writes(&io);
-    let error =
-        store.append_justification(headers[0].hash(), (GRANDPA_ENGINE_ID, proof)).unwrap_err();
+    let error = store
+        .append_justification(headers[0].hash(), (sp_consensus_grandpa::GRANDPA_ENGINE_ID, proof))
+        .unwrap_err();
     crate::store::tests::ended_with(&store, &error);
 }

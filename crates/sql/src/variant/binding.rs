@@ -1,7 +1,7 @@
 //! Connects each written variant argument to the ranges and outer kind of the sources supplying it.
 
 use crate::arguments::{self, Variants};
-use crate::session::Depth;
+use crate::session;
 use crate::tables::{PreparedStatement, Statement};
 use core::ops::{ControlFlow, RangeInclusive};
 use datafusion::common::{DataFusionError, Result, TableReference};
@@ -15,6 +15,7 @@ use datafusion::sql::sqlparser::ast::{
 };
 use shukuzo_core::schema::OuterEnum;
 use shukuzo_core::schema::declaration::Tree;
+use shukuzo_kernel::limits::Depth;
 use shukuzo_store::code::declared::Kind;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -34,7 +35,7 @@ pub(crate) enum OuterShape {
 
 impl OuterShape {
     pub(crate) fn from_tree(tree: &Tree) -> Self {
-        Self::walk(tree, Depth::ROOT)
+        Self::walk(tree, session::STATEMENT)
     }
 
     fn walk(tree: &Tree, depth: Depth) -> Self {
@@ -447,7 +448,7 @@ impl Binding<'_> {
         let mut ctes = core::mem::take(&mut self.ctes);
         let mut found = Origin::default();
         for sources in self.scopes.iter().rev() {
-            found = origin(self, input, sources, &[], &mut ctes, Depth::ROOT)?;
+            found = origin(self, input, sources, &[], &mut ctes, session::STATEMENT)?;
             if !found.ranges.is_empty() || found.shape != OuterShape::None {
                 break;
             }
@@ -511,13 +512,13 @@ impl VisitorMut for Binding<'_> {
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
         let mut ctes = core::mem::take(&mut self.ctes);
-        if let Err(error) = self.define(query, &mut ctes, Depth::ROOT) {
+        if let Err(error) = self.define(query, &mut ctes, session::STATEMENT) {
             return ControlFlow::Break(error);
         }
         let ordering = if query.order_by.is_some()
             && let SetExpr::Select(select) = query.body.as_ref()
         {
-            match self.sources(select, &mut ctes, Depth::ROOT) {
+            match self.sources(select, &mut ctes, session::STATEMENT) {
                 Ok(sources) => sources,
                 Err(error) => return ControlFlow::Break(error),
             }
@@ -536,7 +537,7 @@ impl VisitorMut for Binding<'_> {
 
     fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<Self::Break> {
         let mut ctes = core::mem::take(&mut self.ctes);
-        let sources = self.sources(select, &mut ctes, Depth::ROOT);
+        let sources = self.sources(select, &mut ctes, session::STATEMENT);
         self.ctes = ctes;
         match sources {
             Ok(sources) => {
@@ -578,7 +579,7 @@ fn project(
                 ));
             }
             SelectItem::UnnamedExpr(expr) => {
-                let name = match arguments::column_path(expr, Depth::ROOT)
+                let name = match arguments::column_path(expr, session::STATEMENT)
                     .and_then(|mut path| path.pop())
                 {
                     Some(name) => name,
@@ -745,7 +746,7 @@ fn origin(
     if let Expr::Nested(inner) = expr {
         return origin(binding, inner, sources, outer, ctes, below);
     }
-    if let Some(path) = arguments::column_path(expr, Depth::ROOT) {
+    if let Some(path) = arguments::column_path(expr, session::STATEMENT) {
         return Ok(resolve(&path, sources).or_else(|| resolve(&path, outer)).unwrap_or_default());
     }
     if let Expr::CompoundFieldAccess { root, access_chain } = expr {
@@ -1007,7 +1008,7 @@ impl Visitor for CollectRanges<'_, '_> {
             return ControlFlow::Continue(());
         }
         let Some(below) = self.depth.descend() else { return ControlFlow::Continue(()) };
-        if let Some(path) = arguments::column_path(expr, Depth::ROOT) {
+        if let Some(path) = arguments::column_path(expr, session::STATEMENT) {
             if let Some(found) = resolve(&path, self.sources).or_else(|| resolve(&path, self.outer))
             {
                 self.ranges.extend(found.ranges);

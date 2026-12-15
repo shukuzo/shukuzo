@@ -61,7 +61,7 @@ impl Proof {
     }
 
     /// Uses only this in-memory proof and the recipient's accepted chain input.
-    pub fn verify<N: Sized>(
+    pub fn verify<N>(
         &self,
         chain: &Spec<N>,
         budget: &std::sync::Arc<shukuzo_core::memory::Budget>,

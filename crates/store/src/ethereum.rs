@@ -1,15 +1,16 @@
 //! Ethereum identities committed by native headers. The index names a candidate native header;
 //! its digest always decides the full hash, transaction position and duplicate occurrences.
-use crate::store::blockchain::Read;
-use crate::unfinalized::Imported;
-use crate::{Store, StoreError};
 use redb::{
     ReadableTable as _, ReadableTableMetadata as _, Table, TableDefinition, WriteTransaction,
 };
 use shukuzo_core::block::Header;
-use shukuzo_core::block::ethereum::{CURRENT_BLOCK, Log, identities, log};
+use shukuzo_core::block::ethereum::Log;
 use sp_core::H256;
 use sp_runtime::DigestItem;
+
+use crate::store::blockchain::Read;
+use crate::unfinalized::Imported;
+use crate::{Store, StoreError};
 
 /// The Ethereum block at the immutable chain genesis. A malformed stored block leaves the genesis
 /// uncovered, even when its native header has no digest.
@@ -23,8 +24,11 @@ pub(crate) enum Genesis {
 impl Genesis {
     /// pallet-ethereum's `CurrentBlock` in the genesis state, as the runtime's current block reads it.
     pub(crate) fn read(storage: &sp_storage::Storage) -> Self {
-        let Some(bytes) = storage.top.get(CURRENT_BLOCK.as_slice()) else { return Self::Empty };
-        match identities(bytes) {
+        let Some(bytes) = storage.top.get(shukuzo_core::block::ethereum::CURRENT_BLOCK.as_slice())
+        else {
+            return Self::Empty;
+        };
+        match shukuzo_core::block::ethereum::identities(bytes) {
             Ok(identities) => Self::Block(std::sync::Arc::new(identities)),
             Err(_) => Self::Unavailable,
         }
@@ -97,9 +101,9 @@ fn prefix(hash: &H256) -> [u8; PREFIX] {
     hash.as_bytes().first_chunk().copied().expect("an Ethereum hash is 32 bytes")
 }
 
-fn visit<E>(
+fn visit<E, F: FnMut(Target, Option<H256>, Option<u32>) -> Result<(), E>>(
     digest: Result<Option<Log<'_>>, parity_scale_codec::Error>,
-    mut each: impl FnMut(Target, Option<H256>, Option<u32>) -> Result<(), E>,
+    mut each: F,
 ) -> Result<(), E> {
     let block = match digest {
         Ok(Some(Log::Hashes { block, transactions })) => {
@@ -196,7 +200,7 @@ pub(crate) fn record(
     if header.number == 0 {
         return Ok(());
     }
-    let digest = log(&header.digest);
+    let digest = shukuzo_core::block::ethereum::log(&header.digest);
     if displaced.is_none() && matches!(digest, Ok(None)) {
         return undigested(table, header.number);
     }
@@ -271,7 +275,7 @@ impl Matches {
     }
 
     fn read(&mut self, native: &H256, header: &Header) -> Result<(), StoreError> {
-        visit(log(&header.digest), |target, hash, position| {
+        visit(shukuzo_core::block::ethereum::log(&header.digest), |target, hash, position| {
             if target != self.target {
                 return Ok(());
             }
@@ -383,7 +387,6 @@ mod tests {
     use sp_runtime::DigestItem;
     use sp_state_machine::{Backend as _, StorageCollection};
     use sp_storage::StateVersion;
-    use sp_storage::well_known_keys::CODE;
 
     use crate::Store;
     use crate::ethereum::{self, Lookup, Scope, Target, lookup, run, undigested};
@@ -490,7 +493,12 @@ mod tests {
             ("Core_version", version.encode()),
             ("Metadata_metadata", runtime::empty_metadata().encode().encode()),
         ]);
-        let upgrade = import(&store, &first, vec![(CODE.to_vec(), Some(evm))], None);
+        let upgrade = import(
+            &store,
+            &first,
+            vec![(sp_storage::well_known_keys::CODE.to_vec(), Some(evm))],
+            None,
+        );
         assert_miss(&store, Scope::Canonical, Lookup::Absent);
         finalize(&store, &[&first, &upgrade]);
         assert_miss(&store, Scope::Canonical, Lookup::Absent);

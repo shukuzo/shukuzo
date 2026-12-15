@@ -31,7 +31,8 @@ pub struct TransitionKeys<'state> {
     first: u64,
     end: u32,
     published: &'state crate::store::Committed,
-    _hold: Hold,
+    #[expect(dead_code, reason = "the work lease keeps transition history across cursor reads")]
+    hold: Hold,
     cursor: Cell<Option<DiffCursor>>,
 }
 
@@ -49,7 +50,7 @@ impl<'state> TransitionKeys<'state> {
         clippy::disallowed_types,
         reason = "builds the cells the struct declares for its shared reads"
     )]
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         state: &'state BlockTrie,
         previous: &'state BlockTrie,
         ancestor: u32,
@@ -90,7 +91,7 @@ impl<'state> TransitionKeys<'state> {
             first,
             end,
             published,
-            _hold: hold,
+            hold,
             cursor: Cell::new(None),
         })))
     }
@@ -125,7 +126,7 @@ impl TransitionKeys<'_> {
                 Some(cursor) => cursor,
                 None => {
                     let payloads = [flat.resolved().1, self.previous.flat().resolved().1];
-                    let opened = DiffCursor::new(
+                    let opened = DiffCursor::try_new(
                         self.published,
                         &flat.chain,
                         self.first,
@@ -171,7 +172,7 @@ struct DiffCursor {
 }
 
 impl DiffCursor {
-    fn new(
+    fn try_new(
         published: &crate::store::Committed,
         chain: &crate::chain::Chain,
         first: u64,
@@ -226,9 +227,9 @@ impl DiffCursor {
         Ok(ControlFlow::Continue(cursor))
     }
 
-    fn overlay<'changes>(
+    fn overlay<'changes, Input: Iterator<Item = &'changes Arc<crate::changes::Changes>>>(
         &mut self,
-        overlays: impl Iterator<Item = &'changes Arc<crate::changes::Changes>>,
+        overlays: Input,
         child: Option<&ChildInfo>,
         prefix: &[u8],
         after: Option<&[u8]>,
@@ -365,6 +366,7 @@ impl DiffCursor {
         } else {
             return Ok(ControlFlow::Continue(None));
         };
+        // Bound: advance one file past its matching run until no file offers this key.
         while self.keys.peek().is_some_and(|Reverse((key, _))| *key == candidate) {
             if cancelled() {
                 return Ok(ControlFlow::Break(()));
@@ -375,6 +377,7 @@ impl DiffCursor {
                 return Ok(ControlFlow::Break(()));
             }
         }
+        // Bound: consume matching generation rows until the heap empties or the key changes.
         while self.rows.peek().is_some_and(|row| row.key() == candidate.as_slice()) {
             if cancelled() {
                 return Ok(ControlFlow::Break(()));
@@ -430,6 +433,7 @@ pub(crate) mod tests {
     mod generated;
 
     use super::*;
+    use crate::file::{Kind, Range, Storage};
 
     fn candidate(
         store: &crate::Store,
@@ -439,7 +443,7 @@ pub(crate) mod tests {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<ControlFlow<(), Option<Vec<u8>>>, StoreError> {
         let published = store.core().published.load_full();
-        match DiffCursor::new(
+        match DiffCursor::try_new(
             &published,
             store.chain(),
             u64::from(*blocks.start()),
@@ -506,7 +510,6 @@ pub(crate) mod tests {
     /// and ending before the blocks hides none of the earlier file's keys.
     #[test]
     fn transition_keys_read_nested_overlapping_files() {
-        use crate::file::{Kind, Range, Storage};
         let directory = shukuzo_test_utils::directory::scratch();
         let store = crate::store::tests::keyed_through(directory.path(), 31);
         let prefix = [0x14; 32];

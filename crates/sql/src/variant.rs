@@ -7,13 +7,23 @@ use crate::storage::{self, Disagreement};
 use crate::tables::FieldOwners;
 use arrow::array::{Array as _, AsArray as _, new_null_array};
 use arrow::compute::cast;
-use arrow::datatypes::{DataType, FieldRef, UInt32Type};
+use arrow::datatypes::{DataType, FieldRef, Schema, UInt32Type};
 use core::ops::RangeInclusive;
+use datafusion::common::tree_node::{
+    Transformed, TransformedResult as _, TreeNode as _, TreeNodeRecursion,
+};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::config::ConfigOptions;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, Expr, Operator, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
+    Volatility,
 };
+use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, Column};
+use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::projection::ProjectionExec;
 use shukuzo_core::decode::program::{Binding, Program};
 use shukuzo_core::schema::alignment::{Declaration, Domain};
 use shukuzo_core::schema::declaration::{Fields, Tree, Wire};
@@ -500,6 +510,134 @@ fn decode_error(error: shukuzo_core::decode::DecodeError) -> DataFusionError {
         return external("variant")(shukuzo_store::StoreError::MemoryAdmission(cause));
     }
     external("variant")(error)
+}
+
+type SharedExpr = Arc<dyn PhysicalExpr>;
+
+struct Replacement {
+    target: SharedExpr,
+    column: SharedExpr,
+}
+
+/// Evaluates each repeated unconditional `variant(...)` call in a projection once.
+#[derive(Debug)]
+pub(crate) struct Share;
+
+impl PhysicalOptimizerRule for Share {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        _config: &ConfigOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        plan.transform_up(share_projection).data()
+    }
+
+    fn name(&self) -> &str {
+        "variant_share"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
+
+fn share_projection(plan: Arc<dyn ExecutionPlan>) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    let Some(projection) = plan.downcast_ref::<ProjectionExec>() else {
+        return Ok(Transformed::no(plan));
+    };
+    let mut counts: Vec<(SharedExpr, usize)> = Vec::new();
+    for item in projection.expr() {
+        collect_variants(&item.expr, &mut counts)?;
+    }
+    let shared: Vec<SharedExpr> = counts
+        .into_iter()
+        .filter_map(|(expr, count)| if count >= 2 { Some(expr) } else { None })
+        .collect();
+    if shared.is_empty() {
+        return Ok(Transformed::no(plan));
+    }
+    let input = Arc::clone(projection.input());
+    let input_schema = input.schema();
+    let mut inner_exprs: Vec<(SharedExpr, String)> =
+        Vec::with_capacity(input_schema.fields().len() + shared.len());
+    for (index, field) in input_schema.fields().iter().enumerate() {
+        inner_exprs.push((Arc::new(Column::new(field.name(), index)), field.name().clone()));
+    }
+    let mut replacements: Vec<Replacement> = Vec::with_capacity(shared.len());
+    let mut suffix: usize = 0;
+    for expr in shared {
+        let alias = unique_alias(&input_schema, &mut suffix);
+        let column: SharedExpr = Arc::new(Column::new(&alias, inner_exprs.len()));
+        inner_exprs.push((Arc::clone(&expr), alias));
+        replacements.push(Replacement { target: expr, column });
+    }
+    let mut outer_exprs: Vec<(SharedExpr, String)> = Vec::with_capacity(projection.expr().len());
+    for item in projection.expr() {
+        let rewritten = replace_variants(Arc::clone(&item.expr), &replacements)?;
+        outer_exprs.push((rewritten, item.alias.clone()));
+    }
+    let inner: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(inner_exprs, input)?);
+    let outer: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(outer_exprs, inner)?);
+    Ok(Transformed::yes(outer))
+}
+
+fn unique_alias(schema: &Schema, suffix: &mut usize) -> String {
+    let start = *suffix;
+    let end = start + schema.fields().len();
+    for candidate in start..=end {
+        let name = format!("__variant_{candidate}");
+        if schema.index_of(&name).is_err() {
+            *suffix = candidate + 1;
+            return name;
+        }
+    }
+    unreachable!("a unique alias exists outside the input columns")
+}
+
+fn is_call(expr: &SharedExpr) -> bool {
+    expr.downcast_ref::<ScalarFunctionExpr>().is_some_and(|call| call.fun().inner().is::<Variant>())
+}
+
+fn is_conditional(expr: &SharedExpr) -> bool {
+    expr.downcast_ref::<CaseExpr>().is_some()
+        || expr
+            .downcast_ref::<BinaryExpr>()
+            .is_some_and(|binary| matches!(binary.op(), Operator::And | Operator::Or))
+}
+
+fn collect_variants(expr: &SharedExpr, counts: &mut Vec<(SharedExpr, usize)>) -> Result<()> {
+    let _ = expr.apply(|node| {
+        if is_conditional(node) {
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        if is_call(node) {
+            match counts.iter_mut().find(|(seen, _)| seen == node) {
+                Some((_, count)) => *count += 1,
+                None => counts.push((Arc::clone(node), 1)),
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(())
+}
+
+fn replace_variants(expr: SharedExpr, replacements: &[Replacement]) -> Result<SharedExpr> {
+    expr.transform_down(|node| {
+        if is_conditional(&node) {
+            return Ok(Transformed::new(node, false, TreeNodeRecursion::Jump));
+        }
+        if let Some(replacement) =
+            replacements.iter().find(|entry| entry.target.as_ref() == node.as_ref())
+        {
+            return Ok(Transformed::new(
+                Arc::clone(&replacement.column),
+                true,
+                TreeNodeRecursion::Jump,
+            ));
+        }
+        Ok(Transformed::no(node))
+    })
+    .data()
 }
 
 #[cfg(test)]

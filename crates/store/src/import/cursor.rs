@@ -8,7 +8,6 @@ use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, Key};
 
 use crate::StoreError;
-use crate::file::raw::paged::rows::BATCH_BYTES;
 use crate::file::{Kind, Storage};
 use crate::import::Direction;
 
@@ -241,6 +240,23 @@ impl Rows {
         })
     }
 
+    /// Per file read: the bytes, payloads, metadata and cache hits read so far.
+    pub fn reads(&self) -> core::iter::Copied<core::slice::Iter<'_, FileReads>> {
+        self.reads.iter().copied()
+    }
+
+    /// The portion of `visit`'s output reservation kept after its delivery ends:
+    /// snapshot tails, read counters and the current position key. Core, lease and prefix
+    /// ownership are independent of that reservation.
+    pub fn retained_output_bytes(&self) -> Result<usize, StoreError> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "An unpositioned cursor keeps no position key."
+        )]
+        let position = self.after.as_ref().map_or(0, |(_, key)| key.capacity());
+        self.retained().checked_add(position).ok_or(StoreError::SizeOverflow)
+    }
+
     /// Reads every call through `published` instead of the current publication: an execution
     /// reads its parent state through its own, which holds its records that no installed
     /// publication names yet. A generation the drain clears meanwhile moves it to the current
@@ -272,22 +288,6 @@ impl Rows {
         Ok(())
     }
 
-    fn initial(&self) -> u32 {
-        if self.direction == Direction::Reverse { *self.blocks.end() } else { *self.blocks.start() }
-    }
-
-    fn boundary(&self, blocks: &RangeInclusive<u32>) -> u32 {
-        if self.direction == Direction::Reverse { *blocks.start() } else { *blocks.end() }
-    }
-
-    fn row_direction(&self) -> Direction {
-        if matches!(self.kind.0, Kind::Storage(Storage::Snapshot(_))) {
-            Direction::Forward
-        } else {
-            self.direction
-        }
-    }
-
     /// Restricts rows to keys under `prefix` within the entry, before the first read.
     pub fn restrict_prefix(&mut self, prefix: Vec<u8>) -> Result<(), StoreError> {
         if self.after.is_some() || self.first != self.initial() || self.done {
@@ -299,41 +299,6 @@ impl Rows {
         self.prefix = Some(prefix);
         self.file = None;
         Ok(())
-    }
-
-    /// Per file read: the bytes, payloads, metadata and cache hits read so far.
-    pub fn reads(&self) -> core::iter::Copied<core::slice::Iter<'_, FileReads>> {
-        self.reads.iter().copied()
-    }
-
-    /// The portion of `visit`'s output reservation kept after its delivery ends:
-    /// snapshot tails, read counters and the current position key. Core, lease and prefix
-    /// ownership are independent of that reservation.
-    pub fn retained_output_bytes(&self) -> Result<usize, StoreError> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "An unpositioned cursor keeps no position key."
-        )]
-        let position = self.after.as_ref().map_or(0, |(_, key)| key.capacity());
-        self.retained().checked_add(position).ok_or(StoreError::SizeOverflow)
-    }
-
-    fn retained(&self) -> usize {
-        self.reads.capacity() * size_of::<FileReads>()
-            + match &self.file {
-                Some(FileProgress::Open(file)) => size_of::<FileCursor<'_>>() + file.pass_bytes,
-                Some(FileProgress::Position(position)) => position.bytes,
-                None => 0,
-            }
-    }
-
-    fn record_reads(&mut self, file: &crate::File, counts: &[u64; COUNTERS]) {
-        if let Some(row) = self.reads.iter_mut().rev().find(|row| row.file == *file) {
-            row.bytes += counts[0];
-            row.payloads += counts[1];
-            row.metadata += counts[2];
-            row.cached += counts[3];
-        }
     }
 
     /// Visits one bounded delivery. Its versions borrow the selected source; the second callback
@@ -366,6 +331,66 @@ impl Rows {
         self.copied(workspace, output, active, NonZeroUsize::MIN)
     }
 
+    /// Counts one selection of captured storage from its runs' headers, without reading or owning
+    /// its rows; clipped regions and deletions count by their selected versions.
+    pub fn count_storage(
+        &mut self,
+        workspace: &mut Charge,
+        output: &(dyn Fn(usize) -> Result<(), StoreError> + Sync),
+        active: Option<&dyn Fn() -> bool>,
+        rows: NonZeroUsize,
+    ) -> Result<Option<usize>, StoreError> {
+        if !self.fixed
+            || !matches!(
+                self.kind.0,
+                Kind::Storage(
+                    Storage::Changes(Entry::Main(_) | Entry::Child(_))
+                        | Storage::Snapshot(Entry::Main(_) | Entry::Child(_))
+                )
+            )
+        {
+            return Err(StoreError::InvalidCursor);
+        }
+        let mut count = 0;
+        let visit = Visit { rows, consumer: Consumer::Count(&mut count) };
+        let visited = self.step(workspace, output, active, visit)?;
+        Ok(if visited { Some(count) } else { None })
+    }
+
+    fn initial(&self) -> u32 {
+        if self.direction == Direction::Reverse { *self.blocks.end() } else { *self.blocks.start() }
+    }
+
+    fn boundary(&self, blocks: &RangeInclusive<u32>) -> u32 {
+        if self.direction == Direction::Reverse { *blocks.start() } else { *blocks.end() }
+    }
+
+    fn row_direction(&self) -> Direction {
+        if matches!(self.kind.0, Kind::Storage(Storage::Snapshot(_))) {
+            Direction::Forward
+        } else {
+            self.direction
+        }
+    }
+
+    fn retained(&self) -> usize {
+        self.reads.capacity() * size_of::<FileReads>()
+            + match &self.file {
+                Some(FileProgress::Open(file)) => size_of::<FileCursor<'_>>() + file.pass_bytes,
+                Some(FileProgress::Position(position)) => position.bytes,
+                None => 0,
+            }
+    }
+
+    fn record_reads(&mut self, file: &crate::File, counts: &[u64; COUNTERS]) {
+        if let Some(row) = self.reads.iter_mut().rev().find(|row| row.file == *file) {
+            row.bytes += counts[0];
+            row.payloads += counts[1];
+            row.metadata += counts[2];
+            row.cached += counts[3];
+        }
+    }
+
     /// As [`Rows::read_with`], for a delivery of at most `rows` versions.
     fn copied(
         &mut self,
@@ -391,7 +416,7 @@ impl Rows {
             active,
             rows,
             &mut |versions, _| {
-                let mut bytes = 0_usize;
+                let mut bytes: usize = 0;
                 for version in versions {
                     let version = version?;
                     let (slots, held_slots) = grown(&copied, 1)?;
@@ -414,32 +439,6 @@ impl Rows {
             },
         )?;
         Ok(if visited { Some(copied) } else { None })
-    }
-
-    /// Counts one selection of captured storage from its runs' headers, without reading or owning
-    /// its rows; clipped regions and deletions count by their selected versions.
-    pub fn count_storage(
-        &mut self,
-        workspace: &mut Charge,
-        output: &(dyn Fn(usize) -> Result<(), StoreError> + Sync),
-        active: Option<&dyn Fn() -> bool>,
-        rows: NonZeroUsize,
-    ) -> Result<Option<usize>, StoreError> {
-        if !self.fixed
-            || !matches!(
-                self.kind.0,
-                Kind::Storage(
-                    Storage::Changes(Entry::Main(_) | Entry::Child(_))
-                        | Storage::Snapshot(Entry::Main(_) | Entry::Child(_))
-                )
-            )
-        {
-            return Err(StoreError::InvalidCursor);
-        }
-        let mut count = 0;
-        let visit = Visit { rows, consumer: Consumer::Count(&mut count) };
-        let visited = self.step(workspace, output, active, visit)?;
-        Ok(if visited { Some(count) } else { None })
     }
 
     fn step<'call>(
@@ -647,9 +646,12 @@ impl Rows {
         let held = self.retained() + call.cursor_bytes + call.rollback_bytes;
         let mut last = after;
         let mut versions: Vec<crate::file::Version<'_>> = Vec::new();
-        let mut bytes = 0_usize;
+        let mut bytes: usize = 0;
         let visit = &mut call.visit;
-        while versions.len() < visit.rows.get() && bytes < BATCH_BYTES {
+        // Bound: each pass adds at least one version until the row or byte limit or end of input.
+        while versions.len() < visit.rows.get()
+            && bytes < crate::file::raw::paged::rows::BATCH_BYTES
+        {
             let Some(((block, key), presented)) = crate::generation::lineage_storage(
                 changes,
                 entry,
@@ -657,7 +659,10 @@ impl Rows {
                 blocks.clone(),
                 last.as_ref(),
                 self.direction,
-                (visit.rows.get() - versions.len(), BATCH_BYTES - bytes),
+                (
+                    visit.rows.get() - versions.len(),
+                    crate::file::raw::paged::rows::BATCH_BYTES - bytes,
+                ),
             ) else {
                 break;
             };
@@ -963,10 +968,10 @@ struct BodyWalk {
 /// The next open bodies after `after` in the walk's order, at most `rows` of them and past the
 /// first within the delivery's bytes, passed to `receive` as versions with their count and bytes;
 /// the last block passed, or none past the walk.
-fn bodies_next(
+fn bodies_next<F: FnOnce(&mut Versions<'_>, usize, usize) -> Result<(), StoreError>>(
     read: &ReadTransaction,
     walk: BodyWalk,
-    receive: impl FnOnce(&mut Versions<'_>, usize, usize) -> Result<(), StoreError>,
+    receive: F,
 ) -> Result<Option<u32>, StoreError> {
     let BodyWalk { blocks, committed, direction, after, rows } = walk;
     let blocks = match (after, direction) {
@@ -985,10 +990,10 @@ fn bodies_next(
     }
     let bodies = read.open_table(crate::block::BODIES)?;
     let mut held = Vec::new();
-    let mut bytes = 0_usize;
+    let mut bytes: usize = 0;
     for row in ordered(crate::block::rows(read, blocks, committed)?, direction) {
         let full = held.len() >= rows.get();
-        if full || bytes >= BATCH_BYTES {
+        if full || bytes >= crate::file::raw::paged::rows::BATCH_BYTES {
             break;
         }
         let (key, row) = row?;
@@ -1185,7 +1190,7 @@ mod tests {
     use shukuzo_core::merkle::{Entry, StorageBytes};
 
     use crate::file::{Kind, Storage};
-    use crate::import::cursor::{Direction, Rows};
+    use crate::import::cursor::{Direction, Rows, Source};
 
     #[test]
     fn source_selection_matches_only_requested_entry() {
@@ -1290,30 +1295,35 @@ mod tests {
             for direction in [Direction::Forward, Direction::Reverse] {
                 let reverse = direction == Direction::Reverse;
                 rows.select_reverse(direction).unwrap();
-                for (from, to, closed) in super::ordered(
+                for (from, to, closed) in crate::import::cursor::ordered(
                     [(1, 16, false), (17, 32, true), (33, 48, true), (49, 64, false)].into_iter(),
                     direction,
                 ) {
                     rows.first = if reverse { to } else { from };
                     // reason: storage rows outside the closed ranges have no source, so
                     // selection moves to the next closed range in the scan's direction.
-                    let expected = if closed || body {
-                        Some(from..=to)
-                    } else {
-                        super::ordered([17..=32, 33..=48].into_iter(), direction).find(|closed| {
-                            if reverse { closed.end() < &from } else { closed.start() > &to }
-                        })
-                    };
+                    let expected =
+                        if closed || body {
+                            Some(from..=to)
+                        } else {
+                            crate::import::cursor::ordered(
+                                [17..=32, 33..=48].into_iter(),
+                                direction,
+                            )
+                            .find(|closed| {
+                                if reverse { closed.end() < &from } else { closed.start() > &to }
+                            })
+                        };
                     let Some((source, blocks)) = rows.next_source(&catalogue) else {
                         assert_eq!(expected, None, "{from}..={to}");
                         continue;
                     };
                     assert_eq!(Some(blocks), expected);
                     if body && !closed {
-                        assert!(matches!(source, super::Source::Bodies));
+                        assert!(matches!(source, Source::Bodies));
                     } else {
                         assert!(
-                            matches!(source, super::Source::File { kind, .. } if kind == wanted)
+                            matches!(source, Source::File { kind, record: _ } if kind == wanted)
                         );
                     }
                 }
@@ -1336,7 +1346,7 @@ mod tests {
                     .unwrap();
                 rows.first = 48;
                 assert!(
-                    matches!(rows.next_source(&catalogue).unwrap().0,super::Source::File { kind, record } if kind == snapshot && *record.record().range.blocks().start() == 48)
+                    matches!(rows.next_source(&catalogue).unwrap().0, Source::File { kind, record } if kind == snapshot && *record.record().range.blocks().start() == 48)
                 );
             }
         }
@@ -1466,7 +1476,13 @@ mod tests {
         assert_eq!(output_calls.load(Ordering::Relaxed), 1);
         assert_eq!(
             rows.reads,
-            [super::FileReads { file, bytes: 0, payloads: 0, metadata: 0, cached: 0 }]
+            [crate::import::cursor::FileReads {
+                file,
+                bytes: 0,
+                payloads: 0,
+                metadata: 0,
+                cached: 0
+            }]
         );
         assert_eq!(rows.first, 1);
         assert!(rows.after.is_none());
@@ -1591,7 +1607,10 @@ mod tests {
             while let Some(page) = rows.copied(&mut workspace, &|_| Ok(()), None, target).unwrap() {
                 found.extend(page.into_iter().map(|row| row.block));
             }
-            assert_eq!(found, super::ordered(values.clone(), direction).collect::<Vec<_>>());
+            assert_eq!(
+                found,
+                crate::import::cursor::ordered(values.clone(), direction).collect::<Vec<_>>()
+            );
             assert_eq!(budget.remaining(), limit);
 
             let clipped = 3..=62;
@@ -1609,12 +1628,12 @@ mod tests {
         }
     }
 
+    const MAX_BUDGET_BYTES: usize = 64 * 1024 * 1024;
     /// The file reader's charge holds its workspace. What the call reserves beside it is the pass,
     /// the cursor, the next row the visit admits and its copy. A resumed reader's pass holds no
     /// workspace either.
     #[test]
     fn a_file_readers_workspace_is_charged_once() {
-        const MAX_BUDGET_BYTES: usize = 64 * 1024 * 1024;
         let key = [23_u8; 32];
         let (_directory, store, kind) = closed_changes(&key, &small_values());
         let mut rows = captured(&store, &kind, 64);
@@ -1632,15 +1651,15 @@ mod tests {
             Ok(())
         };
         let page = rows.read_with(&mut workspace, &output, None).unwrap().unwrap();
-        let Some(super::FileProgress::Open(file)) = &rows.file else {
+        let Some(crate::import::cursor::FileProgress::Open(file)) = &rows.file else {
             panic!("a captured file stays open between reads");
         };
         let pass = file.rows.block_scan_bytes().unwrap() - reader;
         assert!(file.workspace >= reader, "{reader} of {}", file.workspace);
         assert_eq!(MAX_BUDGET_BYTES - budget.remaining(), file.workspace);
         let copied: usize = page.iter().map(crate::file::raw::Row::capacity).sum();
-        let cursor = size_of::<super::FileCursor<'_>>()
-            + rows.reads.capacity() * size_of::<super::FileReads>()
+        let cursor = size_of::<crate::import::cursor::FileCursor<'_>>()
+            + rows.reads.capacity() * size_of::<crate::import::cursor::FileReads>()
             + 2 * key.len();
         let beside = size_of_val(page.as_slice()) + copied + cursor;
         assert!(reader > beside, "a second {reader} would not show beside {beside}");
@@ -1663,7 +1682,7 @@ mod tests {
         let mut rows = captured(&store, &kind, 64);
         let (refused, _, held) = read_within(&mut rows, pass - 1);
         assert_eq!(refused.unwrap_err().kind(), crate::ErrorKind::Exhausted);
-        assert_eq!(held, rows.reads.capacity() * size_of::<super::FileReads>());
+        assert_eq!(held, rows.reads.capacity() * size_of::<crate::import::cursor::FileReads>());
         assert!(rows.file.is_none() && rows.after.is_none());
         assert_eq!(read_within(&mut rows, whole).0.unwrap(), 1);
     }
@@ -1764,7 +1783,7 @@ mod tests {
 
     /// The bytes of each of two rows of one 32-byte key whose payloads, beside the key a pass
     /// holds once after its 4-byte length, come to the pass's limit.
-    const FILLING_ROW: usize = (super::BATCH_BYTES + 32 - 4) / 2;
+    const FILLING_ROW: usize = (crate::file::raw::paged::rows::BATCH_BYTES + 32 - 4) / 2;
 
     /// Two rows whose key and payloads come to the pass's limit fill a delivery.
     #[test]
@@ -1803,7 +1822,8 @@ mod tests {
         let store = &history.store;
         let publication = store.core().published.load_full();
         for direction in [Direction::Forward, Direction::Reverse] {
-            let expected: Vec<u32> = super::ordered(blocks.clone(), direction).collect();
+            let expected: Vec<u32> =
+                crate::import::cursor::ordered(blocks.clone(), direction).collect();
             let mut rows = Rows::new(
                 Arc::clone(store.core()),
                 &store.chain().genesis_hash(),

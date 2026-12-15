@@ -1,15 +1,15 @@
-use crate::StoreError;
-use crate::schema::Pallet;
+use core::num::NonZeroU32;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::Arc;
+
 use frame_decode::storage::StorageInfo;
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use scale_info::PortableRegistry;
-use std::sync::Arc;
-
-use core::num::NonZeroU32;
 use shukuzo_core::merkle::Entry;
-use sp_storage::well_known_keys::{CODE, DEFAULT_CHILD_STORAGE_KEY_PREFIX, HEAP_PAGES};
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
+
+use crate::StoreError;
+use crate::schema::Pallet;
 
 /// The pruning a store keeps, created once with the store.
 ///
@@ -130,11 +130,13 @@ fn with_entry(node: usize, entry: &Entry) -> Result<usize, StoreError> {
 /// Adds what every kept item depends on: the SDK `RuntimeCode` pair, `:code` and
 /// `:heappages`, which code history derives from, and the child roots of kept child tries.
 pub(crate) fn dependencies(entries: &mut BTreeSet<Entry>) {
-    let _ = entries.insert(Entry::Main(Entry::of(CODE).into_owned()));
-    let _ = entries.insert(Entry::Main(Entry::of(HEAP_PAGES).into_owned()));
+    let _ = entries.insert(Entry::Main(Entry::of(sp_storage::well_known_keys::CODE).into_owned()));
+    let _ = entries
+        .insert(Entry::Main(Entry::of(sp_storage::well_known_keys::HEAP_PAGES).into_owned()));
     if entries.iter().any(|entry| matches!(entry, Entry::Child(_))) {
-        let _ =
-            entries.insert(Entry::Main(Entry::of(DEFAULT_CHILD_STORAGE_KEY_PREFIX).into_owned()));
+        let _ = entries.insert(Entry::Main(
+            Entry::of(sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX).into_owned(),
+        ));
     }
 }
 

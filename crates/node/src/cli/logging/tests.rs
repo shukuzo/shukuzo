@@ -1,10 +1,15 @@
-use crate::cli::logging::event;
-use chrono::DateTime;
 use core::time::Duration;
-use parking_lot::Mutex;
+use std::io::{IsTerminal as _, Read as _};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+
+use chrono::DateTime;
+use nix::errno::Errno;
+use nix::fcntl::{FcntlArg, FdFlag};
+use parking_lot::Mutex;
 use tracing_subscriber::layer::SubscriberExt as _;
+
+use crate::cli::logging::event;
 
 #[derive(Clone, Default)]
 struct Buffer(Arc<Mutex<Vec<u8>>>);
@@ -22,12 +27,12 @@ impl std::io::Write for Buffer {
 
 /// The node's formatter writing to `writer`, without colour and time, so a test reads each
 /// event's level, target, message and fields.
-fn output<W: std::io::Write + Clone + Send + Sync + 'static, S>(
-    writer: W,
-) -> impl tracing_subscriber::Layer<S>
-where
+fn output<
+    W: std::io::Write + Clone + Send + Sync + 'static,
     S: tracing::Subscriber + for<'span> tracing_subscriber::registry::LookupSpan<'span>,
-{
+>(
+    writer: W,
+) -> impl tracing_subscriber::Layer<S> {
     tracing_subscriber::fmt::layer()
         .with_writer(move || writer.clone())
         .with_ansi(false)
@@ -144,7 +149,7 @@ pub(crate) fn filtered(
 }
 
 /// What `emit`'s events write.
-pub(crate) fn capture(emit: impl FnOnce()) -> String {
+pub(crate) fn capture<F: FnOnce()>(emit: F) -> String {
     let buffer = Buffer::default();
     shukuzo_test_support::capture::scope(
         tracing_subscriber::registry().with(output(buffer.clone())),
@@ -271,8 +276,8 @@ fn every_event_states_its_fields() {
 )]
 fn logger_initialization_uses_directives() {
     shukuzo_test_utils::process::alone(|| {
-        const CASE: &str = "SHUKUZO_LOGGING_CASE";
-        if let Some(case) = std::env::var_os(CASE) {
+        let case_key = "SHUKUZO_LOGGING_CASE";
+        if let Some(case) = std::env::var_os(case_key) {
             let case = case.to_str().unwrap();
             let mut arguments = vec!["shukuzo", "--chain=chain.json"];
             if case == "command" {
@@ -317,7 +322,7 @@ fn logger_initialization_uses_directives() {
             let mut process = Command::new(std::env::current_exe().unwrap());
             let _ = process
                 .args(["--exact", name, "--nocapture", "--test-threads", "1"])
-                .env(CASE, case)
+                .env(case_key, case)
                 .env_remove("RUST_LOG")
                 .env("NO_COLOR", "1")
                 .stdin(Stdio::null())
@@ -380,13 +385,9 @@ fn logger_initialization_uses_directives() {
     reason = "the test runs itself as a child process and hands the case and the logger's variables through the environment"
 )]
 fn terminal_initialization_honours_absent_empty_and_nonempty_no_color() {
-    use nix::errno::Errno;
-    use nix::fcntl::{FcntlArg, FdFlag, fcntl};
-    use std::io::{IsTerminal as _, Read as _};
-
     shukuzo_test_utils::process::alone(|| {
-        const CASE: &str = "SHUKUZO_LOGGING_TERMINAL";
-        if let Some(case) = std::env::var_os(CASE) {
+        let case_key = "SHUKUZO_LOGGING_TERMINAL";
+        if let Some(case) = std::env::var_os(case_key) {
             assert!(std::io::stderr().is_terminal());
             let log = crate::cli::Log { directives: Vec::new(), colored: case != "disabled" };
             crate::cli::logging::init(
@@ -409,12 +410,13 @@ fn terminal_initialization_honours_absent_empty_and_nonempty_no_color() {
         ] {
             let terminal = nix::pty::openpty(None, None).unwrap();
             for descriptor in [&terminal.master, &terminal.slave] {
-                let _ = fcntl(descriptor, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).unwrap();
+                let _ =
+                    nix::fcntl::fcntl(descriptor, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).unwrap();
             }
             let mut process = Command::new(std::env::current_exe().unwrap());
             let _ = process
                 .args(["--exact", name, "--nocapture", "--test-threads", "1"])
-                .env(CASE, case)
+                .env(case_key, case)
                 .env("TERM", "xterm-256color")
                 .env_remove("RUST_LOG")
                 .env_remove("NO_COLOR")
@@ -435,8 +437,8 @@ fn terminal_initialization_honours_absent_empty_and_nonempty_no_color() {
                         let mut written = Vec::new();
                         match (&master).read_to_end(&mut written) {
                             Ok(_) => {}
-                            // reason: Linux returns EIO on a pseudo-terminal master after its last
-                            // slave closes.
+                            // reason: the Linux kernel returns EIO on the master after the
+                            // last pseudo-terminal slave closes.
                             Err(error) => assert_eq!(error.raw_os_error(), Some(Errno::EIO as i32)),
                         }
                         written

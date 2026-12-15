@@ -1,9 +1,10 @@
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use arrow::array::Array;
 use parity_scale_codec::{Compact, Encode as _};
 use shukuzo_core::memory::{Charge, MemoryError};
 use shukuzo_core::schema::alignment::{AlignmentError, Domain};
-use std::borrow::Cow;
-use std::sync::Arc;
 
 use crate::file::raw::Presence;
 use crate::import::index::domain::TypeDomain;
@@ -172,8 +173,9 @@ pub(crate) fn prefix(
 
 #[cfg(test)]
 mod tests {
-    use super::Boundary;
     use arrow::datatypes::FieldRef;
+
+    use crate::import::index::boundary::Boundary;
 
     impl Boundary {
         pub(crate) fn field(&self) -> &FieldRef {

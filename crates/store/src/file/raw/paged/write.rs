@@ -2,26 +2,24 @@
 //! compressed as it paginates with the file's Keys dictionary, trained beforehand by [`Sample`]
 //! over the file's regions. A region's source is its rows, or a file range's kept segments
 //! merged key by key. In a segment region, a key's versions in the segment that are all present,
-//! share a tag and a length and number at least [`ARRAY_VERSIONS`] form an array when it fits
-//! [`ARRAY`]; array pages are staged in a scratch file and follow the `PageIndex`. A range region
-//! names its kept segments' arrays and copies their array pages after its `PageIndex`.
+//! share a tag and a length and number at least
+//! [`ARRAY_VERSIONS`](crate::file::raw::paged::ARRAY_VERSIONS) form an array when it fits
+//! [`ARRAY`](crate::file::raw::paged::ARRAY); array pages are staged in a scratch file and follow
+//! the `PageIndex`. A range region names its kept segments' arrays and copies their array pages
+//! after its `PageIndex`.
 
-use crate::StoreError;
 use core::mem;
 use std::collections::BTreeMap;
 use std::io::{Read as _, Seek as _, Write};
 use std::os::unix::fs::FileExt as _;
 
+use crate::StoreError;
 use crate::file::Domain;
 use crate::file::raw::paged::{
-    ARRAY, ARRAY_INDEX, ARRAY_PAGE, ARRAY_ROW, ARRAY_VERSIONS, ARRAYS, ArrayIndex, ArrayPageRow,
-    Counts, DICTIONARY, DICTIONARY_FROM, Descriptor, INDEX, Maxima, PAGE, PAGES, PageIndex,
-    PageRow, Pages, Part, SAMPLE, SAMPLES_PER_BYTE, SEGMENT, segments, stored, wide, widen,
+    ARRAY_ROW, ArrayIndex, ArrayPageRow, Counts, Descriptor, Maxima, PageIndex, PageRow, Pages,
+    Part, stored,
 };
-use crate::file::raw::{
-    Encoder, PayloadKind, Row, checksum, compact, compact_len, exact, extend, length, reserve,
-    spare,
-};
+use crate::file::raw::{Encoder, PayloadKind, Row};
 
 /// One Keys page as the paginator emits it.
 struct Emitted<'page> {
@@ -70,9 +68,9 @@ struct Rows {
 
 impl Rows {
     fn push(&mut self, page: &Emitted<'_>, frame: &Frame) -> Result<(), StoreError> {
-        let at = length(self.rows.len())?;
+        let at = crate::file::raw::length(self.rows.len())?;
         if let Some(fence) = page.fence {
-            extend(&mut self.fences, fence)?;
+            crate::file::raw::extend(&mut self.fences, fence)?;
         }
         let owner = match page.part {
             Part::Runs | Part::Header => at,
@@ -89,14 +87,14 @@ impl Rows {
                 row.owner = at;
             }
         }
-        spare(&mut self.rows, 1)?;
+        crate::file::raw::spare(&mut self.rows, 1)?;
         self.rows.push(IndexRow {
             part: page.part,
             raw: page.raw,
             frame: *frame,
             blocks: page.blocks,
             owner,
-            fence_end: length(self.fences.len())?,
+            fence_end: crate::file::raw::length(self.fences.len())?,
             ordinal: page.ordinal,
         });
         Ok(())
@@ -165,10 +163,13 @@ struct ArrayPage {
 /// An array's encoded length: flags, bitmap unless full, value length, the window of `width`
 /// bytes from `low`, the first value and each later version's window.
 fn array_len(versions: usize, len: usize, low: usize, width: usize) -> usize {
-    1 + if versions == widen(SEGMENT) { 0 } else { 4 }
-        + compact_len(wide(len))
-        + compact_len(wide(low))
-        + compact_len(wide(width))
+    1 + if versions == crate::file::raw::paged::widen(crate::file::raw::paged::SEGMENT) {
+        0
+    } else {
+        4
+    } + crate::file::raw::compact_len(crate::file::raw::paged::wide(len))
+        + crate::file::raw::compact_len(crate::file::raw::paged::wide(low))
+        + crate::file::raw::compact_len(crate::file::raw::paged::wide(width))
         + len
         + (versions - 1) * width
 }
@@ -262,12 +263,12 @@ struct Paginator<'emit> {
 impl<'emit> Paginator<'emit> {
     /// A paginator of `pass` into `emit`; one that counts holds a logical write count per block
     /// of the domain.
-    fn new(pass: Pass, emit: &'emit mut dyn Emit) -> Result<Self, StoreError> {
+    fn try_new(pass: Pass, emit: &'emit mut dyn Emit) -> Result<Self, StoreError> {
         let Pass { kind, domain, arrays, counting } = pass;
         let logical = if counting {
-            let blocks = widen(domain.last - domain.first) + 1;
+            let blocks = crate::file::raw::paged::widen(domain.last - domain.first) + 1;
             let mut logical = Vec::new();
-            exact(&mut logical, blocks)?;
+            crate::file::raw::exact(&mut logical, blocks)?;
             logical.resize(blocks, 0);
             Some(logical)
         } else {
@@ -277,7 +278,9 @@ impl<'emit> Paginator<'emit> {
             kind,
             domain,
             block_width: if u16::try_from(domain.last - domain.first).is_ok() { 2 } else { 4 },
-            bitmap: widen(segments(domain).div_ceil(8)),
+            bitmap: crate::file::raw::paged::widen(
+                crate::file::raw::paged::segments(domain).div_ceil(8),
+            ),
             emit,
             pages: 0,
             body: Vec::new(),
@@ -325,9 +328,9 @@ impl<'emit> Paginator<'emit> {
     fn start(&mut self, key: &[u8]) -> Result<(), StoreError> {
         self.finish()?;
         self.key.clear();
-        extend(&mut self.key, key)?;
+        crate::file::raw::extend(&mut self.key, key)?;
         self.open = true;
-        self.maxima.key = self.maxima.key.max(length(key.len())?);
+        self.maxima.key = self.maxima.key.max(crate::file::raw::length(key.len())?);
         self.counts.runs += 1;
         if self.counts.runs > u64::from(u32::MAX) {
             return Err(StoreError::InvalidExtent);
@@ -356,7 +359,9 @@ impl<'emit> Paginator<'emit> {
         self.counts.rows += 1;
         if let Some(counts) = &mut self.logical {
             // reason: an offset lies in the domain, which the counts cover block by block.
-            let count = counts.get_mut(widen(offset)).expect("a count for the block");
+            let count = counts
+                .get_mut(crate::file::raw::paged::widen(offset))
+                .expect("a count for the block");
             *count += 1;
         }
     }
@@ -371,14 +376,19 @@ impl<'emit> Paginator<'emit> {
         let offset = self.offset(row.block)?;
         self.count(offset);
         if let Some((_, bytes)) = value {
-            self.maxima.value = self.maxima.value.max(length(bytes.len() + 1)?);
+            self.maxima.value = self.maxima.value.max(crate::file::raw::length(bytes.len() + 1)?);
         }
         if self.arrays && !self.held.inline {
             let held = &self.held;
             let joins = match value {
                 Some((tag, bytes)) => {
                     if held.offsets.is_empty() {
-                        array_len(widen(SEGMENT), bytes.len(), 0, 0) <= ARRAY
+                        array_len(
+                            crate::file::raw::paged::widen(crate::file::raw::paged::SEGMENT),
+                            bytes.len(),
+                            0,
+                            0,
+                        ) <= crate::file::raw::paged::ARRAY
                     } else {
                         held.tag == tag && held.len == bytes.len()
                     }
@@ -390,9 +400,9 @@ impl<'emit> Paginator<'emit> {
                     self.held.tag = tag;
                     self.held.len = bytes.len();
                 }
-                spare(&mut self.held.offsets, 1)?;
+                crate::file::raw::spare(&mut self.held.offsets, 1)?;
                 self.held.offsets.push(offset);
-                extend(&mut self.held.values, bytes)?;
+                crate::file::raw::extend(&mut self.held.values, bytes)?;
                 return Ok(());
             }
             self.held.inline = true;
@@ -406,7 +416,7 @@ impl<'emit> Paginator<'emit> {
 
     /// Appends a version to the current entry's inline run: its stored value's tag and bytes.
     fn inline(&mut self, offset: u32, tag: u8, bytes: &[u8]) -> Result<(), StoreError> {
-        self.version(offset, wide(bytes.len()) + 1)?;
+        self.version(offset, crate::file::raw::paged::wide(bytes.len()) + 1)?;
         self.part(&[tag])?;
         self.part(bytes)
     }
@@ -414,20 +424,20 @@ impl<'emit> Paginator<'emit> {
     /// Appends a version at block offset `offset` to the current entry's inline run; its stored
     /// value, `len` bytes with its tag first and none for a deletion, follows in parts.
     fn version(&mut self, offset: u32, len: u64) -> Result<(), StoreError> {
-        spare(&mut self.blocks, 1)?;
+        crate::file::raw::spare(&mut self.blocks, 1)?;
         self.blocks.push(offset);
         let emitted = match &self.long {
             Some(long) => long.emitted,
             None => 0,
         };
-        spare(&mut self.ends, 1)?;
-        self.ends.push(emitted + wide(self.values.len()) + len);
+        crate::file::raw::spare(&mut self.ends, 1)?;
+        self.ends.push(emitted + crate::file::raw::paged::wide(self.values.len()) + len);
         self.overflow()
     }
 
     /// Appends the next part of the last version's stored value.
     fn part(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
-        extend(&mut self.values, bytes)?;
+        crate::file::raw::extend(&mut self.values, bytes)?;
         self.overflow()
     }
 
@@ -435,12 +445,13 @@ impl<'emit> Paginator<'emit> {
     /// entry only grows, so it moves at the same point whether its values arrive whole or in
     /// parts.
     fn overflow(&mut self) -> Result<(), StoreError> {
-        if self.long.is_none() && 4 + self.encoded() > PAGE {
+        if self.long.is_none() && 4 + self.encoded() > crate::file::raw::paged::PAGE {
             self.flush()?;
             self.long = Some(Long { first: self.pages, emitted: 0, version: 0 });
         }
-        while self.long.is_some() && self.values.len() >= PAGE {
-            self.values_page(PAGE)?;
+        // Bound: each value page drains PAGE bytes until fewer remain.
+        while self.long.is_some() && self.values.len() >= crate::file::raw::paged::PAGE {
+            self.values_page(crate::file::raw::paged::PAGE)?;
         }
         Ok(())
     }
@@ -466,7 +477,7 @@ impl<'emit> Paginator<'emit> {
     /// The bitmap of the held versions in their segment, whose first block lies `shift` blocks
     /// into it.
     fn held_bitmap(&self, shift: u32) -> u32 {
-        let mut bitmap = 0_u32;
+        let mut bitmap: u32 = 0;
         for offset in &self.held.offsets {
             // reason: a shifted offset is below the 32 bits of the bitmap.
             bitmap |= 1_u32
@@ -486,33 +497,37 @@ impl<'emit> Paginator<'emit> {
         let len = self.held.len;
         let (low, width) = window(&self.held.values, versions, len);
         let encoded = array_len(versions, len, low, width);
-        if versions < ARRAY_VERSIONS || encoded > ARRAY {
+        if versions < crate::file::raw::paged::ARRAY_VERSIONS
+            || encoded > crate::file::raw::paged::ARRAY
+        {
             self.spill()?;
             self.held.inline = false;
             return Ok(());
         }
-        let shift = self.domain.first % SEGMENT;
-        let full = versions == widen(SEGMENT);
+        let shift = self.domain.first % crate::file::raw::paged::SEGMENT;
+        let full = versions == crate::file::raw::paged::widen(crate::file::raw::paged::SEGMENT);
         let bitmap = self.held_bitmap(shift);
         let building = &self.array_page;
-        if 2 + 2 * (building.offsets.len() + 1) + building.body.len() + encoded > ARRAY_PAGE {
+        if 2 + 2 * (building.offsets.len() + 1) + building.body.len() + encoded
+            > crate::file::raw::paged::ARRAY_PAGE
+        {
             self.flush_arrays()?;
         }
         let page = &mut self.array_page;
         if page.offsets.is_empty() {
             page.first = self.slot;
         }
-        spare(&mut page.offsets, 1)?;
+        crate::file::raw::spare(&mut page.offsets, 1)?;
         // reason: the page is flushed before its body passes ARRAY_PAGE, which fits a u16.
         page.offsets.push(u16::try_from(page.body.len()).expect("an array page body fits u16"));
-        spare(&mut page.body, encoded)?;
+        crate::file::raw::spare(&mut page.body, encoded)?;
         page.body.push(self.held.tag | (u8::from(full) << 4_u32));
         if !full {
             page.body.extend(bitmap.to_le_bytes());
         }
-        compact(&mut page.body, wide(len));
-        compact(&mut page.body, wide(low));
-        compact(&mut page.body, wide(width));
+        crate::file::raw::compact(&mut page.body, crate::file::raw::paged::wide(len));
+        crate::file::raw::compact(&mut page.body, crate::file::raw::paged::wide(low));
+        crate::file::raw::compact(&mut page.body, crate::file::raw::paged::wide(width));
         let values = &self.held.values;
         // reason: the held values hold `versions` versions of `len` bytes, and the window lies in each.
         page.body.extend_from_slice(values.get(..len).expect("the held values hold a version"));
@@ -527,7 +542,7 @@ impl<'emit> Paginator<'emit> {
             *self.held.offsets.first().expect("a held segment has a first version"),
             *self.held.offsets.last().expect("a held segment has a last version"),
         );
-        spare(&mut self.named, 1)?;
+        crate::file::raw::spare(&mut self.named, 1)?;
         self.named.push(Named {
             segment: 0,
             slot: self.slot,
@@ -556,7 +571,7 @@ impl<'emit> Paginator<'emit> {
         let table = 2 + 2 * page.offsets.len();
         let mut bytes = mem::take(&mut self.array_bytes);
         bytes.clear();
-        reserve(&mut bytes, table + page.body.len())?;
+        crate::file::raw::reserve(&mut bytes, table + page.body.len())?;
         // reason: an array page holds at most ARRAY_PAGE bytes, which fit a u16.
         let count = u16::try_from(page.offsets.len()).expect("an array page's count fits u16");
         // reason: an array page holds at most ARRAY_PAGE bytes, which fit a u16.
@@ -587,8 +602,9 @@ impl<'emit> Paginator<'emit> {
                 .named
                 .iter()
                 .map(|named| {
-                    compact_len((u64::from(named.slot) << 1) | u64::from(named.partial.is_some()))
-                        + if named.partial.is_some() { 2 } else { 0 }
+                    crate::file::raw::compact_len(
+                        (u64::from(named.slot) << 1) | u64::from(named.partial.is_some()),
+                    ) + if named.partial.is_some() { 2 } else { 0 }
                 })
                 .sum::<usize>()
     }
@@ -597,11 +613,11 @@ impl<'emit> Paginator<'emit> {
     fn encoded(&self) -> usize {
         let count = self.blocks.len();
         let key = self.key.len();
-        compact_len(wide(key))
+        crate::file::raw::compact_len(crate::file::raw::paged::wide(key))
             + key
             + 1
             + self.named_len()
-            + compact_len(wide(count))
+            + crate::file::raw::compact_len(crate::file::raw::paged::wide(count))
             + usize::from(count != 0)
             + count * (self.block_width + 4)
             + self.values.len()
@@ -612,12 +628,14 @@ impl<'emit> Paginator<'emit> {
         let ordinal = self.entry();
         // reason: value pages are emitted only for a long run.
         let long = self.long.as_mut().expect("a value page follows a long run");
-        let (from, to) = (long.emitted, long.emitted + wide(bytes));
+        let (from, to) = (long.emitted, long.emitted + crate::file::raw::paged::wide(bytes));
         // reason: the run's value ends cover every byte emitted.
+        // Bound: skip one version at a time to the first end beyond the page start.
         while *self.ends.get(long.version).expect("an end covers the emitted bytes") <= from {
             long.version += 1;
         }
         let mut last = long.version;
+        // Bound: advance one version until its end covers the page or it is the last.
         while last + 1 < self.ends.len() && self.ends.get(last).is_some_and(|end| *end < to) {
             last += 1;
         }
@@ -654,7 +672,7 @@ impl<'emit> Paginator<'emit> {
         let table = 2 + 2 * self.offsets.len();
         let mut page = mem::take(&mut self.page);
         page.clear();
-        reserve(&mut page, table + self.body.len())?;
+        crate::file::raw::reserve(&mut page, table + self.body.len())?;
         // reason: a Runs page holds at most PAGE bytes, whose offsets fit a u16.
         let count = u16::try_from(self.offsets.len()).expect("a Runs page's count fits u16");
         // reason: a Runs page holds at most PAGE bytes, whose offsets fit a u16.
@@ -685,48 +703,51 @@ impl<'emit> Paginator<'emit> {
         Ok(())
     }
 
-    /// Appends the entry header to `out`, with `end_width` bytes per value end.
-    fn encode_header(&self, out: &mut Vec<u8>) {
+    /// Appends the entry header to `header`, with `end_width` bytes per value end.
+    fn encode_header(&self, header: &mut Vec<u8>) {
         let key = &self.key;
         let end_width =
             if self.ends.last().is_some_and(|end| *end > u64::from(u32::MAX)) { 8_u8 } else { 4 };
-        compact(out, wide(key.len()));
-        out.extend_from_slice(key);
+        crate::file::raw::compact(header, crate::file::raw::paged::wide(key.len()));
+        header.extend_from_slice(key);
         if self.named.is_empty() {
-            out.push(0);
+            header.push(0);
         } else {
-            out.push(1);
-            let bitmap = out.len();
-            out.resize(bitmap + self.bitmap, 0);
+            header.push(1);
+            let bitmap = header.len();
+            header.resize(bitmap + self.bitmap, 0);
             for named in &self.named {
                 // reason: the bitmap has a bit for each segment of the region, and a named segment lies in it.
-                let byte = out
-                    .get_mut(bitmap + widen(named.segment / 8))
+                let byte = header
+                    .get_mut(bitmap + crate::file::raw::paged::widen(named.segment / 8))
                     .expect("a named segment has a bitmap bit");
                 // the bit within its byte is the segment modulo eight
                 *byte |= 1_u8.wrapping_shl(named.segment);
             }
             for named in &self.named {
-                compact(out, (u64::from(named.slot) << 1) | u64::from(named.partial.is_some()));
+                crate::file::raw::compact(
+                    header,
+                    (u64::from(named.slot) << 1) | u64::from(named.partial.is_some()),
+                );
                 if let Some((first, last)) = named.partial {
-                    out.extend([first, last]);
+                    header.extend([first, last]);
                 }
             }
         }
-        compact(out, wide(self.blocks.len()));
+        crate::file::raw::compact(header, crate::file::raw::paged::wide(self.blocks.len()));
         if self.blocks.is_empty() {
             return;
         }
-        out.push(end_width);
+        header.push(end_width);
         for block in &self.blocks {
             // reason: a block width is two or four bytes of the four of a block.
-            out.extend(
+            header.extend(
                 block.to_le_bytes().get(..self.block_width).expect("a block width within a word"),
             );
         }
         for end in &self.ends {
             // reason: an end width is four or eight bytes of the eight of an end.
-            out.extend(
+            header.extend(
                 end.to_le_bytes()
                     .get(..usize::from(end_width))
                     .expect("an end width within a word"),
@@ -748,10 +769,10 @@ impl<'emit> Paginator<'emit> {
         if !self.values.is_empty() {
             self.values_page(self.values.len())?;
         }
-        // reason: restored above.
+        // reason: values_page borrows the restored run without taking it.
         let long = self.long.take().expect("the long run was restored above");
         header.extend(long.first.to_le_bytes());
-        self.maxima.header = self.maxima.header.max(wide(header.len()));
+        self.maxima.header = self.maxima.header.max(crate::file::raw::paged::wide(header.len()));
         let key = mem::take(&mut self.key);
         let fence = separator(self.previous.as_deref(), &key);
         let ordinal = self.entry();
@@ -759,7 +780,7 @@ impl<'emit> Paginator<'emit> {
             clippy::disallowed_methods,
             reason = "chunks panics on a size of zero, and PAGE is a nonzero constant"
         )]
-        let parts = header.chunks(PAGE);
+        let parts = header.chunks(crate::file::raw::paged::PAGE);
         for (index, part) in parts.enumerate() {
             self.page(Emitted {
                 part: if index == 0 { Part::Header } else { Part::More },
@@ -796,24 +817,29 @@ impl<'emit> Paginator<'emit> {
         let mut header = mem::take(&mut self.header);
         header.clear();
         // A long run's header ends with its first value page.
-        reserve(&mut header, self.encoded() + 4)?;
+        crate::file::raw::reserve(&mut header, self.encoded() + 4)?;
         self.encode_header(&mut header);
         match self.long.take() {
             None => {
                 let encoded = header.len() + self.values.len();
-                if 2 + 2 * (self.offsets.len() + 1) + self.body.len() + encoded > PAGE {
+                if 2 + 2 * (self.offsets.len() + 1) + self.body.len() + encoded
+                    > crate::file::raw::paged::PAGE
+                {
                     self.flush()?;
                 }
                 if self.offsets.is_empty() {
-                    extend(&mut self.first, separator(self.previous.as_deref(), &self.key))?;
+                    crate::file::raw::extend(
+                        &mut self.first,
+                        separator(self.previous.as_deref(), &self.key),
+                    )?;
                     self.ordinal = self.entry();
                 }
                 self.raw &= !self.named.is_empty();
-                spare(&mut self.offsets, 1)?;
+                crate::file::raw::spare(&mut self.offsets, 1)?;
                 // reason: a Runs page is flushed before its body passes PAGE, whose offsets fit a u16.
                 self.offsets
                     .push(u16::try_from(self.body.len()).expect("a Runs page body fits u16"));
-                spare(&mut self.body, encoded)?;
+                crate::file::raw::spare(&mut self.body, encoded)?;
                 self.body.extend_from_slice(&header);
                 self.body.extend_from_slice(&self.values);
                 self.span = Some(match self.span {
@@ -887,9 +913,13 @@ impl Merging<'_, '_> {
     ) -> Result<(), StoreError> {
         let paginator = &mut *self.paginator;
         let domain = paginator.domain;
-        let start = u64::from(domain.first / SEGMENT + segment) * u64::from(SEGMENT);
+        let start = u64::from(domain.first / crate::file::raw::paged::SEGMENT + segment)
+            * u64::from(crate::file::raw::paged::SEGMENT);
         // An array holds a version, so `present` has a bit set.
-        let (first, last) = (present.trailing_zeros(), SEGMENT - 1 - present.leading_zeros());
+        let (first, last) = (
+            present.trailing_zeros(),
+            crate::file::raw::paged::SEGMENT - 1 - present.leading_zeros(),
+        );
         if start + u64::from(first) < u64::from(domain.first)
             || start + u64::from(last) > u64::from(domain.last)
         {
@@ -900,7 +930,7 @@ impl Merging<'_, '_> {
             u8::try_from(first).expect("a bit position fits u8"),
             u8::try_from(last).expect("a bit position fits u8"),
         );
-        spare(&mut paginator.named, 1)?;
+        crate::file::raw::spare(&mut paginator.named, 1)?;
         paginator.named.push(Named {
             segment,
             slot,
@@ -940,8 +970,8 @@ impl Merging<'_, '_> {
 
 /// A file range region's array pages, copied after its `PageIndex` from its kept segments in
 /// segment order.
-pub(crate) struct Copying<'copy, 'out> {
-    output: &'copy mut Output<'out>,
+pub(crate) struct Copying<'copy, 'output> {
+    output: &'copy mut Output<'output>,
     domain: Domain,
     index: &'copy mut Vec<u8>,
     pages: u64,
@@ -957,38 +987,43 @@ impl Copying<'_, '_> {
     /// moved to this region's. Slots are unchanged, so the entries naming them stay valid.
     pub(crate) fn segment(&mut self, segment: &Pages<'_>) -> Result<(), StoreError> {
         let Some(arrays) = &segment.arrays else { return Ok(()) };
-        let shift = segment.descriptor.domain.first / SEGMENT - self.domain.first / SEGMENT;
+        let shift = segment.descriptor.domain.first / crate::file::raw::paged::SEGMENT
+            - self.domain.first / crate::file::raw::paged::SEGMENT;
         self.value = self.value.max(segment.descriptor.maxima.value);
-        let (length, crc) = segment.descriptor.sections[ARRAYS];
-        let at = segment.base + segment.descriptor.start(ARRAYS);
+        let (length, crc) = segment.descriptor.sections[crate::file::raw::paged::ARRAYS];
+        let at = segment.base + segment.descriptor.start(crate::file::raw::paged::ARRAYS);
         if self.buffer.is_empty() {
-            exact(&mut self.buffer, PAGE)?;
-            self.buffer.resize(PAGE, 0);
+            crate::file::raw::exact(&mut self.buffer, crate::file::raw::paged::PAGE)?;
+            self.buffer.resize(crate::file::raw::paged::PAGE, 0);
         }
         let (buffer, output) = (&mut self.buffer, &mut *self.output);
         let file = segment.file.file()?;
         let (mut copied, mut from, mut left) = (0, at, length);
+        // Bound: each copy subtracts up to one page from the remaining bytes until zero.
         while left != 0 {
             // reason: the chunk is at most a page, which the buffer holds.
-            let take = usize::try_from(left.min(wide(PAGE))).expect("a chunk fits usize");
+            let take = usize::try_from(
+                left.min(crate::file::raw::paged::wide(crate::file::raw::paged::PAGE)),
+            )
+            .expect("a chunk fits usize");
             let chunk = buffer.get_mut(..take).expect("the buffer holds a page");
             file.read_exact_at(chunk, from).map_err(StoreError::Read)?;
             copied = crc32c::crc32c_append(copied, chunk);
             output.write(chunk)?;
-            from += wide(chunk.len());
-            left -= wide(chunk.len());
+            from += crate::file::raw::paged::wide(chunk.len());
+            left -= crate::file::raw::paged::wide(chunk.len());
         }
         if copied != crc {
             return Err(segment.error(StoreError::ChecksumMismatch));
         }
-        spare(self.index, arrays.len() * ARRAY_ROW)?;
+        crate::file::raw::spare(self.index, arrays.len() * ARRAY_ROW)?;
         let (rows, _) = arrays.bytes.as_chunks::<ARRAY_ROW>();
         for (page, row) in rows.iter().enumerate() {
             self.index.extend_from_slice(&row[..10]);
             self.index.extend((arrays.segment(page) + shift).to_le_bytes());
             self.index.extend_from_slice(&row[14..]);
         }
-        self.pages += wide(arrays.len());
+        self.pages += crate::file::raw::paged::wide(arrays.len());
         Ok(())
     }
 }
@@ -1021,7 +1056,7 @@ fn paginate(
     source: &mut Source<'_, '_>,
     emit: &mut dyn Emit,
 ) -> Result<Paginated, StoreError> {
-    let mut paginator = Paginator::new(pass, emit)?;
+    let mut paginator = Paginator::try_new(pass, emit)?;
     match source {
         Source::Rows(rows) => rows(&mut |row| paginator.row(&row))?,
         Source::Merged(merged) => merged.entries(&mut Merging { paginator: &mut paginator })?,
@@ -1041,17 +1076,17 @@ pub(crate) enum Source<'source, 'callback> {
 }
 
 /// Writes the region's sections, counting their bytes and CRC32Cs.
-struct Output<'out> {
-    out: &'out mut dyn Write,
+struct Output<'output> {
+    writer: &'output mut dyn Write,
     at: u64,
     crc: u32,
 }
 
 impl Output<'_> {
     fn write(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
-        self.out.write_all(bytes).map_err(StoreError::Write)?;
+        self.writer.write_all(bytes).map_err(StoreError::Write)?;
         self.crc = crc32c::crc32c_append(self.crc, bytes);
-        self.at += wide(bytes.len());
+        self.at += crate::file::raw::paged::wide(bytes.len());
         Ok(())
     }
 
@@ -1072,9 +1107,9 @@ struct Staged {
 
 /// Compresses each emitted page with the region's dictionary and records its row; array pages
 /// are compressed with the same context, which holds no dictionary in a region forming arrays.
-struct Compressor<'compress, 'out> {
+struct Compressor<'compress, 'output> {
     encoder: &'compress mut Encoder,
-    output: &'compress mut Output<'out>,
+    output: &'compress mut Output<'output>,
     rows: Rows,
     scratch: &'compress std::path::Path,
     staged: Staged,
@@ -1085,9 +1120,9 @@ impl Emit for Compressor<'_, '_> {
         let stored = if page.raw { page.bytes } else { self.encoder.compress(page.bytes)? };
         let frame = Frame {
             at: self.output.at,
-            stored: length(stored.len())?,
-            decoded: length(page.bytes.len())?,
-            crc: checksum(page.bytes),
+            stored: crate::file::raw::length(stored.len())?,
+            decoded: crate::file::raw::length(page.bytes.len())?,
+            crc: crate::file::raw::checksum(page.bytes),
         };
         self.output.write(stored)?;
         self.rows.push(&page, &frame)
@@ -1102,15 +1137,15 @@ impl Emit for Compressor<'_, '_> {
             ),
         };
         file.write_all(compressed).map_err(StoreError::Write)?;
-        self.staged.at += wide(compressed.len());
-        spare(&mut self.staged.index, ARRAY_ROW)?;
+        self.staged.at += crate::file::raw::paged::wide(compressed.len());
+        crate::file::raw::spare(&mut self.staged.index, ARRAY_ROW)?;
         ArrayIndex::encode_row(
             &mut self.staged.index,
             &ArrayPageRow {
-                len: length(compressed.len())?,
+                len: crate::file::raw::length(compressed.len())?,
                 // reason: an array page holds at most ARRAY_PAGE bytes, which fit a u16.
                 decoded: u16::try_from(page.len()).expect("an array page's length"),
-                crc: checksum(page),
+                crc: crate::file::raw::checksum(page),
                 segment,
                 first,
             },
@@ -1121,8 +1156,9 @@ impl Emit for Compressor<'_, '_> {
 
 /// A file's Keys page sample, from which [`Sample::train`] trains its dictionary: one
 /// contiguous buffer of sampled pages and their sizes. Every page is kept until the sample
-/// exceeds [`SAMPLE`]; then every other one is dropped and the interval between sampled pages
-/// doubles. The buffer grows with its pages to at most a page past [`SAMPLE`].
+/// exceeds [`SAMPLE`](crate::file::raw::paged::SAMPLE); then every other one is dropped and the
+/// interval between sampled pages doubles. The buffer grows with its pages to at most a page past
+/// [`SAMPLE`](crate::file::raw::paged::SAMPLE).
 #[derive(Default)]
 pub(crate) struct Sample {
     bytes: Vec<u8>,
@@ -1143,13 +1179,15 @@ impl Emit for Sampler<'_> {
         if sample.pages.is_multiple_of(sample.every) {
             let needed = sample.bytes.len() + page.bytes.len();
             if needed > sample.bytes.capacity() {
-                let grown = (2 * sample.bytes.capacity()).clamp(needed, SAMPLE + PAGE);
-                exact(&mut sample.bytes, grown)?;
+                let grown = (2 * sample.bytes.capacity())
+                    .clamp(needed, crate::file::raw::paged::SAMPLE + crate::file::raw::paged::PAGE);
+                crate::file::raw::exact(&mut sample.bytes, grown)?;
             }
             sample.bytes.extend_from_slice(page.bytes);
-            spare(&mut sample.sizes, 1)?;
+            crate::file::raw::spare(&mut sample.sizes, 1)?;
             sample.sizes.push(page.bytes.len());
-            while sample.bytes.len() > SAMPLE {
+            // Bound: each pass drops alternate pages until the sample fits. One page fits SAMPLE.
+            while sample.bytes.len() > crate::file::raw::paged::SAMPLE {
                 sample.halve();
             }
         }
@@ -1167,30 +1205,20 @@ impl Sample {
     pub(crate) const EMPTY: Self =
         Self { bytes: Vec::new(), sizes: Vec::new(), every: 1, pages: 0 };
 
-    /// Drops every other sampled page, in place, and doubles the interval between sampled pages.
-    fn halve(&mut self) {
-        let (mut from, mut to) = (0, 0);
-        for (index, size) in self.sizes.iter().enumerate() {
-            if index % 2 == 0 {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "the sizes sum to the bytes' length, so from..from + size lies within them"
-                )]
-                self.bytes.copy_within(from..from + size, to);
-                to += size;
-            }
-            from += size;
+    /// The file's Keys dictionary: none below
+    /// [`DICTIONARY_FROM`](crate::file::raw::paged::DICTIONARY_FROM) sampled bytes, else trained by
+    /// zstd in place over the sample with a capacity of the sample over
+    /// [`SAMPLES_PER_BYTE`](crate::file::raw::paged::SAMPLES_PER_BYTE), at most
+    /// [`DICTIONARY`](crate::file::raw::paged::DICTIONARY), which training holds with its work.
+    pub(crate) fn train(&self) -> Result<Vec<u8>, StoreError> {
+        if self.bytes.len() < crate::file::raw::paged::DICTIONARY_FROM {
+            return Ok(Vec::new());
         }
-        self.bytes.truncate(to);
-        let mut kept = 0_usize;
-        for index in (0..self.sizes.len()).step_by(2) {
-            if let Ok([kept_size, size]) = self.sizes.get_disjoint_mut([kept, index]) {
-                mem::swap(kept_size, size);
-            }
-            kept += 1;
-        }
-        self.sizes.truncate(kept);
-        self.every *= 2;
+        let capacity = (self.bytes.len() / crate::file::raw::paged::SAMPLES_PER_BYTE)
+            .min(crate::file::raw::paged::DICTIONARY);
+        let dictionary = zstd::dict::from_continuous(&self.bytes, &self.sizes, capacity)
+            .map_err(StoreError::TrainDictionary)?;
+        Ok(dictionary)
     }
 
     /// Paginates one region of the file from `source` into the sample; the pagination's
@@ -1212,17 +1240,30 @@ impl Sample {
         Ok(())
     }
 
-    /// The file's Keys dictionary: none below [`DICTIONARY_FROM`] sampled bytes, else trained by
-    /// zstd in place over the sample with a capacity of the sample over [`SAMPLES_PER_BYTE`], at
-    /// most [`DICTIONARY`], which training holds with its work.
-    pub(crate) fn train(&self) -> Result<Vec<u8>, StoreError> {
-        if self.bytes.len() < DICTIONARY_FROM {
-            return Ok(Vec::new());
+    /// Drops every other sampled page, in place, and doubles the interval between sampled pages.
+    fn halve(&mut self) {
+        let (mut from, mut to) = (0, 0);
+        for (index, size) in self.sizes.iter().enumerate() {
+            if index % 2 == 0 {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "the sizes sum to the bytes' length, so from..from + size lies within them"
+                )]
+                self.bytes.copy_within(from..from + size, to);
+                to += size;
+            }
+            from += size;
         }
-        let capacity = (self.bytes.len() / SAMPLES_PER_BYTE).min(DICTIONARY);
-        let dictionary = zstd::dict::from_continuous(&self.bytes, &self.sizes, capacity)
-            .map_err(StoreError::TrainDictionary)?;
-        Ok(dictionary)
+        self.bytes.truncate(to);
+        let mut kept: usize = 0;
+        for index in (0..self.sizes.len()).step_by(2) {
+            if let Ok([kept_size, size]) = self.sizes.get_disjoint_mut([kept, index]) {
+                mem::swap(kept_size, size);
+            }
+            kept += 1;
+        }
+        self.sizes.truncate(kept);
+        self.every *= 2;
     }
 }
 
@@ -1245,14 +1286,16 @@ pub(crate) struct Compression {
 impl Compression {
     /// Allocates one compression context with `dictionary` loaded, empty for none.
     pub(crate) fn new(dictionary: &[u8]) -> Result<Self, StoreError> {
-        if dictionary.len() > DICTIONARY {
+        if dictionary.len() > crate::file::raw::paged::DICTIONARY {
             return Err(StoreError::InvalidExtent);
         }
         let mut encoder = Encoder::allocate()?;
         // reason: the logs are small positive constants.
-        let window_log = u32::try_from(super::WINDOW_LOG).expect("the window log is positive");
+        let window_log =
+            u32::try_from(crate::file::raw::paged::WINDOW_LOG).expect("the window log is positive");
         // reason: the logs are small positive constants.
-        let table_log = u32::try_from(super::TABLE_LOG).expect("the table log is positive");
+        let table_log =
+            u32::try_from(crate::file::raw::paged::TABLE_LOG).expect("the table log is positive");
         for parameter in [
             zstd::zstd_safe::CParameter::WindowLog(window_log),
             zstd::zstd_safe::CParameter::HashLog(table_log),
@@ -1264,7 +1307,10 @@ impl Compression {
             (0, 0)
         } else {
             let _ = encoder.context.load_dictionary(dictionary).map_err(StoreError::Compress)?;
-            (wide(dictionary.len()), checksum(dictionary))
+            (
+                crate::file::raw::paged::wide(dictionary.len()),
+                crate::file::raw::checksum(dictionary),
+            )
         };
         Ok(Self { encoder, dictionary: binding })
     }
@@ -1285,7 +1331,11 @@ fn check(layout: &Writing, dictionary: (u64, u32)) -> Result<(), StoreError> {
     if domain.first > domain.last {
         return Err(StoreError::InvalidOrder);
     }
-    if layout.arrays && (domain.first / SEGMENT != domain.last / SEGMENT || dictionary.0 != 0) {
+    if layout.arrays
+        && (domain.first / crate::file::raw::paged::SEGMENT
+            != domain.last / crate::file::raw::paged::SEGMENT
+            || dictionary.0 != 0)
+    {
         return Err(StoreError::MalformedPage);
     }
     Ok(())
@@ -1295,7 +1345,10 @@ fn check(layout: &Writing, dictionary: (u64, u32)) -> Result<(), StoreError> {
 /// `last` key after it; empty for no page.
 fn page_index(rows: &Rows, last: &[u8], count: u32) -> Result<Vec<u8>, StoreError> {
     let mut index = Vec::new();
-    reserve(&mut index, rows.rows.len() * super::ROW + rows.fences.len() + last.len())?;
+    crate::file::raw::reserve(
+        &mut index,
+        rows.rows.len() * crate::file::raw::paged::ROW + rows.fences.len() + last.len(),
+    )?;
     for row in &rows.rows {
         encode_index_row(&mut index, row);
     }
@@ -1337,15 +1390,19 @@ fn replay(
     let mut buffer = Vec::new();
     if let Some(file) = staged {
         file.rewind().map_err(StoreError::Read)?;
-        exact(&mut buffer, PAGE)?;
-        buffer.resize(PAGE, 0);
+        crate::file::raw::exact(&mut buffer, crate::file::raw::paged::PAGE)?;
+        buffer.resize(crate::file::raw::paged::PAGE, 0);
+        // Bound: each write consumes up to one page of the remaining bytes until zero.
         while left != 0 {
             // reason: the chunk is at most a page, which the buffer holds.
-            let take = usize::try_from(left.min(wide(PAGE))).expect("a chunk fits usize");
+            let take = usize::try_from(
+                left.min(crate::file::raw::paged::wide(crate::file::raw::paged::PAGE)),
+            )
+            .expect("a chunk fits usize");
             let chunk = buffer.get_mut(..take).expect("the buffer holds a page");
             file.read_exact(chunk).map_err(StoreError::Read)?;
             output.write(chunk)?;
-            left -= wide(chunk.len());
+            left -= crate::file::raw::paged::wide(chunk.len());
         }
     }
     Ok(buffer)
@@ -1356,7 +1413,7 @@ fn replay(
 /// file range's kept segments copy theirs. Everything the writing holds ends with it. Returns
 /// the region's descriptor and its logical writes per block.
 pub(crate) fn write(
-    out: &mut dyn Write,
+    writer: &mut dyn Write,
     scratch: &std::path::Path,
     compression: &mut Compression,
     layout: &Writing,
@@ -1364,7 +1421,7 @@ pub(crate) fn write(
 ) -> Result<(Descriptor, BTreeMap<u32, u32>), StoreError> {
     check(layout, compression.dictionary)?;
     let domain = layout.domain;
-    let mut output = Output { out, at: 0, crc: 0 };
+    let mut output = Output { writer, at: 0, crc: 0 };
     let mut compressor = Compressor {
         encoder: &mut compression.encoder,
         output: &mut output,
@@ -1401,10 +1458,10 @@ pub(crate) fn write(
     destination.write(&array_index)?;
     let array_index_section = destination.section();
     let mut sections = [(0, 0); SECTIONS];
-    sections[PAGES] = pages_section;
-    sections[INDEX] = index_section;
-    sections[ARRAYS] = arrays_section;
-    sections[ARRAY_INDEX] = array_index_section;
+    sections[crate::file::raw::paged::PAGES] = pages_section;
+    sections[crate::file::raw::paged::INDEX] = index_section;
+    sections[crate::file::raw::paged::ARRAYS] = arrays_section;
+    sections[crate::file::raw::paged::ARRAY_INDEX] = array_index_section;
     let descriptor = Descriptor {
         kind: layout.kind,
         domain,
@@ -1434,10 +1491,10 @@ pub(crate) mod tests {
         clippy::as_conversions,
         reason = "a constant has no try_from, and a u32 fits in usize on every target"
     )]
-    pub(crate) const WORKSPACE: usize = SAMPLE
-        + DICTIONARY
-        + super::super::tests::TRAIN_BYTES
-        + 4 * 2 * PAGE
-        + 2 * ARRAY_PAGE
-        + SEGMENT as usize * ARRAY;
+    pub(crate) const WORKSPACE: usize = crate::file::raw::paged::SAMPLE
+        + crate::file::raw::paged::DICTIONARY
+        + crate::file::raw::paged::tests::TRAIN_BYTES
+        + 4 * 2 * crate::file::raw::paged::PAGE
+        + 2 * crate::file::raw::paged::ARRAY_PAGE
+        + crate::file::raw::paged::SEGMENT as usize * crate::file::raw::paged::ARRAY;
 }

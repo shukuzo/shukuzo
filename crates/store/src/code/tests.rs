@@ -9,6 +9,7 @@ use parity_scale_codec::Encode as _;
 use redb::backends::InMemoryBackend;
 use redb::{Database, ReadableDatabase as _, ReadableTable as _, StorageBackend};
 use sc_client_api::backend::Backend as _;
+use shukuzo_core::memory::Budget;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_core::H256;
 use sp_core::traits::CallContext;
@@ -16,19 +17,17 @@ use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::Backend as _;
 use sp_state_machine::backend::BackendRuntimeCode;
 use sp_storage::StateVersion;
-use sp_storage::well_known_keys::{CODE, HEAP_PAGES};
 use sp_trie::{LayoutV1, TrieConfiguration as _};
 
 use crate::availability::Provenance;
 use crate::chain::Request;
-use crate::close::testing::{Sourced, publish};
+use crate::close::testing::Sourced;
 use crate::code::history::{CodeHash, Content, Family, HeapPages, Table};
-use crate::code::{Capture, Source, select};
+use crate::code::{Capture, Source};
 use crate::file::{Kind, Storage};
 use crate::import::tests::kept;
 use crate::pruning::Pruning;
 use crate::{ErrorKind, Store, StoreError, Unfinalized, genesis};
-use shukuzo_core::memory::Budget;
 
 pub(crate) mod declared;
 
@@ -148,7 +147,7 @@ fn code_read_failure_is_not_absence() {
         1,
         shukuzo_test_support::runtime::empty_metadata(),
     );
-    let mut kept = BTreeMap::from([(CODE.to_vec(), code.clone())]);
+    let mut kept = BTreeMap::from([(sp_storage::well_known_keys::CODE.to_vec(), code.clone())]);
     for index in 0..2048 {
         let _ = kept.insert(format!(":padding{index:04}").into_bytes(), vec![0; 64]);
     }
@@ -162,7 +161,7 @@ fn code_read_failure_is_not_absence() {
         let (forks, finalized) = crate::finality::tests::signed(&headers);
         let document = serde_json::to_vec(&shukuzo_test_support::spec::document(
             "generated",
-            [(CODE.to_vec(), kept::runtime(false))],
+            [(sp_storage::well_known_keys::CODE.to_vec(), kept::runtime(false))],
             &forks,
         ))
         .unwrap();
@@ -218,7 +217,7 @@ fn code_read_failure_is_not_absence() {
         let chain = store.chain();
         let state = store.state().unwrap();
         {
-            let selected = select(
+            let selected = crate::code::select(
                 chain,
                 &crate::runtime::Cache::new(chain, std::sync::Weak::new()),
                 state.flat(),
@@ -230,7 +229,7 @@ fn code_read_failure_is_not_absence() {
         // reason: the failing read is the source's, past the value cache.
         store.core().values.clear();
         fail.store(true, Ordering::Relaxed);
-        let error = select(
+        let error = crate::code::select(
             chain,
             &crate::runtime::Cache::new(chain, std::sync::Weak::new()),
             state.flat(),
@@ -248,7 +247,7 @@ fn code_read_failure_is_not_absence() {
             "{error:?}"
         );
         assert!(!fail.load(Ordering::Relaxed));
-        let error = select(
+        let error = crate::code::select(
             chain,
             &crate::runtime::Cache::new(chain, std::sync::Weak::new()),
             state.flat(),
@@ -503,9 +502,10 @@ fn coded<const N: usize>(
     let Input { first, codes, substitutes } = input;
     let state = |number: u32| {
         let mut state = BTreeMap::from([(b"raw".to_vec(), number.encode())]);
-        let _ = state.insert(CODE.to_vec(), codes[code(number)].clone());
+        let _ =
+            state.insert(sp_storage::well_known_keys::CODE.to_vec(), codes[code(number)].clone());
         if let Some(pages) = heap_pages(number) {
-            let _ = state.insert(HEAP_PAGES.to_vec(), pages);
+            let _ = state.insert(sp_storage::well_known_keys::HEAP_PAGES.to_vec(), pages);
         }
         state
     };
@@ -562,7 +562,8 @@ fn coded<const N: usize>(
             .iter()
             .filter(|(key, value)| {
                 before.get(*key) != Some(value)
-                    || key.as_slice() == CODE && rewritten.contains(&header.number)
+                    || key.as_slice() == sp_storage::well_known_keys::CODE
+                        && rewritten.contains(&header.number)
             })
             .map(|(key, value)| (key.clone(), Some(value.clone())))
             .chain(
@@ -684,21 +685,21 @@ fn code_history_keeps_an_open_tail_after_three_closed_ranges() {
 
 #[test]
 fn native_code_history_is_kept_code_history() {
-    const BLOCKS_PER_FILE: u32 = 512;
+    let blocks_per_file: u32 = 512;
 
     // reason: two closed file ranges after the bootstrap, then the segments of the open range's
     // nine drained generations and the active generation after it.
-    let open = 2 * BLOCKS_PER_FILE;
+    let open = 2 * blocks_per_file;
     let head = open + 300;
     // An upgrade in a closed range, at the first block after the closed files, inside the first
     // segment, and inside the generation.
-    let upgrades = [BLOCKS_PER_FILE + BLOCKS_PER_FILE / 2, open, open + 108, open + 290];
+    let upgrades = [blocks_per_file + blocks_per_file / 2, open, open + 108, open + 290];
     let (_directory, store, codes) = alternating_from_with_blocks_per_file(
-        BLOCKS_PER_FILE - 4,
+        blocks_per_file - 4,
         &upgrades,
         head,
         None,
-        BLOCKS_PER_FILE,
+        blocks_per_file,
     );
     let finalized = store.authority_set().head().unwrap().clone();
     assert_eq!(finalized.header().number, head);
@@ -716,9 +717,9 @@ fn native_code_history_is_kept_code_history() {
     assert_eq!(
         closed,
         [
-            BLOCKS_PER_FILE - 4..=BLOCKS_PER_FILE - 4,
-            BLOCKS_PER_FILE - 3..=BLOCKS_PER_FILE - 1,
-            BLOCKS_PER_FILE..=open - 1
+            blocks_per_file - 4..=blocks_per_file - 4,
+            blocks_per_file - 3..=blocks_per_file - 1,
+            blocks_per_file..=open - 1
         ],
         "the bootstrap, then two adjacent closed ranges below the segments"
     );
@@ -766,9 +767,9 @@ fn native_code_history_is_kept_code_history() {
             .map(|capture| hashes(&capture))
     };
     assert_eq!(
-        history(BLOCKS_PER_FILE - 4..=head).unwrap(),
+        history(blocks_per_file - 4..=head).unwrap(),
         [
-            (BLOCKS_PER_FILE - 4..=upgrades[0] - 1, hash(0)),
+            (blocks_per_file - 4..=upgrades[0] - 1, hash(0)),
             (upgrades[0]..=open - 1, hash(1)),
             (open..=open + 107, hash(0)),
             (open + 108..=open + 289, hash(1)),
@@ -800,7 +801,7 @@ fn native_code_history_is_kept_code_history() {
         &crate::state::kept::Publication::current(store.core()),
         &store.chain().genesis_hash(),
         open + 200,
-        &crate::state::kept::Target { child: None, key: CODE },
+        &crate::state::kept::Target { child: None, key: sp_storage::well_known_keys::CODE },
         &mut shukuzo_core::memory::Charge::default(),
         &mut |value| {
             assert_eq!(value.unwrap().bytes.as_ref(), codes[1]);
@@ -844,10 +845,10 @@ fn segments_at(store: &Store, from: u32) -> Vec<(Kind, u32)> {
 
 #[test]
 fn unchanged_code_crosses_adjacent_segments() {
-    const BLOCKS_PER_FILE: u32 = 1024;
+    let blocks_per_file: u32 = 1024;
 
-    let first = 2 * BLOCKS_PER_FILE;
-    let (_directory, store, codes) = alternating_from(BLOCKS_PER_FILE - 4, &[], first + 600, None);
+    let first = 2 * blocks_per_file;
+    let (_directory, store, codes) = alternating_from(blocks_per_file - 4, &[], first + 600, None);
     let finalized = store.authority_set().head().unwrap().clone();
     let published = store.core().published.load_full();
     let merkle = Kind::Chain(crate::file::Chain::Merkle);
@@ -1010,7 +1011,7 @@ fn genesis_code_reads_the_value_path_after_pruning() {
             &crate::state::kept::Publication::current(store.core()),
             &store.chain().genesis_hash(),
             block,
-            &crate::state::kept::Target { child: None, key: CODE },
+            &crate::state::kept::Target { child: None, key: sp_storage::well_known_keys::CODE },
             &mut shukuzo_core::memory::Charge::default(),
             &mut |value| {
                 assert_eq!(value.unwrap().bytes.as_ref(), expected.as_slice());
@@ -1022,7 +1023,7 @@ fn genesis_code_reads_the_value_path_after_pruning() {
             store.state_at(header.hash(), sc_client_api::backend::TrieCacheContext::Untrusted),
             Err(sp_blockchain::Error::UnknownBlock(_))
         );
-        let entry = Entry::Main(Entry::of(CODE).into_owned());
+        let entry = Entry::Main(Entry::of(sp_storage::well_known_keys::CODE).into_owned());
         assert!(
             store
                 .availability(block..=block, store.head().unwrap().0)
@@ -1048,7 +1049,7 @@ fn genesis_code_reads_the_value_path_after_pruning() {
                     .point_row(
                         &entry,
                         block,
-                        CODE,
+                        sp_storage::well_known_keys::CODE,
                         Provenance::Applied,
                         &mut shukuzo_core::memory::Charge::default()
                     )
@@ -1097,7 +1098,9 @@ fn code_snapshots(store: &Store) -> Vec<u32> {
         .catalogue
         .keys()
         .filter_map(|(kind, from)| match kind {
-            Kind::Storage(Storage::Snapshot(Entry::Main(key))) if key.bytes() == CODE => {
+            Kind::Storage(Storage::Snapshot(Entry::Main(key)))
+                if key.bytes() == sp_storage::well_known_keys::CODE =>
+            {
                 Some(*from)
             }
             Kind::Storage(_) | Kind::Chain(_) => None,
@@ -1203,7 +1206,10 @@ fn code_identities_survive_reopen_and_pruning() {
         .catalogue
         .keys()
         .filter_map(|(kind, from)| {
-            if *kind == Kind::Storage(Storage::Snapshot(Entry::Main(Entry::of(CODE).into_owned())))
+            if *kind
+                == Kind::Storage(Storage::Snapshot(Entry::Main(
+                    Entry::of(sp_storage::well_known_keys::CODE).into_owned(),
+                )))
             {
                 Some(*from)
             } else {
@@ -1240,7 +1246,7 @@ fn code_identities_survive_reopen_and_pruning() {
             crate::sync::testing::observed,
         )
     };
-    let code = Entry::Main(Entry::of(CODE).into_owned());
+    let code = Entry::Main(Entry::of(sp_storage::well_known_keys::CODE).into_owned());
     let sources = |store: &Arc<Store>| {
         store
             .core()
@@ -1286,7 +1292,10 @@ fn code_identities_survive_reopen_and_pruning() {
         .catalogue
         .iter()
         .filter(|((kind, _), _)| {
-            *kind == Kind::Storage(Storage::Changes(Entry::Main(Entry::of(CODE).into_owned())))
+            *kind
+                == Kind::Storage(Storage::Changes(Entry::Main(
+                    Entry::of(sp_storage::well_known_keys::CODE).into_owned(),
+                )))
         })
         .map(|((kind, _), file)| {
             let crate::file::Domain { first, last } =
@@ -1334,7 +1343,10 @@ fn heap_pages_identities_follow_their_kept_sources() {
         backend.insert(
             vec![(
                 None,
-                vec![(CODE.to_vec(), Some(vec![0])), (HEAP_PAGES.to_vec(), value.clone())],
+                vec![
+                    (sp_storage::well_known_keys::CODE.to_vec(), Some(vec![0])),
+                    (sp_storage::well_known_keys::HEAP_PAGES.to_vec(), value.clone()),
+                ],
             )],
             StateVersion::V1,
         );
@@ -1438,7 +1450,8 @@ fn heap_history(window: u32, writes: &[(u32, Option<Vec<u8>>)]) -> (usize, usize
 #[test]
 fn heap_pages_snapshots_bound_earlier_sources_in_any_order() {
     let published: fn(&mut Table<'_, HeapPages>, u32, Option<u64>) = |table, from, identity| {
-        publish::<HeapPages>(table, Sourced::Snapshot { from, identity }).unwrap();
+        crate::close::testing::publish::<HeapPages>(table, Sourced::Snapshot { from, identity })
+            .unwrap();
     };
     let recorded: fn(&mut Table<'_, HeapPages>, u32, Option<u64>) = |table, from, identity| {
         crate::code::history::record::<HeapPages>(table, from, identity).unwrap();
@@ -1488,7 +1501,7 @@ fn changed_code_refuses_a_missing_merkle_element() {
     let changes = crate::changes::Changes::new(
         1,
         StateVersion::V1,
-        vec![(CODE.to_vec(), Some(vec![7; 64]))],
+        vec![(sp_storage::well_known_keys::CODE.to_vec(), Some(vec![7; 64]))],
         Vec::new(),
         Vec::new(),
     )
@@ -1508,7 +1521,7 @@ fn historical_storage_hash_refuses_a_missing_code_identity() {
     store.commit_flushed(write, store.core().facts()).unwrap();
     let state =
         store.state_at(header.hash(), sc_client_api::backend::TrieCacheContext::Untrusted).unwrap();
-    let error = state.storage_hash(CODE).unwrap_err();
+    let error = state.storage_hash(sp_storage::well_known_keys::CODE).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Damaged, "{error}");
 }
 
@@ -1529,7 +1542,11 @@ where
     {
         let mut table = write.open_table(F::TABLE).unwrap();
         for from in [0, 64] {
-            publish::<F>(&mut table, Sourced::Snapshot { from, identity: outer }).unwrap();
+            crate::close::testing::publish::<F>(
+                &mut table,
+                Sourced::Snapshot { from, identity: outer },
+            )
+            .unwrap();
         }
     }
     write.commit().unwrap();
@@ -1557,49 +1574,33 @@ where
     }
 }
 
-#[test]
-fn conflicting_runtime_identities_are_refused_without_writes() {
-    fn check<F: Family>(identities: [Option<F::Identity>; 3])
-    where
-        F::Identity: core::fmt::Debug,
-    {
-        for existing in identities {
-            let db = Database::builder().create_with_backend(InMemoryBackend::new()).unwrap();
-            let expected = [(0, identities[0]), (32, existing), (64, identities[2])];
+fn check<F: Family>(identities: [Option<F::Identity>; 3])
+where
+    F::Identity: core::fmt::Debug,
+{
+    for existing in identities {
+        let db = Database::builder().create_with_backend(InMemoryBackend::new()).unwrap();
+        let expected = [(0, identities[0]), (32, existing), (64, identities[2])];
+        let write = db.begin_write().unwrap();
+        {
+            let mut table = write.open_table(F::TABLE).unwrap();
+            for (block, identity) in expected {
+                crate::code::history::record::<F>(&mut table, block, identity).unwrap();
+            }
+        }
+        write.commit().unwrap();
+        for incoming in identities {
             let write = db.begin_write().unwrap();
             {
                 let mut table = write.open_table(F::TABLE).unwrap();
-                for (block, identity) in expected {
-                    crate::code::history::record::<F>(&mut table, block, identity).unwrap();
+                let result = crate::code::history::record::<F>(&mut table, 32, incoming);
+                if incoming == existing {
+                    result.unwrap();
+                } else {
+                    let error = result.unwrap_err();
+                    assert!(matches!(error, StoreError::RecordMismatch), "{error}");
                 }
-            }
-            write.commit().unwrap();
-            for incoming in identities {
-                let write = db.begin_write().unwrap();
-                {
-                    let mut table = write.open_table(F::TABLE).unwrap();
-                    let result = crate::code::history::record::<F>(&mut table, 32, incoming);
-                    if incoming == existing {
-                        result.unwrap();
-                    } else {
-                        let error = result.unwrap_err();
-                        assert!(matches!(error, StoreError::RecordMismatch), "{error}");
-                    }
-                    let rows = table
-                        .iter()
-                        .unwrap()
-                        .map(|row| {
-                            let (block, identity) = row.unwrap();
-                            (block.value(), identity.value().map(F::Identity::from))
-                        })
-                        .collect::<Vec<_>>();
-                    assert_eq!(rows, expected);
-                }
-                write.commit().unwrap();
-                let read = db.begin_read().unwrap();
-                let rows = read
-                    .open_table(F::TABLE)
-                    .unwrap()
+                let rows = table
                     .iter()
                     .unwrap()
                     .map(|row| {
@@ -1609,9 +1610,24 @@ fn conflicting_runtime_identities_are_refused_without_writes() {
                     .collect::<Vec<_>>();
                 assert_eq!(rows, expected);
             }
+            write.commit().unwrap();
+            let read = db.begin_read().unwrap();
+            let rows = read
+                .open_table(F::TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .map(|row| {
+                    let (block, identity) = row.unwrap();
+                    (block.value(), identity.value().map(F::Identity::from))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(rows, expected);
         }
     }
-
+}
+#[test]
+fn conflicting_runtime_identities_are_refused_without_writes() {
     check::<CodeHash>([None, Some(H256::repeat_byte(1)), Some(H256::repeat_byte(2))]);
     check::<HeapPages>([None, Some(1024), Some(2048)]);
 }

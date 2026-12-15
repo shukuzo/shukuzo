@@ -1,12 +1,12 @@
+use core::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
 use shukuzo_core::memory::Budget;
 use shukuzo_core::merkle::Entry;
-use std::sync::Arc;
 
 #[test]
 fn declared_schema_maps_refuse_and_release_query_admission() {
-    use core::sync::atomic::{AtomicUsize, Ordering};
-    use std::collections::BTreeSet;
-
     let directory = shukuzo_test_utils::directory::scratch();
     let _store =
         crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
@@ -35,10 +35,10 @@ fn declared_schema_maps_refuse_and_release_query_admission() {
     let capture = || -> Result<_, crate::StoreError> {
         let mut charge = crate::import::charge(Some(&budget), 0)?;
         let mut bodies = Vec::new();
-        let mut indices = super::Indices::new();
-        let _ = super::slot(&mut indices, &index, &mut charge)?;
+        let mut indices = crate::close::changes::Indices::new();
+        let _ = crate::close::changes::slot(&mut indices, &index, &mut charge)?;
         for range in [1..=2, 3..=4] {
-            super::record_run(
+            crate::close::changes::record_run(
                 &(1..=4),
                 range,
                 None,

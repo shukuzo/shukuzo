@@ -1,11 +1,9 @@
-use super::*;
-use parity_scale_codec::Encode as _;
-
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc;
 
 use hash_db::HashDB as _;
+use parity_scale_codec::Encode as _;
 use redb::{AccessGuard, ReadableTable as _};
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use shukuzo_core::block::Header;
@@ -19,10 +17,10 @@ use sp_state_machine::{Backend, Ext, IterArgs, OverlayedChanges};
 use sp_trie::{LayoutV1, MemoryDB, TrieDBBuilder};
 use trie_db::TrieDBNodeIterator;
 
+use super::*;
 use crate::nodes::head::{Head, Payload, Rows as _};
-use crate::state::backend::tests::{child_keys, choice, compare, top, value};
+use crate::state::backend::tests::{top, value};
 use crate::state::held::Trie;
-use crate::store::tests::open;
 use crate::{Store, Unfinalized};
 
 /// What a writer or reader of the index calls at each point.
@@ -199,9 +197,9 @@ fn opening_a_held_state_hashes_no_header() {
     assert!(peak < 1 << 20, "the opening allocated {peak} bytes, a header's encoding");
 }
 
+const RUNS: usize = 512;
 #[test]
 fn held_overlay_cursors_match_sdk_across_finality() {
-    const RUNS: usize = 512;
     let directory = tempfile::tempdir().unwrap();
     let prefix = [0x42; 32];
     let key = |index: u32| [&prefix[..], &index.to_be_bytes()].concat();
@@ -593,7 +591,7 @@ fn held_walk_takes_each_written_key_once_newest_first() {
                 merged.push((key.to_vec(), value.map(|value| value.bytes.to_vec())));
                 cursor.advance();
             }
-            let expected = if inverted(&from, &to) {
+            let expected = if crate::store::inverted(&from, &to) {
                 Vec::new()
             } else {
                 applied
@@ -610,7 +608,7 @@ fn held_walk_takes_each_written_key_once_newest_first() {
 fn cache_miss_rebuilds_path() {
     let directory = tempfile::tempdir().unwrap();
     let entry = [0x11; 32];
-    let rows: Vec<_> = (0u32..4096)
+    let rows: Vec<_> = (0_u32..4096)
         .map(|index| {
             let key = [&entry[..], &sp_crypto_hashing::blake2_128(&index.to_le_bytes())].concat();
             (key, vec![index as u8; 4])
@@ -666,7 +664,7 @@ fn cache_miss_rebuilds_path() {
         let rebuilt = crate::nodes::tests::snapshot(store.nodes()).0.keys().len();
         // reason: a subtrie holds fewer than two nodes per row; the main trie adds a few.
         assert!(
-            rebuilt <= 2 * 4096 / 16usize.pow(depth as u32) + 16,
+            rebuilt <= 2 * 4096 / 16_usize.pow(depth as u32) + 16,
             "depth {depth} rebuilt {rebuilt} nodes"
         );
         assert!(store.nodes().get(&hash).is_some());
@@ -740,7 +738,7 @@ fn sdk_iteration_survives_commit() {
         .enumerate()
         .map(|(index, header)| spec::fork(index as u64, (header.hash(), header.number)))
         .collect::<Vec<_>>();
-    let store = open(directory.path(), &hard_forks);
+    let store = crate::store::tests::open(directory.path(), &hard_forks);
     let mut authority = store.chain().authority_set();
     let mut finalized = headers
         .iter()
@@ -925,7 +923,7 @@ fn execute<B: Backend<BlakeTwo256>>(
     let mut ext = Ext::new(&mut overlay, backend, None);
     let top = top();
     for key in &top {
-        match choice(key, salt, 8) {
+        match backend::tests::choice(key, salt, 8) {
             0 => ext.place_storage(key.clone(), None),
             1 => ext.place_storage(key.clone(), Some(value(key, salt))),
             // reason: a new key under the key, which a short key's node becomes a branch over.
@@ -933,17 +931,17 @@ fn execute<B: Backend<BlakeTwo256>>(
             _ => {}
         }
     }
-    let prefix = match choice(salt, b"prefix", 3) {
+    let prefix = match backend::tests::choice(salt, b"prefix", 3) {
         0 => vec![0x26; 32],
         1 => vec![0x10; 31],
-        _ => top[usize::from(choice(salt, b"entry", 64))][..32].to_vec(),
+        _ => top[usize::from(backend::tests::choice(salt, b"entry", 64))][..32].to_vec(),
     };
     let _: MultiRemovalResults = ext.clear_prefix(&prefix, None, None);
     let limited = top.last().unwrap()[..32].to_vec();
     let _: MultiRemovalResults = ext.clear_prefix(&limited, Some(3), None);
     for child in children {
-        let keys = child_keys(child);
-        match choice(&[salt, child.storage_key()].concat(), b"kill", 5) {
+        let keys = backend::tests::child_keys(child);
+        match backend::tests::choice(&[salt, child.storage_key()].concat(), b"kill", 5) {
             // reason: a child trie deleted whole leaves no root in the main trie.
             0 => {
                 let _: MultiRemovalResults = ext.kill_child_storage(child, None, None);
@@ -964,7 +962,7 @@ fn execute<B: Backend<BlakeTwo256>>(
         }
         for key in &keys {
             let salt = [salt, child.storage_key()].concat();
-            match choice(key, &salt, 9) {
+            match backend::tests::choice(key, &salt, 9) {
                 0 => ext.place_child_storage(child, key.clone(), None),
                 1 => ext.place_child_storage(child, key.clone(), Some(value(key, &salt))),
                 2 => ext.place_child_storage(
@@ -976,7 +974,7 @@ fn execute<B: Backend<BlakeTwo256>>(
             }
         }
     }
-    if choice(salt, b"child root", 2) == 0 {
+    if backend::tests::choice(salt, b"child root", 2) == 0 {
         let _ = ext.child_storage_root(&children[0], version);
     }
     let _ = ext.storage_root(version);
@@ -1021,7 +1019,7 @@ fn unfinalized_merge_matches_ext() {
     .chain(children[..3].iter().map(|child| {
         (
             Some(child.clone()),
-            child_keys(child)
+            backend::tests::child_keys(child)
                 .into_iter()
                 .map(|key| {
                     let value = value(&key, b"base");
@@ -1045,7 +1043,7 @@ fn unfinalized_merge_matches_ext() {
         .map(|(child, written)| {
             let changed = written
                 .iter()
-                .filter_map(|(key, _)| match choice(key, b"finalized", 4) {
+                .filter_map(|(key, _)| match backend::tests::choice(key, b"finalized", 4) {
                     0 => Some((key.clone(), None)),
                     1 => Some((key.clone(), Some(value(key, b"finalized")))),
                     _ => None,
@@ -1068,7 +1066,7 @@ fn unfinalized_merge_matches_ext() {
         .enumerate()
         .map(|(index, header)| spec::fork(index as u64, (header.hash(), header.number)))
         .collect::<Vec<_>>();
-    let store = open(directory.path(), &forks);
+    let store = crate::store::tests::open(directory.path(), &forks);
     let mut authority = store.chain().authority_set();
     let finalized = authority.advance(core::slice::from_ref(&first), None).unwrap().unwrap();
     let _ = {
@@ -1209,7 +1207,7 @@ fn unfinalized_merge_matches_ext() {
                 (child, keys)
             })
             .collect::<BTreeMap<_, BTreeSet<_>>>();
-        compare(&state, reference, &children, &keys);
+        backend::tests::compare(&state, reference, &children, &keys);
     }
     let _ = above(store.state().unwrap(), &[&blocks[3]]).unwrap_err();
 }

@@ -3,8 +3,8 @@ use core::ops::Bound;
 use std::borrow::Cow;
 
 use hash_db::{HashDB, Prefix};
-use shukuzo_core::error::report;
-use shukuzo_core::merkle::{EMPTY_TRIE_ROOT, Entry, Key, StorageBytes};
+use shukuzo_core::error;
+use shukuzo_core::merkle::{self, Entry, Key, StorageBytes};
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::backend::AsTrieBackend;
@@ -18,7 +18,6 @@ use sp_trie::{LayoutV1, MerkleValue};
 use crate::StoreError;
 use crate::nodes::delta::Delta;
 use crate::state::{BlockTrie, FlatStorage, OverlayEvent};
-use crate::unfinalized::normalize;
 
 /// The length of a block hash in bytes.
 const BLOCK_HASH_LENGTH: usize = 32;
@@ -130,7 +129,7 @@ impl BlockTrie {
                 });
                 let root = match self.flat().child_root(child)? {
                     Some(root) => root,
-                    None => EMPTY_TRIE_ROOT,
+                    None => merkle::EMPTY_TRIE_ROOT,
                 };
                 let root = match version {
                     StateVersion::V0 => nodes.apply_child::<sp_trie::LayoutV0<BlakeTwo256>>(
@@ -463,11 +462,11 @@ impl Backend<BlakeTwo256> for BlockTrie {
         state_version: StateVersion,
     ) -> (H256, BackendTransaction<BlakeTwo256>) {
         let mut delta: Vec<_> = delta.collect();
-        normalize(&mut delta, core::mem::swap);
+        crate::unfinalized::normalize(&mut delta, core::mem::swap);
 
         let (root, transaction) = match self.apply(None, &delta, state_version) {
             Ok(result) => result,
-            Err(error) => refuse(&format!("storage_root: {}", report(&error))),
+            Err(error) => refuse(&format!("storage_root: {}", error::report(&error))),
         };
         (root, transaction)
     }
@@ -478,16 +477,16 @@ impl Backend<BlakeTwo256> for BlockTrie {
         delta: impl Iterator<Item = (&'changes [u8], Option<&'changes [u8]>)>,
         state_version: StateVersion,
     ) -> (H256, bool, BackendTransaction<BlakeTwo256>) {
-        let empty = EMPTY_TRIE_ROOT;
+        let empty = merkle::EMPTY_TRIE_ROOT;
         let mut delta: Vec<_> = delta.collect();
-        normalize(&mut delta, core::mem::swap);
+        crate::unfinalized::normalize(&mut delta, core::mem::swap);
 
         let (root, transaction) = match self.apply(Some(child_info), &delta, state_version) {
             Ok(result) => result,
             Err(error) => refuse(&format!(
                 "child_storage_root: update entry {:?}: {}",
                 child_info.prefixed_storage_key().as_slice(),
-                report(&error)
+                error::report(&error)
             )),
         };
         (root, root == empty, transaction)
@@ -532,7 +531,7 @@ impl Backend<BlakeTwo256> for BlockTrie {
 }
 
 /// The hash of `key`'s value in `merkle`, when `merkle` holds the key.
-fn merkle_hash(merkle: &shukuzo_core::merkle::MerkleValues, key: &[u8]) -> Option<H256> {
+fn merkle_hash(merkle: &merkle::MerkleValues, key: &[u8]) -> Option<H256> {
     let at = merkle.position(key)?;
     let element = merkle.elements().get(at).expect("a position names an element");
     Some(match element.value() {
@@ -551,17 +550,17 @@ impl AsTrieBackend<BlakeTwo256> for BlockTrie {
 
 #[cfg(test)]
 pub(crate) mod tests {
+
     const BLOCKS_PER_FILE: u32 = 32;
 
     use core::time::Duration;
     use std::collections::{BTreeMap, BTreeSet};
     use std::io::{Read as _, Seek as _};
     use std::process::{Command, Stdio};
-    use std::sync::Arc;
+    use std::sync::{Arc, mpsc};
     use std::time::Instant;
 
     // claim(imports): the test module is its own module, so this declaration cannot join the file's own
-    use hash_db::EMPTY_PREFIX;
     use parity_scale_codec::Encode as _;
     use parking_lot::Mutex;
     use redb::ReadableDatabase as _;
@@ -575,14 +574,14 @@ pub(crate) mod tests {
     // claim(imports): the test module is its own module, so this declaration cannot join the file's own
     use sp_state_machine::{
         Ext, InMemoryBackend, OverlayedChanges, StorageCollection, TrieBackendBuilder,
-        TrieBackendStorage, prove_child_read_on_trie_backend,
-        prove_range_read_with_child_with_size_on_trie_backend, prove_read_on_trie_backend,
+        TrieBackendStorage,
     };
+    use trie_db::NodeCodec as _;
 
     use super::*;
     // claim(imports): the test module is its own module, so this declaration cannot join the file's own
     use crate::Unfinalized;
-    use crate::store::tests::open;
+    use crate::file::packed::{Binding, Directory, Kind, Packed, RegionKey};
     // claim(imports): the test module is its own module, so this declaration cannot join the file's own
     use crate::unfinalized::Materialized;
 
@@ -652,7 +651,7 @@ pub(crate) mod tests {
     /// `length` deterministic bytes drawn from `seed`.
     pub(crate) fn bytes(seed: &[u8], length: usize) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(length + 32);
-        for counter in 0u32.. {
+        for counter in 0_u32.. {
             if bytes.len() >= length {
                 break;
             }
@@ -685,7 +684,7 @@ pub(crate) mod tests {
             .chain([bytes(b"entry", 32)]);
         let mut keys = BTreeSet::new();
         for entry in entries {
-            for index in 0u8..24 {
+            for index in 0_u8..24 {
                 let suffix = bytes(&[&entry[..], &[index]].concat(), 48);
                 let length = [0, 1, 2, 16, 32, 48][usize::from(index) % 6];
                 let _ = keys.insert([&entry[..], &suffix[..length]].concat());
@@ -700,7 +699,7 @@ pub(crate) mod tests {
     pub(crate) fn child_keys(child: &ChildInfo) -> Vec<Vec<u8>> {
         let keyspace = child.storage_key();
         let mut keys = BTreeSet::from([Vec::new()]);
-        for index in 0u8..40 {
+        for index in 0_u8..40 {
             let key = bytes(&[keyspace, &[index]].concat(), usize::from(index % 9) * 5);
             let _ = keys.insert(key[..key.len() / 3].to_vec());
             let _ = keys.insert(key);
@@ -789,7 +788,8 @@ pub(crate) mod tests {
             extrinsics_root: H256::zero(),
             digest: Default::default(),
         };
-        let store = open(path, &[spec::fork(0, (header.hash(), header.number))]);
+        let store =
+            crate::store::tests::open(path, &[spec::fork(0, (header.hash(), header.number))]);
         let finalized = store
             .chain()
             .authority_set()
@@ -886,8 +886,6 @@ pub(crate) mod tests {
 
     #[test]
     fn concurrent_readers_keep_independent_positions_in_one_state() {
-        use std::sync::{Arc, mpsc};
-
         let directory = shukuzo_test_utils::directory::scratch();
         let (store, keys) = map_store(directory.path());
         let state = store.state().unwrap();
@@ -1390,7 +1388,7 @@ pub(crate) mod tests {
                     .into_iter()
                     .flatten()
                 {
-                    let _ = starts.insert(Some(key.to_vec()));
+                    let _ = starts.insert(Some((*key).clone()));
                     let _ = starts.insert(Some([&key[..], &[0]].concat()));
                 }
                 for start in starts {
@@ -1601,7 +1599,7 @@ pub(crate) mod tests {
             let directory = shukuzo_test_utils::directory::scratch();
             let (forks, justifications) =
                 shukuzo_test_support::generated::finality(&[&first, &second]);
-            let store = open(directory.path(), &forks);
+            let store = crate::store::tests::open(directory.path(), &forks);
             let deleted: Vec<_> = changes
                 .iter()
                 .flat_map(|(child, rows)| {
@@ -1734,7 +1732,7 @@ pub(crate) mod tests {
                                 version,
                             );
                             assert!(empty);
-                            assert_eq!(root, EMPTY_TRIE_ROOT);
+                            assert_eq!(root, merkle::EMPTY_TRIE_ROOT);
                         }
                     }
                     roots.push(expected);
@@ -1751,8 +1749,6 @@ pub(crate) mod tests {
     /// including different versions and no-op writes; iterators keep their captured state.
     #[test]
     fn historical_root_and_transaction_match_sdk_across_closing() {
-        use crate::block::BLOCKS;
-
         let directory = shukuzo_test_utils::directory::scratch();
         let version = StateVersion::V1;
         let mut sdk = sp_state_machine::new_in_mem::<BlakeTwo256>();
@@ -1784,7 +1780,7 @@ pub(crate) mod tests {
         next.insert(vec![(None, delta.clone())], version);
         let target = shukuzo_test_support::history::child(&parent, *next.root());
         let end = shukuzo_test_support::history::child(&target, target.state_root);
-        let store = open(
+        let store = crate::store::tests::open(
             directory.path(),
             &[
                 spec::fork(0, (parent.hash(), parent.number)),
@@ -1870,7 +1866,7 @@ pub(crate) mod tests {
             panic!("a historical update waived the header-root comparison")
         };
         assert!(
-            matches!(error, StoreError::StateRootMismatch { block, .. } if block == target.number),
+            matches!(error, StoreError::StateRootMismatch { block, found: _ } if block == target.number),
             "{error:?}"
         );
         let finalized = authority.advance(core::slice::from_ref(&end), None).unwrap().unwrap();
@@ -1903,7 +1899,7 @@ pub(crate) mod tests {
                 .published
                 .load()
                 .read
-                .open_table(BLOCKS)
+                .open_table(crate::block::BLOCKS)
                 .unwrap()
                 .get(key)
                 .unwrap()
@@ -1982,7 +1978,7 @@ pub(crate) mod tests {
             .enumerate()
             .map(|(index, header)| spec::fork(index as u64, (header.hash(), header.number)))
             .collect::<Vec<_>>();
-        let store = open(directory.path(), &forks);
+        let store = crate::store::tests::open(directory.path(), &forks);
         let mut authority = store.chain().authority_set();
         let finalized =
             authority.advance(core::slice::from_ref(&headers[0]), None).unwrap().unwrap();
@@ -2043,10 +2039,12 @@ pub(crate) mod tests {
         );
         let proof_keys =
             probes(&old.keys(IterArgs::default()).unwrap().map(Result::unwrap).collect());
-        let expected_proof = prove_read_on_trie_backend(old, &proof_keys).unwrap();
+        let expected_proof =
+            sp_state_machine::prove_read_on_trie_backend(old, &proof_keys).unwrap();
         for (capacity, state) in [0, 128 << 10].into_iter().zip(&proofs) {
             assert_eq!(
-                prove_read_on_trie_backend(state.as_trie_backend(), &proof_keys).unwrap(),
+                sp_state_machine::prove_read_on_trie_backend(state.as_trie_backend(), &proof_keys)
+                    .unwrap(),
                 expected_proof,
                 "capacity {capacity} before drain"
             );
@@ -2086,7 +2084,8 @@ pub(crate) mod tests {
         }
         for (capacity, state) in [0, 128 << 10].into_iter().zip(&proofs) {
             assert_eq!(
-                prove_read_on_trie_backend(state.as_trie_backend(), &proof_keys).unwrap(),
+                sp_state_machine::prove_read_on_trie_backend(state.as_trie_backend(), &proof_keys)
+                    .unwrap(),
                 expected_proof,
                 "capacity {capacity} after drain"
             );
@@ -2305,7 +2304,7 @@ pub(crate) mod tests {
             .enumerate()
             .map(|(index, header)| spec::fork(index as u64, (header.hash(), header.number)))
             .collect::<Vec<_>>();
-        let store = open(directory.path(), &forks);
+        let store = crate::store::tests::open(directory.path(), &forks);
         let mut authority = store.chain().authority_set();
         let finalized =
             authority.advance(core::slice::from_ref(&headers[0]), None).unwrap().unwrap();
@@ -2360,10 +2359,10 @@ pub(crate) mod tests {
         read: F,
     }
 
-    impl<S, F> TrieBackendStorage<BlakeTwo256> for Requests<'_, S, F>
-    where
+    impl<
         S: TrieBackendStorage<BlakeTwo256>,
         F: Fn(&H256, Prefix<'_>, &Option<Vec<u8>>) + Send + Sync,
+    > TrieBackendStorage<BlakeTwo256> for Requests<'_, S, F>
     {
         fn get(&self, key: &H256, prefix: Prefix<'_>) -> Result<Option<Vec<u8>>, String> {
             let value = self.storage.get(key, prefix)?;
@@ -2433,8 +2432,9 @@ pub(crate) mod tests {
                 sdk.keys(IterArgs::default()).unwrap().map(Result::unwrap).collect::<BTreeSet<_>>();
             keys = probes(&keys);
             assert_eq!(
-                prove_read_on_trie_backend(state.as_trie_backend(), &keys).unwrap(),
-                prove_read_on_trie_backend(sdk, &keys).unwrap(),
+                sp_state_machine::prove_read_on_trie_backend(state.as_trie_backend(), &keys)
+                    .unwrap(),
+                sp_state_machine::prove_read_on_trie_backend(sdk, &keys).unwrap(),
                 "state {index}"
             );
             for child in &children {
@@ -2442,21 +2442,29 @@ pub(crate) mod tests {
                 args.child_info = Some(child.clone());
                 let keys = probes(&sdk.keys(args).unwrap().map(Result::unwrap).collect());
                 assert_eq!(
-                    prove_child_read_on_trie_backend(state.as_trie_backend(), child, &keys)
-                        .unwrap(),
-                    prove_child_read_on_trie_backend(sdk, child, &keys).unwrap(),
+                    sp_state_machine::prove_child_read_on_trie_backend(
+                        state.as_trie_backend(),
+                        child,
+                        &keys
+                    )
+                    .unwrap(),
+                    sp_state_machine::prove_child_read_on_trie_backend(sdk, child, &keys).unwrap(),
                     "state {index} {child:?}"
                 );
             }
             assert_eq!(
-                prove_range_read_with_child_with_size_on_trie_backend(
+                sp_state_machine::prove_range_read_with_child_with_size_on_trie_backend(
                     state.as_trie_backend(),
                     usize::MAX,
                     &[]
                 )
                 .unwrap(),
-                prove_range_read_with_child_with_size_on_trie_backend(sdk, usize::MAX, &[])
-                    .unwrap(),
+                sp_state_machine::prove_range_read_with_child_with_size_on_trie_backend(
+                    sdk,
+                    usize::MAX,
+                    &[]
+                )
+                .unwrap(),
                 "state {index}"
             );
         }
@@ -2501,7 +2509,10 @@ pub(crate) mod tests {
                 digest: Default::default(),
             };
             let directory = shukuzo_test_utils::directory::scratch();
-            let store = open(directory.path(), &[spec::fork(0, (header.hash(), header.number))]);
+            let store = crate::store::tests::open(
+                directory.path(),
+                &[spec::fork(0, (header.hash(), header.number))],
+            );
             let finalized = store
                 .chain()
                 .authority_set()
@@ -2529,8 +2540,10 @@ pub(crate) mod tests {
             }
             let keys = probes(&BTreeSet::from([b"a0x".to_vec(), b"a0y".to_vec()]));
             assert_eq!(
-                prove_read_on_trie_backend(state.as_trie_backend(), &keys).unwrap().encode(),
-                prove_read_on_trie_backend(&sdk, &keys).unwrap().encode(),
+                sp_state_machine::prove_read_on_trie_backend(state.as_trie_backend(), &keys)
+                    .unwrap()
+                    .encode(),
+                sp_state_machine::prove_read_on_trie_backend(&sdk, &keys).unwrap().encode(),
                 "{version:?} main"
             );
             for (child, keys) in children.iter().zip([
@@ -2539,10 +2552,16 @@ pub(crate) mod tests {
             ]) {
                 let keys = probes(&keys);
                 assert_eq!(
-                    prove_child_read_on_trie_backend(state.as_trie_backend(), child, &keys)
+                    sp_state_machine::prove_child_read_on_trie_backend(
+                        state.as_trie_backend(),
+                        child,
+                        &keys
+                    )
+                    .unwrap()
+                    .encode(),
+                    sp_state_machine::prove_child_read_on_trie_backend(&sdk, child, &keys)
                         .unwrap()
                         .encode(),
-                    prove_child_read_on_trie_backend(&sdk, child, &keys).unwrap().encode(),
                     "{version:?} {child:?}"
                 );
             }
@@ -2551,7 +2570,6 @@ pub(crate) mod tests {
 
     #[test]
     fn rebuilt_leaves_are_cached_and_proofs_stop_rebuilding() {
-        use trie_db::NodeCodec as _;
         let prefix = [0x71; 32];
         // reason: a 64-byte value is hashed under V1, so each leaf is a hashed node, and a leaf
         // stays derived from its row.
@@ -2610,18 +2628,24 @@ pub(crate) mod tests {
             .map(Result::unwrap)
             .filter(|key| key.starts_with(&prefix))
             .collect();
-        let expected = prove_read_on_trie_backend(&sdk, &keys).unwrap();
-        let prove = || prove_read_on_trie_backend(state.as_trie_backend(), &keys).unwrap();
+        let expected = sp_state_machine::prove_read_on_trie_backend(&sdk, &keys).unwrap();
+        let prove = || {
+            sp_state_machine::prove_read_on_trie_backend(state.as_trie_backend(), &keys).unwrap()
+        };
         assert_eq!(prove(), expected);
         let cached_state = historical();
         let reader = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
         let result = reader.in_place_scope(|scope| {
             let files = store.files_lock().write();
-            let (send, receive) = std::sync::mpsc::sync_channel(1);
+            let (send, receive) = mpsc::sync_channel(1);
             let keys = &keys;
             scope.spawn(move |_| {
                 send.send(
-                    prove_read_on_trie_backend(cached_state.as_trie_backend(), keys).unwrap(),
+                    sp_state_machine::prove_read_on_trie_backend(
+                        cached_state.as_trie_backend(),
+                        keys,
+                    )
+                    .unwrap(),
                 )
                 .unwrap();
             });
@@ -2644,7 +2668,7 @@ pub(crate) mod tests {
         };
         let proof =
             TrieBackendBuilder::new(Requests { storage: state.flat(), read }, *sdk.root()).build();
-        assert_eq!(prove_read_on_trie_backend(&proof, &keys).unwrap(), expected);
+        assert_eq!(sp_state_machine::prove_read_on_trie_backend(&proof, &keys).unwrap(), expected);
         assert!(evicted.load(core::sync::atomic::Ordering::Relaxed));
         crate::nodes::tests::clear(&state.flat().cache);
         assert_eq!(prove(), expected);
@@ -2710,8 +2734,13 @@ pub(crate) mod tests {
         let expected: Vec<_> = keys.iter().map(|key| sdk.child_storage(&child, key)).collect();
         assert_eq!(actual, expected, "captured child survives deletion and drain");
         assert_eq!(
-            prove_child_read_on_trie_backend(captured.as_trie_backend(), &child, &keys).unwrap(),
-            prove_child_read_on_trie_backend(&sdk, &child, &keys).unwrap()
+            sp_state_machine::prove_child_read_on_trie_backend(
+                captured.as_trie_backend(),
+                &child,
+                &keys
+            )
+            .unwrap(),
+            sp_state_machine::prove_child_read_on_trie_backend(&sdk, &child, &keys).unwrap()
         );
     }
 
@@ -2750,8 +2779,9 @@ pub(crate) mod tests {
                 crate::nodes::tests::clear(&cache);
                 assert_eq!(state.as_trie_backend().root(), sdk.root());
                 assert_eq!(
-                    prove_read_on_trie_backend(state.as_trie_backend(), &keys).unwrap(),
-                    prove_read_on_trie_backend(sdk, &keys).unwrap()
+                    sp_state_machine::prove_read_on_trie_backend(state.as_trie_backend(), &keys)
+                        .unwrap(),
+                    sp_state_machine::prove_read_on_trie_backend(sdk, &keys).unwrap()
                 );
                 for key in &keys {
                     assert_eq!(
@@ -2786,7 +2816,11 @@ pub(crate) mod tests {
                     let Some(old) = old.as_ref() else { return false };
                     matches!(
                         <sp_trie::NodeCodec<BlakeTwo256> as trie_db::NodeCodec>::decode_plan(old),
-                        Ok(trie_db::node::NodePlan::NibbledBranch { .. })
+                        Ok(trie_db::node::NodePlan::NibbledBranch {
+                            partial: _,
+                            value: _,
+                            children: _
+                        })
                     ) && new_requests.iter().any(|((_, path, partial), new)| {
                         path == bytes
                             && partial == nibble
@@ -2876,15 +2910,21 @@ pub(crate) mod tests {
             crate::nodes::tests::clear(store.nodes());
             assert_eq!(state.as_trie_backend().root(), sdk.root());
             assert_eq!(
-                prove_read_on_trie_backend(state.as_trie_backend(), &keys).unwrap(),
-                prove_read_on_trie_backend(sdk, &keys).unwrap(),
+                sp_state_machine::prove_read_on_trie_backend(state.as_trie_backend(), &keys)
+                    .unwrap(),
+                sp_state_machine::prove_read_on_trie_backend(sdk, &keys).unwrap(),
                 "main trie at {}",
                 header.number
             );
             assert_eq!(
-                prove_child_read_on_trie_backend(state.as_trie_backend(), &child, &child_keys)
+                sp_state_machine::prove_child_read_on_trie_backend(
+                    state.as_trie_backend(),
+                    &child,
+                    &child_keys
+                )
+                .unwrap(),
+                sp_state_machine::prove_child_read_on_trie_backend(sdk, &child, &child_keys)
                     .unwrap(),
-                prove_child_read_on_trie_backend(sdk, &child, &child_keys).unwrap(),
                 "child trie at {}",
                 header.number
             );
@@ -2899,8 +2939,11 @@ pub(crate) mod tests {
                 crate::nodes::tests::clear(&state.flat().cache);
                 let keys =
                     probes(&sdk.keys(IterArgs::default()).unwrap().map(Result::unwrap).collect());
-                let expected = prove_read_on_trie_backend(sdk, &keys).unwrap();
-                let prove = || prove_read_on_trie_backend(state.as_trie_backend(), &keys).unwrap();
+                let expected = sp_state_machine::prove_read_on_trie_backend(sdk, &keys).unwrap();
+                let prove = || {
+                    sp_state_machine::prove_read_on_trie_backend(state.as_trie_backend(), &keys)
+                        .unwrap()
+                };
                 let (left, right) = rayon::join(prove, prove);
                 assert_eq!(left, expected, "capacity {capacity} state {index}");
                 assert_eq!(right, expected, "capacity {capacity} state {index}");
@@ -2922,7 +2965,7 @@ pub(crate) mod tests {
                     }
                     // reason: a state's tries answer from memory, never from a rebuild.
                     assert!(
-                        cached.contains(&hash, EMPTY_PREFIX)
+                        cached.contains(&hash, hash_db::EMPTY_PREFIX)
                             || state.flat().head().is_some()
                                 && requests.keys().any(|(candidate, prefix, nibble)| {
                                     *candidate == hash
@@ -2984,7 +3027,10 @@ pub(crate) mod tests {
             digest: Default::default(),
         };
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = open(directory.path(), &[spec::fork(0, (header.hash(), header.number))]);
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[spec::fork(0, (header.hash(), header.number))],
+        );
         let finalized = store
             .chain()
             .authority_set()
@@ -3035,7 +3081,7 @@ pub(crate) mod tests {
         assert_eq!(returned.as_deref(), Some(code.as_slice()));
         let (cached, _) = crate::nodes::tests::snapshot(&state.flat().cache);
         assert!(
-            !cached.contains(&BlakeTwo256::hash(&code), EMPTY_PREFIX),
+            !cached.contains(&BlakeTwo256::hash(&code), hash_db::EMPTY_PREFIX),
             "execution proof must read :code directly instead of rebuilding and caching its value node"
         );
         crate::nodes::tests::clear(&state.flat().cache);
@@ -3046,8 +3092,8 @@ pub(crate) mod tests {
         assert!(cached.keys().is_empty(), "{:?}", cached.keys());
         let keys = [b":code".to_vec()];
         assert_eq!(
-            prove_read_on_trie_backend(state.as_trie_backend(), &keys).unwrap(),
-            prove_read_on_trie_backend(&sdk, &keys).unwrap()
+            sp_state_machine::prove_read_on_trie_backend(state.as_trie_backend(), &keys).unwrap(),
+            sp_state_machine::prove_read_on_trie_backend(&sdk, &keys).unwrap()
         );
         assert_eq!(state.storage(b":code").unwrap(), Some(code));
     }
@@ -3152,7 +3198,7 @@ pub(crate) mod tests {
             .map_err(|panic| {
                 panic
                     .downcast_ref::<&str>()
-                    .map(|message| message.to_string())
+                    .map(ToString::to_string)
                     .or_else(|| panic.downcast_ref::<String>().cloned())
                     .unwrap()
             })
@@ -3597,6 +3643,11 @@ pub(crate) mod tests {
         }
     }
 
+    const FAILURE_BOUND: Duration = Duration::from_secs(60);
+    const CHILD: &str = "SHUKUZO_TEST_FAILED_ROOT_HOOK_CHILD";
+    const TEST: &str = "state::backend::tests::failed_roots_refuse_under_the_sdk_panic_hook";
+    const RETURNED: &str = "failed roots returned to the executor";
+
     /// Under the node's installed SDK panic hook, which exits the process on a panic the SDK's
     /// `Ext` guards with `force_abort`, a failed root still returns to the executor.
     #[test]
@@ -3605,10 +3656,6 @@ pub(crate) mod tests {
         reason = "the parent owns the clock that bounds its child process exit"
     )]
     fn failed_roots_refuse_under_the_sdk_panic_hook() {
-        const FAILURE_BOUND: Duration = Duration::from_secs(60);
-        const CHILD: &str = "SHUKUZO_TEST_FAILED_ROOT_HOOK_CHILD";
-        const TEST: &str = "state::backend::tests::failed_roots_refuse_under_the_sdk_panic_hook";
-        const RETURNED: &str = "failed roots returned to the executor";
         if std::env::var_os(CHILD).is_some() {
             sp_panic_handler::set("", env!("CARGO_PKG_VERSION"));
             {
@@ -3667,16 +3714,15 @@ pub(crate) mod tests {
         drop(child);
         stdout.rewind().unwrap();
         stderr.rewind().unwrap();
-        let mut out = String::new();
-        let mut err = String::new();
-        let _ = stdout.read_to_string(&mut out).unwrap();
-        let _ = stderr.read_to_string(&mut err).unwrap();
-        let (stdout, stderr) = (out, err);
-        let diagnostics = format!("stdout:\n{stdout}\nstderr:\n{stderr}");
+        let mut output = String::new();
+        let mut errors = String::new();
+        let _ = stdout.read_to_string(&mut output).unwrap();
+        let _ = stderr.read_to_string(&mut errors).unwrap();
+        let diagnostics = format!("stdout:\n{output}\nstderr:\n{errors}");
         let Some(status) = status else { panic!("root hook child timed out; {diagnostics}") };
         assert_eq!(status.code(), Some(97), "{diagnostics}");
-        assert!(stderr.contains(RETURNED), "{diagnostics}");
-        assert!(stderr.contains("This is a bug. Please report it at:"), "{diagnostics}");
+        assert!(errors.contains(RETURNED), "{diagnostics}");
+        assert!(errors.contains("This is a bug. Please report it at:"), "{diagnostics}");
     }
 
     struct Map {
@@ -3691,7 +3737,6 @@ pub(crate) mod tests {
     }
 
     fn map_pages(entries: u32) -> Vec<u32> {
-        use crate::file::packed::{Binding, Directory, Kind, Packed, RegionKey};
         let first = BLOCKS_PER_FILE - 9;
         let prefix = [0x42; 32];
         let kind = crate::file::Kind::Storage(crate::file::Storage::Snapshot(Entry::Main(
@@ -3910,7 +3955,7 @@ pub(crate) mod tests {
             .enumerate()
             .map(|(index, header)| spec::fork(index as u64, (header.hash(), header.number)))
             .collect::<Vec<_>>();
-        let store = open(directory.path(), &forks);
+        let store = crate::store::tests::open(directory.path(), &forks);
         let mut authority = store.chain().authority_set();
         let finalized =
             authority.advance(core::slice::from_ref(&headers[0]), None).unwrap().unwrap();
@@ -3996,7 +4041,7 @@ pub(crate) mod tests {
         compare(&store, "live", first..=last);
         drop(store);
 
-        let store = open(directory.path(), &forks);
+        let store = crate::store::tests::open(directory.path(), &forks);
         let published = store.core().published.load();
         assert_eq!(published.published.drained(), first);
         drop(published);
@@ -4022,7 +4067,7 @@ pub(crate) mod tests {
         compare(&store, "drained", first..=last);
         drop(store);
 
-        let store = open(directory.path(), &forks);
+        let store = crate::store::tests::open(directory.path(), &forks);
         compare(&store, "drained reopened", first..=last);
         {
             let _import = store.import_lock().upgradable_read();
@@ -4039,11 +4084,11 @@ pub(crate) mod tests {
         compare(&store, "closed", first..=last);
     }
 
+    const KEYS: u32 = 5_000;
     /// Reconstructing a segment block's Merkle values gives its header's root, although every
     /// branch node of an entry earlier than the changing one changes at a later block.
     #[test]
     fn segment_merkle_values_precede_a_later_entry_change() {
-        const KEYS: u32 = 5_000;
         let (large, small) = ([0x41; 32], [0x42; 32]);
         let key = |entry: &[u8; 32], index: u32| [&entry[..], &index.to_be_bytes()].concat();
         let first = BLOCKS_PER_FILE - 9;
@@ -4108,7 +4153,7 @@ pub(crate) mod tests {
             .enumerate()
             .map(|(index, header)| spec::fork(index as u64, (header.hash(), header.number)))
             .collect::<Vec<_>>();
-        let store = open(directory.path(), &forks);
+        let store = crate::store::tests::open(directory.path(), &forks);
         let mut authority = store.chain().authority_set();
         let finalized =
             authority.advance(core::slice::from_ref(&headers[0]), None).unwrap().unwrap();
@@ -4312,11 +4357,11 @@ pub(crate) mod tests {
 
     fn with_concurrent_closing<T: Send>(
         store: &crate::Store,
-        read: impl FnOnce(std::sync::mpsc::SyncSender<()>) -> T + Send,
+        read: impl FnOnce(mpsc::SyncSender<()>) -> T + Send,
         close: impl FnOnce() + Send,
     ) -> T {
         let revision = store.core().published.load().published.revision;
-        let (captured, capture) = std::sync::mpsc::sync_channel(1);
+        let (captured, capture) = mpsc::sync_channel(1);
         #[expect(
             clippy::disallowed_methods,
             reason = "the test owns concurrent readers and closing and joins them before returning"
@@ -4386,7 +4431,7 @@ pub(crate) mod tests {
                 for probe in &probes {
                     let probe = probe.as_slice();
                     assert_eq!(
-                        state.storage(probe).map_err(|error| report(&error)),
+                        state.storage(probe).map_err(|error| error::report(&error)),
                         Ok(expected.storage(probe).unwrap()),
                         "{tier}: value of {probe:?} at {block}"
                     );
@@ -4427,7 +4472,7 @@ pub(crate) mod tests {
             let closing = store.closing().lock();
             while store.drain(&closing, None).unwrap() {}
         }
-        read.extend(iteration.map(|pair| pair.map_err(|error| report(&error)).unwrap()));
+        read.extend(iteration.map(|pair| pair.map_err(|error| error::report(&error)).unwrap()));
         assert_eq!(
             read,
             pairs(&states[(begun - first) as usize], args(None, Some(&large), None, false)),
@@ -4449,7 +4494,7 @@ pub(crate) mod tests {
         drop(published);
         compare(&store, "drained");
         drop(store);
-        let store = open(directory.path(), &forks);
+        let store = crate::store::tests::open(directory.path(), &forks);
         compare(&store, "drained reopened");
         let actual = with_concurrent_closing(
             &store,
@@ -4507,7 +4552,7 @@ pub(crate) mod tests {
         );
         compare(&store, "closed");
         drop(store);
-        let store = open(directory.path(), &forks);
+        let store = crate::store::tests::open(directory.path(), &forks);
         compare(&store, "closed reopened");
     }
 
@@ -4628,7 +4673,7 @@ pub(crate) mod tests {
             }
         };
         for error in [key_error, pair_error] {
-            assert!(matches!(error, StoreError::FileLengthMismatch { .. }), "{error:?}");
+            assert!(matches!(error, StoreError::FileLengthMismatch { file: _ }), "{error:?}");
         }
         assert!(keys.next_key(&state).is_none());
         assert!(pairs.next_pair(&state).is_none());
@@ -4653,7 +4698,7 @@ pub(crate) mod tests {
         let state = store
             .state_at(headers[(last - first) as usize].hash(), TrieCacheContext::Untrusted)
             .unwrap();
-        let (sent, read) = std::sync::mpsc::sync_channel(1);
+        let (sent, read) = mpsc::sync_channel(1);
         #[expect(
             clippy::disallowed_methods,
             reason = "the read runs beside the held preparation and reports through the channel"

@@ -65,6 +65,22 @@ impl Index {
         self.last
     }
 
+    /// Each entry with its keys, in entry order.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&Entry, &KeyIndex)> {
+        self.entries.iter()
+    }
+
+    /// `entry`'s keys.
+    pub(crate) fn keys(&self, entry: &Entry) -> Option<&KeyIndex> {
+        self.entries.get(entry)
+    }
+
+    /// The place of `key`'s latest version at or before `block`: the greatest place whose first
+    /// block is at or before it, whose versions all precede any later place's.
+    pub(crate) fn place(&self, entry: &Entry, key: &[u8], block: u32) -> Option<&KeyLocation> {
+        latest(self.entries.get(entry)?.get(key)?, block)
+    }
+
     /// Adds every key of `entry`'s region in the kept changes file of `blocks`, from its Keys
     /// entries alone: no array page is read.
     pub(crate) fn extend(
@@ -88,33 +104,18 @@ impl Index {
         self.last = self.last.max(Some(*blocks.end()));
         Ok(())
     }
-
-    /// Each entry with its keys, in entry order.
-    pub(crate) fn entries(&self) -> impl Iterator<Item = (&Entry, &KeyIndex)> {
-        self.entries.iter()
-    }
-
-    /// `entry`'s keys.
-    pub(crate) fn keys(&self, entry: &Entry) -> Option<&KeyIndex> {
-        self.entries.get(entry)
-    }
-
-    /// The place of `key`'s latest version at or before `block`: the greatest place whose first
-    /// block is at or before it, whose versions all precede any later place's.
-    pub(crate) fn place(&self, entry: &Entry, key: &[u8], block: u32) -> Option<&KeyLocation> {
-        latest(self.entries.get(entry)?.get(key)?, block)
-    }
 }
 
 /// Calls `place` with each key of the kept changes file of `blocks`, read from its Keys entries
 /// alone, and the key's place in it: no array page is read.
-fn each_place(
+fn each_place<F: FnMut(&[u8], KeyLocation)>(
     blocks: &RangeInclusive<u32>,
     keys: &mut paged::Pages<'_>,
-    mut place: impl FnMut(&[u8], KeyLocation),
+    mut place: F,
 ) -> Result<(), StoreError> {
     let segment = *blocks.start();
     let mut runs = keys.runs(&Bound::Unbounded);
+    // Bound: consume one key run at a time until the file ends.
     while let Some(run) = runs.next()? {
         let at = run.at();
         let (arrays, inline) = run.places();
@@ -151,6 +152,7 @@ pub(crate) fn holds(indexes: &Indexes, entry: &Entry, key: &[u8], block: u32) ->
 /// The greatest of `places` whose first block is at or before `block`.
 pub(crate) fn latest(places: &VectorSync<KeyLocation>, block: u32) -> Option<&KeyLocation> {
     let (mut low, mut high) = (0, places.len());
+    // Bound: each step discards the midpoint and one side until low meets high.
     while low < high {
         let middle = low + (high - low) / 2;
         // reason: middle is below the vector's length.
@@ -291,16 +293,17 @@ pub(crate) fn rebuild(
 
 #[cfg(test)]
 mod tests {
-    use crate::state::index::{KeyLocation, latest};
     use rpds::VectorSync;
+
+    use crate::state::index::{KeyLocation, latest};
 
     #[test]
     fn rebuilt_indexes_match_published_indexes() {
         let mut history = crate::store::drain::tests::History::new(64, Vec::new());
-        let keys = (0..3u8)
+        let keys = (0..3_u8)
             .map(|index| [[0x88; 32].as_slice(), &[index; 128]].concat())
             .collect::<Vec<_>>();
-        for number in 64u32..128 {
+        for number in 64_u32..128 {
             let _ = history.commit(
                 keys.iter().map(|key| (key.clone(), Some(number.to_le_bytes().to_vec()))).collect(),
                 Vec::new(),
@@ -349,8 +352,8 @@ mod tests {
     #[test]
     fn each_place_indexes_inline_array_and_mixed_runs_without_reading_arrays() {
         let mut history = crate::store::drain::tests::History::new(64, Vec::new());
-        let keys = [0u8, 1, 2, 3, 4].map(|tag| [[0x99; 32].as_slice(), &[tag]].concat());
-        for number in 64u32..128 {
+        let keys = [0_u8, 1, 2, 3, 4].map(|tag| [[0x99; 32].as_slice(), &[tag]].concat());
+        for number in 64_u32..128 {
             let offset = number - 64;
             let value = Some(number.to_le_bytes().repeat(4));
             let present = [

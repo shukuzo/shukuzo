@@ -1,6 +1,5 @@
-use crate::flight::{Connection, SLOTS, Server, representable};
-use crate::history::tests::runtimes::{append, setup};
-use crate::session::{Depth, Head, MAX_STATEMENT_BYTES, MAX_STATEMENT_TOKENS};
+use crate::flight::{self, Connection, Server};
+use crate::session::{self, Head};
 use arrow::array::{
     Array as _, ArrayRef, AsArray as _, BinaryArray, BinaryViewArray, DictionaryArray,
     FixedSizeListArray, Int8Array, ListArray, RecordBatch, StringArray, StringViewArray,
@@ -44,7 +43,7 @@ fn encode(
     batches: SendableRecordBatchStream,
     options: IpcWriteOptions,
 ) -> Pin<Box<dyn futures::Stream<Item = Result<FlightData, Status>> + Send>> {
-    Box::pin(crate::flight::encode(batches, options))
+    Box::pin(flight::encode(batches, options))
 }
 
 impl Server {
@@ -166,8 +165,9 @@ async fn flight_completed_reader_returns_capacity_and_preserves_rows() {
     );
     drop(batches);
     assert!(connection.handles.lock().queries.is_empty());
-    let held = (0..SLOTS).map(|_| server.slots.claim(server.bytes)).collect::<Result<Vec<_>, _>>();
-    assert_eq!(held.unwrap().len(), SLOTS, "a read result leaves its slot free");
+    let held =
+        (0..flight::SLOTS).map(|_| server.slots.claim(server.bytes)).collect::<Result<Vec<_>, _>>();
+    assert_eq!(held.unwrap().len(), flight::SLOTS, "a read result leaves its slot free");
 
     let reused = server.head.session(None, server.bytes).unwrap().unwrap();
     assert!(Arc::ptr_eq(&definition, &reused.state().scalar_functions()["to_timestamp"]));
@@ -216,7 +216,7 @@ fn flight_prepared_binding_preserves_old_values_on_refusal() {
     let connection = Connection::new(16 << 10);
     let pool = Arc::clone(&connection.prepared);
     let id = connection.prepare(&AtomicU64::new(0), "SELECT $1".into()).unwrap();
-    let number = crate::flight::handle(&id).unwrap();
+    let number = flight::handle(&id).unwrap();
     let batch = |text: String| {
         let values: ArrayRef = Arc::new(StringArray::from(vec![text]));
         RecordBatch::try_from_iter([("value", values)]).unwrap()
@@ -397,10 +397,7 @@ async fn flight_compacts_storage_value_views() {
         )));
         let server = Server::new(Arc::new(head), bytes, None);
         let mut batches = server
-            .execute(
-                crate::flight::query(&describe(&connection, "SELECT payload()")).unwrap(),
-                None,
-            )
+            .execute(flight::query(&describe(&connection, "SELECT payload()")).unwrap(), None)
             .await
             .unwrap();
         if bytes == payload.get_array_memory_size() {
@@ -503,7 +500,7 @@ fn flight_compaction_refuses_before_copying() {
     );
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
     let memory = MemoryConsumer::new("test").register(&pool);
-    let result = super::compact_array(&array, &memory, Depth::ROOT).unwrap();
+    let result = flight::compact_array(&array, &memory, session::STATEMENT).unwrap();
     assert!(memory.size() >= result.get_array_memory_size());
     let required = memory.size();
     drop(memory);
@@ -515,7 +512,7 @@ fn flight_compaction_refuses_before_copying() {
     let refusal = allocations::thread().unwrap().since(before);
     assert_eq!(pool.reserved(), 0);
     let before = allocations::thread().unwrap();
-    let error = super::compact_array(&array, &memory, Depth::ROOT).unwrap_err();
+    let error = flight::compact_array(&array, &memory, session::STATEMENT).unwrap_err();
     let calls = allocations::thread().unwrap().since(before);
     assert!(matches!(&error, DataFusionError::ResourcesExhausted(_)));
     assert_eq!(error.to_string(), expected.to_string());
@@ -526,7 +523,7 @@ fn flight_compaction_refuses_before_copying() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(charge));
     let memory = MemoryConsumer::new("compact input").register(&pool);
     memory.try_grow(charge).unwrap();
-    let kept = crate::flight::compact_array(&result, &memory, Depth::ROOT).unwrap();
+    let kept = flight::compact_array(&result, &memory, session::STATEMENT).unwrap();
     assert_eq!(kept.as_ref(), result.as_ref());
     assert_eq!(pool.reserved(), charge);
 }
@@ -587,7 +584,7 @@ async fn flight_compaction_refunds_after_a_later_column_fails() {
     );
     let sizing: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
     let memory = MemoryConsumer::new("test").register(&sizing);
-    let _ = super::compact_array(&array, &memory, Depth::ROOT).unwrap();
+    let _ = flight::compact_array(&array, &memory, session::STATEMENT).unwrap();
     let required = memory.size();
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(required));
     let batch =
@@ -673,7 +670,7 @@ async fn flight_new_statement_takes_the_longest_stalled_reader() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
     let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
     let connection = Arc::new(Connection::new(16 << 20));
-    let mut unused = tickets(&server, &connection, "SELECT 1", SLOTS + 1).await;
+    let mut unused = tickets(&server, &connection, "SELECT 1", flight::SLOTS + 1).await;
     let newest = unused.pop().unwrap();
     let refusal = server.do_get(connected(unused[0].clone(), &connection)).await.err().unwrap();
     assert_eq!(refusal.code(), tonic::Code::Aborted);
@@ -687,7 +684,7 @@ async fn flight_new_statement_takes_the_longest_stalled_reader() {
     }
     let replacements = tickets(&server, &connection, "SELECT 1", 2).await;
     let fetched = unused.into_iter().skip(2).chain(replacements);
-    let mut readers = Vec::with_capacity(SLOTS);
+    let mut readers = Vec::with_capacity(flight::SLOTS);
     for ticket in fetched {
         readers.push(server.do_get(connected(ticket, &connection)).await.unwrap().into_inner());
     }
@@ -695,13 +692,13 @@ async fn flight_new_statement_takes_the_longest_stalled_reader() {
         let _ = reader.next().await.unwrap().unwrap();
     }
     let newest = tickets(&server, &connection, "SELECT 1", 1).await;
-    let refusal = readers[SLOTS - 1].next().await.unwrap().unwrap_err();
+    let refusal = readers[flight::SLOTS - 1].next().await.unwrap().unwrap_err();
     assert_eq!(refusal.code(), tonic::Code::Aborted);
     assert_eq!(
         refusal.message(),
         "this result was being fetched and not read further, and its place went to another statement; send the statement again."
     );
-    assert!(readers[SLOTS - 1].next().await.is_none());
+    assert!(readers[flight::SLOTS - 1].next().await.is_none());
     let oldest = readers.swap_remove(0);
     assert_ne!(oldest.try_collect::<Vec<_>>().await.unwrap(), []);
     let ticket = newest.into_iter().next().unwrap();
@@ -717,7 +714,7 @@ async fn flight_new_statement_past_working_readers_is_refused() {
     let connection = Arc::new(Connection::new(16 << 20));
     // reason: more batches than one turn's cooperative budget, so each reader stays at work.
     let sql = "SELECT sum(value % 7) AS total FROM range(0, 1099511627776)";
-    let fetched = tickets(&server, &connection, sql, SLOTS).await;
+    let fetched = tickets(&server, &connection, sql, flight::SLOTS).await;
     let mut readers = readers(&server, &connection, fetched).await;
     for reader in &mut readers {
         assert!(reader.next().now_or_never().is_none());
@@ -727,7 +724,8 @@ async fn flight_new_statement_past_working_readers_is_refused() {
     assert_eq!(
         refusal.message(),
         format!(
-            "this statement: {SLOTS} statements are at work or being read, the most this node holds at once, each with {} bytes. Send it again when one has ended.",
+            "this statement: {} statements are at work or being read, the most this node holds at once, each with {} bytes. Send it again when one has ended.",
+            flight::SLOTS,
             64 << 20
         )
     );
@@ -831,7 +829,7 @@ fn flight_parameters_of_the_other_byte_order_are_refused() {
     builder.finish(message, None);
     let data =
         FlightData { data_header: builder.finished_data().to_vec().into(), ..Default::default() };
-    let refused = crate::flight::parameter_data(&data, &mut 0, &mut None).unwrap_err();
+    let refused = flight::parameter_data(&data, &mut 0, &mut None).unwrap_err();
     assert_eq!(refused.code(), tonic::Code::InvalidArgument);
     assert!(
         refused.message().contains(&format!("parameters are in {other:?} endian byte order")),
@@ -888,7 +886,7 @@ fn flight_refuses_large_lists_through_every_container() {
                 Field::new("allowed_root", DataType::UInt8, true),
                 Field::new("result", container, true),
             ]);
-            let result = representable(schema.fields(), "", Depth::ROOT);
+            let result = flight::representable(schema.fields(), "", session::STATEMENT);
             if refused {
                 let status = result.unwrap_err();
                 assert_eq!(status.code(), tonic::Code::Unimplemented);
@@ -944,7 +942,7 @@ fn flight_parameters_refuse_missing_validity() {
         (int32_parameter_batch(1, 0, Some(&[0])), "flat parameters have no variadic buffers"),
     ] {
         let mut schema = Some(Schema::new(vec![Field::new("value", DataType::Int32, true)]));
-        let refused = crate::flight::parameter_data(&data, &mut 0, &mut schema).unwrap_err();
+        let refused = flight::parameter_data(&data, &mut 0, &mut schema).unwrap_err();
         assert_eq!(refused.code(), tonic::Code::InvalidArgument);
         assert_eq!(refused.message(), message);
     }
@@ -959,8 +957,8 @@ async fn parameter_header_mutations_return_a_flight_status() {
         encode(Box::pin(stream), IpcWriteOptions::default()).try_collect::<Vec<_>>().await.unwrap();
     assert_eq!(messages.len(), 2);
     let mut schema = None;
-    crate::flight::parameter_data(&messages[0], &mut 0, &mut schema).unwrap();
-    crate::flight::parameter_data(&messages[1], &mut 0, &mut schema).unwrap();
+    flight::parameter_data(&messages[0], &mut 0, &mut schema).unwrap();
+    flight::parameter_data(&messages[1], &mut 0, &mut schema).unwrap();
     for (index, message) in messages.iter().enumerate() {
         let mut refused = 0_usize;
         for offset in 0..message.data_header.len() {
@@ -970,7 +968,7 @@ async fn parameter_header_mutations_return_a_flight_status() {
                 let mut candidate = message.clone();
                 candidate.data_header = prost::bytes::Bytes::from(header);
                 let mut schema = if index == 0 { None } else { schema.clone() };
-                if let Err(error) = crate::flight::parameter_data(&candidate, &mut 0, &mut schema) {
+                if let Err(error) = flight::parameter_data(&candidate, &mut 0, &mut schema) {
                     assert!(matches!(
                         error.code(),
                         tonic::Code::InvalidArgument | tonic::Code::ResourceExhausted
@@ -990,7 +988,7 @@ fn flight_parameters_refuse_row_counts_without_allocating_their_rows() {
         let data = int32_parameter_batch(length, 0, None);
         let mut schema = Some(Schema::new(vec![Field::new("value", DataType::Int32, true)]));
         let before = shukuzo_test_utils::allocations::thread().unwrap();
-        let refused = crate::flight::parameter_data(&data, &mut 0, &mut schema).unwrap_err();
+        let refused = flight::parameter_data(&data, &mut 0, &mut schema).unwrap_err();
         let calls = shukuzo_test_utils::allocations::thread().unwrap().since(before);
         assert_eq!(refused.code(), tonic::Code::InvalidArgument);
         assert_eq!(refused.message(), "parameters require one Arrow row");
@@ -1017,7 +1015,7 @@ async fn flight_parameters_preserve_flat_scalar_values() {
     let mut bytes = 0;
     let data = encode(Box::pin(input), IpcWriteOptions::default()).map(move |data| {
         let data = data.map_err(arrow_flight::error::FlightError::from)?;
-        crate::flight::parameter_data(&data, &mut bytes, &mut schema)
+        flight::parameter_data(&data, &mut bytes, &mut schema)
             .map_err(arrow_flight::error::FlightError::from)?;
         Ok(data)
     });
@@ -1099,7 +1097,7 @@ fn flight_statements_at_the_token_bound_complete_on_a_serving_stack() {
     shukuzo_test_utils::process::alone(|| {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
-            .thread_stack_size(crate::flight::PLANNING_STACK_BYTES)
+            .thread_stack_size(flight::PLANNING_STACK_BYTES)
             .enable_all()
             .build()
             .unwrap();
@@ -1107,8 +1105,9 @@ fn flight_statements_at_the_token_bound_complete_on_a_serving_stack() {
             let (_scratch, store) = crate::history::tests::genesis_store(4);
             let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
             let connection = Arc::new(Connection::new(16 << 20));
-            let mut statements = deepest(MAX_STATEMENT_TOKENS);
-            let commented = format!("{}\n-- {}", statements[0], "0+".repeat(MAX_STATEMENT_TOKENS));
+            let limit = usize::from(session::MAX_STATEMENT_TOKENS);
+            let mut statements = deepest(limit);
+            let commented = format!("{}\n-- {}", statements[0], "0+".repeat(limit));
             statements.push(commented);
             for sql in statements {
                 let info =
@@ -1133,29 +1132,26 @@ async fn flight_refuses_statements_past_the_token_bound_before_parsing() {
     let (_scratch, store, _, _) = crate::history::tests::store(0, None);
     let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
     let connection = Arc::new(Connection::new(16 << 20));
-    let unparsable = server
-        .get_schema(describe(&connection, &"FROM ".repeat(MAX_STATEMENT_TOKENS)))
-        .await
-        .unwrap_err();
+    let limit = usize::from(session::MAX_STATEMENT_TOKENS);
+    let unparsable =
+        server.get_schema(describe(&connection, &"FROM ".repeat(limit))).await.unwrap_err();
     assert_eq!(unparsable.code(), tonic::Code::InvalidArgument);
     let addition = "0+".repeat(1_000) + "0";
     let predicate = "number=0 OR ".repeat(1_000) + "number=1";
-    let past = deepest(MAX_STATEMENT_TOKENS)
-        .into_iter()
-        .map(|sql| (sql + " FROM", MAX_STATEMENT_TOKENS + 1))
-        .chain([
-            ("FROM ".repeat(MAX_STATEMENT_TOKENS + 1), MAX_STATEMENT_TOKENS + 1),
-            (format!("SELECT * FROM table_changes('Ledger.Map', {addition},0)"), 2011),
-            (format!("SELECT {addition} AS value"), 2004),
-            (format!("SELECT number FROM blocks WHERE {predicate}"), 4008),
-        ]);
+    let past = deepest(limit).into_iter().map(|sql| (sql + " FROM", limit + 1)).chain([
+        ("FROM ".repeat(limit + 1), limit + 1),
+        (format!("SELECT * FROM table_changes('Ledger.Map', {addition},0)"), 2011),
+        (format!("SELECT {addition} AS value"), 2004),
+        (format!("SELECT number FROM blocks WHERE {predicate}"), 4008),
+    ]);
     for (sql, tokens) in past {
         let refused = server.get_schema(describe(&connection, &sql)).await.unwrap_err();
         assert_eq!(refused.code(), tonic::Code::ResourceExhausted, "{sql:.80}");
         assert_eq!(
             refused.message(),
             format!(
-                "the statement has {tokens} tokens; a statement has at most {MAX_STATEMENT_TOKENS}."
+                "the statement has {tokens} tokens; a statement has at most {}.",
+                session::MAX_STATEMENT_TOKENS
             )
         );
     }
@@ -1165,8 +1161,9 @@ async fn flight_refuses_statements_past_the_token_bound_before_parsing() {
     assert_eq!(
         oversized.message(),
         format!(
-            "the statement is {} bytes; a statement has at most {MAX_STATEMENT_BYTES}. Pass long values as parameters.",
-            4 << 20
+            "the statement is {} bytes; a statement has at most {}. Pass long values as parameters.",
+            4 << 20,
+            session::max_statement_bytes()
         )
     );
 }
@@ -1179,13 +1176,17 @@ async fn temporal_prepared_ticket_survives_rebind_head_and_schema_requests() {
         shukuzo_test_support::runtime::pallets_metadata(Vec::new()),
     );
     let state = BTreeMap::from([(Vec::from(CODE), code)]);
-    let (_directory, store, headers, mut authority, _) =
-        setup(&[state.clone(), state.clone()], serde_json::json!({}), serde_json::json!({}), 0);
+    let (_directory, store, headers, mut authority, _) = crate::history::tests::runtimes::setup(
+        &[state.clone(), state.clone()],
+        serde_json::json!({}),
+        serde_json::json!({}),
+        0,
+    );
     let server = Server::new(Arc::new(Head::new(Arc::clone(&store))), 64 << 20, None);
     let connection = Arc::new(Connection::new(16 << 20));
     let sql = "SELECT max(number) AS head, $1 AS marker FROM blocks";
     let id = connection.prepare(&server.sequence, String::from(sql)).unwrap();
-    let id_number = crate::flight::handle(&id).unwrap();
+    let id_number = flight::handle(&id).unwrap();
     let bind = |values: ArrayRef| {
         let batch = RecordBatch::try_from_iter([("marker", values)]).unwrap();
         connection.bind(id_number, &batch).unwrap();
@@ -1202,7 +1203,7 @@ async fn temporal_prepared_ticket_survives_rebind_head_and_schema_requests() {
     assert!(connection.handles.lock().queries.is_empty());
     let old = server.get_flight_info(request()).await.unwrap().into_inner();
     assert_eq!(old.clone().try_decode_schema().unwrap(), old_schema);
-    append(&store, &mut authority, &headers[1], &state, &state);
+    crate::history::tests::runtimes::append(&store, &mut authority, &headers[1], &state, &state);
     bind(Arc::new(UInt32Array::from(vec![33])));
     let new_schema =
         Schema::try_from(server.get_schema(request()).await.unwrap().into_inner()).unwrap();
@@ -1235,9 +1236,9 @@ async fn temporal_prepared_ticket_survives_rebind_head_and_schema_requests() {
 
 #[test]
 fn temporal_parameter_limit_counts_wire_and_decoded_bytes_together() {
-    let limit = crate::flight::MAX_MESSAGE_BYTES;
-    crate::flight::parameter_budget(limit / 2, limit / 2).unwrap();
-    let error = crate::flight::parameter_budget(limit / 2, limit / 2 + 1).unwrap_err();
+    let limit = flight::MAX_MESSAGE_BYTES;
+    flight::parameter_budget(limit / 2, limit / 2).unwrap();
+    let error = flight::parameter_budget(limit / 2, limit / 2 + 1).unwrap_err();
     assert_eq!(error.code(), tonic::Code::ResourceExhausted);
     assert_eq!(
         error.message(),
@@ -1446,9 +1447,19 @@ async fn discovery_filters_names_before_building_fields() {
 
     let state = BTreeMap::from([(Vec::from(CODE), metadata_code(1, 1, document))]);
     let states = [state.clone(), state];
-    let (_scratch, store, headers, mut authority, _) =
-        setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
-    append(&store, &mut authority, &headers[1], &states[0], &states[1]);
+    let (_scratch, store, headers, mut authority, _) = crate::history::tests::runtimes::setup(
+        &states,
+        serde_json::json!({}),
+        serde_json::json!({}),
+        4093,
+    );
+    crate::history::tests::runtimes::append(
+        &store,
+        &mut authority,
+        &headers[1],
+        &states[0],
+        &states[1],
+    );
     let head = Arc::new(Head::new(store));
     let session = head.session(None, 64 << 20).unwrap().unwrap();
     let mut columns = session.stream(
@@ -1510,7 +1521,7 @@ fn flight_parameter_error_names_field_plainly() {
     )]);
     let data =
         FlightData::from(arrow_flight::SchemaAsIpc::new(&schema, &IpcWriteOptions::default()));
-    let refused = crate::flight::parameter_data(&data, &mut 0, &mut None).unwrap_err();
+    let refused = flight::parameter_data(&data, &mut 0, &mut None).unwrap_err();
     assert_eq!(refused.code(), tonic::Code::InvalidArgument);
     assert!(refused.message().starts_with(r#"parameter "x" has type "#), "{refused}");
     assert!(!refused.message().contains("Some("), "{refused}");

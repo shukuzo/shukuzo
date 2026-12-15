@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use arrow::array::ArrayRef;
 use arrow::datatypes::{DataType, FieldRef, Fields};
+use shukuzo_kernel::limits::Depth;
 
 use crate::error::ErrorKind;
 use crate::schema::SchemaError;
@@ -18,35 +19,13 @@ mod tests;
 
 /// Levels the extrinsic table nests a schema's columns below its value: the value, its
 /// extensions, their variants and one version's struct.
-const TABLE_NESTING: usize = 4;
+const TABLE_NESTING: u16 = 4;
 
-/// Remaining levels a recursive walk may still enter, so that a value nested deeper than the
-/// walk's limit is refused, not walked on a growing stack.
-#[derive(Debug, Clone, Copy)]
-pub struct Depth {
-    /// Levels that may still be entered.
-    remaining: usize,
-}
-
-impl Depth {
-    /// The budget of a walk over Arrow types built from a schema: a schema's column nests at most
-    /// [`MAX_DEPTH`](crate::scale::MAX_DEPTH) levels, counting itself, and the extrinsic table
-    /// holds its columns at most four levels below its value.
-    pub const ROOT: Self = Self::new(crate::scale::MAX_DEPTH + TABLE_NESTING);
-
-    /// The budget of a walk that may enter `limit` levels.
-    pub const fn new(limit: usize) -> Self {
-        Self { remaining: limit }
-    }
-
-    /// Spends one level, or returns `None` when the budget is used up.
-    pub const fn descend(self) -> Option<Self> {
-        match self.remaining.checked_sub(1) {
-            Some(remaining) => Some(Self { remaining }),
-            None => None,
-        }
-    }
-}
+/// The budget of a walk over Arrow types built from a schema.
+///
+/// A schema's column nests at most [`MAX_DEPTH`](crate::scale::MAX_DEPTH) levels, counting itself,
+/// and the extrinsic table holds its columns at most four levels below its value.
+pub const ARROW: Depth = Depth(crate::scale::MAX_DEPTH + TABLE_NESTING);
 
 /// Types a walk over a value nests on the native stack, all of them together: as many as four types
 /// of a recursive group, such as a call enum, a pallet's call and the sequence of calls it holds, at
@@ -54,12 +33,12 @@ impl Depth {
 /// recursive types, and a Finney call 256 batches deep nests 257, so no value a runtime accepts
 /// comes near it; at about a kilobyte of stack a level, the deepest walk fits a thread's two
 /// megabytes.
-const MAX_NESTED_TYPES: usize = 4 * (crate::scale::MAX_RECURSION + 1);
+const MAX_NESTED_TYPES: u16 = 4 * (crate::scale::MAX_RECURSION + 1);
 
 /// The budget of the types a walk over a value may enter: every type a resolution enters, and
 /// every value of a recursive type a program's walk enters. Each type also bounds its own levels;
 /// this bounds them together.
-pub(crate) const NESTED_TYPES: Depth = Depth::new(MAX_NESTED_TYPES);
+pub(crate) const NESTED_TYPES: Depth = Depth(MAX_NESTED_TYPES);
 
 /// Reasons SCALE values are not decoded into Arrow columns.
 #[derive(Debug)]
@@ -277,8 +256,8 @@ pub fn null_column(
     rows: usize,
     charge: &mut crate::memory::Charge,
 ) -> Result<ArrayRef, DecodeError> {
-    admission::builder(charge, data, Depth::ROOT)?;
-    admission::growth(charge, data, rows, Depth::ROOT)?;
+    admission::builder(charge, data, ARROW)?;
+    admission::growth(charge, data, rows, ARROW)?;
     Ok(arrow::array::new_null_array(data, rows))
 }
 
@@ -295,7 +274,7 @@ pub fn select(field: &FieldRef, paths: &[&[usize]]) -> Result<FieldRef, DecodeEr
         ordered.sort_unstable();
         &ordered
     };
-    select_at(field, paths, 0, Depth::ROOT)
+    select_at(field, paths, 0, ARROW)
 }
 
 fn select_at(

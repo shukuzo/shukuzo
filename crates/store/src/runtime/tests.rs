@@ -4,9 +4,7 @@ use parity_scale_codec::Encode as _;
 use redb::{ReadableDatabase as _, TableHandle as _};
 
 use crate::StoreError;
-use crate::runtime::{
-    self, Cache, Call, Prepared, Responses, RuntimeRow, idle_preparation, stored,
-};
+use crate::runtime::{self, Cache, Call, Prepared, Responses, RuntimeRow};
 
 impl Prepared {
     /// The row these facts encode to in `runtimes/3`.
@@ -81,7 +79,7 @@ fn aura_slot_duration_persists_before_sharing() {
     let code = store.runtime(&blob).unwrap();
     let facts = code.record().unwrap();
     let before = facts.encode();
-    let wrong = redb::TableDefinition::<u8, u8>::new(super::PREPARED.name());
+    let wrong = redb::TableDefinition::<u8, u8>::new(runtime::PREPARED.name());
     let write = store.core().db.begin_write().unwrap();
     let _ = write.delete_table(runtime::PREPARED).unwrap();
     let _ = write.open_table(wrong).unwrap();
@@ -89,7 +87,7 @@ fn aura_slot_duration_persists_before_sharing() {
     for _ in 0..2 {
         let error = code.aura_slot_duration().err().unwrap();
         assert!(
-            matches!(&error, StoreError::AccessDatabase(source) if matches!(**source, redb::Error::TableTypeMismatch { .. })),
+            matches!(&error, StoreError::AccessDatabase(source) if matches!(**source, redb::Error::TableTypeMismatch { table: _, key: _, value: _ })),
             "{error}"
         );
         assert_eq!(facts.encode(), before);
@@ -312,7 +310,7 @@ fn a_response_only_row_records_the_first_selection_failure() {
     };
     {
         let store = open();
-        let facts = stored(&store, &hash).unwrap().unwrap();
+        let facts = runtime::stored_preparation(&store, &hash).unwrap().unwrap();
         assert_eq!(facts.core.response.get().unwrap().as_ref(), version.encode());
         assert!(facts.metadata().unwrap().is_none());
         let write = store.core().db.begin_write().unwrap();
@@ -352,14 +350,14 @@ fn a_live_caller_keeps_the_selection_and_responses_recorded_at_admission() {
         let selection = cache.admitted(&write, &hash, || Ok(Some(&blob))).unwrap().unwrap();
         let _ = cache.declared(&write, selection).unwrap();
         write.commit().unwrap();
-        let admitted = stored(&store, &hash).unwrap().unwrap();
+        let admitted = runtime::stored_preparation(&store, &hash).unwrap().unwrap();
         assert_eq!(admitted.selected.get().unwrap().as_ref().unwrap().1, bytes);
         let recorded = admitted.encode();
         let _ = code.serialized_call(Call::METADATA).unwrap();
         (hash, code.version().encode(), recorded)
     };
     let store = open();
-    let held = stored(&store, &hash).unwrap().unwrap();
+    let held = runtime::stored_preparation(&store, &hash).unwrap().unwrap();
     assert_eq!(held.core.response.get().unwrap().as_ref(), version);
     assert_eq!(held.legacy.response.get().unwrap().as_ref(), bytes.encode());
     assert_eq!(held.selected.get().unwrap().as_ref().unwrap().1, bytes);
@@ -385,15 +383,15 @@ fn metadata_state_call_preparation_flushes_before_sharing() {
     let raw = code.serialized_call(Call::parse("Core_version", &[]).unwrap()).unwrap();
     let facts = code.record().unwrap();
     let before = facts.encode();
-    let wrong = redb::TableDefinition::<u8, u8>::new(super::PREPARED.name());
+    let wrong = redb::TableDefinition::<u8, u8>::new(runtime::PREPARED.name());
     let write = store.core().db.begin_write().unwrap();
-    let _ = write.delete_table(super::PREPARED).unwrap();
+    let _ = write.delete_table(runtime::PREPARED).unwrap();
     let _ = write.open_table(wrong).unwrap();
     write.commit().unwrap();
 
     let error = code.metadata().unwrap_err();
     assert!(
-        matches!(&error, StoreError::AccessDatabase(source) if matches!(**source, redb::Error::TableTypeMismatch { .. })),
+        matches!(&error, StoreError::AccessDatabase(source) if matches!(**source, redb::Error::TableTypeMismatch { table: _, key: _, value: _ })),
         "{error}"
     );
     assert!(facts.typed.get().is_none(), "failed flush must not share typing");
@@ -401,11 +399,11 @@ fn metadata_state_call_preparation_flushes_before_sharing() {
 
     let write = store.core().db.begin_write().unwrap();
     let _ = write.delete_table(wrong).unwrap();
-    let _ = write.open_table(super::PREPARED).unwrap();
+    let _ = write.open_table(runtime::PREPARED).unwrap();
     write.commit().unwrap();
     let _ = code.metadata().unwrap();
     let read = store.core().db.begin_read().unwrap();
-    let table = read.open_table(super::PREPARED).unwrap();
+    let table = read.open_table(runtime::PREPARED).unwrap();
     let row = table.get(code.hash()).unwrap().unwrap();
     let durations = read.open_table(runtime::DURATIONS).unwrap();
     assert!(durations.get(code.hash()).unwrap().is_none());
@@ -553,9 +551,9 @@ fn metadata_state_call_cold_flushes_before_sharing() {
     let code = store.runtime(&blob).unwrap();
     let facts = code.record().unwrap();
     let before = facts.encode();
-    let wrong = redb::TableDefinition::<u8, u8>::new(super::PREPARED.name());
+    let wrong = redb::TableDefinition::<u8, u8>::new(runtime::PREPARED.name());
     let write = store.core().db.begin_write().unwrap();
-    let _ = write.delete_table(super::PREPARED).unwrap();
+    let _ = write.delete_table(runtime::PREPARED).unwrap();
     let _ = write.open_table(wrong).unwrap();
     write.commit().unwrap();
     for (method, input) in [
@@ -709,9 +707,11 @@ fn blocked_preparation_survives_owner_pressure_and_idle_contraction() {
         drop((replacement_record, live));
     });
     drop((original, code));
-    let touched = stored(&store, &sp_crypto_hashing::blake2_256(&blob)).unwrap().unwrap();
+    let touched = runtime::stored_preparation(&store, &sp_crypto_hashing::blake2_256(&blob))
+        .unwrap()
+        .unwrap();
     let owners = store.runtimes().preparations.lock();
-    assert_eq!(owners.values().filter(|value| idle_preparation(value)).count(), 0);
+    assert_eq!(owners.values().filter(|value| runtime::idle_preparation(value)).count(), 0);
     assert!(
         owners.len() <= runtime::RUNTIMES as usize + 1,
         "only code-cache and current consumer ownership remains"
@@ -762,12 +762,12 @@ fn pruning_one_code_keeps_metadata_of_another_code() {
     let facts = code.record().unwrap();
     let encoded = facts.encode();
     let write = store.core().db.begin_write().unwrap();
-    super::write_recording(&write, &obsolete, &encoded).unwrap();
-    super::follow_code(&write, &store).unwrap();
+    runtime::write_recording(&write, &obsolete, &encoded).unwrap();
+    runtime::follow_code(&write, &store).unwrap();
     write.commit().unwrap();
 
     let read = store.core().db.begin_read().unwrap();
-    let prepared = read.open_table(super::PREPARED).unwrap();
+    let prepared = read.open_table(runtime::PREPARED).unwrap();
     assert!(prepared.get(obsolete).unwrap().is_none());
     assert!(prepared.get(code.hash()).unwrap().is_some());
     assert_eq!(store.prepared(&code.hash()).unwrap().unwrap().1, identity);

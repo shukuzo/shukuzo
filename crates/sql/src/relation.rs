@@ -4,9 +4,9 @@ use core::ops::Bound;
 use arrow::datatypes::SchemaRef;
 use datafusion::logical_expr::expr::BinaryExpr;
 use datafusion::logical_expr::{Expr, Operator};
+use shukuzo_kernel::limits::Depth;
 
 use crate::runtime;
-use crate::session::Depth;
 
 /// The lower and upper bound of a column span.
 #[derive(Clone, PartialEq, Eq)]

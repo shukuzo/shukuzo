@@ -15,7 +15,7 @@ use substrate_prometheus_endpoint::prometheus::core::{Collector, Desc};
 use substrate_prometheus_endpoint::prometheus::proto::MetricFamily;
 use substrate_prometheus_endpoint::{
     Counter, CounterVec, Gauge, Histogram, HistogramOpts, HistogramVec, Opts, PrometheusError,
-    Registry, U64, exponential_buckets, register,
+    Registry, U64, register,
 };
 
 /// Copied chain and history facts from one tree guard and one committed publication.
@@ -62,7 +62,7 @@ impl Status {
 
     /// Captures as `capture` does, and runs `loaded` once the publication is loaded and before
     /// any field is copied from it.
-    fn capture_with(store: &crate::Store, loaded: impl FnOnce()) -> Self {
+    fn capture_with<F: FnOnce()>(store: &crate::Store, loaded: F) -> Self {
         let tree = store.tree().read();
         let published = store.core().published.load();
         loaded();
@@ -95,7 +95,8 @@ impl Status {
 /// Bucket bounds in seconds, 1 us to 1,074 s in powers of four, so a state read and a migration
 /// block's execution each fall inside the bounds.
 fn options(name: &str, help: &str) -> Result<HistogramOpts, PrometheusError> {
-    Ok(HistogramOpts::new(name, help).buckets(exponential_buckets(1e-6, 4.0, 16)?))
+    Ok(HistogramOpts::new(name, help)
+        .buckets(substrate_prometheus_endpoint::exponential_buckets(1e-6, 4.0, 16)?))
 }
 
 /// The histogram `name` in `registry`, in seconds.
@@ -535,13 +536,16 @@ impl Collector for Occupancy {
 
 #[cfg(test)]
 mod tests {
+    use core::sync::atomic::Ordering;
     use std::collections::BTreeMap;
 
+    use sc_client_api::HeaderBackend as _;
     use sc_client_api::backend::{Backend as _, NewBlockState, TrieCacheContext};
     use sp_state_machine::Backend as _;
     use substrate_prometheus_endpoint::Registry;
+    use substrate_prometheus_endpoint::prometheus::proto::MetricType;
 
-    use crate::store::tests::{Signed, finalize, import};
+    use crate::store::tests::Signed;
 
     /// Bytes of each value of the eviction test, large enough that 32 of them exceed a shard.
     const LARGE: usize = 64 << 10;
@@ -571,9 +575,6 @@ mod tests {
 
     #[test]
     fn status_keeps_copied_facts_after_a_later_commit() {
-        use core::sync::atomic::Ordering;
-        use sc_client_api::HeaderBackend as _;
-
         let chain = Signed::new();
         let directory = tempfile::tempdir().unwrap();
         let store = chain.open(directory.path(), None);
@@ -582,10 +583,12 @@ mod tests {
         let publications = store.core().publications.load(Ordering::Relaxed);
         let (header, changes) =
             chain.child(&store, &chain.headers[0], (&b"k"[..], vec![1; 40]), &[]);
-        import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
+        crate::store::tests::import(&store, &header, changes, Vec::new(), NewBlockState::Best)
+            .unwrap();
         {
             let _import = store.import_lock().write();
-            finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
+            crate::store::tests::finalize(&store, &[&header], chain.justify(&header), Vec::new())
+                .unwrap();
         }
         let after = crate::metrics::Status::capture(&store);
         assert_eq!(&after.info, &store.info());
@@ -606,10 +609,12 @@ mod tests {
         let store = chain.open(directory.path(), None);
         let (header, changes) =
             chain.child(&store, &chain.headers[0], (&b"k"[..], vec![1; 40]), &[]);
-        import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
+        crate::store::tests::import(&store, &header, changes, Vec::new(), NewBlockState::Best)
+            .unwrap();
         {
             let _import = store.import_lock().write();
-            finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
+            crate::store::tests::finalize(&store, &[&header], chain.justify(&header), Vec::new())
+                .unwrap();
         }
         let before = crate::metrics::Status::capture(&store);
         let previous = store.core().published.load_full();
@@ -775,10 +780,12 @@ mod tests {
         let state = store.state().unwrap();
         let (header, changes) =
             chain.child(&store, &chain.headers[0], (&b"k"[..], vec![1; 40]), &[]);
-        import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
+        crate::store::tests::import(&store, &header, changes, Vec::new(), NewBlockState::Best)
+            .unwrap();
         {
             let _import = store.import_lock().write();
-            finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
+            crate::store::tests::finalize(&store, &[&header], chain.justify(&header), Vec::new())
+                .unwrap();
         }
         reads(&registry, &[("shukuzo_publications", 2)]);
         reads(&registry, &generations(1, 0, 0));
@@ -819,13 +826,13 @@ mod tests {
             hash.0[1] = index;
             hash
         };
-        for index in 0..128u8 {
+        for index in 0..128_u8 {
             store.nodes().insert(&node(index), vec![7; LARGE]);
             store.core().cache.insert(&file, role, 0, LARGE as u32, u32::from(index), &[7; LARGE]);
         }
         let nodes =
-            (0..128u8).filter(|index| store.nodes().get(&node(*index)).is_some()).count() as u64;
-        let files = (0..128u32)
+            (0..128_u8).filter(|index| store.nodes().get(&node(*index)).is_some()).count() as u64;
+        let files = (0..128_u32)
             .filter(|crc| store.core().cache.get(&file, role, 0, LARGE as u32, *crc).is_some())
             .count() as u64;
         assert!((1..128).contains(&nodes) && (1..128).contains(&files), "{nodes} {files}");
@@ -859,8 +866,6 @@ mod tests {
     /// `shukuzo_*_time` family.
     #[test]
     fn open_registers_start_phases_and_waits_counter() {
-        use substrate_prometheus_endpoint::prometheus::proto::MetricType;
-
         let directory = shukuzo_test_utils::directory::scratch();
         let registry = Registry::new();
         let store = crate::Store::open(
@@ -907,7 +912,7 @@ mod tests {
 
         let legacy: Vec<_> = families
             .iter()
-            .map(super::MetricFamily::get_name)
+            .map(crate::metrics::MetricFamily::get_name)
             .filter(|name| name.starts_with("shukuzo_") && name.ends_with("_time"))
             .collect();
         assert!(legacy.is_empty(), "{legacy:?}");

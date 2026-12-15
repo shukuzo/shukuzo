@@ -14,12 +14,13 @@ use datafusion::sql::sqlparser::ast::{
     WildcardAdditionalOptions,
 };
 use datafusion::sql::sqlparser::tokenizer::Location;
+use shukuzo_kernel::limits::Depth;
 
 use crate::arguments::{
     Arguments, BoundEnd, Call, Source, intersect_block, relation_name, reverse_comparison,
 };
 use crate::relation::Span;
-use crate::session::Depth;
+use crate::session;
 
 #[derive(Default)]
 pub(crate) struct Coordinates {
@@ -261,7 +262,7 @@ pub(crate) fn coordinate_bounds(arguments: &Arguments<'_>, select: &Select) -> R
     let mut bounds = Vec::new();
     let mut inputs = Vec::new();
     for from in &select.from {
-        joined(arguments, from, Depth::ROOT, &mut inputs, &mut bounds)?;
+        joined(arguments, from, session::STATEMENT, &mut inputs, &mut bounds)?;
     }
     if let Some(where_clause) = &select.selection {
         coordinate_filter(arguments, where_clause, &inputs, 0..=usize::MAX, &mut bounds)?;

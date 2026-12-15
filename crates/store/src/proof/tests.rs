@@ -1,10 +1,11 @@
+use parity_scale_codec::Encode as _;
+use shukuzo_core::block::Header;
+use shukuzo_core::memory::Charge;
+use shukuzo_core::merkle::Entry;
+
 use crate::StoreError;
 use crate::proof::Proof;
 use crate::proof::kind::Kind;
-use parity_scale_codec::Encode as _;
-use shukuzo_core::memory::Charge;
-use shukuzo_core::{block::Header, merkle::Entry};
-use sp_core::H256;
 
 #[test]
 fn proof_refuses_another_version_before_decoding_its_body() {
@@ -27,16 +28,16 @@ fn proof_refuses_another_version_before_decoding_its_body() {
 fn example(kind: Kind) -> Proof {
     Proof {
         version: 1,
-        chain: H256::repeat_byte(0x11),
-        specification: H256::repeat_byte(0x22),
-        extension: H256::repeat_byte(0x33),
+        chain: sp_core::H256::repeat_byte(0x11),
+        specification: sp_core::H256::repeat_byte(0x22),
+        extension: sp_core::H256::repeat_byte(0x33),
         query: Some(String::from("q")),
         finality: vec![(
             Header {
-                parent_hash: H256::repeat_byte(0x44),
+                parent_hash: sp_core::H256::repeat_byte(0x44),
                 number: 7,
-                state_root: H256::repeat_byte(0x55),
-                extrinsics_root: H256::repeat_byte(0x66),
+                state_root: sp_core::H256::repeat_byte(0x55),
+                extrinsics_root: sp_core::H256::repeat_byte(0x66),
                 digest: Default::default(),
             },
             Some(vec![0x71]),

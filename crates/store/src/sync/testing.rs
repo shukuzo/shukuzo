@@ -9,7 +9,7 @@ use std::{fs, io};
 
 use sp_core::H256;
 
-use super::{Effect, Event};
+use crate::sync::{Effect, Event};
 
 /// A test observer, called at each synchronization under a directory a test registered.
 ///
@@ -110,7 +110,7 @@ pub fn observed(effect: &Effect<'_>) -> io::Result<()> {
         .map(|(_, observer)| Arc::clone(observer))
         .collect();
     if observers.is_empty() {
-        return super::issue(effect);
+        return crate::sync::issue(effect);
     }
     for observer in &observers {
         observer(synchronization.file, synchronization.path, synchronization.site);

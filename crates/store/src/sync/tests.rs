@@ -1,15 +1,16 @@
-use crate::store::SEGMENT_BLOCKS;
-use crate::store::backend::tests::{Signed, finalize, import};
-use crate::store::drain::tests::History;
-use parity_scale_codec::Encode as _;
-use parking_lot::Mutex;
-use sc_client_api::backend::NewBlockState;
-use sp_state_machine::StorageCollection;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+
+use parity_scale_codec::Encode as _;
+use parking_lot::Mutex;
+use sc_client_api::backend::NewBlockState;
+use sp_state_machine::StorageCollection;
+
+use crate::store::backend::tests::Signed;
+use crate::store::drain::tests::History;
 
 const CHILD: &str = "SHUKUZO_TEST_FAILED_SYNCHRONIZATION_CHILD";
 const PATH: &str = "/store/chains/finney/store.redb";
@@ -34,7 +35,7 @@ enum Synced {
 
 /// Records each synchronization under the store directory `directory` until the registration
 /// drops. A database sync is the database's growth when the file is longer than at its last sync.
-fn recorded(directory: &Path) -> (Arc<Mutex<Vec<Synced>>>, super::testing::Observing) {
+fn recorded(directory: &Path) -> (Arc<Mutex<Vec<Synced>>>, crate::sync::testing::Observing) {
     let root = std::fs::canonicalize(directory).unwrap();
     let lengths: HashMap<PathBuf, u64> = std::fs::read_dir(&root)
         .unwrap()
@@ -47,7 +48,7 @@ fn recorded(directory: &Path) -> (Arc<Mutex<Vec<Synced>>>, super::testing::Obser
         .collect();
     let lengths = Mutex::new(lengths);
     let synced = Arc::new(Mutex::new(Vec::new()));
-    let observer: super::testing::Observer = Arc::new({
+    let observer: crate::sync::testing::Observer = Arc::new({
         let (root, synced) = (root.clone(), Arc::clone(&synced));
         move |file, path, _| {
             let relative = path.strip_prefix(&root).unwrap().to_path_buf();
@@ -71,7 +72,7 @@ fn recorded(directory: &Path) -> (Arc<Mutex<Vec<Synced>>>, super::testing::Obser
             synced.lock().push(entry);
         }
     });
-    let observing = super::testing::observe(&root, observer);
+    let observing = crate::sync::testing::observe(&root, observer);
     (synced, observing)
 }
 
@@ -92,7 +93,7 @@ fn shape(synced: &[Synced]) -> Vec<Synced> {
 /// A finality batch syncs the slots once before the two chain database syncs.
 #[test]
 fn a_finality_batch_syncs_the_chain_database_twice_whatever_its_length() {
-    for blocks in [1, SEGMENT_BLOCKS, 2 * SEGMENT_BLOCKS] {
+    for blocks in [1, crate::store::SEGMENT_BLOCKS, 2 * crate::store::SEGMENT_BLOCKS] {
         let mut chain = Signed::new();
         // No file range ends within the batch.
         chain.blocks_per_file = 4096;
@@ -103,14 +104,27 @@ fn a_finality_batch_syncs_the_chain_database_twice_whatever_its_length() {
             let parent = headers.last().unwrap();
             let key = parent.number.to_le_bytes();
             let (header, changes) = chain.child(&store, parent, (&key, vec![1; 40]), &[]);
-            import(&store, &header, changes, Vec::new(), NewBlockState::Best).unwrap();
+            crate::store::backend::tests::import(
+                &store,
+                &header,
+                changes,
+                Vec::new(),
+                NewBlockState::Best,
+            )
+            .unwrap();
             headers.push(header);
         }
         store.finish_import_batch(blocks as usize).unwrap();
         let flushed = store.core().writes.flushed.get();
         let (synced, observing) = recorded(&store.core().directory);
         let route: Vec<_> = headers[1..].iter().collect();
-        finalize(&store, &route, chain.justify(route.last().unwrap()), Vec::new()).unwrap();
+        crate::store::backend::tests::finalize(
+            &store,
+            &route,
+            chain.justify(route.last().unwrap()),
+            Vec::new(),
+        )
+        .unwrap();
         drop(observing);
         let mut finality = core::mem::take(&mut *synced.lock());
         finality.retain(|sync| *sync != Synced::Grown);
@@ -150,7 +164,7 @@ fn maintenance_syncs(directory: &Path) -> &'static [Synced] {
 /// then makes each database's storage release durable where the filesystem supports it.
 #[test]
 fn closing_a_range_syncs_its_files_and_publishes_before_releasing_storage() {
-    let blocks = SEGMENT_BLOCKS;
+    let blocks = crate::store::SEGMENT_BLOCKS;
     let key = |index: u32| [[7; 32].as_slice(), &index.to_be_bytes()].concat();
     let written = |number: u32| -> StorageCollection {
         (0..64).map(|write| (key((number * 64 + write) % 4096), Some(number.encode()))).collect()
@@ -226,11 +240,10 @@ fn closing_a_range_syncs_its_files_and_publishes_before_releasing_storage() {
     );
 }
 
+const TEST: &str = "sync::tests::failed_data_sync_and_directory_open_abort_after_their_error";
+const DIRECTORY: &str = "SHUKUZO_TEST_UNOPENABLE_SYNC_DIRECTORY";
 #[test]
 fn failed_data_sync_and_directory_open_abort_after_their_error() {
-    const TEST: &str = "sync::tests::failed_data_sync_and_directory_open_abort_after_their_error";
-    const DIRECTORY: &str = "SHUKUZO_TEST_UNOPENABLE_SYNC_DIRECTORY";
-
     #[expect(
         clippy::disallowed_methods,
         reason = "the re-executed test binary learns its role from the environment, the only channel the test runner leaves it"

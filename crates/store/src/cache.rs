@@ -1,11 +1,12 @@
 use core::hash::{BuildHasher as _, BuildHasherDefault, Hash, Hasher};
+use std::hash::DefaultHasher;
+use std::sync::Arc;
+
 use parking_lot::Mutex;
 use schnellru::LruMap;
 use shukuzo_core::merkle::StorageBytes;
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use std::hash::DefaultHasher;
-use std::sync::Arc;
 
 /// The shard count: a shard of the node's 60 MiB native share admits the largest `PageIndex`
 /// measured, 6,992,032 bytes, beside a table charged for 14,000 frames. Map locks never cover
@@ -62,13 +63,13 @@ impl Bytes {
         self.capacity
     }
 
+    pub(crate) fn fits(&self, bytes: usize) -> bool {
+        wide(bytes) <= self.limit().saturating_sub(self.table).saturating_sub(self.payload)
+    }
+
     pub(crate) fn reconcile(&mut self, table: usize, payload: u64) {
         self.table = 3 * wide(table);
         self.payload = payload;
-    }
-
-    pub(crate) fn fits(&self, bytes: usize) -> bool {
-        wide(bytes) <= self.limit().saturating_sub(self.table).saturating_sub(self.payload)
     }
 }
 
@@ -111,18 +112,18 @@ pub(crate) enum Frame {
 }
 
 impl Frame {
-    fn runs_len(runs: Option<&Arc<[crate::file::raw::paged::Header]>>) -> usize {
-        match runs {
-            Some(runs) => size_of_val::<[_]>(runs),
-            None => 0,
-        }
-    }
-
     pub(crate) fn payload(self) -> (Arc<[u8]>, Option<Arc<[crate::file::raw::paged::Header]>>) {
         match self {
             Self::Payload { bytes, runs } => (bytes, runs),
             // reason: payload and PageIndex roles are inserted only as decoded bytes.
             Self::ArrayIndex(_) | Self::Dictionary(_) => unreachable!("a decoded payload"),
+        }
+    }
+
+    fn runs_len(runs: Option<&Arc<[crate::file::raw::paged::Header]>>) -> usize {
+        match runs {
+            Some(runs) => size_of_val::<[_]>(runs),
+            None => 0,
         }
     }
 }
@@ -147,7 +148,7 @@ impl Resident for Frame {
 
 /// `CACHE_SHARDS` shards, each made by `shard` from an even part of what `bytes` leaves after the
 /// shards themselves; none when the shards alone exceed `bytes`.
-pub(crate) fn shards<S>(bytes: u64, shard: impl FnMut(Bytes) -> S) -> Vec<S> {
+pub(crate) fn shards<S, F: FnMut(Bytes) -> S>(bytes: u64, shard: F) -> Vec<S> {
     let Some(bytes) = bytes.checked_sub(wide(CACHE_SHARDS * size_of::<S>())) else {
         return Vec::new();
     };
@@ -161,15 +162,21 @@ pub(crate) fn shards<S>(bytes: u64, shard: impl FnMut(Bytes) -> S) -> Vec<S> {
 /// Admits the entry `make` returns, of `charge` bytes, at `key` into `map`, evicting its oldest
 /// entries before the entry is made, so the map never exceeds its capacity; an entry larger
 /// than the map holds is not made.
-pub(crate) fn admit<K: Resident + Hash + PartialEq, V: Resident, S: core::hash::BuildHasher>(
+pub(crate) fn admit<
+    K: Resident + Hash + PartialEq,
+    V: Resident,
+    S: core::hash::BuildHasher,
+    F: FnOnce() -> V,
+>(
     map: &mut LruMap<K, V, Bytes, S>,
     charge: usize,
     key: K,
-    make: impl FnOnce() -> V,
+    make: F,
 ) {
     if wide(charge) > map.limiter().limit().saturating_sub(map.limiter().table) {
         return;
     }
+    // Bound: each pass evicts the oldest entry until the charge fits or the map is empty.
     while !map.limiter().fits(charge) {
         if map.pop_oldest().is_none() {
             return;
@@ -285,16 +292,6 @@ impl Cache {
         self.shards.iter().map(|shard| shard.frames.lock().limiter().payload).sum()
     }
 
-    fn key(file: &crate::File, role: Role, offset: u64, bytes: u32, crc: u32) -> Key {
-        Key { hash: file.hash(), file_bytes: file.bytes(), role, offset, bytes, crc }
-    }
-
-    fn shard(&self, key: &Key) -> Option<&Shard> {
-        let hash = u64::from_le_bytes(*key.hash.0.first_chunk().expect("a hash holds 8 bytes"));
-        let index = (hash ^ key.offset) % wide(CACHE_SHARDS);
-        self.shards.get(usize::try_from(index).expect("a remainder of CACHE_SHARDS fits usize"))
-    }
-
     pub(crate) fn get(
         &self,
         file: &crate::File,
@@ -311,14 +308,14 @@ impl Cache {
     /// Colliding keys serialize only their cold initialization; a disabled cache keeps the
     /// result with its reader. The stall is one bounded section read and preparation for each
     /// preceding cold initializer on the same shard, with no map guard held over that work.
-    pub(crate) fn or_insert(
+    pub(crate) fn or_insert<F: FnOnce() -> Result<Frame, crate::StoreError>>(
         &self,
         file: &crate::File,
         role: Role,
         offset: u64,
         bytes: u32,
         crc: u32,
-        initialize: impl FnOnce() -> Result<Frame, crate::StoreError>,
+        initialize: F,
     ) -> Result<Frame, crate::StoreError> {
         let key = Self::key(file, role, offset, bytes, crc);
         let Some(shard) = self.shard(&key) else { return initialize() };
@@ -353,6 +350,16 @@ impl Cache {
             return;
         }
         admit(&mut shard, value.bytes(), key, || value.clone());
+    }
+
+    fn key(file: &crate::File, role: Role, offset: u64, bytes: u32, crc: u32) -> Key {
+        Key { hash: file.hash(), file_bytes: file.bytes(), role, offset, bytes, crc }
+    }
+
+    fn shard(&self, key: &Key) -> Option<&Shard> {
+        let hash = u64::from_le_bytes(*key.hash.0.first_chunk().expect("a hash holds 8 bytes"));
+        let index = (hash ^ key.offset) % wide(CACHE_SHARDS);
+        self.shards.get(usize::try_from(index).expect("a remainder of CACHE_SHARDS fits usize"))
     }
 }
 
@@ -651,7 +658,10 @@ type ValueShard = Mutex<ShardEntries>;
 // reason: hashbrown places an entry by the hash's low bits and tags it with the top seven, so the
 // shard takes the bits beneath the tag.
 const SHARD_SHIFT: u32 = 64 - 7 - CACHE_SHARDS.trailing_zeros();
-const _: () = assert!(CACHE_SHARDS.is_power_of_two() && CACHE_SHARDS <= 1 << 16);
+const _: () = assert!(
+    CACHE_SHARDS.is_power_of_two() && CACHE_SHARDS <= 1 << 16,
+    "the shard count is a power of two and its index fits in 16 bits",
+);
 
 struct PendingWrite {
     shard: usize,
@@ -679,27 +689,14 @@ impl Values {
         Self { shards, select }
     }
 
-    fn key_hash(&self, target: &KeyIdentity<'_>) -> u64 {
-        self.select.hash_one(target)
-    }
-
-    fn shard_index(hash: u64) -> usize {
-        let index = (hash >> SHARD_SHIFT) % wide(CACHE_SHARDS);
-        usize::try_from(index).expect("a remainder of CACHE_SHARDS fits usize")
-    }
-
-    fn shard_by_hash(&self, key_hash: u64) -> Option<&ValueShard> {
-        self.shards.get(Self::shard_index(key_hash))
-    }
-
     /// Lends the cached outcome at `(block, child, key)` to `receive` without copying value bytes:
     /// `None` on a miss. Callers keep `receive` free of I/O and cache re-entry.
-    pub(crate) fn with<T>(
+    pub(crate) fn with<T, F: FnMut(Option<StorageBytes<&[u8]>>) -> T>(
         &self,
         block: &[u8; BLOCK_BYTES],
         child: Option<&[u8]>,
         key: &[u8],
-        receive: &mut impl FnMut(Option<StorageBytes<&[u8]>>) -> T,
+        receive: &mut F,
     ) -> Option<T> {
         let target = KeyIdentity { child, key };
         let key_hash = self.key_hash(&target);
@@ -784,9 +781,7 @@ impl Values {
         let mut remaining = pending.as_slice();
         for (index, shard) in self.shards.iter().enumerate() {
             let count = remaining.iter().take_while(|write| write.shard == index).count();
-            let Some((batch, rest)) = remaining.split_at_checked(count) else {
-                break;
-            };
+            let Some((batch, rest)) = remaining.split_at_checked(count) else { break };
             remaining = rest;
             let mut entries = shard.lock();
             if entries.head.as_ref() == Some(parent) {
@@ -810,6 +805,19 @@ impl Values {
                 state.head = next.copied();
             }
         }
+    }
+
+    fn key_hash(&self, target: &KeyIdentity<'_>) -> u64 {
+        self.select.hash_one(target)
+    }
+
+    fn shard_index(hash: u64) -> usize {
+        let index = (hash >> SHARD_SHIFT) % wide(CACHE_SHARDS);
+        usize::try_from(index).expect("a remainder of CACHE_SHARDS fits usize")
+    }
+
+    fn shard_by_hash(&self, key_hash: u64) -> Option<&ValueShard> {
+        self.shards.get(Self::shard_index(key_hash))
     }
 
     fn collect_writes(&self, changes: &crate::changes::Changes) -> Vec<PendingWrite> {
@@ -851,12 +859,12 @@ fn apply_write(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use hash_db::HashDB as _;
+
     use crate::cache::{
-        Arc, BLOCK_BYTES, BlakeTwo256, CACHE_SHARDS, Cache, EntryKey, Frame, KeyIdentity,
-        ReplaceMode, Role, Scope, Shares, StorageBytes, ValueShard, Values, matches, outcome_after,
-        split,
+        Arc, BLOCK_BYTES, BlakeTwo256, Cache, EntryKey, Frame, KeyIdentity, ReplaceMode, Role,
+        Scope, Shares, StorageBytes, ValueShard, Values, matches, outcome_after, split,
     };
-    use hash_db::{EMPTY_PREFIX, HashDB as _};
 
     impl Frame {
         /// The decoded bytes and parsed facts the frame holds, without shared-allocation
@@ -878,10 +886,11 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn allocated(&self) -> u64 {
-            let mut total = super::wide(self.shards.capacity() * size_of::<super::Shard>());
+            let mut total =
+                crate::cache::wide(self.shards.capacity() * size_of::<crate::cache::Shard>());
             for shard in &self.shards {
                 let frames = shard.frames.lock();
-                total += super::wide(frames.memory_usage()) + frames.limiter().payload;
+                total += crate::cache::wide(frames.memory_usage()) + frames.limiter().payload;
             }
             total
         }
@@ -909,7 +918,7 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn allocated(&self) -> u64 {
-            let mut total = super::wide(self.shards.capacity() * size_of::<ValueShard>());
+            let mut total = crate::cache::wide(self.shards.capacity() * size_of::<ValueShard>());
             for shard in &self.shards {
                 let shard = shard.lock();
                 total += shard.entries.limiter().table + shard.entries.limiter().payload;
@@ -933,13 +942,14 @@ pub(crate) mod tests {
         let file = crate::File::import(&mut b"identity".as_slice()).unwrap();
         let key = Cache::key(&file, Role::Payload, 0, 4, 0);
         let mut probe = schnellru::LruMap::with_hasher(
-            super::Bytes::new(u64::MAX),
+            crate::cache::Bytes::new(u64::MAX),
             core::hash::BuildHasherDefault::<std::hash::DefaultHasher>::new(),
         );
         assert!(probe.insert(key, Frame::Payload { bytes: Arc::from([1; 4]), runs: None }));
         let capacity = 3 * probe.memory_usage() as u64 + 8 + (3 * size_of::<usize>() - 1) as u64;
         let cache = Cache::new(
-            (CACHE_SHARDS * size_of::<super::Shard>()) as u64 + CACHE_SHARDS as u64 * capacity,
+            (crate::cache::CACHE_SHARDS * size_of::<crate::cache::Shard>()) as u64
+                + crate::cache::CACHE_SHARDS as u64 * capacity,
         );
         for _ in 0..2 {
             cache.insert(
@@ -991,7 +1001,7 @@ pub(crate) mod tests {
                 let value = number.to_le_bytes().repeat(64);
                 cache.insert(&file, Role::Payload, 0, value.len() as u32, number, &value);
                 let mut incoming = sp_trie::MemoryDB::<BlakeTwo256>::default();
-                let _ = incoming.insert(EMPTY_PREFIX, &value);
+                let _ = incoming.insert(hash_db::EMPTY_PREFIX, &value);
                 nodes.consolidate(incoming);
                 let block = [0; 32];
                 values.insert(&block, None, &value[..4], Some(&StorageBytes::inline(&value)));
@@ -1102,8 +1112,8 @@ pub(crate) mod tests {
     /// its value out, a refreshed entry outlives older ones, and tiny budgets admit nothing.
     #[test]
     fn value_cache_stays_within_its_allowance() {
-        let fixed = (CACHE_SHARDS * size_of::<ValueShard>()) as u64;
-        let count = CACHE_SHARDS as u64;
+        let fixed = (crate::cache::CACHE_SHARDS * size_of::<ValueShard>()) as u64;
+        let count = crate::cache::CACHE_SHARDS as u64;
         let block = [7; 32];
         let (long, small, kilo) = (vec![0xC0; 10 << 10], vec![0xAB; 100], vec![0x5A; 1024]);
         for (budget, admits) in [

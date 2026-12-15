@@ -1,4 +1,5 @@
 use core::ops::RangeInclusive;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -17,8 +18,8 @@ use sp_runtime::MultiAddress;
 use sp_runtime::generic::Preamble;
 use sp_runtime::traits::Hash as _;
 use sp_storage::StateVersion;
-use sp_storage::well_known_keys::CODE;
 
+use crate::file::packed::{self, Binding, RegionKey};
 use crate::file::{Kind, Range, Row, Storage};
 use crate::import::Occurrence;
 use crate::import::index::tests::{self, RuntimeEvent};
@@ -57,7 +58,7 @@ fn event_rows(
 #[derive(TypeInfo)]
 #[expect(dead_code, reason = "declared only for its type information")]
 struct AccountTopics<E: TypeInfo + 'static> {
-    phase: super::Phase,
+    phase: tests::Phase,
     event: E,
     topics: Vec<AccountId32>,
 }
@@ -96,7 +97,9 @@ fn with_indexed_key<E: TypeInfo + 'static, K: TypeInfo + 'static>() -> crate::ru
     let mut metadata = tests::prefixed::<E, K>(false, true, false);
     let RuntimeMetadata::V15(ref mut v15) = metadata.1 else { unreachable!() };
     for entry in &mut v15.pallets[0].storage.as_mut().unwrap().entries[..2] {
-        let frame_metadata::v15::StorageEntryType::Map { key, .. } = &mut entry.ty else {
+        let frame_metadata::v15::StorageEntryType::Map { key, hashers: _, value: _ } =
+            &mut entry.ty
+        else {
             unreachable!()
         };
         *key = v15.extrinsic.address_ty;
@@ -145,7 +148,9 @@ fn index_terms_preserve_the_encoded_source_and_ordinal() {
         (tests::entry("Repeated"), BTreeSet::new()),
     ]);
     let declaration = tests::schema(&runtime, &index).unwrap().map(|mut run| {
-        run.sources.retain(|_, source| matches!(source, Source::Keys { .. }));
+        run.sources.retain(|_, source| {
+            matches!(source, Source::Keys { storage: _, positions: _, keys: _ })
+        });
         run
     });
     let storage = tests::storage(
@@ -176,8 +181,6 @@ fn index_terms_preserve_the_encoded_source_and_ordinal() {
 
 #[test]
 fn index_catalogue_and_packed_bindings_encode_the_revision() {
-    use crate::file::packed::{self, Binding, RegionKey};
-
     let entry = Entry::Index(scale_info::Path { segments: vec!["keys".into(), "T".into()] });
     let genesis = [7_u8; 32];
     let block = 32;
@@ -232,8 +235,10 @@ fn prepared_rows(
         1,
         shukuzo_core::scale::decode_all(&metadata.original().encode())?,
     );
-    let mut chain =
-        crate::store::tests::Signed::bootstrapped(vec![(None, vec![(CODE.to_vec(), Some(code))])]);
+    let mut chain = crate::store::tests::Signed::bootstrapped(vec![(
+        None,
+        vec![(sp_storage::well_known_keys::CODE.to_vec(), Some(code))],
+    )]);
     chain.headers[0].number = 1;
     let directory = shukuzo_test_utils::directory::scratch();
     let store = chain.open(directory.path(), None);
@@ -304,7 +309,7 @@ fn prepared_lookup_refuses_a_late_event_error_even_for_a_no_hit_value() {
     ));
     for refused in [hit, miss] {
         assert!(
-            matches!(refused, Err(StoreError::InvalidIndexInput { block: 3, .. })),
+            matches!(refused, Err(StoreError::InvalidIndexInput { block: 3, input: _, cause: _ })),
             "{refused:?}"
         );
     }
@@ -324,7 +329,7 @@ fn prepared_lookup_refuses_a_bad_concat_hash() {
         let result =
             prepared_rows(&metadata, &index, Occurrence::Keys, &key, &0_u32.encode(), &alice);
         assert!(
-            matches!(result, Err(StoreError::InvalidIndexInput { block: 3, .. })),
+            matches!(result, Err(StoreError::InvalidIndexInput { block: 3, input: _, cause: _ })),
             "{result:?}"
         );
     }
@@ -332,10 +337,13 @@ fn prepared_lookup_refuses_a_bad_concat_hash() {
         tests::prefixed::<RuntimeEvent, MultiAddress<AccountId32, u32>>(false, true, false);
     let RuntimeMetadata::V15(ref mut v15) = metadata.1 else { unreachable!() };
     let entries = &mut v15.pallets[0].storage.as_mut().unwrap().entries;
-    let frame_metadata::v15::StorageEntryType::Map { key: alias, .. } = entries[3].ty else {
+    let frame_metadata::v15::StorageEntryType::Map { key: alias, hashers: _, value: _ } =
+        entries[3].ty
+    else {
         unreachable!()
     };
-    let frame_metadata::v15::StorageEntryType::Map { hashers, key, .. } = &mut entries[2].ty else {
+    let frame_metadata::v15::StorageEntryType::Map { hashers, key, value: _ } = &mut entries[2].ty
+    else {
         unreachable!()
     };
     hashers[1] = frame_metadata::v15::StorageHasher::Twox64Concat;
@@ -502,8 +510,10 @@ fn open_chunk_source(
         1,
         shukuzo_core::scale::decode_all(&metadata.original().encode()).unwrap(),
     );
-    let mut chain =
-        crate::store::tests::Signed::bootstrapped(vec![(None, vec![(CODE.to_vec(), Some(code))])]);
+    let mut chain = crate::store::tests::Signed::bootstrapped(vec![(
+        None,
+        vec![(sp_storage::well_known_keys::CODE.to_vec(), Some(code))],
+    )]);
     chain.headers[0].number = 1;
     let index = Entry::Index(tests::path(AccountId32::type_info()));
     if !create {
@@ -673,7 +683,10 @@ fn a_later_source_error_refuses_the_open_blocks_and_keeps_the_closed_range() {
     let budget = Arc::new(Budget::new(64 << 20).unwrap());
     let error =
         lookup(&store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap_err();
-    assert!(matches!(error, StoreError::InvalidIndexInput { block: 35, .. }), "{error}");
+    assert!(
+        matches!(error, StoreError::InvalidIndexInput { block: 35, input: _, cause: _ }),
+        "{error}"
+    );
     assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
     assert_eq!(store.revision(), before);
     let signers = lookup(&store, &history, &index, Occurrence::Signers, &budget, &|| true).unwrap();
@@ -733,7 +746,10 @@ fn a_range_closing_refused_returns_its_refusal_on_lookup() {
         let history = chunk_history(store, &index);
         let error =
             lookup(store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap_err();
-        assert!(matches!(error, StoreError::InvalidIndexInput { block: 20, .. }), "{error}");
+        assert!(
+            matches!(error, StoreError::InvalidIndexInput { block: 20, input: _, cause: _ }),
+            "{error}"
+        );
     };
     let (files, revision) = (listing(directory.path()), store.revision());
     refused(&store);
@@ -853,7 +869,9 @@ fn paired() -> frame_metadata::RuntimeMetadataPrefixed {
     for name in ["Numbered", "Renumbered"] {
         let mut keyed = entries[1].clone();
         keyed.name = name.into();
-        let frame_metadata::v15::StorageEntryType::Map { key, .. } = &mut keyed.ty else {
+        let frame_metadata::v15::StorageEntryType::Map { key, hashers: _, value: _ } =
+            &mut keyed.ty
+        else {
             unreachable!()
         };
         *key = number;
@@ -868,8 +886,10 @@ fn pruned(
     body: &[sp_runtime::OpaqueExtrinsic],
 ) -> (crate::store::tests::Signed, Arc<crate::Store>, crate::pruning::Pruning) {
     let code = shukuzo_test_support::runtime::metadata_code(1, 1, metadata);
-    let mut chain =
-        crate::store::tests::Signed::bootstrapped(vec![(None, vec![(CODE.to_vec(), Some(code))])]);
+    let mut chain = crate::store::tests::Signed::bootstrapped(vec![(
+        None,
+        vec![(sp_storage::well_known_keys::CODE.to_vec(), Some(code))],
+    )]);
     chain.headers[0].number = 1;
     let window = core::num::NonZeroU32::new(40);
     let pruning = crate::pruning::Pruning { states: window, blocks: window };
@@ -926,8 +946,10 @@ fn fill_derives_the_keys_snapshot_at_the_pruning_floor() {
 /// closed at each file range end.
 fn paired_store(directory: &Path, last: u8) -> Arc<crate::Store> {
     let code = shukuzo_test_support::runtime::metadata_code(1, 1, paired());
-    let mut chain =
-        crate::store::tests::Signed::bootstrapped(vec![(None, vec![(CODE.to_vec(), Some(code))])]);
+    let mut chain = crate::store::tests::Signed::bootstrapped(vec![(
+        None,
+        vec![(sp_storage::well_known_keys::CODE.to_vec(), Some(code))],
+    )]);
     chain.headers[0].number = 1;
     let store = chain.open(directory, None);
     let mut parent = chain.headers[0].clone();
@@ -1012,22 +1034,22 @@ fn a_reader_leaves_the_store_byte_identical() {
     assert!(crate::store::tests::tree(directory.path()) == before, "the reader changed the store");
 }
 
+const TEST: &str =
+    "import::index::tests::readiness::process_stop_between_index_file_sync_and_catalogue_commit";
+const READY: &str = "INDEX_FILE_READY";
+fn content(directory: &Path) -> BTreeSet<std::ffi::OsString> {
+    std::fs::read_dir(directory)
+        .unwrap()
+        .map(|row| row.unwrap().file_name())
+        .filter(|name| {
+            name.to_str().is_some_and(|name| {
+                name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+        })
+        .collect()
+}
 #[test]
 fn process_stop_between_index_file_sync_and_catalogue_commit() {
-    const TEST: &str = "import::index::tests::readiness::process_stop_between_index_file_sync_and_catalogue_commit";
-    const READY: &str = "INDEX_FILE_READY";
-    fn content(directory: &Path) -> BTreeSet<std::ffi::OsString> {
-        std::fs::read_dir(directory)
-            .unwrap()
-            .map(|row| row.unwrap().file_name())
-            .filter(|name| {
-                name.to_str().is_some_and(|name| {
-                    name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
-                })
-            })
-            .collect()
-    }
-
     if let Some(root) = shukuzo_test_utils::process::handed_directory() {
         let directory = root.join("store");
         let (store, _) = open_chunk_source(&directory, None, false);
@@ -1080,8 +1102,6 @@ fn process_stop_between_index_file_sync_and_catalogue_commit() {
 
 #[test]
 fn a_lookup_budget_refusal_publishes_nothing_and_returns_the_budget() {
-    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, index) = open_chunk_source(directory.path(), None, true);
     forget(&store, &closed_keys(&store, &index, &[Occurrence::Events]));
@@ -1174,7 +1194,7 @@ fn genesis_chain() -> (Vec<u8>, Entry) {
         shukuzo_core::scale::decode_all(&metadata.original().encode()).unwrap(),
     );
     let top = vec![
-        (CODE.to_vec(), code),
+        (sp_storage::well_known_keys::CODE.to_vec(), code),
         (tests::storage_key(&tests::entry("First"), &[3; 32]), 7_u32.encode()),
     ];
     let root = sp_runtime::traits::BlakeTwo256::trie_root(top.clone(), StateVersion::V1);

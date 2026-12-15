@@ -6,11 +6,10 @@ use std::fs;
 use std::io::{Cursor, Read as _, Write as _};
 use std::sync::Arc;
 
-use frame_decode::storage::encode_storage_key_prefix;
 use frame_metadata::{v14, v15};
 use parity_scale_codec::{Compact, Decode as _, Encode};
 use redb::{Database, ReadableTable as _};
-use scale_info::{Path, TypeInfo, meta_type};
+use scale_info::{Path, TypeInfo};
 use serde_json::json;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_store::availability::Provenance;
@@ -19,17 +18,13 @@ use shukuzo_store::import::Occurrence;
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::runtime::Code;
 use shukuzo_store::{ErrorKind, Store, StoreError, proof, verify};
+use shukuzo_test_support::raw_signer;
 use sp_core::crypto::AccountId32;
 use sp_runtime::generic::Preamble;
 use sp_runtime::{MultiAddress, OpaqueExtrinsic};
-use sp_storage::StateVersion;
-use sp_storage::well_known_keys::CODE;
+use sp_storage::{StateVersion, well_known_keys};
 
-use crate::code::{
-    EventRecord, Phase, advance_bodies_through, advance_body, advance_through, event, file,
-    history, history_keeping, history_with_bodies, metadata_code, written,
-};
-use shukuzo_test_support::runtime::executor;
+use crate::code::{EventRecord, Phase, file, history, written};
 
 type Row = (Vec<u8>, Entry, Vec<u8>, u32, bool);
 
@@ -42,11 +37,13 @@ mod calls;
 use calls::{Call, KeysCall};
 
 fn entry(name: &str) -> Entry {
-    Entry::Main(Entry::of(&encode_storage_key_prefix("Keys", name)).into_owned())
+    Entry::Main(
+        Entry::of(&frame_decode::storage::encode_storage_key_prefix("Keys", name)).into_owned(),
+    )
 }
 
 fn key(name: &str, account: &[u8]) -> Vec<u8> {
-    [encode_storage_key_prefix("Keys", name).as_slice(), account].concat()
+    [frame_decode::storage::encode_storage_key_prefix("Keys", name).as_slice(), account].concat()
 }
 
 fn index() -> Entry {
@@ -72,9 +69,16 @@ fn keys_pallet(upgraded: bool) -> v14::PalletMetadata {
         storage: Some(v14::PalletStorageMetadata {
             prefix: "Keys",
             entries: [
-                ("First", if upgraded { meta_type::<Alias>() } else { meta_type::<AccountId32>() }),
-                ("Second", meta_type::<AccountId32>()),
-                ("Empty", meta_type::<AccountId32>()),
+                (
+                    "First",
+                    if upgraded {
+                        scale_info::meta_type::<Alias>()
+                    } else {
+                        scale_info::meta_type::<AccountId32>()
+                    },
+                ),
+                ("Second", scale_info::meta_type::<AccountId32>()),
+                ("Empty", scale_info::meta_type::<AccountId32>()),
             ]
             .into_iter()
             .map(|(name, key)| v14::StorageEntryMetadata {
@@ -83,7 +87,7 @@ fn keys_pallet(upgraded: bool) -> v14::PalletMetadata {
                 ty: v14::StorageEntryType::Map {
                     hashers: vec![v14::StorageHasher::Identity],
                     key,
-                    value: meta_type::<u32>(),
+                    value: scale_info::meta_type::<u32>(),
                 },
                 default: 0_u32.encode(),
                 docs: Vec::new(),
@@ -119,24 +123,24 @@ fn runtime(spec: u32, upgraded: bool, raw: bool) -> Vec<u8> {
                 .collect(),
             v15::ExtrinsicMetadata {
                 version: 4,
-                address_ty: meta_type::<MultiAddress<AccountId32, u32>>(),
-                call_ty: meta_type::<Call>(),
-                signature_ty: meta_type::<[u8; 64]>(),
-                extra_ty: meta_type::<()>(),
+                address_ty: scale_info::meta_type::<MultiAddress<AccountId32, u32>>(),
+                call_ty: scale_info::meta_type::<Call>(),
+                signature_ty: scale_info::meta_type::<[u8; 64]>(),
+                extra_ty: scale_info::meta_type::<()>(),
                 signed_extensions: Vec::new(),
             },
-            meta_type::<()>(),
+            scale_info::meta_type::<()>(),
             Vec::new(),
             v15::OuterEnums {
-                call_enum_ty: meta_type::<Call>(),
-                event_enum_ty: meta_type::<()>(),
-                error_enum_ty: meta_type::<()>(),
+                call_enum_ty: scale_info::meta_type::<Call>(),
+                event_enum_ty: scale_info::meta_type::<()>(),
+                error_enum_ty: scale_info::meta_type::<()>(),
             },
             v15::CustomMetadata { map: BTreeMap::new() },
         )
         .into()
     };
-    metadata_code(spec, 1, metadata)
+    crate::code::metadata_code(spec, 1, metadata)
 }
 
 fn body(address: Option<MultiAddress<AccountId32, u32>>) -> OpaqueExtrinsic {
@@ -279,7 +283,7 @@ fn index_membership_is_derived_from_state() {
     let bob = [5_u8; 32];
     let code = runtime(1, false, false);
     let initial = BTreeMap::from([
-        (CODE.to_vec(), code),
+        (well_known_keys::CODE.to_vec(), code),
         (key("First", &alice), 1_u32.encode()),
         (key("Second", &bob), 2_u32.encode()),
     ]);
@@ -291,7 +295,7 @@ fn index_membership_is_derived_from_state() {
     let _ = changed.remove(&key("Second", &bob));
     let mut upgraded = changed.clone();
     let _ = upgraded.insert(key("Second", &bob), 12_u32.encode());
-    let _ = upgraded.insert(CODE.to_vec(), runtime(2, true, false));
+    let _ = upgraded.insert(well_known_keys::CODE.to_vec(), runtime(2, true, false));
     // reason: the upgrade at block 3 changes the index sources from block 4.
     let states = [initial, next, changed, upgraded.clone(), upgraded];
     let bodies = [
@@ -307,8 +311,15 @@ fn index_membership_is_derived_from_state() {
     let states = crate::code::through_file_range(&states, first);
     let bodies = crate::code::bodies_through_file_range(&bodies, first);
     let (_directory, store, headers, mut authority, _document) =
-        history_with_bodies(&states, first, json!({}), &bodies);
-    advance_body(&store, &mut authority, &headers[1], &states[0], &states[1], &bodies[1].1);
+        crate::code::history_with_bodies(&states, first, json!({}), &bodies);
+    crate::code::advance_body(
+        &store,
+        &mut authority,
+        &headers[1],
+        &states[0],
+        &states[1],
+        &bodies[1].1,
+    );
     let proven = verify::merkle_values(
         vec![(headers[1].clone(), store.state().unwrap().merkle().unwrap().clone())],
         authority.head().unwrap(),
@@ -326,14 +337,14 @@ fn index_membership_is_derived_from_state() {
     ];
     expected.sort();
     assert_eq!(actual, expected);
-    for entry in [Entry::Main(Entry::of(CODE).into_owned()), entry("First")] {
+    for entry in [Entry::Main(Entry::of(well_known_keys::CODE).into_owned()), entry("First")] {
         let bytes = file(&store, &Kind::Storage(Storage::Snapshot(entry)), first + 1).unwrap();
         let _ = written::storage(&store, &store, &bytes, &proven).unwrap();
     }
     let second =
         file(&store, &Kind::Storage(Storage::Snapshot(entry("Second"))), first + 1).unwrap();
     for index in 2..states.len() {
-        advance_body(
+        crate::code::advance_body(
             &store,
             &mut authority,
             &headers[index],
@@ -368,7 +379,7 @@ fn index_closing_uses_its_sources() {
     let alice = [3_u8; 32];
     let bob = [5_u8; 32];
     let initial = BTreeMap::from([
-        (CODE.to_vec(), runtime(1, false, false)),
+        (well_known_keys::CODE.to_vec(), runtime(1, false, false)),
         (key("First", &alice), 1_u32.encode()),
         (key("Second", &bob), 2_u32.encode()),
     ]);
@@ -378,7 +389,7 @@ fn index_closing_uses_its_sources() {
     let mut changed = next.clone();
     let _ = changed.insert(key("First", &bob), 11_u32.encode());
     // reason: the upgrade writes `:code` at the third block; the last block executes it.
-    let _ = changed.insert(CODE.to_vec(), runtime(2, true, false));
+    let _ = changed.insert(well_known_keys::CODE.to_vec(), runtime(2, true, false));
     let upgraded = changed.clone();
     let states = [initial, next, changed, upgraded];
     let bodies = [
@@ -388,19 +399,25 @@ fn index_closing_uses_its_sources() {
         (StateVersion::V0, vec![body(Some(MultiAddress::Id(AccountId32::new(bob))))]),
     ];
     let (directory, store, headers, mut authority, document) =
-        history_keeping(&states, 28, json!({}), &bodies, |_| Pruning::default());
+        crate::code::history_keeping(&states, 28, json!({}), &bodies, |_| Pruning::default());
     drop(store);
     let reopen = || crate::code::open(directory.path(), &document, None);
     let store = reopen();
     close_snapshots(&store);
-    advance_bodies_through(&store, &mut authority, &headers, &states, &bodies);
+    crate::code::advance_bodies_through(&store, &mut authority, &headers, &states, &bodies);
     let kind = Kind::Storage(Storage::Changes(indexed(Occurrence::Keys)));
     // reason: closing is deterministic, so an identical store's closed file names the file
     // this one writes.
     let (_twin_directory, twin, twin_headers, mut twin_authority, _) =
-        history_keeping(&states, 28, json!({}), &bodies, |_| Pruning::default());
+        crate::code::history_keeping(&states, 28, json!({}), &bodies, |_| Pruning::default());
     close_snapshots(&twin);
-    advance_bodies_through(&twin, &mut twin_authority, &twin_headers, &states, &bodies);
+    crate::code::advance_bodies_through(
+        &twin,
+        &mut twin_authority,
+        &twin_headers,
+        &states,
+        &bodies,
+    );
     crate::code::settle(&twin).unwrap();
     let expected = pinned(&twin, &kind, 30);
     let identity = File::import(&mut Cursor::new(&expected)).unwrap();
@@ -490,7 +507,7 @@ fn derived_changes_survive_reopen() {
         let alice = [3_u8; 32];
         let bob = [5_u8; 32];
         let mut initial = BTreeMap::from([
-            (CODE.to_vec(), runtime(1, false, false)),
+            (well_known_keys::CODE.to_vec(), runtime(1, false, false)),
             (key("First", &alice), 1_u32.encode()),
             (key("Second", &bob), 2_u32.encode()),
         ]);
@@ -507,7 +524,7 @@ fn derived_changes_survive_reopen() {
             let _ = changed.insert(key("First", &bob), 11_u32.encode());
         }
         // reason: the upgrade writes `:code` at the third block; the last block executes it.
-        let _ = changed.insert(CODE.to_vec(), runtime(2, true, false));
+        let _ = changed.insert(well_known_keys::CODE.to_vec(), runtime(2, true, false));
         let upgraded = changed.clone();
         let states = [initial, next, changed, upgraded];
         let bodies = [
@@ -525,14 +542,21 @@ fn derived_changes_survive_reopen() {
         let all_bodies: Vec<_> =
             iter::once((StateVersion::V1, Vec::new())).chain(bodies.iter().cloned()).collect();
         let (directory, store, all_headers, mut authority, document) =
-            history_keeping(&all, 27, json!({}), &all_bodies, |_| Pruning::default());
+            crate::code::history_keeping(&all, 27, json!({}), &all_bodies, |_| Pruning::default());
         let headers = &all_headers[1..];
-        advance_body(&store, &mut authority, &headers[0], &all[0], &states[0], &bodies[0].1);
+        crate::code::advance_body(
+            &store,
+            &mut authority,
+            &headers[0],
+            &all[0],
+            &states[0],
+            &bodies[0].1,
+        );
         drop(store);
         let reopen = || crate::code::open(directory.path(), &document, None);
         let store = reopen();
         close_snapshots(&store);
-        advance_bodies_through(&store, &mut authority, headers, &states, &bodies);
+        crate::code::advance_bodies_through(&store, &mut authority, headers, &states, &bodies);
         crate::code::settle(&store).unwrap();
         let kind = Kind::Storage(Storage::Changes(indexed(Occurrence::Signers)));
         // reason: block 29 moves `First` from alice to bob and carries alice's signed body; the
@@ -637,7 +661,7 @@ fn derived_changes_survive_reopen() {
                 let cursor = history.point_rows(
                     first.clone(),
                     27,
-                    encode_storage_key_prefix("Keys", "First").to_vec(),
+                    frame_decode::storage::encode_storage_key_prefix("Keys", "First").to_vec(),
                     16,
                     1 << 20,
                     Provenance::Applied,
@@ -679,7 +703,7 @@ fn derived_changes_survive_reopen() {
 fn derived_changes_skip_bodies_without_a_signed_account() {
     for raw in [false, true] {
         for by_index in [false, true] {
-            let state = BTreeMap::from([(CODE.to_vec(), runtime(1, false, raw))]);
+            let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), runtime(1, false, raw))]);
             let states = [state.clone(), state];
             let bodies = [
                 (StateVersion::V1, Vec::new()),
@@ -691,13 +715,29 @@ fn derived_changes_skip_bodies_without_a_signed_account() {
             let all_bodies: Vec<_> =
                 iter::once((StateVersion::V1, Vec::new())).chain(bodies.iter().cloned()).collect();
             let (directory, store, all_headers, mut authority, document) =
-                history_keeping(&all, 29, json!({}), &all_bodies, |_| Pruning::default());
+                crate::code::history_keeping(&all, 29, json!({}), &all_bodies, |_| {
+                    Pruning::default()
+                });
             let headers = &all_headers[1..];
-            advance_body(&store, &mut authority, &headers[0], &all[0], &states[0], &bodies[0].1);
+            crate::code::advance_body(
+                &store,
+                &mut authority,
+                &headers[0],
+                &all[0],
+                &states[0],
+                &bodies[0].1,
+            );
             drop(store);
             let store = crate::code::open(directory.path(), &document, None);
             close_snapshots(&store);
-            advance_body(&store, &mut authority, &headers[1], &states[0], &states[1], &bodies[1].1);
+            crate::code::advance_body(
+                &store,
+                &mut authority,
+                &headers[1],
+                &states[0],
+                &states[1],
+                &bodies[1].1,
+            );
             drop(store);
             let store = crate::code::open(directory.path(), &document, None);
             let closed = {
@@ -727,7 +767,8 @@ fn index_sources_survive_pruning() {
     let alice = [3_u8; 32];
     let bob = [5_u8; 32];
     let old = runtime(1, false, false);
-    let metadata = Code::new(&old, &executor()).unwrap().metadata().unwrap();
+    let metadata =
+        Code::new(&old, &shukuzo_test_support::runtime::executor()).unwrap().metadata().unwrap();
     let mut metadata =
         <frame_metadata::RuntimeMetadataPrefixed as parity_scale_codec::DecodeAll>::decode_all(
             &mut metadata.original().encode().as_slice(),
@@ -738,17 +779,17 @@ fn index_sources_survive_pruning() {
     let mut added = storage.entries[0].clone();
     added.name = "Later".into();
     storage.entries.push(added);
-    let added = metadata_code(2, 1, metadata);
+    let added = crate::code::metadata_code(2, 1, metadata);
     let initial = BTreeMap::from([
-        (CODE.to_vec(), old),
+        (well_known_keys::CODE.to_vec(), old),
         (key("First", &alice), 1_u32.encode()),
         (key("Second", &bob), 2_u32.encode()),
         (key("Later", &alice), 3_u32.encode()),
     ]);
     let mut next = initial.clone();
-    let _ = next.insert(CODE.to_vec(), added);
+    let _ = next.insert(well_known_keys::CODE.to_vec(), added);
     let mut removed = next.clone();
-    let _ = removed.insert(CODE.to_vec(), runtime(3, false, false));
+    let _ = removed.insert(well_known_keys::CODE.to_vec(), runtime(3, false, false));
     let mut states = vec![initial, next, removed.clone(), removed.clone()];
     let blocks_per_file =
         crate::support::chain::chain(&[shukuzo_test_support::spec::small_genesis()])
@@ -760,7 +801,7 @@ fn index_sources_survive_pruning() {
     // the index's first range and below the last window.
     let toggled = runtime(4, false, false);
     for at in [8, 10, 12] {
-        let _ = states[at].insert(CODE.to_vec(), toggled.clone());
+        let _ = states[at].insert(well_known_keys::CODE.to_vec(), toggled.clone());
     }
     let bodies = vec![(StateVersion::V1, Vec::new()); states.len()];
     let mut lost = Vec::new();
@@ -821,7 +862,7 @@ fn index_sources_survive_pruning() {
         let _ =
             store.pin(&Kind::Storage(Storage::Changes(indexed(Occurrence::Signers))), 29).unwrap();
         for source in [
-            Entry::Main(Entry::of(CODE).into_owned()),
+            Entry::Main(Entry::of(well_known_keys::CODE).into_owned()),
             entry("First"),
             entry("Second"),
             entry("Empty"),
@@ -869,7 +910,9 @@ fn index_sources_survive_pruning() {
         .unwrap();
         let _ = store
             .pin(
-                &Kind::Storage(Storage::Snapshot(Entry::Main(Entry::of(CODE).into_owned()))),
+                &Kind::Storage(Storage::Snapshot(Entry::Main(
+                    Entry::of(well_known_keys::CODE).into_owned(),
+                ))),
                 2 * blocks_per_file - 1,
             )
             .unwrap();
@@ -943,7 +986,7 @@ fn index_sources_survive_pruning() {
                         entry("First"),
                         entry("Second"),
                         entry("Empty"),
-                        Entry::Main(Entry::of(CODE).into_owned()),
+                        Entry::Main(Entry::of(well_known_keys::CODE).into_owned()),
                     ]
                     .iter()
                     .all(|source| interval.available.contains(source))
@@ -954,7 +997,9 @@ fn index_sources_survive_pruning() {
         let _ = store.prune().unwrap();
         drop(store);
         let store = reopen();
-        let code = Kind::Storage(Storage::Snapshot(Entry::Main(Entry::of(CODE).into_owned())));
+        let code = Kind::Storage(Storage::Snapshot(Entry::Main(
+            Entry::of(well_known_keys::CODE).into_owned(),
+        )));
         assert_eq!(holds(&store, &code, headers[1].number), window.is_none(), "{window:?}");
         assert!(
             store.pin(&Kind::Storage(Storage::Snapshot(entry("Later"))), headers[1].number).is_ok(),
@@ -998,7 +1043,10 @@ fn index_sources_survive_pruning() {
 fn runtime_sources_close_pruning() {
     let alice = [3_u8; 32];
     let bob = [5_u8; 32];
-    let metadata = Code::new(&runtime(2, true, false), &executor()).unwrap().metadata().unwrap();
+    let metadata = Code::new(&runtime(2, true, false), &shukuzo_test_support::runtime::executor())
+        .unwrap()
+        .metadata()
+        .unwrap();
     let mut metadata =
         <frame_metadata::RuntimeMetadataPrefixed as parity_scale_codec::DecodeAll>::decode_all(
             &mut metadata.original().encode().as_slice(),
@@ -1009,9 +1057,9 @@ fn runtime_sources_close_pruning() {
     let mut later = storage.entries[1].clone();
     later.name = "Later".into();
     storage.entries.push(later);
-    let next_code = metadata_code(2, 1, metadata);
+    let next_code = crate::code::metadata_code(2, 1, metadata);
     let initial = BTreeMap::from([
-        (CODE.to_vec(), runtime(1, false, false)),
+        (well_known_keys::CODE.to_vec(), runtime(1, false, false)),
         (key("First", &alice), 1_u32.encode()),
         (key("Second", &bob), 2_u32.encode()),
         (key("Later", &alice), 3_u32.encode()),
@@ -1020,7 +1068,7 @@ fn runtime_sources_close_pruning() {
     let _ = before.remove(&key("Later", &alice));
     let _ = before.insert(key("Later", &bob), 7_u32.encode());
     let mut upgraded = before.clone();
-    let _ = upgraded.insert(CODE.to_vec(), next_code);
+    let _ = upgraded.insert(well_known_keys::CODE.to_vec(), next_code);
     let _ = upgraded.insert(key("First", &alice), 4_u32.encode());
     let mut after = upgraded.clone();
     let _ = after.insert(key("First", &alice), 9_u32.encode());
@@ -1143,12 +1191,12 @@ fn runtime_sources_close_pruning() {
 fn index_sources_survive_pruning_with_open_code() {
     // reason: genesis is typed by its own code, which this store keeps open, not in files.
     let states = [BTreeMap::from([
-        (CODE.to_vec(), runtime(1, false, false)),
+        (well_known_keys::CODE.to_vec(), runtime(1, false, false)),
         (key("First", &[3; 32]), 1_u32.encode()),
         (key("Second", &[5; 32]), 2_u32.encode()),
     ])];
     let (directory, store, _, _, document) =
-        history_with_bodies(&states, 0, json!({}), &[(StateVersion::V1, Vec::new())]);
+        crate::code::history_with_bodies(&states, 0, json!({}), &[(StateVersion::V1, Vec::new())]);
     let before = store.state().unwrap().merkle().unwrap().clone();
     let kind = Kind::Storage(Storage::Snapshot(indexed(Occurrence::Keys)));
     let bytes = file(&store, &kind, 0).unwrap();
@@ -1167,7 +1215,10 @@ fn index_closing_uses_its_sources_across_candidate_gaps() {
     let alice = [3_u8; 32];
     let bob = [5_u8; 32];
     let present = runtime(1, false, false);
-    let metadata = Code::new(&present, &executor()).unwrap().metadata().unwrap();
+    let metadata = Code::new(&present, &shukuzo_test_support::runtime::executor())
+        .unwrap()
+        .metadata()
+        .unwrap();
     let mut metadata =
         <frame_metadata::RuntimeMetadataPrefixed as parity_scale_codec::DecodeAll>::decode_all(
             &mut metadata.original().encode().as_slice(),
@@ -1175,13 +1226,13 @@ fn index_closing_uses_its_sources_across_candidate_gaps() {
         .unwrap();
     let frame_metadata::RuntimeMetadata::V15(value) = &mut metadata.1 else { unreachable!() };
     value.pallets[0].storage.as_mut().unwrap().entries.retain(|entry| entry.name == "First");
-    let absent = metadata_code(2, 1, metadata);
+    let absent = crate::code::metadata_code(2, 1, metadata);
     // reason: blocks 29 and 31 execute `present`, the code of their parent states.
     let states: Vec<_> = [&absent, &present, &absent, &present, &absent]
         .into_iter()
         .map(|code| {
             BTreeMap::from([
-                (CODE.to_vec(), code.clone()),
+                (well_known_keys::CODE.to_vec(), code.clone()),
                 (key("First", &alice), 1_u32.encode()),
                 (key("Second", &bob), 2_u32.encode()),
             ])
@@ -1189,9 +1240,9 @@ fn index_closing_uses_its_sources_across_candidate_gaps() {
         .collect();
     let bodies = vec![(StateVersion::V1, Vec::new()); states.len()];
     let (_directory, store, headers, mut authority, _document) =
-        history_with_bodies(&states, 27, json!({}), &bodies);
+        crate::code::history_with_bodies(&states, 27, json!({}), &bodies);
     close_snapshots(&store);
-    advance_bodies_through(&store, &mut authority, &headers, &states, &bodies);
+    crate::code::advance_bodies_through(&store, &mut authority, &headers, &states, &bodies);
     {
         let _closing = store.import_lock().upgradable_read();
         store.close().map(|closed| assert_eq!(closed, Some(29..=31)))
@@ -1234,7 +1285,11 @@ fn index_closing_uses_its_sources_across_candidate_gaps() {
                 if files.contains(&record.file) { Some(entry.clone()) } else { None }
             })
             .collect::<BTreeSet<_>>();
-        for source in [Entry::Main(Entry::of(CODE).into_owned()), entry("First"), entry("Second")] {
+        for source in [
+            Entry::Main(Entry::of(well_known_keys::CODE).into_owned()),
+            entry("First"),
+            entry("Second"),
+        ] {
             assert!(named.contains(&source));
         }
     }
@@ -1261,7 +1316,7 @@ fn index_closing_uses_its_sources_across_candidate_gaps() {
 fn index_closing_uses_its_sources_with_empty_bodies_or_no_signed_account() {
     for raw in [false, true] {
         for by_index in [false, true] {
-            let state = BTreeMap::from([(CODE.to_vec(), runtime(1, false, raw))]);
+            let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), runtime(1, false, raw))]);
             let states = [state.clone(), state];
             let bodies = [
                 (StateVersion::V1, Vec::new()),
@@ -1273,11 +1328,25 @@ fn index_closing_uses_its_sources_with_empty_bodies_or_no_signed_account() {
             let all_bodies: Vec<_> =
                 iter::once((StateVersion::V1, Vec::new())).chain(bodies.iter().cloned()).collect();
             let (_directory, store, all_headers, mut authority, _document) =
-                history_with_bodies(&all, 29, json!({}), &all_bodies);
+                crate::code::history_with_bodies(&all, 29, json!({}), &all_bodies);
             let headers = &all_headers[1..];
-            advance_body(&store, &mut authority, &headers[0], &all[0], &states[0], &bodies[0].1);
+            crate::code::advance_body(
+                &store,
+                &mut authority,
+                &headers[0],
+                &all[0],
+                &states[0],
+                &bodies[0].1,
+            );
             close_snapshots(&store);
-            advance_body(&store, &mut authority, &headers[1], &states[0], &states[1], &bodies[1].1);
+            crate::code::advance_body(
+                &store,
+                &mut authority,
+                &headers[1],
+                &states[0],
+                &states[1],
+                &bodies[1].1,
+            );
             {
                 let _closing = store.import_lock().upgradable_read();
                 assert_eq!(store.close().unwrap(), Some(31..=31), "by index {by_index}");
@@ -1304,7 +1373,6 @@ fn index_closing_uses_its_sources_with_empty_bodies_or_no_signed_account() {
 /// the account its `MultiAddress::Raw` address names.
 #[test]
 fn finalized_raw_address_closes_without_a_signer_posting() {
-    use shukuzo_test_support::raw_signer;
     let (_, extrinsics, metadata) = raw_signer::block();
     let runtime = shukuzo_core::schema::declaration::Runtime::read(&metadata.1).unwrap();
     let envelope = shukuzo_core::extrinsic::table::envelope(&runtime).unwrap();
@@ -1326,16 +1394,19 @@ fn finalized_raw_address_closes_without_a_signer_posting() {
         &mut shukuzo_core::memory::Charge::default(),
     )
     .unwrap();
-    let state = BTreeMap::from([(CODE.to_vec(), metadata_code(490, 1, metadata))]);
+    let state = BTreeMap::from([(
+        well_known_keys::CODE.to_vec(),
+        crate::code::metadata_code(490, 1, metadata),
+    )]);
     let states = [state.clone(), state.clone(), state];
     let body =
         extrinsics.iter().map(|encoded| OpaqueExtrinsic::from_bytes(encoded).unwrap()).collect();
     let bodies =
         [(StateVersion::V1, Vec::new()), (StateVersion::V1, Vec::new()), (StateVersion::V0, body)];
     let (_directory, store, headers, mut authority, _document) =
-        history_with_bodies(&states, 29, json!({}), &bodies);
+        crate::code::history_with_bodies(&states, 29, json!({}), &bodies);
     for at in 1..states.len() {
-        advance_body(
+        crate::code::advance_body(
             &store,
             &mut authority,
             &headers[at],
@@ -1380,7 +1451,7 @@ fn unclosed_index_preparation_preserves_native_terms() {
         let alice = [3_u8; 32];
         let bob = [5_u8; 32];
         let initial = BTreeMap::from([
-            (CODE.to_vec(), runtime(1, false, false)),
+            (well_known_keys::CODE.to_vec(), runtime(1, false, false)),
             (key("First", &alice), 1_u32.encode()),
         ]);
         let mut next = initial.clone();
@@ -1389,7 +1460,7 @@ fn unclosed_index_preparation_preserves_native_terms() {
         let mut overwritten = next.clone();
         let _ = overwritten.insert(key("First", &bob), 3_u32.encode());
         let mut upgraded = overwritten.clone();
-        let _ = upgraded.insert(CODE.to_vec(), runtime(2, true, false));
+        let _ = upgraded.insert(well_known_keys::CODE.to_vec(), runtime(2, true, false));
         let states = [initial.clone(), initial, next, overwritten, upgraded.clone(), upgraded];
         let signed = if by_index {
             MultiAddress::Index(7_u32)
@@ -1406,8 +1477,8 @@ fn unclosed_index_preparation_preserves_native_terms() {
         ];
         let first = 10;
         let (_directory, store, headers, mut authority, _document) =
-            history_with_bodies(&states, first, json!({}), &bodies);
-        advance_bodies_through(&store, &mut authority, &headers, &states, &bodies);
+            crate::code::history_with_bodies(&states, first, json!({}), &bodies);
+        crate::code::advance_bodies_through(&store, &mut authority, &headers, &states, &bodies);
         let blocks = first + 2..=first + 5;
         let kind = Kind::Storage(Storage::Changes(indexed(Occurrence::Keys)));
         assert_matches!(
@@ -1571,7 +1642,7 @@ type Opened = (shukuzo_test_utils::directory::Scratch, Arc<Store>);
 /// A source over 28..=31 whose block 30 writes each `WRITTEN` entry and new code and signs
 /// one body as `ALICE`, before it closes the range.
 fn withheld() -> Opened {
-    let state = BTreeMap::from([(CODE.to_vec(), runtime(1, false, false))]);
+    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), runtime(1, false, false))]);
     // reason: each Index source entry is written at 30, and its kept segment carries the write.
     let mut changed = state.clone();
     for (name, account) in WRITTEN {
@@ -1579,7 +1650,7 @@ fn withheld() -> Opened {
     }
     // reason: block 31's metadata is read from the code at 30, whose source is likewise
     // a kept segment; the new code declares the same entries.
-    let _ = changed.insert(CODE.to_vec(), runtime(2, false, false));
+    let _ = changed.insert(well_known_keys::CODE.to_vec(), runtime(2, false, false));
     let states = vec![state.clone(), state, changed.clone(), changed];
     let bodies = [
         (StateVersion::V1, Vec::new()),
@@ -1588,9 +1659,9 @@ fn withheld() -> Opened {
         (StateVersion::V1, Vec::new()),
     ];
     let (source_directory, source, headers, mut authority, _document) =
-        history_with_bodies(&states, 28, json!({}), &bodies);
+        crate::code::history_with_bodies(&states, 28, json!({}), &bodies);
     for at in 1..states.len() {
-        advance_body(
+        crate::code::advance_body(
             &source,
             &mut authority,
             &headers[at],
@@ -1622,14 +1693,14 @@ fn index_membership_is_derived_with_raw_bodies() {
             [None, Some(MultiAddress::Index(7_u32)), Some(MultiAddress::Raw(vec![7; 31]))]
         {
             let signed = address.is_some();
-            let state = BTreeMap::from([(CODE.to_vec(), runtime(1, false, raw))]);
+            let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), runtime(1, false, raw))]);
             let bodies = [(StateVersion::V1, Vec::new()), (StateVersion::V0, vec![body(address)])];
             let first = crate::code::first_before_file_end(bodies.len());
             let states = crate::code::through_file_range(&[state.clone(), state], first);
             let bodies = crate::code::bodies_through_file_range(&bodies, first);
             let (_directory, store, headers, mut authority, _document) =
-                history_with_bodies(&states, first, json!({}), &bodies);
-            advance_bodies_through(&store, &mut authority, &headers, &states, &bodies);
+                crate::code::history_with_bodies(&states, first, json!({}), &bodies);
+            crate::code::advance_bodies_through(&store, &mut authority, &headers, &states, &bodies);
             crate::code::settle(&store).unwrap();
             let keys = Kind::Storage(Storage::Changes(indexed(Occurrence::Keys)));
             let bytes = pinned(&store, &keys, first + 2);
@@ -1654,7 +1725,7 @@ fn index_sources_in_interval_proof() {
     let budget = Arc::new(shukuzo_core::memory::Budget::new(64 << 20).unwrap());
     let alice = [3_u8; 32];
     let initial = BTreeMap::from([
-        (CODE.to_vec(), runtime(1, false, false)),
+        (well_known_keys::CODE.to_vec(), runtime(1, false, false)),
         (key("First", &alice), 1_u32.encode()),
         (key("Second", &alice), 2_u32.encode()),
     ]);
@@ -1667,13 +1738,13 @@ fn index_sources_in_interval_proof() {
         (StateVersion::V1, Vec::new()),
     ];
     let (_directory, store, headers, mut authority, _document) =
-        history_with_bodies(&states, 29, json!({}), &bodies);
+        crate::code::history_with_bodies(&states, 29, json!({}), &bodies);
     {
         let _closing = store.import_lock().upgradable_read();
         store.close().map(|closed| assert_eq!(closed, Some(29..=29)))
     }
     .unwrap();
-    advance_bodies_through(&store, &mut authority, &headers, &states, &bodies);
+    crate::code::advance_bodies_through(&store, &mut authority, &headers, &states, &bodies);
     {
         let _closing = store.import_lock().upgradable_read();
         store.close().map(|closed| assert_eq!(closed, Some(31..=31)))
@@ -1692,7 +1763,9 @@ fn index_sources_in_interval_proof() {
         unreachable!()
     };
     assert_eq!(entries, BTreeSet::from([index()]));
-    let code = Kind::Storage(Storage::Snapshot(Entry::Main(Entry::of(CODE).into_owned())));
+    let code = Kind::Storage(Storage::Snapshot(Entry::Main(
+        Entry::of(well_known_keys::CODE).into_owned(),
+    )));
     assert!(files.contains(&store.pin(&code, 29).unwrap().file()));
     // reason: the index has no snapshot at 31, so the proof reads its own changes at 31 and its
     // sources from their snapshots at 30.
@@ -1734,7 +1807,7 @@ fn query_index_preparation_is_complete_bounded_and_reuses_exact_sources() {
         let alice = [3_u8; 32];
         let bob = [5_u8; 32];
         let initial = BTreeMap::from([
-            (CODE.to_vec(), runtime(1, false, false)),
+            (well_known_keys::CODE.to_vec(), runtime(1, false, false)),
             (key("First", &alice), 1_u32.encode()),
         ]);
         let mut next = initial.clone();
@@ -1743,7 +1816,7 @@ fn query_index_preparation_is_complete_bounded_and_reuses_exact_sources() {
         let mut overwritten = next.clone();
         let _ = overwritten.insert(key("First", &bob), 3_u32.encode());
         let mut upgraded = overwritten.clone();
-        let _ = upgraded.insert(CODE.to_vec(), runtime(2, true, false));
+        let _ = upgraded.insert(well_known_keys::CODE.to_vec(), runtime(2, true, false));
         let states = [initial.clone(), initial, next, overwritten, upgraded.clone(), upgraded];
         let signed = if by_index {
             MultiAddress::Index(7_u32)
@@ -1760,8 +1833,10 @@ fn query_index_preparation_is_complete_bounded_and_reuses_exact_sources() {
         ];
         let first = 10;
         let (directory, store, headers, mut authority, document) =
-            history_keeping(&states, first, json!({}), &bodies, |_| Pruning::default());
-        advance_bodies_through(&store, &mut authority, &headers, &states, &bodies);
+            crate::code::history_keeping(&states, first, json!({}), &bodies, |_| {
+                Pruning::default()
+            });
+        crate::code::advance_bodies_through(&store, &mut authority, &headers, &states, &bodies);
         let blocks = first + 2..=first + 5;
         let kind = Kind::Storage(Storage::Changes(indexed(Occurrence::Keys)));
         assert_matches!(
@@ -1932,30 +2007,38 @@ fn index_publication_counts_its_directory_synchronization() {
 #[test]
 fn overlapping_event_index_preparations_survive_reopen() {
     let account = [7_u8; 32];
-    let key = encode_storage_key_prefix("Keys", "Events");
+    let key = frame_decode::storage::encode_storage_key_prefix("Keys", "Events");
     let mut pallet = keys_pallet(false);
     pallet.name = "Emitted";
-    pallet.event =
-        Some(v14::PalletEventMetadata { ty: meta_type::<crate::code::Emitted<AccountId32>>() });
+    pallet.event = Some(v14::PalletEventMetadata {
+        ty: scale_info::meta_type::<crate::code::Emitted<AccountId32>>(),
+    });
     pallet.storage.as_mut().unwrap().entries.push(v14::StorageEntryMetadata {
         name: "Events",
         modifier: v14::StorageEntryModifier::Default,
-        ty: v14::StorageEntryType::Plain(meta_type::<Vec<EventRecord<AccountId32>>>()),
+        ty: v14::StorageEntryType::Plain(scale_info::meta_type::<Vec<EventRecord<AccountId32>>>()),
         default: vec![0],
         docs: Vec::new(),
     });
-    let code = metadata_code(1, 1, shukuzo_test_support::runtime::pallets_metadata(vec![pallet]));
+    let code = crate::code::metadata_code(
+        1,
+        1,
+        shukuzo_test_support::runtime::pallets_metadata(vec![pallet]),
+    );
     let states: Vec<_> = (10..=15)
         .map(|block| {
             BTreeMap::from([
-                (CODE.to_vec(), code.clone()),
-                (key.to_vec(), event(Phase::ApplyExtrinsic(block), AccountId32::new(account))),
+                (well_known_keys::CODE.to_vec(), code.clone()),
+                (
+                    key.to_vec(),
+                    crate::code::event(Phase::ApplyExtrinsic(block), AccountId32::new(account)),
+                ),
             ])
         })
         .collect();
     let import = || {
         let (directory, store, headers, mut authority, document) = history(&states, 10, json!({}));
-        advance_through(&store, &mut authority, &headers, &states);
+        crate::code::advance_through(&store, &mut authority, &headers, &states);
         (directory, store, document)
     };
     let capture = |store: &Arc<Store>| {

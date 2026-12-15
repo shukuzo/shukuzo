@@ -1,9 +1,10 @@
-use crate::session::Depth;
+use crate::session;
 use crate::tables::FieldOwner;
 use arrow::array::{ArrayData, RecordBatch, RecordBatchOptions, make_array};
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef, UnionFields};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::memory_pool::MemoryReservation;
+use shukuzo_kernel::limits::Depth;
 use std::sync::Arc;
 
 /// Holds the query-owned fields while the Flight encoder serializes their schema.
@@ -39,7 +40,7 @@ pub(crate) fn detach(schema: &Schema, admit: &MemoryReservation) -> Result<Schem
         return Err(size_error());
     };
     admit.try_grow(bytes)?;
-    let fields = fields(schema.fields(), Depth::ROOT)?;
+    let fields = fields(schema.fields(), session::STATEMENT)?;
     Ok(Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())))
 }
 
@@ -102,7 +103,7 @@ pub(crate) fn batch(original: RecordBatch, schema: &SchemaRef) -> Result<RecordB
                     | DataType::Dictionary(_, _)
             )
         {
-            *array = make_array(relink(array.to_data(), field.data_type(), Depth::ROOT)?);
+            *array = make_array(relink(array.to_data(), field.data_type(), session::STATEMENT)?);
         }
     }
     let options = RecordBatchOptions::new().with_row_count(Some(rows));

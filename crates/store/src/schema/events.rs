@@ -14,14 +14,15 @@ pub(crate) fn members(value: &Tree) -> Option<(&Tree, impl Iterator<Item = (usiz
     let direct = fields
         .iter()
         .enumerate()
-        .filter_map(|(position, (_, field))| matches!(field, Tree::OuterEvent).then_some((position, field)));
+        .filter(|(_, (_, field))| matches!(field, Tree::OuterEvent))
+        .map(|(position, (_, field))| (position, field));
     Some((element, direct))
 }
 
 impl Resolved {
     /// The event source's record, its unique direct event member, and that member's field index.
     pub fn event_record(&self) -> Result<(Binding<'_>, &Tree, usize), StoreError> {
-        let Definition::Storage { entry, .. } = self.definition.as_ref() else {
+        let Definition::Storage { entry, prefix: _ } = self.definition.as_ref() else {
             return Err(StoreError::UnsupportedEventShape);
         };
         let (tree, mut direct) =
@@ -48,9 +49,7 @@ impl Resolved {
 /// wraps exactly one variant type begins each event with its pallet index and that pallet's event
 /// variant index; an occurrence of any other variant has no index row.
 pub(crate) fn keyed(outer: &Wire<Tree>) -> Result<[bool; OUTER_VARIANTS], StoreError> {
-    let Some(pallets) = outer.pallets() else {
-        return Err(StoreError::UnsupportedMetadata);
-    };
+    let Some(pallets) = outer.pallets() else { return Err(StoreError::UnsupportedMetadata) };
     let mut keyed = [false; OUTER_VARIANTS];
     for pallet in pallets.choices() {
         let slot = keyed.get_mut(usize::from(pallet.index)).expect("a u8 index is below 256");

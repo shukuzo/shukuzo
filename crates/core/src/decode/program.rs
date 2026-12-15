@@ -23,9 +23,10 @@ use parity_scale_codec::{Compact, Decode};
 use scale_bits::scale::format::Format;
 use scale_info::TypeDefPrimitive;
 use scale_type_resolver::{BitsOrderFormat, BitsStoreFormat};
+use shukuzo_kernel::limits::Depth;
 
 use crate::decode::program::views::{Tags, Views};
-use crate::decode::{Column, DecodeError, Depth, admission};
+use crate::decode::{self, Column, DecodeError, admission};
 use crate::memory::{Charge, MemoryError};
 
 pub use declared::{Binding, SelectedArm, Selection};
@@ -293,7 +294,7 @@ impl Op {
         match self {
             Self::Struct { members, node: _ } => size_of_val(members.as_ref()),
             Self::List(sequence) => {
-                sequence.fixed.as_deref().map(crate::decode::fixed::Fixed::owned_bytes).unwrap_or(0)
+                sequence.fixed.as_deref().map(decode::fixed::Fixed::owned_bytes).unwrap_or(0)
             }
             Self::Variant(variant) => {
                 size_of_val(variant.as_ref())
@@ -322,7 +323,7 @@ pub(crate) struct Sequence {
     /// The bytes admitted per item of a sequence, compiled from its item's columns.
     pub growth: Option<usize>,
     pub scratch: u32,
-    pub fixed: Option<Box<crate::decode::fixed::Fixed>>,
+    pub fixed: Option<Box<decode::fixed::Fixed>>,
 }
 
 struct Tag {
@@ -667,7 +668,7 @@ impl Program {
             found: None,
             errors: None,
         }
-        .skip(self.layout.pass, input, crate::decode::NESTED_TYPES)
+        .skip(self.layout.pass, input, decode::NESTED_TYPES)
         .map_err(|error| self.layout.refusal(None, 0, error))
     }
 
@@ -698,7 +699,7 @@ impl Program {
                 found: Some(Found { reports: &mut reports, length: start.len() }),
                 errors: None,
             }
-            .skip(self.layout.pass, input, crate::decode::NESTED_TYPES)
+            .skip(self.layout.pass, input, decode::NESTED_TYPES)
             .map_err(|error| self.layout.refusal(None, to_usize(position), error))?;
             let (value, _) = start
                 .split_at_checked(start.len() - input.len())
@@ -743,7 +744,7 @@ impl<Source> Compiler<Source> {
 
     fn finish(self, field: FieldRef, root: u32, pass: Skip, recursive: usize) -> Program {
         let frames = continuations(&self.walks, &self.ops);
-        let growth = admission::coefficient(field.data_type(), Depth::ROOT);
+        let growth = admission::coefficient(field.data_type(), decode::ARROW);
         let uses_errors = self
             .ops
             .iter()
@@ -1356,7 +1357,7 @@ fn field_bytes(item: &[u8], offset: usize, size: usize) -> &[u8] {
 fn integers<T: ArrowPrimitiveType, const WIDTH: usize, F: FnMut([u8; WIDTH]) -> T::Native>(
     values: &mut PrimitiveBuilder<T>,
     grouped: &Grouped<'_>,
-    column: &crate::decode::fixed::Column,
+    column: &decode::fixed::Column,
     mut decode: F,
 ) {
     groups(values, grouped, |builder, encoded, count| {
@@ -1389,7 +1390,7 @@ fn integers<T: ArrowPrimitiveType, const WIDTH: usize, F: FnMut([u8; WIDTH]) -> 
 fn decimals(
     values: &mut Decimal256Builder,
     grouped: &Grouped<'_>,
-    column: &crate::decode::fixed::Column,
+    column: &decode::fixed::Column,
     leaf: Leaf,
 ) {
     groups(values, grouped, |builder, encoded, _| {
@@ -1414,7 +1415,7 @@ fn decimals(
 fn fields(
     values: &mut FixedSizeBinaryBuilder,
     grouped: &Grouped<'_>,
-    column: &crate::decode::fixed::Column,
+    column: &decode::fixed::Column,
 ) {
     groups(values, grouped, |builder, encoded, _| {
         for bytes in whole_items(encoded, grouped.size) {
@@ -1430,7 +1431,7 @@ const WIDE_BYTES: usize = 32;
 fn wide_values(
     values: &mut FixedSizeBinaryBuilder,
     grouped: &Grouped<'_>,
-    column: &crate::decode::fixed::Column,
+    column: &decode::fixed::Column,
 ) {
     groups(values, grouped, |builder, encoded, _| {
         for bytes in whole_items(encoded, grouped.size) {
@@ -1665,7 +1666,7 @@ impl<'program, 'input> Decoder<'program, 'input> {
     ) -> Result<Self, DecodeError> {
         let (root, at) = (self.program.root, At::From(self.rows));
         self.grow_rows(inputs.len(), admit)?;
-        self.run_with(admit, errors).op(root, inputs, at, Depth::ROOT)?;
+        self.run_with(admit, errors).op(root, inputs, at, decode::ARROW)?;
         Ok(self)
     }
 
@@ -1723,7 +1724,7 @@ impl<'program, 'input> Decoder<'program, 'input> {
     pub fn finish(self, admit: &mut Charge) -> Result<Column<'program>, DecodeError> {
         let program = self.program;
         let mut columns = self.columns;
-        let value = build(program, &mut columns, 0, self.rows, admit, Depth::ROOT)?;
+        let value = build(program, &mut columns, 0, self.rows, admit, decode::ARROW)?;
         Ok(Column { program: core::marker::PhantomData, field: Arc::clone(&program.field), value })
     }
 
@@ -2531,7 +2532,7 @@ impl<'input> Run<'_, '_, 'input> {
             let start = run.start;
             let group = inputs.get_mut(run).expect("a run lies within the inputs");
             for (index, input) in group.iter_mut().enumerate() {
-                self.skip(skip, input, crate::decode::NESTED_TYPES).map_err(|error| {
+                self.skip(skip, input, decode::NESTED_TYPES).map_err(|error| {
                     self.program.refusal(operation.destination(), start + index, error)
                 })?;
             }
@@ -2569,7 +2570,7 @@ impl<'input> Run<'_, '_, 'input> {
 
     fn fixed(
         &mut self,
-        fixed: &crate::decode::fixed::Fixed,
+        fixed: &decode::fixed::Fixed,
         validity: &[u32],
         inputs: &[&[u8]],
         counts: &[usize],
@@ -2831,16 +2832,14 @@ impl<'input> Run<'_, '_, 'input> {
     /// Cuts one item of a list by walking its layout.
     fn cut_item(&mut self, cut: Skip, input: &mut &[u8]) -> Result<(), DecodeError> {
         match cut {
-            Skip::Bytes { size, exact } => {
-                self.bump(size, exact, input, crate::decode::NESTED_TYPES)
-            }
-            Skip::Walk(walk) => self.walk::<true>(walk, input, crate::decode::NESTED_TYPES),
+            Skip::Bytes { size, exact } => self.bump(size, exact, input, decode::NESTED_TYPES),
+            Skip::Walk(walk) => self.walk::<true>(walk, input, decode::NESTED_TYPES),
         }
     }
 
     fn enter(&mut self, recursive: u32) -> Result<(), DecodeError> {
         let depth = entry_mut(self.depths, recursive);
-        if *depth > crate::scale::MAX_RECURSION {
+        if *depth > usize::from(crate::scale::MAX_RECURSION) {
             return Err(DecodeError::RecursionTooDeep);
         }
         *depth += 1;

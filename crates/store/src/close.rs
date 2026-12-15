@@ -1,19 +1,17 @@
-use crate::file::Kind;
-use crate::import::index;
-use crate::import::index::identity::Occurrence;
-use crate::store::{FILES, blockchain};
-use crate::{BlockTrie, Store, StoreError, file, pruning};
 use core::ops::{Bound, ControlFlow, RangeInclusive};
-use redb::{ReadTransaction, ReadableTable};
-
-use shukuzo_core::merkle::{Entry, Key};
-
-use sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+
+use redb::{ReadTransaction, ReadableTable};
+use shukuzo_core::merkle::{Entry, Key};
+
+use crate::file::{self, Kind};
+use crate::import::index;
+use crate::import::index::identity::Occurrence;
+use crate::store::blockchain;
+use crate::{BlockTrie, Store, StoreError, pruning};
 
 type Files<'transaction> = redb::Table<'transaction, (Kind, u32), file::Record>;
 type Blocks<'transaction> =
@@ -164,6 +162,7 @@ pub(crate) fn missing_indices<'index>(
         let range = request.blocks();
         let mut next = Some(*range.start());
         let last = *range.end();
+        // Bound: Skip one held or missing interval through last or until the block number overflows.
         while let Some(from) = next.filter(|from| *from <= last) {
             if let Some((_, held)) = index::prepare::covered(catalogue, &kind, from) {
                 next = held.record().range.blocks().end().checked_add(1);
@@ -182,12 +181,20 @@ pub(crate) fn missing_indices<'index>(
 
 /// Adds every child storage root the flat state holds to `entries`.
 fn children(state: &BlockTrie, entries: &mut BTreeSet<Entry>) -> Result<(), StoreError> {
-    let rows = state
-        .flat()
-        .owned_rows(None, &(Bound::Included(DEFAULT_CHILD_STORAGE_KEY_PREFIX), Bound::Unbounded))?;
+    let rows = state.flat().owned_rows(
+        None,
+        &(
+            Bound::Included(sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX),
+            Bound::Unbounded,
+        ),
+    )?;
     for row in rows {
         let (key, _) = row?;
-        let Some(child) = key.strip_prefix(DEFAULT_CHILD_STORAGE_KEY_PREFIX) else { break };
+        let Some(child) =
+            key.strip_prefix(sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX)
+        else {
+            break;
+        };
         let _ = entries.insert(Entry::Child(Vec::from(child).into_boxed_slice()));
     }
     Ok(())
@@ -277,8 +284,9 @@ pub(crate) fn start_at(
     // reason: before any completed closing, the first Merkle segment starts after the state the
     // store imported.
     let merkle = Kind::Chain(file::Chain::Merkle);
-    let files = read.open_table(FILES)?;
+    let files = read.open_table(crate::store::FILES)?;
     let mut segments = files.range((merkle.clone(), 0)..=(merkle, u32::MAX))?;
+    // Bound: Read one Merkle row until the first segment or the end of the range.
     let first = loop {
         let Some(row) = segments.next().transpose()? else { break None };
         if let file::Range::Segment(blocks) = row.1.value().range {
@@ -359,6 +367,8 @@ fn complete_range(
 /// Closes the next committed snapshot or complete drained file range, returning its blocks, or
 /// nothing when none awaits closing. Drained ranges have every change in their native files.
 pub(crate) fn close(store: &Store) -> Result<Option<file::Range>, StoreError> {
+    // Bound: Retry only after another writer changes a captured block or file row before
+    // recording takes the writing lock. Otherwise the pass records, finds no work or fails.
     loop {
         if let ControlFlow::Break(closed) = attempt(store)? {
             if matches!(closed, Some(file::Range::Snapshot(0))) {
@@ -416,13 +426,8 @@ fn write_files(
     let mut entries = merkle_entries(&published, &opened.state, origin, closing)?;
     drop((published, counting));
     settled_entries(&opened.state, origin, closing, &mut entries)?;
-    let (bodies, indices) = typed_schemas(
-        store,
-        &captured,
-        state_pending,
-        execution_pending,
-        since(closing)..=end,
-    )?;
+    let (bodies, indices) =
+        typed_schemas(store, &captured, state_pending, execution_pending, since(closing)..=end)?;
     for run in indices.values().flatten().filter_map(|(_, run)| run.as_ref()) {
         entries.extend(run.sources.keys().cloned());
     }
@@ -906,7 +911,7 @@ fn outdated(
     revisions: &Revisions,
     removed: &[Removed],
 ) -> Result<bool, StoreError> {
-    let file_rows = transaction.open_table(FILES)?;
+    let file_rows = transaction.open_table(crate::store::FILES)?;
     let stored_rows = transaction.open_table(crate::block::BLOCKS)?;
     let mut stale = !revisions.matches(&stored_rows)?;
     for old in removed {
@@ -1028,7 +1033,7 @@ fn planned<'entries>(
     bodies: Option<file::Range>,
     groups: Groups<'entries>,
 ) -> Result<(Vec<Task<'entries>>, Filed), StoreError> {
-    let file_rows = published.read.open_table(FILES)?;
+    let file_rows = published.read.open_table(crate::store::FILES)?;
     let body_kind = Kind::Storage(file::Storage::Changes(Entry::Extrinsics));
     let held_bodies = match bodies {
         Some(range) if holds(&file_rows, &body_kind, &range)? => Filed::Held,
@@ -1310,6 +1315,7 @@ impl Indexing<'_> {
         let Self { writing, published, state, range: closing, starts: _, indices: _, full: _ } =
             self;
         let physical = occurrence.entry(entry)?;
+        // Bound: Take one builder until the index or occurrence changes or the builders run out.
         while let Some((wanted_file, builder)) = built
             .next_if(|(wanted, _)| wanted.index() == entry && wanted.occurrence() == occurrence)
         {
@@ -1535,20 +1541,22 @@ impl Replacement {
 /// index nothing. [`Removed::forget`] checks each capture in turn, as the earlier replacements
 /// leave the catalogue, and refuses a stale one with [`StoreError::CatalogueMismatch`], aborting
 /// the transaction.
-pub(crate) fn record(
-    store: &Store,
-    transaction: redb::WriteTransaction,
-    written: Vec<Written>,
-    mut removed: Vec<Removed>,
-    applied: Option<(u32, Arc<crate::store::view::View>)>,
-    progress: impl FnOnce(
+pub(crate) fn record<
+    F: FnOnce(
         &redb::WriteTransaction,
         &mut crate::store::Published,
         &mut Files<'_>,
         &mut redb::Table<'_, u8, u32>,
     ) -> Result<Vec<Arc<crate::pin::Identity>>, StoreError>,
+>(
+    store: &Store,
+    transaction: redb::WriteTransaction,
+    written: Vec<Written>,
+    mut removed: Vec<Removed>,
+    applied: Option<(u32, Arc<crate::store::view::View>)>,
+    progress: F,
 ) -> Result<(), StoreError> {
-    let mut files = transaction.open_table(FILES)?;
+    let mut files = transaction.open_table(crate::store::FILES)?;
     let mut metadata = transaction.open_table(crate::store::METADATA)?;
     let mut revisions = transaction.open_table(crate::store::CATALOGUE_REVISION)?;
     crate::store::catalogue_changed(&mut revisions)?;
@@ -1599,11 +1607,6 @@ impl Written {
         &self.record
     }
 
-    /// The completed file's kind and catalogue record.
-    pub(crate) fn into_record(self) -> (Kind, file::Record) {
-        (self.kind, self.record)
-    }
-
     /// Adds the keys of a changes file holding versions of a file range after `applied` to that
     /// range's key index in `indexes`, from the Keys its writer read back; any other file adds
     /// nothing.
@@ -1628,8 +1631,13 @@ impl Written {
         Ok(())
     }
 
+    /// The completed file's kind and catalogue record.
+    pub(crate) fn into_record(self) -> (Kind, file::Record) {
+        (self.kind, self.record)
+    }
+
     /// The file `claim` names, written as `kind` over `range` with the `outcome` of its region.
-    fn new(
+    fn try_new(
         kind: Kind,
         range: file::Range,
         claim: &file::raw::Claim,
@@ -1650,12 +1658,14 @@ impl Written {
     }
 }
 
-fn write_kind(
-    writing: &Writing<'_>,
-    binding: &file::packed::Binding,
-    write: impl for<'packed> FnOnce(
+fn write_kind<
+    F: for<'packed> FnOnce(
         file::packed::Packed<'packed>,
     ) -> Result<file::packed::Packed<'packed>, StoreError>,
+>(
+    writing: &Writing<'_>,
+    binding: &file::packed::Binding,
+    write: F,
 ) -> Result<Option<(file::raw::Claim, file::packed::Directory, file::packed::Finished)>, StoreError>
 {
     let bytes = binding.bytes(writing.blocks_per_file);
@@ -1697,7 +1707,7 @@ fn finished(
     for region in encoded {
         let kind = region.kind.clone();
         let range = region.range.clone();
-        written.push(Written::new(kind, range, &claim, region.finish(&finished)?)?);
+        written.push(Written::try_new(kind, range, &claim, region.finish(&finished)?)?);
     }
     Ok(written)
 }
@@ -1713,12 +1723,12 @@ fn written_file(
 ) -> Result<Option<Written>, StoreError> {
     let written =
         Writer::prepare(writing, published, state, &kind, range.clone())?.file(rows, None)?;
-    written.map(|(claim, outcome)| Written::new(kind, range, &claim, outcome)).transpose()
+    written.map(|(claim, outcome)| Written::try_new(kind, range, &claim, outcome)).transpose()
 }
 
 /// Whether one file holds the complete declared domain of `range`.
-pub(crate) fn holds(
-    files: &impl ReadableTable<(Kind, u32), file::Record>,
+pub(crate) fn holds<T: ReadableTable<(Kind, u32), file::Record>>(
+    files: &T,
     kind: &Kind,
     range: &file::Range,
 ) -> Result<bool, StoreError> {
@@ -1824,16 +1834,6 @@ pub(crate) struct Removed {
 }
 
 impl Removed {
-    fn replaces(&self, range: &file::Range) -> bool {
-        let own = range.blocks();
-        self.blocks.contains(own.start()) && self.blocks.contains(own.end())
-    }
-
-    /// Retires the identity of each replaced source, releasing the captured identities.
-    pub(crate) fn retire(self) {
-        self.retire_except(None);
-    }
-
     /// Retires the identity of each replaced source but `kept`, a source its replacement reuses.
     pub(crate) fn retire_except(&self, kept: Option<&file::File>) {
         for row in self.rows.values() {
@@ -1851,31 +1851,9 @@ impl Removed {
             .map(|(from, _)| (self.kind.clone(), *from))
     }
 
-    /// Removes the captured sources inside the captured blocks, once the catalogue still holds
-    /// what was captured. Their identities retire after the commit. A replacement holds the
-    /// same blocks, so the flat rows' ranges stand.
-    #[expect(
-        clippy::needless_pass_by_ref_mut,
-        reason = "forgetting spends the capture, so a caller holds the only reference to it"
-    )]
-    pub(crate) fn forget(
-        &mut self,
-        files: &mut Files<'_>,
-        published: &mut crate::store::Published,
-    ) -> Result<(), StoreError> {
-        if !self.matches(files)? {
-            return Err(StoreError::CatalogueMismatch);
-        }
-        for key in self.keys() {
-            published.remove(&key);
-            let _ = files.remove(key)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn matches(
+    pub(crate) fn matches<T: ReadableTable<(Kind, u32), file::Record>>(
         &self,
-        files: &impl ReadableTable<(Kind, u32), file::Record>,
+        files: &T,
     ) -> Result<bool, StoreError> {
         let mut captured = self.rows.iter();
         let previous = files
@@ -1900,6 +1878,38 @@ impl Removed {
         }
         Ok(captured.next().is_none())
     }
+
+    /// Removes the captured sources inside the captured blocks, once the catalogue still holds
+    /// what was captured. Their identities retire after the commit. A replacement holds the
+    /// same blocks, so the flat rows' ranges stand.
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "forgetting spends the capture, so a caller holds the only reference to it"
+    )]
+    pub(crate) fn forget(
+        &mut self,
+        files: &mut Files<'_>,
+        published: &mut crate::store::Published,
+    ) -> Result<(), StoreError> {
+        if !self.matches(files)? {
+            return Err(StoreError::CatalogueMismatch);
+        }
+        for key in self.keys() {
+            published.remove(&key);
+            let _ = files.remove(key)?;
+        }
+        Ok(())
+    }
+
+    /// Retires the identity of each replaced source, releasing the captured identities.
+    pub(crate) fn retire(self) {
+        self.retire_except(None);
+    }
+
+    fn replaces(&self, range: &file::Range) -> bool {
+        let own = range.blocks();
+        self.blocks.contains(own.start()) && self.blocks.contains(own.end())
+    }
 }
 
 pub(crate) fn removed(
@@ -1915,12 +1925,15 @@ pub(crate) fn removed(
 /// catalogue stands once `earlier`, replacements one transaction applies
 /// before this one in order, have each forgotten their captured sources and inserted their
 /// record: what this replacement then meets, which it checks when it is applied.
-pub(crate) fn removed_after<'earlier>(
+pub(crate) fn removed_after<
+    'earlier,
+    I: IntoIterator<Item = (&'earlier Removed, &'earlier file::Record)>,
+>(
     core: &Arc<crate::store::Core>,
     published: &crate::store::Committed,
     kind: &Kind,
     blocks: RangeInclusive<u32>,
-    earlier: impl IntoIterator<Item = (&'earlier Removed, &'earlier file::Record)>,
+    earlier: I,
 ) -> Result<Removed, StoreError> {
     let mut forgotten = BTreeSet::new();
     let mut inserted = BTreeMap::new();
@@ -1934,7 +1947,7 @@ pub(crate) fn removed_after<'earlier>(
         let _ = inserted.insert(from, (record.file, record.range.clone(), record.crc));
     }
     let read = &published.read;
-    let files = read.open_table(FILES)?;
+    let files = read.open_table(crate::store::FILES)?;
     let mut held = BTreeMap::new();
     let preceding = files.range((kind.clone(), 0)..(kind.clone(), *blocks.start()))?;
     for row in preceding.rev() {
@@ -2050,8 +2063,8 @@ pub(crate) fn write(
     let published = store.core().published.load_full();
     let written = Writer::prepare(&writing, &published, state, region.kind, range)?.write(
         region.rows,
-        output,
         observer,
+        output,
     )?;
     Ok(written.map(|(claim, outcome)| (claim, outcome.counts)))
 }
@@ -2294,8 +2307,8 @@ impl<'writer> Writer<'writer> {
     fn write(
         self,
         index_rows: Option<&index::Rows<'_>>,
-        output: &mut fs::File,
         observer: Option<&mut index::closing::Closing<'_, '_>>,
+        output: &mut fs::File,
     ) -> Result<Option<(file::raw::Claim, Outcome)>, StoreError> {
         let writing = self.writing;
         let kind = self.kind.clone();
@@ -2336,11 +2349,11 @@ impl<'writer> Writer<'writer> {
     /// segments merged, or the rows [`Writer::rows`] builds, an index's from `index_rows` and a
     /// Merkle file range's from its segments merged once per pass. `observe` receives each row
     /// the source builds for the region's observers; with none, no row is built for a merge.
-    fn source<R>(
+    fn source<R, F: FnOnce(file::raw::paged::Source<'_, '_>) -> Result<R, StoreError>>(
         &self,
         index_rows: Option<&index::Rows<'_>>,
         mut observe: Option<&mut merge::Observe<'_>>,
-        region: impl FnOnce(file::raw::paged::Source<'_, '_>) -> Result<R, StoreError>,
+        region: F,
     ) -> Result<R, StoreError> {
         if let Some((entry, segments)) = &self.kept {
             return region(file::raw::paged::Source::Merged(merge::Merged {
@@ -2491,7 +2504,7 @@ impl<'writer> Writer<'writer> {
         persist_at(
             writing.directory,
             writing.writes,
-            |output| self.write(rows, output, observer),
+            |output| self.write(rows, observer, output),
             |_, facts| Ok(facts),
         )
     }

@@ -18,6 +18,7 @@ use crate::{error, storage};
 pub(crate) struct Aligned {
     fields: SchemaRef,
     domains: BTreeMap<String, Domain>,
+    uses_errors: bool,
     compatible_from: u32,
     incompatibility: Option<Arc<DataFusionError>>,
 }
@@ -31,8 +32,8 @@ impl Aligned {
         self.domains.get(name)
     }
 
-    pub(crate) fn uses_errors(&self) -> bool {
-        self.domains.values().any(Domain::uses_errors)
+    pub(crate) const fn uses_errors(&self) -> bool {
+        self.uses_errors
     }
 
     pub(crate) const fn compatible_from(&self) -> u32 {
@@ -47,6 +48,16 @@ impl Aligned {
     pub(crate) fn at_one_block(mut self) -> Self {
         self.fields = crate::table::unwritten(&self.fields);
         self
+    }
+
+    fn new(
+        fields: SchemaRef,
+        domains: BTreeMap<String, Domain>,
+        compatible_from: u32,
+        incompatibility: Option<Arc<DataFusionError>>,
+    ) -> Self {
+        let uses_errors = domains.values().any(Domain::uses_errors);
+        Self { fields, domains, uses_errors, compatible_from, incompatibility }
     }
 }
 
@@ -125,12 +136,7 @@ pub(crate) fn columns(
             statement.retain_field(domain.field_with_owner().1);
         }
     }
-    Ok(Aligned {
-        fields: best.fields,
-        domains: best.domains,
-        compatible_from,
-        incompatibility: incompatibility.map(Arc::new),
-    })
+    Ok(Aligned::new(best.fields, best.domains, compatible_from, incompatibility.map(Arc::new)))
 }
 
 struct Window {
@@ -468,12 +474,7 @@ pub(crate) fn bodies(
     }
 
     let value_field = Field::new("value", DataType::Struct(Fields::from(output)), true);
-    Ok(Aligned {
-        fields: shukuzo_store::schema::extrinsics(&value_field),
-        domains,
-        compatible_from: 0,
-        incompatibility: None,
-    })
+    Ok(Aligned::new(shukuzo_store::schema::extrinsics(&value_field), domains, 0, None))
 }
 
 fn align_extensions(

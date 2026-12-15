@@ -15,11 +15,11 @@ use std::sync::Arc;
 
 use foldhash::fast::FixedState;
 use rpds::RedBlackTreeMapSync;
+use shukuzo_kernel::limits::Depth;
 use sp_core::H256;
 
 use crate::changes::{Changes, StorageRows};
 use crate::nodes::head::Head;
-use crate::state::widen;
 use crate::store::SEGMENT_BLOCKS;
 use crate::{block, generation};
 
@@ -33,26 +33,10 @@ const WIDTH: usize = 32;
 /// The most levels of inner nodes in a trie. A node splits where it holds more than [`WIDTH`]
 /// items, into nodes of at least half that, so a level takes 16 times the insertions of the one
 /// below it, and these levels take 2^64.
-const MAX_LEVELS: usize = 16;
+const MAX_LEVELS: u16 = 16;
 
-/// The levels of inner nodes that a walk down a trie may still enter.
-#[derive(Clone, Copy)]
-struct Depth {
-    remaining: usize,
-}
-
-impl Depth {
-    /// The levels below a trie's root and the root's own.
-    const ROOT: Self = Self { remaining: MAX_LEVELS };
-
-    /// Enters one level, or returns none where every level has been entered.
-    const fn descend(self) -> Option<Self> {
-        match self.remaining.checked_sub(1) {
-            Some(remaining) => Some(Self { remaining }),
-            None => None,
-        }
-    }
-}
+/// The levels below a trie's root and the root's own.
+const ROOT: Depth = Depth(MAX_LEVELS);
 
 /// The trie a key lies in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,7 +66,7 @@ pub(crate) struct Place {
     item: u32,
 }
 
-const _: () = assert!(size_of::<Option<Place>>() == 8);
+const _: () = assert!(size_of::<Option<Place>>() == 8, "a link occupies eight bytes");
 
 impl Place {
     /// The height of the block that wrote it.
@@ -104,7 +88,7 @@ struct Write {
     place: Place,
 }
 
-const _: () = assert!(size_of::<Write>() == 16);
+const _: () = assert!(size_of::<Write>() == 16, "a held write occupies sixteen bytes");
 
 /// A node of a map, shared by every map that reaches it.
 #[derive(Clone)]
@@ -153,6 +137,7 @@ fn around<'slots>(
 /// The first of `rows`, rows of `changes`, whose key is at or after that of `write`.
 fn rows_before(changes: &Changes, rows: &Range<u32>, write: &Write) -> u32 {
     let (mut low, mut high) = (rows.start, rows.end);
+    // Bound: each comparison shrinks the row range until its ends meet.
     while low < high {
         let middle = low.midpoint(high);
         if order(write, changes.storage_key(middle)).is_gt() {
@@ -164,12 +149,12 @@ fn rows_before(changes: &Changes, rows: &Range<u32>, write: &Write) -> u32 {
     low
 }
 
-/// Pushes onto `out` the nodes of at most [`WIDTH`] of `items`, as even as they can be.
+/// Pushes onto `output` the nodes of at most [`WIDTH`] of `items`, as even as they can be.
 fn nodes<T>(
     items: Vec<T>,
     least: fn(&T) -> &Write,
     node: fn(Arc<[T]>) -> Node,
-    out: &mut Vec<Slot>,
+    output: &mut Vec<Slot>,
 ) {
     let total = items.len();
     let pieces = total.div_ceil(WIDTH);
@@ -177,7 +162,7 @@ fn nodes<T>(
     for piece in 0..pieces {
         let size = total / pieces + usize::from(piece < total % pieces);
         let taken = rest.by_ref().take(size).collect();
-        out.push(
+        output.push(
             slot(taken, least, node).expect("as many pieces as items or fewer leave none empty"),
         );
     }
@@ -188,18 +173,19 @@ fn slot<T>(items: Arc<[T]>, least: fn(&T) -> &Write, node: fn(Arc<[T]>) -> Node)
     Some(Slot { least: least(items.first()?).clone(), node: node(items) })
 }
 
-/// Pushes the leaves of `writes` onto `out`.
-fn leaves(writes: Vec<Write>, out: &mut Vec<Slot>) {
-    nodes(writes, |write| write, Node::Leaf, out);
+/// Pushes the leaves of `writes` onto `output`.
+fn leaves(writes: Vec<Write>, output: &mut Vec<Slot>) {
+    nodes(writes, |write| write, Node::Leaf, output);
 }
 
-/// Pushes the nodes above `slots` onto `out`.
-fn inner(slots: Vec<Slot>, out: &mut Vec<Slot>) {
-    nodes(slots, |slot| &slot.least, Node::Inner, out);
+/// Pushes the nodes above `slots` onto `output`.
+fn inner(slots: Vec<Slot>, output: &mut Vec<Slot>) {
+    nodes(slots, |slot| &slot.least, Node::Inner, output);
 }
 
 /// The one node above `slots`, or none where there are no slots.
 fn rooted(mut slots: Vec<Slot>) -> Option<Node> {
+    // Bound: each level groups up to WIDTH slots until only the root remains.
     while slots.len() > 1 {
         let mut above = Vec::with_capacity(slots.len().div_ceil(WIDTH));
         inner(slots, &mut above);
@@ -225,21 +211,22 @@ impl Insertion<'_> {
         }
         let mut slots = Vec::new();
         match root {
-            Some(node) => self.put(node, rows, Depth::ROOT, &mut slots),
+            Some(node) => self.put(node, rows, ROOT, &mut slots),
             None => self.merge(&[], rows, &mut slots),
         }
         rooted(slots)
     }
 
-    /// Pushes onto `out` the nodes that take the place of `node` once `rows`, whose keys lie
+    /// Pushes onto `output` the nodes that take the place of `node` once `rows`, whose keys lie
     /// among its own, are put into it.
-    fn put(&mut self, node: &Node, mut rows: Range<u32>, depth: Depth, out: &mut Vec<Slot>) {
+    fn put(&mut self, node: &Node, mut rows: Range<u32>, depth: Depth, output: &mut Vec<Slot>) {
         let mut rest = match node {
-            Node::Leaf(writes) => return self.merge(writes, rows, out),
+            Node::Leaf(writes) => return self.merge(writes, rows, output),
             Node::Inner(slots) => &**slots,
         };
         let below = depth.descend().expect("`MAX_LEVELS` levels take 2^64 insertions");
         let mut above = Vec::with_capacity(rest.len() + 1);
+        // Bound: each child takes its run of rows until none remain.
         while !rows.is_empty() {
             let (before, slot, after) = around(rest, self.changes.storage_key(rows.start));
             above.extend_from_slice(before);
@@ -252,12 +239,12 @@ impl Insertion<'_> {
             rest = after;
         }
         above.extend_from_slice(rest);
-        inner(above, out);
+        inner(above, output);
     }
 
-    /// Pushes onto `out` the leaves of `writes` and `rows`, each row in the place of the previous
+    /// Pushes onto `output` the leaves of `writes` and `rows`, each row in the place of the previous
     /// write of its key.
-    fn merge(&mut self, writes: &[Write], rows: Range<u32>, out: &mut Vec<Slot>) {
+    fn merge(&mut self, writes: &[Write], rows: Range<u32>, output: &mut Vec<Slot>) {
         let mut merged = Vec::with_capacity(writes.len() + rows.len());
         let mut rest = writes;
         for item in rows {
@@ -280,7 +267,7 @@ impl Insertion<'_> {
             self.links.push(link);
         }
         merged.extend_from_slice(rest);
-        leaves(merged, out);
+        leaves(merged, output);
     }
 }
 
@@ -331,7 +318,7 @@ impl Sweep {
 
     /// The trie at `root` without the writes at or below the base.
     fn trie(&mut self, root: &Node) -> Option<Node> {
-        match self.node(root, Depth::ROOT) {
+        match self.node(root, ROOT) {
             Swept::Kept => Some(root.clone()),
             Swept::Left(slot) => slot.map(|slot| slot.node),
         }
@@ -427,6 +414,7 @@ impl Map {
         let mut children = Vec::with_capacity(self.children.len() + changes.children_len());
         let mut held = self.children.iter().peekable();
         for (name, written) in changes.children() {
+            // Bound: take held children until a name reaches this one or none remain.
             while let Some(before) = held.next_if(|(other, _)| **other < *name) {
                 children.push(before.clone());
             }
@@ -471,6 +459,7 @@ impl Map {
     /// The newest write of `key` in `trie`, a deletion included, found by one descent.
     fn get(&self, trie: Trie<'_>, key: &[u8]) -> Option<&Write> {
         let mut node = self.root(trie)?;
+        // Bound: descend one level at a time until the leaf search returns a match or none.
         loop {
             match node {
                 Node::Leaf(writes) => {
@@ -494,8 +483,9 @@ impl Map {
         };
         let mut cursor = Cursor { path: Vec::new(), leaf: None };
         let Some(root) = self.root(trie) else { return cursor };
-        cursor.path.reserve_exact(MAX_LEVELS);
+        cursor.path.reserve_exact(usize::from(MAX_LEVELS));
         let mut node = root.clone();
+        // Bound: each step descends one level toward the leaf containing the search position.
         let writes = loop {
             match node {
                 Node::Leaf(writes) => break writes,
@@ -519,7 +509,7 @@ struct Step {
     at: usize,
 }
 
-const _: () = assert!(size_of::<Step>() == 24);
+const _: () = assert!(size_of::<Step>() == 24, "a cursor step occupies twenty-four bytes");
 
 /// A position among the writes of one trie. It owns the nodes on its path, so it stays where it
 /// is for as long as its holder keeps it.
@@ -532,7 +522,9 @@ pub(crate) struct Cursor {
 
 impl Cursor {
     /// The most bytes a cursor allocates.
-    pub(crate) const BYTES: usize = MAX_LEVELS * size_of::<Step>();
+    pub(crate) fn bytes() -> usize {
+        usize::from(MAX_LEVELS) * size_of::<Step>()
+    }
 
     /// The key at the position and its newest held write, a deletion included, or none past the
     /// trie's last.
@@ -556,6 +548,7 @@ impl Cursor {
 
     /// The leaf after the path's and its first position, with the path moved to it.
     fn next_leaf(&mut self) -> Option<(Arc<[Write]>, usize)> {
+        // Bound: pop exhausted ancestors until a sibling supplies a leaf or the path ends.
         while let Some(step) = self.path.last_mut() {
             step.at += 1;
             let Some(next) = step.slots.get(step.at) else {
@@ -563,6 +556,7 @@ impl Cursor {
                 continue;
             };
             let mut node = next.node.clone();
+            // Bound: follow the first child down one level at a time to a leaf.
             loop {
                 match node {
                     Node::Leaf(writes) => return Some((writes, 0)),
@@ -603,8 +597,8 @@ impl Path {
         let (first, segment) = (self.base.number + 1, number / SEGMENT_BLOCKS);
         let passed = segment.checked_sub(first / SEGMENT_BLOCKS)?;
         let start = first.max(segment * SEGMENT_BLOCKS);
-        let run = self.runs.get(widen(passed))?;
-        run.get(widen(number.checked_sub(start)?))
+        let run = self.runs.get(crate::state::widen(passed))?;
+        run.get(crate::state::widen(number.checked_sub(start)?))
     }
 
     /// The last block, or the base where the path holds no block.
@@ -634,12 +628,12 @@ impl Path {
         let (first, above) = (self.base.number + 1, base.number + 1);
         let segment = above / SEGMENT_BLOCKS;
         let start = first.max(segment * SEGMENT_BLOCKS);
-        let left = self.runs.get(widen(segment - first / SEGMENT_BLOCKS)..);
+        let left = self.runs.get(crate::state::widen(segment - first / SEGMENT_BLOCKS)..);
         let Some([cut, rest @ ..]) = left else {
             unreachable!("a path keeps the run of the block above a base below its last");
         };
         let mut runs = Vec::with_capacity(rest.len() + 1);
-        runs.push(sweep.cut(cut, widen(above - start)));
+        runs.push(sweep.cut(cut, crate::state::widen(above - start)));
         runs.extend_from_slice(rest);
         Self { base: Arc::clone(base), runs: Arc::from(runs) }
     }
@@ -693,13 +687,6 @@ impl Branch {
         &self.path.base
     }
 
-    /// The payload that `place`, a place of this branch, is in.
-    fn payload(&self, place: Place) -> &Payload {
-        self.path
-            .get(place.number())
-            .expect("`child` and `drain` keep a payload for every height a branch's reads return")
-    }
-
     /// The changes that `place`, a place of this branch, is in.
     pub(crate) fn changes(&self, place: Place) -> &Arc<Changes> {
         &self.payload(place).changes
@@ -709,15 +696,6 @@ impl Branch {
     /// files answer.
     pub(crate) fn get(&self, trie: Trie<'_>, key: &[u8]) -> Option<Place> {
         self.map.get(trie, key).map(|write| write.place)
-    }
-
-    /// The write of the same key before `place`, a place of this branch, or none where the base's
-    /// files hold every earlier one.
-    fn previous(&self, place: Place) -> Option<Place> {
-        let row = usize::try_from(place.item).expect("a pointer holds at least 32 bits");
-        let link = self.payload(place).links.get(row);
-        let link = link.expect("`child` makes one link for each storage row");
-        link.filter(|previous| previous.number() > self.path.base.number)
     }
 
     /// The writes of one key from `newest`, a place of this branch, back to block `first`, newest
@@ -735,6 +713,22 @@ impl Branch {
     /// A walk of the keys of `trie` that this part wrote, from the start bound `from`.
     pub(crate) fn cursor(&self, trie: Trie<'_>, from: &Bound<&[u8]>) -> Cursor {
         self.map.cursor(trie, from)
+    }
+
+    /// The payload that `place`, a place of this branch, is in.
+    fn payload(&self, place: Place) -> &Payload {
+        self.path
+            .get(place.number())
+            .expect("`child` and `drain` keep a payload for every height a branch's reads return")
+    }
+
+    /// The write of the same key before `place`, a place of this branch, or none where the base's
+    /// files hold every earlier one.
+    fn previous(&self, place: Place) -> Option<Place> {
+        let row = usize::try_from(place.item).expect("a pointer holds at least 32 bits");
+        let link = self.payload(place).links.get(row);
+        let link = link.expect("`child` makes one link for each storage row");
+        link.filter(|previous| previous.number() > self.path.base.number)
     }
 }
 
@@ -776,7 +770,10 @@ impl HeldBlocks {
     /// The held part of the state after `at`, or none where no held block and not the base is
     /// `at`.
     pub(crate) fn branch(&self, at: &block::Key) -> Option<&Arc<Branch>> {
-        self.extendable(at).or_else(|| self.displaced.get(at))
+        match self.extendable(at) {
+            Some(branch) => Some(branch),
+            None => self.displaced.get(at),
+        }
     }
 
     /// The held part of the state after a drained block: nothing.
@@ -790,11 +787,6 @@ impl HeldBlocks {
         let branch = self.tree.get(head).expect("the finalized head above the base is held");
         let block = branch.path.get(number).expect("a block through the head is on its path");
         self.tree.get(&block.at).expect("the tree holds every block on the path of one it holds")
-    }
-
-    /// The part of the base or of a block that descends from it.
-    fn extendable(&self, at: &block::Key) -> Option<&Arc<Branch>> {
-        if at == self.base() { Some(&self.base) } else { self.tree.get(at) }
     }
 
     /// These blocks and the child `hash` of the block `parent`, which wrote `changes`, or none
@@ -862,6 +854,11 @@ impl HeldBlocks {
             tree: self.tree.remove(at),
             displaced: self.displaced.remove(at),
         }
+    }
+
+    /// The part of the base or of a block that descends from it.
+    fn extendable(&self, at: &block::Key) -> Option<&Arc<Branch>> {
+        if at == self.base() { Some(&self.base) } else { self.tree.get(at) }
     }
 }
 

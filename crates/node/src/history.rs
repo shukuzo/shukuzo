@@ -393,6 +393,7 @@ pub(crate) async fn serve(store: Arc<Store>, requests: async_channel::Receiver<I
     let mut busy = HashSet::with_hasher(BuildHasherDefault::<DefaultHasher>::new());
     let mut written = FuturesUnordered::new();
     let mut warned = false;
+    // Bound: take a completion first or one request until the request channel closes and drains.
     loop {
         tokio::select! {
             biased;

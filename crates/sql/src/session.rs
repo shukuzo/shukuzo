@@ -25,6 +25,7 @@ use datafusion::logical_expr::planner::ExprPlanner;
 use datafusion::logical_expr::{AggregateUDF, LogicalPlan, ScalarUDF};
 use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
 use datafusion::physical_optimizer::join_selection::JoinSelection;
+use datafusion::physical_optimizer::sanity_checker::SanityCheckPlan;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use datafusion::sql::parser::{DFParserBuilder, Statement};
@@ -35,7 +36,9 @@ use futures::StreamExt as _;
 use futures::future::Either;
 
 use core::hash::BuildHasherDefault;
+
 use shukuzo_core::block::Block;
+use shukuzo_kernel::limits::Depth;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::{ReadView, Store};
 use sp_runtime::generic::BlockId;
@@ -409,8 +412,12 @@ pub(crate) fn template(store: &Store) -> SessionStateBuilder {
     }
     // A join's sides are chosen before `table_versions` takes the side the join probes, and
     // before any rule depends on which side that is.
+    let sanity = SanityCheckPlan::new();
     for rule in core::mem::take(physical) {
         let chooses = rule.name() == JoinSelection::new().name();
+        if rule.name() == sanity.name() {
+            physical.push(Arc::new(crate::variant::Share));
+        }
         physical.push(rule);
         if chooses {
             physical.push(Arc::new(versions::Bind));
@@ -921,44 +928,23 @@ fn attach(
 /// bounds what it nests, but a chain of binary operators builds a left-associated tree as deep as
 /// the chain is long without one recursive call, and planning, optimizing and dropping that tree
 /// recurse once per level; this bound keeps every such tree within a serving thread's stack.
-pub(crate) const MAX_STATEMENT_TOKENS: usize = 1024;
+pub(crate) const MAX_STATEMENT_TOKENS: u16 = 1024;
 
 /// Bytes a statement may hold. The tokenizer stores every token before any count, so input is
 /// bounded first; large values belong in parameters.
-pub(crate) const MAX_STATEMENT_BYTES: usize = 64 * MAX_STATEMENT_TOKENS;
+pub(crate) fn max_statement_bytes() -> usize {
+    64 * usize::from(MAX_STATEMENT_TOKENS)
+}
 
 /// Deepest nesting a recursive walk over a statement's tree follows: twice the tokens a statement
 /// may hold.
-const MAX_NESTING: usize = 2 * MAX_STATEMENT_TOKENS;
-
-/// Remaining nesting budget of a recursive walk over a statement's tree.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Depth {
-    remaining: usize,
-}
-
-impl Depth {
-    /// The budget of a walk that has not descended yet.
-    pub(crate) const ROOT: Self = Self::new(MAX_NESTING);
-
-    pub(crate) const fn new(remaining: usize) -> Self {
-        Self { remaining }
-    }
-
-    /// Spends one level, or `None` when the budget is used up.
-    pub(crate) const fn descend(self) -> Option<Self> {
-        match self.remaining.checked_sub(1) {
-            Some(remaining) => Some(Self { remaining }),
-            None => None,
-        }
-    }
-}
+pub(crate) const STATEMENT: Depth = Depth(2 * MAX_STATEMENT_TOKENS);
 
 /// Parses `sql` in the node's dialect, [`SqlDialect`], refusing input over
-/// [`MAX_STATEMENT_BYTES`] bytes before tokenizing and counting tokens first so a statement with
+/// [`max_statement_bytes`] bytes before tokenizing and counting tokens first so a statement with
 /// more than [`MAX_STATEMENT_TOKENS`] is refused before any of its tree exists.
 pub(crate) fn statement(state: &SessionState, sql: &str) -> Result<Statement, DataFusionError> {
-    if sql.len() > MAX_STATEMENT_BYTES {
+    if sql.len() > max_statement_bytes() {
         return Err(DataFusionError::External(Box::new(SqlError::StatementTooLong {
             bytes: sql.len(),
         })));
@@ -968,7 +954,7 @@ pub(crate) fn statement(state: &SessionState, sql: &str) -> Result<Statement, Da
         Tokenizer::new(dialect, sql).tokenize_with_location().map_err(ParserError::from)?;
     let counted =
         tokens.iter().filter(|token| !matches!(token.token, Token::Whitespace(_))).count();
-    if counted > MAX_STATEMENT_TOKENS {
+    if counted > usize::from(MAX_STATEMENT_TOKENS) {
         return Err(DataFusionError::External(Box::new(SqlError::TooManyTokens {
             tokens: counted,
         })));

@@ -195,10 +195,12 @@ pub(crate) fn resolve(
     if let Some(names) = names {
         let _ =
             names.insert(Name::new(Kind::Extension, "", ""), Declaration { prefix: None, data });
+        // reason: both arrays hold two entries, outer call then outer event.
         for (kind, id) in [Kind::OuterCall, Kind::OuterEvent].into_iter().zip(types.outer()) {
             if let Some(id) = id {
-                let data = types.outer_tree(id).map(|tree| tree.encode()).map_err(unread);
-                let _ = names.insert(Name::new(kind, "", ""), Declaration { prefix: None, data });
+                let encoded = types.outer_tree(id).map(|tree| tree.encode()).map_err(unread);
+                let _ = names
+                    .insert(Name::new(kind, "", ""), Declaration { prefix: None, data: encoded });
             }
         }
         domains(&types, pallets, names);
@@ -302,36 +304,35 @@ fn domains(types: &Runtime<'_>, pallets: &crate::schema::Declarations, names: &m
         .collect();
     for (index, entries) in indices {
         let Entry::Index(path) = index else { unreachable!("indices are named by a path") };
-        let sources = entries
-            .into_iter()
-            .filter_map(|(entry, positions)| {
-                let Entry::Main(Key::Prefix(prefix)) = entry else { return None };
-                let positions = positions
-                    .into_iter()
-                    .map(|position| {
-                        u32::try_from(position).expect("key positions fit the metadata length")
-                    })
-                    .collect();
-                let &(pallet, name) =
-                    owners.get(&entry).expect("an index source is a pallet entry");
-                Some((
-                    StorageName { pallet: String::from(pallet), name: String::from(name), prefix },
-                    positions,
-                ))
-            })
-            .collect();
-        let data = registry
+        let mut sources = Vec::new();
+        for (entry, positions) in entries {
+            let Entry::Main(Key::Prefix(prefix)) = entry else { continue };
+            let positions = positions
+                .into_iter()
+                .map(|position| {
+                    u32::try_from(position).expect("key positions fit the metadata length")
+                })
+                .collect();
+            let &(pallet, name) = owners.get(&entry).expect("an index source is a pallet entry");
+            sources.push((
+                StorageName { pallet: String::from(pallet), name: String::from(name), prefix },
+                positions,
+            ));
+        }
+        let candidates: Result<Vec<_>, _> = registry
             .types
             .iter()
             .filter(|ty| ty.ty.path == path)
             .map(|ty| types.tree(ty.id))
-            .collect::<Result<Vec<_>, _>>()
-            .map(|mut candidates| {
+            .collect();
+        let data = match candidates {
+            Ok(mut candidates) => {
                 candidates.sort_by_cached_key(Encode::encode);
                 candidates.dedup();
-                Domain { sources, candidates }.encode()
-            })
-            .map_err(unread);
+                Ok(Domain { sources, candidates }.encode())
+            }
+            Err(error) => Err(unread(error)),
+        };
         let _ = names.insert(
             Name::new(Kind::Index, "", &path.to_string()),
             Declaration { prefix: None, data },

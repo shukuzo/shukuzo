@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
+use shukuzo_core::memory::Budget;
 use shukuzo_core::merkle::{Entry, MerkleValues, StorageBytes};
 
 use crate::file::raw::Presence;
@@ -11,7 +12,6 @@ use crate::file::{self, Kind, Storage};
 use crate::import::index::fold::{Batch, Begun, Emit, Fold};
 use crate::import::index::{RunBuilder, Wanted};
 use crate::{Store, StoreError, close};
-use shukuzo_core::memory::Budget;
 
 enum ParentRows {
     Absent,
@@ -37,6 +37,7 @@ impl ParentRows {
         match self {
             Self::Absent => Ok(false),
             Self::Complete(rows) | Self::Keys(rows) => {
+                // Bound: consume rows below the key until the first other row or exhaustion.
                 while let Some(row) = rows.next_if(|row| match row {
                     Ok((held, _)) => held.as_slice() < key,
                     Err(_) => true,
@@ -58,7 +59,8 @@ impl ParentRows {
 struct Bodies {
     pins: Vec<(RangeInclusive<u32>, crate::pin::Pin<'static>)>,
     allowance: usize,
-    _charge: shukuzo_core::memory::Charge,
+    #[expect(dead_code, reason = "keeps the pins and merge workspace charged through the fold")]
+    charge: shukuzo_core::memory::Charge,
 }
 
 /// Inserts one emitted batch into its wanted Index file's run builder.
@@ -102,7 +104,8 @@ pub(crate) struct Closing<'wanted, 'builders> {
     parent: Option<(ParentRows, shukuzo_core::memory::Charge)>,
     bodies: Option<Bodies>,
     builders: &'builders [Mutex<RunBuilder>],
-    _lease: Arc<crate::store::Lease>,
+    #[expect(dead_code, reason = "keeps the base block leased through the fold")]
+    lease: Arc<crate::store::Lease>,
 }
 
 /// The blocks a preparation reads the parent state at and folds history from.
@@ -250,6 +253,10 @@ impl<'wanted> Preparation<'wanted> {
         }))
     }
 
+    pub(crate) fn prepared(self) -> Prepared<'wanted> {
+        Prepared { fold: self.fold, parent: None, bodies: None, lease: self.lease }
+    }
+
     /// The pinned body files of the captured blocks, with the workspace of their merge.
     fn bodies(&self, budget: Option<&Arc<Budget>>) -> Result<Bodies, StoreError> {
         let kind = Kind::Storage(Storage::Changes(Entry::Extrinsics));
@@ -278,11 +285,7 @@ impl<'wanted> Preparation<'wanted> {
             .and_then(|bytes| bytes.checked_add(owners))
             .ok_or(StoreError::SizeOverflow)?;
         working.grow(bytes)?;
-        Ok(Bodies { pins, allowance, _charge: working })
-    }
-
-    pub(crate) fn prepared(self) -> Prepared<'wanted> {
-        Prepared { fold: self.fold, parent: None, bodies: None, lease: self.lease }
+        Ok(Bodies { pins, allowance, charge: working })
     }
 }
 
@@ -296,26 +299,12 @@ impl<'wanted> Prepared<'wanted> {
             parent: self.parent,
             bodies: self.bodies,
             builders,
-            _lease: self.lease,
+            lease: self.lease,
         }
     }
 }
 
 impl Closing<'_, '_> {
-    /// Starts the keys of the active source's parent before `key`, then `key` itself.
-    fn parent(&mut self, key: Option<&[u8]>, emit: &mut Emit<'_>) -> Result<(), StoreError> {
-        // reason: only a source with prepared parent readers reaches its keys.
-        let (parent, _) = self.parent.as_mut().expect("the active source has a parent");
-        while let Some(key) = parent.before(key)? {
-            let _ = self.fold.base(&key, Presence::Present, emit)?;
-        }
-        if let Some(key) = key {
-            let present = if parent.present(key)? { Presence::Present } else { Presence::Absent };
-            let _ = self.fold.base(key, present, emit)?;
-        }
-        Ok(())
-    }
-
     /// Whether this fold reads the rows of `kind`, once it began it.
     pub(crate) fn observes(&self, kind: &Kind) -> bool {
         match kind {
@@ -375,6 +364,21 @@ impl Closing<'_, '_> {
         let _ = self.fold.finish(&mut insert(self.builders))?;
         Ok(())
     }
+
+    /// Starts the keys of the active source's parent before `key`, then `key` itself.
+    fn parent(&mut self, key: Option<&[u8]>, emit: &mut Emit<'_>) -> Result<(), StoreError> {
+        // reason: only a source with prepared parent readers reaches its keys.
+        let (parent, _) = self.parent.as_mut().expect("the active source has a parent");
+        // Bound: consume one parent row at a time up to the key or exhaustion.
+        while let Some(key) = parent.before(key)? {
+            let _ = self.fold.base(&key, Presence::Present, emit)?;
+        }
+        if let Some(key) = key {
+            let present = if parent.present(key)? { Presence::Present } else { Presence::Absent };
+            let _ = self.fold.base(key, present, emit)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -391,21 +395,22 @@ mod tests {
 
     #[test]
     fn membership_projection_matches_parent_lookups_and_code_runs() {
-        use crate::import::index::tests::{metadata, path, schema, storage};
-        use frame_decode::storage::encode_storage_key_prefix;
-
         let code = crate::import::tests::kept::runtime(false);
         let (_directory, store, _) =
             crate::import::tests::kept::history([code.clone(), code.clone(), code.clone(), code]);
         let budget = crate::store::tests::budget();
         let mut retained = budget.charge(0).unwrap();
-        let index = Entry::Index(path(sp_core::crypto::AccountId32::type_info()));
-        let metadata = metadata(false);
-        let schemas = schema(&metadata, &index).unwrap().unwrap();
-        let native =
-            schemas.sources.get(&crate::import::index::tests::entry("First")).unwrap().clone();
+        let index = Entry::Index(crate::import::index::tests::path(
+            sp_core::crypto::AccountId32::type_info(),
+        ));
+        let metadata = crate::import::index::tests::metadata(false);
+        let schemas = crate::import::index::tests::schema(&metadata, &index).unwrap().unwrap();
+        let native = schemas.sources[&crate::import::index::tests::entry("First")].clone();
         let entries = ["Written", "Second", "Missing"].map(|name| {
-            Entry::Main(Entry::of(&encode_storage_key_prefix("Kept", name)).into_owned())
+            Entry::Main(
+                Entry::of(&frame_decode::storage::encode_storage_key_prefix("Kept", name))
+                    .into_owned(),
+            )
         });
         let mut full = schemas;
         full.sources = entries.iter().cloned().map(|entry| (entry, native.clone())).collect();
@@ -499,7 +504,7 @@ mod tests {
             }
             capture.prepared().bind(&builders).finish().unwrap();
             let actual = crate::import::index::tests::emitted(builders).remove(0);
-            let expected = storage(
+            let expected = crate::import::index::tests::storage(
                 &Storage::Changes(index.clone()),
                 &(4093..=4095),
                 &declarations,

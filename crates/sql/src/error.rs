@@ -1,11 +1,11 @@
 use core::{error, fmt};
 
-use crate::flight::SLOTS;
-use crate::session::{Depth, MAX_STATEMENT_BYTES, MAX_STATEMENT_TOKENS};
+use crate::{flight, session};
 use arrow::error::ArrowError;
 use datafusion::common::{self, DataFusionError, Diagnostic};
 use datafusion::sql::sqlparser::parser::ParserError;
 use shukuzo_core::schema::SchemaError;
+use shukuzo_kernel::limits::Depth;
 use shukuzo_store::{ErrorKind, StoreError};
 use tonic::{Code, Status};
 
@@ -152,11 +152,13 @@ impl fmt::Display for SqlError {
             Self::SizeOverflow => f.write_str("size overflows"),
             Self::StatementTooLong { bytes } => write!(
                 f,
-                "the statement is {bytes} bytes; a statement has at most {MAX_STATEMENT_BYTES}. Pass long values as parameters."
+                "the statement is {bytes} bytes; a statement has at most {}. Pass long values as parameters.",
+                session::max_statement_bytes()
             ),
             Self::TooManyTokens { tokens } => write!(
                 f,
-                "the statement has {tokens} tokens; a statement has at most {MAX_STATEMENT_TOKENS}."
+                "the statement has {tokens} tokens; a statement has at most {}.",
+                session::MAX_STATEMENT_TOKENS
             ),
             Self::Undeclared { written, first, last, spec, outcome } => {
                 write!(
@@ -227,7 +229,8 @@ impl Refusal {
         Self::new(
             Code::ResourceExhausted,
             format!(
-                "this statement: {SLOTS} statements are at work or being read, the most this node holds at once, each with {bytes} bytes. Send it again when one has ended."
+                "this statement: {} statements are at work or being read, the most this node holds at once, each with {bytes} bytes. Send it again when one has ended.",
+                flight::SLOTS
             ),
         )
     }
@@ -331,7 +334,7 @@ const fn code(kind: ErrorKind) -> Code {
 /// transport's status code and is not repeated as text, and where the engine words a failure for
 /// its user, those words are the failure's.
 pub fn wording(failure: &DataFusionError) -> Refusal {
-    let Refusal { code, text } = words(failure, Depth::ROOT);
+    let Refusal { code, text } = words(failure, session::STATEMENT);
     // reason: the engine words some refusals over several lines.
     let lines: Vec<_> = text.lines().map(str::trim_ascii).filter(|line| !line.is_empty()).collect();
     Refusal { code, text: lines.join(" ") }

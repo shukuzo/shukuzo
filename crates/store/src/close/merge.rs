@@ -1,16 +1,18 @@
-use crate::StoreError;
-use crate::file::raw::{KeyRow, PayloadKind};
-use crate::file::{self, Kind, Range, raw};
-use crate::pin::Pin;
-use crate::state::held::{Branch, Cursor, Place, Trie};
-use crate::state::kept;
 use core::cmp::{Ordering, Reverse};
 use core::ops::{Bound, RangeInclusive};
+use std::collections::{BTreeMap, BinaryHeap, btree_map};
+use std::sync::Arc;
+
 use shukuzo_core::memory::Budget;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_core::H256;
-use std::collections::{BTreeMap, BinaryHeap, btree_map};
-use std::sync::Arc;
+
+use crate::StoreError;
+use crate::file::raw::{self, KeyRow, PayloadKind};
+use crate::file::{self, Kind, Range};
+use crate::pin::Pin;
+use crate::state::held::{Branch, Cursor, Place, Trie};
+use crate::state::kept;
 
 /// Whether an input holds a derivation's parent state or its changes. A base row orders before a
 /// change row of the same key and block.
@@ -85,6 +87,7 @@ impl Indexed<'_> {
     /// The next rows, in key and block order; `None` past the last key.
     fn read(&mut self) -> Result<Option<Vec<file::Row>>, StoreError> {
         let Some(keys) = self.segments.index.keys(&self.entry) else { return Ok(None) };
+        // Bound: advance the key or place until rows are ready, the index ends or an error occurs.
         loop {
             let Some((key, place, version)) = self.at.take() else { return Ok(None) };
             // reason: positions are taken only from the index's own keys.
@@ -226,6 +229,11 @@ struct Input<'pin> {
     role: Role,
 }
 
+const _: () = assert!(
+    size_of::<Input<'_>>() == 816,
+    "each merge input holds its row source, page iterator, payload kind and role",
+);
+
 impl<'pin> Input<'pin> {
     fn new(rows: Rows<'pin>, kind: PayloadKind, role: Role) -> Self {
         Self { rows, page: Vec::new().into_iter(), kind, role }
@@ -243,6 +251,7 @@ impl<'pin> Input<'pin> {
 
     /// The next page, empty only at the end.
     fn read(&mut self) -> Result<Option<Vec<file::Row>>, StoreError> {
+        // Bound: one pass returns a page, EOF or an error, taking at most one history key.
         loop {
             let page = match &mut self.rows {
                 Rows::File { rows, allowance } => {
@@ -269,7 +278,7 @@ impl<'pin> Input<'pin> {
 
 impl<'pin> Held<'pin> {
     /// The rows of `entry`, a main storage entry, that `branch` holds within `window`.
-    fn new(
+    fn try_new(
         branch: &Arc<Branch>,
         entry: &Entry,
         window: RangeInclusive<u32>,
@@ -279,7 +288,7 @@ impl<'pin> Held<'pin> {
         let Entry::Main(prefix) = entry else {
             unreachable!("the caller builds held sources only for main storage entries");
         };
-        let charge = crate::import::charge(budget, Cursor::BYTES)?;
+        let charge = crate::import::charge(budget, Cursor::bytes())?;
         Ok(Self {
             branch: Arc::clone(branch),
             cursor: branch.cursor(Trie::Main, &Bound::Included(prefix.bytes())),
@@ -299,6 +308,7 @@ impl<'pin> Held<'pin> {
         };
         // reason: the merge reads an input again only once its consumer has taken its last row.
         self.row.shrink(self.row.bytes());
+        // Bound: pop a write or advance a key until a row, prefix end, EOF or an error.
         loop {
             if let Some(place) = self.places.pop() {
                 let changes = self.branch.changes(place);
@@ -374,10 +384,10 @@ pub(crate) struct Readers<'pin> {
 impl<'pin> Readers<'pin> {
     /// The reader of the segment starting at `segment`, opened by `open` first when none is, and
     /// the decoding it uses.
-    pub(crate) fn reader(
+    pub(crate) fn reader<F: FnOnce() -> Result<raw::Pages<'pin>, StoreError>>(
         &mut self,
         segment: u32,
-        open: impl FnOnce() -> Result<raw::Pages<'pin>, StoreError>,
+        open: F,
     ) -> Result<(&mut raw::Pages<'pin>, &mut raw::paged::Decoding), StoreError> {
         let pages = match self.pages.entry(segment) {
             btree_map::Entry::Occupied(held) => held.into_mut(),
@@ -445,6 +455,7 @@ impl<'segments> Merged<'segments, '_, '_> {
             let (block, len) = run.inline_version(version);
             merging.version(block, len)?;
             let mut part = 0;
+            // Bound: take one share per part until the version ends or a read or write fails.
             while let Some(share) = run.inline_part(version, part)? {
                 // reason: a share's range lies within its page.
                 merging.part(share.page.get(share.range).expect("a share lies within its page"))?;
@@ -472,22 +483,6 @@ impl<'segments> Merged<'segments, '_, '_> {
 }
 
 impl Merged<'_, '_, '_> {
-    /// Streams each key's versions from the kept segments to `merging`, in key order.
-    pub(crate) fn entries(
-        &mut self,
-        merging: &mut raw::paged::Merging<'_, '_>,
-    ) -> Result<(), StoreError> {
-        let mut readers = Readers::default();
-        let Some(keys) = self.segments.index.keys(self.entry) else { return Ok(()) };
-        for (key, places) in keys.iter() {
-            merging.key(key)?;
-            for place in places.iter() {
-                self.place(&mut readers, key, place, merging)?;
-            }
-        }
-        Ok(())
-    }
-
     /// Copies each kept segment's array pages in segment order. A segment's arrays name its
     /// file range segment alone: a kept segment with arrays shares its blocks' segment with no
     /// other kept segment of its entry, as generations end at segment boundaries.
@@ -509,6 +504,22 @@ impl Merged<'_, '_, '_> {
             }
             copying.segment(&pages)?;
             previous = Some((blocks, arrays));
+        }
+        Ok(())
+    }
+
+    /// Streams each key's versions from the kept segments to `merging`, in key order.
+    pub(crate) fn entries(
+        &mut self,
+        merging: &mut raw::paged::Merging<'_, '_>,
+    ) -> Result<(), StoreError> {
+        let mut readers = Readers::default();
+        let Some(keys) = self.segments.index.keys(self.entry) else { return Ok(()) };
+        for (key, places) in keys.iter() {
+            merging.key(key)?;
+            for place in places.iter() {
+                self.place(&mut readers, key, place, merging)?;
+            }
         }
         Ok(())
     }
@@ -561,8 +572,8 @@ impl<'pin> Merge<'pin> {
         Ok(bytes)
     }
 
-    pub(crate) fn bounds<'pins>(
-        pins: impl IntoIterator<Item = &'pins Pin<'pins>>,
+    pub(crate) fn bounds<'pins, I: IntoIterator<Item = &'pins Pin<'pins>>>(
+        pins: I,
         budget: Option<&Arc<Budget>>,
     ) -> Result<(usize, usize), StoreError> {
         let mut row = 0;
@@ -591,7 +602,7 @@ impl<'pin> Merge<'pin> {
                 Role::Change,
             ));
         }
-        Self::new(inputs, None)
+        Self::try_new(inputs, None)
     }
 
     /// Merges `entry`'s `base` rows, if any, with its changes within `window` from the sources a
@@ -655,7 +666,19 @@ impl<'pin> Merge<'pin> {
         Self::push_pins(&mut inputs, sized_pins)?;
         Self::push_indexed(&mut inputs, sized_indexed, entry, selection.keys);
         inputs.extend(held_input);
-        Ok((Self::new(inputs, selection.keys)?, charge))
+        Ok((Self::try_new(inputs, selection.keys)?, charge))
+    }
+
+    /// The next row in key, block, role and input order, with its input's role.
+    pub(crate) fn next_role(&mut self) -> Option<Result<(file::Row, Role), StoreError>> {
+        if let Some(input) = self.pending.take()
+            && let Err(error) = self.push(input)
+        {
+            return Some(Err(error));
+        }
+        let Reverse(head) = self.heads.pop()?;
+        self.pending = Some(head.input);
+        Some(Ok((head.row, head.role)))
     }
 
     /// The kept files, segments and held blocks holding `entry`'s changes within `window`, as the
@@ -677,6 +700,7 @@ impl<'pin> Merge<'pin> {
         let mut indexed = BTreeMap::new();
         let mut above: Option<RangeInclusive<u32>> = None;
         let mut next = *window.start();
+        // Bound: advance past each range until no source, the window end or block overflow.
         while let Some((source, blocks)) = crate::import::cursor::source(
             &entry_kind,
             window,
@@ -729,7 +753,8 @@ impl<'pin> Merge<'pin> {
         let held = match above {
             Some(covered) => {
                 let branch = committed.branch_at(*covered.end());
-                let rows = Rows::Held(Box::new(Held::new(branch, entry, covered, keys, budget)?));
+                let rows =
+                    Rows::Held(Box::new(Held::try_new(branch, entry, covered, keys, budget)?));
                 Some(Input::new(rows, PayloadKind::Storage, Role::Change))
             }
             None => None,
@@ -803,7 +828,10 @@ impl<'pin> Merge<'pin> {
 
     /// Merges `inputs`, which deliver rows in one key order, from their first rows, reading of a
     /// file only the keys `keys` wants.
-    fn new(inputs: Vec<Input<'pin>>, keys: Option<&'pin Keys<'pin>>) -> Result<Self, StoreError> {
+    fn try_new(
+        inputs: Vec<Input<'pin>>,
+        keys: Option<&'pin Keys<'pin>>,
+    ) -> Result<Self, StoreError> {
         assert!(
             !inputs.array_windows::<2>().any(|[first, second]| first.kind != second.kind),
             "the inputs are built for one key order by their one caller"
@@ -819,6 +847,7 @@ impl<'pin> Merge<'pin> {
     fn push(&mut self, input: usize) -> Result<(), StoreError> {
         let keys = self.keys;
         let source = self.inputs.get_mut(input).expect("the input index is below the input count");
+        // Bound: consume rows or load the next page until a wanted row, EOF or an error.
         loop {
             if let Some(row) = source.page.next() {
                 if matches!(source.rows, Rows::File { rows: _, allowance: _ })
@@ -834,18 +863,6 @@ impl<'pin> Merge<'pin> {
                 None => return Ok(()),
             };
         }
-    }
-
-    /// The next row in key, block, role and input order, with its input's role.
-    pub(crate) fn next_role(&mut self) -> Option<Result<(file::Row, Role), StoreError>> {
-        if let Some(input) = self.pending.take()
-            && let Err(error) = self.push(input)
-        {
-            return Some(Err(error));
-        }
-        let Reverse(head) = self.heads.pop()?;
-        self.pending = Some(head.input);
-        Some(Ok((head.row, head.role)))
     }
 }
 

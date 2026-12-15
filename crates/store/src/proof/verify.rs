@@ -2,18 +2,18 @@ use std::collections::BTreeMap;
 
 use either::Either;
 use parity_scale_codec::{Decode, DecodeWithMemTracking};
+use shukuzo_core::merkle::{self, Key, MerkleValues, StorageBytes};
 
+use crate::StoreError;
 use crate::chain::Spec;
 use crate::finality::Finalized;
 use crate::proof::Proof;
 use crate::proof::kind::{Kind, Merkle};
-use crate::verify::{Proven, Read};
-use crate::{StoreError, verify};
-use shukuzo_core::merkle::{self, Key, MerkleValues, StorageBytes};
+use crate::verify::{self, Proven, Read};
 
-pub(crate) fn verify(
+pub(crate) fn verify<N>(
     proof: &Proof,
-    chain: &Spec<impl Sized>,
+    chain: &Spec<N>,
     budget: &std::sync::Arc<shukuzo_core::memory::Budget>,
 ) -> Result<Either<Read, Proven>, StoreError> {
     let mut charge = budget.charge(0)?;
@@ -69,8 +69,8 @@ fn interval(
     headers: &BTreeMap<u32, Finalized>,
     charge: shukuzo_core::memory::Charge,
 ) -> Result<Proven, StoreError> {
-    // reason: Proof::validate requires the merkle range to be the proven blocks, so the
-    // finalized headers it names prove it.
+    // reason: the merkle range matches the proven blocks (Proof::validate), so the finalized
+    // headers it names prove it.
     let count = merkle.changes.len() + 1;
     let mut base = crate::import::charge(charge.budget(), 0)?;
     let rows: Vec<merkle::Row> = shukuzo_core::scale::decode_all_with(
@@ -124,10 +124,8 @@ struct Change {
 
 #[cfg(test)]
 mod tests {
-    use crate::StoreError;
-    use crate::chain::tests::chain;
-    use crate::proof::Proof;
-    use crate::proof::kind::{Kind, Merkle};
+    use std::collections::BTreeSet;
+
     use either::Either;
     use parity_scale_codec::Encode as _;
     use shukuzo_core::block::Header;
@@ -135,14 +133,19 @@ mod tests {
     use shukuzo_core::merkle::{Entry, Key, MerkleValues, StorageBytes};
     use shukuzo_test_support::spec;
     use sp_core::H256;
-    use std::collections::BTreeSet;
+    use trie_db::NodeCodec as _;
+
+    use crate::StoreError;
+    use crate::chain::tests::chain;
+    use crate::proof::Proof;
+    use crate::proof::kind::{Kind, Merkle};
 
     type Stored = Vec<(Key<Box<[u8]>>, Option<(bool, Vec<u8>)>)>;
     type Rows = Vec<(Key<Box<[u8]>>, Option<StorageBytes<Vec<u8>>>)>;
 
+    const KEY_BYTES: usize = 97;
     #[test]
     fn point_proof_counts_requested_key_copies() {
-        const KEY_BYTES: usize = 97;
         let header = Header {
             number: 1,
             parent_hash: H256::zero(),
@@ -173,7 +176,9 @@ mod tests {
             assert_eq!(copies, usize::from(count));
             assert_eq!(read.finalized().header(), &header);
             assert_eq!(read.values().len(), usize::from(count));
-            let Kind::Point { rows, .. } = &proof.kind else { panic!("point proof") };
+            let Kind::Point { rows, block: _, child: _, proof: _ } = &proof.kind else {
+                panic!("point proof")
+            };
             assert!(read.values().keys().eq(rows.iter().map(|(key, _)| key)));
             assert!(read.values().values().all(Option::is_none));
             drop(read);
@@ -184,7 +189,6 @@ mod tests {
     /// Values whose root a header names: a prefix entry, a short key and, where `child` names a
     /// value, the child roots, each leaf built at its key's own depth and positioned by `apply`.
     fn values(short: &[u8], child: Option<&[u8]>) -> MerkleValues {
-        use trie_db::NodeCodec as _;
         let leaf = |value: &[u8]| {
             sp_trie::NodeCodec::<sp_core::Blake2Hasher>::leaf_node(
                 core::iter::empty(),
@@ -248,7 +252,9 @@ mod tests {
     }
 
     fn changes_of(proof: &mut Proof) -> &mut Vec<Vec<u8>> {
-        let Kind::Interval { merkle, .. } = &mut proof.kind else { panic!("interval") };
+        let Kind::Interval { merkle, blocks: _, entries: _, files: _ } = &mut proof.kind else {
+            panic!("interval")
+        };
         &mut merkle.changes
     }
 
@@ -361,7 +367,10 @@ mod tests {
         };
         let first = |bytes| {
             let mut altered = proof.clone();
-            let Kind::Interval { merkle, .. } = &mut altered.kind else { panic!("interval") };
+            let Kind::Interval { merkle, blocks: _, entries: _, files: _ } = &mut altered.kind
+            else {
+                panic!("interval")
+            };
             merkle.values = bytes;
             refused(&altered)
         };
@@ -385,11 +394,13 @@ mod tests {
         ));
         assert!(matches!(
             first(values(&[99], None).encode()),
-            StoreError::StateRootMismatch { block: 1, .. }
+            StoreError::StateRootMismatch { block: 1, found: _ }
         ));
 
         let rows = |proof: &Proof, at: usize| -> Rows {
-            let Kind::Interval { merkle, .. } = &proof.kind else { panic!("interval") };
+            let Kind::Interval { merkle, blocks: _, entries: _, files: _ } = &proof.kind else {
+                panic!("interval")
+            };
             let decoded: Stored =
                 parity_scale_codec::DecodeAll::decode_all(&mut merkle.changes[at].as_slice())
                     .unwrap();
@@ -414,17 +425,17 @@ mod tests {
         };
         value.bytes = vec![99];
         changes_of(&mut forged)[0] = altered.encode();
-        assert!(matches!(refused(&forged), StoreError::StateRootMismatch { block: 2, .. }));
+        assert!(matches!(refused(&forged), StoreError::StateRootMismatch { block: 2, found: _ }));
 
         let mut kept = proof.clone();
         let mut altered = third.clone();
         altered.retain(|(_, value)| value.is_some());
         changes_of(&mut kept)[1] = altered.encode();
-        assert!(matches!(refused(&kept), StoreError::StateRootMismatch { block: 3, .. }));
+        assert!(matches!(refused(&kept), StoreError::StateRootMismatch { block: 3, found: _ }));
 
         let mut dropped = proof.clone();
         changes_of(&mut dropped)[0] = Rows::new().encode();
-        assert!(matches!(refused(&dropped), StoreError::StateRootMismatch { block: 2, .. }));
+        assert!(matches!(refused(&dropped), StoreError::StateRootMismatch { block: 2, found: _ }));
 
         let mut unordered = proof.clone();
         let mut altered = second.clone();
@@ -433,7 +444,7 @@ mod tests {
         changes_of(&mut unordered)[0] = altered.encode();
         assert!(matches!(
             refused(&unordered),
-            StoreError::InvalidMerkle(shukuzo_core::merkle::MerkleError::InvalidOrder { .. })
+            StoreError::InvalidMerkle(shukuzo_core::merkle::MerkleError::InvalidOrder { index: _ })
         ));
 
         let mut hashed = proof.clone();

@@ -1,19 +1,18 @@
 //! Extrinsic tables from cold metadata and shared mappings beside their library components.
 
-use crate::envelope::{self, Extrinsics};
-use crate::view_cases;
-use arrow::array::new_null_array;
+use std::collections::BTreeMap;
+use std::io::Read as _;
+use std::sync::Arc;
+
 use arrow::datatypes::DataType;
 use frame_decode::extrinsics::{ExtrinsicExtensionInfo, ExtrinsicSignatureInfo, ExtrinsicTypeInfo};
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use parity_scale_codec::{Compact, DecodeAll as _};
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::declaration::Runtime;
-use shukuzo_test_utils::bench::bench;
-use shukuzo_test_utils::vectors::protected;
-use std::collections::BTreeMap;
-use std::io::Read as _;
-use std::sync::Arc;
+
+use crate::envelope::{self, Extrinsics};
+use crate::view_cases;
 
 const CALLS: u32 = 16;
 
@@ -23,7 +22,8 @@ pub(crate) fn run() {
     for spec in [102, 137, 147] {
         let mut bytes = Vec::new();
         let _ = flate2::read::GzDecoder::new(
-            protected(format!("v14-bodies/metadata/{spec}.scale.gz")).as_slice(),
+            shukuzo_test_utils::vectors::protected(format!("v14-bodies/metadata/{spec}.scale.gz"))
+                .as_slice(),
         )
         .read_to_end(&mut bytes)
         .unwrap();
@@ -34,7 +34,7 @@ pub(crate) fn run() {
             &[0],
         );
     }
-    let bytes = protected("shapes/finney/metadata.scale");
+    let bytes = shukuzo_test_utils::vectors::protected("shapes/finney/metadata.scale");
     let metadata = Arc::new(RuntimeMetadataPrefixed::decode_all(&mut bytes.as_slice()).unwrap());
     let RuntimeMetadata::V16(native) = &metadata.1 else { panic!("Finney V16 metadata") };
     let versions: Vec<_> =
@@ -112,20 +112,30 @@ fn measure(
         for count in [0, 1, 16] {
             let inputs = vec![None; count];
             let decoded = table.body.decode(&inputs, &mut Charge::default()).unwrap();
-            let expected = new_null_array(table.body.field().data_type(), count);
+            let expected = arrow::array::new_null_array(table.body.field().data_type(), count);
             assert_eq!(decoded.as_ref(), expected.as_ref());
         }
     }
-    bench(&format!("prepare the {name} extrinsic table from metadata"), CALLS, cold);
-    bench(&format!("prepare the {name} extrinsic table from a shared runtime"), CALLS, shared);
-    bench(
+    shukuzo_test_utils::bench::bench(
+        &format!("prepare the {name} extrinsic table from metadata"),
+        CALLS,
+        cold,
+    );
+    shukuzo_test_utils::bench::bench(
+        &format!("prepare the {name} extrinsic table from a shared runtime"),
+        CALLS,
+        shared,
+    );
+    shukuzo_test_utils::bench::bench(
         &format!("extract the {name} signature and extension declarations with frame-decode"),
         CALLS,
         extract,
     );
-    bench(&format!("assemble the {name} extrinsic field with arrow"), CALLS, || {
-        view_cases::construct(expected.body.field())
-    });
+    shukuzo_test_utils::bench::bench(
+        &format!("assemble the {name} extrinsic field with arrow"),
+        CALLS,
+        || view_cases::construct(expected.body.field()),
+    );
 }
 
 fn declarations<'a>(

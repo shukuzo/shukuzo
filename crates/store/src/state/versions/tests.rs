@@ -1,14 +1,15 @@
 use core::ops::ControlFlow;
 
-use crate::file::{Kind, Range, Storage};
-use crate::store::backend::tests::{Signed, finalize, update_storage};
-use crate::{BlockTrie, Store};
 use sc_client_api::backend::{Backend, BlockImportOperation as _, NewBlockState, TrieCacheContext};
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, StorageCollection};
 use sp_storage::{ChildInfo, StateVersion};
+
+use crate::file::{Kind, Range, Storage};
+use crate::store::backend::tests::Signed;
+use crate::{BlockTrie, Store};
 
 fn key(tag: u8) -> Vec<u8> {
     [[0x42; 32].as_slice(), &[tag]].concat()
@@ -56,7 +57,8 @@ pub(crate) fn child(store: &Store, parent: &Header, branch: u8) -> Header {
     let children = vec![(info.storage_key().to_vec(), main.clone())];
     let mut operation = store.begin_operation().unwrap();
     store.begin_state_operation(&mut operation, parent.hash()).unwrap();
-    update_storage(&mut operation, main, children, StateVersion::V1).unwrap();
+    crate::store::backend::tests::update_storage(&mut operation, main, children, StateVersion::V1)
+        .unwrap();
     operation
         .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Best)
         .unwrap();
@@ -128,7 +130,13 @@ fn key_changes_equal_point_reads_across_storage_and_forks() {
     assert_history(&store, &fork);
     for (first, last) in [(1, 34), (35, 66)] {
         let route = headers[first..=last].iter().collect::<Vec<_>>();
-        finalize(&store, &route, chain.justify(headers.get(last).unwrap()), Vec::new()).unwrap();
+        crate::store::backend::tests::finalize(
+            &store,
+            &route,
+            chain.justify(headers.get(last).unwrap()),
+            Vec::new(),
+        )
+        .unwrap();
         store.close_all().unwrap();
         assert_history(&store, &headers);
         assert_history(&store, &fork);
@@ -149,7 +157,13 @@ fn key_changes_survive_closing_between_versions() {
     let store = chain.open(directory.path(), None);
     let headers = headers(&store, &chain.headers[0], 63);
     let route = headers[1..].iter().collect::<Vec<_>>();
-    finalize(&store, &route, chain.justify(headers.last().unwrap()), Vec::new()).unwrap();
+    crate::store::backend::tests::finalize(
+        &store,
+        &route,
+        chain.justify(headers.last().unwrap()),
+        Vec::new(),
+    )
+    .unwrap();
     let key = key(0);
     let state = opened(&store, headers.last().unwrap());
     let expected = headers[1..]
@@ -273,7 +287,7 @@ fn late_versions_take_only_their_span() {
     let published = store.core().published.load_full();
     let late = last - 2..=last;
     assert_eq!(
-        super::drained(&published.published, &late)
+        crate::state::versions::drained(&published.published, &late)
             .map(core::ops::RangeInclusive::into_inner)
             .collect::<Vec<_>>(),
         [(last + 1 - interval, last)],

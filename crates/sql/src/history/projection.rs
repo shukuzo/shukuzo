@@ -1,6 +1,5 @@
 use crate::history::{HistoryTable, Selection};
-use crate::session::Depth;
-use crate::{error::external, table};
+use crate::{error, session, table};
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TreeNode as _, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result};
@@ -9,6 +8,7 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReser
 use datafusion::functions::core::getfield::GetFieldFunc;
 use datafusion::logical_expr::{Expr, LogicalPlan, Projection, TableScan, TableScanBuilder};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
+use shukuzo_kernel::limits::Depth;
 use std::sync::Arc;
 
 /// Narrows a typed history scan's `value` to the paths the projection directly above it reads,
@@ -120,7 +120,7 @@ fn selected<'expressions>(
                 whole = true;
                 return Ok(TreeNodeRecursion::Stop);
             }
-            if let Some((root, names)) = path(expression, scan, Depth::ROOT)
+            if let Some((root, names)) = path(expression, scan, session::STATEMENT)
                 && root == value
                 && let Some(path) = fields(data_type, &names)
             {
@@ -171,8 +171,8 @@ fn narrow(
     let borrowed: Vec<&[usize]> = paths.iter().map(Vec::as_slice).collect();
     let mut fields = Vec::from(&**raw.schema.fields());
     let field = fields.get_mut(value).expect("the index names the value in these fields");
-    *field =
-        shukuzo_core::decode::select(field, &borrowed).map_err(external("history projection"))?;
+    *field = shukuzo_core::decode::select(field, &borrowed)
+        .map_err(error::external("history projection"))?;
     let fields = table::views(&Arc::new(arrow::datatypes::Schema::new(fields)));
     let Some(bytes) = schema_bytes(&fields)?.checked_mul(4) else { return Err(overflow()) };
     memory.try_grow(bytes)?;

@@ -15,13 +15,13 @@ use shukuzo_core::merkle::Entry;
 use shukuzo_core::schema::OuterEnum;
 use shukuzo_core::schema::declaration::{Address, Tree, Wire};
 
+use crate::StoreError;
 use crate::code::declared::definition::References;
 use crate::code::declared::{
     Declaration, Definition, Domain, Held, Kind, Outcomes, Resolution, Run, Runtime, Storage,
-    StorageName, Unread, selections,
+    StorageName, Unread,
 };
-use crate::code::history;
-use crate::{StoreError, code};
+use crate::code::{self, history};
 
 type Outer = Option<Result<Arc<Wire<Tree>>, Arc<Unread>>>;
 
@@ -55,6 +55,7 @@ impl Resolved {
     ) -> Result<Binding<'tree>, StoreError> {
         let mut needed = References::reachable(tree, definitions);
         let mut outer = [None, None];
+        // Bound: each pass fills one of two outer slots until none is needed or lookup fails.
         loop {
             if needed.calls && outer[0].is_none() {
                 let wire = self.outer(OuterEnum::Call)?;
@@ -144,8 +145,8 @@ fn at(rows: &[Row], state: u32) -> Option<&Row> {
     rows.get(end.checked_sub(1)?)
 }
 
-fn steps(
-    table: &impl redb::ReadableTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>,
+fn steps<Table: redb::ReadableTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>>(
+    table: &Table,
     kind: Kind,
     pallet: &str,
     member: &str,
@@ -155,8 +156,8 @@ fn steps(
 ) -> Result<Vec<Row>, StoreError> {
     let name = (kind.tag(), pallet);
     let mut rows = Vec::new();
-    for row in table.range((name, (member, 0))..=(name, (member, through)))? {
-        let (key, value) = row?;
+    for item in table.range((name, (member, 0))..=(name, (member, through)))? {
+        let (key, value) = item?;
         let state = key.value().1.1;
         let row = stored(kind, state, value.value(), charge, scratch)?;
         history::push(&mut rows, row, scratch)?;
@@ -179,7 +180,7 @@ fn stored(
             StoreError::from,
         )?;
     scratch.absorb(bytes.split(size_of_val(retained.as_slice())));
-    if matches!(step, Some(Declaration { data: Err(_), .. })) {
+    if matches!(step, Some(Declaration { data: Err(_), prefix: _ })) {
         charge.absorb(bytes);
     }
     row_of(kind, state, step, retained, charge)
@@ -209,24 +210,24 @@ fn row_of(
     Ok(Row { state, definition, references, retained })
 }
 
-fn dependencies<T: Default>(
+fn dependencies<T: Default, F: FnMut(OuterEnum) -> Result<(T, References), StoreError>>(
     mut needed: References,
-    mut load: impl FnMut(Kind) -> Result<(T, References), StoreError>,
+    mut load: F,
 ) -> Result<[T; 2], StoreError> {
     let mut layouts = [T::default(), T::default()];
     let [call, event] = &mut layouts;
     let mut call = Some(call);
     let mut event = Some(event);
-    // Each outer can refer to the other. Resolve each at most once.
+    // Bound: each pass takes one of two slots until no needed slot remains or loading fails.
     loop {
         let (kind, slot) = if needed.calls
             && let Some(slot) = call.take()
         {
-            (Kind::OuterCall, slot)
+            (OuterEnum::Call, slot)
         } else if needed.events
             && let Some(slot) = event.take()
         {
-            (Kind::OuterEvent, slot)
+            (OuterEnum::Event, slot)
         } else {
             return Ok(layouts);
         };
@@ -255,27 +256,42 @@ fn resolve(
     state: u32,
     calls: &[Row],
     events: &[Row],
-) -> Result<Option<Resolved>, Arc<Unread>> {
-    let definition = match &row.definition {
-        Err(reason) => return Err(Arc::clone(reason)),
-        Ok(None) => return Ok(None),
-        Ok(Some(held)) => Arc::clone(held),
+    code: &[u8; code::HASH_BYTES],
+    rows: &[(u32, Held)],
+    charge: &mut Charge,
+) -> Result<Option<Held>, StoreError> {
+    let resolved = match &row.definition {
+        Err(reason) => return Ok(Some(Held::Unread(Arc::clone(reason)))),
+        Ok(None) => None,
+        Ok(Some(held)) => {
+            let definition = Arc::clone(held);
+            let outer = dependencies(row.references, |kind| {
+                let layouts = match kind {
+                    OuterEnum::Call => calls,
+                    OuterEnum::Event => events,
+                };
+                Ok(layout(at(layouts, state)))
+            })
+            .expect("in-memory lookup is infallible");
+            Some(Resolved { definition, outer })
+        }
     };
-    let outer = dependencies(row.references, |kind| {
-        let rows = match kind {
-            Kind::OuterCall => calls,
-            Kind::OuterEvent => events,
-            _ => unreachable!("outer kind"),
-        };
-        Ok(layout(at(rows, state)))
-    })
-    .expect("in-memory lookup is infallible");
-    Ok(Some(Resolved { definition, outer }))
+    if row.references == References::default()
+        && row.state < state
+        && matches!(rows.last(), Some((_, Held::Typed { declared: _, retained: _ })))
+    {
+        return Ok(None);
+    }
+    let declared = resolved.map(|bound| (bound, *code));
+    let retained = retained(&row.retained, rows, charge)?;
+    Ok(Some(Held::Typed { declared, retained }))
 }
 
 /// Every change of the name along the selections in one captured publication.
-pub(crate) fn read(
-    table: &impl redb::ReadableTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>,
+pub(crate) fn read<
+    Table: redb::ReadableTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>,
+>(
+    table: &Table,
     kind: Kind,
     pallet: &str,
     member: &str,
@@ -285,14 +301,11 @@ pub(crate) fn read(
     let mut kept = output.split(0);
     let charge = &mut kept;
     let mut scratch = charge.split(0);
-    let mut load = |kind, pallet: &str, member: &str| {
-        steps(table, kind, pallet, member, through, charge, &mut scratch)
-    };
-    let names = load(kind, pallet, member)?;
+    let names = steps(table, kind, pallet, member, through, charge, &mut scratch)?;
     let family = if !member.is_empty()
         && matches!(kind, Kind::Call | Kind::Event | Kind::Error | Kind::Index)
     {
-        load(kind, pallet, "")?
+        steps(table, kind, pallet, "", through, charge, &mut scratch)?
     } else {
         Vec::new()
     };
@@ -300,17 +313,17 @@ pub(crate) fn read(
     let mut events = Vec::new();
     let direct = names.iter().any(|row| row.references.calls);
     if direct {
-        calls = load(Kind::OuterCall, "", "")?;
+        calls = steps(table, Kind::OuterCall, "", "", through, charge, &mut scratch)?;
     }
     if names.iter().chain(&calls).any(|row| row.references.events) {
-        events = load(Kind::OuterEvent, "", "")?;
+        events = steps(table, Kind::OuterEvent, "", "", through, charge, &mut scratch)?;
     }
     if !direct && events.iter().any(|row| row.references.calls) {
-        calls = load(Kind::OuterCall, "", "")?;
+        calls = steps(table, Kind::OuterCall, "", "", through, charge, &mut scratch)?;
     }
     let mut rows = Vec::new();
     // Name, family and retained-prefix steps are all written at selection boundaries.
-    let mut selected = selections(table, through)?.peekable();
+    let mut selected = code::declared::selections(table, through)?.peekable();
     if !matches!(selected.peek(), Some(Ok((0, _)))) {
         history::push(&mut rows, (0, Held::Untyped(None)), charge)?;
     }
@@ -318,22 +331,14 @@ pub(crate) fn read(
         let (state, runtime) = selection?;
         let held = match runtime {
             Runtime::Read(code) => {
-                if let Some(Row { definition: Err(reason), .. }) = at(&family, state) {
+                if let Some(Row { definition: Err(reason), state: _, references: _, retained: _ }) =
+                    at(&family, state)
+                {
                     Held::Unread(Arc::clone(reason))
                 } else if let Some(row) = at(&names, state) {
-                    match resolve(row, state, &calls, &events) {
-                        Err(reason) => Held::Unread(reason),
-                        Ok(definition) => {
-                            if row.references == References::default()
-                                && row.state < state
-                                && matches!(rows.last(), Some((_, Held::Typed { .. })))
-                            {
-                                continue;
-                            }
-                            let declared = definition.map(|bound| (bound, code));
-                            let retained = retained(&row.retained, &rows, charge)?;
-                            Held::Typed { declared, retained }
-                        }
+                    match resolve(row, state, &calls, &events, &code, &rows, charge)? {
+                        Some(held) => held,
+                        None => continue,
                     }
                 } else {
                     Held::UNDECLARED
@@ -352,12 +357,12 @@ pub(crate) fn read(
     Ok(rows)
 }
 
+type DeclarationsTable =
+    redb::ReadOnlyTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>;
+
 /// The source of a point declaration, either captured in `declarations/1` or freshly compiled.
 enum Input<'read> {
-    Recorded {
-        table: &'read redb::ReadOnlyTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>,
-        state: u32,
-    },
+    Recorded { table: &'read DeclarationsTable, state: u32 },
     Fresh(code::declared::compile::Names),
 }
 
@@ -380,9 +385,8 @@ impl Input<'_> {
             Self::Recorded { table, state } => {
                 let name = (kind.tag(), pallet);
                 let mut range = table.range((name, (member, 0))..=(name, (member, *state)))?;
-                let Some((key, value)) = range.next_back().transpose()? else {
-                    return Ok(None);
-                };
+                let last = range.next_back().transpose()?;
+                let Some((key, value)) = last else { return Ok(None) };
                 let mut scratch = charge.split(0);
                 let mut row = stored(kind, key.value().1.1, value.value(), charge, &mut scratch)?;
                 row.retained = Vec::new();
@@ -403,18 +407,17 @@ impl OuterCache {
     fn load(
         &mut self,
         input: &mut Input<'_>,
-        kind: Kind,
+        kind: OuterEnum,
         charge: &mut Charge,
     ) -> Result<(Outer, References), StoreError> {
-        let slot = match kind {
-            Kind::OuterCall => &mut self.calls,
-            Kind::OuterEvent => &mut self.events,
-            _ => unreachable!("outer kind"),
+        let (slot, name) = match kind {
+            OuterEnum::Call => (&mut self.calls, Kind::OuterCall),
+            OuterEnum::Event => (&mut self.events, Kind::OuterEvent),
         };
         if let Some((layout, refs)) = slot {
             return Ok((layout.clone(), *refs));
         }
-        let loaded = input.load(kind, "", "", charge)?;
+        let loaded = input.load(name, "", "", charge)?;
         let pair = layout(loaded.as_ref());
         *slot = Some(pair.clone());
         Ok(pair)
@@ -432,14 +435,14 @@ pub(crate) struct Point<'read> {
 
 impl<'read> Point<'read> {
     pub(crate) fn recorded(
-        table: &'read redb::ReadOnlyTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>,
+        table: &'read DeclarationsTable,
         prepared: &redb::ReadOnlyTable<[u8; code::HASH_BYTES], &'static [u8]>,
         state: u32,
         code: [u8; code::HASH_BYTES],
         mut charge: Charge,
     ) -> Result<Self, StoreError> {
-        let Selected { resolution: Some(Ok(outcomes)), .. } =
-            selected(prepared, code, &mut charge)?
+        let Selected { resolution: Some(Ok(outcomes)), spec: _, metadata: _ } =
+            selected(prepared, &code, &mut charge)?
         else {
             return Err(StoreError::RecordMismatch);
         };
@@ -471,23 +474,10 @@ impl<'read> Point<'read> {
     /// All active index entries declared at this point.
     pub(crate) fn indices(&self, charge: &mut Charge) -> Result<BTreeSet<Entry>, StoreError> {
         let mut entries = BTreeSet::new();
-        let mut insert = |path: &str| -> Result<(), StoreError> {
-            if !path.is_empty() {
-                let count = path.split("::").count();
-                charge.grow(
-                    crate::availability::tree_bytes::<Entry>(1)?
-                        + path.len()
-                        + count * size_of::<String>(),
-                )?;
-                let segments = path.split("::").map(String::from).collect();
-                let _ = entries.insert(Entry::Index(Path { segments }));
-            }
-            Ok(())
-        };
         match &self.input {
             Input::Fresh(names) => {
                 for name in names.keys().filter(|name| name.kind == Kind::Index) {
-                    insert(&name.member)?;
+                    insert_index(&name.member, &mut entries, charge)?;
                 }
             }
             Input::Recorded { table, state } => {
@@ -498,10 +488,11 @@ impl<'read> Point<'read> {
                 for item in table.range((start, ("", 0))..(end, ("", 0)))? {
                     let (key, value) = item?;
                     let (_, (path, at)) = key.value();
-                    if path != current {
-                        if active {
-                            insert(&current)?;
-                        }
+                    let changed = path != current;
+                    if changed && active {
+                        insert_index(&current, &mut entries, charge)?;
+                    }
+                    if changed {
                         current.clear();
                         current.push_str(path);
                         active = false;
@@ -512,7 +503,7 @@ impl<'read> Point<'read> {
                     }
                 }
                 if active {
-                    insert(&current)?;
+                    insert_index(&current, &mut entries, charge)?;
                 }
             }
         }
@@ -586,10 +577,8 @@ impl<'read> Point<'read> {
         &mut self,
         charge: &mut Charge,
     ) -> Result<Option<Arc<Signer>>, StoreError> {
-        let Ok(address) = &self.outcomes.address else {
-            return Ok(None);
-        };
-        let has_one = matches!(address, Address::One { .. });
+        let Ok(address) = &self.outcomes.address else { return Ok(None) };
+        let has_one = matches!(address, Address::One { path: _, id: _ });
         let resolved = match self.take(Kind::Extension, "", "", charge) {
             Ok(Some(resolved)) => resolved,
             Ok(None) | Err(StoreError::UnreadDeclaration(_)) => return Ok(None),
@@ -614,9 +603,8 @@ impl<'read> Point<'read> {
         member: &str,
         charge: &mut Charge,
     ) -> Result<Option<Resolved>, StoreError> {
-        let Some(row) = self.input.load(kind, pallet, member, charge)? else {
-            return Ok(None);
-        };
+        let row = self.input.load(kind, pallet, member, charge)?;
+        let Some(row) = row else { return Ok(None) };
         let definition = match row.definition {
             Err(reason) => return Err(StoreError::UnreadDeclaration(Box::new((*reason).clone()))),
             Ok(None) => return Ok(None),
@@ -628,11 +616,27 @@ impl<'read> Point<'read> {
 
     fn outer(
         &mut self,
-        kind: Kind,
+        kind: OuterEnum,
         charge: &mut Charge,
     ) -> Result<(Outer, References), StoreError> {
         self.outers.load(&mut self.input, kind, charge)
     }
+}
+
+fn insert_index(
+    path: &str,
+    entries: &mut BTreeSet<Entry>,
+    charge: &mut Charge,
+) -> Result<(), StoreError> {
+    if !path.is_empty() {
+        let count = path.split("::").count();
+        charge.grow(
+            crate::availability::tree_bytes::<Entry>(1)? + path.len() + count * size_of::<String>(),
+        )?;
+        let segments = path.split("::").map(String::from).collect();
+        let _ = entries.insert(Entry::Index(Path { segments }));
+    }
+    Ok(())
 }
 
 /// Decodes only the `runtimes/3` prefix (version and resolution), never the raw metadata.
@@ -646,8 +650,7 @@ impl parity_scale_codec::Decode for Selected {
     fn decode<I: parity_scale_codec::Input>(
         input: &mut I,
     ) -> Result<Self, parity_scale_codec::Error> {
-        let (version, selection) = crate::runtime::head(input)?;
-        let selection: Option<Result<Resolution, Unread>> = selection;
+        let (version, selection) = crate::runtime::head::<Resolution, _>(input)?;
         Ok(Self {
             spec: version.spec_version,
             resolution: selection.map(Result::flatten),
@@ -658,7 +661,7 @@ impl parity_scale_codec::Decode for Selected {
 
 fn selected(
     prepared: &redb::ReadOnlyTable<[u8; code::HASH_BYTES], &'static [u8]>,
-    code: [u8; code::HASH_BYTES],
+    code: &[u8; code::HASH_BYTES],
     charge: &mut Charge,
 ) -> Result<Selected, StoreError> {
     let row = prepared.get(code)?.ok_or(StoreError::MissingRecord)?;
@@ -682,7 +685,7 @@ pub(crate) fn visit<F: FnMut(RangeInclusive<u32>, Runtime) -> Result<bool, Store
     let table = read.open_table(code::declared::DECLARATIONS)?;
     let mut current = Runtime::Missing;
     let mut first = 0;
-    for selection in selections(&table, code::state(head).0)? {
+    for selection in code::declared::selections(&table, code::state(head).0)? {
         let (state, runtime) = selection?;
         if state != 0 {
             if state >= *blocks.start() && !visit(first..=state, current)? {
@@ -712,7 +715,7 @@ pub(crate) fn runtimes<F: FnMut(Run, Charge) -> Result<bool, StoreError>>(
         let Some(code) = runtime.code() else { return Ok(true) };
         let mut owner = charge.split(0);
         let Selected { spec, resolution: Some(resolution), metadata: _ } =
-            selected(&prepared, code, &mut owner)?
+            selected(&prepared, &code, &mut owner)?
         else {
             return Err(StoreError::RecordMismatch);
         };
@@ -733,7 +736,7 @@ pub(crate) fn post_state_runtime(
     let table = read.open_table(code::declared::DECLARATIONS)?;
     let mut current: Option<(u32, Runtime)> = None;
     let mut end = head;
-    for selection in selections(&table, head)? {
+    for selection in code::declared::selections(&table, head)? {
         let (state, runtime) = selection?;
         if state <= block {
             current = Some((state, runtime));
@@ -746,7 +749,7 @@ pub(crate) fn post_state_runtime(
     let Some(code) = runtime.code() else { return Ok(None) };
     let prepared = read.open_table(crate::runtime::PREPARED)?;
     let Selected { spec, resolution: Some(resolution), metadata: _ } =
-        selected(&prepared, code, charge)?
+        selected(&prepared, &code, charge)?
     else {
         return Err(StoreError::RecordMismatch);
     };
@@ -754,9 +757,9 @@ pub(crate) fn post_state_runtime(
 }
 
 /// The source state of missing code and the executing block of an absent API are distinct.
-pub(crate) fn unavailable(
+fn unavailable(
     read: &redb::ReadTransaction,
-    code: Option<[u8; code::HASH_BYTES]>,
+    code: Option<&[u8; code::HASH_BYTES]>,
     block: u32,
     charge: &mut Charge,
 ) -> StoreError {
@@ -767,11 +770,15 @@ pub(crate) fn unavailable(
         .and_then(|table| selected(&table, code, charge))
     {
         Err(error) => error,
-        Ok(Selected { metadata: false, .. }) => StoreError::MissingMetadataApi { block },
-        Ok(Selected { resolution: Some(Err(reason)), .. }) => {
+        Ok(Selected { metadata: false, spec: _, resolution: _ }) => {
+            StoreError::MissingMetadataApi { block }
+        }
+        Ok(Selected { resolution: Some(Err(reason)), spec: _, metadata: _ }) => {
             StoreError::UnreadDeclaration(Box::new(reason))
         }
-        Ok(Selected { resolution: Some(Ok(_)) | None, .. }) => StoreError::RecordMismatch,
+        Ok(Selected { resolution: Some(Ok(_)) | None, spec: _, metadata: _ }) => {
+            StoreError::RecordMismatch
+        }
     }
 }
 
@@ -796,7 +803,7 @@ pub(crate) fn require(
         Runtime::Read(_) => Ok(true),
         Runtime::Unread(_) | Runtime::Missing => {
             let block = (*interval.start()).max(*blocks.start());
-            Err(unavailable(&current.read, runtime.code(), block, charge))
+            Err(unavailable(&current.read, runtime.code().as_ref(), block, charge))
         }
     })?;
     if let Some(block) = missing {
@@ -805,6 +812,8 @@ pub(crate) fn require(
     Ok(())
 }
 
+type IdentityRuns = Vec<(RangeInclusive<u32>, Option<[u8; crate::runtime::DIGEST_BYTES]>)>;
+
 /// The execution metadata identities over `blocks` in `current`, `None` where `:code` is not kept
 /// or its runtime is unread.
 pub(crate) fn identities(
@@ -812,12 +821,11 @@ pub(crate) fn identities(
     current: &crate::store::Committed,
     blocks: &RangeInclusive<u32>,
     charge: &mut Charge,
-) -> Result<Vec<(RangeInclusive<u32>, Option<[u8; crate::runtime::DIGEST_BYTES]>)>, StoreError> {
+) -> Result<IdentityRuns, StoreError> {
     let mut working = charge.split(0);
     let held = history::kept(chain, current, &code::parents(blocks), &mut working)?;
     let prepared = current.read.open_table(crate::runtime::PREPARED)?;
-    let mut runs: Vec<(RangeInclusive<u32>, Option<[u8; crate::runtime::DIGEST_BYTES]>)> =
-        Vec::new();
+    let mut runs = IdentityRuns::new();
     visit(&current.read, blocks, *blocks.end(), |interval, runtime| {
         let start = (*interval.start()).max(*blocks.start());
         let end = (*interval.end()).min(*blocks.end());
@@ -826,9 +834,9 @@ pub(crate) fn identities(
         }
         let identity = match runtime {
             Runtime::Read(code) => {
-                let mut temp = charge.split(0);
-                let Selected { resolution: Some(Ok(outcomes)), .. } =
-                    selected(&prepared, code, &mut temp)?
+                let mut scratch = charge.split(0);
+                let Selected { resolution: Some(Ok(outcomes)), spec: _, metadata: _ } =
+                    selected(&prepared, &code, &mut scratch)?
                 else {
                     return Err(StoreError::RecordMismatch);
                 };
@@ -909,9 +917,6 @@ pub struct ErrorsAt {
     /// The active error declarations or untyped state.
     pub state: ErrorDeclarations,
 }
-
-type DeclarationsTable =
-    redb::ReadOnlyTable<((u8, &'static str), (&'static str, u32)), &'static [u8]>;
 
 struct ErrorCollector<'read> {
     input: Input<'read>,
@@ -1015,7 +1020,7 @@ pub(crate) fn errors_at(
     let mut valid_from = 0;
     let mut valid_until = head;
     let mut active = None;
-    for row in selections(table, head)? {
+    for row in code::declared::selections(table, head)? {
         let (at, runtime) = row?;
         if at <= state {
             valid_from = at;

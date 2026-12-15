@@ -8,8 +8,9 @@ use frame_metadata::RuntimeMetadata;
 use scale_info::form::PortableForm;
 use scale_info::{PortableRegistry, Type, TypeDef, TypeDefPrimitive};
 use scale_type_resolver::portable_registry;
+use shukuzo_kernel::limits::Depth;
 
-use crate::decode::Depth;
+use crate::decode;
 use crate::error::ErrorKind;
 
 pub mod alignment;
@@ -123,7 +124,7 @@ impl error::Error for SchemaError {}
 
 /// Preserve the declared field while requesting native Arrow view values.
 pub fn view(field: &Field) -> Field {
-    viewed(field, Depth::ROOT)
+    viewed(field, decode::ARROW)
 }
 
 fn viewed(field: &Field, depth: Depth) -> Field {
@@ -252,7 +253,7 @@ fn is_bytes(registry: &PortableRegistry, item: u32) -> Result<bool, SchemaError>
 }
 
 /// The nesting a column may take below its level, counting itself.
-const COLUMN: Depth = Depth::new(crate::scale::MAX_DEPTH);
+const COLUMN: Depth = Depth(crate::scale::MAX_DEPTH);
 
 /// `depth` one level deeper, where `id`'s field takes that level.
 fn deeper(id: u32, depth: Depth) -> Result<Depth, SchemaError> {

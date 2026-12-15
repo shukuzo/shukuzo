@@ -8,7 +8,8 @@ use core::cmp::Ordering;
 use std::sync::Arc;
 
 use hash_db::Prefix;
-use shukuzo_core::merkle::{EMPTY_TRIE_ROOT, Element, Entry, Key, MerkleValues, StorageBytes};
+use shukuzo_core::merkle::{self, Element, Entry, Key, MerkleValues, StorageBytes};
+use shukuzo_kernel::limits::Depth;
 use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_storage::ChildInfo;
@@ -31,24 +32,8 @@ const HASHED: u8 = 32;
 /// at least one nibble of a key, and Finney's state is a few dozen levels deep.
 pub(crate) const MAX_LEVELS: u16 = 512;
 
-/// The levels of branches that an update's walk may still enter.
-#[derive(Clone, Copy)]
-struct Depth {
-    remaining: u16,
-}
-
-impl Depth {
-    /// The levels below a trie's top and the top's own.
-    const ROOT: Self = Self { remaining: MAX_LEVELS };
-
-    /// Enters one level, or returns none where every level has been entered.
-    const fn descend(self) -> Option<Self> {
-        match self.remaining.checked_sub(1) {
-            Some(remaining) => Some(Self { remaining }),
-            None => None,
-        }
-    }
-}
+/// The levels below a trie's top and the top's own.
+const ROOT: Depth = Depth(MAX_LEVELS);
 
 /// A node's reference as its parent's encoding holds it: the node itself where it is shorter than
 /// a hash, else its hash.
@@ -1059,7 +1044,7 @@ struct Place {
 impl Place {
     /// A walk at the top of a trie, at an update's first write.
     const ROOT: Self =
-        Self { start: 0, first: 0, boundary: true, position: Position::Root, depth: Depth::ROOT };
+        Self { start: 0, first: 0, boundary: true, position: Position::Root, depth: ROOT };
 }
 
 /// The rows `writes` insert.
@@ -1102,7 +1087,7 @@ impl Default for Trie {
 
 impl Trie {
     /// The trie that holds no key.
-    pub(crate) const EMPTY: Self = Self { root: EMPTY_TRIE_ROOT, top: None };
+    pub(crate) const EMPTY: Self = Self { root: merkle::EMPTY_TRIE_ROOT, top: None };
 
     pub(crate) const fn root(&self) -> &H256 {
         &self.root
@@ -1111,7 +1096,7 @@ impl Trie {
     fn of(made: Made) -> Self {
         let top = made.node();
         let root = match &top {
-            None => EMPTY_TRIE_ROOT,
+            None => merkle::EMPTY_TRIE_ROOT,
             Some(top) => top.reference().hash().expect("a root is held by its hash"),
         };
         Self { root, top }
@@ -1155,7 +1140,7 @@ impl Trie {
     ) -> Result<Option<Vec<u8>>, StoreError> {
         let (bytes, odd) = *prefix;
         let at_root = bytes.is_empty() && odd.is_none();
-        if at_root && self.top.is_none() && *hash == EMPTY_TRIE_ROOT {
+        if at_root && self.top.is_none() && *hash == merkle::EMPTY_TRIE_ROOT {
             return Ok(Some(Vec::from(Codec::empty_node())));
         }
         let count = nibbles(bytes) + usize::from(odd.is_some());

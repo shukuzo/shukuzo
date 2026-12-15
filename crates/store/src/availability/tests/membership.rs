@@ -6,7 +6,7 @@ use crate::Store;
 use crate::availability::tests;
 use crate::file::{Chain, Kind, Storage};
 use crate::import::history::point;
-use crate::store::tests::open;
+use crate::state::kept::MerkleSource;
 
 /// A seeded history over three file ranges in which `a` changes at every block, `b` is removed
 /// at block 40 and `c` is created at block 70.
@@ -47,7 +47,7 @@ fn assert_seeded_inventory(store: &Store, context: &str) {
         }
         for (key, named) in [(b'a', true), (b'b', block < 40), (b'c', block >= 70)] {
             let wanted = entry(key);
-            let rows = super::read(
+            let rows = tests::read(
                 store,
                 &published,
                 block..=block,
@@ -56,7 +56,7 @@ fn assert_seeded_inventory(store: &Store, context: &str) {
             )
             .unwrap();
             assert_eq!(
-                super::at(&rows, block).absent.contains(&wanted),
+                tests::at(&rows, block).absent.contains(&wanted),
                 !named,
                 "projected key {key} at {block} after {context}"
             );
@@ -112,7 +112,8 @@ fn apply(store: &Store, seeded: &tests::Seeded, write: &Write) {
 #[test]
 fn source_projection_follows_out_of_order_writes() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let store =
+        crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
     let changes = seeded(&store);
     let point = |key: u8, block| {
         let published = store.core().published.load_full();
@@ -186,7 +187,10 @@ fn source_projection_follows_out_of_order_writes() {
 fn seeded_removals_preserve_authenticated_points() {
     for seed_value in 1..=4_u64 {
         let directory = shukuzo_test_utils::directory::scratch();
-        let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+        let store = crate::store::tests::open(
+            directory.path(),
+            &[shukuzo_test_support::spec::small_genesis()],
+        );
         let changes = seeded(&store);
         let mut state = seed_value;
         let mut next = |bound: u32| {
@@ -238,7 +242,8 @@ fn seeded_removals_preserve_authenticated_points() {
 #[test]
 fn bounded_projection_answers_as_the_walk_from_the_first_block() {
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let store =
+        crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
     let changes = seeded(&store);
     let end = 3 * tests::BLOCKS_PER_FILE - 1;
     let requested = BTreeSet::from([entry(b'a'), entry(b'b'), entry(b'c')]);
@@ -260,11 +265,11 @@ fn bounded_projection_answers_as_the_walk_from_the_first_block() {
     for (at, write) in script.iter().enumerate() {
         apply(&store, &changes, write);
         let published = store.core().published.load_full();
-        let whole = super::read(&store, &published, 1..=end, end, &requested).unwrap();
+        let whole = tests::read(&store, &published, 1..=end, end, &requested).unwrap();
         for start in 2..=end {
-            let rows = super::read(&store, &published, start..=end, end, &requested).unwrap();
+            let rows = tests::read(&store, &published, start..=end, end, &requested).unwrap();
             for block in start..=end {
-                let (bounded, walked) = (super::at(&rows, block), super::at(&whole, block));
+                let (bounded, walked) = (tests::at(&rows, block), tests::at(&whole, block));
                 assert!(
                     bounded.available == walked.available && bounded.absent == walked.absent,
                     "write {at} {write:?}, {start}..={end} at {block}: {bounded:?} for {walked:?}"
@@ -278,10 +283,9 @@ fn bounded_projection_answers_as_the_walk_from_the_first_block() {
 /// Merkle file and rows nested in others.
 #[test]
 fn merkle_admission_refuses_at_the_first_unheld_block() {
-    use crate::state::kept::MerkleSource;
-
     let directory = shukuzo_test_utils::directory::scratch();
-    let store = open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let store =
+        crate::store::tests::open(directory.path(), &[shukuzo_test_support::spec::small_genesis()]);
     let changes = seeded(&store);
     let merkle = Kind::Chain(Chain::Merkle);
     for range in [blocks(0), 8..=15, blocks(2), 70..=75] {

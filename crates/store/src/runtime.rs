@@ -8,7 +8,6 @@ use frame_metadata::RuntimeMetadataPrefixed;
 use parity_scale_codec::{Decode, Encode as _};
 use parking_lot::Mutex;
 use redb::{ReadableDatabase as _, ReadableTable as _, TableDefinition};
-use sc_executor::read_embedded_version;
 use sc_executor_common::runtime_blob::RuntimeBlob;
 use schnellru::{ByLength, LruMap};
 use serde_json::value::RawValue;
@@ -146,10 +145,6 @@ impl Call {
     const VERSIONS: Self = Self(Selector::Versions);
     const CORE: Self = Self(Selector::Core);
 
-    fn version(version: u32) -> Self {
-        Self(Selector::Version(version))
-    }
-
     /// The metadata or version call `method` names with `input`; `None` for any other call.
     #[inline]
     pub fn parse(method: &str, input: &[u8]) -> Option<Self> {
@@ -166,6 +161,10 @@ impl Call {
             _ => return None,
         };
         Some(Self(selector))
+    }
+
+    fn version(version: u32) -> Self {
+        Self(Selector::Version(version))
     }
 
     fn method(self) -> &'static str {
@@ -272,9 +271,6 @@ struct Versioned {
 }
 
 impl Versioned {
-    // reason: out of line, so the lookup inlined at each caller stays one indexed load.
-    #[cold]
-    #[inline(never)]
     fn past_run(&self, version: u32) -> Option<&PreparedResponse> {
         match self.rest.binary_search_by_key(&version, |(listed, _)| *listed) {
             Ok(index) => self.rest.get(index).map(|(_, response)| response),
@@ -573,7 +569,7 @@ impl Store {
         &self,
         hash: &[u8; DIGEST_BYTES],
     ) -> Result<Option<(RuntimeVersion, [u8; DIGEST_BYTES])>, StoreError> {
-        let Some(prepared) = stored(self, hash)? else { return Ok(None) };
+        let Some(prepared) = stored_preparation(self, hash)? else { return Ok(None) };
         Ok(prepared.metadata()?.map(|metadata| (prepared.version.clone(), metadata.identity())))
     }
 
@@ -586,7 +582,10 @@ impl Store {
     }
 }
 
-fn stored(store: &Store, hash: &[u8; DIGEST_BYTES]) -> Result<Option<Arc<Prepared>>, StoreError> {
+fn stored_preparation(
+    store: &Store,
+    hash: &[u8; DIGEST_BYTES],
+) -> Result<Option<Arc<Prepared>>, StoreError> {
     store.core().report(&crate::sync::Event::RuntimeLookup);
     {
         let mut preparations = store.runtimes().preparations.lock();
@@ -608,10 +607,10 @@ fn stored(store: &Store, hash: &[u8; DIGEST_BYTES]) -> Result<Option<Arc<Prepare
 }
 
 /// The row `runtimes/3` records for `hash`, decoded by `decode`.
-fn row<T>(
+fn row<T, F: FnOnce(&[u8]) -> Result<T, StoreError>>(
     store: &Store,
     hash: &[u8; DIGEST_BYTES],
-    decode: impl FnOnce(&[u8]) -> Result<T, StoreError>,
+    decode: F,
 ) -> Result<Option<T>, StoreError> {
     let read = store.core().db.begin_read()?;
     let table = match read.open_table(PREPARED) {
@@ -657,7 +656,7 @@ type Map<K, V> = LruMap<K, V, ByLength, BuildHasherDefault<DefaultHasher>>;
 /// registry.
 type Owners<V> = HashMap<[u8; DIGEST_BYTES], V, BuildHasherDefault<DefaultHasher>>;
 
-fn trim<V>(owners: &mut Owners<V>, idle_kept: u32, idle: impl Fn(&V) -> bool) {
+fn trim<V, F: Fn(&V) -> bool>(owners: &mut Owners<V>, idle_kept: u32, idle: F) {
     let kept = usize::try_from(idle_kept).expect("the idle bound fits in usize");
     let runtimes = usize::try_from(RUNTIMES).expect("the runtime bound fits in usize");
     if owners.len() <= kept && owners.capacity() <= runtimes * 4 {
@@ -698,20 +697,12 @@ pub(crate) struct Cache {
 pub(crate) const MAPS: [&str; 2] = ["codes", "preparations"];
 
 impl Cache {
-    /// Each map's entries, in `MAPS` order: the count each evicts or trims by. Each count is its
-    /// own statement, so each leaf guard drops before the next map's lock is taken.
-    pub(crate) fn entries(&self) -> [usize; MAPS.len()] {
-        let codes = self.codes.lock().len();
-        let preparations = self.preparations.lock().len();
-        [codes, preparations]
-    }
-
     /// Starts from the chain input's own runtimes, which the chain keeps derived.
     #[expect(
         clippy::disallowed_types,
         reason = "the cache is owned by the store it points back to, so the store is held weakly"
     )]
-    pub(crate) fn new(chain: &Spec<impl Sized>, store: Weak<Store>) -> Self {
+    pub(crate) fn new<T>(chain: &Spec<T>, store: Weak<Store>) -> Self {
         let mut codes = map(RUNTIMES);
         for code in
             core::iter::once(chain.code()).chain(chain.substitutes().values().map(|(_, code)| code))
@@ -724,6 +715,14 @@ impl Cache {
             executor: chain.executor().clone(),
             store,
         }
+    }
+
+    /// Each map's entries, in `MAPS` order: the count each evicts or trims by. Each count is its
+    /// own statement, so each leaf guard drops before the next map's lock is taken.
+    pub(crate) fn entries(&self) -> [usize; MAPS.len()] {
+        let codes = self.codes.lock().len();
+        let preparations = self.preparations.lock().len();
+        [codes, preparations]
     }
 
     #[expect(
@@ -747,10 +746,10 @@ impl Cache {
 
     /// The code named by `hash`, derived from `blob` only when the cache holds none. A miss
     /// derives outside the guard; the first insert wins.
-    pub(crate) fn code<B: AsRef<[u8]>>(
+    pub(crate) fn code<B: AsRef<[u8]>, F: FnOnce() -> Result<B, StoreError>>(
         &self,
         hash: &[u8; DIGEST_BYTES],
-        blob: impl FnOnce() -> Result<B, StoreError>,
+        blob: F,
     ) -> Result<Arc<Code>, StoreError> {
         self.code_with(hash, blob, || self.stored(hash))
     }
@@ -760,7 +759,10 @@ impl Cache {
         &self,
         hash: &[u8; DIGEST_BYTES],
     ) -> Result<Option<Arc<Prepared>>, StoreError> {
-        self.store.upgrade().map(|store| stored(&store, hash)).transpose().map(Option::flatten)
+        match self.store.upgrade() {
+            Some(store) => stored_preparation(&store, hash),
+            None => Ok(None),
+        }
     }
 
     /// The version of the code `hash` names, from its prepared facts or the row `runtimes/3`
@@ -784,11 +786,15 @@ impl Cache {
         clippy::disallowed_types,
         reason = "cached code holds the store weakly, so the cache does not keep it open"
     )]
-    pub(crate) fn code_with<B: AsRef<[u8]>>(
+    pub(crate) fn code_with<
+        B: AsRef<[u8]>,
+        F: FnOnce() -> Result<B, StoreError>,
+        G: FnOnce() -> Result<Option<Arc<Prepared>>, StoreError>,
+    >(
         &self,
         hash: &[u8; DIGEST_BYTES],
-        blob: impl FnOnce() -> Result<B, StoreError>,
-        facts: impl FnOnce() -> Result<Option<Arc<Prepared>>, StoreError>,
+        blob: F,
+        facts: G,
     ) -> Result<Arc<Code>, StoreError> {
         if let Some(code) = self.cached(hash) {
             return Ok(code);
@@ -809,11 +815,11 @@ impl Cache {
         clippy::disallowed_types,
         reason = "code that only derives its facts is attached to no store"
     )]
-    pub(crate) fn admitted<B: AsRef<[u8]>>(
+    pub(crate) fn admitted<B: AsRef<[u8]>, F: FnOnce() -> Result<Option<B>, StoreError>>(
         &self,
         write: &redb::WriteTransaction,
         hash: &[u8; DIGEST_BYTES],
-        blob: impl FnOnce() -> Result<Option<B>, StoreError>,
+        blob: F,
     ) -> Result<Option<Admitted>, StoreError> {
         let recorded = write.open_table(DURATIONS)?.get(*hash)?.is_some();
         let names = Names::new();
@@ -947,6 +953,102 @@ impl Code {
         Ok(Arc::clone(facts.serialized.get_or_init(|| serialized)))
     }
 
+    /// The runtime code as stored, possibly compressed.
+    pub fn blob(&self) -> &[u8] {
+        &self.blob
+    }
+
+    /// The BLAKE2-256 hash of the blob.
+    pub fn hash(&self) -> [u8; DIGEST_BYTES] {
+        self.hash
+    }
+
+    /// The runtime's version.
+    pub fn version(&self) -> &RuntimeVersion {
+        &self.version
+    }
+
+    /// The supported Aura runtime derives this value from its code's timestamp constants.
+    /// The decoded duration and its exact response belong to the executed code's facts.
+    pub fn aura_slot_duration(&self) -> Result<sp_consensus_slots::SlotDuration, StoreError> {
+        let facts = self.record()?;
+        if let Some(duration) = facts.aura.get() {
+            return Ok(duration.duration);
+        }
+        self.prepare_aura_slot_duration(&facts)
+    }
+
+    pub(crate) fn validate_execution(&self, heap_pages: Option<u64>) -> Result<(), StoreError> {
+        let _ = version_of(
+            &self.executor,
+            &mut BasicExternalities::new_empty(),
+            &self.runtime_code(&WrappedRuntimeCode(Cow::Borrowed(&self.blob)), heap_pages),
+        )?;
+        Ok(())
+    }
+
+    /// [`Self::metadata`], derived where `runtimes/3` lacks it on the instance that executed a block
+    /// whose parent state holds `heap_pages`: the SDK keys an instance by code and heap strategy
+    /// (`substrate/client/executor/src/wasm_runtime.rs:235-237`), which an Onchain call takes
+    /// from `:heappages` (`executor.rs:511-523`). `heap_pages` is read only for a derivation.
+    pub(crate) fn executed_metadata<F: FnOnce() -> Result<Option<u64>, StoreError>>(
+        &self,
+        heap_pages: F,
+    ) -> Result<Metadata, StoreError> {
+        let facts = self.prepared(
+            || Ok(Instance { context: CallContext::Onchain, heap_pages: heap_pages()? }),
+            None,
+        )?;
+        // reason: prepared succeeds only after a selected typed metadata value is present.
+        Ok(facts.metadata()?.expect("prepared facts hold typed metadata").clone())
+    }
+
+    /// Exact successful SDK `state_call` responses of this code's storage-free metadata APIs.
+    /// Canonical requests select the code's facts directly; other calls belong to the SDK.
+    #[inline]
+    pub fn serialized_call(&self, call: Call) -> Result<Arc<RawValue>, StoreError> {
+        if let Some(facts) = self.facts.get()
+            && let Requested::Known(response) = facts.requested(call)
+            && let Some(serialized) = response.serialized.get()
+        {
+            return Ok(Arc::clone(serialized));
+        }
+        self.unserialized_call(call)
+    }
+
+    /// `method` of this code executed over `storage`, such as a chain spec's genesis storage, on
+    /// `instance`.
+    pub(crate) fn call_over(
+        &self,
+        storage: sp_storage::Storage,
+        instance: &Instance,
+        method: &str,
+        input: &[u8],
+    ) -> Result<Vec<u8>, StoreError> {
+        self.call_with(&mut BasicExternalities::new(storage), instance, method, input)
+    }
+
+    /// Executes an export against the already built state, including a genesis trie.
+    pub(crate) fn call_with(
+        &self,
+        ext: &mut dyn sp_externalities::Externalities,
+        instance: &Instance,
+        method: &str,
+        input: &[u8],
+    ) -> Result<Vec<u8>, StoreError> {
+        let Instance { context, heap_pages } = *instance;
+        let bytes = call(
+            &self.executor,
+            ext,
+            &self.runtime_code(&WrappedRuntimeCode(Cow::Borrowed(&self.blob)), heap_pages),
+            method,
+            input,
+            context,
+        )?;
+
+        Ok(bytes)
+    }
+
     #[expect(
         clippy::disallowed_types,
         reason = "the code derives its own facts on first use, and holds the store weakly"
@@ -989,7 +1091,7 @@ impl Code {
             sp_maybe_compressed_blob::CODE_BLOB_BOMB_LIMIT,
         )?;
         let runtime_blob = RuntimeBlob::new(&wasm)?;
-        let embedded = read_embedded_version(&runtime_blob)?;
+        let embedded = sc_executor::read_embedded_version(&runtime_blob)?;
         drop(runtime_blob);
         let version = match embedded {
             Some(version) => version,
@@ -1011,21 +1113,6 @@ impl Code {
             facts: OnceLock::new(),
             store,
         })
-    }
-
-    /// The runtime code as stored, possibly compressed.
-    pub fn blob(&self) -> &[u8] {
-        &self.blob
-    }
-
-    /// The BLAKE2-256 hash of the blob.
-    pub fn hash(&self) -> [u8; DIGEST_BYTES] {
-        self.hash
-    }
-
-    /// The runtime's version.
-    pub fn version(&self) -> &RuntimeVersion {
-        &self.version
     }
 
     fn configuration<T: Decode>(&self) -> Result<T, StoreError> {
@@ -1063,16 +1150,6 @@ impl Code {
         }
     }
 
-    /// The supported Aura runtime derives this value from its code's timestamp constants.
-    /// The decoded duration and its exact response belong to the executed code's facts.
-    pub fn aura_slot_duration(&self) -> Result<sp_consensus_slots::SlotDuration, StoreError> {
-        let facts = self.record()?;
-        if let Some(duration) = facts.aura.get() {
-            return Ok(duration.duration);
-        }
-        self.prepare_aura_slot_duration(&facts)
-    }
-
     fn runtime_code<'code>(
         &self,
         fetcher: &'code WrappedRuntimeCode<'_>,
@@ -1081,47 +1158,6 @@ impl Code {
         RuntimeCode { code_fetcher: fetcher, hash: Vec::from(self.hash), heap_pages }
     }
 
-    pub(crate) fn validate_execution(&self, heap_pages: Option<u64>) -> Result<(), StoreError> {
-        let _ = version_of(
-            &self.executor,
-            &mut BasicExternalities::new_empty(),
-            &self.runtime_code(&WrappedRuntimeCode(Cow::Borrowed(&self.blob)), heap_pages),
-        )?;
-        Ok(())
-    }
-
-    /// [`Self::metadata`], derived where `runtimes/3` lacks it on the instance that executed a block
-    /// whose parent state holds `heap_pages`: the SDK keys an instance by code and heap strategy
-    /// (`substrate/client/executor/src/wasm_runtime.rs:235-237`), which an Onchain call takes
-    /// from `:heappages` (`executor.rs:511-523`). `heap_pages` is read only for a derivation.
-    pub(crate) fn executed_metadata(
-        &self,
-        heap_pages: impl FnOnce() -> Result<Option<u64>, StoreError>,
-    ) -> Result<Metadata, StoreError> {
-        let facts = self.prepared(
-            || Ok(Instance { context: CallContext::Onchain, heap_pages: heap_pages()? }),
-            None,
-        )?;
-        // reason: prepared succeeds only after a selected typed metadata value is present.
-        Ok(facts.metadata()?.expect("prepared facts hold typed metadata").clone())
-    }
-
-    /// Exact successful SDK `state_call` responses of this code's storage-free metadata APIs.
-    /// Canonical requests select the code's facts directly; other calls belong to the SDK.
-    #[inline]
-    pub fn serialized_call(&self, call: Call) -> Result<Arc<RawValue>, StoreError> {
-        if let Some(facts) = self.facts.get()
-            && let Requested::Known(response) = facts.requested(call)
-            && let Some(serialized) = response.serialized.get()
-        {
-            return Ok(Arc::clone(serialized));
-        }
-        self.unserialized_call(call)
-    }
-
-    // reason: out of line, so a memoized answer returns without the frame preparation needs.
-    #[cold]
-    #[inline(never)]
     fn unserialized_call(&self, call: Call) -> Result<Arc<RawValue>, StoreError> {
         if let Some(facts) = self.facts.get() {
             return self.prepare_serialized_call(facts, call, facts.requested(call));
@@ -1130,8 +1166,6 @@ impl Code {
         self.prepare_serialized_call(&facts, call, facts.requested(call))
     }
 
-    // reason: out of line, so the memoized answer of `serialized_call` keeps its small frame.
-    #[cold]
     fn prepare_serialized_call(
         &self,
         facts: &Prepared,
@@ -1280,8 +1314,10 @@ impl Code {
         if let Some(facts) = self.facts.get() {
             return Ok(Arc::clone(facts));
         }
-        let found =
-            self.store.upgrade().map(|store| stored(&store, &self.hash)).transpose()?.flatten();
+        let found = match self.store.upgrade() {
+            Some(store) => stored_preparation(&store, &self.hash)?,
+            None => None,
+        };
         Ok(self.recorded(found))
     }
 
@@ -1405,39 +1441,6 @@ impl Code {
 
     fn call(&self, instance: &Instance, method: &str, input: &[u8]) -> Result<Vec<u8>, StoreError> {
         self.call_over(sp_storage::Storage::default(), instance, method, input)
-    }
-
-    /// `method` of this code executed over `storage`, such as a chain spec's genesis storage, on
-    /// `instance`.
-    pub(crate) fn call_over(
-        &self,
-        storage: sp_storage::Storage,
-        instance: &Instance,
-        method: &str,
-        input: &[u8],
-    ) -> Result<Vec<u8>, StoreError> {
-        self.call_with(&mut BasicExternalities::new(storage), instance, method, input)
-    }
-
-    /// Executes an export against the already built state, including a genesis trie.
-    pub(crate) fn call_with(
-        &self,
-        ext: &mut dyn sp_externalities::Externalities,
-        instance: &Instance,
-        method: &str,
-        input: &[u8],
-    ) -> Result<Vec<u8>, StoreError> {
-        let Instance { context, heap_pages } = *instance;
-        let bytes = call(
-            &self.executor,
-            ext,
-            &self.runtime_code(&WrappedRuntimeCode(Cow::Borrowed(&self.blob)), heap_pages),
-            method,
-            input,
-            context,
-        )?;
-
-        Ok(bytes)
     }
 }
 

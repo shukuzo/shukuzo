@@ -13,7 +13,6 @@ use shukuzo_core::block::Header;
 use shukuzo_core::memory::Charge;
 use sp_runtime::traits::BlakeTwo256;
 use sp_state_machine::Backend as _;
-use sp_storage::well_known_keys::CODE;
 use sp_storage::{ChildInfo, StateVersion};
 
 use crate::chain::tests::chain;
@@ -39,10 +38,11 @@ pub(crate) struct Recovery {
     pub finalized: Vec<crate::finality::Finalized>,
 }
 
+static RECOVERY: std::sync::LazyLock<Recovery> =
+    std::sync::LazyLock::new(|| Recovery::with_blocks_per_file(64));
+
 impl Recovery {
     pub(crate) fn new() -> Self {
-        static RECOVERY: std::sync::LazyLock<Recovery> =
-            std::sync::LazyLock::new(|| Recovery::with_blocks_per_file(64));
         RECOVERY.clone()
     }
 
@@ -56,7 +56,7 @@ impl Recovery {
                     None,
                     vec![
                         (
-                            CODE.to_vec(),
+                            sp_storage::well_known_keys::CODE.to_vec(),
                             Some(
                                 chain(&[shukuzo_test_support::spec::small_genesis()])
                                     .code()
@@ -118,29 +118,6 @@ impl Recovery {
         Self { child, bootstrap, headers, changes, chain, finalized }
     }
 
-    pub(crate) fn open(&self, path: &Path) -> Result<Arc<Store>, StoreError> {
-        self.open_pruned(path, None)
-    }
-
-    fn open_pruned(
-        &self,
-        path: &Path,
-        blocks: Option<NonZeroU32>,
-    ) -> Result<Arc<Store>, StoreError> {
-        Store::open(
-            path,
-            Arc::clone(&self.chain),
-            Some(crate::pruning::Pruning { states: blocks, blocks }),
-            crate::Resources {
-                hasher: crate::SeedableRandomState::fixed(),
-                effects: crate::sync::testing::observed,
-                budgets: crate::Budgets { cache_bytes: 64 << 20 },
-            },
-            None,
-            &crate::testing::RANDOMNESS,
-        )
-    }
-
     /// Closes every pending file range, as an import does after each block.
     pub(crate) fn settle(store: &Store) -> Result<(), StoreError> {
         while {
@@ -150,6 +127,10 @@ impl Recovery {
         .is_some()
         {}
         Ok(())
+    }
+
+    pub(crate) fn open(&self, path: &Path) -> Result<Arc<Store>, StoreError> {
+        self.open_pruned(path, None)
     }
 
     pub(crate) fn bootstrap(&self, store: &Store) -> Result<(), StoreError> {
@@ -177,6 +158,25 @@ impl Recovery {
     pub(crate) fn operate(&self, store: &Store, index: usize) -> Result<(), StoreError> {
         self.operate_open(store, index)?;
         Self::settle(store)
+    }
+
+    fn open_pruned(
+        &self,
+        path: &Path,
+        blocks: Option<NonZeroU32>,
+    ) -> Result<Arc<Store>, StoreError> {
+        Store::open(
+            path,
+            Arc::clone(&self.chain),
+            Some(crate::pruning::Pruning { states: blocks, blocks }),
+            crate::Resources {
+                hasher: crate::SeedableRandomState::fixed(),
+                effects: crate::sync::testing::observed,
+                budgets: crate::Budgets { cache_bytes: 64 << 20 },
+            },
+            None,
+            &crate::testing::RANDOMNESS,
+        )
     }
 
     fn operate_open(&self, store: &Store, index: usize) -> Result<(), StoreError> {
@@ -257,7 +257,7 @@ impl Recovery {
     }
 
     /// Imports the blocks after `head` through block index `to`, closing as an import does.
-    fn import(&self, store: &Store, head: usize, to: usize, mut each: impl FnMut(&Store, usize)) {
+    fn import<F: FnMut(&Store, usize)>(&self, store: &Store, head: usize, to: usize, mut each: F) {
         for index in head..to {
             self.step(store, index).unwrap();
             each(store, index + 1);
@@ -267,7 +267,6 @@ impl Recovery {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use core::task::{Context, Poll, Waker};
     use core::time::Duration;
     use std::collections::{BTreeMap, BTreeSet};
@@ -278,9 +277,9 @@ mod tests {
     use shukuzo_core::merkle::Entry;
     use shukuzo_test_utils::wait;
 
+    use super::*;
     use crate::ErrorKind;
     use crate::file::Kind;
-    use crate::store::tests::finalization::snapshot;
 
     /// Import commits into the next file range while the complete one awaits closing and while it
     /// closes on another thread; the store then equals one that closed each range before continuing.
@@ -320,12 +319,18 @@ mod tests {
         assert_eq!(recovery.pairs(&held), read);
         drop(held);
         let pairs = |store: &Store| recovery.pairs(&store.state().unwrap());
-        assert_eq!(snapshot(&store), snapshot(&expected));
+        assert_eq!(
+            crate::store::tests::finalization::snapshot(&store),
+            crate::store::tests::finalization::snapshot(&expected)
+        );
         assert_eq!(pairs(&store), pairs(&expected));
         drop((store, expected));
         let store = recovery.open(overlapped.path()).unwrap();
         let expected = recovery.open(sequential.path()).unwrap();
-        assert_eq!(snapshot(&store), snapshot(&expected));
+        assert_eq!(
+            crate::store::tests::finalization::snapshot(&store),
+            crate::store::tests::finalization::snapshot(&expected)
+        );
         assert_eq!(pairs(&store), pairs(&expected));
     }
 
@@ -422,15 +427,19 @@ mod tests {
         let _observing = crate::sync::testing::observe(reference.path(), Arc::new(|_, _, _| {}));
         let store = recovery.open(reference.path()).unwrap();
         recovery.bootstrap(&store).unwrap();
-        let mut expected = BTreeMap::from([(0, snapshot(&store))]);
+        let mut expected =
+            BTreeMap::from([(0, crate::store::tests::finalization::snapshot(&store))]);
         recovery.import(&store, 0, last, |store, index| {
-            let _ = expected.insert(index, snapshot(store));
+            let _ = expected.insert(index, crate::store::tests::finalization::snapshot(store));
         });
         drop(store);
         let image = shukuzo_test_utils::directory::scratch();
         let image = image.path().join("store");
         shukuzo_test_utils::directory::copy(reference.path(), &image);
-        assert_eq!(snapshot(&recovery.open(&image).unwrap()), expected[&last]);
+        assert_eq!(
+            crate::store::tests::finalization::snapshot(&recovery.open(&image).unwrap()),
+            expected[&last]
+        );
 
         let directory = shukuzo_test_utils::directory::scratch();
         let power = crate::store::tests::PowerLoss::new(directory.path());
@@ -472,9 +481,17 @@ mod tests {
             Recovery::settle(&store).unwrap();
             let head = store.head().unwrap().0 as usize - first;
             assert_eq!(head, flushed, "flushed finality regressed");
-            assert_eq!(snapshot(&store), expected[&head], "batch {flushed}, end {end:?}");
+            assert_eq!(
+                crate::store::tests::finalization::snapshot(&store),
+                expected[&head],
+                "batch {flushed}, end {end:?}"
+            );
             recovery.import(&store, head, last, |_, _| {});
-            assert_eq!(snapshot(&store), expected[&last], "batch {flushed}, end {end:?}");
+            assert_eq!(
+                crate::store::tests::finalization::snapshot(&store),
+                expected[&last],
+                "batch {flushed}, end {end:?}"
+            );
         }
     }
 
@@ -517,12 +534,12 @@ mod tests {
         let store = recovery.open(directory.path()).unwrap();
         recovery.bootstrap(&store).unwrap();
         recovery.import(&store, 0, recovery.changes.len(), |_, _| {});
-        let expected = snapshot(&store);
+        let expected = crate::store::tests::finalization::snapshot(&store);
         let pairs = recovery.pairs(&store.state().unwrap());
         drop(store);
         let before = immutable(directory.path());
         let store = recovery.open(directory.path()).unwrap();
-        assert_eq!(snapshot(&store), expected);
+        assert_eq!(crate::store::tests::finalization::snapshot(&store), expected);
         assert_eq!(recovery.pairs(&store.state().unwrap()), pairs);
         drop(store);
         assert_eq!(immutable(directory.path()), before);
@@ -535,7 +552,7 @@ mod tests {
         let store = recovery.open(directory.path()).unwrap();
         recovery.bootstrap(&store).unwrap();
         recovery.import(&store, 0, 1, |_, _| {});
-        let before = snapshot(&store);
+        let before = crate::store::tests::finalization::snapshot(&store);
         let header = &recovery.headers[2];
         let write = store.core.db.begin_write().unwrap();
         let _ = write
@@ -546,14 +563,14 @@ mod tests {
                 Some(&[255_u8][..]),
             )
             .unwrap();
-        assert_eq!(snapshot(&store), before);
+        assert_eq!(crate::store::tests::finalization::snapshot(&store), before);
         drop(write);
-        assert_eq!(snapshot(&store), before);
+        assert_eq!(crate::store::tests::finalization::snapshot(&store), before);
         recovery.import(&store, 1, recovery.changes.len(), |_, _| {});
-        let expected = snapshot(&store);
+        let expected = crate::store::tests::finalization::snapshot(&store);
         drop(store);
         let store = recovery.open(directory.path()).unwrap();
-        assert_eq!(snapshot(&store), expected);
+        assert_eq!(crate::store::tests::finalization::snapshot(&store), expected);
     }
 
     #[test]
@@ -625,7 +642,7 @@ mod tests {
             scan(&store, kind, *from).unwrap();
         }
         drop(store);
-        for ((kind, from), crate::file::Record { file, .. }) in files {
+        for ((kind, from), crate::file::Record { file, range: _, crc: _, writes: _ }) in files {
             for damage in 0..5 {
                 let image = shukuzo_test_utils::directory::scratch();
                 let path = image.path().join("store");
@@ -758,7 +775,7 @@ mod tests {
         }
         let held = store.state().unwrap();
         let expected = recovery.pairs(&held);
-        let before = snapshot(&store);
+        let before = crate::store::tests::finalization::snapshot(&store);
         let crate::store::LiveGeneration { ordinal, blocks, generation } =
             store.overlay.read().frozen().next().unwrap();
         let write = store.core.state.begin_write().unwrap();
@@ -769,10 +786,10 @@ mod tests {
             Some(StorageBytes::inline(b"uncommitted".as_slice())),
             0,
         );
-        assert_eq!(snapshot(&store), before);
+        assert_eq!(crate::store::tests::finalization::snapshot(&store), before);
         assert_eq!(recovery.pairs(&held), expected);
         drop(write);
-        assert_eq!(snapshot(&store), before);
+        assert_eq!(crate::store::tests::finalization::snapshot(&store), before);
 
         let closing = store.closing.lock();
         let crate::store::LiveGeneration { ordinal: same, blocks: range, generation: retained } =
@@ -1065,6 +1082,10 @@ mod tests {
         }
     }
 
+    type Key<'a> = (&'a [u8], &'a [u8], &'a [u8]);
+    const COUNTS: redb::TableDefinition<'_, Key<'static>, (u32, u8)> =
+        redb::TableDefinition::new("state_requests");
+
     /// Kills the live owner after exactly the selected operation, before any later closing can flush it.
     fn crash_image(point: &str) {
         let directory = shukuzo_test_utils::directory::scratch();
@@ -1097,9 +1118,6 @@ mod tests {
         let database = builder.open(database_path).unwrap();
         let read = database.begin_read().unwrap();
         if point.starts_with("requests-") {
-            type Key<'a> = (&'a [u8], &'a [u8], &'a [u8]);
-            const COUNTS: redb::TableDefinition<'_, Key<'static>, (u32, u8)> =
-                redb::TableDefinition::new("state_requests");
             let counts = read.open_table(COUNTS).unwrap();
             let values =
                 counts.iter().unwrap().map(|row| row.unwrap().1.value()).collect::<Vec<_>>();
@@ -1141,7 +1159,8 @@ mod tests {
                         )
                         .unwrap(),
                     );
-                    let crate::block::Row { proofs: proof, .. } = row.value();
+                    let crate::block::Row { proofs: proof, header: _, body: _, revision: _ } =
+                        row.value();
                     assert_eq!(
                         crate::block::tests::justification(proof, appended).unwrap().as_deref(),
                         Some(b"justification".as_slice())

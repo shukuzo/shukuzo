@@ -512,7 +512,7 @@ async fn a_data_path_component_is_followed_to_a_directory_and_otherwise_refused_
     let (config, document) = configured(&root, &base);
     let Err(refused) = started(&config, &document) else { panic!("a start through a file") };
     let expected = format!("{} is not a directory", chains.display());
-    assert!(refused.to_string().contains(&expected), "{refused}");
+    assert!(refused.clone().contains(&expected), "{refused}");
     std::fs::remove_file(&chains).unwrap();
     std::os::unix::fs::symlink(root.join("absent"), &chains).unwrap();
     let (synced, _observing) = recorded(&root);
@@ -722,35 +722,31 @@ async fn an_obstructed_executor_cache_refuses_a_start_before_the_store_is_create
     assert!(!crate::service::store_directory(&config.data_path).exists(), "{refused}");
 }
 
+#[derive(Clone, Default)]
+struct PreparedCount(Arc<AtomicUsize>);
+
+impl tracing::field::Visit for PreparedCount {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn core::fmt::Debug) {
+        if field.name() == "message"
+            && format!("{value:?}").starts_with("Prepared new runtime version ")
+        {
+            let _ = self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for PreparedCount {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() == "wasm-runtime" {
+            event.record(&mut self.clone());
+        }
+    }
+}
+
 /// Opening the store prepares the head block runtime under the cache key the client asks for, for
 /// both default and custom `:heappages`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn opening_prepares_the_head_runtime_the_client_runs() {
-    #[derive(Clone, Default)]
-    struct PreparedCount(Arc<AtomicUsize>);
-
-    impl tracing::field::Visit for PreparedCount {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn core::fmt::Debug) {
-            if field.name() == "message"
-                && format!("{value:?}").starts_with("Prepared new runtime version ")
-            {
-                let _ = self.0.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
-
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for PreparedCount {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            if event.metadata().target() == "wasm-runtime" {
-                event.record(&mut self.clone());
-            }
-        }
-    }
-
     let second = generated::versioned(2, &[]);
     let first = generated::versioned(1, &[(well_known_keys::CODE, &second)]);
     for heap_pages in [None, Some(1024_u64)] {

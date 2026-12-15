@@ -20,8 +20,8 @@ use scale_info::{
     Field, IntoPortable as _, Path, PortableRegistry, Type, TypeDef, TypeDefPrimitive,
     TypeInfo as _,
 };
+use shukuzo_kernel::limits::Depth;
 
-use crate::decode::Depth;
 use crate::schema::{self, SchemaError};
 
 /// Matches of the outer rules in one registry. Only a singleton selects a type for decoding.

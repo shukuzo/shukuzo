@@ -4,9 +4,8 @@
 //! read. No statement reads every block, so a join on `version` names the blocks: the side the
 //! join collects first records the values of its key, and the relation reads those blocks alone.
 
-use crate::session::Depth;
 use crate::tables::Statement;
-use crate::{arguments, history, status, storage, table};
+use crate::{arguments, history, session, status, storage, table};
 use arrow::array::{ArrayRef, AsArray as _, RecordBatch, RecordBatchOptions, UInt32Array};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, UInt64Type};
 use core::fmt;
@@ -39,6 +38,7 @@ use datafusion::physical_plan::{
     SendableRecordBatchStream, replace_children_if_necessary,
 };
 use futures::{Stream, StreamExt as _};
+use shukuzo_kernel::limits::Depth;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -563,8 +563,10 @@ fn probed(join: &HashJoinExec) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     }
     let record = Arc::new(Record::default());
     for (naming, driven) in join.on() {
-        let Some(column) = version(driven, Depth::ROOT) else { continue };
-        let Some(right) = bound(join.right(), column, &record, Depth::ROOT)? else { continue };
+        let Some(column) = version(driven, session::STATEMENT) else { continue };
+        let Some(right) = bound(join.right(), column, &record, session::STATEMENT)? else {
+            continue;
+        };
         let left: Arc<dyn ExecutionPlan> =
             Arc::new(Recorder { input: Arc::clone(join.left()), key: Arc::clone(naming), record });
         return Ok(Some(join.builder().with_new_children(vec![left, right])?.build_exec()?));
@@ -602,7 +604,7 @@ fn bound(
         (filter.input(), below)
     } else if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
         let kept = projection.expr().get(column);
-        (projection.input(), kept.and_then(|output| version(&output.expr, Depth::ROOT)))
+        (projection.input(), kept.and_then(|output| version(&output.expr, session::STATEMENT)))
     } else {
         return Ok(None);
     };

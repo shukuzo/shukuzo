@@ -6,8 +6,9 @@ use frame_decode::storage::{
     StorageInfo, StorageInfoError, StorageTypeInfo as _, encode_storage_key_prefix,
 };
 use frame_metadata::RuntimeMetadata;
-use shukuzo_core::decode::Depth;
+use shukuzo_core::decode;
 use shukuzo_core::merkle::Entry;
+use shukuzo_kernel::limits::Depth;
 
 use crate::StoreError;
 
@@ -18,7 +19,7 @@ pub mod output;
 /// Metadata allocated when Arrow casts ordinary binary/string arrays to views. Payload,
 /// validity and list-offset buffers remain shared with the source arrays.
 pub fn view_bytes(array: &dyn arrow::array::Array) -> Result<usize, StoreError> {
-    viewed_bytes(array, Depth::ROOT)
+    viewed_bytes(array, decode::ARROW)
 }
 
 fn viewed_bytes(array: &dyn arrow::array::Array, depth: Depth) -> Result<usize, StoreError> {
@@ -186,7 +187,7 @@ pub fn batch_rows(fields: &SchemaRef) -> usize {
         }
     }
     let width: usize =
-        fields.fields().iter().map(|field| width(field.data_type(), Depth::ROOT)).sum();
+        fields.fields().iter().map(|field| width(field.data_type(), decode::ARROW)).sum();
     // reason: reserve decoder capacity, view descriptors and the bounded output within BATCH_BYTES.
     (crate::import::BATCH_BYTES / 8 / width.max(1)).clamp(1, BATCH_ROWS)
 }

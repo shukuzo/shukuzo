@@ -2,15 +2,17 @@
 //! key of the range's key index once, with its last version in the range, so the drain writes only
 //! its segment.
 
-use crate::file::{Kind, Storage};
-use crate::state::index::KeyIndex;
-use crate::store::Published;
-use crate::store::view::{APPLIED, View};
-use crate::{Store, StoreError};
+use std::sync::Arc;
+
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_core::H256;
 use sp_storage::ChildInfo;
-use std::sync::Arc;
+
+use crate::file::{Kind, Storage};
+use crate::state::index::KeyIndex;
+use crate::store::Published;
+use crate::store::view::View;
+use crate::{Store, StoreError};
 
 /// The publication through which the close of the range ending at `end` reads: `published` with
 /// the state database's snapshot after the range, which the close's record alone installs, so
@@ -43,7 +45,7 @@ fn apply(
 ) -> Result<(), StoreError> {
     let write = store.core().state.begin_write()?;
     fill(store, published, &write, end)?;
-    let _ = write.open_table(APPLIED)?.insert((), (end, hash.0))?;
+    let _ = write.open_table(crate::store::view::APPLIED)?.insert((), (end, hash.0))?;
     crate::sync::commit(write, &store.core().state_writes)
 }
 
@@ -72,7 +74,7 @@ fn fill(
             }
         };
         let child = child.as_ref().map(|child| child.as_slice());
-        let mut delta = 0_i64;
+        let mut delta: i64 = 0;
         latest(&published.published, &chain, entry, keys, end, |key, value, block| {
             let before = match child {
                 None => {
@@ -97,13 +99,15 @@ fn fill(
 /// Calls `each` with every key of `keys`, `entry`'s key index in one file range, that holds a
 /// version at or before `through`, with the key's last such version and that version's block,
 /// reading each segment through one reader.
-pub(crate) fn latest(
+pub(crate) fn latest<
+    F: FnMut(&[u8], Option<StorageBytes<&[u8]>>, u32) -> Result<(), StoreError>,
+>(
     published: &Published,
     chain: &H256,
     entry: &Entry,
     keys: &KeyIndex,
     through: u32,
-    mut each: impl FnMut(&[u8], Option<StorageBytes<&[u8]>>, u32) -> Result<(), StoreError>,
+    mut each: F,
 ) -> Result<(), StoreError> {
     let kind = Kind::Storage(Storage::Changes(entry.clone()));
     let mut readers = crate::close::merge::Readers::default();
@@ -138,16 +142,18 @@ fn pages<'published>(
 
 #[cfg(test)]
 mod tests {
-    use crate::store::Site;
-    use crate::store::drain::tests::{History, drain_frozen};
-    use crate::store::view::View;
     use core::time::Duration;
+    use std::sync::{Arc, mpsc};
+
     use redb::ReadableDatabase as _;
     use sc_client_api::backend::TrieCacheContext;
     use sp_state_machine::backend::AsTrieBackend as _;
     use sp_state_machine::{Backend as _, IterArgs, StorageCollection};
     use sp_storage::ChildInfo;
-    use std::sync::{Arc, mpsc};
+
+    use crate::store::Site;
+    use crate::store::drain::tests::History;
+    use crate::store::view::View;
 
     /// Blocks per file range: two generations each.
     const N: u32 = 64;
@@ -162,9 +168,9 @@ mod tests {
     ) -> (StorageCollection, Vec<(ChildInfo, StorageCollection)>) {
         let mut main = vec![(b"n".to_vec(), Some(number.to_le_bytes().repeat(10)))];
         match number {
-            66 => main.extend((0u8..32).map(|index| (vec![0x77, index], Some(vec![index; 40])))),
+            66 => main.extend((0_u8..32).map(|index| (vec![0x77, index], Some(vec![index; 40])))),
             70 | 100 => main.push((b"k".to_vec(), Some(vec![number as u8; 40]))),
-            110 => main.extend((0u8..12).map(|index| {
+            110 => main.extend((0_u8..12).map(|index| {
                 (vec![0x77, index], if index >= 4 { Some(vec![!index; 40]) } else { None })
             })),
             120 => main.push((b"k".to_vec(), None)),
@@ -248,7 +254,7 @@ mod tests {
         while let Some(crate::file::Range::Snapshot(_)) = boundary(&history) {
             let _ = history.store.close().unwrap();
         }
-        drain_frozen(&history.store);
+        crate::store::drain::tests::drain_frozen(&history.store);
         assert_eq!(history.store.core().published.load().published.drained(), 2 * N - 1);
         // reason: the first range after the bootstrap starts after its history head.
         assert!(matches!(
@@ -258,7 +264,7 @@ mod tests {
         let keys = [b"n".as_slice(), b"k", b"late", b"early"]
             .into_iter()
             .map(<[u8]>::to_vec)
-            .chain((0u8..32).map(|index| vec![0x77, index]))
+            .chain((0_u8..32).map(|index| vec![0x77, index]))
             .collect::<Vec<_>>();
         let steps = [Site::Close, Site::Applied, Site::Written, Site::Recorded];
         let (entered, reached) = mpsc::sync_channel(0);
@@ -347,7 +353,7 @@ mod tests {
             {
                 let _ = store.close().unwrap();
             }
-            drain_frozen(&store);
+            crate::store::drain::tests::drain_frozen(&store);
             if range < 3 {
                 assert_eq!(
                     store.close().unwrap().map(|blocks| *blocks.end()),
@@ -434,7 +440,7 @@ mod tests {
         {
             let _ = store.close().unwrap();
         }
-        drain_frozen(&store);
+        crate::store::drain::tests::drain_frozen(&store);
         // reason: the close's files are written under `pending`, which a file in its place
         // refuses.
         let pending = store.core().directory.join("pending");
@@ -491,6 +497,11 @@ mod tests {
         assert!(crate::store::tests::tree(&path) == before, "the refusal changed the store");
     }
 
+    const KEYS: u32 = 4096;
+    const RANGES: u32 = 3;
+    // reason: a range rewriting every key keeps the pages of its previous copy until the next
+    // commit frees them, twice the tables by itself.
+    const WRITTEN: u32 = 16;
     /// The writes of three file ranges whose blocks each rewrite 16 of 4096 keys with hashed
     /// values, a quarter of the keys per range, counted per range: a drain writes no page of the
     /// state database; the close commits the state database once, flushed, as one two-phase
@@ -500,11 +511,6 @@ mod tests {
     /// printed against a bound of 0.9 MB per block.
     #[test]
     fn ranges_write_the_state_database_once() {
-        const KEYS: u32 = 4096;
-        // reason: a range rewriting every key keeps the pages of its previous copy until the next
-        // commit frees them, twice the tables by itself.
-        const WRITTEN: u32 = 16;
-        const RANGES: u32 = 3;
         let key = |index: u32| [[0x55; 32].as_slice(), &index.to_be_bytes()].concat();
         let value =
             |index: u32, block: u32| [index.to_le_bytes(), block.to_le_bytes()].concat().repeat(5);
@@ -554,7 +560,7 @@ mod tests {
                 let _ = store.close().unwrap();
             }
             let before = counted();
-            drain_frozen(&store);
+            crate::store::drain::tests::drain_frozen(&store);
             assert_eq!(store.core().published.load().published.drained(), first + N - 1);
             let drained = counted();
             assert_eq!(

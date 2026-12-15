@@ -6,7 +6,7 @@ use parity_scale_codec::{Compact, Decode as _, DecodeAll as _, Encode as _};
 use redb::{ReadableDatabase as _, ReadableTable as _};
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::Entry;
-use sp_consensus_grandpa::{AuthorityId, GRANDPA_ENGINE_ID, GrandpaJustification};
+use sp_consensus_grandpa::{AuthorityId, GrandpaJustification};
 use sp_core::H256;
 use sp_runtime::traits::BlakeTwo256;
 use sp_storage::StateVersion;
@@ -14,7 +14,6 @@ use sp_trie::{LayoutV0, LayoutV1, TrieConfiguration as _};
 
 use crate::close::gap::Proved;
 use crate::file::{Chain, Kind, Storage};
-use crate::store::KEY_LOOKUP;
 use crate::{Store, StoreError};
 
 /// The lowest layout that reproduces `header`'s extrinsics root, version 0 first.
@@ -35,7 +34,7 @@ pub(crate) fn version(header: &Header, body: &[Vec<u8>]) -> Result<StateVersion,
 /// The layout a body is kept under on every path: the lowest reproducing its extrinsics root,
 /// which `checked` reproduces. Both layouts give one root when every extrinsic is shorter than the
 /// value node threshold, so such a body is version 0, and any other body is `checked`.
-pub(crate) fn layout(extrinsics: &[impl AsRef<[u8]>], checked: StateVersion) -> StateVersion {
+pub(crate) fn layout<E: AsRef<[u8]>>(extrinsics: &[E], checked: StateVersion) -> StateVersion {
     let short = extrinsics.iter().all(|extrinsic| {
         u32::try_from(extrinsic.as_ref().len())
             .is_ok_and(|length| length < sp_storage::TRIE_VALUE_NODE_THRESHOLD)
@@ -43,9 +42,9 @@ pub(crate) fn layout(extrinsics: &[impl AsRef<[u8]>], checked: StateVersion) -> 
     if short { StateVersion::V0 } else { checked }
 }
 
-fn matching_version(
+fn matching_version<E: AsRef<[u8]>>(
     header: &Header,
-    body: &[impl AsRef<[u8]>],
+    body: &[E],
 ) -> Result<StateVersion, StoreError> {
     let found = LayoutV0::<BlakeTwo256>::ordered_trie_root(body);
     if found == header.extrinsics_root {
@@ -175,36 +174,6 @@ impl Ancestry {
         matches!(self.origin, Origin::Body(_))
     }
 
-    /// Authenticates `blocks`, headers with their bodies, each the parent of the one before.
-    pub fn push(&mut self, blocks: Vec<(Header, Vec<Vec<u8>>)>) -> Result<(), StoreError> {
-        if self.repairs_bodies() && self.blocks.is_empty() {
-            return self.push_at_origin(blocks);
-        }
-        let mut checked = self.store.checked_ancestors(self.lowest(), blocks.into_iter())?;
-        self.blocks.append(&mut checked);
-        Ok(())
-    }
-
-    fn push_at_origin(&mut self, blocks: Vec<(Header, Vec<Vec<u8>>)>) -> Result<(), StoreError> {
-        let mut blocks = blocks.into_iter();
-        let Some((header, body)) = blocks.next() else { return Ok(()) };
-        if &header != self.origin.header() {
-            return Err(StoreError::ParentMismatch { block: header.number });
-        }
-        let matching = version(&header, &body)?;
-        let mut checked = self.store.checked_ancestors(&header, blocks)?;
-        self.blocks.push(Ancestor { hash: header.hash(), header, body: Some((matching, body)) });
-        self.blocks.append(&mut checked);
-        Ok(())
-    }
-
-    /// Raises the completion floor and discards authenticated blocks below `first`.
-    /// Retention policy supplies `first`; pruning neither authenticates nor records blocks.
-    pub fn prune(&mut self, first: u32) {
-        self.floor = self.floor.max(first);
-        self.blocks.retain(|ancestor| ancestor.header.number >= first);
-    }
-
     /// The range below this completed one, down to `floor`, authenticated from this range's
     /// lowest block before either is recorded; it records only after this one.
     pub fn next(&self, floor: u32) -> Result<Self, StoreError> {
@@ -219,6 +188,23 @@ impl Ancestry {
         })
     }
 
+    /// Authenticates `blocks`, headers with their bodies, each the parent of the one before.
+    pub fn push(&mut self, blocks: Vec<(Header, Vec<Vec<u8>>)>) -> Result<(), StoreError> {
+        if self.repairs_bodies() && self.blocks.is_empty() {
+            return self.push_at_origin(blocks);
+        }
+        let mut checked = self.store.checked_ancestors(self.lowest(), blocks.into_iter())?;
+        self.blocks.append(&mut checked);
+        Ok(())
+    }
+
+    /// Raises the completion floor and discards authenticated blocks below `first`.
+    /// Retention policy supplies `first`; pruning neither authenticates nor records blocks.
+    pub fn prune(&mut self, first: u32) {
+        self.floor = self.floor.max(first);
+        self.blocks.retain(|ancestor| ancestor.header.number >= first);
+    }
+
     /// Records this completed range and returns its lowest header; refused while unfinished.
     pub fn record(self) -> Result<Header, StoreError> {
         if self.next_number().is_some_and(|number| number >= self.floor) {
@@ -229,6 +215,19 @@ impl Ancestry {
             Origin::Body(_) => self.store.record_body_repair(&self.blocks)?,
         }
         Ok(self.lowest().clone())
+    }
+
+    fn push_at_origin(&mut self, blocks: Vec<(Header, Vec<Vec<u8>>)>) -> Result<(), StoreError> {
+        let mut blocks = blocks.into_iter();
+        let Some((header, body)) = blocks.next() else { return Ok(()) };
+        if &header != self.origin.header() {
+            return Err(StoreError::ParentMismatch { block: header.number });
+        }
+        let matching = version(&header, &body)?;
+        let mut checked = self.store.checked_ancestors(&header, blocks)?;
+        self.blocks.push(Ancestor { hash: header.hash(), header, body: Some((matching, body)) });
+        self.blocks.append(&mut checked);
+        Ok(())
     }
 }
 
@@ -356,6 +355,7 @@ impl Store {
         let mut top = through.unwrap_or(head).min(head);
         let floor = published.first_body(self.pruning(), self.pin_floor()).max(lowest).max(1);
         let per_file = self.chain().blocks_per_file();
+        // Bound: Skip one held body range until a hole or a block below the floor.
         while top >= floor {
             let holding = committed.holding(top);
             let Some(first) = holding.body_start(per_file)? else { break };
@@ -366,10 +366,11 @@ impl Store {
         }
         let boundary = floor.max(top / per_file * per_file);
         let mut first = top;
+        // Bound: Step back one missing body until a held body or the file boundary or floor.
         while first > boundary && committed.holding(first - 1).body_start(per_file)?.is_none() {
             first -= 1;
         }
-        let origin = super::blockchain::Read::owned(self)
+        let origin = crate::store::blockchain::Read::owned(self)
             .header_at(&committed, top)?
             .ok_or(StoreError::MissingHeader { block: top })?;
         Ok(Some(Ancestry {
@@ -380,10 +381,10 @@ impl Store {
         }))
     }
 
-    fn checked_ancestors(
+    fn checked_ancestors<I: ExactSizeIterator<Item = (Header, Vec<Vec<u8>>)>>(
         &self,
         lowest: &Header,
-        blocks: impl ExactSizeIterator<Item = (Header, Vec<Vec<u8>>)>,
+        blocks: I,
     ) -> Result<Vec<Ancestor>, StoreError> {
         let floor = self.window().floor().max(1);
         let mut child = (lowest.number, lowest.parent_hash);
@@ -472,6 +473,15 @@ const _: () = assert!(
 );
 
 impl Sets {
+    /// Each set a signalled change ended, with the last block it finalizes, as GRANDPA's
+    /// `AuthoritySetChanges` records `(set id, last block)`; a hard fork's adoption is none.
+    pub(crate) fn changes(&self) -> impl Iterator<Item = (u64, u32)> {
+        self.spans
+            .array_windows::<2>()
+            .filter(|[_, next]| next.enacted)
+            .map(|[span, next]| (span.set_id, next.first - 1))
+    }
+
     /// The set id and voters that finalize block `number`, where derived.
     fn at(&self, number: u32, head: u32) -> Option<(u64, &VoterSet<AuthorityId>)> {
         if number < self.first || number > head {
@@ -480,15 +490,6 @@ impl Sets {
         let after = self.spans.partition_point(|span| span.first <= number);
         let span = self.spans.get(after.checked_sub(1)?)?;
         Some((span.set_id, &span.voters))
-    }
-
-    /// Each set a signalled change ended, with the last block it finalizes, as GRANDPA's
-    /// `AuthoritySetChanges` records `(set id, last block)`; a hard fork's adoption is none.
-    pub(crate) fn changes(&self) -> impl Iterator<Item = (u64, u32)> {
-        self.spans
-            .array_windows::<2>()
-            .filter(|[_, next]| next.enacted)
-            .map(|[span, next]| (span.set_id, next.first - 1))
     }
 }
 
@@ -613,25 +614,6 @@ impl Store {
         Ok(Settlement::Settled(below))
     }
 
-    /// The GRANDPA proofs of `blocks`, by the number of the authenticated header each names.
-    fn received_proofs<'blocks>(
-        &self,
-        blocks: &'blocks [(H256, Option<sp_runtime::Justifications>)],
-    ) -> Result<std::collections::BTreeMap<u32, (H256, &'blocks [u8])>, StoreError> {
-        let mut received = std::collections::BTreeMap::new();
-        let read = self.core.db.begin_read()?;
-        let numbers = read.open_table(KEY_LOOKUP)?;
-        for (hash, proofs) in blocks {
-            if let Some(proof) = proofs.as_ref().and_then(|proofs| proofs.get(GRANDPA_ENGINE_ID)) {
-                let Some(row) = numbers.get(hash.0)? else { return Err(StoreError::InvalidProof) };
-                let number = row.value();
-                let _ = received.insert(number, (*hash, proof.as_slice()));
-            }
-        }
-        drop((numbers, read));
-        Ok(received)
-    }
-
     /// The authority set changes the store verified itself (`AUTHORITY_SET_CHANGES`), each
     /// `(set id, last block it finalizes)` as GRANDPA's set-change list records them, in
     /// ascending order.
@@ -645,6 +627,28 @@ impl Store {
             changes.push((set_id.value(), block.value()));
         }
         Ok(changes)
+    }
+
+    /// The GRANDPA proofs of `blocks`, by the number of the authenticated header each names.
+    fn received_proofs<'blocks>(
+        &self,
+        blocks: &'blocks [(H256, Option<sp_runtime::Justifications>)],
+    ) -> Result<std::collections::BTreeMap<u32, (H256, &'blocks [u8])>, StoreError> {
+        let mut received = std::collections::BTreeMap::new();
+        let read = self.core.db.begin_read()?;
+        let numbers = read.open_table(crate::store::KEY_LOOKUP)?;
+        for (hash, proofs) in blocks {
+            if let Some(proof) = proofs
+                .as_ref()
+                .and_then(|proofs| proofs.get(sp_consensus_grandpa::GRANDPA_ENGINE_ID))
+            {
+                let Some(row) = numbers.get(hash.0)? else { return Err(StoreError::InvalidProof) };
+                let number = row.value();
+                let _ = received.insert(number, (*hash, proof.as_slice()));
+            }
+        }
+        drop((numbers, read));
+        Ok(received)
     }
 
     fn derive_sets(
@@ -771,7 +775,10 @@ impl Store {
                 .get(&number)
                 .filter(|(expected, _)| *expected == hash)
                 .map(|(_, proof)| *proof);
-            let proof = stored.as_deref().or(supplied);
+            let proof = match stored.as_deref() {
+                Some(proof) => Some(proof),
+                None => supplied,
+            };
             let before = fold.verifying(number);
             let before_voters = fold.verifying_voters(number);
             if !fold.settle(&header, proof)? {
@@ -781,13 +788,9 @@ impl Store {
             let enacted = fold.set_id() != before;
             if (enacted || self.chain().checkpoint() == Some((hash, number)))
                 && stored.is_none()
-                && let Some(received_proof) = supplied
+                && let Some(bytes) = supplied
             {
-                kept.push(Proved {
-                    hash,
-                    header: header.clone(),
-                    proof: Vec::from(received_proof),
-                });
+                kept.push(Proved { hash, header: header.clone(), proof: Vec::from(bytes) });
             }
             let fork_start =
                 number != first && fork_list.iter().any(|hard_fork| hard_fork.block.1 == number);
@@ -889,7 +892,7 @@ impl Store {
                 {
                     return Err(StoreError::AncestryMismatch);
                 }
-                let mut numbers = transaction.open_table(KEY_LOOKUP)?;
+                let mut numbers = transaction.open_table(crate::store::KEY_LOOKUP)?;
                 let mut occurrences = transaction.open_table(crate::ethereum::OCCURRENCES)?;
                 for ancestor in ancestors {
                     crate::ethereum::record(&mut occurrences, &ancestor.header, None)?;
@@ -951,7 +954,7 @@ impl Store {
     ) -> Result<(u32, u32), StoreError> {
         // reason: finality commits beside the closing slot, so the floor follows the
         // finalized head this transaction holds.
-        let current = super::heads(&transaction.open_table(crate::store::RESUME)?)?
+        let current = crate::store::heads(&transaction.open_table(crate::store::RESUME)?)?
             .final_head()
             .as_ref()
             .map(crate::store::FinalHead::number);
@@ -1159,16 +1162,17 @@ mod tests {
     use redb::{ReadableDatabase as _, ReadableTableMetadata as _};
     use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
     use shukuzo_core::block::Block;
+    use shukuzo_test_support::generated;
     use sp_consensus_grandpa::GrandpaJustification;
+    use sp_core::Pair as _;
     use sp_runtime::traits::BlakeTwo256;
-    use sp_storage::{StateVersion, well_known_keys::CODE};
+    use sp_storage::{StateVersion, well_known_keys};
     use sp_trie::{LayoutV1, TrieConfiguration as _};
 
     use crate::Store;
-    use crate::chain::tests::sdk_forks;
     use crate::finality::WarpSyncFragment;
     use crate::store::Durability;
-    use crate::store::tests::Signed;
+    use crate::store::tests::{Signed, finalization};
 
     #[test]
     fn ancestor_verification_counts_block_collections() {
@@ -1213,8 +1217,8 @@ mod tests {
         let chain = Signed::new();
         let directory = shukuzo_test_utils::directory::scratch();
         let store = chain.open(directory.path(), None);
-        let short = vec![vec![7u8; 8].encode()];
-        let long = vec![vec![7u8; 64].encode()];
+        let short = vec![vec![7_u8; 8].encode()];
+        let long = vec![vec![7_u8; 64].encode()];
         let parent = chain.headers.last().unwrap();
         let mut low = shukuzo_test_support::history::child(parent, parent.state_root);
         low.extrinsics_root = LayoutV1::<BlakeTwo256>::ordered_trie_root(&long);
@@ -1245,7 +1249,8 @@ mod tests {
             2,
             shukuzo_test_support::runtime::empty_metadata(),
         );
-        let chain = Signed::bootstrapped(vec![(None, vec![(CODE.to_vec(), Some(code))])]);
+        let chain =
+            Signed::bootstrapped(vec![(None, vec![(well_known_keys::CODE.to_vec(), Some(code))])]);
         let root = chain.headers[0].clone();
         let extrinsic = vec![7_u8; 8].encode();
         let body = vec![sp_runtime::OpaqueExtrinsic::from_bytes(&extrinsic).unwrap()];
@@ -1307,7 +1312,7 @@ mod tests {
         let backfilling = shukuzo_test_utils::directory::scratch();
         let backfilled = crate::store::tests::open(
             backfilling.path(),
-            &sdk_forks(chain.chain().extension().hard_forks()),
+            &crate::chain::tests::sdk_forks(chain.chain().extension().hard_forks()),
         );
         let fragment = |header: &shukuzo_core::block::Header| WarpSyncFragment {
             header: header.clone(),
@@ -1338,7 +1343,10 @@ mod tests {
         for (received, first, lowest) in [(2, 3, 3), (5, 3, 3), (5, 5, 5), (0, 6, 5)] {
             let chain = Signed::bootstrapped(vec![(
                 None,
-                vec![(CODE.to_vec(), Some(crate::import::tests::kept::runtime(false)))],
+                vec![(
+                    well_known_keys::CODE.to_vec(),
+                    Some(crate::import::tests::kept::runtime(false)),
+                )],
             )]);
             let mut headers = vec![chain.headers[0].clone()];
             while headers.len() <= 5 {
@@ -1350,7 +1358,7 @@ mod tests {
             let directory = shukuzo_test_utils::directory::scratch();
             let store = crate::store::tests::open(
                 directory.path(),
-                &sdk_forks(chain.chain().extension().hard_forks()),
+                &crate::chain::tests::sdk_forks(chain.chain().extension().hard_forks()),
             );
             let fragment = |header: &shukuzo_core::block::Header| WarpSyncFragment {
                 header: header.clone(),
@@ -1416,8 +1424,6 @@ mod tests {
     /// A delayed change across proofless gaps reads only signals, enactments, forks and proofs.
     #[test]
     fn sparse_backfill_requires_enactment_proof_and_reads_no_empty_headers() {
-        use shukuzo_test_support::generated;
-        use sp_core::Pair as _;
         let keys = [
             sp_consensus_grandpa::AuthorityPair::from_seed(&generated::SEED),
             sp_consensus_grandpa::AuthorityPair::from_seed(&[11; 32]),
@@ -1450,7 +1456,7 @@ mod tests {
         });
         let document = serde_json::to_vec(&shukuzo_test_support::spec::document(
             "generated",
-            [(CODE.to_vec(), generated::code())],
+            [(well_known_keys::CODE.to_vec(), generated::code())],
             &forks,
         ))
         .unwrap();
@@ -1530,7 +1536,7 @@ mod tests {
         );
         assert_eq!(
             store.settle_justifications(1, &[]).unwrap(),
-            super::Settlement::JustificationRequired(199)
+            crate::store::gap::Settlement::JustificationRequired(199)
         );
         let received = [199, 700].map(|number| {
             (
@@ -1543,7 +1549,7 @@ mod tests {
         });
         assert_eq!(
             store.settle_justifications(1, &received).unwrap(),
-            super::Settlement::Settled(1)
+            crate::store::gap::Settlement::Settled(1)
         );
         assert_eq!(store.set_changes().unwrap(), [(0, 199)]);
         assert_eq!(crate::testing::finality_validated(&store).unwrap(), Some(1000));
@@ -1571,7 +1577,7 @@ mod tests {
         )];
         assert_ne!(
             store.settle_justifications(1, &invalid).unwrap(),
-            super::Settlement::JustificationRequired(199),
+            crate::store::gap::Settlement::JustificationRequired(199),
             "a peer cannot replace a kept valid enactment proof"
         );
         assert_eq!(crate::testing::finality_validated(&store).unwrap(), Some(1000));
@@ -1666,7 +1672,7 @@ mod tests {
         crate::finality::tests::append(&store, &states[1..]);
         let head = states.last().unwrap().header().number;
         let derived = store.derive_sets(&std::collections::BTreeMap::new()).unwrap();
-        let super::Derived::Complete { sets, kept } = derived else {
+        let crate::store::gap::Derived::Complete { sets, kept } = derived else {
             panic!("the committed chain has every required justification");
         };
         assert!(kept.is_empty());
@@ -1691,10 +1697,13 @@ mod tests {
     fn ancestor_bodies_take_the_lowest_layout() {
         let chain = Signed::bootstrapped(vec![(
             None,
-            vec![(CODE.to_vec(), Some(crate::import::tests::kept::runtime(false)))],
+            vec![(
+                well_known_keys::CODE.to_vec(),
+                Some(crate::import::tests::kept::runtime(false)),
+            )],
         )]);
         let root = &chain.headers[0];
-        let bytes = vec![7u8; 64].encode();
+        let bytes = vec![7_u8; 64].encode();
         let body = vec![bytes.clone()];
         let mut parent = shukuzo_test_support::history::child(root, root.state_root);
         let mut v0 = parent.clone();
@@ -1706,7 +1715,7 @@ mod tests {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = crate::store::tests::open(
             directory.path(),
-            &sdk_forks(chain.chain().extension().hard_forks()),
+            &crate::chain::tests::sdk_forks(chain.chain().extension().hard_forks()),
         );
         let fragment = |header: &shukuzo_core::block::Header| WarpSyncFragment {
             header: header.clone(),
@@ -1757,7 +1766,7 @@ mod tests {
         drop(store);
         let store = crate::store::tests::open(
             directory.path(),
-            &sdk_forks(chain.chain().extension().hard_forks()),
+            &crate::chain::tests::sdk_forks(chain.chain().extension().hard_forks()),
         );
         assert_eq!(
             store.lowest_block().unwrap().unwrap(),
@@ -1815,7 +1824,7 @@ mod tests {
             })
             .map(|(_, record)| record.record().file)
             .collect();
-        let reported: u64 = files.iter().map(|file| file.bytes()).sum();
+        let reported: u64 = files.iter().map(crate::file::File::bytes).sum();
         let written: u64 = files
             .iter()
             .map(|file| std::fs::metadata(store.core.directory.join(file.name())).unwrap().len())
@@ -1846,8 +1855,8 @@ mod tests {
 
     #[test]
     fn ancestor_body_rejects_an_invalid_extrinsic_length() {
-        let body = vec![vec![7u8; 64].encode()];
-        let mut header = shukuzo_test_support::generated::genesis();
+        let body = vec![vec![7_u8; 64].encode()];
+        let mut header = generated::genesis();
         header.extrinsics_root = LayoutV1::<BlakeTwo256>::ordered_trie_root(&body);
         let malformed = vec![vec![12, 1]];
         header.extrinsics_root = LayoutV1::<BlakeTwo256>::ordered_trie_root(&malformed);
@@ -1866,7 +1875,7 @@ mod tests {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = crate::store::tests::open(
             directory.path(),
-            &sdk_forks(chain.chain().extension().hard_forks()),
+            &crate::chain::tests::sdk_forks(chain.chain().extension().hard_forks()),
         );
         let fragment = |header: &shukuzo_core::block::Header| WarpSyncFragment {
             header: header.clone(),
@@ -1924,7 +1933,7 @@ mod tests {
         };
         assert!(matches!(
             store.derive_sets(&std::collections::BTreeMap::new()).unwrap(),
-            super::Derived::Complete { .. }
+            crate::store::gap::Derived::Complete { sets: _, kept: _ }
         ));
         let encoded = fork.encode();
         let transaction = store.core.db.begin_write().unwrap();
@@ -1956,7 +1965,7 @@ mod tests {
         assert_eq!(row.unwrap().header.hash(), child.hash());
         assert_eq!(
             store.settle_justifications(parent.number, &[]).unwrap(),
-            super::Settlement::Settled(parent.number)
+            crate::store::gap::Settlement::Settled(parent.number)
         );
         let unknown = [(
             sp_core::H256::repeat_byte(0xEE),
@@ -2011,7 +2020,7 @@ mod tests {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = crate::store::tests::open(
             directory.path(),
-            &sdk_forks(chain.chain().extension().hard_forks()),
+            &crate::chain::tests::sdk_forks(chain.chain().extension().hard_forks()),
         );
         let fragment = |header: &shukuzo_core::block::Header| WarpSyncFragment {
             header: header.clone(),
@@ -2056,8 +2065,6 @@ mod tests {
 
     #[test]
     fn unfinished_ancestry_refuses_next_and_record_without_writes() {
-        use crate::store::tests::finalization::snapshot;
-
         let chain = Signed::new();
         let root = &chain.headers[0];
         let parent = shukuzo_test_support::history::child(root, root.state_root);
@@ -2065,7 +2072,7 @@ mod tests {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = crate::store::tests::open(
             directory.path(),
-            &sdk_forks(chain.chain().extension().hard_forks()),
+            &crate::chain::tests::sdk_forks(chain.chain().extension().hard_forks()),
         );
         let fragment = |header: &shukuzo_core::block::Header| WarpSyncFragment {
             header: header.clone(),
@@ -2081,12 +2088,12 @@ mod tests {
             .set_block_data(target.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
             .unwrap();
         store.commit_operation(operation).unwrap();
-        let before = snapshot(&store);
+        let before = finalization::snapshot(&store);
         let published = store.core.published.load_full();
         let refused = |error: crate::StoreError| {
             assert_eq!(error.kind(), crate::ErrorKind::Request);
             assert!(matches!(error, crate::StoreError::InvalidRange), "{error:?}");
-            assert_eq!(snapshot(&store), before);
+            assert_eq!(finalization::snapshot(&store), before);
             assert!(Arc::ptr_eq(&store.core.published.load_full(), &published));
             assert_eq!(store.lowest_block().unwrap().as_ref(), Some(&target));
         };
@@ -2103,7 +2110,7 @@ mod tests {
         completed.push(vec![(parent, Vec::new()), (root.clone(), Vec::new())]).unwrap();
         let below = completed.next(root.number - 1).unwrap();
         assert_eq!(below.lowest(), root);
-        assert_eq!(snapshot(&store), before);
+        assert_eq!(finalization::snapshot(&store), before);
         assert_eq!(completed.record().unwrap(), *root);
         assert_eq!(store.lowest_block().unwrap().as_ref(), Some(root));
     }

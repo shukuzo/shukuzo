@@ -4,8 +4,9 @@ use arrow::array::{
 };
 use arrow::buffer::Buffer;
 use arrow::datatypes::DataType;
+use shukuzo_kernel::limits::Depth;
 
-use crate::decode::{DecodeError, Depth};
+use crate::decode::DecodeError;
 use crate::memory::{Charge, MemoryError};
 
 pub(crate) fn reserve(admit: &mut Charge, bytes: usize) -> Result<(), DecodeError> {

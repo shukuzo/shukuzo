@@ -78,7 +78,7 @@ fn paused_file_difference_retains_admitted_decoding_workspaces() {
             }
             let published = store.core().published.load_full();
             let admitted = admitted_bytes(&store, &published.published, &kind);
-            let mut cursor = DiffCursor::new(
+            let mut cursor = DiffCursor::try_new(
                 &published,
                 store.chain(),
                 32,
@@ -163,7 +163,7 @@ fn exhausted_file_difference_releases_its_decoder() {
         generation,
     }]);
     let published = store.core().opened(published).unwrap();
-    let mut cursor = DiffCursor::new(
+    let mut cursor = DiffCursor::try_new(
         &published,
         store.chain(),
         32,
@@ -251,7 +251,7 @@ fn generation_only_difference_releases_each_payload_without_writer_capacity_or_a
             },
         ]);
         let published = store.core().opened(published).unwrap();
-        let mut cursor = DiffCursor::new(
+        let mut cursor = DiffCursor::try_new(
             &published,
             store.chain(),
             32,
@@ -548,7 +548,7 @@ fn changed(changes: &Changes, block: u32) -> u128 {
 
 fn scanned(store: &Store, published: &crate::store::Published, block: u32) -> Vec<Vec<u8>> {
     let published = store.core().opened(published.clone()).unwrap();
-    let ControlFlow::Continue(mut cursor) = DiffCursor::new(
+    let ControlFlow::Continue(mut cursor) = DiffCursor::try_new(
         &published,
         store.chain(),
         u64::from(block),
@@ -561,6 +561,7 @@ fn scanned(store: &Store, published: &crate::store::Published, block: u32) -> Ve
         panic!("recorded changes have no generation to release")
     };
     let mut actual = Vec::new();
+    // Bound: take one distinct changed key until the block's cursor is exhausted.
     while let ControlFlow::Continue(Some(key)) = cursor.next(&|| false).unwrap() {
         actual.push(key);
     }

@@ -237,32 +237,32 @@ fn blocks_of(path: &Path) -> Vec<block::Key> {
     blocks
 }
 
+fn visit(node: &Node, child: Option<&[u8]>, found: &mut Vec<(Name, u32)>) -> usize {
+    match node {
+        Node::Leaf(writes) => {
+            assert!((1..=WIDTH).contains(&writes.len()));
+            for write in &**writes {
+                let name = (child.map(Vec::from), Vec::from(&**write.key));
+                found.push((name, write.place.number()));
+            }
+            1
+        }
+        Node::Inner(slots) => {
+            assert!((1..=WIDTH).contains(&slots.len()));
+            let mut depths = BTreeSet::new();
+            for slot in &**slots {
+                let first = found.len();
+                let _ = depths.insert(visit(&slot.node, child, found));
+                assert_eq!(found[first].0.1, **slot.least.key);
+            }
+            assert_eq!(depths.len(), 1);
+            depths.into_iter().next().unwrap() + 1
+        }
+    }
+}
 /// Each key of `map` and its writer's height. Every trie is in key order, its leaves lie at one
 /// depth, its nodes hold one to [`WIDTH`] items, and each slot's least write is the first below.
 fn written(map: &Map) -> BTreeMap<Name, u32> {
-    fn visit(node: &Node, child: Option<&[u8]>, found: &mut Vec<(Name, u32)>) -> usize {
-        match node {
-            Node::Leaf(writes) => {
-                assert!((1..=WIDTH).contains(&writes.len()));
-                for write in &**writes {
-                    let name = (child.map(Vec::from), Vec::from(&**write.key));
-                    found.push((name, write.place.number()));
-                }
-                1
-            }
-            Node::Inner(slots) => {
-                assert!((1..=WIDTH).contains(&slots.len()));
-                let mut depths = BTreeSet::new();
-                for slot in &**slots {
-                    let first = found.len();
-                    let _ = depths.insert(visit(&slot.node, child, found));
-                    assert_eq!(found[first].0.1, **slot.least.key);
-                }
-                assert_eq!(depths.len(), 1);
-                depths.into_iter().next().unwrap() + 1
-            }
-        }
-    }
     assert!(map.children.is_sorted_by(|(left, _), (right, _)| left < right));
     let mut found = Vec::new();
     if let Some(root) = &map.main {

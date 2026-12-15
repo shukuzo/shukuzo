@@ -5,12 +5,14 @@ use std::os::unix::fs::FileTypeExt as _;
 use std::sync::Arc;
 
 use redb::{ReadableDatabase as _, ReadableTable as _};
+use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 use sp_storage::well_known_keys;
 
+use crate::code::declared::{self, Runtime, reader};
 use crate::file::{self, Kind};
+use crate::import::Occurrence;
 use crate::pruning::Pruning;
-use crate::store::{FILES, REPLAY_FILES};
 use crate::{Store, StoreError, code};
 
 const PRUNE_SELECTIONS: usize = 2;
@@ -126,9 +128,6 @@ fn require_declared(
     range: &RangeInclusive<u32>,
     required: &mut BTreeMap<Entry, Vec<RangeInclusive<u32>>>,
 ) -> Result<(), StoreError> {
-    use crate::code::declared::{self, Runtime, reader};
-    use shukuzo_core::memory::Charge;
-
     let table = published.read.open_table(declared::DECLARATIONS)?;
     let prepared = published.read.open_table(crate::runtime::PREPARED)?;
     reader::visit(&published.read, range, *range.end(), |interval, runtime| {
@@ -138,8 +137,7 @@ fn require_declared(
         let selected =
             (*interval.start()).max(*range.start())..=(*interval.end()).min(*range.end());
         let state = code::state(*selected.start()).0;
-        let mut point =
-            reader::Point::recorded(&table, &prepared, state, code, Charge::default())?;
+        let mut point = reader::Point::recorded(&table, &prepared, state, code, Charge::default())?;
         let mut scratch = Charge::default();
         let event = point
             .event_storage(&mut scratch)?
@@ -156,16 +154,14 @@ fn require_declared(
                         Entry::Main(shukuzo_core::merkle::Key::Prefix(source.prefix)),
                         positions
                             .iter()
-                            .map(|position| {
-                                usize::try_from(*position).expect("key position fits usize")
-                            })
+                            .map(|&key| usize::try_from(key).expect("key position fits usize"))
                             .collect(),
                     )
                 })
                 .collect();
             let _ = sources.insert(Entry::Extrinsics, Vec::new());
             if let Some(event) = &event {
-                let _ = sources.entry(event.clone()).or_default();
+                let _ = sources.entry(event.clone()).or_insert(Vec::new());
             }
             require_index(&index, &sources, indices, &selected, required)?;
         }
@@ -181,7 +177,7 @@ fn require_index(
     selected: &RangeInclusive<u32>,
     required: &mut Ranges,
 ) -> Result<(), StoreError> {
-    for occurrence in crate::import::index::identity::Occurrence::ALL {
+    for occurrence in Occurrence::ALL {
         let physical = occurrence.entry(index)?;
         let Some(ranges) = indices.get(&physical) else { continue };
         require_sources(ranges, sources, selected, required, occurrence);
@@ -196,7 +192,7 @@ fn require_sources(
     sources: &BTreeMap<Entry, Vec<usize>>,
     selected: &RangeInclusive<u32>,
     required: &mut BTreeMap<Entry, Vec<RangeInclusive<u32>>>,
-    occurrence: crate::import::index::identity::Occurrence,
+    occurrence: Occurrence,
 ) {
     let code = Entry::Main(Entry::of(well_known_keys::CODE).into_owned());
     let children =
@@ -233,8 +229,7 @@ fn require_sources(
 /// Whether pruning leaves the file of `kind` at `from` with the blocks `range`, given the first
 /// block `start` its kind keeps, each entry's snapshot floor, the runtime code entries and the
 /// closing parent.
-fn occurrence_of(entry: &Entry, positions: &[usize]) -> crate::import::Occurrence {
-    use crate::import::Occurrence;
+fn occurrence_of(entry: &Entry, positions: &[usize]) -> Occurrence {
     if matches!(entry, Entry::Extrinsics) {
         return Occurrence::Signers;
     }
@@ -644,7 +639,7 @@ fn separate_replay(
         return Ok(ReplaySelection { hidden: Vec::new(), advances: false });
     }
     let public = published.published.first_kept;
-    let recorded = published.read.open_table(REPLAY_FILES)?;
+    let recorded = published.read.open_table(crate::store::REPLAY_FILES)?;
     let mut advances = false;
     for removal in remove.iter_mut() {
         let state = !holds_bodies(&removal.kind);
@@ -757,7 +752,7 @@ fn commit_removal(
         (if forgetting { Some(store.core().state.begin_write()) } else { None }).transpose()?;
     forget_removals(store, &mut next, &write, state, remaining)?;
     {
-        let mut marked = write.open_table(REPLAY_FILES)?;
+        let mut marked = write.open_table(crate::store::REPLAY_FILES)?;
         record_retirements(&mut marked, &mut next.catalogue, &hidden)?;
         marked.retain(|key, hash| {
             next.catalogue.get(&key).is_some_and(|row| row.record().file.hash().0 == hash)
@@ -775,14 +770,17 @@ fn commit_removal(
 }
 
 /// Drops the remaining catalogue rows and flushes any flat routes they no longer back.
-fn forget_removals<'removal>(
+fn forget_removals<
+    'removal,
+    I: Iterator<Item = (&'removal Removal, Option<crate::point::ChangesKeys<'static>>)>,
+>(
     store: &Store,
     next: &mut crate::store::Published,
     write: &redb::WriteTransaction,
     state: Option<redb::WriteTransaction>,
-    removals: impl Iterator<Item = (&'removal Removal, Option<crate::point::ChangesKeys<'static>>)>,
+    removals: I,
 ) -> Result<(), StoreError> {
-    let mut files = write.open_table(FILES)?;
+    let mut files = write.open_table(crate::store::FILES)?;
     {
         let mut flat = match &state {
             Some(state) => Some(crate::state::flat::Tables::open(state)?),
@@ -820,7 +818,7 @@ fn bound_retirements(
         let _ =
             bound.open_table(crate::store::METADATA)?.insert(crate::store::FIRST_KEPT, floor)?;
     }
-    let mut marked = bound.open_table(REPLAY_FILES)?;
+    let mut marked = bound.open_table(crate::store::REPLAY_FILES)?;
     record_retirements(&mut marked, &mut next.catalogue, hidden)?;
     let mut body_rows = None;
     for Removal { kind, from, range: _, file, previously_private } in remove {
@@ -831,7 +829,7 @@ fn bound_retirements(
                     crate::store::catalogue_changed(
                         &mut bound.open_table(crate::store::CATALOGUE_REVISION)?,
                     )?;
-                    body_rows.insert(bound.open_table(FILES)?)
+                    body_rows.insert(bound.open_table(crate::store::FILES)?)
                 }
             };
             let key = (kind.clone(), *from);
@@ -882,7 +880,7 @@ fn prune_code_history(
     // reason: facts of code run before a block recorded it go unused with no identity deleted.
     crate::runtime::follow_code(write, store)?;
     if forgotten {
-        code::declared::fold(write, store)?;
+        declared::fold(write, store)?;
     }
     let _ = code::history::prune::<code::history::HeapPages>(
         &mut write.open_table(<code::history::HeapPages as code::history::Family>::TABLE)?,
@@ -989,9 +987,9 @@ fn regular(kind: fs::FileType) -> bool {
 /// Unlinks files that no catalogue row or pin names. A packed file holds
 /// the regions of several rows, so it leaves only with the last row naming it. Only a removal
 /// changes the directory's names, so only a removal syncs it. No files, no read.
-pub(crate) fn unlink(
+pub(crate) fn unlink<Files: IntoIterator<Item = sp_core::H256>>(
     store: &Store,
-    files: impl IntoIterator<Item = sp_core::H256>,
+    files: Files,
 ) -> Result<(), StoreError> {
     let mut files = files.into_iter().peekable();
     if files.peek().is_none() {
@@ -999,7 +997,7 @@ pub(crate) fn unlink(
     }
     let read = store.core().db.begin_read()?;
     let mut referenced = BTreeSet::new();
-    for row in read.open_table(FILES)?.iter()? {
+    for row in read.open_table(crate::store::FILES)?.iter()? {
         let (_, file) = row?;
         let _ = referenced.insert(file.value().file.hash());
     }
@@ -1053,14 +1051,14 @@ pub(crate) fn retired(
 /// Adds to `unowned` each of `rows` whose owner row no longer names its file and that no live
 /// identity holds; a live identity retires again, so its own drop queues it. On an error the
 /// row being decided is in `unowned` and the undecided ones remain in `rows`.
-fn decide(
+fn decide<Rows: Iterator<Item = crate::pin::RetiredRow>>(
     store: &Store,
-    rows: &mut impl Iterator<Item = crate::pin::RetiredRow>,
+    rows: &mut Rows,
     unowned: &mut Vec<crate::pin::RetiredRow>,
 ) -> Result<(), StoreError> {
     // A failed commit may have applied a replacement without installing publication.
     let read = store.core().db.begin_read()?;
-    let files = read.open_table(FILES)?;
+    let files = read.open_table(crate::store::FILES)?;
     for retired in rows {
         let current = match files.get(retired.owner.clone()) {
             Ok(row) => row.is_some_and(|row| row.value().file.hash() == retired.hash),

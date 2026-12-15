@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 
-use frame_decode::storage::encode_storage_key_prefix;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v14, v15};
 use parity_scale_codec::{DecodeAll as _, Encode as _};
 use scale_info::{TypeDef, TypeDefPrimitive};
@@ -10,19 +9,19 @@ use shukuzo_store::code::declared::{Held, Kind, Unread};
 use shukuzo_store::runtime::{Code, Metadata};
 use shukuzo_store::{Store, StoreError};
 
+static METADATA: std::sync::LazyLock<v14::RuntimeMetadataV14> = std::sync::LazyLock::new(|| {
+    let bytes = shukuzo_test_utils::vectors::protected(
+        "runtime/47f71ceaefa492ccd4aa4f795a4b6f612c37377ba9abd064d74602035ef1229f.metadata",
+    );
+    let RuntimeMetadata::V14(metadata) =
+        RuntimeMetadataPrefixed::decode_all(&mut bytes.as_slice()).unwrap().1
+    else {
+        unreachable!()
+    };
+    metadata
+});
+
 fn recorded_metadata() -> v14::RuntimeMetadataV14 {
-    static METADATA: std::sync::LazyLock<v14::RuntimeMetadataV14> =
-        std::sync::LazyLock::new(|| {
-            let bytes = shukuzo_test_utils::vectors::protected(
-                "runtime/47f71ceaefa492ccd4aa4f795a4b6f612c37377ba9abd064d74602035ef1229f.metadata",
-            );
-            let RuntimeMetadata::V14(metadata) =
-                RuntimeMetadataPrefixed::decode_all(&mut bytes.as_slice()).unwrap().1
-            else {
-                unreachable!()
-            };
-            metadata
-        });
     METADATA.clone()
 }
 
@@ -119,8 +118,10 @@ fn metadata_v15(metadata: v14::RuntimeMetadataV14) -> RuntimeMetadata {
 
 #[test]
 fn event_entry_selected_by_shape() {
-    let expected =
-        Entry::Main(Entry::of(&encode_storage_key_prefix("System", "Events")).into_owned());
+    let expected = Entry::Main(
+        Entry::of(&frame_decode::storage::encode_storage_key_prefix("System", "Events"))
+            .into_owned(),
+    );
     let executor = shukuzo_test_support::runtime::executor();
     // These include Finney and Asset Hub runtime metadata without creating a parachain Store.
     for name in [
@@ -308,7 +309,10 @@ fn a_plain_list_of_records_selects_by_its_outer_event_alone() {
             .unwrap()
             .event()
             .as_ref(),
-        Some(&Entry::Main(Entry::of(&encode_storage_key_prefix("System", "Events")).into_owned()))
+        Some(&Entry::Main(
+            Entry::of(&frame_decode::storage::encode_storage_key_prefix("System", "Events"))
+                .into_owned()
+        ))
     );
     let storage = metadata.pallets[system].storage.as_mut().unwrap();
     storage.prefix = "OtherPhysicalPrefix".into();
@@ -322,7 +326,11 @@ fn a_plain_list_of_records_selects_by_its_outer_event_alone() {
             .event()
             .as_ref(),
         Some(&Entry::Main(
-            Entry::of(&encode_storage_key_prefix("OtherPhysicalPrefix", "OtherEntry")).into_owned()
+            Entry::of(&frame_decode::storage::encode_storage_key_prefix(
+                "OtherPhysicalPrefix",
+                "OtherEntry"
+            ))
+            .into_owned()
         ))
     );
     let mut invalid = original.clone();
@@ -346,8 +354,10 @@ fn a_plain_list_of_records_selects_by_its_outer_event_alone() {
         unreachable!()
     };
     let mut metadata = metadata.clone();
-    let expected =
-        Entry::Main(Entry::of(&encode_storage_key_prefix("System", "Events")).into_owned());
+    let expected = Entry::Main(
+        Entry::of(&frame_decode::storage::encode_storage_key_prefix("System", "Events"))
+            .into_owned(),
+    );
     assert_eq!(
         prepare(RuntimeMetadata::V16(metadata.clone()))
             .unwrap()
@@ -401,15 +411,19 @@ fn event_variants_not_wrapping_one_variant_keep_the_index_candidates() {
         .find(|ty| ty.ty.type_def == TypeDef::Primitive(TypeDefPrimitive::U32))
         .unwrap()
         .id;
-    let events =
-        Entry::Main(Entry::of(&encode_storage_key_prefix("System", "Events")).into_owned());
+    let events = Entry::Main(
+        Entry::of(&frame_decode::storage::encode_storage_key_prefix("System", "Events"))
+            .into_owned(),
+    );
     let (_directory, store) = declared(RuntimeMetadata::V14(original.clone()));
     let account = "sp_core::crypto::AccountId32";
     let expected_rows = store
         .read_view()
         .declarations(Kind::Index, "", account, 0, &mut Charge::default())
         .unwrap();
-    let [(_, Held::Typed { declared: Some((expected, _)), .. })] = expected_rows.as_slice() else {
+    let [(_, Held::Typed { declared: Some((expected, _)), retained: _ })] =
+        expected_rows.as_slice()
+    else {
         panic!("expected a typed index declaration");
     };
     for case in 0..2 {
@@ -449,14 +463,15 @@ fn event_variants_not_wrapping_one_variant_keep_the_index_candidates() {
                 .declarations(Kind::Storage, "System", "Events", 0, &mut Charge::default())
                 .unwrap();
             assert!(
-                matches!(rows.as_slice(), [(_, Held::Typed { declared: Some(_), .. })]),
+                matches!(rows.as_slice(), [(_, Held::Typed { declared: Some(_), retained: _ })]),
                 "case {case}"
             );
             let candidates = store
                 .read_view()
                 .declarations(Kind::Index, "", account, 0, &mut Charge::default())
                 .unwrap();
-            let [(_, Held::Typed { declared: Some((resolved, _)), .. })] = candidates.as_slice()
+            let [(_, Held::Typed { declared: Some((resolved, _)), retained: _ })] =
+                candidates.as_slice()
             else {
                 panic!("case {case}: expected a typed index declaration");
             };
@@ -479,7 +494,10 @@ fn declaration_projections_preserve_independent_error_boundaries() {
     };
     storage.entries.insert(0, broken);
     let metadata = prepare(RuntimeMetadata::V14(raw.clone())).unwrap();
-    let event = Entry::Main(Entry::of(&encode_storage_key_prefix("System", "Events")).into_owned());
+    let event = Entry::Main(
+        Entry::of(&frame_decode::storage::encode_storage_key_prefix("System", "Events"))
+            .into_owned(),
+    );
     assert_eq!(metadata.resolution().as_ref().unwrap().event().as_ref(), Some(&event));
     let (_directory, store) = declared(RuntimeMetadata::V14(raw.clone()));
     let rows = store

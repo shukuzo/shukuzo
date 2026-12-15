@@ -4,7 +4,7 @@ use arrow::array::{Array as _, AsArray as _, RecordBatch};
 use arrow::datatypes::DataType;
 use frame_metadata::{v15, v16};
 use parity_scale_codec::{Compact, Decode as _, Encode};
-use scale_info::{MetaType, meta_type};
+use scale_info::MetaType;
 use serde_json::json;
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::Entry;
@@ -15,11 +15,9 @@ use sp_core::crypto::AccountId32;
 use sp_runtime::generic::Preamble;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_runtime::{MultiAddress, OpaqueExtrinsic};
-use sp_storage::StateVersion;
-use sp_storage::well_known_keys::CODE;
+use sp_storage::{StateVersion, well_known_keys};
 
-use crate::code::{advance_body, file, history_with_bodies, metadata_code, written};
-use shukuzo_test_support::runtime::executor;
+use crate::code::written;
 
 #[expect(trivial_numeric_casts, reason = "the derived encoder casts each variant index")]
 mod shapes;
@@ -27,18 +25,18 @@ mod shapes;
 pub(crate) use shapes::{Call, ExampleCall};
 
 pub(crate) fn runtime(spec: u32, system_version: u8, call: MetaType) -> Vec<u8> {
-    let unit = meta_type::<()>();
+    let unit = scale_info::meta_type::<()>();
     let metadata = v16::RuntimeMetadataV16::new(
         Vec::new(),
         v16::ExtrinsicMetadata {
             versions: vec![4, 5],
-            address_ty: meta_type::<MultiAddress<AccountId32, u32>>(),
-            signature_ty: meta_type::<[u8; 64]>(),
+            address_ty: scale_info::meta_type::<MultiAddress<AccountId32, u32>>(),
+            signature_ty: scale_info::meta_type::<[u8; 64]>(),
             call_ty: call,
             transaction_extensions_by_version: BTreeMap::from([(0, vec![Compact(0)])]),
             transaction_extensions: vec![v16::TransactionExtensionMetadata {
                 identifier: "Sequence",
-                ty: meta_type::<u16>(),
+                ty: scale_info::meta_type::<u16>(),
                 implicit: unit,
             }],
         },
@@ -46,7 +44,7 @@ pub(crate) fn runtime(spec: u32, system_version: u8, call: MetaType) -> Vec<u8> 
         v15::OuterEnums { call_enum_ty: call, event_enum_ty: unit, error_enum_ty: unit },
         v15::CustomMetadata { map: BTreeMap::new() },
     );
-    metadata_code(spec, system_version, metadata.into())
+    crate::code::metadata_code(spec, system_version, metadata.into())
 }
 
 pub(crate) fn bare<T: Encode>(call: Call<T>) -> OpaqueExtrinsic {
@@ -56,7 +54,8 @@ pub(crate) fn bare<T: Encode>(call: Call<T>) -> OpaqueExtrinsic {
 }
 
 fn identity(code: &[u8]) -> String {
-    let metadata = Code::new(code, &executor()).unwrap().metadata().unwrap();
+    let metadata =
+        Code::new(code, &shukuzo_test_support::runtime::executor()).unwrap().metadata().unwrap();
     hex::encode(metadata.identity())
 }
 
@@ -78,15 +77,15 @@ fn decoded_call_value_bytes(batch: &RecordBatch, row: usize) -> Vec<u8> {
 
 #[test]
 fn typed_body_reads_follow_execution_metadata() {
-    let old = runtime(1, 1, meta_type::<Call<u32>>());
-    let pending = runtime(2, 2, meta_type::<Call<u64>>());
-    let substitute = runtime(2, 2, meta_type::<Call<u16>>());
-    let later = runtime(3, 3, meta_type::<Call<u8>>());
+    let old = runtime(1, 1, scale_info::meta_type::<Call<u32>>());
+    let pending = runtime(2, 2, scale_info::meta_type::<Call<u64>>());
+    let substitute = runtime(2, 2, scale_info::meta_type::<Call<u16>>());
+    let later = runtime(3, 3, scale_info::meta_type::<Call<u8>>());
     let states = vec![
-        BTreeMap::from([(CODE.to_vec(), old.clone())]),
-        BTreeMap::from([(CODE.to_vec(), pending.clone())]),
-        BTreeMap::from([(CODE.to_vec(), pending.clone())]),
-        BTreeMap::from([(CODE.to_vec(), later)]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), old.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), pending.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), pending.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), later)]),
     ];
     let bodies = vec![
         (StateVersion::V0, Vec::new()),
@@ -95,14 +94,15 @@ fn typed_body_reads_follow_execution_metadata() {
         (StateVersion::V1, Vec::new()),
     ];
     // reason: bootstrapped at 4093, the store closes the file range's last two blocks.
-    let (_source_directory, source, headers, mut authority, document) = history_with_bodies(
-        &states,
-        4093,
-        json!({"4094": format!("0x{}", hex::encode(&substitute))}),
-        &bodies,
-    );
-    let snapshots = [CODE].map(|key| {
-        file(
+    let (_source_directory, source, headers, mut authority, document) =
+        crate::code::history_with_bodies(
+            &states,
+            4093,
+            json!({"4094": format!("0x{}", hex::encode(&substitute))}),
+            &bodies,
+        );
+    let snapshots = [well_known_keys::CODE].map(|key| {
+        crate::code::file(
             &source,
             &Kind::Storage(shukuzo_store::file::Storage::Snapshot(Entry::Main(
                 Entry::of(key).into_owned(),
@@ -113,7 +113,7 @@ fn typed_body_reads_follow_execution_metadata() {
     });
     let mut merkle = vec![(headers[0].clone(), source.state().unwrap().merkle().unwrap().clone())];
     for index in 1..states.len() {
-        advance_body(
+        crate::code::advance_body(
             &source,
             &mut authority,
             &headers[index],
@@ -138,8 +138,8 @@ fn typed_body_reads_follow_execution_metadata() {
         crate::budget().charge(0).unwrap(),
     )
     .unwrap();
-    let code = [CODE].map(|key| {
-        file(
+    let code = [well_known_keys::CODE].map(|key| {
+        crate::code::file(
             &source,
             &Kind::Storage(shukuzo_store::file::Storage::Changes(Entry::Main(
                 Entry::of(key).into_owned(),
@@ -148,7 +148,7 @@ fn typed_body_reads_follow_execution_metadata() {
         )
         .unwrap()
     });
-    let combined = file(
+    let combined = crate::code::file(
         &source,
         &Kind::Storage(shukuzo_store::file::Storage::Changes(Entry::Extrinsics)),
         4094,
@@ -277,7 +277,7 @@ fn check(
         reader.push(
             shukuzo_store::import::batch(
                 &Entry::Extrinsics,
-                &super::versions(&Entry::Extrinsics, rows).unwrap(),
+                &crate::code::versions(&Entry::Extrinsics, rows).unwrap(),
                 shukuzo_store::import::Keys::Suffix,
                 shukuzo_store::import::Empty::Include,
             )
@@ -325,8 +325,8 @@ fn check(
 
 #[test]
 fn typed_extrinsic_files_preserve_bodies() {
-    let old = runtime(1, 1, meta_type::<Call<u32>>());
-    let new = runtime(2, 2, meta_type::<Call<u32>>());
+    let old = runtime(1, 1, scale_info::meta_type::<Call<u32>>());
+    let new = runtime(2, 2, scale_info::meta_type::<Call<u32>>());
     let mut signed = Preamble::<_, _, _>::Signed(
         MultiAddress::<AccountId32, u32>::Id(AccountId32::new([7; 32])),
         [11_u8; 64],
@@ -357,14 +357,17 @@ fn typed_extrinsic_files_preserve_bodies() {
     ];
     let states = (0..bodies.len())
         .map(|index| {
-            BTreeMap::from([(CODE.to_vec(), if index < 3 { old.clone() } else { new.clone() })])
+            BTreeMap::from([(
+                well_known_keys::CODE.to_vec(),
+                if index < 3 { old.clone() } else { new.clone() },
+            )])
         })
         .collect::<Vec<_>>();
     // Bootstrapped at 4091 and 4092, stores close bodies from 4092 and 4093 through 4095.
     let (_directory, source, headers, mut authority, document) =
-        history_with_bodies(&states, 4091, json!({}), &bodies);
+        crate::code::history_with_bodies(&states, 4091, json!({}), &bodies);
     for index in 1..states.len() {
-        advance_body(
+        crate::code::advance_body(
             &source,
             &mut authority,
             &headers[index],
@@ -401,8 +404,8 @@ fn typed_extrinsic_files_preserve_bodies() {
 
 #[test]
 fn typed_body_read_rejects_invalid_extrinsic() {
-    let code = runtime(1, 1, meta_type::<Call<u32>>());
-    let states = vec![BTreeMap::from([(CODE.to_vec(), code.clone())]); 4];
+    let code = runtime(1, 1, scale_info::meta_type::<Call<u32>>());
+    let states = vec![BTreeMap::from([(well_known_keys::CODE.to_vec(), code.clone())]); 4];
     let bodies = vec![
         (StateVersion::V0, Vec::new()),
         (
@@ -428,9 +431,9 @@ fn typed_body_read_rejects_invalid_extrinsic() {
     let states = crate::code::through_file_range(&states, first);
     let bodies = crate::code::bodies_through_file_range(&bodies, first);
     let (_directory, store, headers, mut authority, _document) =
-        history_with_bodies(&states, first, json!({}), &bodies);
+        crate::code::history_with_bodies(&states, first, json!({}), &bodies);
     for index in 1..states.len() {
-        advance_body(
+        crate::code::advance_body(
             &store,
             &mut authority,
             &headers[index],
@@ -440,7 +443,7 @@ fn typed_body_read_rejects_invalid_extrinsic() {
         );
     }
     crate::code::settle(&store).unwrap();
-    let bytes = file(
+    let bytes = crate::code::file(
         &store,
         &Kind::Storage(shukuzo_store::file::Storage::Changes(Entry::Extrinsics)),
         headers[1].number,
@@ -457,16 +460,16 @@ fn typed_body_read_rejects_invalid_extrinsic() {
 
 #[test]
 fn extrinsic_files_cross_execution_schema_ranges() {
-    let old = runtime(1, 1, meta_type::<Call<u32>>());
-    let pending = runtime(2, 2, meta_type::<Call<u64>>());
-    let substitute = runtime(2, 2, meta_type::<Call<u16>>());
-    let new = runtime(3, 2, meta_type::<Call<Compact<u32>>>());
+    let old = runtime(1, 1, scale_info::meta_type::<Call<u32>>());
+    let pending = runtime(2, 2, scale_info::meta_type::<Call<u64>>());
+    let substitute = runtime(2, 2, scale_info::meta_type::<Call<u16>>());
+    let new = runtime(3, 2, scale_info::meta_type::<Call<Compact<u32>>>());
     let states = vec![
-        BTreeMap::from([(CODE.to_vec(), old.clone())]),
-        BTreeMap::from([(CODE.to_vec(), pending)]),
-        BTreeMap::from([(CODE.to_vec(), new.clone())]),
-        BTreeMap::from([(CODE.to_vec(), new.clone())]),
-        BTreeMap::from([(CODE.to_vec(), new.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), old.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), pending)]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), new.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), new.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), new.clone())]),
     ];
     let bodies = vec![
         (StateVersion::V0, Vec::new()),
@@ -475,14 +478,14 @@ fn extrinsic_files_cross_execution_schema_ranges() {
         (StateVersion::V1, vec![bare(Call::Example(ExampleCall::Value(Compact(47_u32))))]),
         (StateVersion::V1, vec![bare(Call::Example(ExampleCall::Value(Compact(53_u32))))]),
     ];
-    let (_directory, store, headers, mut authority, _document) = history_with_bodies(
+    let (_directory, store, headers, mut authority, _document) = crate::code::history_with_bodies(
         &states,
         4091,
         json!({"4092": format!("0x{}", hex::encode(&substitute))}),
         &bodies,
     );
     for index in 1..states.len() {
-        advance_body(
+        crate::code::advance_body(
             &store,
             &mut authority,
             &headers[index],
@@ -497,7 +500,7 @@ fn extrinsic_files_cross_execution_schema_ranges() {
         store.close().map(|closed| assert_eq!(closed, Some(4093..=4095)))
     }
     .unwrap();
-    let bytes = file(&store, &kind, 4092).unwrap();
+    let bytes = crate::code::file(&store, &kind, 4092).unwrap();
     check(&store, bytes.clone(), true, &headers[1..], &bodies[1..]);
     let changes = store.changes(&kind, 4092).unwrap();
     let mut actual = BTreeMap::new();
