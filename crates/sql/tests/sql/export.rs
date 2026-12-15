@@ -1,3 +1,7 @@
+use std::fs::File;
+use std::io::{Read as _, Seek as _, SeekFrom};
+use std::sync::Arc;
+
 use arrow::array::{
     Array as _, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Decimal128Array,
     Decimal256Array, DictionaryArray, FixedSizeBinaryArray, FixedSizeListArray, Float64Array,
@@ -5,7 +9,6 @@ use arrow::array::{
     TimestampMillisecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer};
-use arrow::compute::concat_batches;
 use arrow::datatypes::{
     DataType, Field, Int8Type, IntervalUnit, Schema, TimeUnit, UnionFields, UnionMode, i256,
 };
@@ -17,9 +20,6 @@ use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::alignment::{Declaration, Domain};
 use shukuzo_sql::export::{Format, Text, Writer};
 use sp_core::crypto::{AccountId32, Ss58AddressFormat, Ss58Codec as _};
-use std::fs::File;
-use std::io::{Read as _, Seek as _, SeekFrom};
-use std::sync::Arc;
 
 #[expect(trivial_numeric_casts, reason = "the derived Encode casts each variant index to usize")]
 mod shapes;
@@ -86,7 +86,7 @@ fn roundtrip(batch: &RecordBatch) {
     let reader = ParquetRecordBatchReaderBuilder::try_new(write(batch, Format::Parquet)).unwrap();
     assert_eq!(reader.schema(), &batch.schema());
     let actual = reader.build().unwrap().collect::<Result<Vec<_>, _>>().unwrap();
-    assert_eq!(concat_batches(&batch.schema(), &actual).unwrap(), *batch);
+    assert_eq!(arrow::compute::concat_batches(&batch.schema(), &actual).unwrap(), *batch);
 }
 
 #[test]

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use datafusion::common::{DataFusionError, ParamValues, ScalarValue};
@@ -195,6 +196,17 @@ impl Session {
         &self.state
     }
 
+    pub(crate) async fn prepare(
+        &self,
+        sql: &str,
+        parameters: ParamValues,
+        declarations: bool,
+    ) -> Result<(LogicalPlan, Arc<tables::Statement>), DataFusionError> {
+        let relations = if declarations { Relations::Declared } else { Relations::Named };
+        let mut session = self.clone_for_planning();
+        session.prepare_inner(sql, parameters, relations).await
+    }
+
     pub(crate) fn state_mut(&mut self) -> &mut SessionState {
         self.reuse = None;
         &mut self.state
@@ -212,17 +224,6 @@ impl Session {
             runtimes: Arc::clone(&self.runtimes),
         }
     }
-
-    pub(crate) async fn prepare(
-        &self,
-        sql: &str,
-        parameters: ParamValues,
-        declarations: bool,
-    ) -> Result<(LogicalPlan, Arc<tables::Statement>), DataFusionError> {
-        let relations = if declarations { Relations::Declared } else { Relations::Named };
-        let mut session = self.clone_for_planning();
-        session.prepare_inner(sql, parameters, relations).await
-    }
 }
 
 fn tokens(sql: &str) -> usize {
@@ -235,9 +236,9 @@ fn tokens(sql: &str) -> usize {
 }
 
 /// The deepest statement the parser accepts and its refusal one level deeper.
-fn nesting_limit(
+fn nesting_limit<F: Fn(usize) -> String>(
     state: &SessionState,
-    nested: impl Fn(usize) -> String,
+    nested: F,
 ) -> (String, DataFusionError) {
     let mut depth = 0;
     let mut high = state.config_options().sql_parser.recursion_limit.get();
@@ -410,23 +411,23 @@ async fn now_is_one_instant_per_statement() {
 
 #[tokio::test]
 async fn temporal_unpinned_execution_starts_at_the_current_head() {
-    use crate::history::tests::runtimes::{append, setup};
-    use sp_storage::well_known_keys::CODE;
-    use std::collections::BTreeMap;
-
     let code = shukuzo_test_support::runtime::metadata_code(
         1,
         1,
         shukuzo_test_support::runtime::pallets_metadata(Vec::new()),
     );
-    let state = BTreeMap::from([(Vec::from(CODE), code)]);
-    let (_directory, store, headers, mut authority, _) =
-        setup(&[state.clone(), state.clone()], serde_json::json!({}), serde_json::json!({}), 0);
+    let state = BTreeMap::from([(Vec::from(sp_storage::well_known_keys::CODE), code)]);
+    let (_directory, store, headers, mut authority, _) = crate::history::tests::runtimes::setup(
+        &[state.clone(), state.clone()],
+        serde_json::json!({}),
+        serde_json::json!({}),
+        0,
+    );
     let head = Head::new(Arc::clone(&store));
     let unpinned = head.session(None, 64 << 20).unwrap().unwrap();
     let fixed =
         head.session(Some(&sp_runtime::generic::BlockId::Number(0)), 64 << 20).unwrap().unwrap();
-    append(&store, &mut authority, &headers[1], &state, &state);
+    crate::history::tests::runtimes::append(&store, &mut authority, &headers[1], &state, &state);
     let sessions = [(unpinned, 1), (fixed, 0)];
     for (session, expected) in sessions {
         let stream = session

@@ -1,9 +1,10 @@
-use crate::history;
-use crate::history::tests::{self, Tree};
-use crate::session::{Head, Session};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
 use arrow::array::{Array as _, AsArray as _};
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
+use datafusion::catalog::TableProvider as _;
 use datafusion::common::tree_node::{Transformed, TreeNode as _};
 use datafusion::common::{ParamValues, ScalarValue};
 use datafusion::dataframe::DataFrame;
@@ -11,19 +12,21 @@ use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool as _};
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
-use frame_decode::storage::encode_storage_key_prefix;
 use frame_metadata::v14;
+use futures::StreamExt as _;
 use parity_scale_codec::Encode as _;
 use parking_lot::Mutex;
-use scale_info::{TypeInfo as _, meta_type};
+use scale_info::TypeInfo as _;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::file::{self, Kind};
 use sp_core::crypto::AccountId32;
 use sp_runtime::traits::BlakeTwo256;
-use sp_storage::well_known_keys::CODE;
+use sp_storage::well_known_keys;
 use sp_trie::{LayoutV1, Trie as _, TrieMut as _};
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+
+use crate::history;
+use crate::history::tests::{self, Tree};
+use crate::session::{Head, Session};
 
 #[derive(Debug)]
 struct Count {
@@ -69,24 +72,21 @@ async fn collect(frame: DataFrame, executions: &Arc<Mutex<Vec<usize>>>) -> Vec<R
 }
 
 fn key(name: &str) -> Vec<u8> {
-    encode_storage_key_prefix("Storage", name).to_vec()
+    frame_decode::storage::encode_storage_key_prefix("Storage", name).to_vec()
+}
+
+async fn released(pool: &Arc<GreedyMemoryPool>) {
+    tokio::time::timeout(core::time::Duration::from_secs(5), async {
+        while pool.reserved() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn open_index_batches_refuse_and_release_query_memory() {
-    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-    use datafusion::execution::session_state::SessionStateBuilder;
-    use futures::StreamExt as _;
-
-    async fn released(pool: &Arc<GreedyMemoryPool>) {
-        tokio::time::timeout(core::time::Duration::from_secs(5), async {
-            while pool.reserved() != 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-    }
     let runtime = tests::code(vec![v14::PalletMetadata {
         name: "Ledger",
         storage: Some(v14::PalletStorageMetadata {
@@ -98,8 +98,8 @@ async fn open_index_batches_refuse_and_release_query_memory() {
                     modifier: v14::StorageEntryModifier::Optional,
                     ty: v14::StorageEntryType::Map {
                         hashers: vec![v14::StorageHasher::Identity; 2],
-                        key: meta_type::<(AccountId32, u32)>(),
-                        value: meta_type::<u32>(),
+                        key: scale_info::meta_type::<(AccountId32, u32)>(),
+                        value: scale_info::meta_type::<u32>(),
                     },
                     default: Vec::new(),
                     docs: Vec::new(),
@@ -112,7 +112,7 @@ async fn open_index_batches_refuse_and_release_query_memory() {
         error: None,
         index: 7,
     }]);
-    let before = BTreeMap::from([(CODE.to_vec(), runtime)]);
+    let before = BTreeMap::from([(well_known_keys::CODE.to_vec(), runtime)]);
     let mut after = before.clone();
     let prefix = key("Map");
     for account in 0..128_u32 {
@@ -155,12 +155,17 @@ async fn open_index_batches_refuse_and_release_query_memory() {
         crate::index::table(&planning, index, &value, 4094..=4094).unwrap().logical_plan().clone();
     let frame = |pool: Arc<GreedyMemoryPool>| {
         DataFrame::new(
-            SessionStateBuilder::new_from_existing(session.state().clone())
-                .with_config(session.state().config().clone().with_batch_size(7))
-                .with_runtime_env(
-                    RuntimeEnvBuilder::new().with_memory_pool(pool).build_arc().unwrap(),
-                )
-                .build(),
+            datafusion::execution::session_state::SessionStateBuilder::new_from_existing(
+                session.state().clone(),
+            )
+            .with_config(session.state().config().clone().with_batch_size(7))
+            .with_runtime_env(
+                datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+                    .with_memory_pool(pool)
+                    .build_arc()
+                    .unwrap(),
+            )
+            .build(),
             plan.clone(),
         )
     };
@@ -202,8 +207,8 @@ async fn bounded_open_history_survives_append_and_closing() {
                     modifier: v14::StorageEntryModifier::Optional,
                     ty: v14::StorageEntryType::Map {
                         hashers: vec![v14::StorageHasher::Identity],
-                        key: meta_type::<AccountId32>(),
-                        value: meta_type::<u32>(),
+                        key: scale_info::meta_type::<AccountId32>(),
+                        value: scale_info::meta_type::<u32>(),
                     },
                     default: Vec::new(),
                     docs: Vec::new(),
@@ -219,7 +224,10 @@ async fn bounded_open_history_survives_append_and_closing() {
     let prefix = key("Map");
     let first = [prefix.clone(), vec![7; 32]].concat();
     let second = [prefix.clone(), vec![8; 32]].concat();
-    let before = BTreeMap::from([(CODE.to_vec(), runtime), (first.clone(), 10_u32.encode())]);
+    let before = BTreeMap::from([
+        (well_known_keys::CODE.to_vec(), runtime),
+        (first.clone(), 10_u32.encode()),
+    ]);
     let mut middle = before.clone();
     let _ = middle.insert(first.clone(), 11_u32.encode());
     let _ = middle.insert(second.clone(), 21_u32.encode());
@@ -378,10 +386,10 @@ async fn bounded_open_history_survives_append_and_closing() {
 }
 
 /// The rows of `sql` planned now and run once `between` has run, or the error of either.
-async fn run_after(
+async fn run_after<F: FnOnce()>(
     session: &Session,
     sql: &str,
-    between: impl FnOnce(),
+    between: F,
 ) -> Result<RecordBatch, String> {
     let (plan, _) = session
         .prepare(sql, ParamValues::List(Vec::new()), false)
@@ -409,8 +417,8 @@ fn ledger() -> Vec<u8> {
                     modifier: v14::StorageEntryModifier::Optional,
                     ty: v14::StorageEntryType::Map {
                         hashers: vec![v14::StorageHasher::Identity],
-                        key: meta_type::<u32>(),
-                        value: meta_type::<Option<u32>>(),
+                        key: scale_info::meta_type::<u32>(),
+                        value: scale_info::meta_type::<Option<u32>>(),
                     },
                     default: Vec::new(),
                     docs: Vec::new(),
@@ -418,7 +426,7 @@ fn ledger() -> Vec<u8> {
                 v14::StorageEntryMetadata {
                     name: "Items",
                     modifier: v14::StorageEntryModifier::Optional,
-                    ty: v14::StorageEntryType::Plain(meta_type::<Vec<Option<u32>>>()),
+                    ty: v14::StorageEntryType::Plain(scale_info::meta_type::<Vec<Option<u32>>>()),
                     default: Vec::new(),
                     docs: Vec::new(),
                 },
@@ -442,7 +450,7 @@ async fn table_changes_below_the_kept_floor_refuses() {
     let states: Vec<BTreeMap<Vec<u8>, Vec<u8>>> = (0..12_u32)
         .map(|block| {
             let mut state = BTreeMap::from([
-                (CODE.to_vec(), runtime.clone()),
+                (well_known_keys::CODE.to_vec(), runtime.clone()),
                 (map(100), Some(block).encode()),
             ]);
             if block < 6 {
@@ -497,7 +505,7 @@ async fn native_reads_partition_and_order() {
     let runtime = ledger();
     let map = |number: u32| [key("Map"), number.encode()].concat();
     let before = BTreeMap::from([
-        (CODE.to_vec(), runtime),
+        (well_known_keys::CODE.to_vec(), runtime),
         (map(1), Some(7_u32).encode()),
         (map(2), None::<u32>.encode()),
         (map(3), Some(3_u32).encode()),
@@ -588,7 +596,6 @@ async fn native_reads_partition_and_order() {
         ("native_typed", Entry::Main(Entry::of(&key("Map")).into_owned()), false),
         ("native_body", Entry::Extrinsics, false),
     ] {
-        use datafusion::catalog::TableProvider as _;
         let blocks = if matches!(entry, Entry::Extrinsics) { 4094..=4095 } else { 4093..=4095 };
         let captured = store
             .history(
@@ -743,8 +750,8 @@ async fn history_preserves_authenticated_absence() {
                 modifier: v14::StorageEntryModifier::Optional,
                 ty: v14::StorageEntryType::Map {
                     hashers: vec![v14::StorageHasher::Identity],
-                    key: meta_type::<Tree>(),
-                    value: meta_type::<Vec<Option<Tree>>>(),
+                    key: scale_info::meta_type::<Tree>(),
+                    value: scale_info::meta_type::<Vec<Option<Tree>>>(),
                 },
                 default: Vec::new(),
                 docs: Vec::new(),
@@ -759,7 +766,7 @@ async fn history_preserves_authenticated_absence() {
     let first = [key("Trees"), Tree::Next(Box::new(Tree::Leaf(1))).encode()].concat();
     let second = [key("Trees"), Tree::Next(Box::new(Tree::Leaf(2))).encode()].concat();
     let before = BTreeMap::from([
-        (CODE.to_vec(), runtime),
+        (well_known_keys::CODE.to_vec(), runtime),
         (first.clone(), vec![None, Some(Tree::Next(Box::new(Tree::Leaf(11))))].encode()),
         (second.clone(), Vec::<Option<Tree>>::new().encode()),
     ]);
@@ -840,7 +847,7 @@ async fn relations_match_sdk_trie_reads() {
     let runtime = tests::code(Vec::new());
     let main = |prefix: u8, key: u8| [[prefix; 32].as_slice(), &[key]].concat();
     let state = |rows: &[(Vec<u8>, &[u8])]| {
-        let mut state = BTreeMap::from([(CODE.to_vec(), runtime.clone())]);
+        let mut state = BTreeMap::from([(well_known_keys::CODE.to_vec(), runtime.clone())]);
         state.extend(rows.iter().map(|(key, value)| (key.clone(), value.to_vec())));
         state
     };

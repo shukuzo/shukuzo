@@ -141,6 +141,14 @@ impl DecodeError {
             Self::InvalidSchema(source) => source.kind(),
         }
     }
+
+    /// Undo one gather or list expansion only on the error path.
+    fn remap<Parent: FnOnce(usize) -> usize>(mut self, parent: Parent) -> Self {
+        if let Self::Column { position, field: _, source: _ } = &mut self {
+            *position = parent(*position);
+        }
+        self
+    }
 }
 
 impl From<parity_scale_codec::Error> for DecodeError {

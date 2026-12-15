@@ -153,13 +153,14 @@ pub(crate) fn argument(field: &Field) -> DataFusionError {
 }
 
 /// Where a name absent at the selected point was declared.
-pub(crate) fn absent(
+pub(crate) fn absent<Spans: Iterator<Item = RangeInclusive<u32>>>(
     name: &TableReference,
     block: u32,
-    spans: impl Iterator<Item = RangeInclusive<u32>>,
+    spans: Spans,
 ) -> DataFusionError {
     let mut spans = spans.peekable();
     let mut declared = Vec::new();
+    // Bound: each pass consumes at least one declaration span until none remain.
     while let Some(span) = spans.next() {
         let (start, mut end) = span.into_inner();
         // Bound: each iteration consumes one overlapping declaration from the sorted list.

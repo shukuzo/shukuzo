@@ -19,7 +19,8 @@ mod alignment;
 mod declared;
 mod entry;
 pub(crate) use alignment::{
-    Aligned, BodyDeclaration, Disagreement, Projection, bodies, body_fields, changed, disagreement,
+    Aligned, BodyDeclaration, BodySource, Disagreement, Projection, bodies, body_fields, changed,
+    disagreement, member_path, runtime,
 };
 pub(crate) use declared::{Declaration, Declared, Rows, Run, unknown};
 pub(crate) use entry::Reader;

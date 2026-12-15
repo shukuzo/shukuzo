@@ -535,22 +535,64 @@ async fn table_changes_reports_the_unread_declaration_of_the_filtered_block() {
     assert_eq!(crate::error::wording(&error).to_string(), expected);
 }
 
+fn add_event_pallets(native: &mut v15::RuntimeMetadataV15, last: u8) {
+    let id = native.outer_enums.event_enum_ty.id;
+    let TypeDef::Variant(events) = &mut native.types.types[id as usize].ty.type_def else {
+        unreachable!()
+    };
+    for index in 10..=last {
+        let mut added = events.variants[0].clone();
+        added.name = format!("Added{index}");
+        added.index = index;
+        events.variants.push(added);
+    }
+}
+
+#[tokio::test]
+async fn an_event_scan_crosses_many_runtime_changes_in_the_default_pool() {
+    let [first, second] = [199, 200].map(|last| {
+        let mut native = metadata::<Event>(None, true);
+        add_event_pallets(&mut native, last);
+        metadata_code(u32::from(last), 1, native.into())
+    });
+    let key = frame_decode::storage::encode_storage_key_prefix("Records", "Journal").to_vec();
+    let states: Vec<_> = (0..=128)
+        .map(|block| {
+            let code = if block % 2 == 0 { &first } else { &second };
+            BTreeMap::from([
+                (CODE.to_vec(), code.clone()),
+                (key.clone(), records(vec![passed(block)])),
+            ])
+        })
+        .collect();
+    let (_directory, store, headers, mut authority, _) =
+        tests::runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
+    tests::runtimes::append_remaining(&store, &mut authority, &headers, &states);
+    let session = tests::session(&store, 64 << 20).await;
+    let pool = Arc::clone(&session.state().runtime_env().memory_pool);
+    let mut stream = session
+        .stream(
+            "SELECT block FROM events WHERE block BETWEEN 1 AND 128",
+            ParamValues::List(Vec::new()),
+        )
+        .await
+        .unwrap();
+    let mut boundary = None;
+    for _ in 1..=128 {
+        assert_eq!(stream.try_next().await.unwrap().unwrap().num_rows(), 1);
+        let reserved = pool.reserved();
+        assert_eq!(reserved, *boundary.get_or_insert(reserved));
+    }
+    assert!(stream.try_next().await.unwrap().is_none());
+}
+
 #[tokio::test]
 async fn point_schema_charges_only_the_history_through_its_block() {
     let mut native = metadata::<Event>(None, true);
     native.pallets[0].name = "Generated".into();
     native.pallets[0].storage.as_mut().unwrap().entries[0].name = "Records".into();
     let before = metadata_code(1, 1, native.clone().into());
-    let id = native.outer_enums.event_enum_ty.id;
-    let TypeDef::Variant(events) = &mut native.types.types[id as usize].ty.type_def else {
-        unreachable!()
-    };
-    for index in 10..=200 {
-        let mut added = events.variants[0].clone();
-        added.name = format!("Added{index}");
-        added.index = index;
-        events.variants.push(added);
-    }
+    add_event_pallets(&mut native, 200);
     let after = metadata_code(2, 1, native.into());
     let states: Vec<_> = (0..=16)
         .map(|state| {
@@ -886,11 +928,17 @@ enum IncompleteFee {
 }
 
 #[derive(Encode, TypeInfo)]
-enum IncompletePayment {
+enum PaidBy {
+    #[codec(index = 6)]
+    TransactionFeePaid { who: AccountId32, actual_fee: u64 },
+}
+
+#[derive(Encode, TypeInfo)]
+enum IncompletePayment<Fee = IncompleteFee> {
     #[codec(index = 3)]
     System(System),
     #[codec(index = 9)]
-    TransactionPayment(IncompleteFee),
+    TransactionPayment(Fee),
 }
 
 #[tokio::test]
@@ -919,24 +967,50 @@ async fn an_empty_event_scan_keeps_the_versioned_schema_under_an_unread_head() {
 async fn an_earlier_event_cannot_add_a_removed_field_to_the_selected_type() {
     let key = frame_decode::storage::encode_storage_key_prefix("Records", "Journal").to_vec();
     let old = declaration::<Event>(Some(meta_type::<Payment>()), true);
+    let paid = declaration::<IncompletePayment<PaidBy>>(Some(meta_type::<PaidBy>()), true);
+    let payment = IncompletePayment::TransactionPayment(PaidBy::TransactionFeePaid {
+        who: AccountId32::new([7; 32]),
+        actual_fee: 5,
+    });
     let new = metadata_code(
         2,
         1,
         metadata::<IncompletePayment>(Some(meta_type::<IncompleteFee>()), true).into(),
     );
-    let states = vec![
-        BTreeMap::from([(CODE.to_vec(), old)]),
-        BTreeMap::from([(CODE.to_vec(), new.clone()), (key, records(vec![fee(0, 5, 2)]))]),
-        BTreeMap::from([(CODE.to_vec(), new)]),
-    ];
-    let (_directory, store, _, _) =
-        tests::imported(states, [Vec::new(), vec![body()], Vec::new()], None, &[], false);
-    let mut session = tests::session(&store, 64 << 20).await;
     let sql = "SELECT value FROM events.TransactionPayment.TransactionFeePaid WHERE block = 4094";
-    refusal(&session, sql, &["blocks 4095 to 4095", "VERSION AS OF 4094"]).await;
-    let earlier =
-        tests::rows(&mut session, &sql.replace(" WHERE", " VERSION AS OF 4094 WHERE")).await;
-    assert!(earlier.column(0).as_struct().column_by_name("tip").is_some());
+    let earlier = sql.replace(" WHERE", " VERSION AS OF 4094 WHERE");
+    let check = async |code, events, selected: &str| {
+        let states = vec![
+            BTreeMap::from([(CODE.to_vec(), code)]),
+            BTreeMap::from([(CODE.to_vec(), new.clone()), (key.clone(), events)]),
+            BTreeMap::from([(CODE.to_vec(), new.clone())]),
+        ];
+        let (directory, store, _, _) =
+            tests::imported(states, [Vec::new(), vec![body()], Vec::new()], None, &[], false);
+        let session = tests::session(&store, 64 << 20).await;
+        refusal(&session, sql, &["blocks 4095 to 4095", "VERSION AS OF 4094"]).await;
+        let error =
+            session.prepare(selected, ParamValues::List(Vec::new()), false).await.unwrap_err();
+        assert_eq!(
+            crate::error::wording(error.find_root()).to_string(),
+            "ss58 requires properties.ss58Format in the chain specification"
+        );
+        (directory, session)
+    };
+    let (_directory, mut session) = check(
+        old,
+        records(vec![fee(0, 5, 2)]),
+        "EXPLAIN SELECT address FROM extrinsics WHERE block = 4094",
+    )
+    .await;
+    let rows = tests::rows(&mut session, &earlier).await;
+    assert!(rows.column(0).as_struct().column_by_name("tip").is_some());
+    let _ = check(
+        paid,
+        records(vec![(Phase::ApplyExtrinsic(0), payment)]),
+        &format!("EXPLAIN {earlier}"),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -1031,6 +1105,20 @@ async fn only_event_reads_refuse_unwrapped_and_truncated_records() {
         )
         .await;
     }
+
+    let (_directory, session) = open(declaration::<()>(None, true), None, 0).await;
+    let error = session
+        .prepare(
+            "EXPLAIN SELECT event FROM events WHERE block = 4094",
+            ParamValues::List(Vec::new()),
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        crate::error::wording(&error).to_string(),
+        "events at block 4094: runtime supplies no supported metadata version"
+    );
 }
 
 #[tokio::test]

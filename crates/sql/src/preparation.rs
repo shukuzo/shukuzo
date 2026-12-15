@@ -1,10 +1,10 @@
 use core::ops::RangeInclusive;
-use parking_lot::Mutex;
-use shukuzo_store::code;
-use shukuzo_store::finality::Finalized;
-use shukuzo_store::{ReadView, StoreError};
-use sp_core::traits::CallContext;
 use std::sync::Arc;
+
+use parking_lot::Mutex;
+use shukuzo_store::finality::Finalized;
+use shukuzo_store::{ReadView, StoreError, code};
+use sp_core::traits::CallContext;
 
 /// One statement's runtime sources over `0..=head`, read from a capture that ends with `new`; a
 /// runtime is selected only for the runs a statement reads.
@@ -19,20 +19,6 @@ pub(crate) struct Preparation {
 }
 
 impl Preparation {
-    /// The finalized header the capture ends with.
-    pub(crate) const fn head(&self) -> &Finalized {
-        &self.finalized
-    }
-
-    /// The statement's capture, shared by its readers.
-    pub(crate) const fn source(&self) -> &Arc<code::Capture> {
-        &self.source
-    }
-
-    pub(crate) const fn view(&self) -> &ReadView {
-        &self.view
-    }
-
     pub(crate) fn within(
         view: ReadView,
         head: &Finalized,
@@ -54,6 +40,20 @@ impl Preparation {
             blocks: Mutex::new(blocks),
             source,
         })
+    }
+
+    /// The finalized header the capture ends with.
+    pub(crate) const fn head(&self) -> &Finalized {
+        &self.finalized
+    }
+
+    /// The statement's capture, shared by its readers.
+    pub(crate) const fn source(&self) -> &Arc<code::Capture> {
+        &self.source
+    }
+
+    pub(crate) const fn view(&self) -> &ReadView {
+        &self.view
     }
 
     /// Reuses the history capture's block rows after binding the statement's inputs.

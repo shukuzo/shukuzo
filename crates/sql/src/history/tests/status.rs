@@ -1,26 +1,23 @@
-use crate::history::tests;
-use crate::history::tests::runtimes::{append, setup_keeping};
-use crate::session::{Head, Session};
+use core::num::NonZeroU32;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
 use arrow::array::{AsArray as _, RecordBatch, RecordBatchReader};
 use arrow::datatypes::{Int64Type, UInt32Type};
 use datafusion::common::ParamValues;
-use frame_decode::storage::encode_storage_key_prefix;
 use frame_metadata::{RuntimeMetadataPrefixed, v14};
 use parity_scale_codec::Encode as _;
-use scale_info::meta_type;
 use serde_json::Value;
-use shukuzo_test_support::runtime::metadata_code;
-
-use core::num::NonZeroU32;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::Store;
 use shukuzo_store::file::{self, Kind};
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::pruning::Pruning;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use sp_storage::well_known_keys::CODE;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use sp_storage::well_known_keys;
+
+use crate::history::tests;
+use crate::session::{Head, Session};
 
 fn status(batch: &RecordBatch) -> Value {
     serde_json::from_str(batch.schema().metadata().get("shukuzo.status").unwrap()).unwrap()
@@ -36,7 +33,7 @@ fn ledger(spec_version: u32) -> Vec<u8> {
                 entries: vec![v14::StorageEntryMetadata {
                     name: "Count",
                     modifier: v14::StorageEntryModifier::Default,
-                    ty: v14::StorageEntryType::Plain(meta_type::<u32>()),
+                    ty: v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
                     default: 0_u32.encode(),
                     docs: Vec::new(),
                 }],
@@ -47,7 +44,7 @@ fn ledger(spec_version: u32) -> Vec<u8> {
             error: None,
             index: 7,
         }]);
-    metadata_code(spec_version, 1, metadata)
+    shukuzo_test_support::runtime::metadata_code(spec_version, 1, metadata)
 }
 
 /// Executes `sql` in a session bounded at `head`.
@@ -77,13 +74,20 @@ async fn result_status_pinned() {
     let new = ledger(2);
     let old_hash = format!("{:x}", BlakeTwo256::hash(&old));
     let new_hash = format!("{:x}", BlakeTwo256::hash(&new));
-    let key = encode_storage_key_prefix("Values", "Count");
+    let key = frame_decode::storage::encode_storage_key_prefix("Values", "Count");
     let entry = Entry::Main(Entry::of(&key).into_owned());
-    let before = BTreeMap::from([(CODE.to_vec(), old.clone()), (key.to_vec(), 13_u32.encode())]);
-    let middle = BTreeMap::from([(CODE.to_vec(), new.clone()), (key.to_vec(), 14_u32.encode())]);
-    let after = BTreeMap::from([(CODE.to_vec(), new), (key.to_vec(), 15_u32.encode())]);
+    let before = BTreeMap::from([
+        (well_known_keys::CODE.to_vec(), old.clone()),
+        (key.to_vec(), 13_u32.encode()),
+    ]);
+    let middle = BTreeMap::from([
+        (well_known_keys::CODE.to_vec(), new.clone()),
+        (key.to_vec(), 14_u32.encode()),
+    ]);
+    let after =
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), new), (key.to_vec(), 15_u32.encode())]);
     let states = [before, middle, after.clone(), after];
-    let (directory, store, headers, mut authority, document) = setup_keeping(
+    let (directory, store, headers, mut authority, document) = tests::runtimes::setup_keeping(
         &states,
         serde_json::json!({}),
         serde_json::json!({}),
@@ -96,7 +100,13 @@ async fn result_status_pinned() {
     let genesis_hash = format!("{:x}", store.chain().genesis().hash());
     assert_eq!(tests::close(&store), Some(4093..=4093));
     for index in 1..3 {
-        append(&store, &mut authority, &headers[index], &states[index - 1], &states[index]);
+        tests::runtimes::append(
+            &store,
+            &mut authority,
+            &headers[index],
+            &states[index - 1],
+            &states[index],
+        );
     }
     assert_eq!(tests::close(&store), Some(4094..=4095));
     let head = authority.head().unwrap().clone();
@@ -309,7 +319,7 @@ async fn result_status_pinned() {
     )
     .await;
     let captured = reader.schema();
-    append(&store, &mut authority, &headers[3], &states[2], &states[3]);
+    tests::runtimes::append(&store, &mut authority, &headers[3], &states[2], &states[3]);
     assert_eq!(store.head().unwrap().0, 4096);
     let value: Value =
         serde_json::from_str(captured.metadata().get("shukuzo.status").unwrap()).unwrap();
@@ -323,13 +333,16 @@ async fn result_status_pinned() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn result_status_is_constant_size() {
-    let key = encode_storage_key_prefix("Values", "Count");
+    let key = frame_decode::storage::encode_storage_key_prefix("Values", "Count");
     let states: Vec<_> = (0..4_u32)
         .map(|value| {
-            BTreeMap::from([(CODE.to_vec(), ledger(1 + value / 2)), (key.to_vec(), value.encode())])
+            BTreeMap::from([
+                (well_known_keys::CODE.to_vec(), ledger(1 + value / 2)),
+                (key.to_vec(), value.encode()),
+            ])
         })
         .collect();
-    let (_directory, store, headers, mut authority, _document) = setup_keeping(
+    let (_directory, store, headers, mut authority, _document) = tests::runtimes::setup_keeping(
         &states,
         serde_json::json!({}),
         serde_json::json!({}),
@@ -365,11 +378,11 @@ async fn result_status_is_constant_size() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn empty_history_preserves_status_inputs() {
-    let state = BTreeMap::from([(CODE.to_vec(), ledger(1))]);
+    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), ledger(1))]);
     let (_directory, store, _, _document) =
         tests::closed(vec![state; 3], Default::default(), None, &[]);
     let head = store.authority_set().head().unwrap().clone();
-    let key = encode_storage_key_prefix("Values", "Count");
+    let key = frame_decode::storage::encode_storage_key_prefix("Values", "Count");
     let entry = Entry::Main(Entry::of(&key).into_owned());
     let session = tests::session(&store, 64 << 20).await;
     let (_, statement) = session

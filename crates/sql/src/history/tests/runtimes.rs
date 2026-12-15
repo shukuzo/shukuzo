@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, AsArray as _, FixedSizeBinaryArray, RecordBatch, StringArray};
-use arrow::compute::concat_batches;
 use datafusion::catalog::TableProvider;
 use datafusion::datasource::MemTable;
 use datafusion::execution::TaskContext;
@@ -19,12 +18,10 @@ use shukuzo_store::Store;
 use shukuzo_store::chain::Request;
 use shukuzo_store::finality::AuthoritySet;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_test_support::runtime::{embedded, metadata_code, trapping, version};
 use shukuzo_test_support::{history, spec};
 use shukuzo_test_utils::directory::Scratch;
-use sp_core::H256;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use sp_storage::well_known_keys::CODE;
+use sp_storage::well_known_keys;
 use sp_trie::{LayoutV1, TrieConfiguration as _};
 
 use crate::history::tests;
@@ -37,7 +34,7 @@ const MAX_QUERY_BYTES: usize = 1 << 20;
 pub(crate) async fn collect(context: &SessionContext, sql: &str) -> RecordBatch {
     let frame = context.sql(sql).await.unwrap();
     let schema = Arc::new(frame.schema().as_arrow().clone());
-    concat_batches(&schema, &frame.collect().await.unwrap()).unwrap()
+    arrow::compute::concat_batches(&schema, &frame.collect().await.unwrap()).unwrap()
 }
 
 pub(crate) fn setup(
@@ -92,7 +89,7 @@ fn setup_keeping_blocks_per_file(
         core::iter::repeat_n(&states[0], bootstrap as usize).chain(states).cloned().collect();
     let mut headers = history::chain(
         first - bootstrap,
-        H256::zero(),
+        sp_core::H256::zero(),
         states.iter().map(LayoutV1::<BlakeTwo256>::trie_root),
     );
     let forks: Vec<_> = headers
@@ -156,7 +153,10 @@ fn setup_keeping_blocks_per_file(
 
 /// Code whose embedded version prepares it at commit and whose every runtime call fails.
 pub(crate) fn failing() -> Vec<u8> {
-    embedded(trapping(), &version("failing", 2, 1, &[("Core", 4), ("Metadata", 1)]))
+    shukuzo_test_support::runtime::embedded(
+        shukuzo_test_support::runtime::trapping(),
+        &shukuzo_test_support::runtime::version("failing", 2, 1, &[("Core", 4), ("Metadata", 1)]),
+    )
 }
 
 pub(crate) fn append(
@@ -197,10 +197,10 @@ async fn runtime_columns_are_lazy_and_captured() {
     let old = tests::code(Vec::new());
     let invalid = failing();
     let states = [
-        BTreeMap::from([(CODE.to_vec(), old.clone())]),
-        BTreeMap::from([(CODE.to_vec(), invalid.clone())]),
-        BTreeMap::from([(CODE.to_vec(), old.clone())]),
-        BTreeMap::from([(CODE.to_vec(), old.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), old.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), invalid.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), old.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), old.clone())]),
     ];
     let (_directory, store, headers, mut authority, _document) =
         setup(&states, json!({}), json!({}), 0);
@@ -270,7 +270,7 @@ async fn runtime_columns_are_lazy_and_captured() {
         rows.column(2)
             .as_fixed_size_binary()
             .iter()
-            .map(|hash| H256::from_slice(hash.unwrap()))
+            .map(|hash| sp_core::H256::from_slice(hash.unwrap()))
             .collect::<Vec<_>>(),
         [old_hash, BlakeTwo256::hash(&invalid), old_hash],
     );
@@ -321,10 +321,10 @@ async fn open_after_the_code_change() {
     let old_hash = BlakeTwo256::hash(&old);
     let new_hash = BlakeTwo256::hash(&new);
     let states = [
-        BTreeMap::from([(Vec::from(CODE), old.clone())]),
-        BTreeMap::from([(Vec::from(CODE), old.clone())]),
-        BTreeMap::from([(Vec::from(CODE), new.clone())]),
-        BTreeMap::from([(Vec::from(CODE), new.clone())]),
+        BTreeMap::from([(Vec::from(well_known_keys::CODE), old.clone())]),
+        BTreeMap::from([(Vec::from(well_known_keys::CODE), old.clone())]),
+        BTreeMap::from([(Vec::from(well_known_keys::CODE), new.clone())]),
+        BTreeMap::from([(Vec::from(well_known_keys::CODE), new.clone())]),
     ];
     let (_directory, store, headers, mut authority, _) =
         setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
@@ -341,7 +341,7 @@ async fn open_after_the_code_change() {
     assert_eq!(output.column(0).as_primitive::<arrow::datatypes::UInt32Type>().values(), &[0, 3]);
     assert_eq!(output.column(1).as_primitive::<arrow::datatypes::UInt32Type>().values(), &[2, 3]);
     assert_eq!(
-        hashes.iter().map(|hash| H256::from_slice(hash.unwrap())).collect::<Vec<_>>(),
+        hashes.iter().map(|hash| sp_core::H256::from_slice(hash.unwrap())).collect::<Vec<_>>(),
         [old_hash, new_hash]
     );
     assert_eq!(tests::count(&context, "SELECT count(*) FROM runtimes a JOIN runtimes b ON a.code_hash=b.code_hash WHERE a.spec_version=1").await, 2);
@@ -358,14 +358,17 @@ async fn coalesce_equal_substitutes() {
         let old_hash = BlakeTwo256::hash(&old);
         let substitute_hash = BlakeTwo256::hash(&substitute);
         assert_eq!(old_hash != substitute_hash, distinct);
-        let future =
-            metadata_code(2, 1, shukuzo_test_support::runtime::pallets_metadata(Vec::new()));
+        let future = shukuzo_test_support::runtime::metadata_code(
+            2,
+            1,
+            shukuzo_test_support::runtime::pallets_metadata(Vec::new()),
+        );
         let states = [
-            BTreeMap::from([(CODE.to_vec(), old.clone())]),
-            BTreeMap::from([(CODE.to_vec(), old.clone())]),
-            BTreeMap::from([(CODE.to_vec(), old.clone())]),
-            BTreeMap::from([(CODE.to_vec(), old.clone())]),
-            BTreeMap::from([(CODE.to_vec(), old.clone())]),
+            BTreeMap::from([(well_known_keys::CODE.to_vec(), old.clone())]),
+            BTreeMap::from([(well_known_keys::CODE.to_vec(), old.clone())]),
+            BTreeMap::from([(well_known_keys::CODE.to_vec(), old.clone())]),
+            BTreeMap::from([(well_known_keys::CODE.to_vec(), old.clone())]),
+            BTreeMap::from([(well_known_keys::CODE.to_vec(), old.clone())]),
         ];
         let (_directory, store, headers, mut authority, _document) = setup(
             &states,
@@ -421,7 +424,7 @@ async fn runtime_inventory_names_more_wasm_than_the_query_can_hold() {
         .map(|version| {
             let mut wasm = padded.clone();
             wasm.extend([0, 2, 1, b'a' + version]);
-            BTreeMap::from([(CODE.to_vec(), wasm)])
+            BTreeMap::from([(well_known_keys::CODE.to_vec(), wasm)])
         })
         .collect();
     let (_directory, store, headers, mut authority, _document) =
@@ -467,12 +470,18 @@ async fn runtime_inventory_names_more_wasm_than_the_query_can_hold() {
     let mut hashes = Vec::new();
     while let Some(batch) = stream.try_next().await.unwrap() {
         assert_eq!(batch.num_rows(), 1, "row {}", hashes.len());
-        hashes.push(H256::from_slice(batch.column(0).as_fixed_size_binary().value(0)));
+        hashes.push(sp_core::H256::from_slice(batch.column(0).as_fixed_size_binary().value(0)));
     }
-    let expected: Vec<_> =
-        states.iter().take(states.len() - 1).map(|state| BlakeTwo256::hash(&state[CODE])).collect();
+    let expected: Vec<_> = states
+        .iter()
+        .take(states.len() - 1)
+        .map(|state| BlakeTwo256::hash(&state[well_known_keys::CODE]))
+        .collect();
     assert_eq!(hashes, expected);
-    assert!(states.iter().map(|state| state[CODE].len()).sum::<usize>() > MAX_QUERY_BYTES);
+    assert!(
+        states.iter().map(|state| state[well_known_keys::CODE].len()).sum::<usize>()
+            > MAX_QUERY_BYTES
+    );
     drop(stream);
     assert_eq!(pool.reserved(), 0);
     let mut session = tests::session(&store, MAX_QUERY_BYTES).await;
@@ -491,7 +500,8 @@ async fn runtime_inventory_names_more_wasm_than_the_query_can_hold() {
     let mut ordered = Vec::new();
     while let Some(batch) = stream.try_next().await.unwrap() {
         let hashes = batch.column(4).as_fixed_size_binary();
-        ordered.extend((0..batch.num_rows()).map(|row| H256::from_slice(hashes.value(row))));
+        ordered
+            .extend((0..batch.num_rows()).map(|row| sp_core::H256::from_slice(hashes.value(row))));
     }
     assert_eq!(ordered, expected);
 }
@@ -504,7 +514,7 @@ async fn sql_relations_use_configured_batch_size() {
         .map(|version| {
             let mut code = original.clone();
             code.extend([0, 2, 1, b'a' + version]);
-            BTreeMap::from([(CODE.to_vec(), code)])
+            BTreeMap::from([(well_known_keys::CODE.to_vec(), code)])
         })
         .collect();
     let (_directory, store, headers, mut authority, _document) =
@@ -546,7 +556,7 @@ async fn sql_relations_use_configured_batch_size() {
                     assert!(
                         batches.iter().all(|batch| (1..=batch_size).contains(&batch.num_rows()))
                     );
-                    let batch = concat_batches(&schema, &batches).unwrap();
+                    let batch = arrow::compute::concat_batches(&schema, &batches).unwrap();
                     assert!(batch.num_rows() > 1);
                     // Body availability can end a blocks batch before the row target.
                     if streams.is_some() {
@@ -603,7 +613,7 @@ async fn sql_relations_use_configured_batch_size() {
 #[tokio::test]
 async fn functions_read_prepared_code_by_hash() {
     let original = tests::code(Vec::new());
-    let states = [BTreeMap::from([(CODE.to_vec(), original.clone())])];
+    let states = [BTreeMap::from([(well_known_keys::CODE.to_vec(), original.clone())])];
     let (_directory, store, _headers, _authority, _document) =
         setup(&states, json!({}), json!({}), 0);
     let prepared = store.runtime(&original).unwrap();
@@ -649,7 +659,7 @@ fn metadata_context(store: &Arc<Store>, head: u32) -> SessionContext {
     context
 }
 
-#[derive(scale_info::TypeInfo, parity_scale_codec::Encode)]
+#[derive(parity_scale_codec::Encode, scale_info::TypeInfo)]
 struct Record<T> {
     member: T,
 }
@@ -660,7 +670,7 @@ type Eight<T> = Record<Record<Record<Record<Record<Record<Record<Record<T>>>>>>>
 async fn metadata_counts_each_named_record_once() {
     let ty = scale_info::meta_type::<Record<Record<Eight<Eight<Eight<Eight<u32>>>>>>>();
     let code = tests::code(vec![tests::tables::pallet("Nested", ty)]);
-    let state = BTreeMap::from([(CODE.to_vec(), code)]);
+    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
     let (_directory, store, _, _, _) = setup(&[state], json!({}), json!({}), 0);
     let rows = collect(&metadata_context(&store, 0), "SELECT type FROM metadata").await;
     let expected = format!("{}integer{}", "struct(member ".repeat(34), ")".repeat(34));
@@ -677,8 +687,14 @@ async fn metadata_keeps_one_run_across_unrelated_outer_changes() {
         unreachable!()
     };
     arms.variants[0].name = String::from("Added");
-    let before = BTreeMap::from([(CODE.to_vec(), metadata_code(1, 1, first.into()))]);
-    let after = BTreeMap::from([(CODE.to_vec(), metadata_code(2, 1, second.into()))]);
+    let before = BTreeMap::from([(
+        well_known_keys::CODE.to_vec(),
+        shukuzo_test_support::runtime::metadata_code(1, 1, first.into()),
+    )]);
+    let after = BTreeMap::from([(
+        well_known_keys::CODE.to_vec(),
+        shukuzo_test_support::runtime::metadata_code(2, 1, second.into()),
+    )]);
     let states = [before, after.clone(), after];
     let (_directory, store, headers, mut authority, _) = setup(&states, json!({}), json!({}), 0);
     append_remaining(&store, &mut authority, &headers, &states);
@@ -720,7 +736,10 @@ async fn metadata_dates_api_changes_from_the_upgrade_block() {
             }],
             docs: Vec::new(),
         });
-        BTreeMap::from([(CODE.to_vec(), metadata_code(spec, 1, runtime.into()))])
+        BTreeMap::from([(
+            well_known_keys::CODE.to_vec(),
+            shukuzo_test_support::runtime::metadata_code(spec, 1, runtime.into()),
+        )])
     };
     let mut states = vec![state(1, "old"); 4];
     states.extend(core::iter::repeat_n(state(2, "foo"), 2));
@@ -760,15 +779,16 @@ pub(crate) fn legacy_code(spec: u32) -> Vec<u8> {
             },
         }),
     );
-    metadata_code(spec, 1, old)
+    shukuzo_test_support::runtime::metadata_code(spec, 1, old)
 }
 
 #[tokio::test]
 async fn metadata_refuses_an_unread_runtime_or_family() {
     let old = legacy_code(2);
 
-    let mut states = vec![BTreeMap::from([(CODE.to_vec(), tests::code(Vec::new()))]); 4];
-    states.push(BTreeMap::from([(CODE.to_vec(), old.clone())]));
+    let mut states =
+        vec![BTreeMap::from([(well_known_keys::CODE.to_vec(), tests::code(Vec::new()))]); 4];
+    states.push(BTreeMap::from([(well_known_keys::CODE.to_vec(), old.clone())]));
     let (_directory, store, headers, mut authority, _) = setup(&states, json!({}), json!({}), 0);
     append_remaining(&store, &mut authority, &headers, &states);
     let frame = metadata_context(&store, 4).sql("SELECT * FROM metadata").await.unwrap();
@@ -785,10 +805,11 @@ async fn metadata_refuses_an_unread_runtime_or_family() {
         error: None,
         index: 7,
     }]);
-    for (code, reason) in
-        [(old, "metadata version 13"), (metadata_code(1, 1, broken), "is not an enum")]
-    {
-        let state = BTreeMap::from([(CODE.to_vec(), code)]);
+    for (code, reason) in [
+        (old, "metadata version 13"),
+        (shukuzo_test_support::runtime::metadata_code(1, 1, broken), "is not an enum"),
+    ] {
+        let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
         let (_directory, store, _, _, _) = setup(&[state], json!({}), json!({}), 0);
         let frame = metadata_context(&store, 0).sql("SELECT * FROM metadata").await.unwrap();
         let failure = frame.collect().await.unwrap_err();

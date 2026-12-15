@@ -29,20 +29,29 @@ struct Signature {
 }
 
 impl Signature {
-    fn method(&self) -> &Method {
+    fn parts(&self) -> (&Method, &[Tree]) {
         match self.resolved.definition.as_ref() {
-            Definition::Api(wire) => &wire.root,
-            Definition::View(wire) => &wire.root.0,
-            _ => unreachable!("call declaration holds an api or view method"),
+            Definition::Api(wire) => (&wire.root, &wire.definitions),
+            Definition::View(wire) => (&wire.root.0, &wire.definitions),
+            Definition::Storage { prefix: _, entry: _ }
+            | Definition::Call(_)
+            | Definition::Event(_)
+            | Definition::Error(_)
+            | Definition::Outer(_)
+            | Definition::Constant(_)
+            | Definition::Index(_)
+            | Definition::Extension(_) => {
+                unreachable!("call declaration holds an api or view method")
+            }
         }
     }
 
+    fn method(&self) -> &Method {
+        self.parts().0
+    }
+
     fn definitions(&self) -> &[Tree] {
-        match self.resolved.definition.as_ref() {
-            Definition::Api(wire) => &wire.definitions,
-            Definition::View(wire) => &wire.definitions,
-            _ => unreachable!("call declaration holds an api or view method"),
-        }
+        self.parts().1
     }
 
     fn parameter(&self, name: &str) -> Result<&Tree> {

@@ -1,20 +1,22 @@
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use shukuzo_core::merkle::{Entry, StorageBytes};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use frame_decode::storage;
 use parity_scale_codec::Encode as _;
+use sc_client_api::backend::{Backend as _, NewBlockState, TrieCacheContext};
 use scale_info::TypeInfo as _;
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
+use shukuzo_core::merkle::{Entry, StorageBytes};
 use sp_core::crypto::AccountId32;
+use sp_state_machine::Backend as _;
 
 use crate::import::Occurrence;
+use crate::store::tests::finalization;
 
 #[test]
 fn index_preparation_refuses_foreign_history_and_non_index_entries_without_writes() {
-    use crate::store::tests::Signed;
-    use crate::store::tests::finalization::snapshot;
-
-    let chain = Signed::new();
+    let chain = crate::store::tests::Signed::new();
     let directory = shukuzo_test_utils::directory::scratch();
     let foreign_directory = shukuzo_test_utils::directory::scratch();
     let store = chain.open(directory.path(), None);
@@ -28,7 +30,7 @@ fn index_preparation_refuses_foreign_history_and_non_index_entries_without_write
             .history(
                 &head,
                 &[crate::import::Requested {
-                    entries: std::collections::BTreeSet::from([index.clone()]),
+                    entries: BTreeSet::from([index.clone()]),
                     blocks: blocks.clone(),
                 }],
                 None,
@@ -40,7 +42,7 @@ fn index_preparation_refuses_foreign_history_and_non_index_entries_without_write
             .history(
                 &head,
                 &[crate::import::Requested {
-                    entries: std::collections::BTreeSet::from([index.clone()]),
+                    entries: BTreeSet::from([index.clone()]),
                     blocks: blocks.clone(),
                 }],
                 None,
@@ -48,7 +50,7 @@ fn index_preparation_refuses_foreign_history_and_non_index_entries_without_write
             .unwrap(),
     );
     let budget = Arc::new(Budget::new(1 << 20).unwrap());
-    let before = (snapshot(&store), snapshot(&foreign));
+    let before = (finalization::snapshot(&store), finalization::snapshot(&foreign));
     let published = (store.core().published.load_full(), foreign.core().published.load_full());
     for (capture, entry) in
         [(foreign_history, index.clone()), (Arc::clone(&history), Entry::Extrinsics)]
@@ -70,7 +72,7 @@ fn index_preparation_refuses_foreign_history_and_non_index_entries_without_write
             .unwrap_err();
         assert!(matches!(error, crate::StoreError::InvalidSource), "{error}");
         assert_eq!(calls.load(Ordering::Relaxed), 0);
-        assert_eq!((snapshot(&store), snapshot(&foreign)), before);
+        assert_eq!((finalization::snapshot(&store), finalization::snapshot(&foreign)), before);
         assert!(Arc::ptr_eq(&store.core().published.load_full(), &published.0));
         assert!(Arc::ptr_eq(&foreign.core().published.load_full(), &published.1));
         assert_eq!(budget.remaining(), budget.limit());
@@ -79,7 +81,7 @@ fn index_preparation_refuses_foreign_history_and_non_index_entries_without_write
         .prepare_lookup(history, index, Occurrence::Keys, blocks, &[&[]], &budget, &|| false)
         .unwrap_err();
     assert!(matches!(error, crate::StoreError::QueryClosed), "{error}");
-    assert_eq!((snapshot(&store), snapshot(&foreign)), before);
+    assert_eq!((finalization::snapshot(&store), finalization::snapshot(&foreign)), before);
     assert_eq!(budget.remaining(), budget.limit());
 }
 
@@ -99,28 +101,28 @@ struct Captured {
 }
 
 fn captured(first: u32, count: u32) -> Captured {
-    use frame_decode::storage::encode_storage_key_prefix;
-    use sc_client_api::backend::{Backend as _, NewBlockState, TrieCacheContext};
-    use sp_state_machine::Backend as _;
-    use sp_storage::well_known_keys::CODE;
-    use std::collections::BTreeSet;
-
     let code = crate::import::tests::kept::runtime(false);
-    let mut chain =
-        crate::store::tests::Signed::bootstrapped(vec![(None, vec![(CODE.to_vec(), Some(code))])]);
+    let mut chain = crate::store::tests::Signed::bootstrapped(vec![(
+        None,
+        vec![(sp_storage::well_known_keys::CODE.to_vec(), Some(code))],
+    )]);
     chain.headers[0].number = 1;
     let directory = shukuzo_test_utils::directory::scratch();
     let store = chain.open(directory.path(), None);
     let mut parent = chain.headers[0].clone();
     for number in 2..=first + count - 1 {
-        let key =
-            [encode_storage_key_prefix("Kept", "Written").as_slice(), account(number).as_slice()]
-                .concat();
+        let key = [
+            storage::encode_storage_key_prefix("Kept", "Written").as_slice(),
+            account(number).as_slice(),
+        ]
+        .concat();
         let (mut header, mut writes) = chain.child(&store, &parent, (&key, 0_u32.encode()), &[]);
         if first == 3 && matches!(number, 4 | 5) {
-            let repeated =
-                [encode_storage_key_prefix("Kept", "Written").as_slice(), account(3).as_slice()]
-                    .concat();
+            let repeated = [
+                storage::encode_storage_key_prefix("Kept", "Written").as_slice(),
+                account(3).as_slice(),
+            ]
+            .concat();
             writes.push((repeated, if number == 5 { Some(0_u32.encode()) } else { None }));
             header.state_root = store
                 .state_at(parent.hash(), TrieCacheContext::Untrusted)
@@ -161,7 +163,12 @@ fn captured(first: u32, count: u32) -> Captured {
 fn prepared(
     first: u32,
     count: u32,
-) -> (shukuzo_test_utils::directory::Scratch, Arc<crate::Store>, super::Index, Arc<Budget>) {
+) -> (
+    shukuzo_test_utils::directory::Scratch,
+    Arc<crate::Store>,
+    crate::import::index::prepare::Index,
+    Arc<Budget>,
+) {
     let Captured { directory, store, history, entry, blocks, budget } = captured(first, count);
     let index = store
         .prepare_lookup(history, entry, Occurrence::Keys, blocks, &[&[]], &budget, &|| true)
@@ -191,7 +198,7 @@ fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
             let kind = crate::file::Kind::Storage(kind.clone());
             closed.source(&kind, *range.start()).unwrap().0.record().file.hash()
         })
-        .collect::<std::collections::BTreeSet<_>>();
+        .collect::<BTreeSet<_>>();
     assert_eq!(closed_hashes.len(), 8);
     assert_eq!(store.core().open_files.get(), descriptors);
     drop(closed);
@@ -213,8 +220,7 @@ fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
             .unwrap();
         assert_eq!(index.files().count(), files, "blocks={count}");
         let source = Entry::Main(
-            Entry::of(&frame_decode::storage::encode_storage_key_prefix("Kept", "Written"))
-                .into_owned(),
+            Entry::of(&storage::encode_storage_key_prefix("Kept", "Written")).into_owned(),
         );
         let key = (account(33), &source, account(33)).encode();
         let bytes = key.len() + 5;
@@ -367,7 +373,7 @@ fn prepared_prefix_rows_keep_their_selected_files_after_catalogue_removal() {
     assert_eq!(
         rows.iter()
             .map(|row| { (row.block, crate::file::storage(row.payload()).unwrap().is_some(),) })
-            .collect::<std::collections::BTreeSet<_>>(),
+            .collect::<BTreeSet<_>>(),
         [(3, true), (4, false), (5, true)].into()
     );
 }
@@ -408,7 +414,7 @@ fn native_prepared(
 
 #[test]
 fn prepared_prefix_rows_cancel_during_an_empty_version_search() {
-    let prefix = frame_decode::storage::encode_storage_key_prefix("Kept", "Written");
+    let prefix = storage::encode_storage_key_prefix("Kept", "Written");
     let entry = Entry::Main(Entry::of(&prefix).into_owned());
     let source = (0..512)
         .flat_map(|number| {
@@ -439,7 +445,7 @@ fn prepared_prefix_rows_cancel_during_an_empty_version_search() {
 
 #[test]
 fn prepared_prefix_rows_materialize_without_searching_later_runs() {
-    let prefix = frame_decode::storage::encode_storage_key_prefix("Kept", "Written");
+    let prefix = storage::encode_storage_key_prefix("Kept", "Written");
     let entry = Entry::Main(Entry::of(&prefix).into_owned());
     let first = (account(0), &entry, account(0)).encode();
     let mut source = vec![
@@ -481,7 +487,7 @@ fn prepared_prefix_rows_materialize_without_searching_later_runs() {
 
 #[test]
 fn prepared_prefix_rows_admit_the_output_key_before_copying() {
-    let prefix = frame_decode::storage::encode_storage_key_prefix("Kept", "Written");
+    let prefix = storage::encode_storage_key_prefix("Kept", "Written");
     let member = account(2);
     let suffix = vec![0x33_u8; 4 << 20];
     let entry = Entry::Main(Entry::of(&prefix).into_owned());
@@ -503,7 +509,7 @@ fn prepared_prefix_rows_admit_the_output_key_before_copying() {
     let required = cursor.required().unwrap().unwrap();
     drop(cursor);
     assert!(cursor_bytes <= workspace, "the cursor retains no separate key");
-    let slots = (super::ROW_SLOTS - 1) * size_of::<crate::file::Row>();
+    let slots = (crate::import::index::prepare::ROW_SLOTS - 1) * size_of::<crate::file::Row>();
     let allowance = workspace + (required - cursor_bytes) + slots - 1;
     let held = budget.charge(budget.remaining() - allowance).unwrap();
     let mut admit = Charge::default();

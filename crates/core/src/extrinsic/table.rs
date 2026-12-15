@@ -218,19 +218,6 @@ impl DeclaredBody {
         &self.field
     }
 
-    /// Retained bytes held by this compiled body decoder.
-    pub fn retained_bytes(&self) -> usize {
-        size_of::<Self>()
-            + root_retained_bytes(self.address.as_ref())
-            + root_retained_bytes(self.signature.as_ref())
-            + self
-                .extensions
-                .iter()
-                .map(|(_, root)| root_retained_bytes(root.as_ref()))
-                .sum::<usize>()
-            + self.call.as_ref().map(Program::retained_bytes).unwrap_or(0)
-    }
-
     /// Decodes `encoded` directly into the aligned target `Struct` array.
     pub fn decode(
         &self,
@@ -667,10 +654,6 @@ impl BodyDecoders<'_, '_> {
         }
         Ok(())
     }
-}
-
-fn root_retained_bytes(root: Option<&RootProgram>) -> usize {
-    root.map(|root| root.program.retained_bytes()).unwrap_or(0)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

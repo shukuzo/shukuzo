@@ -289,7 +289,7 @@ async fn call_positions_identify_the_written_call_at_every_depth() {
 }
 
 #[tokio::test]
-async fn aliased_payload_reads_multiple_fields_with_one_physical_call() {
+async fn aliased_payload_reads_multiple_fields_with_one_scan() {
     let (_directory, store) = upgraded_ledger();
     let mut session = tests::session(&store, 64 << 20).await;
     let sql = "SELECT s['_0'] AS a, s['_1'] AS b, NOT s['_1'] AS c \
@@ -302,7 +302,7 @@ async fn aliased_payload_reads_multiple_fields_with_one_physical_call() {
         .find(|&row| types.value(row) == "physical_plan")
         .map(|row| plans.value(row))
         .expect("EXPLAIN includes physical_plan");
-    assert_eq!(physical.matches("call_tree(").count(), 1, "{physical}");
+    assert_eq!(physical.matches("History inputs").count(), 1, "{physical}");
     let rows = tests::rows(&mut session, sql).await;
     assert_eq!(rows.num_rows(), 1);
     assert_eq!(rows.column(0).as_primitive::<arrow::datatypes::UInt64Type>().value(0), 2);

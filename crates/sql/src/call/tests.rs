@@ -1,37 +1,45 @@
-use crate::call::{self, Pin};
-use crate::error::SqlError;
 use core::num::NonZeroU32;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
 use datafusion::common::DataFusionError;
+use frame_metadata::v15;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
 use sc_client_api::blockchain::Error;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_store::ErrorKind;
 use shukuzo_store::pruning::Pruning;
-use shukuzo_test_support::runtime::{empty_metadata, executor, metadata_code};
-use shukuzo_test_support::{generated, history, spec};
-use sp_core::H256;
+use shukuzo_test_support::{generated, history, runtime, spec};
 use sp_runtime::traits::BlakeTwo256;
-use sp_storage::well_known_keys::CODE;
-use sp_storage::{StateVersion, Storage};
+use sp_storage::{StateVersion, Storage, well_known_keys};
 use sp_trie::{LayoutV1, TrieConfiguration as _};
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+
+use crate::call::{self, Pin};
+use crate::error::SqlError;
 
 /// A block below the recorded first kept block and a block the store never held both refuse a
 /// pin as unavailable history, which Flight reports as `NotFound`.
 #[tokio::test]
 async fn refused_pins_are_unavailable() {
-    let top = BTreeMap::from([(CODE.to_vec(), metadata_code(1, 1, empty_metadata()))]);
-    let genesis = history::header(0, H256::zero(), LayoutV1::<BlakeTwo256>::trie_root(&top));
+    let top = BTreeMap::from([(
+        well_known_keys::CODE.to_vec(),
+        runtime::metadata_code(1, 1, runtime::empty_metadata()),
+    )]);
+    let genesis =
+        history::header(0, sp_core::H256::zero(), LayoutV1::<BlakeTwo256>::trie_root(&top));
     let next = history::child(&genesis, genesis.state_root);
     let forks = [spec::fork(0, (genesis.hash(), 0)), spec::fork(1, (next.hash(), 1))];
     let document = serde_json::to_vec(&spec::document("generated", top.clone(), &forks)).unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
     let pruning = Pruning { states: NonZeroU32::new(1), blocks: NonZeroU32::new(1) };
-    let chain =
-        shukuzo_store::chain::Request::new(&document, &executor(), NonZeroU32::new(32), None)
-            .unwrap()
-            .0;
+    let chain = shukuzo_store::chain::Request::new(
+        &document,
+        &runtime::executor(),
+        NonZeroU32::new(32),
+        None,
+    )
+    .unwrap()
+    .0;
     let store = shukuzo_store::testing::open(
         directory.path(),
         chain,
@@ -56,7 +64,7 @@ async fn refused_pins_are_unavailable() {
             tonic::Code::NotFound,
         ),
         (
-            store.pin_block(H256::repeat_byte(0xAB)).unwrap_err(),
+            store.pin_block(sp_core::H256::repeat_byte(0xAB)).unwrap_err(),
             ErrorKind::Unavailable,
             tonic::Code::NotFound,
         ),
@@ -81,11 +89,14 @@ async fn refused_pins_are_unavailable() {
 
 #[test]
 fn call_coverage_stays_at_the_captured_publication_during_import() {
-    let top = BTreeMap::from([(CODE.to_vec(), metadata_code(1, 1, empty_metadata()))]);
+    let top = BTreeMap::from([(
+        well_known_keys::CODE.to_vec(),
+        runtime::metadata_code(1, 1, runtime::empty_metadata()),
+    )]);
     let root = LayoutV1::<BlakeTwo256>::trie_root(&top);
     let headers = history::headers(
         0,
-        H256::zero(),
+        sp_core::H256::zero(),
         core::iter::repeat_n(
             (root, LayoutV1::<BlakeTwo256>::ordered_trie_root(Vec::<Vec<u8>>::new())),
             3,
@@ -95,10 +106,14 @@ fn call_coverage_stays_at_the_captured_publication_during_import() {
     let document =
         serde_json::to_vec(&spec::document("call-backfill", top.clone(), &forks)).unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
-    let chain =
-        shukuzo_store::chain::Request::new(&document, &executor(), NonZeroU32::new(32), None)
-            .unwrap()
-            .0;
+    let chain = shukuzo_store::chain::Request::new(
+        &document,
+        &runtime::executor(),
+        NonZeroU32::new(32),
+        None,
+    )
+    .unwrap()
+    .0;
     let store = shukuzo_store::testing::open(
         directory.path(),
         chain,
@@ -137,7 +152,7 @@ fn call_coverage_stays_at_the_captured_publication_during_import() {
     let pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
         Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(16 << 20));
     let inputs = [shukuzo_store::import::Requested {
-        entries: BTreeSet::from([Entry::Main(Entry::of(CODE).into_owned())]),
+        entries: BTreeSet::from([Entry::Main(Entry::of(well_known_keys::CODE).into_owned())]),
         blocks: 2..=2,
     }];
     let before = crate::tables::Statement::capture(&tables, &pool, &inputs);
@@ -175,25 +190,22 @@ fn call_coverage_stays_at_the_captured_publication_during_import() {
 
 #[tokio::test]
 async fn unread_post_state_api_reports_its_own_spec_and_interval() {
-    use frame_metadata::v15;
-    use scale_info::meta_type;
-
     let first_meta = v15::RuntimeMetadataV15::new(
         Vec::new(),
         v15::ExtrinsicMetadata {
             version: 4,
-            address_ty: meta_type::<()>(),
-            call_ty: meta_type::<()>(),
-            signature_ty: meta_type::<()>(),
-            extra_ty: meta_type::<()>(),
+            address_ty: scale_info::meta_type::<()>(),
+            call_ty: scale_info::meta_type::<()>(),
+            signature_ty: scale_info::meta_type::<()>(),
+            extra_ty: scale_info::meta_type::<()>(),
             signed_extensions: Vec::new(),
         },
-        meta_type::<()>(),
+        scale_info::meta_type::<()>(),
         Vec::new(),
         v15::OuterEnums {
-            call_enum_ty: meta_type::<()>(),
-            event_enum_ty: meta_type::<()>(),
-            error_enum_ty: meta_type::<()>(),
+            call_enum_ty: scale_info::meta_type::<()>(),
+            event_enum_ty: scale_info::meta_type::<()>(),
+            error_enum_ty: scale_info::meta_type::<()>(),
         },
         v15::CustomMetadata { map: BTreeMap::new() },
     );
@@ -201,41 +213,41 @@ async fn unread_post_state_api_reports_its_own_spec_and_interval() {
         Vec::new(),
         v15::ExtrinsicMetadata {
             version: 4,
-            address_ty: meta_type::<()>(),
-            call_ty: meta_type::<()>(),
-            signature_ty: meta_type::<()>(),
-            extra_ty: meta_type::<()>(),
+            address_ty: scale_info::meta_type::<()>(),
+            call_ty: scale_info::meta_type::<()>(),
+            signature_ty: scale_info::meta_type::<()>(),
+            extra_ty: scale_info::meta_type::<()>(),
             signed_extensions: Vec::new(),
         },
-        meta_type::<()>(),
+        scale_info::meta_type::<()>(),
         vec![v15::RuntimeApiMetadata {
             name: "Foo",
             methods: vec![v15::RuntimeApiMethodMetadata {
                 name: "bar",
                 inputs: vec![v15::RuntimeApiMethodParamMetadata {
                     name: "key",
-                    ty: meta_type::<u32>(),
+                    ty: scale_info::meta_type::<u32>(),
                 }],
-                output: meta_type::<()>(),
+                output: scale_info::meta_type::<()>(),
                 docs: Vec::new(),
             }],
             docs: Vec::new(),
         }],
         v15::OuterEnums {
-            call_enum_ty: meta_type::<()>(),
-            event_enum_ty: meta_type::<()>(),
-            error_enum_ty: meta_type::<()>(),
+            call_enum_ty: scale_info::meta_type::<()>(),
+            event_enum_ty: scale_info::meta_type::<()>(),
+            error_enum_ty: scale_info::meta_type::<()>(),
         },
         v15::CustomMetadata { map: BTreeMap::new() },
     );
     second_meta.apis[0].methods[0].output = u32::MAX.into();
-    let code_v1 = metadata_code(1, 1, first_meta.into());
-    let code_v2 = metadata_code(2, 1, second_meta.into());
+    let code_v1 = runtime::metadata_code(1, 1, first_meta.into());
+    let code_v2 = runtime::metadata_code(2, 1, second_meta.into());
     let (_directory, store, _, _) = crate::history::tests::imported(
         vec![
-            BTreeMap::from([(CODE.to_vec(), code_v1)]),
-            BTreeMap::from([(CODE.to_vec(), code_v2.clone())]),
-            BTreeMap::from([(CODE.to_vec(), code_v2)]),
+            BTreeMap::from([(well_known_keys::CODE.to_vec(), code_v1)]),
+            BTreeMap::from([(well_known_keys::CODE.to_vec(), code_v2.clone())]),
+            BTreeMap::from([(well_known_keys::CODE.to_vec(), code_v2)]),
         ],
         [Vec::new(), Vec::new(), Vec::new()],
         None,

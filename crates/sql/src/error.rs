@@ -1,6 +1,5 @@
 use core::{error, fmt};
 
-use crate::{flight, session};
 use arrow::error::ArrowError;
 use datafusion::common::{self, DataFusionError, Diagnostic};
 use datafusion::sql::sqlparser::parser::ParserError;
@@ -8,6 +7,8 @@ use shukuzo_core::schema::SchemaError;
 use shukuzo_kernel::limits::Depth;
 use shukuzo_store::{ErrorKind, StoreError};
 use tonic::{Code, Status};
+
+use crate::{flight, session};
 
 #[cfg(test)]
 mod tests;
@@ -313,7 +314,7 @@ impl Refusal {
     }
 
     /// A failure of the node itself, which no statement avoids.
-    fn defect(reason: impl fmt::Display) -> Self {
+    fn defect<Reason: fmt::Display>(reason: Reason) -> Self {
         Self::new(
             Code::Internal,
             format!(

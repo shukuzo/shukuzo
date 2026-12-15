@@ -12,7 +12,6 @@ use datafusion::catalog::{MemTable, TableProvider as _};
 use datafusion::common::{DataFusionError, ParamValues};
 use datafusion::physical_plan::ExecutionPlanProperties as _;
 use datafusion::prelude::SessionContext;
-use frame_decode::storage::encode_storage_key_prefix;
 use frame_metadata::v15;
 use futures::TryStreamExt as _;
 use parity_scale_codec::Encode;
@@ -30,8 +29,7 @@ use sp_core::{H256, Pair as _};
 use sp_runtime::generic::Preamble;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_runtime::{Justifications, MultiAddress, OpaqueExtrinsic};
-use sp_storage::well_known_keys::CODE;
-use sp_storage::{StateVersion, Storage};
+use sp_storage::{StateVersion, Storage, well_known_keys};
 
 use crate::block;
 use crate::history::tests::bodies::{self, Call, Ledger};
@@ -65,10 +63,10 @@ async fn preserve_captured_values() {
     let mut next = old.clone();
     next.extend([0, 2, 1, b'x']);
     let states = [
-        BTreeMap::from([(CODE.to_vec(), old.clone())]),
-        BTreeMap::from([(CODE.to_vec(), next.clone())]),
-        BTreeMap::from([(CODE.to_vec(), next.clone())]),
-        BTreeMap::from([(CODE.to_vec(), old.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), old.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), next.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), next.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), old.clone())]),
     ];
     let (_directory, store, headers, mut authority, _document) =
         runtimes::setup(&states, json!({}), json!({}), 0);
@@ -192,10 +190,10 @@ async fn block_columns_are_lazy() {
     let old = tests::code(Vec::new());
     let invalid = runtimes::failing();
     let states = [
-        BTreeMap::from([(CODE.to_vec(), old.clone())]),
-        BTreeMap::from([(CODE.to_vec(), invalid.clone())]),
-        BTreeMap::from([(CODE.to_vec(), old.clone())]),
-        BTreeMap::from([(CODE.to_vec(), old.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), old.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), invalid.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), old.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), old.clone())]),
     ];
     let (_directory, store, headers, mut authority, _document) =
         runtimes::setup(&states, json!({}), json!({}), 0);
@@ -330,7 +328,7 @@ async fn preserve_closed_bodies() {
             Vec::new(),
         ];
         let (directory, store, proven, _) = tests::closed(
-            vec![BTreeMap::from([(CODE.to_vec(), runtime)]); 3],
+            vec![BTreeMap::from([(well_known_keys::CODE.to_vec(), runtime)]); 3],
             bodies.clone(),
             None,
             &[],
@@ -532,13 +530,13 @@ async fn preserve_closed_bodies() {
 
 #[tokio::test]
 async fn block_batches_stay_within_batch_bytes() {
-    let encoded = vec![0u8; 5 << 20].encode();
+    let encoded = vec![0_u8; 5 << 20].encode();
     let body = || vec![OpaqueExtrinsic::from_bytes(&encoded).unwrap()];
     let code = tests::code(Vec::new());
     let setup = tests::Setup { format: None, snapshots: &[], close: false };
     let (_directory, store, proven, _) = tests::bootstrapped(
         code.clone(),
-        vec![BTreeMap::from([(CODE.to_vec(), code)]); 4],
+        vec![BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]); 4],
         [Vec::new(), body(), body(), body()],
         &setup,
     );
@@ -577,7 +575,7 @@ fn timestamp_code(duration: u64) -> (Vec<u8>, Vec<u8>) {
     );
     metadata.pallets[0].name = String::from("Timestamp");
     metadata.pallets[0].storage.as_mut().unwrap().prefix = String::from("Storage");
-    let key = Vec::from(encode_storage_key_prefix("Storage", "Now"));
+    let key = Vec::from(frame_decode::storage::encode_storage_key_prefix("Storage", "Now"));
     (shukuzo_test_support::runtime::timed_code(1, 1, metadata.into(), duration), key)
 }
 
@@ -585,7 +583,10 @@ fn timestamp_code(duration: u64) -> (Vec<u8>, Vec<u8>) {
 async fn block_timestamps_follow_slots_across_closing() {
     let (code, key) = timestamp_code(10);
     let states = [10_u64, 20, 20, 5, 30, 40].map(|value| {
-        BTreeMap::from([(CODE.to_vec(), code.clone()), (key.clone(), value.encode())])
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), code.clone()),
+            (key.clone(), value.encode()),
+        ])
     });
     let (directory, store, headers, mut authority, document) =
         runtimes::setup(&states, json!({}), json!({}), 0);
@@ -678,8 +679,12 @@ async fn block_timestamps_follow_slots_across_closing() {
     .await;
     assert_eq!(bounded.control().blocks_read(), 2);
 
-    let states = [10_u64, 20, 5]
-        .map(|time| BTreeMap::from([(CODE.to_vec(), code.clone()), (key.clone(), time.encode())]));
+    let states = [10_u64, 20, 5].map(|time| {
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), code.clone()),
+            (key.clone(), time.encode()),
+        ])
+    });
     let (_directory, store, _, _) = tests::closed(states.into(), Default::default(), None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     *session.state_mut().config_mut() = session.state().config().clone().with_batch_size(1);
@@ -707,10 +712,11 @@ async fn number_filter_reads_only_its_source() {
     // page and block 1022's differ; the two starts move the page boundary. The head ends the
     // segment after the file, so the reopen reads the drained header outside the file.
     for first in [2, 34] {
-        let states = vec![
-            BTreeMap::from([(CODE.to_vec(), tests::code(Vec::new()))]);
-            (1056 - first) as usize
-        ];
+        let states =
+            vec![
+                BTreeMap::from([(well_known_keys::CODE.to_vec(), tests::code(Vec::new()))]);
+                (1056 - first) as usize
+            ];
         let (directory, store, headers, mut authority, document) =
             runtimes::setup_with_blocks_per_file(&states, json!({}), json!({}), first, 1024);
         for point in 0..states.len() {
@@ -845,7 +851,7 @@ async fn a_timestamp_bound_reads_only_what_it_selects() {
         (0..count)
             .map(|second| {
                 BTreeMap::from([
-                    (CODE.to_vec(), code.clone()),
+                    (well_known_keys::CODE.to_vec(), code.clone()),
                     (key.clone(), (1_000 * second).encode()),
                 ])
             })
@@ -1050,7 +1056,8 @@ async fn a_timestamp_bound_reads_only_what_it_selects() {
 
 #[tokio::test]
 async fn one_statement_keeps_body_absence_between_two_scans_and_an_import() {
-    let states = vec![BTreeMap::from([(CODE.to_vec(), tests::code(Vec::new()))]); 3];
+    let states =
+        vec![BTreeMap::from([(well_known_keys::CODE.to_vec(), tests::code(Vec::new()))]); 3];
     let body = vec![OpaqueExtrinsic::from_bytes(&vec![4_u8, 1, 2, 3].encode()).unwrap()];
     let bodies = [Vec::new(), Vec::new(), body.clone()];
     let (_sender_directory, sender, proven, document) =
@@ -1135,7 +1142,8 @@ fn proof_at(statement: &crate::tables::Statement, block: u32) -> Option<Vec<u8>>
 
 #[tokio::test]
 async fn one_statement_keeps_block_revision_between_two_scans_and_closing() {
-    let states = vec![BTreeMap::from([(CODE.to_vec(), tests::code(Vec::new()))]); 288];
+    let states =
+        vec![BTreeMap::from([(well_known_keys::CODE.to_vec(), tests::code(Vec::new()))]); 288];
     let (_directory, store, headers, mut authority, _document) =
         runtimes::setup_with_blocks_per_file(&states, json!({}), json!({}), 0, 288);
     for point in 1..256 {
@@ -1212,7 +1220,7 @@ async fn one_statement_keeps_block_revision_between_two_scans_and_closing() {
 
 #[tokio::test]
 async fn one_statement_keeps_gap_revision_through_file_replacement() {
-    let state = BTreeMap::from([(CODE.to_vec(), tests::code(Vec::new()))]);
+    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), tests::code(Vec::new()))]);
     let (_source_directory, source, proven, document) =
         tests::closed(vec![state.clone(); 3], [Vec::new(), Vec::new(), Vec::new()], None, &[]);
     let headers = proven.blocks().iter().map(|head| head.header().clone()).collect::<Vec<_>>();
@@ -1270,7 +1278,9 @@ async fn one_statement_keeps_gap_revision_through_file_replacement() {
         store.commit_operation(operation).unwrap();
     }
     for kind in [
-        Kind::Storage(file::Storage::Snapshot(Entry::Main(Entry::of(CODE).into_owned()))),
+        Kind::Storage(file::Storage::Snapshot(Entry::Main(
+            Entry::of(well_known_keys::CODE).into_owned(),
+        ))),
         Kind::Chain(file::Chain::Merkle),
     ] {
         let _ = store.pin(&kind, 4095).unwrap().reader().unwrap();
@@ -1284,7 +1294,7 @@ async fn one_statement_keeps_gap_revision_through_file_replacement() {
     .unwrap();
     assert_eq!(store.justification_floor().unwrap(), Some(4092));
     assert_eq!(store.justified().unwrap(), Some(4095));
-    for shukuzo_store::testing::KeptFile { kind, from, file: _ } in source.files(None, 4092, 4096).unwrap().into_iter().filter(|shukuzo_store::testing::KeptFile { kind, from: _, file: _ }| matches!(kind, Kind::Chain(file::Chain::Merkle)) || matches!(kind, Kind::Storage(file::Storage::Snapshot(entry)|file::Storage::Changes(entry)) if *entry == Entry::Main(Entry::of(CODE).into_owned()))) {
+    for shukuzo_store::testing::KeptFile { kind, from, file: _ } in source.files(None, 4092, 4096).unwrap().into_iter().filter(|shukuzo_store::testing::KeptFile { kind, from: _, file: _ }| matches!(kind, Kind::Chain(file::Chain::Merkle)) || matches!(kind, Kind::Storage(file::Storage::Snapshot(entry)|file::Storage::Changes(entry)) if *entry == Entry::Main(Entry::of(well_known_keys::CODE).into_owned()))) {
         let _ = shukuzo_store::close::testing::copy_test(&source, &store, &kind, from, proven.budget().unwrap()).unwrap();
     }
     let session = tests::session(&store, 64 << 20).await;
@@ -1348,7 +1358,7 @@ async fn one_statement_keeps_gap_revision_through_file_replacement() {
     );
     assert_ne!(before, store.pin(&Kind::Chain(file::Chain::Block), 4092).unwrap().file());
     let visible = store.availability(4092..=4095, store.head().unwrap().0).unwrap();
-    let required = BTreeSet::from([Entry::Main(Entry::of(CODE).into_owned())]);
+    let required = BTreeSet::from([Entry::Main(Entry::of(well_known_keys::CODE).into_owned())]);
     assert_eq!(
         shukuzo_store::availability::require(&visible, &required).unwrap_err().kind(),
         ErrorKind::Unavailable
@@ -1388,7 +1398,7 @@ async fn reversed_blocks_keep_runtime_runs_and_limits() {
     );
     let states = [&first, &first, &second, &second]
         .into_iter()
-        .map(|code| BTreeMap::from([(CODE.to_vec(), code.clone())]))
+        .map(|code| BTreeMap::from([(well_known_keys::CODE.to_vec(), code.clone())]))
         .collect::<Vec<_>>();
     let (_directory, store, headers, mut authority, _document) =
         runtimes::setup(&states, json!({}), json!({}), 0);
@@ -1489,7 +1499,7 @@ async fn block_gather_bounds_four_oversized_native_bodies() {
     let setup = tests::Setup { format: None, snapshots: &[], close: false };
     let (_directory, store, _, _) = tests::bootstrapped(
         code.clone(),
-        vec![BTreeMap::from([(CODE.to_vec(), code)]); 5],
+        vec![BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]); 5],
         [Vec::new(), one, two, three, four],
         &setup,
     );
@@ -1564,12 +1574,12 @@ async fn code_hashes_follow_three_runtimes_both_ways() {
     for runs in [&[0, 0, 1, 1, 2, 2][..], &[0, 0, 0, 0]] {
         let states = runs
             .iter()
-            .map(|&code| BTreeMap::from([(CODE.to_vec(), codes[code].clone())]))
+            .map(|&code| BTreeMap::from([(well_known_keys::CODE.to_vec(), codes[code].clone())]))
             .collect::<Vec<_>>();
         let (_directory, store, headers, mut authority, _document) =
             runtimes::setup(&states, json!({}), json!({}), 0);
         runtimes::append_remaining(&store, &mut authority, &headers, &states);
-        let stored = |block: usize| BlakeTwo256::hash(&states[block][CODE]);
+        let stored = |block: usize| BlakeTwo256::hash(&states[block][well_known_keys::CODE]);
         let mut single = BTreeMap::new();
         for batch_size in [1, 2, 4, 8192] {
             let mut session = tests::session(&store, 64 << 20).await;
@@ -1617,9 +1627,13 @@ fn register(context: &SessionContext, session: &Session, name: &str, blocks: Ran
 async fn temporal_timestamp_comes_from_the_executing_declaration() {
     let (old, key) = timestamp_code(20);
     let new = tests::code(Vec::new());
-    let mut states = [10_u64, 20, 30]
-        .map(|time| BTreeMap::from([(Vec::from(CODE), new.clone()), (key.clone(), time.encode())]));
-    assert!(states[0].insert(Vec::from(CODE), old).is_some());
+    let mut states = [10_u64, 20, 30].map(|time| {
+        BTreeMap::from([
+            (Vec::from(well_known_keys::CODE), new.clone()),
+            (key.clone(), time.encode()),
+        ])
+    });
+    assert!(states[0].insert(Vec::from(well_known_keys::CODE), old).is_some());
     let (_directory, store, headers, mut authority, _document) =
         runtimes::setup(&states, json!({}), json!({}), 0);
     for point in 1..states.len() {
@@ -1646,7 +1660,10 @@ async fn temporal_timestamp_comes_from_the_executing_declaration() {
 async fn temporal_version_keeps_the_slot_prefix_after_reopen() {
     let (runtime, key) = timestamp_code(20);
     let states = [10_u64, 20, 30, 29, 40].map(|time| {
-        BTreeMap::from([(Vec::from(CODE), runtime.clone()), (key.clone(), time.encode())])
+        BTreeMap::from([
+            (Vec::from(well_known_keys::CODE), runtime.clone()),
+            (key.clone(), time.encode()),
+        ])
     });
     let (directory, store, headers, mut authority, document) =
         runtimes::setup(&states, json!({}), json!({}), 0);
@@ -1722,7 +1739,10 @@ async fn temporal_version_keeps_the_slot_prefix_after_reopen() {
 async fn a_date_is_its_first_instant_in_utc() {
     let (runtime, key) = timestamp_code(DAY / 2);
     let states = [DAY - 2, DAY - 1, DAY, DAY + 1].map(|time| {
-        BTreeMap::from([(Vec::from(CODE), runtime.clone()), (key.clone(), time.encode())])
+        BTreeMap::from([
+            (Vec::from(well_known_keys::CODE), runtime.clone()),
+            (key.clone(), time.encode()),
+        ])
     });
     let (_directory, store, headers, mut authority, _) =
         runtimes::setup(&states, json!({}), json!({}), 0);
@@ -1803,7 +1823,10 @@ async fn temporal_block_coverage_follows_the_authored_number() {
 async fn the_first_timed_block_bounds_a_window_before_capture() {
     let (runtime, key) = timestamp_code(1000);
     let states = [11_u64, 12, 13].map(|value| {
-        BTreeMap::from([(CODE.to_vec(), runtime.clone()), (key.clone(), value.encode())])
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), runtime.clone()),
+            (key.clone(), value.encode()),
+        ])
     });
     let (_directory, store, _, _) = tests::closed(Vec::from(states), Default::default(), None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
@@ -1886,7 +1909,8 @@ async fn the_first_timed_block_bounds_a_window_before_capture() {
 #[tokio::test]
 async fn temporal_timestamp_coverage_is_checked_before_limit_zero() {
     let (runtime, key) = timestamp_code(0);
-    let state = BTreeMap::from([(Vec::from(CODE), runtime), (key, 542_u64.encode())]);
+    let state =
+        BTreeMap::from([(Vec::from(well_known_keys::CODE), runtime), (key, 542_u64.encode())]);
     let (_directory, store, headers, mut authority, _document) =
         runtimes::setup(&[state.clone(), state.clone()], json!({}), json!({}), 0);
     runtimes::append(&store, &mut authority, &headers[1], &state, &state);

@@ -1,13 +1,13 @@
-use crate::history::tests::runtimes::{append, setup};
-use crate::history::tests::{point_read::counters, rows, session};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use arrow::array::{AsArray as _, RecordBatch};
 use arrow::datatypes::{Int64Type, UInt32Type, UInt64Type};
 use frame_metadata::v14;
 use parity_scale_codec::Encode as _;
-use scale_info::meta_type;
 use shukuzo_store::Store;
-use std::collections::BTreeMap;
-use std::sync::Arc;
+
+use crate::history::tests;
 
 fn key(id: u32) -> Vec<u8> {
     let prefix = frame_decode::storage::encode_storage_key_prefix("Ledger", "Map");
@@ -19,7 +19,7 @@ fn stored(count: u32) -> (shukuzo_test_utils::directory::Scratch, Arc<Store>) {
         v14::StorageEntryMetadata {
             name: "Number",
             modifier: v14::StorageEntryModifier::Default,
-            ty: v14::StorageEntryType::Plain(meta_type::<u32>()),
+            ty: v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
             default: 0_u32.encode(),
             docs: Vec::new(),
         },
@@ -28,8 +28,8 @@ fn stored(count: u32) -> (shukuzo_test_utils::directory::Scratch, Arc<Store>) {
             modifier: v14::StorageEntryModifier::Optional,
             ty: v14::StorageEntryType::Map {
                 hashers: vec![v14::StorageHasher::Blake2_128Concat],
-                key: meta_type::<u32>(),
-                value: meta_type::<u64>(),
+                key: scale_info::meta_type::<u32>(),
+                value: scale_info::meta_type::<u64>(),
             },
             default: Vec::new(),
             docs: Vec::new(),
@@ -69,11 +69,17 @@ fn stored(count: u32) -> (shukuzo_test_utils::directory::Scratch, Arc<Store>) {
     states.push(state);
     states.push(states[1].clone());
     let (directory, store, headers, mut authority, _) =
-        setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
+        tests::runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
     for point in 1..states.len() {
-        append(&store, &mut authority, &headers[point], &states[point - 1], &states[point]);
+        tests::runtimes::append(
+            &store,
+            &mut authority,
+            &headers[point],
+            &states[point - 1],
+            &states[point],
+        );
     }
-    let _ = super::close(&store);
+    let _ = tests::close(&store);
     (directory, store)
 }
 
@@ -98,7 +104,7 @@ async fn and_entry_at_read_as_a_closed_block() {
     let mut observations = Vec::new();
     for size in [16, 256] {
         let (_directory, store) = stored(size);
-        let mut session = session(&store, 64 << 20).await;
+        let mut session = tests::session(&store, 64 << 20).await;
         for (name, head, closed) in [
             (
                 "Number",
@@ -118,8 +124,8 @@ async fn and_entry_at_read_as_a_closed_block() {
                     .to_owned(),
             ),
         ] {
-            let actual = values(&rows(&mut session, &head).await);
-            let expected = values(&rows(&mut session, &closed).await);
+            let actual = values(&tests::rows(&mut session, &head).await);
+            let expected = values(&tests::rows(&mut session, &closed).await);
             let correct = match name {
                 "Number" => {
                     actual.num_rows() == 1
@@ -146,10 +152,12 @@ async fn and_entry_at_read_as_a_closed_block() {
             };
             let mut costs = Vec::new();
             for sql in [&head, &closed] {
-                let explained = rows(&mut session, &format!("EXPLAIN ANALYZE {sql}")).await;
+                let explained = tests::rows(&mut session, &format!("EXPLAIN ANALYZE {sql}")).await;
                 costs.push(
                     ["bytes_scanned", "payloads_read", "metadata_frames_read", "payloads_cached"]
-                        .map(|name| counters(&explained, name).into_iter().sum::<f64>()),
+                        .map(|name| {
+                            tests::point_read::counters(&explained, name).into_iter().sum::<f64>()
+                        }),
                 );
             }
             observations.push((

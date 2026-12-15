@@ -15,7 +15,6 @@ use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{Column, DataFusionError, Result, ScalarValue};
 use datafusion::datasource::provider_as_source;
 use datafusion::execution::TaskContext;
-use datafusion::functions::core::expr_fn;
 use datafusion::logical_expr::{
     self, Expr, LogicalPlanBuilder, TableProviderFilterPushDown, TableType,
 };
@@ -33,9 +32,9 @@ use shukuzo_core::decode::program::{Program, ScannedMember, Selection};
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, Key};
 use shukuzo_core::schema::SchemaError;
-use shukuzo_core::schema::alignment::{AlignmentError, Declaration, Domain};
+use shukuzo_core::schema::alignment::{AlignmentError, FieldMode, Shape};
 use shukuzo_store::availability::Provenance;
-use shukuzo_store::code::declared::{Kind, Resolved};
+use shukuzo_store::code::declared::{Kind, Resolved, StorageName};
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::{Direction, History, Occurrence};
 use shukuzo_store::{ErrorKind, ReadView, StoreError, schema};
@@ -43,11 +42,9 @@ use shukuzo_store::{ErrorKind, ReadView, StoreError, schema};
 use crate::lookup::{self, Prepared};
 use crate::relation::{self, Exact};
 use crate::session::control::StatementControl;
-use crate::tables::{self, Statement};
+use crate::tables::Statement;
 use crate::{block, calls, error, history, session, status, table};
 
-/// The width of a runtime metadata identity in bytes.
-const IDENTITY_BYTES: usize = tables::IDENTITY_LEN;
 /// Maximum pallet tag values tracked in an event runtime's direct-event table.
 const PALLET_TAGS_LEN: usize = 256;
 /// Scratch budget slots per run during event reader preparation.
@@ -86,17 +83,22 @@ pub(crate) struct Reader {
     view: ReadView,
     head: Finalized,
     runs: Vec<Run>,
+    single: Option<Resolved>,
     allocation: Charge,
 }
 
 pub(crate) struct Run {
     blocks: RangeInclusive<u32>,
-    identity: [u8; IDENTITY_BYTES],
-    storage: Resolved,
-    source: Entry,
+    name: StorageName,
+    selected: Selected,
+}
+
+pub(crate) struct RecordScan {
     scan: Program,
     keyed: [bool; PALLET_TAGS_LEN],
     selected: Selected,
+    storage: Resolved,
+    allocation: Charge,
 }
 
 const _: () = assert!(
@@ -104,6 +106,7 @@ const _: () = assert!(
     "event runs are stored in a Vec per reader; bound their inline footprint",
 );
 
+#[derive(Clone, Copy)]
 enum Selected {
     All,
     Arm([u8; 2]),
@@ -121,36 +124,37 @@ impl Reader {
             history::charge(&history, size_of::<Self>()).map_err(error::external("events"))?;
         let mut runs: Vec<Run> = Vec::new();
         if !blocks.is_empty() {
+            let mut declarations = allocation.split(0);
             let declared = error::declared::Rule::Events.read(
                 &statement.view,
                 &blocks,
                 written,
-                &mut allocation,
+                &mut declarations,
             )?;
+            let mut previous = None;
             for selected in declared {
                 let first = (*selected.blocks.start()).max(*blocks.start());
                 let span = first..=(*selected.blocks.end()).min(*blocks.end());
                 let outcomes =
                     selected.resolution.expect("the read requires a declared event source");
-                let identity = outcomes.identity;
-                if let Some(run) = runs.last_mut().filter(|run| {
-                    run.identity == identity && run.blocks.end().checked_add(1) == Some(first)
-                }) {
+                if previous == Some(outcomes.identity)
+                    && let Some(run) = runs.last_mut()
+                    && run.blocks.end().checked_add(1) == Some(first)
+                {
                     run.blocks = *run.blocks.start()..=*span.end();
                     continue;
                 }
-                let source_name =
-                    outcomes.event_source().expect("the read requires one event entry");
-                let source = Entry::Main(Key::Prefix(source_name.prefix));
-                let storage = statement
-                    .view
-                    .storage_at(source_name, first, &mut allocation)
-                    .map_err(at_block(first))?;
-                let last = *span.end();
-                let run = Run::compile(span, &identity, source, storage, &mut allocation)
-                    .map_err(|failure| run_error(first, last, failure))?;
+                previous = Some(outcomes.identity);
+                let name = outcomes
+                    .events
+                    .expect("the event source is declared")
+                    .pop()
+                    .expect("the read requires one event entry");
+                allocation.absorb(declarations.split(name.pallet.len() + name.name.len()));
+                let run = Run { blocks: span, name, selected: Selected::All };
                 keep(&mut runs, run, &mut allocation).map_err(at_block(first))?;
             }
+            drop(declarations);
             for run in &runs {
                 let first = *run.blocks.start();
                 let mut scratch = allocation.split(0);
@@ -159,7 +163,7 @@ impl Reader {
                     .map_err(StoreError::from)
                     .map_err(at_block(first))?;
                 history
-                    .require(&BTreeSet::from([run.source.clone()]), run.blocks.clone(), None)
+                    .require(&BTreeSet::from([run.source()]), run.blocks.clone(), None)
                     .map_err(error::external("events"))?;
             }
         }
@@ -167,6 +171,7 @@ impl Reader {
             view: statement.view.clone(),
             head: statement.tables.head.clone(),
             runs,
+            single: None,
             allocation,
         })
     }
@@ -188,10 +193,18 @@ impl Reader {
             .get(self.runs.partition_point(|run| *run.blocks.end() < block))
             .filter(|run| run.blocks.contains(&block))
     }
+
+    fn admit(&self) -> Result<Charge> {
+        self.allocation
+            .budget()
+            .ok_or(StoreError::MissingAdmission)
+            .and_then(|budget| budget.charge(0).map_err(StoreError::from))
+            .map_err(error::external("events"))
+    }
 }
 
 pub(crate) fn records_from_row<R, F: FnOnce(Records<'_>, &mut Charge) -> Result<R>>(
-    run: &Run,
+    run: &RecordScan,
     block: u32,
     row: Option<&shukuzo_store::file::Row>,
     witnesses: Option<&[(u32, Witness)]>,
@@ -211,7 +224,7 @@ pub(crate) fn records_from_row<R, F: FnOnce(Records<'_>, &mut Charge) -> Result<
 }
 
 fn open_records<'input, R, F: FnOnce(Records<'input>, &mut Charge) -> Result<R>>(
-    run: &'input Run,
+    run: &'input RecordScan,
     block: u32,
     bytes: Option<&'input [u8]>,
     witnesses: Option<&'input [(u32, Witness)]>,
@@ -238,7 +251,7 @@ fn open_records<'input, R, F: FnOnce(Records<'input>, &mut Charge) -> Result<R>>
 
 /// One block's validated event records borrowing the captured storage row.
 pub(crate) struct Records<'input> {
-    run: &'input Run,
+    run: &'input RecordScan,
     block: u32,
     count: u32,
     input: &'input [u8],
@@ -306,7 +319,7 @@ fn run_error(first: u32, last: u32, failure: StoreError) -> DataFusionError {
 }
 
 fn visit_record<'input, F: FnMut(Record<'input>) -> Result<()>>(
-    run: &Run,
+    run: &RecordScan,
     block: u32,
     witnesses: &mut Option<&'input [(u32, Witness)]>,
     index: u32,
@@ -343,21 +356,33 @@ impl Run {
         &self.blocks
     }
 
-    pub(crate) const fn storage(&self) -> &Resolved {
-        &self.storage
+    pub(crate) const fn source(&self) -> Entry {
+        Entry::Main(Key::Prefix(self.name.prefix))
     }
 
-    pub(crate) const fn source(&self) -> &Entry {
-        &self.source
+    pub(crate) fn scan(&self, reader: &Reader, charge: &mut Charge) -> Result<RecordScan> {
+        let mut allocation = charge.split(0);
+        let storage = match &reader.single {
+            Some(storage) => storage.clone(),
+            None => self.storage(&reader.view, &mut allocation)?,
+        };
+        RecordScan::try_new(storage, self.selected, allocation)
+            .map_err(|failure| run_error(*self.blocks.start(), *self.blocks.end(), failure))
     }
 
-    fn compile(
-        blocks: RangeInclusive<u32>,
-        identity: &[u8; IDENTITY_BYTES],
-        source: Entry,
+    fn storage(&self, view: &ReadView, charge: &mut Charge) -> Result<Resolved> {
+        let first = *self.blocks.start();
+        view.storage_at(&self.name, first, charge).map_err(at_block(first))
+    }
+}
+
+impl RecordScan {
+    fn try_new(
         storage: Resolved,
-        charge: &mut Charge,
+        selected: Selected,
+        mut allocation: Charge,
     ) -> Result<Self, StoreError> {
+        allocation.grow(size_of::<Self>())?;
         let (record, direct, _) = storage.event_record()?;
         let keyed = storage.event_keyed()?;
         let field = Arc::new(Field::new("record", DataType::Null, true));
@@ -365,18 +390,10 @@ impl Run {
             &record,
             &Selection::new(field),
             |site| Ok(if core::ptr::eq(site.tree, direct) { Some(0) } else { None }),
-            charge,
+            &mut allocation,
         )
         .map_err(alignment_error)?;
-        Ok(Self {
-            blocks,
-            identity: *identity,
-            storage,
-            source,
-            scan,
-            keyed,
-            selected: Selected::All,
-        })
+        Ok(Self { scan, keyed, selected, storage, allocation })
     }
 }
 
@@ -387,17 +404,32 @@ fn base_schema() -> SchemaRef {
     ]))
 }
 
-fn schema_of(record: &FieldRef) -> Result<SchemaRef> {
-    let DataType::Struct(record_fields) = record.data_type() else {
+fn members(record: &FieldRef) -> Result<&[FieldRef]> {
+    let DataType::Struct(fields) = record.data_type() else {
         return Err(DataFusionError::Internal(String::from("event record is not a struct")));
     };
-    let mut fields: Vec<FieldRef> = Vec::with_capacity(2 + record_fields.len());
+    Ok(fields)
+}
+
+fn schema_of(input: &Input) -> Result<SchemaRef> {
+    let record = members(input.selection.field())?;
+    let mut fields = Vec::with_capacity(2 + record.len());
     fields.push(Arc::new(Field::new("block", DataType::UInt32, false)));
     fields.push(Arc::new(Field::new("index", DataType::UInt32, true)));
-    fields.extend(
-        record_fields.iter().map(|field| Arc::new(field.as_ref().clone().with_nullable(true))),
-    );
-    Ok(Arc::new(Schema::new(fields)))
+    for (index, field) in record.iter().enumerate() {
+        let mut column = field.as_ref().clone().with_nullable(true);
+        if index == input.direct {
+            // The filter coalescer compacts sparse views only at the top level.
+            let (encoded, labels) =
+                members(field)?.split_last().expect("an event has encoded bytes");
+            column = column.with_data_type(encoded.data_type().clone());
+            fields.push(Arc::new(column));
+            fields.extend(labels.iter().cloned());
+        } else {
+            fields.push(Arc::new(column));
+        }
+    }
+    Ok(table::views(&Arc::new(Schema::new(fields))))
 }
 
 pub(crate) fn fields(
@@ -406,11 +438,13 @@ pub(crate) fn fields(
     arm: Option<&calls::Arm>,
     charge: &mut Charge,
 ) -> Result<SchemaRef> {
-    let mut runs = view.runtime_runs(&(head..=head), charge).map_err(error::external("events"))?;
+    let mut scratch = charge.split(0);
+    let mut runs =
+        view.runtime_runs(&(head..=head), &mut scratch).map_err(error::external("events"))?;
     let Some(run) = runs.pop() else { return Ok(base_schema()) };
     let Ok(outcomes) = run.resolution else { return Ok(base_schema()) };
     let Some(source) = outcomes.event_source() else { return Ok(base_schema()) };
-    let storage = match view.storage_at(source, head, charge) {
+    let storage = match view.storage_at(source, head, &mut scratch) {
         Ok(storage) => storage,
         Err(StoreError::RecordMismatch | StoreError::UnreadDeclaration(_)) => {
             return Ok(base_schema());
@@ -422,18 +456,17 @@ pub(crate) fn fields(
         Err(StoreError::UnsupportedEventShape) => return Ok(base_schema()),
         Err(error) => return Err(error::external("events")(error)),
     };
-    let declaration =
-        Declaration::bound("record", record, charge).map_err(error::external("events"))?;
-    let domain = Domain::new_charged(&[declaration], charge).map_err(error::external("events"))?;
-    let schema = schema_of(domain.field())?;
+    let (selection, _owner) = Shape::bound("record", &record, &mut scratch)
+        .and_then(|shape| shape.finish(FieldMode::Public))
+        .map_err(error::external("events"))?;
     let mut fields = Vec::from(base_schema().fields().as_ref());
     let payload = match arm {
         Some(arm) => arm.field(view, Kind::Event, charge)?,
         None => Arc::new(Field::new("value", DataType::Utf8View, true)),
     };
-    for (index, field) in schema.fields().iter().skip(2).enumerate() {
+    for (index, field) in members(selection.field())?.iter().enumerate() {
         if index != direct {
-            fields.push(Arc::clone(field));
+            fields.push(Arc::new(field.as_ref().clone().with_nullable(true)));
         } else if arm.is_none() {
             fields.extend(
                 ["pallet", "name"]
@@ -452,23 +485,18 @@ fn project(
     entries: BTreeSet<Entry>,
 ) -> Result<ViewTable> {
     let blocks = table.blocks.clone();
-    let run = table.input.reader.runs().last().expect("a non-empty scan has an event run");
-    let (_, _, direct) = run.storage().event_record().map_err(error::external("events"))?;
+    let direct = table.input.direct;
     let offset = match table.mode {
         ScanMode::Ordinary(_) => LEADING_COLUMNS_LEN,
         ScanMode::Indexed(_) => 2,
     };
     let event = table.schema.fields().get(offset + direct).expect("the record includes its event");
-    let outer = Expr::Column(Column::new_unqualified(event.name()));
-    let pallet = expr_fn::get_field(outer.clone(), "pallet");
-    let name = expr_fn::get_field(outer, "name");
     let mut columns = Vec::new();
     for (index, field) in table.schema.fields().iter().enumerate() {
         if index == offset + direct {
-            if typed.is_none() {
-                columns.extend([pallet.clone().alias("pallet"), name.clone().alias("name")]);
-            }
-        } else if index == offset - 1 {
+            continue;
+        }
+        if index == offset - 1 {
             columns.push(logical_expr::col("index").alias("event"));
         } else {
             columns.push(Expr::Column(Column::new_unqualified(field.name())));
@@ -497,7 +525,7 @@ pub(crate) fn ordinary(
                 &mut statement.declaration_charge()?,
             )?;
             for run in &mut reader.runs {
-                run.selected = match runs.indices(*run.blocks.start()) {
+                run.selected = match runs.indices(*run.blocks.start())? {
                     Some(tags) => Selected::Arm(tags),
                     None => Selected::Absent,
                 };
@@ -506,12 +534,21 @@ pub(crate) fn ordinary(
         }
         None => None,
     };
-    let (record_field, programs, charge) = compile_programs(statement, &mut reader)?;
-    let ss58 = crate::ss58::format(statement.tables.store.chain().ss58_format());
-    let schema = block::time::fields(&table::views(&schema_of(&record_field)?));
-    let entries: BTreeSet<_> = reader.runs().iter().map(|run| run.source().clone()).collect();
+    let mut input = Input::try_new(statement, reader)?;
+    if typed.is_some() {
+        let fields = members(input.selection.field())?;
+        let event = fields.get(input.direct).expect("a direct event field");
+        let (_, labels) = members(event)?.split_last().expect("an event has encoded bytes");
+        let encoded = [input.direct, labels.len()];
+        let indices: Vec<_> = (0..fields.len()).collect();
+        let mut paths: Vec<_> = indices.iter().map(core::slice::from_ref).collect();
+        *paths.get_mut(input.direct).expect("one path per field") = &encoded;
+        input.selection = input.selection.project(&paths).map_err(error::external("events"))?;
+    }
+    let schema = block::time::fields(&schema_of(&input)?);
+    let entries: BTreeSet<_> = input.reader.runs().iter().map(Run::source).collect();
     let table = EventsTable {
-        input: Arc::new(Input { reader, programs, ss58, charge }),
+        input: Arc::new(input),
         mode: ScanMode::Ordinary(statement.captured()),
         schema,
         blocks: blocks.clone(),
@@ -538,15 +575,14 @@ pub(crate) fn indexed(
         let _ =
             error::declared::Rule::Account.read(&statement.view, &blocks, written, &mut charge)?;
     }
-    let mut reader = Reader::open(statement, blocks.clone(), written)?;
+    let reader = Reader::open(statement, blocks.clone(), written)?;
     let prepared = Prepared::new(statement, entry, Occurrence::Events, value, blocks.clone())?;
-    let (record_field, programs, charge) = compile_programs(statement, &mut reader)?;
-    let ss58 = crate::ss58::format(statement.tables.store.chain().ss58_format());
-    let schema = table::views(&schema_of(&record_field)?);
-    let mut entries: BTreeSet<_> = reader.runs().iter().map(|run| run.source().clone()).collect();
+    let input = Input::try_new(statement, reader)?;
+    let schema = schema_of(&input)?;
+    let mut entries: BTreeSet<_> = input.reader.runs().iter().map(Run::source).collect();
     let _ = entries.insert(prepared.entry().clone());
     let table = EventsTable {
-        input: Arc::new(Input { reader, programs, ss58, charge }),
+        input: Arc::new(input),
         mode: ScanMode::Indexed(Arc::new(prepared)),
         schema,
         blocks: blocks.clone(),
@@ -554,41 +590,76 @@ pub(crate) fn indexed(
     project(statement, table, None, entries)
 }
 
-fn compile_programs(
-    statement: &Statement,
-    reader: &mut Reader,
-) -> Result<(FieldRef, Vec<Program>, Charge)> {
-    let mut charge = reader.allocation.split(0);
-    let mut declarations = Vec::new();
-    charge.reserve(&mut declarations, reader.runs().len()).map_err(memory)?;
-    for run in reader.runs() {
-        let (record, _, _) = run.storage().event_record().map_err(error::external("events"))?;
-        let declaration =
-            Declaration::bound("record", record, &mut charge).map_err(error::external("events"))?;
-        declarations.push(declaration);
-    }
-    let domain =
-        Domain::new_charged(&declarations, &mut charge).map_err(error::external("events"))?;
-    let ss58 = crate::ss58::format(statement.tables.store.chain().ss58_format());
-    let selection = domain.selection().with_ss58(ss58);
-    let mut programs = Vec::new();
-    charge.reserve(&mut programs, reader.runs().len()).map_err(memory)?;
-    for run in reader.runs() {
-        let (record, _, _) = run.storage().event_record().map_err(error::external("events"))?;
-        let program = Program::declared(&record, &selection, &mut charge)
-            .map_err(error::external("events"))?;
-        programs.push(program);
-    }
-    let (record_field, owner) = domain.field_with_owner();
-    statement.retain_field(owner);
-    Ok((record_field, programs, charge))
-}
-
 struct Input {
     reader: Reader,
-    programs: Vec<Program>,
+    selection: Selection,
+    direct: usize,
     ss58: Option<shukuzo_core::ss58::Format>,
-    charge: Charge,
+}
+
+struct Compiled {
+    program: Program,
+    errors: Option<crate::errors::Errors>,
+    records: RecordScan,
+}
+
+impl Input {
+    fn try_new(statement: &Statement, mut reader: Reader) -> Result<Self> {
+        let mut aligned: Option<(Shape, usize)> = None;
+        for run in &reader.runs {
+            let mut scratch = reader.allocation.split(0);
+            let storage = run.storage(&reader.view, &mut scratch)?;
+            let (record, _, direct) = storage
+                .event_record()
+                .map_err(|failure| run_error(*run.blocks.start(), *run.blocks.end(), failure))?;
+            let _ = storage
+                .event_keyed()
+                .map_err(|failure| run_error(*run.blocks.start(), *run.blocks.end(), failure))?;
+            let next =
+                Shape::bound("record", &record, &mut scratch).map_err(error::external("events"))?;
+            let shape = match aligned {
+                Some((shape, _)) => match shape.merge(next) {
+                    Err(AlignmentError::IncompatibleMember(_)) => {
+                        return Err(error::external("events")(AlignmentError::Incompatible));
+                    }
+                    Err(failure) => return Err(error::external("events")(failure)),
+                    Ok(merged) => merged,
+                },
+                None => next,
+            };
+            aligned = Some((shape, direct));
+            if reader.runs.len() == 1 {
+                reader.single = Some(storage);
+                reader.allocation.absorb(scratch);
+            }
+        }
+        let Some((shape, direct)) = aligned else {
+            return Err(error::external("events")(AlignmentError::Empty));
+        };
+        let ss58 = crate::ss58::format(statement.tables.store.chain().ss58_format());
+        let mode = if ss58.is_some() { FieldMode::Public } else { FieldMode::WithoutSs58 };
+        let (selection, owner) = shape.finish(mode).map_err(error::external("events"))?;
+        statement.retain_field(owner);
+        Ok(Self { reader, selection: selection.with_ss58(ss58), direct, ss58 })
+    }
+
+    fn compile(&self, run: &Run, charge: &mut Charge) -> Result<Compiled> {
+        let mut records = run.scan(&self.reader, charge)?;
+        let (record, _, _) = records.storage.event_record().map_err(error::external("events"))?;
+        let program = Program::declared(&record, &self.selection, &mut records.allocation)
+            .map_err(error::external("events"))?;
+        let errors = if program.uses_errors() {
+            Some(crate::errors::Errors::new(
+                self.reader.view.clone(),
+                self.ss58,
+                crate::errors::ResolutionPoint::Execution,
+                charge.split(0),
+            ))
+        } else {
+            None
+        };
+        Ok(Compiled { program, errors, records })
+    }
 }
 
 #[derive(Clone)]
@@ -911,24 +982,7 @@ impl EventsScan {
             NonZeroUsize::new(context.session_config().batch_size()).unwrap_or(NonZeroUsize::MIN);
         let pool = Arc::clone(context.memory_pool());
         table::stream("event rows", Arc::clone(&self.projected_schema), context, move |_| {
-            let mut admit = scan
-                .input
-                .charge
-                .budget()
-                .ok_or(StoreError::MissingAdmission)
-                .and_then(|budget| budget.charge(0).map_err(StoreError::from))
-                .map_err(error::external("events"))?;
-            let errors = if scan.input.programs.iter().any(Program::uses_errors) {
-                Some(crate::errors::Errors::new(
-                    scan.input.reader.view.clone(),
-                    scan.input.ss58,
-                    crate::errors::ResolutionPoint::Execution,
-                    admit.split(0),
-                ))
-            } else {
-                None
-            };
-            let mut stream = EventsStream::open(scan, pool, control, batch_size, admit, errors);
+            let mut stream = EventsStream::open(scan, pool, control, batch_size)?;
             Ok(core::iter::from_fn(move || stream.next_result()))
         })
     }
@@ -947,28 +1001,13 @@ impl EventsScan {
         let cursor_control = control.clone();
         table::stream("indexed event rows", Arc::clone(&projected_schema), context, move |_| {
             let cursor = indexed.grouped::<Witness>(None, Direction::Forward, cursor_control)?;
-            let mut admit = input
-                .charge
-                .budget()
-                .ok_or(StoreError::MissingAdmission)
-                .and_then(|budget| budget.charge(0).map_err(StoreError::from))
-                .map_err(error::external("events"))?;
-            let errors = if input.programs.iter().any(Program::uses_errors) {
-                Some(crate::errors::Errors::new(
-                    input.reader.view.clone(),
-                    input.ss58,
-                    crate::errors::ResolutionPoint::Execution,
-                    admit.split(0),
-                ))
-            } else {
-                None
-            };
+            let admit = input.reader.admit()?;
             let mut state = IndexedCursor {
                 cursor,
                 queue: VecDeque::new(),
                 peeked: None,
                 admit,
-                errors,
+                active: None,
                 done: false,
             };
             Ok(core::iter::from_fn(move || {
@@ -1043,7 +1082,6 @@ struct DecodedBlock {
 
 /// One run of consecutive blocks sharing the same stored `System.Events` value.
 struct ValueSpan {
-    run_index: usize,
     span: RangeInclusive<u32>,
     value: Option<Vec<u8>>,
     hold: Charge,
@@ -1059,7 +1097,7 @@ struct PendingRepeat {
 
 /// Active state for walking one runtime identity `Run` over `span`.
 struct ActiveRun {
-    run_index: usize,
+    compiled: Compiled,
     span: RangeInclusive<u32>,
     writes: history::KeyWrites,
     write_buffer: VecDeque<history::KeyWrite>,
@@ -1077,15 +1115,13 @@ struct EventsStream {
     control: Option<Arc<StatementControl>>,
     batch_rows: NonZeroUsize,
     admit: Charge,
-    errors: Option<crate::errors::Errors>,
     fields_mode: FieldsMode,
-    run_queue: VecDeque<usize>,
+    remaining_runs: core::ops::Range<usize>,
     active_run: Option<ActiveRun>,
     singles: Vec<(u32, Vec<u8>)>,
     singles_charge: Charge,
     singles_bytes: usize,
     singles_events: usize,
-    singles_run: Option<usize>,
     repeat: Option<PendingRepeat>,
     remaining_limit: Option<usize>,
     done: bool,
@@ -1097,18 +1133,11 @@ impl EventsStream {
         pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
         control: Option<Arc<StatementControl>>,
         batch_size: NonZeroUsize,
-        mut admit: Charge,
-        errors: Option<crate::errors::Errors>,
-    ) -> Self {
-        let mut run_queue = VecDeque::new();
-        for (index, run) in scan.input.reader.runs().iter().enumerate() {
-            if crate::preparation::overlap(run.blocks().clone(), &scan.blocks).is_some() {
-                run_queue.push_back(index);
-            }
-        }
-        if scan.direction == Direction::Reverse {
-            run_queue.make_contiguous().reverse();
-        }
+    ) -> Result<Self> {
+        let mut admit = scan.input.reader.admit()?;
+        let runs = scan.input.reader.runs();
+        let first = runs.partition_point(|run| run.blocks.end() < scan.blocks.start());
+        let end = runs.partition_point(|run| run.blocks.start() <= scan.blocks.end());
         let fields_mode = if scan.projection.iter().any(|&col| col >= LEADING_COLUMNS_LEN) {
             FieldsMode::Decode
         } else {
@@ -1118,25 +1147,23 @@ impl EventsStream {
         let batch_rows = NonZeroUsize::new(row_limit).unwrap_or(NonZeroUsize::MIN);
         let remaining_limit = scan.limit;
         let singles_charge = admit.split(0);
-        Self {
+        Ok(Self {
             scan,
             pool,
             control,
             batch_rows,
             admit,
-            errors,
             fields_mode,
-            run_queue,
+            remaining_runs: first..end,
             active_run: None,
             singles: Vec::new(),
             singles_charge,
             singles_bytes: 0,
             singles_events: 0,
-            singles_run: None,
             repeat: None,
             remaining_limit,
             done: false,
-        }
+        })
     }
 
     fn next_result(&mut self) -> Option<Result<RecordBatch>> {
@@ -1175,17 +1202,26 @@ impl EventsStream {
             {
                 return Ok(Some(batch));
             }
-            let next_span = self.next_value_span()?;
-            if let Some(span) = next_span {
+            if self.active_run.is_none() {
+                let next = match self.scan.direction {
+                    Direction::Forward => self.remaining_runs.next(),
+                    Direction::Reverse => self.remaining_runs.next_back(),
+                };
+                let Some(run_index) = next else { return Ok(None) };
+                self.active_run = Some(self.open_run(run_index)?);
+            }
+            let next = self.next_value_span()?;
+            if let Some(span) = next {
                 if let Some(batch) = self.consume_value_span(span)? {
                     return Ok(Some(batch));
                 }
                 continue;
             }
-            if let Some(batch) = self.flush_singles()? {
-                return Ok(Some(batch));
+            let batch = self.flush_singles()?;
+            self.active_run = None;
+            if batch.is_some() {
+                return Ok(batch);
             }
-            return Ok(None);
         }
     }
 
@@ -1214,7 +1250,7 @@ impl EventsStream {
     }
 
     fn consume_value_span(&mut self, value_span: ValueSpan) -> Result<Option<RecordBatch>> {
-        let ValueSpan { run_index, span, value, hold } = value_span;
+        let ValueSpan { span, value, hold } = value_span;
         let Some(bytes) = value else {
             drop(hold);
             return Ok(None);
@@ -1222,23 +1258,17 @@ impl EventsStream {
         let first = *span.start();
         let last = *span.end();
         if first == last {
-            let flushed = if self.singles_run.is_some_and(|open| open != run_index) {
-                self.flush_singles()?
-            } else {
-                None
-            };
             let count = peek_event_count(first, &bytes)?;
             drop(hold);
             self.singles_charge.grow(size_of::<(u32, Vec<u8>)>() + bytes.len()).map_err(memory)?;
-            self.singles_run = Some(run_index);
             self.singles_bytes = self.singles_bytes.saturating_add(bytes.len());
             self.singles_events =
                 self.singles_events.saturating_add(usize::try_from(count).unwrap_or(0));
             self.singles.push((first, bytes));
-            return Ok(flushed);
+            return Ok(None);
         }
         let flushed = self.flush_singles()?;
-        let decoded = self.decode_single_value(run_index, first, &bytes)?;
+        let decoded = self.decode_single_value(first, &bytes)?;
         drop(hold);
         if decoded.count > 0 {
             let block_count = last - first + 1;
@@ -1260,17 +1290,16 @@ impl EventsStream {
         if self.singles.is_empty() {
             return Ok(None);
         }
-        let run_index = self.singles_run.take().expect("pending singles record their run");
+        let active = self.active_run.as_mut().expect("pending singles belong to the active run");
         let items = core::mem::take(&mut self.singles);
         let held = core::mem::replace(&mut self.singles_charge, self.admit.split(0));
         self.singles_bytes = 0;
         self.singles_events = 0;
         let batch = decode_singles_batch(
             &self.scan,
-            run_index,
+            &mut active.compiled,
             &items,
             self.fields_mode,
-            self.errors.as_mut(),
             &mut self.admit,
         )?;
         drop(items);
@@ -1278,34 +1307,18 @@ impl EventsStream {
         Ok(batch)
     }
 
-    fn decode_single_value(
-        &mut self,
-        run_index: usize,
-        block: u32,
-        bytes: &[u8],
-    ) -> Result<DecodedBlock> {
-        let run = self
-            .scan
-            .input
-            .reader
-            .runs()
-            .get(run_index)
-            .expect("active run index names a prepared event run");
-        let program = self
-            .scan
-            .input
-            .programs
-            .get(run_index)
-            .expect("active run index names a compiled event program");
+    fn decode_single_value(&mut self, block: u32, bytes: &[u8]) -> Result<DecodedBlock> {
+        let active = self.active_run.as_mut().expect("a value belongs to the active run");
+        let run = &mut active.compiled;
         let mut charge = self.admit.split(0);
         let (indices, record_array) =
-            open_records(run, block, Some(bytes), None, &mut charge, |records, inner| {
+            open_records(&run.records, block, Some(bytes), None, &mut charge, |records, inner| {
                 decode_records(
-                    program,
+                    &run.program,
                     block,
                     records,
                     self.fields_mode,
-                    self.errors.as_mut(),
+                    run.errors.as_mut(),
                     inner,
                 )
             })?;
@@ -1325,34 +1338,32 @@ impl EventsStream {
     fn next_value_span(&mut self) -> Result<Option<ValueSpan>> {
         let write_bound = NonZeroUsize::new(KEY_WRITE_BATCH_LEN)
             .expect("KEY_WRITE_BATCH_LEN is a positive constant");
-        // Bound: each pass opens or advances one finite run until a value span is emitted or all runs end.
+        // Bound: each pass consumes one write or reaches the end of this run.
         loop {
-            if self.active_run.is_none() {
-                let Some(run_index) = self.run_queue.pop_front() else { return Ok(None) };
-                self.active_run = Some(self.open_run(run_index)?);
+            let active = self.active_run.as_mut().expect("the next run is open");
+            if active.finished {
+                return Ok(None);
             }
-            let Some(active) = self.active_run.as_mut() else { return Ok(None) };
             let next_write = pop_next_write(active, write_bound, &mut self.admit)?;
-            let run_index = active.run_index;
+            let finished = active.finished;
             let first = *active.span.start();
             let last = *active.span.end();
             let emitted = match self.scan.direction {
-                Direction::Forward => self.step_forward_span(run_index, last, next_write)?,
-                Direction::Reverse => self.step_reverse_span(run_index, first, next_write)?,
+                Direction::Forward => self.step_forward_span(last, next_write)?,
+                Direction::Reverse => self.step_reverse_span(first, next_write)?,
             };
-            if let Some(span) = emitted {
-                return Ok(Some(span));
+            if finished || emitted.is_some() {
+                return Ok(emitted);
             }
         }
     }
 
     fn step_forward_span(
         &mut self,
-        run_index: usize,
         last: u32,
         next_write: Option<history::KeyWrite>,
     ) -> Result<Option<ValueSpan>> {
-        let Some(active) = self.active_run.as_mut() else { return Ok(None) };
+        let active = self.active_run.as_mut().expect("the next run is open");
         match next_write {
             Some(history::KeyWrite { block: write_block, bytes: new_bytes }) => {
                 let new_hold = charge_optional_bytes(&mut self.admit, new_bytes.as_deref())?;
@@ -1368,7 +1379,6 @@ impl EventsStream {
                 active.forward_active = Some((write_block, new_bytes, new_hold));
                 if write_block > start {
                     return Ok(Some(ValueSpan {
-                        run_index,
                         span: start..=(write_block - 1),
                         value: prev_bytes,
                         hold: prev_hold,
@@ -1378,9 +1388,8 @@ impl EventsStream {
             }
             None => {
                 let final_span = active.forward_active.take();
-                self.active_run = None;
                 Ok(final_span.filter(|(start, _, _)| *start <= last).map(|(start, bytes, hold)| {
-                    ValueSpan { run_index, span: start..=last, value: bytes, hold }
+                    ValueSpan { span: start..=last, value: bytes, hold }
                 }))
             }
         }
@@ -1388,11 +1397,10 @@ impl EventsStream {
 
     fn step_reverse_span(
         &mut self,
-        run_index: usize,
         first: u32,
         next_write: Option<history::KeyWrite>,
     ) -> Result<Option<ValueSpan>> {
-        let Some(active) = self.active_run.as_mut() else { return Ok(None) };
+        let active = self.active_run.as_mut().expect("the next run is open");
         match next_write {
             Some(history::KeyWrite { block: write_block, bytes }) => {
                 let Some(end) = active.reverse_end else { return Ok(None) };
@@ -1400,22 +1408,16 @@ impl EventsStream {
                     write_block.checked_sub(1).filter(|&previous| previous >= first);
                 if write_block <= end {
                     let hold = charge_optional_bytes(&mut self.admit, bytes.as_deref())?;
-                    return Ok(Some(ValueSpan {
-                        run_index,
-                        span: write_block..=end,
-                        value: bytes,
-                        hold,
-                    }));
+                    return Ok(Some(ValueSpan { span: write_block..=end, value: bytes, hold }));
                 }
             }
             None => {
                 let remaining_end = active.reverse_end.take();
-                self.active_run = None;
                 if let Some(end) = remaining_end
                     && first <= end
                 {
-                    let (seed, hold) = self.seed_at(run_index, first)?;
-                    return Ok(Some(ValueSpan { run_index, span: first..=end, value: seed, hold }));
+                    let (seed, hold) = self.seed_at(first)?;
+                    return Ok(Some(ValueSpan { span: first..=end, value: seed, hold }));
                 }
             }
         }
@@ -1432,7 +1434,6 @@ impl EventsStream {
             .expect("queued run index names a prepared event run");
         let span = crate::preparation::overlap(run.blocks().clone(), &self.scan.blocks)
             .expect("queued run overlaps the scan blocks");
-        let Entry::Main(prefix) = run.source() else { return Err(missing(*span.start())) };
         let first = *span.start();
         let last = *span.end();
         let after_first = if first < last { (first + 1)..=last } else { RangeInclusive::new(1, 0) };
@@ -1446,23 +1447,24 @@ impl EventsStream {
             &self.scan.input.reader.head,
             Arc::clone(captured),
             history::KeyWriteSpec {
-                entry: run.source().clone(),
-                key: prefix.bytes(),
+                entry: run.source(),
+                key: &run.name.prefix,
                 blocks: &after_first,
                 direction: self.scan.direction,
             },
             &self.pool,
             self.control.clone(),
         )?;
+        let compiled = self.scan.input.compile(run, &mut self.admit)?;
         let (forward_active, reverse_end) = match self.scan.direction {
             Direction::Forward => {
-                let (seed, hold) = self.seed_at(run_index, first)?;
+                let (seed, hold) = self.seed_at(first)?;
                 (Some((first, seed, hold)), None)
             }
             Direction::Reverse => (None, Some(last)),
         };
         Ok(ActiveRun {
-            run_index,
+            compiled,
             span,
             writes,
             write_buffer: VecDeque::new(),
@@ -1473,21 +1475,14 @@ impl EventsStream {
         })
     }
 
-    fn seed_at(&mut self, run_index: usize, block: u32) -> Result<(Option<Vec<u8>>, Charge)> {
-        let run = self
-            .scan
-            .input
-            .reader
-            .runs()
-            .get(run_index)
-            .expect("run index names a prepared event run");
-        let Entry::Main(prefix) = run.source() else { return Err(missing(block)) };
+    fn seed_at(&mut self, block: u32) -> Result<(Option<Vec<u8>>, Charge)> {
+        let run = self.scan.input.reader.run(block).expect("a seed belongs to a prepared run");
         let mut scratch = self.admit.split(0);
         let mut rows = history::as_of_pairs(
             self.scan.input.reader.view(),
             self.scan.input.reader.head(),
-            run.source(),
-            &[(Some(prefix.bytes()), block)],
+            &run.source(),
+            &[(Some(&run.name.prefix), block)],
             Provenance::Applied,
             &mut scratch,
             self.control.as_deref(),
@@ -1519,9 +1514,6 @@ fn pop_next_write(
     if let Some(next) = active.write_buffer.pop_front() {
         return Ok(Some(next));
     }
-    if active.finished {
-        return Ok(None);
-    }
     active.buffer_charge = admit.split(0);
     match active.writes.next_batch(bound, &mut active.buffer_charge)? {
         Some(batch) => {
@@ -1541,31 +1533,26 @@ fn peek_event_count(block: u32, mut bytes: &[u8]) -> Result<u32> {
 
 fn decode_singles_batch(
     scan: &EventsScan,
-    run_index: usize,
+    run: &mut Compiled,
     items: &[(u32, Vec<u8>)],
     fields_mode: FieldsMode,
-    errors: Option<&mut crate::errors::Errors>,
     admit: &mut Charge,
 ) -> Result<Option<RecordBatch>> {
-    let run =
-        scan.input.reader.runs().get(run_index).expect("run index names a prepared event run");
-    let program =
-        scan.input.programs.get(run_index).expect("run index names a compiled event program");
     let mut window = admit.split(0);
     let total_events = singles_count(items)?;
     let decoder = if fields_mode == FieldsMode::Decode {
-        Some(program.decoder(total_events, &mut window).map_err(error::external("events"))?)
+        Some(run.program.decoder(total_events, &mut window).map_err(error::external("events"))?)
     } else {
         None
     };
     let mut builders = SinglesBuilders {
         decoder,
-        errors,
+        errors: run.errors.as_mut(),
         blocks: Vec::with_capacity(total_events),
         indices: UInt32Builder::with_capacity(total_events),
     };
     for (block, bytes) in items {
-        append_single_block(run, *block, bytes, &mut builders, &mut window)?;
+        append_single_block(&run.records, *block, bytes, &mut builders, &mut window)?;
     }
     let row_count = builders.blocks.len();
     if row_count == 0 {
@@ -1629,7 +1616,7 @@ fn append_decoded_record<'input>(
 }
 
 fn append_single_block<'input>(
-    run: &'input Run,
+    run: &'input RecordScan,
     block: u32,
     bytes: &'input [u8],
     builders: &mut SinglesBuilders<'_, 'input, '_>,
@@ -1706,9 +1693,18 @@ fn cast_record_columns(
     column_offset: usize,
     charge: &mut Charge,
 ) -> Result<Vec<ArrayRef>> {
-    let mut columns = Vec::with_capacity(record_array.num_columns());
-    for (position, column) in record_array.columns().iter().enumerate() {
-        let target = schema.field(column_offset + position);
+    let mut columns = Vec::with_capacity(schema.fields().len() - column_offset);
+    for column in record_array.columns() {
+        let target = schema.field(column_offset + columns.len());
+        if target.data_type() == &DataType::BinaryView
+            && let Some(event) = column.as_struct_opt()
+        {
+            let (encoded, labels) =
+                event.columns().split_last().expect("an event has encoded bytes");
+            columns.push(Arc::clone(encoded));
+            columns.extend(labels.iter().cloned());
+            continue;
+        }
         let column = if column.data_type() == target.data_type() {
             Arc::clone(column)
         } else {
@@ -1722,7 +1718,6 @@ fn cast_record_columns(
 }
 
 struct IndexedItem {
-    run_at: usize,
     block: u32,
     witnesses: Vec<(u32, Witness)>,
     row: Option<shukuzo_store::file::Row>,
@@ -1744,36 +1739,34 @@ struct IndexedCursor {
     queue: VecDeque<IndexedItem>,
     peeked: Option<PendingGroup>,
     admit: Charge,
-    errors: Option<crate::errors::Errors>,
+    active: Option<(usize, Compiled)>,
     done: bool,
 }
 
-impl Input {
+impl Compiled {
     fn batch_from_row(
-        &self,
+        &mut self,
         item: &IndexedItem,
         schema: &SchemaRef,
         admit: &mut Charge,
-        errors: Option<&mut crate::errors::Errors>,
     ) -> Result<Option<RecordBatch>> {
         let block = item.block;
-        let Some(run) = self.reader.runs().get(item.run_at) else {
-            return Err(DataFusionError::Internal(format!(
-                "missing prepared event run for block {block}"
-            )));
-        };
-        let Some(program) = self.programs.get(item.run_at) else {
-            return Err(DataFusionError::Internal(String::from("missing event record program")));
-        };
         let mut scratch = admit.split(0);
         let (indices, decoded) = records_from_row(
-            run,
+            &self.records,
             block,
             item.row.as_ref(),
             Some(&item.witnesses),
             &mut scratch,
             |records, charge| {
-                decode_records(program, block, records, FieldsMode::Decode, errors, charge)
+                decode_records(
+                    &self.program,
+                    block,
+                    records,
+                    FieldsMode::Decode,
+                    self.errors.as_mut(),
+                    charge,
+                )
             },
         )?;
         let Some(decoded) = decoded else { return Ok(None) };
@@ -1878,17 +1871,18 @@ fn refill_indexed_queue(
     }
     let Some(run_at) = target_run else { return Ok(()) };
     let run = input.reader.runs().get(run_at).expect("run index names a prepared event run");
-    let first_block = match pending.first() {
-        Some(group) => group.block,
-        None => 0,
-    };
-    let Entry::Main(prefix) = run.source() else { return Err(missing(first_block)) };
-    let pairs: Vec<_> = pending.iter().map(|group| (Some(prefix.bytes()), group.block)).collect();
+    if state.active.as_ref().is_none_or(|(index, _)| *index != run_at) {
+        state.active = None;
+        state.active = Some((run_at, input.compile(run, &mut state.admit)?));
+    }
+    let first_block = pending.first().expect("a target run has a group").block;
+    let pairs: Vec<_> =
+        pending.iter().map(|group| (Some(run.name.prefix.as_slice()), group.block)).collect();
     let mut scratch = state.admit.split(0);
     let rows = history::as_of_pairs(
         &input.reader.view,
         &input.reader.head,
-        run.source(),
+        &run.source(),
         &pairs,
         Provenance::Reported,
         &mut scratch,
@@ -1897,12 +1891,7 @@ fn refill_indexed_queue(
     .map_err(|failure| failure.context(format!("events at block {first_block}")))?;
     // reason: `as_of_pairs` returns one slot per submitted `(key, block)` pair in order.
     for (group, row) in pending.into_iter().zip(rows) {
-        state.queue.push_back(IndexedItem {
-            run_at: group.run_at,
-            block: group.block,
-            witnesses: group.witnesses,
-            row,
-        });
+        state.queue.push_back(IndexedItem { block: group.block, witnesses: group.witnesses, row });
     }
     Ok(())
 }
@@ -1919,9 +1908,8 @@ fn next_indexed_batch(
             refill_indexed_queue(state, input, control)?;
         }
         let Some(item) = state.queue.pop_front() else { return Ok(None) };
-        if let Some(batch) =
-            input.batch_from_row(&item, schema, &mut state.admit, state.errors.as_mut())?
-        {
+        let (_, run) = state.active.as_mut().expect("queued groups belong to the active run");
+        if let Some(batch) = run.batch_from_row(&item, schema, &mut state.admit)? {
             return Ok(Some(batch));
         }
     }
@@ -1941,7 +1929,7 @@ fn witness(
     let present = shukuzo_store::file::storage(row.payload())
         .map_err(error::external("event posting"))?
         .is_some();
-    if !rest.is_empty() || source != Some(&entry) || !present {
+    if !rest.is_empty() || source != Some(entry) || !present {
         return Err(mismatch(row.block, index));
     }
     Ok((row.block, Witness { index, tags: *tags }))
@@ -1992,10 +1980,6 @@ fn keep<T>(items: &mut Vec<T>, item: T, charge: &mut Charge) -> Result<(), Store
 /// hold: the index disagrees with the history it derives from.
 fn mismatch(block: u32, index: u32) -> DataFusionError {
     at_record(block, index)(StoreError::RecordMismatch)
-}
-
-fn missing(block: u32) -> DataFusionError {
-    error::external("events")(StoreError::MissingHistory { block })
 }
 
 pub(crate) fn at_block(block: u32) -> impl FnOnce(StoreError) -> DataFusionError {

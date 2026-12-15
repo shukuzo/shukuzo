@@ -1,9 +1,11 @@
 //! Compiles a declaration in wire order against the selected result fields in column order.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, FieldRef};
+pub use outer::SelectedArm;
 use scale_bits::scale::format::Format;
 use scale_info::TypeDefPrimitive;
 use shukuzo_kernel::limits::Depth;
@@ -17,10 +19,7 @@ use crate::memory::Charge;
 use crate::schema::alignment::AlignmentError;
 use crate::schema::declaration::{Choice, Fields, Payload, Tree, Variants, Wire};
 
-pub(crate) use outer::Encoded;
-pub use outer::SelectedArm;
-
-mod outer;
+pub(crate) mod outer;
 
 /// The shared output field and the positions where NULL already means absence.
 /// Projection preserves member names, including the item of a list.
@@ -52,7 +51,10 @@ impl Selection {
     pub fn reserve(&mut self, path: &[&str]) {
         let mut nulls = &mut self.nulls;
         for &name in path {
-            nulls = nulls.members.entry(String::from(name)).or_default();
+            nulls = match nulls.members.entry(String::from(name)) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(Nulls::default()),
+            };
         }
         nulls.absent = true;
     }
@@ -71,7 +73,7 @@ impl Selection {
 }
 
 /// The roots and definitions used to read one value in its selected runtime.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct Binding<'tree> {
     /// The member to read.
     pub tree: &'tree Tree,
@@ -240,9 +242,20 @@ fn member_error(error: AlignmentError, member: &str) -> AlignmentError {
         AlignmentError::Decode(DecodeError::MissingDeclaration { path }) => {
             format!("{member}.{path}")
         }
-        other => return other,
+        AlignmentError::Arrow(_)
+        | AlignmentError::Decode(_)
+        | AlignmentError::Empty
+        | AlignmentError::Incompatible
+        | AlignmentError::IncompatibleMember(_)
+        | AlignmentError::InvalidAccount { text: _, error: _, format: _ }
+        | AlignmentError::Memory(_)
+        | AlignmentError::MissingSs58Format
+        | AlignmentError::Nesting
+        | AlignmentError::OutsideDomain
+        | AlignmentError::Schema(_)
+        | AlignmentError::UnexpectedTrailingBytes => return error,
     };
-    DecodeError::MissingDeclaration { path }.into()
+    AlignmentError::Decode(DecodeError::MissingDeclaration { path })
 }
 
 impl Compiler<Target<'_>> {
@@ -280,7 +293,7 @@ impl Compiler<Target<'_>> {
 
     fn resolve(&mut self) -> Result<usize, AlignmentError> {
         let mut bodies = Vec::with_capacity(self.schema.pending.len());
-        // A body is enqueued once per local definition, even when it refers back to itself.
+        // Bound: consume one unique scope and slot until the queue runs out or a body fails.
         while let Some(&(scope, tree)) = self.schema.pending.get(bodies.len()) {
             self.schema.scope = scope;
             bodies.push(self.part(tree, None, Place::Ordinary, decode::ARROW)?.pass);
@@ -324,7 +337,9 @@ impl Compiler<Target<'_>> {
                 let _ = self.output(Some(node), item, nulls, None, below)?;
             }
             DataType::FixedSizeList(item, length) => {
-                let length = usize::try_from(*length).map_err(|_| AlignmentError::Incompatible)?;
+                let Ok(length) = usize::try_from(*length) else {
+                    return Err(AlignmentError::Incompatible);
+                };
                 let count = rows.and_then(|rows| rows.checked_mul(length));
                 let _ = self.output(Some(node), item, nulls, count, below)?;
             }
@@ -358,11 +373,21 @@ impl Compiler<Target<'_>> {
             let source = self.schema.source;
             let definitions = match self.schema.scope {
                 Scope::Member => source.definitions,
-                Scope::Call => &source.outer[0].expect("bound call").definitions,
-                Scope::Event => &source.outer[1].expect("bound event").definitions,
+                Scope::Call => {
+                    &source.outer[0].expect("a call scope has a bound declaration").definitions
+                }
+                Scope::Event => {
+                    &source.outer[1].expect("an event scope has a bound declaration").definitions
+                }
             };
             let selected = match report {
-                Report::Account => matches!(tree, Tree::Account).then_some(0),
+                Report::Account => {
+                    if matches!(tree, Tree::Account) {
+                        Some(0)
+                    } else {
+                        None
+                    }
+                }
                 Report::Members(select) => {
                     select(Binding { tree, definitions, outer: source.outer })?
                 }
@@ -390,7 +415,16 @@ impl Compiler<Target<'_>> {
         match program::entry(&self.walks, walk) {
             Walk::Compact(width) => Some(*width),
             Walk::Report { compact, ty: _, inner: _ } => *compact,
-            _ => None,
+            Walk::Leaf { size: _, codec: _ }
+            | Walk::Repeat { size: _, exact: _, length: _ }
+            | Walk::Bool
+            | Walk::Char
+            | Walk::Prefixed { text: _ }
+            | Walk::Fields(_)
+            | Walk::Sequence { item: _, length: _ }
+            | Walk::Variant { positions: _, arms: _ }
+            | Walk::Bits(_)
+            | Walk::Nested { recursive: _, inner: _ } => None,
         }
     }
 
@@ -438,44 +472,8 @@ impl Compiler<Target<'_>> {
             Tree::Bits(bits) => self.bits(bits.0, output),
             Tree::Enum(arms) => self.choices(Variants::Enum(arms).choices(), output, below),
             Tree::Option(inner) => self.optional(inner, output, place, below),
-            Tree::Account => {
-                let pass = self.fixed(crate::ss58::ACCOUNT_BYTES);
-                let leaf = match output {
-                    Some(node) if *self.data(node) == DataType::Utf8View => {
-                        let Some(format) = self.schema.ss58 else {
-                            return Err(AlignmentError::MissingSs58Format);
-                        };
-                        Leaf::Account(format)
-                    }
-                    Some(node) if byte_field(Some(32), self.data(node)) => Leaf::Bytes(Some(32)),
-                    Some(_) => return Err(AlignmentError::Incompatible),
-                    None => Leaf::Bytes(Some(32)),
-                };
-                Ok(self.leaf_part(pass, output, leaf))
-            }
-            Tree::ModuleError => {
-                let pass = self.fixed(5);
-                let Some(node) = output else {
-                    return Ok(self.leaf_part(pass, None, Leaf::Bytes(Some(5))));
-                };
-                if byte_field(Some(5), self.data(node)) {
-                    return Ok(self.leaf_part(pass, Some(node), Leaf::Bytes(Some(5))));
-                }
-                let DataType::Struct(fields) = self.data(node) else {
-                    return Err(AlignmentError::Incompatible);
-                };
-                for field in fields {
-                    match (field.name().as_str(), field.data_type()) {
-                        ("pallet" | "name" | "value", DataType::Utf8View) => {}
-                        _ => return Err(AlignmentError::IncompatibleMember(field.name().clone())),
-                    }
-                }
-                let pallet = self.child(node, "pallet");
-                let name = self.child(node, "name");
-                let value = self.child(node, "value");
-                let write = Some(self.push(Op::ModuleError { node, pallet, name, value }));
-                Ok(Part { pass, write, direct: false })
-            }
+            Tree::Account => self.account(output),
+            Tree::ModuleError => self.module_error(output),
             Tree::Recursive(index) => {
                 let pass = self.reference(self.schema.scope, Some(*index))?;
                 if let Some(node) = output
@@ -483,8 +481,8 @@ impl Compiler<Target<'_>> {
                 {
                     return Err(AlignmentError::Incompatible);
                 }
-                let write =
-                    output.map(|node| self.push(Op::Encoded(Encoded::recursive(node, pass))));
+                let write = output
+                    .map(|node| self.push(Op::Encoded(outer::Encoded::recursive(node, pass))));
                 Ok(Part { pass, write, direct: false })
             }
             Tree::OuterCall | Tree::OuterEvent => {
@@ -498,7 +496,7 @@ impl Compiler<Target<'_>> {
                         Scope::Member => unreachable!("outer reference"),
                     }
                     .ok_or(AlignmentError::UnknownDeclaration)?;
-                    let opaque = Encoded::outer(self, node, pass, wire)?;
+                    let opaque = outer::Encoded::outer(self, node, pass, wire)?;
                     Some(self.push(Op::Encoded(opaque)))
                 } else {
                     None
@@ -506,6 +504,46 @@ impl Compiler<Target<'_>> {
                 Ok(Part { pass, write, direct: false })
             }
         }
+    }
+
+    fn account(&mut self, output: Option<u32>) -> Result<Part, AlignmentError> {
+        let pass = self.fixed(crate::ss58::ACCOUNT_BYTES);
+        let leaf = match output {
+            Some(node) if *self.data(node) == DataType::Utf8View => {
+                let Some(format) = self.schema.ss58 else {
+                    return Err(AlignmentError::MissingSs58Format);
+                };
+                Leaf::Account(format)
+            }
+            Some(node) if byte_field(Some(32), self.data(node)) => Leaf::Bytes(Some(32)),
+            Some(_) => return Err(AlignmentError::Incompatible),
+            None => Leaf::Bytes(Some(32)),
+        };
+        Ok(self.leaf_part(pass, output, leaf))
+    }
+
+    fn module_error(&mut self, output: Option<u32>) -> Result<Part, AlignmentError> {
+        let pass = self.fixed(5);
+        let Some(node) = output else {
+            return Ok(self.leaf_part(pass, None, Leaf::Bytes(Some(5))));
+        };
+        if byte_field(Some(5), self.data(node)) {
+            return Ok(self.leaf_part(pass, Some(node), Leaf::Bytes(Some(5))));
+        }
+        let DataType::Struct(fields) = self.data(node) else {
+            return Err(AlignmentError::Incompatible);
+        };
+        for field in fields {
+            match (field.name().as_str(), field.data_type()) {
+                ("pallet" | "name" | "value", DataType::Utf8View) => {}
+                _ => return Err(AlignmentError::IncompatibleMember(field.name().clone())),
+            }
+        }
+        let pallet = self.child(node, "pallet");
+        let name = self.child(node, "name");
+        let value = self.child(node, "value");
+        let write = Some(self.push(Op::ModuleError { node, pallet, name, value }));
+        Ok(Part { pass, write, direct: false })
     }
 
     fn leaf_part(&mut self, pass: Skip, output: Option<u32>, leaf: Leaf) -> Part {
@@ -586,7 +624,8 @@ impl Compiler<Target<'_>> {
                 ops.push(self.operation(&part));
             }
         }
-        let pass = self.end_fields(region, skips);
+        let pass = self.end_fields(&region, skips);
+        drop(region);
         let write = if let Some(node) = output {
             let members = self.folded(ops);
             Some(self.push(Op::Struct { node, members }))
@@ -684,17 +723,7 @@ impl Compiler<Target<'_>> {
         output: Option<u32>,
         depth: Depth,
     ) -> Result<Part, AlignmentError> {
-        if let Some(node) = output
-            && !matches!(self.data(node), DataType::Struct(_))
-        {
-            return Err(AlignmentError::Incompatible);
-        }
-        let tag = output.and_then(|node| self.child(node, "tag"));
-        if let Some(tag) = tag
-            && *self.data(tag) != DataType::Utf8View
-        {
-            return Err(AlignmentError::Incompatible);
-        }
+        let tag = self.variant_tag(output)?;
         let mut positions = self.positions()?;
         let allocation = &mut self.schema.allocation;
         admission::vector::<program::Branch>(allocation, choices.len())?;
@@ -760,6 +789,21 @@ impl Compiler<Target<'_>> {
             flat,
         })));
         Ok(Part { pass, write: Some(write), direct: false })
+    }
+
+    fn variant_tag(&self, output: Option<u32>) -> Result<Option<u32>, AlignmentError> {
+        if let Some(node) = output
+            && !matches!(self.data(node), DataType::Struct(_))
+        {
+            return Err(AlignmentError::Incompatible);
+        }
+        let tag = output.and_then(|node| self.child(node, "tag"));
+        if let Some(tag) = tag
+            && *self.data(tag) != DataType::Utf8View
+        {
+            return Err(AlignmentError::Incompatible);
+        }
+        Ok(tag)
     }
 
     fn bits(&mut self, format: Format, output: Option<u32>) -> Result<Part, AlignmentError> {

@@ -259,15 +259,28 @@ impl ReadView {
         blocks: &RangeInclusive<u32>,
         charge: &mut Charge,
     ) -> Result<Vec<(u32, crate::code::declared::Held)>, StoreError> {
+        self.declaration_runs(crate::code::declared::Kind::Extension, "", "", blocks, charge)
+    }
+
+    /// The declarations typing execution of `blocks`, keyed by source state.
+    /// Keep `charge` with the returned rows.
+    pub fn declaration_runs(
+        &self,
+        kind: crate::code::declared::Kind,
+        pallet: &str,
+        member: &str,
+        blocks: &RangeInclusive<u32>,
+        charge: &mut Charge,
+    ) -> Result<Vec<(u32, crate::code::declared::Held)>, StoreError> {
         if blocks.is_empty() {
             return Ok(Vec::new());
         }
         let table = self.published.read.open_table(crate::code::declared::DECLARATIONS)?;
         crate::code::declared::reader::read(
             &table,
-            crate::code::declared::Kind::Extension,
-            "",
-            "",
+            kind,
+            pallet,
+            member,
             &crate::code::parents(blocks),
             charge,
         )

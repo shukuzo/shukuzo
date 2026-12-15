@@ -1,15 +1,16 @@
-use crate::history;
-use crate::history::tests;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
 use arrow::array::types::UInt32Type;
 use arrow::array::{AsArray as _, RecordBatch};
 use datafusion::catalog::TableProvider as _;
 use datafusion::common::DataFusionError;
 use datafusion::execution::memory_pool::MemoryConsumer;
-use datafusion::physical_plan::collect;
+use datafusion::physical_plan;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::file;
-use std::collections::BTreeSet;
-use std::sync::Arc;
+
+use crate::history::{self, tests};
 
 fn values(batches: &[RecordBatch]) -> Vec<u32> {
     batches
@@ -75,7 +76,7 @@ async fn reader_preserves_pool_and_logical_lease() {
     let _ = context.register_table("rows", Arc::new(table)).unwrap();
     let current = context.sql("SELECT block FROM rows").await.unwrap();
     let expected = current.clone().collect().await.unwrap();
-    let ordinary = collect(Arc::clone(&native), context.task_ctx()).await.unwrap();
+    let ordinary = physical_plan::collect(Arc::clone(&native), context.task_ctx()).await.unwrap();
     assert_eq!(values(&expected), vec![4093; rows as usize]);
     assert_eq!(values(&ordinary), values(&expected));
     drop(expected);
@@ -88,14 +89,15 @@ async fn reader_preserves_pool_and_logical_lease() {
     let occupied = pool.reserved();
     let current_error = current.clone().collect().await.unwrap_err();
     assert!(matches!(current_error.find_root(), DataFusionError::ResourcesExhausted(_)));
-    let native_error = collect(Arc::clone(&native), context.task_ctx()).await.unwrap_err();
+    let native_error =
+        physical_plan::collect(Arc::clone(&native), context.task_ctx()).await.unwrap_err();
     assert!(
         matches!(native_error.find_root(), DataFusionError::ResourcesExhausted(_)),
         "{native_error}"
     );
     assert_eq!(pool.reserved(), occupied);
     drop(other);
-    let recovery = collect(Arc::clone(&native), context.task_ctx()).await.unwrap();
+    let recovery = physical_plan::collect(Arc::clone(&native), context.task_ctx()).await.unwrap();
     assert_eq!(values(&recovery), vec![4093; rows as usize]);
     assert!(pool.reserved() > captured_bytes);
     drop(recovery);

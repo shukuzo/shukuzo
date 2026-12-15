@@ -12,6 +12,8 @@ pub(crate) enum Site<'at> {
         /// The session that plans the statement.
         state: &'at SessionState,
     },
+    /// An envelope declaration read from this store.
+    BodyRead { store: &'at shukuzo_store::Store },
     /// A forward pass over a block's events value.
     EventsPassed {
         /// The value the pass decodes.
@@ -26,6 +28,9 @@ impl core::fmt::Debug for Site<'_> {
                 .debug_struct("BeforeHistory")
                 .field("state", &core::ptr::from_ref(*state))
                 .finish(),
+            Self::BodyRead { store } => {
+                f.debug_tuple("BodyRead").field(&core::ptr::from_ref(*store)).finish()
+            }
             Self::EventsPassed { value } => {
                 f.debug_struct("EventsPassed").field("bytes", &value.len()).finish()
             }

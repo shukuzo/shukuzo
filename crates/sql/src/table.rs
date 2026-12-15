@@ -4,19 +4,16 @@ use std::sync::Arc;
 use arrow::array::{
     ArrayRef, RecordBatch, RecordBatchOptions, StringArray, UInt8Array, UInt16Array,
 };
-use arrow::compute::cast;
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion::catalog::MemTable;
 use datafusion::catalog::view::ViewTable;
 use datafusion::common::Result;
 use datafusion::datasource::empty::EmptyTable;
-use datafusion::datasource::provider_as_source;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::functions::core::expr_fn::get_field;
 use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::prelude::col;
+use datafusion::prelude;
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 
 use crate::tables::Tables;
@@ -105,11 +102,12 @@ cfg_select! {
 /// An iterator or stream and the resources kept while it yields items.
 pub(crate) struct Held<T, G> {
     values: T,
-    _guard: G,
+    #[expect(dead_code, reason = "holds the resources until the iterator or stream drops")]
+    guard: G,
 }
 
 pub(crate) fn holding<T, G>(values: T, guard: G) -> Held<T, G> {
-    Held { values, _guard: guard }
+    Held { values, guard }
 }
 
 impl<I: Iterator, G> Iterator for Held<I, G> {
@@ -232,7 +230,7 @@ pub(crate) fn view(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatc
     let mut columns = Vec::with_capacity(batch.num_columns());
     // reason: `schema` is the view of the batch's own schema, one field for each of its columns.
     for (column, field) in batch.columns().iter().zip(schema.fields()) {
-        columns.push(cast(column, field.data_type())?);
+        columns.push(arrow::compute::cast(column, field.data_type())?);
     }
     Ok(RecordBatch::try_new_with_options(
         Arc::clone(schema),
@@ -242,8 +240,12 @@ pub(crate) fn view(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatc
 }
 
 pub(crate) fn empty(schema: SchemaRef) -> Result<LogicalPlan> {
-    LogicalPlanBuilder::scan("empty", provider_as_source(Arc::new(EmptyTable::new(schema))), None)?
-        .build()
+    LogicalPlanBuilder::scan(
+        "empty",
+        datafusion::datasource::provider_as_source(Arc::new(EmptyTable::new(schema))),
+        None,
+    )?
+    .build()
 }
 
 pub(crate) fn chains(tables: &Tables) -> Result<MemTable> {
@@ -266,22 +268,20 @@ pub(crate) fn chains(tables: &Tables) -> Result<MemTable> {
 }
 
 pub(crate) fn extrinsics(plan: LogicalPlan) -> Result<ViewTable> {
-    let mut columns = vec![col("block")];
+    let mut columns = vec![prelude::col("block")];
     if plan.schema().has_column_with_unqualified_name("timestamp") {
-        columns.push(col("timestamp"));
+        columns.push(prelude::col("timestamp"));
     }
-    columns.push(col("index").alias("extrinsic"));
+    columns.push(prelude::col("index").alias("extrinsic"));
     let field = plan.schema().field_with_unqualified_name("value")?;
     if let DataType::Struct(fields) = field.data_type() {
-        columns.extend(
-            fields
-                .iter()
-                .filter(|member| member.name() != "call")
-                .map(|member| get_field(col("value"), member.name()).alias(member.name())),
-        );
+        columns.extend(fields.iter().filter(|member| member.name() != "call").map(|member| {
+            datafusion::functions::core::expr_fn::get_field(prelude::col("value"), member.name())
+                .alias(member.name())
+        }));
     }
     let plan = LogicalPlanBuilder::from(plan)
-        .filter(col("index").is_not_null())?
+        .filter(prelude::col("index").is_not_null())?
         .project(columns)?
         .build()?;
     Ok(ViewTable::new(plan, None))

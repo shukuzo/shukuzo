@@ -471,23 +471,23 @@ impl Target {
 }
 
 /// The length of a `twox_128` hash, in bytes.
-const TWOX128_LEN: usize = 16;
+const TWOX128_BYTES: usize = 16;
 
 /// `frame_support::view_functions::ViewFunctionId`, which the runtime returns inside its dispatch error.
 #[derive(Debug, Decode)]
 #[expect(dead_code, reason = "read only by the error's Debug form")]
 struct ViewFunctionId {
-    prefix: [u8; TWOX128_LEN],
-    suffix: [u8; TWOX128_LEN],
+    prefix: [u8; TWOX128_BYTES],
+    suffix: [u8; TWOX128_BYTES],
 }
 
 /// `frame_support::view_functions::ViewFunctionDispatchError`, the error a `RuntimeViewFunction`
 /// call returns.
 #[derive(Debug)]
 enum ViewFunctionDispatchError {
-    NotImplemented,
-    NotFound(#[expect(dead_code, reason = "read only by the error's Debug form")] ViewFunctionId),
     Codec,
+    NotFound(#[expect(dead_code, reason = "read only by the error's Debug form")] ViewFunctionId),
+    NotImplemented,
 }
 
 impl Decode for ViewFunctionDispatchError {

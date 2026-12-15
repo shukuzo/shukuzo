@@ -15,7 +15,9 @@ use scale_info::{
 use crate::decode::program::Program;
 use crate::memory::{Budget, Charge, MemoryError};
 use crate::scale;
-use crate::schema::alignment::{AlignmentError, Declaration, Domain, Kind, Leaf, Node};
+use crate::schema::alignment::{
+    AlignmentError, Declaration, Domain, FieldMode, Kind, Leaf, Node, Shape,
+};
 use crate::schema::declaration::{Arm, Runtime, Tree, Wire};
 use crate::schema::{Place, tests};
 
@@ -179,6 +181,8 @@ fn aligned_lists_preserve_option_depth_and_widen_present_values() {
 #[test]
 fn account_types_do_not_align_with_undistinguished_bytes() {
     let account = declare::<sp_core::crypto::AccountId32>(1, false);
+    let shape = account.shape(&[], &mut Charge::default()).unwrap();
+    assert!(matches!(shape.finish(FieldMode::WithoutSs58), Err(AlignmentError::MissingSs58Format)));
     let bytes = declare::<[u8; 32]>(2, true);
     assert!(matches!(Domain::try_new(&[account, bytes]), Err(AlignmentError::Incompatible)));
 }
@@ -359,6 +363,16 @@ fn range_positional_projection_aligns_one_position_and_checks_arity() {
     let mut charge = Charge::default();
     let paths = [vec![String::from("_0")]];
     let aligned = Domain::new_projected_charged(&declarations, &paths, &mut charge).unwrap();
+    let budget = Arc::new(Budget::new(MAX_BYTES).unwrap());
+    let mut caller = budget.charge(0).unwrap();
+    let [first, next] = [wire::<(u16, u8)>(false), wire::<(u32, bool)>(false)].map(|wire| {
+        Shape::bound("value", &(&wire).into(), &mut caller).unwrap().project(&paths).unwrap()
+    });
+    let (selection, owner) = first.merge(next).unwrap().finish(FieldMode::Public).unwrap();
+    assert_eq!(selection.field(), aligned.field());
+    assert_eq!(budget.remaining(), MAX_BYTES - owner.allocation.bytes());
+    drop((selection, owner));
+    assert_eq!(budget.remaining(), MAX_BYTES);
     let DataType::Struct(fields) = aligned.field().data_type() else { panic!("tuple shape") };
     assert_eq!(fields.len(), 1);
     assert_eq!(fields[0].name(), "_0");

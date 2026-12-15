@@ -1,4 +1,8 @@
-use crate::tables::{Statement, Tables};
+use core::fmt::Write as _;
+use core::ops::RangeInclusive;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
 use arrow::datatypes::{Schema, SchemaRef};
 use datafusion::catalog::view::ViewTable;
 use datafusion::common::Result;
@@ -6,13 +10,9 @@ use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::logical_expr::{LogicalPlan, TableSource};
 use parity_scale_codec::Encode as _;
 use serde_json::{Value, json};
-
-use core::fmt::Write as _;
-use core::ops::RangeInclusive;
 use shukuzo_core::merkle::Entry;
-use sp_core::H256;
-use std::collections::BTreeSet;
-use std::sync::Arc;
+
+use crate::tables::{Statement, Tables};
 
 pub(crate) struct Input {
     sources: Vec<Arc<dyn TableSource>>,
@@ -95,7 +95,7 @@ pub(crate) fn attach(fields: &Schema, status: &Value) -> SchemaRef {
 pub(crate) fn value(tables: &Tables, inputs: &[Value]) -> Value {
     let head = &tables.head;
     json!({
-        "head": {"number": head.header().number, "hash": format!("{:x}", head.hash()), "tables_code_hash": tables.code.as_ref().map(|code| format!("{:x}", H256::from(code.hash)))},
+        "head": {"number": head.header().number, "hash": format!("{:x}", head.hash()), "tables_code_hash": tables.code.as_ref().map(|code| format!("{:x}", sp_core::H256::from(code.hash)))},
         "genesis_hash": format!("{:x}", tables.store.chain().genesis_hash()),
         "binding_hash": format!("{:x}", tables.store.chain().identity(head.header().number).1),
         "finality": {"route": "grandpa", "hard_forks_hash": format!("{:x}", tables.store.chain().hard_forks())},

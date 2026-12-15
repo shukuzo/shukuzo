@@ -1,18 +1,19 @@
-use crate::history::tests;
-use crate::history::tests::runtimes::{append, setup, setup_keeping};
-use crate::session::{Head, Session};
+use core::assert_matches;
+use core::sync::atomic::Ordering;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use arrow::array::AsArray as _;
 use arrow::datatypes::UInt32Type;
-use core::assert_matches;
 use datafusion::common::ParamValues;
 use datafusion::dataframe::DataFrame;
 use frame_metadata::{RuntimeMetadataPrefixed, v14};
+use futures::TryStreamExt as _;
 use parity_scale_codec::Encode as _;
-use scale_info::meta_type;
-use shukuzo_test_support::runtime::metadata_code;
-use sp_storage::well_known_keys::CODE;
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use sp_storage::well_known_keys;
+
+use crate::history::tests;
+use crate::session::{Head, Session};
 
 fn declaration<T: scale_info::TypeInfo + 'static>() -> RuntimeMetadataPrefixed {
     shukuzo_test_support::runtime::pallets_metadata(vec![v14::PalletMetadata {
@@ -24,7 +25,7 @@ fn declaration<T: scale_info::TypeInfo + 'static>() -> RuntimeMetadataPrefixed {
                 .map(|name| v14::StorageEntryMetadata {
                     name,
                     modifier: v14::StorageEntryModifier::Optional,
-                    ty: v14::StorageEntryType::Plain(meta_type::<T>()),
+                    ty: v14::StorageEntryType::Plain(scale_info::meta_type::<T>()),
                     default: Vec::new(),
                     docs: Vec::new(),
                 })
@@ -49,7 +50,10 @@ async fn versions_bind_to_their_authored_sources() {
     entry.name = "Left_at".into();
     entries.push(entry);
     let states = [BTreeMap::from([
-        (CODE.to_vec(), metadata_code(1, 1, metadata)),
+        (
+            well_known_keys::CODE.to_vec(),
+            shukuzo_test_support::runtime::metadata_code(1, 1, metadata),
+        ),
         (
             frame_decode::storage::encode_storage_key_prefix("Physical", "Left").to_vec(),
             7_u32.encode(),
@@ -64,7 +68,7 @@ async fn versions_bind_to_their_authored_sources() {
         ),
     ])];
     let (_directory, store, _, _, _document) =
-        setup(&states, serde_json::json!({}), serde_json::json!({}), 4094);
+        tests::runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 4094);
     assert_eq!(tests::close(&store), Some(4094..=4094));
     let mut session = tests::session(&store, 64 << 20).await;
     let row = tests::rows(
@@ -109,7 +113,7 @@ async fn prepared_tables_end_with_statement() {
     ]
     .concat();
     let map_declaration = |value| {
-        metadata_code(
+        shukuzo_test_support::runtime::metadata_code(
             value,
             1,
             shukuzo_test_support::runtime::pallets_metadata(vec![v14::PalletMetadata {
@@ -121,8 +125,8 @@ async fn prepared_tables_end_with_statement() {
                         modifier: v14::StorageEntryModifier::Optional,
                         ty: v14::StorageEntryType::Map {
                             hashers: vec![v14::StorageHasher::Identity],
-                            key: meta_type::<u32>(),
-                            value: meta_type::<u32>(),
+                            key: scale_info::meta_type::<u32>(),
+                            value: scale_info::meta_type::<u32>(),
                         },
                         default: Vec::new(),
                         docs: Vec::new(),
@@ -138,10 +142,13 @@ async fn prepared_tables_end_with_statement() {
     };
     let states: Vec<_> = (7_u32..=8)
         .map(|value| {
-            BTreeMap::from([(CODE.to_vec(), map_declaration(value)), (key.clone(), value.encode())])
+            BTreeMap::from([
+                (well_known_keys::CODE.to_vec(), map_declaration(value)),
+                (key.clone(), value.encode()),
+            ])
         })
         .collect();
-    let (directory, store, headers, mut authority, document) = setup_keeping(
+    let (directory, store, headers, mut authority, document) = tests::runtimes::setup_keeping(
         &states,
         serde_json::json!({}),
         serde_json::json!({}),
@@ -171,7 +178,7 @@ async fn prepared_tables_end_with_statement() {
         .unwrap();
     let captured = Arc::downgrade(statement.captured.get().unwrap());
     drop(statement);
-    append(&store, &mut authority, &headers[1], &states[0], &states[1]);
+    tests::runtimes::append(&store, &mut authority, &headers[1], &states[0], &states[1]);
     assert_eq!(tests::close(&store), Some(4095..=4095));
     let _ = store.prune().unwrap();
     assert!(path.exists(), "a running statement keeps its input");
@@ -210,19 +217,19 @@ async fn prepared_tables_end_with_statement() {
 
 #[tokio::test]
 async fn point_reads_keep_the_native_value_schema_and_do_not_read_before_poll() {
-    use core::sync::atomic::Ordering;
-    use futures::TryStreamExt as _;
-
-    let code = metadata_code(1, 1, declaration::<String>());
+    let code = shukuzo_test_support::runtime::metadata_code(1, 1, declaration::<String>());
     let key = Vec::from(frame_decode::storage::encode_storage_key_prefix("Physical", "Left"));
     let states = [
-        BTreeMap::from([(Vec::from(CODE), code.clone()), (key, String::from("text").encode())]),
-        BTreeMap::from([(Vec::from(CODE), code)]),
+        BTreeMap::from([
+            (Vec::from(well_known_keys::CODE), code.clone()),
+            (key, String::from("text").encode()),
+        ]),
+        BTreeMap::from([(Vec::from(well_known_keys::CODE), code)]),
     ];
     let (_directory, store, headers, mut authority, _document) =
-        setup(&states, serde_json::json!({}), serde_json::json!({}), 4094);
+        tests::runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 4094);
     assert_eq!(tests::close(&store), Some(4094..=4094));
-    append(&store, &mut authority, &headers[1], &states[0], &states[1]);
+    tests::runtimes::append(&store, &mut authority, &headers[1], &states[0], &states[1]);
     assert_eq!(tests::close(&store), Some(4095..=4095));
     let observation = Arc::new(crate::table::tests::Observations::default());
 

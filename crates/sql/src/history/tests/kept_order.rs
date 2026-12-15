@@ -1,14 +1,15 @@
-use crate::block;
-use crate::history::tests::{self, runtimes};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use arrow::array::{ArrayRef, Decimal128Array, Int64Array, RecordBatch, UInt32Array};
-use arrow::compute::{SortColumn, SortOptions, lexsort_to_indices, take_record_batch};
+use arrow::compute::{SortColumn, SortOptions};
 use datafusion::catalog::MemTable;
 use datafusion::prelude::SessionContext;
 use serde_json::json;
 use shukuzo_core::merkle::Entry;
-use sp_storage::well_known_keys::CODE;
-use std::collections::BTreeMap;
-use std::sync::Arc;
+
+use crate::block;
+use crate::history::tests::{self, runtimes};
 
 #[tokio::test]
 async fn kept_history_ordered_limits_match_full_scan() {
@@ -183,8 +184,8 @@ async fn ordered_offsets(context: &SessionContext, table: &str, columns: [&str; 
                     }),
                 })
                 .collect::<Vec<_>>();
-            let indices = lexsort_to_indices(&sort_columns, None).unwrap();
-            let sorted = take_record_batch(&input, &indices).unwrap();
+            let indices = arrow::compute::lexsort_to_indices(&sort_columns, None).unwrap();
+            let sorted = arrow::compute::take_record_batch(&input, &indices).unwrap();
             let order = columns[..keys]
                 .iter()
                 .enumerate()
@@ -307,7 +308,11 @@ async fn offsets_over_history_match_sorted_slices() {
 
 #[tokio::test]
 async fn offsets_over_blocks_match_sorted_slices() {
-    let states = vec![BTreeMap::from([(CODE.to_vec(), tests::code(Vec::new()))]); 6];
+    let states =
+        vec![
+            BTreeMap::from([(sp_storage::well_known_keys::CODE.to_vec(), tests::code(Vec::new()))]);
+            6
+        ];
     let (_directory, store, headers, mut authority, _) =
         runtimes::setup(&states, json!({}), json!({}), 0);
     for point in 1..states.len() {

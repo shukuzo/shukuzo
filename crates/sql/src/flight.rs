@@ -11,7 +11,10 @@ use arrow::array::{
 use arrow::compute::kernels::comparison;
 use arrow::datatypes::{ByteViewType, DataType, Field, Fields};
 use arrow::ipc::writer::IpcWriteOptions;
-use arrow::ipc::{Message, MessageArgs, MessageHeader, MetadataVersion};
+use arrow::ipc::{
+    DateUnit, IntervalUnit, Message, MessageArgs, MessageHeader, MetadataVersion, Precision,
+    TimeUnit, Type,
+};
 use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::encode::{DictionaryHandling, FlightDataEncoderBuilder};
 use arrow_flight::error::FlightError;
@@ -308,7 +311,7 @@ impl Server {
         let id = connection.prepare(&self.sequence, statement.query)?;
         Ok(ActionCreatePreparedStatementResult {
             prepared_statement_handle: Bytes::from(id),
-            // reason: FlightSql.proto allows empty dataset and parameter schema bytes, which this server never sends.
+            // reason: the server omits both schemas, as FlightSql.proto permits.
             dataset_schema: Bytes::default(),
             parameter_schema: Bytes::default(),
         }
@@ -729,7 +732,7 @@ impl FlightService for Server {
         let (batches, slot) = Box::pin(self.execute(query, at.as_ref())).await?;
         representable(batches.schema().fields(), "", session::STATEMENT)?;
         let mut schema = batches.schema().as_ref().clone();
-        // reason: Session and discovery attach result status before a stream enters Flight; the
+        // reason: the session and discovery attach result status before a stream enters Flight; the
         // FlightInfo states it once, as its application metadata.
         let status = schema
             .metadata
@@ -1046,13 +1049,10 @@ fn parameter_budget(wire: usize, decoded: usize) -> Result<(), Status> {
 }
 
 /// Whether `unit` is one of the four time units.
-fn time_unit(unit: arrow::ipc::TimeUnit) -> bool {
+fn time_unit(unit: TimeUnit) -> bool {
     matches!(
         unit,
-        arrow::ipc::TimeUnit::SECOND
-            | arrow::ipc::TimeUnit::MILLISECOND
-            | arrow::ipc::TimeUnit::MICROSECOND
-            | arrow::ipc::TimeUnit::NANOSECOND
+        TimeUnit::SECOND | TimeUnit::MILLISECOND | TimeUnit::MICROSECOND | TimeUnit::NANOSECOND
     )
 }
 
@@ -1063,8 +1063,6 @@ fn invalid(error: &dyn core::fmt::Display) -> Status {
 /// Parameters bind flat scalars only, so one received row bounds its own decoded size. The
 /// flatbuffer field is classified before any conversion, whose unwraps assume valid enum values.
 fn flat(field: &arrow::ipc::Field<'_>) -> bool {
-    use arrow::ipc::{DateUnit, IntervalUnit, Precision, TimeUnit, Type};
-
     field.dictionary().is_none()
         && field.children().is_none_or(|children| children.is_empty())
         && match field.type_type() {
@@ -1267,8 +1265,10 @@ fn sql_error(error: &DataFusionError) -> Status {
 
 /// Copy only view payloads smaller than their backing buffers. The result keeps its query's
 /// reservation until the encoder has drained it, before the next source batch is requested.
-pub(crate) fn compact(
-    batches: impl Stream<Item = Result<RecordBatch, DataFusionError>> + Send + Unpin,
+pub(crate) fn compact<
+    Batches: Stream<Item = Result<RecordBatch, DataFusionError>> + Send + Unpin,
+>(
+    batches: Batches,
     memory: MemoryReservation,
 ) -> Pin<Box<impl Stream<Item = Result<RecordBatch, DataFusionError>> + Send>> {
     let rows = stream::try_unfold((batches, memory), async |(mut input, reservation)| {
@@ -1369,8 +1369,8 @@ fn compact_view<T: ByteViewType>(
     if used >= array.data_buffers().iter().map(arrow::buffer::Buffer::len).sum() {
         return Ok(Arc::clone(original));
     }
-    // reason: Arrow 59.3 gc allocates one view per row and copies each non-inline payload;
-    // the null bitmap is shared, but its native Arrow memory size remains charged.
+    // reason: in Arrow 59.3, gc allocates one view per row and copies each non-inline payload.
+    // The null bitmap is shared, but its native Arrow memory size remains charged.
     memory.try_grow(
         size_of_val(array)
             + array.len() * size_of::<u128>()

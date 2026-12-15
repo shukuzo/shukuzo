@@ -1,5 +1,9 @@
-use crate::flight::{self, Connection, Server};
-use crate::session::{self, Head};
+use core::pin::Pin;
+use core::sync::atomic::AtomicU64;
+use core::time::Duration;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
 use arrow::array::{
     Array as _, ArrayRef, AsArray as _, BinaryArray, BinaryViewArray, DictionaryArray,
     FixedSizeListArray, Int8Array, ListArray, RecordBatch, StringArray, StringViewArray,
@@ -18,9 +22,6 @@ use arrow_flight::sql::{
     CommandStatementQuery, DoPutPreparedStatementResult, ProstMessageExt as _,
 };
 use arrow_flight::{FlightData, FlightDescriptor, Ticket};
-use core::pin::Pin;
-use core::sync::atomic::AtomicU64;
-use core::time::Duration;
 use datafusion::common::{DataFusionError, ParamValues};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
@@ -33,14 +34,20 @@ use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
 use frame_metadata::{RuntimeMetadata, v14};
 use futures::{FutureExt as _, StreamExt as _, TryStreamExt as _, stream};
 use prost::Message;
-use sp_storage::well_known_keys::CODE;
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use scale_info::{TypeDef, TypeInfo};
+use shukuzo_core::merkle::Entry;
+use shukuzo_store::file::{Kind, Storage};
+use shukuzo_store::pruning::Pruning;
+use shukuzo_test_utils::allocations;
+use sp_storage::well_known_keys;
 use tonic::{Request, Status};
 
+use crate::flight::{self, Connection, Server};
+use crate::session::{self, Head};
+
 #[global_allocator]
-static ALLOCATOR: shukuzo_test_utils::allocations::Counting<std::alloc::System> =
-    shukuzo_test_utils::allocations::Counting(std::alloc::System);
+static ALLOCATOR: allocations::Counting<std::alloc::System> =
+    allocations::Counting(std::alloc::System);
 
 mod answers;
 
@@ -501,7 +508,7 @@ async fn flight_compacts_storage_value_views() {
         let memory = MemoryConsumer::new("test").register(&pool);
         let input =
             RecordBatchStreamAdapter::new(Arc::clone(&schema), stream::iter([Ok(batch.clone())]));
-        let mut compacted = super::compact(input, memory);
+        let mut compacted = flight::compact(input, memory);
         let result = compacted.try_next().await.unwrap().unwrap();
         assert_eq!(result, batch);
         assert!(result.get_array_memory_size() < 4096);
@@ -524,7 +531,6 @@ async fn flight_compacts_storage_value_views() {
 
 #[test]
 fn flight_compaction_refuses_before_copying() {
-    use shukuzo_test_utils::allocations;
     let array: ArrayRef = Arc::new(
         StringViewArray::from(vec!["x".repeat(8192), "selected string beyond twelve bytes".into()])
             .slice(1, 1),
@@ -581,7 +587,7 @@ async fn flight_compaction_releases_before_next_batch_and_on_drop() {
         Arc::new(Schema::new(vec![Field::new("text", DataType::Utf8View, false)])),
         input,
     );
-    let mut compacted = super::compact(input, memory);
+    let mut compacted = flight::compact(input, memory);
     drop(compacted.try_next().await.unwrap().unwrap());
     assert!(pool.reserved() > 0);
     drop(compacted.try_next().await.unwrap().unwrap());
@@ -601,7 +607,7 @@ async fn flight_compaction_preserves_zero_column_rows() {
     )
     .unwrap();
     let input = RecordBatchStreamAdapter::new(schema, stream::iter([Ok(batch)]));
-    let mut compacted = super::compact(input, MemoryConsumer::new("test").register(&pool));
+    let mut compacted = flight::compact(input, MemoryConsumer::new("test").register(&pool));
     assert_eq!(compacted.try_next().await.unwrap().unwrap().num_rows(), 3);
     assert!(compacted.try_next().await.unwrap().is_none());
     assert_eq!(pool.reserved(), 0);
@@ -621,7 +627,7 @@ async fn flight_compaction_refunds_after_a_later_column_fails() {
     let batch =
         RecordBatch::try_from_iter([("first", Arc::clone(&array)), ("second", array)]).unwrap();
     let input = RecordBatchStreamAdapter::new(batch.schema(), stream::iter([Ok(batch)]));
-    let mut compacted = super::compact(input, MemoryConsumer::new("test").register(&pool));
+    let mut compacted = flight::compact(input, MemoryConsumer::new("test").register(&pool));
     assert!(matches!(compacted.try_next().await, Err(DataFusionError::ResourcesExhausted(_))));
     assert_eq!(pool.reserved(), 0);
 }
@@ -1050,9 +1056,9 @@ fn flight_parameters_refuse_row_counts_without_allocating_their_rows() {
     for length in [2, i64::MAX] {
         let data = int32_parameter_batch(length, 0, None);
         let mut schema = Some(Schema::new(vec![Field::new("value", DataType::Int32, true)]));
-        let before = shukuzo_test_utils::allocations::thread().unwrap();
+        let before = allocations::thread().unwrap();
         let refused = flight::parameter_data(&data, &mut 0, &mut schema).unwrap_err();
-        let calls = shukuzo_test_utils::allocations::thread().unwrap().since(before);
+        let calls = allocations::thread().unwrap().since(before);
         assert_eq!(refused.code(), tonic::Code::InvalidArgument);
         assert_eq!(refused.message(), "parameters require one Arrow row");
         allocated.push(calls.bytes);
@@ -1270,7 +1276,7 @@ async fn temporal_prepared_ticket_survives_rebind_head_and_schema_requests() {
         1,
         shukuzo_test_support::runtime::pallets_metadata(Vec::new()),
     );
-    let state = BTreeMap::from([(Vec::from(CODE), code)]);
+    let state = BTreeMap::from([(Vec::from(well_known_keys::CODE), code)]);
     let (_directory, store, headers, mut authority, _) = crate::history::tests::runtimes::setup(
         &[state.clone(), state.clone()],
         serde_json::json!({}),
@@ -1365,11 +1371,6 @@ struct BackfillFixture {
 }
 
 fn backfill_fixture() -> BackfillFixture {
-    use crate::history::tests;
-    use parity_scale_codec::Encode;
-    use shukuzo_store::pruning::Pruning;
-    use sp_runtime::OpaqueExtrinsic;
-
     let metadata = shukuzo_test_support::runtime::pallets_metadata(vec![v14::PalletMetadata {
         name: "Measure",
         storage: Some(v14::PalletStorageMetadata {
@@ -1390,13 +1391,19 @@ fn backfill_fixture() -> BackfillFixture {
     }]);
     let key = Vec::from(frame_decode::storage::encode_storage_key_prefix("Measure", "Reading"));
     let state = BTreeMap::from([
-        (Vec::from(CODE), shukuzo_test_support::runtime::metadata_code(1, 1, metadata)),
-        (key, Encode::encode(&73_u64)),
+        (
+            Vec::from(well_known_keys::CODE),
+            shukuzo_test_support::runtime::metadata_code(1, 1, metadata),
+        ),
+        (key, parity_scale_codec::Encode::encode(&73_u64)),
     ]);
-    let body = OpaqueExtrinsic::from_bytes(&Encode::encode(&vec![4_u8, 1, 2, 3])).unwrap();
+    let body = sp_runtime::OpaqueExtrinsic::from_bytes(&parity_scale_codec::Encode::encode(&vec![
+        4_u8, 1, 2, 3,
+    ]))
+    .unwrap();
     let states = vec![state; 4];
     let bodies = [Vec::new(), Vec::new(), vec![body.clone()], Vec::new()];
-    let (source, sender, proven, document) = tests::closed(
+    let (source, sender, proven, document) = crate::history::tests::closed(
         Vec::from(&states[1..]),
         [bodies[1].clone(), bodies[2].clone(), bodies[3].clone()],
         None,
@@ -1404,14 +1411,14 @@ fn backfill_fixture() -> BackfillFixture {
     );
     let headers = proven.blocks().iter().map(|block| block.header().clone()).collect::<Vec<_>>();
     let (target, receiver) =
-        tests::peer(&document, &headers, &states, &bodies, 2, |_| Pruning::default());
+        crate::history::tests::peer(&document, &headers, &states, &bodies, 2, |_| {
+            Pruning::default()
+        });
     BackfillFixture { source, target, sender, receiver, proven, body }
 }
 
 #[tokio::test]
 async fn temporal_same_head_backfill_does_not_enter_the_current_statement() {
-    use shukuzo_core::merkle::Entry;
-    use shukuzo_store::file::{Kind, Storage};
     let BackfillFixture { source: _source, target: _target, sender, receiver, proven, body } =
         backfill_fixture();
     let at = sp_runtime::generic::BlockId::Number(4095);
@@ -1506,19 +1513,16 @@ async fn temporal_flight_names_parser_recursion_limit() {
     assert!(refusal.message().contains("SQL parser recursion depth limit 50"), "{refusal}");
 }
 
+#[derive(TypeInfo)]
+#[expect(dead_code, reason = "only this declared type is selected")]
+struct Invalid {
+    first: u32,
+    second: u32,
+}
+
 #[tokio::test]
 async fn discovery_filters_names_before_building_fields() {
-    use scale_info::{TypeDef, TypeInfo, meta_type};
-    use shukuzo_test_support::runtime::{metadata_code, pallets_metadata};
-
-    #[derive(TypeInfo)]
-    #[expect(dead_code, reason = "only this declared type is selected")]
-    struct Invalid {
-        first: u32,
-        second: u32,
-    }
-
-    let mut document = pallets_metadata(vec![v14::PalletMetadata {
+    let mut document = shukuzo_test_support::runtime::pallets_metadata(vec![v14::PalletMetadata {
         name: "Pallet",
         storage: Some(v14::PalletStorageMetadata {
             prefix: "Pallet",
@@ -1526,14 +1530,14 @@ async fn discovery_filters_names_before_building_fields() {
                 v14::StorageEntryMetadata {
                     name: "Broken",
                     modifier: v14::StorageEntryModifier::Optional,
-                    ty: v14::StorageEntryType::Plain(meta_type::<Invalid>()),
+                    ty: v14::StorageEntryType::Plain(scale_info::meta_type::<Invalid>()),
                     default: Vec::new(),
                     docs: Vec::new(),
                 },
                 v14::StorageEntryMetadata {
                     name: "Good",
                     modifier: v14::StorageEntryModifier::Optional,
-                    ty: v14::StorageEntryType::Plain(meta_type::<u32>()),
+                    ty: v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
                     default: Vec::new(),
                     docs: Vec::new(),
                 },
@@ -1555,7 +1559,10 @@ async fn discovery_filters_names_before_building_fields() {
     let TypeDef::Composite(invalid) = &mut invalid.ty.type_def else { panic!("struct") };
     invalid.fields[1].name = Some(String::from("first"));
 
-    let state = BTreeMap::from([(Vec::from(CODE), metadata_code(1, 1, document))]);
+    let state = BTreeMap::from([(
+        Vec::from(well_known_keys::CODE),
+        shukuzo_test_support::runtime::metadata_code(1, 1, document),
+    )]);
     let states = [state.clone(), state];
     let (_scratch, store, headers, mut authority, _) = crate::history::tests::runtimes::setup(
         &states,

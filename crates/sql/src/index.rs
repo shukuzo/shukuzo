@@ -10,7 +10,6 @@ use arrow::array::{
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::view::ViewTable;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
-use datafusion::datasource::provider_as_source;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::LogicalPlanBuilder;
 use datafusion::physical_plan::SendableRecordBatchStream;
@@ -20,7 +19,6 @@ use shukuzo_core::merkle::Entry;
 use shukuzo_store::StoreError;
 use shukuzo_store::import::Occurrence;
 
-use crate::error::external;
 use crate::lookup::{self, Prepared};
 use crate::session::control::StatementControl;
 use crate::session::execution::reader::{Reader, Source};
@@ -54,8 +52,12 @@ pub(crate) fn table(
         Relation { schema, prepared: Arc::new(prepared) }
     };
     let table = Reader::new(Source::Keys, blocks.clone(), Arc::new(operator), None);
-    let plan =
-        LogicalPlanBuilder::scan(NAME, provider_as_source(Arc::new(table)), None)?.build()?;
+    let plan = LogicalPlanBuilder::scan(
+        NAME,
+        datafusion::datasource::provider_as_source(Arc::new(table)),
+        None,
+    )?
+    .build()?;
     status::table(statement, plan, Some(BTreeSet::from([entry])), blocks)
 }
 
@@ -102,14 +104,16 @@ impl KeyBatches {
         let prefix = self.cursor.prefix(matched.seek);
         let (source, suffix) = lookup::source(&matched.row, prefix)?;
         let Entry::Main(key) = &source else {
-            return Err(external("index key")(StoreError::UnexpectedKey));
+            return Err(crate::error::external("index key")(StoreError::UnexpectedKey));
         };
         let present = shukuzo_store::file::storage(matched.row.payload())
-            .map_err(external("index posting"))?
+            .map_err(crate::error::external("index posting"))?
             .is_some();
         let state = matched.row.block.saturating_sub(u32::from(!present));
-        let Some((pallet, name)) =
-            self.cursor.source_name(state, key.bytes()).map_err(external("index key name"))?
+        let Some((pallet, name)) = self
+            .cursor
+            .source_name(state, key.bytes())
+            .map_err(crate::error::external("index key name"))?
         else {
             return Err(DataFusionError::Execution(format!(
                 "index source {source:?} has no storage name at block {}",

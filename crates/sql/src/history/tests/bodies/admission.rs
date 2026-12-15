@@ -108,9 +108,15 @@ async fn answer(session: &Session, sql: &str) -> (Vec<(u32, u32, i64)>, Option<u
     (rows, *decoded)
 }
 
-/// The store keeping [`KEPT`]: each block's events, one bare extrinsic and the extrinsic its
-/// signer in [`SIGNERS`] signs, closed in files.
-fn store() -> (Scratch, Arc<Store>) {
+/// One bare extrinsic per block, with either the signed extrinsics or a new record default
+/// in every runtime.
+#[derive(Clone, Copy)]
+enum Fixture {
+    Signers,
+    Upgrades,
+}
+
+fn store(fixture: Fixture) -> (Scratch, Arc<Store>) {
     let events = frame_decode::storage::encode_storage_key_prefix("Storage", "Events").to_vec();
     // reason: a key type of two storage maps is an index, which finds the blocks an account
     // signed in through the extrinsics it signed.
@@ -126,19 +132,6 @@ fn store() -> (Scratch, Arc<Store>) {
         docs: Vec::new(),
     });
     let record_key = frame_decode::storage::encode_storage_key_prefix("Storage", "Record").to_vec();
-    let mut declarations = Vec::from(maps);
-    declarations.push(v15::StorageEntryMetadata {
-        name: "Record",
-        modifier: v15::StorageEntryModifier::Optional,
-        ty: v15::StorageEntryType::Plain(meta_type::<EventRecord>()),
-        default: Vec::new(),
-        docs: Vec::new(),
-    });
-    let runtime = metadata_code(
-        1,
-        1,
-        metadata(meta_type::<MultiAddress<AccountId32, u32>>(), declarations).into(),
-    );
     let extrinsic = |preamble: Preamble<MultiAddress<AccountId32, u32>, [u8; 64], ()>| {
         let mut bytes = preamble.encode();
         bytes.extend(Call::Ledger(Ledger::Empty).encode());
@@ -149,10 +142,29 @@ fn store() -> (Scratch, Arc<Store>) {
         event: Event::Ledger(LedgerEvent::Stored(block.into())),
         topics: Vec::new(),
     };
-    let mut state = BTreeMap::from([(CODE.to_vec(), runtime.clone())]);
+    let runtime = |block| {
+        let (spec, modifier, default) = match fixture {
+            Fixture::Signers => (1, v15::StorageEntryModifier::Optional, Vec::new()),
+            Fixture::Upgrades => {
+                (block, v15::StorageEntryModifier::Default, record(0, block).encode())
+            }
+        };
+        let mut declarations = Vec::from(maps.clone());
+        declarations.push(v15::StorageEntryMetadata {
+            name: "Record",
+            modifier,
+            ty: v15::StorageEntryType::Plain(meta_type::<EventRecord>()),
+            default,
+            docs: Vec::new(),
+        });
+        let metadata = metadata(meta_type::<MultiAddress<AccountId32, u32>>(), declarations);
+        metadata_code(spec, 1, metadata.into())
+    };
+    let mut state = BTreeMap::new();
     let mut states = Vec::new();
     let mut bodies = Vec::new();
     for block in KEPT {
+        let _ = state.insert(CODE.to_vec(), runtime(block));
         // reason: the first kept block, which the bootstrap executes, carries no body.
         let signer = SIGNERS.iter().find(|(_, blocks)| blocks.contains(&block));
         let mut body = Vec::new();
@@ -161,7 +173,9 @@ fn store() -> (Scratch, Arc<Store>) {
             body.push(extrinsic(Preamble::Bare(4)));
             records.push(record(0, block));
         }
-        if let Some((account, _)) = signer {
+        if matches!(fixture, Fixture::Signers)
+            && let Some((account, _)) = signer
+        {
             body.push(extrinsic(Preamble::Signed(
                 MultiAddress::Id(AccountId32::new([*account; 32])),
                 [9; 64],
@@ -176,7 +190,7 @@ fn store() -> (Scratch, Arc<Store>) {
     }
     let bodies: [Vec<OpaqueExtrinsic>; 35] = bodies.try_into().unwrap();
     let (directory, store, _, _) = tests::bootstrapped(
-        runtime,
+        runtime(*KEPT.start()),
         states,
         bodies,
         &tests::Setup { format: Some(42), snapshots: &[], close: false },
@@ -187,7 +201,7 @@ fn store() -> (Scratch, Arc<Store>) {
 
 #[tokio::test]
 async fn joined_events_decode_only_the_blocks_an_account_signed_in() {
-    let (_directory, store) = store();
+    let (_directory, store) = store(Fixture::Signers);
     let events = frame_decode::storage::encode_storage_key_prefix("Storage", "Events").to_vec();
     let entry =
         shukuzo_core::merkle::Entry::Main(shukuzo_core::merkle::Entry::of(&events).into_owned());
@@ -231,21 +245,18 @@ async fn joined_events_decode_only_the_blocks_an_account_signed_in() {
     }
 }
 
-/// A scan holds each selected decoder's charge until its plan is gone.
+/// Equal declarations in successive runtimes hold one decoder reservation.
 #[tokio::test]
 async fn held_value_programs_are_charged_to_the_selection() {
-    let (_directory, store) = store();
-    let head = Head::new(store);
-    for relation in [ProgramSource::Storage, ProgramSource::Bodies] {
-        let changes = format!(
-            "(SELECT * FROM changes.Ledger.Record WHERE block BETWEEN {FIRST} AND {})",
-            FIRST + BLOCKS - 1
-        );
-        let (projection, table): (&str, &str) = if relation == ProgramSource::Storage {
-            ("value.phase", &changes)
-        } else {
-            ("address.\"Id\"", "extrinsics")
-        };
+    let (_directory, store) = store(Fixture::Upgrades);
+    let head = Head::new(Arc::clone(&store));
+    event_payloads(&head).await;
+    for (table, projection, count) in [
+        ("changes.Ledger.Record", "value.phase", BLOCKS),
+        ("extrinsics", r#"address."Id""#, BLOCKS),
+        ("calls", "value", BLOCKS),
+        ("calls", "value", 1),
+    ] {
         let tracked = Arc::new(TrackConsumersPool::new(
             GreedyMemoryPool::new(64 << 20),
             NonZeroUsize::new(1).unwrap(),
@@ -254,11 +265,13 @@ async fn held_value_programs_are_charged_to_the_selection() {
         let declared = head.declared(None).unwrap().unwrap();
         let session = head.served(&declared, Arc::clone(&pool)).unwrap();
         let before = pool.reserved();
+        let reads = crate::probe::tests::Watch::bodies(&store);
+        let expected = if table == "changes.Ledger.Record" { 0 } else { count as usize };
         let (logical, _) = session
             .prepare(
                 &format!(
                     "SELECT block, {projection} FROM {table} WHERE block BETWEEN {FIRST} AND {}",
-                    FIRST + BLOCKS - 1
+                    FIRST + count - 1
                 ),
                 datafusion::common::ParamValues::List(Vec::new()),
                 false,
@@ -297,21 +310,40 @@ async fn held_value_programs_are_charged_to_the_selection() {
                 );
                 (Arc::downgrade(memory), Arc::downgrade(paths))
             });
-        if relation == ProgramSource::Bodies {
+        if table == "extrinsics" {
             assert!(selection_refs.is_some());
         }
-        let typed = source.inputs.first().unwrap().typed.as_ref().unwrap();
-        let held = match (&relation, typed.declared.projection.as_ref().unwrap()) {
-            (ProgramSource::Storage, crate::history::decode::Recipe::Storage(storage)) => {
-                storage.value().retained_bytes()
-            }
-            (ProgramSource::Bodies, crate::history::decode::Recipe::Body(body)) => {
-                body.body.as_ref().unwrap().retained_bytes()
-            }
-            _ => panic!("the selection must decode the requested program kind"),
-        };
-        assert!(held > 0);
-        assert!(pool.reserved() >= before + held);
+        assert_eq!(reads.passes(), expected, "planned {table}");
+        let planned = pool.reserved();
+        let config = session.state().config().clone().with_batch_size(1);
+        // Charge input buffers separately so only the projection changes the statement's figure.
+        let input = datafusion::execution::TaskContext::default().with_session_config(config);
+        let output = crate::table::charge(Arc::new(scan.projection_memory.new_empty())).unwrap();
+        let mut batches = crate::history::batches::batches(
+            Arc::clone(source),
+            Arc::new(input),
+            Some(scan.clone()),
+            None,
+            output,
+        )
+        .unwrap();
+        let mut reserved = None;
+        let mut blocks = Vec::new();
+        for batch in batches.by_ref() {
+            let batch = batch.unwrap();
+            let numbers = batch.column_by_name("block").unwrap().as_primitive::<UInt32Type>();
+            blocks.extend_from_slice(numbers.values());
+            drop(batch);
+            let held = pool.reserved();
+            assert!(held > planned, "{table}");
+            assert_eq!(*reserved.get_or_insert(held), held, "{table}");
+        }
+        blocks.sort_unstable();
+        assert!(blocks.into_iter().eq(FIRST..FIRST + count), "{table}");
+        drop(batches);
+        assert_eq!(pool.reserved(), planned, "{table}");
+        let total = if count == 1 { expected } else { 2 * expected };
+        assert_eq!(reads.passes(), total, "executed {table}");
         let retained = Arc::clone(source);
         drop((selections, physical, logical));
         if let Some((memory, paths)) = &selection_refs {
@@ -323,12 +355,45 @@ async fn held_value_programs_are_charged_to_the_selection() {
             assert_eq!(memory.strong_count(), 0);
             assert_eq!(paths.strong_count(), 0);
         }
-        assert_eq!(pool.reserved(), before, "the plan releases its programs");
+        assert_eq!(pool.reserved(), before, "the plan releases its selection");
     }
 }
 
-#[derive(PartialEq, Eq)]
-enum ProgramSource {
-    Storage,
-    Bodies,
+/// After the stream ends the plan holds just the last event program.
+async fn event_payloads(head: &Head) {
+    let declared = head.declared(None).unwrap().unwrap();
+    for table in ["events", "events.Ledger.Stored"] {
+        let mut reserved = None;
+        for count in [1, BLOCKS] {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+            let session = head.served(&declared, Arc::clone(&pool)).unwrap();
+            let before = pool.reserved();
+            let sql = format!(
+                "SELECT value FROM {table} WHERE block BETWEEN {FIRST} AND {}",
+                FIRST + count - 1
+            );
+            let (logical, _) = session
+                .prepare(&sql, datafusion::common::ParamValues::List(Vec::new()), false)
+                .await
+                .unwrap();
+            let physical = session.state().create_physical_plan(&logical).await.unwrap();
+            let planned = pool.reserved();
+            let rows = datafusion::physical_plan::collect(
+                Arc::clone(&physical),
+                session.state().task_ctx(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                rows.iter().map(arrow::array::RecordBatch::num_rows).sum::<usize>(),
+                count as usize
+            );
+            drop(rows);
+            let held = pool.reserved() - planned;
+            assert!(held > 0, "{sql}");
+            assert_eq!(*reserved.get_or_insert(held), held, "{sql}");
+            drop((physical, logical));
+            assert_eq!(pool.reserved(), before, "{sql}");
+        }
+    }
 }

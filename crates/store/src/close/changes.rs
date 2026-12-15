@@ -33,7 +33,7 @@ fn push<T>(rows: &mut Vec<T>, row: T, charge: &mut Charge) -> Result<(), StoreEr
     Ok(())
 }
 
-fn slot<'map, T>(
+pub(crate) fn slot<'map, T>(
     map: &'map mut BTreeMap<Entry, Vec<T>>,
     entry: &Entry,
     charge: &mut Charge,

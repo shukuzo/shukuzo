@@ -7,31 +7,30 @@ use arrow::datatypes::{Int64Type, UInt32Type};
 use frame_metadata::v14::{StorageEntryType, StorageHasher};
 use futures::StreamExt as _;
 use parity_scale_codec::Encode as _;
-use scale_info::{MetaType, meta_type};
+use scale_info::MetaType;
 use shukuzo_store::Store;
-use shukuzo_test_support::runtime::{metadata_code, storage_metadata};
 use shukuzo_test_utils::directory::Scratch;
 
 use crate::history::tests;
 use crate::table;
 
-pub(crate) fn closed_history(
+pub(crate) fn closed_history<Values: IntoIterator<Item = Vec<u8>>>(
     value: &MetaType,
-    values: impl IntoIterator<Item = Vec<u8>>,
+    values: Values,
 ) -> (Scratch, Arc<Store>) {
-    let metadata = storage_metadata(
+    let metadata = shukuzo_test_support::runtime::storage_metadata(
         ("Measure", 7),
         "Measure",
         "Writes",
         StorageEntryType::Map {
             hashers: vec![StorageHasher::Identity],
-            key: meta_type::<u32>(),
+            key: scale_info::meta_type::<u32>(),
             value: *value,
         },
     );
     let first = BTreeMap::from([(
         Vec::from(sp_storage::well_known_keys::CODE),
-        metadata_code(1, 1, metadata),
+        shukuzo_test_support::runtime::metadata_code(1, 1, metadata),
     )]);
     let mut written = first.clone();
     let prefix = frame_decode::storage::encode_storage_key_prefix("Measure", "Writes");
@@ -51,7 +50,7 @@ pub(crate) fn closed_history(
 #[tokio::test]
 async fn limited_closed_history_preserves_native_admission() {
     let (_directory, store) =
-        closed_history(&meta_type::<u32>(), (0..64_u32).map(|id| id.encode()));
+        closed_history(&scale_info::meta_type::<u32>(), (0..64_u32).map(|id| id.encode()));
     let (_genesis, open) = tests::genesis_store(64);
     let (_head, changed) = tests::point_read::stored(64);
     for (source_store, source, max) in [
@@ -92,7 +91,7 @@ async fn limited_closed_history_preserves_native_admission() {
 #[tokio::test]
 async fn closed_history_admits_a_large_row_only_within_the_pool() {
     let bytes = vec![37_u8; 9 << 20];
-    let (_directory, store) = closed_history(&meta_type::<Vec<u8>>(), [bytes.encode()]);
+    let (_directory, store) = closed_history(&scale_info::meta_type::<Vec<u8>>(), [bytes.encode()]);
     let sql = "SELECT value FROM changes.Measure.Writes WHERE block BETWEEN 4094 AND 4095";
     let admitted = tests::session(&store, 128 << 20).await;
     let (_, mut first) = tests::executed(&admitted, sql).await;
@@ -120,7 +119,7 @@ async fn closed_history_admits_a_large_row_only_within_the_pool() {
 #[tokio::test]
 async fn closed_history_delivers_batches_and_refunds_a_paused_scan() {
     let (_directory, store) =
-        closed_history(&meta_type::<u32>(), (0..64_u32).map(|id| id.encode()));
+        closed_history(&scale_info::meta_type::<u32>(), (0..64_u32).map(|id| id.encode()));
     let (_head, changed) = tests::point_read::stored(64);
     for (source, sql, size) in [
         (&store, "SELECT value FROM changes.Measure.Writes WHERE block BETWEEN 4094 AND 4095", 4),
@@ -163,20 +162,23 @@ async fn closed_history_delivers_batches_and_refunds_a_paused_scan() {
 
 #[tokio::test]
 async fn changes_count_genesis_lists_and_deletes_once() {
-    let metadata = storage_metadata(
+    let metadata = shukuzo_test_support::runtime::storage_metadata(
         ("Measure", 7),
         "Measure",
         "Lists",
         StorageEntryType::Map {
             hashers: vec![StorageHasher::Identity],
-            key: meta_type::<u32>(),
-            value: meta_type::<Vec<u32>>(),
+            key: scale_info::meta_type::<u32>(),
+            value: scale_info::meta_type::<Vec<u32>>(),
         },
     );
     let prefix = frame_decode::storage::encode_storage_key_prefix("Measure", "Lists");
     let key = |id: u32| [prefix.as_slice(), &id.encode()].concat();
     let genesis = BTreeMap::from([
-        (Vec::from(sp_storage::well_known_keys::CODE), metadata_code(1, 1, metadata)),
+        (
+            Vec::from(sp_storage::well_known_keys::CODE),
+            shukuzo_test_support::runtime::metadata_code(1, 1, metadata),
+        ),
         (key(0), Vec::<u32>::new().encode()),
         (key(1), vec![4_u32, 5].encode()),
     ]);

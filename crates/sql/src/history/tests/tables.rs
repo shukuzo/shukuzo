@@ -1,34 +1,37 @@
-use crate::history::tests;
-use crate::history::tests::{Tree, closed, code, runtimes};
-use crate::session::{Head, Session};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
+
 use arrow::array::{Array as _, AsArray as _};
-use arrow::datatypes::{Schema, UInt32Type};
+use arrow::datatypes::{DataType, Schema, UInt32Type};
 use arrow_flight::FlightDescriptor;
 use arrow_flight::flight_service_server::FlightService as _;
 use arrow_flight::sql::{CommandGetTables, CommandStatementQuery, ProstMessageExt as _};
+use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
 use datafusion::common::{ParamValues, ScalarValue, TableReference};
 use datafusion::dataframe::DataFrame;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, PeakRecordingPool};
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v14};
+use futures::TryStreamExt as _;
 use parity_scale_codec::Encode;
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
-use scale_info::{MetaType, TypeInfo, meta_type};
+use scale_info::{MetaType, TypeInfo};
 use serde_json::json;
 use shukuzo_store::file::{self, Kind};
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::runtime::Code;
-use shukuzo_test_support::runtime::metadata_code;
-use sp_storage::well_known_keys::CODE;
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-use std::sync::Arc;
+use sp_runtime::generic::BlockId;
+use sp_storage::well_known_keys;
 use tonic::Request;
+
+use crate::history::tests::{self, Tree, code, runtimes};
+use crate::session::{Head, Session};
 
 #[tokio::test]
 async fn generated_surface_has_no_stubs() {
     let code = shukuzo_test_utils::vectors::protected("shapes/finney/runtime.code");
     let (_directory, store, _, _, _document) = runtimes::setup(
-        &[BTreeMap::from([(CODE.to_vec(), code.clone())])],
+        &[BTreeMap::from([(well_known_keys::CODE.to_vec(), code.clone())])],
         json!({}),
         json!({}),
         0,
@@ -90,7 +93,7 @@ async fn generated_storage_names_preserve_metadata() {
             entries: vec![v14::StorageEntryMetadata {
                 name: "value.dot",
                 modifier: v14::StorageEntryModifier::Optional,
-                ty: v14::StorageEntryType::Plain(meta_type::<u32>()),
+                ty: v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
                 default: 0_u32.encode(),
                 docs: Vec::new(),
             }],
@@ -108,13 +111,13 @@ async fn generated_storage_names_preserve_metadata() {
     let states = (10..13_u32)
         .map(|value| {
             BTreeMap::from([
-                (CODE.to_vec(), code.clone()),
+                (well_known_keys::CODE.to_vec(), code.clone()),
                 (key.to_vec(), value.encode()),
                 (dotted.to_vec(), value.encode()),
             ])
         })
         .collect();
-    let (_directory, store, _, _document) = closed(states, Default::default(), None, &[]);
+    let (_directory, store, _, _document) = tests::closed(states, Default::default(), None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     for sql in [
         r#"SELECT value FROM changes.Visible."value.dot" WHERE block = 4095 AND block = 4095"#,
@@ -198,9 +201,17 @@ async fn refuse_collisions_without_partial_registration() {
             }
             _ => unreachable!(),
         };
-        let code = metadata_code(1, 1, RuntimeMetadataPrefixed::from(metadata));
-        let (_directory, store, _, authority, _document) =
-            runtimes::setup(&[BTreeMap::from([(CODE.to_vec(), code)])], json!({}), json!({}), 0);
+        let code = shukuzo_test_support::runtime::metadata_code(
+            1,
+            1,
+            RuntimeMetadataPrefixed::from(metadata),
+        );
+        let (_directory, store, _, authority, _document) = runtimes::setup(
+            &[BTreeMap::from([(well_known_keys::CODE.to_vec(), code)])],
+            json!({}),
+            json!({}),
+            0,
+        );
         let error = Session::new(
             &Head::new(Arc::clone(&store)),
             authority.head().unwrap().clone(),
@@ -217,7 +228,7 @@ async fn refuse_collisions_without_partial_registration() {
     }
 }
 
-pub(super) fn pallet(name: &'static str, ty: MetaType) -> v14::PalletMetadata {
+pub(crate) fn pallet(name: &'static str, ty: MetaType) -> v14::PalletMetadata {
     v14::PalletMetadata {
         name,
         storage: Some(v14::PalletStorageMetadata {
@@ -240,10 +251,10 @@ pub(super) fn pallet(name: &'static str, ty: MetaType) -> v14::PalletMetadata {
 
 #[tokio::test]
 async fn storage_history_omits_an_unwritten_block_between_writes() {
-    let code = code(vec![pallet("Visible", meta_type::<u32>())]);
+    let code = code(vec![pallet("Visible", scale_info::meta_type::<u32>())]);
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value");
     let states = [None, Some(10_u32), Some(10), Some(12)].map(|value| {
-        let mut state = BTreeMap::from([(CODE.to_vec(), code.clone())]);
+        let mut state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code.clone())]);
         if let Some(value) = value {
             let _ = state.insert(key.to_vec(), value.encode());
         }
@@ -288,9 +299,18 @@ async fn storage_history_omits_an_unwritten_block_between_writes() {
 #[tokio::test]
 async fn keep_the_captured_metadata() {
     let states = [
-        BTreeMap::from([(CODE.to_vec(), code(vec![pallet("Before", meta_type::<u32>())]))]),
-        BTreeMap::from([(CODE.to_vec(), code(vec![pallet("After", meta_type::<bool>())]))]),
-        BTreeMap::from([(CODE.to_vec(), code(vec![pallet("After", meta_type::<bool>())]))]),
+        BTreeMap::from([(
+            well_known_keys::CODE.to_vec(),
+            code(vec![pallet("Before", scale_info::meta_type::<u32>())]),
+        )]),
+        BTreeMap::from([(
+            well_known_keys::CODE.to_vec(),
+            code(vec![pallet("After", scale_info::meta_type::<bool>())]),
+        )]),
+        BTreeMap::from([(
+            well_known_keys::CODE.to_vec(),
+            code(vec![pallet("After", scale_info::meta_type::<bool>())]),
+        )]),
     ];
     let (_directory, store, headers, mut authority, _document) =
         runtimes::setup(&states, json!({}), json!({}), 0);
@@ -332,7 +352,7 @@ async fn keep_the_captured_metadata() {
     let catalog = before.state().catalog_list().catalog("chain").unwrap();
     let pallet = catalog.schema("Before").unwrap();
     let error =
-        pallet.table("Value").await.err().expect("a later publication cannot supply the fields");
+        pallet.table("Value").await.expect_err("a later publication cannot supply the fields");
     assert!(matches!(error, datafusion::common::DataFusionError::Plan(message)
         if message == "the declaration history for Before.Value at block 0 changed after the catalogue was opened"));
 }
@@ -342,9 +362,9 @@ async fn keep_the_captured_metadata() {
 #[tokio::test]
 async fn pruning_a_code_drops_its_entries_from_the_listing() {
     let codes = [
-        code(vec![pallet("Removed", meta_type::<u32>())]),
-        code(vec![pallet("Kept", meta_type::<u32>())]),
-        code(vec![pallet("Kept", meta_type::<u64>())]),
+        code(vec![pallet("Removed", scale_info::meta_type::<u32>())]),
+        code(vec![pallet("Kept", scale_info::meta_type::<u32>())]),
+        code(vec![pallet("Kept", scale_info::meta_type::<u64>())]),
     ];
     // reason: six writes through 63 exceed four times the one live `:code` key, so closing
     // snapshots `:code` there and pruning drops the writes of the first file.
@@ -353,7 +373,7 @@ async fn pruning_a_code_drops_its_entries_from_the_listing() {
         .map(|number| {
             let code = writes[writes.partition_point(|(block, _)| *block <= number) - 1].1;
             BTreeMap::from([
-                (CODE.to_vec(), codes[code].clone()),
+                (well_known_keys::CODE.to_vec(), codes[code].clone()),
                 (b"raw".to_vec(), number.encode()),
             ])
         })
@@ -384,7 +404,7 @@ async fn pruning_a_code_drops_its_entries_from_the_listing() {
             .unwrap();
         assert_eq!(names.contains_key("Removed"), !pruned);
         if !pruned {
-            let at = sp_runtime::generic::BlockId::Number(199);
+            let at = BlockId::Number(199);
             let earlier = head.session(Some(&at), 64 << 20).unwrap().unwrap();
             for (session, block) in [(session, 200), (earlier, 199)] {
                 let error = session
@@ -409,7 +429,7 @@ async fn typed_points_keep_unwritten_rows_after_upgrade() {
         let mut declaration = pallet("Visible", value);
         declaration.storage.as_mut().unwrap().entries[0].ty = v14::StorageEntryType::Map {
             hashers: vec![v14::StorageHasher::Identity],
-            key: meta_type::<u32>(),
+            key: scale_info::meta_type::<u32>(),
             value,
         };
         code(vec![declaration])
@@ -419,24 +439,24 @@ async fn typed_points_keep_unwritten_rows_after_upgrade() {
     // reason: each `:code` is written one block before the layout it executes.
     let states = vec![
         BTreeMap::from([
-            (CODE.to_vec(), runtime(meta_type::<bool>())),
+            (well_known_keys::CODE.to_vec(), runtime(scale_info::meta_type::<bool>())),
             (key(0), 37_u32.encode()),
             (key(1), 10_u32.encode()),
         ]),
         BTreeMap::from([
-            (CODE.to_vec(), runtime(meta_type::<u32>())),
+            (well_known_keys::CODE.to_vec(), runtime(scale_info::meta_type::<u32>())),
             (key(0), 37_u32.encode()),
             (key(1), true.encode()),
         ]),
         BTreeMap::from([
-            (CODE.to_vec(), runtime(meta_type::<u32>())),
+            (well_known_keys::CODE.to_vec(), runtime(scale_info::meta_type::<u32>())),
             (key(0), 37_u32.encode()),
             (key(1), 12_u32.encode()),
         ]),
     ];
     // reason: the integer layout of 4093 is executed by the bootstrap state's `:code`.
     let (_directory, store, _, _document) = tests::bootstrapped::<3>(
-        states[1][CODE].clone(),
+        states[1][well_known_keys::CODE].clone(),
         states,
         Default::default(),
         &tests::Setup { format: None, snapshots: &[], close: true },
@@ -465,17 +485,17 @@ async fn points(session: &mut Session, sql: &str) -> Vec<(u32, u32, u32)> {
 #[tokio::test]
 async fn typed_points_report_the_selected_version() {
     let runtime = code(vec![{
-        let mut declaration = pallet("Visible", meta_type::<u32>());
+        let mut declaration = pallet("Visible", scale_info::meta_type::<u32>());
         declaration.storage.as_mut().unwrap().entries[0].ty = v14::StorageEntryType::Map {
             hashers: vec![v14::StorageHasher::Identity],
-            key: meta_type::<u32>(),
-            value: meta_type::<u32>(),
+            key: scale_info::meta_type::<u32>(),
+            value: scale_info::meta_type::<u32>(),
         };
         declaration
     }]);
     let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Value");
     let state = |values: [u32; 3]| {
-        let mut state = BTreeMap::from([(CODE.to_vec(), runtime.clone())]);
+        let mut state = BTreeMap::from([(well_known_keys::CODE.to_vec(), runtime.clone())]);
         for (index, value) in (0_u32..).zip(values) {
             let _ = state.insert([prefix.as_slice(), &index.encode()].concat(), value.encode());
         }
@@ -511,42 +531,44 @@ async fn typed_points_report_the_selected_version() {
     }
 }
 
+#[derive(Encode, TypeInfo)]
+struct NestedBefore {
+    amount: u32,
+}
+
+#[derive(Encode, TypeInfo)]
+struct NestedAfter {
+    amount: u32,
+}
+
 #[tokio::test]
 async fn changes_preserve_compatible_metadata() {
     #[derive(Encode, TypeInfo)]
-    struct NestedBefore {
-        amount: u32,
-    }
-    #[derive(Encode, TypeInfo)]
     struct Before {
         nested: NestedBefore,
-    }
-    #[derive(Encode, TypeInfo)]
-    struct NestedAfter {
-        amount: u32,
     }
     #[derive(Encode, TypeInfo)]
     struct After {
         nested: NestedAfter,
     }
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
-    let before = code(vec![pallet("Visible", meta_type::<Before>())]);
-    let after = code(vec![pallet("Visible", meta_type::<After>())]);
+    let before = code(vec![pallet("Visible", scale_info::meta_type::<Before>())]);
+    let after = code(vec![pallet("Visible", scale_info::meta_type::<After>())]);
     let states = vec![
         BTreeMap::from([
-            (CODE.to_vec(), before),
+            (well_known_keys::CODE.to_vec(), before),
             (key.clone(), Before { nested: NestedBefore { amount: 10 } }.encode()),
         ]),
         BTreeMap::from([
-            (CODE.to_vec(), after.clone()),
+            (well_known_keys::CODE.to_vec(), after.clone()),
             (key.clone(), After { nested: NestedAfter { amount: 11 } }.encode()),
         ]),
         BTreeMap::from([
-            (CODE.to_vec(), after),
+            (well_known_keys::CODE.to_vec(), after),
             (key, After { nested: NestedAfter { amount: 12 } }.encode()),
         ]),
     ];
-    let (_directory, store, _, _document) = closed(states, Default::default(), None, &[]);
+    let (_directory, store, _, _document) = tests::closed(states, Default::default(), None, &[]);
     let session = tests::session(&store, 64 << 20).await;
     for (relation, expected) in [
         ("(SELECT * FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095)", vec![11, 12]),
@@ -563,12 +585,10 @@ async fn changes_preserve_compatible_metadata() {
             .map(|(plan, _)| plan)
             .map_err(|error| format!("{relation}: {error}"))
             .unwrap();
-        let arrow::datatypes::DataType::Struct(fields) = plan.schema().field(0).data_type() else {
+        let DataType::Struct(fields) = plan.schema().field(0).data_type() else {
             panic!("record fields")
         };
-        let arrow::datatypes::DataType::Struct(nested) = fields[0].data_type() else {
-            panic!("nested fields")
-        };
+        let DataType::Struct(nested) = fields[0].data_type() else { panic!("nested fields") };
         assert_eq!(nested[0].name(), "amount");
         let batches = DataFrame::new(session.state().clone(), plan).collect().await.unwrap();
         let values: Vec<_> = batches
@@ -590,40 +610,47 @@ async fn changes_preserve_compatible_metadata() {
     }
 }
 
+#[derive(Encode, TypeInfo)]
+struct Before {
+    amount: u16,
+    other: u16,
+}
+
+#[derive(Encode, TypeInfo)]
+struct After {
+    amount: u32,
+    other: bool,
+}
+
 #[tokio::test]
 async fn a_member_projection_ignores_a_changed_sibling() {
-    #[derive(Encode, TypeInfo)]
-    struct Before {
-        amount: u16,
-        other: u16,
-    }
-    #[derive(Encode, TypeInfo)]
-    struct After {
-        amount: u32,
-        other: bool,
-    }
     for (old, new, member, sibling) in [
-        (meta_type::<Before>(), meta_type::<After>(), "amount", "Visible.Value.value.other"),
-        (meta_type::<(u16, u16)>(), meta_type::<(u32, bool)>(), "_0", "_1"),
+        (
+            scale_info::meta_type::<Before>(),
+            scale_info::meta_type::<After>(),
+            "amount",
+            "Visible.Value.value.other",
+        ),
+        (scale_info::meta_type::<(u16, u16)>(), scale_info::meta_type::<(u32, bool)>(), "_0", "_1"),
     ] {
         let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
         let before = code(vec![pallet("Visible", old)]);
         let after = code(vec![pallet("Visible", new)]);
         let states = vec![
             BTreeMap::from([
-                (CODE.to_vec(), before),
+                (well_known_keys::CODE.to_vec(), before),
                 (key.clone(), Before { amount: 10, other: 1 }.encode()),
             ]),
             BTreeMap::from([
-                (CODE.to_vec(), after.clone()),
+                (well_known_keys::CODE.to_vec(), after.clone()),
                 (key.clone(), Before { amount: 11, other: 2 }.encode()),
             ]),
             BTreeMap::from([
-                (CODE.to_vec(), after),
+                (well_known_keys::CODE.to_vec(), after),
                 (key, After { amount: 70_000, other: true }.encode()),
             ]),
         ];
-        let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
+        let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
         let mut session = tests::session(&store, 64 << 20).await;
         let changes = "(SELECT * FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095)";
         for sql in [
@@ -657,23 +684,21 @@ async fn a_member_projection_ignores_a_changed_sibling() {
 
 #[tokio::test]
 async fn a_scalar_does_not_declare_a_record_member() {
-    #[derive(Encode, TypeInfo)]
-    struct After {
-        amount: u32,
-        other: bool,
-    }
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
-    let before = code(vec![pallet("Visible", meta_type::<u32>())]);
-    let after = code(vec![pallet("Visible", meta_type::<After>())]);
+    let before = code(vec![pallet("Visible", scale_info::meta_type::<u32>())]);
+    let after = code(vec![pallet("Visible", scale_info::meta_type::<After>())]);
     let states = vec![
-        BTreeMap::from([(CODE.to_vec(), before), (key.clone(), 10_u32.encode())]),
-        BTreeMap::from([(CODE.to_vec(), after.clone()), (key.clone(), 11_u32.encode())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), before), (key.clone(), 10_u32.encode())]),
         BTreeMap::from([
-            (CODE.to_vec(), after),
+            (well_known_keys::CODE.to_vec(), after.clone()),
+            (key.clone(), 11_u32.encode()),
+        ]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), after),
             (key, After { amount: 70_000, other: true }.encode()),
         ]),
     ];
-    let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
+    let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
     let session = tests::session(&store, 64 << 20).await;
     let sql = "SELECT value.amount FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095";
     let error = session
@@ -690,23 +715,29 @@ async fn a_scalar_does_not_declare_a_record_member() {
     );
 }
 
+#[derive(TypeInfo)]
+#[expect(dead_code, reason = "the fixture compares only the declarations")]
+struct First(u32);
+
+#[derive(TypeInfo)]
+#[expect(dead_code, reason = "the fixture compares only the declarations")]
+struct Third(u32);
+
 #[tokio::test]
 async fn refusal_names_the_actual_earlier_declaration_through_a_bare_value() {
-    #[derive(TypeInfo)]
-    #[expect(dead_code, reason = "the fixture compares only the declarations")]
-    struct First(u32);
-    #[derive(TypeInfo)]
-    #[expect(dead_code, reason = "the fixture compares only the declarations")]
-    struct Third(u32);
     let declare = |spec, ty| {
         let layout = vec![pallet("Visible", ty)];
-        metadata_code(spec, 1, shukuzo_test_support::runtime::pallets_metadata(layout))
+        shukuzo_test_support::runtime::metadata_code(
+            spec,
+            1,
+            shukuzo_test_support::runtime::pallets_metadata(layout),
+        )
     };
-    let first = declare(1, meta_type::<First>());
-    let bare = declare(2, meta_type::<u32>());
-    let third = declare(3, meta_type::<Third>());
-    let states =
-        [first, bare, third.clone(), third].map(|code| BTreeMap::from([(CODE.to_vec(), code)]));
+    let first = declare(1, scale_info::meta_type::<First>());
+    let bare = declare(2, scale_info::meta_type::<u32>());
+    let third = declare(3, scale_info::meta_type::<Third>());
+    let states = [first, bare, third.clone(), third]
+        .map(|code| BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]));
     let (_directory, store, headers, mut authority, _) =
         runtimes::setup(&states, json!({}), json!({}), 4093);
     for (position, header) in headers.iter().enumerate().skip(1) {
@@ -740,14 +771,20 @@ async fn an_enum_tag_does_not_require_its_payloads_to_align() {
         Reading(bool),
     }
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
-    let before = code(vec![pallet("Visible", meta_type::<Before>())]);
-    let after = code(vec![pallet("Visible", meta_type::<After>())]);
+    let before = code(vec![pallet("Visible", scale_info::meta_type::<Before>())]);
+    let after = code(vec![pallet("Visible", scale_info::meta_type::<After>())]);
     let states = vec![
-        BTreeMap::from([(CODE.to_vec(), before), (key.clone(), (0_u8, 10_u16).encode())]),
-        BTreeMap::from([(CODE.to_vec(), after.clone()), (key.clone(), (0_u8, 11_u16).encode())]),
-        BTreeMap::from([(CODE.to_vec(), after), (key, (0_u8, true).encode())]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), before),
+            (key.clone(), (0_u8, 10_u16).encode()),
+        ]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), after.clone()),
+            (key.clone(), (0_u8, 11_u16).encode()),
+        ]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), after), (key, (0_u8, true).encode())]),
     ];
-    let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
+    let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     let rows = tests::rows(
         &mut session,
@@ -770,26 +807,32 @@ async fn an_enum_tag_does_not_require_its_payloads_to_align() {
 async fn value_projection_does_not_use_the_changed_key_arity() {
     let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Value");
     let second = [prefix.as_slice(), &(1_u32, 2_u32).encode()].concat();
-    let mut older = pallet("Visible", meta_type::<u16>());
+    let mut older = pallet("Visible", scale_info::meta_type::<u16>());
     older.storage.as_mut().unwrap().entries[0].ty = v14::StorageEntryType::Map {
         hashers: vec![v14::StorageHasher::Identity],
-        key: meta_type::<(u32, u32)>(),
-        value: meta_type::<u16>(),
+        key: scale_info::meta_type::<(u32, u32)>(),
+        value: scale_info::meta_type::<u16>(),
     };
     let before = code(vec![older]);
-    let mut changed = pallet("Visible", meta_type::<u16>());
+    let mut changed = pallet("Visible", scale_info::meta_type::<u16>());
     changed.storage.as_mut().unwrap().entries[0].ty = v14::StorageEntryType::Map {
         hashers: vec![v14::StorageHasher::Identity; 2],
-        key: meta_type::<(u32, u32)>(),
-        value: meta_type::<u16>(),
+        key: scale_info::meta_type::<(u32, u32)>(),
+        value: scale_info::meta_type::<u16>(),
     };
     let after = code(vec![changed]);
     let states = vec![
-        BTreeMap::from([(CODE.to_vec(), before), (second.clone(), 7_u16.encode())]),
-        BTreeMap::from([(CODE.to_vec(), after.clone()), (second.clone(), 8_u16.encode())]),
-        BTreeMap::from([(CODE.to_vec(), after), (second, 9_u16.encode())]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), before),
+            (second.clone(), 7_u16.encode()),
+        ]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), after.clone()),
+            (second.clone(), 8_u16.encode()),
+        ]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), after), (second, 9_u16.encode())]),
     ];
-    let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
+    let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     let row = tests::rows(
         &mut session,
@@ -813,11 +856,11 @@ async fn a_key_equality_encodes_the_literal_under_each_runtime() {
         Extra,
     }
     let declaration = |key| {
-        let mut entry = pallet("Visible", meta_type::<u32>());
+        let mut entry = pallet("Visible", scale_info::meta_type::<u32>());
         entry.storage.as_mut().unwrap().entries[0].ty = v14::StorageEntryType::Map {
             hashers: vec![v14::StorageHasher::Twox64Concat],
             key,
-            value: meta_type::<u32>(),
+            value: scale_info::meta_type::<u32>(),
         };
         code(vec![entry])
     };
@@ -825,20 +868,23 @@ async fn a_key_equality_encodes_the_literal_under_each_runtime() {
     let key =
         |encoded: Vec<u8>| [prefix.as_slice(), &sp_core::twox_64(&encoded), &encoded].concat();
     let old_key = key((0_u8, parity_scale_codec::Compact(7_u16)).encode());
-    let before = declaration(meta_type::<Before>());
-    let after = declaration(meta_type::<After>());
+    let before = declaration(scale_info::meta_type::<Before>());
+    let after = declaration(scale_info::meta_type::<After>());
     let states = vec![
-        BTreeMap::from([(CODE.to_vec(), before)]),
-        BTreeMap::from([(CODE.to_vec(), after.clone()), (old_key.clone(), 1_u32.encode())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), before)]),
         BTreeMap::from([
-            (CODE.to_vec(), after),
+            (well_known_keys::CODE.to_vec(), after.clone()),
+            (old_key.clone(), 1_u32.encode()),
+        ]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), after),
             (old_key, 1_u32.encode()),
             (key((0_u8, 7_u32).encode()), 2_u32.encode()),
             (key((0_u8, 65_536_u32).encode()), 3_u32.encode()),
             (key(vec![1_u8]), 4_u32.encode()),
         ]),
     ];
-    let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
+    let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     let keys = tests::rows(
         &mut session,
@@ -871,14 +917,14 @@ async fn a_key_equality_encodes_the_literal_under_each_runtime() {
 /// operand that names a column or a subquery stays an ordinary predicate.
 #[tokio::test]
 async fn a_key_equality_narrows_by_a_bound_operand_only() {
-    let (_directory, store) = super::point_read::stored(8);
+    let (_directory, store) = tests::point_read::stored(8);
     let mut session = tests::session(&store, 64 << 20).await;
     let read = |filter: &str| {
         format!(
             r#"SELECT key_0 FROM "Measure"."Map" VERSION AS OF 4095 WHERE {filter} ORDER BY key_0"#
         )
     };
-    let narrowed = super::point_read::operators(&mut session, &read("key_0 = 5")).await;
+    let narrowed = tests::point_read::operators(&mut session, &read("key_0 = 5")).await;
     for (filter, keys, bound) in [
         ("key_0 = 2 + 3", &[5_u32][..], true),
         ("2 + 3 = key_0", &[5], true),
@@ -889,7 +935,7 @@ async fn a_key_equality_narrows_by_a_bound_operand_only() {
         let sql = read(filter);
         let rows = tests::rows(&mut session, &sql).await;
         assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), keys, "{sql}");
-        let operators = super::point_read::operators(&mut session, &sql).await;
+        let operators = tests::point_read::operators(&mut session, &sql).await;
         assert_eq!(operators == narrowed, bound, "{sql}: {operators:?}");
     }
     let with_block = |filter: &str| {
@@ -915,19 +961,20 @@ async fn a_key_equality_narrows_by_a_bound_operand_only() {
     );
 }
 
+// reason: 162 blocks after 4093 end on the file range that 4255 closes.
+const RUN: usize = 54;
+const STATES: usize = 3 * RUN + 1;
+const ROW: usize = 4 << 20;
+
 /// One scan reads an entry's changes over every runtime in the range and holds one run's reader
 /// at a time.
 #[tokio::test]
 async fn changes_over_three_runtime_runs_are_one_scan() {
-    // reason: 162 blocks after 4093 end on the file range that 4255 closes.
-    const RUN: usize = 54;
-    const STATES: usize = 3 * RUN + 1;
-    const ROW: usize = 4 << 20;
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
     // reason: an entry declared with another default is another declaration, so each code
     // begins a run of its own.
     let codes = [1_u8, 2, 3].map(|byte| {
-        let mut visible = pallet("Visible", meta_type::<Vec<u8>>());
+        let mut visible = pallet("Visible", scale_info::meta_type::<Vec<u8>>());
         let entry = &mut visible.storage.as_mut().unwrap().entries[0];
         entry.modifier = v14::StorageEntryModifier::Default;
         entry.default = vec![byte].encode();
@@ -939,7 +986,7 @@ async fn changes_over_three_runtime_runs_are_one_scan() {
         .map(|state| {
             let value = vec![state as u8; if state % RUN == 1 { ROW } else { 1 }];
             BTreeMap::from([
-                (CODE.to_vec(), codes[(state / RUN).min(2)].clone()),
+                (well_known_keys::CODE.to_vec(), codes[(state / RUN).min(2)].clone()),
                 (key.clone(), value.encode()),
             ])
         })
@@ -970,7 +1017,7 @@ async fn changes_over_three_runtime_runs_are_one_scan() {
 
     // reason: this read checks the plan and the rows; the reads below are the ones a pool bounds.
     let mut session = tests::session(&store, 128 << 20).await;
-    let nodes = super::documented::partitions(&session, &changes(3 * RUN, "")).await;
+    let nodes = tests::documented::partitions(&session, &changes(3 * RUN, "")).await;
     let scans: Vec<_> = nodes.iter().filter(|(name, _)| name == "History").collect();
     assert_eq!(scans, [&(String::from("History"), 1)], "{nodes:?}");
     assert!(!nodes.iter().any(|(name, _)| name.contains("Union")), "{nodes:?}");
@@ -1019,8 +1066,8 @@ async fn a_dropped_member_reads_null_under_the_type_of_the_whole_chain() {
     struct After {
         free: u32,
     }
-    let narrow = code(vec![pallet("Visible", meta_type::<After>())]);
-    let wide = code(vec![pallet("Visible", meta_type::<Before>())]);
+    let narrow = code(vec![pallet("Visible", scale_info::meta_type::<After>())]);
+    let wide = code(vec![pallet("Visible", scale_info::meta_type::<Before>())]);
     // reason: block n is typed by the code of state n-1, so the first runtime types block 4094
     // and the second blocks 4095 and 4096.
     let dropped = [
@@ -1045,7 +1092,7 @@ async fn a_dropped_member_reads_null_under_the_type_of_the_whole_chain() {
             .enumerate()
             .map(|(state, value)| {
                 let code = if state == 0 { first.clone() } else { second.clone() };
-                BTreeMap::from([(CODE.to_vec(), code), (key.clone(), value)])
+                BTreeMap::from([(well_known_keys::CODE.to_vec(), code), (key.clone(), value)])
             })
             .collect();
         let setup = tests::Setup { format: None, snapshots: &[], close: true };
@@ -1113,15 +1160,16 @@ async fn a_dropped_member_reads_null_under_the_type_of_the_whole_chain() {
 
 #[tokio::test]
 async fn point_schema_follows_the_history_through_the_requested_head() {
-    use arrow::datatypes::DataType;
-    use sp_runtime::generic::BlockId;
-
     let declare = |spec, ty| {
         let layout = vec![pallet("Visible", ty)];
-        metadata_code(spec, 1, shukuzo_test_support::runtime::pallets_metadata(layout))
+        shukuzo_test_support::runtime::metadata_code(
+            spec,
+            1,
+            shukuzo_test_support::runtime::pallets_metadata(layout),
+        )
     };
-    let integer = declare(1, meta_type::<u32>());
-    let wide = declare(2, meta_type::<u64>());
+    let integer = declare(1, scale_info::meta_type::<u32>());
+    let wide = declare(2, scale_info::meta_type::<u64>());
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
     let states = [
         (&integer, 10_u32.encode()),
@@ -1130,7 +1178,9 @@ async fn point_schema_follows_the_history_through_the_requested_head() {
         (&integer, 13_u64.encode()),
         (&integer, 14_u32.encode()),
     ]
-    .map(|(code, value)| BTreeMap::from([(CODE.to_vec(), code.clone()), (key.clone(), value)]));
+    .map(|(code, value)| {
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), code.clone()), (key.clone(), value)])
+    });
     let setup = tests::Setup { format: None, snapshots: &[], close: true };
     let (_directory, store, _, _) =
         tests::bootstrapped::<5>(integer, Vec::from(states), Default::default(), &setup);
@@ -1165,18 +1215,34 @@ async fn an_incompatible_value_reads_on_either_side_of_its_change() {
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
     let declare = |spec, ty| {
         let layout = vec![pallet("Visible", ty)];
-        metadata_code(spec, 1, shukuzo_test_support::runtime::pallets_metadata(layout))
+        shukuzo_test_support::runtime::metadata_code(
+            spec,
+            1,
+            shukuzo_test_support::runtime::pallets_metadata(layout),
+        )
     };
-    let integer = declare(1, meta_type::<u32>());
-    let boolean = declare(2, meta_type::<bool>());
+    let integer = declare(1, scale_info::meta_type::<u32>());
+    let boolean = declare(2, scale_info::meta_type::<bool>());
     // reason: block n is typed by the code of state n-1, so the integer types blocks 4093 and
     // 4094, the boolean blocks 4095 and 4096, then the integer block 4097.
     let states = vec![
-        BTreeMap::from([(CODE.to_vec(), integer.clone()), (key.clone(), 10_u32.encode())]),
-        BTreeMap::from([(CODE.to_vec(), boolean.clone()), (key.clone(), 11_u32.encode())]),
-        BTreeMap::from([(CODE.to_vec(), boolean.clone()), (key.clone(), true.encode())]),
-        BTreeMap::from([(CODE.to_vec(), integer.clone()), (key.clone(), false.encode())]),
-        BTreeMap::from([(CODE.to_vec(), integer.clone()), (key, 12_u32.encode())]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), integer.clone()),
+            (key.clone(), 10_u32.encode()),
+        ]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), boolean.clone()),
+            (key.clone(), 11_u32.encode()),
+        ]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), boolean.clone()),
+            (key.clone(), true.encode()),
+        ]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), integer.clone()),
+            (key.clone(), false.encode()),
+        ]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), integer.clone()), (key, 12_u32.encode())]),
     ];
     let setup = tests::Setup { format: None, snapshots: &[], close: true };
     let (_directory, store, _, _) =
@@ -1185,18 +1251,18 @@ async fn an_incompatible_value_reads_on_either_side_of_its_change() {
     for (relation, datatype, count) in [
         (
             "(SELECT * FROM changes.Visible.Value VERSION AS OF 4094 WHERE block BETWEEN 4093 AND 4094)",
-            arrow::datatypes::DataType::UInt32,
+            DataType::UInt32,
             1,
         ),
         (
             "(SELECT * FROM changes.Visible.Value VERSION AS OF 4096 WHERE block BETWEEN 4095 AND 4096)",
-            arrow::datatypes::DataType::Boolean,
+            DataType::Boolean,
             2,
         ),
-        ("Visible.Value VERSION AS OF 4094", arrow::datatypes::DataType::UInt32, 1),
-        ("Visible.Value VERSION AS OF 4096", arrow::datatypes::DataType::Boolean, 1),
-        ("Visible.Value VERSION AS OF 4093", arrow::datatypes::DataType::UInt32, 1),
-        ("Visible.Value", arrow::datatypes::DataType::UInt32, 1),
+        ("Visible.Value VERSION AS OF 4094", DataType::UInt32, 1),
+        ("Visible.Value VERSION AS OF 4096", DataType::Boolean, 1),
+        ("Visible.Value VERSION AS OF 4093", DataType::UInt32, 1),
+        ("Visible.Value", DataType::UInt32, 1),
     ] {
         let rows = tests::rows(&mut session, &format!("SELECT value FROM {relation}")).await;
         assert_eq!((rows.column(0).data_type(), rows.num_rows()), (&datatype, count), "{relation}");
@@ -1234,8 +1300,7 @@ async fn an_incompatible_value_reads_on_either_side_of_its_change() {
     let report = shukuzo_core::error::report(&error);
     assert!(report.contains("4097") && report.contains("(spec 2)"), "{report}");
     let head = Head::new(Arc::clone(&store));
-    let mut boolean_head =
-        head.session(Some(&sp_runtime::generic::BlockId::Number(4096)), 64 << 20).unwrap().unwrap();
+    let mut boolean_head = head.session(Some(&BlockId::Number(4096)), 64 << 20).unwrap().unwrap();
     let rows = tests::rows(&mut boolean_head, "SELECT value FROM Visible.Value").await;
     assert_eq!(rows.column(0).as_boolean().iter().collect::<Vec<_>>(), [Some(false)]);
     let batch =
@@ -1251,14 +1316,20 @@ async fn an_incompatible_value_reads_on_either_side_of_its_change() {
 #[tokio::test]
 async fn storage_point_interprets_carried_bytes_under_its_current_declaration() {
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
-    let before = code(vec![pallet("Visible", meta_type::<u16>())]);
-    let after = code(vec![pallet("Visible", meta_type::<i16>())]);
+    let before = code(vec![pallet("Visible", scale_info::meta_type::<u16>())]);
+    let after = code(vec![pallet("Visible", scale_info::meta_type::<i16>())]);
     let states = vec![
-        BTreeMap::from([(CODE.to_vec(), before.clone()), (key.clone(), 7_u16.encode())]),
-        BTreeMap::from([(CODE.to_vec(), after.clone()), (key.clone(), u16::MAX.encode())]),
-        BTreeMap::from([(CODE.to_vec(), after), (key, u16::MAX.encode())]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), before.clone()),
+            (key.clone(), 7_u16.encode()),
+        ]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), after.clone()),
+            (key.clone(), u16::MAX.encode()),
+        ]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), after), (key, u16::MAX.encode())]),
     ];
-    let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
+    let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     let rows =
         tests::rows(&mut session, "SELECT block, value FROM Visible.Value VERSION AS OF 4095")
@@ -1270,16 +1341,22 @@ async fn storage_point_interprets_carried_bytes_under_its_current_declaration() 
 #[tokio::test]
 async fn only_deletes_belong_to_the_last_declaration_of_a_removed_prefix() {
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
-    let before = code(vec![pallet("Visible", meta_type::<u32>())]);
+    let before = code(vec![pallet("Visible", scale_info::meta_type::<u32>())]);
     let after = code(Vec::new());
     for delete in [true, false] {
-        let mut end = BTreeMap::from([(CODE.to_vec(), before.clone())]);
+        let mut end = BTreeMap::from([(well_known_keys::CODE.to_vec(), before.clone())]);
         if !delete {
             let _ = end.insert(key.clone(), 11_u32.encode());
         }
         let states = vec![
-            BTreeMap::from([(CODE.to_vec(), before.clone()), (key.clone(), 7_u32.encode())]),
-            BTreeMap::from([(CODE.to_vec(), after.clone()), (key.clone(), 8_u32.encode())]),
+            BTreeMap::from([
+                (well_known_keys::CODE.to_vec(), before.clone()),
+                (key.clone(), 7_u32.encode()),
+            ]),
+            BTreeMap::from([
+                (well_known_keys::CODE.to_vec(), after.clone()),
+                (key.clone(), 8_u32.encode()),
+            ]),
             end.clone(),
             end,
         ];
@@ -1293,7 +1370,6 @@ async fn only_deletes_belong_to_the_last_declaration_of_a_removed_prefix() {
             assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4095]);
             assert!(rows.column(1).is_null(0));
         } else {
-            use futures::TryStreamExt as _;
             let stream = session.stream(sql, ParamValues::List(Vec::new())).await.unwrap();
             let error = stream.try_collect::<Vec<_>>().await.unwrap_err();
             let report = shukuzo_core::error::report(&error);
@@ -1309,16 +1385,22 @@ async fn only_deletes_belong_to_the_last_declaration_of_a_removed_prefix() {
 async fn a_delete_under_the_previous_prefix_belongs_to_the_same_exact_name() {
     let old_key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
     let new_key = frame_decode::storage::encode_storage_key_prefix("Moved", "Value").to_vec();
-    let before = code(vec![pallet("Visible", meta_type::<u32>())]);
-    let mut moved = pallet("Visible", meta_type::<bool>());
+    let before = code(vec![pallet("Visible", scale_info::meta_type::<u32>())]);
+    let mut moved = pallet("Visible", scale_info::meta_type::<bool>());
     moved.storage.as_mut().unwrap().prefix = "Moved";
     let after = code(vec![moved]);
     let states = vec![
-        BTreeMap::from([(CODE.to_vec(), before), (old_key.clone(), 7_u32.encode())]),
-        BTreeMap::from([(CODE.to_vec(), after.clone()), (old_key, 8_u32.encode())]),
-        BTreeMap::from([(CODE.to_vec(), after), (new_key, true.encode())]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), before),
+            (old_key.clone(), 7_u32.encode()),
+        ]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), after.clone()),
+            (old_key, 8_u32.encode()),
+        ]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), after), (new_key, true.encode())]),
     ];
-    let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
+    let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     let rows = tests::rows(
         &mut session,
@@ -1338,26 +1420,30 @@ async fn a_delete_under_the_previous_prefix_belongs_to_the_same_exact_name() {
     assert_eq!(details.value(1), "nothing");
 }
 
+#[derive(Encode, TypeInfo)]
+struct Item {
+    amount: u32,
+}
+
 #[tokio::test]
 async fn aligned_query_exports_keep_their_field_and_buffer_owners() {
-    #[derive(Encode, TypeInfo)]
-    struct Item {
-        amount: u32,
-    }
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
-    let runtime = code(vec![pallet("Visible", meta_type::<Vec<Item>>())]);
+    let runtime = code(vec![pallet("Visible", scale_info::meta_type::<Vec<Item>>())]);
     let states = vec![
         BTreeMap::from([
-            (CODE.to_vec(), runtime.clone()),
+            (well_known_keys::CODE.to_vec(), runtime.clone()),
             (key.clone(), vec![Item { amount: 10 }].encode()),
         ]),
         BTreeMap::from([
-            (CODE.to_vec(), runtime.clone()),
+            (well_known_keys::CODE.to_vec(), runtime.clone()),
             (key.clone(), vec![Item { amount: 11 }].encode()),
         ]),
-        BTreeMap::from([(CODE.to_vec(), runtime), (key, vec![Item { amount: 12 }].encode())]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), runtime),
+            (key, vec![Item { amount: 12 }].encode()),
+        ]),
     ];
-    let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
+    let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
     let sql = "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095";
 
     let session = tests::session(&store, 64 << 20).await;
@@ -1384,12 +1470,8 @@ async fn aligned_query_exports_keep_their_field_and_buffer_owners() {
     assert!(Arc::ptr_eq(&batch.schema(), &caller_schema));
     let detached = caller_schema.field(0).data_type();
     let actual = batch.column(0).data_type();
-    let arrow::datatypes::DataType::List(schema_item) = detached else {
-        panic!("list in the result schema")
-    };
-    let arrow::datatypes::DataType::List(array_item) = actual else {
-        panic!("list in the result batch")
-    };
+    let DataType::List(schema_item) = detached else { panic!("list in the result schema") };
+    let DataType::List(array_item) = actual else { panic!("list in the result batch") };
     assert!(Arc::ptr_eq(schema_item, array_item));
     assert_eq!(
         batch
@@ -1416,9 +1498,10 @@ async fn aligned_query_exports_keep_their_field_and_buffer_owners() {
 
 #[tokio::test]
 async fn table_columns_do_not_read_history() {
-    let code = code(vec![pallet("Visible", meta_type::<u32>())]);
+    let code = code(vec![pallet("Visible", scale_info::meta_type::<u32>())]);
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value");
-    let state = BTreeMap::from([(CODE.to_vec(), code), (key.to_vec(), 17_u32.encode())]);
+    let state =
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), code), (key.to_vec(), 17_u32.encode())]);
     for first in [0, 4095] {
         let (_directory, store, _, _, _document) =
             runtimes::setup(core::slice::from_ref(&state), json!({}), json!({}), first);
@@ -1533,13 +1616,13 @@ async fn table_columns_do_not_read_history() {
 
 #[tokio::test]
 async fn recursive_values_read_as_their_bytes_at_each_block() {
-    let code = code(vec![pallet("Visible", meta_type::<Tree>())]);
-    let upgraded = tests::code(vec![pallet("Visible", meta_type::<bool>())]);
+    let code = code(vec![pallet("Visible", scale_info::meta_type::<Tree>())]);
+    let upgraded = tests::code(vec![pallet("Visible", scale_info::meta_type::<bool>())]);
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value");
     for case in ["all", "absent", "deleted", "upgraded", "open"] {
         let mut states = [11, 12, 13].map(|value| {
             BTreeMap::from([
-                (CODE.to_vec(), code.clone()),
+                (well_known_keys::CODE.to_vec(), code.clone()),
                 (key.to_vec(), Tree::Next(Box::new(Tree::Leaf(value))).encode()),
             ])
         });
@@ -1555,14 +1638,14 @@ async fn recursive_values_read_as_their_bytes_at_each_block() {
         }
         if case == "upgraded" {
             // reason: the upgrade writes `:code` at 4094; block 4095 executes it.
-            let _ = states[1].insert(CODE.to_vec(), upgraded.clone());
-            let _ = states[2].insert(CODE.to_vec(), upgraded.clone());
+            let _ = states[1].insert(well_known_keys::CODE.to_vec(), upgraded.clone());
+            let _ = states[2].insert(well_known_keys::CODE.to_vec(), upgraded.clone());
             let _ = states[2].insert(key.to_vec(), true.encode());
         }
         let (_directory, store, _, _document) = if case == "open" {
             tests::imported(states.into(), Default::default(), None, &[], false)
         } else {
-            closed(states.into(), Default::default(), None, &[])
+            tests::closed(states.into(), Default::default(), None, &[])
         };
         let mut session = tests::session(&store, 64 << 20).await;
         for block in [4093, 4094, 4095] {
@@ -1605,12 +1688,16 @@ async fn recursive_values_read_as_their_bytes_at_each_block() {
 
 #[tokio::test]
 async fn blocks_after_the_head_refuse_points_and_ranges() {
-    let code = code(vec![pallet("Visible", meta_type::<u32>())]);
+    let code = code(vec![pallet("Visible", scale_info::meta_type::<u32>())]);
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value");
     let states = [11_u32, 12, 13].map(|value| {
-        BTreeMap::from([(CODE.to_vec(), code.clone()), (key.to_vec(), value.encode())])
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), code.clone()),
+            (key.to_vec(), value.encode()),
+        ])
     });
-    let (_directory, store, _, _document) = closed(states.into(), Default::default(), None, &[]);
+    let (_directory, store, _, _document) =
+        tests::closed(states.into(), Default::default(), None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     let row =
         tests::rows(&mut session, "SELECT value FROM \"Visible\".\"Value\" VERSION AS OF 4093")
@@ -1648,7 +1735,7 @@ async fn empty_declared_entry_is_absent() {
             entries: vec![v14::StorageEntryMetadata {
                 name: "Empty",
                 modifier: v14::StorageEntryModifier::Optional,
-                ty: v14::StorageEntryType::Plain(meta_type::<u32>()),
+                ty: v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
                 default: 0_u32.encode(),
                 docs: Vec::new(),
             }],
@@ -1662,8 +1749,9 @@ async fn empty_declared_entry_is_absent() {
     let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Empty");
     let entry =
         shukuzo_core::merkle::Entry::Main(shukuzo_core::merkle::Entry::of(&prefix).into_owned());
-    let state = BTreeMap::from([(CODE.to_vec(), code)]);
-    let (_directory, store, _, _document) = closed(vec![state; 3], Default::default(), None, &[]);
+    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
+    let (_directory, store, _, _document) =
+        tests::closed(vec![state; 3], Default::default(), None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     let captured = store
         .history(
@@ -1691,7 +1779,7 @@ async fn empty_declared_entry_is_absent() {
             let rows = tests::rows(&mut session, &format!("{sql}{suffix}")).await;
             assert_eq!(
                 rows.schema_ref().field_with_name("value").unwrap().data_type(),
-                &arrow::datatypes::DataType::UInt32
+                &DataType::UInt32
             );
             assert_eq!(rows.num_rows(), 0, "{sql}");
         }
@@ -1700,14 +1788,17 @@ async fn empty_declared_entry_is_absent() {
 
 #[tokio::test]
 async fn schema_bindings_use_parameters() {
-    let code = code(vec![pallet("Visible", meta_type::<u32>())]);
+    let code = code(vec![pallet("Visible", scale_info::meta_type::<u32>())]);
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value");
     let states = (10..13_u32)
         .map(|value| {
-            BTreeMap::from([(CODE.to_vec(), code.clone()), (key.to_vec(), value.encode())])
+            BTreeMap::from([
+                (well_known_keys::CODE.to_vec(), code.clone()),
+                (key.to_vec(), value.encode()),
+            ])
         })
         .collect();
-    let (_directory, store, _, _document) = closed(states, Default::default(), None, &[]);
+    let (_directory, store, _, _document) = tests::closed(states, Default::default(), None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     let parameters: ParamValues = vec![ScalarValue::UInt32(Some(2))].into();
     let sql = r#"WITH selected AS (SELECT value FROM Visible.Value VERSION AS OF 4095), again AS (SELECT value FROM selected) SELECT a.value FROM again a JOIN "Visible"."Value" VERSION AS OF 4093 b ON a.value = b.value + $1"#;
@@ -1866,7 +1957,7 @@ async fn schema_bindings_use_parameters() {
 /// Each refusal says what was written, the fact with its numbers, and what to write instead.
 #[tokio::test]
 async fn refusals_say_what_was_written_and_what_to_write() {
-    let (_directory, store) = super::point_read::stored(2);
+    let (_directory, store) = tests::point_read::stored(2);
     let session = tests::session(&store, 64 << 20).await;
     let head = session.tables().head.header().number;
     for (sql, expected) in [
@@ -1931,7 +2022,7 @@ async fn refusals_say_what_was_written_and_what_to_write() {
 
 #[tokio::test]
 async fn unsupported_versions_fail_before_table_resolution() {
-    let (_directory, store) = super::point_read::stored(2);
+    let (_directory, store) = tests::point_read::stored(2);
     let session = tests::session(&store, 64 << 20).await;
     for version in [
         "FOR SYSTEM_TIME AS OF 4093",
@@ -1982,14 +2073,14 @@ async fn saved_examples_execute() {
                     v14::StorageEntryModifier::Optional,
                     v14::StorageEntryType::Map {
                         hashers: vec![v14::StorageHasher::Twox64Concat],
-                        key: meta_type::<u32>(),
-                        value: meta_type::<Node>(),
+                        key: scale_info::meta_type::<u32>(),
+                        value: scale_info::meta_type::<Node>(),
                     },
                 ),
                 entry(
                     "Options",
                     v14::StorageEntryModifier::Optional,
-                    v14::StorageEntryType::Plain(meta_type::<Option<Option<u64>>>()),
+                    v14::StorageEntryType::Plain(scale_info::meta_type::<Option<Option<u64>>>()),
                 ),
             ],
         }),
@@ -2015,7 +2106,7 @@ async fn saved_examples_execute() {
     ]
     .map(|(first, second, value)| {
         BTreeMap::from([
-            (CODE.to_vec(), code.clone()),
+            (well_known_keys::CODE.to_vec(), code.clone()),
             (key(1), first.encode()),
             (key(2), second.encode()),
             (options.to_vec(), value.encode()),
@@ -2072,12 +2163,13 @@ async fn saved_examples_execute() {
 
 #[tokio::test]
 async fn heads_before_the_first_history_point_have_no_typed_relations() {
-    let state =
-        BTreeMap::from([(CODE.to_vec(), code(vec![pallet("Visible", meta_type::<u32>())]))]);
-    let (_directory, store, _, _) = closed(vec![state; 3], Default::default(), None, &[]);
+    let state = BTreeMap::from([(
+        well_known_keys::CODE.to_vec(),
+        code(vec![pallet("Visible", scale_info::meta_type::<u32>())]),
+    )]);
+    let (_directory, store, _, _) = tests::closed(vec![state; 3], Default::default(), None, &[]);
     for (number, typed) in [(4092, false), (4093, true)] {
-        let head =
-            store.finalized(Some(&sp_runtime::generic::BlockId::Number(number))).unwrap().unwrap();
+        let head = store.finalized(Some(&BlockId::Number(number))).unwrap().unwrap();
         assert_eq!(store.first_history_point().unwrap(), 4093);
         let mut session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
         let storage = session
@@ -2109,11 +2201,16 @@ async fn heads_before_the_first_history_point_have_no_typed_relations() {
 /// the flat tables hold until the first range closes.
 #[tokio::test]
 async fn open_table_changes_read_the_first_history_point() {
-    let code = code(vec![pallet("Visible", meta_type::<u32>())]);
+    let code = code(vec![pallet("Visible", scale_info::meta_type::<u32>())]);
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
-    let bootstrap = BTreeMap::from([(CODE.to_vec(), code.clone())]);
+    let bootstrap = BTreeMap::from([(well_known_keys::CODE.to_vec(), code.clone())]);
     let states = [7_u32, 8, 9]
-        .map(|value| BTreeMap::from([(CODE.to_vec(), code.clone()), (key.clone(), value.encode())]))
+        .map(|value| {
+            BTreeMap::from([
+                (well_known_keys::CODE.to_vec(), code.clone()),
+                (key.clone(), value.encode()),
+            ])
+        })
         .into();
     let (_directory, store, _, _document) = tests::from_bootstrap::<3>(
         bootstrap,
@@ -2143,10 +2240,13 @@ async fn open_table_changes_read_the_first_history_point() {
 /// readable in the same process exactly as a restart over the same store reads them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn head_tables_follow_state_import() {
-    let code = code(vec![pallet("Visible", meta_type::<u32>())]);
+    let code = code(vec![pallet("Visible", scale_info::meta_type::<u32>())]);
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
     let states = [7_u32, 8].map(|value| {
-        BTreeMap::from([(CODE.to_vec(), code.clone()), (key.clone(), value.encode())])
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), code.clone()),
+            (key.clone(), value.encode()),
+        ])
     });
     let headers = shukuzo_test_support::history::chain(
         4092,
@@ -2219,24 +2319,27 @@ fn attached<T>(message: T) -> Request<T> {
 async fn whole_rows_check_key_arity_even_when_the_last_entry_is_keyless() {
     let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Value");
     let keyed = [prefix.as_slice(), &1_u32.encode()].concat();
-    let mut older = pallet("Visible", meta_type::<u16>());
+    let mut older = pallet("Visible", scale_info::meta_type::<u16>());
     older.storage.as_mut().unwrap().entries[0].ty = v14::StorageEntryType::Map {
         hashers: vec![v14::StorageHasher::Identity],
-        key: meta_type::<u32>(),
-        value: meta_type::<u16>(),
+        key: scale_info::meta_type::<u32>(),
+        value: scale_info::meta_type::<u16>(),
     };
     let before = code(vec![older]);
-    let after = code(vec![pallet("Visible", meta_type::<u16>())]);
+    let after = code(vec![pallet("Visible", scale_info::meta_type::<u16>())]);
     let states = vec![
-        BTreeMap::from([(CODE.to_vec(), before), (keyed.clone(), 7_u16.encode())]),
-        BTreeMap::from([(CODE.to_vec(), after.clone()), (keyed.clone(), 8_u16.encode())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), before), (keyed.clone(), 7_u16.encode())]),
         BTreeMap::from([
-            (CODE.to_vec(), after),
+            (well_known_keys::CODE.to_vec(), after.clone()),
+            (keyed.clone(), 8_u16.encode()),
+        ]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), after),
             (keyed, 8_u16.encode()),
             (prefix.to_vec(), 9_u16.encode()),
         ]),
     ];
-    let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
+    let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     let error = session
         .prepare(
@@ -2258,8 +2361,8 @@ async fn whole_rows_check_key_arity_even_when_the_last_entry_is_keyless() {
 #[tokio::test]
 async fn aligned_schema_drops_registry_local_type_numbers() {
     let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
-    let before = code(vec![pallet("Visible", meta_type::<u32>())]);
-    let mut changed = pallet("Visible", meta_type::<u32>());
+    let before = code(vec![pallet("Visible", scale_info::meta_type::<u32>())]);
+    let mut changed = pallet("Visible", scale_info::meta_type::<u32>());
     // reason: another default is another declaration, which its own runtime's registry types;
     // an entry states a default only under the modifier that reads it.
     let entry = &mut changed.storage.as_mut().unwrap().entries[0];
@@ -2267,11 +2370,17 @@ async fn aligned_schema_drops_registry_local_type_numbers() {
     entry.default = 1_u32.encode();
     let after = code(vec![changed]);
     let states = vec![
-        BTreeMap::from([(CODE.to_vec(), before), (prefix.clone(), 7_u32.encode())]),
-        BTreeMap::from([(CODE.to_vec(), after.clone()), (prefix.clone(), 8_u32.encode())]),
-        BTreeMap::from([(CODE.to_vec(), after), (prefix, 9_u32.encode())]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), before),
+            (prefix.clone(), 7_u32.encode()),
+        ]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), after.clone()),
+            (prefix.clone(), 8_u32.encode()),
+        ]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), after), (prefix, 9_u32.encode())]),
     ];
-    let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
+    let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     let point = tests::rows(&mut session, "SELECT value FROM Visible.Value").await;
     assert!(!point.schema().field(0).metadata().contains_key("scale_type"));
@@ -2288,18 +2397,21 @@ async fn aligned_schema_drops_registry_local_type_numbers() {
 async fn a_missing_runtime_leaves_an_old_prefix_owner_uncertain() {
     let old = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
     let new = frame_decode::storage::encode_storage_key_prefix("Moved", "Value").to_vec();
-    let before = code(vec![pallet("Visible", meta_type::<u32>())]);
-    let mut moved = pallet("Visible", meta_type::<bool>());
+    let before = code(vec![pallet("Visible", scale_info::meta_type::<u32>())]);
+    let mut moved = pallet("Visible", scale_info::meta_type::<bool>());
     moved.storage.as_mut().unwrap().prefix = "Moved";
     let after = code(vec![moved]);
     // reason: the runtime of state 1 answers for its version only, so it has no metadata.
     let version = shukuzo_test_support::runtime::version("bare", 1, 1, &[("Core", 4)]);
     let bare = shukuzo_test_support::runtime::module(&[("Core_version", version.encode())]);
     let states = vec![
-        BTreeMap::from([(CODE.to_vec(), before.clone()), (old.clone(), 7_u32.encode())]),
-        BTreeMap::from([(CODE.to_vec(), bare), (old.clone(), 8_u32.encode())]),
-        BTreeMap::from([(CODE.to_vec(), after.clone()), (old, 8_u32.encode())]),
-        BTreeMap::from([(CODE.to_vec(), after), (new, true.encode())]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), before.clone()),
+            (old.clone(), 7_u32.encode()),
+        ]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), bare), (old.clone(), 8_u32.encode())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), after.clone()), (old, 8_u32.encode())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), after), (new, true.encode())]),
     ];
     let (_directory, store, _, _) = tests::bootstrapped(
         before,
@@ -2324,7 +2436,10 @@ async fn a_read_below_the_first_kept_state_is_refused_at_its_own_first_block() {
     let states: Vec<_> = (0..=200_u32)
         .map(|number| {
             BTreeMap::from([
-                (CODE.to_vec(), code(vec![pallet("Kept", meta_type::<u32>())])),
+                (
+                    well_known_keys::CODE.to_vec(),
+                    code(vec![pallet("Kept", scale_info::meta_type::<u32>())]),
+                ),
                 (b"raw".to_vec(), number.encode()),
             ])
         })
@@ -2360,8 +2475,6 @@ async fn a_read_below_the_first_kept_state_is_refused_at_its_own_first_block() {
 
 #[tokio::test]
 async fn unused_key_uses_latest_transparent_hasher_not_earlier_opaque() {
-    use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
-
     let map_pallet = |hasher| v14::PalletMetadata {
         name: "Visible",
         storage: Some(v14::PalletStorageMetadata {
@@ -2371,8 +2484,8 @@ async fn unused_key_uses_latest_transparent_hasher_not_earlier_opaque() {
                 modifier: v14::StorageEntryModifier::Optional,
                 ty: v14::StorageEntryType::Map {
                     hashers: vec![hasher],
-                    key: meta_type::<u32>(),
-                    value: meta_type::<u32>(),
+                    key: scale_info::meta_type::<u32>(),
+                    value: scale_info::meta_type::<u32>(),
                 },
                 default: Vec::new(),
                 docs: Vec::new(),
@@ -2384,40 +2497,40 @@ async fn unused_key_uses_latest_transparent_hasher_not_earlier_opaque() {
         error: None,
         index: 8,
     };
-    let before = metadata_code(
+    let before = shukuzo_test_support::runtime::metadata_code(
         1,
         1,
         v14::RuntimeMetadataV14::new(
             vec![map_pallet(v14::StorageHasher::Blake2_256)],
             v14::ExtrinsicMetadata {
-                ty: meta_type::<()>(),
+                ty: scale_info::meta_type::<()>(),
                 version: 4,
                 signed_extensions: Vec::new(),
             },
-            meta_type::<()>(),
+            scale_info::meta_type::<()>(),
         )
         .into(),
     );
-    let after = metadata_code(
+    let after = shukuzo_test_support::runtime::metadata_code(
         2,
         1,
         v14::RuntimeMetadataV14::new(
             vec![map_pallet(v14::StorageHasher::Identity)],
             v14::ExtrinsicMetadata {
-                ty: meta_type::<()>(),
+                ty: scale_info::meta_type::<()>(),
                 version: 4,
                 signed_extensions: Vec::new(),
             },
-            meta_type::<()>(),
+            scale_info::meta_type::<()>(),
         )
         .into(),
     );
     let states = vec![
-        BTreeMap::from([(CODE.to_vec(), before)]),
-        BTreeMap::from([(CODE.to_vec(), after.clone())]),
-        BTreeMap::from([(CODE.to_vec(), after)]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), before)]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), after.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), after)]),
     ];
-    let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
+    let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
     let session = tests::session(&store, 64 << 20).await;
     let (plan, _) = session
         .prepare(
@@ -2439,49 +2552,49 @@ async fn unused_key_uses_latest_transparent_hasher_not_earlier_opaque() {
             Ok(TreeNodeRecursion::Continue)
         })
         .unwrap();
-    assert_eq!(key_type, Some(arrow::datatypes::DataType::UInt32));
+    assert_eq!(key_type, Some(DataType::UInt32));
 }
 
 #[tokio::test]
 async fn aligned_value_drops_disagreeing_modifier_and_default() {
-    let mut after_pallet = pallet("Visible", meta_type::<u32>());
+    let mut after_pallet = pallet("Visible", scale_info::meta_type::<u32>());
     let entry = &mut after_pallet.storage.as_mut().unwrap().entries[0];
     entry.modifier = v14::StorageEntryModifier::Default;
     entry.default = 1_u32.encode();
-    let before = metadata_code(
+    let before = shukuzo_test_support::runtime::metadata_code(
         1,
         1,
         v14::RuntimeMetadataV14::new(
-            vec![pallet("Visible", meta_type::<u32>())],
+            vec![pallet("Visible", scale_info::meta_type::<u32>())],
             v14::ExtrinsicMetadata {
-                ty: meta_type::<()>(),
+                ty: scale_info::meta_type::<()>(),
                 version: 4,
                 signed_extensions: Vec::new(),
             },
-            meta_type::<()>(),
+            scale_info::meta_type::<()>(),
         )
         .into(),
     );
-    let after = metadata_code(
+    let after = shukuzo_test_support::runtime::metadata_code(
         2,
         1,
         v14::RuntimeMetadataV14::new(
             vec![after_pallet],
             v14::ExtrinsicMetadata {
-                ty: meta_type::<()>(),
+                ty: scale_info::meta_type::<()>(),
                 version: 4,
                 signed_extensions: Vec::new(),
             },
-            meta_type::<()>(),
+            scale_info::meta_type::<()>(),
         )
         .into(),
     );
     let states = vec![
-        BTreeMap::from([(CODE.to_vec(), before)]),
-        BTreeMap::from([(CODE.to_vec(), after.clone())]),
-        BTreeMap::from([(CODE.to_vec(), after)]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), before)]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), after.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), after)]),
     ];
-    let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
+    let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
     let session = tests::session(&store, 64 << 20).await;
     let mixed = session
         .schema(
@@ -2507,13 +2620,19 @@ async fn aligned_value_drops_disagreeing_modifier_and_default() {
 #[tokio::test]
 async fn storage_root_option_distinguishes_removed_key_from_stored_none() {
     let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
-    let runtime = code(vec![pallet("Visible", meta_type::<Option<u32>>())]);
+    let runtime = code(vec![pallet("Visible", scale_info::meta_type::<Option<u32>>())]);
     let states = vec![
-        BTreeMap::from([(CODE.to_vec(), runtime.clone()), (prefix.clone(), Some(7_u32).encode())]),
-        BTreeMap::from([(CODE.to_vec(), runtime.clone()), (prefix, None::<u32>.encode())]),
-        BTreeMap::from([(CODE.to_vec(), runtime)]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), runtime.clone()),
+            (prefix.clone(), Some(7_u32).encode()),
+        ]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), runtime.clone()),
+            (prefix, None::<u32>.encode()),
+        ]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), runtime)]),
     ];
-    let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
+    let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
     let at_4093 = tests::rows(
         &mut session,
@@ -2563,16 +2682,18 @@ async fn storage_root_option_distinguishes_removed_key_from_stored_none() {
 
 #[tokio::test]
 async fn missing_point_entry_refuses_with_all_declaring_runs() {
-    let both_only = code(vec![pallet("Both", meta_type::<u32>())]);
-    let middle = code(vec![pallet("Middle", meta_type::<u32>())]);
-    let both_and_later =
-        code(vec![pallet("Both", meta_type::<u32>()), pallet("Later", meta_type::<u32>())]);
+    let both_only = code(vec![pallet("Both", scale_info::meta_type::<u32>())]);
+    let middle = code(vec![pallet("Middle", scale_info::meta_type::<u32>())]);
+    let both_and_later = code(vec![
+        pallet("Both", scale_info::meta_type::<u32>()),
+        pallet("Later", scale_info::meta_type::<u32>()),
+    ]);
     let states = [
-        BTreeMap::from([(CODE.to_vec(), both_only)]),
-        BTreeMap::from([(CODE.to_vec(), middle)]),
-        BTreeMap::from([(CODE.to_vec(), both_and_later.clone())]),
-        BTreeMap::from([(CODE.to_vec(), both_and_later.clone())]),
-        BTreeMap::from([(CODE.to_vec(), both_and_later)]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), both_only)]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), middle)]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), both_and_later.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), both_and_later.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), both_and_later)]),
     ];
     let (_directory, store, headers, mut authority, _document) =
         runtimes::setup(&states, json!({}), json!({}), 0);

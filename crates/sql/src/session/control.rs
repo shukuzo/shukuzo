@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
-use datafusion::common::runtime::{JoinSetTracer, set_join_set_tracer};
+use datafusion::common::runtime::JoinSetTracer;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::memory_pool::MemoryPool;
 use futures::future::BoxFuture;
@@ -177,7 +177,7 @@ type Erased = Box<dyn core::any::Any + Send>;
     clippy::disallowed_methods,
     reason = "a statement is one request: a panic in its planning or execution ends that statement with an error, not the node"
 )]
-pub(crate) fn contained<T>(work: impl FnOnce() -> T) -> Result<T> {
+pub(crate) fn contained<T, F: FnOnce() -> T>(work: F) -> Result<T> {
     let _unwind_guard = sp_panic_handler::AbortGuard::force_unwind();
     std::panic::catch_unwind(core::panic::AssertUnwindSafe(work)).map_err(panicked)
 }
@@ -194,8 +194,8 @@ fn panicked(payload: Erased) -> DataFusionError {
 }
 
 /// `rows` with each poll `contained`. A panic drops `rows` and ends the stream after its error.
-pub(crate) fn contained_stream(
-    rows: impl Stream<Item = Result<RecordBatch>> + Send + 'static,
+pub(crate) fn contained_stream<Rows: Stream<Item = Result<RecordBatch>> + Send + 'static>(
+    rows: Rows,
 ) -> impl Stream<Item = Result<RecordBatch>> + Send + 'static {
     let mut rows = Some(Box::pin(rows));
     futures::stream::poll_fn(move |context| {
@@ -212,7 +212,7 @@ pub(crate) fn contained_stream(
 
 /// `work` with each poll `contained`, as a statement's planning runs on the serving thread. A
 /// panic drops `work` and answers its error.
-pub(crate) async fn contained_future<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+pub(crate) async fn contained_future<T, F: Future<Output = Result<T>>>(work: F) -> Result<T> {
     let mut work = core::pin::pin!(work);
     futures::future::poll_fn(|context| match contained(|| work.as_mut().poll(context)) {
         Ok(polled) => polled,
@@ -252,7 +252,7 @@ impl JoinSetTracer for Unwinding {
 pub fn install_panic_handler(version: &str) {
     sp_panic_handler::set("", version);
     // reason: the tracer is set only here, so an earlier call already set this one.
-    set_join_set_tracer(&Unwinding).unwrap_or(());
+    datafusion::common::runtime::set_join_set_tracer(&Unwinding).unwrap_or(());
 }
 
 #[cfg(test)]

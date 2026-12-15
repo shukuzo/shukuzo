@@ -5,7 +5,7 @@ use std::hash::DefaultHasher;
 use std::sync::{Arc, OnceLock, Weak};
 
 use arrow::array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
-use arrow::datatypes::{DECIMAL256_MAX_PRECISION, SchemaRef};
+use arrow::datatypes::SchemaRef;
 use arrow::error::ArrowError;
 use datafusion::catalog::{CatalogProviderList, MemoryCatalogProviderList};
 use datafusion::common::{DataFusionError, ParamValues, TableReference};
@@ -18,6 +18,13 @@ use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::execution::{
     FunctionRegistry as _, SessionState, SessionStateDefaults, TaskContext,
+};
+use datafusion::functions::{datetime, encoding, math, regex, string, unicode};
+use datafusion::functions_nested::{
+    array_add, array_avg, array_compact, array_has, array_normalize, array_product, array_scale,
+    array_subtract, array_sum, arrays_zip, cardinality, concat, cosine_distance, dimension,
+    distance, empty, except, extract, flatten, inner_product, length, make_array, map, map_entries,
+    map_extract, map_keys, map_values, min_max, position, remove, reverse, set_ops, sort,
 };
 use datafusion::logical_expr::planner::ExprPlanner;
 use datafusion::logical_expr::{AggregateUDF, LogicalPlan, ScalarUDF};
@@ -157,7 +164,7 @@ impl Head {
     )]
     pub fn new(store: Arc<Store>) -> Self {
         let mut template = template(&store);
-        // reason: DataFusion supplies SessionConfig::default for an absent builder configuration.
+        // reason: an unconfigured DataFusion builder uses SessionConfig::default.
         let options = template.config().get_or_insert_default().options();
         let catalog = options.catalog.default_catalog.clone();
         let naming = options.catalog.default_schema.clone();
@@ -172,12 +179,6 @@ impl Head {
             latest: parking_lot::Mutex::default(),
             runtimes: Arc::default(),
         }
-    }
-
-    /// Sessions execute declared runtime APIs and view functions through this executor.
-    pub fn with_executor(mut self, executor: Arc<Executor>) -> Self {
-        self.executor = Some(executor);
-        self
     }
 
     /// A session at the finalized block `at`, the latest when `None`, whose query alone holds a
@@ -239,6 +240,42 @@ impl Head {
         })
     }
 
+    /// The tables and declarations at the finalized block `at`, the latest when `None`. A call
+    /// naming the held head, the latest by a non-blocking load of the store's published head,
+    /// shares the ones held for it; another head reads them. `None` when the store has no
+    /// committed finalized head.
+    pub(crate) fn declared(
+        &self,
+        at: Option<&BlockId<Block>>,
+    ) -> Result<Option<Arc<Declaration>>, DataFusionError> {
+        let held = match at {
+            None => {
+                let published = self.store.finalized_head();
+                match published {
+                    Some((_, hash)) => self.held(|head| head.hash() == hash),
+                    None => None,
+                }
+            }
+            Some(&BlockId::Hash(hash)) => self.held(|head| head.hash() == hash),
+            Some(&BlockId::Number(number)) => self.held(|head| head.header().number == number),
+        };
+        if let Some(held) = held {
+            return Ok(Some(held));
+        }
+        let view = self.store.read_view();
+        let Some(head) = view.finalized(at).map_err(crate::error::external("finalized head"))?
+        else {
+            return Ok(None);
+        };
+        self.read(&view, head).map(Some)
+    }
+
+    /// Sessions execute declared runtime APIs and view functions through this executor.
+    pub fn with_executor(mut self, executor: Arc<Executor>) -> Self {
+        self.executor = Some(executor);
+        self
+    }
+
     fn build_state(
         &self,
         id: String,
@@ -277,36 +314,6 @@ impl Head {
         Ok(state)
     }
 
-    /// The tables and declarations at the finalized block `at`, the latest when `None`. A call
-    /// naming the held head, the latest by a non-blocking load of the store's published head,
-    /// shares the ones held for it; another head reads them. `None` when the store has no
-    /// committed finalized head.
-    pub(crate) fn declared(
-        &self,
-        at: Option<&BlockId<Block>>,
-    ) -> Result<Option<Arc<Declaration>>, DataFusionError> {
-        let held = match at {
-            None => {
-                let published = self.store.finalized_head();
-                match published {
-                    Some((_, hash)) => self.held(|head| head.hash() == hash),
-                    None => None,
-                }
-            }
-            Some(&BlockId::Hash(hash)) => self.held(|head| head.hash() == hash),
-            Some(&BlockId::Number(number)) => self.held(|head| head.header().number == number),
-        };
-        if let Some(held) = held {
-            return Ok(Some(held));
-        }
-        let view = self.store.read_view();
-        let Some(head) = view.finalized(at).map_err(crate::error::external("finalized head"))?
-        else {
-            return Ok(None);
-        };
-        self.read(&view, head).map(Some)
-    }
-
     /// The tables and declarations at `head`: the ones held when `head` is the held head, else
     /// read.
     fn declared_at(&self, head: Finalized) -> Result<Arc<Declaration>, DataFusionError> {
@@ -327,7 +334,7 @@ impl Head {
 
     /// The held head's tables and declarations when `names` selects its head and the store's
     /// catalogue has not changed since they were read.
-    fn held(&self, names: impl FnOnce(&Finalized) -> bool) -> Option<Arc<Declaration>> {
+    fn held<F: FnOnce(&Finalized) -> bool>(&self, names: F) -> Option<Arc<Declaration>> {
         let revision = self.store.revision();
         self.latest
             .lock()
@@ -490,12 +497,10 @@ fn install_analyzer_rules(state: &mut SessionStateBuilder, comparisons: Arc<ss58
 /// `array_replace*`, `array_to_string`) or a written type (`arrow_cast`, `arrow_try_cast`), and
 /// leaves scalar `range` / `generate_series` to [`series::functions`].
 fn bounded_scalars(encode: Arc<ScalarUDF>, decode: Arc<ScalarUDF>) -> Vec<Arc<ScalarUDF>> {
-    use datafusion::functions::{core, datetime, encoding, math, regex, string, unicode};
-
     let mut scalars = math::functions();
     scalars.extend(datetime::functions());
     scalars.extend(encoding::functions());
-    for function in core::functions() {
+    for function in datafusion::functions::core::functions() {
         match function.name() {
             "arrow_cast" | "arrow_try_cast" => {}
             _ => scalars.push(function),
@@ -541,17 +546,9 @@ fn bounded_scalars(encode: Arc<ScalarUDF>, decode: Arc<ScalarUDF>) -> Vec<Arc<Sc
 }
 
 fn bounded_nested_scalars() -> Vec<Arc<ScalarUDF>> {
-    use datafusion::functions_nested::{
-        array_add, array_avg, array_compact, array_has, array_normalize, array_product,
-        array_scale, array_subtract, array_sum, arrays_zip, cardinality, concat, cosine_distance,
-        dimension, distance, empty, except, extract, flatten, inner_product, length, make_array,
-        map, map_entries, map_extract, map_keys, map_values, min_max, position, remove, reverse,
-        set_ops, sort, string,
-    };
-
     vec![
         array_compact::array_compact_udf(),
-        string::string_to_array_udf(),
+        datafusion::functions_nested::string::string_to_array_udf(),
         dimension::array_dims_udf(),
         cardinality::cardinality_udf(),
         dimension::array_ndims_udf(),
@@ -639,6 +636,23 @@ impl Session {
         self.state.config().get_extension::<Flight>()
     }
 
+    pub(crate) fn task_context(&self) -> Arc<TaskContext> {
+        if self.information_schema {
+            return self.state.task_ctx();
+        }
+        // reason: planned expressions hold their UDFs. Only information_schema reads registry maps.
+        Arc::new(TaskContext::new(
+            None,
+            String::from(self.state.session_id()),
+            self.state.config().clone(),
+            HashMap::default(),
+            HashMap::default(),
+            HashMap::default(),
+            HashMap::default(),
+            Arc::clone(self.state.runtime_env()),
+        ))
+    }
+
     /// The reader's schema states `shukuzo.status` once as JSON metadata, and its batches share
     /// it. Consume this blocking reader on a blocking thread while its Tokio runtime runs. Results
     /// are complete only at successful end, and a failure is carried in its
@@ -657,7 +671,7 @@ impl Session {
         drop(admission);
         let fields = Arc::clone(&schema);
         let runtime = tokio::runtime::Handle::current();
-        // reason: Tokio's cooperative budget resets only when a task yields to the runtime, which
+        // reason: the cooperative budget in Tokio resets only when a task yields to the runtime, which
         // a blocking read inside an entered runtime never does; spent, it would make every later
         // poll return at once with a wake, and the read would spin without end.
         let batches = core::iter::from_fn(move || {
@@ -670,23 +684,6 @@ impl Session {
             })
         });
         Ok(Box::new(RecordBatchIterator::new(batches, schema)))
-    }
-
-    pub(crate) fn task_context(&self) -> Arc<TaskContext> {
-        if self.information_schema {
-            return self.state.task_ctx();
-        }
-        // reason: planned expressions hold their UDFs. Only information_schema reads registry maps.
-        Arc::new(TaskContext::new(
-            None,
-            String::from(self.state.session_id()),
-            self.state.config().clone(),
-            HashMap::default(),
-            HashMap::default(),
-            HashMap::default(),
-            HashMap::default(),
-            Arc::clone(self.state.runtime_env()),
-        ))
     }
 
     /// Uses Flight's SQL string format and result compaction.
@@ -712,6 +709,14 @@ impl Session {
         control::contained_future(self.stream_inner(sql, parameters, started))
             .await
             .map_err(|error| pool::refusal(error, &control, started))
+    }
+
+    pub(crate) async fn schema(
+        self,
+        sql: &str,
+        parameters: ParamValues,
+    ) -> Result<exported::SchemaResult, DataFusionError> {
+        control::contained_future(self.schema_inner(sql, parameters)).await
     }
 
     async fn stream_inner(
@@ -779,14 +784,6 @@ impl Session {
         // reason: every output reservation ends before the session can be returned.
         let rows = table::holding(rows, (plan, field_owners, state::Return(Some(self))));
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, control::contained_stream(rows))))
-    }
-
-    pub(crate) async fn schema(
-        self,
-        sql: &str,
-        parameters: ParamValues,
-    ) -> Result<exported::SchemaResult, DataFusionError> {
-        control::contained_future(self.schema_inner(sql, parameters)).await
     }
 
     async fn schema_inner(
@@ -1411,7 +1408,7 @@ fn positional(text: &mut String) -> Result<(), DataFusionError> {
     };
     let digits: String =
         mantissa.trim_start_matches(['0', '.', '_']).chars().filter(char::is_ascii_digit).collect();
-    let widest = usize::from(DECIMAL256_MAX_PRECISION);
+    let widest = usize::from(arrow::datatypes::DECIMAL256_MAX_PRECISION);
     *text = if digits.is_empty() {
         String::from("0.")
     } else if digits.len().checked_add(shift).is_some_and(|precision| precision <= widest) {

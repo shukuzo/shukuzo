@@ -1,22 +1,21 @@
-use crate::history;
-use crate::history::tests;
-use shukuzo_core::merkle::Entry;
 use std::sync::Arc;
+
+use arrow::compute::SortOptions;
+use datafusion::catalog::TableProvider as _;
+use datafusion::logical_expr::Operator;
+use datafusion::physical_expr::PhysicalSortExpr;
+use datafusion::physical_expr::expressions::{BinaryExpr, Column};
+use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
+use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
+use datafusion::physical_plan::SortOrderPushdownResult;
+use datafusion::physical_plan::filter::FilterExec;
+use shukuzo_core::merkle::Entry;
+use shukuzo_store::file::Storage;
+
+use crate::history::{self, tests};
 
 #[tokio::test]
 async fn history_orderings_reject_overlap_and_support_reverse() {
-    use arrow::compute::SortOptions;
-    use datafusion::catalog::TableProvider as _;
-    use datafusion::logical_expr::Operator;
-    use datafusion::physical_expr::PhysicalSortExpr;
-    use datafusion::physical_expr::expressions::{BinaryExpr, Column, lit};
-    use datafusion::physical_optimizer::{
-        PhysicalOptimizerRule as _, filter_pushdown::FilterPushdown,
-    };
-    use datafusion::physical_plan::SortOrderPushdownResult;
-    use datafusion::physical_plan::filter::FilterExec;
-    use shukuzo_store::file::Storage;
-
     let (_directory, store, _, _) = tests::store(8, None);
     let session = tests::session(&store, 64 << 20).await;
     let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
@@ -83,7 +82,7 @@ async fn history_orderings_reject_overlap_and_support_reverse() {
             Arc::new(BinaryExpr::new(
                 Arc::new(Column::new("block", block)),
                 Operator::Lt,
-                lit(4095_u32),
+                datafusion::physical_expr::expressions::lit(4095_u32),
             )),
             inner.with_fetch(Some(1)).unwrap(),
         )

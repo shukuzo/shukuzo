@@ -1,5 +1,5 @@
-use super::Executor;
-use crate::error::external;
+use std::sync::Arc;
+
 use datafusion::common::{DataFusionError, Result};
 use parking_lot::Mutex;
 use shukuzo_core::memory::{Charge, MemoryError};
@@ -7,7 +7,8 @@ use shukuzo_executor::OutputAdmission;
 use shukuzo_store::StoreError;
 use sp_core::H256;
 use sp_core::traits::CallContext;
-use std::sync::Arc;
+
+use crate::call::Executor;
 
 /// A return owns its memory reservation until after its bytes are dropped.
 pub(crate) struct Output {
@@ -65,7 +66,8 @@ pub(crate) fn call(
     if let Some((encoded, error)) = denied {
         return Err(refused(error, encoded, limit));
     }
-    let mut output = Output { bytes: output.map_err(external("runtime call"))?, charge };
+    let mut output =
+        Output { bytes: output.map_err(crate::error::external("runtime call"))?, charge };
     // Custom SDK executors can return without consulting the extension.
     let Some(uncharged) = output.bytes.capacity().checked_sub(output.charge.bytes()) else {
         return Err(DataFusionError::Internal(String::from(
@@ -77,7 +79,7 @@ pub(crate) fn call(
 }
 
 fn refused(error: MemoryError, encoded: usize, limit: usize) -> DataFusionError {
-    external("runtime call decode")(StoreError::from(error)).context(format!(
+    crate::error::external("runtime call decode")(StoreError::from(error)).context(format!(
         "runtime call result has {encoded} bytes, query memory limit is {limit} bytes"
     ))
 }

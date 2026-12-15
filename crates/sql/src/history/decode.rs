@@ -6,7 +6,6 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, SchemaRef, UInt32Type};
 use datafusion::common::{DataFusionError, Result};
-use datafusion::execution::memory_pool::MemoryReservation;
 use frame_decode::storage::StorageHasher;
 use shukuzo_core::decode::program::{Binding, Program, Selection};
 use shukuzo_core::extrinsic::table::DeclaredBody;
@@ -16,8 +15,8 @@ use shukuzo_core::storage::KeyBatch;
 use shukuzo_store::file::Version;
 use shukuzo_store::{ReadView, StoreError, schema};
 
-use crate::history::{Declared, Run, Typed, native};
-use crate::{error, storage, table};
+use crate::history::{Declared, Typed, native};
+use crate::{error, table};
 
 pub(crate) type Batches = Box<dyn Iterator<Item = Result<RecordBatch>> + Send>;
 
@@ -32,6 +31,9 @@ pub(crate) enum Emptiness {
 
 /// What the decoders of one input's rows share: the relation they fill and the memory they charge.
 pub(crate) struct Decoding<'shape> {
+    pub value_literal: Option<&'shape dyn Array>,
+    pub active: &'shape mut Option<Box<Recipe>>,
+    pub paths: Option<&'shape [Vec<usize>]>,
     /// The relation's fields.
     pub fields: &'shape SchemaRef,
     /// The reservation of the decoded batches, shared with the scan's output.
@@ -51,24 +53,79 @@ pub(crate) struct Decoding<'shape> {
     pub view: Option<&'shape ReadView>,
 }
 
-#[derive(Clone)]
 pub(crate) enum Recipe {
-    Storage(Arc<DeclaredStorage>),
-    Body(Arc<DeclaredBodyProjection>),
+    Storage {
+        declaration: Arc<crate::storage::Declaration>,
+        removed: bool,
+        projection: DeclaredStorage,
+    },
+    Body {
+        blocks: core::ops::RangeInclusive<u32>,
+        projection: DeclaredBodyProjection,
+    },
 }
 
-pub(crate) enum Declaration {
-    Storage(Arc<storage::Declaration>),
-    Body(Arc<storage::BodyDeclaration>),
-}
-
-impl Declaration {
-    fn same(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Storage(left), Self::Storage(right)) => Arc::ptr_eq(left, right),
-            (Self::Body(left), Self::Body(right)) => Arc::ptr_eq(left, right),
-            (Self::Storage(_), Self::Body(_)) | (Self::Body(_), Self::Storage(_)) => false,
+impl Recipe {
+    fn covers(&self, typed: &Typed, block: u32) -> bool {
+        match (self, &typed.declared) {
+            (Self::Storage { declaration, removed, projection: _ }, Declared::Storage(source)) => {
+                Arc::ptr_eq(declaration, source) && typed.removed.is_some() == *removed
+            }
+            (Self::Body { blocks, projection: _ }, Declared::Bodies { source: _, calls: _ }) => {
+                blocks.contains(&block)
+            }
+            (
+                Self::Storage { declaration: _, removed: _, projection: _ },
+                Declared::Bodies { source: _, calls: _ },
+            )
+            | (Self::Body { blocks: _, projection: _ }, Declared::Storage(_)) => false,
         }
+    }
+
+    fn open(typed: &Typed, block: u32, decoding: &mut Decoding<'_>) -> Result<Self> {
+        let mut charge = decoding.decoded.split(0);
+        match &typed.declared {
+            Declared::Storage(storage) => {
+                let removed = typed.removed.is_some();
+                let projection = compile_storage(
+                    storage,
+                    decoding.fields,
+                    &StorageOptions {
+                        aligned: typed.aligned.as_deref(),
+                        value_paths: decoding.paths,
+                        removed,
+                        ss58: decoding.ss58,
+                        value_literal: decoding.value_literal,
+                    },
+                    charge,
+                )?;
+                Ok(Self::Storage { declaration: Arc::clone(storage), removed, projection })
+            }
+            Declared::Bodies { source, calls } => {
+                let body = source.open(block, &mut charge)?;
+                let blocks = body.blocks.clone();
+                let projection = compile_body(
+                    &body,
+                    calls.as_ref(),
+                    block,
+                    decoding.fields,
+                    decoding.ss58,
+                    charge,
+                )?;
+                Ok(Self::Body { blocks, projection })
+            }
+        }
+    }
+}
+
+impl Decoding<'_> {
+    pub(crate) fn recipe(&mut self, typed: &Typed, block: u32) -> Result<Box<Recipe>> {
+        if let Some(active) = self.active.take()
+            && active.covers(typed, block)
+        {
+            return Ok(active);
+        }
+        Ok(Box::new(Recipe::open(typed, block, self)?))
     }
 }
 
@@ -102,92 +159,19 @@ enum BodyColumn {
     Value,
 }
 
+const _: () = assert!(size_of::<BodyColumn>() == 1, "one byte per projected body column");
+
 pub(crate) struct DeclaredBodyProjection {
     fields: SchemaRef,
     columns: Vec<BodyColumn>,
+    calls: Option<Box<crate::calls::Source>>,
     pub(super) body: Option<DeclaredBody>,
     limit: usize,
     _charge: Charge,
 }
 
-struct Shape {
-    declaration: Declaration,
-    columns: Option<Arc<[usize]>>,
-    removed: bool,
-    recipe: Recipe,
-}
-
-pub(crate) struct Shapes {
-    shapes: Vec<Shape>,
-    memory: Arc<MemoryReservation>,
-    charge: Option<Charge>,
-    ss58: Option<shukuzo_core::ss58::Format>,
-    value_literal: Option<ArrayRef>,
-}
-
-impl Shapes {
-    pub(crate) const fn new(
-        memory: Arc<MemoryReservation>,
-        ss58: Option<shukuzo_core::ss58::Format>,
-        value_literal: Option<ArrayRef>,
-    ) -> Self {
-        Self { shapes: Vec::new(), memory, charge: None, ss58, value_literal }
-    }
-
-    pub(crate) fn recipe(
-        &mut self,
-        declaration: Declaration,
-        columns: Option<&Arc<[usize]>>,
-        target: &SchemaRef,
-        aligned: Option<&storage::Aligned>,
-        value_paths: Option<&[Vec<usize>]>,
-        removed: bool,
-    ) -> Result<Recipe> {
-        let existing = self.shapes.iter().find(|shape| {
-            declaration.same(&shape.declaration)
-                && columns == shape.columns.as_ref()
-                && shape.removed == removed
-        });
-        if let Some(shape) = existing {
-            return Ok(shape.recipe.clone());
-        }
-        if self.charge.is_none() {
-            self.charge = Some(table::charge(Arc::new(self.memory.new_empty()))?);
-        }
-        let charge = self.charge.as_mut().expect("a shape owns its preparation budget");
-        let recipe = match &declaration {
-            Declaration::Storage(declared) => Recipe::Storage(Arc::new(compile_storage(
-                declared,
-                target,
-                &StorageOptions {
-                    aligned,
-                    value_paths,
-                    removed,
-                    ss58: self.ss58,
-                    value_literal: self.value_literal.as_deref(),
-                },
-                charge.split(0),
-            )?)),
-            Declaration::Body(declared) => {
-                Recipe::Body(Arc::new(compile_body(declared, target, self.ss58, charge.split(0))?))
-            }
-        };
-        charge
-            .grow(2 * size_of::<Shape>())
-            .map_err(StoreError::from)
-            .map_err(error::external("history projection"))?;
-        self.shapes.push(Shape {
-            declaration,
-            columns: columns.cloned(),
-            removed,
-            recipe: recipe.clone(),
-        });
-        Ok(recipe)
-    }
-}
-
 struct StorageOptions<'shape> {
-    aligned: Option<&'shape storage::Aligned>,
+    aligned: Option<&'shape crate::storage::Aligned>,
     value_paths: Option<&'shape [Vec<usize>]>,
     removed: bool,
     ss58: Option<shukuzo_core::ss58::Format>,
@@ -195,16 +179,16 @@ struct StorageOptions<'shape> {
 }
 
 fn compile_storage(
-    declared: &storage::Declaration,
+    declared: &crate::storage::Declaration,
     target: &SchemaRef,
     options: &StorageOptions<'_>,
     mut charge: Charge,
 ) -> Result<DeclaredStorage> {
-    let StorageOptions { aligned, value_paths, removed, ss58, value_literal } = *options;
+    let StorageOptions { aligned, value_paths: _, removed, ss58, value_literal } = *options;
     let hashers = declared.hashers();
     let mut key_mask = vec![false; hashers.len()];
     let mut columns = Vec::with_capacity(target.fields().len());
-    let mut decode_value = false;
+    let mut value_field = None;
     for field in target.fields() {
         let name = field.name().as_str();
         if let Some(index) = name.strip_prefix("key_").and_then(|part| part.parse::<usize>().ok()) {
@@ -217,7 +201,7 @@ fn compile_storage(
                 "block" => columns.push(StorageColumn::Block),
                 "timestamp" => columns.push(StorageColumn::Timestamp),
                 "value" => {
-                    decode_value = !removed;
+                    value_field = Some(field);
                     columns.push(StorageColumn::Value);
                 }
                 _ => {
@@ -249,34 +233,8 @@ fn compile_storage(
         keys.push(program);
     }
     let value_binding = declared.binding(&declared.storage().value)?;
-    let value = if decode_value {
-        let base_selection = match aligned.and_then(|aligned| aligned.domain("value")) {
-            Some(domain) => {
-                let selection = domain.selection();
-                match value_paths {
-                    Some(paths) => {
-                        let borrowed: Vec<&[usize]> = paths.iter().map(Vec::as_slice).collect();
-                        selection
-                            .project(&borrowed)
-                            .map_err(error::external("history projection"))?
-                    }
-                    None => selection,
-                }
-            }
-            None => {
-                let mut selection =
-                    Selection::new(Arc::new(target.field_with_name("value")?.clone()));
-                selection.reserve(&[]);
-                selection
-            }
-        }
-        .with_ss58(ss58);
-        Program::declared(&value_binding, &base_selection, &mut charge)
-            .map_err(error::external("history projection"))?
-    } else {
-        Program::skip_declared(&value_binding, &mut charge)
-            .map_err(error::external("history projection"))?
-    };
+    let value_field = value_field.filter(|_| !removed);
+    let value = compile_value(&value_binding, value_field, options, &mut charge)?;
     let value_equals = match value_literal {
         Some(literal) if !removed => {
             encode_value_literal(&value_binding, aligned, literal, ss58, &mut charge)?
@@ -292,15 +250,46 @@ fn compile_storage(
         keys,
         value,
         value_equals,
-        decode_value,
+        decode_value: value_field.is_some(),
         limit,
         _charge: charge,
     })
 }
 
+fn compile_value(
+    binding: &Binding<'_>,
+    field: Option<&arrow::datatypes::FieldRef>,
+    options: &StorageOptions<'_>,
+    charge: &mut Charge,
+) -> Result<Program> {
+    let Some(field) = field else {
+        return Program::skip_declared(binding, charge)
+            .map_err(error::external("history projection"));
+    };
+    let selection = match options.aligned.and_then(|aligned| aligned.domain("value")) {
+        Some(domain) => {
+            let selection = domain.selection();
+            match options.value_paths {
+                Some(paths) => {
+                    let borrowed: Vec<&[usize]> = paths.iter().map(Vec::as_slice).collect();
+                    selection.project(&borrowed).map_err(error::external("history projection"))?
+                }
+                None => selection,
+            }
+        }
+        None => {
+            let mut selection = Selection::new(Arc::clone(field));
+            selection.reserve(&[]);
+            selection
+        }
+    }
+    .with_ss58(options.ss58);
+    Program::declared(binding, &selection, charge).map_err(error::external("history projection"))
+}
+
 fn encode_value_literal(
     binding: &Binding<'_>,
-    aligned: Option<&storage::Aligned>,
+    aligned: Option<&crate::storage::Aligned>,
     literal: &dyn Array,
     ss58: Option<shukuzo_core::ss58::Format>,
     charge: &mut Charge,
@@ -335,7 +324,9 @@ fn encode_value_literal(
 }
 
 fn compile_body(
-    declared: &storage::BodyDeclaration,
+    declared: &Arc<crate::storage::BodyDeclaration>,
+    read: Option<&Arc<crate::calls::Read>>,
+    block: u32,
     target: &SchemaRef,
     ss58: Option<shukuzo_core::ss58::Format>,
     mut charge: Charge,
@@ -359,22 +350,33 @@ fn compile_body(
             }
         }
     }
+    let mut calls = None;
     let body = match value_field {
         Some(field) => match field.data_type() {
             DataType::Struct(members) => {
+                let fields = if let Some(read) = read
+                    && members.find("call").is_some()
+                {
+                    let source = crate::calls::Source::open(
+                        read,
+                        Arc::clone(declared),
+                        members.clone(),
+                        block,
+                        &mut charge,
+                    )?;
+                    let wire = source.wire();
+                    calls = Some(Box::new(source));
+                    wire
+                } else {
+                    members.clone()
+                };
                 let outer = [
                     declared.resolved.outer(shukuzo_core::schema::OuterEnum::Call).ok(),
                     declared.resolved.outer(shukuzo_core::schema::OuterEnum::Event).ok(),
                 ];
                 Some(
-                    DeclaredBody::compile(
-                        declared.envelope(),
-                        outer,
-                        members.clone(),
-                        ss58,
-                        &mut charge,
-                    )
-                    .map_err(error::external("history projection"))?,
+                    DeclaredBody::compile(declared.envelope(), outer, fields, ss58, &mut charge)
+                        .map_err(error::external("history projection"))?,
                 )
             }
             DataType::Null => None,
@@ -387,7 +389,14 @@ fn compile_body(
         None => None,
     };
     let limit = schema::batch_rows(target);
-    Ok(DeclaredBodyProjection { fields: Arc::clone(target), columns, body, limit, _charge: charge })
+    Ok(DeclaredBodyProjection {
+        fields: Arc::clone(target),
+        columns,
+        calls,
+        body,
+        limit,
+        _charge: charge,
+    })
 }
 
 fn chunk_end<T, F: Fn(&T) -> usize>(rows: &[T], at: usize, step: usize, bytes_of: F) -> usize {
@@ -660,7 +669,7 @@ impl DeclaredBodyProjection {
         reason = "decodes body versions with emptiness mode, error resolver, clock view and memory charge"
     )]
     fn decode_versions(
-        &self,
+        &mut self,
         versions: &[Version<'_>],
         empty: Emptiness,
         batch_size: NonZeroUsize,
@@ -689,7 +698,7 @@ impl DeclaredBodyProjection {
     }
 
     fn decode_batch(
-        &self,
+        &mut self,
         batch: &RecordBatch,
         batch_size: NonZeroUsize,
         errors: Option<&mut crate::errors::Errors>,
@@ -714,7 +723,7 @@ impl DeclaredBodyProjection {
     }
 
     fn emit_parts(
-        &self,
+        &mut self,
         parts: &[BodyRow<'_>],
         batch_size: NonZeroUsize,
         mut errors: Option<&mut crate::errors::Errors>,
@@ -737,11 +746,16 @@ impl DeclaredBodyProjection {
             let body_errors =
                 errors.as_deref_mut().map(|errors| (blocks.as_slice(), errors.as_resolver()));
             let decoded_value = match &self.body {
-                Some(body) => Some(
-                    body.decode_with(&encoded, body_errors, &mut window)
+                Some(body) => {
+                    let value = body
+                        .decode_with(&encoded, body_errors, &mut window)
                         .map_err(StoreError::from)
-                        .map_err(error::external("history"))?,
-                ),
+                        .map_err(error::external("history"))?;
+                    Some(match &mut self.calls {
+                        Some(calls) => calls.expand(&blocks, &value, &mut window)?,
+                        None => value,
+                    })
+                }
                 None => None,
             };
             let mut columns: Vec<ArrayRef> = Vec::with_capacity(self.columns.len());
@@ -806,10 +820,6 @@ fn slice(batch: &RecordBatch, offset: &mut usize, batch_size: NonZeroUsize) -> O
     Some(rows)
 }
 
-fn after_range(block: u32) -> DataFusionError {
-    DataFusionError::Internal(format!("history row of block {block} after its range"))
-}
-
 /// Decodes one delivery of `entry`'s versions into batches of at most the decoding's size.
 pub(crate) fn versions(
     rows: &[Version<'_>],
@@ -829,24 +839,46 @@ fn decode(
     decoding: &mut Decoding<'_>,
     out: &mut Vec<RecordBatch>,
 ) -> Result<()> {
-    let Some(typed) = typed else { return run(rows, entry, None, decoding, out) };
-    if typed.runs.is_empty() {
-        return run(rows, entry, Some((typed, &typed.declared)), decoding, out);
+    let Some(typed) = typed else { return imported(rows, entry, decoding, out) };
+    if decoding.fields.fields().is_empty() {
+        if matches!(typed.declared, Declared::Storage(_)) {
+            return push_counted(rows.len(), decoding, out);
+        }
+        return imported(rows, entry, decoding, out);
     }
     let mut rest = rows;
+    // Bound: each pass consumes the next nonempty run of versions.
     while let Some(first) = rest.first() {
-        let (selected, length) = run_rows(typed, first.block, rest.iter().map(|row| row.block))?;
-        let Some((group, after)) = rest.split_at_checked(length) else {
-            unreachable!("a run holds rows of the rest")
+        let mut recipe = decoding.recipe(typed, first.block)?;
+        let count = match recipe.as_ref() {
+            Recipe::Body { blocks, projection: _ } => {
+                rest.iter().take_while(|row| blocks.contains(&row.block)).count()
+            }
+            Recipe::Storage { declaration: _, removed: _, projection: _ } => rest.len(),
         };
-        run(group, entry, Some((typed, &selected.declared)), decoding, out)?;
+        let (group, after) =
+            rest.split_at_checked(count).expect("the run lies within the versions");
+        match recipe.as_mut() {
+            Recipe::Storage { declaration: _, removed: _, projection } => {
+                projection.decode_versions(group, entry, decoding, out)?
+            }
+            Recipe::Body { blocks: _, projection } => projection.decode_versions(
+                group,
+                decoding.empty,
+                decoding.batch_size,
+                decoding.errors.as_deref_mut(),
+                decoding.view,
+                &mut decoding.decoded.split(0),
+                out,
+            )?,
+        }
+        *decoding.active = Some(recipe);
         rest = after;
     }
     Ok(())
 }
 
-/// Decodes `batch`, raw bodies held in `raw`, as a file's bodies decode: each run of its rows
-/// under the declaration that types their blocks.
+/// Decodes the runs of bodies a signer's postings named.
 pub(crate) fn bodies(
     batch: RecordBatch,
     mut raw: Charge,
@@ -854,106 +886,44 @@ pub(crate) fn bodies(
     decoding: &mut Decoding<'_>,
 ) -> Result<Batches> {
     let mut batches = Vec::new();
-    match typed {
-        Some(typed) if !typed.runs.is_empty() => {
-            let blocks = batch.column_by_name("block").expect("a body batch holds its blocks");
-            let blocks = blocks.as_primitive::<UInt32Type>();
-            let mut offset = 0;
-            while let Some(&first) = blocks.values().get(offset) {
-                let rest = blocks.values().iter().skip(offset).copied();
-                let (selected, length) = run_rows(typed, first, rest)?;
-                let rows = batch.slice(offset, length);
-                let typing = Some((typed, &selected.declared));
-                raw_batch(rows, raw.split(0), typing, decoding, &mut batches)?;
-                offset += length;
-            }
+    if let Some(typed) = typed {
+        let numbers = batch
+            .column_by_name("block")
+            .expect("a body batch holds its blocks")
+            .as_primitive::<UInt32Type>();
+        let mut offset = 0;
+        // Bound: each pass consumes one nonempty run from the batch.
+        while let Some(&first) = numbers.values().get(offset) {
+            let mut recipe = decoding.recipe(typed, first)?;
+            let Recipe::Body { blocks, projection } = recipe.as_mut() else {
+                unreachable!("a signer indexes bodies")
+            };
+            let length = numbers
+                .values()
+                .iter()
+                .skip(offset)
+                .take_while(|block| blocks.contains(*block))
+                .count();
+            projection.decode_batch(
+                &batch.slice(offset, length),
+                decoding.batch_size,
+                decoding.errors.as_deref_mut(),
+                decoding.view,
+                &mut raw.split(0),
+                &mut batches,
+            )?;
+            *decoding.active = Some(recipe);
+            offset += length;
         }
-        Some(typed) => {
-            raw_batch(batch, raw, Some((typed, &typed.declared)), decoding, &mut batches)?;
-        }
-        None => raw_batch(batch, raw, None, decoding, &mut batches)?,
+    } else {
+        raw_batch(batch, raw, decoding, &mut batches)?;
     }
     Ok(Box::new(batches.into_iter().map(Ok)))
-}
-
-/// Decodes rows that one schema types, or that no run divides.
-fn run(
-    rows: &[Version<'_>],
-    entry: &Entry,
-    typed: Option<(&Typed, &Declared)>,
-    decoding: &mut Decoding<'_>,
-    out: &mut Vec<RecordBatch>,
-) -> Result<()> {
-    if let Some((typed, declared)) = typed
-        && let Some(storage) = declared.storage.as_ref()
-    {
-        return stored(rows, entry, (typed, declared), storage, decoding, out);
-    }
-    imported(rows, entry, typed, decoding, out)
-}
-
-/// The run that types a version of `block`.
-fn run_of(typed: &Typed, block: u32) -> Result<usize> {
-    // reason: the range's first run types a retained value written before the range.
-    let found = typed.runs.partition_point(|run| *run.blocks.end() < block);
-    if found == typed.runs.len() {
-        return Err(after_range(block));
-    }
-    Ok(found)
-}
-
-/// The run that types `first`, and how many of `blocks`, which begin with it, it types.
-fn run_rows(typed: &Typed, first: u32, blocks: impl Iterator<Item = u32>) -> Result<(&Run, usize)> {
-    let index = run_of(typed, first)?;
-    let Some(selected) = typed.runs.get(index) else {
-        unreachable!("a run index comes from a position in the runs")
-    };
-    // reason: a run types the blocks after the previous run's end through its own.
-    let previous = index.checked_sub(1).and_then(|previous| typed.runs.get(previous));
-    let length = blocks
-        .take_while(|&block| {
-            block <= *selected.blocks.end()
-                && previous.is_none_or(|previous| block > *previous.blocks.end())
-        })
-        .count();
-    Ok((selected, length))
-}
-
-fn stored(
-    rows: &[Version<'_>],
-    entry: &Entry,
-    typing: (&Typed, &Declared),
-    storage: &Arc<storage::Declaration>,
-    decoding: &mut Decoding<'_>,
-    out: &mut Vec<RecordBatch>,
-) -> Result<()> {
-    let (typed, declared) = typing;
-    if typed.columns.as_ref().is_some_and(|columns| columns.is_empty()) {
-        return push_counted(rows.len(), decoding, out);
-    }
-    if let Some(Recipe::Storage(projection)) = &declared.projection {
-        return projection.decode_versions(rows, entry, decoding, out);
-    }
-    let charge = decoding.decoded.split(0);
-    let projection = compile_storage(
-        storage,
-        decoding.fields,
-        &StorageOptions {
-            aligned: typed.aligned.as_deref(),
-            value_paths: None,
-            removed: typed.removed.is_some(),
-            ss58: decoding.ss58,
-            value_literal: None,
-        },
-        charge,
-    )?;
-    projection.decode_versions(rows, entry, decoding, out)
 }
 
 fn imported(
     rows: &[Version<'_>],
     entry: &Entry,
-    typed: Option<(&Typed, &Declared)>,
     decoding: &mut Decoding<'_>,
     output: &mut Vec<RecordBatch>,
 ) -> Result<()> {
@@ -962,40 +932,12 @@ fn imported(
     } else {
         shukuzo_store::import::Empty::Include
     };
-    let columns = typed.and_then(|(typed, _)| typed.columns.as_ref());
-    if columns.is_some_and(|columns| columns.is_empty()) {
+    if decoding.fields.fields().is_empty() {
         let count =
             shukuzo_store::import::count(entry, rows, mode).map_err(error::external("history"))?;
         return push_counted(count, decoding, output);
     }
     let mut raw = decoding.decoded.split(0);
-    if let Some((_, declared)) = typed
-        && let Some(Recipe::Body(projection)) = &declared.projection
-    {
-        return projection.decode_versions(
-            rows,
-            decoding.empty,
-            decoding.batch_size,
-            decoding.errors.as_deref_mut(),
-            decoding.view,
-            &mut raw,
-            output,
-        );
-    }
-    if let Some((_, declared)) = typed
-        && let Some(extrinsics) = declared.extrinsics.as_ref()
-    {
-        let projection = compile_body(extrinsics, decoding.fields, decoding.ss58, raw.split(0))?;
-        return projection.decode_versions(
-            rows,
-            decoding.empty,
-            decoding.batch_size,
-            decoding.errors.as_deref_mut(),
-            decoding.view,
-            &mut raw,
-            output,
-        );
-    }
     let bytes =
         shukuzo_store::import::batch_bytes(entry, rows).map_err(error::external("history"))?;
     raw.grow(bytes).map_err(StoreError::from).map_err(error::external("history"))?;
@@ -1006,41 +948,15 @@ fn imported(
     };
     let batch = shukuzo_store::import::batch(entry, rows, keys, mode)
         .map_err(error::external("history"))?;
-    raw_batch(batch, raw, typed, decoding, output)
+    raw_batch(batch, raw, decoding, output)
 }
 
-/// Decodes `batch`, raw rows held in `raw`, into `output`: bodies under their declaration, any
-/// other rows as stored.
 fn raw_batch(
     batch: RecordBatch,
     mut raw: Charge,
-    typed: Option<(&Typed, &Declared)>,
-    decoding: &mut Decoding<'_>,
+    decoding: &Decoding<'_>,
     output: &mut Vec<RecordBatch>,
 ) -> Result<()> {
-    if let Some((_, declared)) = typed
-        && let Some(extrinsics) = declared.extrinsics.as_ref()
-    {
-        if let Some(Recipe::Body(projection)) = &declared.projection {
-            return projection.decode_batch(
-                &batch,
-                decoding.batch_size,
-                decoding.errors.as_deref_mut(),
-                decoding.view,
-                &mut raw,
-                output,
-            );
-        }
-        let projection = compile_body(extrinsics, decoding.fields, decoding.ss58, raw.split(0))?;
-        return projection.decode_batch(
-            &batch,
-            decoding.batch_size,
-            decoding.errors.as_deref_mut(),
-            decoding.view,
-            &mut raw,
-            output,
-        );
-    }
     let batch = attach_raw_timestamp(batch, decoding.fields, decoding.view, &mut raw)?;
     push_sliced(&view(batch, decoding.fields, &mut raw)?, decoding.batch_size, output);
     Ok(())

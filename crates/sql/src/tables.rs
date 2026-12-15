@@ -35,7 +35,7 @@ use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 use shukuzo_core::schema::declaration::Address;
 use shukuzo_kernel::limits::Depth;
-use shukuzo_store::code::declared::{Held, Kind};
+use shukuzo_store::code::declared::Kind;
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::{History, LookupSource, Occurrence, Requested};
 use shukuzo_store::{ReadView, Store, availability, code};
@@ -48,9 +48,6 @@ use crate::{
     block, call, calls, error, events, history, lookup, runtime, session, ss58, status, storage,
     table,
 };
-
-/// The width of a metadata identity in bytes.
-pub(crate) const IDENTITY_LEN: usize = 32;
 
 /// The length of a runtime code hash, in bytes.
 const CODE_HASH_BYTES: usize = 32;
@@ -788,61 +785,6 @@ impl Statement {
         self.fields.lock().clone()
     }
 
-    pub(crate) fn body_declarations(
-        &self,
-        blocks: &RangeInclusive<u32>,
-        columns: Option<&str>,
-    ) -> Result<Vec<storage::BodyDeclaration>> {
-        let mut charge = self.declaration_charge()?;
-        // reason: genesis has no body.
-        let bodies = (*blocks.start()).max(1)..=*blocks.end();
-        let rows =
-            self.view.extensions(&bodies, &mut charge).map_err(error::external("declarations"))?;
-        let mut selected = Vec::new();
-        for (state, held) in rows {
-            let first = storage::Rows::first_block(state).max(*bodies.start());
-            if let Some(written) = columns
-                && !matches!(held, Held::Typed { declared: Some(_), retained: _ })
-            {
-                return Err(error::declared::envelope(
-                    &self.view,
-                    first,
-                    written,
-                    &held,
-                    &mut charge,
-                )?);
-            }
-            let (resolved, code) = match held {
-                Held::Typed { declared: Some((resolved, code)), retained: _ } => (resolved, code),
-                Held::Typed { declared: None, retained: _ } => {
-                    return Err(DataFusionError::Plan(format!(
-                        "the runtime has no portable extrinsics declaration at block {first}"
-                    )));
-                }
-                Held::Unread(_) | Held::Untyped(Some(_)) => {
-                    return Err(error::declared::failed(
-                        &self.view,
-                        first,
-                        "extrinsics",
-                        "an envelope",
-                        held.reason(),
-                        &mut charge,
-                    )?);
-                }
-                Held::Untyped(None) => {
-                    return Err(DataFusionError::Plan(format!(
-                        "extrinsic metadata is unavailable at block {first}"
-                    )));
-                }
-            };
-            let store = &self.tables.store;
-            let spec =
-                store.runtime_version(&code).map_err(error::external("extrinsics"))?.spec_version;
-            selected.push(storage::BodyDeclaration { first, spec, resolved: Arc::new(resolved) });
-        }
-        Ok(selected)
-    }
-
     /// The statement's code capture, made by its first typed provider.
     pub(crate) fn preparation(&self) -> Result<Arc<Preparation>> {
         if let Some(preparation) = self.preparation.get() {
@@ -1179,7 +1121,6 @@ struct PlannedExtrinsics {
     blocks: RangeInclusive<u32>,
     relation: history::Relation,
     signer: Option<Signer>,
-    calls: Option<Box<calls::Read>>,
 }
 
 struct PlannedPoint {
@@ -1643,7 +1584,6 @@ fn plan_extrinsics_scan(
     {
         let _ = columns.insert(String::from("address"));
     }
-    let mut calls = None;
     let mut charge = statement.declaration_charge()?;
     let written = envelope(&projection);
     let is_call = matches!(catalog_scan.kind, ScanKind::Calls { arm: _, upper: _ });
@@ -1658,26 +1598,26 @@ fn plan_extrinsics_scan(
         } else {
             Vec::new()
         };
-        let selected =
-            statement.body_declarations(&blocks, if is_call { None } else { written })?;
-        if let ScanKind::Calls { arm, upper: _ } = &catalog_scan.kind {
+        let calls = if let ScanKind::Calls { arm, upper: _ } = &catalog_scan.kind {
             let arm = arm.clone().map(|name| calls::Arm { name, at: cap });
-            calls = Some(Box::new(calls::Read::try_new(
-                statement,
-                &selected,
-                arm.as_ref(),
-                &blocks,
-                &projection,
-            )?));
+            let read = calls::Read::try_new(statement, arm.as_ref(), &blocks, &projection)?;
             let mut columns = BTreeSet::from([String::from("call")]);
             if projection.uses("address") {
                 let _ = columns.insert(String::from("address"));
             }
             projection.columns = Some(columns);
-        }
-        let aligned = storage::bodies(Some(statement), &blocks, &selected, &projection)?;
-        let declarations = selected.into_iter().map(Arc::new).collect();
-        let body = history::Relation::AlignedBodies { aligned: Arc::new(aligned), declarations };
+            Some(Arc::new(read))
+        } else {
+            None
+        };
+        let (aligned, source) = storage::bodies(
+            statement,
+            &blocks,
+            &projection,
+            if is_call { None } else { written },
+            calls.as_deref(),
+        )?;
+        let body = history::Relation::AlignedBodies { aligned: Arc::new(aligned), source, calls };
         (body, address.map(|address| Signer { address, runs }))
     } else {
         (history::Relation::BodyPositions, None)
@@ -1691,7 +1631,7 @@ fn plan_extrinsics_scan(
     if signer.is_some() {
         collected.lookups.push(LookupSource::Signers(blocks.clone()));
     }
-    Ok(PlannedScan::Extrinsics(Box::new(PlannedExtrinsics { blocks, relation, signer, calls })))
+    Ok(PlannedScan::Extrinsics(Box::new(PlannedExtrinsics { blocks, relation, signer })))
 }
 
 fn plan_point_scan(
@@ -1785,7 +1725,6 @@ fn build_provider(statement: &Statement, prepared: PlannedScan) -> Result<Arc<dy
             extrinsics.blocks,
             &extrinsics.relation,
             extrinsics.signer.as_ref(),
-            extrinsics.calls,
         )?),
         PlannedScan::Point(point) => {
             writes = point.writes;
@@ -1939,7 +1878,6 @@ fn build_extrinsics(
     blocks: RangeInclusive<u32>,
     relation: &history::Relation,
     signer: Option<&Signer>,
-    calls: Option<Box<calls::Read>>,
 ) -> Result<ViewTable> {
     let entry = Entry::Extrinsics;
     let captured = statement.captured();
@@ -1952,10 +1890,14 @@ fn build_extrinsics(
     };
     let first = *blocks.start();
     let plan = history::read(statement, &entry, blocks.clone(), first, relation, None, postings)?.1;
-    let plan = match calls {
-        Some(read) => read.plan(plan)?,
-        None => table::extrinsics(plan)?.logical_plan().clone(),
-    };
+    let plan =
+        if let history::Relation::AlignedBodies { calls: Some(read), aligned: _, source: _ } =
+            relation
+        {
+            read.plan(plan)?
+        } else {
+            table::extrinsics(plan)?.logical_plan().clone()
+        };
     status::table(statement, plan, Some(BTreeSet::from([entry])), blocks)
 }
 

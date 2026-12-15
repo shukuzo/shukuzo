@@ -809,7 +809,7 @@ fn records_with<
     let mut rows = crate::history::as_of_pairs(
         reader.view(),
         reader.head(),
-        run.source(),
+        &run.source(),
         &[(Some(prefix.bytes()), block)],
         shukuzo_store::availability::Provenance::Applied,
         &mut source,
@@ -820,7 +820,8 @@ fn records_with<
         Some(row) => row,
         None => None,
     };
-    crate::events::records_from_row(run, block, row.as_ref(), witnesses, charge, body)
+    let scan = run.scan(reader, charge)?;
+    crate::events::records_from_row(&scan, block, row.as_ref(), witnesses, charge, body)
 }
 
 /// Collects each event read into `records`.
@@ -1420,38 +1421,22 @@ async fn a_signer_reads_its_runtimes_in_one_scan_of_the_read_components() {
         session.prepare(&calls, ParamValues::List(Vec::new()), false).await.unwrap();
     let physical = session.state().create_physical_plan(&plan).await.unwrap();
     let mut components = Vec::new();
-    let mut seen = Vec::new();
     let _ = datafusion::common::tree_node::TreeNode::apply(&physical, |plan| {
         if let Some(scan) = plan.downcast_ref::<crate::history::Scan>() {
-            for input in &scan.source.inputs {
-                let Some(typed) = &input.typed else {
-                    continue;
+            let mut active = None;
+            for block in 4094..=4096 {
+                let recipe = tests::recipe(scan, &mut active, block);
+                let crate::history::decode::Recipe::Body { blocks, projection } = recipe.as_ref()
+                else {
+                    panic!("an extrinsic scan compiles body projections");
                 };
-                let pointer = Arc::as_ptr(typed);
-                if seen.contains(&pointer) {
-                    continue;
-                }
-                seen.push(pointer);
-                let declared: Vec<_> = if typed.runs.is_empty() {
-                    vec![&typed.declared]
-                } else {
-                    typed.runs.iter().map(|run| &run.declared).collect()
+                assert_eq!(blocks.end(), &block);
+                let body = projection.body.as_ref().expect("an extrinsic decodes to a struct");
+                let arrow::datatypes::DataType::Struct(members) = body.field().data_type() else {
+                    panic!("an extrinsic decodes to a struct")
                 };
-                for declared in declared {
-                    let crate::history::decode::Recipe::Body(projection) =
-                        declared.projection.as_ref().unwrap()
-                    else {
-                        panic!("an extrinsic scan compiles body projections");
-                    };
-                    let body = projection.body.as_ref().expect("an extrinsic decodes to a struct");
-                    let arrow::datatypes::DataType::Struct(members) = body.field().data_type()
-                    else {
-                        panic!("an extrinsic decodes to a struct")
-                    };
-                    components.push(
-                        members.iter().map(|member| member.name().clone()).collect::<Vec<_>>(),
-                    );
-                }
+                components
+                    .push(members.iter().map(|member| member.name().clone()).collect::<Vec<_>>());
             }
         }
         Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)

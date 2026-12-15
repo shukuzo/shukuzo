@@ -75,9 +75,7 @@ pub(crate) fn write_leaf(
         }
         Leaf::Char => {
             let mut chars = text(array, index).chars();
-            let (Some(char), None) = (chars.next(), chars.next()) else {
-                return false;
-            };
+            let (Some(char), None) = (chars.next(), chars.next()) else { return false };
             u32::from(char).encode_to(output);
         }
         Leaf::Str => {

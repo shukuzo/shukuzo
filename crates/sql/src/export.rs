@@ -390,8 +390,8 @@ impl<'array> Bytes<'array> {
     }
 }
 
-fn valid<'array>(
-    values: impl ArrayAccessor<Item = &'array [u8]> + Copy,
+fn valid<'array, A: ArrayAccessor<Item = &'array [u8]> + Copy>(
+    values: A,
     row: usize,
 ) -> Option<&'array [u8]> {
     if values.is_valid(row) { Some(values.value(row)) } else { None }
@@ -422,7 +422,7 @@ impl Encoder for Bytes<'_> {
         match self.value(idx) {
             Some(value) => {
                 out.extend_from_slice(b"\"0x");
-                let Ok(()) = hex(value, |digits| -> Result<(), core::convert::Infallible> {
+                let Ok(()) = hex::<core::convert::Infallible, _>(value, |digits| {
                     out.extend_from_slice(digits);
                     Ok(())
                 });
@@ -434,7 +434,7 @@ impl Encoder for Bytes<'_> {
 }
 
 /// Passes the lowercase hex digits of `bytes`, two a byte, to `write` a chunk at a time.
-fn hex<E>(bytes: &[u8], mut write: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
+fn hex<E, F: FnMut(&[u8]) -> Result<(), E>>(bytes: &[u8], mut write: F) -> Result<(), E> {
     let (chunks, remainder) = bytes.as_chunks::<CHUNK_BYTES>();
     let mut digits = [0; 2 * CHUNK_BYTES];
     for chunk in chunks {

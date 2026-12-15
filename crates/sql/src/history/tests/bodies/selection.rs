@@ -97,14 +97,12 @@ async fn generated_extrinsic_selections_build_only_requested_fields() {
                     let has_extensions =
                         matches!(value, DataType::Struct(fields) if fields.find("extensions").is_some());
                     assert_eq!(has_extensions, extensions, "{sql}");
-                    for input in &scan.source.inputs {
-                        let Some(typed) = &input.typed else {
-                            assert_eq!(columns, "extrinsic, block");
-                            assert!(scan.source.selection.is_none());
-                            continue;
-                        };
-                        let crate::history::decode::Recipe::Body(projection) =
-                            typed.declared.projection.as_ref().unwrap()
+                    if scan.source.inputs.iter().all(|input| input.typed.is_none()) {
+                        assert_eq!(columns, "extrinsic, block");
+                        assert!(scan.source.selection.is_none());
+                    } else {
+                        let recipe = tests::recipe(scan, &mut None, 4094);
+                        let crate::history::decode::Recipe::Body { projection, .. } = recipe.as_ref()
                         else {
                             panic!("an extrinsic scan compiles body projections");
                         };

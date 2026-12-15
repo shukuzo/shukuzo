@@ -1,24 +1,23 @@
-use crate::history::tests;
-use crate::history::tests::runtimes::{append, setup};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
+
 use arrow::array::{Array as _, AsArray as _, RecordBatch};
 use arrow::datatypes::{DataType, UInt16Type, UInt32Type};
-use arrow::util::display::array_value_to_string;
 use datafusion::common::metadata::ScalarAndMetadata;
 use datafusion::common::{ParamValues, ScalarValue};
 use datafusion::dataframe::DataFrame;
 use frame_metadata::{RuntimeMetadataPrefixed, v14};
 use parity_scale_codec::Encode as _;
-use scale_info::{TypeInfo, meta_type};
+use scale_info::TypeInfo;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::Store;
 use shukuzo_store::file::{self, Kind};
-use shukuzo_test_support::runtime::{metadata_code, storage_metadata};
 use sp_core::crypto::{AccountId32, Ss58AddressFormat, Ss58Codec as _};
-use sp_core::hashing::blake2_128;
-use sp_storage::well_known_keys::CODE;
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-use std::sync::Arc;
+use sp_core::hashing;
+use sp_storage::well_known_keys;
+
+use crate::history::tests::{self, Tree, runtimes};
 
 fn declaration() -> RuntimeMetadataPrefixed {
     shukuzo_test_support::runtime::pallets_metadata(vec![v14::PalletMetadata {
@@ -30,8 +29,8 @@ fn declaration() -> RuntimeMetadataPrefixed {
                 modifier: v14::StorageEntryModifier::Optional,
                 ty: v14::StorageEntryType::Map {
                     hashers: vec![v14::StorageHasher::Blake2_128Concat],
-                    key: meta_type::<u32>(),
-                    value: meta_type::<u32>(),
+                    key: scale_info::meta_type::<u32>(),
+                    value: scale_info::meta_type::<u32>(),
                 },
                 default: Vec::new(),
                 docs: Vec::new(),
@@ -47,7 +46,7 @@ fn declaration() -> RuntimeMetadataPrefixed {
 
 fn key(id: u32) -> Vec<u8> {
     let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Map");
-    [&prefix[..], &blake2_128(&id.encode()), &id.encode()].concat()
+    [&prefix[..], &hashing::blake2_128(&id.encode()), &id.encode()].concat()
 }
 
 /// The distinct kept files the executed plan of `sql` read.
@@ -76,8 +75,8 @@ async fn files(session: &mut crate::session::Session, sql: &str) -> BTreeSet<Str
 /// A store whose snapshot at 4093 holds keys `0..count` and whose closed changes file changes
 /// key 1 in every block through 4095.
 pub(crate) fn stored(count: u32) -> (shukuzo_test_utils::directory::Scratch, Arc<Store>) {
-    let code = metadata_code(1, 1, declaration());
-    let first: BTreeMap<_, _> = core::iter::once((CODE.to_vec(), code))
+    let code = shukuzo_test_support::runtime::metadata_code(1, 1, declaration());
+    let first: BTreeMap<_, _> = core::iter::once((well_known_keys::CODE.to_vec(), code))
         .chain((0..count).map(|id| (key(id), id.encode())))
         .collect();
     let mut states = vec![first];
@@ -87,9 +86,15 @@ pub(crate) fn stored(count: u32) -> (shukuzo_test_utils::directory::Scratch, Arc
         states.push(state);
     }
     let (directory, store, headers, mut authority, _document) =
-        setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
+        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
     for point in 1..states.len() {
-        append(&store, &mut authority, &headers[point], &states[point - 1], &states[point]);
+        runtimes::append(
+            &store,
+            &mut authority,
+            &headers[point],
+            &states[point - 1],
+            &states[point],
+        );
     }
     let _ = tests::close(&store);
     (directory, store)
@@ -175,21 +180,24 @@ struct TimedItem {
 
 #[tokio::test]
 async fn a_nested_timestamp_is_a_value_field() {
-    let declaration = storage_metadata(
+    let declaration = shukuzo_test_support::runtime::storage_metadata(
         ("Measure", 7),
         "Physical",
         "Map",
-        v14::StorageEntryType::Plain(meta_type::<TimedItem>()),
+        v14::StorageEntryType::Plain(scale_info::meta_type::<TimedItem>()),
     );
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Map");
     let state = BTreeMap::from([
-        (CODE.to_vec(), metadata_code(1, 1, declaration)),
+        (
+            well_known_keys::CODE.to_vec(),
+            shukuzo_test_support::runtime::metadata_code(1, 1, declaration),
+        ),
         (key.to_vec(), TimedItem { timestamp: 17 }.encode()),
     ]);
     let states = [state.clone(), state];
     let (_directory, store, headers, mut authority, _) =
-        setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
-    append(&store, &mut authority, &headers[1], &states[0], &states[1]);
+        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
+    runtimes::append(&store, &mut authority, &headers[1], &states[0], &states[1]);
     let mut session = tests::session(&store, 64 << 20).await;
     let batch = tests::rows(&mut session, "SELECT m.value.timestamp FROM Measure.Map AS m").await;
     assert_eq!(batch.column(0).as_primitive::<UInt32Type>().values(), &[17]);
@@ -197,7 +205,6 @@ async fn a_nested_timestamp_is_a_value_field() {
 
 #[tokio::test]
 async fn version_read_deduplicates_authenticated_overlapping_changes() {
-    use crate::history::tests::Tree;
     let declaration = shukuzo_test_support::runtime::pallets_metadata(vec![v14::PalletMetadata {
         name: "Measure",
         storage: Some(v14::PalletStorageMetadata {
@@ -207,8 +214,8 @@ async fn version_read_deduplicates_authenticated_overlapping_changes() {
                 modifier: v14::StorageEntryModifier::Optional,
                 ty: v14::StorageEntryType::Map {
                     hashers: vec![v14::StorageHasher::Blake2_128Concat],
-                    key: meta_type::<u32>(),
-                    value: meta_type::<Tree>(),
+                    key: scale_info::meta_type::<u32>(),
+                    value: scale_info::meta_type::<Tree>(),
                 },
                 default: Vec::new(),
                 docs: Vec::new(),
@@ -220,12 +227,12 @@ async fn version_read_deduplicates_authenticated_overlapping_changes() {
         error: None,
         index: 7,
     }]);
-    let code = metadata_code(1, 1, declaration);
+    let code = shukuzo_test_support::runtime::metadata_code(1, 1, declaration);
     let states: Vec<_> = [4093_u32, 4094, 4095]
         .into_iter()
         .map(|block| {
             BTreeMap::from([
-                (CODE.to_vec(), code.clone()),
+                (well_known_keys::CODE.to_vec(), code.clone()),
                 (key(1), Tree::Next(Box::new(Tree::Leaf(block * 10))).encode()),
             ])
         })
@@ -401,10 +408,12 @@ async fn reads_only_located_pages() {
 #[tokio::test]
 async fn version_key_reads_within_its_file_in_a_small_pool() {
     let count = 8192_u32;
-    let first: BTreeMap<_, _> =
-        core::iter::once((CODE.to_vec(), metadata_code(1, 1, declaration())))
-            .chain((0..count).map(|id| (key(id), id.encode())))
-            .collect();
+    let first: BTreeMap<_, _> = core::iter::once((
+        well_known_keys::CODE.to_vec(),
+        shukuzo_test_support::runtime::metadata_code(1, 1, declaration()),
+    ))
+    .chain((0..count).map(|id| (key(id), id.encode())))
+    .collect();
     let mut states = vec![first];
     for block in 4094..=4096_u32 {
         let mut state = states.last().unwrap().clone();
@@ -412,10 +421,16 @@ async fn version_key_reads_within_its_file_in_a_small_pool() {
         states.push(state);
     }
     let (directory, mut store, headers, mut authority, _) =
-        setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
+        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
     let chain = Arc::clone(store.chain());
     for point in 1..states.len() {
-        append(&store, &mut authority, &headers[point], &states[point - 1], &states[point]);
+        runtimes::append(
+            &store,
+            &mut authority,
+            &headers[point],
+            &states[point - 1],
+            &states[point],
+        );
     }
     let _ = tests::close(&store);
     let entry = Entry::Main(
@@ -484,23 +499,21 @@ async fn version_key_reads_within_its_file_in_a_small_pool() {
 
 #[tokio::test]
 async fn version_predicates_preserve_canonical_key_domains() {
-    use shukuzo_core::storage::KeyBatch;
-
     let cases = [
         (
-            meta_type::<Option<u32>>(),
+            scale_info::meta_type::<Option<u32>>(),
             vec![None::<u32>.encode(), Some(0_u32).encode(), Some(1_u32).encode()],
             Some(100_u32).encode(),
             Vec::new(),
         ),
         (
-            meta_type::<Result<u32, u32>>(),
+            scale_info::meta_type::<Result<u32, u32>>(),
             vec![Ok::<u32, u32>(0).encode(), Err::<u32, u32>(0).encode()],
             Err::<u32, u32>(100).encode(),
             Vec::new(),
         ),
         (
-            meta_type::<Result<String, u32>>(),
+            scale_info::meta_type::<Result<String, u32>>(),
             vec![Ok::<String, u32>("present".into()).encode(), Err::<String, u32>(0).encode()],
             Ok::<String, u32>("absent".into()).encode(),
             (0..100_000_u32).map(|id| Ok::<String, u32>(id.to_string()).encode()).collect(),
@@ -508,35 +521,41 @@ async fn version_predicates_preserve_canonical_key_domains() {
     ];
     for (key_type, present, absent, padding) in cases {
         let declaration = || {
-            storage_metadata(
+            shukuzo_test_support::runtime::storage_metadata(
                 ("Measure", 7),
                 "Physical",
                 "Map",
                 v14::StorageEntryType::Map {
                     hashers: vec![v14::StorageHasher::Blake2_128Concat],
                     key: key_type,
-                    value: meta_type::<u32>(),
+                    value: scale_info::meta_type::<u32>(),
                 },
             )
         };
-        let code = metadata_code(1, 1, declaration());
+        let code = shukuzo_test_support::runtime::metadata_code(1, 1, declaration());
         let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Map");
-        let state: BTreeMap<_, _> = core::iter::once((CODE.to_vec(), code))
+        let state: BTreeMap<_, _> = core::iter::once((well_known_keys::CODE.to_vec(), code))
             .chain(present.iter().enumerate().map(|(index, encoded)| {
                 (
-                    [&prefix[..], &blake2_128(encoded), encoded].concat(),
+                    [&prefix[..], &hashing::blake2_128(encoded), encoded].concat(),
                     (index as u32 + 10).encode(),
                 )
             }))
             .chain(padding.iter().map(|encoded| {
-                ([&prefix[..], &blake2_128(encoded), encoded].concat(), 0_u32.encode())
+                ([&prefix[..], &hashing::blake2_128(encoded), encoded].concat(), 0_u32.encode())
             }))
             .collect();
         let states = vec![state; 3];
         let (directory, store, headers, mut authority, _) =
-            setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
+            runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
         for point in 1..states.len() {
-            append(&store, &mut authority, &headers[point], &states[point - 1], &states[point]);
+            runtimes::append(
+                &store,
+                &mut authority,
+                &headers[point],
+                &states[point - 1],
+                &states[point],
+            );
         }
         let _ = tests::close(&store);
         let bound = (!padding.is_empty()).then(|| {
@@ -576,8 +595,8 @@ async fn version_predicates_preserve_canonical_key_domains() {
         .unwrap();
         let session = tests::session(&store, 1 << 20).await;
         for (index, encoded) in present.iter().chain(core::iter::once(&absent)).enumerate() {
-            let suffix = [&blake2_128(encoded)[..], encoded.as_slice()].concat();
-            let keys = KeyBatch::try_new(
+            let suffix = [&hashing::blake2_128(encoded)[..], encoded.as_slice()].concat();
+            let keys = shukuzo_core::storage::KeyBatch::try_new(
                 core::slice::from_ref(&program),
                 &[frame_decode::storage::StorageHasher::Blake2_128Concat],
                 &[&suffix],
@@ -624,36 +643,45 @@ async fn version_predicates_preserve_canonical_key_domains() {
     }
 }
 
+const SIDE: u32 = 64;
+
 #[tokio::test]
 async fn changes_key_lookup_decodes_only_located_pages() {
-    const SIDE: u32 = 64;
-    let declaration = storage_metadata(
+    let declaration = shukuzo_test_support::runtime::storage_metadata(
         ("Measure", 7),
         "Physical",
         "Map",
         v14::StorageEntryType::Map {
             hashers: vec![v14::StorageHasher::Identity; 2],
-            key: meta_type::<(u32, u32)>(),
-            value: meta_type::<u32>(),
+            key: scale_info::meta_type::<(u32, u32)>(),
+            value: scale_info::meta_type::<u32>(),
         },
     );
     let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Map");
     let key = |row: u32, column: u32| [&prefix[..], &row.encode(), &column.encode()].concat();
-    let initial: BTreeMap<_, _> =
-        core::iter::once((CODE.to_vec(), metadata_code(1, 1, declaration)))
-            .chain(
-                (0..SIDE)
-                    .flat_map(|row| (0..SIDE).map(move |column| (row, column)))
-                    .map(|(row, column)| (key(row, column), (row * SIDE + column).encode())),
-            )
-            .collect();
+    let initial: BTreeMap<_, _> = core::iter::once((
+        well_known_keys::CODE.to_vec(),
+        shukuzo_test_support::runtime::metadata_code(1, 1, declaration),
+    ))
+    .chain(
+        (0..SIDE)
+            .flat_map(|row| (0..SIDE).map(move |column| (row, column)))
+            .map(|(row, column)| (key(row, column), (row * SIDE + column).encode())),
+    )
+    .collect();
     let mut changed = initial.clone();
     let _ = changed.insert(key(42, 17), 999_999_u32.encode());
     let states = [initial.clone(), initial, changed];
     let (_directory, store, headers, mut authority, _document) =
-        setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
+        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
     for point in 1..states.len() {
-        append(&store, &mut authority, &headers[point], &states[point - 1], &states[point]);
+        runtimes::append(
+            &store,
+            &mut authority,
+            &headers[point],
+            &states[point - 1],
+            &states[point],
+        );
     }
     while tests::close(&store).is_some() {}
     let mut session = tests::session(&store, 64 << 20).await;
@@ -715,19 +743,20 @@ async fn changes_key_lookup_decodes_only_located_pages() {
     );
 }
 
+const ACCOUNTS: u32 = 4096;
+
 /// A key equality narrows the read whichever way the statement spells the account: its bytes,
 /// its address, or `from_ss58` of its address.
 #[tokio::test]
 async fn an_account_key_narrows_under_every_spelling() {
-    const ACCOUNTS: u32 = 4096;
-    let declaration = storage_metadata(
+    let declaration = shukuzo_test_support::runtime::storage_metadata(
         ("Measure", 7),
         "Physical",
         "Map",
         v14::StorageEntryType::Map {
             hashers: vec![v14::StorageHasher::Blake2_128Concat],
-            key: meta_type::<AccountId32>(),
-            value: meta_type::<u32>(),
+            key: scale_info::meta_type::<AccountId32>(),
+            value: scale_info::meta_type::<u32>(),
         },
     );
     let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Map");
@@ -736,18 +765,26 @@ async fn an_account_key_narrows_under_every_spelling() {
         account[..4].copy_from_slice(&id.to_le_bytes());
         account
     };
-    let key = |id| [&prefix[..], &blake2_128(&account(id)), &account(id)].concat();
-    let initial: BTreeMap<_, _> =
-        core::iter::once((CODE.to_vec(), metadata_code(1, 1, declaration)))
-            .chain((0..ACCOUNTS).map(|id| (key(id), id.encode())))
-            .collect();
+    let key = |id| [&prefix[..], &hashing::blake2_128(&account(id)), &account(id)].concat();
+    let initial: BTreeMap<_, _> = core::iter::once((
+        well_known_keys::CODE.to_vec(),
+        shukuzo_test_support::runtime::metadata_code(1, 1, declaration),
+    ))
+    .chain((0..ACCOUNTS).map(|id| (key(id), id.encode())))
+    .collect();
     let mut changed = initial.clone();
     let _ = changed.insert(key(42), 999_999_u32.encode());
     let states = [initial.clone(), initial, changed];
     let (_directory, store, headers, mut authority, _document) =
-        setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
+        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
     for point in 1..states.len() {
-        append(&store, &mut authority, &headers[point], &states[point - 1], &states[point]);
+        runtimes::append(
+            &store,
+            &mut authority,
+            &headers[point],
+            &states[point - 1],
+            &states[point],
+        );
     }
     while tests::close(&store).is_some() {}
     let mut session = tests::session(&store, 64 << 20).await;
@@ -792,46 +829,46 @@ async fn an_account_key_narrows_under_every_spelling() {
     }
 }
 
+struct PrimitiveU256;
+impl TypeInfo for PrimitiveU256 {
+    type Identity = Self;
+    fn type_info() -> scale_info::Type {
+        scale_info::Type::new(
+            scale_info::Path::default(),
+            Vec::new(),
+            scale_info::TypeDef::Primitive(scale_info::TypeDefPrimitive::U256),
+            Vec::new(),
+        )
+    }
+}
+
 #[tokio::test]
 async fn wide_storage_keys_and_values_use_numeric_byte_order() {
-    use sp_core::U256;
-
-    struct PrimitiveU256;
-    impl TypeInfo for PrimitiveU256 {
-        type Identity = Self;
-        fn type_info() -> scale_info::Type {
-            scale_info::Type::new(
-                scale_info::Path::default(),
-                Vec::new(),
-                scale_info::TypeDef::Primitive(scale_info::TypeDefPrimitive::U256),
-                Vec::new(),
-            )
-        }
-    }
-
-    let declaration = storage_metadata(
+    let declaration = shukuzo_test_support::runtime::storage_metadata(
         ("Measure", 7),
         "Physical",
         "Map",
         v14::StorageEntryType::Map {
             hashers: vec![v14::StorageHasher::Blake2_128Concat],
-            key: meta_type::<PrimitiveU256>(),
-            value: meta_type::<PrimitiveU256>(),
+            key: scale_info::meta_type::<PrimitiveU256>(),
+            value: scale_info::meta_type::<PrimitiveU256>(),
         },
     );
     let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Map");
-    let numeric = [U256::from(1_u32), U256::from(256_u32)];
-    let state: BTreeMap<_, _> =
-        core::iter::once((Vec::from(CODE), metadata_code(1, 1, declaration)))
-            .chain(numeric.iter().map(|value| {
-                let native = value.encode();
-                ([&prefix[..], &blake2_128(&native), native.as_slice()].concat(), native)
-            }))
-            .collect();
+    let numeric = [sp_core::U256::from(1_u32), sp_core::U256::from(256_u32)];
+    let state: BTreeMap<_, _> = core::iter::once((
+        Vec::from(well_known_keys::CODE),
+        shukuzo_test_support::runtime::metadata_code(1, 1, declaration),
+    ))
+    .chain(numeric.iter().map(|value| {
+        let native = value.encode();
+        ([&prefix[..], &hashing::blake2_128(&native), native.as_slice()].concat(), native)
+    }))
+    .collect();
     let states = vec![state; 2];
     let (_directory, store, headers, mut authority, _) =
-        setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
-    append(&store, &mut authority, &headers[1], &states[0], &states[1]);
+        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
+    runtimes::append(&store, &mut authority, &headers[1], &states[0], &states[1]);
 
     let mut session = tests::session(&store, 64 << 20).await;
     let rows =
@@ -850,35 +887,38 @@ async fn wide_storage_keys_and_values_use_numeric_byte_order() {
     assert_eq!(rows.column(0).as_fixed_size_binary().value(0), numeric[1].to_big_endian());
 }
 
+#[derive(TypeInfo)]
+#[expect(dead_code, reason = "only the declared record shape is read")]
+struct Owner {
+    account: AccountId32,
+}
+
 #[tokio::test]
 async fn account_text_comparisons_require_the_chain_prefix_and_refuse_bad_text() {
-    #[derive(TypeInfo)]
-    #[expect(dead_code, reason = "only the declared record shape is read")]
-    struct Owner {
-        account: AccountId32,
-    }
-
-    let declaration = storage_metadata(
+    let declaration = shukuzo_test_support::runtime::storage_metadata(
         ("Measure", 7),
         "Physical",
         "Map",
         v14::StorageEntryType::Map {
             hashers: vec![v14::StorageHasher::Blake2_128Concat],
-            key: meta_type::<AccountId32>(),
-            value: meta_type::<Owner>(),
+            key: scale_info::meta_type::<AccountId32>(),
+            value: scale_info::meta_type::<Owner>(),
         },
     );
     let account = AccountId32::new([0x4A; 32]);
     let native = account.encode();
     let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Map");
     let state = BTreeMap::from([
-        (Vec::from(CODE), metadata_code(1, 1, declaration)),
-        ([&prefix[..], &blake2_128(&native), native.as_slice()].concat(), native),
+        (
+            Vec::from(well_known_keys::CODE),
+            shukuzo_test_support::runtime::metadata_code(1, 1, declaration),
+        ),
+        ([&prefix[..], &hashing::blake2_128(&native), native.as_slice()].concat(), native),
     ]);
     let states = vec![state; 2];
     let (_directory, store, headers, mut authority, _) =
-        setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
-    append(&store, &mut authority, &headers[1], &states[0], &states[1]);
+        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
+    runtimes::append(&store, &mut authority, &headers[1], &states[0], &states[1]);
 
     let first = account.to_ss58check_with_version(Ss58AddressFormat::from(42_u16));
     let second = account.to_ss58check_with_version(Ss58AddressFormat::from(105_u16));
@@ -956,8 +996,11 @@ async fn account_text_comparisons_require_the_chain_prefix_and_refuse_bad_text()
 fn cells(batch: &RecordBatch) -> Vec<Vec<String>> {
     let mut rows = Vec::new();
     for row in 0..batch.num_rows() {
-        let cells: Result<Vec<_>, _> =
-            batch.columns().iter().map(|column| array_value_to_string(column, row)).collect();
+        let cells: Result<Vec<_>, _> = batch
+            .columns()
+            .iter()
+            .map(|column| arrow::util::display::array_value_to_string(column, row))
+            .collect();
         rows.push(cells.unwrap());
     }
     rows
@@ -969,8 +1012,8 @@ fn cells(batch: &RecordBatch) -> Vec<Vec<String>> {
 async fn absent_keys_return_zero_rows_identically_across_predicates() {
     let map = v14::StorageEntryType::Map {
         hashers: vec![v14::StorageHasher::Blake2_128Concat],
-        key: meta_type::<u32>(),
-        value: meta_type::<u32>(),
+        key: scale_info::meta_type::<u32>(),
+        value: scale_info::meta_type::<u32>(),
     };
     let metadata = shukuzo_test_support::runtime::pallets_metadata(vec![v14::PalletMetadata {
         name: "Measure",
@@ -994,7 +1037,7 @@ async fn absent_keys_return_zero_rows_identically_across_predicates() {
                 v14::StorageEntryMetadata {
                     name: "Plain",
                     modifier: v14::StorageEntryModifier::Default,
-                    ty: v14::StorageEntryType::Plain(meta_type::<u32>()),
+                    ty: v14::StorageEntryType::Plain(scale_info::meta_type::<u32>()),
                     default: 9_u32.encode(),
                     docs: Vec::new(),
                 },
@@ -1007,9 +1050,12 @@ async fn absent_keys_return_zero_rows_identically_across_predicates() {
         index: 7,
     }]);
     let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Optional");
-    let optional = [&prefix[..], &blake2_128(&5_u32.encode()), &5_u32.encode()].concat();
+    let optional = [&prefix[..], &hashing::blake2_128(&5_u32.encode()), &5_u32.encode()].concat();
     let initial = BTreeMap::from([
-        (CODE.to_vec(), metadata_code(1, 1, metadata)),
+        (
+            well_known_keys::CODE.to_vec(),
+            shukuzo_test_support::runtime::metadata_code(1, 1, metadata),
+        ),
         (key(0), 10_u32.encode()),
         (key(1), 11_u32.encode()),
     ]);
@@ -1021,9 +1067,15 @@ async fn absent_keys_return_zero_rows_identically_across_predicates() {
     let _ = removed.remove(&optional);
     let states = [initial, changed, removed];
     let (_directory, store, headers, mut authority, _document) =
-        setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
+        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 0);
     for point in 1..states.len() {
-        append(&store, &mut authority, &headers[point], &states[point - 1], &states[point]);
+        runtimes::append(
+            &store,
+            &mut authority,
+            &headers[point],
+            &states[point - 1],
+            &states[point],
+        );
     }
     while tests::close(&store).is_some() {}
     let mut session = tests::session(&store, 64 << 20).await;
@@ -1062,14 +1114,17 @@ async fn absent_keys_return_zero_rows_identically_across_predicates() {
 }
 
 fn samples(values: [u16; 2]) -> (shukuzo_test_utils::directory::Scratch, Arc<Store>) {
-    let metadata = storage_metadata(
+    let metadata = shukuzo_test_support::runtime::storage_metadata(
         ("Measure", 7),
         "Measure",
         "Samples",
-        v14::StorageEntryType::Plain(meta_type::<Vec<u16>>()),
+        v14::StorageEntryType::Plain(scale_info::meta_type::<Vec<u16>>()),
     );
     let state = BTreeMap::from([
-        (Vec::from(CODE), metadata_code(1, 1, metadata)),
+        (
+            Vec::from(well_known_keys::CODE),
+            shukuzo_test_support::runtime::metadata_code(1, 1, metadata),
+        ),
         (
             Vec::from(frame_decode::storage::encode_storage_key_prefix("Measure", "Samples")),
             Vec::from(values).encode(),
@@ -1123,27 +1178,30 @@ struct AccountOwner {
 
 #[tokio::test]
 async fn accounts_read_as_utf8_at_every_depth_and_refuse_missing_ss58_format() {
-    let declaration = storage_metadata(
+    let declaration = shukuzo_test_support::runtime::storage_metadata(
         ("Measure", 7),
         "Physical",
         "Map",
         v14::StorageEntryType::Map {
             hashers: vec![v14::StorageHasher::Blake2_128Concat],
-            key: meta_type::<AccountId32>(),
-            value: meta_type::<AccountOwner>(),
+            key: scale_info::meta_type::<AccountId32>(),
+            value: scale_info::meta_type::<AccountOwner>(),
         },
     );
     let account = AccountId32::new([0x4A; 32]);
     let native = account.encode();
     let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Map");
     let state = BTreeMap::from([
-        (Vec::from(CODE), metadata_code(1, 1, declaration)),
-        ([&prefix[..], &blake2_128(&native), native.as_slice()].concat(), native),
+        (
+            Vec::from(well_known_keys::CODE),
+            shukuzo_test_support::runtime::metadata_code(1, 1, declaration),
+        ),
+        ([&prefix[..], &hashing::blake2_128(&native), native.as_slice()].concat(), native),
     ]);
     let states = vec![state; 2];
     let (_directory, store, headers, mut authority, _) =
-        setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
-    append(&store, &mut authority, &headers[1], &states[0], &states[1]);
+        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
+    runtimes::append(&store, &mut authority, &headers[1], &states[0], &states[1]);
 
     let first = account.to_ss58check_with_version(Ss58AddressFormat::from(42_u16));
     let second = account.to_ss58check_with_version(Ss58AddressFormat::from(105_u16));
@@ -1198,21 +1256,24 @@ async fn accounts_read_as_utf8_at_every_depth_and_refuse_missing_ss58_format() {
 
 #[tokio::test]
 async fn fixed_binary_accepts_exact_0x_hex_and_refuses_malformed_text() {
-    let declaration = storage_metadata(
+    let declaration = shukuzo_test_support::runtime::storage_metadata(
         ("Measure", 7),
         "Physical",
         "Digest",
         v14::StorageEntryType::Map {
             hashers: vec![v14::StorageHasher::Blake2_128],
-            key: meta_type::<u32>(),
-            value: meta_type::<[u8; 4]>(),
+            key: scale_info::meta_type::<u32>(),
+            value: scale_info::meta_type::<[u8; 4]>(),
         },
     );
-    let digest = blake2_128(&7_u32.encode());
+    let digest = hashing::blake2_128(&7_u32.encode());
     let value = [0x01_u8, 0x02, 0x03, 0x04];
     let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Digest");
     let state = BTreeMap::from([
-        (Vec::from(CODE), metadata_code(1, 1, declaration)),
+        (
+            Vec::from(well_known_keys::CODE),
+            shukuzo_test_support::runtime::metadata_code(1, 1, declaration),
+        ),
         ([&prefix[..], &digest[..]].concat(), value.encode()),
     ]);
     let (_directory, store, _, _) = tests::closed(vec![state; 3], Default::default(), None, &[]);
@@ -1285,29 +1346,33 @@ async fn fixed_binary_accepts_exact_0x_hex_and_refuses_malformed_text() {
 #[tokio::test]
 async fn value_equality_prefilters_accounts_before_decoding() {
     let declaration = || {
-        storage_metadata(
+        shukuzo_test_support::runtime::storage_metadata(
             ("Measure", 7),
             "Physical",
             "Owner",
             v14::StorageEntryType::Map {
                 hashers: vec![v14::StorageHasher::Blake2_128Concat],
-                key: meta_type::<AccountId32>(),
-                value: meta_type::<AccountId32>(),
+                key: scale_info::meta_type::<AccountId32>(),
+                value: scale_info::meta_type::<AccountId32>(),
             },
         )
     };
     let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Owner");
-    let mut state = BTreeMap::from([(Vec::from(CODE), metadata_code(1, 1, declaration()))]);
+    let mut state = BTreeMap::from([(
+        Vec::from(well_known_keys::CODE),
+        shukuzo_test_support::runtime::metadata_code(1, 1, declaration()),
+    )]);
     for byte in 0x10_u8..0x1A_u8 {
         let key_account = AccountId32::new([byte; 32]).encode();
         let value_account = AccountId32::new([byte + 0x40; 32]).encode();
-        let full = [&prefix[..], &blake2_128(&key_account), key_account.as_slice()].concat();
+        let full =
+            [&prefix[..], &hashing::blake2_128(&key_account), key_account.as_slice()].concat();
         let _ = state.insert(full, value_account);
     }
     let states = vec![state; 2];
     let (_directory, store, headers, mut authority, _) =
-        setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
-    append(&store, &mut authority, &headers[1], &states[0], &states[1]);
+        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
+    runtimes::append(&store, &mut authority, &headers[1], &states[0], &states[1]);
 
     let target =
         AccountId32::new([0x53; 32]).to_ss58check_with_version(Ss58AddressFormat::from(42_u16));
@@ -1352,21 +1417,24 @@ async fn value_equality_prefilters_accounts_before_decoding() {
     );
 
     // Non-matching raw bytes must be skipped before SCALE decoding touches them.
-    let mut truncated = BTreeMap::from([(Vec::from(CODE), metadata_code(1, 1, declaration()))]);
+    let mut truncated = BTreeMap::from([(
+        Vec::from(well_known_keys::CODE),
+        shukuzo_test_support::runtime::metadata_code(1, 1, declaration()),
+    )]);
     let matching_key = AccountId32::new([0x13; 32]).encode();
     let _ = truncated.insert(
-        [&prefix[..], &blake2_128(&matching_key), matching_key.as_slice()].concat(),
+        [&prefix[..], &hashing::blake2_128(&matching_key), matching_key.as_slice()].concat(),
         AccountId32::new([0x53; 32]).encode(),
     );
     let skipped_key = AccountId32::new([0x14; 32]).encode();
     let _ = truncated.insert(
-        [&prefix[..], &blake2_128(&skipped_key), skipped_key.as_slice()].concat(),
+        [&prefix[..], &hashing::blake2_128(&skipped_key), skipped_key.as_slice()].concat(),
         vec![0xFF],
     );
     let truncated_states = vec![truncated; 2];
     let (_trunc_dir, trunc_store, t_headers, mut t_authority, _) =
-        setup(&truncated_states, serde_json::json!({}), serde_json::json!({}), 4093);
-    append(
+        runtimes::setup(&truncated_states, serde_json::json!({}), serde_json::json!({}), 4093);
+    runtimes::append(
         &trunc_store,
         &mut t_authority,
         &t_headers[1],
@@ -1387,43 +1455,43 @@ async fn value_equality_prefilters_accounts_before_decoding() {
 
 #[tokio::test]
 async fn value_equality_preserves_widened_runs_and_optional_values() {
-    let narrow = storage_metadata(
+    let narrow = shukuzo_test_support::runtime::storage_metadata(
         ("Measure", 7),
         "Physical",
         "Map",
         v14::StorageEntryType::Map {
             hashers: vec![v14::StorageHasher::Blake2_128Concat],
-            key: meta_type::<u32>(),
-            value: meta_type::<u16>(),
+            key: scale_info::meta_type::<u32>(),
+            value: scale_info::meta_type::<u16>(),
         },
     );
-    let wide = storage_metadata(
+    let wide = shukuzo_test_support::runtime::storage_metadata(
         ("Measure", 7),
         "Physical",
         "Map",
         v14::StorageEntryType::Map {
             hashers: vec![v14::StorageHasher::Blake2_128Concat],
-            key: meta_type::<u32>(),
-            value: meta_type::<u32>(),
+            key: scale_info::meta_type::<u32>(),
+            value: scale_info::meta_type::<u32>(),
         },
     );
-    let v1_code = metadata_code(1, 1, narrow);
-    let v2_code = metadata_code(1, 2, wide);
-    let mut s0 = BTreeMap::from([(Vec::from(CODE), v1_code)]);
+    let v1_code = shukuzo_test_support::runtime::metadata_code(1, 1, narrow);
+    let v2_code = shukuzo_test_support::runtime::metadata_code(1, 2, wide);
+    let mut s0 = BTreeMap::from([(Vec::from(well_known_keys::CODE), v1_code)]);
     let _ = s0.insert(key(1), 1_u16.encode());
     // Block 4094 executes under v1 (u16) and writes the v2 runtime upgrade for block 4095.
-    let mut s1 = BTreeMap::from([(Vec::from(CODE), v2_code.clone())]);
+    let mut s1 = BTreeMap::from([(Vec::from(well_known_keys::CODE), v2_code.clone())]);
     let _ = s1.insert(key(1), 42_u16.encode());
     let _ = s1.insert(key(2), 7_u16.encode());
     // Block 4095 executes under v2 (u32).
-    let mut s2 = BTreeMap::from([(Vec::from(CODE), v2_code)]);
+    let mut s2 = BTreeMap::from([(Vec::from(well_known_keys::CODE), v2_code)]);
     let _ = s2.insert(key(1), 42_u32.encode());
     let _ = s2.insert(key(2), 70_000_u32.encode());
     let states = vec![s0, s1, s2];
     let (_directory, store, headers, mut authority, _) =
-        setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
-    append(&store, &mut authority, &headers[1], &states[0], &states[1]);
-    append(&store, &mut authority, &headers[2], &states[1], &states[2]);
+        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
+    runtimes::append(&store, &mut authority, &headers[1], &states[0], &states[1]);
+    runtimes::append(&store, &mut authority, &headers[2], &states[1], &states[2]);
 
     let mut session = tests::session(&store, 64 << 20).await;
     let forty_two = tests::rows(
@@ -1454,20 +1522,24 @@ async fn value_equality_preserves_widened_runs_and_optional_values() {
         ScalarValue::Int64(Some(0))
     );
 
-    let optional = storage_metadata(
+    let optional = shukuzo_test_support::runtime::storage_metadata(
         ("Measure", 7),
         "Physical",
         "Maybe",
         v14::StorageEntryType::Map {
             hashers: vec![v14::StorageHasher::Blake2_128Concat],
-            key: meta_type::<u32>(),
-            value: meta_type::<Option<u32>>(),
+            key: scale_info::meta_type::<u32>(),
+            value: scale_info::meta_type::<Option<u32>>(),
         },
     );
     let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Maybe");
-    let maybe_key = |id: u32| [&prefix[..], &blake2_128(&id.encode()), &id.encode()].concat();
+    let maybe_key =
+        |id: u32| [&prefix[..], &hashing::blake2_128(&id.encode()), &id.encode()].concat();
     let opt_state = BTreeMap::from([
-        (Vec::from(CODE), metadata_code(1, 1, optional)),
+        (
+            Vec::from(well_known_keys::CODE),
+            shukuzo_test_support::runtime::metadata_code(1, 1, optional),
+        ),
         (maybe_key(1), Some(7_u32).encode()),
         (maybe_key(2), Option::<u32>::None.encode()),
         (maybe_key(3), Some(9_u32).encode()),
@@ -1511,45 +1583,46 @@ struct AddedMemberAfter {
 #[tokio::test]
 async fn value_equality_keeps_rows_when_added_nested_option_member_flattens_and_preserves_cast_overflow()
  {
-    let before = storage_metadata(
+    let before = shukuzo_test_support::runtime::storage_metadata(
         ("Measure", 7),
         "Physical",
         "Added",
         v14::StorageEntryType::Map {
             hashers: vec![v14::StorageHasher::Blake2_128Concat],
-            key: meta_type::<u32>(),
-            value: meta_type::<AddedMemberBefore>(),
+            key: scale_info::meta_type::<u32>(),
+            value: scale_info::meta_type::<AddedMemberBefore>(),
         },
     );
-    let after = storage_metadata(
+    let after = shukuzo_test_support::runtime::storage_metadata(
         ("Measure", 7),
         "Physical",
         "Added",
         v14::StorageEntryType::Map {
             hashers: vec![v14::StorageHasher::Blake2_128Concat],
-            key: meta_type::<u32>(),
-            value: meta_type::<AddedMemberAfter>(),
+            key: scale_info::meta_type::<u32>(),
+            value: scale_info::meta_type::<AddedMemberAfter>(),
         },
     );
     let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Added");
-    let added_key = |id: u32| [&prefix[..], &blake2_128(&id.encode()), &id.encode()].concat();
-    let v1_code = metadata_code(1, 1, before);
-    let v2_code = metadata_code(1, 2, after);
-    let mut s0 = BTreeMap::from([(Vec::from(CODE), v1_code)]);
+    let added_key =
+        |id: u32| [&prefix[..], &hashing::blake2_128(&id.encode()), &id.encode()].concat();
+    let v1_code = shukuzo_test_support::runtime::metadata_code(1, 1, before);
+    let v2_code = shukuzo_test_support::runtime::metadata_code(1, 2, after);
+    let mut s0 = BTreeMap::from([(Vec::from(well_known_keys::CODE), v1_code)]);
     let _ = s0.insert(added_key(1), AddedMemberBefore { amount: 0 }.encode());
     // Block 4094 executes under v1 (no `member`) and upgrades CODE to v2 for block 4095.
-    let mut s1 = BTreeMap::from([(Vec::from(CODE), v2_code.clone())]);
+    let mut s1 = BTreeMap::from([(Vec::from(well_known_keys::CODE), v2_code.clone())]);
     let _ = s1.insert(added_key(1), AddedMemberBefore { amount: 1 }.encode());
     // Block 4095 executes under v2 (`member: Option<Option<u32>>`): outer None vs Some(None) vs Some(Some(9)).
-    let mut s2 = BTreeMap::from([(Vec::from(CODE), v2_code)]);
+    let mut s2 = BTreeMap::from([(Vec::from(well_known_keys::CODE), v2_code)]);
     let _ = s2.insert(added_key(1), AddedMemberAfter { amount: 1, member: None }.encode());
     let _ = s2.insert(added_key(2), AddedMemberAfter { amount: 1, member: Some(None) }.encode());
     let _ = s2.insert(added_key(3), AddedMemberAfter { amount: 1, member: Some(Some(9)) }.encode());
     let states = vec![s0, s1, s2];
     let (_directory, store, headers, mut authority, _) =
-        setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
-    append(&store, &mut authority, &headers[1], &states[0], &states[1]);
-    append(&store, &mut authority, &headers[2], &states[1], &states[2]);
+        runtimes::setup(&states, serde_json::json!({}), serde_json::json!({}), 4093);
+    runtimes::append(&store, &mut authority, &headers[1], &states[0], &states[1]);
+    runtimes::append(&store, &mut authority, &headers[2], &states[1], &states[2]);
 
     let mut session = tests::session(&store, 64 << 20).await;
     let reference = tests::rows(
@@ -1573,20 +1646,24 @@ async fn value_equality_keeps_rows_when_added_nested_option_member_flattens_and_
     assert_eq!(batch.column(0).as_primitive::<UInt32Type>().value(0), 4095);
     assert_eq!(batch.column(1).as_primitive::<UInt32Type>().value(0), 1);
 
-    let wide = storage_metadata(
+    let wide = shukuzo_test_support::runtime::storage_metadata(
         ("Measure", 7),
         "Physical",
         "Big",
         v14::StorageEntryType::Map {
             hashers: vec![v14::StorageHasher::Blake2_128Concat],
-            key: meta_type::<u32>(),
-            value: meta_type::<u128>(),
+            key: scale_info::meta_type::<u32>(),
+            value: scale_info::meta_type::<u128>(),
         },
     );
     let big_prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Big");
-    let big_key = |id: u32| [&big_prefix[..], &blake2_128(&id.encode()), &id.encode()].concat();
+    let big_key =
+        |id: u32| [&big_prefix[..], &hashing::blake2_128(&id.encode()), &id.encode()].concat();
     let big_state = BTreeMap::from([
-        (Vec::from(CODE), metadata_code(1, 1, wide)),
+        (
+            Vec::from(well_known_keys::CODE),
+            shukuzo_test_support::runtime::metadata_code(1, 1, wide),
+        ),
         (big_key(1), 5_u128.encode()),
         (big_key(2), u128::MAX.encode()),
     ]);

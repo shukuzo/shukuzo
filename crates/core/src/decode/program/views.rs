@@ -12,13 +12,13 @@ use crate::decode::{DecodeError, admission};
 use crate::memory::{Charge, MemoryError};
 
 /// The view for each arm in declaration order. Long names share one immutable block.
-pub(super) struct Tags {
+pub(crate) struct Tags {
     views: Box<[u128]>,
     names: Buffer,
 }
 
 impl Tags {
-    pub(super) fn new<'name, Names: ExactSizeIterator<Item = &'name str>>(
+    pub(crate) fn new<'name, Names: ExactSizeIterator<Item = &'name str>>(
         names: Names,
         charge: &mut Charge,
     ) -> Result<Self, DecodeError> {
@@ -34,12 +34,12 @@ impl Tags {
         Ok(Self { views: views.into_boxed_slice(), names: Buffer::from_vec(bytes) })
     }
 
-    pub(super) fn bytes(&self) -> usize {
+    pub(crate) fn bytes(&self) -> usize {
         size_of_val(self.views.as_ref()) + self.names.capacity()
     }
 }
 
-pub(super) struct Views {
+pub(crate) struct Views {
     rows: Vec<u128>,
     valid: NullBufferBuilder,
     bytes: Vec<u8>,
@@ -118,7 +118,7 @@ impl Views {
         self.append(bytes, admit)
     }
 
-    pub(super) fn append(&mut self, bytes: &[u8], admit: &mut Charge) -> Result<(), DecodeError> {
+    pub(crate) fn append(&mut self, bytes: &[u8], admit: &mut Charge) -> Result<(), DecodeError> {
         if bytes.len() > program::INLINE_NAME_BYTES {
             program::extent(self.bytes.len(), program::to_u64(bytes.len()))?;
             let needed = self.bytes.len() + bytes.len();
@@ -139,21 +139,26 @@ impl Views {
         Ok(())
     }
 
-    pub(super) fn block(&mut self, tags: &Tags, admit: &mut Charge) -> Result<u32, DecodeError> {
+    pub(crate) fn block(&mut self, tags: &Tags, admit: &mut Charge) -> Result<u32, DecodeError> {
         if tags.names.is_empty() {
             return Ok(0);
         }
         if let Some(position) = self.blocks.iter().position(|block| block.ptr_eq(&tags.names)) {
-            return u32::try_from(position).map_err(|_| DecodeError::LengthOverflow);
+            let Ok(block) = u32::try_from(position) else {
+                return Err(DecodeError::LengthOverflow);
+            };
+            return Ok(block);
         }
-        let block = u32::try_from(self.blocks.len()).map_err(|_| DecodeError::LengthOverflow)?;
+        let Ok(block) = u32::try_from(self.blocks.len()) else {
+            return Err(DecodeError::LengthOverflow);
+        };
         admission::reserve(admit, tags.names.capacity())?;
         admit.reserve(&mut self.blocks, 1).map_err(DecodeError::Memory)?;
         self.blocks.push(tags.names.clone());
         Ok(block)
     }
 
-    pub(super) fn tag(&mut self, tags: &Tags, block: u32, position: usize) {
+    pub(crate) fn tag(&mut self, tags: &Tags, block: u32, position: usize) {
         let value = *tags.views.get(position).expect("one view per declared arm");
         let view = ByteView::from(value);
         let value = if block != 0 && program::to_usize(view.length) > program::INLINE_NAME_BYTES {
@@ -165,7 +170,7 @@ impl Views {
         self.valid.append_non_null();
     }
 
-    pub(super) fn finish(mut self, data: &DataType) -> ArrayRef {
+    pub(crate) fn finish(mut self, data: &DataType) -> ArrayRef {
         if !self.bytes.is_empty() {
             self.blocks.push(Buffer::from_vec(self.bytes));
         }
@@ -180,7 +185,7 @@ impl Views {
 }
 
 fn view(bytes: &mut Vec<u8>, value: &[u8]) -> Result<u128, DecodeError> {
-    let offset = u32::try_from(bytes.len()).map_err(|_| DecodeError::LengthOverflow)?;
+    let Ok(offset) = u32::try_from(bytes.len()) else { return Err(DecodeError::LengthOverflow) };
     if value.len() > program::INLINE_NAME_BYTES {
         program::extent(bytes.len(), program::to_u64(value.len()))?;
         bytes.extend_from_slice(value);

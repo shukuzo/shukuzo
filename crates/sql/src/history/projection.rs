@@ -149,11 +149,7 @@ fn narrow(
     let Ok(value) = raw.schema.index_of("value") else { return Ok(None) };
     if raw.selection.is_some()
         || scan.projection.as_ref().is_some_and(|columns| !columns.contains(&value))
-        || raw.inputs.iter().any(|input| {
-            input.typed.as_ref().is_none_or(|typed| {
-                typed.declared.storage.is_none() && typed.declared.extrinsics.is_none()
-            })
-        })
+        || raw.inputs.iter().any(|input| input.typed.is_none())
     {
         return Ok(None);
     }

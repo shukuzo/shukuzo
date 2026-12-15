@@ -13,17 +13,15 @@ use datafusion::catalog::view::ViewTable;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{ColumnStatistics, DataFusionError, Result, ScalarValue, Statistics};
-use datafusion::datasource::provider_as_source;
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::logical_expr::interval_arithmetic::Interval;
 use datafusion::logical_expr::{Expr, LogicalPlanBuilder, TableProviderFilterPushDown, TableType};
-use datafusion::physical_expr::analysis::{AnalysisContext, ExprBoundaries, analyze};
+use datafusion::physical_expr::analysis::{AnalysisContext, ExprBoundaries};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{
     EquivalenceProperties, Partitioning, PhysicalExpr, PhysicalSortExpr,
 };
-use datafusion::physical_plan::coop::make_cooperative;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType, SchedulingType};
 use datafusion::physical_plan::metrics::{
@@ -133,7 +131,11 @@ pub(crate) fn table(
         reverse: false,
         limit: None,
     };
-    let plan = LogicalPlanBuilder::scan("blocks", provider_as_source(Arc::new(source)), None)?;
+    let plan = LogicalPlanBuilder::scan(
+        "blocks",
+        datafusion::datasource::provider_as_source(Arc::new(source)),
+        None,
+    )?;
     Ok(ViewTable::new(plan.build()?, None))
 }
 
@@ -377,7 +379,9 @@ impl ExecutionPlan for Scan {
             reverse: self.source.reverse,
             limit: self.limit(),
         };
-        Ok(make_cooperative(source.execute(context, Some(&self.metrics))))
+        Ok(datafusion::physical_plan::coop::make_cooperative(
+            source.execute(context, Some(&self.metrics)),
+        ))
     }
 }
 
@@ -660,7 +664,7 @@ pub(crate) fn physical_bounds(
         )?),
         distinct_count: Precision::Absent,
     }]);
-    let context = analyze(filter, context, schema)?;
+    let context = datafusion::physical_expr::analysis::analyze(filter, context, schema)?;
     let boundary = context.boundaries.first().expect("the analysis keeps its one column");
     let Some(interval) = &boundary.interval else { return Ok(None) };
     Ok(Some(match (interval.lower(), interval.upper()) {

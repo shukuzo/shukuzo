@@ -601,6 +601,22 @@ impl<'read> Point<'read> {
         Ok(entries)
     }
 
+    pub(crate) fn event_source(&self) -> Result<Option<&StorageName>, StoreError> {
+        let events = match &self.outcomes.events {
+            Ok(events) => events,
+            Err(reason) => {
+                return Err(match reason {
+                    Unread::UnknownType { id, entry: _ } => StoreError::UnknownType { id: *id },
+                    Unread::Version(_) | Unread::Invalid(_) => {
+                        StoreError::UnreadDeclaration(Box::new(reason.clone()))
+                    }
+                });
+            }
+        };
+        let [event] = events.as_slice() else { return Ok(None) };
+        Ok(Some(event))
+    }
+
     /// Reads one index domain if declared at this point.
     pub(crate) fn index(
         &mut self,
@@ -638,19 +654,7 @@ impl<'read> Point<'read> {
         &mut self,
         charge: &mut Charge,
     ) -> Result<Option<(StorageName, Resolved)>, StoreError> {
-        let events = match &self.outcomes.events {
-            Ok(events) => events,
-            Err(reason) => {
-                return Err(match reason {
-                    Unread::UnknownType { id, entry: _ } => StoreError::UnknownType { id: *id },
-                    Unread::Version(_) | Unread::Invalid(_) => {
-                        StoreError::UnreadDeclaration(Box::new(reason.clone()))
-                    }
-                });
-            }
-        };
-        let [event] = events.as_slice() else { return Ok(None) };
-        let event = event.clone();
+        let Some(event) = self.event_source()?.cloned() else { return Ok(None) };
         let resolved = self.storage(&event, charge)?;
         Ok(Some((event, resolved)))
     }

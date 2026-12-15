@@ -7,9 +7,9 @@ use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::Entry;
 
 use crate::file::{self, Storage};
-use crate::import::History;
 use crate::import::index::identity::Occurrence;
 use crate::import::index::{RunBuilder, Runs, fill};
+use crate::import::{History, history};
 use crate::{Store, StoreError, availability};
 
 // The single-row batch's Vec reserves four slots for this row type.
@@ -58,6 +58,8 @@ impl<'index> Iterator for Files<'index> {
     }
 }
 
+type Pieces = Vec<(RangeInclusive<u32>, Runs)>;
+
 const _: () = assert!(size_of::<Coverage>() == 136);
 
 struct Coverage {
@@ -67,7 +69,7 @@ struct Coverage {
     /// The first block no file covers, where the open rows begin.
     open: Option<u32>,
     /// The open blocks' rows, in block order.
-    tail: Vec<(RangeInclusive<u32>, Runs)>,
+    tail: Pieces,
 }
 
 impl Coverage {
@@ -192,13 +194,13 @@ impl Index {
         Files { index: self, state: CoverageCursor::new(self.blocks(), None) }
     }
 
-    /// The pallet and entry name of a posting source prefix at `block`, when declared.
-    pub fn source_name(
+    /// The posting source names for the run containing `block`, held by `charge`.
+    pub fn source_names(
         &self,
         block: u32,
-        prefix: &[u8],
-    ) -> Result<Option<(&str, &str)>, StoreError> {
-        self.history.lookup_source_name(&self.entry, block, prefix)
+        charge: &mut Charge,
+    ) -> Result<(RangeInclusive<u32>, crate::code::declared::Resolved), StoreError> {
+        self.history.lookup_names(&self.entry, block, charge)
     }
 
     /// A logical file scan through the identities this Index preparation captured.
@@ -812,8 +814,10 @@ pub(crate) fn prepare(
         }
         if let Some(open) = open {
             let open = open..=*blocks.end();
-            coverage.tail =
+            let (pieces, held) =
                 tail(store, &history, &entry, occurrence, open, prefixes, budget, active)?;
+            coverage.tail = pieces;
+            charge.absorb(held);
         }
     }
     crate::import::require_active(Some(active))?;
@@ -846,83 +850,58 @@ fn tail(
     prefixes: &[&[u8]],
     budget: &Arc<Budget>,
     active: &dyn Fn() -> bool,
-) -> Result<Vec<(RangeInclusive<u32>, Runs)>, StoreError> {
+) -> Result<(Pieces, Charge), StoreError> {
     let mut pieces = Vec::new();
     let mut charge = budget.charge(0)?;
-    let mut next = Some(*blocks.start());
-    // Bound: next advances past each piece's end block until past blocks.end().
-    while let Some(from) = next.filter(|from| blocks.contains(from)) {
+    let _ = history.lookup_typed(store, entry, occurrence, &blocks, Some(budget))?;
+    let replay = history.wanted(entry, blocks.clone(), occurrence)?;
+    let mut pending: Option<(u32, RunBuilder)> = None;
+    history.visit_index(replay, Some(budget), |part| {
         crate::import::require_active(Some(active))?;
-        let through = match occurrence {
-            Occurrence::Keys => key_end(history, entry, from, *blocks.end())?,
-            Occurrence::Events | Occurrence::Signers => *blocks.end(),
+        let from = *part.wanted.blocks().start();
+        let through = *part.wanted.blocks().end();
+        let cut = part.cut;
+        if cut && let Some((start, ordered)) = pending.take() {
+            charge.reserve(&mut pieces, 1)?;
+            pieces.push((start..=from - 1, ordered.finish()?));
+        }
+        let (start, mut ordered) = match pending.take() {
+            Some(open) => open,
+            None => {
+                let lease = {
+                    let _files_guard = history.core().files.read();
+                    history.core().lease(from.saturating_sub(1))
+                };
+                (from, RunBuilder::in_memory(from, Some(budget), Arc::new(lease))?)
+            }
         };
-        let range = from..=through;
-        let _ = history.lookup_typed(store, entry, occurrence, &range, Some(budget))?;
-        let rows = changes(history, entry, occurrence, range.clone(), prefixes, budget, active)?;
-        charge.reserve(&mut pieces, 1)?;
-        pieces.push((range, rows));
-        next = through.checked_add(1);
-    }
-    Ok(pieces)
-}
-
-/// The last block before the next key representation cut after `from`, or `through`.
-fn key_end(history: &History, entry: &Entry, from: u32, through: u32) -> Result<u32, StoreError> {
-    let declarations =
-        history.indices().get(entry).ok_or(StoreError::UnknownIndex { block: from })?;
-    let first = declarations.partition_point(|(run, _)| *run.end() < from.saturating_sub(1));
-    let last = declarations.partition_point(|(run, _)| *run.start() <= through);
-    let Some(relevant) = declarations.get(first..last) else { return Ok(through) };
-    for [(older, old), (newer, new)] in relevant.array_windows() {
-        let boundary = *newer.start();
-        if !(from..=through).contains(&boundary) || older.end().checked_add(1) != Some(boundary) {
-            continue;
+        derive(history, part, prefixes, &mut ordered, Some(budget), Some(active))?;
+        if cut || through == *blocks.end() {
+            charge.reserve(&mut pieces, 1)?;
+            pieces.push((start..=through, ordered.finish()?));
+        } else {
+            pending = Some((start, ordered));
         }
-        if super::domain::cuts(old.as_ref(), new.as_ref()) {
-            return Ok(if boundary == from { from } else { boundary - 1 });
-        }
-    }
-    Ok(through)
+        Ok(true)
+    })?;
+    Ok((pieces, charge))
 }
 
-/// The index rows under `prefixes` of `range`, streamed from the captured history and sorted in
-/// memory.
-fn changes(
+fn derive(
     history: &History,
-    entry: &Entry,
-    occurrence: Occurrence,
-    range: RangeInclusive<u32>,
-    prefixes: &[&[u8]],
-    budget: &Arc<Budget>,
-    active: &dyn Fn() -> bool,
-) -> Result<Runs, StoreError> {
-    let lease = {
-        let _files_guard = history.core().files.read();
-        history.core().lease(range.start().saturating_sub(1))
-    };
-    let mut ordered = RunBuilder::in_memory(*range.start(), Some(budget), Arc::new(lease))?;
-    let wanted = history.wanted(entry, range, occurrence)?;
-    derive(history, wanted, prefixes, &mut ordered, Some(budget), Some(active))?;
-    ordered.finish()
-}
-
-/// Streams the rows under `prefixes` of `wanted` from the captured history into `ordered`; the
-/// caller checked that the history holds their sources.
-pub(crate) fn derive(
-    history: &History,
-    wanted: super::Wanted<'_>,
+    part: history::Part<'_>,
     prefixes: &[&[u8]],
     ordered: &mut RunBuilder,
     budget: Option<&Arc<Budget>>,
     active: Option<&dyn Fn() -> bool>,
 ) -> Result<(), StoreError> {
+    let history::Part { wanted, bodies, cut } = part;
     let Ok(page_rows) = usize::try_from(file::PAGE_ROWS) else {
         return Err(StoreError::CountOverflow);
     };
     let publication = history.lookup_publication(*wanted.blocks().start());
-    history.stream_index(
-        wanted.under(prefixes),
+    history.stream_part(
+        history::Part { wanted: wanted.under(prefixes), bodies, cut },
         publication,
         page_rows,
         budget,

@@ -8,7 +8,7 @@ use datafusion::common::{DataFusionError, Result, ScalarValue};
 use parity_scale_codec::{Compact, Decode as _};
 use shukuzo_core::memory::{Charge, MemoryError};
 use shukuzo_core::merkle::Entry;
-use shukuzo_store::code::declared::{Held, Kind};
+use shukuzo_store::code::declared::{Held, Kind, Resolved};
 use shukuzo_store::import::{self, Candidates, Direction, History, Index, Occurrence};
 use shukuzo_store::{StoreError, file};
 
@@ -85,14 +85,6 @@ impl Prepared {
         self.index.entry()
     }
 
-    pub(crate) fn source_name(
-        &self,
-        block: u32,
-        prefix: &[u8],
-    ) -> Result<Option<(&str, &str)>, StoreError> {
-        self.index.source_name(block, prefix)
-    }
-
     /// An owned cursor advancing one matched posting row per call across seeks and files.
     pub(crate) fn cursor(
         self: &Arc<Self>,
@@ -144,10 +136,25 @@ pub(crate) struct MatchedRow {
 pub(crate) struct PostingCursor {
     prepared: Arc<Prepared>,
     seek: usize,
-    current: Option<(Candidates<(), (), ()>, usize)>,
+    current: Option<PostingSeek>,
     scan: Charge,
     control: Option<Arc<StatementControl>>,
     counted_bytes: u64,
+}
+
+struct PostingSeek {
+    cursor: Candidates<(), (), ()>,
+    seek: usize,
+    names: Option<(RangeInclusive<u32>, Resolved, Charge)>,
+    previous: Option<(u32, Resolved, Charge)>,
+}
+
+impl PostingSeek {
+    fn advance_to(&mut self, block: u32) {
+        if self.previous.as_ref().is_some_and(|(end, _, _)| block > *end) {
+            self.previous = None;
+        }
+    }
 }
 
 impl PostingCursor {
@@ -155,31 +162,62 @@ impl PostingCursor {
         empty_charge(&self.prepared.charge)
     }
 
+    pub(crate) fn prefix(&self, seek: usize) -> &[u8] {
+        &self.prepared.seeks.get(seek).expect("posting cursor yielded a prepared seek").prefix
+    }
+
     pub(crate) fn source_name(
-        &self,
+        &mut self,
         block: u32,
         prefix: &[u8],
     ) -> Result<Option<(&str, &str)>, StoreError> {
-        self.prepared.source_name(block, prefix)
-    }
-
-    pub(crate) fn prefix(&self, seek: usize) -> &[u8] {
-        &self.prepared.seeks.get(seek).expect("posting cursor yielded a prepared seek").prefix
+        let active = self.current.as_mut().expect("the posting row belongs to an open seek");
+        let seek = self.prepared.seeks.get(active.seek).expect("the seek was prepared");
+        let first = *seek.blocks.start();
+        // Removals at the boundary can interleave with additions throughout its first piece.
+        let previous = block < first;
+        if active.names.as_ref().is_none_or(|(range, _, _)| !range.contains(&block))
+            && !(previous && active.previous.is_some())
+        {
+            let mut charge = self.scan.split(0);
+            let (range, index) = self.prepared.index.source_names(block, &mut charge)?;
+            if range.contains(&first) {
+                active.names = Some((range, index, charge));
+            } else {
+                let end = self.prepared.index.piece_end(
+                    self.prepared.occurrence,
+                    first,
+                    *seek.blocks.end(),
+                )?;
+                active.previous = Some((end, index, charge));
+            }
+        }
+        let index = match &active.previous {
+            Some((_, index, _)) if previous => index,
+            _ => &active.names.as_ref().expect("the posting run is open").1,
+        };
+        Ok(index
+            .domain()
+            .sources
+            .iter()
+            .find(|(name, _)| name.prefix.as_slice() == prefix)
+            .map(|(name, _)| (name.pallet.as_str(), name.name.as_str())))
     }
 
     pub(crate) fn next_row(&mut self) -> Option<Result<MatchedRow>> {
         // Bound: each pass advances one candidate row or opens one of the finite seek prefixes.
         loop {
-            if let Some((cursor, seek)) = &mut self.current {
-                let next = cursor.advance(&self.prepared.index, &self.scan);
+            if let Some(active) = &mut self.current {
+                let next = active.cursor.advance(&self.prepared.index, &self.scan);
                 record_read_bytes(
                     self.control.as_deref(),
                     &mut self.counted_bytes,
-                    cursor.read_bytes(),
+                    active.cursor.read_bytes(),
                 );
                 match next {
                     Some(Ok((row, charge))) => {
-                        return Some(Ok(MatchedRow { row, seek: *seek, charge }));
+                        active.advance_to(row.block);
+                        return Some(Ok(MatchedRow { row, seek: active.seek, charge }));
                     }
                     Some(Err(error)) => {
                         self.current = None;
@@ -218,7 +256,7 @@ impl PostingCursor {
             .map_err(error::external("lookup"))?;
         self.counted_bytes = 0;
         record_read_bytes(self.control.as_deref(), &mut self.counted_bytes, cursor.read_bytes());
-        self.current = Some((cursor, seek));
+        self.current = Some(PostingSeek { cursor, seek, names: None, previous: None });
         Ok(())
     }
 }

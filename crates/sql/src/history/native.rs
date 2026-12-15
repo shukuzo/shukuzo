@@ -538,7 +538,7 @@ fn file_rows(
     });
     let storage_input = matches!(entry, Entry::Main(_) | Entry::Child(_))
         && typed.is_some_and(|typed| {
-            typed.declared.storage.is_some() && typed.runs.is_empty() && typed.removed.is_none()
+            matches!(typed.declared, history::Declared::Storage(_)) && typed.removed.is_none()
         });
     let countable =
         storage_input && scan.is_none_or(|scan| scan.fetch.is_none()) && admitting.is_empty();

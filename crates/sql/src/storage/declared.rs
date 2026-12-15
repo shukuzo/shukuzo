@@ -290,7 +290,7 @@ impl Declared {
         error::declared::failed(
             &self.view,
             block,
-            &name.to_string(),
+            &format!("{name}"),
             "a storage entry",
             reason,
             charge,

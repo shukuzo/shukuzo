@@ -9,7 +9,7 @@ use shukuzo_core::merkle::Entry;
 use shukuzo_core::schema::alignment::Declaration;
 use shukuzo_core::schema::declaration::Tree;
 use shukuzo_store::code::declared::{Definition, Held, Kind, Resolved};
-use shukuzo_test_utils::vectors::protected;
+use shukuzo_test_utils::vectors;
 use sp_runtime::OpaqueExtrinsic;
 use sp_storage::well_known_keys;
 
@@ -17,9 +17,9 @@ use crate::history::tests;
 
 #[tokio::test]
 async fn kept_events_and_extrinsics_reencode_from_sql() {
-    let blob = protected("shapes/finney/runtime.code");
+    let blob = vectors::protected("shapes/finney/runtime.code");
     let metadata = frame_metadata::RuntimeMetadataPrefixed::decode_all(
-        &mut &protected("shapes/finney/metadata.scale")[..],
+        &mut &vectors::protected("shapes/finney/metadata.scale")[..],
     )
     .unwrap();
     let frame_metadata::RuntimeMetadata::V16(native) = &metadata.1 else {
@@ -27,7 +27,7 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
     };
     let key = frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();
     for number in [8_870_129, 8_870_204, 8_874_603] {
-        let bytes = protected(format!("shapes/finney/{number}.json"));
+        let bytes = vectors::protected(format!("shapes/finney/{number}.json"));
         let vector: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let events =
             hex::decode(vector["events"].as_str().unwrap().trim_start_matches("0x")).unwrap();

@@ -4,6 +4,8 @@
 use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use arrow::array::AsArray as _;
+use arrow::datatypes::UInt32Type;
 use datafusion::common::ParamValues;
 use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
 use datafusion::physical_plan::ExecutionPlan;
@@ -30,13 +32,13 @@ async fn slice_at_32_blocks_per_file() {
 
 async fn arm_catalogs_follow_the_session_block(built: &slice::Built) {
     let source = Head::new(Arc::clone(&built.store));
-    let at = sp_runtime::generic::BlockId::Number(8870604);
+    let at = sp_runtime::generic::BlockId::Number(8_870_604);
     let earlier = source.session(Some(&at), 64 << 20).unwrap().unwrap();
-    let at = sp_runtime::generic::BlockId::Number(8870605);
+    let at = sp_runtime::generic::BlockId::Number(8_870_605);
     let later = source.session(Some(&at), 64 << 20).unwrap().unwrap();
     for relation in ["events.System.ExtrinsicSuccess", "calls.Timestamp.set"] {
         let sql = format!("SELECT max(block) AS latest FROM {relation} WHERE block >= 8870604");
-        for (session, block) in [(&earlier, 8870604), (&later, 8870605)] {
+        for (session, block) in [(&earlier, 8_870_604), (&later, 8_870_605)] {
             let (rows, _) = answer(session, &sql).await;
             assert_eq!(rows, [serde_json::json!({"latest": block}).to_string()], "{sql}");
         }
@@ -205,7 +207,7 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
             other => panic!("undocumented ordering: {other}"),
         };
         let nodes = partitions(&planning, sql).await;
-        assert!(nodes.iter().all(|(name, _)| name != "RepartitionExec"), "{}: {nodes:?}", heading);
+        assert!(nodes.iter().all(|(name, _)| name != "RepartitionExec"), "{heading}: {nodes:?}");
         assert!(
             nodes
                 .iter()
@@ -214,8 +216,7 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
                     "History" | "State" | "keys" | "runtimes" | "metadata"
                 ))
                 .all(|(_, count)| *count == 1),
-            "{}: {nodes:?}",
-            heading
+            "{heading}: {nodes:?}"
         );
         let mut answers = Vec::new();
         for session in &sessions {
@@ -355,11 +356,10 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
             let expected: Vec<_> = expected.iter().map(ToString::to_string).collect();
             assert_eq!(unfiltered, expected);
         }
-        assert_eq!(filtered, unfiltered, "{}", heading);
+        assert_eq!(filtered, unfiltered, "{heading}");
         assert!(
             filtered_blocks <= unfiltered_blocks,
-            "{}: {filtered_blocks} blocks decoded with dynamic filters, {unfiltered_blocks} without",
-            heading
+            "{heading}: {filtered_blocks} blocks decoded with dynamic filters, {unfiltered_blocks} without"
         );
     }
 }
@@ -540,9 +540,6 @@ fn assert_ordered(rows: &[String], columns: &[(&str, bool)]) {
 }
 
 async fn assert_extrinsic_source_order(session: &Session) {
-    use arrow::array::AsArray as _;
-    use arrow::datatypes::UInt32Type;
-
     let blocks = &shukuzo_test_support::slice::slice().blocks[..2];
     assert!(blocks.iter().all(|block| !block.body.is_empty()));
     let expected: Vec<_> = blocks
@@ -638,13 +635,13 @@ async fn history_refusals_name_the_missing_block_or_declaration(built: &slice::B
     let cases = [
         (
             "SELECT count(*) FROM extrinsics WHERE block BETWEEN 8870703 AND 8870704",
-            missing("extrinsics", 8870704),
+            missing("extrinsics", 8_870_704),
         ),
         (
             "SELECT count(*) FROM changes.NotARealPallet.DoesNotExist WHERE block = 8870600",
             "no runtime of the chain declares changes.NotARealPallet.DoesNotExist".to_owned(),
         ),
-        ("SELECT count(*) FROM extrinsics WHERE block = 8870575", missing("extrinsics", 8870575)),
+        ("SELECT count(*) FROM extrinsics WHERE block = 8870575", missing("extrinsics", 8_870_575)),
         (
             "SELECT count(*) FROM extrinsics e LEFT JOIN (SELECT 1 AS n) k ON e.block = 8870600 WHERE e.extrinsic = 0",
             missing("extrinsics", 1),
@@ -659,7 +656,7 @@ async fn history_refusals_name_the_missing_block_or_declaration(built: &slice::B
         ),
         (
             "SELECT count(*) FROM events WHERE block BETWEEN 8870703 AND 8870704",
-            missing("events", 8870704),
+            missing("events", 8_870_704),
         ),
     ];
     let mut failures = Vec::new();

@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, AsArray as _, BinaryViewArray, ListArray, StringViewBuilder, StructArray, UInt32Array,
+    Array as _, ArrayRef, AsArray as _, BinaryViewArray, ListArray, StringViewBuilder, StructArray,
+    UInt32Array,
 };
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef, UInt32Type};
@@ -16,7 +17,7 @@ use datafusion::logical_expr::{
 use shukuzo_core::decode::program::{Program, ScannedMember, Selection};
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::OuterEnum;
-use shukuzo_core::schema::alignment::{AlignmentError, Declaration, Domain, FieldOwner};
+use shukuzo_core::schema::alignment::{FieldMode, FieldOwner, Shape};
 use shukuzo_core::schema::declaration::Tree;
 use shukuzo_core::ss58::Format;
 use shukuzo_store::code::declared::{Definition, Held, Kind, Resolved};
@@ -74,8 +75,7 @@ impl Walk {
 /// One run of an arm. Its indices can change at the next declaration of the same name.
 pub(crate) struct Payload {
     indices: [u8; 2],
-    program: Program,
-    owner: Arc<FieldOwner>,
+    program: (Program, Arc<FieldOwner>),
 }
 
 impl Payload {
@@ -89,13 +89,10 @@ impl Payload {
         } else {
             Kind::Event
         };
-        let declaration = payload_type(resolved, charge)?;
-        let domain = domain(kind, &[declaration], charge).map_err(error::external("payload"))?;
-        Self::compile(resolved, &domain, format, charge)
-    }
-
-    pub(crate) fn field(&self) -> (FieldRef, Arc<FieldOwner>) {
-        (Arc::clone(self.program.field()), Arc::clone(&self.owner))
+        let (selection, owner) = payload_type(resolved, charge)?
+            .finish(mode(kind))
+            .map_err(error::external("payload"))?;
+        Self::compile(resolved, &selection.with_ss58(format), owner, charge)
     }
 
     pub(crate) fn select(
@@ -124,8 +121,9 @@ impl Payload {
         charge: &mut Charge,
     ) -> Result<ArrayRef> {
         let rows = rows.into_iter();
+        let (program, _owner) = &self.program;
         let mut decoder =
-            self.program.decoder(rows.size_hint().0, charge).map_err(error::external("payload"))?;
+            program.decoder(rows.size_hint().0, charge).map_err(error::external("payload"))?;
         for (block, input) in rows {
             let Some(payload) = input.strip_prefix(&self.indices) else {
                 return Err(DataFusionError::Execution(format!(
@@ -157,8 +155,8 @@ impl Payload {
 
     fn compile(
         resolved: &Resolved,
-        domain: &Domain,
-        format: Option<Format>,
+        selection: &Selection,
+        owner: Arc<FieldOwner>,
         charge: &mut Charge,
     ) -> Result<Self> {
         let (Definition::Call(arm) | Definition::Event(arm)) = resolved.definition.as_ref() else {
@@ -166,11 +164,9 @@ impl Payload {
         };
         let tree = Tree::Record(arm.root.fields.clone());
         let binding = resolved.bind(&tree, &arm.definitions).map_err(error::external("payload"))?;
-        let selection = domain.selection().with_ss58(format);
         let program =
-            Program::declared(&binding, &selection, charge).map_err(error::external("payload"))?;
-        let (_, owner) = domain.field_with_owner();
-        Ok(Self { indices: arm.root.indices, program, owner })
+            Program::declared(&binding, selection, charge).map_err(error::external("payload"))?;
+        Ok(Self { indices: arm.root.indices, program: (program, owner) })
     }
 
     fn selected<'input>(
@@ -203,37 +199,58 @@ impl Arm {
         kind: Kind,
         charge: &mut Charge,
     ) -> Result<FieldRef> {
-        let rows = self.rows(view, kind, charge)?;
-        let selected = self.at..=self.at;
-        match rows.typed(&selected).next_back() {
-            Some((_, _, Held::Typed { declared: Some((resolved, _)), retained: _ })) => {
-                let declaration = payload_type(resolved, charge)?;
-                Ok(Arc::clone(
-                    domain(kind, &[declaration], charge)
-                        .map_err(error::external("payload"))?
-                        .field(),
-                ))
+        let mut scratch = charge.split(0);
+        match self.read(view, kind, self.at, &mut scratch)? {
+            Held::Typed { declared: Some((resolved, _)), retained: _ } => {
+                let (selection, _) = payload_type(&resolved, &mut scratch)?
+                    .finish(mode(kind))
+                    .map_err(error::external("payload"))?;
+                Ok(Arc::clone(selection.field()))
             }
-            Some((_, _, held @ (Held::Unread(_) | Held::Untyped(_)))) => {
-                Err(error::declared::failed(
-                    view,
-                    self.at,
-                    &format!("{}", self.name),
-                    "a variant",
-                    held.reason(),
-                    charge,
-                )?)
+            held @ (Held::Unread(_) | Held::Untyped(_)) => {
+                Err(self.failure(view, self.at, &held, charge)?)
             }
-            _ => Err(error::declared::absent(
+            Held::Typed { declared: None, retained: _ } => Err(error::declared::absent(
                 &self.name,
                 self.at,
-                rows.typed(&(0..=self.at))
+                self.rows(view, kind, charge)?
+                    .typed(&(0..=self.at))
                     .filter(|(_, _, held)| {
                         matches!(held, Held::Typed { declared: Some(_), retained: _ })
                     })
                     .map(|(_, span, _)| span),
             )),
         }
+    }
+
+    fn failure(
+        &self,
+        view: &ReadView,
+        block: u32,
+        held: &Held,
+        charge: &mut Charge,
+    ) -> Result<DataFusionError> {
+        error::declared::failed(
+            view,
+            block,
+            &format!("{}", self.name),
+            "a variant",
+            held.reason(),
+            charge,
+        )
+    }
+
+    fn read(&self, view: &ReadView, kind: Kind, block: u32, charge: &mut Charge) -> Result<Held> {
+        let mut rows = view
+            .declaration_runs(
+                kind,
+                self.name.schema().expect("an arm has a pallet"),
+                self.name.table(),
+                &(block..=block),
+                charge,
+            )
+            .map_err(error::external("declarations"))?;
+        Ok(rows.pop().expect("a point has a declaration outcome").1)
     }
 
     fn rows(
@@ -253,31 +270,32 @@ impl Arm {
     }
 }
 
-fn payload_type(resolved: &Resolved, charge: &mut Charge) -> Result<Declaration> {
+fn payload_type(resolved: &Resolved, charge: &mut Charge) -> Result<Shape> {
     let (Definition::Call(arm) | Definition::Event(arm)) = resolved.definition.as_ref() else {
         unreachable!("only calls and events have a payload")
     };
     let tree = Tree::Record(arm.root.fields.clone());
     let binding = resolved.bind(&tree, &arm.definitions).map_err(error::external("payload"))?;
-    Declaration::bound("value", binding, charge).map_err(error::external("payload"))
+    Shape::bound("value", &binding, charge).map_err(error::external("payload"))
 }
 
-fn domain(
-    kind: Kind,
-    types: &[Declaration],
-    charge: &mut Charge,
-) -> Result<Domain, AlignmentError> {
-    if kind == Kind::Call {
-        Domain::call(types, charge)
-    } else {
-        Domain::new_charged(types, charge)
-    }
+fn mode(kind: Kind) -> FieldMode {
+    if kind == Kind::Call { FieldMode::Call } else { FieldMode::Public }
 }
 
-/// Only the runs the item reads, aligned to the declaration at its selected block.
+/// All runs decode into the declared type of the FROM item.
 pub(crate) struct Runs {
-    field: FieldRef,
-    programs: Vec<(RangeInclusive<u32>, Payload)>,
+    view: ReadView,
+    arm: Arm,
+    kind: Kind,
+    aligned: Selection,
+    owner: Arc<FieldOwner>,
+    charge: Charge,
+}
+
+struct Active {
+    blocks: RangeInclusive<u32>,
+    payload: Payload,
 }
 
 impl Runs {
@@ -288,83 +306,106 @@ impl Runs {
         blocks: &RangeInclusive<u32>,
         charge: &mut Charge,
     ) -> Result<Self> {
-        let rows = arm.rows(view, kind, charge)?;
-        let mut runs = Vec::new();
-        for (index, span, held) in rows.typed(&(*blocks.start()..=arm.at)) {
-            if span.start() > blocks.end() && !span.contains(&arm.at) {
-                continue;
-            }
-            match held {
-                Held::Typed { declared: Some((resolved, code)), retained: _ } => {
-                    runs.push((rows.interval(index), resolved, code));
-                }
-                Held::Typed { declared: None, retained: _ } => {}
-                Held::Unread(_) | Held::Untyped(_) => {
-                    return Err(error::declared::failed(
-                        view,
-                        *span.start(),
-                        &format!("{}", arm.name),
-                        "a variant",
-                        held.reason(),
-                        charge,
-                    )?);
-                }
-            }
-        }
-        let (target, earlier) = runs.split_last().expect("a declared arm at the selected block");
-        let mut selected = payload_type(target.1, charge)?;
-        let aligned = domain(kind, core::slice::from_ref(&selected), charge)
+        let mut scratch = charge.split(0);
+        let Held::Typed { declared: Some((target, _)), retained: _ } =
+            arm.read(view, kind, arm.at, &mut scratch)?
+        else {
+            unreachable!("the selected arm supplied the field")
+        };
+        let format = crate::ss58::format(view.store().chain().ss58_format());
+        let mode = mode(kind);
+        let selected_mode =
+            if kind == Kind::Event && format.is_none() { FieldMode::WithoutSs58 } else { mode };
+        let (aligned, owner) = payload_type(&target, &mut scratch)?
+            .finish(selected_mode)
             .map_err(error::external("payload"))?;
-        for (span, resolved, code) in earlier.iter().rev() {
-            let pair = [payload_type(resolved, charge)?, selected];
-            let member = match domain(kind, &pair, charge) {
-                Ok(merged) if merged.field() == aligned.field() => {
-                    [_, selected] = pair;
-                    continue;
+        let selected = storage::runtime(view, arm.at, &mut scratch)?;
+        let mut next = *blocks.start();
+        let mut incompatible = None;
+        // Bound: each earlier runtime ends before the selected runtime starts.
+        loop {
+            if next > *blocks.end() || next >= *selected.blocks.start() {
+                break;
+            }
+            let mut working = charge.split(0);
+            let earlier = storage::runtime(view, next, &mut working)?;
+            let first = next;
+            next = *earlier.blocks.end() + 1;
+            let held = arm.read(view, kind, first, &mut working)?;
+            let resolved = match held {
+                Held::Typed { declared: Some((resolved, _)), retained: _ } => resolved,
+                Held::Typed { declared: None, retained: _ } => continue,
+                Held::Unread(_) | Held::Untyped(_) => {
+                    return Err(arm.failure(view, first, &held, &mut working)?);
                 }
+            };
+            let source = payload_type(&resolved, &mut working)?;
+            let destination = payload_type(&target, &mut working)?;
+            let member = match source.merge(destination).and_then(|shape| shape.finish(mode)) {
+                Ok((merged, _)) if merged.field() == aligned.field() => continue,
                 Ok(_) => Vec::new(),
-                Err(failure) if failure.is_incompatible() => {
-                    let Some(change) = storage::disagreement(&pair, &[], charge)? else {
-                        return Err(error::external("payload")(failure));
-                    };
-                    change.member
-                }
+                Err(failure) if failure.is_incompatible() => storage::member_path(failure, &[]),
                 Err(failure) => return Err(error::external("payload")(failure)),
             };
-            let [first_spec, last_spec] = [*code, target.2].map(|code| {
-                view.store()
-                    .runtime_version(code)
-                    .map_err(error::external("payload"))
-                    .map(|runtime| runtime.spec_version)
-            });
-            let [before, after] = &pair;
-            let (left, right) = Declaration::describe_pair(before, after, &member, charge)
+            let before = payload_type(&resolved, &mut working)?;
+            let after = payload_type(&target, &mut working)?;
+            let (left, right) = Shape::describe_pair(&before, &after, &member, &mut working)
                 .map_err(error::external("payload"))?;
-            return Err(error::declared::payload(
+            incompatible = Some(error::declared::payload(
                 &arm.name,
                 &member,
-                *target.0.start()..=arm.at,
-                *span.end(),
-                (first_spec?, left),
-                (last_spec?, right),
+                *selected.blocks.start()..=arm.at,
+                *earlier.blocks.end(),
+                (earlier.spec, left),
+                (selected.spec, right),
             ));
         }
-        let format = crate::ss58::format(view.store().chain().ss58_format());
-        let mut programs = Vec::new();
-        for (span, resolved, _) in runs {
-            let payload = Payload::compile(resolved, &aligned, format, charge)?;
-            programs.push((span, payload));
+        if let Some(failure) = incompatible {
+            return Err(failure);
         }
-        let field = programs.last().expect("a declared arm at the selected block").1.field().0;
-        Ok(Self { field, programs })
+        Ok(Self {
+            view: view.clone(),
+            arm: arm.clone(),
+            kind,
+            aligned: aligned.with_ss58(format),
+            owner,
+            charge: charge.split(0),
+        })
     }
 
-    pub(crate) fn indices(&self, block: u32) -> Option<[u8; 2]> {
-        self.at(block).map(|program| program.indices)
+    pub(crate) fn indices(&self, block: u32) -> Result<Option<[u8; 2]>> {
+        let mut scratch = self
+            .charge
+            .budget()
+            .expect("the statement provides a budget")
+            .charge(0)
+            .map_err(error::external("events"))?;
+        let held = self.arm.read(&self.view, self.kind, block, &mut scratch)?;
+        let Held::Typed { declared: Some((resolved, _)), retained: _ } = held else {
+            return Ok(None);
+        };
+        let Definition::Event(arm) = resolved.definition.as_ref() else {
+            unreachable!("an event arm")
+        };
+        Ok(Some(arm.root.indices))
+    }
+
+    fn payload(&self, block: u32, charge: &mut Charge) -> Result<Option<Payload>> {
+        let mut scratch = charge.split(0);
+        let held = self.arm.read(&self.view, self.kind, block, &mut scratch)?;
+        match held {
+            Held::Typed { declared: Some((resolved, _)), retained: _ } => {
+                Payload::compile(&resolved, &self.aligned, Arc::clone(&self.owner), &mut scratch)
+                    .map(Some)
+            }
+            Held::Typed { declared: None, retained: _ } => Ok(None),
+            Held::Unread(_) | Held::Untyped(_) => unreachable!("planning checked the arm"),
+        }
     }
 
     fn events(
         &self,
+        active: &mut Option<Active>,
         numbers: &UInt32Array,
         encoded: &BinaryViewArray,
         errors: &mut Errors,
@@ -375,47 +416,77 @@ impl Runs {
         // Bound: consume one nonempty run of the input batch per pass.
         while start < numbers.len() {
             let block = numbers.value(start);
-            let payload = self.at(block).expect("the event was selected by its declared name");
+            if !active.as_ref().is_some_and(|run| run.blocks.contains(&block)) {
+                *active = None;
+                let blocks = storage::runtime(&self.view, block, &mut window.split(0))?.blocks;
+                let payload = self.payload(block, window)?.expect("an event selected by name");
+                *active = Some(Active { blocks, payload });
+            }
+            let run = active.as_ref().expect("the run was opened");
             let mut end = start + 1;
             // Bound: stop at the next program change or the batch end.
-            while end < numbers.len()
-                && self.at(numbers.value(end)).is_some_and(|next| core::ptr::eq(next, payload))
-            {
+            while end < numbers.len() && run.blocks.contains(&numbers.value(end)) {
                 end += 1;
             }
             let rows = (start..end).map(|row| (numbers.value(row), encoded.value(row)));
             window.reserve(&mut parts, 1).map_err(error::external("events"))?;
-            parts.push(payload.values(rows, None, errors, window)?);
+            parts.push(run.payload.values(rows, None, errors, window)?);
             start = end;
         }
-        concatenate(&self.field, &parts, window)
-    }
-
-    fn at(&self, block: u32) -> Option<&Payload> {
-        let index = self.programs.partition_point(|(span, _)| *span.end() < block);
-        self.programs
-            .get(index)
-            .filter(|(span, _)| span.contains(&block))
-            .map(|(_, payload)| payload)
+        concatenate(self.aligned.field(), &parts, window)
     }
 }
 
-/// Programs for the payloads actually printed in one batch.
-struct Text<'view> {
-    view: &'view ReadView,
+/// Programs for the payloads printed under the current runtime.
+struct Text {
+    view: ReadView,
     kind: Kind,
     format: Option<Format>,
-    programs: BTreeMap<String, BTreeMap<String, (RangeInclusive<u32>, Payload)>>,
+    blocks: Option<RangeInclusive<u32>>,
+    programs: BTreeMap<String, BTreeMap<String, Payload>>,
 }
 
-impl<'view> Text<'view> {
-    fn new(view: &'view ReadView, kind: Kind) -> Self {
+impl Text {
+    fn new(view: &ReadView, kind: Kind) -> Self {
         Self {
-            view,
+            view: view.clone(),
             kind,
             format: crate::ss58::format(view.store().chain().ss58_format()),
+            blocks: None,
             programs: BTreeMap::new(),
         }
+    }
+
+    fn errors(&self, charge: &mut Charge) -> Errors {
+        Errors::new(self.view.clone(), self.format, ResolutionPoint::Execution, charge.split(0))
+    }
+
+    fn events(
+        &mut self,
+        numbers: &UInt32Array,
+        labels: &[ArrayRef],
+        encoded: &BinaryViewArray,
+        errors: &mut Errors,
+        window: &mut Charge,
+    ) -> Result<ArrayRef> {
+        let [pallets, names] = labels else { unreachable!("both event labels") };
+        let pallets = pallets.as_string_view();
+        let names = names.as_string_view();
+        let mut output = StringViewBuilder::with_capacity(numbers.len());
+        for row in 0..numbers.len() {
+            let block = numbers.value(row);
+            let payload = self.program(block, pallets.value(row), names.value(row), window)?;
+            let value = payload.values(
+                [(block, encoded.value(row))],
+                None,
+                errors,
+                &mut window.split(0),
+            )?;
+            let printed = export::value_text(value.as_ref(), 0)?;
+            window.grow(size_of::<u128>() + printed.len()).map_err(error::external("events"))?;
+            output.append_value(printed);
+        }
+        Ok(Arc::new(output.finish()))
     }
 
     fn program(
@@ -425,24 +496,30 @@ impl<'view> Text<'view> {
         name: &str,
         charge: &mut Charge,
     ) -> Result<&Payload> {
+        if !self.blocks.as_ref().is_some_and(|blocks| blocks.contains(&block)) {
+            self.programs.clear();
+            self.blocks = Some(storage::runtime(&self.view, block, &mut charge.split(0))?.blocks);
+        }
         if !self.programs.contains_key(pallet) {
             let _ = self.programs.insert(String::from(pallet), BTreeMap::new());
         }
         let members = self.programs.get_mut(pallet).expect("the pallet has a program directory");
-        if !members.get(name).is_some_and(|(blocks, _)| blocks.contains(&block)) {
-            let rows = storage::Rows::read(self.view, self.kind, pallet, name, block, charge)?;
-            let selected = block..=block;
-            let Some((_, span, Held::Typed { declared: Some((resolved, _)), retained: _ })) =
-                rows.typed(&selected).next_back()
+        if !members.contains_key(name) {
+            let mut scratch = charge.split(0);
+            let mut rows = self
+                .view
+                .declaration_runs(self.kind, pallet, name, &(block..=block), &mut scratch)
+                .map_err(error::external("declarations"))?;
+            let Some((_, Held::Typed { declared: Some((resolved, _)), retained: _ })) = rows.pop()
             else {
                 return Err(DataFusionError::Execution(format!(
                     "no declaration of {pallet}.{name} at block {block}"
                 )));
             };
-            let payload = Payload::try_new(resolved, self.format, charge)?;
-            let _ = members.insert(String::from(name), (span, payload));
+            let payload = Payload::try_new(&resolved, self.format, &mut scratch)?;
+            let _ = members.insert(String::from(name), payload);
         }
-        Ok(&members.get(name).expect("a program was bound at this block").1)
+        Ok(members.get(name).expect("a program was bound at this block"))
     }
 }
 
@@ -465,73 +542,50 @@ pub(crate) fn event_values(
     typed: Option<Runs>,
     event: &FieldRef,
 ) -> Result<Expr> {
-    let charge = statement.declaration_charge()?;
+    let mut charge = statement.declaration_charge()?;
+    let mut inputs = vec![DataType::UInt32, DataType::BinaryView];
+    let mut columns =
+        vec![logical_expr::col("block"), Expr::Column(Column::new_unqualified(event.name()))];
     let output_type = match &typed {
-        Some(runs) => runs.field.data_type().clone(),
-        None => DataType::Utf8View,
+        Some(runs) => runs.aligned.field().data_type().clone(),
+        None => {
+            inputs.extend([DataType::Utf8View, DataType::Utf8View]);
+            columns.extend([logical_expr::col("pallet"), logical_expr::col("name")]);
+            DataType::Utf8View
+        }
     };
-    let view = statement.view.clone();
+    let printer = Text::new(&statement.view, Kind::Event);
+    let resolver = printer.errors(&mut charge);
+    let state = parking_lot::Mutex::new((printer, None, resolver));
     let decode = logical_expr::create_udf(
         "event_value",
-        vec![DataType::UInt32, event.data_type().clone()],
+        inputs,
         output_type,
         Volatility::Immutable,
         Arc::new(move |args| {
             let arrays = ColumnarValue::values_to_arrays(args)?;
-            let [numbers, values] = arrays.as_slice() else { unreachable!("a block and an event") };
+            let [numbers, values, labels @ ..] = arrays.as_slice() else {
+                unreachable!("a block and an event")
+            };
             let numbers = numbers.as_primitive::<UInt32Type>();
-            let values = values.as_struct();
-            let encoded = values
-                .column_by_name("encoded")
-                .expect("the event contains its outer labels and bytes")
-                .as_binary_view();
+            let encoded = values.as_binary_view();
             let mut window = charge
                 .budget()
                 .expect("the statement provides a budget")
                 .charge(0)
                 .map_err(error::external("events"))?;
-            let mut text = Text::new(&view, Kind::Event);
-            let mut errors =
-                Errors::new(view.clone(), text.format, ResolutionPoint::Execution, window.split(0));
+            let mut state = state.lock();
+            let (text, active, errors) = &mut *state;
             let result = match &typed {
-                Some(runs) => runs.events(numbers, encoded, &mut errors, &mut window)?,
-                None => {
-                    let pallets = values
-                        .column_by_name("pallet")
-                        .expect("the event contains its outer labels and bytes")
-                        .as_string_view();
-                    let names = values
-                        .column_by_name("name")
-                        .expect("the event contains its outer labels and bytes")
-                        .as_string_view();
-                    let mut output = StringViewBuilder::with_capacity(numbers.len());
-                    for row in 0..numbers.len() {
-                        let block = numbers.value(row);
-                        let payload =
-                            text.program(block, pallets.value(row), names.value(row), &mut window)?;
-                        let value = payload.values(
-                            [(block, encoded.value(row))],
-                            None,
-                            &mut errors,
-                            &mut window.split(0),
-                        )?;
-                        let printed = export::value_text(value.as_ref(), 0)?;
-                        window
-                            .grow(size_of::<u128>() + printed.len())
-                            .map_err(error::external("events"))?;
-                        output.append_value(printed);
-                    }
-                    Arc::new(output.finish())
-                }
+                Some(runs) => runs.events(active, numbers, encoded, errors, &mut window)?,
+                None => text.events(numbers, labels, encoded, errors, &mut window)?,
             };
             Ok(ColumnarValue::Array(
                 schema::output::array(&result, window).map_err(error::external("events"))?,
             ))
         }),
     );
-    Ok(decode
-        .call(vec![logical_expr::col("block"), Expr::Column(Column::new_unqualified(event.name()))])
-        .alias("value"))
+    Ok(decode.call(columns).alias("value"))
 }
 
 /// The envelope supplies the signer; only the call tree multiplies rows.
@@ -562,40 +616,20 @@ pub(crate) fn fields(
     Ok(crate::block::time::fields(&crate::table::views(&Arc::new(Schema::new(fields)))))
 }
 
-struct Source {
-    first: u32,
-    walk: Walk,
-    resolved: Arc<Resolved>,
-}
-
-const _: () = assert!(size_of::<Source>() <= 1024, "one scan program per runtime declaration");
-
 pub(crate) struct Read {
-    sources: Vec<Source>,
-    typed: Option<Runs>,
     view: ReadView,
+    typed: Option<Runs>,
     fields: Fields,
-    charge: Charge,
 }
 
 impl Read {
     pub(crate) fn try_new(
         statement: &Statement,
-        declarations: &[storage::BodyDeclaration],
         arm: Option<&Arm>,
         blocks: &RangeInclusive<u32>,
         projection: &storage::Projection,
     ) -> Result<Self> {
         let mut charge = statement.declaration_charge()?;
-        let mut sources = Vec::new();
-        charge.reserve(&mut sources, declarations.len()).map_err(error::external("calls"))?;
-        for declaration in declarations {
-            sources.push(Source {
-                first: declaration.first,
-                walk: Walk::try_new(&declaration.resolved, &mut charge)?,
-                resolved: Arc::clone(&declaration.resolved),
-            });
-        }
         let typed = arm
             .map(|name| Runs::try_new(&statement.view, Kind::Call, name, blocks, &mut charge))
             .transpose()?;
@@ -608,21 +642,18 @@ impl Read {
         }
         if projection.uses("value") {
             fields.push(match &typed {
-                Some(runs) => Arc::clone(&runs.field),
+                Some(runs) => Arc::clone(runs.aligned.field()),
                 None => Arc::new(Field::new("value", DataType::Utf8View, false)),
             });
         }
-        Ok(Self {
-            sources,
-            typed,
-            view: statement.view.clone(),
-            fields: Fields::from(fields),
-            charge,
-        })
+        Ok(Self { view: statement.view.clone(), typed, fields: Fields::from(fields) })
     }
 
-    pub(crate) fn plan(self, plan: LogicalPlan) -> Result<LogicalPlan> {
-        let element = Arc::new(Field::new("item", DataType::Struct(self.fields.clone()), false));
+    pub(crate) fn field(&self) -> Field {
+        Field::new("call", DataType::List(self.element()), true)
+    }
+
+    pub(crate) fn plan(&self, plan: LogicalPlan) -> Result<LogicalPlan> {
         let mut columns = vec![
             logical_expr::col("block"),
             logical_expr::col("timestamp"),
@@ -634,25 +665,6 @@ impl Read {
                 expr_fn::get_field(logical_expr::col("members"), field.name()).alias(field.name()),
             );
         }
-        let call =
-            expr_fn::get_field(expr_fn::get_field(logical_expr::col("value"), "call"), "encoded");
-        let expand = logical_expr::create_udf(
-            "call_tree",
-            vec![DataType::UInt32, DataType::BinaryView],
-            DataType::List(Arc::clone(&element)),
-            Volatility::Immutable,
-            Arc::new(move |args| {
-                let arrays = ColumnarValue::values_to_arrays(args)?;
-                let [numbers, encoded] = arrays.as_slice() else {
-                    unreachable!("a block and a call")
-                };
-                self.expand(
-                    numbers.as_primitive::<UInt32Type>(),
-                    encoded.as_binary_view(),
-                    &element,
-                )
-            }),
-        );
         LogicalPlanBuilder::from(plan)
             .filter(logical_expr::col("index").is_not_null())?
             .project([
@@ -660,75 +672,125 @@ impl Read {
                 logical_expr::col("timestamp"),
                 logical_expr::col("index").alias("extrinsic"),
                 expr_fn::get_field(logical_expr::col("value"), "address").alias("address"),
-                expand.call(vec![logical_expr::col("block"), call]).alias("members"),
+                expr_fn::get_field(logical_expr::col("value"), "call").alias("members"),
             ])?
             .unnest_column("members")?
             .project(columns)?
             .build()
     }
 
-    fn expand(
-        &self,
-        blocks: &UInt32Array,
-        encoded: &BinaryViewArray,
-        element: &FieldRef,
-    ) -> Result<ColumnarValue> {
-        let mut charge = self
-            .charge
-            .budget()
-            .expect("the statement provides a budget")
-            .charge(0)
-            .map_err(error::external("calls"))?;
-        let mut text = Text::new(&self.view, Kind::Call);
-        let mut errors = Errors::new(
-            self.view.clone(),
-            text.format,
-            ResolutionPoint::Execution,
-            charge.split(0),
-        );
+    fn element(&self) -> FieldRef {
+        Arc::new(Field::new("item", DataType::Struct(self.fields.clone()), false))
+    }
+}
+
+pub(crate) struct Source {
+    read: Arc<Read>,
+    walk: Walk,
+    fields: Fields,
+    body: Arc<storage::BodyDeclaration>,
+    payload: Option<Payload>,
+    text: Text,
+    errors: Errors,
+}
+
+impl Source {
+    pub(crate) fn open(
+        read: &Arc<Read>,
+        body: Arc<storage::BodyDeclaration>,
+        fields: Fields,
+        block: u32,
+        charge: &mut Charge,
+    ) -> Result<Self> {
+        let walk = Walk::try_new(&body.resolved, charge)?;
+        let payload = match &read.typed {
+            Some(runs) => runs.payload(block, charge)?,
+            None => None,
+        };
+        let mut text = Text::new(&read.view, Kind::Call);
+        text.blocks = Some(body.blocks.clone());
+        let errors = text.errors(charge);
+        Ok(Self { read: Arc::clone(read), walk, fields, body, payload, text, errors })
+    }
+
+    pub(crate) fn wire(&self) -> Fields {
+        let mut wire = Vec::with_capacity(self.fields.len());
+        for field in &self.fields {
+            if field.name() == "call" {
+                let encoded = Field::new("encoded", DataType::BinaryView, true);
+                let call = Field::new("call", DataType::Struct(Fields::from(vec![encoded])), true);
+                wire.push(Arc::new(call));
+            } else {
+                wire.push(Arc::clone(field));
+            }
+        }
+        Fields::from(wire)
+    }
+
+    pub(crate) fn expand(
+        &mut self,
+        blocks: &[u32],
+        array: &ArrayRef,
+        charge: &mut Charge,
+    ) -> Result<ArrayRef> {
+        let body = array.as_struct();
+        let (index, _) = body.fields().find("call").expect("the envelope projects calls");
+        let encoded = body
+            .column(index)
+            .as_struct()
+            .column_by_name("encoded")
+            .expect("a wire call has encoded bytes")
+            .as_binary_view();
+        let calls = self.members(blocks, encoded, charge)?;
+        let mut columns = Vec::from(body.columns());
+        *columns.get_mut(index).expect("every struct field has a column") = calls;
+        Ok(Arc::new(StructArray::try_new(self.fields.clone(), columns, body.nulls().cloned())?))
+    }
+
+    fn members(
+        &mut self,
+        blocks: &[u32],
+        calls: &BinaryViewArray,
+        charge: &mut Charge,
+    ) -> Result<ArrayRef> {
         let mut offsets = Vec::with_capacity(blocks.len());
-        let mut result = Expanded::new(&self.fields);
-        for row in 0..blocks.len() {
-            let block = blocks.value(row);
-            let encoded = encoded.value(row);
-            let run = self.sources.partition_point(|source| source.first <= block);
-            let source = self
-                .sources
-                .get(..run)
-                .and_then(|prior| prior.last())
-                .expect("the body belongs to a selected declaration");
+        let mut result = Expanded::new(&self.read.fields);
+        // reason: the decoder emits one call slot for each body row.
+        for (&block, value) in blocks.iter().zip(calls.iter()) {
+            let Some(encoded) = value else {
+                offsets.push(0);
+                continue;
+            };
             let start = result.positions.len();
-            let payload = self.typed.as_ref().and_then(|runs| runs.at(block));
-            if self.typed.is_some() && payload.is_none() {
+            if self.read.typed.is_some() && self.payload.is_none() {
                 offsets.push(0);
                 continue;
             }
-            source.walk.rows(block, encoded, &mut charge.split(0), |members| match payload {
-                Some(payload) => {
-                    result.typed(payload, block, encoded, members, &mut errors, &mut charge)
+            self.walk.rows(block, encoded, &mut charge.split(0), |members| {
+                match &self.payload {
+                    Some(payload) => {
+                        result.typed(payload, block, encoded, members, &mut self.errors, charge)
+                    }
+                    None => result.text(
+                        &self.body.resolved,
+                        block,
+                        &(encoded, members),
+                        &mut self.text,
+                        &mut self.errors,
+                        charge,
+                    ),
                 }
-                None => result.text(
-                    source,
-                    block,
-                    &(encoded, members),
-                    &mut text,
-                    &mut errors,
-                    &mut charge,
-                ),
             })?;
             offsets.push(result.positions.len() - start);
         }
-        let columns = result.finish(self.typed.as_ref(), &mut charge)?;
-        let members = StructArray::try_new(self.fields.clone(), columns, None)?;
-        let list: ArrayRef = Arc::new(ListArray::try_new(
-            Arc::clone(element),
+        let columns = result.finish(self.read.typed.as_ref(), charge)?;
+        let members = StructArray::try_new(self.read.fields.clone(), columns, None)?;
+        Ok(Arc::new(ListArray::try_new(
+            self.read.element(),
             OffsetBuffer::from_lengths(offsets),
             Arc::new(members),
             None,
-        )?);
-        Ok(ColumnarValue::Array(
-            schema::output::array(&list, charge).map_err(error::external("calls"))?,
-        ))
+        )?))
     }
 }
 
@@ -778,15 +840,15 @@ impl Expanded {
 
     fn text(
         &mut self,
-        source: &Source,
+        source: &Resolved,
         block: u32,
         row: &(&[u8], &[ScannedMember]),
-        text: &mut Text<'_>,
+        text: &mut Text,
         errors: &mut Errors,
         charge: &mut Charge,
     ) -> Result<()> {
         let (encoded, members) = *row;
-        let wire = source.resolved.outer(OuterEnum::Call).map_err(error::external("calls"))?;
+        let wire = source.outer(OuterEnum::Call).map_err(error::external("calls"))?;
         charge
             .grow(members.len() * (2 * size_of::<u128>() + size_of::<u32>()))
             .map_err(error::external("calls"))?;
@@ -828,7 +890,7 @@ impl Expanded {
         let mut columns: Vec<ArrayRef> = vec![Arc::new(UInt32Array::from(self.positions))];
         match typed {
             Some(runs) if self.values => {
-                columns.push(concatenate(&runs.field, &self.parts, charge)?)
+                columns.push(concatenate(runs.aligned.field(), &self.parts, charge)?)
             }
             Some(_) => {}
             None => {

@@ -106,6 +106,7 @@ async fn projection_metadata_lives_through_stream_and_refunds_each_delivery() {
         properties: source.properties(),
         source,
         projection_memory: reservation,
+        value_literal: None,
         metrics: ExecutionPlanMetricsSet::new(),
         fetch: None,
         exclude_empty: false,

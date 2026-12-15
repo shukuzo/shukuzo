@@ -2002,6 +2002,9 @@ fn slices_of_one_raw_history_batch_keep_one_reservation() {
         &Entry::Child(Box::default()),
         None,
         history::decode::Decoding {
+            value_literal: None,
+            active: &mut None,
+            paths: None,
             fields: &fields,
             decoded: crate::table::charge(memory).unwrap(),
             batch_size: core::num::NonZeroUsize::MIN,
@@ -2050,14 +2053,7 @@ async fn typed_output_releases_finished_decoder_workspace() {
     let (chain, storage) = declared.point(&name, 4093, &mut charge).unwrap();
     let aligned = crate::storage::point_shape(None, &name, &chain, 4093).unwrap();
     let fields = crate::table::views(&aligned.fields());
-    let typed = Some(history::Typed {
-        declared: history::Declared { storage: Some(storage), extrinsics: None, projection: None },
-        prefix: Vec::new(),
-        aligned: Some(aligned),
-        removed: None,
-        columns: None,
-        runs: Arc::from([]),
-    });
+    let typed = history::point_typed(storage, Some(aligned));
     let values: Vec<_> = (0..4).map(|_| Wide::Eight([3; 512])).collect();
     let values = values.encode();
     let payload = [&[1][..], &(values.len() as u32).to_le_bytes(), &values].concat();
@@ -2080,8 +2076,11 @@ async fn typed_output_releases_finished_decoder_workspace() {
             let batches = history::decode::versions(
                 &stored,
                 &Entry::Child(Box::default()),
-                typed.as_ref(),
+                Some(&typed),
                 history::decode::Decoding {
+                    value_literal: None,
+                    active: &mut None,
+                    paths: None,
                     fields: &fields,
                     decoded: crate::table::charge(Arc::clone(output))?,
                     batch_size: core::num::NonZeroUsize::new(1).unwrap(),
@@ -2194,6 +2193,29 @@ pub(crate) fn raw_read(
     )
 }
 
+fn recipe(
+    scan: &history::Scan,
+    active: &mut Option<Box<history::decode::Recipe>>,
+    block: u32,
+) -> Box<history::decode::Recipe> {
+    let source = &scan.source;
+    let typed = source.inputs.first().unwrap().typed.as_ref().unwrap();
+    let mut decoding = history::decode::Decoding {
+        value_literal: scan.value_literal.as_deref(),
+        active,
+        paths: source.selection.as_ref().map(|selection| selection.paths.as_ref()),
+        fields: &source.schema,
+        decoded: crate::table::charge(Arc::new(scan.projection_memory.new_empty())).unwrap(),
+        batch_size: core::num::NonZeroUsize::MIN,
+        empty: history::decode::Emptiness::Kept,
+        ss58: source.ss58,
+        errors: None,
+        point_block: None,
+        view: source.view.as_ref(),
+    };
+    decoding.recipe(typed, block).unwrap()
+}
+
 pub(crate) fn typed_read(
     statement: &crate::tables::Statement,
     entry: &Entry,
@@ -2274,34 +2296,11 @@ fn test_typed(
                             *blocks.end(),
                             shukuzo_core::memory::Charge::default(),
                         )?;
-                        let runs_found = declared.runs(&name, blocks, &mut charge)?;
-                        let Some(last) = runs_found.last() else { return Ok(None) };
-                        let mut runs: Vec<history::Run> = runs_found
-                            .iter()
-                            .map(|run| history::Run {
-                                blocks: run.span.clone(),
-                                declared: history::Declared {
-                                    storage: Some(Arc::clone(&run.declared)),
-                                    extrinsics: None,
-                                    projection: None,
-                                },
-                            })
-                            .collect();
-                        if runs.len() == 1 {
-                            runs.clear();
-                        }
-                        return Ok(Some(Arc::new(history::Typed {
-                            declared: history::Declared {
-                                storage: Some(Arc::clone(&last.declared)),
-                                extrinsics: None,
-                                projection: None,
-                            },
-                            prefix: Vec::new(),
-                            aligned: None,
-                            removed: None,
-                            columns: None,
-                            runs: Arc::from(runs),
-                        })));
+                        let runs = declared.runs(&name, blocks, &mut charge)?;
+                        let [run] = runs.as_slice() else {
+                            panic!("the entry has one declaration in this fixture")
+                        };
+                        return Ok(Some(history::point_typed(Arc::clone(&run.declared), None)));
                     }
                 }
             }
@@ -2313,44 +2312,11 @@ fn test_typed(
             }) {
                 return Ok(None);
             }
-            let declarations = statement.body_declarations(blocks, None)?;
-            if declarations.is_empty() {
-                return Ok(None);
-            }
-            let declarations: Vec<_> = declarations.into_iter().map(Arc::new).collect();
-            let last = Arc::clone(declarations.last().unwrap());
-            let mut runs: Vec<history::Run> = Vec::new();
-            for (index, declaration) in declarations.iter().enumerate() {
-                let end = declarations
-                    .get(index + 1)
-                    .map_or(*blocks.end(), |next| next.first.saturating_sub(1).min(*blocks.end()));
-                let span = declaration.first.max(*blocks.start())..=end;
-                if !span.is_empty() {
-                    runs.push(history::Run {
-                        blocks: span,
-                        declared: history::Declared {
-                            storage: None,
-                            extrinsics: Some(Arc::clone(declaration)),
-                            projection: None,
-                        },
-                    });
-                }
-            }
-            if runs.len() == 1 {
-                runs.clear();
-            }
-            Ok(Some(Arc::new(history::Typed {
-                declared: history::Declared {
-                    storage: None,
-                    extrinsics: Some(last),
-                    projection: None,
-                },
-                prefix: Vec::new(),
-                aligned: None,
-                removed: None,
-                columns: None,
-                runs: Arc::from(runs),
-            })))
+            Ok(Some(history::bodies(
+                crate::storage::BodySource::Runs(statement.view.clone()),
+                None,
+                None,
+            )))
         }
         Entry::Main(_) | Entry::Child(_) | Entry::Index(_) => Ok(None),
     }

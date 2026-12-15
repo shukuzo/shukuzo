@@ -19,6 +19,7 @@ use arrow::array::{
 };
 use arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::{ArrowPrimitiveType, DataType, FieldRef, i256};
+pub use declared::{Binding, SelectedArm, Selection};
 use parity_scale_codec::{Compact, Decode};
 use scale_bits::scale::format::Format;
 use scale_info::TypeDefPrimitive;
@@ -28,8 +29,6 @@ use shukuzo_kernel::limits::Depth;
 use crate::decode::program::views::{Tags, Views};
 use crate::decode::{self, Column, DecodeError, admission};
 use crate::memory::{Charge, MemoryError};
-
-pub use declared::{Binding, SelectedArm, Selection};
 
 mod declared;
 mod views;
@@ -198,6 +197,8 @@ struct Entered {
     position: usize,
 }
 
+const _: () = assert!(size_of::<Entered>() == 16, "each list frame stores a walk and a position");
+
 /// A resolved SDK `ModuleError` ready to write into `{pallet, name, value}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedError {
@@ -263,7 +264,7 @@ pub(crate) enum Op {
     },
     Variant(Box<Variant>),
     /// The exact bytes of a recursive or outer value, with its selected names.
-    Encoded(declared::Encoded),
+    Encoded(declared::outer::Encoded),
     /// An SDK `ModuleError` resolved against the error declarations at the row's execution block.
     ModuleError {
         node: u32,
@@ -431,6 +432,15 @@ impl Layout {
         DecodeError::Column { field: Arc::clone(field), position, source: Box::new(source) }
     }
 
+    fn count_refusal(&self, node: u32, counts: &[usize], error: DecodeError) -> DecodeError {
+        // A shared workspace has no single input owner.
+        let mut owners = counts.iter().enumerate().filter(|&(_, count)| *count != 0);
+        match (owners.next(), owners.next()) {
+            (Some((position, _)), None) => self.refusal(Some(node), position, error),
+            _ => error,
+        }
+    }
+
     /// The innermost selected field owns a failed instruction, even when its enclosing record
     /// reduced to the same walk. The caller supplies the position of this one input.
     fn walk_refusal(&self, step: Skip, source: DecodeError) -> DecodeError {
@@ -450,16 +460,6 @@ impl Layout {
             return source;
         };
         self.refusal(Some(to_id(node)), 0, source)
-    }
-}
-
-impl DecodeError {
-    /// Undo one gather or list expansion only on the error path.
-    fn remap(mut self, parent: impl FnOnce(usize) -> usize) -> Self {
-        if let Self::Column { position, field: _, source: _ } = &mut self {
-            *position = parent(*position);
-        }
-        self
     }
 }
 
@@ -979,9 +979,9 @@ impl<Source> Compiler<Source> {
         }
     }
 
-    fn end_fields(&mut self, region: Region, mut skips: Vec<Skip>) -> Skip {
+    fn end_fields(&mut self, region: &Region, mut skips: Vec<Skip>) -> Skip {
         if !region.exacts.is_empty() {
-            skips.push(self.joined(&region));
+            skips.push(self.joined(region));
         }
         match &skips[..] {
             [] => self.fixed(0),
@@ -1483,11 +1483,14 @@ where
     Ok(())
 }
 
-fn decimal<Integer: Decode + Into<u128>>(
+fn decimal<Integer: Decode>(
     values: &mut Decimal256Builder,
     input: &mut &[u8],
-) -> Result<(), DecodeError> {
-    values.append_value(i256::from_parts(Integer::decode(input)?.into(), 0));
+) -> Result<(), DecodeError>
+where
+    u128: From<Integer>,
+{
+    values.append_value(i256::from_parts(u128::from(Integer::decode(input)?), 0));
     Ok(())
 }
 
@@ -1583,6 +1586,33 @@ fn fits(width: Width, value: u32) -> bool {
         Width::U16 => u16::try_from(value).is_ok(),
         Width::U32 | Width::U64 | Width::U128 => true,
     }
+}
+
+fn option_index(input: &mut &[u8]) -> Result<usize, DecodeError> {
+    let (&index, rest) = input.split_first().ok_or(DecodeError::UnexpectedEnd)?;
+    if index > 1 {
+        return Err(DecodeError::UnknownVariant { index });
+    }
+    *input = rest;
+    Ok(usize::from(index))
+}
+
+fn list_owner(counts: &[usize], position: usize) -> usize {
+    let mut end = 0;
+    for (row, count) in counts.iter().enumerate() {
+        end += count;
+        if position < end {
+            return row;
+        }
+    }
+    unreachable!("the refused item belongs to an input list")
+}
+
+fn list_count(input: &mut &[u8]) -> Result<usize, DecodeError> {
+    let count =
+        u64::try_from(small(Width::U64, input)?).expect("a compact of 64 bits fits 64 bits");
+    extent(0, count)?;
+    item_count(u128::from(count))
 }
 
 /// A variant's SCALE index and its position in declaration order.
@@ -1725,7 +1755,7 @@ impl<'program, 'input> Decoder<'program, 'input> {
             Op::Encoded(encoded) => encoded
                 .delimited(&mut self.run(admit), value, at)
                 .map_err(|error| program.refusal(Some(encoded.node), at, error))?,
-            Op::Null { .. } => {}
+            Op::Null { node: _, skip: _ } => {}
             // reason: the caller appends only a root whose type maps as an outer enum.
             Op::Skip(_)
             | Op::Leaf { node: _, leaf: _ }
@@ -2297,7 +2327,7 @@ impl<'input> Run<'_, '_, 'input> {
         let below = depth.descend().expect("a schema's column nests within the walk budget");
         let program = self.program;
         match entry(&program.ops, op) {
-            operation @ (Op::Skip(skip) | Op::Null { skip, .. }) => {
+            operation @ (Op::Skip(skip) | Op::Null { node: _, skip }) => {
                 self.skip_kept(*skip, operation, Every, inputs)
             }
             Op::Leaf { node, leaf } => self.leaf(*node, *leaf, inputs, at, Every),
@@ -2332,16 +2362,10 @@ impl<'input> Run<'_, '_, 'input> {
                 let mut lists = core::mem::take(entry_mut(self.scratch, *scratch));
                 room(self.admit, &mut lists.choices, inputs.len())?;
                 for (position, input) in inputs.iter_mut().enumerate() {
-                    let refuse = |error| {
+                    let choice = option_index(input).map_err(|error| {
                         program.refusal(entry(&program.ops, *some).destination(), position, error)
-                    };
-                    let (&index, rest) =
-                        input.split_first().ok_or_else(|| refuse(DecodeError::UnexpectedEnd))?;
-                    if index > 1 {
-                        return Err(refuse(DecodeError::UnknownVariant { index }));
-                    }
-                    *input = rest;
-                    lists.choices.push(usize::from(index));
+                    })?;
+                    lists.choices.push(choice);
                 }
                 let inner = *some;
                 self.arms(&mut lists, inputs, at, |run, arm, inputs, at| match arm {
@@ -2523,7 +2547,7 @@ impl<'input> Run<'_, '_, 'input> {
                     Op::Leaf { node, leaf } => {
                         self.leaf(*node, *leaf, inputs, at, keep)?;
                     }
-                    operation @ (Op::Skip(skip) | Op::Null { skip, .. }) => {
+                    operation @ (Op::Skip(skip) | Op::Null { node: _, skip }) => {
                         self.skip_kept(*skip, operation, keep, inputs)?;
                     }
                     Op::Unit { node } => self.chosen_valid(*node, at, keep, inputs.len())?,
@@ -2684,38 +2708,31 @@ impl<'input> Run<'_, '_, 'input> {
         room(self.admit, &mut lists.choices, inputs.len())?;
         let mut items: usize = 0;
         for (position, input) in inputs.iter_mut().enumerate() {
-            let refuse = |error| self.program.refusal(Some(node), position, error);
             let count = match length {
-                None => {
-                    let count = u64::try_from(small(Width::U64, input).map_err(refuse)?)
-                        .expect("a compact of 64 bits fits 64 bits");
-                    extent(0, count).map_err(refuse)?;
-                    item_count(u128::from(count)).map_err(refuse)?
-                }
+                None => list_count(input)
+                    .map_err(|error| self.program.refusal(Some(node), position, error))?,
                 Some(length) => to_usize(length),
             };
             let Some(total) = items.checked_add(count) else {
-                return Err(refuse(DecodeError::LengthOverflow));
+                return Err(self.program.refusal(
+                    Some(node),
+                    position,
+                    DecodeError::LengthOverflow,
+                ));
             };
             items = total;
             lists.choices.push(count);
         }
         let program = self.program;
-        let count_refusal = |error| {
-            // A shared workspace has no single input owner.
-            let mut owners = lists.choices.iter().enumerate().filter(|&(_, count)| *count != 0);
-            match (owners.next(), owners.next()) {
-                (Some((position, _)), None) => program.refusal(Some(node), position, error),
-                _ => error,
-            }
-        };
-        admission::reserve(self.admit, items).map_err(count_refusal)?;
+        admission::reserve(self.admit, items)
+            .map_err(|error| program.count_refusal(node, &lists.choices, error))?;
         // A sequence's items follow the column's items so far, as do an empty array's none; an
         // array's sit at its row's multiple, listed where the rows are.
         lists.rows.clear();
         let first = match length {
             Some(0) | None => {
-                admission::grow(self.admit, growth, items).map_err(count_refusal)?;
+                admission::grow(self.admit, growth, items)
+                    .map_err(|error| program.count_refusal(node, &lists.choices, error))?;
                 self.offsets(node, at, &lists.choices)?
             }
             Some(length @ 1..) => {
@@ -2724,7 +2741,8 @@ impl<'input> Run<'_, '_, 'input> {
                 match at {
                     At::From(first) => first * length,
                     At::Each(rows) => {
-                        room(self.admit, &mut lists.rows, items).map_err(count_refusal)?;
+                        room(self.admit, &mut lists.rows, items)
+                            .map_err(|error| program.count_refusal(node, &lists.choices, error))?;
                         for &row in rows {
                             lists.rows.extend(row * length..(row + 1) * length);
                         }
@@ -2757,7 +2775,8 @@ impl<'input> Run<'_, '_, 'input> {
             *entry_mut(self.scratch, scratch) = lists;
             return Ok(());
         }
-        room(self.admit, &mut lists.cursors, items).map_err(count_refusal)?;
+        room(self.admit, &mut lists.cursors, items)
+            .map_err(|error| program.count_refusal(node, &lists.choices, error))?;
         let list_at = if lists.rows.is_empty() { At::From(first) } else { At::Each(&lists.rows) };
         match size {
             Some(size) if whole => {
@@ -2776,19 +2795,8 @@ impl<'input> Run<'_, '_, 'input> {
                 self.cut_varying(cut, inputs, &lists.choices, &mut lists.cursors)?;
             }
         }
-        self.op(item, &mut lists.cursors, list_at, depth).map_err(|error| {
-            error.remap(|position| {
-                let mut end = 0;
-                lists
-                    .choices
-                    .iter()
-                    .position(|count| {
-                        end += count;
-                        position < end
-                    })
-                    .expect("the refused item belongs to an input list")
-            })
-        })?;
+        self.op(item, &mut lists.cursors, list_at, depth)
+            .map_err(|error| error.remap(|position| list_owner(&lists.choices, position)))?;
         *entry_mut(self.scratch, scratch) = lists;
         Ok(())
     }
@@ -3295,7 +3303,7 @@ impl<'input> Run<'_, '_, 'input> {
         let start = found.length - input.len();
         let position = found
             .reports
-            .push(ScannedMember { ty, range: start..start, compact, descendants: 0 }, self.admit)?;
+            .push(ScannedMember { ty, descendants: 0, range: start..start, compact }, self.admit)?;
         self.skip(inner, input, depth)?;
         // reason: a scan retains its reports throughout the value's walk.
         let retained = self.found.as_mut().expect("a scan retains its reports");
@@ -3390,7 +3398,7 @@ impl<'input> Run<'_, '_, 'input> {
                     let start = found.length - input.len();
                     let end = found.length - rest.len();
                     let _ = found.reports.push(
-                        ScannedMember { ty, range: start..end, compact: encoding, descendants: 0 },
+                        ScannedMember { ty, descendants: 0, range: start..end, compact: encoding },
                         self.admit,
                     )?;
                     *input = rest;
@@ -3493,7 +3501,7 @@ mod tests {
                     rows.append_outer(input, &mut charge).unwrap()
                 } else {
                     let (next, rest) = rows.append(input, &mut charge).unwrap();
-                    assert!(rest.is_empty());
+                    assert_eq!(rest, b"", "delimited {delimited}, input {input:?}");
                     next
                 };
             }

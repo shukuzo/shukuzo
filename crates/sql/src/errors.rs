@@ -1,23 +1,25 @@
 //! Block-bound resolution of `sp_runtime::ModuleError` against captured `Kind::Error` rows.
 
 use core::ops::RangeInclusive;
-use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
+use std::sync::Arc;
 
 use shukuzo_core::decode::DecodeError;
 use shukuzo_core::decode::program::{self, ErrorResolver, Program, ResolvedError, ValueMode};
 use shukuzo_core::memory::{Charge, MemoryError};
-use shukuzo_core::schema::alignment::{AlignmentError, Declaration, Domain};
+use shukuzo_core::schema::alignment::{AlignmentError, FieldMode, FieldOwner, Shape};
 use shukuzo_core::schema::declaration::Tree;
 use shukuzo_store::code::declared::{
     Definition, ErrorArm, ErrorDeclarations, ErrorEntry, ErrorsAt, UnreadError,
 };
 use shukuzo_store::{ReadView, StoreError, code};
 
+type Payload = Option<(Program, Arc<FieldOwner>)>;
+
 struct Cached {
     states: RangeInclusive<u32>,
     declarations: ErrorDeclarations,
-    compiled: BTreeMap<[u8; 2], Option<Program>>,
+    compiled: Vec<([u8; 2], Payload)>,
+    charge: Charge,
 }
 
 /// Which runtime state resolves `sp_runtime::ModuleError` bytes for a block.
@@ -62,13 +64,12 @@ impl Errors {
         let reload = self.cached.as_ref().is_none_or(|cached| !cached.states.contains(&state));
         if reload {
             self.cached = None;
-            let mut table_charge = self.charge.split(0);
+            let mut charge = self.charge.split(0);
             let ErrorsAt { states, state: declarations } = self
                 .view
-                .errors_at(state, &mut table_charge)
+                .errors_at(state, &mut charge)
                 .map_err(|error| store_refusal(block, error))?;
-            self.charge.absorb(table_charge);
-            self.cached = Some(Cached { states, declarations, compiled: BTreeMap::new() });
+            self.cached = Some(Cached { states, declarations, compiled: Vec::new(), charge });
         }
         Ok(self.cached.as_mut().expect("cached error table was loaded"))
     }
@@ -85,20 +86,23 @@ impl ErrorResolver for Errors {
         let ss58 = self.ss58;
         let pair = [bytes[0], bytes[1]];
         let tail = &bytes[2..];
-        let mut compile_charge = self.charge.split(0);
         let cached = self.load(block)?;
         let arm = lookup_arm(block, pair, &cached.declarations)?;
         let pallet = arm.pallet.clone();
         let name = arm.name.clone();
-        let program = match cached.compiled.entry(pair) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let compiled = compile_arm(arm, ss58, block, &mut compile_charge)?;
-                entry.insert(compiled)
+        let index = match cached.compiled.binary_search_by_key(&pair, |(key, _)| *key) {
+            Ok(index) => index,
+            Err(index) => {
+                let compiled = compile_arm(arm, ss58, block, &mut cached.charge)?;
+                cached.charge.reserve(&mut cached.compiled, 1).map_err(DecodeError::Memory)?;
+                #[expect(clippy::disallowed_methods, reason = "binary search found this slot")]
+                cached.compiled.insert(index, (pair, compiled));
+                index
             }
         };
-        let value = decode_payload(program.as_ref(), block, &pallet, &name, tail, mode, admit)?;
-        self.charge.absorb(compile_charge);
+        let (_, payload) = cached.compiled.get(index).expect("the requested error was compiled");
+        let program = payload.as_ref().map(|(program, _)| program);
+        let value = decode_payload(program, block, &pallet, &name, tail, mode, admit)?;
         Ok(ResolvedError { pallet, name, value })
     }
 }
@@ -205,7 +209,7 @@ fn compile_arm(
     ss58: Option<shukuzo_core::ss58::Format>,
     block: u32,
     charge: &mut Charge,
-) -> Result<Option<Program>, DecodeError> {
+) -> Result<Payload, DecodeError> {
     let Definition::Error(wire) = arm.resolved.definition.as_ref() else {
         return Err(DecodeError::InvalidModule {
             block,
@@ -220,14 +224,12 @@ fn compile_arm(
     };
     let binding =
         arm.resolved.bind(&tree, &wire.definitions).map_err(|error| store_refusal(block, error))?;
-    let decl = Declaration::bound("value", binding, charge)
+    let (selection, owner) = Shape::bound("value", &binding, charge)
+        .and_then(|shape| shape.finish(FieldMode::Public))
         .map_err(|error| alignment_refusal(block, &arm.pallet, &arm.name, error))?;
-    let domain = Domain::new_charged(core::slice::from_ref(&decl), charge)
+    let program = Program::declared(&binding, &selection.with_ss58(ss58), charge)
         .map_err(|error| alignment_refusal(block, &arm.pallet, &arm.name, error))?;
-    let selection = domain.selection().with_ss58(ss58);
-    let program = Program::declared(&binding, &selection, charge)
-        .map_err(|error| alignment_refusal(block, &arm.pallet, &arm.name, error))?;
-    Ok(Some(program))
+    Ok(Some((program, owner)))
 }
 
 fn store_refusal(block: u32, error: StoreError) -> DecodeError {

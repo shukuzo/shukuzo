@@ -10,9 +10,7 @@ use arrow::array::{
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use datafusion::catalog::view::ViewTable;
 use datafusion::common::{Column, DataFusionError, Result, ScalarValue};
-use datafusion::datasource::provider_as_source;
 use datafusion::execution::TaskContext;
-use datafusion::functions::core::expr_fn::get_field;
 use datafusion::logical_expr::ptr_eq::PtrEq;
 use datafusion::logical_expr::{
     ColumnarValue, LogicalPlan, LogicalPlanBuilder, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
@@ -61,8 +59,12 @@ pub(crate) fn table(prepared: &preparation::Preparation) -> Result<ViewTable> {
     };
     let source = Source::Fixed(Fixed::Runtimes);
     let table = Reader::new(source, runs.states.clone(), Arc::new(runs), None);
-    let plan = LogicalPlanBuilder::scan(source.name(), provider_as_source(Arc::new(table)), None)?
-        .build()?;
+    let plan = LogicalPlanBuilder::scan(
+        source.name(),
+        datafusion::datasource::provider_as_source(Arc::new(table)),
+        None,
+    )?
+    .build()?;
     columns(view.store(), plan)
 }
 
@@ -133,7 +135,7 @@ impl PartitionStream for Runs {
                 batch_size,
                 schema,
                 output: Arc::clone(output),
-                _charge: charge,
+                charge,
             })
         })
     }
@@ -144,7 +146,8 @@ struct Batches {
     batch_size: usize,
     schema: SchemaRef,
     output: Arc<datafusion::execution::memory_pool::MemoryReservation>,
-    _charge: shukuzo_core::memory::Charge,
+    #[expect(dead_code, reason = "keeps the runs charged until the iterator drops")]
+    charge: shukuzo_core::memory::Charge,
 }
 
 impl Iterator for Batches {
@@ -282,10 +285,16 @@ pub(crate) fn columns(store: &Arc<Store>, plan: LogicalPlan) -> Result<ViewTable
         .project([
             prelude::col("first_block"),
             prelude::col("last_block"),
-            get_field(prelude::col(Column::from_name("Core_version")), "spec_name")
-                .alias("spec_name"),
-            get_field(prelude::col(Column::from_name("Core_version")), "spec_version")
-                .alias("spec_version"),
+            datafusion::functions::core::expr_fn::get_field(
+                prelude::col(Column::from_name("Core_version")),
+                "spec_name",
+            )
+            .alias("spec_name"),
+            datafusion::functions::core::expr_fn::get_field(
+                prelude::col(Column::from_name("Core_version")),
+                "spec_version",
+            )
+            .alias("spec_version"),
             prelude::col("code_hash"),
         ])?
         .build()?;

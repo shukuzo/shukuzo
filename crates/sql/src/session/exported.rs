@@ -1,26 +1,30 @@
-use crate::session;
-use crate::tables::FieldOwner;
-use arrow::array::{ArrayData, RecordBatch, RecordBatchOptions, make_array};
+use std::sync::Arc;
+
+use arrow::array::{ArrayData, RecordBatch, RecordBatchOptions};
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef, UnionFields};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::memory_pool::MemoryReservation;
 use shukuzo_kernel::limits::Depth;
-use std::sync::Arc;
+
+use crate::session;
+use crate::tables::FieldOwner;
 
 /// Holds the query-owned fields while the Flight encoder serializes their schema.
 pub(crate) struct SchemaResult {
     fields: SchemaRef,
-    _owners: Vec<FieldOwner>,
-    _session: super::state::Return,
+    #[expect(dead_code, reason = "keeps the fields alive through schema encoding")]
+    owners: Vec<FieldOwner>,
+    #[expect(dead_code, reason = "returns the session after the field owners drop")]
+    session: session::state::Return,
 }
 
 impl SchemaResult {
     pub(crate) fn new(
         fields: SchemaRef,
         owners: Vec<FieldOwner>,
-        session: super::state::Return,
+        session: session::state::Return,
     ) -> Self {
-        Self { fields, _owners: owners, _session: session }
+        Self { fields, owners, session }
     }
 
     pub(crate) const fn fields(&self) -> &SchemaRef {
@@ -103,7 +107,11 @@ pub(crate) fn batch(original: RecordBatch, schema: &SchemaRef) -> Result<RecordB
                     | DataType::Dictionary(_, _)
             )
         {
-            *array = make_array(relink(array.to_data(), field.data_type(), session::STATEMENT)?);
+            *array = arrow::array::make_array(relink(
+                array.to_data(),
+                field.data_type(),
+                session::STATEMENT,
+            )?);
         }
     }
     let options = RecordBatchOptions::new().with_row_count(Some(rows));

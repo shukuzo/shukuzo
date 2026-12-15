@@ -9,7 +9,6 @@ use datafusion::catalog::{
 };
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{DFSchema, DataFusionError, Result, TableReference};
-use datafusion::datasource::provider_as_source;
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::{
     Expr, LogicalPlan, Operator, TableProviderFilterPushDown, TableType,
@@ -38,8 +37,10 @@ fn columns(plan: LogicalPlan, catalogs: &Arc<dyn CatalogProviderList>) -> Transf
             && scan.table_name.table() == "columns"
         {
             let schema = scan.source.schema();
-            scan.source =
-                provider_as_source(Arc::new(Columns { catalogs: Arc::clone(catalogs), schema }));
+            scan.source = datafusion::datasource::provider_as_source(Arc::new(Columns {
+                catalogs: Arc::clone(catalogs),
+                schema,
+            }));
             return Transformed::yes(LogicalPlan::TableScan(scan));
         }
         return Transformed::no(LogicalPlan::TableScan(scan));

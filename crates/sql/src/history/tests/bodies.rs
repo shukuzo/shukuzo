@@ -227,7 +227,9 @@ async fn calls_and_events_keep_their_declared_payload_fields() {
         let values = payload
             .values([(0, first.as_slice()), (0, second.as_slice())], None, &mut errors, &mut charge)
             .unwrap();
-        let (field, _owner) = payload.field();
+        let arm =
+            calls::Arm { name: datafusion::common::TableReference::partial("Ledger", name), at: 0 };
+        let field = arm.field(&view, kind, &mut charge).unwrap();
         assert_eq!(field.data_type(), values.data_type());
         let column = values.as_struct().column_by_name("_0").unwrap();
         assert_eq!(column.as_primitive::<arrow::datatypes::UInt64Type>().values(), &[7, 13]);

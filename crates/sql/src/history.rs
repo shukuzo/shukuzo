@@ -108,7 +108,7 @@ pub(crate) fn changes(
         } else {
             vec![span.clone()]
         };
-        let typed = typed(&span, &relation, Some(Arc::clone(&declared)))?;
+        let typed = typed(&relation, Some(Arc::clone(&declared)))?;
         for part in sub_spans {
             let Inputs { files, open, allocation } = capture_sources(
                 &captured,
@@ -156,7 +156,8 @@ pub(crate) enum Relation {
     /// The envelope members requested by a body statement, aligned across its code runs.
     AlignedBodies {
         aligned: Arc<crate::storage::Aligned>,
-        declarations: Vec<Arc<crate::storage::BodyDeclaration>>,
+        source: crate::storage::BodySource,
+        calls: Option<Arc<crate::calls::Read>>,
     },
     /// Committed whole-item writes, optionally for one encoded suffix.
     Changes { aligned: Arc<crate::storage::Aligned>, prefix: Vec<u8>, removed: Option<Arc<str>> },
@@ -169,7 +170,9 @@ impl Relation {
                 &arrow::datatypes::Field::new("value", DataType::Binary, true),
             )),
             Self::Changes { aligned, prefix: _, removed: _ }
-            | Self::AlignedBodies { aligned, declarations: _ } => table::views(&aligned.fields()),
+            | Self::AlignedBodies { aligned, source: _, calls: _ } => {
+                table::views(&aligned.fields())
+            }
         };
         if base.index_of("block").is_ok() { block::time::fields(&base) } else { base }
     }
@@ -179,7 +182,7 @@ impl Relation {
     const fn input_history(&self) -> InputHistory {
         match self {
             Self::Changes { aligned: _, prefix: _, removed: _ } => InputHistory::Writes,
-            Self::BodyPositions | Self::AlignedBodies { aligned: _, declarations: _ } => {
+            Self::BodyPositions | Self::AlignedBodies { aligned: _, source: _, calls: _ } => {
                 InputHistory::All
             }
         }
@@ -275,12 +278,10 @@ fn point_typed(
     aligned: Option<Arc<crate::storage::Aligned>>,
 ) -> Arc<Typed> {
     Arc::new(Typed {
-        declared: Declared { storage: Some(declared), extrinsics: None, projection: None },
+        declared: Declared::Storage(declared),
         prefix: Vec::new(),
         aligned,
         removed: None,
-        columns: None,
-        runs: Arc::from([]),
     })
 }
 
@@ -319,7 +320,7 @@ pub(crate) fn read(
         schema: relation.fields(),
         input_history: relation.input_history(),
     };
-    read_with_typed(statement, range, postings, |range| typed(range, relation, point))
+    read_with_typed(statement, range, postings, |_| typed(relation, point))
 }
 
 fn read_with_typed<F: FnOnce(&RangeInclusive<u32>) -> Result<Option<Arc<Typed>>>>(
@@ -392,7 +393,6 @@ fn inputs(
 
 /// The typed decoding of a read over `blocks`, when `relation` is typed.
 fn typed(
-    blocks: &RangeInclusive<u32>,
     relation: &Relation,
     point: Option<Arc<crate::storage::Declaration>>,
 ) -> Result<Option<Arc<Typed>>> {
@@ -405,51 +405,29 @@ fn typed(
                 )));
             };
             Ok(Some(Arc::new(Typed {
-                declared: Declared { storage: Some(declared), extrinsics: None, projection: None },
+                declared: Declared::Storage(declared),
                 prefix: prefix.clone(),
                 aligned: Some(Arc::clone(aligned)),
                 removed: removed.clone(),
-                columns: None,
-                runs: Arc::from([]),
             })))
         }
-        Relation::AlignedBodies { aligned, declarations } => {
-            let Some(last) = declarations.last() else { return Ok(None) };
-            let mut runs: Vec<Run> = Vec::new();
-            for (index, declaration) in declarations.iter().enumerate() {
-                let end = declarations
-                    .get(index + 1)
-                    .map_or(*blocks.end(), |next| next.first.saturating_sub(1).min(*blocks.end()));
-                let span = declaration.first.max(*blocks.start())..=end;
-                if span.is_empty() {
-                    continue;
-                }
-                runs.push(Run {
-                    blocks: span,
-                    declared: Declared {
-                        storage: None,
-                        extrinsics: Some(Arc::clone(declaration)),
-                        projection: None,
-                    },
-                });
-            }
-            if runs.len() == 1 {
-                runs.clear();
-            }
-            Ok(Some(Arc::new(Typed {
-                declared: Declared {
-                    storage: None,
-                    extrinsics: Some(Arc::clone(last)),
-                    projection: None,
-                },
-                prefix: Vec::new(),
-                aligned: Some(Arc::clone(aligned)),
-                removed: None,
-                columns: None,
-                runs: Arc::from(runs),
-            })))
+        Relation::AlignedBodies { aligned, source, calls } => {
+            Ok(Some(bodies(source.clone(), calls.clone(), Some(Arc::clone(aligned)))))
         }
     }
+}
+
+fn bodies(
+    source: crate::storage::BodySource,
+    calls: Option<Arc<crate::calls::Read>>,
+    aligned: Option<Arc<crate::storage::Aligned>>,
+) -> Arc<Typed> {
+    Arc::new(Typed {
+        declared: Declared::Bodies { source, calls },
+        prefix: Vec::new(),
+        aligned,
+        removed: None,
+    })
 }
 
 /// Adds to `inputs` a read of each of `files`, in order, from `from` within `blocks`.
@@ -703,10 +681,6 @@ struct Typed {
     aligned: Option<Arc<crate::storage::Aligned>>,
     /// The name last declaring the prefix, which can contribute only clean-up deletes.
     removed: Option<Arc<str>>,
-    /// The selected fields; none selected counts rows without decoding.
-    columns: Option<Arc<[usize]>>,
-    /// The range's code runs in block order where it holds more than one metadata.
-    runs: Arc<[Run]>,
 }
 
 impl Typed {
@@ -715,30 +689,10 @@ impl Typed {
     }
 }
 
-/// What one declaration carries for the entry, and how its rows decode.
 #[derive(Clone)]
-struct Declared {
-    storage: Option<Arc<crate::storage::Declaration>>,
-    extrinsics: Option<Arc<crate::storage::BodyDeclaration>>,
-    projection: Option<decode::Recipe>,
-}
-
-/// One run of blocks typed by one declaration.
-#[derive(Clone)]
-struct Run {
-    blocks: RangeInclusive<u32>,
-    declared: Declared,
-}
-
-fn decoder_declaration(
-    storage: Option<&Arc<crate::storage::Declaration>>,
-    extrinsics: Option<&Arc<crate::storage::BodyDeclaration>>,
-) -> Option<decode::Declaration> {
-    match (storage, extrinsics) {
-        (Some(storage), _) => Some(decode::Declaration::Storage(Arc::clone(storage))),
-        (None, Some(table)) => Some(decode::Declaration::Body(Arc::clone(table))),
-        (None, None) => None,
-    }
+enum Declared {
+    Storage(Arc<crate::storage::Declaration>),
+    Bodies { source: crate::storage::BodySource, calls: Option<Arc<crate::calls::Read>> },
 }
 
 impl fmt::Debug for HistoryTable {
@@ -785,13 +739,10 @@ impl HistoryTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let decoded = self.inputs.iter().all(declares_value);
+        let decoded = self.inputs.iter().all(|input| input.typed.is_some());
         let projection_memory = projection::memory(projection, pool)?;
-        let typed_columns: Option<Arc<[usize]>> =
-            projection.filter(|_| decoded).map(|columns| Arc::from(columns.as_slice()));
         let include_timestamp = self.needs_timestamp(projection);
-        let mut inputs =
-            self.prepared(projection, filters, typed_columns.as_ref(), &projection_memory)?;
+        let mut inputs = self.prepared(projection, filters)?;
         let schema = match projection.filter(|_| decoded || inputs.is_empty()) {
             Some(columns) => Arc::new(self.schema.project(columns)?),
             None => Arc::clone(&self.schema),
@@ -819,6 +770,7 @@ impl HistoryTable {
         let plan: Arc<dyn ExecutionPlan> = Arc::new(Scan {
             source,
             projection_memory,
+            value_literal: value_literal(filters)?,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
             fetch: limit,
@@ -847,20 +799,9 @@ impl HistoryTable {
         Ok(Arc::new(ProjectionExec::try_new(expressions, plan)?))
     }
 
-    /// The inputs read under `projection` and `filters`, without those whose blocks are all
-    /// excluded; the typing of each group decodes `columns`, projected once into `memory`.
-    fn prepared(
-        &self,
-        projection: Option<&Vec<usize>>,
-        filters: &[Expr],
-        columns: Option<&Arc<[usize]>>,
-        memory: &Arc<MemoryReservation>,
-    ) -> Result<Vec<Input>> {
+    /// The inputs that remain after narrowing the statement's block and time bounds.
+    fn prepared(&self, projection: Option<&Vec<usize>>, filters: &[Expr]) -> Result<Vec<Input>> {
         let mut inputs = Vec::with_capacity(self.inputs.len());
-        let literal = value_literal(filters)?;
-        let mut shapes = decode::Shapes::new(Arc::clone(memory), self.ss58, literal);
-        // reason: the inputs of one group are adjacent and share their typing.
-        let mut group: Option<(&Arc<Typed>, Arc<Typed>)> = None;
         let needs_time = self.needs_timestamp(projection);
         let has_time_filter = filters.iter().any(|filter| {
             relation::span(filter, "timestamp", block::time::literal, session::STATEMENT).is_some()
@@ -873,77 +814,9 @@ impl HistoryTable {
             if self.narrow_input(&mut input, filters, time_check)? {
                 continue;
             }
-            if let Some(typed) = &original.typed {
-                input.typed = Some(match &group {
-                    Some((shared, projected)) if Arc::ptr_eq(shared, typed) => {
-                        Arc::clone(projected)
-                    }
-                    Some(_) | None => {
-                        let projected =
-                            Arc::new(self.projected(typed, columns, memory, &mut shapes)?);
-                        group = Some((typed, Arc::clone(&projected)));
-                        projected
-                    }
-                });
-            }
             inputs.push(input);
         }
         Ok(inputs)
-    }
-
-    /// `typed` decoding the `columns` a scan reads, its shapes held in `memory`.
-    fn projected(
-        &self,
-        typed: &Typed,
-        columns: Option<&Arc<[usize]>>,
-        memory: &Arc<MemoryReservation>,
-        shapes: &mut decode::Shapes,
-    ) -> Result<Typed> {
-        let mut typed = typed.clone();
-        typed.columns = columns.cloned();
-        if columns.is_some_and(|columns| columns.is_empty()) {
-            return Ok(typed);
-        }
-        let target = match columns {
-            Some(columns) => Arc::new(self.schema.project(columns)?),
-            None => Arc::clone(&self.schema),
-        };
-        let value_paths = self.selection.as_ref().map(|selection| selection.paths.as_ref());
-        if typed.runs.is_empty() {
-            let declared = &mut typed.declared;
-            let declaration =
-                decoder_declaration(declared.storage.as_ref(), declared.extrinsics.as_ref());
-            if let Some(declaration) = declaration {
-                declared.projection = Some(shapes.recipe(
-                    declaration,
-                    typed.columns.as_ref(),
-                    &target,
-                    typed.aligned.as_deref(),
-                    value_paths,
-                    typed.removed.is_some(),
-                )?);
-            }
-            return Ok(typed);
-        }
-        memory.try_grow(2 * size_of_val(typed.runs.as_ref()))?;
-        let mut runs = Vec::from(typed.runs.as_ref());
-        for Run { blocks: _, declared } in &mut runs {
-            let Some(declaration) =
-                decoder_declaration(declared.storage.as_ref(), declared.extrinsics.as_ref())
-            else {
-                continue;
-            };
-            declared.projection = Some(shapes.recipe(
-                declaration,
-                typed.columns.as_ref(),
-                &target,
-                typed.aligned.as_deref(),
-                value_paths,
-                typed.removed.is_some(),
-            )?);
-        }
-        typed.runs = Arc::from(runs);
-        Ok(typed)
     }
 
     fn needs_timestamp(&self, projection: Option<&Vec<usize>>) -> bool {
@@ -1155,13 +1028,6 @@ impl HistoryTable {
     }
 }
 
-/// Whether `input` decodes its values under a declared storage or extrinsic table.
-fn declares_value(input: &Input) -> bool {
-    input.typed.as_ref().is_some_and(|typed| {
-        typed.declared.storage.is_some() || typed.declared.extrinsics.is_some()
-    })
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TimeCheck {
     Needed,
@@ -1207,6 +1073,7 @@ impl PartitionStream for HistoryTable {
 pub(crate) struct Scan {
     source: Arc<HistoryTable>,
     projection_memory: Arc<MemoryReservation>,
+    value_literal: Option<ArrayRef>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
     fetch: Option<usize>,
@@ -1218,7 +1085,10 @@ pub(crate) struct Scan {
 impl Scan {
     pub(crate) fn describe(&self) -> Result<Option<String>> {
         let Some(first) = self.source.inputs.first() else { return Ok(None) };
-        let storage = first.typed.as_ref().and_then(|typed| typed.declared.storage.as_ref());
+        let storage = first.typed.as_ref().and_then(|typed| match &typed.declared {
+            Declared::Storage(storage) => Some(storage),
+            Declared::Bodies { source: _, calls: _ } => None,
+        });
         let mut detail = match storage {
             Some(declared) => format!("{} ", declared.name),
             None if self.source.extrinsics() => String::from("extrinsics "),
@@ -1233,7 +1103,7 @@ impl Scan {
             if selected.ranges().next().is_none() {
                 return Ok(None);
             }
-            let runs = self.runtimes(&selected);
+            let runs = self.runtimes(&selected)?;
             detail.push_str(&session::execution::spans(selected.ranges(), runs));
             if keys.is_some() {
                 detail.push_str(", filter on several keys computed during execution");
@@ -1273,35 +1143,47 @@ impl Scan {
         Ok(count)
     }
 
-    fn runtimes(&self, selected: &BlockSet) -> Option<usize> {
+    fn runtimes(&self, selected: &BlockSet) -> Result<Option<usize>> {
         let mut declarations = BTreeSet::new();
         for input in &self.source.inputs {
-            let typed = input.typed.as_ref()?;
+            let Some(typed) = &input.typed else { return Ok(None) };
             if typed.removed.is_some()
                 || input.blocks().is_some_and(|range| !overlaps(selected, range))
             {
                 continue;
             }
-            if let Some(storage) = &typed.declared.storage {
-                let _ = declarations.insert(storage.first);
-            }
-            if let Some(body) = &typed.declared.extrinsics {
-                // All body files share their runs. The last declaration also types a single run.
-                if selected.ranges().any(|range| body.first <= *range.end()) {
-                    let _ = declarations.insert(body.first);
+            match &typed.declared {
+                Declared::Storage(storage) => {
+                    let _ = declarations.insert(storage.first);
                 }
-                declarations.extend(
-                    typed
-                        .runs
-                        .iter()
-                        .filter(|run| overlaps(selected, &run.blocks))
-                        .filter_map(|run| run.declared.extrinsics.as_ref())
-                        .map(|declared| declared.first),
-                );
-                break;
+                Declared::Bodies { source: crate::storage::BodySource::One(_), calls: _ } => {
+                    return Ok(Some(1));
+                }
+                Declared::Bodies { source: crate::storage::BodySource::Runs(view), calls: _ } => {
+                    return self.body_runtimes(view, selected).map(Some);
+                }
             }
         }
-        if declarations.is_empty() { None } else { Some(declarations.len()) }
+        Ok(if declarations.is_empty() { None } else { Some(declarations.len()) })
+    }
+
+    fn body_runtimes(&self, view: &ReadView, selected: &BlockSet) -> Result<usize> {
+        let mut spans = selected.ranges();
+        let first = spans.next().expect("a scan describes a nonempty block set");
+        let last = spans.fold(*first.end(), |_, span| *span.end());
+        let mut count = 0;
+        let mut charge = query(&self.source.pool)?
+            .charge(0)
+            .map_err(StoreError::from)
+            .map_err(error::external("history"))?;
+        view.visit_runtimes(&(*first.start()..=last), &mut charge, |run, _| {
+            if overlaps(selected, &run.blocks) {
+                count += 1;
+            }
+            Ok(true)
+        })
+        .map_err(error::external("history"))?;
+        Ok(count)
     }
 
     fn planned_blocks(&self, point: Option<u32>) -> Result<BlockSet> {
@@ -1469,6 +1351,7 @@ impl ExecutionPlan for Scan {
             Arc::new(Self {
                 source: Arc::clone(&self.source),
                 projection_memory: Arc::clone(&self.projection_memory),
+                value_literal: self.value_literal.clone(),
                 properties,
                 metrics: self.metrics.clone(),
                 fetch: self.fetch,
@@ -1511,6 +1394,7 @@ impl ExecutionPlan for Scan {
         Ok(Arc::new(Self {
             source: Arc::clone(&self.source),
             projection_memory: Arc::clone(&self.projection_memory),
+            value_literal: self.value_literal.clone(),
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
             fetch: self.fetch,

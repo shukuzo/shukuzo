@@ -149,8 +149,6 @@ async fn query_arguments_reencode_exactly() {
 
 #[tokio::test]
 async fn a_fixed_width_key_accepts_only_values_in_its_domain() {
-    use datafusion::dataframe::DataFrame;
-
     let metadata = bodies::metadata(
         scale_info::meta_type::<MultiAddress<sp_core::crypto::AccountId32, u32>>(),
         vec![
@@ -204,7 +202,10 @@ async fn a_fixed_width_key_accepts_only_values_in_its_domain() {
             sql
         };
         let (plan, _) = session.prepare(written, vec![key].into(), false).await.unwrap();
-        let data = DataFrame::new(session.state().clone(), plan).collect().await.unwrap();
+        let data = datafusion::dataframe::DataFrame::new(session.state().clone(), plan)
+            .collect()
+            .await
+            .unwrap();
         assert_eq!(data.iter().map(arrow::array::RecordBatch::num_rows).sum::<usize>(), expected);
         for batch in data.iter().filter(|batch| batch.num_rows() != 0) {
             let value = batch.column(0).as_primitive::<arrow::datatypes::UInt32Type>();

@@ -24,6 +24,7 @@ struct Projection {
     next_input: usize,
     rows: Option<native::Source>,
     decoder: Option<decode::Batches>,
+    active: Option<Box<decode::Recipe>>,
     errors: Option<crate::errors::Errors>,
 }
 
@@ -84,6 +85,9 @@ impl Projection {
             entry,
             input.typed.as_deref(),
             decode::Decoding {
+                value_literal: self.scan.as_ref().and_then(|scan| scan.value_literal.as_deref()),
+                active: &mut self.active,
+                paths: self.source.selection.as_ref().map(|selection| selection.paths.as_ref()),
                 fields: &self.source.schema,
                 decoded: self.output.split(0),
                 batch_size: bound,
@@ -139,6 +143,7 @@ impl Projection {
         scan: Option<&Scan>,
         bound: NonZeroUsize,
         admit: &mut Charge,
+        active: &mut Option<Box<decode::Recipe>>,
         mut errors: Option<&mut crate::errors::Errors>,
     ) -> Result<Option<decode::Batches>> {
         let Some(input) = source.inputs.get(rows.index()) else {
@@ -163,6 +168,9 @@ impl Projection {
                 entry,
                 input.typed.as_deref(),
                 decode::Decoding {
+                    value_literal: scan.and_then(|scan| scan.value_literal.as_deref()),
+                    active,
+                    paths: source.selection.as_ref().map(|selection| selection.paths.as_ref()),
                     fields: &source.schema,
                     decoded: admit.split(0),
                     batch_size: bound,
@@ -184,21 +192,23 @@ impl Projection {
         source: &HistoryTable,
         bound: NonZeroUsize,
         admit: &mut Charge,
+        active: &mut Option<Box<decode::Recipe>>,
         errors: Option<&mut crate::errors::Errors>,
     ) -> Result<Option<decode::Batches>> {
         let Some(input) = source.inputs.get(rows.index()) else {
             unreachable!("the postings index a source input")
         };
         let typed = input.typed.as_deref();
-        if typed
-            .is_some_and(|typed| typed.columns.as_ref().is_some_and(|columns| columns.is_empty()))
-        {
+        if typed.is_some() && source.schema.fields().is_empty() {
             let count = rows.count(bound)?;
             return Ok(count.map(|count| decode::counted(count, Arc::clone(&source.schema), bound)));
         }
         let mut raw = admit.split(0);
         let Some(batch) = rows.bodies(bound, &mut raw)? else { return Ok(None) };
         let mut decoding = decode::Decoding {
+            value_literal: None,
+            active,
+            paths: source.selection.as_ref().map(|selection| selection.paths.as_ref()),
             fields: &source.schema,
             decoded: admit.split(0),
             batch_size: bound,
@@ -261,6 +271,7 @@ impl Projection {
                         scan,
                         bound,
                         &mut self.output,
+                        &mut self.active,
                         self.errors.as_mut(),
                     )? {
                         self.decoder = Some(batches);
@@ -273,6 +284,7 @@ impl Projection {
                         &self.source,
                         bound,
                         &mut self.output,
+                        &mut self.active,
                         self.errors.as_mut(),
                     )? {
                         self.decoder = Some(batches);
@@ -339,6 +351,7 @@ pub(crate) fn batches(
         next_input: 0,
         rows: None,
         decoder: None,
+        active: None,
         errors,
     })
 }

@@ -23,6 +23,96 @@ use crate::{encode, ss58};
 const WIDE_BYTES: usize = 32;
 const WIRE_TAGS: usize = 256;
 
+/// The logical type accumulated while aligning a sequence of bound declarations.
+#[derive(Debug)]
+pub struct Shape {
+    root: Node,
+    allocation: Charge,
+}
+
+impl Shape {
+    /// Reads the logical root without compiling its wire decoder.
+    pub fn bound(
+        name: &str,
+        source: &Binding<'_>,
+        charge: &mut Charge,
+    ) -> Result<Self, AlignmentError> {
+        Self::read(name, source.tree, Place::Root, charge)
+    }
+
+    /// Reads a root that reserves NULL for absence, such as a storage value.
+    pub fn bound_reserved(
+        name: &str,
+        source: &Binding<'_>,
+        charge: &mut Charge,
+    ) -> Result<Self, AlignmentError> {
+        Self::read(name, source.tree, Place::Member, charge)
+    }
+
+    /// Describes the incompatible members of two logical shapes at `path`.
+    pub fn describe_pair(
+        before: &Self,
+        after: &Self,
+        path: &[String],
+        charge: &mut Charge,
+    ) -> Result<(String, String), AlignmentError> {
+        Node::describe_pair(&before.root, &after.root, path, charge)
+    }
+
+    /// Whether the selected fields need the runtime's error resolver.
+    pub fn uses_errors(&self) -> bool {
+        self.root.uses_errors(decode::ARROW)
+    }
+
+    /// Restricts one declaration before merging. An empty path selects the whole root.
+    pub fn project(mut self, paths: &[Vec<String>]) -> Result<Self, AlignmentError> {
+        if !paths.is_empty() && paths.iter().all(|path| !path.is_empty()) {
+            self.root.focus(paths, &mut self.allocation, decode::ARROW)?;
+            self.allocation.resize(self.root.recipe_bytes(decode::ARROW, RecipeSize::Retained)?)?;
+        }
+        Ok(self)
+    }
+
+    /// Aligns the next declaration in order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the shapes belong to different budgets.
+    pub fn merge(mut self, next: Self) -> Result<Self, AlignmentError> {
+        self.allocation.absorb(next.allocation);
+        self.root.merge(next.root, decode::ARROW, &mut self.allocation)?;
+        self.allocation.resize(self.root.recipe_bytes(decode::ARROW, RecipeSize::Retained)?)?;
+        Ok(self)
+    }
+
+    /// Exports the selection and the reservation to keep with its field.
+    pub fn finish(
+        mut self,
+        mode: FieldMode,
+    ) -> Result<(Selection, Arc<FieldOwner>), AlignmentError> {
+        let (field, owner) = self.field(mode)?;
+        Ok((self.root.selection(field), owner))
+    }
+
+    fn read(
+        name: &str,
+        tree: &Tree,
+        place: Place,
+        charge: &mut Charge,
+    ) -> Result<Self, AlignmentError> {
+        let mut allocation = charge.split(0);
+        let root = Node::read_bound(name, tree, place, decode::ARROW, &mut allocation)?;
+        Ok(Self { root, allocation })
+    }
+
+    fn field(&mut self, mode: FieldMode) -> Result<(FieldRef, Arc<FieldOwner>), AlignmentError> {
+        let mut owner = FieldOwner { allocation: self.allocation.split(0) };
+        owner.allocation.grow(ARC_HEADER + size_of::<FieldOwner>())?;
+        let field = Arc::new(self.root.field(mode, decode::ARROW, &mut owner)?);
+        Ok((field, Arc::new(owner)))
+    }
+}
+
 /// A portable root together with its own SCALE decoder.
 #[derive(Debug)]
 pub struct Declaration {
@@ -39,7 +129,7 @@ impl Declaration {
         source: Binding<'_>,
         charge: &mut Charge,
     ) -> Result<Self, AlignmentError> {
-        Self::bound_at(name, &source, Place::Root, charge)
+        Self::compile(Shape::bound(name, &source, charge)?, &source, charge)
     }
 
     /// Builds a declaration whose root already reserves NULL for absence (such as a storage value).
@@ -48,7 +138,7 @@ impl Declaration {
         source: &Binding<'_>,
         charge: &mut Charge,
     ) -> Result<Self, AlignmentError> {
-        Self::bound_at(name, source, Place::Member, charge)
+        Self::compile(Shape::bound_reserved(name, source, charge)?, source, charge)
     }
 
     /// Describes two incompatible declarations at `path` for a refusal message, naming the
@@ -60,31 +150,7 @@ impl Declaration {
         path: &[String],
         charge: &mut Charge,
     ) -> Result<(String, String), AlignmentError> {
-        let left = before.root.at_path(path);
-        let right = after.root.at_path(path);
-        match (left, right) {
-            (Some(left), Some(right)) if left.wrappers != right.wrappers => {
-                let left_text = match left.wrappers.last() {
-                    Some(wrapper) => wrapper.clone(),
-                    None => left.describe_type(charge)?,
-                };
-                let right_text = match right.wrappers.last() {
-                    Some(wrapper) => wrapper.clone(),
-                    None => right.describe_type(charge)?,
-                };
-                Ok((left_text, right_text))
-            }
-            (left, right) => Ok((
-                match left {
-                    Some(node) => node.describe_type(charge)?,
-                    None => String::from("absent"),
-                },
-                match right {
-                    Some(node) => node.describe_type(charge)?,
-                    None => String::from("absent"),
-                },
-            )),
-        }
+        Node::describe_pair(&before.root, &after.root, path, charge)
     }
 
     /// Encodes a literal as this declaration stores it, retaining local compact encodings
@@ -99,21 +165,22 @@ impl Declaration {
         self.root.literal(array, row, Input::NativeLiteral, format, charge)
     }
 
-    fn bound_at(
-        name: &str,
+    fn compile(
+        shape: Shape,
         source: &Binding<'_>,
-        place: Place,
         charge: &mut Charge,
     ) -> Result<Self, AlignmentError> {
-        let mut allocation = charge.split(0);
-        let root = Node::read_bound(name, source.tree, place, decode::ARROW, &mut allocation)?;
+        let Shape { root, allocation } = shape;
         let mut owner = FieldOwner { allocation: charge.split(0) };
         let field = Arc::new(root.field(FieldMode::Wire, decode::ARROW, &mut owner)?);
-        let mut selection = Selection::new(field);
-        let mut path = Vec::new();
-        root.mark_reserved(&mut path, false, &mut selection);
-        let program = Program::declared(source, &selection, charge)?;
+        let program = Program::declared(source, &root.selection(field), charge)?;
         Ok(Self { root, program, allocation })
+    }
+
+    fn shape(&self, paths: &[Vec<String>], charge: &mut Charge) -> Result<Shape, AlignmentError> {
+        let mut allocation = charge.split(0);
+        allocation.grow(self.root.recipe_bytes(decode::ARROW, RecipeSize::Clone)?)?;
+        Shape { root: self.root.clone(), allocation }.project(paths)
     }
 }
 
@@ -293,17 +360,9 @@ impl Domain {
         Self::build(older.iter().chain(newer), &[], FieldMode::Public, charge)
     }
 
-    /// A call payload refers to other rows of its extrinsic by position.
-    pub fn call(declarations: &[Declaration], charge: &mut Charge) -> Result<Self, AlignmentError> {
-        Self::build(declarations.iter(), &[], FieldMode::Call, charge)
-    }
-
     /// The selection for compiling a bound declaration directly into this domain's column.
     pub fn selection(&self) -> Selection {
-        let mut selection = Selection::new(Arc::clone(&self.field));
-        let mut path = Vec::new();
-        self.root.mark_reserved(&mut path, false, &mut selection);
-        selection
+        self.root.selection(Arc::clone(&self.field))
     }
 
     /// Admits the aligned recipe, Arrow field tree, and sources before allocating them.
@@ -326,7 +385,7 @@ impl Domain {
         paths: &[Vec<String>],
         charge: &mut Charge,
     ) -> Result<Self, AlignmentError> {
-        Self::projected(declarations.iter(), paths, charge)
+        Self::build(declarations.iter(), paths, FieldMode::Public, charge)
     }
 
     /// Tests which local declaration causes a reported projected disagreement.
@@ -336,7 +395,7 @@ impl Domain {
         paths: &[Vec<String>],
         charge: &mut Charge,
     ) -> Result<(), AlignmentError> {
-        Self::projected([earlier, later].into_iter(), paths, charge).map(drop)
+        Self::build([earlier, later].into_iter(), paths, FieldMode::Public, charge).map(drop)
     }
 
     /// Whether this aligned root is an SDK account.
@@ -409,46 +468,20 @@ impl Domain {
         self.root.literal(array, row, Input::Literal, format, charge)
     }
 
-    fn projected<'input, I: ExactSizeIterator<Item = &'input Declaration> + Clone>(
-        declarations: I,
-        paths: &[Vec<String>],
-        charge: &mut Charge,
-    ) -> Result<Self, AlignmentError> {
-        let mut workspace = charge.split(0);
-        let mut projected = Vec::new();
-        workspace.reserve(&mut projected, paths.len())?;
-        projected.extend(paths.iter().map(Vec::as_slice));
-        Self::build(declarations, &projected, FieldMode::Public, charge)
-    }
-
     fn build<'input, I: Iterator<Item = &'input Declaration> + Clone>(
         declarations: I,
-        paths: &[&[String]],
+        paths: &[Vec<String>],
         mode: FieldMode,
         charge: &mut Charge,
     ) -> Result<Self, AlignmentError> {
         let mut remaining = declarations.clone();
         let Some(first) = remaining.next() else { return Err(AlignmentError::Empty) };
-        let mut allocation = charge.split(0);
-        allocation.grow(first.root.recipe_bytes(decode::ARROW, RecipeSize::Clone)?)?;
-        let mut root = first.root.clone();
-        let projected = !paths.is_empty() && paths.iter().all(|path| !path.is_empty());
-        if projected {
-            root.focus(paths, &mut allocation, decode::ARROW)?;
-            allocation.resize(root.recipe_bytes(decode::ARROW, RecipeSize::Retained)?)?;
+        let mut shape = first.shape(paths, charge)?;
+        for next in remaining {
+            shape = shape.merge(next.shape(paths, charge)?)?;
         }
-        for declaration in remaining {
-            allocation.grow(declaration.root.recipe_bytes(decode::ARROW, RecipeSize::Clone)?)?;
-            let mut next = declaration.root.clone();
-            if projected {
-                next.focus(paths, &mut allocation, decode::ARROW)?;
-            }
-            root.merge(next, decode::ARROW, &mut allocation)?;
-            allocation.resize(root.recipe_bytes(decode::ARROW, RecipeSize::Retained)?)?;
-        }
-        let mut field_owner = FieldOwner { allocation: charge.split(0) };
-        field_owner.allocation.grow(ARC_HEADER + size_of::<FieldOwner>())?;
-        let field = Arc::new(root.field(mode, decode::ARROW, &mut field_owner)?);
+        let (field, field_owner) = shape.field(mode)?;
+        let Shape { root, mut allocation } = shape;
         let mut sources = Vec::new();
         allocation.reserve(&mut sources, declarations.clone().count())?;
         sources.extend(declarations.map(|declaration| Source {
@@ -456,14 +489,20 @@ impl Domain {
             native: declaration.root.native(decode::ARROW)
                 && root.same(&declaration.root, decode::ARROW),
         }));
-        Ok(Self { root, field, sources, field_owner: Arc::new(field_owner), allocation })
+        Ok(Self { root, field, sources, field_owner, allocation })
     }
 }
 
-#[derive(Clone, Copy)]
-enum FieldMode {
+/// How the selection represents accounts, errors and outer references.
+#[derive(Debug, Clone, Copy)]
+pub enum FieldMode {
+    /// Nested calls refer to other rows by position.
     Call,
+    /// Columns use the chain's public representation.
     Public,
+    /// Public columns on a chain without an SS58 format cannot display accounts.
+    WithoutSs58,
+    /// Leaves keep their wire representation.
     Wire,
 }
 
@@ -598,15 +637,15 @@ fn descend(depth: Depth) -> Result<Depth, AlignmentError> {
 
 const ARC_HEADER: usize = 2 * size_of::<usize>();
 
-fn child_paths<'paths>(
-    paths: &[&'paths [String]],
+fn child_paths<'paths, P: AsRef<[String]>>(
+    paths: &'paths [P],
     name: &str,
     charge: &mut Charge,
 ) -> Result<Vec<&'paths [String]>, MemoryError> {
     let mut output = Vec::new();
     charge.reserve(&mut output, paths.len())?;
     for path in paths {
-        if let [member, children @ ..] = *path
+        if let [member, children @ ..] = path.as_ref()
             && member == name
         {
             output.push(children);
@@ -729,6 +768,12 @@ impl Node {
         Ok(Self { field, wrappers, kind, compact: false, place, identity })
     }
 
+    fn selection(&self, field: FieldRef) -> Selection {
+        let mut selection = Selection::new(field);
+        self.mark_reserved(&mut Vec::new(), false, &mut selection);
+        selection
+    }
+
     fn mark_reserved<'node>(
         &'node self,
         path: &mut Vec<&'node str>,
@@ -779,13 +824,13 @@ impl Node {
 
     /// A path follows names until the member it uses. Its ancestors supply shape but do
     /// not compare wrapper identities or sibling types that the statement never reads.
-    fn focus(
+    fn focus<P: AsRef<[String]>>(
         &mut self,
-        paths: &[&[String]],
+        paths: &[P],
         charge: &mut Charge,
         depth: Depth,
     ) -> Result<(), AlignmentError> {
-        if paths.is_empty() || paths.iter().any(|path| path.is_empty()) {
+        if paths.is_empty() || paths.iter().any(|path| path.as_ref().is_empty()) {
             return Ok(());
         }
         let below = descend(depth)?;
@@ -1028,6 +1073,39 @@ impl Node {
         }
     }
 
+    fn describe_pair(
+        before: &Self,
+        after: &Self,
+        path: &[String],
+        charge: &mut Charge,
+    ) -> Result<(String, String), AlignmentError> {
+        let left = before.at_path(path);
+        let right = after.at_path(path);
+        match (left, right) {
+            (Some(left), Some(right)) if left.wrappers != right.wrappers => {
+                let left_text = match left.wrappers.last() {
+                    Some(wrapper) => wrapper.clone(),
+                    None => left.describe_type(charge)?,
+                };
+                let right_text = match right.wrappers.last() {
+                    Some(wrapper) => wrapper.clone(),
+                    None => right.describe_type(charge)?,
+                };
+                Ok((left_text, right_text))
+            }
+            (left, right) => Ok((
+                match left {
+                    Some(node) => node.describe_type(charge)?,
+                    None => String::from("absent"),
+                },
+                match right {
+                    Some(node) => node.describe_type(charge)?,
+                    None => String::from("absent"),
+                },
+            )),
+        }
+    }
+
     fn at_path(&self, path: &[String]) -> Option<&Self> {
         let mut current = self;
         for segment in path {
@@ -1244,10 +1322,11 @@ impl Leaf {
             Self::Primitive(primitive) => primitive_datatype(primitive),
             Self::Account => match mode {
                 FieldMode::Public | FieldMode::Call => DataType::Utf8View,
+                FieldMode::WithoutSs58 => return Err(AlignmentError::MissingSs58Format),
                 FieldMode::Wire => DataType::FixedSizeBinary(32),
             },
             Self::ModuleError => match mode {
-                FieldMode::Public | FieldMode::Call => {
+                FieldMode::Public | FieldMode::WithoutSs58 | FieldMode::Call => {
                     let pallet = simple_field("pallet", DataType::Utf8View, &mut owner.allocation)?;
                     let name = simple_field("name", DataType::Utf8View, &mut owner.allocation)?;
                     let value = simple_field("value", DataType::Utf8View, &mut owner.allocation)?;

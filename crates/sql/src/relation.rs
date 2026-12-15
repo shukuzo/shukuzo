@@ -326,10 +326,10 @@ pub(crate) fn hash_equality(filter: &Expr, name: &str, depth: Depth) -> Option<(
     clippy::wildcard_enum_match_arm,
     reason = "other expressions stay with DataFusion evaluation"
 )]
-pub(crate) fn span<'filter, T: Ord + Clone>(
+pub(crate) fn span<'filter, T: Ord + Clone, F: Fn(&'filter Expr) -> Option<T> + Copy>(
     filter: &'filter Expr,
     name: &str,
-    literal: impl Fn(&'filter Expr) -> Option<T> + Copy,
+    literal: F,
     depth: Depth,
 ) -> Option<(Span<T>, Exact)> {
     let below = depth.descend()?;

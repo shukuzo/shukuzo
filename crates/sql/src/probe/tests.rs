@@ -5,13 +5,17 @@ use crate::probe::Site;
 
 /// Adds `amount` to the count of `site` on this thread, then runs its hook.
 pub(crate) fn count(site: Site<'_>, amount: usize) {
-    match site {
-        Site::EventsPassed { value } => {
-            for watched in WATCHED.lock().iter().filter(|watched| watched.value == *value) {
-                let _ = watched.passes.fetch_add(amount, Ordering::Relaxed);
+    for watched in WATCHED.lock().iter() {
+        let matches = match (site, &watched.subject) {
+            (Site::EventsPassed { value }, Subject::Events(bytes)) => *value == bytes,
+            (Site::BodyRead { store }, Subject::Body(owner)) => {
+                core::ptr::eq(store, owner.as_ref())
             }
+            _ => false,
+        };
+        if matches {
+            let _ = watched.passes.fetch_add(amount, Ordering::Relaxed);
         }
-        Site::BeforeHistory { state: _ } => {}
     }
     reach(site);
 }
@@ -20,32 +24,42 @@ pub(crate) fn count(site: Site<'_>, amount: usize) {
 pub(crate) fn reach(site: Site<'_>) {
     match site {
         Site::BeforeHistory { state } => crate::tables::tests::before_history(state),
-        Site::EventsPassed { value: _ } => {}
+        Site::EventsPassed { value: _ } | Site::BodyRead { store: _ } => {}
     }
 }
 
-/// The events values tests watch. A statement passes over its values on the threads that serve
-/// it, so the watch spans the process.
+/// A statement runs on the threads that serve it, so the watch spans the process.
 static WATCHED: parking_lot::Mutex<Vec<Arc<Watched>>> = parking_lot::Mutex::new(Vec::new());
 
-/// One watched events value and the passes over it so far.
+enum Subject {
+    Events(Vec<u8>),
+    Body(Arc<shukuzo_store::Store>),
+}
+
 struct Watched {
-    value: Vec<u8>,
+    subject: Subject,
     passes: AtomicUsize,
 }
 
-/// The passes over one events value from its watch's start to its drop.
 pub(crate) struct Watch(Arc<Watched>);
 
 impl Watch {
     pub(crate) fn new(value: Vec<u8>) -> Self {
-        let watched = Arc::new(Watched { value, passes: AtomicUsize::new(0) });
-        WATCHED.lock().push(Arc::clone(&watched));
-        Self(watched)
+        Self::start(Subject::Events(value))
+    }
+
+    pub(crate) fn bodies(store: &Arc<shukuzo_store::Store>) -> Self {
+        Self::start(Subject::Body(Arc::clone(store)))
     }
 
     pub(crate) fn passes(&self) -> usize {
         self.0.passes.load(Ordering::Relaxed)
+    }
+
+    fn start(subject: Subject) -> Self {
+        let watched = Arc::new(Watched { subject, passes: AtomicUsize::new(0) });
+        WATCHED.lock().push(Arc::clone(&watched));
+        Self(watched)
     }
 }
 

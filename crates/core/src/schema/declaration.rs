@@ -102,18 +102,18 @@ pub struct Wire<T> {
 }
 
 /// The validated SCALE bit layout. Its code is the store byte count and the order bit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bits(pub Format);
 
 impl Encode for Bits {
-    fn encode_to<T: Output + ?Sized>(&self, output: &mut T) {
+    fn encode_to<T: Output + ?Sized>(&self, dest: &mut T) {
         let bytes = match self.0.store {
             StoreFormat::U8 => 1_u8,
             StoreFormat::U16 => 2,
             StoreFormat::U32 => 4,
             StoreFormat::U64 => 8,
         };
-        (bytes, self.0.order == OrderFormat::Msb0).encode_to(output);
+        (bytes, self.0.order == OrderFormat::Msb0).encode_to(dest);
     }
 }
 
@@ -181,6 +181,8 @@ pub enum Tree {
     /// The zero-based position of a recursive type in this declaration's definitions.
     Recursive(u32),
 }
+
+const _: () = assert!(size_of::<Tree>() == 40, "a declaration holds its tag, path and child");
 
 /// The account paths of a single address. Only one match selects a decoder.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
@@ -444,7 +446,7 @@ impl<'runtime> Compiler<'runtime> {
     /// Closes cycles after compiling the roots. A back edge always names an existing slot.
     pub fn finish<T>(mut self, root: T) -> Result<Wire<T>, SchemaError> {
         let mut definitions = Vec::with_capacity(self.pending.len());
-        // Each distinct recursive type enters pending once.
+        // Bound: consume one distinct registry id until none remain or a definition fails.
         while let Some(&id) = self.pending.get(definitions.len()) {
             definitions.push(self.definition(id)?);
         }
@@ -480,13 +482,6 @@ impl<'runtime> Compiler<'runtime> {
     ) -> Result<Tree, SchemaError> {
         let registry = self.runtime.registry();
         let below = schema::deeper(id, depth)?;
-        let named = |tree| {
-            if ty.path.segments.is_empty() {
-                tree
-            } else {
-                Tree::Named { path: ty.path.clone(), inner: Box::new(tree) }
-            }
-        };
         match &ty.type_def {
             TypeDef::Primitive(value) => Ok(Tree::Primitive(value.clone())),
             TypeDef::Composite(record) => {
@@ -505,7 +500,7 @@ impl<'runtime> Compiler<'runtime> {
                         inner: Box::new(self.node(field.ty.id, below)?),
                     });
                 }
-                Ok(named(Tree::Record(self.fields_tree(id, &record.fields, below)?)))
+                Ok(named(&ty.path, Tree::Record(self.fields_tree(id, &record.fields, below)?)))
             }
             TypeDef::Tuple(tuple) => {
                 let mut fields = Vec::with_capacity(tuple.fields.len());
@@ -528,7 +523,7 @@ impl<'runtime> Compiler<'runtime> {
                     });
                 }
                 arms.sort_unstable_by_key(|arm| arm.index);
-                Ok(named(Tree::Enum(arms)))
+                Ok(named(&ty.path, Tree::Enum(arms)))
             }
             TypeDef::Sequence(value) => self.list_tree(value.type_param.id, None, below),
             TypeDef::Array(value) => {
@@ -566,7 +561,7 @@ pub enum Variants<'tree> {
     Option(&'tree Tree),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum Payload<'tree> {
     Unit,
     Single(&'tree Tree),
@@ -574,7 +569,7 @@ pub(crate) enum Payload<'tree> {
 }
 
 /// A declared discriminant, label and payload in wire order.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct Choice<'tree> {
     /// The encoded tag.
     pub index: u8,
@@ -584,14 +579,6 @@ pub struct Choice<'tree> {
 }
 
 impl<'tree> Variants<'tree> {
-    fn of(tree: &'tree Tree) -> Option<Self> {
-        match tree.body() {
-            Tree::Enum(arms) => Some(Self::Enum(arms)),
-            Tree::Option(inner) => Some(Self::Option(inner)),
-            _ => None,
-        }
-    }
-
     /// The same arm order used by the variant walk and its dispatch table.
     pub fn choices(self) -> impl ExactSizeIterator<Item = Choice<'tree>> + Clone {
         let count = match self {
@@ -610,6 +597,26 @@ impl<'tree> Variants<'tree> {
                 Choice { index: 1, name: "Some", payload: Payload::Single(inner) }
             }
         })
+    }
+
+    fn of(tree: &'tree Tree) -> Option<Self> {
+        match tree.body() {
+            Tree::Enum(arms) => Some(Self::Enum(arms)),
+            Tree::Option(inner) => Some(Self::Option(inner)),
+            Tree::Primitive(_)
+            | Tree::Account
+            | Tree::ModuleError
+            | Tree::Bytes(_)
+            | Tree::List { length: _, element: _ }
+            | Tree::Record(_)
+            | Tree::Compact(_)
+            | Tree::Named { path: _, inner: _ }
+            | Tree::Wrapper { path: _, inner: _ }
+            | Tree::Bits(_)
+            | Tree::OuterCall
+            | Tree::OuterEvent
+            | Tree::Recursive(_) => None,
+        }
     }
 }
 
@@ -647,7 +654,20 @@ enum Cardinality {
     Repeated,
 }
 
+fn named(path: &Path<PortableForm>, tree: Tree) -> Tree {
+    if path.segments.is_empty() {
+        tree
+    } else {
+        Tree::Named { path: path.clone(), inner: Box::new(tree) }
+    }
+}
+
 impl Tree {
+    /// The structural declaration, retaining single-field wrappers.
+    pub fn body(&self) -> &Self {
+        if let Self::Named { inner, path: _ } = self { inner } else { self }
+    }
+
     /// The paths that reach an account in the declared address, in encoding order.
     fn address(&self, account: Option<u32>) -> Address {
         let Some(id) = account else { return Address::None };
@@ -690,11 +710,6 @@ impl Tree {
             _ => Address::Several(found),
         }
     }
-
-    /// The structural declaration, retaining single-field wrappers.
-    pub fn body(&self) -> &Self {
-        if let Self::Named { inner, path: _ } = self { inner } else { self }
-    }
 }
 
 fn places<'tree>(
@@ -728,7 +743,7 @@ pub fn variants(
     Ok(&value.variants)
 }
 
-pub(super) fn fields_named(id: u32, fields: &[Field<PortableForm>]) -> Result<(), SchemaError> {
+pub(crate) fn fields_named(id: u32, fields: &[Field<PortableForm>]) -> Result<(), SchemaError> {
     let mut names = BTreeSet::new();
     for (index, field) in fields.iter().enumerate() {
         let name = match &field.name {
@@ -742,7 +757,7 @@ pub(super) fn fields_named(id: u32, fields: &[Field<PortableForm>]) -> Result<()
     Ok(())
 }
 
-pub(super) fn bits(
+pub(crate) fn bits(
     registry: &PortableRegistry,
     id: u32,
     value: &scale_info::TypeDefBitSequence<PortableForm>,

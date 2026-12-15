@@ -50,7 +50,7 @@ impl Reuse {
         if declared.functions.remove(&mut state).is_err() {
             return;
         }
-        for name in super::series::NAMES {
+        for name in crate::session::series::NAMES {
             drop(state.deregister_udf(name));
         }
         state.register_catalog_list(Arc::new(MemoryCatalogProviderList::new()));
@@ -60,9 +60,8 @@ impl Reuse {
             return;
         }
         let Some(mut idle) = slot.0.try_lock() else { return };
-        let previous = idle.replace(state);
+        let _previous_guard = idle.replace(state);
         drop(idle);
-        drop(previous);
     }
 }
 
