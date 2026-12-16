@@ -24,7 +24,8 @@ use sp_core::H256;
 use sp_runtime::DigestItem;
 use sp_runtime::traits::Header as _;
 
-use crate::service::{Client, ConsensusMode, Import, TransactionPool};
+use crate::service::consensus::ConsensusMode;
+use crate::service::{Client, Import, TransactionPool};
 
 /// The Aura and BABE verifiers and block imports of Subtensor's import queue.
 ///

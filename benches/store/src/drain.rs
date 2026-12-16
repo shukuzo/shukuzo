@@ -24,7 +24,8 @@ pub(crate) fn run() {
             // drained and closed here, so the measured call drains the next batch alone.
             let mut batch = Vec::new();
             for block in blocks.by_ref() {
-                let last = (block.number() + 1).is_multiple_of(shukuzo_store::SEGMENT_BLOCKS);
+                let last =
+                    (block.number() + 1).is_multiple_of(shukuzo_store::limits::SEGMENT_BLOCKS);
                 batch.push(slice.hold(&preparation, block));
                 if last {
                     break;
@@ -33,7 +34,7 @@ pub(crate) fn run() {
             slice.finalize(batch);
             slice.store.close_all().unwrap();
             let batch: Vec<_> = blocks
-                .take(shukuzo_store::SEGMENT_BLOCKS as usize)
+                .take(shukuzo_store::limits::SEGMENT_BLOCKS as usize)
                 .map(|block| slice.hold(&preparation, block))
                 .collect();
             slice.finalize(batch);

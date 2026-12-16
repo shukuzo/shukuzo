@@ -7,7 +7,7 @@ use std::sync::Arc;
 use scale_info::Path;
 use scale_info::form::PortableForm;
 use shukuzo_core::decode::DecodeError;
-use shukuzo_core::decode::program::Binding;
+use shukuzo_core::decode::program::declared::Binding;
 use shukuzo_core::extrinsic::Envelope;
 use shukuzo_core::extrinsic::table::Signer;
 use shukuzo_core::memory::Charge;
@@ -28,12 +28,20 @@ type Outer = Option<Result<Arc<Wire<Tree>>, Arc<Unread>>>;
 /// A declaration with the symbolic children used by this runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolved {
-    /// The name's own definition, shared across every interval it spans.
-    pub definition: Arc<Definition>,
-    pub(crate) outer: [Outer; 2],
+    definition: Arc<Definition>,
+    outer: [Outer; 2],
 }
 
 impl Resolved {
+    /// The name's own definition, shared across every interval it spans.
+    pub fn definition(&self) -> &Arc<Definition> {
+        &self.definition
+    }
+
+    pub(crate) fn outers(&self) -> &[Outer; 2] {
+        &self.outer
+    }
+
     /// Requires the designated outer only when binding a value that uses it.
     pub fn outer(&self, kind: OuterEnum) -> Result<&Arc<Wire<Tree>>, StoreError> {
         let (layout, name) = match kind {
@@ -89,12 +97,47 @@ impl Resolved {
     }
 
     /// The extrinsic envelope held by an extension declaration.
-    pub fn envelope(&self) -> &Wire<Envelope> {
+    pub fn envelope(&self) -> &Wire<Envelope<Tree>> {
         let Definition::Extension(envelope) = self.definition.as_ref() else {
             unreachable!("an extension name declares an envelope")
         };
         envelope
     }
+
+    /// The event source's record, its unique direct event member, and that member's field index.
+    pub fn event_record(&self) -> Result<EventRecord<'_>, StoreError> {
+        let Definition::Storage { entry, prefix: _ } = self.definition.as_ref() else {
+            return Err(StoreError::UnsupportedEventShape);
+        };
+        let (tree, mut direct) = crate::schema::events::members(&entry.root.value)
+            .ok_or(StoreError::UnsupportedEventShape)?;
+        let (Some((position, event)), None) = (direct.next(), direct.next()) else {
+            return Err(StoreError::UnsupportedEventShape);
+        };
+        Ok(EventRecord { record: self.bind(tree, &entry.definitions)?, event, position })
+    }
+
+    /// Which outer event pallet indices wrap a pallet event enum.
+    pub fn event_keyed(&self) -> Result<[bool; crate::schema::events::OUTER_VARIANTS], StoreError> {
+        let Some(outer) = self.outer[1].as_ref() else {
+            return Err(StoreError::UnsupportedEventShape);
+        };
+        let outer = outer
+            .as_deref()
+            .map_err(|reason| StoreError::UnreadDeclaration(Box::new((**reason).clone())))?;
+        crate::schema::events::keyed(outer)
+    }
+}
+
+/// A bound event record and its unique direct event field.
+#[derive(Debug, Clone, Copy)]
+pub struct EventRecord<'tree> {
+    /// The record in the selected runtime.
+    pub record: Binding<'tree>,
+    /// The direct event member.
+    pub event: &'tree Tree,
+    /// The member's position in the record.
+    pub position: usize,
 }
 
 /// A former prefix of this name, still present in storage after the declaration changed.
@@ -232,7 +275,7 @@ fn row_of(
     let definition = match step {
         Some(Declaration { prefix, data: Ok(data) }) => {
             charge.grow(history::arc_bytes::<Definition>())?;
-            let definition = Definition::read(kind, prefix, &data, charge)?;
+            let definition = Definition::read(kind, prefix.as_ref(), &data, charge)?;
             references = definition.references();
             Ok(Some(Arc::new(definition)))
         }
@@ -529,11 +572,11 @@ impl<'read> Point<'read> {
         table: &'read DeclarationsTable,
         prepared: &redb::ReadOnlyTable<[u8; code::HASH_BYTES], &'static [u8]>,
         state: u32,
-        code: [u8; code::HASH_BYTES],
+        code: &[u8; code::HASH_BYTES],
         mut charge: Charge,
     ) -> Result<Self, StoreError> {
         let Selected { resolution: Some(Ok(outcomes)), spec: _, metadata: _ } =
-            selected(prepared, &code, &mut charge)?
+            selected(prepared, code, &mut charge)?
         else {
             return Err(StoreError::RecordMismatch);
         };
@@ -738,7 +781,7 @@ pub(crate) fn visit<F: FnMut(RangeInclusive<u32>, Runtime) -> Result<bool, Store
     read: &redb::ReadTransaction,
     blocks: &RangeInclusive<u32>,
     head: u32,
-    mut visit: F,
+    mut emit: F,
 ) -> Result<(), StoreError> {
     if blocks.is_empty() || *blocks.start() > head {
         return Ok(());
@@ -749,7 +792,7 @@ pub(crate) fn visit<F: FnMut(RangeInclusive<u32>, Runtime) -> Result<bool, Store
     for selection in code::declared::selections(&table, code::state(head).0)? {
         let (state, runtime) = selection?;
         if state != 0 {
-            if state >= *blocks.start() && !visit(first..=state, current)? {
+            if state >= *blocks.start() && !emit(first..=state, current)? {
                 return Ok(());
             }
             if state >= *blocks.end() {
@@ -759,7 +802,7 @@ pub(crate) fn visit<F: FnMut(RangeInclusive<u32>, Runtime) -> Result<bool, Store
         }
         current = runtime;
     }
-    let _ = visit(first..=head, current)?;
+    let _ = emit(first..=head, current)?;
     Ok(())
 }
 
@@ -1137,4 +1180,13 @@ pub(crate) fn errors_at(
         states: valid_from..=valid_until,
         state: ErrorDeclarations::Typed { entries: collector.entries, unread: collector.unread },
     })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn resolved(definition: Arc<Definition>, outer: [Outer; 2]) -> Resolved {
+        Resolved { definition, outer }
+    }
 }

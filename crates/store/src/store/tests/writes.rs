@@ -405,7 +405,7 @@ fn database_backend_counts_every_write() {
     let path = directory.path().join("store.redb");
     let registry = Registry::new();
     let writes = crate::metrics::Writes::build(crate::sync::testing::observed).unwrap();
-    writes.register(&registry).unwrap();
+    writes.export(&registry).unwrap();
     let backend =
         crate::store::FileBackend { file: fs::File::create_new(&path).unwrap(), path, writes };
     backend.write(0, &[1; 100]).unwrap();

@@ -15,7 +15,8 @@ use sp_core::Pair as _;
 use sp_core::crypto::{ByteArray as _, key_types};
 use sp_keystore::Keystore as _;
 
-use crate::service::{Consensus, Service};
+use crate::service::Service;
+use crate::service::consensus::Consensus;
 
 pub(crate) fn module(partial: &Service, store: &Arc<Store>) -> RpcModule<()> {
     let mut module = crate::rpc::keystore::babe::module(
@@ -146,7 +147,7 @@ async fn babe_authorship_uses_received_state_without_constructing_consensus() {
     let engines = &partial.parts.consensus;
     let publication = engines.state();
     let selected = Arc::clone(&*publication.borrow());
-    assert!(matches!(selected.as_ref(), crate::service::ConsensusMode::Aura));
+    assert!(matches!(selected.as_ref(), crate::service::consensus::ConsensusMode::Aura));
     let rpc = module(&partial, &store);
     assert_eq!(unchanged(&rpc, engines).await["error"]["message"], json!("Method not found"));
     let before = crate::service::engines::tests::constructions(&engines.engines);

@@ -1,3 +1,5 @@
+//! Fixtures and observations shared by store and node tests.
+//!
 //! Test-only access to store snapshots, readers and fixtures.
 
 use core::ops::RangeInclusive;
@@ -37,7 +39,7 @@ const FOOTER_BYTES: usize = 128;
 /// Opens a new store at `path` with the fixed hasher, a 64 MiB cache and [`RANDOMNESS`].
 pub fn open(
     path: &Path,
-    chain: impl Into<crate::chain::Request>,
+    chain: crate::chain::Request,
     pruning: Option<Pruning>,
     effects: crate::sync::Effects,
 ) -> Arc<Store> {

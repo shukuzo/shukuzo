@@ -1345,7 +1345,7 @@ pub(crate) mod tests {
         assert_eq!(peak, 0, "with, exists and value_hash allocate nothing on cache hits");
 
         let huge = vec![0xEE; 4 << 20];
-        let changes_b2 = crate::changes::Changes::new(
+        let changes_b2 = crate::changes::Changes::try_new(
             2,
             sp_storage::StateVersion::V1,
             vec![
@@ -1358,7 +1358,7 @@ pub(crate) mod tests {
                 Vec::from(child.as_slice()),
                 vec![(Vec::from(b"ck".as_slice()), Some(Vec::from(b"cv2".as_slice())))],
             )],
-            Vec::new(),
+            &[],
         )
         .unwrap();
         values.advance(&b1, &b2, &changes_b2);
@@ -1394,12 +1394,12 @@ pub(crate) mod tests {
             Some(Some(StorageBytes::inline(Vec::from(b"fork-v".as_slice()))))
         );
 
-        let changes_reorg = crate::changes::Changes::new(
+        let changes_reorg = crate::changes::Changes::try_new(
             3,
             sp_storage::StateVersion::V1,
             vec![(Vec::from(b"keep".as_slice()), Some(Vec::from(b"reorg".as_slice())))],
             Vec::new(),
-            Vec::new(),
+            &[],
         )
         .unwrap();
         values.advance(&fork_b2, &b3, &changes_reorg);

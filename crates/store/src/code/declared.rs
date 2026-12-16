@@ -15,10 +15,10 @@ pub(crate) mod compile;
 pub(crate) mod definition;
 pub(crate) mod reader;
 
-pub use definition::{Arm, Constant, Definition, Domain, Method, Storage};
+pub use definition::{Arm, Constant, Definition, Domain, Hashers, Method, Storage};
 use parity_scale_codec::{Decode, Encode};
 pub use reader::{
-    ErrorArm, ErrorDeclarations, ErrorEntry, ErrorsAt, Resolved, Retained, UnreadError,
+    ErrorArm, ErrorDeclarations, ErrorEntry, ErrorsAt, EventRecord, Resolved, Retained, UnreadError,
 };
 use redb::{ReadableTable as _, TableDefinition, WriteTransaction};
 pub use shukuzo_core::extrinsic::Envelope;
@@ -573,7 +573,7 @@ pub(crate) fn admit<B: AsRef<[u8]>, F: FnOnce() -> Result<Option<B>, StoreError>
     blob: F,
 ) -> Result<(), StoreError> {
     let codes = write.open_table(history::IDENTITIES)?;
-    let Some(identity) = history::recorded::<CodeHash>(&codes, block)? else {
+    let Some(identity) = history::recorded::<CodeHash, _>(&codes, block)? else {
         return Err(StoreError::MissingRecord);
     };
     let next = match block.checked_add(1) {

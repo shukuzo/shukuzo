@@ -13,7 +13,8 @@ use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v15, v16};
 use parity_scale_codec::{Compact, DecodeAll as _, Encode};
 use scale_info::{MetaType, TypeDef, TypeInfo};
 use shukuzo_core::decode::DecodeError;
-use shukuzo_core::decode::program::{Binding, Program};
+use shukuzo_core::decode::program::Program;
+use shukuzo_core::decode::program::declared::Binding;
 use shukuzo_core::error::ErrorKind;
 use shukuzo_core::extrinsic::table::DeclaredBody;
 use shukuzo_core::extrinsic::{Envelope, ExtrinsicError};
@@ -634,7 +635,7 @@ fn nested_calls_close_to_runtime_depth() {
         outer: [Some(&outer_call), None],
     };
     let mut charge = Charge::default();
-    let call_decl = Declaration::bound("call", binding, &mut charge).unwrap();
+    let call_decl = Declaration::bound("call", &binding, &mut charge).unwrap();
     let call_domain = Domain::new_charged(&[call_decl], &mut charge).unwrap();
     let call_program = Program::declared(&binding, &call_domain.selection(), &mut charge).unwrap();
     let nested = |depth: usize| {

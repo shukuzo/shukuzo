@@ -518,7 +518,8 @@ fn fold_body(
         .iter()
         .map(|index| index::Wanted::new(index, &[], block..=block, Occurrence::Signers))
         .collect();
-    let declarations = [(block..=block, signer.cloned())];
+    let declarations =
+        [crate::close::changes::BodyRun { blocks: block..=block, signer: signer.cloned() }];
     let bare = body(Preamble::Bare(4));
     let count = Compact(position + 1).encode();
     let mut parts = vec![count.as_slice()];
@@ -880,8 +881,8 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
                 &state,
                 crate::close::Region { kind: &kind, rows: Some(&rows) },
                 crate::file::Range::Snapshot(10),
-                output,
-                None
+                None,
+                output
             )
             .unwrap()
             .is_some()
@@ -1529,7 +1530,10 @@ fn closing_and_kept_file_index_rows_are_equal() {
     let schemas = vec![(4091..=4093, declared(false)), (4094..=4095, declared(true))];
     assert!(schemas[0].1.as_ref().unwrap().sources.contains_key(&entry("First")));
     assert!(!schemas[1].1.as_ref().unwrap().sources.contains_key(&entry("First")));
-    let declarations = [(4091..=4095, signer_of(&evented::<RuntimeEvent>(false, true, false)))];
+    let declarations = [crate::close::changes::BodyRun {
+        blocks: 4091..=4095,
+        signer: signer_of(&evented::<RuntimeEvent>(false, true, false)),
+    }];
     let occurrences = [Occurrence::Keys, Occurrence::Events, Occurrence::Signers];
     let regions: Vec<_> = [4092..=4095, 4094..=4095]
         .into_iter()
@@ -1657,31 +1661,8 @@ fn closing_and_kept_file_index_rows_are_equal() {
     }
 }
 
-#[expect(trivial_numeric_casts, reason = "the Encode derive casts variant indices to usize")]
 #[test]
 fn a_trailing_unit_outside_the_event_arm_is_not_posted() {
-    #[derive(Encode, TypeInfo)]
-    struct TrailingUnit;
-    #[derive(Encode, TypeInfo)]
-    enum UnitPhase {
-        ApplyExtrinsic(u32),
-        Finalization,
-    }
-    #[derive(Encode, TypeInfo)]
-    enum UnitEvent {
-        With(TrailingUnit),
-        Empty,
-    }
-    #[derive(Encode, TypeInfo)]
-    enum UnitOuter {
-        Keys(UnitEvent),
-    }
-    #[derive(Encode, TypeInfo)]
-    struct TrailingRecord {
-        phase: UnitPhase,
-        event: UnitOuter,
-        trailing: TrailingUnit,
-    }
     let metadata: RuntimeMetadataPrefixed = v15::RuntimeMetadataV15::new(
         vec![v15::PalletMetadata {
             name: "Pallet",
@@ -1827,3 +1808,8 @@ fn a_trailing_unit_outside_the_event_arm_is_not_posted() {
 mod readiness;
 
 mod boundary;
+
+#[expect(trivial_numeric_casts, reason = "the Encode derive casts variant indices to usize")]
+mod trailing;
+
+use trailing::{TrailingRecord, TrailingUnit, UnitEvent, UnitOuter, UnitPhase};

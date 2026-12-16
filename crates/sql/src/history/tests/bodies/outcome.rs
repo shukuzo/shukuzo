@@ -1,24 +1,29 @@
-use super::{Call, Ledger, Phase};
-use crate::history::tests;
-use crate::session::{Head, Session};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use arrow::array::{Array as _, AsArray as _, RecordBatch};
 use arrow::datatypes::{DataType, Decimal256Type, Schema, UInt32Type, i256};
-use datafusion::common::ParamValues;
+use arrow_flight::decode::FlightRecordBatchStream;
+use arrow_flight::flight_service_server::FlightService as _;
+use arrow_flight::sql::{CommandGetTables, CommandStatementQuery, ProstMessageExt as _};
+use arrow_flight::{FlightDescriptor, SchemaResult};
 use datafusion::dataframe::DataFrame;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, PeakRecordingPool};
 use frame_metadata::{RuntimeMetadataPrefixed, v15};
 use futures::TryStreamExt as _;
 use parity_scale_codec::{Compact, Encode};
-use scale_info::{MetaType, TypeDef, TypeDefPrimitive, TypeInfo, meta_type};
+use scale_info::{MetaType, TypeDef, TypeDefPrimitive, TypeInfo};
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::file::{Kind, Storage};
 use shukuzo_store::pruning::Pruning;
-use shukuzo_test_support::runtime::metadata_code;
 use sp_core::crypto::{AccountId32, Ss58Codec as _};
 use sp_runtime::generic::Preamble;
 use sp_runtime::{MultiAddress, OpaqueExtrinsic};
-use sp_storage::well_known_keys::CODE;
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use sp_storage::well_known_keys;
+
+use crate::history::tests;
+use crate::history::tests::bodies::{Call, Ledger, Phase};
+use crate::session::{Head, Session};
 
 #[derive(Encode, TypeInfo)]
 struct Record<E: TypeInfo + 'static> {
@@ -100,14 +105,14 @@ fn pallet(name: &'static str, index: u8) -> v15::PalletMetadata {
 }
 
 fn declaration<E: TypeInfo + 'static>(payment: Option<MetaType>, record: bool) -> Vec<u8> {
-    metadata_code(1, 1, metadata::<E>(payment, record).into())
+    shukuzo_test_support::runtime::metadata_code(1, 1, metadata::<E>(payment, record).into())
 }
 
 fn metadata<E: TypeInfo + 'static>(
     payment: Option<MetaType>,
     record: bool,
 ) -> v15::RuntimeMetadataV15 {
-    declaration_with::<E>(payment, record, meta_type::<AccountId32>(), Vec::new())
+    declaration_with::<E>(payment, record, scale_info::meta_type::<AccountId32>(), Vec::new())
 }
 
 fn declaration_with<E: TypeInfo + 'static>(
@@ -117,13 +122,13 @@ fn declaration_with<E: TypeInfo + 'static>(
     mut entries: Vec<v15::StorageEntryMetadata>,
 ) -> v15::RuntimeMetadataV15 {
     let mut ledger = pallet("Ledger", 7);
-    ledger.calls = Some(v15::PalletCallMetadata { ty: meta_type::<Ledger>() });
-    ledger.error = Some(v15::PalletErrorMetadata { ty: meta_type::<LedgerError>() });
+    ledger.calls = Some(v15::PalletCallMetadata { ty: scale_info::meta_type::<Ledger>() });
+    ledger.error = Some(v15::PalletErrorMetadata { ty: scale_info::meta_type::<LedgerError>() });
     if record {
         entries.push(v15::StorageEntryMetadata {
             name: "Journal",
             modifier: v15::StorageEntryModifier::Default,
-            ty: v15::StorageEntryType::Plain(meta_type::<Vec<Record<E>>>()),
+            ty: v15::StorageEntryType::Plain(scale_info::meta_type::<Vec<Record<E>>>()),
             default: Vec::<u8>::new().encode(),
             docs: Vec::new(),
         });
@@ -132,7 +137,7 @@ fn declaration_with<E: TypeInfo + 'static>(
         ledger.storage = Some(v15::PalletStorageMetadata { prefix: "Records", entries });
     }
     let mut system = pallet("System", 3);
-    system.event = Some(v15::PalletEventMetadata { ty: meta_type::<System>() });
+    system.event = Some(v15::PalletEventMetadata { ty: scale_info::meta_type::<System>() });
     let mut pallets = vec![ledger, system];
     if let Some(payment) = payment {
         let mut fees = pallet("TransactionPayment", 9);
@@ -144,17 +149,17 @@ fn declaration_with<E: TypeInfo + 'static>(
         v15::ExtrinsicMetadata {
             version: 4,
             address_ty,
-            call_ty: meta_type::<Call>(),
-            signature_ty: meta_type::<[u8; 64]>(),
-            extra_ty: meta_type::<()>(),
+            call_ty: scale_info::meta_type::<Call>(),
+            signature_ty: scale_info::meta_type::<[u8; 64]>(),
+            extra_ty: scale_info::meta_type::<()>(),
             signed_extensions: Vec::new(),
         },
-        meta_type::<()>(),
+        scale_info::meta_type::<()>(),
         Vec::new(),
         v15::OuterEnums {
-            call_enum_ty: meta_type::<Call>(),
-            event_enum_ty: meta_type::<E>(),
-            error_enum_ty: meta_type::<()>(),
+            call_enum_ty: scale_info::meta_type::<Call>(),
+            event_enum_ty: scale_info::meta_type::<E>(),
+            error_enum_ty: scale_info::meta_type::<()>(),
         },
         v15::CustomMetadata { map: BTreeMap::new() },
     )
@@ -172,7 +177,7 @@ async fn open(
     count: usize,
 ) -> (shukuzo_test_utils::directory::Scratch, Session) {
     let key = frame_decode::storage::encode_storage_key_prefix("Records", "Journal").to_vec();
-    let parent = BTreeMap::from([(CODE.to_vec(), runtime)]);
+    let parent = BTreeMap::from([(well_known_keys::CODE.to_vec(), runtime)]);
     let mut written = parent.clone();
     if let Some(events) = events {
         let _ = written.insert(key, events);
@@ -208,8 +213,7 @@ fn fee(index: u32, actual_fee: u128, tip: u128) -> (Phase, Event) {
 }
 
 async fn refusal(session: &Session, sql: &str, fragments: &[&str]) {
-    let parameters = ParamValues::List(Vec::new());
-    let error = match session.prepare(sql, parameters, false).await {
+    let error = match session.prepare(sql, Vec::new(), false).await {
         Ok((plan, _statement)) => {
             DataFrame::new(session.state().clone(), plan).collect().await.unwrap_err()
         }
@@ -230,7 +234,9 @@ enum Address {
 
 #[tokio::test]
 async fn a_list_of_accounts_does_not_declare_one_signer() {
-    for address in [meta_type::<[AccountId32; 2]>(), meta_type::<Vec<AccountId32>>()] {
+    for address in
+        [scale_info::meta_type::<[AccountId32; 2]>(), scale_info::meta_type::<Vec<AccountId32>>()]
+    {
         let declared = declaration_with::<Event>(None, true, address, Vec::new());
         let original = RuntimeMetadataPrefixed::from(declared);
         let metadata = shukuzo_store::runtime::Metadata::try_new(&original.encode()).unwrap();
@@ -240,7 +246,8 @@ async fn a_list_of_accounts_does_not_declare_one_signer() {
             Ok(shukuzo_core::schema::declaration::Address::Several(vec!["address[]".into()]))
         );
         assert_eq!(outcomes.signer(), None);
-        let (_directory, mut session) = open(metadata_code(1, 1, original), None, 1).await;
+        let (_directory, mut session) =
+            open(shukuzo_test_support::runtime::metadata_code(1, 1, original), None, 1).await;
         let rows =
             tests::rows(&mut session, "SELECT address FROM extrinsics WHERE block = 4094").await;
         assert_eq!(rows.num_rows(), 1);
@@ -250,8 +257,10 @@ async fn a_list_of_accounts_does_not_declare_one_signer() {
 
 #[tokio::test]
 async fn only_signed_account_requires_one_declared_account_in_the_address() {
-    let none = declaration_with::<Event>(None, true, meta_type::<[u8; 20]>(), Vec::new());
-    let several = declaration_with::<Event>(None, true, meta_type::<Address>(), Vec::new());
+    let none =
+        declaration_with::<Event>(None, true, scale_info::meta_type::<[u8; 20]>(), Vec::new());
+    let several =
+        declaration_with::<Event>(None, true, scale_info::meta_type::<Address>(), Vec::new());
     let mut twin = several.clone();
     let types = &mut twin.types.types;
     let mut account = types
@@ -283,7 +292,8 @@ async fn only_signed_account_requires_one_declared_account_in_the_address() {
         let outcomes = meta.resolution().as_ref().unwrap();
         assert_eq!(outcomes.address, Ok(expected.clone()));
         assert_eq!(outcomes.signer(), None);
-        let (_directory, mut session) = open(metadata_code(1, 1, original), None, 1).await;
+        let (_directory, mut session) =
+            open(shukuzo_test_support::runtime::metadata_code(1, 1, original), None, 1).await;
         let sql = if matches!(expected, shukuzo_core::schema::declaration::Address::Several(_)) {
             "SELECT address.\"Id\", address.\"Raw\" FROM extrinsics WHERE block = 4094"
         } else {
@@ -304,8 +314,11 @@ async fn the_call_rule_precedes_the_body_table_at_the_head_and_in_history() {
         let call = params.iter().find(|param| param.name == "Call").unwrap().clone();
         params.retain(|param| param.name != "Call");
         params.extend(core::iter::repeat_n(call, count));
-        let bad = BTreeMap::from([(CODE.to_vec(), metadata_code(7, 1, metadata))]);
-        let good = BTreeMap::from([(CODE.to_vec(), tests::code(Vec::new()))]);
+        let bad = BTreeMap::from([(
+            well_known_keys::CODE.to_vec(),
+            shukuzo_test_support::runtime::metadata_code(7, 1, metadata),
+        )]);
+        let good = BTreeMap::from([(well_known_keys::CODE.to_vec(), tests::code(Vec::new()))]);
         for (head, last) in [(&bad, 4095), (&good, 4094)] {
             let (_directory, store, _, _) = tests::imported(
                 vec![bad.clone(), head.clone(), head.clone()],
@@ -350,7 +363,7 @@ async fn only_the_selected_family_requires_its_declaration() {
         } else {
             native.pallets[0].event = Some(v15::PalletEventMetadata { ty: u32::MAX.into() });
         }
-        let runtime = metadata_code(1, 1, native.into());
+        let runtime = shukuzo_test_support::runtime::metadata_code(1, 1, native.into());
         let (_directory, mut session) = open(runtime, Some(records(vec![passed(0)])), 1).await;
         let sql = "SELECT value FROM calls.Ledger.Empty WHERE block = 4094";
         if call {
@@ -364,7 +377,7 @@ async fn only_the_selected_family_requires_its_declaration() {
 #[tokio::test]
 async fn outer_names_follow_the_declared_tags() {
     let (_directory, mut session) = open(
-        declaration::<Event>(Some(meta_type::<Payment>()), true),
+        declaration::<Event>(Some(scale_info::meta_type::<Payment>()), true),
         Some(records(vec![passed(0)])),
         1,
     )
@@ -393,31 +406,25 @@ async fn point_schema_and_rows_refuse_the_same_unread_declaration() {
         value: native.ty,
     };
     storage.entries.push(invalid);
-    let first = metadata_code(7, 1, native.clone().into());
+    let first = shukuzo_test_support::runtime::metadata_code(7, 1, native.clone().into());
     let entry = &mut native.pallets[0].storage.as_mut().unwrap().entries[1];
-    let v15::StorageEntryType::Map { key, .. } = &mut entry.ty else { unreachable!() };
+    let v15::StorageEntryType::Map { key, hashers: _, value: _ } = &mut entry.ty else {
+        unreachable!()
+    };
     *key = u32::MAX.into();
-    let last = metadata_code(8, 1, native.into());
-    let states = [first, last.clone(), last].map(|code| BTreeMap::from([(CODE.to_vec(), code)]));
+    let last = shukuzo_test_support::runtime::metadata_code(8, 1, native.into());
+    let states = [first, last.clone(), last]
+        .map(|code| BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]));
     let (_directory, store, _, _) =
         tests::imported(Vec::from(states), Default::default(), None, &[], false);
     let session = tests::session(&store, 64 << 20).await;
     let sql = r#"SELECT * FROM "Ledger"."Invalid""#;
-    let rows =
-        session.prepare(sql, ParamValues::List(Vec::new()), false).await.expect_err("unread point");
+    let rows = session.prepare(sql, Vec::new(), false).await.expect_err("unread point");
     let filtered = session
-        .prepare(
-            "SELECT value FROM changes.Ledger.Invalid WHERE block = 4095",
-            ParamValues::List(Vec::new()),
-            false,
-        )
+        .prepare("SELECT value FROM changes.Ledger.Invalid WHERE block = 4095", Vec::new(), false)
         .await
         .expect_err("filtered unread range");
-    let fields = session
-        .schema(sql, ParamValues::List(Vec::new()))
-        .await
-        .err()
-        .expect("unread point schema");
+    let fields = session.schema(sql, Vec::new()).await.err().expect("unread point schema");
     let expected = "Ledger.Invalid over blocks 4095 to 4095: the runtime of these blocks (spec 8) declares a storage entry this node does not read (runtime metadata does not describe its storage: Cannot find type ID 4294967295 for Ledger.Invalid).";
     for error in [rows, fields, filtered] {
         assert_eq!(crate::error::wording(&error).to_string(), expected);
@@ -426,12 +433,13 @@ async fn point_schema_and_rows_refuse_the_same_unread_declaration() {
 
 #[tokio::test]
 async fn an_unreadable_envelope_allows_session_opening_and_positions_and_names_its_cause() {
-    let mut bad = declaration_with::<Event>(None, true, meta_type::<[u8; 20]>(), Vec::new());
+    let mut bad =
+        declaration_with::<Event>(None, true, scale_info::meta_type::<[u8; 20]>(), Vec::new());
     bad.extrinsic.signature_ty = u32::MAX.into();
-    let bad_code = metadata_code(7, 1, bad.into());
+    let bad_code = shukuzo_test_support::runtime::metadata_code(7, 1, bad.into());
     let good_code = declaration::<Event>(None, true);
     let states = [bad_code.clone(), bad_code.clone(), bad_code]
-        .map(|code| BTreeMap::from([(CODE.to_vec(), code)]));
+        .map(|code| BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]));
     let (_directory, store, _, _) = tests::imported(
         Vec::from(states),
         [Vec::new(), vec![body()], vec![body()]],
@@ -463,7 +471,7 @@ async fn an_unreadable_envelope_allows_session_opening_and_positions_and_names_i
         "SELECT * FROM extrinsics WHERE block = 4094",
     ] {
         let error = session
-            .prepare(sql, ParamValues::List(Vec::new()), false)
+            .prepare(sql, Vec::new(), false)
             .await
             .expect_err("unreadable envelope refuses typed reads");
         let text = crate::error::wording(&error).to_string();
@@ -473,15 +481,20 @@ async fn an_unreadable_envelope_allows_session_opening_and_positions_and_names_i
         );
     }
     let history_states = [
-        metadata_code(7, 1, {
-            let mut m = declaration_with::<Event>(None, true, meta_type::<[u8; 20]>(), Vec::new());
-            m.extrinsic.signature_ty = u32::MAX.into();
-            m.into()
+        shukuzo_test_support::runtime::metadata_code(7, 1, {
+            let mut metadata = declaration_with::<Event>(
+                None,
+                true,
+                scale_info::meta_type::<[u8; 20]>(),
+                Vec::new(),
+            );
+            metadata.extrinsic.signature_ty = u32::MAX.into();
+            metadata.into()
         }),
         good_code.clone(),
         good_code,
     ]
-    .map(|code| BTreeMap::from([(CODE.to_vec(), code)]));
+    .map(|code| BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]));
     let (_dir2, store2, _, _) = tests::imported(
         Vec::from(history_states),
         [Vec::new(), vec![body()], vec![body()]],
@@ -493,7 +506,7 @@ async fn an_unreadable_envelope_allows_session_opening_and_positions_and_names_i
     let error = session2
         .prepare(
             "SELECT address FROM extrinsics WHERE block BETWEEN 4094 AND 4095",
-            ParamValues::List(Vec::new()),
+            Vec::new(),
             false,
         )
         .await
@@ -514,21 +527,20 @@ async fn table_changes_reports_the_unread_declaration_of_the_filtered_block() {
         value: native.ty,
     };
     storage.entries.push(invalid);
-    let first = metadata_code(7, 1, native.clone().into());
+    let first = shukuzo_test_support::runtime::metadata_code(7, 1, native.clone().into());
     let entry = &mut native.pallets[0].storage.as_mut().unwrap().entries[1];
-    let v15::StorageEntryType::Map { key, .. } = &mut entry.ty else { unreachable!() };
+    let v15::StorageEntryType::Map { key, hashers: _, value: _ } = &mut entry.ty else {
+        unreachable!()
+    };
     *key = u32::MAX.into();
-    let last = metadata_code(8, 1, native.into());
-    let states = [first, last.clone(), last].map(|code| BTreeMap::from([(CODE.to_vec(), code)]));
+    let last = shukuzo_test_support::runtime::metadata_code(8, 1, native.into());
+    let states = [first, last.clone(), last]
+        .map(|code| BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]));
     let (_directory, store, _, _) =
         tests::imported(Vec::from(states), Default::default(), None, &[], false);
     let session = tests::session(&store, 64 << 20).await;
     let error = session
-        .prepare(
-            "SELECT value FROM changes.Ledger.Invalid WHERE block = 4095",
-            ParamValues::List(Vec::new()),
-            false,
-        )
+        .prepare("SELECT value FROM changes.Ledger.Invalid WHERE block = 4095", Vec::new(), false)
         .await
         .expect_err("filtered unread range");
     let expected = "Ledger.Invalid over blocks 4095 to 4095: the runtime of these blocks (spec 8) declares a storage entry this node does not read (runtime metadata does not describe its storage: Cannot find type ID 4294967295 for Ledger.Invalid).";
@@ -553,14 +565,14 @@ async fn an_event_scan_crosses_many_runtime_changes_in_the_default_pool() {
     let [first, second] = [199, 200].map(|last| {
         let mut native = metadata::<Event>(None, true);
         add_event_pallets(&mut native, last);
-        metadata_code(u32::from(last), 1, native.into())
+        shukuzo_test_support::runtime::metadata_code(u32::from(last), 1, native.into())
     });
     let key = frame_decode::storage::encode_storage_key_prefix("Records", "Journal").to_vec();
     let states: Vec<_> = (0..=128)
         .map(|block| {
             let code = if block % 2 == 0 { &first } else { &second };
             BTreeMap::from([
-                (CODE.to_vec(), code.clone()),
+                (well_known_keys::CODE.to_vec(), code.clone()),
                 (key.clone(), records(vec![passed(block)])),
             ])
         })
@@ -571,10 +583,7 @@ async fn an_event_scan_crosses_many_runtime_changes_in_the_default_pool() {
     let session = tests::session(&store, 64 << 20).await;
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
     let mut stream = session
-        .stream(
-            "SELECT block FROM events WHERE block BETWEEN 1 AND 128",
-            ParamValues::List(Vec::new()),
-        )
+        .stream("SELECT block FROM events WHERE block BETWEEN 1 AND 128", Vec::new())
         .await
         .unwrap();
     let mut boundary = None;
@@ -591,13 +600,13 @@ async fn point_schema_charges_only_the_history_through_its_block() {
     let mut native = metadata::<Event>(None, true);
     native.pallets[0].name = "Generated".into();
     native.pallets[0].storage.as_mut().unwrap().entries[0].name = "Records".into();
-    let before = metadata_code(1, 1, native.clone().into());
+    let before = shukuzo_test_support::runtime::metadata_code(1, 1, native.clone().into());
     add_event_pallets(&mut native, 200);
-    let after = metadata_code(2, 1, native.into());
+    let after = shukuzo_test_support::runtime::metadata_code(2, 1, native.into());
     let states: Vec<_> = (0..=16)
         .map(|state| {
             let code = if state < 10 { &before } else { &after };
-            BTreeMap::from([(CODE.to_vec(), code.clone())])
+            BTreeMap::from([(well_known_keys::CODE.to_vec(), code.clone())])
         })
         .collect();
     let (_directory, store, headers, mut authority, _) =
@@ -619,10 +628,7 @@ async fn point_schema_charges_only_the_history_through_its_block() {
     assert_eq!(read(0, &mut charge).unwrap().len(), 1);
     let session = tests::session(&store, limit).await;
     let fields = session
-        .schema(
-            "SELECT value FROM Generated.Records VERSION AS OF 1",
-            ParamValues::List(Vec::new()),
-        )
+        .schema("SELECT value FROM Generated.Records VERSION AS OF 1", Vec::new())
         .await
         .unwrap();
     assert_eq!(fields.fields().field(0).name(), "value");
@@ -641,17 +647,16 @@ async fn an_equal_failure_names_the_runtime_of_the_requested_block() {
     };
     storage.entries.push(invalid);
     let states = [7, 8, 8].map(|spec| {
-        BTreeMap::from([(CODE.to_vec(), metadata_code(spec, 1, native.clone().into()))])
+        BTreeMap::from([(
+            well_known_keys::CODE.to_vec(),
+            shukuzo_test_support::runtime::metadata_code(spec, 1, native.clone().into()),
+        )])
     });
     let (_directory, store, _, _) =
         tests::imported(Vec::from(states), Default::default(), None, &[], false);
     let session = tests::session(&store, 64 << 20).await;
     let error = session
-        .prepare(
-            r#"SELECT * FROM "Ledger"."Invalid" WHERE block = 4095"#,
-            ParamValues::List(Vec::new()),
-            false,
-        )
+        .prepare(r#"SELECT * FROM "Ledger"."Invalid" WHERE block = 4095"#, Vec::new(), false)
         .await
         .map(|(plan, _)| plan)
         .unwrap_err();
@@ -673,18 +678,14 @@ async fn one_invalid_entry_does_not_hide_other_declarations() {
         value: declared.ty,
     };
     storage.entries.push(invalid);
-    let runtime = metadata_code(1, 1, declared.into());
+    let runtime = shukuzo_test_support::runtime::metadata_code(1, 1, declared.into());
     let (_directory, mut session) = open(runtime, Some(records(vec![passed(0)])), 1).await;
     let rows =
         tests::rows(&mut session, r#"SELECT block FROM "Ledger"."Journal" WHERE block = 4094"#)
             .await;
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4094]);
     let error = session
-        .prepare(
-            r#"SELECT * FROM "Ledger"."Invalid" WHERE block = 4094"#,
-            ParamValues::List(Vec::new()),
-            false,
-        )
+        .prepare(r#"SELECT * FROM "Ledger"."Invalid" WHERE block = 4094"#, Vec::new(), false)
         .await
         .map(|(plan, _)| plan)
         .unwrap_err();
@@ -714,7 +715,8 @@ async fn application_events_preserve_the_declared_error_and_amounts() {
         failed(1, Dispatch::Module(ModuleError { index: 7, error: [denied, 1, 2, 3] })),
     ]);
     let (_directory, mut session) =
-        open(declaration::<Event>(Some(meta_type::<Payment>()), true), Some(data), 3).await;
+        open(declaration::<Event>(Some(scale_info::meta_type::<Payment>()), true), Some(data), 3)
+            .await;
     let wildcard =
         tests::rows(&mut session, "SELECT * FROM extrinsics WHERE block = 4094 ORDER BY extrinsic")
             .await;
@@ -763,6 +765,71 @@ async fn application_events_preserve_the_declared_error_and_amounts() {
         [None, None, None, None, Some(7)]
     );
     assert_eq!(rows.column(4).as_fixed_size_binary().value(4), [9, 1, 2, 3]);
+    let member = r#"value.dispatch_error."Module".index"#;
+    for (predicate, count) in [
+        (format!("{member} = 7"), 1),
+        (format!("{member} <> 7"), 0),
+        (format!("{member} IS NULL"), 1),
+        (format!("NOT ({member} = 8)"), 1),
+    ] {
+        let sql = format!(
+            "SELECT count(*) FROM events.System.ExtrinsicFailed WHERE block = 4094 AND {predicate}"
+        );
+        let failed = tests::rows(&mut session, &sql).await;
+        assert_eq!(
+            failed.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0),
+            count,
+            "{sql}"
+        );
+    }
+    let limited = tests::rows(
+        &mut session,
+        r#"SELECT value.dispatch_error.tag FROM events.System.ExtrinsicFailed
+           WHERE block = 4094 AND value.dispatch_error."Module".index = 7 ORDER BY block, event LIMIT 1"#,
+    ).await;
+    assert_eq!(limited.column(0).as_string_view().value(0), "Module");
+    let absent = tests::rows(
+        &mut session,
+        r#"SELECT value.dispatch_error.tag FROM events.System.ExtrinsicFailed
+           WHERE block = 4094 AND value.dispatch_error."Module".index IS NULL"#,
+    )
+    .await;
+    assert_eq!(absent.column(0).as_string_view().iter().collect::<Vec<_>>(), [Some("BadOrigin")]);
+    for (sql, predicate, withheld) in [
+        (
+            "EXPLAIN SELECT event FROM events.System.ExtrinsicFailed
+             WHERE block = 4094 AND value.dispatch_error.tag = 'Module' AND random() < 0.5",
+            "value.dispatch_error.tag",
+            true,
+        ),
+        (
+            r#"EXPLAIN SELECT event FROM events.System.ExtrinsicFailed
+               WHERE block = 4094 AND value.dispatch_error."Module".error = X'0901'"#,
+            r#"value.dispatch_error."Module".error"#,
+            false,
+        ),
+        (
+            "EXPLAIN SELECT block, count(*) AS c FROM events
+             WHERE block = 4094 GROUP BY block HAVING count(*) > 1",
+            "events block 4094",
+            false,
+        ),
+    ] {
+        let (logical, _) = session.prepare(sql, Vec::new(), false).await.unwrap();
+        let crate::session::execution::Plan::Explain(plan) =
+            crate::session::execution::physical_plan(session.state(), &logical).await.unwrap()
+        else {
+            panic!("expected an explanation");
+        };
+        let reads = plan.column(1).as_string::<i32>();
+        assert!(reads.iter().flatten().any(|read| read.contains(predicate)), "{reads:?}");
+        let filter = reads.iter().flatten().find(|read| read.starts_with("filter above events"));
+        assert_eq!(filter.is_some(), withheld, "{reads:?}");
+        if let Some(condition) = filter {
+            assert!(condition.contains("random()"), "{reads:?}");
+        }
+    }
+
     let max = i256::from_parts(u128::MAX, 0);
     for column in ["amount", "gratuity"] {
         let value = rows.column_by_name(column).unwrap().as_primitive::<Decimal256Type>();
@@ -798,10 +865,16 @@ async fn dispatch_error_uses_the_executing_declaration() {
     let mut narrow = wide.clone();
     let length = narrow.len();
     drop(narrow.drain(length - 4..length - 1));
-    let parent = BTreeMap::from([(CODE.to_vec(), metadata_code(1, 1, old.into()))]);
-    let replacement = metadata_code(2, 1, new.into());
-    let changed = BTreeMap::from([(CODE.to_vec(), replacement.clone()), (key.clone(), wide)]);
-    let later = BTreeMap::from([(CODE.to_vec(), replacement), (key, narrow)]);
+    let parent = BTreeMap::from([(
+        well_known_keys::CODE.to_vec(),
+        shukuzo_test_support::runtime::metadata_code(1, 1, old.into()),
+    )]);
+    let replacement = shukuzo_test_support::runtime::metadata_code(2, 1, new.into());
+    let changed = BTreeMap::from([
+        (well_known_keys::CODE.to_vec(), replacement.clone()),
+        (key.clone(), wide),
+    ]);
+    let later = BTreeMap::from([(well_known_keys::CODE.to_vec(), replacement), (key, narrow)]);
     let (_directory, store, _, _) = tests::imported(
         vec![parent, changed, later],
         [Vec::new(), vec![body()], vec![body()]],
@@ -847,7 +920,7 @@ async fn repeated_events_keep_each_payload_and_missing_events_leave_bodies_intac
         ),
     ] {
         let (_directory, mut session) = open(
-            declaration::<Event>(Some(meta_type::<Payment>()), true),
+            declaration::<Event>(Some(scale_info::meta_type::<Payment>()), true),
             Some(records(events)),
             1,
         )
@@ -893,7 +966,7 @@ async fn repeated_events_keep_each_payload_and_missing_events_leave_bodies_intac
 #[tokio::test]
 async fn bodies_need_no_event_record() {
     let (_directory, mut session) =
-        open(declaration::<Event>(Some(meta_type::<Payment>()), false), None, 1).await;
+        open(declaration::<Event>(Some(scale_info::meta_type::<Payment>()), false), None, 1).await;
     for sql in [
         "SELECT block, extrinsic FROM extrinsics WHERE block = 4094",
         "SELECT name FROM calls WHERE block = 4094",
@@ -943,8 +1016,9 @@ enum IncompletePayment<Fee = IncompleteFee> {
 
 #[tokio::test]
 async fn an_empty_event_scan_keeps_the_versioned_schema_under_an_unread_head() {
-    let first = BTreeMap::from([(CODE.to_vec(), declaration::<WithoutFees>(None, true))]);
-    let last = BTreeMap::from([(CODE.to_vec(), tests::runtimes::legacy_code(2))]);
+    let first =
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), declaration::<WithoutFees>(None, true))]);
+    let last = BTreeMap::from([(well_known_keys::CODE.to_vec(), tests::runtimes::legacy_code(2))]);
     let (_directory, store, _, _) =
         tests::imported(vec![first, last.clone(), last], Default::default(), None, &[], false);
     let mut session = tests::session(&store, 64 << 20).await;
@@ -966,31 +1040,31 @@ async fn an_empty_event_scan_keeps_the_versioned_schema_under_an_unread_head() {
 #[tokio::test]
 async fn an_earlier_event_cannot_add_a_removed_field_to_the_selected_type() {
     let key = frame_decode::storage::encode_storage_key_prefix("Records", "Journal").to_vec();
-    let old = declaration::<Event>(Some(meta_type::<Payment>()), true);
-    let paid = declaration::<IncompletePayment<PaidBy>>(Some(meta_type::<PaidBy>()), true);
+    let old = declaration::<Event>(Some(scale_info::meta_type::<Payment>()), true);
+    let paid =
+        declaration::<IncompletePayment<PaidBy>>(Some(scale_info::meta_type::<PaidBy>()), true);
     let payment = IncompletePayment::TransactionPayment(PaidBy::TransactionFeePaid {
         who: AccountId32::new([7; 32]),
         actual_fee: 5,
     });
-    let new = metadata_code(
+    let new = shukuzo_test_support::runtime::metadata_code(
         2,
         1,
-        metadata::<IncompletePayment>(Some(meta_type::<IncompleteFee>()), true).into(),
+        metadata::<IncompletePayment>(Some(scale_info::meta_type::<IncompleteFee>()), true).into(),
     );
     let sql = "SELECT value FROM events.TransactionPayment.TransactionFeePaid WHERE block = 4094";
     let earlier = sql.replace(" WHERE", " VERSION AS OF 4094 WHERE");
     let check = async |code, events, selected: &str| {
         let states = vec![
-            BTreeMap::from([(CODE.to_vec(), code)]),
-            BTreeMap::from([(CODE.to_vec(), new.clone()), (key.clone(), events)]),
-            BTreeMap::from([(CODE.to_vec(), new.clone())]),
+            BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]),
+            BTreeMap::from([(well_known_keys::CODE.to_vec(), new.clone()), (key.clone(), events)]),
+            BTreeMap::from([(well_known_keys::CODE.to_vec(), new.clone())]),
         ];
         let (directory, store, _, _) =
             tests::imported(states, [Vec::new(), vec![body()], Vec::new()], None, &[], false);
         let session = tests::session(&store, 64 << 20).await;
         refusal(&session, sql, &["blocks 4095 to 4095", "VERSION AS OF 4094"]).await;
-        let error =
-            session.prepare(selected, ParamValues::List(Vec::new()), false).await.unwrap_err();
+        let error = session.prepare(selected, Vec::new(), false).await.unwrap_err();
         assert_eq!(
             crate::error::wording(error.find_root()).to_string(),
             "ss58 requires properties.ss58Format in the chain specification"
@@ -1003,6 +1077,8 @@ async fn an_earlier_event_cannot_add_a_removed_field_to_the_selected_type() {
         "EXPLAIN SELECT address FROM extrinsics WHERE block = 4094",
     )
     .await;
+    let filtered = format!("{earlier} AND value.tip = 2");
+    assert_eq!(tests::rows(&mut session, &filtered).await.num_rows(), 1);
     let rows = tests::rows(&mut session, &earlier).await;
     assert!(rows.column(0).as_struct().column_by_name("tip").is_some());
     let _ = check(
@@ -1025,7 +1101,7 @@ async fn a_fee_event_exposes_only_its_declared_amount() {
         ),
     ]);
     let (_directory, mut session) = open(
-        declaration::<IncompletePayment>(Some(meta_type::<IncompleteFee>()), true),
+        declaration::<IncompletePayment>(Some(scale_info::meta_type::<IncompleteFee>()), true),
         Some(data),
         1,
     )
@@ -1049,11 +1125,16 @@ async fn a_fee_event_exposes_only_its_declared_amount() {
         &["Field tip not found in struct"],
     )
     .await;
+    refusal(
+        &session,
+        "SELECT count(*) FROM events.TransactionPayment.TransactionFeePaid WHERE block = 4094 AND value.tip = 2",
+        &["Field tip not found in struct"],
+    ).await;
 }
 
 #[tokio::test]
 async fn only_event_reads_refuse_unwrapped_and_truncated_records() {
-    let mut metadata = metadata::<Event>(Some(meta_type::<Payment>()), true);
+    let mut metadata = metadata::<Event>(Some(scale_info::meta_type::<Payment>()), true);
     let primitive = metadata
         .types
         .types
@@ -1085,8 +1166,15 @@ async fn only_event_reads_refuse_unwrapped_and_truncated_records() {
     let mut truncated = records(vec![passed(0), fee(0, u128::MAX, 5)]);
     truncated.truncate(truncated.len() - 8);
     for (runtime, events) in [
-        (metadata_code(1, 1, RuntimeMetadataPrefixed::from(metadata)), data),
-        (declaration::<Event>(Some(meta_type::<Payment>()), true), truncated),
+        (
+            shukuzo_test_support::runtime::metadata_code(
+                1,
+                1,
+                RuntimeMetadataPrefixed::from(metadata),
+            ),
+            data,
+        ),
+        (declaration::<Event>(Some(scale_info::meta_type::<Payment>()), true), truncated),
     ] {
         let (_directory, mut session) = open(runtime, Some(events), 1).await;
         let rows = tests::rows(&mut session, "SELECT * FROM extrinsics WHERE block = 4094").await;
@@ -1108,11 +1196,7 @@ async fn only_event_reads_refuse_unwrapped_and_truncated_records() {
 
     let (_directory, session) = open(declaration::<()>(None, true), None, 0).await;
     let error = session
-        .prepare(
-            "EXPLAIN SELECT event FROM events WHERE block = 4094",
-            ParamValues::List(Vec::new()),
-            false,
-        )
+        .prepare("EXPLAIN SELECT event FROM events WHERE block = 4094", Vec::new(), false)
         .await
         .unwrap_err();
     assert_eq!(
@@ -1124,7 +1208,8 @@ async fn only_event_reads_refuse_unwrapped_and_truncated_records() {
 #[tokio::test]
 async fn a_body_batch_spans_blocks_without_reading_events() {
     let key = Vec::from(frame_decode::storage::encode_storage_key_prefix("Records", "Journal"));
-    let parent = BTreeMap::from([(Vec::from(CODE), signer_runtime(1, &["First"]))]);
+    let parent =
+        BTreeMap::from([(Vec::from(well_known_keys::CODE), signer_runtime(1, &["First"]))]);
     let mut first = parent.clone();
     let _ = first.insert(key.clone(), vec![4]);
     let mut second = parent.clone();
@@ -1158,7 +1243,7 @@ async fn a_body_batch_spans_blocks_without_reading_events() {
             );
             let batches = tests::session(&store, 64 << 20)
                 .await
-                .stream(&sql, ParamValues::List(Vec::new()))
+                .stream(&sql, Vec::new())
                 .await
                 .unwrap()
                 .try_collect::<Vec<_>>()
@@ -1186,7 +1271,7 @@ async fn a_body_batch_spans_blocks_without_reading_events() {
         let mut stream = single
             .stream(
                 "SELECT block, extrinsic, extensions, address.\"Id\" FROM extrinsics WHERE block = 4094",
-                ParamValues::List(Vec::new()),
+                Vec::new(),
             )
             .await
             .unwrap();
@@ -1202,7 +1287,7 @@ async fn a_body_batch_spans_blocks_without_reading_events() {
 #[tokio::test]
 async fn a_read_drops_the_markers_of_empty_bodies() {
     let (_directory, mut session) =
-        open(declaration::<Event>(Some(meta_type::<Payment>()), true), None, 2).await;
+        open(declaration::<Event>(Some(scale_info::meta_type::<Payment>()), true), None, 2).await;
     let rows = tests::rows(&mut session, "SELECT block, extrinsic FROM extrinsics WHERE block BETWEEN 4093 AND 4095 ORDER BY block, extrinsic").await;
     let blocks = rows.column_by_name("block").unwrap().as_primitive::<UInt32Type>();
     assert_eq!(blocks.values(), &[4094, 4094]);
@@ -1214,14 +1299,12 @@ const BODY_COLUMNS: [&str; 5] = ["block", "timestamp", "extrinsic", "address", "
 
 #[tokio::test]
 async fn discovery_uses_the_same_body_schema_as_the_session_block() {
-    use arrow_flight::decode::FlightRecordBatchStream;
-    use arrow_flight::flight_service_server::FlightService as _;
-    use arrow_flight::sql::{CommandGetTables, CommandStatementQuery, ProstMessageExt as _};
-    use arrow_flight::{FlightDescriptor, SchemaResult};
-    use prost::Message as _;
-
-    let (_directory, mut session) =
-        open(declaration::<Event>(Some(meta_type::<Payment>()), true), Some(vec![4]), 1).await;
+    let (_directory, mut session) = open(
+        declaration::<Event>(Some(scale_info::meta_type::<Payment>()), true),
+        Some(vec![4]),
+        1,
+    )
+    .await;
     let store = Arc::clone(&session.tables().store);
     let names = tests::rows(
         &mut session,
@@ -1235,8 +1318,9 @@ async fn discovery_uses_the_same_body_schema_as_the_session_block() {
         query: String::from("SELECT * FROM extrinsics WHERE block = 4095"),
         transaction_id: None,
     };
-    let mut descriptor =
-        tonic::Request::new(FlightDescriptor::new_cmd(request.as_any().encode_to_vec()));
+    let mut descriptor = tonic::Request::new(FlightDescriptor::new_cmd(
+        prost::Message::encode_to_vec(&request.as_any()),
+    ));
     let _ = descriptor.extensions_mut().insert(Arc::clone(&connection));
     let described =
         Schema::try_from(server.get_schema(descriptor).await.unwrap().into_inner()).unwrap();
@@ -1246,8 +1330,9 @@ async fn discovery_uses_the_same_body_schema_as_the_session_block() {
         include_schema: true,
         ..Default::default()
     };
-    let mut descriptor =
-        tonic::Request::new(FlightDescriptor::new_cmd(request.as_any().encode_to_vec()));
+    let mut descriptor = tonic::Request::new(FlightDescriptor::new_cmd(
+        prost::Message::encode_to_vec(&request.as_any()),
+    ));
     let _ = descriptor.extensions_mut().insert(Arc::clone(&connection));
     let mut reply = server.get_flight_info(descriptor).await.unwrap().into_inner();
     let mut ticket = tonic::Request::new(reply.endpoint.remove(0).ticket.unwrap());
@@ -1280,7 +1365,7 @@ async fn discovery_uses_the_same_body_schema_as_the_session_block() {
 
 #[tokio::test]
 async fn a_malformed_dispatch_declaration_does_not_affect_body_discovery() {
-    let mut runtime = metadata::<Event>(Some(meta_type::<Payment>()), true);
+    let mut runtime = metadata::<Event>(Some(scale_info::meta_type::<Payment>()), true);
     let dispatch = runtime
         .types
         .types
@@ -1289,7 +1374,8 @@ async fn a_malformed_dispatch_declaration_does_not_affect_body_discovery() {
         .unwrap();
     dispatch.ty.type_def = TypeDef::Primitive(TypeDefPrimitive::U8);
     let (_directory, mut session) =
-        open(metadata_code(1, 1, runtime.into()), Some(vec![4]), 1).await;
+        open(shukuzo_test_support::runtime::metadata_code(1, 1, runtime.into()), Some(vec![4]), 1)
+            .await;
     for (sql, expected) in [
         (
             "SELECT table_name FROM information_schema.tables WHERE table_name = 'extrinsics' AND table_type = 'VIEW'",
@@ -1325,20 +1411,20 @@ fn signer_runtime(spec: u32, names: &[&'static str]) -> Vec<u8> {
             modifier: v15::StorageEntryModifier::Optional,
             ty: v15::StorageEntryType::Map {
                 hashers: vec![v15::StorageHasher::Identity],
-                key: meta_type::<AccountId32>(),
-                value: meta_type::<u32>(),
+                key: scale_info::meta_type::<AccountId32>(),
+                value: scale_info::meta_type::<u32>(),
             },
             default: Vec::new(),
             docs: Vec::new(),
         })
         .collect();
     let metadata = declaration_with::<Event>(
-        Some(meta_type::<Payment>()),
+        Some(scale_info::meta_type::<Payment>()),
         true,
-        meta_type::<MultiAddress<AccountId32, u32>>(),
+        scale_info::meta_type::<MultiAddress<AccountId32, u32>>(),
         maps,
     );
-    metadata_code(spec, 1, RuntimeMetadataPrefixed::from(metadata))
+    shukuzo_test_support::runtime::metadata_code(spec, 1, RuntimeMetadataPrefixed::from(metadata))
 }
 
 fn signed_body(byte: u8) -> OpaqueExtrinsic {
@@ -1351,14 +1437,19 @@ fn signed_body(byte: u8) -> OpaqueExtrinsic {
 #[tokio::test]
 async fn signer_reads_use_indexed_body_positions_and_the_unindexed_run() {
     let key = Vec::from(frame_decode::storage::encode_storage_key_prefix("Records", "Journal"));
-    let prior = BTreeMap::from([(Vec::from(CODE), signer_runtime(1, &["First", "Second"]))]);
+    let prior = BTreeMap::from([(
+        Vec::from(well_known_keys::CODE),
+        signer_runtime(1, &["First", "Second"]),
+    )]);
     let upgrade = signer_runtime(2, &["First"]);
     let indexed = BTreeMap::from([
-        (Vec::from(CODE), upgrade.clone()),
+        (Vec::from(well_known_keys::CODE), upgrade.clone()),
         (key.clone(), records(vec![passed(1), fee(1, 7, 0)])),
     ]);
-    let plain =
-        BTreeMap::from([(Vec::from(CODE), upgrade), (key, records(vec![passed(0), fee(0, 9, 0)]))]);
+    let plain = BTreeMap::from([
+        (Vec::from(well_known_keys::CODE), upgrade),
+        (key, records(vec![passed(0), fee(0, 9, 0)])),
+    ]);
     let (_directory, store, _, _) = tests::imported(
         vec![prior, indexed, plain],
         [Vec::new(), vec![signed_body(4), signed_body(3)], vec![signed_body(3)]],
@@ -1416,7 +1507,10 @@ async fn signer_reads_use_indexed_body_positions_and_the_unindexed_run() {
 #[tokio::test]
 async fn signer_and_event_reads_keep_the_statement_publication_during_backfill() {
     let key = Vec::from(frame_decode::storage::encode_storage_key_prefix("Records", "Journal"));
-    let unwritten = BTreeMap::from([(Vec::from(CODE), signer_runtime(1, &["First", "Second"]))]);
+    let unwritten = BTreeMap::from([(
+        Vec::from(well_known_keys::CODE),
+        signer_runtime(1, &["First", "Second"]),
+    )]);
     let mut written = unwritten.clone();
     let _ = written.insert(key, records(vec![passed(1), fee(1, 7, 0)]));
     let states = [unwritten.clone(), unwritten, written.clone(), written];
@@ -1441,9 +1535,8 @@ async fn signer_and_event_reads_keep_the_statement_publication_during_backfill()
            AND e.address.\"Id\" = '{addr}'"
     );
     let sql = sql.as_str();
-    let params = || ParamValues::List(Vec::new());
     let before = head.session(None, 64 << 20).unwrap().unwrap();
-    let missing_before = before.stream(sql, params()).await.err().unwrap();
+    let missing_before = before.stream(sql, Vec::new()).await.err().unwrap();
     assert!(
         shukuzo_core::error::report(&missing_before).contains("block 4093"),
         "{missing_before}"
@@ -1470,7 +1563,7 @@ async fn signer_and_event_reads_keep_the_statement_publication_during_backfill()
     *head.template_mut().config() = Some(config.with_extension(Arc::clone(&hook)));
 
     let during = head.session(None, 64 << 20).unwrap().unwrap();
-    let missing_during = during.stream(sql, params()).await.err().unwrap();
+    let missing_during = during.stream(sql, Vec::new()).await.err().unwrap();
     assert!(hook.0.lock().is_none());
     assert!(
         shukuzo_core::error::report(&missing_during).contains("block 4093"),
@@ -1478,7 +1571,7 @@ async fn signer_and_event_reads_keep_the_statement_publication_during_backfill()
     );
 
     let after = head.session(None, 64 << 20).unwrap().unwrap();
-    let batches: Vec<_> = after.stream(sql, params()).await.unwrap().try_collect().await.unwrap();
+    let batches: Vec<_> = after.stream(sql, Vec::new()).await.unwrap().try_collect().await.unwrap();
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
     let batch = batches.iter().find(|batch| batch.num_rows() != 0).unwrap();
     assert_eq!(batch.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0), 0);
@@ -1490,12 +1583,16 @@ async fn signer_and_event_reads_keep_the_statement_publication_during_backfill()
 #[tokio::test]
 async fn schema_only_body_reads_hold_the_field_reservation_until_export_drops() {
     for column in ["address", "extensions"] {
-        let (_directory, session) =
-            open(declaration::<Event>(Some(meta_type::<Payment>()), true), Some(vec![4]), 1).await;
+        let (_directory, session) = open(
+            declaration::<Event>(Some(scale_info::meta_type::<Payment>()), true),
+            Some(vec![4]),
+            1,
+        )
+        .await;
         let pool = Arc::clone(&session.state().runtime_env().memory_pool);
         assert_eq!(pool.reserved(), 0);
         let sql = format!("SELECT {column} FROM extrinsics WHERE block = 4094");
-        let exported = session.schema(&sql, ParamValues::List(Vec::new())).await.unwrap();
+        let exported = session.schema(&sql, Vec::new()).await.unwrap();
         let field = exported.fields().field(0);
         assert_eq!(field.name(), column);
         if column == "extensions" {
@@ -1511,26 +1608,27 @@ async fn schema_only_body_reads_hold_the_field_reservation_until_export_drops() 
 
 #[tokio::test]
 async fn unselected_signed_account_does_not_panic_on_mixed_address_runtimes() {
-    let no_signer = metadata_code(
+    let no_signer = shukuzo_test_support::runtime::metadata_code(
         1,
         1,
-        declaration_with::<Event>(None, true, meta_type::<[u8; 20]>(), Vec::new()).into(),
+        declaration_with::<Event>(None, true, scale_info::meta_type::<[u8; 20]>(), Vec::new())
+            .into(),
     );
-    let with_signer = metadata_code(
+    let with_signer = shukuzo_test_support::runtime::metadata_code(
         2,
         1,
         declaration_with::<Event>(
             None,
             true,
-            meta_type::<MultiAddress<AccountId32, u32>>(),
+            scale_info::meta_type::<MultiAddress<AccountId32, u32>>(),
             Vec::new(),
         )
         .into(),
     );
     let states = vec![
-        BTreeMap::from([(CODE.to_vec(), no_signer)]),
-        BTreeMap::from([(CODE.to_vec(), with_signer.clone())]),
-        BTreeMap::from([(CODE.to_vec(), with_signer)]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), no_signer)]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), with_signer.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), with_signer)]),
     ];
     let (_directory, store, _, _) =
         tests::imported(states, [Vec::new(), vec![body()], vec![body()]], Some(42), &[], false);
@@ -1552,11 +1650,9 @@ async fn unselected_signed_account_does_not_panic_on_mixed_address_runtimes() {
 
 #[tokio::test]
 async fn empty_extrinsics_events_and_point_schema_charge_statement_pool() {
-    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, PeakRecordingPool};
-
-    let runtime = declaration::<Event>(Some(meta_type::<Payment>()), true);
+    let runtime = declaration::<Event>(Some(scale_info::meta_type::<Payment>()), true);
     let key = frame_decode::storage::encode_storage_key_prefix("Records", "Journal").to_vec();
-    let parent = BTreeMap::from([(CODE.to_vec(), runtime)]);
+    let parent = BTreeMap::from([(well_known_keys::CODE.to_vec(), runtime)]);
     let mut written = parent.clone();
     let _ = written.insert(key, records(vec![passed(0)]));
     let states = vec![parent, written.clone(), written];
@@ -1574,10 +1670,10 @@ async fn empty_extrinsics_events_and_point_schema_charge_statement_pool() {
         let pool: Arc<dyn MemoryPool> = Arc::<PeakRecordingPool>::clone(&peak);
         let session = head.served(&declared, pool).unwrap();
         if schema_only {
-            let exported = session.schema(sql, ParamValues::List(Vec::new())).await.unwrap();
+            let exported = session.schema(sql, Vec::new()).await.unwrap();
             assert!(!exported.fields().fields().is_empty(), "{label}");
         } else {
-            let _ = session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
+            let _ = session.prepare(sql, Vec::new(), false).await.unwrap();
         }
         assert!(peak.peak_reserved() > 0, "{label} did not charge the statement pool");
     }
@@ -1588,13 +1684,15 @@ async fn extrinsics_drops_signed_account_and_accelerates_address_id_equality() {
     let key = Vec::from(frame_decode::storage::encode_storage_key_prefix("Records", "Journal"));
     let first = signer_runtime(1, &["First"]);
     let upgrade = signer_runtime(2, &["First", "Second"]);
-    let prior = BTreeMap::from([(Vec::from(CODE), first)]);
+    let prior = BTreeMap::from([(Vec::from(well_known_keys::CODE), first)]);
     let indexed = BTreeMap::from([
-        (Vec::from(CODE), upgrade.clone()),
+        (Vec::from(well_known_keys::CODE), upgrade.clone()),
         (key.clone(), records(vec![passed(1), fee(1, 7, 0)])),
     ]);
-    let plain =
-        BTreeMap::from([(Vec::from(CODE), upgrade), (key, records(vec![passed(0), fee(0, 9, 0)]))]);
+    let plain = BTreeMap::from([
+        (Vec::from(well_known_keys::CODE), upgrade),
+        (key, records(vec![passed(0), fee(0, 9, 0)])),
+    ]);
     let (_directory, store, _, _) = tests::imported(
         vec![prior, indexed, plain],
         [Vec::new(), vec![signed_body(4), signed_body(3)], vec![signed_body(3)]],
@@ -1604,11 +1702,7 @@ async fn extrinsics_drops_signed_account_and_accelerates_address_id_equality() {
     );
     let mut session = tests::session(&store, 64 << 20).await;
     let error = session
-        .prepare(
-            "SELECT signed_account FROM extrinsics WHERE block = 4094",
-            ParamValues::List(Vec::new()),
-            false,
-        )
+        .prepare("SELECT signed_account FROM extrinsics WHERE block = 4094", Vec::new(), false)
         .await
         .expect_err("signed_account is removed");
     assert!(error.to_string().contains("signed_account"), "{error}");
@@ -1700,7 +1794,7 @@ impl TypeInfo for AmbiguousLedgerError {
 }
 
 fn sdk_error_metadata(error_ty: MetaType) -> v15::RuntimeMetadataV15 {
-    sdk_error_metadata_with(error_ty, meta_type::<()>(), Vec::new())
+    sdk_error_metadata_with(error_ty, scale_info::meta_type::<()>(), Vec::new())
 }
 
 fn sdk_error_metadata_with(
@@ -1709,7 +1803,7 @@ fn sdk_error_metadata_with(
     signed_extensions: Vec<v15::SignedExtensionMetadata<scale_info::form::MetaForm>>,
 ) -> v15::RuntimeMetadataV15 {
     let mut ledger = pallet("Ledger", 7);
-    ledger.calls = Some(v15::PalletCallMetadata { ty: meta_type::<Ledger>() });
+    ledger.calls = Some(v15::PalletCallMetadata { ty: scale_info::meta_type::<Ledger>() });
     ledger.error = Some(v15::PalletErrorMetadata { ty: error_ty });
     ledger.storage = Some(v15::PalletStorageMetadata {
         prefix: "Records",
@@ -1717,37 +1811,37 @@ fn sdk_error_metadata_with(
             v15::StorageEntryMetadata {
                 name: "Journal",
                 modifier: v15::StorageEntryModifier::Default,
-                ty: v15::StorageEntryType::Plain(meta_type::<Vec<Record<SdkEvent>>>()),
+                ty: v15::StorageEntryType::Plain(scale_info::meta_type::<Vec<Record<SdkEvent>>>()),
                 default: Vec::<u8>::new().encode(),
                 docs: Vec::new(),
             },
             v15::StorageEntryMetadata {
                 name: "LastError",
                 modifier: v15::StorageEntryModifier::Optional,
-                ty: v15::StorageEntryType::Plain(meta_type::<sp_runtime::ModuleError>()),
+                ty: v15::StorageEntryType::Plain(scale_info::meta_type::<sp_runtime::ModuleError>()),
                 default: Vec::new(),
                 docs: Vec::new(),
             },
         ],
     });
     let mut system = pallet("System", 3);
-    system.event = Some(v15::PalletEventMetadata { ty: meta_type::<SdkSystem>() });
+    system.event = Some(v15::PalletEventMetadata { ty: scale_info::meta_type::<SdkSystem>() });
     v15::RuntimeMetadataV15::new(
         vec![ledger, system],
         v15::ExtrinsicMetadata {
             version: 4,
-            address_ty: meta_type::<AccountId32>(),
-            call_ty: meta_type::<Call>(),
-            signature_ty: meta_type::<[u8; 64]>(),
+            address_ty: scale_info::meta_type::<AccountId32>(),
+            call_ty: scale_info::meta_type::<Call>(),
+            signature_ty: scale_info::meta_type::<[u8; 64]>(),
             extra_ty,
             signed_extensions,
         },
-        meta_type::<()>(),
+        scale_info::meta_type::<()>(),
         Vec::new(),
         v15::OuterEnums {
-            call_enum_ty: meta_type::<Call>(),
-            event_enum_ty: meta_type::<SdkEvent>(),
-            error_enum_ty: meta_type::<()>(),
+            call_enum_ty: scale_info::meta_type::<Call>(),
+            event_enum_ty: scale_info::meta_type::<SdkEvent>(),
+            error_enum_ty: scale_info::meta_type::<()>(),
         },
         v15::CustomMetadata { map: BTreeMap::new() },
     )
@@ -1771,8 +1865,16 @@ async fn module_error_resolves_unit_payload_and_index_move_at_each_block() {
     let journal = frame_decode::storage::encode_storage_key_prefix("Records", "Journal").to_vec();
     let last_error =
         frame_decode::storage::encode_storage_key_prefix("Records", "LastError").to_vec();
-    let v1 = metadata_code(1, 1, sdk_error_metadata(meta_type::<LedgerErrorV1>()).into());
-    let v2 = metadata_code(2, 1, sdk_error_metadata(meta_type::<LedgerErrorV2>()).into());
+    let v1 = shukuzo_test_support::runtime::metadata_code(
+        1,
+        1,
+        sdk_error_metadata(scale_info::meta_type::<LedgerErrorV1>()).into(),
+    );
+    let v2 = shukuzo_test_support::runtime::metadata_code(
+        2,
+        1,
+        sdk_error_metadata(scale_info::meta_type::<LedgerErrorV2>()).into(),
+    );
     let denied = sp_runtime::ModuleError { index: 7, error: [9, 0, 0, 0], message: None }.encode();
     let events_v1 = records(vec![
         sdk_failed(0, 7, [9, 0, 0, 0]),
@@ -1780,13 +1882,17 @@ async fn module_error_resolves_unit_payload_and_index_move_at_each_block() {
         sdk_failed(2, 7, [11, 5, 0x0A, 0xBC]),
     ]);
     let events_v2 = records(vec![sdk_failed(0, 7, [9, 0, 0, 0])]);
-    let s0 = BTreeMap::from([(CODE.to_vec(), v1.clone())]);
+    let s0 = BTreeMap::from([(well_known_keys::CODE.to_vec(), v1.clone())]);
     let s1 = BTreeMap::from([
-        (CODE.to_vec(), v2.clone()),
+        (well_known_keys::CODE.to_vec(), v2.clone()),
         (journal.clone(), events_v1),
         (last_error.clone(), denied.clone()),
     ]);
-    let s2 = BTreeMap::from([(CODE.to_vec(), v2), (journal, events_v2), (last_error, denied)]);
+    let s2 = BTreeMap::from([
+        (well_known_keys::CODE.to_vec(), v2),
+        (journal, events_v2),
+        (last_error, denied),
+    ]);
     let (_directory, store, _, _) = tests::imported(
         vec![s0, s1, s2],
         [Vec::new(), vec![body(), body(), body()], vec![body()]],
@@ -1828,9 +1934,9 @@ async fn module_error_resolves_unit_payload_and_index_move_at_each_block() {
 
     let names_only = tests::rows(
         &mut session,
-        r#"SELECT block, event,
+        "SELECT block, event,
                   value['dispatch_error']['Module']['name'] AS err_name
-           FROM events.System.ExtrinsicFailed WHERE block BETWEEN 4094 AND 4095 ORDER BY block, event"#,
+           FROM events.System.ExtrinsicFailed WHERE block BETWEEN 4094 AND 4095 ORDER BY block, event",
     )
     .await;
     assert_eq!(
@@ -1869,9 +1975,9 @@ async fn module_error_resolves_unit_payload_and_index_move_at_each_block() {
 async fn module_error_query_error(session: Session) -> String {
     match session
         .execute(
-            r#"SELECT value['dispatch_error']['Module']
-               FROM events.System.ExtrinsicFailed WHERE block = 4094"#,
-            ParamValues::List(Vec::new()),
+            "SELECT value['dispatch_error']['Module']
+               FROM events.System.ExtrinsicFailed WHERE block = 4094",
+            Vec::new(),
         )
         .await
     {
@@ -1885,10 +1991,14 @@ async fn module_error_refuses_unknown_ambiguous_unread_and_nonzero_padding_with_
     let journal = frame_decode::storage::encode_storage_key_prefix("Records", "Journal").to_vec();
 
     // 1. Unknown pair [7, 99] at block 4094.
-    let v1 = metadata_code(1, 1, sdk_error_metadata(meta_type::<LedgerErrorV1>()).into());
-    let s0 = BTreeMap::from([(CODE.to_vec(), v1.clone())]);
+    let v1 = shukuzo_test_support::runtime::metadata_code(
+        1,
+        1,
+        sdk_error_metadata(scale_info::meta_type::<LedgerErrorV1>()).into(),
+    );
+    let s0 = BTreeMap::from([(well_known_keys::CODE.to_vec(), v1.clone())]);
     let s1 = BTreeMap::from([
-        (CODE.to_vec(), v1.clone()),
+        (well_known_keys::CODE.to_vec(), v1.clone()),
         (journal.clone(), records(vec![sdk_failed(0, 7, [99, 0, 0, 0])])),
     ]);
     let (_d1, store1, _, _) = tests::imported(
@@ -1904,7 +2014,7 @@ async fn module_error_refuses_unknown_ambiguous_unread_and_nonzero_padding_with_
 
     // 2. Non-zero trailing padding on unit arm [7, 9, 1, 0, 0] at block 4094.
     let s_pad = BTreeMap::from([
-        (CODE.to_vec(), v1.clone()),
+        (well_known_keys::CODE.to_vec(), v1.clone()),
         (journal.clone(), records(vec![sdk_failed(0, 7, [9, 1, 0, 0])])),
     ]);
     let (_d2, store2, _, _) = tests::imported(
@@ -1919,10 +2029,14 @@ async fn module_error_refuses_unknown_ambiguous_unread_and_nonzero_padding_with_
     assert!(err2.contains("4094"), "{err2}");
 
     // 3. Ambiguous pair [7, 9] declared twice at block 4094.
-    let ambig = metadata_code(1, 1, sdk_error_metadata(meta_type::<AmbiguousLedgerError>()).into());
-    let sa0 = BTreeMap::from([(CODE.to_vec(), ambig.clone())]);
+    let ambig = shukuzo_test_support::runtime::metadata_code(
+        1,
+        1,
+        sdk_error_metadata(scale_info::meta_type::<AmbiguousLedgerError>()).into(),
+    );
+    let sa0 = BTreeMap::from([(well_known_keys::CODE.to_vec(), ambig.clone())]);
     let sa1 = BTreeMap::from([
-        (CODE.to_vec(), ambig),
+        (well_known_keys::CODE.to_vec(), ambig),
         (journal.clone(), records(vec![sdk_failed(0, 7, [9, 0, 0, 0])])),
     ]);
     let (_d3, store3, _, _) = tests::imported(
@@ -1937,12 +2051,12 @@ async fn module_error_refuses_unknown_ambiguous_unread_and_nonzero_padding_with_
     assert!(err3.contains("4094"), "{err3}");
 
     // 4. Unread error declaration (missing registry id 9999) at block 4094.
-    let mut bad_meta = sdk_error_metadata(meta_type::<LedgerErrorV1>());
+    let mut bad_meta = sdk_error_metadata(scale_info::meta_type::<LedgerErrorV1>());
     bad_meta.pallets[0].error = Some(v15::PalletErrorMetadata { ty: 9999.into() });
-    let unread = metadata_code(1, 1, bad_meta.into());
-    let su0 = BTreeMap::from([(CODE.to_vec(), unread.clone())]);
+    let unread = shukuzo_test_support::runtime::metadata_code(1, 1, bad_meta.into());
+    let su0 = BTreeMap::from([(well_known_keys::CODE.to_vec(), unread.clone())]);
     let su1 = BTreeMap::from([
-        (CODE.to_vec(), unread),
+        (well_known_keys::CODE.to_vec(), unread),
         (journal, records(vec![sdk_failed(0, 7, [9, 0, 0, 0])])),
     ]);
     let (_d4, store4, _, _) = tests::imported(
@@ -1960,16 +2074,16 @@ async fn module_error_refuses_unknown_ambiguous_unread_and_nonzero_padding_with_
 #[tokio::test]
 async fn extrinsic_extension_module_error_resolves_at_row_block() {
     let metadata = sdk_error_metadata_with(
-        meta_type::<LedgerErrorV1>(),
-        meta_type::<sp_runtime::ModuleError>(),
+        scale_info::meta_type::<LedgerErrorV1>(),
+        scale_info::meta_type::<sp_runtime::ModuleError>(),
         vec![v15::SignedExtensionMetadata {
             identifier: "CheckError",
-            ty: meta_type::<sp_runtime::ModuleError>(),
-            additional_signed: meta_type::<()>(),
+            ty: scale_info::meta_type::<sp_runtime::ModuleError>(),
+            additional_signed: scale_info::meta_type::<()>(),
         }],
     );
-    let v1 = metadata_code(1, 1, metadata.into());
-    let state = BTreeMap::from([(CODE.to_vec(), v1)]);
+    let v1 = shukuzo_test_support::runtime::metadata_code(1, 1, metadata.into());
+    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), v1)]);
     let mut inner = vec![0x84_u8];
     inner.extend_from_slice(&[7_u8; 32]);
     inner.extend_from_slice(&[9_u8; 64]);

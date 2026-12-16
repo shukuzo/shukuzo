@@ -60,7 +60,7 @@ impl<'index> Iterator for Files<'index> {
 
 type Pieces = Vec<(RangeInclusive<u32>, Runs)>;
 
-const _: () = assert!(size_of::<Coverage>() == 136);
+const _: () = assert!(size_of::<Coverage>() == 136, "each index coverage entry occupies 136 bytes");
 
 struct Coverage {
     occurrence: Occurrence,
@@ -328,17 +328,6 @@ impl Index {
         Some((row, (*range.start()).max(*self.blocks.start())..=last))
     }
 
-    /// Holds a read in the recipient's account and in the preparation's account when distinct.
-    fn workspace(&self, recipient: &Charge, bytes: usize) -> Result<Workspace, StoreError> {
-        let output = crate::import::charge(recipient.budget(), bytes)?;
-        let prepared = if crate::import::same(self.charge.budget(), recipient.budget()) {
-            None
-        } else {
-            self.charge.budget().map(|budget| budget.charge(bytes)).transpose()?
-        };
-        Ok(Workspace { output, prepared })
-    }
-
     /// Encodes a typed value for the declared domain at `block`.
     ///
     /// A representation change has a removal prefix and an addition prefix. Otherwise the
@@ -401,6 +390,17 @@ impl Index {
         )
     }
 
+    /// Holds a read in the recipient's account and in the preparation's account when distinct.
+    fn workspace(&self, recipient: &Charge, bytes: usize) -> Result<Workspace, StoreError> {
+        let output = crate::import::charge(recipient.budget(), bytes)?;
+        let prepared = if crate::import::same(self.charge.budget(), recipient.budget()) {
+            None
+        } else {
+            self.charge.budget().map(|budget| budget.charge(bytes)).transpose()?
+        };
+        Ok(Workspace { output, prepared })
+    }
+
     fn validate_in(
         &self,
         occurrence: Occurrence,
@@ -448,7 +448,7 @@ impl Index {
             working: None,
             left: limit,
             completed_bytes: 0,
-            _charge: charge,
+            charge,
         })
     }
 }
@@ -467,7 +467,8 @@ struct PostingScan {
     working: Option<Workspace>,
     left: usize,
     completed_bytes: u64,
-    _charge: Workspace,
+    #[expect(dead_code, reason = "holds the prefix scan reservations until the scan drops")]
+    charge: Workspace,
 }
 
 /// The prepared rows of an [`Index`] under one key prefix.

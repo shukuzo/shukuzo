@@ -31,7 +31,6 @@ use shukuzo_core::memory::Budget;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_executor::MissingImports;
 use shukuzo_node::service::{self, Service};
-use shukuzo_sql::ParamValues;
 use shukuzo_sql::session::{Head, Session};
 use shukuzo_store::Store;
 use shukuzo_store::file::{Kind, Storage};
@@ -94,7 +93,7 @@ impl GeneratedHistory {
         .unwrap();
         Store::open(
             &service::store_directory(&config.data_path),
-            Arc::clone(&self.chain),
+            shukuzo_store::chain::Request::from(Arc::clone(&self.chain)),
             None,
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -348,7 +347,7 @@ async fn check_cell(
     let config = history.config(path);
     let store = Store::open(
         &service::store_directory(&config.data_path),
-        Arc::clone(&history.chain),
+        shukuzo_store::chain::Request::from(Arc::clone(&history.chain)),
         None,
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -741,7 +740,7 @@ fn client_apis_exist_in_the_finney_runtime() {
     let version = RuntimeVersion::decode(&mut version.as_slice()).unwrap();
     let later = ["PqConsensusApi", "PqGrandpaConsensusApi"]
         .map(|api| sp_crypto_hashing::blake2_64(api.as_bytes()));
-    for (id, declared) in service::RUNTIME_API_VERSIONS.iter() {
+    for (id, declared) in service::runtime_apis::RUNTIME_API_VERSIONS.iter() {
         assert_eq!(
             version.api_version(id),
             (!later.contains(id)).then_some(*declared),
@@ -964,7 +963,7 @@ async fn query(
             Head::new(Arc::clone(store)).with_executor(Arc::new(client.executor().clone()));
         let reader = Session::new(&source, head, 64 << 20)
             .map_err(|error| shukuzo_core::error::report(&error))?
-            .execute(sql, ParamValues::List(Vec::new()))
+            .execute(sql, Vec::new())
             .await
             .map_err(|error| shukuzo_core::error::report(&error))?;
         let batches = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
@@ -1290,11 +1289,8 @@ async fn calls_pin_their_block() {
     assert_eq!(text(&retained, 0), "447");
     let head = store.finalized(None).unwrap().unwrap();
     let source = Head::new(Arc::clone(&store)).with_executor(Arc::new(client.executor().clone()));
-    let reader = Session::new(&source, head, 64 << 20)
-        .unwrap()
-        .execute(&call(2), ParamValues::List(Vec::new()))
-        .await
-        .unwrap();
+    let reader =
+        Session::new(&source, head, 64 << 20).unwrap().execute(&call(2), Vec::new()).await.unwrap();
     for header in &headers[4..] {
         import(header);
     }
@@ -1465,7 +1461,7 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
             .unwrap()
             .execute(
                 "SELECT spec_version, spec_name FROM runtimes ORDER BY spec_version",
-                ParamValues::List(Vec::new()),
+                Vec::new(),
             )
             .await
             .unwrap();
@@ -2144,10 +2140,7 @@ async fn view_function_dispatch_checks_its_id_inputs_and_each_result_variant() {
             let source = Head::new(Arc::clone(&store)).with_executor(executor);
             let reader = Session::new(&source, head, 4 << 20)
                 .map_err(|error| shukuzo_core::error::report(&error))?
-                .execute(
-                    &format!("SELECT Example.read({argument}, block => 0)"),
-                    ParamValues::List(Vec::new()),
-                )
+                .execute(&format!("SELECT Example.read({argument}, block => 0)"), Vec::new())
                 .await
                 .map_err(|error| shukuzo_core::error::report(&error))?;
             let batches =
@@ -2309,10 +2302,7 @@ async fn runtime_call_results_require_complete_scale_and_decode_memory() {
             let source = Head::new(Arc::clone(&store)).with_executor(executor);
             let reader = Session::new(&source, head, bytes)
                 .map_err(|error| shukuzo_core::error::report(&error))?
-                .execute(
-                    &format!("SELECT Example.{method}({argument}, block => 0)"),
-                    ParamValues::List(Vec::new()),
-                )
+                .execute(&format!("SELECT Example.{method}({argument}, block => 0)"), Vec::new())
                 .await
                 .map_err(|error| shukuzo_core::error::report(&error))?;
             tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
@@ -2468,7 +2458,7 @@ struct After {
 }
 
 async fn call_error(session: Session, sql: &str) -> String {
-    let reader = match session.execute(sql, ParamValues::List(Vec::new())).await {
+    let reader = match session.execute(sql, Vec::new()).await {
         Ok(reader) => reader,
         Err(error) => return shukuzo_core::error::report(&error),
     };
@@ -2524,7 +2514,7 @@ async fn call_series_uses_post_state_and_maps_arguments_by_name() {
     let at_one = store.finalized(Some(&sp_runtime::generic::BlockId::Number(1))).unwrap().unwrap();
     let reader = Session::new(&head, at_one.clone(), 64 << 20).unwrap().execute(
         "SELECT block, timestamp, Example.read(true, block + 8, block => block) AS value FROM blocks ORDER BY block",
-        ParamValues::List(Vec::new()),
+        Vec::new(),
     ).await.unwrap();
     let schema = reader.schema();
     let status: serde_json::Value =
@@ -2560,7 +2550,7 @@ async fn call_series_uses_post_state_and_maps_arguments_by_name() {
         .execute(
             "SELECT Example.read(true, 8, block => 0)['shared'] AS earlier, \
                     Example.read(true, 9)['shared'] AS current",
-            ParamValues::List(Vec::new()),
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -2678,7 +2668,7 @@ async fn a_call_series_refuses_before_the_first_held_state_without_execution() {
     let point = "SELECT Example.read(block => 0)";
     let unavailable = Session::new(&head, at.clone(), 64 << 20)
         .unwrap()
-        .execute(point, ParamValues::List(Vec::new()))
+        .execute(point, Vec::new())
         .await
         .err()
         .unwrap();
@@ -2703,7 +2693,7 @@ async fn a_call_series_refuses_before_the_first_held_state_without_execution() {
     assert!(!store.write_ranges(&at).iter().any(|range| range.contains(&2)));
     let reader = Session::new(&head, at.clone(), 64 << 20)
         .unwrap()
-        .execute("SELECT Example.read(block => 2)", ParamValues::List(Vec::new()))
+        .execute("SELECT Example.read(block => 2)", Vec::new())
         .await
         .unwrap();
     let [row] = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
@@ -2719,7 +2709,7 @@ async fn a_call_series_refuses_before_the_first_held_state_without_execution() {
         .execute(
             "SELECT block, Example.read(block => block) FROM blocks \
              WHERE block = 2",
-            ParamValues::List(Vec::new()),
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -2744,7 +2734,7 @@ async fn a_call_series_refuses_before_the_first_held_state_without_execution() {
         .unwrap()
         .execute(
             "SELECT block, Example.read(block => block) FROM blocks WHERE block > 2",
-            ParamValues::List(Vec::new()),
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -2774,7 +2764,7 @@ async fn a_call_series_refuses_before_the_first_held_state_without_execution() {
             "SELECT a.block, b.block, Example.read(block => a.block), Example.read(block => b.block) \
              FROM blocks a CROSS JOIN blocks b \
              WHERE a.block = 2 AND b.block = 3",
-            ParamValues::List(Vec::new()),
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -2966,7 +2956,7 @@ async fn runtime_call_resolves_module_error_against_post_state() {
     let reader = session
         .execute(
             "SELECT value.pallet, value.name FROM (SELECT Example.read(block => 4094) AS value)",
-            ParamValues::List(Vec::new()),
+            Vec::new(),
         )
         .await
         .unwrap();

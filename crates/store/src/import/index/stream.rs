@@ -970,12 +970,12 @@ mod tests {
             .map(|(number, mut main)| {
                 main.sort_unstable();
                 Arc::new(
-                    crate::changes::Changes::new(
+                    crate::changes::Changes::try_new(
                         number,
                         sp_storage::StateVersion::V1,
                         main,
                         Vec::new(),
-                        Vec::new(),
+                        &[],
                     )
                     .unwrap(),
                 )

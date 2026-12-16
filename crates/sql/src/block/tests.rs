@@ -3,7 +3,7 @@ use std::sync::Arc;
 use arrow::array::AsArray as _;
 use arrow::datatypes::{DataType, Schema, UInt32Type};
 use datafusion::catalog::TableProvider as _;
-use datafusion::common::{ParamValues, ScalarValue};
+use datafusion::common::ScalarValue;
 use datafusion::logical_expr::{self, TableProviderFilterPushDown};
 use futures::TryStreamExt as _;
 
@@ -306,7 +306,7 @@ async fn hash_column_from_parent_hash_matches_headers() {
             &format!(
                 "SELECT block, hash, parent_hash FROM blocks WHERE block >= {first} ORDER BY block"
             ),
-            ParamValues::List(Vec::new()),
+            Vec::new(),
         )
         .await
         .unwrap()
@@ -341,7 +341,7 @@ async fn hash_equality_pushes_down_to_single_block_or_empty() {
                 proven.blocks()[0].header().number,
                 hex::encode(target.hash().as_bytes())
             ),
-            ParamValues::List(Vec::new()),
+            Vec::new(),
         )
         .await
         .unwrap()
@@ -363,7 +363,7 @@ async fn hash_equality_pushes_down_to_single_block_or_empty() {
                 "SELECT block, hash FROM blocks WHERE block = {other} AND hash = X'{}'",
                 hex::encode(target.hash().as_bytes())
             ),
-            ParamValues::List(Vec::new()),
+            Vec::new(),
         )
         .await
         .unwrap()
@@ -383,7 +383,7 @@ async fn hash_equality_pushes_down_to_single_block_or_empty() {
                  X'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff'",
                 proven.blocks()[0].header().number
             ),
-            ParamValues::List(Vec::new()),
+            Vec::new(),
         )
         .await
         .unwrap()

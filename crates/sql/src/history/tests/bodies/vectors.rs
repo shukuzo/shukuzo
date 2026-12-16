@@ -74,7 +74,7 @@ async fn kept_events_and_extrinsics_reencode_from_sql() {
         };
         let event_decl = Declaration::bound(
             "value",
-            event_resolved
+            &event_resolved
                 .bind(&event_resolved.storage().root.value, &event_resolved.storage().definitions)
                 .unwrap(),
             &mut charge,
@@ -138,12 +138,12 @@ fn check_extrinsics(
     ss58: Option<shukuzo_core::ss58::Format>,
     charge: &mut Charge,
 ) {
-    let Definition::Extension(envelope) = resolved.definition.as_ref() else {
+    let Definition::Extension(envelope) = resolved.definition().as_ref() else {
         panic!("extension definition")
     };
     let address_decl = Declaration::bound(
         "address",
-        resolved.bind(&envelope.root.components[0], &envelope.definitions).unwrap(),
+        &resolved.bind(&envelope.root.components[0], &envelope.definitions).unwrap(),
         charge,
     )
     .unwrap();
@@ -157,7 +157,7 @@ fn check_extrinsics(
             );
             let decl = Declaration::bound(
                 &version.to_string(),
-                resolved.bind(&record, &envelope.definitions).unwrap(),
+                &resolved.bind(&record, &envelope.definitions).unwrap(),
                 charge,
             )
             .unwrap();

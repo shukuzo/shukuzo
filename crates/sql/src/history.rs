@@ -11,7 +11,6 @@ use datafusion::catalog::view::ViewTable;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode as _, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
-use datafusion::datasource::provider_as_source;
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
@@ -236,7 +235,12 @@ pub(crate) fn point(
         ss58,
         view: Some(statement.view.clone()),
     };
-    LogicalPlanBuilder::scan("point", provider_as_source(Arc::new(table)), None)?.build()
+    LogicalPlanBuilder::scan(
+        "point",
+        datafusion::datasource::provider_as_source(Arc::new(table)),
+        None,
+    )?
+    .build()
 }
 
 /// What the inputs of one point read hold beside its rows.
@@ -467,7 +471,8 @@ fn scan(statement: &Statement, schema: &SchemaRef, inputs: Vec<Input>) -> Result
         ss58: crate::ss58::format(statement.tables.store.chain().ss58_format()),
         view: Some(statement.view.clone()),
     });
-    LogicalPlanBuilder::scan("history", provider_as_source(source), None)?.build()
+    LogicalPlanBuilder::scan("history", datafusion::datasource::provider_as_source(source), None)?
+        .build()
 }
 
 /// A logical source remains valid while physical files are replaced.

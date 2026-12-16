@@ -13,17 +13,22 @@ use datafusion::catalog::{
     MemoryCatalogProviderList, MemorySchemaProvider,
 };
 use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
-use datafusion::common::{DataFusionError, ParamValues, ScalarValue};
+use datafusion::common::{DataFusionError, ScalarValue};
 use datafusion::dataframe::DataFrame;
 use datafusion::execution::FunctionRegistry as _;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
 use datafusion::execution::session_state::SessionStateBuilder;
+use datafusion::logical_expr::ExprSchemable as _;
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::streaming::PartitionStream;
 use datafusion::prelude::SessionContext;
 use frame_metadata::{RuntimeMetadataPrefixed, v14};
 use futures::{StreamExt as _, TryStreamExt as _};
 use parity_scale_codec::Encode;
-use scale_info::{TypeDef, meta_type};
+use redb::ReadableTable as _;
+use sc_client_api::StateBackend as _;
+use sc_client_api::backend::Backend as _;
+use scale_info::TypeDef;
 use serde_json::json;
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::{Entry, StorageBytes};
@@ -32,15 +37,13 @@ use shukuzo_store::file::{self, Kind};
 use shukuzo_store::pruning::Pruning;
 use shukuzo_store::verify::Proven;
 use shukuzo_store::{ErrorKind, Store};
-use shukuzo_test_support::runtime::{executor, metadata_code};
-use shukuzo_test_support::spec;
+use shukuzo_test_support::{runtime, spec};
 use shukuzo_test_utils::directory::Scratch;
 use sp_core::crypto::{AccountId32, Ss58Codec as _};
 use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::generic::UncheckedExtrinsic;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
-use sp_storage::StateVersion;
-use sp_storage::well_known_keys::CODE;
+use sp_storage::{StateVersion, well_known_keys};
 use sp_trie::{LayoutV1, TrieConfiguration as _};
 
 use crate::history::tests::tree::Tree;
@@ -88,8 +91,6 @@ fn typed_views_share_payload_buffers() {
 }
 
 fn constant(value: &ScalarValue) -> String {
-    use datafusion::logical_expr::ExprSchemable as _;
-
     #[expect(clippy::wildcard_enum_match_arm, reason = "ScalarValue is an upstream enum")]
     match value {
         ScalarValue::Struct(array) => {
@@ -171,14 +172,12 @@ async fn sessions_from_one_template_keep_their_registrations() {
 
     drop((first, second));
     let finish = async || {
-        let stream =
-            start().unwrap().stream("SELECT 1", ParamValues::List(Vec::new())).await.unwrap();
+        let stream = start().unwrap().stream("SELECT 1", Vec::new()).await.unwrap();
         let batches: Vec<_> = stream.try_collect().await.unwrap();
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
     };
     finish().await;
-    let schema =
-        start().unwrap().schema("SELECT 1 AS value", ParamValues::List(Vec::new())).await.unwrap();
+    let schema = start().unwrap().schema("SELECT 1 AS value", Vec::new()).await.unwrap();
     assert_eq!(schema.fields().field(0).name(), "value");
     drop(schema);
     finish().await;
@@ -205,9 +204,9 @@ fn prepared(
 
 /// A statement capturing `entries` through the session head, so a provider called directly
 /// reads what a planned statement would.
-fn statement(
+fn statement<Entries: IntoIterator<Item = Entry>>(
     session: &Session,
-    entries: impl IntoIterator<Item = Entry>,
+    entries: Entries,
 ) -> crate::tables::Statement {
     crate::tables::Statement::capture(
         session.tables(),
@@ -222,7 +221,7 @@ fn statement(
 /// Plans `sql` without parameters and collects its rows in the plan's schema.
 async fn rows(session: &mut Session, sql: &str) -> RecordBatch {
     let plan = session
-        .prepare(sql, ParamValues::List(Vec::new()), false)
+        .prepare(sql, Vec::new(), false)
         .await
         .map(|(plan, _)| plan)
         .map_err(|error| format!("{sql}: {}", shukuzo_core::error::report(&error)))
@@ -267,7 +266,7 @@ fn reopen_with_cache(
 ) -> Arc<Store> {
     let chain = Request::new(
         document,
-        &executor(),
+        &runtime::executor(),
         Some(core::num::NonZeroU32::new(blocks_per_file).unwrap()),
         None,
     )
@@ -291,7 +290,6 @@ fn reopen_with_cache(
 /// Removes every imported file record of `kinds` from a closed store directory and returns how
 /// many it removed.
 fn forget(directory: &Path, kinds: &[Kind]) -> usize {
-    use redb::ReadableTable as _;
     let database = redb::Database::open(directory.join("store.redb")).unwrap();
     let write = database.begin_write().unwrap();
     let mut removed = 0;
@@ -357,10 +355,10 @@ fn fields(
                             held,
                             shukuzo_store::code::declared::Held::Typed {
                                 declared: Some((resolved, _)),
-                                ..
+                                retained: _
                             } if matches!(
-                                resolved.definition.as_ref(),
-                                shukuzo_store::code::declared::Definition::Storage { prefix, .. }
+                                resolved.definition().as_ref(),
+                                shukuzo_store::code::declared::Definition::Storage { prefix, entry: _ }
                                     if prefix == &target_prefix
                             )
                         )
@@ -399,9 +397,8 @@ fn fields(
 }
 
 fn code(pallets: Vec<v14::PalletMetadata>) -> Vec<u8> {
-    let metadata: RuntimeMetadataPrefixed =
-        shukuzo_test_support::runtime::pallets_metadata(pallets);
-    metadata_code(1, 1, metadata)
+    let metadata: RuntimeMetadataPrefixed = runtime::pallets_metadata(pallets);
+    runtime::metadata_code(1, 1, metadata)
 }
 
 pub(crate) fn store(count: u32, format: Option<u16>) -> (Scratch, Arc<Store>, Proven, Vec<u8>) {
@@ -427,7 +424,7 @@ fn raw_states(
 ) -> Vec<BTreeMap<Vec<u8>, Vec<u8>>> {
     (0..=last)
         .map(|block| {
-            let mut state = BTreeMap::from([(CODE.to_vec(), code.to_vec())]);
+            let mut state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code.to_vec())]);
             for key in 0..count {
                 if block != 2 || key % 4 != 0 {
                     let _ = state
@@ -447,7 +444,7 @@ fn ledger_map() -> Vec<u8> {
         modifier: v14::StorageEntryModifier::Optional,
         ty: v14::StorageEntryType::Map {
             hashers: vec![v14::StorageHasher::Identity],
-            key: meta_type::<u32>(),
+            key: scale_info::meta_type::<u32>(),
             value,
         },
         default: Vec::new(),
@@ -457,7 +454,10 @@ fn ledger_map() -> Vec<u8> {
         name: "Ledger",
         storage: Some(v14::PalletStorageMetadata {
             prefix: "Ledger",
-            entries: vec![map("Map", meta_type::<u32>()), map("Blobs", meta_type::<Vec<u8>>())],
+            entries: vec![
+                map("Map", scale_info::meta_type::<u32>()),
+                map("Blobs", scale_info::meta_type::<Vec<u8>>()),
+            ],
         }),
         calls: None,
         event: None,
@@ -498,7 +498,7 @@ pub(crate) fn imported(
     snapshots: &[(Entry, u32)],
     close: bool,
 ) -> (Scratch, Arc<Store>, Proven, Vec<u8>) {
-    let parent = states[0][CODE].clone();
+    let parent = states[0][well_known_keys::CODE].clone();
     bootstrapped(parent, states, bodies, &Setup { format, snapshots, close })
 }
 
@@ -521,7 +521,7 @@ fn bootstrapped<const N: usize>(
 ) -> (Scratch, Arc<Store>, Proven, Vec<u8>) {
     // reason: history begins after the bootstrap block, so 4092 bootstraps the state 4093 keeps.
     let mut bootstrap = states[0].clone();
-    let _ = bootstrap.insert(CODE.to_vec(), parent);
+    let _ = bootstrap.insert(well_known_keys::CODE.to_vec(), parent);
     from_bootstrap(bootstrap, states, bodies, setup)
 }
 
@@ -558,8 +558,9 @@ fn from_bootstrap<const N: usize>(
     let mut document = spec::document("generated", states[0].clone(), &hard_forks);
     document["properties"] = json!(format.map(|format| json!({"ss58Format": format})));
     let document = serde_json::to_vec(&document).unwrap();
-    let chain =
-        Request::new(&document, &executor(), core::num::NonZeroU32::new(32), None).unwrap().0;
+    let chain = Request::new(&document, &runtime::executor(), core::num::NonZeroU32::new(32), None)
+        .unwrap()
+        .0;
     let directory = shukuzo_test_utils::directory::scratch();
     let store = shukuzo_store::testing::open(
         directory.path(),
@@ -628,13 +629,13 @@ fn from_bootstrap<const N: usize>(
 /// A peer's store over chain `document` bootstrapped at `headers[at]` with `states[at]`,
 /// committing the later `states` and `bodies` at their headers and closing what they complete,
 /// under the pruning `pruning` states over its chain's extension.
-pub(crate) fn peer(
+pub(crate) fn peer<F: FnOnce(&shukuzo_store::chain::extension::Extension) -> Pruning>(
     document: &[u8],
     headers: &[Header],
     states: &[BTreeMap<Vec<u8>, Vec<u8>>],
     bodies: &[Vec<OpaqueExtrinsic>],
     at: usize,
-    pruning: impl FnOnce(&shukuzo_store::chain::extension::Extension) -> Pruning,
+    pruning: F,
 ) -> (Scratch, Arc<Store>) {
     // reason: a store bootstraps at its chain's first configured hard fork; the genesis state,
     // and so the chain, stay those of `document`.
@@ -646,7 +647,7 @@ pub(crate) fn peer(
     let directory = shukuzo_test_utils::directory::scratch();
     let chain = Request::new(
         &serde_json::to_vec(&forked).unwrap(),
-        &executor(),
+        &runtime::executor(),
         core::num::NonZeroU32::new(32),
         None,
     )
@@ -713,8 +714,7 @@ async fn executed(
     session: &Session,
     sql: &str,
 ) -> (Arc<dyn ExecutionPlan>, datafusion::physical_plan::SendableRecordBatchStream) {
-    let (plan, _statement) =
-        session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
+    let (plan, _statement) = session.prepare(sql, Vec::new(), false).await.unwrap();
     let frame = DataFrame::new(session.state().clone(), plan);
     let context = Arc::new(frame.task_ctx());
     let physical = frame.create_physical_plan().await.unwrap();
@@ -801,8 +801,6 @@ async fn history_stream_owns_core_and_memory() {
 
 #[tokio::test]
 async fn dropped_stream_stops_producer() {
-    use datafusion::physical_plan::streaming::PartitionStream;
-
     let count = 4;
     let (_directory, store, _, _document) = store(count, None);
     let mut session = session(&store, 2 << 20).await;
@@ -848,11 +846,7 @@ async fn session_survives_dropped_query() {
     let head = session.tables().head.header().clone();
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
     let plan = session
-        .prepare(
-            "SELECT * FROM changes.Ledger.Map WHERE block BETWEEN 0 AND 2",
-            ParamValues::List(Vec::new()),
-            false,
-        )
+        .prepare("SELECT * FROM changes.Ledger.Map WHERE block BETWEEN 0 AND 2", Vec::new(), false)
         .await
         .map(|(plan, _)| plan)
         .unwrap();
@@ -877,12 +871,13 @@ async fn session_survives_dropped_query() {
     assert_eq!(pool.reserved(), 0);
 }
 
+const NATIVE_POOL_BYTES: usize = 8 << 20;
+
 #[tokio::test]
 async fn history_reads_hold_bounded_native_batches() {
-    const POOL: usize = 8 << 20;
     // reason: each snapshot exceeds the pool by one native batch of incompressible 1 KiB
     // values, so reading it whole would exceed the pool.
-    let keys = ((POOL + shukuzo_store::import::BATCH_BYTES) >> 10) as u32;
+    let keys = ((NATIVE_POOL_BYTES + shukuzo_store::import::BATCH_BYTES) >> 10) as u32;
     let mut random = 0x9E37_79B9_7F4A_7C15_u64;
     let code = code(Vec::new());
     let states = (0..3)
@@ -899,13 +894,13 @@ async fn history_reads_hold_bounded_native_batches() {
                         .collect();
                     ([&[7; 32][..], &key.encode()].concat(), value.encode())
                 })
-                .chain([(CODE.to_vec(), code.clone())])
+                .chain([(well_known_keys::CODE.to_vec(), code.clone())])
                 .collect()
         })
         .collect();
     let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
     let entry = Entry::Main(Entry::of(&[7; 32]).into_owned());
-    let session = session(&store, POOL).await;
+    let session = session(&store, NATIVE_POOL_BYTES).await;
     let (_, table) = table(
         &statement(&session, [entry.clone()]),
         entry.clone(),
@@ -924,7 +919,7 @@ async fn history_reads_hold_bounded_native_batches() {
             4092,
         )
         .unwrap();
-    assert!(snapshot.file().bytes() > POOL as u64);
+    assert!(snapshot.file().bytes() > NATIVE_POOL_BYTES as u64);
     drop(snapshot);
 }
 
@@ -937,7 +932,7 @@ async fn open_typed_reads_hold_bounded_batches() {
             entries: vec![v14::StorageEntryMetadata {
                 name: "Items",
                 modifier: v14::StorageEntryModifier::Optional,
-                ty: v14::StorageEntryType::Plain(meta_type::<Vec<Wide>>()),
+                ty: v14::StorageEntryType::Plain(scale_info::meta_type::<Vec<Wide>>()),
                 default: Vec::new(),
                 docs: Vec::new(),
             }],
@@ -953,7 +948,10 @@ async fn open_typed_reads_hold_bounded_batches() {
     let states: Vec<_> = (0..5_u64)
         .map(|block| {
             let items: Vec<_> = (0..1024).map(|item| Wide::Eight([block + item; 512])).collect();
-            BTreeMap::from([(CODE.to_vec(), code.clone()), (key.clone(), items.encode())])
+            BTreeMap::from([
+                (well_known_keys::CODE.to_vec(), code.clone()),
+                (key.clone(), items.encode()),
+            ])
         })
         .collect();
     let (_directory, store, headers, mut authority, _document) =
@@ -1031,13 +1029,11 @@ async fn storage_points_apply_writes_and_tombstones() {
 /// file through SQL, as the store's point read answers it there.
 #[tokio::test]
 async fn an_entry_before_its_first_file_reads_absent() {
-    use sc_client_api::StateBackend as _;
-    use sc_client_api::backend::Backend as _;
     let code = code(Vec::new());
     let later = [9; 32];
     let states: Vec<BTreeMap<Vec<u8>, Vec<u8>>> = (0..3_u32)
         .map(|block| {
-            let mut state = BTreeMap::from([(CODE.to_vec(), code.clone())]);
+            let mut state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code.clone())]);
             if block == 2 {
                 let _ = state.insert([&later[..], &1_u32.encode()].concat(), 7_u32.encode());
             }
@@ -1285,14 +1281,14 @@ async fn typed_points_preserve_values() {
                 v14::StorageEntryMetadata {
                     name: "Optional",
                     modifier: v14::StorageEntryModifier::Optional,
-                    ty: v14::StorageEntryType::Plain(meta_type::<Option<u32>>()),
+                    ty: v14::StorageEntryType::Plain(scale_info::meta_type::<Option<u32>>()),
                     default: None::<u32>.encode(),
                     docs: Vec::new(),
                 },
                 v14::StorageEntryMetadata {
                     name: "Recursive",
                     modifier: v14::StorageEntryModifier::Optional,
-                    ty: v14::StorageEntryType::Plain(meta_type::<Tree>()),
+                    ty: v14::StorageEntryType::Plain(scale_info::meta_type::<Tree>()),
                     default: Tree::Leaf(0).encode(),
                     docs: Vec::new(),
                 },
@@ -1301,8 +1297,8 @@ async fn typed_points_preserve_values() {
                     modifier: v14::StorageEntryModifier::Optional,
                     ty: v14::StorageEntryType::Map {
                         hashers: vec![v14::StorageHasher::Identity],
-                        key: meta_type::<u32>(),
-                        value: meta_type::<Option<u32>>(),
+                        key: scale_info::meta_type::<u32>(),
+                        value: scale_info::meta_type::<Option<u32>>(),
                     },
                     default: None::<u32>.encode(),
                     docs: Vec::new(),
@@ -1312,8 +1308,8 @@ async fn typed_points_preserve_values() {
                     modifier: v14::StorageEntryModifier::Optional,
                     ty: v14::StorageEntryType::Map {
                         hashers: vec![v14::StorageHasher::Identity],
-                        key: meta_type::<u32>(),
-                        value: meta_type::<Vec<Option<u32>>>(),
+                        key: scale_info::meta_type::<u32>(),
+                        value: scale_info::meta_type::<Vec<Option<u32>>>(),
                     },
                     default: Vec::<Option<u32>>::new().encode(),
                     docs: Vec::new(),
@@ -1323,8 +1319,8 @@ async fn typed_points_preserve_values() {
                     modifier: v14::StorageEntryModifier::Optional,
                     ty: v14::StorageEntryType::Map {
                         hashers: vec![v14::StorageHasher::Identity],
-                        key: meta_type::<Option<u32>>(),
-                        value: meta_type::<Vec<Option<u32>>>(),
+                        key: scale_info::meta_type::<Option<u32>>(),
+                        value: scale_info::meta_type::<Vec<Option<u32>>>(),
                     },
                     default: Vec::<Option<u32>>::new().encode(),
                     docs: Vec::new(),
@@ -1332,14 +1328,16 @@ async fn typed_points_preserve_values() {
                 v14::StorageEntryMetadata {
                     name: "Nested",
                     modifier: v14::StorageEntryModifier::Optional,
-                    ty: v14::StorageEntryType::Plain(meta_type::<Vec<Vec<Option<u32>>>>()),
+                    ty: v14::StorageEntryType::Plain(
+                        scale_info::meta_type::<Vec<Vec<Option<u32>>>>(),
+                    ),
                     default: Vec::<Vec<Option<u32>>>::new().encode(),
                     docs: Vec::new(),
                 },
                 v14::StorageEntryMetadata {
                     name: "Trees",
                     modifier: v14::StorageEntryModifier::Optional,
-                    ty: v14::StorageEntryType::Plain(meta_type::<Vec<Tree>>()),
+                    ty: v14::StorageEntryType::Plain(scale_info::meta_type::<Vec<Tree>>()),
                     default: Vec::<Tree>::new().encode(),
                     docs: Vec::new(),
                 },
@@ -1348,8 +1346,8 @@ async fn typed_points_preserve_values() {
                     modifier: v14::StorageEntryModifier::Optional,
                     ty: v14::StorageEntryType::Map {
                         hashers: vec![v14::StorageHasher::Identity],
-                        key: meta_type::<Tree>(),
-                        value: meta_type::<Tree>(),
+                        key: scale_info::meta_type::<Tree>(),
+                        value: scale_info::meta_type::<Tree>(),
                     },
                     default: Tree::Leaf(0).encode(),
                     docs: Vec::new(),
@@ -1374,7 +1372,7 @@ async fn typed_points_preserve_values() {
     let recursive_keys = prefix("RecursiveKeys");
     let states = (0_u32..3)
         .map(|block| {
-            let mut state = BTreeMap::from([(CODE.to_vec(), code.clone())]);
+            let mut state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code.clone())]);
             if block < 2 {
                 let _ = state
                     .insert(optional.clone(), if block == 0 { Some(7_u32) } else { None }.encode());
@@ -1631,12 +1629,13 @@ fn opaque(column: &dyn Array) -> Vec<Vec<u8>> {
     (0..views.len()).map(|row| views.value(row).to_vec()).collect()
 }
 
+#[derive(scale_info::TypeInfo)]
+enum Variant {
+    Value(u16),
+}
+
 #[tokio::test]
 async fn typed_extremes_survive_native_sql() {
-    #[derive(scale_info::TypeInfo)]
-    enum Variant {
-        Value(u16),
-    }
     let Variant::Value(_value) = Variant::Value(7);
     let prefix =
         |name: &str| frame_decode::storage::encode_storage_key_prefix("Exact", name).to_vec();
@@ -1654,8 +1653,8 @@ async fn typed_extremes_survive_native_sql() {
                             modifier: v14::StorageEntryModifier::Optional,
                             ty: v14::StorageEntryType::Map {
                                 hashers: vec![v14::StorageHasher::Identity],
-                                key: meta_type::<u32>(),
-                                value: meta_type::<(i128, u128)>(),
+                                key: scale_info::meta_type::<u32>(),
+                                value: scale_info::meta_type::<(i128, u128)>(),
                             },
                             default: (0_i128, 0_u128).encode(),
                             docs: Vec::new(),
@@ -1665,8 +1664,8 @@ async fn typed_extremes_survive_native_sql() {
                             modifier: v14::StorageEntryModifier::Optional,
                             ty: v14::StorageEntryType::Map {
                                 hashers: vec![v14::StorageHasher::Identity],
-                                key: meta_type::<u32>(),
-                                value: meta_type::<Option<Option<Variant>>>(),
+                                key: scale_info::meta_type::<u32>(),
+                                value: scale_info::meta_type::<Option<Option<Variant>>>(),
                             },
                             default: vec![0],
                             docs: Vec::new(),
@@ -1680,11 +1679,11 @@ async fn typed_extremes_survive_native_sql() {
                 index: 0,
             }],
             v14::ExtrinsicMetadata {
-                ty: meta_type::<UncheckedExtrinsic<(), (), (), ()>>(),
+                ty: scale_info::meta_type::<UncheckedExtrinsic<(), (), (), ()>>(),
                 version: 4,
                 signed_extensions: Vec::new(),
             },
-            meta_type::<()>(),
+            scale_info::meta_type::<()>(),
         );
         let variant = metadata
             .types
@@ -1705,8 +1704,8 @@ async fn typed_extremes_survive_native_sql() {
                 docs: Vec::new(),
             })
             .collect();
-        let code = metadata_code(1, 1, metadata.into());
-        let mut state = BTreeMap::from([(CODE.to_vec(), code)]);
+        let code = runtime::metadata_code(1, 1, metadata.into());
+        let mut state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
         for (key, value) in [(0_u32, (i128::MIN, u128::MAX)), (1, (i128::MAX, 0))] {
             let _ = state.insert([amounts.as_slice(), &key.encode()].concat(), value.encode());
         }
@@ -1790,7 +1789,7 @@ async fn typed_extremes_survive_native_sql() {
         let tags: Vec<_> = batches
             .iter()
             .flat_map(|batch| {
-                batch.column(0).as_string_view().iter().map(|s| s.unwrap().to_owned())
+                batch.column(0).as_string_view().iter().map(|tag| tag.unwrap().to_owned())
             })
             .collect();
         assert_eq!(tags, (0..variants).map(|tag| format!("V{tag}")).collect::<Vec<_>>());
@@ -1861,10 +1860,10 @@ async fn typed_point(
                     held,
                     shukuzo_store::code::declared::Held::Typed {
                         declared: Some((resolved, _)),
-                        ..
+                        retained: _
                     } if matches!(
-                        resolved.definition.as_ref(),
-                        shukuzo_store::code::declared::Definition::Storage { prefix, .. }
+                        resolved.definition().as_ref(),
+                        shukuzo_store::code::declared::Definition::Storage { prefix, entry: _ }
                             if prefix == target_prefix
                     )
                 )
@@ -1911,7 +1910,7 @@ fn blob(key: u32) -> Vec<u8> {
 async fn open_change_replacements_fit_the_retained_working_set() {
     let states = (0..3_u8)
         .map(|block| {
-            let mut state = BTreeMap::from([(CODE.to_vec(), ledger_map())]);
+            let mut state = BTreeMap::from([(well_known_keys::CODE.to_vec(), ledger_map())]);
             if block > 0 {
                 for key in 0..CHANGED_KEYS {
                     let _ = state.insert(blob(key), vec![block; CHANGED_VALUE_BYTES].encode());
@@ -1937,7 +1936,7 @@ async fn open_change_replacements_fit_the_retained_working_set() {
 async fn closed_change_predecessors_are_charged_to_the_query_pool() {
     let states = (0..3_u8)
         .map(|block| {
-            let mut state = BTreeMap::from([(CODE.to_vec(), ledger_map())]);
+            let mut state = BTreeMap::from([(well_known_keys::CODE.to_vec(), ledger_map())]);
             for key in 0..CHANGED_KEYS {
                 let _ = state.insert(blob(key), vec![block + 1; CHANGED_VALUE_BYTES].encode());
             }
@@ -1970,7 +1969,7 @@ async fn bounded_changes(
     let plan = session
         .prepare(
             "SELECT count(*) FROM changes.Ledger.Blobs WHERE block BETWEEN 4093 AND 4095",
-            ParamValues::List(Vec::new()),
+            Vec::new(),
             false,
         )
         .await
@@ -2034,11 +2033,12 @@ fn slices_of_one_raw_history_batch_keep_one_reservation() {
     assert_eq!(pool.reserved(), 0);
 }
 
+const DECODER_POOL_BYTES: usize = 4 << 20;
+
 #[tokio::test]
 async fn typed_output_releases_finished_decoder_workspace() {
-    const POOL: usize = 4 << 20;
-    let runtime_code = code(vec![tables::pallet("Ledger", meta_type::<Vec<Wide>>())]);
-    let state = BTreeMap::from([(CODE.to_vec(), runtime_code)]);
+    let runtime_code = code(vec![tables::pallet("Ledger", scale_info::meta_type::<Vec<Wide>>())]);
+    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), runtime_code)]);
     let (_directory, store, _, _) =
         closed(vec![state.clone(), state.clone(), state], Default::default(), None, &[]);
     let name = datafusion::common::TableReference::partial("Ledger", "Value");
@@ -2058,7 +2058,7 @@ async fn typed_output_releases_finished_decoder_workspace() {
     let values = values.encode();
     let payload = [&[1][..], &(values.len() as u32).to_le_bytes(), &values].concat();
     let rows = vec![file::Row::new(&[], 1, &payload, usize::MAX).unwrap()];
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(POOL));
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(DECODER_POOL_BYTES));
     let input = MemoryConsumer::new("mapped input").register(&pool);
     input.try_grow(rows[0].capacity()).unwrap();
     let runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
@@ -2111,7 +2111,7 @@ async fn typed_output_releases_finished_decoder_workspace() {
                 exported += bytes;
                 assert!(decoder_pool.reserved() <= live);
                 let other = MemoryConsumer::new("next query operator").register(&decoder_pool);
-                other.try_grow(POOL - decoder_pool.reserved())?;
+                other.try_grow(DECODER_POOL_BYTES - decoder_pool.reserved())?;
                 Ok(batch)
             }))
         },
@@ -2144,7 +2144,7 @@ fn write_states() -> Vec<BTreeMap<Vec<u8>, Vec<u8>>> {
     ]
     .into_iter()
     .map(|values| {
-        let mut state = BTreeMap::from([(CODE.to_vec(), runtime.clone())]);
+        let mut state = BTreeMap::from([(well_known_keys::CODE.to_vec(), runtime.clone())]);
         state.extend(values.into_iter().enumerate().filter_map(|(key, value)| {
             value.map(|value| ([&[7; 32][..], &(key as u32).encode()].concat(), value.encode()))
         }));
@@ -2277,10 +2277,10 @@ fn test_typed(
                             held,
                             shukuzo_store::code::declared::Held::Typed {
                                 declared: Some((resolved, _)),
-                                ..
+                                retained: _
                             } if matches!(
-                                resolved.definition.as_ref(),
-                                shukuzo_store::code::declared::Definition::Storage { prefix, .. }
+                                resolved.definition().as_ref(),
+                                shukuzo_store::code::declared::Definition::Storage { prefix, entry: _ }
                                     if prefix == target_prefix
                             )
                         )
@@ -2345,7 +2345,7 @@ async fn integer_arithmetic_reports_overflow_before_returning_values() {
         "SELECT key FROM keys(CAST(18446744073709551615 AS BIGINT UNSIGNED) + CAST(1 AS BIGINT UNSIGNED)) WHERE block = 4094",
     ] {
         let session = session(&store, 64 << 20).await;
-        let error = match session.execute(sql, ParamValues::List(Vec::new())).await {
+        let error = match session.execute(sql, Vec::new()).await {
             Err(error) => format!("{error}"),
             Ok(mut reader) => format!("{}", reader.find_map(Result::err).unwrap()),
         };
@@ -2357,7 +2357,7 @@ async fn integer_arithmetic_reports_overflow_before_returning_values() {
                  FROM (VALUES (CAST(0 AS BIGINT UNSIGNED), \
                  CAST(18446744073709551615 AS BIGINT UNSIGNED))) AS t(x, y)";
     let session = session(&store, 64 << 20).await;
-    let mut reader = session.execute(query, ParamValues::List(Vec::new())).await.unwrap();
+    let mut reader = session.execute(query, Vec::new()).await.unwrap();
     let batch = reader.next().unwrap().unwrap();
     let max = i128::from(u64::MAX);
     assert_eq!(batch.num_rows(), 1);
@@ -2437,7 +2437,7 @@ async fn using_columns_keep_their_common_type() {
              JOIN (VALUES (1)) AS e(block) ON c.block = e.block",
         ),
     ] {
-        let error = session.prepare(&sql, ParamValues::List(Vec::new()), false).await.unwrap_err();
+        let error = session.prepare(&sql, Vec::new(), false).await.unwrap_err();
         assert_eq!(
             crate::wording(&error).to_string(),
             "column block is in more than one relation; write it with its relation, as in relation.block",
@@ -2457,7 +2457,7 @@ async fn unsigned_differences_use_the_bound_parameter_type() {
         ("SELECT CAST(0 AS BIGINT) - $1", ScalarValue::Int64(Some(-1))),
     ] {
         let session = session(&store, 64 << 20).await;
-        let result = session.execute(sql, ParamValues::from(vec![value])).await;
+        let result = session.execute(sql, vec![value.into()]).await;
         results.push(
             result
                 .and_then(|mut rows| {
@@ -2494,7 +2494,7 @@ async fn integer_sums_use_exact_decimals() {
             "SELECT {selection} FROM (VALUES (1, CAST(18446744073709551615 AS BIGINT UNSIGNED)), (1, CAST(18446744073709551615 AS BIGINT UNSIGNED))) AS v(g, x){suffix}"
         );
         let session = session(&store, 64 << 20).await;
-        let mut reader = session.execute(&sql, ParamValues::List(Vec::new())).await.unwrap();
+        let mut reader = session.execute(&sql, Vec::new()).await.unwrap();
         let batch = reader.next().unwrap().unwrap();
         assert_eq!(batch.num_rows(), 1, "{sql}");
         assert_eq!(
@@ -2515,7 +2515,7 @@ async fn sql_rejects_ambiguous_struct_member_names() {
         "SELECT get_field(named_struct('name', 1, 'name', 2), 'name')",
     ] {
         let session = session(&store, 64 << 20).await;
-        let error = match session.execute(sql, ParamValues::List(Vec::new())).await {
+        let error = match session.execute(sql, Vec::new()).await {
             Err(error) => format!("{error}"),
             Ok(mut reader) => format!("{}", reader.find_map(Result::err).unwrap()),
         };
@@ -2528,7 +2528,7 @@ async fn integer_sums_preserve_decimal_inputs_and_refuse_sliding_distinct() {
     let (_directory, store, _, _document) = store(1, None);
     let statement = session(&store, 64 << 20).await;
     let sql = "SELECT sum(x) FROM (VALUES (CAST(340282366920938463463374607431768211455 AS DECIMAL(39,0))), (CAST(340282366920938463463374607431768211455 AS DECIMAL(39,0)))) v(x)";
-    let mut reader = statement.execute(sql, ParamValues::List(Vec::new())).await.unwrap();
+    let mut reader = statement.execute(sql, Vec::new()).await.unwrap();
     let batch = reader.next().unwrap().unwrap();
     assert_eq!(batch.num_rows(), 1);
     let expected = "680564733841876926926749214863536422910".parse::<i256>().unwrap();
@@ -2541,7 +2541,7 @@ async fn integer_sums_preserve_decimal_inputs_and_refuse_sliding_distinct() {
 
     let statement = session(&store, 64 << 20).await;
     let sql = "SELECT sum(DISTINCT x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (1), (2), (3)) v(x)";
-    let error = match statement.execute(sql, ParamValues::List(Vec::new())).await {
+    let error = match statement.execute(sql, Vec::new()).await {
         Err(error) => format!("{error}"),
         Ok(mut reader) => format!("{}", reader.find_map(Result::err).unwrap()),
     };

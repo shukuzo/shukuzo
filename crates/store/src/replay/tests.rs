@@ -168,7 +168,7 @@ fn key(at: u8) -> Vec<u8> {
 #[test]
 fn a_replay_decodes_each_page_once() {
     let replayed_once = |main: fn(u32) -> sp_state_machine::StorageCollection| {
-        let blocks_per_file = 4 * crate::store::SEGMENT_BLOCKS;
+        let blocks_per_file = 4 * crate::limits::SEGMENT_BLOCKS;
         let range = blocks_per_file..=2 * blocks_per_file - 1;
         let mut history = History::new(blocks_per_file, Vec::new());
         let mut committed = Vec::new();
@@ -214,7 +214,7 @@ fn a_replay_decodes_each_page_once() {
                 let tag = [number.to_le_bytes(), u32::from(at).to_le_bytes()].concat();
                 let value = if at % 2 == 0 {
                     tag.repeat(2)
-                } else if number % crate::store::SEGMENT_BLOCKS == u32::from(at / 2) {
+                } else if number % crate::limits::SEGMENT_BLOCKS == u32::from(at / 2) {
                     sp_crypto_hashing::blake2_256(&tag).repeat(32)
                 } else {
                     return None;
@@ -273,7 +273,7 @@ fn received_multi_child_file_decodes_with_trained_keys_dictionary() {
     let mut output = tempfile::tempfile().unwrap();
     let bound = binding.bytes(chain.blocks_per_file());
     let mut writer =
-        Packed::new(&mut output, directory.path(), &bound, domain, replay::REPLAY_BYTES)
+        Packed::try_new(directory.path(), &bound, domain, replay::REPLAY_BYTES, &mut output)
             .unwrap()
             .train_keys(|sampling| {
                 for rows in &rows {
@@ -333,7 +333,7 @@ fn a_received_block_past_the_bound_is_refused() {
     let mut output = tempfile::tempfile().unwrap();
     let bound = binding.bytes(chain.blocks_per_file());
     let (claim, _, _) =
-        Packed::new(&mut output, directory.path(), &bound, domain, replay::REPLAY_BYTES)
+        Packed::try_new(directory.path(), &bound, domain, replay::REPLAY_BYTES, &mut output)
             .unwrap()
             .push(key, domain, &rows)
             .unwrap()

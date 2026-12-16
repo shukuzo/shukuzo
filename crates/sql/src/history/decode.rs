@@ -7,7 +7,8 @@ use arrow::array::{
 use arrow::datatypes::{DataType, SchemaRef, UInt32Type};
 use datafusion::common::{DataFusionError, Result};
 use frame_decode::storage::StorageHasher;
-use shukuzo_core::decode::program::{Binding, Program, Selection};
+use shukuzo_core::decode::program::Program;
+use shukuzo_core::decode::program::declared::{Binding, Selection};
 use shukuzo_core::extrinsic::table::DeclaredBody;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, StorageBytes};
@@ -137,6 +138,11 @@ enum StorageColumn {
     Value,
 }
 
+const _: () = assert!(
+    size_of::<StorageColumn>() == 2 * size_of::<usize>(),
+    "a storage column holds its discriminant and a key position",
+);
+
 pub(crate) struct DeclaredStorage {
     fields: SchemaRef,
     columns: Vec<StorageColumn>,
@@ -147,7 +153,8 @@ pub(crate) struct DeclaredStorage {
     value_equals: Option<Vec<u8>>,
     decode_value: bool,
     limit: usize,
-    _charge: Charge,
+    #[expect(dead_code, reason = "holds the storage programs against the query budget")]
+    charge: Charge,
 }
 
 #[derive(Clone, Copy)]
@@ -165,9 +172,10 @@ pub(crate) struct DeclaredBodyProjection {
     fields: SchemaRef,
     columns: Vec<BodyColumn>,
     calls: Option<Box<crate::calls::Source>>,
-    pub(super) body: Option<DeclaredBody>,
+    body: Option<DeclaredBody>,
     limit: usize,
-    _charge: Charge,
+    #[expect(dead_code, reason = "holds the body programs against the query budget")]
+    charge: Charge,
 }
 
 struct StorageOptions<'shape> {
@@ -213,11 +221,12 @@ fn compile_storage(
         }
     }
     let mut keys = Vec::with_capacity(hashers.len());
-    for (position, &hasher) in hashers.iter().enumerate() {
+    // reason: key_mask has one slot per hasher.
+    for (position, (&hasher, &selected)) in hashers.iter().zip(&key_mask).enumerate() {
         let key_tree =
             declared.storage().keys.get(position).expect("each hasher has a key declaration");
         let binding = declared.binding(key_tree)?;
-        let program = if hasher.ends_with_key() && key_mask[position] {
+        let program = if hasher.ends_with_key() && selected {
             let col_name = format!("key_{position}");
             let selection = match aligned.and_then(|aligned| aligned.domain(&col_name)) {
                 Some(domain) => domain.selection(),
@@ -252,7 +261,7 @@ fn compile_storage(
         value_equals,
         decode_value: value_field.is_some(),
         limit,
-        _charge: charge,
+        charge,
     })
 }
 
@@ -352,8 +361,9 @@ fn compile_body(
     }
     let mut calls = None;
     let body = match value_field {
-        Some(field) => match field.data_type() {
-            DataType::Struct(members) => {
+        Some(field) => {
+            let datatype = field.data_type();
+            if let DataType::Struct(members) = datatype {
                 let fields = if let Some(read) = read
                     && members.find("call").is_some()
                 {
@@ -378,25 +388,18 @@ fn compile_body(
                     DeclaredBody::compile(declared.envelope(), outer, fields, ss58, &mut charge)
                         .map_err(error::external("history projection"))?,
                 )
-            }
-            DataType::Null => None,
-            _ => {
+            } else if matches!(datatype, DataType::Null) {
+                None
+            } else {
                 return Err(DataFusionError::Internal(String::from(
                     "extrinsic value column is not a struct",
                 )));
             }
-        },
+        }
         None => None,
     };
     let limit = schema::batch_rows(target);
-    Ok(DeclaredBodyProjection {
-        fields: Arc::clone(target),
-        columns,
-        calls,
-        body,
-        limit,
-        _charge: charge,
-    })
+    Ok(DeclaredBodyProjection { fields: Arc::clone(target), columns, calls, body, limit, charge })
 }
 
 fn chunk_end<T, F: Fn(&T) -> usize>(rows: &[T], at: usize, step: usize, bytes_of: F) -> usize {
@@ -446,7 +449,7 @@ impl DeclaredStorage {
         rows: &[Version<'_>],
         entry: &Entry,
         decoding: &mut Decoding<'_>,
-        out: &mut Vec<RecordBatch>,
+        output: &mut Vec<RecordBatch>,
     ) -> Result<()> {
         let prefix = entry_prefix(entry);
         if rows.iter().any(|row| !row.key.starts_with(prefix)) {
@@ -498,7 +501,7 @@ impl DeclaredStorage {
                 decoding.view,
                 &mut admit,
             )?;
-            out.push(batch);
+            output.push(batch);
             at = end;
         }
         Ok(())
@@ -532,7 +535,9 @@ impl DeclaredStorage {
         let mut blocks = Vec::with_capacity(slice.len());
         for row in slice {
             self.decode_row(row, &mut value, errors.as_deref_mut(), point_block, &mut window)?;
-            suffixes.push(row.key.get(prefix.len()..).expect("checked entry prefix"));
+            suffixes.push(
+                row.key.get(prefix.len()..).expect("each row starts with the checked entry prefix"),
+            );
             blocks.push(row.block);
         }
         let decoded_value = value
@@ -676,7 +681,7 @@ impl DeclaredBodyProjection {
         errors: Option<&mut crate::errors::Errors>,
         view: Option<&ReadView>,
         admit: &mut Charge,
-        out: &mut Vec<RecordBatch>,
+        output: &mut Vec<RecordBatch>,
     ) -> Result<()> {
         let mut parts: Vec<BodyRow<'_>> = Vec::new();
         for version in versions {
@@ -694,7 +699,7 @@ impl DeclaredBodyProjection {
                 }
             }
         }
-        self.emit_parts(&parts, batch_size, errors, view, admit, out)
+        self.emit_parts(&parts, batch_size, errors, view, admit, output)
     }
 
     fn decode_batch(
@@ -704,7 +709,7 @@ impl DeclaredBodyProjection {
         errors: Option<&mut crate::errors::Errors>,
         view: Option<&ReadView>,
         admit: &mut Charge,
-        out: &mut Vec<RecordBatch>,
+        output: &mut Vec<RecordBatch>,
     ) -> Result<()> {
         let indices = batch.column(0).as_primitive::<UInt32Type>();
         let blocks = batch.column(1).as_primitive::<UInt32Type>();
@@ -713,13 +718,13 @@ impl DeclaredBodyProjection {
         let mut parts = Vec::with_capacity(batch.num_rows());
         for row in 0..batch.num_rows() {
             parts.push(BodyRow {
-                index: (!indices.is_null(row)).then(|| indices.value(row)),
+                index: if indices.is_null(row) { None } else { Some(indices.value(row)) },
                 block: blocks.value(row),
-                hashed: (!hashed.is_null(row)).then(|| hashed.value(row)),
-                bytes: (!raw_values.is_null(row)).then(|| raw_values.value(row)),
+                hashed: if hashed.is_null(row) { None } else { Some(hashed.value(row)) },
+                bytes: if raw_values.is_null(row) { None } else { Some(raw_values.value(row)) },
             });
         }
-        self.emit_parts(&parts, batch_size, errors, view, admit, out)
+        self.emit_parts(&parts, batch_size, errors, view, admit, output)
     }
 
     fn emit_parts(
@@ -729,7 +734,7 @@ impl DeclaredBodyProjection {
         mut errors: Option<&mut crate::errors::Errors>,
         view: Option<&ReadView>,
         admit: &mut Charge,
-        out: &mut Vec<RecordBatch>,
+        output: &mut Vec<RecordBatch>,
     ) -> Result<()> {
         let step = self.limit.min(batch_size.get());
         let mut at = 0;
@@ -795,7 +800,7 @@ impl DeclaredBodyProjection {
                 columns,
                 &RecordBatchOptions::new().with_row_count(Some(slice.len())),
             )?;
-            out.push(schema::output::owned(batch, window).map_err(error::external("history"))?);
+            output.push(schema::output::owned(batch, window).map_err(error::external("history"))?);
             at = end;
         }
         Ok(())
@@ -837,14 +842,14 @@ fn decode(
     entry: &Entry,
     typed: Option<&Typed>,
     decoding: &mut Decoding<'_>,
-    out: &mut Vec<RecordBatch>,
+    output: &mut Vec<RecordBatch>,
 ) -> Result<()> {
-    let Some(typed) = typed else { return imported(rows, entry, decoding, out) };
+    let Some(typed) = typed else { return imported(rows, entry, decoding, output) };
     if decoding.fields.fields().is_empty() {
         if matches!(typed.declared, Declared::Storage(_)) {
-            return push_counted(rows.len(), decoding, out);
+            return push_counted(rows.len(), decoding, output);
         }
-        return imported(rows, entry, decoding, out);
+        return imported(rows, entry, decoding, output);
     }
     let mut rest = rows;
     // Bound: each pass consumes the next nonempty run of versions.
@@ -860,7 +865,7 @@ fn decode(
             rest.split_at_checked(count).expect("the run lies within the versions");
         match recipe.as_mut() {
             Recipe::Storage { declaration: _, removed: _, projection } => {
-                projection.decode_versions(group, entry, decoding, out)?
+                projection.decode_versions(group, entry, decoding, output)?
             }
             Recipe::Body { blocks: _, projection } => projection.decode_versions(
                 group,
@@ -869,7 +874,7 @@ fn decode(
                 decoding.errors.as_deref_mut(),
                 decoding.view,
                 &mut decoding.decoded.split(0),
-                out,
+                output,
             )?,
         }
         *decoding.active = Some(recipe);
@@ -996,16 +1001,21 @@ fn attach_raw_timestamp(
     )?)
 }
 
-fn push_sliced(batch: &RecordBatch, batch_size: NonZeroUsize, out: &mut Vec<RecordBatch>) {
+fn push_sliced(batch: &RecordBatch, batch_size: NonZeroUsize, output: &mut Vec<RecordBatch>) {
     let mut offset = 0;
+    // Bound: each slice advances by at least one row until the batch is exhausted.
     while let Some(rows) = slice(batch, &mut offset, batch_size) {
-        out.push(rows);
+        output.push(rows);
     }
 }
 
-fn push_counted(count: usize, decoding: &Decoding<'_>, out: &mut Vec<RecordBatch>) -> Result<()> {
+fn push_counted(
+    count: usize,
+    decoding: &Decoding<'_>,
+    output: &mut Vec<RecordBatch>,
+) -> Result<()> {
     for batch in counted(count, Arc::clone(decoding.fields), decoding.batch_size) {
-        out.push(batch?);
+        output.push(batch?);
     }
     Ok(())
 }
@@ -1040,4 +1050,13 @@ fn view(batch: RecordBatch, fields: &SchemaRef, charge: &mut Charge) -> Result<R
     drop(batch);
     let held = charge.bytes();
     schema::output::owned(view, charge.split(held)).map_err(error::external("history"))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) const fn body(projection: &DeclaredBodyProjection) -> Option<&DeclaredBody> {
+        projection.body.as_ref()
+    }
 }

@@ -302,7 +302,7 @@ const SEEDS: u64 = 40;
 fn open(recovery: &Recovery, directory: &Path) -> Result<Arc<Store>, StoreError> {
     Store::open(
         directory,
-        Arc::clone(&recovery.chain),
+        crate::chain::Request::from(Arc::clone(&recovery.chain)),
         Some(Pruning {
             states: Some(NonZeroU32::new(8).unwrap()),
             blocks: Some(NonZeroU32::new(8).unwrap()),
@@ -406,7 +406,7 @@ fn a_creation_stopped_after_publishing_its_state_completes_forward() {
     let created = identity(&staged);
     let store = Store::open(
         &root,
-        Arc::clone(&recovery.chain),
+        crate::chain::Request::from(Arc::clone(&recovery.chain)),
         Some(Pruning {
             states: Some(NonZeroU32::new(8).unwrap()),
             blocks: Some(NonZeroU32::new(8).unwrap()),
@@ -447,7 +447,7 @@ fn creating(
 ) -> Result<Arc<Store>, StoreError> {
     Store::open(
         root,
-        Arc::clone(&recovery.chain),
+        crate::chain::Request::from(Arc::clone(&recovery.chain)),
         Some(pruning),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
@@ -537,7 +537,7 @@ fn forward_completion_names_nothing_for_a_refused_request() {
     assert!(crate::store::tests::tree(&root) == before, "the refused open changed the directory");
     let existing = Store::open_existing(
         &root,
-        Arc::clone(&recovery.chain),
+        crate::chain::Request::from(Arc::clone(&recovery.chain)),
         crate::Resources {
             effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },
@@ -687,8 +687,8 @@ fn intact(store: &Store, seed: u64) {
 /// Flips one bit in the native footer, which every kept reader consumes.
 fn damage_footer(path: &Path, length: u64, random: &mut SplitMix64) {
     let mut bytes = fs::read(path).unwrap();
-    let bit =
-        random.within((length - file::packed::tests::PACKED_FOOTER as u64) * 8..=length * 8 - 1);
+    let bit = random
+        .within((length - file::packed::directory::PACKED_FOOTER as u64) * 8..=length * 8 - 1);
     bytes[usize::try_from(bit / 8).unwrap()] ^= 1 << (bit % 8);
     fs::write(path, &bytes).unwrap();
 }
@@ -986,7 +986,7 @@ fn recover_creation(recovery: &Recovery, image: &Image, loss: u64, seed: u64, ca
     let path = directory.path().join("store");
     let complete = match Store::open_existing(
         &path,
-        Arc::clone(&recovery.chain),
+        crate::chain::Request::from(Arc::clone(&recovery.chain)),
         crate::Resources {
             effects: crate::sync::testing::observed,
             budgets: crate::Budgets { cache_bytes: 64 << 20 },

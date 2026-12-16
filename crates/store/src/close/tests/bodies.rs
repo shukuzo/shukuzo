@@ -243,8 +243,13 @@ fn missing_body_rows_refuse_closing_without_recording() {
         .unwrap();
     let (last, changes) = chain.child(&store, &first, (b"last", vec![2; 4]), &[]);
     crate::store::tests::import(&store, &last, changes, Vec::new(), NewBlockState::Best).unwrap();
-    crate::store::tests::finalize(&store, &[&first, &last], chain.justify(&last), Vec::new())
-        .unwrap();
+    crate::store::backend::tests::finalize(
+        &store,
+        &[&first, &last],
+        chain.justify(&last),
+        Vec::new(),
+    )
+    .unwrap();
     crate::store::tests::freeze(&store);
     crate::store::drain::tests::drain_frozen(&store);
     let key = crate::block::Key { number: first.number, hash: first.hash().0 };

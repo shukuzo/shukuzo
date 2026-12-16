@@ -201,7 +201,7 @@ async fn sdk(node: &Node, endpoint: RpcEndpoint) -> sc_rpc_server::Server {
     assert!(rpc_api.remove_method("rpc_methods").is_some());
     if matches!(
         node.consensus.state().borrow().as_ref(),
-        shukuzo_node::service::ConsensusMode::Aura
+        shukuzo_node::service::consensus::ConsensusMode::Aura
     ) {
         assert!(rpc_api.remove_method("babe_epochAuthorship").is_some());
     }

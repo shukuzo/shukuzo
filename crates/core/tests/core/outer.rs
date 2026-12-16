@@ -875,14 +875,14 @@ fn an_outer_compact_over_another_outer_type_is_refused() {
             outer_event.map(|id| runtime.outer_tree(id).unwrap()).map(Arc::new),
         ];
         let wire = runtime.tree(root_id).unwrap();
-        let binding = shukuzo_core::decode::program::Binding {
+        let binding = shukuzo_core::decode::program::declared::Binding {
             tree: &wire.root,
             definitions: &wire.definitions,
             outer: [outer[0].as_ref(), outer[1].as_ref()],
         };
         let refused = shukuzo_core::schema::alignment::Declaration::bound(
             "value",
-            binding,
+            &binding,
             &mut Charge::default(),
         )
         .err()

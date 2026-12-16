@@ -6,7 +6,8 @@ use arrow::datatypes::{Field, FieldRef};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::ColumnarValue;
 use parity_scale_codec::{Compact, Encode as _};
-use shukuzo_core::decode::program::{Binding, Program};
+use shukuzo_core::decode::program::Program;
+use shukuzo_core::decode::program::declared::Binding;
 use shukuzo_core::memory::{Charge, MemoryError};
 use shukuzo_core::schema::alignment::{AlignmentError, Declaration, Domain};
 use shukuzo_core::schema::declaration::Tree;
@@ -30,7 +31,7 @@ struct Signature {
 
 impl Signature {
     fn parts(&self) -> (&Method, &[Tree]) {
-        match self.resolved.definition.as_ref() {
+        match self.resolved.definition().as_ref() {
             Definition::Api(wire) => (&wire.root, &wire.definitions),
             Definition::View(wire) => (&wire.root.0, &wire.definitions),
             Definition::Storage { prefix: _, entry: _ }
@@ -118,7 +119,7 @@ impl Methods {
                 .runtime_version(code)
                 .map_err(error::external("call declarations"))?
                 .spec_version;
-            let view = match resolved.definition.as_ref() {
+            let view = match resolved.definition().as_ref() {
                 Definition::Api(_) => None,
                 Definition::View(wire) => Some(wire.root.1),
                 Definition::Storage { prefix: _, entry: _ }
@@ -274,7 +275,7 @@ fn align_method(
         for declaration in declarations {
             let binding = declaration.binding(declaration.parameter(name)?)?;
             types.push(
-                Declaration::bound(name, binding, &mut workspace).map_err(declaration_error)?,
+                Declaration::bound(name, &binding, &mut workspace).map_err(declaration_error)?,
             );
         }
         let input = align(request, name, declarations, &types, &[], &mut workspace)?;
@@ -283,7 +284,7 @@ fn align_method(
     let mut types = Vec::with_capacity(declarations.len());
     for declaration in declarations {
         types.push(
-            Declaration::bound("value", declaration.output_binding()?, &mut workspace)
+            Declaration::bound("value", &declaration.output_binding()?, &mut workspace)
                 .map_err(declaration_error)?,
         );
     }
@@ -397,7 +398,7 @@ fn encode(
         let mut workspace = charge.split(0);
         let binding = run.binding(tree)?;
         let declaration =
-            Declaration::bound(name, binding, &mut workspace).map_err(declaration_error)?;
+            Declaration::bound(name, &binding, &mut workspace).map_err(declaration_error)?;
         let domain = Domain::new_charged(core::slice::from_ref(&declaration), &mut workspace)
             .map_err(declaration_error)?;
         let scalar;

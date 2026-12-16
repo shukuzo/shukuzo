@@ -1,5 +1,6 @@
 //! The payload of a name row. Its key supplies the kind and the declared names.
 
+use core::slice;
 use std::sync::Arc;
 
 use frame_decode::storage;
@@ -41,8 +42,23 @@ impl Storage {
     }
 
     /// The key codec's hashers in the declaration's order.
-    pub fn hashers(&self) -> impl ExactSizeIterator<Item = storage::StorageHasher> {
-        self.hashers.iter().map(|hasher| match hasher {
+    pub fn hashers(&self) -> Hashers<'_> {
+        Hashers { hashers: self.hashers.iter() }
+    }
+}
+
+/// The key codec's hashers returned by [`Storage::hashers`].
+#[derive(Debug)]
+pub struct Hashers<'storage> {
+    /// The remaining metadata hashers in key order.
+    hashers: slice::Iter<'storage, StorageHasher>,
+}
+
+impl Iterator for Hashers<'_> {
+    type Item = storage::StorageHasher;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        Some(match self.hashers.next()? {
             StorageHasher::Identity => storage::StorageHasher::Identity,
             StorageHasher::Twox64Concat => storage::StorageHasher::Twox64Concat,
             StorageHasher::Blake2_128Concat => storage::StorageHasher::Blake2_128Concat,
@@ -52,7 +68,13 @@ impl Storage {
             StorageHasher::Twox256 => storage::StorageHasher::Twox256,
         })
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.hashers.size_hint()
+    }
 }
+
+impl ExactSizeIterator for Hashers<'_> {}
 
 /// A pallet call, event or error. The names come from the row key.
 #[derive(Debug, Clone, PartialEq, Eq, Decode, Encode)]
@@ -114,7 +136,7 @@ pub enum Definition {
     /// A pallet event.
     Event(Wire<Arm>),
     /// The extrinsic components.
-    Extension(Wire<Envelope>),
+    Extension(Wire<Envelope<Tree>>),
     /// A module error.
     Error(Wire<Arm>),
     /// A pallet constant.
@@ -132,11 +154,11 @@ pub enum Definition {
 impl Definition {
     pub(crate) fn read(
         kind: Kind,
-        prefix: Option<[u8; code::HASH_BYTES]>,
+        prefix: Option<&[u8; code::HASH_BYTES]>,
         bytes: &[u8],
         charge: &mut Charge,
     ) -> Result<Self, StoreError> {
-        if let Some(prefix) = prefix {
+        if let Some(&prefix) = prefix {
             let entry = decode::<Wire<Storage>>(bytes, charge)?;
             if kind != Kind::Storage || entry.root.hashers.len() != entry.root.keys.len() {
                 return Err(StoreError::RecordMismatch);
@@ -157,7 +179,7 @@ impl Definition {
             }
             Kind::Index => Self::Index(decode(bytes, charge)?),
             Kind::Extension => {
-                let wire = decode::<Wire<Envelope>>(bytes, charge)?;
+                let wire = decode::<Wire<Envelope<Tree>>>(bytes, charge)?;
                 if !wire
                     .root
                     .versions

@@ -1,28 +1,27 @@
 //! A history scan decodes only the blocks the filters it receives admit: an account's
 //! extrinsics, found by the blocks it signed in and joined to their events, decode the events
 //! of those blocks, wherever they lie in the scanned files.
+use core::num::NonZeroUsize;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use arrow::array::AsArray as _;
+use arrow::datatypes::{Int64Type, UInt32Type};
+use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, TrackConsumersPool};
+use frame_metadata::v15;
+use parity_scale_codec::Encode as _;
+use shukuzo_store::Store;
+use shukuzo_test_utils::directory::Scratch;
+use sp_core::crypto::AccountId32;
+use sp_runtime::generic::Preamble;
+use sp_runtime::{MultiAddress, OpaqueExtrinsic};
+
 use crate::history::tests::bodies::{
     Call, Event, EventRecord, Ledger, LedgerEvent, Phase, metadata,
 };
 use crate::history::{Scan, Selection, tests};
 use crate::session::{Head, Session};
-use arrow::array::AsArray as _;
-use arrow::datatypes::{Int64Type, UInt32Type};
-use core::num::NonZeroUsize;
-use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
-use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, TrackConsumersPool};
-use frame_metadata::v15;
-use parity_scale_codec::Encode as _;
-use scale_info::meta_type;
-use shukuzo_store::Store;
-use shukuzo_test_support::runtime::metadata_code;
-use shukuzo_test_utils::directory::Scratch;
-use sp_core::crypto::AccountId32;
-use sp_runtime::generic::Preamble;
-use sp_runtime::{MultiAddress, OpaqueExtrinsic};
-use sp_storage::well_known_keys::CODE;
-use std::collections::BTreeMap;
-use std::sync::Arc;
 
 /// The blocks the store keeps, closed in the 32-block files 4064 to 4095 and 4096 to 4127.
 const KEPT: core::ops::RangeInclusive<u32> = 4093..=4127;
@@ -59,11 +58,7 @@ fn statement(account: u8) -> String {
 /// The answer's `(block, index, events)` rows and the blocks the events scan decoded; none
 /// when the plan never polled the events scan.
 async fn answer(session: &Session, sql: &str) -> (Vec<(u32, u32, i64)>, Option<usize>) {
-    let plan = session
-        .prepare(sql, datafusion::common::ParamValues::List(Vec::new()), false)
-        .await
-        .map(|(plan, _)| plan)
-        .unwrap();
+    let plan = session.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap();
     let plan = session.state().create_physical_plan(&plan).await.unwrap();
     let batches = datafusion::physical_plan::collect(Arc::clone(&plan), session.state().task_ctx())
         .await
@@ -125,8 +120,8 @@ fn store(fixture: Fixture) -> (Scratch, Arc<Store>) {
         modifier: v15::StorageEntryModifier::Optional,
         ty: v15::StorageEntryType::Map {
             hashers: vec![v15::StorageHasher::Identity],
-            key: meta_type::<AccountId32>(),
-            value: meta_type::<u32>(),
+            key: scale_info::meta_type::<AccountId32>(),
+            value: scale_info::meta_type::<u32>(),
         },
         default: Vec::new(),
         docs: Vec::new(),
@@ -153,18 +148,19 @@ fn store(fixture: Fixture) -> (Scratch, Arc<Store>) {
         declarations.push(v15::StorageEntryMetadata {
             name: "Record",
             modifier,
-            ty: v15::StorageEntryType::Plain(meta_type::<EventRecord>()),
+            ty: v15::StorageEntryType::Plain(scale_info::meta_type::<EventRecord>()),
             default,
             docs: Vec::new(),
         });
-        let metadata = metadata(meta_type::<MultiAddress<AccountId32, u32>>(), declarations);
-        metadata_code(spec, 1, metadata.into())
+        let metadata =
+            metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>(), declarations);
+        shukuzo_test_support::runtime::metadata_code(spec, 1, metadata.into())
     };
     let mut state = BTreeMap::new();
     let mut states = Vec::new();
     let mut bodies = Vec::new();
     for block in KEPT {
-        let _ = state.insert(CODE.to_vec(), runtime(block));
+        let _ = state.insert(sp_storage::well_known_keys::CODE.to_vec(), runtime(block));
         // reason: the first kept block, which the bootstrap executes, carries no body.
         let signer = SIGNERS.iter().find(|(_, blocks)| blocks.contains(&block));
         let mut body = Vec::new();
@@ -273,7 +269,7 @@ async fn held_value_programs_are_charged_to_the_selection() {
                     "SELECT block, {projection} FROM {table} WHERE block BETWEEN {FIRST} AND {}",
                     FIRST + count - 1
                 ),
-                datafusion::common::ParamValues::List(Vec::new()),
+                Vec::new(),
                 false,
             )
             .await
@@ -359,11 +355,10 @@ async fn held_value_programs_are_charged_to_the_selection() {
     }
 }
 
-/// After the stream ends the plan holds just the last event program.
+/// The last event program ends with the stream even while the plan is held.
 async fn event_payloads(head: &Head) {
     let declared = head.declared(None).unwrap().unwrap();
     for table in ["events", "events.Ledger.Stored"] {
-        let mut reserved = None;
         for count in [1, BLOCKS] {
             let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
             let session = head.served(&declared, Arc::clone(&pool)).unwrap();
@@ -372,10 +367,7 @@ async fn event_payloads(head: &Head) {
                 "SELECT value FROM {table} WHERE block BETWEEN {FIRST} AND {}",
                 FIRST + count - 1
             );
-            let (logical, _) = session
-                .prepare(&sql, datafusion::common::ParamValues::List(Vec::new()), false)
-                .await
-                .unwrap();
+            let (logical, _) = session.prepare(&sql, Vec::new(), false).await.unwrap();
             let physical = session.state().create_physical_plan(&logical).await.unwrap();
             let planned = pool.reserved();
             let rows = datafusion::physical_plan::collect(
@@ -389,9 +381,7 @@ async fn event_payloads(head: &Head) {
                 count as usize
             );
             drop(rows);
-            let held = pool.reserved() - planned;
-            assert!(held > 0, "{sql}");
-            assert_eq!(*reserved.get_or_insert(held), held, "{sql}");
+            assert_eq!(pool.reserved(), planned, "{sql}");
             drop((physical, logical));
             assert_eq!(pool.reserved(), before, "{sql}");
         }

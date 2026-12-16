@@ -7,6 +7,7 @@ use parity_scale_codec::{Compact, Encode as _};
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::{Entry, StorageBytes};
 
+use crate::close::changes::BodyRun;
 use crate::code::declared::Resolved;
 use crate::file::raw::Presence;
 use crate::import::index::domain::TypeDomain;
@@ -169,7 +170,7 @@ fn push(
 /// per row. Rows leave in batches of at most `limit` per wanted file.
 pub(crate) struct Fold<'wanted> {
     wanted: &'wanted [Wanted<'wanted>],
-    declarations: &'wanted [crate::close::changes::BodyRun],
+    declarations: &'wanted [BodyRun],
     plans: Arc<(Vec<Membership<'wanted>>, Charge)>,
     pending: BTreeSet<Entry>,
     source: Option<Source>,
@@ -205,7 +206,7 @@ struct Parts<'wanted> {
     /// The wanted Index changes files.
     wanted: &'wanted [Wanted<'wanted>],
     /// The declarations the bodies are indexed under.
-    declarations: &'wanted [crate::close::changes::BodyRun],
+    declarations: &'wanted [BodyRun],
     /// The membership plan of each wanted file.
     plans: Arc<(Vec<Membership<'wanted>>, Charge)>,
     /// The source entries whose rows the fold awaits.
@@ -219,7 +220,7 @@ struct Parts<'wanted> {
 impl<'wanted> Fold<'wanted> {
     pub(crate) fn new(
         wanted: &'wanted [Wanted<'wanted>],
-        declarations_for_bodies: &'wanted [crate::close::changes::BodyRun],
+        declarations_for_bodies: &'wanted [BodyRun],
         history: u32,
         mut retained: Charge,
         limit: usize,
@@ -528,8 +529,8 @@ impl<'wanted> Fold<'wanted> {
         let signer = self
             .declarations
             .iter()
-            .find(|(blocks, _)| blocks.contains(&row.block))
-            .and_then(|(_, signer)| signer.as_deref());
+            .find(|run| run.blocks.contains(&row.block))
+            .and_then(|run| run.signer.as_deref());
         // reason: a signer is an occurrence of its account type's index only; without a unique
         // account declaration, every Signers index takes the decode's refusal.
         let account_path = signer

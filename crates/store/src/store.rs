@@ -1,15 +1,13 @@
-mod admission;
+pub(crate) mod admission;
 mod block_times;
 mod catalogue;
 mod read_view;
 pub(crate) mod unsupported;
 pub use admission::Admission;
-pub(crate) use admission::Roots;
 pub use block_times::Clock;
 pub(crate) use catalogue::Catalogue;
 pub use read_view::ReadView;
 pub use unsupported::Unsupported;
-pub(crate) use unsupported::lacking;
 pub(crate) mod counts;
 pub(crate) mod drain;
 pub(crate) mod view;
@@ -57,7 +55,7 @@ use crate::state::BlockTrie;
 use crate::state::held::{Branch, HeldBlocks};
 use crate::unfinalized::{Finality, FinalityDisposition, Imported, Materialized, Tree};
 use crate::verify::Proven;
-use crate::{StoreError, availability, close, code, import, pin, prune};
+use crate::{StoreError, availability, close, code, import, limits, pin, prune};
 
 pub(crate) const VERSION: TableDefinition<'_, (), u32> = TableDefinition::new("version");
 pub(crate) const METADATA: TableDefinition<'_, u8, u32> = TableDefinition::new("metadata");
@@ -121,7 +119,7 @@ const PRUNING: TableDefinition<'_, u8, &[u8]> = TableDefinition::new("pruning");
 pub(crate) const CHAIN: TableDefinition<'_, u8, &[u8]> = TableDefinition::new("chain");
 pub(crate) const FILES: TableDefinition<'_, (Kind, u32), Record> = TableDefinition::new("files");
 /// Retired catalogue identities, held for the private predecessor or awaiting catalogue deletion.
-pub(crate) const REPLAY_FILES: TableDefinition<'_, (Kind, u32), [u8; HASH_LEN]> =
+pub(crate) const REPLAY_FILES: TableDefinition<'_, (Kind, u32), [u8; blockchain::HASH_LEN]> =
     TableDefinition::new("replay_files");
 /// The store's two heads by [`COMMITTED`] and [`FINALIZED`], each a number and hash: the
 /// finalized head is at or below the committed one, and absent while GRANDPA's fold stands at its
@@ -139,7 +137,6 @@ pub(crate) const KEY_LOOKUP: TableDefinition<'_, [u8; 32], u32> =
 const NUMBERS: usize = 1024;
 
 pub use crate::store::backend::BlockImportOperation;
-use crate::store::blockchain::HASH_LEN;
 
 /// One storage write.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -699,12 +696,14 @@ pub(crate) struct Committed {
     /// The tables block reads open from `read`, each opened by the first read that needs it.
     pub blocks: OnceLock<Arc<ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>>>,
     pub bodies: OnceLock<Arc<ReadOnlyTable<crate::block::Key, &'static [u8]>>>,
-    pub key_lookup: OnceLock<ReadOnlyTable<[u8; HASH_LEN], u32>>,
+    pub key_lookup: OnceLock<ReadOnlyTable<[u8; blockchain::HASH_LEN], u32>>,
     /// The finalized blocks' numbers `key_lookup` gave this snapshot's reads, at most `NUMBERS`:
     /// the snapshot never changes, so each stays its number for the publication's life.
-    pub numbers: Mutex<std::collections::HashMap<[u8; HASH_LEN], u32, crate::SeedableRandomState>>,
+    pub numbers: Mutex<
+        std::collections::HashMap<[u8; blockchain::HASH_LEN], u32, crate::SeedableRandomState>,
+    >,
     pub metadata: OnceLock<ReadOnlyTable<u8, u32>>,
-    pub identities: OnceLock<ReadOnlyTable<u32, Option<[u8; HASH_LEN]>>>,
+    pub identities: OnceLock<ReadOnlyTable<u32, Option<[u8; blockchain::HASH_LEN]>>>,
     /// The opening boundary derived from this publication's metadata and files.
     pub history_start: OnceLock<Option<close::HistoryStart>>,
     pub clock: OnceLock<Arc<Clock>>,
@@ -859,7 +858,9 @@ impl Committed {
         .copied()
     }
 
-    pub(crate) fn key_lookup(&self) -> Result<&ReadOnlyTable<[u8; HASH_LEN], u32>, StoreError> {
+    pub(crate) fn key_lookup(
+        &self,
+    ) -> Result<&ReadOnlyTable<[u8; blockchain::HASH_LEN], u32>, StoreError> {
         opened(&self.key_lookup, || Ok(self.read.open_table(KEY_LOOKUP)?))
     }
 
@@ -885,7 +886,7 @@ impl Committed {
 
     pub(crate) fn identities(
         &self,
-    ) -> Result<&ReadOnlyTable<u32, Option<[u8; HASH_LEN]>>, StoreError> {
+    ) -> Result<&ReadOnlyTable<u32, Option<[u8; blockchain::HASH_LEN]>>, StoreError> {
         opened(&self.identities, || Ok(self.read.open_table(code::history::IDENTITIES)?))
     }
 
@@ -1195,7 +1196,7 @@ fn head_code<Identities: ReadableTable<u32, Option<[u8; code::history::HASH_LEN]
     identities: &Identities,
     number: u32,
 ) -> Result<HeadCode, StoreError> {
-    Ok(match code::history::before::<code::history::CodeHash>(identities, number)? {
+    Ok(match code::history::before::<code::history::CodeHash, _>(identities, number)? {
         Some(identity) => HeadCode::Recorded(identity),
         None => HeadCode::Unrecorded,
     })
@@ -2128,7 +2129,7 @@ type RawCatalogue = TableDefinition<'static, (Stored<Kind>, u32), RawRecord>;
 
 const RAW_FILES: RawCatalogue = TableDefinition::new("files");
 /// [`REPLAY_FILES`] with its kinds in their stored representation.
-const RAW_REPLAY_FILES: TableDefinition<'_, (Stored<Kind>, u32), [u8; HASH_LEN]> =
+const RAW_REPLAY_FILES: TableDefinition<'_, (Stored<Kind>, u32), [u8; blockchain::HASH_LEN]> =
     TableDefinition::new("replay_files");
 
 /// Borrows writes from the redb tuple and decodes its SCALE range without trusting a typed guard.
@@ -2501,7 +2502,9 @@ pub(crate) fn catalogue_revision<Revisions: ReadableTable<(), u64>>(
 }
 
 /// The heads `rows`, a [`RESUME`] table, records.
-fn heads<Rows: ReadableTable<u8, (u32, [u8; HASH_LEN])>>(rows: &Rows) -> Result<Heads, StoreError> {
+fn heads<Rows: ReadableTable<u8, (u32, [u8; blockchain::HASH_LEN])>>(
+    rows: &Rows,
+) -> Result<Heads, StoreError> {
     let committed = rows.get(COMMITTED)?.map(|row| row.value());
     let finalized = rows.get(FINALIZED)?.map(|row| row.value());
     Ok(Heads {
@@ -2517,7 +2520,7 @@ pub(crate) fn resume(read: &ReadTransaction) -> Result<Heads, StoreError> {
 
 /// Records `head` as [`RESUME`]'s [`COMMITTED`] row.
 fn record_committed(
-    rows: &mut Table<'_, u8, (u32, [u8; HASH_LEN])>,
+    rows: &mut Table<'_, u8, (u32, [u8; blockchain::HASH_LEN])>,
     head: &CommittedHead,
 ) -> Result<(), StoreError> {
     let _ = rows.insert(COMMITTED, (head.number, head.hash.0))?;
@@ -2526,7 +2529,7 @@ fn record_committed(
 
 /// Records `head` as [`RESUME`]'s [`FINALIZED`] row.
 pub(crate) fn record_finalized(
-    rows: &mut Table<'_, u8, (u32, [u8; HASH_LEN])>,
+    rows: &mut Table<'_, u8, (u32, [u8; blockchain::HASH_LEN])>,
     head: &FinalHead,
 ) -> Result<(), StoreError> {
     let _ = rows.insert(FINALIZED, (head.number, head.hash.0))?;
@@ -2578,23 +2581,6 @@ pub(crate) fn lowered(
     let _ = metadata.insert(LOWEST, number)?;
     write_metadata(metadata, JUSTIFICATION_FLOOR, floor)
 }
-
-/// The blocks of one generation and one segment, the only cut besides a file range's end.
-///
-/// 32 is the largest power of two dividing the product file range length whose generations on
-/// recorded Finney blocks are no larger than those the former 64 MiB byte cut froze (45,191,907
-/// against 67,105,873 bytes).
-pub const SEGMENT_BLOCKS: u32 = 32;
-
-/// The committed blocks the drain has not applied plus the held blocks at which a held import
-/// waits for the drain: the held limit and two segments, the most finality's admission leaves
-/// undrained.
-#[expect(
-    clippy::as_conversions,
-    reason = "const fn: From is not callable in a constant, and 32 fits every usize"
-)]
-pub const BACKLOG_BLOCKS: usize =
-    crate::unfinalized::UNFINALIZED_BLOCKS + 2 * SEGMENT_BLOCKS as usize;
 
 pub(crate) struct GenerationQueue {
     pub generations: VecDeque<LiveGeneration>,
@@ -2691,7 +2677,7 @@ impl GenerationQueue {
             // reason: the second side is the first shifted by one, so each pair is two neighbours.
             let boundary =
                 rest.iter().zip(rest.iter().skip(1)).position(|(previous, following)| {
-                    previous.number() % SEGMENT_BLOCKS == SEGMENT_BLOCKS - 1
+                    previous.number() % limits::SEGMENT_BLOCKS == limits::SEGMENT_BLOCKS - 1
                         || previous.number() / self.blocks_per_file
                             != following.number() / self.blocks_per_file
                 });
@@ -2725,7 +2711,9 @@ impl GenerationQueue {
                 });
                 next.active = Some(ordinal);
             }
-            if last.number() % SEGMENT_BLOCKS == SEGMENT_BLOCKS - 1 || !tail.is_empty() {
+            if last.number() % limits::SEGMENT_BLOCKS == limits::SEGMENT_BLOCKS - 1
+                || !tail.is_empty()
+            {
                 next.active = None;
             }
             rest = tail;
@@ -2870,7 +2858,7 @@ fn finalizing(block: &Imported, finalized: Finalized) -> Result<Finalizing, Stor
 /// `key`'s value in the imported main trie `trie`, as `read` takes it, or `None` for an absent
 /// key.
 fn imported<T, Read: FnOnce(&[u8]) -> Result<T, StoreError>>(
-    trie: &crate::state::flat::Trie<'_, crate::state::flat::MainKey>,
+    trie: &crate::state::flat::Trie<'_, &'static [u8]>,
     key: &[u8],
     read: Read,
 ) -> Result<Option<T>, StoreError> {
@@ -2955,7 +2943,7 @@ fn unread_row<Error>(unread: &mut Option<Error>, error: Error) -> StoreError {
 struct StateTables<'tables, 'write> {
     blocks: &'tables mut Table<'write, crate::block::Key, crate::block::Row<'static>>,
     bodies: &'tables mut Table<'write, crate::block::Key, &'static [u8]>,
-    resume: &'tables mut Table<'write, u8, (u32, [u8; HASH_LEN])>,
+    resume: &'tables mut Table<'write, u8, (u32, [u8; blockchain::HASH_LEN])>,
     metadata: &'tables mut Table<'write, u8, u32>,
 }
 
@@ -3316,7 +3304,7 @@ impl Store {
         effects: crate::sync::Effects,
     ) -> Result<Checked, StoreError> {
         let (directory, source) =
-            Admission::inspect(path, cache_bytes / 2, Roots::Verified)?.into_parts();
+            Admission::inspect(path, cache_bytes / 2, admission::Roots::Verified)?.into_parts();
         let admission::Source::Existing { lock: _lock, admitted } = source else {
             return Err(StoreError::MissingStore { path: directory });
         };
@@ -3349,9 +3337,9 @@ impl Store {
     /// Opens exclusive storage. The budgets of `resources` bound its cache and its open files.
     /// With `registry`, the store times each operation, its open phases included, and once open
     /// registers those times, its writes since it began, its drained block and its occupancy.
-    pub fn open<Source: Into<crate::chain::Request>>(
+    pub fn open(
         path: &Path,
-        chain: Source,
+        chain: crate::chain::Request,
         pruning: Option<Pruning>,
         resources: Resources,
         registry: Option<&Registry>,
@@ -3361,11 +3349,6 @@ impl Store {
             Some(pruning) => pruning::Request::from(&pruning),
             None => pruning::Request::default(),
         };
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "callers hand over a chain or its request through the public parameter bound"
-        )]
-        let chain = chain.into();
         Self::open_at(
             path,
             chain,
@@ -3396,16 +3379,11 @@ impl Store {
 
     /// [`Admission::open_existing`] of the store at `path`.
     #[cfg(any(test, feature = "testing"))]
-    pub fn open_existing<Source: Into<crate::chain::Request>>(
+    pub fn open_existing(
         path: &Path,
-        chain: Source,
+        chain: crate::chain::Request,
         resources: Resources,
     ) -> Result<Arc<Self>, StoreError> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "callers hand over a chain or its request through the public parameter bound"
-        )]
-        let chain = chain.into();
         Self::admit_directory(path, resources.budgets.cache_bytes)?.open_existing(chain, resources)
     }
 
@@ -3421,7 +3399,11 @@ impl Store {
     /// directory by anything other than the lock's holder is outside what it decides, and damage
     /// inside a supported store is diagnosed where it is read.
     pub fn admit_directory(path: &Path, cache_bytes: u64) -> Result<Admission, StoreError> {
-        Admission::inspect(path, crate::cache::split(cache_bytes).redb / 2, Roots::Opening)
+        Admission::inspect(
+            path,
+            crate::cache::split(cache_bytes).redb / 2,
+            admission::Roots::Opening,
+        )
     }
 
     /// Opens the store at `path`, its scratch merges sharing `merge_descriptors` descriptors.
@@ -3722,14 +3704,14 @@ impl Store {
     }
 
     /// Waits while the finalized blocks the drain has not applied and the held blocks together
-    /// reach `BACKLOG_BLOCKS` with a generation frozen: the drain lowers them, and a commit
+    /// reach `limits::BACKLOG_BLOCKS` with a generation frozen: the drain lowers them, and a commit
     /// notifies the listener finality's admission waits on too. With nothing frozen nothing
     /// drains, and the bound commit freezes a segment past the held limit. A held import waits here holding
     /// only the import lock, which closing never takes.
     pub(crate) fn held_admission(&self) -> Result<(), StoreError> {
         self.until_closing(|| {
             let (finalized, frozen) = self.overlay.read().undrained();
-            let admitted = !frozen || finalized + self.tree.read().len() < BACKLOG_BLOCKS;
+            let admitted = !frozen || finalized + self.tree.read().len() < limits::BACKLOG_BLOCKS;
             if !admitted {
                 self.core.import_waits.inc();
             }
@@ -4673,9 +4655,9 @@ impl Store {
         // retry can register.
         if let Some(registry) = registry {
             if let Some(metrics) = &self.metrics {
-                metrics.register(registry)?;
+                metrics.export(registry)?;
             }
-            self.core.writes.register(registry)?;
+            self.core.writes.export(registry)?;
             crate::metrics::descriptors(registry, &self.core.open_files)?;
             let _ =
                 substrate_prometheus_endpoint::register(self.core.import_waits.clone(), registry)?;
@@ -4927,7 +4909,8 @@ impl Store {
         let durability = match step {
             // reason: the cursor's commits flush once per segment, at its last block.
             Some(Step::Commit)
-                if last.finalized.header().number % SEGMENT_BLOCKS != SEGMENT_BLOCKS - 1 =>
+                if last.finalized.header().number % limits::SEGMENT_BLOCKS
+                    != limits::SEGMENT_BLOCKS - 1 =>
             {
                 Durability::Unflushed
             }
@@ -5444,8 +5427,14 @@ impl Store {
         let Some(dense) = dense else { return Err(StoreError::MissingRecord) };
         let rows = changes
             .range((
-                Bound::Excluded(crate::block::Key { number: drained, hash: [u8::MAX; HASH_LEN] }),
-                Bound::Included(crate::block::Key { number: committed, hash: [u8::MAX; HASH_LEN] }),
+                Bound::Excluded(crate::block::Key {
+                    number: drained,
+                    hash: [u8::MAX; blockchain::HASH_LEN],
+                }),
+                Bound::Included(crate::block::Key {
+                    number: committed,
+                    hash: [u8::MAX; blockchain::HASH_LEN],
+                }),
             ))?
             .map(|row| self.changed_row(blocks, published, committed, row));
         let mut rows = rows.filter_map(Result::transpose);

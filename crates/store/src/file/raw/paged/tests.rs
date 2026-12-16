@@ -973,7 +973,7 @@ fn descriptor_refuses_each_broken_array_bound_alone() {
     descriptor.validate(length(&descriptor)).unwrap();
     let mut largest = descriptor.clone();
     largest.sections[paged::ARRAYS].0 =
-        largest.counts.array_pages * paged::bound(paged::ARRAY_PAGE as u64).unwrap();
+        largest.counts.array_pages * raw::bound(paged::ARRAY_PAGE as u64).unwrap();
     largest.validate(length(&largest)).unwrap();
     let broken: [(&str, Breaking); 7] = [
         ("array pages without arrays", |target| target.counts.arrays = 0),
@@ -990,7 +990,7 @@ fn descriptor_refuses_each_broken_array_bound_alone() {
         }),
         ("Array pages beyond their bound", |target| {
             target.sections[paged::ARRAYS].0 =
-                target.counts.array_pages * paged::bound(paged::ARRAY_PAGE as u64).unwrap() + 1
+                target.counts.array_pages * raw::bound(paged::ARRAY_PAGE as u64).unwrap() + 1
         }),
     ];
     for (name, breaking) in broken {
@@ -1212,7 +1212,7 @@ fn page_index_refuses_each_broken_structure_alone() {
     let _ = check(&bytes, &limits).unwrap();
     let mut bounded = bytes.clone();
     let last = count - 1;
-    let frame = paged::bound(u64::from(field(&bytes, last, DECODED))).unwrap() as u32;
+    let frame = raw::bound(u64::from(field(&bytes, last, DECODED))).unwrap() as u32;
     let mut grown = descriptor.clone();
     grown.sections[paged::PAGES].0 += u64::from(frame - field(&bytes, last, LEN));
     set(&mut bounded, last, LEN, frame);
@@ -2211,7 +2211,7 @@ fn opening_charges_the_page_index_before_reading_it() {
 
 #[test]
 fn array_indexes_drop_with_readers_after_cache_eviction() {
-    let blocks = 4 * crate::store::SEGMENT_BLOCKS;
+    let blocks = 4 * crate::limits::SEGMENT_BLOCKS;
     let key = [[0x3A_u8; 32].as_slice(), b"hot"].concat();
     let mut history = History::new(blocks, Vec::new());
     for number in blocks..2 * blocks {

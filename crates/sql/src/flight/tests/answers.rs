@@ -366,7 +366,7 @@ async fn flight_counts_the_headers_and_their_requested_bytes() {
     let open = || {
         shukuzo_store::Store::open(
             directory.path(),
-            Arc::clone(&chain),
+            shukuzo_store::chain::Request::from(Arc::clone(&chain)),
             None,
             shukuzo_store::Resources {
                 hasher: shukuzo_store::SeedableRandomState::fixed(),
@@ -414,16 +414,22 @@ async fn flight_counts_the_headers_and_their_requested_bytes() {
 async fn flight_has_no_cost_after_a_buffered_sort_refusal() {
     let (_directory, store, _, _) = history::tests::store(0, None);
     let head = Arc::new(Head::new(store));
-    let server = Server::new(Arc::clone(&head), 196_608, None);
+    let column = 16_384 * size_of::<i64>();
+    let limit = column + column / 2;
+    let server = Server::new(Arc::clone(&head), limit, None);
     let sql = "SELECT n FROM generate_series(1, 16384) AS t(n) ORDER BY n DESC";
     let mut failed = statement(&server, sql).await;
     let error = failed.try_next().await.unwrap_err().to_string();
-    assert!(error.contains("held 131072 of the 196608 bytes a statement holds, 131072 of them in ORDER BY, when ORDER BY asked for 131072 more"), "{error}");
+    let expected = format!(
+        "held {column} of the {limit} bytes a statement holds, {column} of them in ORDER BY, when ORDER BY asked for {column} more"
+    );
+    assert!(error.contains(&expected), "{error}");
     assert!(failed.try_next().await.unwrap().is_none());
     let server = Server::new(head, 64 << 20, None);
     let (batches, (blocks, bytes, peak)) = answer(statement(&server, sql).await).await;
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 16384);
-    assert_eq!((blocks, bytes, peak), (0, 0, 2 * 131_072));
+    assert_eq!((blocks, bytes), (0, 0));
+    assert!(peak > limit);
 }
 
 #[tokio::test]

@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use arrow::array::AsArray as _;
 use arrow::datatypes::{DataType, UInt32Type};
-use datafusion::common::ParamValues;
 use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
 use datafusion::physical_plan::ExecutionPlan as _;
 use parity_scale_codec::Encode as _;
@@ -79,8 +78,7 @@ async fn generated_extrinsic_selections_build_only_requested_fields() {
         ] {
             let suffix = "WHERE block BETWEEN 4094 AND 4095 ORDER BY block, extrinsic";
             let sql = format!("SELECT {columns} FROM extrinsics {suffix}");
-            let (logical, _) =
-                session.prepare(&sql, ParamValues::List(Vec::new()), false).await.unwrap();
+            let (logical, _) = session.prepare(&sql, Vec::new(), false).await.unwrap();
             let physical = session.state().create_physical_plan(&logical).await.unwrap();
             let mut scanned = false;
             let _ = physical
@@ -107,7 +105,7 @@ async fn generated_extrinsic_selections_build_only_requested_fields() {
                             panic!("an extrinsic scan compiles body projections");
                         };
                         let mut charge = shukuzo_core::memory::Charge::default();
-                        if let Some(body) = &projection.body {
+                        if let Some(body) = crate::history::decode::tests::body(projection) {
                             let decoded = body.decode(&encoded_refs, &mut charge).unwrap();
                             assert_eq!(names(decoded.data_type()), names(value), "{sql}");
                         } else {
@@ -214,11 +212,8 @@ async fn wide_body_buffers_keep_their_statement_after_cancellation() {
     let right_pool = Arc::clone(&right.state().runtime_env().memory_pool);
     let sql = "SELECT block, extrinsic, address, extensions
                FROM extrinsics WHERE block BETWEEN 4094 AND 4097 ORDER BY block";
-    let (left, right) = futures::try_join!(
-        left.execute(sql, ParamValues::List(Vec::new())),
-        right.execute(sql, ParamValues::List(Vec::new())),
-    )
-    .unwrap();
+    let (left, right) =
+        futures::try_join!(left.execute(sql, Vec::new()), right.execute(sql, Vec::new())).unwrap();
     let one = tokio::task::spawn_blocking(move || {
         let mut reader = left;
         let fields = reader.schema();

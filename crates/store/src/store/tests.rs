@@ -256,7 +256,7 @@ fn commit_header(store: &Store, authority: &mut AuthoritySet, header: &Header) {
 /// The changes of block `number` with no rows.
 fn empty_changes(number: u32) -> Arc<crate::changes::Changes> {
     Arc::new(
-        crate::changes::Changes::new(number, StateVersion::V1, Vec::new(), Vec::new(), Vec::new())
+        crate::changes::Changes::try_new(number, StateVersion::V1, Vec::new(), Vec::new(), &[])
             .unwrap(),
     )
 }
@@ -264,12 +264,12 @@ fn empty_changes(number: u32) -> Arc<crate::changes::Changes> {
 /// The changes of block `number` with one large row.
 fn large_changes(number: u32) -> Arc<crate::changes::Changes> {
     Arc::new(
-        crate::changes::Changes::new(
+        crate::changes::Changes::try_new(
             number,
             StateVersion::V1,
             vec![(Vec::from(b"key"), Some(vec![0; 1 << 20]))],
             Vec::new(),
-            Vec::new(),
+            &[],
         )
         .unwrap(),
     )
@@ -278,12 +278,12 @@ fn large_changes(number: u32) -> Arc<crate::changes::Changes> {
 /// The changes of block `number` with one row holding the number.
 fn numbered_changes(number: u32) -> Arc<crate::changes::Changes> {
     Arc::new(
-        crate::changes::Changes::new(
+        crate::changes::Changes::try_new(
             number,
             StateVersion::V1,
             vec![(Vec::from(b"key"), Some(Vec::from(number.to_le_bytes())))],
             Vec::new(),
-            Vec::new(),
+            &[],
         )
         .unwrap(),
     )
@@ -304,7 +304,12 @@ fn read_small(path: &Path) -> Vec<u8> {
 
 /// Opens the store at `path` over `chain`, leaving the pruning undecided.
 fn open_arc(path: &Path, chain: Arc<crate::chain::Request>) -> Arc<Store> {
-    crate::testing::open(path, chain, None, crate::sync::testing::observed)
+    crate::testing::open(
+        path,
+        crate::chain::Request::from(chain),
+        None,
+        crate::sync::testing::observed,
+    )
 }
 
 /// Opens the store at `path` over the test chain asking for `requested` blocks per file.
@@ -342,7 +347,7 @@ use crate::chain::tests::chain;
 use crate::execution::Requests;
 use crate::file::{File, Range, Storage};
 use crate::finality::WarpSyncFragment;
-pub(crate) use crate::store::backend::tests::{Signed, finalize, import, update_storage};
+pub(crate) use crate::store::backend::tests::{Signed, import, update_storage};
 
 impl Store {
     pub(crate) fn commit_unfinalized(&self, write: WriteTransaction) -> Result<(), StoreError> {
@@ -548,7 +553,7 @@ fn file_range_length_is_fixed_before_existing_store_recovery() {
         fs::create_dir_all(&pending).unwrap();
         let marker = pending.join("before-recovery");
         fs::write(&marker, b"unrecovered").unwrap();
-        let error = open_requested(directory.path(), length + SEGMENT_BLOCKS)
+        let error = open_requested(directory.path(), length + limits::SEGMENT_BLOCKS)
             .expect_err("reopen must refuse a different range length");
         assert_eq!(error.kind(), crate::ErrorKind::Request);
         assert!(
@@ -567,9 +572,9 @@ fn file_range_length_is_fixed_before_existing_store_recovery() {
 
 #[test]
 fn minimum_blocks_per_file_prepares_a_bounded_finality_batch() {
-    let blocks_per_file = SEGMENT_BLOCKS;
+    let blocks_per_file = limits::SEGMENT_BLOCKS;
     let mut overlay = GenerationQueue::new(Arc::new(Event::new()), blocks_per_file);
-    let unfinalized = u32::try_from(crate::UNFINALIZED_BLOCKS).unwrap();
+    let unfinalized = u32::try_from(limits::UNFINALIZED_BLOCKS).unwrap();
     let (first_next, first_replacement) = overlay.prepare(&held(&[empty_changes(0)])).unwrap();
     overlay.install(first_next, first_replacement);
     let batch: Vec<_> = (1..=unfinalized).map(empty_changes).collect();
@@ -593,7 +598,7 @@ fn minimum_blocks_per_file_prepares_a_bounded_finality_batch() {
 )]
 fn reader_holding_a_root_still_bounds_the_overlay() {
     let entry = Entry::Main(Entry::of(b"a").into_owned());
-    let mut overlay = GenerationQueue::new(Arc::new(Event::new()), SEGMENT_BLOCKS);
+    let mut overlay = GenerationQueue::new(Arc::new(Event::new()), limits::SEGMENT_BLOCKS);
     let (first_next, first_replacement) =
         overlay.prepare(&held(&[crate::generation::tests::changes(0)])).unwrap();
     overlay.install(first_next, first_replacement);
@@ -700,8 +705,8 @@ fn archive_coverage_survives_empty_generations_drain_and_reopen() {
         assert_eq!(published.published.generations.len(), 1);
         assert_eq!(published.published.generations[0].blocks, block..=block);
         drop(published);
-        // reason: early freezing avoids `SEGMENT_BLOCKS` empty commits while keeping the real
-        // generation, its complete Changes and range, and the production drain writer.
+        // reason: early freezing avoids `limits::SEGMENT_BLOCKS` empty commits while keeping the
+        // real generation, its complete Changes and range, and the production drain writer.
         store.overlay.write().active = None;
         let closing = store.closing.lock();
         assert!(store.drain(&closing, None).unwrap());
@@ -721,13 +726,13 @@ fn archive_coverage_survives_empty_generations_drain_and_reopen() {
 }
 
 /// Generations freeze by block count alone: one batch of large blocks spanning more than two
-/// `SEGMENT_BLOCKS` and a file boundary freezes at each count boundary and at the file
+/// `limits::SEGMENT_BLOCKS` and a file boundary freezes at each count boundary and at the file
 /// boundary, whatever their bytes.
 #[test]
 fn generations_freeze_by_count_across_a_batch_and_a_file_boundary() {
     let overlay = GenerationQueue::new(Arc::new(Event::new()), 128);
     let boundary = overlay.blocks_per_file;
-    let first = boundary - 2 * SEGMENT_BLOCKS - 10;
+    let first = boundary - 2 * limits::SEGMENT_BLOCKS - 10;
     let last = boundary + 20;
     let batch: Vec<_> = (first..=last).map(large_changes).collect();
     let (next, _) = overlay.prepare(&held(&batch)).unwrap();
@@ -739,9 +744,9 @@ fn generations_freeze_by_count_across_a_batch_and_a_file_boundary() {
     assert_eq!(
         ranges,
         [
-            first..=boundary - 2 * SEGMENT_BLOCKS - 1,
-            boundary - 2 * SEGMENT_BLOCKS..=boundary - SEGMENT_BLOCKS - 1,
-            boundary - SEGMENT_BLOCKS..=boundary - 1,
+            first..=boundary - 2 * limits::SEGMENT_BLOCKS - 1,
+            boundary - 2 * limits::SEGMENT_BLOCKS..=boundary - limits::SEGMENT_BLOCKS - 1,
+            boundary - limits::SEGMENT_BLOCKS..=boundary - 1,
             boundary..=last,
         ]
     );
@@ -759,7 +764,7 @@ fn generations_freeze_by_count_across_a_batch_and_a_file_boundary() {
 #[test]
 fn overlay_preparation_preserves_live_roots_ranges_and_ordinals_until_install() {
     let mut overlay = GenerationQueue::new(Arc::new(Event::new()), 128);
-    let start = SEGMENT_BLOCKS - 3;
+    let start = limits::SEGMENT_BLOCKS - 3;
     let (first_next, first_replacement) =
         overlay.prepare(&held(&[numbered_changes(start)])).unwrap();
     overlay.install(first_next, first_replacement);
@@ -1267,7 +1272,8 @@ fn failed_slot_commit_ends_store_progress_with_its_error() {
     let head = store.head();
     let (store, io, _, _) = with_backend(store);
     refuse_writes(&io);
-    let error = finalize(&store, &[&held[0]], chain.justify(&held[0]), Vec::new()).unwrap_err();
+    let error = backend::tests::finalize(&store, &[&held[0]], chain.justify(&held[0]), Vec::new())
+        .unwrap_err();
     ended_with(&store, &error);
     assert_eq!(store.head(), head);
 }
@@ -3557,8 +3563,13 @@ fn recovery_close_removes_replaced_segments_before_open_returns() {
     let store = chain.open(directory.path(), None);
     store.close_all().unwrap();
     let headers = backend::tests::held_chain(&chain, &store, 64);
-    finalize(&store, &headers.iter().collect::<Vec<_>>(), chain.justify(&headers[63]), Vec::new())
-        .unwrap();
+    backend::tests::finalize(
+        &store,
+        &headers.iter().collect::<Vec<_>>(),
+        chain.justify(&headers[63]),
+        Vec::new(),
+    )
+    .unwrap();
     drain(&store);
     drain(&store);
     let published = store.core.published.load();
@@ -3618,8 +3629,13 @@ fn open_refuses_a_kept_segment_its_key_index_rebuild_cannot_read() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = chain.open(directory.path(), None);
     let headers = backend::tests::held_chain(&chain, &store, 3);
-    finalize(&store, &headers.iter().collect::<Vec<_>>(), chain.justify(&headers[2]), Vec::new())
-        .unwrap();
+    backend::tests::finalize(
+        &store,
+        &headers.iter().collect::<Vec<_>>(),
+        chain.justify(&headers[2]),
+        Vec::new(),
+    )
+    .unwrap();
     drain(&store);
     let published = store.core.published.load();
     let segment = published
@@ -3864,7 +3880,7 @@ fn admission_refuses_a_store_without_replay_markers() {
     let write = db.begin_write().unwrap();
     assert!(
         write
-            .delete_table(TableDefinition::<(Stored<Kind>, u32), [u8; HASH_LEN]>::new(
+            .delete_table(TableDefinition::<(Stored<Kind>, u32), [u8; blockchain::HASH_LEN]>::new(
                 REPLAY_FILES.name()
             ))
             .unwrap()
@@ -3972,7 +3988,7 @@ fn the_complete_start_alone_governs_readers_and_continued_import() {
     drop(store);
     assert!(Store::check(path, 64 << 20, crate::sync::testing::observed).unwrap().intact);
     let before = tree(path);
-    let read = reader(path, Arc::clone(&chain)).unwrap();
+    let read = reader(path, crate::chain::Request::from(Arc::clone(&chain))).unwrap();
     verify(&read, start);
     assert_eq!(served(&read), catalogue);
     drop(read);
@@ -4065,8 +4081,13 @@ fn a_cold_historical_read_refuses_a_linked_packed_file() {
     let store = chain.open(directory.path(), None);
     store.close_all().unwrap();
     let headers = backend::tests::held_chain(&chain, &store, 3);
-    finalize(&store, &headers.iter().collect::<Vec<_>>(), chain.justify(&headers[2]), Vec::new())
-        .unwrap();
+    backend::tests::finalize(
+        &store,
+        &headers.iter().collect::<Vec<_>>(),
+        chain.justify(&headers[2]),
+        Vec::new(),
+    )
+    .unwrap();
     drain(&store);
     let entry = Entry::Main(Entry::of(&key).into_owned());
     let published = store.core.published.load_full();
@@ -4579,11 +4600,11 @@ fn admission_refuses_a_malformed_replay_index_key() {
         let db = Database::open(path.join("store.redb")).unwrap();
         let write = db.begin_write().unwrap();
         let _ = write
-            .open_table(TableDefinition::<(Stored<Kind>, u32), [u8; HASH_LEN]>::new(
+            .open_table(TableDefinition::<(Stored<Kind>, u32), [u8; blockchain::HASH_LEN]>::new(
                 REPLAY_FILES.name(),
             ))
             .unwrap()
-            .insert((kind.as_slice(), 4096), [0; HASH_LEN])
+            .insert((kind.as_slice(), 4096), [0; blockchain::HASH_LEN])
             .unwrap();
         write.commit().unwrap();
         drop(db);
@@ -4720,7 +4741,9 @@ fn admission_refuses_an_unknown_replay_file_kind_without_unwinding() {
     store.close_all().unwrap();
     drop(store);
     let db = Database::open(directory.path().join("store.redb")).unwrap();
-    let raw = TableDefinition::<(Stored<Kind>, u32), [u8; HASH_LEN]>::new(REPLAY_FILES.name());
+    let raw = TableDefinition::<(Stored<Kind>, u32), [u8; blockchain::HASH_LEN]>::new(
+        REPLAY_FILES.name(),
+    );
     let write = db.begin_write().unwrap();
     let _ = write.open_table(raw).unwrap().insert(([99_u8].as_slice(), 1), [0; 32]).unwrap();
     write.commit().unwrap();
@@ -4901,7 +4924,7 @@ fn open_existing_of(directory: &Path, signed: &Signed) -> Result<Arc<Store>, Sto
 /// Opens the existing store at `directory` over `chain` for reading only.
 pub(crate) fn reader(
     directory: &Path,
-    chain: impl Into<crate::chain::Request>,
+    chain: crate::chain::Request,
 ) -> Result<Arc<Store>, StoreError> {
     Store::open_existing(
         directory,

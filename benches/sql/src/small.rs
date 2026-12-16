@@ -139,7 +139,7 @@ impl DeclaredStorage {
             if reversible {
                 let binding =
                     resolved.bind(&storage.root.keys[position], &storage.definitions).unwrap();
-                let decl = Declaration::bound(&key_name, binding, &mut charge).unwrap();
+                let decl = Declaration::bound(&key_name, &binding, &mut charge).unwrap();
                 let domain = Domain::new_charged(&[decl], &mut charge).unwrap();
                 let program =
                     Program::declared(&binding, &domain.selection().with_ss58(ss58), &mut charge)
@@ -158,7 +158,7 @@ impl DeclaredStorage {
         fields.push(Field::new("block", DataType::UInt32, false));
         fields.push(Field::new("hashed", DataType::Boolean, true));
         let binding = resolved.bind(&storage.root.value, &storage.definitions).unwrap();
-        let decl = Declaration::bound("value", binding, &mut charge).unwrap();
+        let decl = Declaration::bound("value", &binding, &mut charge).unwrap();
         let domain = Domain::new_charged(&[decl], &mut charge).unwrap();
         let value =
             Program::declared(&binding, &domain.selection().with_ss58(ss58), &mut charge).unwrap();

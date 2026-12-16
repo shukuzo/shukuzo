@@ -43,10 +43,9 @@ use sp_core::storage::well_known_keys;
 
 use crate::preparation::Preparation;
 use crate::relation::{self, Fixed, UpperBound};
-use crate::session::Relations;
+use crate::session::{self, Relations};
 use crate::{
-    block, call, calls, error, events, history, lookup, runtime, session, ss58, status, storage,
-    table,
+    block, call, calls, error, events, history, lookup, runtime, ss58, status, storage, table,
 };
 
 /// The length of a runtime code hash, in bytes.
@@ -332,7 +331,7 @@ impl TableFunctionImpl for TableFunction {
 }
 
 impl Tables {
-    pub(crate) fn new(view: &ReadView, head: Finalized) -> Result<Self> {
+    pub(crate) fn new(view: &ReadView, head: Finalized) -> Self {
         let store = Arc::clone(view.store());
         let (code, code_error) = match Self::execution_code(view, &head) {
             Ok(code) => (code, None),
@@ -344,7 +343,7 @@ impl Tables {
                 )
             }
         };
-        Ok(Self { store, head, code, code_error })
+        Self { store, head, code, code_error }
     }
 
     /// The head's execution code, which typed relations require.
@@ -374,11 +373,10 @@ impl Tables {
                 .code_history(head, parent..=parent, call_state, None)
                 .map_err(error::external("tables"))?;
             let source = captured.sources().next().and_then(|(_, source)| source);
-            source
-                .map(|source| source.prepare(call_state))
-                .transpose()
-                .map_err(error::external("tables"))?
-                .flatten()
+            match source {
+                Some(source) => source.prepare(call_state).map_err(error::external("tables"))?,
+                None => None,
+            }
         };
         match selection {
             Some(selection) => {
@@ -1983,8 +1981,9 @@ impl fmt::Debug for Tables {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::*;
     use core::assert_matches;
+
+    use super::*;
 
     type Backfill = Box<dyn FnOnce() + Send>;
 

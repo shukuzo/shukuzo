@@ -1,3 +1,5 @@
+//! Runtime code selected for each block from authenticated state.
+
 use core::borrow::Borrow;
 use core::ops::RangeInclusive;
 use core::{fmt, slice};
@@ -18,7 +20,6 @@ use crate::{Store, StoreError};
 /// The bytes of a runtime code hash.
 pub(crate) const HASH_BYTES: usize = 32;
 
-/// What the chain's runtimes declare under each name, held by the state it changes at.
 pub mod declared;
 pub(crate) mod history;
 

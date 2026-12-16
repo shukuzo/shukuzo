@@ -96,9 +96,9 @@ fn measure(
 }
 
 fn lookup_wire(wire: &Wire<Tree>, pallet: &str, name: &str) -> Option<[u8; 2]> {
-    let pallet_arm = wire.pallets()?.choices().find(|arm| arm.name == pallet)?;
-    let inner_arm = wire.wrapped(pallet_arm)?.choices().find(|arm| arm.name == name)?;
-    Some([pallet_arm.index, inner_arm.index])
+    let pallet_arm = wire.pallets()?.choices().find(|arm| arm.name() == pallet)?;
+    let inner_arm = wire.wrapped(&pallet_arm)?.choices().find(|arm| arm.name() == name)?;
+    Some([pallet_arm.index(), inner_arm.index()])
 }
 
 fn find(metadata: &RuntimeMetadataV16, event: bool, pallet: &str, name: &str) -> Option<[u8; 2]> {

@@ -726,7 +726,7 @@ fn same_keys(left: &Resolved, right: &Resolved) -> bool {
     let right_decl = right.storage();
     let same_root = left_decl.root.hashers == right_decl.root.hashers
         && left_decl.root.keys == right_decl.root.keys;
-    same_root && left_decl.definitions == right_decl.definitions && left.outer == right.outer
+    same_root && left_decl.definitions == right_decl.definitions && left.outers() == right.outers()
 }
 
 #[cfg(test)]

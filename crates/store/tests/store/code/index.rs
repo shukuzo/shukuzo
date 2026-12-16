@@ -1379,7 +1379,7 @@ fn finalized_raw_address_closes_without_a_signer_posting() {
     let mut compiler = shukuzo_core::schema::declaration::Compiler::new(&runtime);
     let (address_tree, address) = compiler.address(envelope.components[0]).unwrap();
     let address_wire = compiler.finish(address_tree).unwrap();
-    let address_binding = shukuzo_core::decode::program::Binding::from(&address_wire);
+    let address_binding = shukuzo_core::decode::program::declared::Binding::from(&address_wire);
     let table = shukuzo_core::extrinsic::table::Signer::new(
         &shukuzo_core::extrinsic::Envelope {
             general: envelope.general,
@@ -1979,7 +1979,7 @@ fn index_publication_counts_its_directory_synchronization() {
     let registry = substrate_prometheus_endpoint::Registry::new();
     let receiver = Store::open(
         directory.path(),
-        chain,
+        shukuzo_store::chain::Request::from(chain),
         Some(Pruning::default()),
         shukuzo_store::Resources {
             hasher: shukuzo_store::SeedableRandomState::fixed(),

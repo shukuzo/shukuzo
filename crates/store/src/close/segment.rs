@@ -256,7 +256,8 @@ fn region<'packed>(
     // merges it away. A segment region spanning several segments keeps every version inline, as
     // a Merkle segment does, whose range merges its rows.
     let arrays = if file::trie(kind)
-        && domain.first / crate::store::SEGMENT_BLOCKS == domain.last / crate::store::SEGMENT_BLOCKS
+        && domain.first / crate::limits::SEGMENT_BLOCKS
+            == domain.last / crate::limits::SEGMENT_BLOCKS
     {
         file::packed::Arrays::Formed
     } else {

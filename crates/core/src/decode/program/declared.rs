@@ -5,7 +5,6 @@ use std::collections::btree_map::Entry;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, FieldRef};
-pub use outer::SelectedArm;
 use scale_bits::scale::format::Format;
 use scale_info::TypeDefPrimitive;
 use shukuzo_kernel::limits::Depth;
@@ -17,9 +16,9 @@ use crate::decode::program::{
 use crate::decode::{self, DecodeError, admission};
 use crate::memory::Charge;
 use crate::schema::alignment::AlignmentError;
-use crate::schema::declaration::{Choice, Fields, Payload, Tree, Variants, Wire};
+use crate::schema::declaration::{Choices, Fields, Payload, Tree, Variants, Wire};
 
-pub(crate) mod outer;
+pub mod outer;
 
 /// The shared output field and the positions where NULL already means absence.
 /// Projection preserves member names, including the item of a list.
@@ -30,7 +29,7 @@ pub struct Selection {
     ss58: Option<crate::ss58::Format>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct Nulls {
     absent: bool,
     members: BTreeMap<String, Self>,
@@ -45,6 +44,12 @@ impl Selection {
     /// The field shared by every declaration in this selection.
     pub const fn field(&self) -> &FieldRef {
         &self.field
+    }
+
+    /// Narrows the selection to the given Arrow field paths.
+    pub fn project(&self, paths: &[&[usize]]) -> Result<Self, DecodeError> {
+        let field = decode::select(&self.field, paths)?;
+        Ok(Self { field, nulls: self.nulls.clone(), ss58: self.ss58 })
     }
 
     /// Reserves NULL for absence at a member path, empty for the root.
@@ -63,12 +68,6 @@ impl Selection {
     pub const fn with_ss58(mut self, format: Option<crate::ss58::Format>) -> Self {
         self.ss58 = format;
         self
-    }
-
-    /// Narrows the selection to the given Arrow field paths.
-    pub fn project(mut self, paths: &[&[usize]]) -> Result<Self, DecodeError> {
-        self.field = decode::select(&self.field, paths)?;
-        Ok(self)
     }
 }
 
@@ -143,7 +142,7 @@ pub(crate) fn compile(
     selection: &Selection,
     charge: &mut Charge,
 ) -> Result<Program, AlignmentError> {
-    compile_payload(*source, Payload::Single(source.tree), Place::Ordinary, selection, None, charge)
+    compile_payload(source, Payload::Single(source.tree), Place::Ordinary, selection, None, charge)
 }
 
 pub(crate) fn compile_address(
@@ -152,7 +151,7 @@ pub(crate) fn compile_address(
 ) -> Result<Program, AlignmentError> {
     let field = Arc::new(arrow::datatypes::Field::new("address", DataType::Null, true));
     compile_payload(
-        *source,
+        source,
         Payload::Single(source.tree),
         Place::Ordinary,
         &Selection::new(field),
@@ -167,7 +166,7 @@ pub(crate) fn compile_skip(
 ) -> Result<Program, AlignmentError> {
     let field = Arc::new(arrow::datatypes::Field::new("skip", DataType::Null, true));
     compile_payload(
-        *source,
+        source,
         Payload::Single(source.tree),
         Place::Ordinary,
         &Selection::new(field),
@@ -183,7 +182,7 @@ pub(crate) fn compile_reporting<Bind: FnMut(Binding<'_>) -> Result<Option<u32>, 
     charge: &mut Charge,
 ) -> Result<Program, AlignmentError> {
     compile_payload(
-        *source,
+        source,
         Payload::Single(source.tree),
         Place::Ordinary,
         selection,
@@ -193,7 +192,7 @@ pub(crate) fn compile_reporting<Bind: FnMut(Binding<'_>) -> Result<Option<u32>, 
 }
 
 pub(crate) fn compile_payload<'tree>(
-    source: Binding<'tree>,
+    source: &Binding<'tree>,
     payload: Payload<'_>,
     place: Place,
     selection: &Selection,
@@ -203,7 +202,7 @@ pub(crate) fn compile_payload<'tree>(
     let field = selection.field();
     let target = Target {
         report,
-        source,
+        source: *source,
         ss58: selection.ss58,
         scope: Scope::Member,
         slots: BTreeMap::new(),
@@ -717,9 +716,9 @@ impl Compiler<Target<'_>> {
         Ok(Box::new([u16::MAX; program::INDEX_VALUES]))
     }
 
-    fn choices<'tree, Choices: ExactSizeIterator<Item = Choice<'tree>> + Clone>(
+    fn choices(
         &mut self,
-        choices: Choices,
+        choices: Choices<'_>,
         output: Option<u32>,
         depth: Depth,
     ) -> Result<Part, AlignmentError> {
@@ -736,13 +735,13 @@ impl Compiler<Target<'_>> {
         };
         let mut unit = None;
         for (position, choice) in choices.clone().enumerate() {
-            let slot = positions.get_mut(usize::from(choice.index)).expect("one slot per byte");
-            if *slot != u16::MAX || (output.is_some() && choice.name == "tag") {
-                return Err(AlignmentError::IncompatibleMember(String::from(choice.name)));
+            let slot = positions.get_mut(usize::from(choice.index())).expect("one slot per byte");
+            if *slot != u16::MAX || (output.is_some() && choice.name() == "tag") {
+                return Err(AlignmentError::IncompatibleMember(String::from(choice.name())));
             }
             *slot = u16::from(u8::try_from(position).expect("distinct indices fit a byte"));
-            let child = output.and_then(|node| self.child(node, choice.name));
-            let part = match choice.payload {
+            let child = output.and_then(|node| self.child(node, choice.name()));
+            let part = match choice.payload() {
                 Payload::Unit => Part {
                     pass: *unit.get_or_insert_with(|| self.fixed(0)),
                     write: None,
@@ -750,16 +749,16 @@ impl Compiler<Target<'_>> {
                 },
                 Payload::Single(tree) => self
                     .part(tree, child, Place::Reserved, depth)
-                    .map_err(|error| member_error(error, choice.name))?,
+                    .map_err(|error| member_error(error, choice.name()))?,
                 Payload::Record(fields) => {
                     let below = depth.descend().ok_or(AlignmentError::Nesting)?;
                     self.record(fields, child, Place::Ordinary, below)
-                        .map_err(|error| member_error(error, choice.name))?
+                        .map_err(|error| member_error(error, choice.name()))?
                 }
             };
             branches.push(self.branch(part.pass));
             if output.is_some() {
-                let op = if matches!(choice.payload, Payload::Unit) {
+                let op = if matches!(choice.payload(), Payload::Unit) {
                     None
                 } else {
                     Some(self.operation(&part))
@@ -773,7 +772,7 @@ impl Compiler<Target<'_>> {
         let tag = match tag {
             Some(target) => {
                 let names =
-                    Tags::new(choices.map(|choice| choice.name), &mut self.schema.allocation)?;
+                    Tags::new(choices.map(|choice| choice.name()), &mut self.schema.allocation)?;
                 Some(Tag { node: target, names })
             }
             None => None,

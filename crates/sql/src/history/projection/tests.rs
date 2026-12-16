@@ -2,18 +2,17 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::datasource::empty::EmptyTable;
-use datafusion::datasource::provider_as_source;
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder};
 use datafusion::physical_plan::ExecutionPlan as _;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
-use datafusion::prelude::col;
+use datafusion::prelude;
 use futures::TryStreamExt as _;
 use shukuzo_store::import::Direction;
 
-use crate::history::projection::{memory, selected};
+use crate::history::projection::{self, selected};
 use crate::history::{HistoryTable, Scan, Selection};
 
 fn fields() -> SchemaRef {
@@ -42,7 +41,7 @@ fn fields() -> SchemaRef {
 fn selected_value_paths_preserve_siblings_and_ancestors() {
     let plan = LogicalPlanBuilder::scan(
         "history",
-        provider_as_source(Arc::new(EmptyTable::new(fields()))),
+        datafusion::datasource::provider_as_source(Arc::new(EmptyTable::new(fields()))),
         None,
     )
     .unwrap()
@@ -59,27 +58,30 @@ fn selected_value_paths_preserve_siblings_and_ancestors() {
     };
     assert_eq!(
         paths(&[
-            get(col("value"), &["call", "A", "x"]),
-            get(col("value"), &["address"]),
-            get(col("value"), &["call", "A"]),
+            get(prelude::col("value"), &["call", "A", "x"]),
+            get(prelude::col("value"), &["address"]),
+            get(prelude::col("value"), &["call", "A"]),
         ]),
         Some(vec![vec![0], vec![1, 0]])
     );
-    assert_eq!(paths(&[get(col("value"), &["address"]), col("value").is_null()]), None);
-    assert_eq!(paths(&[col("block")]), Some(Vec::new()));
+    assert_eq!(
+        paths(&[get(prelude::col("value"), &["address"]), prelude::col("value").is_null()]),
+        None
+    );
+    assert_eq!(paths(&[prelude::col("block")]), Some(Vec::new()));
 }
 
 #[test]
 fn projection_metadata_refuses_and_releases_the_last_plan_owner() {
     let refused: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1));
-    let error = memory(Some(&vec![0, 1]), &refused).unwrap_err();
+    let error = projection::memory(Some(&vec![0, 1]), &refused).unwrap_err();
     assert!(
         matches!(error.find_root(), datafusion::error::DataFusionError::ResourcesExhausted(_)),
         "{error}"
     );
     assert_eq!(refused.reserved(), 0);
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(65536));
-    let reservation = memory(Some(&vec![0, 1]), &pool).unwrap();
+    let reservation = projection::memory(Some(&vec![0, 1]), &pool).unwrap();
     assert!(pool.reserved() > 0);
     drop(reservation);
     assert_eq!(pool.reserved(), 0);
@@ -88,7 +90,7 @@ fn projection_metadata_refuses_and_releases_the_last_plan_owner() {
 #[tokio::test]
 async fn projection_metadata_lives_through_stream_and_refunds_each_delivery() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(65536));
-    let reservation = memory(None, &pool).unwrap();
+    let reservation = projection::memory(None, &pool).unwrap();
     let context = Arc::new(TaskContext::default().with_runtime(
         RuntimeEnvBuilder::new().with_memory_pool(Arc::clone(&pool)).build_arc().unwrap(),
     ));

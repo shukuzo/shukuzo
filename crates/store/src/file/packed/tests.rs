@@ -8,9 +8,8 @@ use std::path::Path;
 use parity_scale_codec::{Decode as _, Encode as _};
 use shukuzo_core::merkle::{Entry, StorageBytes};
 
-pub(crate) use crate::file::packed::directory::PACKED_FOOTER;
 use crate::file::packed::{
-    Arrays, Binding, Directory, Format, Kind, Packed, Region, RegionKey, RegionRole,
+    Arrays, Binding, Directory, Format, Kind, Packed, Region, RegionKey, RegionRole, directory,
 };
 use crate::file::raw::paged::rows::KeyRows;
 use crate::file::raw::paged::{Keys, Sink, Source};
@@ -98,7 +97,7 @@ fn one_leaf(domain: Domain, records: &[Vec<u8>]) -> Vec<u8> {
 /// Rewrites the CRC32C of the footer `bytes` end with, after an edit to its fields.
 fn rewrite_footer_crc(bytes: &mut [u8]) {
     let end = bytes.len();
-    let crc = raw::checksum(&bytes[end - PACKED_FOOTER..end - 4]);
+    let crc = raw::checksum(&bytes[end - directory::PACKED_FOOTER..end - 4]);
     bytes[end - 4..].copy_from_slice(&crc.to_le_bytes());
 }
 
@@ -110,7 +109,7 @@ fn pushed<Regions: IntoIterator<Item = (RegionKey, Vec<Row>)>>(
     regions: Regions,
 ) -> (std::fs::File, Claim, Directory) {
     let mut output = tempfile::tempfile().unwrap();
-    let mut writer = Packed::new(&mut output, pending, BINDING, domain, BUDGET).unwrap();
+    let mut writer = Packed::try_new(pending, BINDING, domain, BUDGET, &mut output).unwrap();
     for (key, rows) in regions {
         writer = writer.push(key, domain, &rows).unwrap();
     }
@@ -217,7 +216,7 @@ fn packed_directory_binds_region_extents() {
         StoreError::MalformedPage
     ));
     assert_eq!(
-        packed_open(&bytes, BINDING, PACKED_FOOTER).err().unwrap().kind(),
+        packed_open(&bytes, BINDING, directory::PACKED_FOOTER).err().unwrap().kind(),
         ErrorKind::Exhausted
     );
     for (second, refusal) in [
@@ -234,7 +233,7 @@ fn packed_directory_binds_region_extents() {
         assert_eq!(mem::discriminant(&error), mem::discriminant(&refusal));
     }
     // The magic, the payload length, the directory root's CRC32C and the first reserved byte.
-    let at = bytes.len() - PACKED_FOOTER;
+    let at = bytes.len() - directory::PACKED_FOOTER;
     for (field, refusal) in [
         (0, StoreError::MalformedPage),
         (28, StoreError::InvalidExtent),
@@ -337,7 +336,7 @@ fn packed_index_directory_bounds_decoded_path_owners() {
 
     let bytes = one_leaf(Domain { first: 1, last: 2 }, core::slice::from_ref(&encoded));
     let page = 1 + size_of::<u32>() + size_of::<u32>() + encoded.len();
-    let budget = PACKED_FOOTER + page + encoded.len() * (size_of::<String>() + 1);
+    let budget = directory::PACKED_FOOTER + page + encoded.len() * (size_of::<String>() + 1);
     assert_eq!(packed_open(&bytes, BINDING, budget).unwrap().len(), 1);
     let error = packed_open(&bytes, BINDING, budget - 1).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::Exhausted);
@@ -435,7 +434,7 @@ fn packed_writer_streams_each_source_and_returns_exact_rows() {
     let pending = shukuzo_test_utils::directory::scratch();
     let mut output = tempfile::tempfile().unwrap();
     let mut writer =
-        Packed::new(&mut output, pending.path(), BINDING, Domain { first: 1, last: 2 }, BUDGET)
+        Packed::try_new(pending.path(), BINDING, Domain { first: 1, last: 2 }, BUDGET, &mut output)
             .unwrap();
     let mut expected = Vec::new();
     let mut facts = Vec::new();
@@ -509,12 +508,12 @@ fn packed_region_and_directory_counts_do_not_hold_payloads_or_pages() {
         let peaks = counts.map(|regions| {
             let mut output = tempfile::tempfile().unwrap();
             let (result, peak) = tests::allocated(|| -> Result<_> {
-                let mut writer = Packed::new(
-                    &mut output,
+                let mut writer = Packed::try_new(
                     pending.path(),
                     BINDING,
                     Domain { first: 1, last: 1 },
                     BUDGET,
+                    &mut output,
                 )?;
                 for ordinal in 0_u32..regions {
                     let mut name = vec![b'k'; 1024];
@@ -571,12 +570,12 @@ fn packed_large_file_preserves_rows_with_bounded_workspace() {
                 )?)
             })
         };
-        let (writer, facts) = Packed::new(
-            &mut output,
+        let (writer, facts) = Packed::try_new(
             pending.path(),
             BINDING,
             Domain { first: 1, last: 1 },
             BUDGET,
+            &mut output,
         )?
         .train_keys(|sampling| {
             sampling.region(
@@ -705,14 +704,13 @@ fn packed_directory_refuses_incorrect_first_keys() {
         let mut bytes = bytes_of(&mut output);
         let at = (footer.binding.0 + footer.payload + footer.root.at) as usize;
         let page = &mut bytes[at..at + footer.root.len as usize];
-        let fence_at = crate::file::packed::directory::DIRECTORY_PAGE_HEADER
-            + crate::file::packed::directory::DIRECTORY_CHILD_BYTES;
+        let fence_at = directory::DIRECTORY_PAGE_HEADER + directory::DIRECTORY_CHILD_BYTES;
         let length = raw::u32le(&mut &page[fence_at..]).unwrap() as usize;
         let wrong = child(u32::MAX).encode();
         assert_eq!(wrong.len(), length);
         page[fence_at + 4..fence_at + 4 + length].copy_from_slice(&wrong);
         footer.root.crc = raw::checksum(page);
-        let at = bytes.len() - PACKED_FOOTER;
+        let at = bytes.len() - directory::PACKED_FOOTER;
         bytes[at..].copy_from_slice(&footer.encode().0);
         let error = packed_open(&bytes, BINDING, BUDGET).err().unwrap();
         assert!(matches!(error, StoreError::MalformedPage));
@@ -729,7 +727,7 @@ fn packed_staging_empty_regions() {
         .open(pending.path().join("output"))
         .unwrap();
     let mut writer =
-        Packed::new(&mut output, pending.path(), BINDING, Domain { first: 1, last: 1 }, BUDGET)
+        Packed::try_new(pending.path(), BINDING, Domain { first: 1, last: 1 }, BUDGET, &mut output)
             .unwrap();
     for ordinal in 0_u32..4096 {
         writer = writer.push(child(ordinal), Domain { first: 1, last: 1 }, &[]).unwrap();
@@ -774,7 +772,7 @@ fn truncated_packed_files_make_no_claim() {
         let prefix = &bytes[..length as usize];
         let mut input = prefix;
         let identity = crate::File::import(&mut input).unwrap();
-        let refusal = if length < PACKED_FOOTER as u64 {
+        let refusal = if length < directory::PACKED_FOOTER as u64 {
             StoreError::InvalidExtent
         } else {
             StoreError::ChecksumMismatch
@@ -876,7 +874,7 @@ fn writer_counts_logical_writes_as_a_kept_file_does() {
         }
         let domain = Domain { first, last };
         let mut output = tempfile::tempfile().unwrap();
-        let (writer, facts) = Packed::new(&mut output, pending.path(), BINDING, domain, BUDGET)
+        let (writer, facts) = Packed::try_new(pending.path(), BINDING, domain, BUDGET, &mut output)
             .unwrap()
             .append(
                 key.clone(),
@@ -931,11 +929,13 @@ fn packed_writer_keeps_a_bounded_heap() {
             raw::storage(b"long", block, Some(StorageBytes::inline(&value)), BUDGET).unwrap()
         })
         .collect();
-    let fixed = raw::tests::ENCODE_BYTES + 2 * crate::file::packed::write::OUTPUT + PACKED_FOOTER;
+    let fixed = raw::tests::ENCODE_BYTES
+        + 2 * crate::file::packed::write::OUTPUT
+        + directory::PACKED_FOOTER;
     let pending = shukuzo_test_utils::directory::scratch();
     let mut output = tempfile::tempfile().unwrap();
     let (written, peak) = tests::allocated(|| {
-        Packed::new(&mut output, pending.path(), BINDING, Domain { first: 1, last: 64 }, fixed)?
+        Packed::try_new(pending.path(), BINDING, Domain { first: 1, last: 64 }, fixed, &mut output)?
             .push(child(0), Domain { first: 1, last: 64 }, &rows)?
             .push(child(1), Domain { first: 1, last: 64 }, &long)?
             .finish()
@@ -1067,7 +1067,7 @@ fn packed_dictionary_compresses_every_region_with_one_context() {
         .collect();
     let pending = shukuzo_test_utils::directory::scratch();
     let mut output = tempfile::tempfile().unwrap();
-    let mut writer = Packed::new(&mut output, pending.path(), BINDING, domain, BUDGET)
+    let mut writer = Packed::try_new(pending.path(), BINDING, domain, BUDGET, &mut output)
         .unwrap()
         .train_keys(|sampling| {
             for rows in &sources {

@@ -81,7 +81,7 @@ async fn babe_authorship_matches_sdk_across_an_epoch_boundary_and_best_fork() {
     );
     let publication = started.node.consensus.state();
     let selected = Arc::clone(&*publication.borrow());
-    let service::ConsensusMode::Babe(link) = selected.as_ref() else {
+    let service::consensus::ConsensusMode::Babe(link) = selected.as_ref() else {
         panic!("the imported BABE head selects BABE");
     };
     for (header, seed) in [(&first, [3; 32]), (&second, [4; 32])] {

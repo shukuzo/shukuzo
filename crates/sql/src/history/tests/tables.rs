@@ -8,7 +8,7 @@ use arrow_flight::FlightDescriptor;
 use arrow_flight::flight_service_server::FlightService as _;
 use arrow_flight::sql::{CommandGetTables, CommandStatementQuery, ProstMessageExt as _};
 use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
-use datafusion::common::{ParamValues, ScalarValue, TableReference};
+use datafusion::common::{ScalarValue, TableReference};
 use datafusion::dataframe::DataFrame;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, PeakRecordingPool};
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v14};
@@ -77,7 +77,7 @@ async fn generated_surface_has_no_stubs() {
     );
     assert!(entries > 100);
     let error = session
-        .prepare("SELECT * FROM \"Core\".\"version\"()", ParamValues::List(Vec::new()), false)
+        .prepare("SELECT * FROM \"Core\".\"version\"()", Vec::new(), false)
         .await
         .map(|(plan, _)| plan)
         .unwrap_err();
@@ -137,11 +137,8 @@ async fn generated_storage_names_preserve_metadata() {
         "SELECT * FROM \"Physical\".\"value.dot\"",
         "SELECT * FROM other.\"pallet.dot\".\"value.dot\" VERSION AS OF 4095",
     ] {
-        let error = session
-            .prepare(sql, ParamValues::List(Vec::new()), false)
-            .await
-            .map(|(plan, _)| plan)
-            .unwrap_err();
+        let error =
+            session.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap_err();
         let message = shukuzo_core::error::report(&error);
         assert!(
             message.contains("no runtime of the chain declares")
@@ -328,20 +325,17 @@ async fn keep_the_captured_metadata() {
         assert!(tables.schema(absent).is_none());
     }
     let sql = r#"SELECT value FROM "Before"."Value""#;
-    let rows = after.prepare(sql, ParamValues::List(Vec::new()), false).await.err();
-    let call = after
-        .prepare("SELECT Before.Value(block => 0)", ParamValues::List(Vec::new()), false)
-        .await
-        .err();
+    let rows = after.prepare(sql, Vec::new(), false).await.err();
+    let call = after.prepare("SELECT Before.Value(block => 0)", Vec::new(), false).await.err();
     let missing = after
-        .prepare("SELECT Never.Value()", ParamValues::List(Vec::new()), false)
+        .prepare("SELECT Never.Value()", Vec::new(), false)
         .await
         .expect_err("no runtime declared Never.Value");
     assert_eq!(
         crate::error::wording(&missing).to_string(),
         "no runtime of the chain declares Never.Value"
     );
-    let fields = after.schema(sql, ParamValues::List(Vec::new())).await.err();
+    let fields = after.schema(sql, Vec::new()).await.err();
     for error in [rows, fields, call] {
         let error = error.expect("Before.Value is absent at the point");
         assert_eq!(
@@ -408,7 +402,7 @@ async fn pruning_a_code_drops_its_entries_from_the_listing() {
             let earlier = head.session(Some(&at), 64 << 20).unwrap().unwrap();
             for (session, block) in [(session, 200), (earlier, 199)] {
                 let error = session
-                    .schema("SELECT value FROM Removed.Value", ParamValues::List(Vec::new()))
+                    .schema("SELECT value FROM Removed.Value", Vec::new())
                     .await
                     .err()
                     .expect("listing a historical entry does not declare it at the head");
@@ -541,31 +535,33 @@ struct NestedAfter {
     amount: u32,
 }
 
+#[derive(Encode, TypeInfo)]
+struct NestedRecordBefore {
+    nested: NestedBefore,
+}
+
+#[derive(Encode, TypeInfo)]
+struct NestedRecordAfter {
+    nested: NestedAfter,
+}
+
 #[tokio::test]
 async fn changes_preserve_compatible_metadata() {
-    #[derive(Encode, TypeInfo)]
-    struct Before {
-        nested: NestedBefore,
-    }
-    #[derive(Encode, TypeInfo)]
-    struct After {
-        nested: NestedAfter,
-    }
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
-    let before = code(vec![pallet("Visible", scale_info::meta_type::<Before>())]);
-    let after = code(vec![pallet("Visible", scale_info::meta_type::<After>())]);
+    let before = code(vec![pallet("Visible", scale_info::meta_type::<NestedRecordBefore>())]);
+    let after = code(vec![pallet("Visible", scale_info::meta_type::<NestedRecordAfter>())]);
     let states = vec![
         BTreeMap::from([
             (well_known_keys::CODE.to_vec(), before),
-            (key.clone(), Before { nested: NestedBefore { amount: 10 } }.encode()),
+            (key.clone(), NestedRecordBefore { nested: NestedBefore { amount: 10 } }.encode()),
         ]),
         BTreeMap::from([
             (well_known_keys::CODE.to_vec(), after.clone()),
-            (key.clone(), After { nested: NestedAfter { amount: 11 } }.encode()),
+            (key.clone(), NestedRecordAfter { nested: NestedAfter { amount: 11 } }.encode()),
         ]),
         BTreeMap::from([
             (well_known_keys::CODE.to_vec(), after),
-            (key, After { nested: NestedAfter { amount: 12 } }.encode()),
+            (key, NestedRecordAfter { nested: NestedAfter { amount: 12 } }.encode()),
         ]),
     ];
     let (_directory, store, _, _document) = tests::closed(states, Default::default(), None, &[]);
@@ -578,7 +574,7 @@ async fn changes_preserve_compatible_metadata() {
         let plan = session
             .prepare(
                 &format!("SELECT value FROM {relation} ORDER BY value.nested.amount"),
-                ParamValues::List(Vec::new()),
+                Vec::new(),
                 false,
             )
             .await
@@ -672,7 +668,7 @@ async fn a_member_projection_ignores_a_changed_sibling() {
         let error = session
             .prepare(
                 "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095",
-                ParamValues::List(Vec::new()),
+                Vec::new(),
                 false,
             )
             .await
@@ -701,10 +697,8 @@ async fn a_scalar_does_not_declare_a_record_member() {
     let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
     let session = tests::session(&store, 64 << 20).await;
     let sql = "SELECT value.amount FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095";
-    let error = session
-        .prepare(sql, ParamValues::List(Vec::new()), false)
-        .await
-        .expect_err("the scalar has no amount");
+    let error =
+        session.prepare(sql, Vec::new(), false).await.expect_err("the scalar has no amount");
     let report = shukuzo_core::error::report(&error);
     assert!(
         report.contains("Visible.Value.value.amount")
@@ -746,7 +740,7 @@ async fn refusal_names_the_actual_earlier_declaration_through_a_bare_value() {
     let session = tests::session(&store, 64 << 20).await;
     let sql = "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4096";
     let error = session
-        .prepare(sql, ParamValues::List(Vec::new()), false)
+        .prepare(sql, Vec::new(), false)
         .await
         .expect_err("both named wrappers participate in the refusal");
     let report = shukuzo_core::error::report(&error);
@@ -758,21 +752,23 @@ async fn refusal_names_the_actual_earlier_declaration_through_a_bare_value() {
     );
 }
 
+#[derive(TypeInfo)]
+#[expect(dead_code, reason = "the fixture declares the literal SCALE shape")]
+enum NumericReading {
+    Reading(u16),
+}
+
+#[derive(TypeInfo)]
+#[expect(dead_code, reason = "the fixture declares the literal SCALE shape")]
+enum BooleanReading {
+    Reading(bool),
+}
+
 #[tokio::test]
 async fn an_enum_tag_does_not_require_its_payloads_to_align() {
-    #[derive(TypeInfo)]
-    #[expect(dead_code, reason = "the fixture declares the literal SCALE shape")]
-    enum Before {
-        Reading(u16),
-    }
-    #[derive(TypeInfo)]
-    #[expect(dead_code, reason = "the fixture declares the literal SCALE shape")]
-    enum After {
-        Reading(bool),
-    }
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Value").to_vec();
-    let before = code(vec![pallet("Visible", scale_info::meta_type::<Before>())]);
-    let after = code(vec![pallet("Visible", scale_info::meta_type::<After>())]);
+    let before = code(vec![pallet("Visible", scale_info::meta_type::<NumericReading>())]);
+    let after = code(vec![pallet("Visible", scale_info::meta_type::<BooleanReading>())]);
     let states = vec![
         BTreeMap::from([
             (well_known_keys::CODE.to_vec(), before),
@@ -795,11 +791,7 @@ async fn an_enum_tag_does_not_require_its_payloads_to_align() {
     assert_eq!(tags.iter().collect::<Vec<_>>(), [Some("Reading"), Some("Reading")]);
     let sql = "SELECT value.tag FROM Visible.Value";
     let point = tests::rows(&mut session, sql).await;
-    let discovered = tests::session(&store, 64 << 20)
-        .await
-        .schema(sql, ParamValues::List(Vec::new()))
-        .await
-        .unwrap();
+    let discovered = tests::session(&store, 64 << 20).await.schema(sql, Vec::new()).await.unwrap();
     assert_eq!(discovered.fields(), &point.schema());
 }
 
@@ -842,19 +834,21 @@ async fn value_projection_does_not_use_the_changed_key_arity() {
     assert_eq!(row.column(0).as_primitive::<arrow::datatypes::UInt16Type>().values(), &[8, 9]);
 }
 
+#[derive(TypeInfo)]
+#[expect(dead_code, reason = "the fixture declares the literal SCALE shape")]
+enum CompactKey {
+    Amount(parity_scale_codec::Compact<u16>),
+}
+
+#[derive(TypeInfo)]
+#[expect(dead_code, reason = "the fixture declares the literal SCALE shape")]
+enum PlainKey {
+    Amount(u32),
+    Extra,
+}
+
 #[tokio::test]
 async fn a_key_equality_encodes_the_literal_under_each_runtime() {
-    #[derive(TypeInfo)]
-    #[expect(dead_code, reason = "the fixture declares the literal SCALE shape")]
-    enum Before {
-        Amount(parity_scale_codec::Compact<u16>),
-    }
-    #[derive(TypeInfo)]
-    #[expect(dead_code, reason = "the fixture declares the literal SCALE shape")]
-    enum After {
-        Amount(u32),
-        Extra,
-    }
     let declaration = |key| {
         let mut entry = pallet("Visible", scale_info::meta_type::<u32>());
         entry.storage.as_mut().unwrap().entries[0].ty = v14::StorageEntryType::Map {
@@ -868,8 +862,8 @@ async fn a_key_equality_encodes_the_literal_under_each_runtime() {
     let key =
         |encoded: Vec<u8>| [prefix.as_slice(), &sp_core::twox_64(&encoded), &encoded].concat();
     let old_key = key((0_u8, parity_scale_codec::Compact(7_u16)).encode());
-    let before = declaration(scale_info::meta_type::<Before>());
-    let after = declaration(scale_info::meta_type::<After>());
+    let before = declaration(scale_info::meta_type::<CompactKey>());
+    let after = declaration(scale_info::meta_type::<PlainKey>());
     let states = vec![
         BTreeMap::from([(well_known_keys::CODE.to_vec(), before)]),
         BTreeMap::from([
@@ -897,7 +891,7 @@ async fn a_key_equality_encodes_the_literal_under_each_runtime() {
         let (plan, _) = session
             .prepare(
                 "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095 AND key_0 = $1 ORDER BY block",
-                vec![argument].into(),
+                vec![argument.into()],
                 false,
             )
             .await
@@ -950,7 +944,7 @@ async fn a_key_equality_narrows_by_a_bound_operand_only() {
     let _ = tests::rows(&mut scan, &with_block("key_0 = value")).await;
     assert_eq!(scan.control().blocks_read(), 2);
     let error = session
-        .prepare("SELECT * FROM keys(random())", ParamValues::List(Vec::new()), false)
+        .prepare("SELECT * FROM keys(random())", Vec::new(), false)
         .await
         .map(|(plan, _)| plan)
         .unwrap_err();
@@ -1051,36 +1045,38 @@ async fn changes_over_three_runtime_runs_are_one_scan() {
     }
 }
 
+#[derive(Encode, TypeInfo)]
+struct WithFrozen {
+    free: u32,
+    frozen: u32,
+}
+
+#[derive(Encode, TypeInfo)]
+struct WithoutFrozen {
+    free: u32,
+}
+
 /// An entry has one type on the whole chain: a member a later runtime drops stays in it and reads
 /// null where the block's runtime declares none, so a read before, across and after the change
 /// and a point read on either side have one schema. A member no runtime declares is refused when
 /// the statement is planned.
 #[tokio::test]
 async fn a_dropped_member_reads_null_under_the_type_of_the_whole_chain() {
-    #[derive(Encode, TypeInfo)]
-    struct Before {
-        free: u32,
-        frozen: u32,
-    }
-    #[derive(Encode, TypeInfo)]
-    struct After {
-        free: u32,
-    }
-    let narrow = code(vec![pallet("Visible", scale_info::meta_type::<After>())]);
-    let wide = code(vec![pallet("Visible", scale_info::meta_type::<Before>())]);
+    let narrow = code(vec![pallet("Visible", scale_info::meta_type::<WithoutFrozen>())]);
+    let wide = code(vec![pallet("Visible", scale_info::meta_type::<WithFrozen>())]);
     // reason: block n is typed by the code of state n-1, so the first runtime types block 4094
     // and the second blocks 4095 and 4096.
     let dropped = [
-        Before { free: 10, frozen: 1 }.encode(),
-        Before { free: 11, frozen: 2 }.encode(),
-        After { free: 12 }.encode(),
-        After { free: 13 }.encode(),
+        WithFrozen { free: 10, frozen: 1 }.encode(),
+        WithFrozen { free: 11, frozen: 2 }.encode(),
+        WithoutFrozen { free: 12 }.encode(),
+        WithoutFrozen { free: 13 }.encode(),
     ];
     let added = [
-        After { free: 10 }.encode(),
-        After { free: 11 }.encode(),
-        Before { free: 12, frozen: 3 }.encode(),
-        Before { free: 13, frozen: 4 }.encode(),
+        WithoutFrozen { free: 10 }.encode(),
+        WithoutFrozen { free: 11 }.encode(),
+        WithFrozen { free: 12, frozen: 3 }.encode(),
+        WithFrozen { free: 13, frozen: 4 }.encode(),
     ];
     for (first, second, values, expected) in [
         (wide.clone(), narrow.clone(), dropped, [Some(2), None, None]),
@@ -1149,7 +1145,7 @@ async fn a_dropped_member_reads_null_under_the_type_of_the_whole_chain() {
         let error = session
             .prepare(
                 "SELECT value.missing FROM changes.Visible.Value WHERE block BETWEEN 4095 AND 4096",
-                ParamValues::List(Vec::new()),
+                Vec::new(),
                 false,
             )
             .await
@@ -1272,7 +1268,7 @@ async fn an_incompatible_value_reads_on_either_side_of_its_change() {
             "SELECT value FROM changes.Visible.Value VERSION AS OF {last} WHERE block BETWEEN {first} AND {last}"
         );
         let error = session
-            .prepare(&sql, ParamValues::List(Vec::new()), false)
+            .prepare(&sql, Vec::new(), false)
             .await
             .expect_err("a range across the change is refused");
         let report = shukuzo_core::error::report(&error);
@@ -1292,7 +1288,7 @@ async fn an_incompatible_value_reads_on_either_side_of_its_change() {
     let error = session
         .prepare(
             "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4097 AND block = 4095",
-            ParamValues::List(Vec::new()),
+            Vec::new(),
             false,
         )
         .await
@@ -1370,7 +1366,7 @@ async fn only_deletes_belong_to_the_last_declaration_of_a_removed_prefix() {
             assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[4095]);
             assert!(rows.column(1).is_null(0));
         } else {
-            let stream = session.stream(sql, ParamValues::List(Vec::new())).await.unwrap();
+            let stream = session.stream(sql, Vec::new()).await.unwrap();
             let error = stream.try_collect::<Vec<_>>().await.unwrap_err();
             let report = shukuzo_core::error::report(&error);
             assert!(
@@ -1412,7 +1408,7 @@ async fn a_delete_under_the_previous_prefix_belongs_to_the_same_exact_name() {
     assert!(rows.column(1).as_boolean().value(1));
 
     let sql = "EXPLAIN SELECT block, value FROM changes.Visible.Value WHERE block = 4095";
-    let stream = session.stream(sql, ParamValues::List(Vec::new())).await.unwrap();
+    let stream = session.stream(sql, Vec::new()).await.unwrap();
     let plan = futures::TryStreamExt::try_collect::<Vec<_>>(stream).await.unwrap();
     assert!(plan[0].column(0).as_string::<i32>().iter().eq([Some("reads"), Some("holds")]));
     let details = plan[0].column(1).as_string::<i32>();
@@ -1448,7 +1444,7 @@ async fn aligned_query_exports_keep_their_field_and_buffer_owners() {
 
     let session = tests::session(&store, 64 << 20).await;
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
-    let schema = session.schema(sql, ParamValues::List(Vec::new())).await.unwrap();
+    let schema = session.schema(sql, Vec::new()).await.unwrap();
     let schema_only = Arc::clone(schema.fields());
     assert!(pool.reserved() > 0);
     let ipc = arrow_flight::SchemaResult::try_from(arrow_flight::SchemaAsIpc::new(
@@ -1462,7 +1458,7 @@ async fn aligned_query_exports_keep_their_field_and_buffer_owners() {
 
     let session = tests::session(&store, 64 << 20).await;
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
-    let reader = session.execute(sql, ParamValues::List(Vec::new())).await.unwrap();
+    let reader = session.execute(sql, Vec::new()).await.unwrap();
     let caller_schema = reader.schema();
     let batch = tokio::task::spawn_blocking(move || reader.into_iter().next().unwrap().unwrap())
         .await
@@ -1577,7 +1573,7 @@ async fn table_columns_do_not_read_history() {
             r#"SELECT 1 WHERE EXISTS (SELECT 1 FROM "Visible"."Value")"#,
             "SELECT (SELECT count(*) FROM Visible.Value) AS total",
         ] {
-            let _ = session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
+            let _ = session.prepare(sql, Vec::new(), false).await.unwrap();
         }
     }
     let states = vec![state; 3];
@@ -1603,7 +1599,7 @@ async fn table_columns_do_not_read_history() {
             let plan = session
                 .prepare(
                     &format!("SELECT {columns} FROM {relation}{filter} LIMIT 0"),
-                    ParamValues::List(Vec::new()),
+                    Vec::new(),
                     false,
                 )
                 .await
@@ -1668,11 +1664,8 @@ async fn recursive_values_read_as_their_bytes_at_each_block() {
         }
         if case == "upgraded" {
             let sql = "SELECT * FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095";
-            let error = session
-                .prepare(sql, ParamValues::List(Vec::new()), false)
-                .await
-                .map(|(plan, _)| plan)
-                .unwrap_err();
+            let error =
+                session.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap_err();
             assert!(shukuzo_core::error::report(&error).contains("at block 4095"), "{error}");
         }
         if case == "deleted" {
@@ -1711,8 +1704,7 @@ async fn blocks_after_the_head_refuse_points_and_ranges() {
         ),
         ("SELECT * FROM changes.Visible.Value WHERE block = 4096".to_owned(), "4096"),
     ] {
-        let error =
-            session.prepare(&sql, ParamValues::List(Vec::new()), false).await.map(|(plan, _)| plan);
+        let error = session.prepare(&sql, Vec::new(), false).await.map(|(plan, _)| plan);
         let error = match error {
             Ok(plan) => DataFrame::new(session.state().clone(), plan)
                 .collect()
@@ -1800,14 +1792,14 @@ async fn schema_bindings_use_parameters() {
         .collect();
     let (_directory, store, _, _document) = tests::closed(states, Default::default(), None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
-    let parameters: ParamValues = vec![ScalarValue::UInt32(Some(2))].into();
+    let parameters = vec![ScalarValue::UInt32(Some(2)).into()];
     let sql = r#"WITH selected AS (SELECT value FROM Visible.Value VERSION AS OF 4095), again AS (SELECT value FROM selected) SELECT a.value FROM again a JOIN "Visible"."Value" VERSION AS OF 4093 b ON a.value = b.value + $1"#;
     let first =
         session.prepare(sql, parameters.clone(), false).await.map(|(plan, _)| plan).unwrap();
     let second = session
         .prepare(
             r#"SELECT value FROM "Visible"."Value" VERSION AS OF 4094 WHERE value = $1"#,
-            vec![ScalarValue::UInt32(Some(11))].into(),
+            vec![ScalarValue::UInt32(Some(11)).into()],
             false,
         )
         .await
@@ -1816,7 +1808,7 @@ async fn schema_bindings_use_parameters() {
     let repeated = session.prepare(sql, parameters, false).await.map(|(plan, _)| plan).unwrap();
     let historical = session.prepare(
         "SELECT value FROM changes.Visible.Value WHERE block BETWEEN $1 AND 4093 + 2 AND block = $2 + 2",
-        vec![ScalarValue::UInt32(Some(4094)), ScalarValue::UInt32(Some(4093))].into(),
+        vec![ScalarValue::UInt32(Some(4094)).into(), ScalarValue::UInt32(Some(4093)).into()],
         false,
     ).await.map(|(plan, _)| plan).unwrap();
     for (plan, expected) in [(first, 12), (second, 11), (repeated, 12), (historical, 12)] {
@@ -1838,7 +1830,7 @@ async fn schema_bindings_use_parameters() {
         let plan = session
             .prepare(
                 sql,
-                vec![ScalarValue::UInt32(Some(4094)), ScalarValue::UInt32(Some(end))].into(),
+                vec![ScalarValue::UInt32(Some(4094)).into(), ScalarValue::UInt32(Some(end)).into()],
                 false,
             )
             .await
@@ -1859,18 +1851,15 @@ async fn schema_bindings_use_parameters() {
             "VERSION AS OF value: a block is a number from 0 to 4095.",
         ),
     ] {
-        let error = session
-            .prepare(sql, ParamValues::List(Vec::new()), false)
-            .await
-            .map(|(plan, _)| plan)
-            .unwrap_err();
+        let error =
+            session.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap_err();
         assert!(shukuzo_core::error::report(&error).contains(diagnostic), "{sql}: {error}");
     }
     for value in [Some(2), None] {
         let (plan, _) = session
             .prepare(
                 "SELECT $1 AS x UNION ALL SELECT 1 AS x",
-                vec![ScalarValue::Int64(value)].into(),
+                vec![ScalarValue::Int64(value).into()],
                 false,
             )
             .await
@@ -1881,45 +1870,31 @@ async fn schema_bindings_use_parameters() {
         let (bound, _) = session
             .prepare(
                 &format!("{wrapper} SELECT $1 AS x, [$1 / 1e9] AS y"),
-                vec![ScalarValue::Int64(Some(1))].into(),
+                vec![ScalarValue::Int64(Some(1)).into()],
                 false,
             )
             .await
             .unwrap();
         let (literal, _) = session
-            .prepare(
-                &format!("{wrapper} SELECT 1 AS x, [1 / 1e9] AS y"),
-                ParamValues::List(Vec::new()),
-                false,
-            )
+            .prepare(&format!("{wrapper} SELECT 1 AS x, [1 / 1e9] AS y"), Vec::new(), false)
             .await
             .unwrap();
         assert_eq!(bound, literal, "{wrapper}");
     }
     for id in ["?", "$", "$expected"] {
         let error = session
-            .prepare(&format!("SELECT {id}"), vec![ScalarValue::Int64(Some(1))].into(), false)
+            .prepare(&format!("SELECT {id}"), vec![ScalarValue::Int64(Some(1)).into()], false)
             .await
             .map(|(plan, _)| plan)
             .unwrap_err();
         assert_eq!(crate::error::wording(&error).to_string(), format!("Unknown placeholder: {id}"));
     }
-    let error = session
-        .prepare("SELECT $expected", ParamValues::Map(std::collections::HashMap::new()), false)
-        .await
-        .map(|(plan, _)| plan)
-        .unwrap_err();
-    assert_eq!(
-        crate::error::wording(&error).to_string(),
-        "parameters are bound by position, as $1, $2 and so on; a parameter bound by name has no position."
-    );
     for (sql, values) in [
         (r#"SELECT * FROM "Visible"."Value" VERSION AS OF $1"#, Vec::new()),
-        ("DESCRIBE SELECT $2 AS x", vec![ScalarValue::Int64(Some(1))]),
+        ("DESCRIBE SELECT $2 AS x", vec![ScalarValue::Int64(Some(1)).into()]),
         ("DESCRIBE SELECT $1 AS x", Vec::new()),
     ] {
-        let error =
-            session.prepare(sql, values.into(), false).await.map(|(plan, _)| plan).unwrap_err();
+        let error = session.prepare(sql, values, false).await.map(|(plan, _)| plan).unwrap_err();
         assert!(
             shukuzo_core::error::report(&error).contains("No value found for placeholder"),
             "{sql}: {error}"
@@ -1928,12 +1903,12 @@ async fn schema_bindings_use_parameters() {
     for (sql, parameters, expected) in [
         (
             "SELECT value FROM Visible.Value VERSION AS OF $1",
-            vec![ScalarValue::UInt32(Some(4093))].into(),
+            vec![ScalarValue::UInt32(Some(4093)).into()],
             10,
         ),
         (
             r#"SELECT value FROM "changes"."Visible"."Value" WHERE block = $1"#,
-            vec![ScalarValue::UInt32(Some(4094))].into(),
+            vec![ScalarValue::UInt32(Some(4094)).into()],
             11,
         ),
     ] {
@@ -1944,7 +1919,7 @@ async fn schema_bindings_use_parameters() {
     let plan = session
         .prepare(
             "SELECT $1 AS value",
-            vec![ScalarValue::Utf8(Some("native parameter".into()))].into(),
+            vec![ScalarValue::Utf8(Some("native parameter".into())).into()],
             false,
         )
         .await
@@ -2011,11 +1986,8 @@ async fn refusals_say_what_was_written_and_what_to_write() {
             ),
         ),
     ] {
-        let error = session
-            .prepare(&sql, ParamValues::List(Vec::new()), false)
-            .await
-            .map(|(plan, _)| plan)
-            .unwrap_err();
+        let error =
+            session.prepare(&sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap_err();
         assert_eq!(crate::error::wording(&error).to_string(), expected, "{sql:.80}");
     }
 }
@@ -2032,11 +2004,8 @@ async fn unsupported_versions_fail_before_table_resolution() {
         "CHANGES (INFORMATION => DEFAULT) AT (TIMESTAMP => '2026-01-01')",
     ] {
         let sql = format!("SELECT * FROM Measure.Map {version}");
-        let error = session
-            .prepare(&sql, ParamValues::List(Vec::new()), false)
-            .await
-            .map(|(plan, _)| plan)
-            .unwrap_err();
+        let error =
+            session.prepare(&sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap_err();
         let expected = if version.starts_with("TIMESTAMP AS OF") {
             format!(
                 "{version}: not a time. Write a date ('2024-03-01') or a time with its offset ('2024-03-01T12:00:00Z')."
@@ -2173,13 +2142,11 @@ async fn heads_before_the_first_history_point_have_no_typed_relations() {
         assert_eq!(store.first_history_point().unwrap(), 4093);
         let mut session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
         let storage = session
-            .prepare("SELECT block, value FROM Visible.Value", ParamValues::List(Vec::new()), false)
+            .prepare("SELECT block, value FROM Visible.Value", Vec::new(), false)
             .await
             .map(|(plan, _)| plan);
         assert_eq!(storage.is_ok(), typed, "{storage:?}");
-        let result = session
-            .prepare("SELECT count(*) FROM extrinsics", ParamValues::List(Vec::new()), false)
-            .await;
+        let result = session.prepare("SELECT count(*) FROM extrinsics", Vec::new(), false).await;
         let report = match result {
             Ok(_) => panic!("bootstrap leaves the preceding bodies unheld"),
             Err(error) => crate::error::wording(&error).to_string(),
@@ -2344,7 +2311,7 @@ async fn whole_rows_check_key_arity_even_when_the_last_entry_is_keyless() {
     let error = session
         .prepare(
             "SELECT * FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095",
-            ParamValues::List(Vec::new()),
+            Vec::new(),
             false,
         )
         .await
@@ -2422,7 +2389,7 @@ async fn a_missing_runtime_leaves_an_old_prefix_owner_uncertain() {
     let session = tests::session(&store, 64 << 20).await;
     let sql = "SELECT value FROM changes.Visible.Value WHERE block = 4096";
     let error = session
-        .prepare(sql, ParamValues::List(Vec::new()), false)
+        .prepare(sql, Vec::new(), false)
         .await
         .expect_err("the owner before the move cannot be determined");
     let message = shukuzo_core::error::report(&error);
@@ -2460,7 +2427,7 @@ async fn a_read_below_the_first_kept_state_is_refused_at_its_own_first_block() {
         ("SELECT count(*) FROM changes.Kept.Value WHERE block BETWEEN 1 AND 150", "changes"),
     ] {
         let session = head.session(None, 64 << 20).unwrap().unwrap();
-        let Err(error) = session.stream(sql, ParamValues::List(Vec::new())).await else {
+        let Err(error) = session.stream(sql, Vec::new()).await else {
             panic!("{sql} planned below the first kept state");
         };
         assert_eq!(
@@ -2535,7 +2502,7 @@ async fn unused_key_uses_latest_transparent_hasher_not_earlier_opaque() {
     let (plan, _) = session
         .prepare(
             "SELECT value FROM changes.Visible.Map WHERE block BETWEEN 4094 AND 4095",
-            ParamValues::List(Vec::new()),
+            Vec::new(),
             false,
         )
         .await
@@ -2599,7 +2566,7 @@ async fn aligned_value_drops_disagreeing_modifier_and_default() {
     let mixed = session
         .schema(
             "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 4094 AND 4095",
-            ParamValues::List(Vec::new()),
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -2607,10 +2574,7 @@ async fn aligned_value_drops_disagreeing_modifier_and_default() {
     assert!(mixed_meta.is_empty(), "{mixed_meta:?}");
     let single = tests::session(&store, 64 << 20)
         .await
-        .schema(
-            "SELECT value FROM changes.Visible.Value WHERE block = 4095",
-            ParamValues::List(Vec::new()),
-        )
+        .schema("SELECT value FROM changes.Visible.Value WHERE block = 4095", Vec::new())
         .await
         .unwrap();
     let single_meta = single.fields().field(0).metadata();
@@ -2714,15 +2678,12 @@ async fn missing_point_entry_refuses_with_all_declaring_runs() {
     ] {
         let session = tests::session(&store, 64 << 20).await;
         let prepared = session
-            .prepare(sql, ParamValues::List(Vec::new()), false)
+            .prepare(sql, Vec::new(), false)
             .await
             .expect_err("missing entry refuses prepare");
         assert_eq!(crate::error::wording(&prepared).to_string(), expected, "{sql}");
-        let schema = session
-            .schema(sql, ParamValues::List(Vec::new()))
-            .await
-            .err()
-            .expect("missing entry refuses schema");
+        let schema =
+            session.schema(sql, Vec::new()).await.err().expect("missing entry refuses schema");
         assert_eq!(crate::error::wording(&schema).to_string(), expected, "{sql}");
     }
 }
@@ -2776,7 +2737,7 @@ async fn expression_subquery_depth_refuses_above_limit_and_allows_derived() {
             }
             Err(sentence) => {
                 let refused = session
-                    .prepare(&sql, ParamValues::List(Vec::new()), false)
+                    .prepare(&sql, Vec::new(), false)
                     .await
                     .expect_err("statement past bound refuses");
                 let wording = crate::error::wording(&refused);

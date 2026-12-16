@@ -418,8 +418,13 @@ fn captured_reads_before_an_entrys_first_file_equal_the_sdk() {
             sc_client_api::backend::NewBlockState::Best,
         )
         .unwrap();
-        crate::store::tests::finalize(&store, &[&header], chain.justify(&header), Vec::new())
-            .unwrap();
+        crate::store::backend::tests::finalize(
+            &store,
+            &[&header],
+            chain.justify(&header),
+            Vec::new(),
+        )
+        .unwrap();
         chain.headers.push(header);
         store.close_all().unwrap();
     }
@@ -1205,7 +1210,12 @@ fn lazy_runtime_preparation_serves_what_the_store_served() {
     write.open_table(crate::runtime::PREPARED).unwrap().retain(|_, _| false).unwrap();
     write.commit().unwrap();
     drop(db);
-    let store = crate::testing::open(directory.path(), chain, None, crate::sync::testing::observed);
+    let store = crate::testing::open(
+        directory.path(),
+        Request::from(chain),
+        None,
+        crate::sync::testing::observed,
+    );
     assert_eq!(crate::store::tests::derived(&store)[prepared], Vec::<String>::new());
     let clock = store.read_view().clock().unwrap();
     assert_eq!(clock.blocks(), 4092..=4095);

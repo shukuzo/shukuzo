@@ -7,7 +7,8 @@ use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use parity_scale_codec::{Decode, DecodeAll as _, Encode};
 use scale_decode::visitor::IgnoreVisitor;
 use scale_info::{PortableRegistry, Registry, TypeInfo};
-use shukuzo_core::decode::program::{Binding, Decoder, Program, Selection};
+use shukuzo_core::decode::program::declared::{Binding, Selection};
+use shukuzo_core::decode::program::{Decoder, Program};
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::alignment::{Declaration, Domain};
 use shukuzo_core::schema::declaration::{Runtime, Tree, Wire};
@@ -36,7 +37,7 @@ impl Declared {
             outer: [outer[0].as_ref(), outer[1].as_ref()],
         };
         let mut charge = Charge::default();
-        let declaration = Declaration::bound("value", binding, &mut charge).unwrap();
+        let declaration = Declaration::bound("value", &binding, &mut charge).unwrap();
         let domain = Domain::new_charged(core::slice::from_ref(&declaration), &mut charge).unwrap();
         let field = Arc::clone(domain.field());
         Self { metadata, id, wire, outer, declaration, field }

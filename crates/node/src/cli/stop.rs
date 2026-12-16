@@ -293,7 +293,7 @@ pub fn stop<Shutdown: Future<Output = std::io::Result<TaskRegistry>>>(
                 let _ = tasks.get_or_insert(registry);
                 Ok((Wait::Interrupted, Vec::new()))
             }
-            Err(_) => Ok((Wait::Interrupted, vec![crate::service::GRANDPA_VOTER])),
+            Err(_) => Ok((Wait::Interrupted, vec![crate::service::consensus::GRANDPA_VOTER])),
         }
     });
     let closed = store.closed();
@@ -450,7 +450,7 @@ pub fn teardown<Holders: FnOnce() -> Vec<&'static str>>(
 fn running_now(tasks: Option<&TaskRegistry>) -> Vec<&'static str> {
     match tasks {
         Some(tasks) => names(tasks),
-        None => vec![crate::service::GRANDPA_VOTER],
+        None => vec![crate::service::consensus::GRANDPA_VOTER],
     }
 }
 

@@ -40,7 +40,7 @@ struct Node {
     rpc: sc_service::RpcHandlers,
     client: Arc<service::Client>,
     pool: Arc<service::TransactionPool>,
-    import: service::Consensus,
+    import: service::consensus::Consensus,
     store: Arc<shukuzo_store::Store>,
     tasks: sc_service::TaskManager,
 }

@@ -335,7 +335,7 @@ fn schema_errors_are_exact() {
     assert!(matches!(
         shukuzo_core::schema::alignment::Declaration::bound(
             "value",
-            (&bool_wire).into(),
+            &(&bool_wire).into(),
             &mut Charge::default(),
         ),
         Err(AlignmentError::Incompatible)
@@ -347,7 +347,7 @@ fn schema_errors_are_exact() {
     assert!(matches!(
         shukuzo_core::schema::alignment::Declaration::bound(
             "value",
-            (&self_wire).into(),
+            &(&self_wire).into(),
             &mut Charge::default(),
         ),
         Err(AlignmentError::Incompatible)

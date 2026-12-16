@@ -442,7 +442,7 @@ async fn query_at(store: &Arc<Store>, at: Option<u32>, sql: String) -> Vec<Recor
         let head = store.finalized(block.as_ref()).unwrap().unwrap();
         let reader = Session::new(&Head::new(Arc::clone(store)), head, 64 << 20)
             .unwrap()
-            .execute(&sql, shukuzo_sql::ParamValues::List(Vec::new()))
+            .execute(&sql, Vec::new())
             .await
             .unwrap();
         tokio::task::spawn_blocking(move || reader.map(Result::unwrap).collect()).await.unwrap()
@@ -615,7 +615,7 @@ async fn sql(built: &Built) {
         .unwrap()
         .execute(
             &format!("SELECT block FROM keys(X'{account}') WHERE block BETWEEN {from} AND {head}"),
-            shukuzo_sql::ParamValues::List(Vec::new()),
+            Vec::new(),
         )
         .await
         .err()

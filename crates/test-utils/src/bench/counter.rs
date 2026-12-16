@@ -79,7 +79,7 @@ fn open() -> io::Result<Vec<std::fs::File>> {
 /// thread of the process; the subject's threads are the process's while it runs.
 #[cfg(target_os = "macos")]
 pub(crate) fn subject() -> io::Result<(u64, u64)> {
-    let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
+    let mut usage = core::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
     // SAFETY: `getpid` has no preconditions.
     let process = unsafe { libc::getpid() };
     // SAFETY: `process` is our PID and `usage` holds the requested RUSAGE_INFO_V4.

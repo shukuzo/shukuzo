@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use arrow::array::{AsArray as _, RecordBatch};
-use datafusion::common::{DataFusionError, ParamValues};
+use datafusion::common::DataFusionError;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
 use frame_metadata::v15;
 use futures::TryStreamExt as _;
@@ -15,6 +15,7 @@ use sp_runtime::generic::Preamble;
 use sp_runtime::{MultiAddress, OpaqueExtrinsic};
 use sp_storage::well_known_keys;
 
+use crate::history::tests::bodies::wire::{Call, Ledger};
 use crate::history::tests::{self, bodies};
 use crate::session::Head;
 use crate::session::control::StatementControl;
@@ -32,7 +33,7 @@ async fn recursive_work_tables_preserve_native_answers() {
         .session(None, 64 << 20)
         .unwrap()
         .unwrap()
-        .stream(sql, ParamValues::List(Vec::new()))
+        .stream(sql, Vec::new())
         .await
         .unwrap()
         .try_collect::<Vec<_>>()
@@ -60,8 +61,7 @@ async fn explain_analyze_preserves_operator_metrics() {
     let expected =
         datafusion::prelude::SessionContext::new().sql(sql).await.unwrap().collect().await.unwrap();
     let session = head.session(None, 64 << 20).unwrap().unwrap();
-    let (plan, _statement) =
-        session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
+    let (plan, _statement) = session.prepare(sql, Vec::new(), false).await.unwrap();
     let actual = datafusion::dataframe::DataFrame::new(session.state().clone(), plan)
         .collect()
         .await
@@ -158,10 +158,7 @@ async fn statement_control_counts_actual_reads_and_resets_per_statement() {
     let numbers_only = head.session(None, 64 << 20).unwrap().unwrap();
     let numbers_control = Arc::clone(numbers_only.control());
     let _ = numbers_only
-        .stream(
-            &format!("SELECT block FROM blocks WHERE block >= {first}"),
-            ParamValues::List(Vec::new()),
-        )
+        .stream(&format!("SELECT block FROM blocks WHERE block >= {first}"), Vec::new())
         .await
         .unwrap()
         .try_collect::<Vec<_>>()
@@ -173,10 +170,7 @@ async fn statement_control_counts_actual_reads_and_resets_per_statement() {
     let with_headers = head.session(None, 64 << 20).unwrap().unwrap();
     let headers_control = Arc::clone(with_headers.control());
     let _ = with_headers
-        .stream(
-            &format!("SELECT block, hash FROM blocks WHERE block >= {first}"),
-            ParamValues::List(Vec::new()),
-        )
+        .stream(&format!("SELECT block, hash FROM blocks WHERE block >= {first}"), Vec::new())
         .await
         .unwrap()
         .try_collect::<Vec<_>>()
@@ -187,10 +181,7 @@ async fn statement_control_counts_actual_reads_and_resets_per_statement() {
     let fresh = head.session(None, 64 << 20).unwrap().unwrap();
     let fresh_control = Arc::clone(fresh.control());
     let _ = fresh
-        .stream(
-            &format!("SELECT block FROM blocks WHERE block >= {first} LIMIT 1"),
-            ParamValues::List(Vec::new()),
-        )
+        .stream(&format!("SELECT block FROM blocks WHERE block >= {first} LIMIT 1"), Vec::new())
         .await
         .unwrap()
         .try_collect::<Vec<_>>()
@@ -208,7 +199,7 @@ async fn sort_refusals_keep_the_denied_growth_before_and_after_buffering() {
     let sql = "SELECT n FROM generate_series(1, 16384) AS t(n) ORDER BY n DESC";
     for (limit, held) in [(65_536_usize, 0_usize), (196_608, 131_072)] {
         let session = head.session(None, limit).unwrap().unwrap();
-        let mut rows = session.stream(sql, ParamValues::List(Vec::new())).await.unwrap();
+        let mut rows = session.stream(sql, Vec::new()).await.unwrap();
         let error = rows.try_next().await.unwrap_err();
         let text = crate::error::wording(&error).to_string();
         let Some((reason, progress)) = text.split_once(", after ") else { panic!("{text}") };
@@ -229,16 +220,11 @@ async fn explain_plans_the_child_without_reading_it() {
     let head = Head::new(store);
     let sql =
         "EXPLAIN SELECT a.hash FROM blocks a JOIN blocks b ON a.hash = b.hash ORDER BY a.hash";
-    let schema = head
-        .session(None, 64 << 20)
-        .unwrap()
-        .unwrap()
-        .schema(sql, ParamValues::List(Vec::new()))
-        .await
-        .unwrap();
+    let schema =
+        head.session(None, 64 << 20).unwrap().unwrap().schema(sql, Vec::new()).await.unwrap();
     let session = head.session(None, 64 << 20).unwrap().unwrap();
     let control = Arc::clone(session.control());
-    let rows = session.stream(sql, ParamValues::List(Vec::new())).await.unwrap();
+    let rows = session.stream(sql, Vec::new()).await.unwrap();
     assert_eq!(schema.fields().fields(), rows.schema().fields());
     let batches = rows.try_collect::<Vec<_>>().await.unwrap();
     let text = explain_text(&batches);
@@ -255,7 +241,7 @@ fn signed_extrinsic(who: &AccountId32, amount: u64) -> OpaqueExtrinsic {
         (),
     )
     .encode();
-    bytes.extend(bodies::Call::Ledger(bodies::Ledger::Store(amount)).encode());
+    bytes.extend(Call::Ledger(Ledger::Store(amount)).encode());
     OpaqueExtrinsic::from_bytes(&bytes.encode()).unwrap()
 }
 
@@ -329,13 +315,8 @@ async fn run_cold(
     *session.state_mut().config_mut() =
         session.state().config().clone().with_batch_size(batch_size);
     let control = Arc::clone(session.control());
-    let batches = session
-        .stream(sql, ParamValues::List(Vec::new()))
-        .await
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
+    let batches =
+        session.stream(sql, Vec::new()).await.unwrap().try_collect::<Vec<_>>().await.unwrap();
     let rows = batches.iter().map(RecordBatch::num_rows).sum();
     (rows, control)
 }

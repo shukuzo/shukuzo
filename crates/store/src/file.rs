@@ -1,3 +1,5 @@
+//! Kept history files: their kinds, page formats and reads.
+
 #![expect(
     clippy::pub_use,
     reason = "readers across the workspace name the row types at `file::Row` and `file::Reads`, and tests the test support at `file::`"
@@ -45,7 +47,6 @@ impl Input<'_> {
     }
 }
 
-pub(crate) use raw::block_payload;
 pub use raw::{Reads, Row};
 
 /// Fixed Rust page and metadata workspace admitted before a raw cursor is opened.

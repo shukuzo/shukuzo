@@ -3,8 +3,8 @@ use std::sync::Arc;
 use parity_scale_codec::Encode as _;
 use redb::{ReadableDatabase as _, TableHandle as _};
 
-use crate::StoreError;
 use crate::runtime::{self, Cache, Call, Prepared, Responses, RuntimeRow};
+use crate::{StoreError, limits};
 
 impl Prepared {
     /// The row these facts encode to in `runtimes/3`.
@@ -112,7 +112,7 @@ fn raw_calls_restore_the_metadata_index_after_pruning() {
     let blob = crate::import::tests::kept::runtime(true);
     for typed in [true, false] {
         let mut history =
-            crate::store::drain::tests::History::new(crate::store::SEGMENT_BLOCKS, Vec::new());
+            crate::store::drain::tests::History::new(limits::SEGMENT_BLOCKS, Vec::new());
         let mut code = history.store.runtime(&blob).unwrap();
         let hash = code.hash();
         let identity = code.metadata().unwrap().identity();
@@ -152,8 +152,7 @@ fn raw_calls_restore_the_metadata_index_after_pruning() {
 
 #[test]
 fn cold_core_version_reads_one_record_without_typing_metadata() {
-    let mut history =
-        crate::store::drain::tests::History::new(crate::store::SEGMENT_BLOCKS, Vec::new());
+    let mut history = crate::store::drain::tests::History::new(limits::SEGMENT_BLOCKS, Vec::new());
     let blob = crate::import::tests::kept::runtime(true);
     let _ =
         history.commit(vec![(sp_storage::well_known_keys::CODE.to_vec(), Some(blob))], Vec::new());
@@ -173,8 +172,7 @@ fn cold_core_version_reads_one_record_without_typing_metadata() {
 
 #[test]
 fn child_root_versions_reuse_the_selected_parent_code() {
-    let history =
-        crate::store::drain::tests::History::new(crate::store::SEGMENT_BLOCKS, Vec::new());
+    let history = crate::store::drain::tests::History::new(limits::SEGMENT_BLOCKS, Vec::new());
     let state = history.store.state().unwrap();
     let parent = state.code(sp_core::traits::CallContext::Onchain).unwrap();
     let version = parent.code().version();
@@ -191,8 +189,7 @@ fn child_root_versions_reuse_the_selected_parent_code() {
 #[test]
 fn damaged_version_prefix_preserves_store_and_state_errors() {
     let history =
-        crate::store::drain::tests::History::new(crate::store::SEGMENT_BLOCKS, Vec::new())
-            .reopened();
+        crate::store::drain::tests::History::new(limits::SEGMENT_BLOCKS, Vec::new()).reopened();
     let store = &history.store;
     let hash = store.chain().code().hash();
     let write = store.core().db.begin_write().unwrap();

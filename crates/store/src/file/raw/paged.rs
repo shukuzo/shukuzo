@@ -28,7 +28,7 @@ pub(crate) use write::{Compression, Copying, Merging, Sample, Sink, Source, writ
 use crate::StoreError;
 use crate::cache::{Cache, Frame, Role};
 use crate::file::Domain;
-use crate::file::raw::{PayloadKind, Reads, Workspace, add, bound};
+use crate::file::raw::{self, PayloadKind, Reads, Workspace, add};
 
 /// A `u32` position or count as an index.
 fn widen(value: u32) -> usize {
@@ -72,7 +72,7 @@ pub(crate) const WINDOW_LOG: i32 = 19;
 /// The hash and chain table logs of a paged writer's compression context at every level.
 pub(crate) const TABLE_LOG: i32 = 17;
 /// The blocks one array spans at most: a segment, whose versions a `u32` bitmap names.
-pub(crate) const SEGMENT: u32 = crate::store::SEGMENT_BLOCKS;
+pub(crate) const SEGMENT: u32 = crate::limits::SEGMENT_BLOCKS;
 /// The largest decoded array page.
 pub(crate) const ARRAY_PAGE: usize = 4 << 10;
 /// The largest array: one alone on a page, after its `u16` count and `u16` offset.
@@ -281,7 +281,8 @@ impl Descriptor {
         let array_range = counts.arrays < counts.array_pages || counts.arrays > counts.rows;
         let array_bytes = Some(sections[ARRAY_INDEX].0)
             != counts.array_pages.checked_mul(wide(ARRAY_ROW))
-            || sections[ARRAYS].0 > counts.array_pages.saturating_mul(bound(wide(ARRAY_PAGE))?);
+            || sections[ARRAYS].0
+                > counts.array_pages.saturating_mul(raw::bound(wide(ARRAY_PAGE))?);
         if array_mismatch || array_range || array_bytes {
             return Err(StoreError::MalformedPage);
         }
@@ -301,7 +302,7 @@ impl Descriptor {
     /// What the region's Keys dictionary holds, its bytes and its prepared form, which every
     /// region of the file binding it shares.
     pub(crate) fn dictionary_bytes(&self) -> Result<u64, StoreError> {
-        add(crate::file::raw::shared_bytes(self.dictionary.0)?, prepared_bytes(self.dictionary.0))
+        add(raw::shared_bytes(self.dictionary.0)?, prepared_bytes(self.dictionary.0))
     }
 
     /// The workspace of a read that copies a value into the row it fills, page by page: what its
@@ -317,14 +318,14 @@ impl Descriptor {
     /// page or an array's assembled value beside them.
     pub(crate) fn held_workspace(&self) -> Result<u64, StoreError> {
         let page = wide(PAGE);
-        let runs = crate::file::raw::shared_bytes(
+        let runs = raw::shared_bytes(
             self.counts.runs.min(page / RUN_BYTES).saturating_mul(wide(size_of::<Header>())),
         )?;
         let arrays = match self.counts.arrays {
             0 => 0,
             _ => add(
                 add(
-                    crate::file::raw::shared_bytes(self.sections[ARRAY_INDEX].0)?,
+                    raw::shared_bytes(self.sections[ARRAY_INDEX].0)?,
                     self.counts.array_pages.saturating_mul(8),
                 )?,
                 add(
@@ -337,10 +338,7 @@ impl Descriptor {
             )?,
         };
         add(
-            add(
-                prepared_bytes(self.dictionary.0),
-                crate::file::raw::shared_bytes(self.sections[INDEX].0)?,
-            )?,
+            add(prepared_bytes(self.dictionary.0), raw::shared_bytes(self.sections[INDEX].0)?)?,
             add(add(add(page, runs)?, arrays)?, assembled(self.maxima.header))?,
         )
     }
@@ -352,14 +350,11 @@ impl Descriptor {
     pub(crate) fn decoding_workspace(&self) -> Result<u64, StoreError> {
         let arrays = match self.counts.arrays {
             0 => 0,
-            _ => crate::file::raw::frame_bytes(wide(ARRAY_PAGE))?,
+            _ => raw::frame_bytes(wide(ARRAY_PAGE))?,
         };
         add(
-            add(
-                crate::file::raw::shared_bytes(self.dictionary.0)?,
-                crate::file::raw::frame_bytes(wide(PAGE))?,
-            )?,
-            add(wide(crate::file::raw::DECODE_BYTES), arrays)?,
+            add(raw::shared_bytes(self.dictionary.0)?, raw::frame_bytes(wide(PAGE))?)?,
+            add(wide(raw::DECODE_BYTES), arrays)?,
         )
     }
 
@@ -559,7 +554,7 @@ impl PageIndex {
     fn checked(bytes: Arc<[u8]>, descriptor: &Descriptor) -> Result<Self, StoreError> {
         Ok(Self {
             first: descriptor.domain.first,
-            count: crate::file::raw::size(descriptor.counts.pages)?,
+            count: raw::host_len(descriptor.counts.pages)?,
             bytes,
         })
     }
@@ -571,7 +566,7 @@ impl PageIndex {
         let decoded = self.decoded(page);
         let (min, max) = (self.word(page, 20), self.word(page, 24));
         let frame_bad = self.at(page) != at || decoded == 0 || widen(decoded) > PAGE;
-        let length_bad = u64::from(self.len_of(page)) > bound(u64::from(decoded))?
+        let length_bad = u64::from(self.len_of(page)) > raw::bound(u64::from(decoded))?
             || (raw && self.len_of(page) != decoded);
         let blocks_bad = min > max || max > span;
         if frame_bad || length_bad || blocks_bad {
@@ -831,7 +826,7 @@ pub(crate) fn stored<'payload>(
             if key != block.to_be_bytes() {
                 return Err(StoreError::MalformedPage);
             }
-            let _ = crate::file::block_payload(payload)?;
+            let _ = raw::block_payload(payload)?;
             Ok(Some((1, payload)))
         }
     }
@@ -854,7 +849,7 @@ fn head(kind: PayloadKind, tag: u8, len: usize, output: &mut Vec<u8>) -> Result<
     match (kind, tag) {
         (PayloadKind::Storage | PayloadKind::Merkle | PayloadKind::Index, 1 | 2) => {
             output.push(tag);
-            output.extend(crate::file::raw::length(len)?.to_le_bytes());
+            output.extend(raw::length(len)?.to_le_bytes());
         }
         (PayloadKind::Extrinsic, 1 | 2) => output.push(tag),
         (PayloadKind::Block, 1) => {}
@@ -931,7 +926,7 @@ fn consumed(bytes: &[u8], input: &[u8]) -> u32 {
 
 /// The next byte of `input`.
 fn take_byte(input: &mut &[u8]) -> Result<u8, StoreError> {
-    let &[byte] = crate::file::raw::field(input, 1)? else { return Err(StoreError::UnexpectedEnd) };
+    let &[byte] = raw::field(input, 1)? else { return Err(StoreError::UnexpectedEnd) };
     Ok(byte)
 }
 
@@ -968,12 +963,12 @@ impl Header {
             return Err(StoreError::MalformedPage);
         }
         let Some(mut input) = bytes.get(at..) else { return Err(StoreError::MalformedPage) };
-        let length = crate::file::raw::size(crate::file::raw::read_compact(&mut input)?)?;
+        let length = raw::host_len(raw::read_compact(&mut input)?)?;
         if length > widen(descriptor.maxima.key) {
             return Err(StoreError::MalformedPage);
         }
         let key = consumed(bytes, input);
-        let _ = crate::file::raw::field(&mut input, length)?;
+        let _ = raw::field(&mut input, length)?;
         let flags = take_byte(&mut input)?;
         if flags & !1 != 0 {
             return Err(StoreError::InvalidTag);
@@ -984,13 +979,13 @@ impl Header {
             0 => None,
             _ => {
                 let bitmap_at = consumed(bytes, input);
-                let bitmap = crate::file::raw::field(&mut input, widen(segments.div_ceil(8)))?;
+                let bitmap = raw::field(&mut input, widen(segments.div_ceil(8)))?;
                 if (segments..narrow(bitmap.len()) * 8).any(|past| bit(bitmap, past)) {
                     return Err(StoreError::InvalidExtent);
                 }
                 let mut count = 0;
                 for segment in (0..segments).filter(|&segment| bit(bitmap, segment)) {
-                    let word = crate::file::raw::read_compact(&mut input)?;
+                    let word = raw::read_compact(&mut input)?;
                     let start = segment_start(domain, segment);
                     let (first, last) = array_window(&mut input, word, start)?;
                     if u32::try_from(word >> 1_u32).is_err()
@@ -1007,7 +1002,7 @@ impl Header {
                 Some((bitmap_at, count))
             }
         };
-        let count = crate::file::raw::size(crate::file::raw::read_compact(&mut input)?)?;
+        let count = raw::host_len(raw::read_compact(&mut input)?)?;
         let block_width = descriptor.block_width();
         let mut header = Self {
             key: (key, key + narrow(length)),
@@ -1042,7 +1037,7 @@ impl Header {
         self.blocks = consumed(bytes, input);
         let versions_len = count.checked_mul(block_width + end_width);
         let Some(total) = versions_len else { return Err(StoreError::MalformedPage) };
-        let encoded = crate::file::raw::field(input, total)?;
+        let encoded = raw::field(input, total)?;
         if u64::try_from(count).is_ok_and(|count| count > descriptor.counts.rows) {
             return Err(StoreError::MalformedPage);
         }
@@ -1115,8 +1110,7 @@ impl Header {
         let mut arrays = Vec::with_capacity(count);
         for segment in (0..segments).filter(|&segment| bit(bitmap, segment)) {
             // reason: parsing checked every array word and its offsets.
-            let word = crate::file::raw::read_compact(&mut input)
-                .expect("parsing checked every array word");
+            let word = raw::read_compact(&mut input).expect("parsing checked every array word");
             let (first, last) = match word & 1 {
                 0 => (0, u8::try_from(SEGMENT - 1).expect("a segment's last offset fits u8")),
                 _ => {
@@ -1250,7 +1244,7 @@ impl Layout {
         }
         let bitmap = match full {
             1 => u32::MAX,
-            _ => crate::file::raw::u32le(&mut input)?,
+            _ => raw::u32le(&mut input)?,
         };
         if bitmap == 0
             || bitmap.trailing_zeros() != u32::from(place.first)
@@ -1327,7 +1321,7 @@ pub(crate) struct ArrayIndex {
 
 /// The next compact word of an array's header `input` as a `u32`.
 fn window_word(input: &mut &[u8]) -> Result<u32, StoreError> {
-    let Ok(word) = u32::try_from(crate::file::raw::read_compact(input)?) else {
+    let Ok(word) = u32::try_from(raw::read_compact(input)?) else {
         return Err(StoreError::InvalidExtent);
     };
     Ok(word)
@@ -1391,7 +1385,7 @@ impl ArrayIndex {
     /// pages, a page above [`ARRAY_PAGE`], a segment past the region's and slots that do not start
     /// at 0 and increase in each segment.
     fn parse(bytes: Arc<[u8]>, descriptor: &Descriptor) -> Result<Self, StoreError> {
-        let count = crate::file::raw::size(descriptor.counts.array_pages)?;
+        let count = raw::host_len(descriptor.counts.array_pages)?;
         let mut offsets: Arc<[u64]> = core::iter::repeat_n(0, count).collect();
         // reason: the offsets were just allocated and have one owner.
         let starts = Arc::get_mut(&mut offsets).expect("the offsets have one owner");
@@ -1415,7 +1409,7 @@ impl ArrayIndex {
             };
             let decoded_bad = decoded == 0 || widen(decoded) > ARRAY_PAGE;
             let length_bad = index.len_of(page) == 0
-                || u64::from(index.len_of(page)) > bound(u64::from(decoded))?;
+                || u64::from(index.len_of(page)) > raw::bound(u64::from(decoded))?;
             let place_bad = segment >= segments || !follows;
             if decoded_bad || length_bad || place_bad {
                 return Err(StoreError::MalformedPage);
@@ -1583,10 +1577,8 @@ fn read_dictionary(
     reading: Reading<'_>,
 ) -> Result<Arc<zstd::zstd_safe::DDict<'static>>, StoreError> {
     let Section { at, length, crc } = *dictionary;
-    let length32 = crate::file::raw::length(crate::file::raw::size(length)?)?;
-    reading
-        .charge
-        .hold(crate::file::raw::size(crate::file::raw::shared_bytes(prepared_bytes(length))?)?)?;
+    let length32 = raw::length(raw::host_len(length)?)?;
+    reading.charge.hold(raw::host_len(raw::shared_bytes(prepared_bytes(length))?)?)?;
     let held = cached
         .and_then(|cached| cached.cache.get(&cached.file, Role::Dictionary, at, length32, crc));
     let frame = match held {
@@ -1615,11 +1607,11 @@ fn initialize_dictionary(
 ) -> Result<Frame, StoreError> {
     let Section { at, length, crc } = *dictionary;
     let Reading { charge, reads } = reading;
-    charge.hold(crate::file::raw::size(crate::file::raw::shared_bytes(length)?)?)?;
-    let bytes = crate::file::raw::read_shared(file.file()?, at, crate::file::raw::size(length)?)?;
+    charge.hold(raw::host_len(raw::shared_bytes(length)?)?)?;
+    let bytes = raw::read_shared(file.file()?, at, raw::host_len(length)?)?;
     reads.span_requests += 1;
     reads.requested_bytes += length;
-    if crate::file::raw::checksum(&bytes) != crc {
+    if raw::checksum(&bytes) != crc {
         return Err(StoreError::ChecksumMismatch);
     }
     Ok(Frame::Dictionary(Arc::new(prepare(&bytes)?)))
@@ -1635,8 +1627,8 @@ fn read_array_index(
     reading: Reading<'_>,
 ) -> Result<ArrayIndex, StoreError> {
     let Reading { charge, reads } = reading;
-    let length32 = crate::file::raw::length(crate::file::raw::size(section.length)?)?;
-    charge.hold(crate::file::raw::size(crate::file::raw::shared_bytes(section.length)?)?)?;
+    let length32 = raw::length(raw::host_len(section.length)?)?;
+    charge.hold(raw::host_len(raw::shared_bytes(section.length)?)?)?;
     let frame = match cached {
         Some(cached) => cached.cache.or_insert(
             &cached.file,
@@ -1662,10 +1654,10 @@ fn initialize_array_index(
     descriptor: &Descriptor,
 ) -> Result<Frame, StoreError> {
     let Section { at, length, crc } = *section;
-    let bytes = crate::file::raw::read_shared(file.file()?, at, crate::file::raw::size(length)?)?;
+    let bytes = raw::read_shared(file.file()?, at, raw::host_len(length)?)?;
     reads.span_requests += 1;
     reads.requested_bytes += length;
-    if crate::file::raw::checksum(&bytes) != crc {
+    if raw::checksum(&bytes) != crc {
         return Err(StoreError::ChecksumMismatch);
     }
     Ok(Frame::ArrayIndex(ArrayIndex::parse(bytes, descriptor)?))
@@ -1690,18 +1682,18 @@ fn read_page_index(
     let role = Role::PageIndex;
     let Section { at, length, crc } = *section;
     let Reading { charge, reads } = reading;
-    let length32 = crate::file::raw::length(crate::file::raw::size(length)?)?;
+    let length32 = raw::length(raw::host_len(length)?)?;
     // The reader holds the section, shared with the cache, whether or not it hit.
-    charge.hold(crate::file::raw::size(crate::file::raw::shared_bytes(length)?)?)?;
+    charge.hold(raw::host_len(raw::shared_bytes(length)?)?)?;
     if let Some(cached) = cached
         && let Some(frame) = cached.cache.get(&cached.file, role, at, length32, crc)
     {
         return Ok(frame.payload().0);
     }
-    let bytes = crate::file::raw::read_shared(file.file()?, at, crate::file::raw::size(length)?)?;
+    let bytes = raw::read_shared(file.file()?, at, raw::host_len(length)?)?;
     reads.span_requests += 1;
     reads.requested_bytes += length;
-    if crate::file::raw::checksum(&bytes) != crc {
+    if raw::checksum(&bytes) != crc {
         return Err(StoreError::ChecksumMismatch);
     }
     PageIndex::check(Arc::clone(&bytes), descriptor).map(drop)?;
@@ -1743,7 +1735,7 @@ impl<'file> Pages<'file> {
         budget: usize,
         cached: Option<Cached>,
     ) -> Result<Self, StoreError> {
-        if crate::file::raw::size(descriptor.row_workspace()?)? > budget {
+        if raw::host_len(descriptor.row_workspace()?)? > budget {
             return Err(StoreError::InsufficientMemory);
         }
         Self::opened(file, base, descriptor, dictionary, budget, cached, None)
@@ -1818,15 +1810,13 @@ impl<'file> Pages<'file> {
 
     /// The workspace one read of this region that fills rows holds.
     pub(crate) fn row_required(&self) -> Result<usize, StoreError> {
-        crate::file::raw::size(self.descriptor.row_workspace()?)
+        raw::host_len(self.descriptor.row_workspace()?)
     }
 
     /// A kept file's decoded-content failure marks the file damaged and becomes Backend.
     pub(crate) fn error(&self, error: StoreError) -> StoreError {
         match &self.cached {
-            Some(cached) => {
-                crate::file::raw::local_error(&cached.file, cached.checked.as_deref(), error)
-            }
+            Some(cached) => raw::local_error(&cached.file, cached.checked.as_deref(), error),
             None => error,
         }
     }
@@ -1929,7 +1919,7 @@ impl<'file> Pages<'file> {
                     index,
                 }),
                 block: start + layout.offset(index),
-                payload: crate::file::raw::size(native_len(
+                payload: raw::host_len(native_len(
                     self.descriptor.kind,
                     u64::from(layout.len) + 1,
                 ))?,
@@ -1951,7 +1941,7 @@ impl<'file> Pages<'file> {
 
     /// The row of `key` holding the version [`Pages::select`] chose, its native payload written
     /// once into the row's own buffer within `allowance`.
-    pub(crate) fn row<R: crate::file::raw::StorageRow>(
+    pub(crate) fn row<R: raw::StorageRow>(
         &mut self,
         decoding: &mut Decoding,
         key: &[u8],
@@ -2059,7 +2049,7 @@ impl<'file> Pages<'file> {
 
     /// The row of the run `walked` reached, its chosen version's native payload written once
     /// into the row's own buffer within `allowance`.
-    pub(crate) fn walked_row<R: crate::file::raw::StorageRow>(
+    pub(crate) fn walked_row<R: raw::StorageRow>(
         &mut self,
         decoding: &mut Decoding,
         walked: &Walked,
@@ -2215,9 +2205,7 @@ impl<'file> Pages<'file> {
         // The `ArrayIndex` offsets, cached or computed below, take a word per array page.
         let offsets = match descriptor.counts.array_pages {
             0 => 0,
-            pages => {
-                crate::file::raw::size(crate::file::raw::shared_bytes(pages.saturating_mul(8))?)?
-            }
+            pages => raw::host_len(raw::shared_bytes(pages.saturating_mul(8))?)?,
         };
         charge.hold(offsets)?;
         if descriptor.counts.rows == 0 {
@@ -2300,9 +2288,7 @@ impl<'file> Pages<'file> {
                 Ok(pages)
             }
             Err(error) => Err(match &cached {
-                Some(cached) => {
-                    crate::file::raw::local_error(&cached.file, cached.checked.as_deref(), error)
-                }
+                Some(cached) => raw::local_error(&cached.file, cached.checked.as_deref(), error),
                 None => error,
             }),
         }
@@ -2347,7 +2333,7 @@ impl<'file> Pages<'file> {
             self.decompress(decoding, decoded, coding, compressed, buffer)?;
             output
         };
-        if crate::file::raw::checksum(&output) != crc {
+        if raw::checksum(&output) != crc {
             return Err(StoreError::ChecksumMismatch);
         }
         Ok(output)
@@ -2363,7 +2349,7 @@ impl<'file> Pages<'file> {
         compressed: &[u8],
         buffer: &mut [u8],
     ) -> Result<(), StoreError> {
-        crate::file::raw::frame_header(compressed, decoded)?;
+        raw::frame_header(compressed, decoded)?;
         let decoder = match &mut decoding.context {
             Some(context) => context,
             empty @ None => {
@@ -2482,8 +2468,7 @@ impl<'file> Pages<'file> {
         if total > self.descriptor.maxima.header {
             return Err(StoreError::MalformedPage);
         }
-        let mut header: Arc<[u8]> =
-            core::iter::repeat_n(0, crate::file::raw::size(total)?).collect();
+        let mut header: Arc<[u8]> = core::iter::repeat_n(0, raw::host_len(total)?).collect();
         // reason: the bytes were just allocated and have one owner.
         let mut rest = Arc::get_mut(&mut header).expect("the bytes have one owner");
         for part in parts {
@@ -2496,7 +2481,7 @@ impl<'file> Pages<'file> {
             self.compressed(decoding, part, |pages, decoding, compressed| {
                 pages.decompress(decoding, decoded, coding, compressed, &mut *buffer)
             })?;
-            if crate::file::raw::checksum(buffer) != crc {
+            if raw::checksum(buffer) != crc {
                 return Err(StoreError::ChecksumMismatch);
             }
             self.count_decoded(Some(part));
@@ -2768,10 +2753,10 @@ impl<'file> Pages<'file> {
         }
         let header = Header::parse(bytes, 0, &self.descriptor)?;
         let mut tail = bytes.get(header.after()..).expect("a parsed header lies inside its bytes");
-        let first = widen(crate::file::raw::u32le(&mut tail)?);
+        let first = widen(raw::u32le(&mut tail)?);
         let values = header.values(bytes);
         let page_bytes = NonZero::new(wide(PAGE)).expect("a page holds bytes");
-        let count = crate::file::raw::size(values.div_ceil(page_bytes.get()))?;
+        let count = raw::host_len(values.div_ceil(page_bytes.get()))?;
         let key = header.key_in(bytes);
         let values_bad = first.checked_add(count) != Some(page) || self.index.owner(first) != page;
         if !tail.is_empty() || values_bad {
@@ -2891,8 +2876,7 @@ impl<'file> Pages<'file> {
     ) -> Result<Option<Selected>, StoreError> {
         let chosen = self.pick(decoding, &mut loaded, block)?;
         let Some((version, written)) = chosen else { return Ok(None) };
-        let payload =
-            crate::file::raw::size(native_len(self.descriptor.kind, loaded.len(version)))?;
+        let payload = raw::host_len(native_len(self.descriptor.kind, loaded.len(version)))?;
         Ok(Some(Selected { chosen: Chosen::Entry { loaded, version }, block: written, payload }))
     }
 
@@ -2904,7 +2888,7 @@ impl<'file> Pages<'file> {
     ) -> Result<(usize, (usize, usize), Layout), StoreError> {
         let Some(arrays) = self.arrays.as_ref() else { return Err(slot_error()) };
         let page = arrays.page(place)?;
-        let slot = crate::file::raw::size(u64::from(place.slot - arrays.first(page)))?;
+        let slot = raw::host_len(u64::from(place.slot - arrays.first(page)))?;
         let bytes = self.array_page(decoding, page)?;
         let (from, to) = array_range(&bytes, slot)?;
         let range = bytes.get(from..to).expect("an array range lies inside its page");
@@ -3015,8 +2999,7 @@ impl<'file> Pages<'file> {
         chosen: Option<&(Version, u32)>,
     ) -> Result<Option<(Version, u32, usize)>, StoreError> {
         let Some(&(version, written)) = chosen else { return Ok(None) };
-        let payload =
-            crate::file::raw::size(native_len(self.descriptor.kind, loaded.len(version)))?;
+        let payload = raw::host_len(native_len(self.descriptor.kind, loaded.len(version)))?;
         Ok(Some((version, written, payload)))
     }
 
@@ -3041,12 +3024,12 @@ impl<'file> Pages<'file> {
 
     /// Version `version`'s native payload length of `loaded`'s resolved versions.
     fn version_payload(&self, loaded: &Loaded, version: usize) -> Result<usize, StoreError> {
-        crate::file::raw::size(native_len(self.descriptor.kind, loaded.len(loaded.at(version))))
+        raw::host_len(native_len(self.descriptor.kind, loaded.len(loaded.at(version))))
     }
 
     /// Version `version`'s row of `loaded`'s resolved versions within `allowance`, its native
     /// payload written once into the row's own buffer.
-    fn version_row<R: crate::file::raw::StorageRow>(
+    fn version_row<R: raw::StorageRow>(
         &mut self,
         decoding: &mut Decoding,
         loaded: &Loaded,
@@ -3511,8 +3494,8 @@ impl Loaded {
     /// The inline version's byte range in the run's value area, including its tag.
     fn inline_span(&self, version: usize) -> Result<core::ops::Range<usize>, StoreError> {
         let bytes = self.held.bytes();
-        let start = crate::file::raw::size(self.header.start(bytes, version))?;
-        let end = crate::file::raw::size(self.header.end(bytes, version))?;
+        let start = raw::host_len(self.header.start(bytes, version))?;
+        let end = raw::host_len(self.header.end(bytes, version))?;
         Ok(start..end)
     }
 
@@ -3721,7 +3704,7 @@ impl Run<'_, '_> {
 
     /// Version `version`'s row within `allowance`, its native payload written once into the
     /// row's own buffer, once [`Run::versions`] resolved the entry's arrays.
-    pub(crate) fn row<R: crate::file::raw::StorageRow>(
+    pub(crate) fn row<R: raw::StorageRow>(
         &mut self,
         version: usize,
         allowance: usize,
@@ -3740,8 +3723,8 @@ impl Run<'_, '_> {
             let bytes = self.loaded.held.bytes();
             let header = &self.loaded.header;
             let (start, end) = (
-                crate::file::raw::size(header.start(bytes, version))?,
-                crate::file::raw::size(header.end(bytes, version))?,
+                raw::host_len(header.start(bytes, version))?,
+                raw::host_len(header.end(bytes, version))?,
             );
             let found = match self.loaded.values {
                 Values::Inline(_) if part > 0 => None,

@@ -20,7 +20,7 @@ pub(crate) fn run() {
                 .map(|&(name, id)| {
                     let wire = runtime.tree(id).unwrap();
                     let mut charge = Charge::default();
-                    let decl = Declaration::bound(name, (&wire).into(), &mut charge).unwrap();
+                    let decl = Declaration::bound(name, &(&wire).into(), &mut charge).unwrap();
                     let domain = Domain::new_charged(&[decl], &mut charge).unwrap();
                     Arc::clone(domain.field())
                 })
@@ -37,7 +37,7 @@ pub(crate) fn run() {
                             let wire = runtime.tree(id).unwrap();
                             let mut charge = Charge::default();
                             let decl =
-                                Declaration::bound(name, (&wire).into(), &mut charge).unwrap();
+                                Declaration::bound(name, &(&wire).into(), &mut charge).unwrap();
                             let domain = Domain::new_charged(&[decl], &mut charge).unwrap();
                             Arc::clone(domain.field())
                         })

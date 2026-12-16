@@ -36,7 +36,7 @@ use arrow_flight::{
 use datafusion::catalog::information_schema::InformationSchemaProvider;
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider};
 use datafusion::common::metadata::{FieldMetadata, ScalarAndMetadata};
-use datafusion::common::{Constraint, DataFusionError, ParamValues, ScalarValue};
+use datafusion::common::{Constraint, DataFusionError, ScalarValue};
 use datafusion::execution::memory_pool::{
     GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation,
 };
@@ -107,7 +107,7 @@ struct Handles {
 
 struct PreparedStatement {
     sql: String,
-    parameters: ParamValues,
+    parameters: Vec<ScalarAndMetadata>,
     memory: MemoryReservation,
     parameters_memory: MemoryReservation,
 }
@@ -217,7 +217,10 @@ impl Connection {
         Ok(Vec::from(id.to_be_bytes()))
     }
 
-    fn statement(&self, id: &[u8]) -> Result<(String, ParamValues, MemoryReservation), Status> {
+    fn statement(
+        &self,
+        id: &[u8],
+    ) -> Result<(String, Vec<ScalarAndMetadata>, MemoryReservation), Status> {
         let handles = self.handles.lock();
         let Some(statement) = handles.statements.get(&handle(id)?) else {
             return Err(Status::not_found("prepared statement does not belong to this connection"));
@@ -237,12 +240,7 @@ impl Connection {
         self.insert(
             sequence,
             |handles| &mut handles.statements,
-            PreparedStatement {
-                sql,
-                parameters: ParamValues::List(Vec::new()),
-                memory,
-                parameters_memory,
-            },
+            PreparedStatement { sql, parameters: Vec::new(), memory, parameters_memory },
         )
     }
 
@@ -271,7 +269,7 @@ impl Connection {
         let Some(target) = handles.statements.get_mut(&id) else {
             return Err(Status::not_found("prepared statement was closed during binding"));
         };
-        target.parameters = ParamValues::List(parameters);
+        target.parameters = parameters;
         target.parameters_memory = memory;
         Ok(())
     }
@@ -687,7 +685,7 @@ fn matching(names: Vec<String>, pattern: Option<&str>) -> Result<Vec<String>, St
 }
 
 /// A statement's SQL, parameters and their memory reservation, or a discovery command.
-type Query = Either<(String, ParamValues, Option<MemoryReservation>), Command>;
+type Query = Either<(String, Vec<ScalarAndMetadata>, Option<MemoryReservation>), Command>;
 
 fn query(request: &Request<FlightDescriptor>) -> Result<Query, Status> {
     let command = descriptor(request.get_ref())?;
@@ -696,7 +694,7 @@ fn query(request: &Request<FlightDescriptor>) -> Result<Query, Status> {
         match command {
             Command::CommandStatementQuery(statement) => {
                 read_only(statement.transaction_id.as_ref())?;
-                (statement.query, ParamValues::List(Vec::new()), None)
+                (statement.query, Vec::new(), None)
             }
             Command::CommandPreparedStatementQuery(statement) => {
                 let (sql, parameters, memory) =

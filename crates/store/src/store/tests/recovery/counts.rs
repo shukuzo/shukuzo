@@ -45,12 +45,12 @@ fn held(blocks: u32) -> (tempfile::TempDir, Signed, Arc<Store>, Vec<Header>) {
 #[test]
 fn changes_decode_borrows_the_buffered_row() {
     let main = vec![(key(), Some(vec![7; 64]))];
-    let changes = crate::changes::Changes::new(
+    let changes = crate::changes::Changes::try_new(
         32,
         sp_storage::StateVersion::V1,
         main.clone(),
         Vec::new(),
-        Vec::new(),
+        &[],
     )
     .unwrap();
     let buffer = zstd::zstd_safe::DCtx::in_size();

@@ -82,12 +82,12 @@ fn key(entry: u8) -> RegionKey {
 /// A packed file over (1, 7) of two storage regions and an empty one, and their rows.
 fn write(store: &Store) -> (Vec<u8>, Vec<Vec<Row>>) {
     let mut output = tempfile::tempfile_in(&store.core().directory).unwrap();
-    let mut writer = Packed::new(
-        &mut output,
+    let mut writer = Packed::try_new(
         &store.core().directory,
         crate::file::packed::tests::BINDING,
         Domain { first: 1, last: 7 },
         crate::file::packed::tests::BUDGET,
+        &mut output,
     )
     .unwrap();
     let sources = vec![source(1), source(2), Vec::new()];
@@ -133,12 +133,12 @@ fn kept(store: &Store, bytes: &[u8], binding: &[u8]) -> (Claim, Arc<Identity>) {
 /// one level, and its footer.
 fn wide_directory(store: &Store, binding: &[u8]) -> (Vec<u8>, Footer) {
     let mut output = tempfile::tempfile_in(&store.core().directory).unwrap();
-    let mut writer = Packed::new(
-        &mut output,
+    let mut writer = Packed::try_new(
         &store.core().directory,
         binding,
         Domain { first: 1, last: 7 },
         crate::file::packed::tests::BUDGET,
+        &mut output,
     )
     .unwrap();
     for ordinal in 0_u32..256 {
@@ -174,12 +174,12 @@ fn trained(store: &Store) -> (Vec<u8>, Vec<Vec<Row>>) {
     let sources = vec![large(b'a'), large(b'b')];
     let mut sample =
         |sink: &mut raw::paged::Sink<'_>| sources[0].iter().cloned().try_for_each(&mut *sink);
-    let mut writer = Packed::new(
-        &mut output,
+    let mut writer = Packed::try_new(
         &store.core().directory,
         crate::file::packed::tests::BINDING,
         Domain { first: 1, last: 7 },
         crate::file::packed::tests::BUDGET,
+        &mut output,
     )
     .unwrap()
     .train_keys(|sampling| {
@@ -571,12 +571,12 @@ fn selected_regions_distinguish_the_same_entrys_source_starts() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = crate::store::tests::open(directory.path(), &[spec::small_genesis()]);
     let mut output = tempfile::tempfile().unwrap();
-    let mut writer = Packed::new(
-        &mut output,
+    let mut writer = Packed::try_new(
         directory.path(),
         crate::file::packed::tests::BINDING,
         Domain { first: 1, last: 7 },
         crate::file::packed::tests::BUDGET,
+        &mut output,
     )
     .unwrap();
     for (from, last) in [(1, 3), (5, 7)] {

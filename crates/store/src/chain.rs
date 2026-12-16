@@ -1,3 +1,5 @@
+//! The chain a store follows and its fixed parameters.
+
 use core::fmt;
 use core::num::NonZeroU32;
 use std::collections::{BTreeMap, BTreeSet};
@@ -208,7 +210,7 @@ const _: () = assert!(
 /// The native file range length used when a store is created without an explicit value.
 pub const DEFAULT_BLOCKS_PER_FILE: NonZeroU32 = NonZeroU32::new(4096).unwrap();
 const _: () = assert!(
-    DEFAULT_BLOCKS_PER_FILE.get().is_multiple_of(crate::store::SEGMENT_BLOCKS),
+    DEFAULT_BLOCKS_PER_FILE.get().is_multiple_of(crate::limits::SEGMENT_BLOCKS),
     "the default file range holds a whole number of segments"
 );
 
@@ -250,7 +252,7 @@ impl<N> fmt::Debug for Spec<N> {
 }
 
 fn validate_blocks_per_file(blocks_per_file: NonZeroU32) -> Result<(), StoreError> {
-    if !blocks_per_file.get().is_multiple_of(crate::store::SEGMENT_BLOCKS) {
+    if !blocks_per_file.get().is_multiple_of(crate::limits::SEGMENT_BLOCKS) {
         return Err(StoreError::InvalidBlocksPerFile);
     }
     Ok(())

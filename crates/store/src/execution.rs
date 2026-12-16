@@ -15,7 +15,6 @@ use std::sync::Arc;
 use crate::StoreError;
 pub use crate::execution::pool::{Completed, Pool, PoolIter, Response};
 pub use crate::execution::requests::Requests;
-use crate::store::Roots;
 
 /// The sends of one identical request a peer accepts; the SDK's
 /// `MAX_NUMBER_OF_SAME_REQUESTS_PER_PEER` bans the peer at the third repeat.
@@ -24,7 +23,10 @@ pub const MAX_SAME_REQUESTS: u8 = 2;
 const DIRECTORY: &str = "executions";
 
 /// Admit the request ledger without opening it for writing.
-pub(crate) fn admit_directory(directory: &Path, roots: Roots) -> Result<(), StoreError> {
+pub(crate) fn admit_directory(
+    directory: &Path,
+    roots: crate::store::admission::Roots,
+) -> Result<(), StoreError> {
     let mut builder = redb::Builder::new();
     let _ = builder.set_cache_size(1 << 20);
     let ledger = directory.join(DIRECTORY).join(requests::FILE);

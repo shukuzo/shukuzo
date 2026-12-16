@@ -666,7 +666,8 @@ async fn native_endpoints_keep_bind_origin_limits_proxy_and_stop_policy() {
                 |_, _, _| json!({"peers": 0, "isSyncing": false, "shouldHavePeers": false}),
             )
             .unwrap();
-        let (_published, consensus) = watch::channel(Arc::new(crate::service::ConsensusMode::Aura));
+        let (_published, consensus) =
+            watch::channel(Arc::new(crate::service::consensus::ConsensusMode::Aura));
         crate::rpc::discovery(&mut module, core::iter::empty(), consensus).unwrap();
         module
     };

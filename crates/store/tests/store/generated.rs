@@ -17,7 +17,7 @@ use shukuzo_test_utils::directory::Scratch;
 use sp_runtime::traits::BlakeTwo256;
 use sp_trie::{LayoutV1, TrieConfiguration as _};
 
-const BLOCKS_PER_FILE: u32 = shukuzo_store::SEGMENT_BLOCKS;
+const BLOCKS_PER_FILE: u32 = shukuzo_store::limits::SEGMENT_BLOCKS;
 const BOOTSTRAP: u32 = 30;
 const KEYS: u32 = 4096;
 const WRITES: u32 = 64;

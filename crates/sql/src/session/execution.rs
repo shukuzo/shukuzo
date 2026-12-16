@@ -124,7 +124,14 @@ impl Report {
             } else if let Some(scan) = node.downcast_ref::<crate::history::Scan>() {
                 reads.extend(scan.describe()?);
             } else if let Some(scan) = node.downcast_ref::<crate::events::EventsScan>() {
-                reads.push(scan.describe());
+                reads.push(scan.describe()?);
+            } else if let Some(filter) = node.downcast_ref::<physical_plan::filter::FilterExec>()
+                && filters_events(filter.input().as_ref())
+            {
+                let condition = datafusion::physical_expr_common::physical_expr::fmt_sql(
+                    filter.predicate().as_ref(),
+                );
+                reads.push(format!("filter above events WHERE {condition}"));
             } else if let Some(source) = node.downcast_ref::<reader::Reader>() {
                 reads.push(source.describe());
             } else {
@@ -197,6 +204,22 @@ pub(crate) fn spans<I: Iterator<Item = RangeInclusive<u32>> + Clone>(
     }
     detail.push(')');
     detail
+}
+
+fn filters_events(mut input: &dyn ExecutionPlan) -> bool {
+    // Bound: every step descends through one pass-through operator.
+    loop {
+        if let Some(projection) = input.downcast_ref::<physical_plan::projection::ProjectionExec>()
+        {
+            input = projection.input().as_ref();
+        } else if let Some(cooperative) =
+            input.downcast_ref::<physical_plan::coop::CooperativeExec>()
+        {
+            input = cooperative.input().as_ref();
+        } else {
+            return input.is::<crate::events::EventsScan>();
+        }
+    }
 }
 
 fn holder(node: &dyn ExecutionPlan) -> Option<&'static str> {

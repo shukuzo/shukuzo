@@ -5,8 +5,8 @@ use arrow::array::{Array as _, AsArray as _};
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion::catalog::TableProvider as _;
+use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::{Transformed, TreeNode as _};
-use datafusion::common::{ParamValues, ScalarValue};
 use datafusion::dataframe::DataFrame;
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool as _};
@@ -242,11 +242,7 @@ async fn bounded_open_history_survives_append_and_closing() {
     tests::runtimes::append(&store, &mut authority, &headers[1], &states[0], &states[1]);
     let session = tests::session(&store, 64 << 20).await;
     let plan = session
-        .prepare(
-            r#"SELECT value FROM "Ledger"."Map" ORDER BY value"#,
-            ParamValues::List(Vec::new()),
-            false,
-        )
+        .prepare(r#"SELECT value FROM "Ledger"."Map" ORDER BY value"#, Vec::new(), false)
         .await
         .map(|(plan, _)| plan)
         .unwrap();
@@ -327,7 +323,7 @@ async fn bounded_open_history_survives_append_and_closing() {
     drop(scan);
     let latest = tests::session(&store, 64 << 20).await;
     let plan = latest
-        .prepare(r#"SELECT value FROM "Ledger"."Map""#, ParamValues::List(Vec::new()), false)
+        .prepare(r#"SELECT value FROM "Ledger"."Map""#, Vec::new(), false)
         .await
         .map(|(plan, _)| plan)
         .unwrap();
@@ -350,11 +346,7 @@ async fn bounded_open_history_survives_append_and_closing() {
     tests::runtimes::append(&store, &mut authority, &headers[3], &states[2], &states[3]);
     let session = tests::session(&store, 64 << 20).await;
     let plan = session
-        .prepare(
-            r#"SELECT value FROM "Ledger"."Map" ORDER BY value"#,
-            ParamValues::List(Vec::new()),
-            false,
-        )
+        .prepare(r#"SELECT value FROM "Ledger"."Map" ORDER BY value"#, Vec::new(), false)
         .await
         .map(|(plan, _)| plan)
         .unwrap();
@@ -392,7 +384,7 @@ async fn run_after<F: FnOnce()>(
     between: F,
 ) -> Result<RecordBatch, String> {
     let (plan, _) = session
-        .prepare(sql, ParamValues::List(Vec::new()), false)
+        .prepare(sql, Vec::new(), false)
         .await
         .map_err(|error| shukuzo_core::error::report(&error))?;
     between();

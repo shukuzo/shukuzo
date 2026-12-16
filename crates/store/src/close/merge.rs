@@ -989,12 +989,12 @@ mod tests {
             };
             let bytes = binding.bytes(32);
             let mut output = tempfile::NamedTempFile::new().unwrap();
-            let packed = file::packed::Packed::new(
-                output.as_file_mut(),
+            let packed = file::packed::Packed::try_new(
                 directory.path(),
                 &bytes,
                 binding.domain(),
                 0,
+                output.as_file_mut(),
             )
             .unwrap();
             let packed = packed

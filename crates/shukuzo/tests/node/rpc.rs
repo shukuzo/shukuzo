@@ -78,7 +78,7 @@ struct Node {
     tasks: Arc<parking_lot::Mutex<TaskManager>>,
     ended: futures::future::Shared<futures::future::BoxFuture<'static, String>>,
     pool: Arc<service::TransactionPool>,
-    consensus: service::Consensus,
+    consensus: service::consensus::Consensus,
 }
 
 /// A node over an empty store at `path`, started as the service starts it under the binary's
@@ -3103,7 +3103,7 @@ fn executed_runtime_facts_match_sdk_and_reopen() {
                     let reader = session
                         .execute(
                             "SELECT code_hash FROM runtimes WHERE 3 BETWEEN first_block AND last_block",
-                            shukuzo_sql::ParamValues::List(Vec::new()),
+                            Vec::new(),
                         )
                         .await
                         .unwrap();

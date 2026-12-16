@@ -53,9 +53,9 @@ fn declared_schema_maps_refuse_and_release_query_admission() {
     };
     let (bodies, indices, charge) = capture().unwrap();
     assert_eq!(bodies.len(), 2);
-    assert_eq!(bodies[0].0, 1..=2);
-    assert_eq!(bodies[1].0, 3..=4);
-    assert!(bodies.iter().all(|(_, signer)| signer.is_none()));
+    assert_eq!(bodies[0].blocks, 1..=2);
+    assert_eq!(bodies[1].blocks, 3..=4);
+    assert!(bodies.iter().all(|run| run.signer.is_none()));
     assert_eq!(indices[&index].len(), 2);
     assert!(indices[&index].iter().all(|(_, sources)| sources.is_none()));
     let retained = charge.bytes();

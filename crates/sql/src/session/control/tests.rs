@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::DataType;
-use datafusion::common::ParamValues;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::Volatility;
 use futures::TryStreamExt as _;
@@ -36,7 +35,7 @@ async fn partitions_and_aggregates_preserve_answers() {
         .session(None, 64 << 20)
         .unwrap()
         .unwrap()
-        .stream("SELECT block FROM blocks", ParamValues::List(Vec::new()))
+        .stream("SELECT block FROM blocks", Vec::new())
         .await
         .unwrap()
         .try_collect::<Vec<_>>()
@@ -68,7 +67,7 @@ async fn partitions_and_aggregates_preserve_answers() {
         let expected = context.sql(&oracle).await.unwrap().collect().await.unwrap();
         let session = head.session(None, 64 << 20).unwrap().unwrap();
         let before = calls.load(Ordering::SeqCst);
-        let stream = session.stream(sql, ParamValues::List(Vec::new())).await.unwrap();
+        let stream = session.stream(sql, Vec::new()).await.unwrap();
         let actual = collect(stream).await;
         let expected = arrow::compute::concat_batches(&expected[0].schema(), &expected).unwrap();
         let actual = arrow::compute::concat_batches(&actual[0].schema(), &actual).unwrap();
@@ -83,7 +82,7 @@ async fn partitions_and_aggregates_preserve_answers() {
         ] {
             let session = head.session(None, bytes).unwrap().unwrap();
             let pool = Arc::clone(&session.state().runtime_env().memory_pool);
-            let stream = session.stream(sql, ParamValues::List(Vec::new())).await.unwrap();
+            let stream = session.stream(sql, Vec::new()).await.unwrap();
             let batches: Vec<_> = stream.try_collect().await.unwrap();
             let oracle = sql.replace("sum(block)", "sum(CAST(block AS DECIMAL(28, 0)))");
             let expected = crate::history::tests::runtimes::collect(&context, &oracle).await;

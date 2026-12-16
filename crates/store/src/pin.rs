@@ -596,7 +596,7 @@ fn workspace_bytes(
 /// The workspace finding a region of a native file of `kind` over `range` holds.
 pub(crate) fn finding_bytes(kind: &Kind, range: &crate::file::Range) -> Result<usize, StoreError> {
     let Some(bytes) = binding_bytes(kind, range)?
-        .checked_add(crate::file::packed::FIND_BYTES)
+        .checked_add(crate::file::packed::directory::FIND_BYTES)
         .map(|bytes| bytes.max(crate::file::READ_BYTES))
     else {
         return Err(StoreError::SizeOverflow);

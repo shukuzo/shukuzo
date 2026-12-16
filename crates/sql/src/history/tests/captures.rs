@@ -1,6 +1,5 @@
 use arrow::array::AsArray as _;
 use arrow::datatypes::UInt32Type;
-use datafusion::common::ParamValues;
 use datafusion::dataframe::DataFrame;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use futures::TryStreamExt as _;
@@ -13,7 +12,7 @@ async fn session_stream_shares_capture_with_result_status() {
     let sql = "SELECT b.block, h.first_block FROM blocks b JOIN runtimes h ON b.block BETWEEN h.first_block AND h.last_block WHERE b.block BETWEEN 1 AND 3 ORDER BY b.block";
     let (_directory, store) = tests::genesis_store_at(2, 3);
     let session = tests::session(&store, 64 << 20).await;
-    let stream = session.stream(sql, ParamValues::List(Vec::new())).await.unwrap();
+    let stream = session.stream(sql, Vec::new()).await.unwrap();
     let schema = stream.schema();
     let result: serde_json::Value =
         serde_json::from_str(schema.metadata().get(status::STATUS).unwrap()).unwrap();
@@ -30,8 +29,7 @@ async fn session_stream_shares_capture_with_result_status() {
     };
     check(stream).await;
     let session = tests::session(&store, 64 << 20).await;
-    let prepare =
-        async || session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
+    let prepare = async || session.prepare(sql, Vec::new(), false).await.unwrap();
     let (plan, statement) = prepare().await;
     let first = status::read(&statement, &plan).unwrap();
     assert_eq!(first.len(), 2);

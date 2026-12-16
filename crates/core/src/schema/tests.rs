@@ -135,7 +135,7 @@ fn finney_fixed_point_fields_keep_declared_bits_without_metadata() {
         let wire = runtime.tree(id).unwrap();
         let mut charge = crate::memory::Charge::default();
         let declared =
-            crate::schema::alignment::Declaration::bound("value", (&wire).into(), &mut charge)
+            crate::schema::alignment::Declaration::bound("value", &(&wire).into(), &mut charge)
                 .unwrap();
         let domain =
             crate::schema::alignment::Domain::new_charged(&[declared], &mut charge).unwrap();

@@ -1,3 +1,6 @@
+//! What a batch holds per key it returns, out of the module's scope so a row's own methods stay
+//! unambiguous.
+
 use std::sync::Arc;
 
 use crate::StoreError;

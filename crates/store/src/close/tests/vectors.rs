@@ -105,11 +105,11 @@ fn typed_rows_follow_arrow_shape() {
         let resolved = point
             .storage(&StorageName { pallet, name: member, prefix: *prefix }, &mut charge)
             .unwrap();
-        let Definition::Storage { entry: storage_wire, .. } = resolved.definition.as_ref() else {
+        let Definition::Storage { entry: storage_wire, .. } = resolved.definition().as_ref() else {
             panic!("storage declaration")
         };
         let binding = resolved.bind(&storage_wire.root.value, &storage_wire.definitions).unwrap();
-        let decl = Declaration::bound("value", binding, &mut charge).unwrap();
+        let decl = Declaration::bound("value", &binding, &mut charge).unwrap();
         let domain = Domain::new_charged(&[decl], &mut charge).unwrap();
         let program = Program::declared(&binding, &domain.selection(), &mut charge).unwrap();
         let (decoder, rest) =
@@ -167,11 +167,11 @@ fn typed_rows_follow_arrow_shape() {
                 .pallets()
                 .unwrap()
                 .choices()
-                .find(|arm| arm.name == pallet_name)
+                .find(|arm| arm.name() == pallet_name)
                 .unwrap();
-            let inner = outer_events.wrapped(pallet_arm).unwrap();
-            let event_arm = inner.choices().find(|arm| arm.name == variant_name).unwrap();
-            assert_eq!([pallet_arm.index, event_arm.index], encoded[..2]);
+            let inner = outer_events.wrapped(&pallet_arm).unwrap();
+            let event_arm = inner.choices().find(|arm| arm.name() == variant_name).unwrap();
+            assert_eq!([pallet_arm.index(), event_arm.index()], encoded[..2]);
             assert_eq!(event.column(2).as_binary_view().value(row), encoded);
             assert!(topics.is_valid(row));
             let expected = Vec::<[u8; 32]>::decode(&mut input).unwrap();

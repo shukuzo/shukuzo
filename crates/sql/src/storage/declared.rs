@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use datafusion::common::{DataFusionError, Result, TableReference};
 use frame_decode::storage::StorageHasher;
-use shukuzo_core::decode::program::Binding;
+use shukuzo_core::decode::program::declared::Binding;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, Key};
 use shukuzo_core::schema::declaration::Tree;
@@ -174,7 +174,7 @@ impl Declared {
             };
             let declared = match declared {
                 Some((definition, code)) => {
-                    let Definition::Storage { prefix, entry: _ } = definition.definition.as_ref()
+                    let Definition::Storage { prefix, entry: _ } = definition.definition().as_ref()
                     else {
                         unreachable!("a storage name holds a storage declaration")
                     };

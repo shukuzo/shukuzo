@@ -15,7 +15,7 @@ use sp_storage::{ChildInfo, StateVersion, well_known_keys};
 
 use crate::StoreError;
 use crate::nodes::head::{Head, Payload, Rows, Trie, Write, Written};
-use crate::state::flat::{self, ChildKey, Held, MainKey, Row};
+use crate::state::flat::{self, Held, Row};
 use crate::store::view::View;
 use crate::store::{Published, Stored};
 
@@ -69,9 +69,9 @@ impl HeadRow for Stored<Row<'static>> {
 }
 
 /// The head's main row `found` as the trie holds it.
-fn main_row<R: HeadRow, V: ReadableTable<MainKey, &'static [u8]>>(
+fn main_row<R: HeadRow, V: ReadableTable<&'static [u8], &'static [u8]>>(
     values: &V,
-    found: HeadEntry<'_, MainKey, R>,
+    found: HeadEntry<'_, &'static [u8], R>,
 ) -> Result<(Vec<u8>, Payload), StoreError> {
     let (key, row) = found?;
     let key = key.value();
@@ -85,9 +85,9 @@ struct ChildRow {
 }
 
 /// The head's child row `found`.
-fn child_row<R: HeadRow, V: ReadableTable<ChildKey, &'static [u8]>>(
+fn child_row<R: HeadRow, V: ReadableTable<(&'static [u8], &'static [u8]), &'static [u8]>>(
     values: &V,
-    found: HeadEntry<'_, ChildKey, R>,
+    found: HeadEntry<'_, (&'static [u8], &'static [u8]), R>,
 ) -> Result<ChildRow, StoreError> {
     let (key, row) = found?;
     let key = key.value();
@@ -103,8 +103,8 @@ struct MainRows<'tables, H, V> {
     values: &'tables V,
 }
 
-impl<H: ReadableTable<MainKey, Row<'static>>, V: ReadableTable<MainKey, &'static [u8]>> Rows
-    for MainRows<'_, H, V>
+impl<H: ReadableTable<&'static [u8], Row<'static>>, V: ReadableTable<&'static [u8], &'static [u8]>>
+    Rows for MainRows<'_, H, V>
 {
     fn first(
         &self,
@@ -206,13 +206,14 @@ fn build<
 /// each row admitted as it is read.
 pub(crate) fn dense(read: &redb::ReadTransaction) -> Result<Head, StoreError> {
     let values = read.open_table(flat::MAIN.values)?;
-    let head = read.open_table(TableDefinition::<MainKey, Stored<Row<'static>>>::new(
+    let head = read.open_table(TableDefinition::<&'static [u8], Stored<Row<'static>>>::new(
         flat::MAIN.head.name(),
     ))?;
     let child_values = read.open_table(flat::CHILDREN.values)?;
-    let child_head = read.open_table(TableDefinition::<ChildKey, Stored<Row<'static>>>::new(
-        flat::CHILDREN.head.name(),
-    ))?;
+    let child_head = read.open_table(TableDefinition::<
+        (&'static [u8], &'static [u8]),
+        Stored<Row<'static>>,
+    >::new(flat::CHILDREN.head.name()))?;
     build(
         head.iter()?.map(|found| main_row(&values, found)),
         child_head.iter()?.map(|found| child_row(&child_values, found)),
@@ -234,7 +235,7 @@ pub(crate) fn imported(flat: &flat::Tables<'_>) -> Result<(Head, MerkleValues), 
 
 /// Refuses a head whose main state names a child root its child rows do not hash to, or that
 /// holds child rows no main row names.
-fn check_child_roots(head: &Head, main: &flat::Trie<'_, MainKey>) -> Result<(), StoreError> {
+fn check_child_roots(head: &Head, main: &flat::Trie<'_, &'static [u8]>) -> Result<(), StoreError> {
     let mut named: usize = 0;
     for found in main.head.range(well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX..)? {
         let (key, row) = found?;
@@ -331,7 +332,10 @@ fn applied<R: Rows>(
     }
     let writes: Vec<_> = values
         .iter()
-        .map(|(key, value)| Write { key, value: value.as_ref().map(crate::nodes::head::stored) })
+        .map(|(key, value)| Write {
+            key,
+            value: value.as_ref().map(|value| crate::nodes::head::stored(&value.as_slice())),
+        })
         .collect();
     let (trie, replaced) = trie.update(&writes, rows)?;
     if !replaced.taken.is_empty() {
@@ -356,7 +360,7 @@ mod tests {
     use trie_db::TrieDBNodeIterator;
 
     use crate::StoreError;
-    use crate::state::flat::{self, ChildKey, History, Row};
+    use crate::state::flat::{self, History, Row};
     use crate::store::Stored;
 
     /// Three child tries of three, two and one rows, in their order in the child table. Each
@@ -560,8 +564,9 @@ mod tests {
         let database = database(directory.path(), &children);
         let (child, rows) = &children[1];
         let write = database.begin_write().unwrap();
-        let head =
-            TableDefinition::<ChildKey, Stored<Row<'static>>>::new(flat::CHILDREN.head.name());
+        let head = TableDefinition::<(&'static [u8], &'static [u8]), Stored<Row<'static>>>::new(
+            flat::CHILDREN.head.name(),
+        );
         // The flag byte has an undefined bit.
         let _ = write
             .open_table(head)

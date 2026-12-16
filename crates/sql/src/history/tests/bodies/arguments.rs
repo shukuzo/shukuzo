@@ -74,7 +74,7 @@ async fn query_arguments_reencode_exactly() {
             shukuzo_core::schema::declaration::Runtime::read(&metadata_prefixed.1).unwrap();
         let wire = runtime.tree(id).unwrap();
         let mut charge = Charge::default();
-        let index_decl = Declaration::bound("value", (&wire).into(), &mut charge).unwrap();
+        let index_decl = Declaration::bound("value", &(&wire).into(), &mut charge).unwrap();
         let index_domain = Domain::new_charged(&[index_decl], &mut charge).unwrap();
         let prefix = storage::encode_storage_key_prefix("Storage", "Keys").to_vec();
         let mut state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
@@ -201,7 +201,7 @@ async fn a_fixed_width_key_accepts_only_values_in_its_domain() {
         } else {
             sql
         };
-        let (plan, _) = session.prepare(written, vec![key].into(), false).await.unwrap();
+        let (plan, _) = session.prepare(written, vec![key.into()], false).await.unwrap();
         let data = datafusion::dataframe::DataFrame::new(session.state().clone(), plan)
             .collect()
             .await
@@ -214,23 +214,19 @@ async fn a_fixed_width_key_accepts_only_values_in_its_domain() {
         }
     }
     let short =
-        session.prepare(sql, vec![ScalarValue::Binary(Some(vec![7; 31]))].into(), false).await;
+        session.prepare(sql, vec![ScalarValue::Binary(Some(vec![7; 31])).into()], false).await;
     let error = short.expect_err("a wrong-width binary key must be refused");
     assert_eq!(
         crate::wording(&error).to_string(),
         "Byte slice does not have the same length as FixedSizeBinaryBuilder value lengths"
     );
     let account_binary = session
-        .prepare(
-            "SELECT value FROM Ledger.Accounts WHERE key_0 = X'0707'",
-            Vec::<ScalarValue>::new().into(),
-            false,
-        )
+        .prepare("SELECT value FROM Ledger.Accounts WHERE key_0 = X'0707'", Vec::new(), false)
         .await;
     let error = account_binary.expect_err("raw binary must not bind an account key");
     assert_eq!(crate::wording(&error).to_string(), "argument cannot convert Binary to Utf8View");
     let text = session
-        .prepare(sql, vec![ScalarValue::Utf8(Some(String::from("text")))].into(), false)
+        .prepare(sql, vec![ScalarValue::Utf8(Some(String::from("text"))).into()], false)
         .await;
     let error = text.expect_err("a text value does not bind a binary key");
     assert!(error.to_string().contains("fixed binary of 32 bytes requires 0x"), "{error}");

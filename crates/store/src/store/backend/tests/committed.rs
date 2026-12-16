@@ -22,7 +22,7 @@ use sp_runtime::generic::BlockId;
 
 use crate::finality::record::{DelayKind, Node, PendingChange, Record};
 use crate::store::backend::tests::{self, Signed};
-use crate::{BelowCommitted, End, ImportHold, Store, StoreError, unfinalized};
+use crate::{BelowCommitted, End, ImportHold, Store, StoreError, limits};
 
 /// `store`, opened over `chain`, and its headers from its first: one block past the held bound
 /// imported over it, none finalized, the first imported carrying `digest`.
@@ -32,7 +32,7 @@ pub(crate) fn past_the_bound(
     digest: &[DigestItem],
 ) -> (Arc<Store>, Vec<Header>) {
     let mut headers = vec![chain.headers[0].clone()];
-    for index in 0..=unfinalized::UNFINALIZED_BLOCKS {
+    for index in 0..=limits::UNFINALIZED_BLOCKS {
         let parent = headers.last().unwrap();
         let (mut header, changes) = chain.child(
             &store,
@@ -79,7 +79,7 @@ fn heads_apart_survive_reopen_and_finality_below_the_committed_head() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, headers) = past_the_bound(&chain, chain.open(directory.path(), None), &[]);
     let committed = Some(at(&headers[2]));
-    assert_eq!(headers[2].number, crate::store::SEGMENT_BLOCKS - 1);
+    assert_eq!(headers[2].number, limits::SEGMENT_BLOCKS - 1);
     assert_eq!((store.head(), store.finalized_head()), (committed, Some(at(&headers[0]))));
     let view = store.read_view();
     assert_eq!(view.head(), Some(at(&headers[0])));
@@ -93,7 +93,7 @@ fn heads_apart_survive_reopen_and_finality_below_the_committed_head() {
 
     let reopened = chain.reopen_pruned(directory.path(), crate::pruning::Pruning::default());
     assert_eq!((reopened.head(), reopened.finalized_head()), (committed, Some(at(&headers[0]))));
-    assert_eq!(reopened.tree.read().len(), unfinalized::UNFINALIZED_BLOCKS - 1);
+    assert_eq!(reopened.tree.read().len(), limits::UNFINALIZED_BLOCKS - 1);
     assert_eq!(
         sp_blockchain::HeaderBackend::info(&*reopened).best_hash,
         headers.last().unwrap().hash()
@@ -168,7 +168,7 @@ fn a_fork_the_bound_commit_cuts_keeps_its_leaf_until_finality() {
     let store = chain.open(directory.path(), None);
     let mut headers = vec![chain.headers[0].clone()];
     let mut fork = None;
-    for index in 0..=unfinalized::UNFINALIZED_BLOCKS {
+    for index in 0..=limits::UNFINALIZED_BLOCKS {
         let parent = headers.last().unwrap();
         let (header, changes) = chain.child(
             &store,
@@ -412,7 +412,7 @@ fn held_branches_past_the_bound_in_count_commit_nothing() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = chain.open(directory.path(), None);
     let first = Some(at(&chain.headers[0]));
-    let length = unfinalized::UNFINALIZED_BLOCKS / 2 + 3;
+    let length = limits::UNFINALIZED_BLOCKS / 2 + 3;
     let mut branches = Vec::new();
     for (key, leaf) in [(&b"best"[..], NewBlockState::Best), (&b"other"[..], NewBlockState::Normal)]
     {

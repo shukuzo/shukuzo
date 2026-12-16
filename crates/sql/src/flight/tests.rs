@@ -22,7 +22,7 @@ use arrow_flight::sql::{
     CommandStatementQuery, DoPutPreparedStatementResult, ProstMessageExt as _,
 };
 use arrow_flight::{FlightData, FlightDescriptor, Ticket};
-use datafusion::common::{DataFusionError, ParamValues};
+use datafusion::common::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
 use datafusion::logical_expr::{self, ColumnarValue, Volatility};
@@ -137,8 +137,7 @@ async fn session_charges_its_supplied_pool() {
     let session = head.served(&declared, Arc::clone(&pool)).unwrap();
     assert!(Arc::ptr_eq(&pool, &session.state().runtime_env().memory_pool));
     assert_eq!(pool.reserved(), 0);
-    let mut batches =
-        session.stream("SELECT 7 AS value", ParamValues::List(Vec::new())).await.unwrap();
+    let mut batches = session.stream("SELECT 7 AS value", Vec::new()).await.unwrap();
     let batch = tokio::time::timeout(Duration::from_secs(3), batches.try_next())
         .await
         .unwrap()
@@ -171,7 +170,7 @@ async fn flight_completed_reader_returns_capacity_and_preserves_rows() {
     let connection = Arc::new(Connection::new(16 << 20));
     let session = server.head.session(None, server.bytes).unwrap().unwrap();
     let definition = Arc::clone(&session.state().scalar_functions()["to_timestamp"]);
-    drop(session.schema("SELECT 7 AS value", ParamValues::List(Vec::new())).await.unwrap());
+    drop(session.schema("SELECT 7 AS value", Vec::new()).await.unwrap());
     let info = server
         .get_flight_info(describe(&connection, "SELECT 7 AS value"))
         .await
@@ -263,8 +262,7 @@ fn flight_prepared_binding_preserves_old_values_on_refusal() {
     assert!(connection.bind(number, &batch("x".repeat(32 << 10))).is_err());
     assert_eq!(pool.reserved(), held);
     let (sql, parameters, memory) = connection.statement(&id).unwrap();
-    let ParamValues::List(values) = &parameters else { panic!("list parameters") };
-    assert_eq!(values[0].value, datafusion::common::ScalarValue::Utf8(Some("before".into())));
+    assert_eq!(parameters[0].value, datafusion::common::ScalarValue::Utf8(Some("before".into())));
     drop(connection);
     assert!(pool.reserved() > 0);
     drop((sql, parameters, memory));
@@ -394,7 +392,7 @@ async fn flight_compacts_storage_value_views() {
     let wire = runtime.tree(id).unwrap();
     let mut charge = shukuzo_core::memory::Charge::default();
     let decl =
-        shukuzo_core::schema::alignment::Declaration::bound("value", (&wire).into(), &mut charge)
+        shukuzo_core::schema::alignment::Declaration::bound("value", &(&wire).into(), &mut charge)
             .unwrap();
     let domain =
         shukuzo_core::schema::alignment::Domain::new_charged(&[decl], &mut charge).unwrap();
@@ -1425,7 +1423,7 @@ async fn temporal_same_head_backfill_does_not_enter_the_current_statement() {
     let mut head = Head::new(Arc::clone(&receiver));
     let sql = "SELECT b.block, b.extrinsic, p.value FROM extrinsics b CROSS JOIN Measure.Reading VERSION AS OF 4095 p WHERE b.block = 4094";
     let fixed = head.session(Some(&at), 64 << 20).unwrap().unwrap();
-    let before = fixed.stream(sql, ParamValues::List(Vec::new())).await.err().unwrap();
+    let before = fixed.stream(sql, Vec::new()).await.err().unwrap();
     assert!(shukuzo_core::error::report(&before).contains("block 4094"), "{before}");
     let initial = receiver.head();
     let revision = receiver.revision();
@@ -1581,7 +1579,7 @@ async fn discovery_filters_names_before_building_fields() {
     let session = head.session(None, 64 << 20).unwrap().unwrap();
     let mut columns = session.stream(
         "SELECT table_name, column_name FROM information_schema.columns WHERE table_catalog = 'chain' AND table_schema = 'Pallet' AND (table_name LIKE 'G_od' OR table_name = 'Missing') ORDER BY ordinal_position",
-        ParamValues::List(Vec::new()),
+        Vec::new(),
     ).await.unwrap();
     let result = columns.try_next().await.unwrap().unwrap();
     assert!(columns.try_next().await.unwrap().is_none());

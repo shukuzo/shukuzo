@@ -234,13 +234,13 @@ impl Scan {
             while let Some((_, more, Held::Typed { declared: Some((other, _)), retained: _ })) =
                 runs.peek()
             {
-                if other.definition != resolved.definition {
+                if other.definition() != resolved.definition() {
                     break;
                 }
                 // A change to another pallet's arms affects this declaration only if it
                 // changes the value decoded from its default or constant.
                 if other != resolved
-                    && let Some(item) = Description::new(&resolved.definition).value
+                    && let Some(item) = Description::new(resolved.definition()).value
                     && row.value(&item, &self.view, &mut charge.split(0))?
                         != (Row { label, pallet, name, blocks: more.clone(), resolved: other })
                             .value(&item, &self.view, &mut charge.split(0))?
@@ -339,7 +339,7 @@ impl<'declaration> Description<'declaration> {
 impl Row<'_> {
     fn append(&self, scan: &Scan, batch: &mut StructBuilder, charge: &mut Charge) -> Result<()> {
         let Description { docs, indices, arguments, result, value } =
-            Description::new(&self.resolved.definition);
+            Description::new(self.resolved.definition());
         for (position, field) in scan.schema.fields().iter().enumerate() {
             match field.name().as_str() {
                 "first_block" => {

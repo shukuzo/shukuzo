@@ -101,6 +101,7 @@ impl Projection {
     }
 
     fn next_native(&mut self, bound: NonZeroUsize) -> Result<Option<native::Source>> {
+        // Bound: consume one input per pass until one is selected, none remain or an error occurs.
         loop {
             let count = self.source.inputs.len();
             if self.next_input >= count {

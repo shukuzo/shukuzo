@@ -36,11 +36,11 @@ impl Boundary {
         newer: &Arc<TypeDomain>,
         admit: &mut Charge,
     ) -> Result<Self, AlignmentError> {
-        let newer_at = older.declarations.len();
-        let common = Domain::across(&older.declarations, &newer.declarations, admit)?;
+        let newer_at = older.declarations().len();
+        let common = Domain::across(older.declarations(), newer.declarations(), admit)?;
         let side_framed = !older.same_encoding(newer);
-        let older_matches_common = common.same_encoding(&older.domain);
-        let newer_matches_common = common.same_encoding(&newer.domain);
+        let older_matches_common = common.same_encoding(older.domain());
+        let newer_matches_common = common.same_encoding(newer.domain());
         Ok(Self {
             older: Arc::clone(older),
             newer: Arc::clone(newer),
@@ -99,12 +99,12 @@ impl Boundary {
     ) -> Result<[Option<Vec<u8>>; 2], AlignmentError> {
         let mut scratch = admit.split(0);
         if !self.side_framed {
-            let value = self.newer.domain.literal(literal, row, format, &mut scratch)?;
+            let value = self.newer.domain().literal(literal, row, format, &mut scratch)?;
             let seek = value.as_deref().map(|bytes| prefix(bytes, None, admit)).transpose()?;
             return Ok([None, seek]);
         }
-        let older = self.older.domain.literal(literal, row, format, &mut scratch)?;
-        let newer = self.newer.domain.literal(literal, row, format, &mut scratch)?;
+        let older = self.older.domain().literal(literal, row, format, &mut scratch)?;
+        let newer = self.newer.domain().literal(literal, row, format, &mut scratch)?;
         let mut prefixes = admit.split(0);
         let seeks = [
             older.as_deref().map(|bytes| prefix(bytes, Some(false), &mut prefixes)).transpose()?,
@@ -121,9 +121,9 @@ impl Boundary {
         admit: &mut Charge,
     ) -> Result<Vec<Aligned<'bytes>>, AlignmentError> {
         let (domain, offset, identical) = if matches!(side, Presence::Present) {
-            (&self.newer.domain, self.newer_at, self.newer_matches_common)
+            (self.newer.domain(), self.newer_at, self.newer_matches_common)
         } else {
-            (&self.older.domain, 0, self.older_matches_common)
+            (self.older.domain(), 0, self.older_matches_common)
         };
         let mut aligned = Vec::new();
         admit.reserve(&mut aligned, members.len())?;

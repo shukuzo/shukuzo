@@ -1,15 +1,17 @@
-use crate::history::{HistoryTable, Selection};
-use crate::{error, session, table};
+use std::sync::Arc;
+
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TreeNode as _, TreeNodeRecursion};
-use datafusion::common::{DataFusionError, Result};
-use datafusion::datasource::{DefaultTableSource, provider_as_source};
+use datafusion::common::{Column, DataFusionError, Result};
+use datafusion::datasource::{self, DefaultTableSource};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::functions::core::getfield::GetFieldFunc;
 use datafusion::logical_expr::{Expr, LogicalPlan, Projection, TableScan, TableScanBuilder};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use shukuzo_kernel::limits::Depth;
-use std::sync::Arc;
+
+use crate::history::{HistoryTable, Selection};
+use crate::{error, session, table};
 
 /// Narrows a typed history scan's `value` to the paths the projection directly above it reads,
 /// before physical planning, so the source decodes only those paths and no plan node carries
@@ -35,21 +37,33 @@ impl OptimizerRule for ValuePaths {
         let LogicalPlan::TableScan(scan) = projection.input.as_ref() else {
             return Ok(Transformed::no(plan));
         };
-        let provider = scan
-            .source
-            .downcast_ref::<DefaultTableSource>()
-            .and_then(|source| source.table_provider.downcast_ref::<HistoryTable>());
-        let Some(raw) = provider else { return Ok(Transformed::no(plan)) };
-        let Some(narrowed) = narrow(raw, scan, &projection.expr)? else {
+        let Some(source) = scan.source.downcast_ref::<DefaultTableSource>() else {
             return Ok(Transformed::no(plan));
         };
-        let scan =
-            TableScanBuilder::new(scan.table_name.clone(), provider_as_source(Arc::new(narrowed)))
-                .with_projection(scan.projection.clone())
-                .with_filters(scan.filters.clone())
-                .with_fetch(scan.fetch)
-                .with_statistics_requests(scan.statistics_requests.clone())
-                .build()?;
+        let table = &source.table_provider;
+        let narrowed: Arc<dyn datafusion::catalog::TableProvider> =
+            if let Some(raw) = table.downcast_ref::<HistoryTable>() {
+                let Some(narrowed) = narrow(raw, scan, &projection.expr)? else {
+                    return Ok(Transformed::no(plan));
+                };
+                Arc::new(narrowed)
+            } else if let Some(events) = table.downcast_ref::<crate::events::EventsTable>() {
+                let Some(narrowed) = events.narrow(&projection.expr)? else {
+                    return Ok(Transformed::no(plan));
+                };
+                Arc::new(narrowed)
+            } else {
+                return Ok(Transformed::no(plan));
+            };
+        let scan = TableScanBuilder::new(
+            scan.table_name.clone(),
+            datasource::provider_as_source(narrowed),
+        )
+        .with_projection(scan.projection.clone())
+        .with_filters(scan.filters.clone())
+        .with_fetch(scan.fetch)
+        .with_statistics_requests(scan.statistics_requests.clone())
+        .build()?;
         let projection =
             Projection::try_new(projection.expr.clone(), Arc::new(LogicalPlan::TableScan(scan)))?;
         Ok(Transformed::yes(LogicalPlan::Projection(projection)))
@@ -57,26 +71,15 @@ impl OptimizerRule for ValuePaths {
 }
 
 /// The source column and field names `expression` reads, a column or a `get_field` chain over it.
-fn path<'expression>(
-    expression: &'expression Expr,
-    scan: &TableScan,
-    depth: Depth,
-) -> Option<(usize, Vec<&'expression str>)> {
+fn path(expression: &Expr, depth: Depth) -> Option<(&Column, Vec<&str>)> {
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "only a column or a field access names a value path"
     )]
     match expression {
-        Expr::Column(column) => {
-            let index = scan.projected_schema.maybe_index_of_column(column)?;
-            let source = match &scan.projection {
-                Some(columns) => *columns.get(index)?,
-                None => index,
-            };
-            Some((source, Vec::new()))
-        }
+        Expr::Column(column) => Some((column, Vec::new())),
         Expr::ScalarFunction(function) if function.func.inner().is::<GetFieldFunc>() => {
-            let (root, mut names) = path(function.args.first()?, scan, depth.descend()?)?;
+            let (root, mut names) = path(function.args.first()?, depth.descend()?)?;
             for name in function.args.get(1..)? {
                 let Expr::Literal(name, _) = name else { return None };
                 names.push(name.try_as_str()??);
@@ -99,44 +102,81 @@ fn fields(mut data_type: &DataType, names: &[&str]) -> Option<Vec<usize>> {
 }
 
 /// The paths of source column `value` that `expressions` read, none when one reads it whole.
-fn selected<'expressions>(
-    expressions: impl IntoIterator<Item = &'expressions Expr>,
+fn selected<'expressions, Expressions: IntoIterator<Item = &'expressions Expr>>(
+    expressions: Expressions,
     scan: &TableScan,
     value: usize,
     data_type: &DataType,
 ) -> Result<Option<Vec<Vec<usize>>>> {
-    let mut paths = Vec::new();
-    let mut whole = false;
-    for expression in expressions {
-        let _ = expression.apply(|expression| {
-            // reason: a subquery's outer references are not visible to this traversal.
-            if matches!(
-                expression,
-                Expr::ScalarSubquery(_)
-                    | Expr::Exists(_)
-                    | Expr::InSubquery(_)
-                    | Expr::SetComparison(_)
-            ) {
-                whole = true;
-                return Ok(TreeNodeRecursion::Stop);
-            }
-            if let Some((root, names)) = path(expression, scan, session::STATEMENT)
-                && root == value
-                && let Some(path) = fields(data_type, &names)
+    ValuePaths::member_paths(expressions, data_type, |column| {
+        let Some(index) = scan.projected_schema.maybe_index_of_column(column) else { return false };
+        match &scan.projection {
+            Some(columns) => columns.get(index) == Some(&value),
+            None => index == value,
+        }
+    })
+}
+
+impl ValuePaths {
+    pub(crate) fn describe(expression: Expr) -> Result<Expr> {
+        let written = expression.transform_down(|part| {
+            if let Some((root, names)) = path(&part, session::STATEMENT)
+                && !names.is_empty()
             {
-                whole |= path.is_empty();
-                paths.push(path);
-                return Ok(TreeNodeRecursion::Jump);
+                let mut name = root.name.clone();
+                for field in names {
+                    name.push('.');
+                    name.push_str(&datafusion::common::utils::quote_identifier(field));
+                }
+                return Ok(Transformed::yes(Expr::Column(Column::new_unqualified(name))));
             }
-            Ok(TreeNodeRecursion::Continue)
+            Ok(Transformed::no(part))
         })?;
+        Ok(written.data)
     }
-    if whole {
-        return Ok(None);
+
+    pub(crate) fn member_paths<
+        'expressions,
+        I: IntoIterator<Item = &'expressions Expr>,
+        F: Fn(&Column) -> bool,
+    >(
+        expressions: I,
+        data_type: &DataType,
+        selected: F,
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        let mut paths = Vec::new();
+        let mut whole = false;
+        for expression in expressions {
+            let _ = expression.apply(|expression| {
+                // reason: a subquery's outer references are not visible to this traversal.
+                if matches!(
+                    expression,
+                    Expr::ScalarSubquery(_)
+                        | Expr::Exists(_)
+                        | Expr::InSubquery(_)
+                        | Expr::SetComparison(_)
+                ) {
+                    whole = true;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                if let Some((root, names)) = path(expression, session::STATEMENT)
+                    && selected(root)
+                    && let Some(path) = fields(data_type, &names)
+                {
+                    whole |= path.is_empty();
+                    paths.push(path);
+                    return Ok(TreeNodeRecursion::Jump);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+        }
+        if whole {
+            return Ok(None);
+        }
+        paths.sort_unstable();
+        paths.dedup_by(|next, previous| next.starts_with(previous));
+        Ok(Some(paths))
     }
-    paths.sort_unstable();
-    paths.dedup_by(|next, previous| next.starts_with(previous));
-    Ok(Some(paths))
 }
 
 /// `raw` declaring and decoding only the paths of `value` that `expressions` and the scan's

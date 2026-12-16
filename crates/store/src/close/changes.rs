@@ -12,7 +12,12 @@ use crate::code::history;
 use crate::import::index;
 use crate::{Store, StoreError};
 
-pub(crate) type BodyRun = (RangeInclusive<u32>, Option<Arc<Signer>>);
+/// The signer declaration for one interval of block bodies.
+pub(crate) struct BodyRun {
+    pub blocks: RangeInclusive<u32>,
+    pub signer: Option<Arc<Signer>>,
+}
+
 pub(crate) type Indices = BTreeMap<Entry, Ranges>;
 
 fn push<T>(rows: &mut Vec<T>, row: T, charge: &mut Charge) -> Result<(), StoreError> {
@@ -87,7 +92,7 @@ pub(crate) fn schemas(
                             &table,
                             &prepared,
                             state,
-                            *code,
+                            code,
                             crate::import::charge(budget, 0)?,
                         )?)
                     }
@@ -238,7 +243,7 @@ fn record_run(
 ) -> Result<(), StoreError> {
     let genesis = range.contains(&0);
     if genesis {
-        push(bodies, (0..=0, None), charge)?;
+        push(bodies, BodyRun { blocks: 0..=0, signer: None }, charge)?;
     }
     if !genesis || *range.end() >= 1 {
         let signer = match point.as_mut() {
@@ -246,7 +251,7 @@ fn record_run(
             None => None,
         };
         let signed = if genesis { 1..=*range.end() } else { range.clone() };
-        push(bodies, (signed, signer), charge)?;
+        push(bodies, BodyRun { blocks: signed, signer }, charge)?;
     }
     let indexed = selected.is_none() || !indices.is_empty();
     if indexed {

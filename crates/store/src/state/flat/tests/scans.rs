@@ -181,7 +181,7 @@ fn differential_fixture() -> DifferentialFixture {
     );
     let dead_removals: Vec<_> =
         (0_u32..16).map(|index| (format!("k{index:02}").into_bytes(), None)).collect();
-    for offset in 0..crate::store::SEGMENT_BLOCKS {
+    for offset in 0..crate::limits::SEGMENT_BLOCKS {
         let (writes, children) = if offset == 0 {
             let mut writes: Vec<_> =
                 (0_u32..64).map(|index| (prefixed_key(&RETIRED_PREFIX, index), None)).collect();
@@ -198,7 +198,7 @@ fn differential_fixture() -> DifferentialFixture {
         let _ = history.commit(writes, children);
     }
     crate::store::drain::tests::drain_frozen(&history.store);
-    let head = N + crate::store::SEGMENT_BLOCKS - 1;
+    let head = N + crate::limits::SEGMENT_BLOCKS - 1;
     let published = history.store.core().published.load_full();
     assert_eq!(published.published.view.applied, N - 1);
     assert_eq!(published.published.drained(), head);

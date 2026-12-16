@@ -371,7 +371,7 @@ fn index_inputs(
                     &table,
                     &prepared,
                     code::state(*span.start()).0,
-                    hash,
+                    &hash,
                     working.split(0),
                 )?),
                 None => None,
@@ -1161,7 +1161,10 @@ impl History {
         }
         Ok(Open {
             schema: (run.blocks.clone(), schema),
-            body: ((*run.blocks.start()).max(1)..=*run.blocks.end(), signer),
+            body: close::changes::BodyRun {
+                blocks: (*run.blocks.start()).max(1)..=*run.blocks.end(),
+                signer,
+            },
             charge,
         })
     }
@@ -1181,7 +1184,7 @@ impl History {
         let table = self.sources.read.open_table(declared::DECLARATIONS)?;
         let prepared = self.sources.read.open_table(crate::runtime::PREPARED)?;
         let mut point =
-            Point::recorded(&table, &prepared, code::state(block).0, hash, charge.split(0))?;
+            Point::recorded(&table, &prepared, code::state(block).0, &hash, charge.split(0))?;
         read(&mut point, charge)
     }
 

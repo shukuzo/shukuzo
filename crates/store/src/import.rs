@@ -1,3 +1,5 @@
+//! Importing history, and the memory budgets reads charge.
+
 #[cfg(any(test, feature = "testing"))]
 use core::fmt;
 #[cfg(any(test, feature = "testing"))]
@@ -30,7 +32,6 @@ pub(crate) fn charge(budget: Option<&Arc<Budget>>, bytes: usize) -> Result<Charg
 }
 
 pub(crate) mod blocks;
-/// Chronological change readers over the current catalogue.
 pub mod cursor;
 pub use crate::generation::Direction;
 pub use crate::import::blocks::{Blocks, HeaderProof, HeaderSteps};

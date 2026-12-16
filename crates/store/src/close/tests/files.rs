@@ -144,8 +144,8 @@ fn changes_file_round_trips() {
         &state,
         crate::close::Region { kind: &kind, rows: None },
         file::Range::Changes(1..=per_file - 1),
-        &mut output,
         None,
+        &mut output,
     )
     .expect_err("read-only output must fail");
     assert_eq!(error.kind(), crate::ErrorKind::Backend);
@@ -471,12 +471,12 @@ fn closing_writer_preserves_rejected_input_rows() {
         };
         let mut output = tempfile::NamedTempFile::new().unwrap();
         let pending = shukuzo_test_utils::directory::scratch();
-        let error = file::packed::Packed::new(
-            output.as_file_mut(),
+        let error = file::packed::Packed::try_new(
             pending.path(),
             &binding,
             file::Domain { first: 1, last: 1 },
             64 << 20,
+            output.as_file_mut(),
         )
         .unwrap()
         .append(
@@ -500,12 +500,12 @@ fn closing_writer_propagates_empty_file_output_failure() {
     let key = file::packed::RegionKey::of(&kind, &file::Range::Snapshot(1));
     let mut complete = tempfile::NamedTempFile::new().unwrap();
     let pending = shukuzo_test_utils::directory::scratch();
-    let (writer, facts) = file::packed::Packed::new(
-        complete.as_file_mut(),
+    let (writer, facts) = file::packed::Packed::try_new(
         pending.path(),
         &binding,
         file::Domain { first: 1, last: 1 },
         64 << 20,
+        complete.as_file_mut(),
     )
     .unwrap()
     .append(

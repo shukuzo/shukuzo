@@ -1,3 +1,5 @@
+//! Which history entries the store keeps at each block.
+
 use core::ops::{ControlFlow, RangeInclusive};
 use std::collections::BTreeSet;
 use std::sync::Arc;

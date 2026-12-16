@@ -4,7 +4,8 @@ use std::sync::Arc;
 use frame_decode::storage::StorageTypeInfo as _;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
 use parity_scale_codec::{Compact, Decode as _, DecodeAll as _, Encode as _};
-use shukuzo_core::decode::program::{Binding, Program};
+use shukuzo_core::decode::program::Program;
+use shukuzo_core::decode::program::declared::Binding;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::declaration::{Runtime, Tree, Wire};
 

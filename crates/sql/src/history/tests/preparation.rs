@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use arrow::array::AsArray as _;
 use arrow::datatypes::UInt32Type;
-use datafusion::common::ParamValues;
 use datafusion::dataframe::DataFrame;
 use frame_metadata::{RuntimeMetadataPrefixed, v14};
 use futures::TryStreamExt as _;
@@ -96,11 +95,8 @@ async fn versions_bind_to_their_authored_sources() {
         (r#"SELECT * FROM other."Measure"."Left" VERSION AS OF 4094"#, "unsupported table version"),
         (r#"SELECT * FROM "Measure"."Left_at"(4094)"#, "must use a bare name"),
     ] {
-        let error = session
-            .prepare(sql, ParamValues::List(Vec::new()), false)
-            .await
-            .map(|(plan, _)| plan)
-            .unwrap_err();
+        let error =
+            session.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap_err();
         assert!(shukuzo_core::error::report(&error).contains(diagnostic), "{sql}: {error}");
     }
 }
@@ -171,7 +167,7 @@ async fn prepared_tables_end_with_statement() {
     let (plan, statement) = session
         .prepare(
             "SELECT block, value FROM changes.Measure.Left WHERE block >= 4094 ORDER BY block",
-            ParamValues::List(Vec::new()),
+            Vec::new(),
             false,
         )
         .await
@@ -240,7 +236,7 @@ async fn point_reads_keep_the_native_value_schema_and_do_not_read_before_poll() 
         let pool = Arc::clone(&session.state().runtime_env().memory_pool);
         let before = observation.starts.load(Ordering::SeqCst);
         let sql = format!(r#"SELECT value AS answer FROM "Measure"."Left" VERSION AS OF {block}"#);
-        let stream = session.stream(&sql, ParamValues::List(Vec::new())).await.unwrap();
+        let stream = session.stream(&sql, Vec::new()).await.unwrap();
         assert_eq!(observation.starts.load(Ordering::SeqCst), before);
         let schema = stream.schema();
         assert_eq!(schema.field(0).data_type(), &arrow::datatypes::DataType::Utf8View);
@@ -272,7 +268,7 @@ async fn temporal_changes_require_their_whole_window_before_reading() {
     let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
     let session = tests::session(&store, 64 << 20).await;
     let sql = "SELECT count(*) FROM changes.Ledger.Map WHERE block BETWEEN 4091 AND 4095 LIMIT 0";
-    let error = session.prepare(sql, ParamValues::List(Vec::new()), false).await.err().unwrap();
+    let error = session.prepare(sql, Vec::new(), false).await.err().unwrap();
     let report = shukuzo_core::error::report(&error);
     assert!(report.contains("no history is kept at block 4091"), "{report}");
 }

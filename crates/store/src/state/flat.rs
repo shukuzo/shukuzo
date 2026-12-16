@@ -27,12 +27,6 @@ const NONE: &[u8] = &[0];
 const HASHED: u8 = 1;
 const OUT: u8 = 2;
 
-/// The key of a main trie row.
-pub(crate) type MainKey = &'static [u8];
-
-/// The key of a child trie row: the child's prefixed storage key and the key.
-pub(crate) type ChildKey = (&'static [u8], &'static [u8]);
-
 /// The tables of one trie kind.
 pub(crate) struct Definitions<K: redb::Key + 'static> {
     /// The live keys' rows.
@@ -51,15 +45,15 @@ impl<K: redb::Key + 'static> Clone for Definitions<K> {
 
 impl<K: redb::Key + 'static> Copy for Definitions<K> {}
 
-/// The main trie's tables.
-pub(crate) const MAIN: Definitions<MainKey> = Definitions {
+/// The main trie's tables, by storage key.
+pub(crate) const MAIN: Definitions<&'static [u8]> = Definitions {
     head: TableDefinition::new("head"),
     values: TableDefinition::new("values"),
     graves: TableDefinition::new("graves"),
 };
 
-/// The child tries' tables, by prefixed child storage key and key.
-pub(crate) const CHILDREN: Definitions<ChildKey> = Definitions {
+/// The child tries' tables, by the child's prefixed storage key and the row's key.
+pub(crate) const CHILDREN: Definitions<(&'static [u8], &'static [u8])> = Definitions {
     head: TableDefinition::new("child_head"),
     values: TableDefinition::new("child_values"),
     graves: TableDefinition::new("child_graves"),
@@ -88,9 +82,9 @@ impl<'transaction, K: redb::Key + 'static> Trie<'transaction, K> {
 /// A write transaction's main and child flat tables.
 pub(crate) struct Tables<'transaction> {
     /// The main trie's tables by key.
-    pub main: Trie<'transaction, MainKey>,
+    pub main: Trie<'transaction, &'static [u8]>,
     /// The child tries' tables by prefixed child storage key and key.
-    pub children: Trie<'transaction, ChildKey>,
+    pub children: Trie<'transaction, (&'static [u8], &'static [u8])>,
 }
 
 impl<'transaction> Tables<'transaction> {
@@ -467,14 +461,14 @@ pub(crate) fn find<T: Lookup, K: redb::Key + 'static>(
 }
 
 /// A live key's value: in its head row, or in `values`.
-pub(crate) struct Value<'row> {
+pub(crate) struct Payload<'row> {
     hashed: bool,
     /// The value its head row holds, empty where `external` holds it.
     inline: &'row [u8],
     external: Option<redb::AccessGuard<'row, &'static [u8]>>,
 }
 
-impl Value<'_> {
+impl Payload<'_> {
     pub(crate) fn get(&self) -> StorageBytes<&[u8]> {
         let bytes = match &self.external {
             Some(external) => external.value(),
@@ -489,7 +483,7 @@ pub(crate) fn value<'row, K: redb::Key + 'static, V: ReadableTable<K, &'static [
     values: &'row V,
     key: K::SelfType<'_>,
     row: &Row<'row>,
-) -> Result<Value<'row>, StoreError> {
+) -> Result<Payload<'row>, StoreError> {
     held(row, || Ok(values.get(key)?))
 }
 
@@ -501,12 +495,12 @@ pub(crate) fn held<
 >(
     row: &Row<'row>,
     read_external: F,
-) -> Result<Value<'row>, StoreError> {
+) -> Result<Payload<'row>, StoreError> {
     let hashed = row.hashed;
     match row.held {
-        Held::Inline(inline) => Ok(Value { hashed, inline, external: None }),
+        Held::Inline(inline) => Ok(Payload { hashed, inline, external: None }),
         Held::Out(_) => match read_external()? {
-            Some(bytes) => Ok(Value { hashed, inline: &[], external: Some(bytes) }),
+            Some(bytes) => Ok(Payload { hashed, inline: &[], external: Some(bytes) }),
             None => Err(StoreError::MissingRecord),
         },
     }
@@ -959,10 +953,9 @@ pub(crate) mod tests {
     fn check_store_refuses_a_grave_with_bytes_past_its_ranges() {
         let directory = tempfile::tempdir().unwrap();
         let db = redb::Database::create(directory.path().join("state.redb")).unwrap();
-        let graves = redb::TableDefinition::<
-            crate::state::flat::MainKey,
-            crate::store::Stored<History<'_>>,
-        >::new(redb::TableHandle::name(&crate::state::flat::MAIN.graves));
+        let graves = redb::TableDefinition::<&'static [u8], crate::store::Stored<History<'_>>>::new(
+            redb::TableHandle::name(&crate::state::flat::MAIN.graves),
+        );
         let ranges = Ranges::ascending([1, 5]);
         let grave = History::as_bytes(&History::new(1, &ranges));
         let long = [grave.as_slice(), &[0]].concat();

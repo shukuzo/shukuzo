@@ -14,7 +14,7 @@ use sc_service::{KeystoreContainer, TaskManager};
 use sc_transaction_pool_api::OffchainTransactionPoolFactory;
 use serde_json::{Value, json};
 use shukuzo_core::block::{Block, Header};
-use shukuzo_node::service;
+use shukuzo_node::service::consensus::ConsensusMode;
 use shukuzo_test_support::{generated, history, runtime, spec};
 use sp_consensus::BlockOrigin;
 use sp_consensus_babe::digests::NextEpochDescriptor;
@@ -166,10 +166,7 @@ impl Started {
             tokio::time::timeout(ANSWER, consensus.import_block(verified)).await.unwrap().unwrap();
         assert!(matches!(imported, sc_consensus::ImportResult::Imported(_)));
         assert_eq!(self.node.client.info().best_hash, header.hash());
-        assert!(matches!(
-            self.node.consensus.state().borrow().as_ref(),
-            service::ConsensusMode::Babe(_)
-        ));
+        assert!(matches!(self.node.consensus.state().borrow().as_ref(), ConsensusMode::Babe(_)));
         header
     }
 
@@ -192,7 +189,7 @@ impl Sdk {
     fn start(started: &Started, keys: sp_keystore::KeystorePtr, policy: DenyUnsafe) -> Self {
         let publication = started.node.consensus.state();
         let selected = Arc::clone(&*publication.borrow());
-        let service::ConsensusMode::Babe(link) = selected.as_ref() else {
+        let ConsensusMode::Babe(link) = selected.as_ref() else {
             panic!("BABE must be selected before constructing its SDK handler");
         };
         let link = link.clone();
@@ -320,10 +317,7 @@ async fn babe_authorship_uses_copied_keys_after_restart_without_another_block() 
     started.shutdown().await;
     let restarted = Started::start(directory.path(), slots, "--rpc-methods=unsafe");
     assert_eq!(restarted.node.client.info().best_hash, header.hash());
-    assert!(matches!(
-        restarted.node.consensus.state().borrow().as_ref(),
-        service::ConsensusMode::Babe(_)
-    ));
+    assert!(matches!(restarted.node.consensus.state().borrow().as_ref(), ConsensusMode::Babe(_)));
     let keys = KeystoreContainer::new(&KeystoreConfig::Path {
         path: directory.path().join("sdk-keys"),
         password: None,

@@ -11,8 +11,8 @@ use sp_state_machine::backend::AsTrieBackend as _;
 use sp_state_machine::{Backend as _, InMemoryBackend, IterArgs};
 use sp_storage::StateVersion;
 
-use crate::Store;
 use crate::store::backend::tests::{self, Signed};
+use crate::{Store, limits};
 
 struct Held {
     store: Arc<Store>,
@@ -106,7 +106,7 @@ fn workspace_measurement(entries: u32) -> Workspace {
     let writes = core::iter::once((key(0), Some(vec![0; 64])))
         .chain((1..entries).map(padded_write))
         .collect();
-    let held = held_with(crate::store::SEGMENT_BLOCKS, 31, 4096, 64 << 20, writes);
+    let held = held_with(limits::SEGMENT_BLOCKS, 31, 4096, 64 << 20, writes);
     let parent = crate::store::drain::tests::merkle::inventory(&held.store);
     let inventory_rows = parent.len();
     assert_eq!(inventory_rows, usize::try_from(entries).unwrap() + 1);
@@ -126,7 +126,7 @@ fn workspace_measurement(entries: u32) -> Workspace {
     writeln!(
         std::io::stdout().lock(),
         "merkle inventory_rows={inventory_rows} changed_blocks={} changed_entries={changes} call_peak={peak} live_delta={live}",
-        crate::store::SEGMENT_BLOCKS,
+        limits::SEGMENT_BLOCKS,
     ).unwrap();
     assert!(drained);
     assert_eq!(crate::store::drain::tests::merkle::inventory(&held.store), expected);
@@ -218,8 +218,7 @@ fn measure(held: &Held, cache_bytes: u64) -> Vec<usize> {
 }
 
 fn segment_samples(cache_bytes: u64) -> (usize, Vec<(u32, Vec<usize>)>) {
-    let control =
-        held(crate::store::SEGMENT_BLOCKS, crate::store::SEGMENT_BLOCKS - 1, 4096, cache_bytes);
+    let control = held(limits::SEGMENT_BLOCKS, limits::SEGMENT_BLOCKS - 1, 4096, cache_bytes);
     let control = measure(&control, cache_bytes);
     assert_eq!(control.len(), 1);
     let control = control[0];
@@ -230,7 +229,7 @@ fn segment_samples(cache_bytes: u64) -> (usize, Vec<(u32, Vec<usize>)>) {
         let published = held.store.core.published.load();
         assert_eq!(
             published.published.drained(),
-            (16 + blocks) / crate::store::SEGMENT_BLOCKS * crate::store::SEGMENT_BLOCKS - 1
+            (16 + blocks) / limits::SEGMENT_BLOCKS * limits::SEGMENT_BLOCKS - 1
         );
         assert_eq!(held.store.overlay.read().undrained().0, if blocks == 16 { 0 } else { 16 });
         runs.push((blocks, samples));
@@ -257,8 +256,7 @@ fn drain_workspace_is_one_segment_after_finality() {
 /// every read as before.
 #[test]
 fn a_finality_jump_drains_in_one_record() {
-    let held =
-        held(3 * crate::store::SEGMENT_BLOCKS, crate::store::SEGMENT_BLOCKS - 1, 4096, 64 << 20);
+    let held = held(3 * limits::SEGMENT_BLOCKS, limits::SEGMENT_BLOCKS - 1, 4096, 64 << 20);
     let store = &held.store;
     let frozen: Vec<_> = store.overlay.read().frozen().collect();
     assert_eq!(frozen.len(), 3);

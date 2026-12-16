@@ -11,7 +11,8 @@ use scale_decode::visitor::IgnoreVisitor;
 use scale_info::{PortableRegistry, TypeDef, TypeDefPrimitive};
 
 use crate::decode::DecodeError;
-use crate::decode::program::{Binding, Program, Selection};
+use crate::decode::program::Program;
+use crate::decode::program::declared::{Binding, Selection};
 use crate::memory::Charge;
 use crate::schema::alignment::{Declaration, Domain};
 use crate::schema::declaration::{Runtime, Tree, Wire};
@@ -286,7 +287,7 @@ pub(crate) fn declared_of(registry: PortableRegistry, id: u32) -> DeclaredType {
     let runtime = Runtime::read(&metadata.1).unwrap();
     let wire = Arc::new(runtime.tree(id).unwrap());
     let mut charge = Charge::default();
-    let declaration = Declaration::bound("value", wire.as_ref().into(), &mut charge).unwrap();
+    let declaration = Declaration::bound("value", &wire.as_ref().into(), &mut charge).unwrap();
     let domain = Domain::new_charged(core::slice::from_ref(&declaration), &mut charge).unwrap();
     let field = Arc::clone(domain.field());
     DeclaredType { wire, declaration, field }
@@ -327,7 +328,7 @@ fn program_decodes_every_type_as_the_visitor() {
             outer: [outer[0].as_ref(), outer[1].as_ref()],
         };
         let mut charge = Charge::default();
-        let Ok(declaration) = Declaration::bound("value", binding, &mut charge) else {
+        let Ok(declaration) = Declaration::bound("value", &binding, &mut charge) else {
             continue;
         };
         let Ok(domain) = Domain::new_charged(core::slice::from_ref(&declaration), &mut charge)

@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field};
 use parity_scale_codec::{Compact, Decode as _, Encode as _};
-use shukuzo_core::decode::program::{Binding, Program, ScannedMember, Selection};
+use shukuzo_core::decode::program::declared::{Binding, Selection};
+use shukuzo_core::decode::program::{Program, ScannedMember};
 use shukuzo_core::extrinsic::table::Signer;
 use shukuzo_core::memory::{Charge, MemoryError};
 use shukuzo_core::merkle::Entry;
@@ -108,7 +109,7 @@ impl Events {
         domains: &[(usize, &declared::Domain, &Arc<TypeDomain>)],
         admit: &mut Charge,
     ) -> Result<Self, StoreError> {
-        let (record, direct, _) = storage.event_record()?;
+        let declared::EventRecord { record, event, position: _ } = storage.event_record()?;
         let keyed = crate::schema::events::keyed(storage.outer(OuterEnum::Event)?)?;
         let mut scratch = admit.split(0);
         let mut candidates: Vec<&Wire<Tree>> = Vec::new();
@@ -129,7 +130,7 @@ impl Events {
             &record,
             &Selection::new(field),
             |site| {
-                if core::ptr::eq(site.tree, direct) {
+                if core::ptr::eq(site.tree, event) {
                     return Ok(Some(0));
                 }
                 for (id, candidate) in candidates.iter().enumerate() {

@@ -37,11 +37,11 @@ impl SelectedArm {
         .ok_or(AlignmentError::UnknownDeclaration)?;
         let (first, pallet) = selected
             .pallets()
-            .and_then(|arms| arms.choices().enumerate().find(|(_, arm)| arm.name == pallet))
+            .and_then(|arms| arms.choices().enumerate().find(|(_, arm)| arm.name() == pallet))
             .ok_or(AlignmentError::UnknownDeclaration)?;
         let (second, arm) = selected
-            .wrapped(pallet)
-            .and_then(|arms| arms.choices().enumerate().find(|(_, arm)| arm.name == name))
+            .wrapped(&pallet)
+            .and_then(|arms| arms.choices().enumerate().find(|(_, arm)| arm.name() == name))
             .ok_or(AlignmentError::UnknownDeclaration)?;
         let source = Binding {
             tree: &selected.root,
@@ -49,8 +49,8 @@ impl SelectedArm {
             outer: outer.each_ref().map(Option::as_ref),
         };
         let payload = program::declared::compile_payload(
-            source,
-            arm.payload,
+            &source,
+            arm.payload(),
             Place::Reserved,
             selection,
             None,
@@ -100,7 +100,7 @@ impl Variants<'_> {
         let (&index, rest) = input.split_first().ok_or(DecodeError::UnexpectedEnd)?;
         let position = match self {
             Self::Enum(arms) => arms.binary_search_by_key(&index, |arm| arm.index).ok(),
-            Self::Option(_) => self.choices().position(|arm| arm.index == index),
+            Self::Option(_) => self.choices().position(|arm| arm.index() == index),
         }
         .ok_or(DecodeError::UnknownVariant { index })?;
         *input = rest;
@@ -113,12 +113,12 @@ fn header(outer: &Wire<Tree>, input: &mut &[u8]) -> Result<[Option<usize>; 2], D
     let Some(pallets) = outer.pallets() else { return Ok([None, None]) };
     let position = pallets.select(input)?;
     let pallet = pallets.choices().nth(position).expect("a declared pallet position");
-    let arm = outer.wrapped(pallet).map(|arms| arms.select(input)).transpose()?;
+    let arm = outer.wrapped(&pallet).map(|arms| arms.select(input)).transpose()?;
     Ok([Some(position), arm])
 }
 
 pub(crate) struct Encoded {
-    pub(in crate::decode::program) node: u32,
+    node: u32,
     pass: Skip,
     columns: Option<Box<Columns>>,
 }
@@ -132,7 +132,7 @@ struct Columns {
 }
 
 fn tags(arms: Variants<'_>, charge: &mut Charge) -> Result<Tags, DecodeError> {
-    Tags::new(arms.choices().map(|arm| arm.name), charge)
+    Tags::new(arms.choices().map(|arm| arm.name()), charge)
 }
 
 impl Encoded {
@@ -175,7 +175,7 @@ impl Encoded {
                 let mut names = Vec::with_capacity(choices.len());
                 for choice in choices {
                     names.push(
-                        outer.wrapped(choice).map(|arms| tags(arms, allocation)).transpose()?,
+                        outer.wrapped(&choice).map(|arms| tags(arms, allocation)).transpose()?,
                     );
                 }
                 Some((target, names.into_boxed_slice()))
@@ -185,6 +185,10 @@ impl Encoded {
         let columns =
             Some(Box::new(Columns { outer: Arc::clone(outer), pallet, name, encoded, call }));
         Ok(Self { node, pass, columns })
+    }
+
+    pub(crate) const fn node(&self) -> u32 {
+        self.node
     }
 
     pub(crate) fn owned_bytes(&self) -> usize {
@@ -200,7 +204,7 @@ impl Encoded {
         bytes
     }
 
-    pub(in crate::decode::program) fn delimited(
+    pub(crate) fn delimited(
         &self,
         run: &mut Run<'_, '_, '_>,
         bytes: &[u8],
@@ -211,7 +215,7 @@ impl Encoded {
         self.write(run, bytes, row, &selected)
     }
 
-    pub(in crate::decode::program) fn read(
+    pub(crate) fn read(
         &self,
         run: &mut Run<'_, '_, '_>,
         input: &mut &[u8],

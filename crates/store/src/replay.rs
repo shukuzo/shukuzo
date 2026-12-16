@@ -112,7 +112,7 @@ impl Received {
                     crate::file::raw::paged::rows::budget_need(descriptor)?,
                     descriptor.dictionary_bytes()?,
                 );
-                changes.push((region, need, crate::file::raw::size(dictionary)?));
+                changes.push((region, need, crate::file::raw::host_len(dictionary)?));
             }
             Ok(())
         })?;

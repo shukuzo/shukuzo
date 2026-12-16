@@ -124,7 +124,7 @@ impl Closed {
                     &crate::import::index::ranges(sources),
                     from..=closed,
                     occurrence,
-                )?;
+                );
             }
         }
         let mut missing = Vec::new();

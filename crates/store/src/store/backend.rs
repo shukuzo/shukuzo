@@ -23,7 +23,7 @@ use sp_storage::{StateVersion, Storage};
 use crate::finality::AuthoritySet;
 use crate::store::{Committed, Finalizing, Lease, Recorder};
 use crate::unfinalized::{Finality, FinalityDisposition, Imported, Materialized, Tree, TreeUpdate};
-use crate::{BlockTrie, Store, StoreError, Unfinalized};
+use crate::{BlockTrie, Store, StoreError, Unfinalized, limits};
 
 /// A block's header, body, received justifications and leaf state, as `set_block_data` supplies
 /// them.
@@ -1485,7 +1485,7 @@ impl Store {
             return Ok(None);
         }
         let committed = head.number();
-        let segment = crate::store::SEGMENT_BLOCKS;
+        let segment = limits::SEGMENT_BLOCKS;
         let count = match segment - 1 - committed % segment {
             0 => segment,
             count => count,
@@ -3151,14 +3151,14 @@ pub(crate) mod tests {
                 StateVersion::V1,
             );
             let header = Header {
-                number: crate::store::SEGMENT_BLOCKS - 3,
+                number: limits::SEGMENT_BLOCKS - 3,
                 parent_hash: H256::zero(),
                 state_root: *state.root(),
                 extrinsics_root: BlakeTwo256::ordered_trie_root(Vec::new(), StateVersion::V0),
                 digest: Default::default(),
             };
             Self {
-                blocks_per_file: crate::store::SEGMENT_BLOCKS,
+                blocks_per_file: limits::SEGMENT_BLOCKS,
                 key: sp_consensus_grandpa::AuthorityPair::from_seed(&[1; 32]),
                 headers: vec![header],
                 checkpoint: None,
@@ -3486,7 +3486,7 @@ pub(crate) mod tests {
         let store = signed.open(directory.path(), None);
         let writes = &store.core.writes;
         let mut parent = signed.headers[0].clone();
-        let last = crate::store::SEGMENT_BLOCKS - 1;
+        let last = limits::SEGMENT_BLOCKS - 1;
         for (number, flushed) in [(last - 1, 0), (last, 1)] {
             let (header, changes) =
                 signed.child(&store, &parent, (b"segment", number.encode()), &[]);
@@ -3556,7 +3556,7 @@ pub(crate) mod tests {
 
     #[test]
     fn state_openings_defer_code_identity() {
-        let blocks = crate::store::SEGMENT_BLOCKS;
+        let blocks = limits::SEGMENT_BLOCKS;
         let mut history = History::new(blocks, Vec::new());
         for _ in blocks..2 * blocks {
             let _ = history.commit(Vec::new(), Vec::new());
@@ -3616,7 +3616,7 @@ pub(crate) mod tests {
 
     #[test]
     fn state_code_identity_matches_sdk_across_an_upgrade_and_reopen() {
-        let mut history = History::new(crate::store::SEGMENT_BLOCKS, Vec::new());
+        let mut history = History::new(limits::SEGMENT_BLOCKS, Vec::new());
         let original = history.states[0].0.clone();
         let captured =
             history.store.state_at(original.hash(), TrieCacheContext::Untrusted).unwrap();
@@ -4342,8 +4342,14 @@ pub(crate) mod tests {
         let (mut main, children, merkle) = changes.parts();
         let (_, value) = main.iter_mut().find(|(_, value)| value.is_some()).unwrap();
         value.as_mut().unwrap()[0] ^= 1;
-        crate::changes::Changes::new(changes.number(), changes.version(), main, children, merkle)
-            .unwrap()
+        crate::changes::Changes::try_new(
+            changes.number(),
+            changes.version(),
+            main,
+            children,
+            &merkle,
+        )
+        .unwrap()
     }
     #[test]
     fn reloaded_held_changes_refuse_a_validly_encoded_wrong_root() {
@@ -4493,12 +4499,12 @@ pub(crate) mod tests {
                 let (main, children, merkle) = recorded.parts();
                 assert!(merkle.is_empty(), "a row keeps no merkle rows");
                 if header.number == headers[2].number {
-                    let altered = crate::changes::Changes::new(
+                    let altered = crate::changes::Changes::try_new(
                         recorded.number(),
                         recorded.version(),
                         main,
                         children,
-                        vec![(
+                        &[(
                             Entry::of(b"altered").into_owned(),
                             Some(StorageBytes::inline(vec![1])),
                         )],
@@ -6023,7 +6029,7 @@ pub(crate) mod tests {
     /// serves each state with its block's root.
     #[test]
     fn header_walk_across_closed_file_ranges_serves_every_state() {
-        let blocks = crate::store::SEGMENT_BLOCKS;
+        let blocks = limits::SEGMENT_BLOCKS;
         let mut history = History::new(blocks, Vec::new());
         for _ in blocks..4 * blocks {
             let header = history.commit(Vec::new(), Vec::new());

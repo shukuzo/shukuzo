@@ -48,7 +48,7 @@ struct Running {
     signals: stop::Signals,
     directory: Scratch,
     tasks: TaskManager,
-    shutdown: service::Shutdown,
+    shutdown: service::consensus::Shutdown,
     active: Arc<()>,
 }
 

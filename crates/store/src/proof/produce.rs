@@ -1,3 +1,5 @@
+//! Building proofs from the local store.
+
 use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -324,7 +326,7 @@ fn index_sources(
         let blocks = (*interval.start()).max(*span.start())..=(*interval.end()).min(*span.end());
         let state = crate::code::state(*blocks.start()).0;
         let mut declared_point =
-            reader::Point::recorded(&table, &prepared, state, code, charge.split(0))?;
+            reader::Point::recorded(&table, &prepared, state, &code, charge.split(0))?;
         let mut scratch = charge.split(0);
         let _ = declared_point.event_storage(&mut scratch)?;
         if let Some(resolved) = declared_point.index(path, &mut scratch)? {

@@ -94,7 +94,7 @@ struct Flattened {
 
 /// A head row as its merkle entry with its key, threshold flag and value.
 fn flat_row(
-    trie: &flat::Trie<'_, flat::MainKey>,
+    trie: &flat::Trie<'_, &'static [u8]>,
     row: Result<
         (AccessGuard<'_, &'static [u8]>, AccessGuard<'_, flat::Row<'static>>),
         redb::StorageError,
@@ -126,7 +126,7 @@ pub(crate) fn above(state: BlockTrie, blocks: &[&Materialized]) -> Result<BlockT
 
 /// Rebuilds the merkle values of a main trie's flat state.
 pub(crate) fn merkle(
-    trie: &flat::Trie<'_, flat::MainKey>,
+    trie: &flat::Trie<'_, &'static [u8]>,
 ) -> Result<(MerkleValues, MemoryDB<BlakeTwo256>), StoreError> {
     let mut rows = trie.head.iter()?.map(|row| flat_row(trie, row)).peekable();
     let mut db = MemoryDB::<BlakeTwo256>::default();
@@ -528,7 +528,7 @@ fn held_overlay_cursors_match_sdk_across_finality() {
     )
     .encode();
     let route = headers[1..].iter().collect::<Vec<_>>();
-    crate::store::tests::finalize(&store, &route, proof, Vec::new()).unwrap();
+    crate::store::backend::tests::finalize(&store, &route, proof, Vec::new()).unwrap();
     assert_eq!(store.head().unwrap().0, last.number);
     assert_eq!(store.state().unwrap().merkle().unwrap().root(), *finalizing.root());
 }
@@ -553,14 +553,9 @@ fn held_walk_takes_each_written_key_once_newest_first() {
             let _ = main.insert(key, value);
         }
         applied.extend(main.clone());
-        let changes = Changes::new(
-            number,
-            StateVersion::V1,
-            main.into_iter().collect(),
-            Vec::new(),
-            Vec::new(),
-        )
-        .unwrap();
+        let changes =
+            Changes::try_new(number, StateVersion::V1, main.into_iter().collect(), Vec::new(), &[])
+                .unwrap();
         branch = branch.child(&H256::zero(), &Arc::new(changes), Some(Head::default()));
     }
     let keys = applied.keys().cloned().collect::<Vec<_>>();
@@ -624,7 +619,8 @@ fn cache_miss_rebuilds_path() {
     let genesis = chain.headers[0].clone();
     let (next, changes) = chain.child(&store, &genesis, (&b"next"[..], vec![1]), &[]);
     crate::store::tests::import(&store, &next, changes, Vec::new(), NewBlockState::Best).unwrap();
-    crate::store::tests::finalize(&store, &[&next], chain.justify(&next), Vec::new()).unwrap();
+    crate::store::backend::tests::finalize(&store, &[&next], chain.justify(&next), Vec::new())
+        .unwrap();
     crate::store::tests::drain(&store);
     // reason: the entry's standalone trie holds every node below the entry with its position.
     let mut reference = MemoryDB::<BlakeTwo256>::default();

@@ -330,7 +330,7 @@ fn raw_signer_decoder(
         ],
         versions: envelope.versions.iter().map(|(version, _)| (*version, Vec::new())).collect(),
     };
-    let address_binding = shukuzo_core::decode::program::Binding::from(&address_wire);
+    let address_binding = shukuzo_core::decode::program::declared::Binding::from(&address_wire);
     shukuzo_core::extrinsic::table::Signer::new(
         &declared,
         address.signer().map(|_| &address_binding),
@@ -340,13 +340,13 @@ fn raw_signer_decoder(
 }
 
 fn decode_one(
-    binding: shukuzo_core::decode::program::Binding<'_>,
+    binding: shukuzo_core::decode::program::declared::Binding<'_>,
     bytes: &[u8],
     format: Option<shukuzo_core::ss58::Format>,
     charge: &mut shukuzo_core::memory::Charge,
 ) -> arrow::array::ArrayRef {
     let declared =
-        shukuzo_core::schema::alignment::Declaration::bound("value", binding, charge).unwrap();
+        shukuzo_core::schema::alignment::Declaration::bound("value", &binding, charge).unwrap();
     let domain = shukuzo_core::schema::alignment::Domain::new_charged(&[declared], charge).unwrap();
     let selection = domain.selection().with_ss58(format);
     let program =
@@ -393,7 +393,7 @@ fn finney_events_name_the_raw_signers_account() {
 
     let wire = runtime.tree(ty.id).unwrap();
     let outer_event = Arc::new(runtime.outer_tree(runtime.outer()[1].unwrap()).unwrap());
-    let binding = shukuzo_core::decode::program::Binding {
+    let binding = shukuzo_core::decode::program::declared::Binding {
         tree: &wire.root,
         definitions: &wire.definitions,
         outer: [None, Some(&outer_event)],

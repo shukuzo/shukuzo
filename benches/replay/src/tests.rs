@@ -17,7 +17,7 @@ use super::*;
 
 /// The fixture's file range length: four segments, more than a commit leaves undrained, as a
 /// range of the chain spans many.
-const BLOCKS_PER_FILE: u32 = 4 * shukuzo_store::SEGMENT_BLOCKS;
+const BLOCKS_PER_FILE: u32 = 4 * shukuzo_store::limits::SEGMENT_BLOCKS;
 /// The fixture's last block, which ends its fourth range, so the first falls out of the window.
 const LAST: u32 = 4 * BLOCKS_PER_FILE - 1;
 /// The keys of the genesis state.

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::{Array as _, ArrayRef, AsArray as _};
-use datafusion::common::{ParamValues, ScalarValue};
+use datafusion::common::ScalarValue;
 use datafusion::logical_expr::ColumnarValue;
 use frame_metadata::v14;
 use parity_scale_codec::Encode as _;
@@ -345,11 +345,7 @@ async fn keyed_reads_keep_whole_values_and_digests() {
         19
     );
     let error = session
-        .prepare(
-            "SELECT value FROM Visible.Hash WHERE key_0 = 9",
-            ParamValues::List(Vec::new()),
-            false,
-        )
+        .prepare("SELECT value FROM Visible.Hash WHERE key_0 = 9", Vec::new(), false)
         .await
         .map(|(plan, _)| plan)
         .unwrap_err();
@@ -362,7 +358,7 @@ async fn keyed_reads_keep_whole_values_and_digests() {
         let plan = session
             .prepare(
                 "SELECT value FROM Visible.Recursive WHERE key_0 = $1",
-                vec![key].into(),
+                vec![key.into()],
                 false,
             )
             .await
@@ -393,7 +389,7 @@ async fn keyed_reads_keep_whole_values_and_digests() {
 
 async fn refused(session: &crate::session::Session, sql: &str) -> String {
     let error = async {
-        let (plan, _statement) = session.prepare(sql, ParamValues::List(Vec::new()), false).await?;
+        let (plan, _statement) = session.prepare(sql, Vec::new(), false).await?;
         datafusion::dataframe::DataFrame::new(session.state().clone(), plan).collect().await
     }
     .await

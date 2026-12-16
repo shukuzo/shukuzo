@@ -1,3 +1,5 @@
+//! Genesis state rows.
+
 use std::collections::{btree_map, hash_map};
 
 use shukuzo_core::merkle::StorageBytes;

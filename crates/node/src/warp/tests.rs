@@ -826,7 +826,12 @@ fn reopen_sync_store(
     path: &std::path::Path,
     chain: Arc<shukuzo_store::chain::Chain>,
 ) -> Arc<shukuzo_store::Store> {
-    shukuzo_store::testing::open(path, chain, None, shukuzo_store::sync::testing::observed)
+    shukuzo_store::testing::open(
+        path,
+        shukuzo_store::chain::Request::from(chain),
+        None,
+        shukuzo_store::sync::testing::observed,
+    )
 }
 
 #[tokio::test]
@@ -1264,7 +1269,7 @@ async fn completed_import_batches_recover_their_best_state_bodies_and_consensus(
         shukuzo_test_utils::directory::copy(directory.path(), &path);
         let recovered = shukuzo_store::testing::open(
             &path,
-            chain,
+            shukuzo_store::chain::Request::from(chain),
             None,
             shukuzo_store::sync::testing::observed,
         );

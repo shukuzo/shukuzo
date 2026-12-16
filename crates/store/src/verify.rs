@@ -1,3 +1,5 @@
+//! Verification of SDK storage proofs at finalized states.
+
 use core::ops::RangeInclusive;
 use std::collections::BTreeMap;
 use std::sync::Arc;

@@ -214,7 +214,7 @@ fn close_through_segment(
         None => start.clone(),
     };
     // Bound: each child advances one block until the segment ends.
-    while tip.number % crate::store::SEGMENT_BLOCKS != crate::store::SEGMENT_BLOCKS - 1 {
+    while tip.number % crate::limits::SEGMENT_BLOCKS != crate::limits::SEGMENT_BLOCKS - 1 {
         tip = child(store, &tip, Vec::new(), Vec::new(), NewBlockState::Best);
         headers.push(tip.clone());
     }

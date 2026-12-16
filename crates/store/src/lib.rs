@@ -81,49 +81,37 @@ mod error;
 pub use crate::error::{ChainInput, ErrorKind, IndexInput, StoreError, VersionedArtifact};
 pub mod ethereum;
 
-/// Which history entries the store keeps at each block.
 pub mod availability;
 mod block;
 mod cache;
-/// The chain a store follows and its fixed parameters.
 pub mod chain;
 mod changes;
-/// Closing open history into immutable files.
 pub mod close;
-/// Runtime code selected for each block from authenticated state.
 pub mod code;
 pub mod execution;
-/// Kept history files: their kinds, page formats and reads.
 pub mod file;
-/// Finality: authority sets, justifications and warp proofs.
 pub mod finality;
 pub mod format;
 mod generation;
-/// Genesis state rows.
 pub mod genesis;
-/// Importing history, and the memory budgets reads charge.
 pub mod import;
 mod inventory;
+pub mod limits;
 pub mod metrics;
 mod nodes;
 pub(crate) mod pin;
 pub(crate) mod point;
 pub mod prepare;
 mod probe;
-/// Finality and storage proofs the store produces.
 pub mod proof;
 pub(crate) mod prune;
-/// The pruning a store keeps: which storage entries and how many finalized blocks.
 pub mod pruning;
 pub mod replay;
-/// Runtime code, its metadata and calls into it through the SDK executor.
 pub mod runtime;
-/// Arrow schemas derived from runtime metadata.
 pub mod schema;
 pub(crate) mod state;
 mod store;
 pub mod sync;
-/// Fixtures and observations shared by store and node tests.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 mod unfinalized;
@@ -140,13 +128,12 @@ pub use crate::state::versions::Versions;
 pub use crate::state::{BlockTrie, FlatStorage, Rows};
 pub use crate::store::gap::{Ancestry, Settlement, Window};
 pub use crate::store::{
-    Accepted, Admission, BACKLOG_BLOCKS, BelowCommitted, BlockImportOperation, Budgets, Cause,
-    Changed, Checked, Clock, Closed, End, Holding, ImportHold, Opening, Randomness, ReadView,
-    Resources, Row, SEGMENT_BLOCKS, Settling, Store, Unsupported, Work,
+    Accepted, Admission, BelowCommitted, BlockImportOperation, Budgets, Cause, Changed, Checked,
+    Clock, Closed, End, Holding, ImportHold, Opening, Randomness, ReadView, Resources, Row,
+    Settling, Store, Unsupported, Work,
 };
-pub use crate::unfinalized::{Materialized, UNFINALIZED_BLOCKS, Unfinalized};
+pub use crate::unfinalized::{Materialized, Unfinalized};
 
-/// Verification of SDK storage proofs at finalized states.
 pub mod verify;
 
 #[cfg(test)]

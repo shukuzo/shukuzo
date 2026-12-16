@@ -568,7 +568,7 @@ pub async fn warp<F: FnOnce(Header) -> WarpSync<Block, crate::service::Client>>(
     store: Arc<Store>,
     proving: Proving,
     sdk: F,
-    engines: crate::service::Consensus,
+    engines: crate::service::consensus::Consensus,
     network: Network,
     history: (Start, std::path::PathBuf),
     status: tokio::sync::watch::Sender<Option<Warping>>,

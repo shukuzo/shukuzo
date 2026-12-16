@@ -603,7 +603,7 @@ fn code_bytes_read_the_value_path_only() {
             drop(store);
             store = crate::testing::open(
                 directory.path(),
-                Arc::clone(&chain),
+                Request::from(Arc::clone(&chain)),
                 Some(Pruning::default()),
                 crate::sync::testing::observed,
             );
@@ -990,7 +990,7 @@ fn genesis_code_reads_the_value_path_after_pruning() {
     let open = || {
         crate::testing::open(
             directory.path(),
-            Arc::clone(&chain),
+            Request::from(Arc::clone(&chain)),
             Some(Pruning { states: NonZeroU32::new(1), blocks: NonZeroU32::new(1) }),
             crate::sync::testing::observed,
         )
@@ -1070,7 +1070,7 @@ fn reopened_code_history_preserves_identities() {
     drop(store);
     let store = crate::testing::open(
         directory.path(),
-        chain,
+        Request::from(chain),
         Some(Pruning::default()),
         crate::sync::testing::observed,
     );
@@ -1151,7 +1151,7 @@ fn code_sources_leave_with_pruned_blocks() {
     drop(store);
     let store = crate::testing::open(
         directory.path(),
-        chain,
+        Request::from(chain),
         Some(Pruning { states: NonZeroU32::new(1), blocks: NonZeroU32::new(1) }),
         crate::sync::testing::observed,
     );
@@ -1241,7 +1241,7 @@ fn code_identities_survive_reopen_and_pruning() {
     let reopen = || {
         crate::testing::open(
             directory.path(),
-            Arc::clone(&chain),
+            Request::from(Arc::clone(&chain)),
             Some(Pruning { states: NonZeroU32::new(window), blocks: NonZeroU32::new(window) }),
             crate::sync::testing::observed,
         )
@@ -1425,7 +1425,7 @@ fn heap_history(window: u32, writes: &[(u32, Option<Vec<u8>>)]) -> (usize, usize
     let reopen = || {
         crate::testing::open(
             directory.path(),
-            Arc::clone(&chain),
+            Request::from(Arc::clone(&chain)),
             Some(Pruning { states: NonZeroU32::new(window), blocks: NonZeroU32::new(window) }),
             crate::sync::testing::observed,
         )
@@ -1498,12 +1498,12 @@ fn heap_pages_snapshots_bound_earlier_sources_in_any_order() {
 /// A logical code write cannot substitute hashing for a missing authenticated trie element.
 #[test]
 fn changed_code_refuses_a_missing_merkle_element() {
-    let changes = crate::changes::Changes::new(
+    let changes = crate::changes::Changes::try_new(
         1,
         StateVersion::V1,
         vec![(sp_storage::well_known_keys::CODE.to_vec(), Some(vec![7; 64]))],
         Vec::new(),
-        Vec::new(),
+        &[],
     )
     .unwrap();
     let error = crate::code::history::changed(&changes).unwrap_err();
@@ -1567,7 +1567,7 @@ where
     assert_eq!(rows, [(0, outer), (32, middle), (64, outer)]);
     for state in 64..=80 {
         assert_eq!(
-            crate::code::history::before::<F>(&table, state).unwrap(),
+            crate::code::history::before::<F, _>(&table, state).unwrap(),
             Some(outer),
             "{state}"
         );

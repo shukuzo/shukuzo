@@ -11,7 +11,7 @@ use core::{fmt, mem};
 
 use crate::StoreError;
 use crate::file::raw::paged::{At, Decoding, Descriptor, Loaded, Pages, Version};
-use crate::file::raw::{Reads, Row, StorageRow, Workspace, length, size};
+use crate::file::raw::{self, Reads, Row, StorageRow, Workspace};
 use crate::generation::Direction;
 
 #[derive(Clone, Copy)]
@@ -61,10 +61,8 @@ fn offset(at: usize) -> u32 {
 
 /// The key of the run whose length word starts at `at` in `arena`.
 fn key_at(arena: &[u8], at: u32) -> &[u8] {
-    let at = crate::file::raw::paged::widen(at);
-    let len = crate::file::raw::paged::widen(u32::from_le_bytes(crate::file::raw::paged::chunk(
-        arena, at,
-    )));
+    let at = raw::paged::widen(at);
+    let len = raw::paged::widen(u32::from_le_bytes(raw::paged::chunk(arena, at)));
     arena.get(at + KEY_LEN..).and_then(|key| key.get(..len)).expect("a kept run holds its key")
 }
 
@@ -89,10 +87,7 @@ pub(crate) struct BlockScan {
 
 impl BlockScan {
     fn get(&self, index: u32) -> Kept {
-        *self
-            .kept
-            .get(crate::file::raw::paged::widen(index))
-            .expect("a pass orders only the rows it keeps")
+        *self.kept.get(raw::paged::widen(index)).expect("a pass orders only the rows it keeps")
     }
 
     fn key(&self, kept: Kept) -> &[u8] {
@@ -100,10 +95,8 @@ impl BlockScan {
     }
 
     fn payload(&self, kept: Kept) -> &[u8] {
-        let at = crate::file::raw::paged::widen(kept.payload);
-        self.arena
-            .get(at..at + crate::file::raw::paged::widen(kept.len))
-            .expect("a kept row holds its payload")
+        let at = raw::paged::widen(kept.payload);
+        self.arena.get(at..at + raw::paged::widen(kept.len)).expect("a kept row holds its payload")
     }
 
     /// Orders the kept rows into `order`: by their block's rank in `window`, then in the order
@@ -114,7 +107,7 @@ impl BlockScan {
         for kept in &self.kept {
             *self
                 .counts
-                .get_mut(crate::file::raw::paged::widen(window.rank(kept.block)))
+                .get_mut(raw::paged::widen(window.rank(kept.block)))
                 .expect("a kept row is in its pass") += 1;
         }
         let mut total = 0;
@@ -126,12 +119,10 @@ impl BlockScan {
         for (index, kept) in self.kept.iter().enumerate() {
             let start = self
                 .counts
-                .get_mut(crate::file::raw::paged::widen(window.rank(kept.block)))
+                .get_mut(raw::paged::widen(window.rank(kept.block)))
                 .expect("a kept row is in its pass");
-            *self
-                .order
-                .get_mut(crate::file::raw::paged::widen(*start))
-                .expect("a block's rows fit its place") = offset(index);
+            *self.order.get_mut(raw::paged::widen(*start)).expect("a block's rows fit its place") =
+                offset(index);
             *start += 1;
         }
         // Each count now ends its block's rows.
@@ -139,10 +130,10 @@ impl BlockScan {
             let mut from = 0;
             for &end in &self.counts {
                 self.order
-                    .get_mut(from..crate::file::raw::paged::widen(end))
+                    .get_mut(from..raw::paged::widen(end))
                     .expect("a block's rows fit its place")
                     .reverse();
-                from = crate::file::raw::paged::widen(end);
+                from = raw::paged::widen(end);
             }
         }
     }
@@ -165,7 +156,7 @@ impl Window {
     /// How many blocks the window holds.
     fn ranks(self) -> usize {
         match self.end.checked_sub(self.start) {
-            Some(span) => crate::file::raw::paged::widen(span) + 1,
+            Some(span) => raw::paged::widen(span) + 1,
             None => 0,
         }
     }
@@ -246,10 +237,8 @@ impl Pass<'_> {
         let mut stop = row;
         for (count, &index) in self.scan.order.iter().enumerate() {
             let kept = self.scan.get(index);
-            let at =
-                window.place(window.rank(kept.block), crate::file::raw::paged::widen(index), met);
-            let size =
-                crate::file::raw::paged::widen(kept.len) + KEY_LEN + self.scan.key(kept).len();
+            let at = window.place(window.rank(kept.block), raw::paged::widen(index), met);
+            let size = raw::paged::widen(kept.len) + KEY_LEN + self.scan.key(kept).len();
             let first = count == 0 && at < row;
             if !first && (count >= rows || held + size > bytes) {
                 stop = at;
@@ -281,12 +270,8 @@ impl Pass<'_> {
                 Some(_) | None => {
                     let to = offset(write);
                     let len = KEY_LEN + self.scan.key(kept).len();
-                    write = move_within(
-                        &mut self.scan.arena,
-                        crate::file::raw::paged::widen(kept.key),
-                        len,
-                        write,
-                    );
+                    write =
+                        move_within(&mut self.scan.arena, raw::paged::widen(kept.key), len, write);
                     if head == Some(kept.key) {
                         self.head = Some(to);
                     }
@@ -297,8 +282,8 @@ impl Pass<'_> {
             let payload = offset(write);
             write = move_within(
                 &mut self.scan.arena,
-                crate::file::raw::paged::widen(kept.payload),
-                crate::file::raw::paged::widen(kept.len),
+                raw::paged::widen(kept.payload),
+                raw::paged::widen(kept.len),
                 write,
             );
             *self.scan.kept.get_mut(length).expect("a kept row moves no later") =
@@ -379,9 +364,7 @@ fn first_version<F: Fn(u32) -> bool>(
     versions: usize,
     before: F,
 ) -> usize {
-    crate::file::raw::paged::partition(versions, |version| {
-        before(block_at(loaded, array, base, version))
-    })
+    raw::paged::partition(versions, |version| before(block_at(loaded, array, base, version)))
 }
 
 fn version_of(array: Option<usize>, version: usize) -> Version {
@@ -421,7 +404,7 @@ struct Parts {
     /// key and each row's payload head.
     all: usize,
     /// The arena bytes a pass of every row holds at most: `all` with each Array page counted at
-    /// [`crate::file::raw::paged::SEGMENT`] times its bytes. A pass rebuilds each version
+    /// [`raw::paged::SEGMENT`] times its bytes. A pass rebuilds each version
     /// in full, at most one per block in the segment, each no larger than the stored array.
     most: usize,
 }
@@ -429,26 +412,24 @@ struct Parts {
 /// What a block-order pass over a region with `descriptor` is sized from.
 fn parts(descriptor: &Descriptor) -> Result<Parts, StoreError> {
     let Descriptor { kind, domain, counts, maxima, dictionary: _, sections: _ } = descriptor;
-    let key = KEY_LEN + crate::file::raw::paged::widen(maxima.key);
-    let row = crate::file::raw::paged::widen(length(
-        key + size(crate::file::raw::paged::native_len(*kind, u64::from(maxima.value)))?,
+    let key = KEY_LEN + raw::paged::widen(maxima.key);
+    let row = raw::paged::widen(raw::length(
+        key + raw::host_len(raw::paged::native_len(*kind, u64::from(maxima.value)))?,
     )?);
-    let blocks = crate::file::raw::paged::widen(domain.last - domain.first) + 1;
-    let fixed = 2 * crate::file::raw::paged::widen(maxima.key) + blocks * size_of::<u32>();
-    let head = size(crate::file::raw::paged::native_len(*kind, 1))?.saturating_sub(1);
-    let rows = size(counts.rows)?;
-    let arrays = size(counts.array_pages)?.saturating_mul(crate::file::raw::paged::ARRAY_PAGE);
-    let rest = size(counts.pages)?
-        .saturating_mul(crate::file::raw::paged::PAGE)
-        .saturating_add(size(counts.runs)?.saturating_mul(key))
+    let blocks = raw::paged::widen(domain.last - domain.first) + 1;
+    let fixed = 2 * raw::paged::widen(maxima.key) + blocks * size_of::<u32>();
+    let head = raw::host_len(raw::paged::native_len(*kind, 1))?.saturating_sub(1);
+    let rows = raw::host_len(counts.rows)?;
+    let arrays = raw::host_len(counts.array_pages)?.saturating_mul(raw::paged::ARRAY_PAGE);
+    let rest = raw::host_len(counts.pages)?
+        .saturating_mul(raw::paged::PAGE)
+        .saturating_add(raw::host_len(counts.runs)?.saturating_mul(key))
         .saturating_add(rows.saturating_mul(head));
     let (all, most) = (
         rest.saturating_add(arrays),
-        rest.saturating_add(
-            arrays.saturating_mul(crate::file::raw::paged::widen(crate::file::raw::paged::SEGMENT)),
-        ),
+        rest.saturating_add(arrays.saturating_mul(raw::paged::widen(raw::paged::SEGMENT))),
     );
-    Ok(Parts { rows: rows.min(crate::file::raw::paged::widen(u32::MAX)), row, fixed, all, most })
+    Ok(Parts { rows: rows.min(raw::paged::widen(u32::MAX)), row, fixed, all, most })
 }
 
 /// A block-order pass's room within `bound`: the rows it keeps at most, the arena bytes of their
@@ -469,14 +450,15 @@ fn batch(pages: &Pages<'_>, bound: PassBound) -> Result<(usize, usize, usize), S
             (capacity, most.max(row).min(row + left))
         }
     };
-    Ok((capacity, arena.min(crate::file::raw::paged::widen(u32::MAX)), fixed))
+    Ok((capacity, arena.min(raw::paged::widen(u32::MAX)), fixed))
 }
 
 /// What a budgeted block-order reader of a region with `descriptor` holds at least, its reader
 /// beside a pass of one row, and what a pass of every row adds by the descriptor's estimate.
 pub(crate) fn budget_need(descriptor: &Descriptor) -> Result<(usize, usize), StoreError> {
     let Parts { rows, row, fixed, all, most: _ } = parts(descriptor)?;
-    let Some(least) = size(descriptor.row_workspace()?)?.checked_add(fixed + row + ENTRY) else {
+    let Some(least) = raw::host_len(descriptor.row_workspace()?)?.checked_add(fixed + row + ENTRY)
+    else {
         return Err(StoreError::InsufficientMemory);
     };
     Ok((least, rows.saturating_mul(ENTRY).saturating_add(all)))
@@ -500,12 +482,11 @@ fn scan_bytes(pages: &Pages<'_>, bound: PassBound) -> Result<usize, StoreError> 
 impl Pages<'_> {
     /// Bounds one owned row, a key-order page and the chronological cursor, from the
     /// descriptor.
-    pub(crate) fn row_bounds(&self) -> Result<crate::file::raw::RowBounds, StoreError> {
+    pub(crate) fn row_bounds(&self) -> Result<raw::RowBounds, StoreError> {
         let maxima = &self.descriptor().maxima;
         let kind = self.descriptor().kind;
-        let maximum = size(
-            u64::from(maxima.key)
-                + crate::file::raw::paged::native_len(kind, u64::from(maxima.value)),
+        let maximum = raw::host_len(
+            u64::from(maxima.key) + raw::paged::native_len(kind, u64::from(maxima.value)),
         )?;
         let page = self
             .row_required()?
@@ -514,13 +495,14 @@ impl Pages<'_> {
         let Some(page) = page else { return Err(StoreError::InvalidOrder) };
         let chronological = u64::try_from(scan_bytes(self, PassBound::Batch)?)
             .expect("a workspace size fits 64 bits");
-        Ok(crate::file::raw::RowBounds { maximum, page, chronological })
+        Ok(raw::RowBounds { maximum, page, chronological })
     }
 }
 
 fn row_bytes(workspace: usize, bytes: u64) -> Result<usize, StoreError> {
-    let total =
-        workspace.checked_add(size(bytes)?).and_then(|bytes| bytes.checked_add(size_of::<Row>()));
+    let total = workspace
+        .checked_add(raw::host_len(bytes)?)
+        .and_then(|bytes| bytes.checked_add(size_of::<Row>()));
     let Some(total) = total else { return Err(StoreError::InvalidExtent) };
     Ok(total)
 }
@@ -667,7 +649,7 @@ impl<'file> KeyRows<'file> {
         let key = u64::try_from(key.key().len()).expect("a key length fits 64 bits");
         row_bytes(
             self.key_scan_bytes()?,
-            key + crate::file::raw::paged::native_len(self.pages.descriptor().kind, next.len),
+            key + raw::paged::native_len(self.pages.descriptor().kind, next.len),
         )
         .map(Some)
     }
@@ -736,7 +718,7 @@ impl<'file> KeyRows<'file> {
         };
         let (first, last) = index.blocks(page);
         if first > *self.blocks.end() || last < *self.blocks.start() {
-            return Ok(Some(At { page: length(page)?, run: 0 }));
+            return Ok(Some(At { page: raw::length(page)?, run: 0 }));
         }
         self.pages.walk_from(&mut self.decoding, &from)
     }
@@ -840,11 +822,11 @@ impl<'file> KeyRows<'file> {
                     return Ok(ControlFlow::Continue(false));
                 };
                 let index = self.pages.index();
-                let page = size(u64::from(at.page))?;
+                let page = raw::host_len(u64::from(at.page))?;
                 let (first, last) = index.blocks(page);
                 if first > *self.blocks.end() || last < *self.blocks.start() {
                     let next = match index.next_fenced(page) {
-                        Some(next) => Some(At { page: length(next)?, run: 0 }),
+                        Some(next) => Some(At { page: raw::length(next)?, run: 0 }),
                         None => None,
                     };
                     self.keyed.at = next;
@@ -904,7 +886,7 @@ impl<'file> KeyRows<'file> {
     }
 
     fn read_key<R: StorageRow>(&mut self, allowance: usize) -> Result<Vec<R>, StoreError> {
-        let limit = if self.exact { 1 } else { crate::file::raw::paged::ROWS };
+        let limit = if self.exact { 1 } else { raw::paged::ROWS };
         let output = allowance.saturating_sub(self.key_scan_bytes()?);
         let mut rows = Vec::new();
         let mut used: usize = 0;
@@ -915,10 +897,7 @@ impl<'file> KeyRows<'file> {
             let key_len =
                 self.keyed.run.as_ref().expect("next_key found a current run").key().len();
             let bytes = key_len
-                + size(crate::file::raw::paged::native_len(
-                    self.pages.descriptor().kind,
-                    next.len,
-                ))?
+                + raw::host_len(raw::paged::native_len(self.pages.descriptor().kind, next.len))?
                 + size_of::<R>();
             if used + bytes > output {
                 break;
@@ -929,7 +908,7 @@ impl<'file> KeyRows<'file> {
             let row = R::filled(
                 key,
                 next.block,
-                size(crate::file::raw::paged::native_len(self.pages.descriptor().kind, next.len))?,
+                raw::host_len(raw::paged::native_len(self.pages.descriptor().kind, next.len))?,
                 output - used,
                 |buffer| {
                     self.pages.native_into(&mut self.decoding, run, run.at(next.index), buffer)
@@ -1012,9 +991,7 @@ impl<'file> BlockRows<'file> {
         }
         let next = self.next_entry()?;
         Ok(next.map(|kept| {
-            self.chrono.key(kept).len()
-                + crate::file::raw::paged::widen(kept.len)
-                + size_of::<Row>()
+            self.chrono.key(kept).len() + raw::paged::widen(kept.len) + size_of::<Row>()
         }))
     }
 
@@ -1130,7 +1107,7 @@ impl<'file> BlockRows<'file> {
         let mut last = None;
         // A read ends with its pass, whose arena holds the last row's key.
         // Bound: append one row until the pass ends or the row or byte limit is reached.
-        while rows.len() < crate::file::raw::paged::ROWS
+        while rows.len() < raw::paged::ROWS
             && (rows.is_empty() || self.chrono.minor < self.chrono.order.len())
         {
             let Some(kept) = self.next_entry()? else { break };
@@ -1226,10 +1203,8 @@ impl<'file> BlockRows<'file> {
             }
             // reason: a Header page holds one run.
             let runs = match fences.part(at) {
-                crate::file::raw::paged::Part::Runs => usize::MAX,
-                crate::file::raw::paged::Part::Header
-                | crate::file::raw::paged::Part::More
-                | crate::file::raw::paged::Part::Values => 1,
+                raw::paged::Part::Runs => usize::MAX,
+                raw::paged::Part::Header | raw::paged::Part::More | raw::paged::Part::Values => 1,
             };
             for run in 0..runs {
                 let loaded = self
@@ -1266,11 +1241,9 @@ impl<'file> BlockRows<'file> {
         let Some((start, end)) = pass.bounds() else { return Ok(()) };
         self.keep_versions::<COUNT>(pass, &loaded, None, domain.first, start, end)?;
         for array in 0..loaded.arrays.len() {
-            let from =
-                crate::file::raw::paged::segment_start(domain, loaded.array(array).place.segment);
+            let from = raw::paged::segment_start(domain, loaded.array(array).place.segment);
             let Some((low, high)) = pass.bounds() else { break };
-            let (first, last) =
-                (low.max(from), high.min(from + (crate::file::raw::paged::SEGMENT - 1)));
+            let (first, last) = (low.max(from), high.min(from + (raw::paged::SEGMENT - 1)));
             if first > last {
                 continue;
             }
@@ -1295,7 +1268,7 @@ impl<'file> BlockRows<'file> {
     ) -> Result<(), StoreError> {
         let key = loaded.key();
         let versions = match array {
-            Some(array) => size(u64::from(loaded.resolved(array).layout.versions()))?,
+            Some(array) => raw::host_len(u64::from(loaded.resolved(array).layout.versions()))?,
             None => loaded.header.count(),
         };
         // The first version in delivery order at or past `low` (`high` in reverse).
@@ -1328,7 +1301,7 @@ impl<'file> BlockRows<'file> {
                 continue;
             }
             let version = version_of(array, version);
-            let len = size(crate::file::raw::paged::native_len(
+            let len = raw::host_len(raw::paged::native_len(
                 self.pages.descriptor().kind,
                 loaded.len(version),
             ))?;
@@ -1357,7 +1330,7 @@ impl<'file> BlockRows<'file> {
                 Some(run) => run,
                 None => {
                     let run = offset(arena.len());
-                    arena.extend(length(key.len())?.to_le_bytes());
+                    arena.extend(raw::length(key.len())?.to_le_bytes());
                     arena.extend_from_slice(key);
                     pass.head = Some(run);
                     run

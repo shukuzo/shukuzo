@@ -210,7 +210,7 @@ fn compile_arm(
     block: u32,
     charge: &mut Charge,
 ) -> Result<Payload, DecodeError> {
-    let Definition::Error(wire) = arm.resolved.definition.as_ref() else {
+    let Definition::Error(wire) = arm.resolved.definition().as_ref() else {
         return Err(DecodeError::InvalidModule {
             block,
             reason: format!("{}.{} is not an error declaration", arm.pallet, arm.name)

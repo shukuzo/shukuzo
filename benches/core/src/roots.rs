@@ -29,7 +29,7 @@ fn measure<T: TypeInfo + 'static>(shape: &str) {
         .map(|ty| {
             let wire = runtime.tree(ty.id).unwrap();
             let mut charge = Charge::default();
-            let decl = Declaration::bound(&format!("type_{}", ty.id), (&wire).into(), &mut charge)
+            let decl = Declaration::bound(&format!("type_{}", ty.id), &(&wire).into(), &mut charge)
                 .unwrap();
             let domain = Domain::new_charged(&[decl], &mut charge).unwrap();
             (ty.id, Arc::clone(domain.field()))
@@ -57,7 +57,7 @@ fn measure<T: TypeInfo + 'static>(shape: &str) {
                     .iter()
                     .map(|&(name, id)| {
                         let wire = runtime.tree(id).unwrap();
-                        let decl = Declaration::bound(name, (&wire).into(), &mut charge).unwrap();
+                        let decl = Declaration::bound(name, &(&wire).into(), &mut charge).unwrap();
                         let domain = Domain::new_charged(&[decl], &mut charge).unwrap();
                         (id, Arc::clone(domain.field()))
                     })

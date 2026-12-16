@@ -290,8 +290,8 @@ pub(crate) fn produce(
             &state,
             crate::close::Region { kind, rows: None },
             range.clone(),
-            temporary.as_file_mut(),
             None,
+            temporary.as_file_mut(),
         )?;
         if written.is_none() {
             return Err(StoreError::MissingHistory { block: from });

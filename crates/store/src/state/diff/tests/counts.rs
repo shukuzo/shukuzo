@@ -146,12 +146,12 @@ fn exhausted_file_difference_releases_its_decoder() {
         crate::generation::Generation::new(std::sync::Arc::new(event_listener::Event::new()));
     generation
         .append(&[std::sync::Arc::new(
-            crate::changes::Changes::new(
+            crate::changes::Changes::try_new(
                 67,
                 StateVersion::V1,
                 vec![(Vec::from(b"z1"), None), (Vec::from(b"z2"), None)],
                 Vec::new(),
-                Vec::new(),
+                &[],
             )
             .unwrap(),
         )])
@@ -212,12 +212,12 @@ fn append_keys(early: &crate::generation::Generation, late: &crate::generation::
     {
         generation
             .append(&[std::sync::Arc::new(
-                crate::changes::Changes::new(
+                crate::changes::Changes::try_new(
                     number,
                     StateVersion::V1,
                     keys.into_iter().map(|key| (key, None)).collect(),
                     Vec::new(),
-                    Vec::new(),
+                    &[],
                 )
                 .unwrap(),
             )])

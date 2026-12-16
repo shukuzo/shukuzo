@@ -1,3 +1,5 @@
+//! Finality: authority sets, justifications and warp proofs.
+
 use core::fmt;
 use core::ops::ControlFlow;
 use std::borrow::Cow;
@@ -480,7 +482,7 @@ fn block_file(
 /// The header of `payload`, a Block-file row's payload at `number`, and the encoded
 /// `block::Proofs` it keeps, undecoded.
 fn payload_header(payload: &[u8], number: u32) -> Result<(Header, Option<&[u8]>), StoreError> {
-    let (header, proofs) = file::block_payload(payload)?;
+    let (header, proofs) = file::raw::block_payload(payload)?;
     Ok((header_number(Header::decode_all(&mut &*header)?, number)?, proofs))
 }
 
@@ -2030,7 +2032,7 @@ pub(crate) fn decoded_row_at(
     appended: Option<u64>,
     admit: &mut shukuzo_core::memory::Charge,
 ) -> Result<Row, StoreError> {
-    let (encoded, proofs) = file::block_payload(&payload)?;
+    let (encoded, proofs) = file::raw::block_payload(&payload)?;
     let start = encoded.as_ptr().addr() - payload.as_ptr().addr();
     let end = start + encoded.len();
     admission(admit, payload.capacity())?;

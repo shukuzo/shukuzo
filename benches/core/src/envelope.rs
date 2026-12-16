@@ -11,7 +11,7 @@ use arrow::datatypes::{DataType, Field, Fields};
 use frame_decode::extrinsics::ExtrinsicType;
 use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v16};
 use parity_scale_codec::{Compact, Decode as _, Encode as _};
-use shukuzo_core::decode::program::Binding;
+use shukuzo_core::decode::program::declared::Binding;
 use shukuzo_core::extrinsic;
 use shukuzo_core::extrinsic::table::{self, DeclaredBody, Signer};
 use shukuzo_core::memory::Charge;
@@ -32,7 +32,7 @@ mod calls;
 use calls::{Call, SystemCall};
 
 pub(crate) struct Extrinsics {
-    pub wire: Wire<extrinsic::Envelope>,
+    pub wire: Wire<extrinsic::Envelope<Tree>>,
     pub outer: [Option<Arc<Wire<Tree>>>; 2],
     pub selected: Fields,
     pub body: DeclaredBody,
@@ -75,7 +75,7 @@ impl Extrinsics {
         let field_for = |name: &str, tree: &Tree, nullable: bool, charge: &mut Charge| {
             let decl = Declaration::bound(
                 name,
-                Binding { tree, definitions: &wire.definitions, outer: outer_refs },
+                &Binding { tree, definitions: &wire.definitions, outer: outer_refs },
                 charge,
             )
             .unwrap();

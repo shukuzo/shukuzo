@@ -362,7 +362,7 @@ fn published_consensus_follows_queued_finality() {
             }
             assert_eq!(service.parts.client.info().best_hash, second.hash());
             assert_eq!(
-                matches!(publication.borrow().as_ref(), service::ConsensusMode::Babe(_)),
+                matches!(publication.borrow().as_ref(), service::consensus::ConsensusMode::Babe(_)),
                 babe_best
             );
             let proof = sync::justify(target, &generated::SEED, 0);
@@ -393,7 +393,7 @@ fn published_consensus_follows_queued_finality() {
             };
             imports(&mut service, &successor).await;
             assert_eq!(
-                matches!(publication.borrow().as_ref(), service::ConsensusMode::Babe(_)),
+                matches!(publication.borrow().as_ref(), service::consensus::ConsensusMode::Babe(_)),
                 !babe_best,
                 "the import after finality publishes the finalized chain's engine"
             );

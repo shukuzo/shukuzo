@@ -17,7 +17,8 @@ use sp_core::crypto::{ByteArray as _, key_types};
 use sp_keystore::KeystorePtr;
 
 use crate::rpc::RpcError;
-use crate::service::{Client, ConsensusMode};
+use crate::service::Client;
+use crate::service::consensus::ConsensusMode;
 
 type Claims = BTreeMap<AuthorityId, EpochAuthorship>;
 

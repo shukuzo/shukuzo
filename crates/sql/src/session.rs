@@ -8,6 +8,7 @@ use arrow::array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
 use arrow::datatypes::SchemaRef;
 use arrow::error::ArrowError;
 use datafusion::catalog::{CatalogProviderList, MemoryCatalogProviderList};
+use datafusion::common::metadata::ScalarAndMetadata;
 use datafusion::common::{DataFusionError, ParamValues, TableReference};
 use datafusion::execution::context::SessionConfig;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
@@ -371,7 +372,7 @@ fn declare(
     head: Finalized,
 ) -> Result<Arc<Declaration>, DataFusionError> {
     let revision = view.revision();
-    let tables = Arc::new(Tables::new(view, head)?);
+    let tables = Arc::new(Tables::new(view, head));
     let declared = view
         .declaration_key(tables.head.header().number)
         .map_err(crate::error::external("declarations"))?;
@@ -653,6 +654,8 @@ impl Session {
         ))
     }
 
+    /// Parameters bind by position, starting at `$1`.
+    ///
     /// The reader's schema states `shukuzo.status` once as JSON metadata, and its batches share
     /// it. Consume this blocking reader on a blocking thread while its Tokio runtime runs. Results
     /// are complete only at successful end, and a failure is carried in its
@@ -662,7 +665,7 @@ impl Session {
     pub async fn execute(
         self,
         sql: &str,
-        parameters: ParamValues,
+        parameters: Vec<ScalarAndMetadata>,
     ) -> Result<Box<dyn RecordBatchReader + Send>, DataFusionError> {
         let pool = Arc::clone(&self.state.runtime_env().memory_pool);
         let mut stream = self.stream(sql, parameters).await?;
@@ -698,7 +701,7 @@ impl Session {
     pub(crate) async fn stream(
         self,
         sql: &str,
-        parameters: ParamValues,
+        parameters: Vec<ScalarAndMetadata>,
     ) -> Result<SendableRecordBatchStream, DataFusionError> {
         #[expect(
             clippy::disallowed_methods,
@@ -714,7 +717,7 @@ impl Session {
     pub(crate) async fn schema(
         self,
         sql: &str,
-        parameters: ParamValues,
+        parameters: Vec<ScalarAndMetadata>,
     ) -> Result<exported::SchemaResult, DataFusionError> {
         control::contained_future(self.schema_inner(sql, parameters)).await
     }
@@ -722,7 +725,7 @@ impl Session {
     async fn stream_inner(
         mut self,
         sql: &str,
-        parameters: ParamValues,
+        parameters: Vec<ScalarAndMetadata>,
         started: std::time::Instant,
     ) -> Result<SendableRecordBatchStream, DataFusionError> {
         let (plan, statement) = self.prepare_inner(sql, parameters, Relations::Named).await?;
@@ -789,7 +792,7 @@ impl Session {
     async fn schema_inner(
         mut self,
         sql: &str,
-        parameters: ParamValues,
+        parameters: Vec<ScalarAndMetadata>,
     ) -> Result<exported::SchemaResult, DataFusionError> {
         let (plan, statement) = self.prepare_inner(sql, parameters, Relations::Declared).await?;
         let schema = execution::physical_plan(&self.state, &plan).await?.schema();
@@ -828,16 +831,15 @@ impl Session {
     async fn prepare_inner(
         &mut self,
         sql: &str,
-        parameters: ParamValues,
+        parameters: Vec<ScalarAndMetadata>,
         relations: Relations,
     ) -> Result<(LogicalPlan, Arc<tables::Statement>), DataFusionError> {
         let view = self.declared.tables.store.read_view();
         self.refresh_head(&view)?;
         self.state.mark_start_execution();
         let mut statement = statement(&self.state, sql, self.declared.tables.head.header().number)?;
-        let ParamValues::List(values) = &parameters else {
-            return Err(DataFusionError::External(Box::new(SqlError::NamedParameters)));
-        };
+        let count = parameters.len();
+        let parameters = ParamValues::List(parameters);
         check_function_placeholders(&statement, &parameters)?;
         let mode = if relations == Relations::Declared || describes(&statement) {
             Relations::Declared
@@ -850,7 +852,7 @@ impl Session {
         let prepared = Arc::new(tables::Statement::new(
             Arc::clone(&self.declared.tables),
             view,
-            parameters.clone(),
+            parameters,
             &self.state,
             mode,
         ));
@@ -876,12 +878,12 @@ impl Session {
             .get_extension::<planner::VersionPlanner>()
             .expect("each session registers a version planner");
         let bound = versions.bind(Arc::clone(&prepared));
-        let planned = planner::plan(&self.state, statement, values.len()).await;
+        let planned = planner::plan(&self.state, statement, count).await;
         drop(bound);
         *self.state.config_mut() = original_config;
         let discover = if self.information_schema { Some(&self.state) } else { None };
         let (plan, read) = planned?;
-        let plan = read.bind(plan, &parameters, discover)?;
+        let plan = read.bind(plan, &prepared.parameters, discover)?;
         let plan = tables::materialize(&self.state, &prepared, plan)?;
         Ok((plan, prepared))
     }

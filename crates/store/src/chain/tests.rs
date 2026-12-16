@@ -1,11 +1,11 @@
 use std::path::Path;
 
-use crate::StoreError;
-use crate::chain::Request;
 use sc_consensus_grandpa::AuthoritySetHardFork;
 use serde_json::json;
-use shukuzo_test_support::runtime::executor;
-use shukuzo_test_support::{generated, spec};
+use shukuzo_test_support::{generated, runtime, spec};
+
+use crate::StoreError;
+use crate::chain::Request;
 
 /// The SDK's descriptors of a chain's `forks`, which the test documents are built from.
 pub(crate) fn sdk_forks(
@@ -32,7 +32,7 @@ pub(crate) fn chain_with_blocks_per_file(
 ) -> Request {
     Request::new(
         &spec::small(hard_forks),
-        &executor(),
+        &runtime::executor(),
         Some(core::num::NonZeroU32::new(blocks_per_file).unwrap()),
         None,
     )
@@ -41,9 +41,14 @@ pub(crate) fn chain_with_blocks_per_file(
 }
 
 pub(crate) fn finney(hard_forks: &[AuthoritySetHardFork<shukuzo_core::block::Block>]) -> Request {
-    Request::new(&spec::finney(hard_forks), &executor(), core::num::NonZeroU32::new(4096), None)
-        .unwrap()
-        .0
+    Request::new(
+        &spec::finney(hard_forks),
+        &runtime::executor(),
+        core::num::NonZeroU32::new(4096),
+        None,
+    )
+    .unwrap()
+    .0
 }
 
 /// The SDK chain spec of `sdk_chain_spec_starts_at_genesis_set`, its genesis changed by the top
@@ -69,7 +74,7 @@ fn resources() -> crate::Resources {
 /// The chain `document` types on the first startup of a store at `path`, which makes the store.
 fn first_startup(path: &Path, document: &[u8]) -> Request {
     let admission = crate::Store::admit_to_create(path, 64 << 20_u32).unwrap();
-    let (chain, _) = Request::new(document, &executor(), None, admission.chain()).unwrap();
+    let (chain, _) = Request::new(document, &runtime::executor(), None, admission.chain()).unwrap();
     let store = admission
         .accept(
             chain.clone(),
@@ -92,7 +97,7 @@ fn token_properties_require_the_declared_scalar_types() {
     document["id"] = json!("test-id");
     document["properties"] = json!({"tokenSymbol": "UNIT", "tokenDecimals": 255});
     let bytes = serde_json::to_vec(&document).unwrap();
-    let chain = Request::new(&bytes, &executor(), None, None).unwrap().0.create();
+    let chain = Request::new(&bytes, &runtime::executor(), None, None).unwrap().0.create();
     assert_eq!(chain.id(), "test-id");
     assert_eq!(chain.token_symbol(), Some("UNIT"));
     assert_eq!(chain.token_decimals(), Some(u8::MAX));
@@ -105,7 +110,7 @@ fn token_properties_require_the_declared_scalar_types() {
     ] {
         document["properties"] = json!({name: value});
         let bytes = serde_json::to_vec(&document).unwrap();
-        let error = Request::new(&bytes, &executor(), None, None).unwrap_err();
+        let error = Request::new(&bytes, &runtime::executor(), None, None).unwrap_err();
         assert!(
             matches!(error, StoreError::ParseChainSpec(source) if source.to_string().contains(name))
         );
@@ -120,7 +125,7 @@ fn ss58_format_is_imported_once() {
         document["properties"]["ss58Format"] = format.clone();
         let error = Request::new(
             &serde_json::to_vec(&document).unwrap(),
-            &executor(),
+            &runtime::executor(),
             core::num::NonZeroU32::new(32),
             None,
         )
@@ -140,13 +145,15 @@ fn sdk_chain_spec_starts_at_genesis_set() {
     let _ = document.as_object_mut().unwrap().remove("shukuzo").unwrap();
     let (chain, _) = Request::new(
         &serde_json::to_vec(&document).unwrap(),
-        &executor(),
+        &runtime::executor(),
         core::num::NonZeroU32::new(32),
         None,
     )
     .unwrap();
     let declared =
-        Request::new(&declared, &executor(), core::num::NonZeroU32::new(32), None).unwrap().0;
+        Request::new(&declared, &runtime::executor(), core::num::NonZeroU32::new(32), None)
+            .unwrap()
+            .0;
     let [fork] = chain.extension().hard_forks() else { panic!("one hard fork") };
     assert_eq!(fork.set_id, 0);
     assert_eq!(fork.block, (generated::genesis().hash(), 0));
@@ -157,12 +164,12 @@ fn sdk_chain_spec_starts_at_genesis_set() {
 #[test]
 fn blocks_per_file_requires_whole_open_files() {
     let document = spec::small(&[spec::small_genesis()]);
-    let (created, _) = Request::new(&document, &executor(), None, None).unwrap();
+    let (created, _) = Request::new(&document, &runtime::executor(), None, None).unwrap();
     assert_eq!(created.create().blocks_per_file(), crate::chain::DEFAULT_BLOCKS_PER_FILE.get());
     for blocks in [1, 3, 16, 31, 33, u32::MAX] {
         let error = Request::new(
             &document,
-            &executor(),
+            &runtime::executor(),
             Some(core::num::NonZeroU32::new(blocks).unwrap()),
             None,
         )
@@ -206,7 +213,7 @@ fn first_startup_derives_genesis_hard_forks() {
     let directory = shukuzo_test_utils::directory::scratch();
     let chain = first_startup(&directory.path().join("store"), &undeclared(&[]));
     let declared = generated::document(&[(generated::genesis().hash(), 0)]);
-    let declared = Request::new(&declared, &executor(), None, None).unwrap().0;
+    let declared = Request::new(&declared, &runtime::executor(), None, None).unwrap().0;
     assert_eq!(chain.hard_forks(), declared.hard_forks());
 }
 
@@ -218,10 +225,11 @@ fn existing_store_reopens_its_chain_and_refuses_another_genesis() {
     let document = undeclared(&[]);
     let created = first_startup(&path, &document);
     let admission = crate::Store::admit_directory(&path, 64 << 20_u32).unwrap();
-    let (chain, _) = Request::new(&document, &executor(), None, admission.chain()).unwrap();
+    let (chain, _) =
+        Request::new(&document, &runtime::executor(), None, admission.chain()).unwrap();
     assert_eq!(chain.hard_forks(), created.hard_forks());
     let other = undeclared(&[("0x00", "0x00")]);
-    let (other, _) = Request::new(&other, &executor(), None, admission.chain()).unwrap();
+    let (other, _) = Request::new(&other, &runtime::executor(), None, admission.chain()).unwrap();
     let refused = admission.open_existing(other, resources()).map(drop);
     let genesis = created.genesis().hash();
     assert!(matches!(refused, Err(StoreError::ChainMismatch { genesis: kept }) if kept == genesis));

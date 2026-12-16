@@ -9,6 +9,7 @@ use parking_lot::Mutex;
 use sc_client_api::backend::NewBlockState;
 use sp_state_machine::StorageCollection;
 
+use crate::limits;
 use crate::store::backend::tests::Signed;
 use crate::store::drain::tests::History;
 
@@ -93,7 +94,7 @@ fn shape(synced: &[Synced]) -> Vec<Synced> {
 /// A finality batch syncs the slots once before the two chain database syncs.
 #[test]
 fn a_finality_batch_syncs_the_chain_database_twice_whatever_its_length() {
-    for blocks in [1, crate::store::SEGMENT_BLOCKS, 2 * crate::store::SEGMENT_BLOCKS] {
+    for blocks in [1, limits::SEGMENT_BLOCKS, 2 * limits::SEGMENT_BLOCKS] {
         let mut chain = Signed::new();
         // No file range ends within the batch.
         chain.blocks_per_file = 4096;
@@ -164,7 +165,7 @@ fn maintenance_syncs(directory: &Path) -> &'static [Synced] {
 /// then makes each database's storage release durable where the filesystem supports it.
 #[test]
 fn closing_a_range_syncs_its_files_and_publishes_before_releasing_storage() {
-    let blocks = crate::store::SEGMENT_BLOCKS;
+    let blocks = limits::SEGMENT_BLOCKS;
     let key = |index: u32| [[7; 32].as_slice(), &index.to_be_bytes()].concat();
     let written = |number: u32| -> StorageCollection {
         (0..64).map(|write| (key((number * 64 + write) % 4096), Some(number.encode()))).collect()

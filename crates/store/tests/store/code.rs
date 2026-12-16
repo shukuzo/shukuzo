@@ -8,7 +8,7 @@ use arrow::array::{Array as _, ArrayRef, AsArray as _, FixedSizeBinaryBuilder, R
 use arrow::datatypes::{DataType, Field, Fields};
 use frame_metadata::{RuntimeMetadataPrefixed, v14};
 use parity_scale_codec::{Compact, Encode, Output};
-use scale_info::meta_type;
+use redb::ReadableDatabase as _;
 use serde_json::{Value, json};
 use shukuzo_core::block::Header;
 use shukuzo_core::decode::program::Program;
@@ -28,14 +28,12 @@ use shukuzo_test_utils::directory::Scratch;
 use shukuzo_test_utils::vectors;
 use sp_core::traits::CallContext;
 use sp_core::{H256, Pair as _};
-use sp_crypto_hashing::twox_128;
 use sp_runtime::OpaqueExtrinsic;
 use sp_runtime::generic::UncheckedExtrinsic;
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::Backend as _;
 use sp_state_machine::backend::BackendRuntimeCode;
-use sp_storage::StateVersion;
-use sp_storage::well_known_keys::{CODE, HEAP_PAGES};
+use sp_storage::{StateVersion, well_known_keys};
 use sp_trie::{LayoutV1, TrieConfiguration as _};
 
 use crate::support::gap;
@@ -144,7 +142,13 @@ fn metadata_runtime(
     encoded: scale_info::MetaType,
     hasher: v14::StorageHasher,
 ) -> Vec<u8> {
-    storage_runtime(spec, encoded, meta_type::<u32>(), vec![hasher], meta_type::<u32>())
+    storage_runtime(
+        spec,
+        encoded,
+        scale_info::meta_type::<u32>(),
+        vec![hasher],
+        scale_info::meta_type::<u32>(),
+    )
 }
 
 fn storage_runtime(
@@ -177,7 +181,11 @@ fn storage_runtime(
                     v14::StorageEntryMetadata {
                         name: "Hashed",
                         modifier: v14::StorageEntryModifier::Optional,
-                        ty: v14::StorageEntryType::Map { hashers, key, value: meta_type::<u64>() },
+                        ty: v14::StorageEntryType::Map {
+                            hashers,
+                            key,
+                            value: scale_info::meta_type::<u64>(),
+                        },
                         default: Vec::new(),
                         docs: Vec::new(),
                     },
@@ -190,11 +198,11 @@ fn storage_runtime(
             index: 0,
         }],
         v14::ExtrinsicMetadata {
-            ty: meta_type::<UncheckedExtrinsic<(), (), (), ()>>(),
+            ty: scale_info::meta_type::<UncheckedExtrinsic<(), (), (), ()>>(),
             version: 4,
             signed_extensions: Vec::new(),
         },
-        meta_type::<()>(),
+        scale_info::meta_type::<()>(),
     );
     metadata_code(spec, 1, RuntimeMetadataPrefixed::from(metadata))
 }
@@ -373,10 +381,16 @@ static RECORDED_STATES: std::sync::LazyLock<RecordedStates> = std::sync::LazyLoc
         "739c4e2fd73553e1f28e3eb3559111ffc78b19067d371af24a28d036460c8c77"
     );
     let states = [
-        BTreeMap::from([(CODE.to_vec(), old.clone())]),
-        BTreeMap::from([(CODE.to_vec(), old.clone()), (HEAP_PAGES.to_vec(), 8192_u64.encode())]),
-        BTreeMap::from([(CODE.to_vec(), old), (HEAP_PAGES.to_vec(), 4096_u64.encode())]),
-        BTreeMap::from([(CODE.to_vec(), new)]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), old.clone())]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), old.clone()),
+            (well_known_keys::HEAP_PAGES.to_vec(), 8192_u64.encode()),
+        ]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), old),
+            (well_known_keys::HEAP_PAGES.to_vec(), 4096_u64.encode()),
+        ]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), new)]),
     ];
     let roots = states.each_ref().map(LayoutV1::<BlakeTwo256>::trie_root);
     RecordedStates {
@@ -954,7 +968,7 @@ fn compile_body(
                       tree: &declaration::Tree,
                       charge: &mut shukuzo_core::memory::Charge| {
         let binding = resolved.bind(tree, &envelope.definitions)?;
-        let decl = Declaration::bound(name, binding, charge).unwrap();
+        let decl = Declaration::bound(name, &binding, charge).unwrap();
         Ok::<_, StoreError>(Domain::new_charged(&[decl], charge).unwrap().field().as_ref().clone())
     };
     let address = align_tree("address", &envelope.root.components[0], charge)?.with_nullable(true);
@@ -1014,7 +1028,7 @@ fn decode_declared_storage(
         };
         if reversible {
             let binding = resolved.bind(&storage.root.keys[position], &storage.definitions)?;
-            let decl = Declaration::bound(&name, binding, charge).unwrap();
+            let decl = Declaration::bound(&name, &binding, charge).unwrap();
             let domain = Domain::new_charged(&[decl], charge).unwrap();
             let program = Program::declared(&binding, &domain.selection(), charge).unwrap();
             let mut decoder = program.decoder(rows, charge)?;
@@ -1071,7 +1085,7 @@ fn decode_declared_storage(
     columns.push(Arc::clone(batch.column(2)));
 
     let binding = resolved.bind(&storage.root.value, &storage.definitions)?;
-    let decl = Declaration::bound("value", binding, charge).unwrap();
+    let decl = Declaration::bound("value", &binding, charge).unwrap();
     let domain = Domain::new_charged(&[decl], charge).unwrap();
     let program = Program::declared(&binding, &domain.selection(), charge).unwrap();
     let raw_values = batch.column(3).as_binary::<i32>();
@@ -1121,7 +1135,9 @@ fn typed_rows(
                 state,
                 &mut charge,
             )?;
-            if let Some((_, Held::Typed { declared: Some((resolved, _)), .. })) = found.last() {
+            if let Some((_, Held::Typed { declared: Some((resolved, _)), retained: _ })) =
+                found.last()
+            {
                 let body = compile_body(resolved, &mut charge)?;
                 let raw = batch.column(3).as_binary::<i32>();
                 let values: Vec<Option<&[u8]>> = (0..batch.num_rows())
@@ -1150,7 +1166,9 @@ fn typed_rows(
                 state,
                 &mut charge,
             )?;
-            if let Some((_, Held::Typed { declared: Some((resolved, _)), .. })) = found.last() {
+            if let Some((_, Held::Typed { declared: Some((resolved, _)), retained: _ })) =
+                found.last()
+            {
                 output.push(decode_declared_storage(resolved, &batch, &mut charge)?);
                 continue;
             }
@@ -1169,8 +1187,8 @@ fn typed_rows(
 #[test]
 fn materialized_changes_require_their_parent() {
     let initial = BTreeMap::from([(
-        CODE.to_vec(),
-        metadata_runtime(1, meta_type::<u32>(), v14::StorageHasher::Identity),
+        well_known_keys::CODE.to_vec(),
+        metadata_runtime(1, scale_info::meta_type::<u32>(), v14::StorageHasher::Identity),
     )]);
     let mut first = initial.clone();
     let _ = first.insert(b"a".to_vec(), vec![1]);
@@ -1251,7 +1269,10 @@ fn code_selection_pinned() {
     for (index, selections) in held.iter().enumerate() {
         let selected = &selections[0];
         assert_eq!(selected.at(), (index as u32, headers[index].hash()));
-        assert_eq!(selected.code().hash(), sp_crypto_hashing::blake2_256(&states[index][CODE]));
+        assert_eq!(
+            selected.code().hash(),
+            sp_crypto_hashing::blake2_256(&states[index][well_known_keys::CODE])
+        );
     }
 
     let (mut snapshots, mut snapshot_stores) = (0, 0);
@@ -1278,9 +1299,13 @@ fn code_selection_pinned() {
         let version = substitute.version().spec_version;
         let candidate = runtime(version, "different-spec-name");
         let different = runtime(version + 1, "different-spec-name");
-        let stored = BTreeMap::from([(CODE.to_vec(), candidate.clone())]);
-        let states =
-            [stored.clone(), stored.clone(), BTreeMap::from([(CODE.to_vec(), different)]), stored];
+        let stored = BTreeMap::from([(well_known_keys::CODE.to_vec(), candidate.clone())]);
+        let states = [
+            stored.clone(),
+            stored.clone(),
+            BTreeMap::from([(well_known_keys::CODE.to_vec(), different)]),
+            stored,
+        ];
         // reason: the substitute executes the block after its own, which writes `:code` in the
         // state version the substitute declares.
         let layout = substitute.version().state_version();
@@ -1313,13 +1338,15 @@ fn code_selection_pinned() {
                 crate::budget().charge(0).unwrap(),
             )
             .unwrap();
-            let kind = Kind::Storage(Storage::Snapshot(Entry::Main(Entry::of(CODE).into_owned())));
-            let code = &states[index][CODE];
+            let kind = Kind::Storage(Storage::Snapshot(Entry::Main(
+                Entry::of(well_known_keys::CODE).into_owned(),
+            )));
+            let code = &states[index][well_known_keys::CODE];
             let mut payload = vec![2];
             payload.extend((code.len() as u32).to_le_bytes());
             payload.extend(code);
             let row = shukuzo_store::file::Row::new(
-                CODE,
+                well_known_keys::CODE,
                 headers[index].number,
                 &payload,
                 crate::budget().limit(),
@@ -1355,7 +1382,7 @@ fn code_selection_pinned() {
                 let selected = snapshot.code(context).unwrap();
                 // reason: a substitute replaces only its declared spec version from its first block.
                 let eligible = index > 0 && index != 2;
-                let key = CODE;
+                let key = well_known_keys::CODE;
                 assert_eq!(selected.substitute(), eligible.then_some(from));
                 expected[which].push((selected.code().hash(), selected.substitute()));
                 assert_eq!(
@@ -1404,11 +1431,11 @@ fn code_selection_pinned() {
 #[test]
 fn code_selection_errors_are_exact() {
     // reason: closing genesis before block 1 types its snapshot with this metadata.
-    let valid = metadata_runtime(7, meta_type::<u32>(), v14::StorageHasher::Identity);
+    let valid = metadata_runtime(7, scale_info::meta_type::<u32>(), v14::StorageHasher::Identity);
     for code in [Vec::new(), vec![1, 2, 3]] {
         let states = [
-            BTreeMap::from([(CODE.to_vec(), valid.clone())]),
-            BTreeMap::from([(CODE.to_vec(), code)]),
+            BTreeMap::from([(well_known_keys::CODE.to_vec(), valid.clone())]),
+            BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]),
         ];
         let (_directory, store, headers, mut authority, _) = history(&states, 0, json!({}));
         let finalized = authority.advance(&headers[1..], None).unwrap().unwrap();
@@ -1416,9 +1443,9 @@ fn code_selection_errors_are_exact() {
         assert!(matches!(refused, Err(ref error) if error.kind() == ErrorKind::Source));
     }
     let states = vec![
-        BTreeMap::from([(CODE.to_vec(), valid.clone())]),
-        BTreeMap::from([(CODE.to_vec(), valid.clone())]),
-        BTreeMap::from([(CODE.to_vec(), valid)]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), valid.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), valid.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), valid)]),
         BTreeMap::new(),
     ];
     let (_directory, store, headers, mut authority, document) = history(&states, 0, json!({}));
@@ -1441,19 +1468,26 @@ fn code_selection_errors_are_exact() {
 /// and without a code substitute, and a pruned block has no code source.
 #[test]
 fn kept_code_history_survives_closing_reopening_and_pruning() {
-    let old = metadata_runtime(1, meta_type::<u32>(), v14::StorageHasher::Identity);
-    let new = metadata_runtime(2, meta_type::<u64>(), v14::StorageHasher::Identity);
-    let substitute = metadata_runtime(1, meta_type::<u16>(), v14::StorageHasher::Identity);
+    let old = metadata_runtime(1, scale_info::meta_type::<u32>(), v14::StorageHasher::Identity);
+    let new = metadata_runtime(2, scale_info::meta_type::<u64>(), v14::StorageHasher::Identity);
+    let substitute =
+        metadata_runtime(1, scale_info::meta_type::<u16>(), v14::StorageHasher::Identity);
     let mut states = vec![
-        BTreeMap::from([(CODE.to_vec(), old.clone()), (b"pruned row".to_vec(), b"old".to_vec())]),
-        BTreeMap::from([(CODE.to_vec(), old.clone()), (HEAP_PAGES.to_vec(), 8192_u64.encode())]),
-        BTreeMap::from([(CODE.to_vec(), new.clone())]),
-        BTreeMap::from([(CODE.to_vec(), old.clone())]),
-        BTreeMap::from([(CODE.to_vec(), old.clone())]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), old.clone()),
+            (b"pruned row".to_vec(), b"old".to_vec()),
+        ]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), old.clone()),
+            (well_known_keys::HEAP_PAGES.to_vec(), 8192_u64.encode()),
+        ]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), new.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), old.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), old.clone())]),
     ];
     for number in 33_u32..=65 {
         states.push(BTreeMap::from([
-            (CODE.to_vec(), old.clone()),
+            (well_known_keys::CODE.to_vec(), old.clone()),
             (b"pruned row".to_vec(), number.encode()),
         ]));
     }
@@ -1515,7 +1549,7 @@ fn kept_code_history_survives_closing_reopening_and_pruning() {
                     .take(5)
                     .enumerate()
                     .map(|(index, values)| {
-                        (28 + index as u32, Some(BlakeTwo256::hash(&values[CODE])))
+                        (28 + index as u32, Some(BlakeTwo256::hash(&values[well_known_keys::CODE])))
                     })
                     .collect();
                 assert_eq!(actual, expected);
@@ -1534,7 +1568,11 @@ fn kept_code_history_survives_closing_reopening_and_pruning() {
                         assert_eq!(selected.context(), context);
                         let replaced = substituted && point != 0 && point != 2;
                         assert_eq!(selected.substitute(), replaced.then_some(29));
-                        let bytes = if replaced { &substitute } else { &states[point][CODE] };
+                        let bytes = if replaced {
+                            &substitute
+                        } else {
+                            &states[point][well_known_keys::CODE]
+                        };
                         assert_eq!(
                             selected.code().hash(),
                             BlakeTwo256::hash(bytes).to_fixed_bytes()
@@ -1679,7 +1717,7 @@ fn kept_code_history_survives_closing_reopening_and_pruning() {
         let names = &availability.as_slice()[0].available;
         assert!(names.contains(&entry), "substituted {substituted}");
         assert!(
-            names.contains(&Entry::Main(Entry::of(CODE).into_owned())),
+            names.contains(&Entry::Main(Entry::of(well_known_keys::CODE).into_owned())),
             "substituted {substituted}"
         );
         assert_eq!(store.value(&headers[4].hash(), b"pruned row").unwrap(), None);
@@ -1769,8 +1807,9 @@ fn kept_code_history_survives_closing_reopening_and_pruning() {
 /// values read in its types, and from then on a spec moving it is refused.
 #[test]
 fn a_substitute_added_past_the_head_is_read_once_reached() {
-    let stored = metadata_runtime(1, meta_type::<u32>(), v14::StorageHasher::Identity);
-    let substitute = metadata_runtime(1, meta_type::<u64>(), v14::StorageHasher::Identity);
+    let stored = metadata_runtime(1, scale_info::meta_type::<u32>(), v14::StorageHasher::Identity);
+    let substitute =
+        metadata_runtime(1, scale_info::meta_type::<u64>(), v14::StorageHasher::Identity);
     let hashes = [&stored, &substitute].map(|code| sp_crypto_hashing::blake2_256(code));
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Encoded");
     let wide = u64::from(u32::MAX) + 1;
@@ -1779,7 +1818,7 @@ fn a_substitute_added_past_the_head_is_read_once_reached() {
     let states = (0..BLOCKS_PER_FILE)
         .map(|block| {
             BTreeMap::from([
-                (CODE.to_vec(), stored.clone()),
+                (well_known_keys::CODE.to_vec(), stored.clone()),
                 (
                     key.to_vec(),
                     match block {
@@ -1811,8 +1850,8 @@ fn a_substitute_added_past_the_head_is_read_once_reached() {
         .unwrap()
         .into_iter()
         .map(|(state, held)| match held {
-            Held::Typed { declared: Some((_, code)), .. } => (state, code),
-            Held::Typed { declared: None, .. } | Held::Unread(_) | Held::Untyped(_) => {
+            Held::Typed { declared: Some((_, code)), retained: _ } => (state, code),
+            Held::Typed { declared: None, retained: _ } | Held::Unread(_) | Held::Untyped(_) => {
                 panic!("state {state} declares no type: {held:?}")
             }
         })
@@ -1881,13 +1920,16 @@ fn entry_records(
 
 #[test]
 fn kept_code_matches_imported_head() {
-    let old = metadata_runtime(1, meta_type::<u32>(), v14::StorageHasher::Identity);
-    let new = metadata_runtime(2, meta_type::<u64>(), v14::StorageHasher::Identity);
+    let old = metadata_runtime(1, scale_info::meta_type::<u32>(), v14::StorageHasher::Identity);
+    let new = metadata_runtime(2, scale_info::meta_type::<u64>(), v14::StorageHasher::Identity);
     let states = [
-        BTreeMap::from([(CODE.to_vec(), old.clone())]),
-        BTreeMap::from([(CODE.to_vec(), old), (HEAP_PAGES.to_vec(), 8192_u64.encode())]),
-        BTreeMap::from([(CODE.to_vec(), new.clone())]),
-        BTreeMap::from([(CODE.to_vec(), new)]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), old.clone())]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), old),
+            (well_known_keys::HEAP_PAGES.to_vec(), 8192_u64.encode()),
+        ]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), new.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), new)]),
     ];
     // reason: history begins after the bootstrap block, so 29 bootstraps the state 30 keeps.
     let all: Vec<_> = core::iter::once(states[0].clone()).chain(states.iter().cloned()).collect();
@@ -1926,7 +1968,7 @@ fn kept_code_matches_imported_head() {
         }
         for (point, head) in core::iter::once(&first).chain(&imported).enumerate() {
             for context in [CallContext::Offchain, CallContext::Onchain] {
-                // reason: Onchain is the code that executed the head, read at its parent state;
+                // reason: onchain is the code that executed the head, read at its parent state;
                 // the bootstrap state is the first history point's parent.
                 let source = match context {
                     CallContext::Offchain => point + 1,
@@ -1937,7 +1979,7 @@ fn kept_code_matches_imported_head() {
                 assert_eq!(selected.at(), at);
                 assert_eq!(selected.context(), context);
                 assert_eq!(selected.code().version().spec_version, if source >= 3 { 2 } else { 1 });
-                let expected = Code::new(&all[source][CODE], &executor()).unwrap();
+                let expected = Code::new(&all[source][well_known_keys::CODE], &executor()).unwrap();
                 assert_eq!(selected.code().hash(), expected.hash());
                 let (chosen, wanted) =
                     (selected.code().metadata().unwrap(), expected.metadata().unwrap());
@@ -2024,21 +2066,19 @@ fn kept_code_matches_imported_head() {
     );
 }
 
+type BlockRow = (&'static [u8], Option<bool>, Option<&'static [u8]>, u32);
+const BLOCK_ROWS: redb::TableDefinition<'_, (u32, [u8; 32]), BlockRow> =
+    redb::TableDefinition::new("blocks");
+const BODY_ROWS: redb::TableDefinition<'_, (u32, [u8; 32]), &[u8]> =
+    redb::TableDefinition::new("bodies");
+
 /// Under `--keep-blocks`, as `sc-client-db`'s block pruning discards bodies below its window,
 /// pruning removes the bodies of the gap blocks below the window once their block file holds their
 /// headers, and keeps the headers.
 #[test]
 fn gap_bodies_below_the_window_are_pruned() {
-    use redb::ReadableDatabase as _;
-
-    type BlockRow = (&'static [u8], Option<bool>, Option<&'static [u8]>, u32);
-    const BLOCK_ROWS: redb::TableDefinition<'_, (u32, [u8; 32]), BlockRow> =
-        redb::TableDefinition::new("blocks");
-    const BODY_ROWS: redb::TableDefinition<'_, (u32, [u8; 32]), &[u8]> =
-        redb::TableDefinition::new("bodies");
-
-    let code = metadata_runtime(1, meta_type::<u32>(), v14::StorageHasher::Identity);
-    let states = vec![BTreeMap::from([(CODE.to_vec(), code)]); 6];
+    let code = metadata_runtime(1, scale_info::meta_type::<u32>(), v14::StorageHasher::Identity);
+    let states = vec![BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]); 6];
     let (_directory, _source, headers, _authority, document) = history(&states, 28, json!({}));
     let directory = shukuzo_test_utils::directory::scratch();
     let pruning = Pruning {
@@ -2151,15 +2191,26 @@ fn gap_bodies_below_the_window_are_pruned() {
 
 #[test]
 fn schema_range_partitions_by_entry() {
-    let old = metadata_runtime(1, meta_type::<u32>(), v14::StorageHasher::Identity);
-    let new = metadata_runtime(2, meta_type::<Compact<u32>>(), v14::StorageHasher::Identity);
-    let last = metadata_runtime(3, meta_type::<Compact<u32>>(), v14::StorageHasher::Twox64Concat);
+    let old = metadata_runtime(1, scale_info::meta_type::<u32>(), v14::StorageHasher::Identity);
+    let new =
+        metadata_runtime(2, scale_info::meta_type::<Compact<u32>>(), v14::StorageHasher::Identity);
+    let last = metadata_runtime(
+        3,
+        scale_info::meta_type::<Compact<u32>>(),
+        v14::StorageHasher::Twox64Concat,
+    );
     let states = [
-        BTreeMap::from([(CODE.to_vec(), old.clone())]),
-        BTreeMap::from([(CODE.to_vec(), old), (HEAP_PAGES.to_vec(), 8192_u64.encode())]),
-        BTreeMap::from([(CODE.to_vec(), new.clone())]),
-        BTreeMap::from([(CODE.to_vec(), new), (HEAP_PAGES.to_vec(), 8192_u64.encode())]),
-        BTreeMap::from([(CODE.to_vec(), last)]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), old.clone())]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), old),
+            (well_known_keys::HEAP_PAGES.to_vec(), 8192_u64.encode()),
+        ]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), new.clone())]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), new),
+            (well_known_keys::HEAP_PAGES.to_vec(), 8192_u64.encode()),
+        ]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), last)]),
     ];
     // reason: the store closes its file range, so code history reads its closed files.
     let first = first_before_file_end(states.len());
@@ -2190,10 +2241,10 @@ fn schema_range_partitions_by_entry() {
             .map(|block| {
                 let state = code::state(block).0;
                 let (_, held) = rows.iter().rev().find(|(at, _)| *at <= state).unwrap();
-                let Held::Typed { declared: Some((resolved, _)), .. } = held else {
+                let Held::Typed { declared: Some((resolved, _)), retained: _ } = held else {
                     panic!("expected typed storage run")
                 };
-                (block, Arc::clone(&resolved.definition))
+                (block, Arc::clone(resolved.definition()))
             })
             .collect();
         blocks.windows(2).map(|pair| pair[0].1 == pair[1].1).collect::<Vec<_>>()
@@ -2207,18 +2258,22 @@ fn schema_range_partitions_by_entry() {
 
 #[test]
 fn typed_file_rejects_invalid_rows() {
-    let code = metadata_runtime(1, meta_type::<Compact<u32>>(), v14::StorageHasher::Identity);
+    let code =
+        metadata_runtime(1, scale_info::meta_type::<Compact<u32>>(), v14::StorageHasher::Identity);
     let metadata = Code::new(&code, &executor()).unwrap().metadata().unwrap();
     let metadata = hex::encode(sp_crypto_hashing::blake2_256(&metadata.original().encode()));
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Encoded");
     for last in [Compact(7_u32).encode(), vec![5, 0], vec![28, 0]] {
         let states = [
-            BTreeMap::from([(CODE.to_vec(), code.clone())]),
+            BTreeMap::from([(well_known_keys::CODE.to_vec(), code.clone())]),
             BTreeMap::from([
-                (CODE.to_vec(), code.clone()),
+                (well_known_keys::CODE.to_vec(), code.clone()),
                 (key.to_vec(), Compact(5_u32).encode()),
             ]),
-            BTreeMap::from([(CODE.to_vec(), code.clone()), (key.to_vec(), last.clone())]),
+            BTreeMap::from([
+                (well_known_keys::CODE.to_vec(), code.clone()),
+                (key.to_vec(), last.clone()),
+            ]),
         ];
         let first = first_before_file_end(states.len());
         let states = through_file_range(&states, first);
@@ -2259,11 +2314,12 @@ fn typed_file_rejects_invalid_rows() {
 
 #[test]
 fn typed_values_preserve_presence() {
-    let code = metadata_runtime(1, meta_type::<Option<u32>>(), v14::StorageHasher::Identity);
+    let code =
+        metadata_runtime(1, scale_info::meta_type::<Option<u32>>(), v14::StorageHasher::Identity);
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Encoded");
-    let mut states = vec![BTreeMap::from([(CODE.to_vec(), code.clone())])];
+    let mut states = vec![BTreeMap::from([(well_known_keys::CODE.to_vec(), code.clone())])];
     for value in [Some(None), None, Some(Some(9_u32)), Some(None)] {
-        let mut state = BTreeMap::from([(CODE.to_vec(), code.clone())]);
+        let mut state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code.clone())]);
         if let Some(value) = value {
             let _ = state.insert(key.to_vec(), value.encode());
         }
@@ -2334,20 +2390,23 @@ impl Encode for Tree {
     }
 }
 
+type AtDepthLimit = Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<u32>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>;
+type BeyondDepthLimit = Vec<AtDepthLimit>;
+
 #[test]
 fn typed_files_keep_recursive_values_opaque() {
-    type Deep = Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<u32>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>;
-    type Deeper = Vec<Deep>;
-
-    let code = metadata_runtime(1, meta_type::<Tree>(), v14::StorageHasher::Identity);
+    let code = metadata_runtime(1, scale_info::meta_type::<Tree>(), v14::StorageHasher::Identity);
     let key = frame_decode::storage::encode_storage_key_prefix("Physical", "Encoded");
     let values = [
         Tree::Branch(vec![Tree::Leaf(7), Tree::Branch(vec![Tree::Leaf(11)])]).encode(),
         Tree::Branch(vec![Tree::Leaf(13)]).encode(),
     ];
-    let mut states = vec![BTreeMap::from([(CODE.to_vec(), code.clone())])];
+    let mut states = vec![BTreeMap::from([(well_known_keys::CODE.to_vec(), code.clone())])];
     states.extend(values.iter().map(|value| {
-        BTreeMap::from([(CODE.to_vec(), code.clone()), (key.to_vec(), value.clone())])
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), code.clone()),
+            (key.to_vec(), value.clone()),
+        ])
     }));
     let first = first_before_file_end(states.len());
     let states = through_file_range(&states, first);
@@ -2367,10 +2426,11 @@ fn typed_files_keep_recursive_values_opaque() {
     for (index, original) in values.iter().enumerate() {
         assert_eq!(encoded.value(index), original.as_slice());
     }
-    let code = metadata_runtime(1, meta_type::<Deep>(), v14::StorageHasher::Identity);
+    let code =
+        metadata_runtime(1, scale_info::meta_type::<AtDepthLimit>(), v14::StorageHasher::Identity);
     let states = [
-        BTreeMap::from([(CODE.to_vec(), code.clone())]),
-        BTreeMap::from([(CODE.to_vec(), code), (key.to_vec(), vec![0])]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), code.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), code), (key.to_vec(), vec![0])]),
     ];
     let first = first_before_file_end(states.len());
     let states = through_file_range(&states, first);
@@ -2388,10 +2448,14 @@ fn typed_files_keep_recursive_values_opaque() {
         1
     );
 
-    let code = metadata_runtime(1, meta_type::<Deeper>(), v14::StorageHasher::Identity);
+    let code = metadata_runtime(
+        1,
+        scale_info::meta_type::<BeyondDepthLimit>(),
+        v14::StorageHasher::Identity,
+    );
     let states = after_bootstrap(&[
-        BTreeMap::from([(CODE.to_vec(), code.clone())]),
-        BTreeMap::from([(CODE.to_vec(), code), (key.to_vec(), vec![0])]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), code.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), code), (key.to_vec(), vec![0])]),
     ]);
     let first = first_before_file_end(states.len());
     let states = through_file_range(&states, first);
@@ -2417,9 +2481,9 @@ fn typed_keys_preserve_native_sdk_order() {
         v14::StorageHasher::Blake2_128Concat,
         v14::StorageHasher::Blake2_256,
     ] {
-        let code = metadata_runtime(1, meta_type::<u32>(), hasher.clone());
+        let code = metadata_runtime(1, scale_info::meta_type::<u32>(), hasher.clone());
         let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Hashed");
-        let mut after = BTreeMap::from([(CODE.to_vec(), code.clone())]);
+        let mut after = BTreeMap::from([(well_known_keys::CODE.to_vec(), code.clone())]);
         let physical = |key: u32| {
             let bytes = key.encode();
             let suffix = {
@@ -2450,7 +2514,7 @@ fn typed_keys_preserve_native_sdk_order() {
         invalid.push(0);
         let mut malformed = after.clone();
         let _ = malformed.insert(invalid.clone(), 9_u64.encode());
-        let first = BTreeMap::from([(CODE.to_vec(), code)]);
+        let first = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
         let states = [first.clone(), after.clone()];
         let first_block = first_before_file_end(states.len());
         let states = through_file_range(&states, first_block);
@@ -2466,7 +2530,12 @@ fn typed_keys_preserve_native_sdk_order() {
             .unwrap();
         let native = native_rows(&changes).unwrap();
         let expected = after.keys().filter(|key| key.starts_with(&prefix)).collect::<Vec<_>>();
-        assert!(native.iter().map(|row| row.key()).eq(expected.iter().map(|key| key.as_slice())));
+        assert!(
+            native
+                .iter()
+                .map(shukuzo_store::file::Row::key)
+                .eq(expected.iter().map(|key| key.as_slice()))
+        );
         let batches = typed_batches(&store, &changes).unwrap();
         let mut typed = Vec::new();
         for batch in batches {
@@ -2503,17 +2572,17 @@ fn typed_keys_preserve_native_sdk_order() {
     }
     let code = storage_runtime(
         1,
-        meta_type::<u32>(),
-        meta_type::<(u32, u32)>(),
+        scale_info::meta_type::<u32>(),
+        scale_info::meta_type::<(u32, u32)>(),
         vec![v14::StorageHasher::Identity],
-        meta_type::<u32>(),
+        scale_info::meta_type::<u32>(),
     );
     let prefix = frame_decode::storage::encode_storage_key_prefix("Physical", "Hashed");
-    let mut after = BTreeMap::from([(CODE.to_vec(), code.clone())]);
+    let mut after = BTreeMap::from([(well_known_keys::CODE.to_vec(), code.clone())]);
     for key in [(1_u32, 300_u32), (256, 1)] {
         let _ = after.insert([prefix.as_slice(), &key.encode()].concat(), 7_u64.encode());
     }
-    let states = [BTreeMap::from([(CODE.to_vec(), code)]), after];
+    let states = [BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]), after];
     let first = first_before_file_end(states.len());
     let states = through_file_range(&states, first);
     let (_directory, store, headers, mut authority, _document) = history(&states, first, json!({}));
@@ -2535,7 +2604,7 @@ fn typed_keys_preserve_native_sdk_order() {
     }
     assert_eq!(typed, [(256, 1), (1, 300)]);
     assert!(
-        native.iter().map(|row| row.key()).eq(typed.iter().map(|key| [
+        native.iter().map(shukuzo_store::file::Row::key).eq(typed.iter().map(|key| [
             prefix.as_slice(),
             &key.encode()
         ]
@@ -2562,7 +2631,7 @@ fn native_and_typed_keys_reconstruct_all_sdk_hashers() {
             sp_crypto_hashing::blake2_128(bytes).to_vec()
         }
         v14::StorageHasher::Blake2_256 => sp_crypto_hashing::blake2_256(bytes).to_vec(),
-        v14::StorageHasher::Twox128 => twox_128(bytes).to_vec(),
+        v14::StorageHasher::Twox128 => sp_crypto_hashing::twox_128(bytes).to_vec(),
         v14::StorageHasher::Twox256 => sp_crypto_hashing::twox_256(bytes).to_vec(),
     };
     let reversible = |hasher: &v14::StorageHasher| {
@@ -2575,10 +2644,10 @@ fn native_and_typed_keys_reconstruct_all_sdk_hashers() {
     };
     let code = storage_runtime(
         1,
-        meta_type::<u32>(),
-        meta_type::<(u32, u32, u32, u32, u32, u32, u32)>(),
+        scale_info::meta_type::<u32>(),
+        scale_info::meta_type::<(u32, u32, u32, u32, u32, u32, u32)>(),
         hashers.to_vec(),
-        meta_type::<u32>(),
+        scale_info::meta_type::<u32>(),
     );
     let typed = frame_decode::storage::encode_storage_key_prefix("Physical", "Hashed");
     let raw = frame_decode::storage::encode_storage_key_prefix("Undeclared", "Raw");
@@ -2593,7 +2662,7 @@ fn native_and_typed_keys_reconstruct_all_sdk_hashers() {
         key
     };
     let before = BTreeMap::from([
-        (CODE.to_vec(), code),
+        (well_known_keys::CODE.to_vec(), code),
         (key(1), 7_u64.encode()),
         (key(50), 7_u64.encode()),
         ([raw.as_slice(), &[1, 2, 3]].concat(), vec![1]),
@@ -2695,8 +2764,8 @@ fn native_and_typed_keys_reconstruct_all_sdk_hashers() {
 
 #[test]
 fn block_files_keep_the_file_range_at_bootstrap() {
-    let code = metadata_runtime(1, meta_type::<u32>(), v14::StorageHasher::Identity);
-    let states = vec![BTreeMap::from([(CODE.to_vec(), code)]); 33];
+    let code = metadata_runtime(1, scale_info::meta_type::<u32>(), v14::StorageHasher::Identity);
+    let states = vec![BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]); 33];
     let (_directory, store, headers, mut authority, _document) = history(&states, 31, json!({}));
     assert_eq!(close(&store).unwrap(), Some(31..=31));
     advance_through(&store, &mut authority, &headers, &states);
@@ -2731,19 +2800,23 @@ fn block_files_keep_the_file_range_at_bootstrap() {
 
 #[test]
 fn closing_raw_files_cross_schema_ranges() {
-    let codes = [meta_type::<u32>(), meta_type::<u64>(), meta_type::<Compact<u32>>()]
-        .into_iter()
-        .enumerate()
-        .map(|(index, encoded)| {
-            storage_runtime(
-                index as u32 + 1,
-                encoded,
-                meta_type::<u32>(),
-                vec![v14::StorageHasher::Identity],
-                meta_type::<Vec<EventRecord<u32>>>(),
-            )
-        })
-        .collect::<Vec<_>>();
+    let codes = [
+        scale_info::meta_type::<u32>(),
+        scale_info::meta_type::<u64>(),
+        scale_info::meta_type::<Compact<u32>>(),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, encoded)| {
+        storage_runtime(
+            index as u32 + 1,
+            encoded,
+            scale_info::meta_type::<u32>(),
+            vec![v14::StorageHasher::Identity],
+            scale_info::meta_type::<Vec<EventRecord<u32>>>(),
+        )
+    })
+    .collect::<Vec<_>>();
     let identities = codes
         .iter()
         .map(|code| {
@@ -2757,7 +2830,7 @@ fn closing_raw_files_cross_schema_ranges() {
         .map(|index| {
             BTreeMap::from([
                 (
-                    CODE.to_vec(),
+                    well_known_keys::CODE.to_vec(),
                     codes[if index == 0 {
                         0
                     } else if index < 3 {
@@ -2845,25 +2918,30 @@ fn closing_raw_files_cross_schema_ranges() {
     }
 }
 
+type InvalidDepth = Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<u32>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>;
+
 #[test]
 fn typed_declaration_errors_are_exact() {
-    type Deep = Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<u32>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>;
-    let valid = metadata_runtime(1, meta_type::<u32>(), v14::StorageHasher::Identity);
+    let valid = metadata_runtime(1, scale_info::meta_type::<u32>(), v14::StorageHasher::Identity);
     for (code, entry, expected) in [
         (vec![1], "Encoded", "code"),
         (runtime(1, "without_metadata"), "Encoded", "metadata"),
         (
-            metadata_runtime(1, meta_type::<Deep>(), v14::StorageHasher::Identity),
+            metadata_runtime(
+                1,
+                scale_info::meta_type::<InvalidDepth>(),
+                v14::StorageHasher::Identity,
+            ),
             "Encoded",
             "schema",
         ),
         (
             storage_runtime(
                 1,
-                meta_type::<u32>(),
-                meta_type::<u32>(),
+                scale_info::meta_type::<u32>(),
+                scale_info::meta_type::<u32>(),
                 vec![v14::StorageHasher::Identity, v14::StorageHasher::Identity],
-                meta_type::<u32>(),
+                scale_info::meta_type::<u32>(),
             ),
             "Hashed",
             "storage",
@@ -2872,9 +2950,12 @@ fn typed_declaration_errors_are_exact() {
         let key = frame_decode::storage::encode_storage_key_prefix("Physical", entry);
         // reason: the code installed at block 1 types the key written in block 2.
         let states = [
-            BTreeMap::from([(CODE.to_vec(), valid.clone())]),
-            BTreeMap::from([(CODE.to_vec(), code.clone())]),
-            BTreeMap::from([(CODE.to_vec(), code.clone()), (key.to_vec(), 1_u32.encode())]),
+            BTreeMap::from([(well_known_keys::CODE.to_vec(), valid.clone())]),
+            BTreeMap::from([(well_known_keys::CODE.to_vec(), code.clone())]),
+            BTreeMap::from([
+                (well_known_keys::CODE.to_vec(), code.clone()),
+                (key.to_vec(), 1_u32.encode()),
+            ]),
         ];
         let first = first_before_file_end(states.len());
         let states = through_file_range(&states, first);
@@ -2951,7 +3032,7 @@ fn historical_code_is_bound_to_points() {
     let proven = proven_through(&source, &mut authority, &headers, &states);
     // reason: the receiver holds no bootstrap, so it imports the raw snapshot at the bootstrap
     // block and the snapshot the bootstrap state's code types at the history point after it.
-    let files = bootstrap_snapshots(&source, CODE, first);
+    let files = bootstrap_snapshots(&source, well_known_keys::CODE, first);
     let directory = shukuzo_test_utils::directory::scratch();
     let receiver = written::receiver(directory.path(), &document);
     for bytes in &files {
@@ -3004,12 +3085,12 @@ fn code_pruning_is_required() {
     let mut files = Vec::new();
     let proven = proven_through(&source, &mut authority, &headers, &states);
     {
-        let key = CODE;
+        let key = well_known_keys::CODE;
         let kind = Kind::Storage(Storage::Snapshot(Entry::Main(Entry::of(key).into_owned())));
         files.push((kind.clone(), file(&source, &kind, first + 1).unwrap()));
     }
     {
-        let key = CODE;
+        let key = well_known_keys::CODE;
         let kind = Kind::Storage(Storage::Changes(Entry::Main(Entry::of(key).into_owned())));
         files.push((kind.clone(), file(&source, &kind, first + 1).unwrap()));
     }
@@ -3060,14 +3141,15 @@ fn code_pruning_is_required() {
         let pin = receiver.pin(kind, first + 1).unwrap();
         assert_eq!(pin.file(), identity);
     }
-    let kind = Kind::Storage(Storage::Changes(Entry::Main(Entry::of(CODE).into_owned())));
+    let kind =
+        Kind::Storage(Storage::Changes(Entry::Main(Entry::of(well_known_keys::CODE).into_owned())));
     let changes = receiver.changes(&kind, first + 1).unwrap();
     let batches = raw_batches(&changes).unwrap();
     assert_eq!(batches.len(), 1);
     let values = batches[0].column(3).as_binary::<i32>();
     let numbers = batches[0].column(1).as_primitive::<arrow::datatypes::UInt32Type>();
     assert_eq!(numbers.values(), &[first + 3]);
-    assert_eq!(values.value(0), recorded.states[3][CODE]);
+    assert_eq!(values.value(0), recorded.states[3][well_known_keys::CODE]);
 }
 
 #[test]
@@ -3075,7 +3157,7 @@ fn vector_code_run_is_unchanged() {
     let hash = "2cd343bec81ad88125ebc68a76e176fb566da800dabc0c2421a10bd6ff90f189";
     let blob = vectors::protected("shapes/finney/runtime.code");
     assert_eq!(hex::encode(sp_crypto_hashing::blake2_256(&blob)), hash);
-    let states = [BTreeMap::from([(CODE.to_vec(), blob)])];
+    let states = [BTreeMap::from([(well_known_keys::CODE.to_vec(), blob)])];
     let source = spec::finney_source();
     #[expect(
         clippy::disallowed_methods,
@@ -3140,14 +3222,14 @@ fn compiling(cache: &Path) -> shukuzo_executor::Executor {
 /// none, though the cache no longer holds them.
 #[test]
 fn the_open_prepares_the_runtime_the_first_block_runs() {
-    let genesis = metadata_runtime(1, meta_type::<u32>(), v14::StorageHasher::Identity);
+    let genesis = metadata_runtime(1, scale_info::meta_type::<u32>(), v14::StorageHasher::Identity);
     let head = runtime(2803, "opened_head");
     let pages = 2 * sc_executor::DEFAULT_HEAP_ALLOC_PAGES;
     let states = [
-        BTreeMap::from([(CODE.to_vec(), genesis)]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), genesis)]),
         BTreeMap::from([
-            (CODE.to_vec(), head.clone()),
-            (HEAP_PAGES.to_vec(), u64::from(pages).encode()),
+            (well_known_keys::CODE.to_vec(), head.clone()),
+            (well_known_keys::HEAP_PAGES.to_vec(), u64::from(pages).encode()),
         ]),
     ];
     let (directory, store, headers, mut authority, document) = history(&states, 0, json!({}));
@@ -3180,13 +3262,13 @@ fn the_open_prepares_the_runtime_the_first_block_runs() {
 /// compiles one.
 #[test]
 fn kept_code_hashes_do_not_execute_runtime() {
-    let genesis = metadata_runtime(1, meta_type::<u32>(), v14::StorageHasher::Identity);
+    let genesis = metadata_runtime(1, scale_info::meta_type::<u32>(), v14::StorageHasher::Identity);
     let old = runtime(2801, "kept_hashes");
     let new = runtime(2802, "kept_hashes");
     let states = [
-        BTreeMap::from([(CODE.to_vec(), genesis)]),
-        BTreeMap::from([(CODE.to_vec(), old.clone())]),
-        BTreeMap::from([(CODE.to_vec(), new.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), genesis)]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), old.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), new.clone())]),
     ];
     let (directory, store, headers, mut authority, document) = history(&states, 0, json!({}));
     advance_through(&store, &mut authority, &headers, &states);

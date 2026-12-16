@@ -15,7 +15,7 @@ use substrate_prometheus_endpoint::prometheus::core::{Collector, Desc};
 use substrate_prometheus_endpoint::prometheus::proto::MetricFamily;
 use substrate_prometheus_endpoint::{
     Counter, CounterVec, Gauge, Histogram, HistogramOpts, HistogramVec, Opts, PrometheusError,
-    Registry, U64, register,
+    Registry, U64,
 };
 
 /// Copied chain and history facts from one tree guard and one committed publication.
@@ -105,7 +105,7 @@ pub fn histogram(
     name: &str,
     help: &str,
 ) -> Result<Histogram, PrometheusError> {
-    register(Histogram::with_opts(options(name, help)?)?, registry)
+    substrate_prometheus_endpoint::register(Histogram::with_opts(options(name, help)?)?, registry)
 }
 
 /// The histogram `name`, in seconds, for the store to register once its open succeeds.
@@ -120,7 +120,10 @@ pub fn histograms(
     help: &str,
     label: &str,
 ) -> Result<HistogramVec, PrometheusError> {
-    register(HistogramVec::new(options(name, help)?, &[label])?, registry)
+    substrate_prometheus_endpoint::register(
+        HistogramVec::new(options(name, help)?, &[label])?,
+        registry,
+    )
 }
 
 const TIMING_DISABLED: u8 = 0;
@@ -251,8 +254,7 @@ impl Metrics {
     }
 
     /// Exports the histograms through `registry`, with every observation since they began.
-    // claim(recursion-budget): the calls below name the free function `register`, not this method.
-    pub(crate) fn register(&self, registry: &Registry) -> Result<(), PrometheusError> {
+    pub(crate) fn export(&self, registry: &Registry) -> Result<(), PrometheusError> {
         let Self {
             execution,
             commit,
@@ -266,9 +268,9 @@ impl Metrics {
             prune,
             reads,
         } = self;
-        let _ = register(reads.clone(), registry)?;
+        let _ = substrate_prometheus_endpoint::register(reads.clone(), registry)?;
         for histogram in [execution, commit, finality, closing, backfill, gap, recovery, prune] {
-            let _ = register(histogram.clone(), registry)?;
+            let _ = substrate_prometheus_endpoint::register(histogram.clone(), registry)?;
         }
         Ok(())
     }
@@ -301,8 +303,8 @@ pub(crate) fn descriptors(registry: &Registry, open: &Gauge<U64>) -> Result<(), 
     if let Some(current) = rustix::process::getrlimit(rustix::process::Resource::Nofile).current {
         limit.set(current);
     }
-    let _ = register(open.clone(), registry)?;
-    let _ = register(limit, registry)?;
+    let _ = substrate_prometheus_endpoint::register(open.clone(), registry)?;
+    let _ = substrate_prometheus_endpoint::register(limit, registry)?;
     Ok(())
 }
 
@@ -401,13 +403,12 @@ impl Writes {
     }
 
     /// Exports the counts through `registry`, with every write counted since the store began.
-    // claim(recursion-budget): the calls below name the free function `register`, not this method.
-    pub(crate) fn register(&self, registry: &Registry) -> Result<(), PrometheusError> {
-        let _ = register(self.reads.clone(), registry)?;
-        let _ = register(self.bytes.clone(), registry)?;
-        let _ = register(self.syncs.clone(), registry)?;
-        let _ = register(self.commits.clone(), registry)?;
-        let _ = register(self.flushes.clone(), registry)?;
+    pub(crate) fn export(&self, registry: &Registry) -> Result<(), PrometheusError> {
+        let _ = substrate_prometheus_endpoint::register(self.reads.clone(), registry)?;
+        let _ = substrate_prometheus_endpoint::register(self.bytes.clone(), registry)?;
+        let _ = substrate_prometheus_endpoint::register(self.syncs.clone(), registry)?;
+        let _ = substrate_prometheus_endpoint::register(self.commits.clone(), registry)?;
+        let _ = substrate_prometheus_endpoint::register(self.flushes.clone(), registry)?;
         Ok(())
     }
 }
@@ -545,7 +546,7 @@ mod tests {
     use substrate_prometheus_endpoint::Registry;
     use substrate_prometheus_endpoint::prometheus::proto::MetricType;
 
-    use crate::store::tests::Signed;
+    use crate::store::backend::tests::{self, Signed};
 
     /// Bytes of each value of the eviction test, large enough that 32 of them exceed a shard.
     const LARGE: usize = 64 << 10;
@@ -587,8 +588,7 @@ mod tests {
             .unwrap();
         {
             let _import = store.import_lock().write();
-            crate::store::tests::finalize(&store, &[&header], chain.justify(&header), Vec::new())
-                .unwrap();
+            tests::finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
         }
         let after = crate::metrics::Status::capture(&store);
         assert_eq!(&after.info, &store.info());
@@ -613,8 +613,7 @@ mod tests {
             .unwrap();
         {
             let _import = store.import_lock().write();
-            crate::store::tests::finalize(&store, &[&header], chain.justify(&header), Vec::new())
-                .unwrap();
+            tests::finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
         }
         let before = crate::metrics::Status::capture(&store);
         let previous = store.core().published.load_full();
@@ -784,8 +783,7 @@ mod tests {
             .unwrap();
         {
             let _import = store.import_lock().write();
-            crate::store::tests::finalize(&store, &[&header], chain.justify(&header), Vec::new())
-                .unwrap();
+            tests::finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
         }
         reads(&registry, &[("shukuzo_publications", 2)]);
         reads(&registry, &generations(1, 0, 0));
@@ -923,7 +921,7 @@ mod tests {
         let (_directory, store) = crate::store::tests::history::starting();
         let writes = store.core().writes.clone();
         let registry = Registry::new();
-        writes.register(&registry).unwrap();
+        writes.export(&registry).unwrap();
         let head = writes.flush.get_sample_count();
         let requests =
             crate::execution::Requests::open(std::sync::Arc::clone(&store), 1 << 20).unwrap();

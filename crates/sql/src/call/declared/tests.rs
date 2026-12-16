@@ -32,8 +32,8 @@ fn only_the_sdk_account_takes_ss58_text() {
     let sdk_tree = runtime.tree(sdk_id).unwrap();
     let foreign_tree = runtime.tree(foreign_id).unwrap();
     let mut charge = Charge::default();
-    let sdk_decl = Declaration::bound("sdk", (&sdk_tree).into(), &mut charge).unwrap();
-    let foreign_decl = Declaration::bound("foreign", (&foreign_tree).into(), &mut charge).unwrap();
+    let sdk_decl = Declaration::bound("sdk", &(&sdk_tree).into(), &mut charge).unwrap();
+    let foreign_decl = Declaration::bound("foreign", &(&foreign_tree).into(), &mut charge).unwrap();
     let sdk_domain = Domain::new_charged(core::slice::from_ref(&sdk_decl), &mut charge).unwrap();
     let foreign_domain =
         Domain::new_charged(core::slice::from_ref(&foreign_decl), &mut charge).unwrap();

@@ -214,14 +214,8 @@ async fn runtime_columns_are_lazy_and_captured() {
     assert!(shukuzo_core::error::report(&error).contains("runtime call failed"), "{error}");
     assert!(shukuzo_core::error::report(&error).contains("block 2"), "{error}");
     let control = tests::session(&store, 64 << 20).await;
-    let typed_error = control
-        .stream(
-            "SELECT value FROM Unknown.Entry",
-            datafusion::common::ParamValues::List(Vec::new()),
-        )
-        .await
-        .err()
-        .unwrap();
+    let typed_error =
+        control.stream("SELECT value FROM Unknown.Entry", Vec::new()).await.err().unwrap();
     assert!(
         shukuzo_core::error::report(&typed_error).contains("runtime call failed"),
         "{typed_error}"
@@ -230,10 +224,7 @@ async fn runtime_columns_are_lazy_and_captured() {
         ["SELECT block FROM blocks", "SELECT count(*) FROM chains", "SELECT count(*) FROM runtimes"]
     {
         let session = tests::session(&store, 64 << 20).await;
-        let stream = session
-            .stream(statement, datafusion::common::ParamValues::List(Vec::new()))
-            .await
-            .unwrap();
+        let stream = session.stream(statement, Vec::new()).await.unwrap();
         let batches = stream.try_collect::<Vec<_>>().await.unwrap();
         assert!(!batches.is_empty(), "{statement}");
     }
@@ -463,10 +454,7 @@ async fn runtime_inventory_names_more_wasm_than_the_query_can_hold() {
     let config = session.state().config().clone().with_batch_size(1);
     *session.state_mut().config_mut() = config;
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
-    let mut stream = session
-        .stream("SELECT code_hash FROM runtimes", datafusion::common::ParamValues::List(Vec::new()))
-        .await
-        .unwrap();
+    let mut stream = session.stream("SELECT code_hash FROM runtimes", Vec::new()).await.unwrap();
     let mut hashes = Vec::new();
     while let Some(batch) = stream.try_next().await.unwrap() {
         assert_eq!(batch.num_rows(), 1, "row {}", hashes.len());
@@ -488,15 +476,11 @@ async fn runtime_inventory_names_more_wasm_than_the_query_can_hold() {
     let config = session.state().config().clone().with_batch_size(1);
     *session.state_mut().config_mut() = config;
     let sorted = "SELECT * FROM runtimes ORDER BY 1";
-    let (plan, _statement) = session
-        .prepare(sorted, datafusion::common::ParamValues::List(Vec::new()), false)
-        .await
-        .unwrap();
+    let (plan, _statement) = session.prepare(sorted, Vec::new(), false).await.unwrap();
     let plan = session.state().create_physical_plan(&plan).await.unwrap();
     let text = datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();
     assert!(!text.contains("SortExec"), "{text}");
-    let mut stream =
-        session.stream(sorted, datafusion::common::ParamValues::List(Vec::new())).await.unwrap();
+    let mut stream = session.stream(sorted, Vec::new()).await.unwrap();
     let mut ordered = Vec::new();
     while let Some(batch) = stream.try_next().await.unwrap() {
         let hashes = batch.column(4).as_fixed_size_binary();

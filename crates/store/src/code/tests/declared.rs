@@ -364,7 +364,7 @@ fn calls_events_and_the_envelope_are_names_of_their_own_kind() {
         let declared::Held::Typed { declared: Some((definition, _)), .. } = &bound[0].1 else {
             panic!("declared name")
         };
-        match definition.definition.as_ref() {
+        match definition.definition().as_ref() {
             declared::Definition::Call(wire) => {
                 assert_eq!(kind, declared::Kind::Call);
                 assert_eq!(wire.root.indices, [0, 2]);
@@ -392,14 +392,14 @@ fn calls_events_and_the_envelope_are_names_of_their_own_kind() {
             };
             assert_eq!(*hash, BlakeTwo256::hash(bytes).0);
             assert_eq!(retained.as_slice(), [], "state {state}");
-            assert!(Arc::ptr_eq(&resolved.definition, &definition.definition));
+            assert!(Arc::ptr_eq(resolved.definition(), definition.definition()));
             let meta = metadata(bytes);
             let schema = types(&meta);
             assert_eq!(
                 resolved.outer(OuterEnum::Call).unwrap().as_ref(),
                 &schema.outer_tree(schema.outer()[0].unwrap()).unwrap()
             );
-            assert!(resolved.outer[1].is_none());
+            assert!(resolved.outers()[1].is_none());
         }
         let declared::Held::Typed { declared: Some((resolved, code)), .. } = &bound[1].1 else {
             unreachable!()
@@ -742,7 +742,7 @@ fn storage_resolves_the_same_event_reference_in_each_runtime() {
     let declared::Held::Typed { declared: Some((definition, _)), .. } = &rows[0].1 else {
         panic!("declared storage")
     };
-    let declared::Definition::Storage { prefix: key, entry } = definition.definition.as_ref()
+    let declared::Definition::Storage { prefix: key, entry } = definition.definition().as_ref()
     else {
         panic!("storage")
     };
@@ -771,8 +771,8 @@ fn storage_resolves_the_same_event_reference_in_each_runtime() {
         assert_eq!(*hash, code);
         assert_eq!(&view.storage_at(source, at + 1, &mut Charge::default()).unwrap(), bound);
         assert_eq!(retained.as_slice(), [], "state {state}");
-        assert!(Arc::ptr_eq(&definition.definition, &bound.definition));
-        assert!(bound.outer[0].is_none());
+        assert!(Arc::ptr_eq(definition.definition(), bound.definition()));
+        assert!(bound.outers()[0].is_none());
         assert_eq!(
             bound.outer(OuterEnum::Event).unwrap().pallets().unwrap().choices().len(),
             count
@@ -887,7 +887,7 @@ fn admission_and_the_reader_have_the_same_nesting_boundary() {
             else {
                 panic!("{name}")
             };
-            let declared::Definition::Storage { entry, .. } = bound.definition.as_ref() else {
+            let declared::Definition::Storage { entry, .. } = bound.definition().as_ref() else {
                 panic!("{name}")
             };
             assert_eq!(entry.root.value, schema.tree(id).unwrap().root);
@@ -1112,7 +1112,7 @@ fn an_index_keeps_every_declaration_at_its_path_and_only_reversible_sources() {
     let declared::Held::Typed { declared: Some((bound, _)), .. } = &rows[1].1 else {
         panic!("index")
     };
-    let declared::Definition::Index(domain) = bound.definition.as_ref() else {
+    let declared::Definition::Index(domain) = bound.definition().as_ref() else {
         panic!("index domain")
     };
     let mut expected = ["First", "Second"].map(|name| declared::StorageName {
@@ -1214,28 +1214,28 @@ fn selected_methods_constants_and_errors_keep_their_complete_declarations() {
     let number = Tree::Primitive(TypeDefPrimitive::U32);
     let api = read(declared::Kind::Api, "Demo", "read");
     let view = read(declared::Kind::View, "Demo", "read");
-    let declared::Definition::Api(method) = api.definition.as_ref() else { panic!("API") };
-    let declared::Definition::View(function) = view.definition.as_ref() else { panic!("view") };
+    let declared::Definition::Api(method) = api.definition().as_ref() else { panic!("API") };
+    let declared::Definition::View(function) = view.definition().as_ref() else { panic!("view") };
     assert_eq!(method.root.inputs, [("request".into(), Tree::OuterCall)]);
     assert_eq!(method.root.output, number);
     assert_eq!(method.root.docs, ["Result"]);
     assert_eq!(function.root.0, method.root);
     assert_eq!(function.root.1, [37; 32]);
     let _ = api.outer(OuterEnum::Call).unwrap();
-    assert_eq!(view.outer, api.outer);
+    assert_eq!(view.outers(), api.outers());
     let constant = read(declared::Kind::Constant, "Demo", "Limit");
-    let declared::Definition::Constant(value) = constant.definition.as_ref() else {
+    let declared::Definition::Constant(value) = constant.definition().as_ref() else {
         panic!("constant")
     };
     assert_eq!(value.root.ty, number);
     assert_eq!(value.root.value, 31_u32.encode());
     assert_eq!(value.root.docs, ["Ceiling"]);
     let error = read(declared::Kind::Error, "Demo", "Changed");
-    let declared::Definition::Error(arm) = error.definition.as_ref() else { panic!("error") };
+    let declared::Definition::Error(arm) = error.definition().as_ref() else { panic!("error") };
     assert_eq!(arm.root.indices, [13, 1]);
     assert_eq!(arm.root.fields, [(None, number)]);
     let envelope = read(declared::Kind::Extension, "", "");
-    let declared::Definition::Extension(wire) = envelope.definition.as_ref() else {
+    let declared::Definition::Extension(wire) = envelope.definition().as_ref() else {
         panic!("envelope")
     };
     assert!(wire.root.general);
@@ -1287,12 +1287,12 @@ fn admission_keeps_ambiguous_names_as_unread() {
         bound
     };
     let good = read(declared::Kind::Event, "Changed");
-    let declared::Definition::Event(wire) = good.definition.as_ref() else { panic!("event") };
+    let declared::Definition::Event(wire) = good.definition().as_ref() else { panic!("event") };
     assert_eq!(wire.root.indices, [0, 1]);
     assert_eq!(wire.root.fields, [(None, Tree::Primitive(TypeDefPrimitive::U32))]);
     let storage = read(declared::Kind::Storage, "Records");
     assert!(
-        matches!(storage.definition.as_ref(), declared::Definition::Storage { prefix: key, .. }
+        matches!(storage.definition().as_ref(), declared::Definition::Storage { prefix: key, .. }
         if *key == prefix("Physical", "Records"))
     );
     let failed = store

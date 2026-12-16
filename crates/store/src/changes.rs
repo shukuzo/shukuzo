@@ -9,6 +9,7 @@ use sp_storage::StateVersion;
 
 use crate::StoreError;
 use crate::block::Key;
+use crate::unfinalized::MerkleKey;
 
 /// Stack buffer size for streaming `Changes` reads and buffered zstd writes.
 const READ_BUFFER: usize = 4096;
@@ -236,7 +237,7 @@ fn add_scale_bytes(total: &mut u64, length: usize) -> Result<(), StoreError> {
 }
 
 /// Whether `key` is canonical under `merkle::Entry::of`, matching `merkle::Key::decode`.
-fn canonical_merkle_key(key: &shukuzo_core::merkle::Key<Box<[u8]>>) -> bool {
+fn canonical_merkle_key(key: &MerkleKey) -> bool {
     let prefix = sp_storage::well_known_keys::DEFAULT_CHILD_STORAGE_KEY_PREFIX;
     match key {
         shukuzo_core::merkle::Key::Prefix(bytes) => !bytes.starts_with(prefix),
@@ -268,7 +269,7 @@ fn measure_storage(rows: &StorageCollection, measured: &mut Measured) -> Result<
 
 /// Accumulates format-3 SCALE size and flat sizes for `merkle`.
 fn measure_merkle(
-    merkle: &[crate::unfinalized::MerkleRow],
+    merkle: &[(MerkleKey, Option<StorageBytes<Vec<u8>>>)],
     measured: &mut Measured,
 ) -> Result<(), StoreError> {
     add_scale(&mut measured.scale, compact_len(merkle.len())?)?;
@@ -303,7 +304,7 @@ fn measure_merkle(
 fn measure(
     main: &StorageCollection,
     children: &ChildStorageCollection,
-    merkle: &[crate::unfinalized::MerkleRow],
+    merkle: &[(MerkleKey, Option<StorageBytes<Vec<u8>>>)],
 ) -> Result<Measured, StoreError> {
     let mut measured = Measured { scale: 5, items: 0, keys: 0, values: 0 };
     measure_storage(main, &mut measured)?;
@@ -317,7 +318,7 @@ fn measure(
     Ok(measured)
 }
 
-/// Flat-buffer accumulator shared by `Changes::new` and streaming `Changes::read`.
+/// Flat-buffer accumulator shared by `Changes::try_new` and streaming `Changes::read`.
 struct Builder {
     keys: Vec<u8>,
     values: Vec<u8>,
@@ -360,7 +361,7 @@ impl Builder {
     fn push_merkle(
         &mut self,
         merkle_index: usize,
-        key: &shukuzo_core::merkle::Key<Box<[u8]>>,
+        key: &MerkleKey,
         value: Option<&StorageBytes<Vec<u8>>>,
     ) {
         let item = self.ends.len();
@@ -653,14 +654,13 @@ fn write_storage_encoded<W: std::io::Write>(
 impl Changes {
     /// The changes of block `number` under `version`, packed once into flat exact-size buffers,
     /// refused when their format-3 SCALE encoding would not fit a `u32`.
-    pub(crate) fn new<Merkle: AsRef<[crate::unfinalized::MerkleRow]>>(
+    pub(crate) fn try_new(
         number: u32,
         version: StateVersion,
         main: StorageCollection,
         children: ChildStorageCollection,
-        merkle: Merkle,
+        merkle: &[(MerkleKey, Option<StorageBytes<Vec<u8>>>)],
     ) -> Result<Self, StoreError> {
-        let merkle = merkle.as_ref();
         let measured = measure(&main, &children, merkle)?;
         let mut builder = Builder::exact(&measured);
         for (key, value) in main {
@@ -989,7 +989,7 @@ pub(crate) mod tests {
 
     /// Changes with main, child and merkle rows, deletions and hashed and inline values.
     fn sample() -> Changes {
-        Changes::new(
+        Changes::try_new(
             7,
             StateVersion::V1,
             vec![
@@ -1001,7 +1001,7 @@ pub(crate) mod tests {
                 (b"first".to_vec(), vec![(b"x".to_vec(), Some(vec![3]))]),
                 (b"second".to_vec(), vec![(b"y".to_vec(), None), (b"z".to_vec(), Some(vec![4]))]),
             ],
-            vec![
+            &[
                 (merkle::Key::Prefix([5; 32]), Some(StorageBytes::hashed(vec![6; 32]))),
                 (merkle::Key::Short(b"a".to_vec().into()), Some(StorageBytes::inline(vec![1; 40]))),
                 (merkle::Key::ChildRoots, None),
@@ -1175,8 +1175,7 @@ pub(crate) mod tests {
 
         for (number, version, main, children, merkle) in cases {
             let changes =
-                Changes::new(number, version, main.clone(), children.clone(), merkle.clone())
-                    .unwrap();
+                Changes::try_new(number, version, main.clone(), children.clone(), &merkle).unwrap();
             let expected_full = (number, version, &main, &children, &merkle).encode();
             assert_eq!(changes.encoded(), expected_full);
             assert_eq!(changes.parts(), (main.clone(), children.clone(), merkle.clone()));

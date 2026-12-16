@@ -11,7 +11,7 @@ use crate::state::flat::tests::{self, Fact};
 use crate::store::drain::tests::History;
 
 /// Blocks per file range: two segments each.
-pub(crate) const N: u32 = 2 * crate::store::SEGMENT_BLOCKS;
+pub(crate) const N: u32 = 2 * crate::limits::SEGMENT_BLOCKS;
 
 /// A key of the entry `tag` names.
 fn key(tag: u8, suffix: u8) -> Vec<u8> {
@@ -182,7 +182,7 @@ fn all(store: &crate::Store) -> Vec<(Vec<u8>, Vec<u8>, Flat)> {
         rows.push((Vec::new(), key, flat(fact)));
     }
     for (key, fact) in children {
-        let (child, key) = <flat::ChildKey as redb::Value>::from_bytes(&key);
+        let (child, key) = <(&'static [u8], &'static [u8]) as redb::Value>::from_bytes(&key);
         rows.push((Vec::from(child), Vec::from(key), flat(fact)));
     }
     rows

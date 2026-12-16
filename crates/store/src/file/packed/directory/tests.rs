@@ -61,7 +61,9 @@ impl Directory {
             Some(footer) => footer,
             None => {
                 Self::open(file, identity, footer_crc, binding, budget)
-                    .map_err(|error| local_error(&identity, Some(checked), error))?
+                    .map_err(|error| {
+                        crate::file::raw::local_error(&identity, Some(checked), error)
+                    })?
                     .footer
             }
         };

@@ -571,21 +571,66 @@ pub(crate) enum Payload<'tree> {
 /// A declared discriminant, label and payload in wire order.
 #[derive(Debug, Clone, Copy)]
 pub struct Choice<'tree> {
-    /// The encoded tag.
-    pub index: u8,
-    /// The declared arm name.
-    pub name: &'tree str,
-    pub(crate) payload: Payload<'tree>,
+    index: u8,
+    name: &'tree str,
+    payload: Payload<'tree>,
 }
+
+impl<'tree> Choice<'tree> {
+    /// The encoded tag.
+    pub const fn index(&self) -> u8 {
+        self.index
+    }
+
+    /// The declared arm name.
+    pub const fn name(&self) -> &'tree str {
+        self.name
+    }
+
+    pub(crate) const fn payload(&self) -> Payload<'tree> {
+        self.payload
+    }
+}
+
+/// The remaining arms of a declared enum in wire order.
+#[derive(Debug, Clone)]
+pub struct Choices<'tree> {
+    /// The declaration that supplies the arm payloads.
+    variants: Variants<'tree>,
+    /// Positions still to visit in the declaration.
+    positions: core::ops::Range<usize>,
+}
+
+impl<'tree> Iterator for Choices<'tree> {
+    type Item = Choice<'tree>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        Some(self.variants.choice(self.positions.next()?))
+    }
+
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        Some(self.variants.choice(self.positions.nth(n)?))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.positions.size_hint()
+    }
+}
+
+impl ExactSizeIterator for Choices<'_> {}
 
 impl<'tree> Variants<'tree> {
     /// The same arm order used by the variant walk and its dispatch table.
-    pub fn choices(self) -> impl ExactSizeIterator<Item = Choice<'tree>> + Clone {
+    pub fn choices(self) -> Choices<'tree> {
         let count = match self {
             Self::Enum(arms) => arms.len(),
             Self::Option(_) => 2,
         };
-        (0..count).map(move |position| match self {
+        Choices { variants: self, positions: 0..count }
+    }
+
+    fn choice(self, position: usize) -> Choice<'tree> {
+        match self {
             Self::Enum(arms) => {
                 let arm = arms.get(position).expect("one position per arm");
                 Choice { index: arm.index, name: &arm.name, payload: Payload::of(arm) }
@@ -596,7 +641,7 @@ impl<'tree> Variants<'tree> {
             Self::Option(inner) => {
                 Choice { index: 1, name: "Some", payload: Payload::Single(inner) }
             }
-        })
+        }
     }
 
     fn of(tree: &'tree Tree) -> Option<Self> {
@@ -637,7 +682,7 @@ impl Wire<Tree> {
     }
 
     /// The wrapped enum only when the outer arm has one direct variant field.
-    pub fn wrapped<'wire>(&'wire self, pallet: Choice<'wire>) -> Option<Variants<'wire>> {
+    pub fn wrapped<'wire>(&'wire self, pallet: &Choice<'wire>) -> Option<Variants<'wire>> {
         let Payload::Single(field) = pallet.payload else { return None };
         let field = if let Tree::Recursive(slot) = field {
             self.definitions.get(schema::as_index(*slot))?

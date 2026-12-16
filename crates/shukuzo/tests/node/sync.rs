@@ -44,6 +44,7 @@ use sc_transaction_pool_api::OffchainTransactionPoolFactory;
 use serde_json::json;
 use shukuzo_core::block::{Block, Header};
 use shukuzo_node::cli;
+use shukuzo_node::service::consensus::ConsensusMode;
 use shukuzo_node::service::{self, Client, Service};
 use shukuzo_store::Store;
 use shukuzo_store::file::Kind;
@@ -1410,7 +1411,11 @@ fn voter_finalization_commits() {
             offchain_tx_pool_factory: OffchainTransactionPoolFactory::new(pool),
         })
         .unwrap();
-        tasks.spawn_essential_handle().spawn_blocking(service::GRANDPA_VOTER, None, voter);
+        tasks.spawn_essential_handle().spawn_blocking(
+            service::consensus::GRANDPA_VOTER,
+            None,
+            voter,
+        );
         let mut authority = node::Sdk::new(tasks, client.clone()).with_task(syncing_ended);
 
         let (node_config, service) = open(
@@ -1626,8 +1631,8 @@ fn reserved_node_serves_blocks() {
         let (client, store) =
             (Arc::clone(&service.parts.client), Arc::clone(&service.parts.backend));
         let mut parent = generated::genesis();
-        // reason: the store holds at most `UNFINALIZED_BLOCKS` blocks while finality stalls, so
-        // justifications come at GRANDPA's import period.
+        // reason: the store holds at most `shukuzo_store::limits::UNFINALIZED_BLOCKS` blocks
+        // while finality stalls, so justifications come at GRANDPA's import period.
         let blocks: Vec<_> = (1..BLOCKS_PER_FILE)
             .map(|number| {
                 parent = aura(&parent, u64::from(number), Vec::new());
@@ -2017,7 +2022,7 @@ pub(crate) struct SdkNode {
     pub client: Arc<
         sc_service::TFullClient<
             Block,
-            service::RuntimeApi,
+            service::runtime_apis::RuntimeApi,
             WasmExecutor<shukuzo_executor::HostFunctions>,
         >,
     >,
@@ -2165,7 +2170,7 @@ pub(crate) fn sdk_node<Net: NetworkBackend<Block, H256>>(
     };
     let (client, backend, keystore, tasks) = sc_service::new_full_parts::<
         Block,
-        service::RuntimeApi,
+        service::runtime_apis::RuntimeApi,
         _,
     >(&config, None, sdk_executor(&config.executor))
     .unwrap();
@@ -3364,7 +3369,7 @@ fn warp_target_builds_babe() {
             &["--sync=warp", "--state-pruning=32", &peer],
         );
         let mut publication = service.parts.consensus.state();
-        assert!(matches!(publication.borrow().as_ref(), service::ConsensusMode::Aura));
+        assert!(matches!(publication.borrow().as_ref(), ConsensusMode::Aura));
         let client = Arc::clone(&service.parts.client);
         let mut imports = service.parts.import_queue.service();
         let (mut tasks, ..) = Running::start(config, service);
@@ -3403,7 +3408,7 @@ fn warp_target_builds_babe() {
         let published = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let published = Arc::clone(&*publication.borrow_and_update());
-                if matches!(published.as_ref(), service::ConsensusMode::Babe(_)) {
+                if matches!(published.as_ref(), ConsensusMode::Babe(_)) {
                     break published;
                 }
                 publication.changed().await.unwrap();
@@ -3411,7 +3416,7 @@ fn warp_target_builds_babe() {
         })
         .await
         .expect("the completed state import publishes BABE before another block");
-        let service::ConsensusMode::Babe(link) = published.as_ref() else {
+        let ConsensusMode::Babe(link) = published.as_ref() else {
             // reason: the loop returns only a BABE publication.
             unreachable!();
         };

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use arrow::array::RecordBatchReader as _;
 use arrow::error::ArrowError;
 use datafusion::common::metadata::{FieldMetadata, ScalarAndMetadata};
-use datafusion::common::{DataFusionError, ParamValues, ScalarValue};
+use datafusion::common::{DataFusionError, ScalarValue};
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::StorageBytes;
 use shukuzo_sql::session::{Head, Session};
@@ -79,7 +79,7 @@ async fn session_pins_one_head() {
     shukuzo_store::testing::commit_empty(&store, &second).unwrap();
     assert_eq!(store.head(), Some((101, second.header().hash())));
     let reader = session
-        .execute("SELECT max(block) FROM blocks WHERE block>=100", ParamValues::List(Vec::new()))
+        .execute("SELECT max(block) FROM blocks WHERE block>=100", Vec::new())
         .await
         .unwrap();
     let batches = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
@@ -146,24 +146,17 @@ async fn session_planning_is_read_only() {
             "Statement not supported: SetVariable",
         ),
     ] {
-        let error = session()
-            .await
-            .execute(sql, ParamValues::List(Vec::new()))
-            .await
-            .err()
-            .expect("statement is refused");
+        let error =
+            session().await.execute(sql, Vec::new()).await.err().expect("statement is refused");
         let status = tonic::Status::from(shukuzo_sql::wording(&error));
         assert_eq!(status.code(), tonic::Code::InvalidArgument, "{sql}");
         assert_eq!(status.message(), message, "{sql}");
     }
-    let reset = session()
-        .await
-        .execute("RESET datafusion.execution.target_partitions", ParamValues::List(Vec::new()))
-        .await;
+    let reset =
+        session().await.execute("RESET datafusion.execution.target_partitions", Vec::new()).await;
     assert!(matches!(reset, Err(DataFusionError::Plan(_))));
-    assert!(session().await.execute("SELECT FROM", ParamValues::List(Vec::new())).await.is_err());
-    let _ =
-        session().await.execute("SELECT 1 AS value", ParamValues::List(Vec::new())).await.unwrap();
+    assert!(session().await.execute("SELECT FROM", Vec::new()).await.is_err());
+    let _ = session().await.execute("SELECT 1 AS value", Vec::new()).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -194,7 +187,7 @@ async fn a_failure_reads_in_the_words_of_its_statement() {
     let mut answers = Vec::new();
     for sql in statements {
         let session = Session::new(&head, finalized.clone(), 64 << 20).unwrap();
-        let read = match session.execute(sql, ParamValues::List(Vec::new())).await {
+        let read = match session.execute(sql, Vec::new()).await {
             Ok(reader) => {
                 tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
                     .await
@@ -235,7 +228,7 @@ async fn session_returns_status_with_native_fields() {
                 "u64".into(),
             )]))),
         );
-        session.execute(&sql, ParamValues::List(vec![parameter])).await.unwrap()
+        session.execute(&sql, vec![parameter]).await.unwrap()
     };
     let schema = reader.schema();
     assert_eq!(schema.field(0).metadata().get("scale_type").unwrap(), "u64");
@@ -268,7 +261,7 @@ async fn decimal_division_streams() {
         let sql = statement.replace("FREE", "(CAST(block AS BIGINT UNSIGNED) * 2184546098 + 13)");
         let session = Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).unwrap();
         let reader = session
-            .execute(&sql, ParamValues::List(parameters))
+            .execute(&sql, parameters)
             .await
             .map_err(|error| format!("{sql}: {error}"))
             .unwrap();
@@ -389,7 +382,7 @@ fn reader_completes_outside_an_entered_runtime() {
         ] {
             let reader = Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20)
                 .unwrap()
-                .execute(sql, ParamValues::List(Vec::new()))
+                .execute(sql, Vec::new())
                 .await
                 .unwrap();
             readers.push((reader, count));
@@ -447,7 +440,7 @@ fn reader_completes_inside_an_entered_runtime() {
             .unwrap()
             .execute(
                 "SELECT value FROM range(0, 4000000) UNION ALL SELECT value FROM range(0, 4000000)",
-                ParamValues::List(Vec::new()),
+                Vec::new(),
             )
             .await
             .unwrap();

@@ -19,18 +19,18 @@ use arrow::array::{
 };
 use arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::{ArrowPrimitiveType, DataType, FieldRef, i256};
-pub use declared::{Binding, SelectedArm, Selection};
 use parity_scale_codec::{Compact, Decode};
 use scale_bits::scale::format::Format;
 use scale_info::TypeDefPrimitive;
 use scale_type_resolver::{BitsOrderFormat, BitsStoreFormat};
 use shukuzo_kernel::limits::Depth;
 
+use crate::decode::program::declared::{Binding, Selection};
 use crate::decode::program::views::{Tags, Views};
 use crate::decode::{self, Column, DecodeError, admission};
 use crate::memory::{Charge, MemoryError};
 
-mod declared;
+pub mod declared;
 mod views;
 
 /// The values of the index byte that tags a variant.
@@ -278,7 +278,7 @@ impl Op {
     /// A nullable option shares the destination of its payload.
     fn destination(&self) -> Option<u32> {
         match self {
-            Self::Encoded(value) => Some(value.node),
+            Self::Encoded(value) => Some(value.node()),
             Self::ModuleError { node, pallet: _, name: _, value: _ }
             | Self::Leaf { node, leaf: _ }
             | Self::Unit { node }
@@ -1754,7 +1754,7 @@ impl<'program, 'input> Decoder<'program, 'input> {
         match entry(&program.ops, program.root) {
             Op::Encoded(encoded) => encoded
                 .delimited(&mut self.run(admit), value, at)
-                .map_err(|error| program.refusal(Some(encoded.node), at, error))?,
+                .map_err(|error| program.refusal(Some(encoded.node()), at, error))?,
             Op::Null { node: _, skip: _ } => {}
             // reason: the caller appends only a root whose type maps as an outer enum.
             Op::Skip(_)
@@ -2094,7 +2094,7 @@ impl<'runs> Keep for Chose<'runs> {
     }
 }
 
-struct Run<'run, 'program, 'input> {
+pub(crate) struct Run<'run, 'program, 'input> {
     program: &'program Layout,
     admit: &'run mut Charge,
     capacity: usize,
@@ -2335,7 +2335,7 @@ impl<'input> Run<'_, '_, 'input> {
                 for (position, input) in inputs.iter_mut().enumerate() {
                     value
                         .read(self, input, at.row(position))
-                        .map_err(|error| program.refusal(Some(value.node), position, error))?;
+                        .map_err(|error| program.refusal(Some(value.node()), position, error))?;
                 }
                 Ok(())
             }
@@ -3442,7 +3442,9 @@ mod tests {
     use scale_info::Registry;
 
     use crate::decode::DecodeError;
-    use crate::decode::program::{Binding, Program, SelectedArm, Selection};
+    use crate::decode::program::Program;
+    use crate::decode::program::declared::outer::SelectedArm;
+    use crate::decode::program::declared::{Binding, Selection};
     use crate::memory::Charge;
     use crate::schema::OuterEnum;
     use crate::schema::declaration::{Arm, Runtime, Tree, Wire};
@@ -3634,7 +3636,7 @@ mod tests {
             })
             .unwrap_err();
         let cause = match &error {
-            DecodeError::Column { source, .. } => source.as_ref(),
+            DecodeError::Column { source, field: _, position: _ } => source.as_ref(),
             other => other,
         };
         assert!(
@@ -3653,7 +3655,7 @@ mod tests {
                 .unwrap_err();
             let expected = u16::decode(&mut &encoded[end - end % 2..end]).unwrap_err();
             let cause = match &error {
-                DecodeError::Column { source, .. } => source.as_ref(),
+                DecodeError::Column { source, field: _, position: _ } => source.as_ref(),
                 other => other,
             };
             assert!(matches!(cause, DecodeError::Decode(source) if *source == expected));

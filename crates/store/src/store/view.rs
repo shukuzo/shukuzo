@@ -28,6 +28,9 @@ pub(crate) type ValueTable<K> = ReadOnlyTable<K, &'static [u8]>;
 /// A trie kind's graves.
 pub(crate) type GraveTable<K> = ReadOnlyTable<K, crate::state::flat::History<'static>>;
 
+/// A child trie table keyed by the prefixed child key and the row's key.
+type ChildTable<V> = ReadOnlyTable<(&'static [u8], &'static [u8]), V>;
+
 /// One snapshot of the state database with the tables reads open from it, each by the first read
 /// that needs it. Every publication between two closes shares one: within a publication the flat
 /// rows are exactly the state after `applied`, and every range after it has its key index and its
@@ -39,12 +42,12 @@ pub(crate) type GraveTable<K> = ReadOnlyTable<K, crate::state::flat::History<'st
 pub(crate) struct View {
     pub applied: u32,
     pub read: ReadTransaction,
-    pub head: OnceLock<HeadTable<crate::state::flat::MainKey>>,
-    pub values: OnceLock<ValueTable<crate::state::flat::MainKey>>,
-    pub graves: OnceLock<GraveTable<crate::state::flat::MainKey>>,
-    pub child_head: OnceLock<HeadTable<crate::state::flat::ChildKey>>,
-    pub child_values: OnceLock<ValueTable<crate::state::flat::ChildKey>>,
-    pub child_graves: OnceLock<GraveTable<crate::state::flat::ChildKey>>,
+    pub head: OnceLock<HeadTable<&'static [u8]>>,
+    pub values: OnceLock<ValueTable<&'static [u8]>>,
+    pub graves: OnceLock<GraveTable<&'static [u8]>>,
+    pub child_head: OnceLock<ChildTable<crate::state::flat::Row<'static>>>,
+    pub child_values: OnceLock<ChildTable<&'static [u8]>>,
+    pub child_graves: OnceLock<ChildTable<crate::state::flat::History<'static>>>,
     /// After `read` and its tables: redb's database drop closes the memory they use.
     #[expect(dead_code, reason = "keeps the database open until the read and its tables drop")]
     pub database: Arc<crate::store::Db>,
@@ -71,19 +74,19 @@ impl View {
         Ok(Self::at(db.begin_read()?, self.applied, db))
     }
 
-    pub(crate) fn head(&self) -> Result<&HeadTable<crate::state::flat::MainKey>, StoreError> {
+    pub(crate) fn head(&self) -> Result<&HeadTable<&'static [u8]>, StoreError> {
         crate::store::opened(&self.head, || {
             Ok(self.read.open_table(crate::state::flat::MAIN.head)?)
         })
     }
 
-    pub(crate) fn values(&self) -> Result<&ValueTable<crate::state::flat::MainKey>, StoreError> {
+    pub(crate) fn values(&self) -> Result<&ValueTable<&'static [u8]>, StoreError> {
         crate::store::opened(&self.values, || {
             Ok(self.read.open_table(crate::state::flat::MAIN.values)?)
         })
     }
 
-    pub(crate) fn graves(&self) -> Result<&GraveTable<crate::state::flat::MainKey>, StoreError> {
+    pub(crate) fn graves(&self) -> Result<&GraveTable<&'static [u8]>, StoreError> {
         crate::store::opened(&self.graves, || {
             Ok(self.read.open_table(crate::state::flat::MAIN.graves)?)
         })
@@ -91,15 +94,13 @@ impl View {
 
     pub(crate) fn child_head(
         &self,
-    ) -> Result<&HeadTable<crate::state::flat::ChildKey>, StoreError> {
+    ) -> Result<&ChildTable<crate::state::flat::Row<'static>>, StoreError> {
         crate::store::opened(&self.child_head, || {
             Ok(self.read.open_table(crate::state::flat::CHILDREN.head)?)
         })
     }
 
-    pub(crate) fn child_values(
-        &self,
-    ) -> Result<&ValueTable<crate::state::flat::ChildKey>, StoreError> {
+    pub(crate) fn child_values(&self) -> Result<&ChildTable<&'static [u8]>, StoreError> {
         crate::store::opened(&self.child_values, || {
             Ok(self.read.open_table(crate::state::flat::CHILDREN.values)?)
         })
@@ -107,7 +108,7 @@ impl View {
 
     pub(crate) fn child_graves(
         &self,
-    ) -> Result<&GraveTable<crate::state::flat::ChildKey>, StoreError> {
+    ) -> Result<&ChildTable<crate::state::flat::History<'static>>, StoreError> {
         crate::store::opened(&self.child_graves, || {
             Ok(self.read.open_table(crate::state::flat::CHILDREN.graves)?)
         })

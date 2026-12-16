@@ -14,7 +14,6 @@ use arrow_flight::sql::{
     ActionClosePreparedStatementRequest, ActionCreatePreparedStatementRequest,
     ActionCreatePreparedStatementResult, Any, Command, ProstMessageExt as _,
 };
-use datafusion::common::ParamValues;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use futures::TryStreamExt as _;
 use parking_lot::Mutex;
@@ -27,7 +26,17 @@ use crate::{memory, query, small};
 
 const ITERATIONS: u32 = 16;
 
-type Statements = Mutex<BTreeMap<u64, (String, ParamValues, MemoryReservation, MemoryReservation)>>;
+type Statements = Mutex<
+    BTreeMap<
+        u64,
+        (
+            String,
+            Vec<datafusion::common::metadata::ScalarAndMetadata>,
+            MemoryReservation,
+            MemoryReservation,
+        ),
+    >,
+>;
 
 fn request(action: Action, connection: &Arc<Connection>) -> Request<Action> {
     let mut request = Request::new(action);
@@ -51,9 +60,7 @@ fn insert(
     memory.try_grow(sql.capacity()).unwrap();
     let parameters_memory = memory.new_empty();
     let id = sequence.fetch_add(1, Ordering::Relaxed);
-    let _ = statements
-        .lock()
-        .insert(id, (sql, ParamValues::List(Vec::new()), memory, parameters_memory));
+    let _ = statements.lock().insert(id, (sql, Vec::new(), memory, parameters_memory));
     let result = ActionCreatePreparedStatementResult {
         prepared_statement_handle: id.to_be_bytes().to_vec().into(),
         dataset_schema: Default::default(),

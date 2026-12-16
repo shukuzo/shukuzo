@@ -46,8 +46,6 @@ pub(crate) enum SqlError {
         /// The session's block.
         head: u32,
     },
-    /// The binding names parameters instead of giving their positions.
-    NamedParameters,
     /// The client refused to pin a block.
     PinBlock(Box<sc_client_api::blockchain::Error>),
     /// The store failed; the inner error says why.
@@ -108,7 +106,6 @@ impl SqlError {
             | Self::TooManyTokens { tokens: _ } => ErrorKind::Exhausted,
             Self::MalformedTime { written: _ }
             | Self::MalformedVersion { written: _, head: _ }
-            | Self::NamedParameters
             | Self::TimeRange { written: _, span: _, head: _ }
             | Self::ColumnBound(_)
             | Self::Undeclared { written: _, first: _, last: _, spec: _, outcome: _ }
@@ -158,9 +155,6 @@ impl fmt::Display for SqlError {
                     "{written}: this node holds no timed block through the session block {head}."
                 ),
             },
-            Self::NamedParameters => f.write_str(
-                "parameters are bound by position, as $1, $2 and so on; a parameter bound by name has no position.",
-            ),
             Self::PinBlock(_) => f.write_str("client refused to pin the block"),
             Self::Read(source) => fmt::Display::fmt(source, f),
             Self::SizeOverflow => f.write_str("size overflows"),
@@ -204,7 +198,6 @@ impl error::Error for SqlError {
             | Self::ExpandedTooLarge
             | Self::MalformedTime { written: _ }
             | Self::MalformedVersion { written: _, head: _ }
-            | Self::NamedParameters
             | Self::SizeOverflow
             | Self::StatementTooLong { bytes: _ }
             | Self::SubqueriesTooDeep

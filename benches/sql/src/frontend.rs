@@ -4,7 +4,6 @@
 //! replacements for the complete SQL preparation line.
 
 use arrow::array::RecordBatch;
-use datafusion::common::ParamValues;
 use datafusion::execution::context::SessionConfig;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
@@ -27,7 +26,7 @@ pub(crate) fn run() {
     );
     let prepare = |sql: &str| {
         let session = session();
-        runtime.block_on(session.execute(sql, ParamValues::List(Vec::new()))).unwrap()
+        runtime.block_on(session.execute(sql, Vec::new())).unwrap()
     };
     let answer = |sql: &str| prepare(sql).collect::<Result<Vec<RecordBatch>, _>>().unwrap();
 

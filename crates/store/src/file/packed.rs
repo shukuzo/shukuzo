@@ -1,13 +1,13 @@
 //! The packed container of SHUKUZO 3.11: one physical file's binding, its regions and their
 //! directory.
 
-mod directory;
+pub(crate) mod directory;
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;
 mod write;
 
 pub(crate) use directory::{
-    Directory, FIND_BYTES, Footer, Format, Location, Region, RegionKey, RegionRole, find_region,
+    Directory, Footer, Format, Location, Region, RegionKey, RegionRole, find_region,
 };
 use parity_scale_codec::{Decode, Encode, EncodeLike, Input, Output};
 use sp_core::H256;

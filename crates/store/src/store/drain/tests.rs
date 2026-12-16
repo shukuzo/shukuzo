@@ -12,6 +12,7 @@ use sp_storage::{ChildInfo, StateVersion};
 
 use crate::file::{Chain, Kind, Range, Storage};
 use crate::import::history::point::Selected;
+use crate::limits;
 
 #[test]
 fn segment_rows_drop_sdk_records_at_drain() {
@@ -129,7 +130,7 @@ fn drain_preserves_every_main_and_child_native_version() {
 /// history, alias or commitments table records them.
 #[test]
 fn unmerged_segments_preserve_selected_history() {
-    let interval = crate::store::SEGMENT_BLOCKS;
+    let interval = limits::SEGMENT_BLOCKS;
     let blocks_per_file = 8 * interval;
     let prefix = [0x1D; 32];
     let key = |index: u8| [prefix.as_slice(), &[index]].concat();
@@ -758,12 +759,12 @@ fn segment_scratch(keys: u32) -> usize {
     let blocks = (1..=4)
         .map(|number| {
             std::sync::Arc::new(
-                crate::changes::Changes::new(
+                crate::changes::Changes::try_new(
                     number,
                     StateVersion::V1,
                     rows(number),
                     vec![(b"child".to_vec(), rows(number))],
-                    Vec::new(),
+                    &[],
                 )
                 .unwrap(),
             )
@@ -919,7 +920,7 @@ fn indexed_points_select_the_greatest_place_at_or_before_their_block() {
             main.push((flat.clone(), Some(vec![6; 16])));
         }
         let _ = history.commit(main, Vec::new());
-        if (number + 1).is_multiple_of(crate::store::SEGMENT_BLOCKS) {
+        if (number + 1).is_multiple_of(limits::SEGMENT_BLOCKS) {
             crate::store::tests::drain(&history.store);
         }
     }
@@ -986,7 +987,7 @@ fn indexed_misses_fall_to_the_row() {
             Vec::new()
         };
         let _ = history.commit(main, Vec::new());
-        if (number + 1).is_multiple_of(crate::store::SEGMENT_BLOCKS) {
+        if (number + 1).is_multiple_of(limits::SEGMENT_BLOCKS) {
             crate::store::tests::drain(&history.store);
         }
     }
@@ -995,7 +996,7 @@ fn indexed_misses_fall_to_the_row() {
     for number in 2 * blocks_per_file..4 * blocks_per_file - 1 {
         let _ =
             history.commit(vec![(other.clone(), Some(number.to_le_bytes().to_vec()))], Vec::new());
-        if (number + 1).is_multiple_of(crate::store::SEGMENT_BLOCKS) {
+        if (number + 1).is_multiple_of(limits::SEGMENT_BLOCKS) {
             crate::store::tests::drain(&history.store);
         }
     }
@@ -1040,7 +1041,7 @@ fn an_open_builds_the_drained_tries_from_two_unapplied_ranges() {
     // here past the unclosed range leaves both ranges indexed above the applied state.
     for number in blocks_per_file..2 * blocks_per_file + 40 {
         let _ = history.commit(writes(number), Vec::new());
-        if (number + 1).is_multiple_of(crate::store::SEGMENT_BLOCKS) {
+        if (number + 1).is_multiple_of(limits::SEGMENT_BLOCKS) {
             crate::store::tests::drain(&history.store);
         }
     }
@@ -1057,7 +1058,7 @@ fn an_open_builds_the_drained_tries_from_two_unapplied_ranges() {
     let history = history.reopened();
     assert_eq!(
         history.store.core.published.load().published.drained(),
-        2 * blocks_per_file + crate::store::SEGMENT_BLOCKS - 1
+        2 * blocks_per_file + limits::SEGMENT_BLOCKS - 1
     );
     history.verify(&keys, &[]);
 }
@@ -1145,7 +1146,7 @@ fn oversized_eligible_runs_stay_inline_with_1_mib_values() {
             Vec::new()
         };
         let _ = history.commit(main, Vec::new());
-        if (number + 1).is_multiple_of(crate::store::SEGMENT_BLOCKS) {
+        if (number + 1).is_multiple_of(limits::SEGMENT_BLOCKS) {
             crate::store::tests::drain(&history.store);
         }
     }
@@ -1202,7 +1203,7 @@ fn closed_range_reads_skip_an_array_starting_after_their_block() {
             Vec::new()
         };
         let _ = history.commit(main, Vec::new());
-        if (number + 1).is_multiple_of(crate::store::SEGMENT_BLOCKS) {
+        if (number + 1).is_multiple_of(limits::SEGMENT_BLOCKS) {
             crate::store::tests::drain(&history.store);
         }
     }
@@ -1257,7 +1258,7 @@ const ROW: usize = 4 + 2 + 4 + 4 + 4;
 /// segment in the range.
 #[test]
 fn range_file_copies_segment_array_pages() {
-    let interval = crate::store::SEGMENT_BLOCKS;
+    let interval = limits::SEGMENT_BLOCKS;
     let blocks_per_file = 4 * interval;
     let hot = [[0x3A_u8; 32].as_slice(), b"hot"].concat();
     let cold = [[0x3A_u8; 32].as_slice(), b"cold"].concat();
@@ -1326,7 +1327,7 @@ fn range_file_copies_segment_array_pages() {
 /// would wait, with a reopen within the range. Their files of every kind are equal.
 #[test]
 fn closing_twice_writes_equal_identities() {
-    let interval = crate::store::SEGMENT_BLOCKS;
+    let interval = limits::SEGMENT_BLOCKS;
     let blocks_per_file = 4 * interval;
     let child = ChildInfo::new_default(b"child");
     let key = |name: &[u8]| [[0x4B_u8; 32].as_slice(), name].concat();

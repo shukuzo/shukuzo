@@ -665,7 +665,7 @@ async fn serve(
     opened: &mut Option<Arc<Store>>,
     tasks: &mut Option<TaskManager>,
     startup: &Startup,
-) -> Result<(TaskManager, Arc<Store>, service::Shutdown), CommandError> {
+) -> Result<(TaskManager, Arc<Store>, service::consensus::Shutdown), CommandError> {
     event::Opening::Shukuzo { version: cli::version(), chain: config.chain_spec.name() }.emit();
     // reason: an address in use fails before the long open; each socket listens only once its
     // server starts, so connections during the open are refused at once.
@@ -1226,7 +1226,11 @@ mod tests {
         tasks: &mut Option<sc_service::TaskManager>,
         startup: &crate::Startup,
     ) -> Result<
-        (sc_service::TaskManager, std::sync::Arc<shukuzo_store::Store>, service::Shutdown),
+        (
+            sc_service::TaskManager,
+            std::sync::Arc<shukuzo_store::Store>,
+            service::consensus::Shutdown,
+        ),
         crate::CommandError,
     > {
         crate::serve(config, run, Vec::from(document), opened, tasks, startup).await
@@ -1459,7 +1463,7 @@ mod tests {
     async fn stop_service(
         manager: sc_service::TaskManager,
         store: std::sync::Arc<shukuzo_store::Store>,
-        shutdown: service::Shutdown,
+        shutdown: service::consensus::Shutdown,
     ) {
         let closed = store.closed();
         let _ = store.end(shukuzo_store::End::Stopping(shukuzo_store::Cause::Interrupt));

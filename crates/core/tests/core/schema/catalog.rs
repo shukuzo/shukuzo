@@ -24,7 +24,7 @@ fn schema_roots_preserve_the_portable_graph_declarations() {
                 let wire = Arc::new(runtime.tree(*id).unwrap());
                 let mut charge = Charge::default();
                 let declaration =
-                    Declaration::bound(name, wire.as_ref().into(), &mut charge).unwrap();
+                    Declaration::bound(name, &wire.as_ref().into(), &mut charge).unwrap();
                 let domain = Domain::new_charged(&[declaration], &mut charge).unwrap();
                 let field = domain.field();
                 assert_eq!(*name, field.name(), "{case}");
@@ -33,7 +33,7 @@ fn schema_roots_preserve_the_portable_graph_declarations() {
                 assert!(field.is_nullable());
                 if *id == 0 || shape == "integers" {
                     assert_eq!(field.data_type(), &DataType::UInt32);
-                    assert!(path.segments.is_empty());
+                    assert_eq!(path.segments, Vec::<String>::new(), "{case}/{name}");
                 } else {
                     let body = if shape == "recursive records" {
                         assert_eq!(wire.root, Tree::Recursive(0));

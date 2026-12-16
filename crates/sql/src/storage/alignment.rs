@@ -241,7 +241,7 @@ fn align_key_column(
         };
         let binding = declared.binding(key_tree)?;
         types.push(
-            Declaration::bound(&col_name, binding, charge)
+            Declaration::bound(&col_name, &binding, charge)
                 .map_err(error::external("storage declaration"))?,
         );
     }
@@ -420,8 +420,8 @@ impl BodyDeclaration {
 
     pub(crate) fn envelope(
         &self,
-    ) -> &shukuzo_core::schema::declaration::Wire<shukuzo_core::extrinsic::Envelope> {
-        let Definition::Extension(envelope) = self.resolved.definition.as_ref() else {
+    ) -> &shukuzo_core::schema::declaration::Wire<shukuzo_core::extrinsic::Envelope<Tree>> {
+        let Definition::Extension(envelope) = self.resolved.definition().as_ref() else {
             unreachable!("body declaration holds an extension envelope")
         };
         envelope

@@ -6,7 +6,8 @@ use arrow::array::Array;
 use arrow::datatypes::{DataType, Field, FieldRef};
 use frame_metadata::RuntimeMetadataPrefixed;
 use scale_info::{PortableRegistry, Registry, TypeInfo};
-use shukuzo_core::decode::program::{Binding, Program, Selection};
+use shukuzo_core::decode::program::Program;
+use shukuzo_core::decode::program::declared::{Binding, Selection};
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::SchemaError;
 use shukuzo_core::schema::alignment::{AlignmentError, Declaration, Domain};
@@ -40,7 +41,7 @@ impl Declared {
             outer: [outer[0].as_ref(), outer[1].as_ref()],
         };
         let mut charge = Charge::default();
-        let declaration = Declaration::bound("value", binding, &mut charge).unwrap();
+        let declaration = Declaration::bound("value", &binding, &mut charge).unwrap();
         let domain = Domain::new_charged(core::slice::from_ref(&declaration), &mut charge).unwrap();
         let field = Arc::clone(domain.field());
         Ok(Self { metadata, id, wire, outer, declaration, domain, field })

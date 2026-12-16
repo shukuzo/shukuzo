@@ -16,10 +16,10 @@ use sp_state_machine::{ChildStorageCollection, StorageCollection};
 use sp_storage::StateVersion;
 use tokio::sync::broadcast;
 
-use crate::StoreError;
 use crate::changes::Changes;
 use crate::state::BlockTrie;
 use crate::state::held::HeldBlocks;
+use crate::{StoreError, limits};
 
 /// The imported block and the block with new or upgraded state, as the tree holds them.
 struct Admitted {
@@ -91,15 +91,6 @@ fn folded<K: PartialEq, V, F: FnMut(&mut V, &mut V)>(
     same
 }
 
-/// The depth of the best chain a store holds above its committed head.
-///
-/// Past it the store commits the lowest `SEGMENT_BLOCKS` of its best chain, as `sc-client-db`
-/// canonicalizes the best chain's blocks below its pruning delay (`lib.rs:1438-1459`), so a stall
-/// of finality holds at most this many blocks on each branch and import goes on. Before its first
-/// state it has no state to commit, and import refuses another block held without state once it
-/// holds this many.
-pub const UNFINALIZED_BLOCKS: usize = 1024;
-
 /// The blocks with state a store holds at one height, as `sc-state-db` holds at most this many
 /// at one level of its non-canonical overlay (`noncanonical.rs:32, 298-305`).
 const SIBLING_BLOCKS: usize = 32;
@@ -145,12 +136,12 @@ pub(crate) fn write_leaves(
     Ok(())
 }
 
+/// An owned key in a block's merkle delta.
+pub(crate) type MerkleKey = Key<Box<[u8]>>;
+
 /// The merkle delta: the rows `MerkleValues::apply` takes over a parent's merkle values, each
 /// changed entry's key with its flagged value, `None` for an entry deleted.
-pub(crate) type MerkleDelta = Vec<MerkleRow>;
-
-/// One changed entry of a merkle delta, with its flagged value or `None` where it is deleted.
-pub(crate) type MerkleRow = (Key<Box<[u8]>>, Option<StorageBytes<Vec<u8>>>);
+pub(crate) type MerkleDelta = Vec<(MerkleKey, Option<StorageBytes<Vec<u8>>>)>;
 
 /// A block's checked transition and native trie records, shared by states at it or above it.
 #[derive(Clone)]
@@ -203,7 +194,9 @@ impl Materialized {
         let head = update.head.take();
         let (main, children) =
             (core::mem::take(&mut update.main), core::mem::take(&mut update.children));
-        let changes = Arc::new(Changes::new(header.number, version, main, children, delta)?);
+        let changes = Changes::try_new(header.number, version, main, children, &delta)?;
+        drop(delta);
+        let changes = Arc::new(changes);
         let written = crate::code::history::changed(&changes)?;
         let code = match written {
             Some(written) => written,
@@ -781,12 +774,12 @@ impl Tree {
         self.blocks.values()
     }
 
-    /// Whether the best block is more than `UNFINALIZED_BLOCKS` above the committed head
+    /// Whether the best block is more than `limits::UNFINALIZED_BLOCKS` above the committed head
     /// `committed`.
     pub(crate) fn over_bound(&self, committed: &crate::store::CommittedHead) -> bool {
         self.best().is_some_and(|best| {
             usize::try_from(best.header.number - committed.number())
-                .is_ok_and(|depth| depth > UNFINALIZED_BLOCKS)
+                .is_ok_and(|depth| depth > limits::UNFINALIZED_BLOCKS)
         })
     }
 
@@ -875,8 +868,8 @@ impl Tree {
     }
 
     /// The imported block and the block with new or upgraded state as the tree holds them
-    /// afterwards; a new block without state is refused past `UNFINALIZED_BLOCKS`, and a block
-    /// gaining state past `SIBLING_BLOCKS` at its height.
+    /// afterwards; a new block without state is refused past `limits::UNFINALIZED_BLOCKS`, and a
+    /// block gaining state past `SIBLING_BLOCKS` at its height.
     fn admitted(&self, imported: Option<Imported>) -> Result<Admitted, StoreError> {
         let (imported, changes) = match imported {
             Some(mut block) => match self.blocks.get(&block.hash) {
@@ -900,7 +893,9 @@ impl Tree {
                     let block = Arc::new(block);
                     (Some(Arc::clone(&block)), if upgraded { Some(block) } else { None })
                 }
-                None if block.state.is_none() && self.blocks.len() >= UNFINALIZED_BLOCKS => {
+                None if block.state.is_none()
+                    && self.blocks.len() >= limits::UNFINALIZED_BLOCKS =>
+                {
                     return Err(StoreError::TooManyUnfinalizedBlocks);
                 }
                 None => {
@@ -1070,7 +1065,7 @@ mod tests {
     use crate::nodes::delta::Delta;
     use crate::state::{self, BlockTrie};
     use crate::unfinalized::Materialized;
-    use crate::{StoreError, Unfinalized};
+    use crate::{StoreError, Unfinalized, limits};
 
     /// `block`'s merkle values: its merkle delta over `state`, its parent, applied to the parent's.
     fn values(block: &mut Unfinalized, state: &BlockTrie) -> shukuzo_core::merkle::MerkleValues {
@@ -2369,16 +2364,16 @@ mod tests {
     /// refuses a stateless block past it.
     #[test]
     fn held_blocks_pass_their_bound_by_depth() {
-        let bound = crate::unfinalized::UNFINALIZED_BLOCKS as u32;
+        let bound = limits::UNFINALIZED_BLOCKS as u32;
         // Rows enough that 1,024 blocks hold more than 2^23 of them; rows do not bound the tree.
-        let rows = (1 << 23) / crate::unfinalized::UNFINALIZED_BLOCKS + 1;
+        let rows = (1 << 23) / limits::UNFINALIZED_BLOCKS + 1;
         let changes = Arc::new(
-            crate::changes::Changes::new(
+            crate::changes::Changes::try_new(
                 1,
                 StateVersion::V1,
                 vec![(Vec::new(), None); rows],
                 Vec::new(),
-                Vec::new(),
+                &[],
             )
             .unwrap(),
         );

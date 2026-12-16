@@ -81,7 +81,7 @@ impl<'file> Pages<'file> {
 
     /// The workspace one read of this region that assembles a value holds.
     pub(crate) fn required(&self) -> Result<usize, crate::StoreError> {
-        crate::file::raw::size(self.descriptor.workspace()?)
+        crate::file::raw::host_len(self.descriptor.workspace()?)
     }
 
     /// The latest version of `key` at or before `block` and its native payload.

@@ -785,7 +785,7 @@ impl crate::nodes::head::Rows for TrieRows<'_> {
 
     fn payload(&self, key: &[u8]) -> Result<Option<crate::nodes::head::Payload>, StoreError> {
         self.state.with_storage(self.child, key, &mut |value| {
-            Ok(value.as_ref().map(crate::nodes::head::stored))
+            Ok(value.as_ref().map(|value| crate::nodes::head::stored(&value.as_slice())))
         })
     }
 }

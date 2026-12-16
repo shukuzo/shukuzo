@@ -325,7 +325,7 @@ fn packed(blocks: u32, matching_snapshots: bool, disturb: bool) -> Files {
                     crate::block::at(&blocks, header.number, Some(header.number)).unwrap().unwrap();
                 assert_eq!(row.value().body, Some(false));
             }
-            if (number + 1).is_multiple_of(crate::store::SEGMENT_BLOCKS)
+            if (number + 1).is_multiple_of(crate::limits::SEGMENT_BLOCKS)
                 && !store.chain().is_file_range_end(number)
             {
                 assert_eq!(store.close().unwrap(), None);

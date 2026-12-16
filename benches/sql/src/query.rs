@@ -4,7 +4,7 @@ use std::sync::{Arc, Barrier};
 use arrow::array::RecordBatchReader;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
-use datafusion::common::{DataFusionError, ParamValues};
+use datafusion::common::DataFusionError;
 use shukuzo_sql::session::{Head, Session};
 use shukuzo_store::finality::Finalized;
 use tokio::runtime::Runtime;
@@ -53,7 +53,7 @@ pub(crate) fn execute(
     session: Session,
     sql: &str,
 ) -> impl Future<Output = Result<Reader, DataFusionError>> + '_ {
-    session.execute(sql, ParamValues::List(Vec::new()))
+    session.execute(sql, Vec::new())
 }
 
 pub(crate) fn plan(runtime: &Runtime, owner: &Head, head: &Finalized, sql: &str) -> Reader {

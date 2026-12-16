@@ -137,7 +137,8 @@ fn require_declared(
         let selected =
             (*interval.start()).max(*range.start())..=(*interval.end()).min(*range.end());
         let state = code::state(*selected.start()).0;
-        let mut point = reader::Point::recorded(&table, &prepared, state, code, Charge::default())?;
+        let mut point =
+            reader::Point::recorded(&table, &prepared, state, &code, Charge::default())?;
         let mut scratch = Charge::default();
         let event = point
             .event_storage(&mut scratch)?
@@ -872,7 +873,7 @@ fn prune_code_history(
     remove: &[Removal],
 ) -> Result<(), StoreError> {
     let removed = remove.iter().map(|removal| (&removal.kind, &removal.range));
-    let forgotten = code::history::prune::<code::history::CodeHash>(
+    let forgotten = code::history::prune::<code::history::CodeHash, _>(
         &mut write.open_table(code::history::IDENTITIES)?,
         &next.catalogue,
         removed.clone(),
@@ -882,7 +883,7 @@ fn prune_code_history(
     if forgotten {
         declared::fold(write, store)?;
     }
-    let _ = code::history::prune::<code::history::HeapPages>(
+    let _ = code::history::prune::<code::history::HeapPages, _>(
         &mut write.open_table(<code::history::HeapPages as code::history::Family>::TABLE)?,
         &next.catalogue,
         removed,

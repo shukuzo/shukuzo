@@ -155,11 +155,11 @@ pub(crate) fn bounds(
 }
 
 /// The trie's form of a value whose stored form `stored` gives.
-pub(crate) fn stored(value: &StorageBytes<impl AsRef<[u8]>>) -> Payload {
+pub(crate) fn stored(value: &StorageBytes<&[u8]>) -> Payload {
     if value.hashed {
-        Payload::Hashed(BlakeTwo256::hash(value.bytes.as_ref()))
+        Payload::Hashed(BlakeTwo256::hash(value.bytes))
     } else {
-        Payload::Inline(Box::from(value.bytes.as_ref()))
+        Payload::Inline(Box::from(value.bytes))
     }
 }
 
@@ -196,7 +196,7 @@ impl Content for StorageBytes<Vec<u8>> {
     }
 
     fn payload(&self, _: sp_storage::StateVersion) -> Payload {
-        stored(self)
+        stored(&self.as_slice())
     }
 }
 

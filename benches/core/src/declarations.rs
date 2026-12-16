@@ -83,13 +83,13 @@ fn measure<T: TypeInfo + 'static, E: TypeInfo + 'static>(shape: &str, sequence: 
                 for (index, key) in info.keys.iter().enumerate() {
                     let wire = runtime.tree(key.key_id).unwrap();
                     let decl =
-                        Declaration::bound(&format!("key_{index}"), (&wire).into(), &mut charge)
+                        Declaration::bound(&format!("key_{index}"), &(&wire).into(), &mut charge)
                             .unwrap();
                     let domain = Domain::new_charged(&[decl], &mut charge).unwrap();
                     fields.push(Arc::clone(domain.field()));
                 }
                 let wire = runtime.tree(info.value_id).unwrap();
-                let decl = Declaration::bound("value", (&wire).into(), &mut charge).unwrap();
+                let decl = Declaration::bound("value", &(&wire).into(), &mut charge).unwrap();
                 let domain = Domain::new_charged(&[decl], &mut charge).unwrap();
                 fields.push(Arc::clone(domain.field()));
                 (fields, hashers.clone())

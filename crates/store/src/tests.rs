@@ -162,14 +162,15 @@ pub(crate) fn write_rows(
 ) -> Result<(crate::file::raw::Claim, crate::file::packed::Region), crate::StoreError> {
     let pending = shukuzo_test_utils::directory::scratch();
     let (writer, facts) =
-        crate::file::packed::Packed::new(output, pending.path(), binding, domain, bytes)?.append(
-            key,
-            domain,
-            crate::file::packed::Arrays::Absent,
-            crate::file::raw::paged::Source::Rows(&mut |sink| {
-                rows.iter().cloned().try_for_each(&mut *sink)
-            }),
-        )?;
+        crate::file::packed::Packed::try_new(pending.path(), binding, domain, bytes, output)?
+            .append(
+                key,
+                domain,
+                crate::file::packed::Arrays::Absent,
+                crate::file::raw::paged::Source::Rows(&mut |sink| {
+                    rows.iter().cloned().try_for_each(&mut *sink)
+                }),
+            )?;
     let (claim, _, _) = writer.finish()?;
     Ok((claim, facts.region))
 }

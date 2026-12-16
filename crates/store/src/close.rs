@@ -1,3 +1,5 @@
+//! Closing open history into immutable files.
+
 use core::ops::{Bound, ControlFlow, RangeInclusive};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -114,7 +116,7 @@ pub(crate) fn wanted_ranges<'index>(
     applicable: &[RangeInclusive<u32>],
     within: RangeInclusive<u32>,
     occurrence: Occurrence,
-) -> Result<(), StoreError> {
+) {
     for range in applicable {
         let first = (*range.start()).max(*within.start());
         let last = (*range.end()).min(*within.end());
@@ -139,14 +141,13 @@ pub(crate) fn wanted_ranges<'index>(
                 wanted.push(index::Wanted::new(entry, sources, start..=boundary - 1, occurrence));
             }
             wanted.push(index::Wanted::new(entry, sources, boundary..=boundary, occurrence));
-            let Some(next) = boundary.checked_add(1) else { return Ok(()) };
+            let Some(next) = boundary.checked_add(1) else { return };
             start = next;
         }
         if start <= last {
             wanted.push(index::Wanted::new(entry, sources, start..=last, occurrence));
         }
     }
-    Ok(())
 }
 
 /// Removes already held ranges from the Index jobs a closing would derive.
@@ -431,7 +432,7 @@ fn write_files(
     for run in indices.values().flatten().filter_map(|(_, run)| run.as_ref()) {
         entries.extend(run.sources.keys().cloned());
     }
-    if bodies.iter().any(|(_, signer)| signer.is_some()) {
+    if bodies.iter().any(|run| run.signer.is_some()) {
         let _ = entries.insert(Entry::Extrinsics);
     }
     let Opened { state, view } = opened;
@@ -681,7 +682,7 @@ fn wanted<'index>(
                 &applicable,
                 from..=*blocks.end(),
                 occurrence,
-            )?;
+            );
         }
     }
     missing_indices(wanted, catalogue)
@@ -1565,11 +1566,11 @@ pub(crate) fn record<
         let _ = next.indexes.remove(&range);
         next.view = view;
     }
-    crate::code::history::written::<crate::code::history::CodeHash>(
+    crate::code::history::written::<crate::code::history::CodeHash, _>(
         &transaction,
         written_starts(&written),
     )?;
-    crate::code::history::written::<crate::code::history::HeapPages>(
+    crate::code::history::written::<crate::code::history::HeapPages, _>(
         &transaction,
         written_starts(&written),
     )?;
@@ -1673,12 +1674,12 @@ fn write_kind<
         writing.directory,
         writing.writes,
         |output| {
-            let packed = file::packed::Packed::new(
-                output,
+            let packed = file::packed::Packed::try_new(
                 writing.pending.path(),
                 &bytes,
                 binding.domain(),
                 0,
+                output,
             )?;
             let (claim, packed_directory, finished) = write(packed)?.finish()?;
             Ok(if !packed_directory.is_empty() {
@@ -2056,8 +2057,8 @@ pub(crate) fn write(
     state: &BlockTrie,
     region: Region<'_, '_>,
     range: file::Range,
-    output: &mut fs::File,
     observer: Option<&mut index::closing::Closing<'_, '_>>,
+    output: &mut fs::File,
 ) -> Result<Option<(file::raw::Claim, snapshot::Counts)>, StoreError> {
     let writing = Writing::new(store)?;
     let published = store.core().published.load_full();
@@ -2319,8 +2320,13 @@ impl<'writer> Writer<'writer> {
             range: range.clone(),
         };
         let bytes = binding.bytes(writing.blocks_per_file);
-        let packed =
-            file::packed::Packed::new(output, writing.pending.path(), &bytes, binding.domain(), 0)?;
+        let packed = file::packed::Packed::try_new(
+            writing.pending.path(),
+            &bytes,
+            binding.domain(),
+            0,
+            output,
+        )?;
         let packed = if file::trie(&kind) {
             packed.train_keys(|sampling| self.sample(sampling))?
         } else {

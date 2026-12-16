@@ -167,17 +167,15 @@ impl ReadView {
 
     /// The declaration revision and the starts of the execution and post-state runs.
     pub fn declaration_key(&self, block: u32) -> Result<(u64, [Option<u32>; 2]), StoreError> {
-        use crate::code::declared;
-
-        let table = self.published.read.open_table(declared::DECLARATIONS)?;
-        let mut selections = declared::selections(&table, block)?;
+        let table = self.published.read.open_table(crate::code::declared::DECLARATIONS)?;
+        let mut selections = crate::code::declared::selections(&table, block)?;
         let post = selections.next_back().transpose()?.map(|(state, _)| state);
         let execution = if post.is_some_and(|state| state > crate::code::state(block).0) {
             selections.next_back().transpose()?.map(|(state, _)| state)
         } else {
             post
         };
-        Ok((declared::revision(&table)?, [execution, post]))
+        Ok((crate::code::declared::revision(&table)?, [execution, post]))
     }
 
     /// The full runtime intervals meeting `blocks`, from this publication. A gap has no code.

@@ -112,7 +112,7 @@ async fn rpc_missing_transitions_and_middle_state_answer_as_the_sdk() {
     let source_directory = shukuzo_test_utils::directory::scratch();
     let source = shukuzo_store::testing::open(
         source_directory.path(),
-        Arc::clone(store.chain()),
+        shukuzo_store::chain::Request::from(Arc::clone(store.chain())),
         Some(shukuzo_store::pruning::Pruning::default()),
         shukuzo_store::sync::testing::observed,
     );

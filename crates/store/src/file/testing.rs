@@ -54,7 +54,7 @@ pub(crate) fn write_test_claim(
     let binding = packed::Binding { chain, kind: packed::Kind::of(kind), range: range.clone() };
     let bytes = binding.bytes(blocks_per_file);
     let domain = domain(kind, range);
-    let writer = packed::Packed::new(output, pending, &bytes, binding.domain(), allowance)?;
+    let writer = packed::Packed::try_new(pending, &bytes, binding.domain(), allowance, output)?;
     let key = RegionKey::of(kind, range);
     let selected = rows.iter().filter(|row| domain.blocks().contains(&row.block));
     let writer = if crate::file::trie(kind) {

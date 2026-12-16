@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use arrow::array::{AsArray as _, RecordBatch, RecordBatchReader};
 use arrow::datatypes::{Int64Type, UInt32Type};
-use datafusion::common::ParamValues;
 use frame_metadata::{RuntimeMetadataPrefixed, v14};
 use parity_scale_codec::Encode as _;
 use serde_json::Value;
@@ -55,7 +54,7 @@ async fn execute(
 ) -> Box<dyn RecordBatchReader + Send> {
     Session::new(&Head::new(Arc::clone(store)), head.clone(), 64 << 20)
         .unwrap()
-        .execute(sql, ParamValues::List(Vec::new()))
+        .execute(sql, Vec::new())
         .await
         .unwrap()
 }
@@ -194,8 +193,7 @@ async fn result_status_pinned() {
         ),
         ("WITH unused AS (SELECT * FROM Ledger.Map) SELECT block FROM blocks LIMIT 0", 1),
     ] {
-        let (plan, statement) =
-            session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
+        let (plan, statement) = session.prepare(sql, Vec::new(), false).await.unwrap();
         let inputs = crate::status::read(&statement, &plan).unwrap();
         assert_eq!(inputs.len(), count, "{sql}: {inputs:?}");
         for input in inputs {
@@ -221,10 +219,7 @@ async fn result_status_pinned() {
     }
     let session = Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).unwrap();
     let reader = session
-        .execute(
-            "SELECT i, 1 / (10000 - i) FROM generate_series(1, 20000) AS g(i)",
-            ParamValues::List(Vec::new()),
-        )
+        .execute("SELECT i, 1 / (10000 - i) FROM generate_series(1, 20000) AS g(i)", Vec::new())
         .await
         .unwrap();
     tokio::task::spawn_blocking(move || {
@@ -265,11 +260,7 @@ async fn result_status_pinned() {
         "SELECT block FROM blocks WHERE block BETWEEN 4094 AND 4095",
     ] {
         let session = Session::new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).unwrap();
-        let plan = session
-            .prepare(sql, ParamValues::List(Vec::new()), false)
-            .await
-            .map(|(plan, _)| plan)
-            .unwrap();
+        let plan = session.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap();
         let physical = session.state().create_physical_plan(&plan).await.unwrap();
         let shown =
             datafusion::physical_plan::displayable(physical.as_ref()).indent(true).to_string();
@@ -388,7 +379,7 @@ async fn empty_history_preserves_status_inputs() {
     let (_, statement) = session
         .prepare(
             "SELECT * FROM changes.Ledger.Count WHERE block BETWEEN 4094 AND 4095",
-            ParamValues::List(Vec::new()),
+            Vec::new(),
             false,
         )
         .await

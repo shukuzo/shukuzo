@@ -156,7 +156,7 @@ impl<'pending> DirectoryWriter<'pending> {
         // Bound: each chunk consumes up to OUTPUT bytes until no spilled bytes remain.
         while left != 0 {
             let step = left.min(u64::from(length(OUTPUT)?));
-            let Some(chunk) = self.page.get_mut(..crate::file::raw::size(step)?) else {
+            let Some(chunk) = self.page.get_mut(..crate::file::raw::host_len(step)?) else {
                 return Err(StoreError::MalformedPage);
             };
             scratch.read_exact(chunk).map_err(StoreError::Read)?;
@@ -276,12 +276,12 @@ impl Sampling<'_> {
 
 impl<'writer> Packed<'writer> {
     /// Writes the file bound by `binding` over `domain`; its directory can be read with `budget`.
-    pub(crate) fn new(
-        output: &'writer mut File,
+    pub(crate) fn try_new(
         pending: &'writer Path,
         binding: &[u8],
         domain: Domain,
         budget: usize,
+        output: &'writer mut File,
     ) -> Result<Self, StoreError> {
         if domain.first > domain.last {
             return Err(StoreError::InvalidOrder);
@@ -385,7 +385,7 @@ impl<'writer> Packed<'writer> {
     pub(crate) fn finish(mut self) -> Result<(Claim, Directory, Finished), StoreError> {
         let (directory_bytes, root, height) = self
             .directory
-            .finish(&mut self.file, crate::file::raw::size(u64::from(self.footer.largest))?)?;
+            .finish(&mut self.file, crate::file::raw::host_len(u64::from(self.footer.largest))?)?;
         self.footer.directory = directory_bytes;
         self.footer.root = root;
         self.footer.height = height;
@@ -449,7 +449,7 @@ impl Finished {
     /// A reader over `region`, which this writer wrote, within its own workspace.
     pub(crate) fn reader(&self, region: &Region) -> Result<Pages<'static>, StoreError> {
         let descriptor = region.descriptor()?;
-        let budget = crate::file::raw::size(descriptor.workspace()?)?;
+        let budget = crate::file::raw::host_len(descriptor.workspace()?)?;
         let reader = Pages::open(
             crate::file::Input::Shared(std::sync::Arc::clone(&self.input)),
             region.base,

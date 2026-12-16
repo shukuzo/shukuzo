@@ -148,7 +148,7 @@ fn call_coverage_stays_at_the_captured_publication_during_import() {
     let revision = view.revision();
     assert_eq!(at, Some((2, headers[2].hash())));
     assert!(!store.have_state_at(headers[0].hash(), 0));
-    let tables = Arc::new(crate::tables::Tables::new(&view, head).unwrap());
+    let tables = Arc::new(crate::tables::Tables::new(&view, head));
     let pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
         Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(16 << 20));
     let inputs = [shukuzo_store::import::Requested {
@@ -178,9 +178,8 @@ fn call_coverage_stays_at_the_captured_publication_during_import() {
     assert!(report.contains("no history is kept at block 3"), "{report}");
 
     let view = store.read_view();
-    let tables = Arc::new(
-        crate::tables::Tables::new(&view, view.finalized(None).unwrap().unwrap()).unwrap(),
-    );
+    let tables =
+        Arc::new(crate::tables::Tables::new(&view, view.finalized(None).unwrap().unwrap()));
     let after = crate::tables::Statement::capture(&tables, &pool, &inputs);
     assert_eq!(after.view.head(), Some((3, next.hash())));
     assert!(after.view.revision() > revision);
@@ -258,11 +257,7 @@ async fn unread_post_state_api_reports_its_own_spec_and_interval() {
     let owner = crate::session::Head::new(store);
     let session = owner.session(None, 64 << 20).unwrap().unwrap();
     let error = session
-        .prepare(
-            "SELECT Foo.bar(1, block => 4094)",
-            datafusion::common::ParamValues::List(Vec::new()),
-            false,
-        )
+        .prepare("SELECT Foo.bar(1, block => 4094)", Vec::new(), false)
         .await
         .expect_err("unread post-state API must refuse");
     let text = crate::error::wording(&error).to_string();
@@ -279,10 +274,7 @@ async fn a_statement_resolves_only_the_names_it_uses() {
     let session = head.session(None, 64 << 20).unwrap().unwrap();
     let function = Arc::clone(&session.state().scalar_functions()["Ledger.Map"]);
     let binding = function.inner().downcast_ref::<call::Callable>().unwrap();
-    let reader = session
-        .execute("SELECT 1", datafusion::common::ParamValues::List(Vec::new()))
-        .await
-        .unwrap();
+    let reader = session.execute("SELECT 1", Vec::new()).await.unwrap();
     let rows = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
         .await
         .unwrap()

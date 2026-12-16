@@ -1,3 +1,4 @@
+use core::fmt::Write as _;
 use core::num::NonZeroUsize;
 use core::ops::{ControlFlow, RangeInclusive};
 use std::collections::{BTreeSet, VecDeque};
@@ -5,15 +6,15 @@ use std::fmt;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array as _, ArrayRef, AsArray as _, RecordBatch, RecordBatchOptions, UInt32Array, UInt32Builder,
+    Array as _, ArrayRef, AsArray as _, RecordBatch, RecordBatchOptions, UInt32Array,
 };
 use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::catalog::view::ViewTable;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{Column, DataFusionError, Result, ScalarValue};
-use datafusion::datasource::provider_as_source;
+use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
+use datafusion::datasource;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{
     self, Expr, LogicalPlanBuilder, TableProviderFilterPushDown, TableType,
@@ -28,13 +29,14 @@ use datafusion::physical_plan::{
     SortOrderPushdownResult,
 };
 use parity_scale_codec::{Compact, Decode as _};
-use shukuzo_core::decode::program::{Program, ScannedMember, Selection};
+use shukuzo_core::decode::program::declared::Selection;
+use shukuzo_core::decode::program::{Program, ScannedMember};
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, Key};
 use shukuzo_core::schema::SchemaError;
 use shukuzo_core::schema::alignment::{AlignmentError, FieldMode, Shape};
 use shukuzo_store::availability::Provenance;
-use shukuzo_store::code::declared::{Kind, Resolved, StorageName};
+use shukuzo_store::code::declared::{EventRecord, Kind, Resolved, StorageName};
 use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::{Direction, History, Occurrence};
 use shukuzo_store::{ErrorKind, ReadView, StoreError, schema};
@@ -53,15 +55,6 @@ const REQUIRE_SCRATCH_LEN: usize = 12;
 const INDEXED_PAIR_BATCH_LEN: usize = 64;
 /// Maximum stored event-entry writes pulled per `KeyWrites` cursor delivery.
 const KEY_WRITE_BATCH_LEN: usize = 64;
-/// Number of leading fixed columns on `events` (`block`, `timestamp`, `index`).
-const LEADING_COLUMNS_LEN: usize = 3;
-/// Position of the `block` column in `events`.
-const BLOCK_COLUMN: usize = 0;
-/// Position of the `timestamp` column in `events`.
-const TIMESTAMP_COLUMN: usize = 1;
-/// Position of the `index` column in `events`.
-const INDEX_COLUMN: usize = 2;
-
 /// One validated event record, before Arrow projection. The bytes borrow the captured row.
 #[derive(Clone, Copy)]
 pub(crate) struct Record<'record> {
@@ -260,13 +253,6 @@ pub(crate) struct Records<'input> {
 }
 
 impl<'input> Records<'input> {
-    pub(crate) fn expected(&self) -> usize {
-        match self.witnesses {
-            Some(list) => list.len(),
-            None => usize::try_from(self.count).unwrap_or(0),
-        }
-    }
-
     pub(crate) fn walk<F: FnMut(Record<'input>) -> Result<()>>(
         mut self,
         mut each: F,
@@ -383,13 +369,13 @@ impl RecordScan {
         mut allocation: Charge,
     ) -> Result<Self, StoreError> {
         allocation.grow(size_of::<Self>())?;
-        let (record, direct, _) = storage.event_record()?;
+        let EventRecord { record, event, position: _ } = storage.event_record()?;
         let keyed = storage.event_keyed()?;
         let field = Arc::new(Field::new("record", DataType::Null, true));
         let scan = Program::reporting(
             &record,
             &Selection::new(field),
-            |site| Ok(if core::ptr::eq(site.tree, direct) { Some(0) } else { None }),
+            |site| Ok(if core::ptr::eq(site.tree, event) { Some(0) } else { None }),
             &mut allocation,
         )
         .map_err(alignment_error)?;
@@ -411,24 +397,20 @@ fn members(record: &FieldRef) -> Result<&[FieldRef]> {
     Ok(fields)
 }
 
-fn schema_of(input: &Input) -> Result<SchemaRef> {
-    let record = members(input.selection.field())?;
-    let mut fields = Vec::with_capacity(2 + record.len());
-    fields.push(Arc::new(Field::new("block", DataType::UInt32, false)));
-    fields.push(Arc::new(Field::new("index", DataType::UInt32, true)));
-    for (index, field) in record.iter().enumerate() {
-        let mut column = field.as_ref().clone().with_nullable(true);
-        if index == input.direct {
-            // The filter coalescer compacts sparse views only at the top level.
-            let (encoded, labels) =
-                members(field)?.split_last().expect("an event has encoded bytes");
-            column = column.with_data_type(encoded.data_type().clone());
-            fields.push(Arc::new(column));
-            fields.extend(labels.iter().cloned());
-        } else {
-            fields.push(Arc::new(column));
+fn schema_of(selection: &Selection, direct: usize, payload: Option<FieldRef>) -> Result<SchemaRef> {
+    let mut fields = Vec::from(base_schema().fields().as_ref());
+    for (index, field) in members(selection.field())?.iter().enumerate() {
+        if index != direct {
+            fields.push(Arc::new(field.as_ref().clone().with_nullable(true)));
+        } else if payload.is_none() {
+            fields
+                .extend(members(field)?.iter().filter(|child| child.name() != "encoded").cloned());
         }
     }
+    fields.push(match payload {
+        Some(field) => field,
+        None => Arc::new(Field::new("value", DataType::Utf8View, true)),
+    });
     Ok(table::views(&Arc::new(Schema::new(fields))))
 }
 
@@ -451,7 +433,7 @@ pub(crate) fn fields(
         }
         Err(error) => return Err(error::external("events")(error)),
     };
-    let (record, _, direct) = match storage.event_record() {
+    let EventRecord { record, event: _, position: direct } = match storage.event_record() {
         Ok(record) => record,
         Err(StoreError::UnsupportedEventShape) => return Ok(base_schema()),
         Err(error) => return Err(error::external("events")(error)),
@@ -459,56 +441,19 @@ pub(crate) fn fields(
     let (selection, _owner) = Shape::bound("record", &record, &mut scratch)
         .and_then(|shape| shape.finish(FieldMode::Public))
         .map_err(error::external("events"))?;
-    let mut fields = Vec::from(base_schema().fields().as_ref());
-    let payload = match arm {
-        Some(arm) => arm.field(view, Kind::Event, charge)?,
-        None => Arc::new(Field::new("value", DataType::Utf8View, true)),
-    };
-    for (index, field) in members(selection.field())?.iter().enumerate() {
-        if index != direct {
-            fields.push(Arc::new(field.as_ref().clone().with_nullable(true)));
-        } else if arm.is_none() {
-            fields.extend(
-                ["pallet", "name"]
-                    .map(|label| Arc::new(Field::new(label, DataType::Utf8View, true))),
-            );
-        }
-    }
-    fields.push(payload);
-    Ok(table::views(&Arc::new(Schema::new(fields))))
+    let payload = arm.map(|arm| arm.field(view, Kind::Event, charge)).transpose()?;
+    schema_of(&selection, direct, payload)
 }
 
-fn project(
-    statement: &Statement,
-    table: EventsTable,
-    typed: Option<calls::Runs>,
-    entries: BTreeSet<Entry>,
-) -> Result<ViewTable> {
+fn view(statement: &Statement, table: EventsTable, entries: BTreeSet<Entry>) -> Result<ViewTable> {
     let blocks = table.blocks.clone();
-    let direct = table.input.direct;
-    let offset = match table.mode {
-        ScanMode::Ordinary(_) => LEADING_COLUMNS_LEN,
-        ScanMode::Indexed(_) => 2,
-    };
-    let event = table.schema.fields().get(offset + direct).expect("the record includes its event");
-    let mut columns = Vec::new();
-    for (index, field) in table.schema.fields().iter().enumerate() {
-        if index == offset + direct {
-            continue;
-        }
-        if index == offset - 1 {
-            columns.push(logical_expr::col("index").alias("event"));
-        } else {
-            columns.push(Expr::Column(Column::new_unqualified(field.name())));
-        }
-    }
-    columns.push(calls::event_values(statement, typed, event)?);
-    let plan = LogicalPlanBuilder::scan("events", provider_as_source(Arc::new(table)), None)?;
-    status::table(statement, plan.project(columns)?.build()?, Some(entries), blocks)
+    let plan =
+        LogicalPlanBuilder::scan("events", datasource::provider_as_source(Arc::new(table)), None)?;
+    status::table(statement, plan.build()?, Some(entries), blocks)
 }
 
 /// Ordinary `events`: reads `System.Events` as `Versions(AsOf)` per runtime identity via one seed
-/// lookup and one D1 write walk, decoding each stored value once for every block it stays in force.
+/// lookup and one D1 write walk. A span reuses its decoded value when no predicate remains.
 pub(crate) fn ordinary(
     statement: &Statement,
     blocks: RangeInclusive<u32>,
@@ -534,26 +479,18 @@ pub(crate) fn ordinary(
         }
         None => None,
     };
-    let mut input = Input::try_new(statement, reader)?;
-    if typed.is_some() {
-        let fields = members(input.selection.field())?;
-        let event = fields.get(input.direct).expect("a direct event field");
-        let (_, labels) = members(event)?.split_last().expect("an event has encoded bytes");
-        let encoded = [input.direct, labels.len()];
-        let indices: Vec<_> = (0..fields.len()).collect();
-        let mut paths: Vec<_> = indices.iter().map(core::slice::from_ref).collect();
-        *paths.get_mut(input.direct).expect("one path per field") = &encoded;
-        input.selection = input.selection.project(&paths).map_err(error::external("events"))?;
-    }
-    let schema = block::time::fields(&schema_of(&input)?);
+    let input = Input::try_new(statement, reader, typed)?;
+    let payload = input.typed.as_ref().map(|runs| Arc::clone(runs.aligned().field()));
+    let schema = block::time::fields(&schema_of(&input.selection, input.direct, payload)?);
     let entries: BTreeSet<_> = input.reader.runs().iter().map(Run::source).collect();
     let table = EventsTable {
         input: Arc::new(input),
+        output: None,
         mode: ScanMode::Ordinary(statement.captured()),
         schema,
         blocks: blocks.clone(),
     };
-    project(statement, table, typed, entries)
+    view(statement, table, entries)
 }
 
 pub(crate) fn indexed(
@@ -577,39 +514,59 @@ pub(crate) fn indexed(
     }
     let reader = Reader::open(statement, blocks.clone(), written)?;
     let prepared = Prepared::new(statement, entry, Occurrence::Events, value, blocks.clone())?;
-    let input = Input::try_new(statement, reader)?;
-    let schema = schema_of(&input)?;
+    let input = Input::try_new(statement, reader, None)?;
+    let schema = schema_of(&input.selection, input.direct, None)?;
     let mut entries: BTreeSet<_> = input.reader.runs().iter().map(Run::source).collect();
     let _ = entries.insert(prepared.entry().clone());
     let table = EventsTable {
         input: Arc::new(input),
+        output: None,
         mode: ScanMode::Indexed(Arc::new(prepared)),
         schema,
         blocks: blocks.clone(),
     };
-    project(statement, table, None, entries)
+    view(statement, table, entries)
 }
 
 struct Input {
     reader: Reader,
+    typed: Option<calls::Runs>,
     selection: Selection,
     direct: usize,
-    ss58: Option<shukuzo_core::ss58::Format>,
 }
 
 struct Compiled {
-    program: Program,
-    errors: Option<crate::errors::Errors>,
     records: RecordScan,
+    decoding: Decoding,
+}
+
+struct Decoding {
+    output: Programs,
+    predicate: Option<(Arc<Predicate>, Programs)>,
+    values: Values,
+}
+
+struct Values {
+    errors: crate::errors::Errors,
+    text: calls::Text,
+}
+
+struct Programs {
+    record: Option<Program>,
+    value: Option<calls::Payload>,
 }
 
 impl Input {
-    fn try_new(statement: &Statement, mut reader: Reader) -> Result<Self> {
+    fn try_new(
+        statement: &Statement,
+        mut reader: Reader,
+        typed: Option<calls::Runs>,
+    ) -> Result<Self> {
         let mut aligned: Option<(Shape, usize)> = None;
         for run in &reader.runs {
             let mut scratch = reader.allocation.split(0);
             let storage = run.storage(&reader.view, &mut scratch)?;
-            let (record, _, direct) = storage
+            let EventRecord { record, event: _, position: direct } = storage
                 .event_record()
                 .map_err(|failure| run_error(*run.blocks.start(), *run.blocks.end(), failure))?;
             let _ = storage
@@ -640,27 +597,113 @@ impl Input {
         let mode = if ss58.is_some() { FieldMode::Public } else { FieldMode::WithoutSs58 };
         let (selection, owner) = shape.finish(mode).map_err(error::external("events"))?;
         statement.retain_field(owner);
-        Ok(Self { reader, selection: selection.with_ss58(ss58), direct, ss58 })
+        Ok(Self { reader, typed, selection: selection.with_ss58(ss58), direct })
     }
 
-    fn compile(&self, run: &Run, charge: &mut Charge) -> Result<Compiled> {
-        let mut records = run.scan(&self.reader, charge)?;
-        let (record, _, _) = records.storage.event_record().map_err(error::external("events"))?;
-        let program = Program::declared(&record, &self.selection, &mut records.allocation)
-            .map_err(error::external("events"))?;
-        let errors = if program.uses_errors() {
-            Some(crate::errors::Errors::new(
-                self.reader.view.clone(),
-                self.ss58,
-                crate::errors::ResolutionPoint::Execution,
-                charge.split(0),
-            ))
+    fn projection(&self, schema: SchemaRef, value: Option<Arc<Selection>>) -> Result<Projection> {
+        let mut paths = Vec::new();
+        let mut columns = Vec::new();
+        let mut slot = 0;
+        let text = self.typed.is_none() && schema.fields().find("value").is_some();
+        for (index, field) in members(self.selection.field())?.iter().enumerate() {
+            if index == self.direct {
+                let selected = members(field)?.iter().enumerate().filter(|(_, member)| {
+                    member.name() != "encoded"
+                        && (text || schema.fields().find(member.name()).is_some())
+                });
+                if text {
+                    columns.push(("value", Source::Text(slot)));
+                }
+                let start = paths.len();
+                for (child, (position, member)) in selected.enumerate() {
+                    paths.push(vec![index, position]);
+                    columns.push((member.name().as_str(), Source::Event { slot, child }));
+                }
+                if paths.len() > start {
+                    slot += 1;
+                }
+            } else if schema.fields().find(field.name()).is_some() {
+                paths.push(vec![index]);
+                columns.push((field.name().as_str(), Source::Record(slot)));
+                slot += 1;
+            }
+        }
+        let sources = schema
+            .fields()
+            .iter()
+            .map(|field| match field.name().as_str() {
+                "block" => Source::Block,
+                "timestamp" => Source::Timestamp,
+                "event" => Source::Index,
+                "value" if !text => Source::Value,
+                _ => {
+                    columns
+                        .iter()
+                        .find(|(name, _)| *name == field.name())
+                        .expect("a selected record field")
+                        .1
+                }
+            })
+            .collect();
+        let selection = if paths.is_empty() {
+            None
+        } else {
+            let paths: Vec<_> = paths.iter().map(Vec::as_slice).collect();
+            Some(self.selection.project(&paths).map_err(error::external("events"))?)
+        };
+        Ok(Projection { schema, sources, selection, value })
+    }
+}
+
+impl Projection {
+    fn compile(&self, input: &Input, run: &Run, records: &mut RecordScan) -> Result<Programs> {
+        let record = if let Some(selection) = &self.selection {
+            let EventRecord { record, event: _, position: _ } =
+                records.storage.event_record().map_err(error::external("events"))?;
+            Some(
+                Program::declared(&record, selection, &mut records.allocation)
+                    .map_err(error::external("events"))?,
+            )
         } else {
             None
         };
-        Ok(Compiled { program, errors, records })
+        let value = if let Some(runs) = &input.typed
+            && self.schema.fields().find("value").is_some()
+        {
+            let selection = match &self.value {
+                Some(selection) => selection.as_ref(),
+                None => runs.aligned(),
+            };
+            runs.payload(*run.blocks.start(), selection, &mut records.allocation)?
+        } else {
+            None
+        };
+        Ok(Programs { record, value })
     }
 }
+
+struct Projection {
+    schema: SchemaRef,
+    sources: Vec<Source>,
+    selection: Option<Selection>,
+    value: Option<Arc<Selection>>,
+}
+
+#[derive(Clone, Copy)]
+enum Source {
+    Block,
+    Timestamp,
+    Index,
+    Value,
+    Text(usize),
+    Record(usize),
+    Event { slot: usize, child: usize },
+}
+
+const _: () = assert!(
+    size_of::<Source>() <= 3 * size_of::<usize>(),
+    "each projected column stores at most its source and two positions",
+);
 
 #[derive(Clone)]
 enum ScanMode {
@@ -668,8 +711,10 @@ enum ScanMode {
     Indexed(Arc<Prepared>),
 }
 
-struct EventsTable {
+#[derive(Clone)]
+pub(crate) struct EventsTable {
     input: Arc<Input>,
+    output: Option<Arc<Selection>>,
     mode: ScanMode,
     schema: SchemaRef,
     blocks: RangeInclusive<u32>,
@@ -678,6 +723,84 @@ struct EventsTable {
 impl fmt::Debug for EventsTable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EventsTable").field("blocks", &self.blocks).finish()
+    }
+}
+
+struct Predicate {
+    columns: Projection,
+    expression: Arc<dyn PhysicalExpr>,
+    written: Expr,
+}
+
+impl EventsTable {
+    pub(crate) fn narrow(&self, expressions: &[Expr]) -> Result<Option<Self>> {
+        if self.output.is_some() {
+            return Ok(None);
+        }
+        let Some(selection) = self.value_selection(expressions)? else { return Ok(None) };
+        let mut narrowed = self.clone();
+        narrowed.output = Some(selection);
+        Ok(Some(narrowed))
+    }
+
+    fn value_selection(&self, expressions: &[Expr]) -> Result<Option<Arc<Selection>>> {
+        let Some(runs) = &self.input.typed else { return Ok(None) };
+        let field = runs.aligned().field();
+        let Some(paths) =
+            history::ValuePaths::member_paths(expressions, field.data_type(), |column| {
+                column.name == "value"
+            })?
+        else {
+            return Ok(None);
+        };
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        let paths: Vec<_> = paths.iter().map(Vec::as_slice).collect();
+        let selected = runs.aligned().project(&paths).map_err(error::external("events"))?;
+        if selected.field() == field {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(selected)))
+    }
+
+    fn predicate(&self, state: &dyn Session, filters: &[Expr]) -> Result<Option<Arc<Predicate>>> {
+        let residual = filters.iter().filter(|filter| {
+            !matches!(
+                relation::block_span(filter, "block", session::STATEMENT),
+                Some((_, Exact::Yes))
+            ) && !matches!(
+                relation::span(filter, "timestamp", block::time::literal, session::STATEMENT),
+                Some((_, Exact::Yes))
+            )
+        });
+        let Some(written) = logical_expr::utils::conjunction(residual.cloned()) else {
+            return Ok(None);
+        };
+        let value = self.value_selection(core::slice::from_ref(&written))?;
+        let mut fields = Vec::new();
+        let names = written.column_refs();
+        for field in self.schema.fields() {
+            if !names.iter().any(|column| &column.name == field.name()) {
+                continue;
+            }
+            let field = if field.name() == "value"
+                && let Some(runs) = &self.input.typed
+            {
+                match &value {
+                    Some(selection) => selection.field(),
+                    None => runs.aligned().field(),
+                }
+            } else {
+                field
+            };
+            fields.push(Arc::clone(field));
+        }
+        let schema = Arc::new(Schema::new(fields));
+        let expression = state
+            .create_physical_expr(written.clone(), &DFSchema::try_from(Arc::clone(&schema))?)?;
+        let columns = self.input.projection(schema, value)?;
+        Ok(Some(Arc::new(Predicate { columns, expression, written })))
     }
 }
 
@@ -695,53 +818,39 @@ impl TableProvider for EventsTable {
         &self,
         filters: &[&Expr],
     ) -> Result<Vec<TableProviderFilterPushDown>> {
-        if matches!(self.mode, ScanMode::Indexed(_)) {
-            return Ok(vec![TableProviderFilterPushDown::Unsupported; filters.len()]);
-        }
-        let mut pushdown = Vec::with_capacity(filters.len());
-        for filter in filters {
-            let exact = match relation::block_span(filter, "block", session::STATEMENT) {
-                Some((_, exact)) => Some(exact),
-                None => {
-                    relation::span(filter, "timestamp", block::time::literal, session::STATEMENT)
-                        .map(|(_, exact)| exact)
-                }
-            };
-            pushdown.push(match exact {
-                Some(Exact::Yes) => TableProviderFilterPushDown::Exact,
-                Some(Exact::Hull) => TableProviderFilterPushDown::Inexact,
-                None => TableProviderFilterPushDown::Unsupported,
-            });
-        }
-        Ok(pushdown)
+        Ok(vec![TableProviderFilterPushDown::Exact; filters.len()])
     }
 
     async fn scan(
         &self,
-        _state: &dyn Session,
+        state: &dyn Session,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let columns: Vec<usize> = match projection {
-            Some(columns) => columns.clone(),
-            None => (0..self.schema.fields().len()).collect(),
+        let mut projected_schema = match projection {
+            Some(columns) => Arc::new(self.schema.project(columns)?),
+            None => self.schema(),
         };
-        let projected_schema = Arc::new(self.schema.project(&columns)?);
-        let selected = match &self.mode {
-            ScanMode::Ordinary(_) => narrow_event_blocks(
-                &self.input.reader.view,
-                self.blocks.clone(),
-                &columns,
-                filters,
-            )?,
-            ScanMode::Indexed(_) => self.blocks.clone(),
-        };
+        if let Some(selection) = &self.output
+            && let Some((position, _)) = projected_schema.fields().find("value")
+        {
+            let mut fields = Vec::from(projected_schema.fields().as_ref());
+            *fields.get_mut(position).expect("the projected value column") =
+                Arc::clone(selection.field());
+            projected_schema = Arc::new(Schema::new(fields));
+        }
+        let selected = narrow_event_blocks(
+            &self.input.reader.view,
+            self.blocks.clone(),
+            &projected_schema,
+            filters,
+        )?;
         if selected.is_empty() {
             return Ok(Arc::new(EmptyExec::new(projected_schema)));
         }
         let properties = match &self.mode {
-            ScanMode::Ordinary(_) => properties(&projected_schema, &columns, Direction::Forward),
+            ScanMode::Ordinary(_) => properties(&projected_schema, Direction::Forward),
             ScanMode::Indexed(_) => Arc::new(PlanProperties::new(
                 EquivalenceProperties::new(Arc::clone(&projected_schema)),
                 Partitioning::UnknownPartitioning(1),
@@ -752,9 +861,8 @@ impl TableProvider for EventsTable {
         Ok(Arc::new(EventsScan {
             input: Arc::clone(&self.input),
             mode: self.mode.clone(),
-            full_schema: Arc::clone(&self.schema),
-            projected_schema,
-            projection: columns,
+            output: Arc::new(self.input.projection(projected_schema, self.output.clone())?),
+            predicate: self.predicate(state, filters)?,
             blocks: selected,
             direction: Direction::Forward,
             limit,
@@ -766,7 +874,7 @@ impl TableProvider for EventsTable {
 fn narrow_event_blocks(
     view: &ReadView,
     mut selected: RangeInclusive<u32>,
-    projection: &[usize],
+    projection: &SchemaRef,
     filters: &[Expr],
 ) -> Result<RangeInclusive<u32>> {
     for filter in filters {
@@ -774,10 +882,10 @@ fn narrow_event_blocks(
             selected = bounded;
         }
     }
-    let has_time_filter = filters.iter().any(|filter| {
-        relation::span(filter, "timestamp", block::time::literal, session::STATEMENT).is_some()
-    });
-    if projection.contains(&TIMESTAMP_COLUMN) || has_time_filter {
+    let has_time_filter = filters
+        .iter()
+        .any(|filter| filter.column_refs().iter().any(|column| column.name == "timestamp"));
+    if projection.fields().find("timestamp").is_some() || has_time_filter {
         let clock = view.clock().map_err(error::external("timestamp"))?;
         for filter in filters {
             if let Some((times, _)) =
@@ -793,22 +901,18 @@ fn narrow_event_blocks(
     Ok(selected)
 }
 
-fn properties(
-    projected_schema: &SchemaRef,
-    projection: &[usize],
-    direction: Direction,
-) -> Arc<PlanProperties> {
+fn properties(projected_schema: &SchemaRef, direction: Direction) -> Arc<PlanProperties> {
     let mut equivalence = EquivalenceProperties::new(Arc::clone(projected_schema));
-    if let Some(block_pos) = projection.iter().position(|&col| col == BLOCK_COLUMN) {
+    if let Some((block_pos, _)) = projected_schema.fields().find("block") {
         let descending = direction == Direction::Reverse;
         let block_sort = PhysicalSortExpr::new(
             Arc::new(expressions::Column::new("block", block_pos)),
             SortOptions::new(descending, false),
         );
         let mut ordering = vec![block_sort];
-        if let Some(index_pos) = projection.iter().position(|&col| col == INDEX_COLUMN) {
+        if let Some((index_pos, _)) = projected_schema.fields().find("event") {
             ordering.push(PhysicalSortExpr::new(
-                Arc::new(expressions::Column::new("index", index_pos)),
+                Arc::new(expressions::Column::new("event", index_pos)),
                 SortOptions::new(false, false),
             ));
         }
@@ -826,9 +930,8 @@ fn properties(
 pub(crate) struct EventsScan {
     input: Arc<Input>,
     mode: ScanMode,
-    full_schema: SchemaRef,
-    projected_schema: SchemaRef,
-    projection: Vec<usize>,
+    output: Arc<Projection>,
+    predicate: Option<Arc<Predicate>>,
     blocks: RangeInclusive<u32>,
     direction: Direction,
     limit: Option<usize>,
@@ -866,9 +969,12 @@ impl ExecutionPlan for EventsScan {
 
     fn apply_expressions(
         &self,
-        _function: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
+        match &self.predicate {
+            Some(predicate) => f(&predicate.expression),
+            None => Ok(TreeNodeRecursion::Continue),
+        }
     }
 
     fn with_new_children(
@@ -904,12 +1010,12 @@ impl ExecutionPlan for EventsScan {
                     second
                         .expr
                         .downcast_ref::<expressions::Column>()
-                        .is_some_and(|col| col.name() == "index")
+                        .is_some_and(|col| col.name() == "event")
                         && !second.options.descending
                 }));
         let mut updated = self.clone();
         updated.direction = direction;
-        updated.properties = properties(&updated.projected_schema, &updated.projection, direction);
+        updated.properties = properties(&updated.output.schema, direction);
         let plan: Arc<dyn ExecutionPlan> = Arc::new(updated);
         Ok(if exact {
             SortOrderPushdownResult::Exact { inner: plan }
@@ -951,7 +1057,7 @@ impl ExecutionPlan for EventsScan {
 }
 
 impl EventsScan {
-    pub(crate) fn describe(&self) -> String {
+    pub(crate) fn describe(&self) -> Result<String> {
         let runtimes = self
             .input
             .reader
@@ -966,10 +1072,13 @@ impl EventsScan {
         if matches!(self.mode, ScanMode::Indexed(_)) {
             detail.push_str(", index key given");
         }
-        if self.projection.is_empty() {
+        if let Some(predicate) = &self.predicate {
+            let written = history::ValuePaths::describe(predicate.written.clone())?;
+            write!(detail, ", WHERE {written}").expect("writing to a string succeeds");
+        } else if self.output.sources.is_empty() {
             detail.push_str(", no column decoded");
         }
-        detail
+        Ok(detail)
     }
 
     fn execute_ordinary(
@@ -981,7 +1090,7 @@ impl EventsScan {
         let batch_size =
             NonZeroUsize::new(context.session_config().batch_size()).unwrap_or(NonZeroUsize::MIN);
         let pool = Arc::clone(context.memory_pool());
-        table::stream("event rows", Arc::clone(&self.projected_schema), context, move |_| {
+        table::published_stream("event rows", Arc::clone(&self.output.schema), context, move |_| {
             let mut stream = EventsStream::open(scan, pool, control, batch_size)?;
             Ok(core::iter::from_fn(move || stream.next_result()))
         })
@@ -993,49 +1102,96 @@ impl EventsScan {
         context: Arc<TaskContext>,
         control: Option<Arc<StatementControl>>,
     ) -> SendableRecordBatchStream {
-        let input = Arc::clone(&self.input);
-        let full_schema = Arc::clone(&self.full_schema);
-        let projected_schema = Arc::clone(&self.projected_schema);
-        let projection = self.projection.clone();
-        let mut remaining = self.limit;
+        let mut scan = self.clone();
         let cursor_control = control.clone();
-        table::stream("indexed event rows", Arc::clone(&projected_schema), context, move |_| {
-            let cursor = indexed.grouped::<Witness>(None, Direction::Forward, cursor_control)?;
-            let admit = input.reader.admit()?;
-            let mut state = IndexedCursor {
-                cursor,
-                queue: VecDeque::new(),
-                peeked: None,
-                admit,
-                active: None,
-                done: false,
+        table::published_stream(
+            "indexed event rows",
+            Arc::clone(&self.output.schema),
+            context,
+            move |_| {
+                let cursor = indexed.grouped::<Witness>(
+                    Some(scan.blocks.clone()),
+                    Direction::Forward,
+                    cursor_control,
+                )?;
+                let admit = scan.input.reader.admit()?;
+                let mut state = IndexedCursor {
+                    cursor,
+                    queue: VecDeque::new(),
+                    peeked: None,
+                    admit,
+                    active: None,
+                    done: false,
+                };
+                Ok(core::iter::from_fn(move || {
+                    poll_indexed_batch(&mut state, &mut scan, control.as_deref())
+                }))
+            },
+        )
+    }
+
+    fn repeat(&self, block: u32, batch: &RecordBatch, admit: &mut Charge) -> Result<RecordBatch> {
+        let mut columns = Vec::from(batch.columns());
+        for (position, source) in self.output.sources.iter().enumerate() {
+            let mut window = admit.split(0);
+            let column: ArrayRef = match source {
+                Source::Block => {
+                    window.grow(batch.num_rows() * size_of::<u32>()).map_err(memory)?;
+                    Arc::new(UInt32Array::from(vec![block; batch.num_rows()]))
+                }
+                Source::Timestamp => {
+                    let mut scratch = window.split(0);
+                    scratch.grow(batch.num_rows() * size_of::<u32>()).map_err(memory)?;
+                    history::timestamp_column(
+                        Some(&self.input.reader.view),
+                        &vec![block; batch.num_rows()],
+                        &mut window,
+                    )?
+                }
+                Source::Index
+                | Source::Value
+                | Source::Text(_)
+                | Source::Event { slot: _, child: _ }
+                | Source::Record(_) => {
+                    continue;
+                }
             };
-            Ok(core::iter::from_fn(move || {
-                poll_indexed_batch(
-                    &mut state,
-                    &mut remaining,
-                    &input,
-                    &full_schema,
-                    &projection,
-                    control.as_deref(),
-                )
-            }))
-        })
+            *columns.get_mut(position).expect("one output per projected source") =
+                schema::output::array(&column, window).map_err(error::external("events"))?;
+        }
+        Ok(RecordBatch::try_new_with_options(
+            batch.schema(),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+        )?)
+    }
+
+    fn compile(&self, run: &Run, charge: &mut Charge) -> Result<Compiled> {
+        let mut records = run.scan(&self.input.reader, charge)?;
+        let output = self.output.compile(&self.input, run, &mut records)?;
+        let predicate = if let Some(predicate) = &self.predicate {
+            let programs = predicate.columns.compile(&self.input, run, &mut records)?;
+            Some((Arc::clone(predicate), programs))
+        } else {
+            None
+        };
+        let view = &self.input.reader.view;
+        let text = calls::Text::new(view, Kind::Event);
+        let errors = text.errors(charge);
+        let decoding = Decoding { output, predicate, values: Values { errors, text } };
+        Ok(Compiled { records, decoding })
     }
 }
 
 fn poll_indexed_batch(
     state: &mut IndexedCursor,
-    remaining: &mut Option<usize>,
-    input: &Arc<Input>,
-    full_schema: &SchemaRef,
-    projection: &[usize],
+    scan: &mut EventsScan,
     control: Option<&StatementControl>,
 ) -> Option<Result<RecordBatch>> {
-    if state.done || *remaining == Some(0) {
+    if state.done || scan.limit == Some(0) {
         return None;
     }
-    let batch = match next_indexed_batch(state, input, full_schema, control) {
+    let batch = match next_indexed_batch(state, scan, control) {
         Ok(Some(batch)) => batch,
         Ok(None) => {
             state.done = true;
@@ -1046,38 +1202,15 @@ fn poll_indexed_batch(
             return Some(Err(failure));
         }
     };
-    let projected = match batch.project(projection) {
-        Ok(projected) => projected,
-        Err(error) => {
-            state.done = true;
-            return Some(Err(DataFusionError::from(error)));
-        }
-    };
-    let rows = projected.num_rows();
-    let sliced = match remaining {
-        Some(left) => {
-            let take = (*left).min(rows);
-            *left -= take;
-            if take == rows { projected } else { projected.slice(0, take) }
-        }
-        None => projected,
-    };
-    Some(Ok(sliced))
+    if let Some(left) = &mut scan.limit {
+        *left -= batch.num_rows();
+    }
+    Some(Ok(batch))
 }
 
-/// Whether record payload fields are decoded or only validated for ordinals/counts.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FieldsMode {
-    Decode,
-    Skip,
-}
-
-/// One decoded block's event columns reused without re-decoding across consecutive equal blocks.
-struct DecodedBlock {
-    count: usize,
-    indices: ArrayRef,
-    record_columns: Vec<ArrayRef>,
-    charge: Charge,
+enum Repeated {
+    Decoded(RecordBatch),
+    Stored { bytes: Vec<u8>, hold: Charge },
 }
 
 /// One run of consecutive blocks sharing the same stored `System.Events` value.
@@ -1087,12 +1220,10 @@ struct ValueSpan {
     hold: Charge,
 }
 
-/// Emits one decoded block's events for every consecutive block in `next_block..=last_block`.
+/// One stored value covers the remaining blocks of the span.
 struct PendingRepeat {
-    decoded: DecodedBlock,
-    next_block: u32,
-    remaining_blocks: u32,
-    direction: Direction,
+    value: Repeated,
+    blocks: RangeInclusive<u32>,
 }
 
 /// Active state for walking one runtime identity `Run` over `span`.
@@ -1115,7 +1246,6 @@ struct EventsStream {
     control: Option<Arc<StatementControl>>,
     batch_rows: NonZeroUsize,
     admit: Charge,
-    fields_mode: FieldsMode,
     remaining_runs: core::ops::Range<usize>,
     active_run: Option<ActiveRun>,
     singles: Vec<(u32, Vec<u8>)>,
@@ -1123,7 +1253,6 @@ struct EventsStream {
     singles_bytes: usize,
     singles_events: usize,
     repeat: Option<PendingRepeat>,
-    remaining_limit: Option<usize>,
     done: bool,
 }
 
@@ -1138,14 +1267,8 @@ impl EventsStream {
         let runs = scan.input.reader.runs();
         let first = runs.partition_point(|run| run.blocks.end() < scan.blocks.start());
         let end = runs.partition_point(|run| run.blocks.start() <= scan.blocks.end());
-        let fields_mode = if scan.projection.iter().any(|&col| col >= LEADING_COLUMNS_LEN) {
-            FieldsMode::Decode
-        } else {
-            FieldsMode::Skip
-        };
-        let row_limit = schema::batch_rows(&scan.projected_schema).min(batch_size.get());
+        let row_limit = schema::batch_rows(&scan.output.schema).min(batch_size.get());
         let batch_rows = NonZeroUsize::new(row_limit).unwrap_or(NonZeroUsize::MIN);
-        let remaining_limit = scan.limit;
         let singles_charge = admit.split(0);
         Ok(Self {
             scan,
@@ -1153,7 +1276,6 @@ impl EventsStream {
             control,
             batch_rows,
             admit,
-            fields_mode,
             remaining_runs: first..end,
             active_run: None,
             singles: Vec::new(),
@@ -1161,18 +1283,22 @@ impl EventsStream {
             singles_bytes: 0,
             singles_events: 0,
             repeat: None,
-            remaining_limit,
             done: false,
         })
     }
 
     fn next_result(&mut self) -> Option<Result<RecordBatch>> {
-        if self.done || self.remaining_limit == Some(0) {
+        if self.done || self.scan.limit == Some(0) {
             self.done = true;
             return None;
         }
         match self.next_batch() {
-            Ok(Some(batch)) => Some(Ok(self.apply_limit(batch))),
+            Ok(Some(batch)) => {
+                if let Some(left) = &mut self.scan.limit {
+                    *left -= batch.num_rows();
+                }
+                Some(Ok(batch))
+            }
             Ok(None) => {
                 self.done = true;
                 None
@@ -1184,18 +1310,14 @@ impl EventsStream {
         }
     }
 
-    fn apply_limit(&mut self, batch: RecordBatch) -> RecordBatch {
-        let Some(remaining) = &mut self.remaining_limit else { return batch };
-        let take = (*remaining).min(batch.num_rows());
-        *remaining -= take;
-        if take == batch.num_rows() { batch } else { batch.slice(0, take) }
-    }
-
     fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
         // Bound: each pass emits one pending batch/repeat or advances across finite runs and writes.
         loop {
-            if let Some(batch) = self.emit_repeat()? {
-                return Ok(Some(batch));
+            if self.repeat.is_some() {
+                if let Some(batch) = self.emit_repeat()? {
+                    return Ok(Some(batch));
+                }
+                continue;
             }
             if self.singles_ready()
                 && let Some(batch) = self.flush_singles()?
@@ -1232,21 +1354,38 @@ impl EventsStream {
     }
 
     fn emit_repeat(&mut self) -> Result<Option<RecordBatch>> {
-        let Some(repeat) = self.repeat.as_mut() else { return Ok(None) };
-        let block = repeat.next_block;
-        repeat.remaining_blocks -= 1;
-        let finished = repeat.remaining_blocks == 0;
-        if !finished {
-            repeat.next_block = match repeat.direction {
-                Direction::Forward => block + 1,
-                Direction::Reverse => block - 1,
-            };
+        let repeat = self.repeat.as_mut().expect("a repeated span is pending");
+        let block = match self.scan.direction {
+            Direction::Forward => repeat.blocks.next(),
+            Direction::Reverse => repeat.blocks.next_back(),
+        };
+        let Some(block) = block else {
+            self.repeat = None;
+            return Ok(None);
+        };
+        match &mut repeat.value {
+            Repeated::Decoded(batch) => {
+                if let Some(left) = self.scan.limit
+                    && left < batch.num_rows()
+                {
+                    *batch = batch.slice(0, left);
+                }
+                self.scan.repeat(block, batch, &mut self.admit).map(Some)
+            }
+            Repeated::Stored { bytes, hold } => {
+                let active = self.active_run.as_mut().expect("the pending span has an active run");
+                let batch = active.compiled.single(&self.scan, block, bytes, hold)?;
+                // Only a predicate can distinguish blocks covered by the same value.
+                if self.scan.predicate.is_none() {
+                    if let Some(decoded) = &batch {
+                        repeat.value = Repeated::Decoded(decoded.clone());
+                    } else {
+                        self.repeat = None;
+                    }
+                }
+                Ok(batch)
+            }
         }
-        let batch = assemble_repeated_batch(block, &repeat.decoded, &self.scan, &mut self.admit)?;
-        if finished && let Some(done) = self.repeat.take() {
-            drop(done.decoded.charge);
-        }
-        Ok(Some(batch))
     }
 
     fn consume_value_span(&mut self, value_span: ValueSpan) -> Result<Option<RecordBatch>> {
@@ -1268,21 +1407,7 @@ impl EventsStream {
             return Ok(None);
         }
         let flushed = self.flush_singles()?;
-        let decoded = self.decode_single_value(first, &bytes)?;
-        drop(hold);
-        if decoded.count > 0 {
-            let block_count = last - first + 1;
-            let next_block = match self.scan.direction {
-                Direction::Forward => first,
-                Direction::Reverse => last,
-            };
-            self.repeat = Some(PendingRepeat {
-                decoded,
-                next_block,
-                remaining_blocks: block_count,
-                direction: self.scan.direction,
-            });
-        }
+        self.repeat = Some(PendingRepeat { value: Repeated::Stored { bytes, hold }, blocks: span });
         Ok(flushed)
     }
 
@@ -1295,44 +1420,21 @@ impl EventsStream {
         let held = core::mem::replace(&mut self.singles_charge, self.admit.split(0));
         self.singles_bytes = 0;
         self.singles_events = 0;
-        let batch = decode_singles_batch(
-            &self.scan,
-            &mut active.compiled,
-            &items,
-            self.fields_mode,
-            &mut self.admit,
-        )?;
+        let mut rows = Candidates::new(&mut self.admit);
+        for (block, bytes) in &items {
+            open_records(
+                &active.compiled.records,
+                *block,
+                Some(bytes),
+                None,
+                &mut self.admit,
+                |records, _| rows.append(records),
+            )?;
+        }
+        let batch = active.compiled.decoding.batch(&self.scan, rows, &mut self.admit)?;
         drop(items);
         drop(held);
         Ok(batch)
-    }
-
-    fn decode_single_value(&mut self, block: u32, bytes: &[u8]) -> Result<DecodedBlock> {
-        let active = self.active_run.as_mut().expect("a value belongs to the active run");
-        let run = &mut active.compiled;
-        let mut charge = self.admit.split(0);
-        let (indices, record_array) =
-            open_records(&run.records, block, Some(bytes), None, &mut charge, |records, inner| {
-                decode_records(
-                    &run.program,
-                    block,
-                    records,
-                    self.fields_mode,
-                    run.errors.as_mut(),
-                    inner,
-                )
-            })?;
-        let count = indices.len();
-        let record_columns = match record_array {
-            Some(array) => cast_record_columns(
-                array.as_struct(),
-                &self.scan.full_schema,
-                LEADING_COLUMNS_LEN,
-                &mut charge,
-            )?,
-            None => Vec::new(),
-        };
-        Ok(DecodedBlock { count, indices: Arc::new(indices), record_columns, charge })
     }
 
     fn next_value_span(&mut self) -> Result<Option<ValueSpan>> {
@@ -1455,7 +1557,7 @@ impl EventsStream {
             &self.pool,
             self.control.clone(),
         )?;
-        let compiled = self.scan.input.compile(run, &mut self.admit)?;
+        let compiled = self.scan.compile(run, &mut self.admit)?;
         let (forward_active, reverse_end) = match self.scan.direction {
             Direction::Forward => {
                 let (seed, hold) = self.seed_at(first)?;
@@ -1531,190 +1633,166 @@ fn peek_event_count(block: u32, mut bytes: &[u8]) -> Result<u32> {
     Ok(Compact::<u32>::decode(&mut bytes).map_err(StoreError::from).map_err(at_block(block))?.0)
 }
 
-fn decode_singles_batch(
-    scan: &EventsScan,
-    run: &mut Compiled,
-    items: &[(u32, Vec<u8>)],
-    fields_mode: FieldsMode,
-    admit: &mut Charge,
-) -> Result<Option<RecordBatch>> {
-    let mut window = admit.split(0);
-    let total_events = singles_count(items)?;
-    let decoder = if fields_mode == FieldsMode::Decode {
-        Some(run.program.decoder(total_events, &mut window).map_err(error::external("events"))?)
-    } else {
-        None
-    };
-    let mut builders = SinglesBuilders {
-        decoder,
-        errors: run.errors.as_mut(),
-        blocks: Vec::with_capacity(total_events),
-        indices: UInt32Builder::with_capacity(total_events),
-    };
-    for (block, bytes) in items {
-        append_single_block(&run.records, *block, bytes, &mut builders, &mut window)?;
-    }
-    let row_count = builders.blocks.len();
-    if row_count == 0 {
-        return Ok(None);
-    }
-    let record_columns = match builders.decoder {
-        Some(open) => {
-            let decoded = open.finish(&mut window).map_err(error::external("events"))?;
-            cast_record_columns(
-                decoded.value().as_struct(),
-                &scan.full_schema,
-                LEADING_COLUMNS_LEN,
-                &mut window,
-            )?
-        }
-        None => Vec::new(),
-    };
-    let index_array: ArrayRef = Arc::new(builders.indices.finish());
-    let batch = assemble_projected_batch(
-        row_count,
-        &builders.blocks,
-        &index_array,
-        &record_columns,
-        scan,
-        &mut window,
-    )?;
-    schema::output::owned(batch, window).map_err(error::external("events")).map(Some)
+struct Candidates<'input> {
+    rows: Vec<(u32, Record<'input>)>,
+    charge: Charge,
 }
 
-fn singles_count(items: &[(u32, Vec<u8>)]) -> Result<usize> {
-    let mut total_events: usize = 0;
-    for (block, bytes) in items {
-        let count = peek_event_count(*block, bytes)?;
-        total_events = total_events.saturating_add(usize::try_from(count).unwrap_or(0));
+const _: () = assert!(
+    size_of::<(u32, Record<'_>)>() <= 48,
+    "a candidate borrows its record and event from the stored bytes",
+);
+
+impl<'input> Candidates<'input> {
+    fn new(admit: &mut Charge) -> Self {
+        Self { rows: Vec::new(), charge: admit.split(0) }
     }
-    Ok(total_events)
-}
 
-struct SinglesBuilders<'program, 'input, 'errors> {
-    decoder: Option<shukuzo_core::decode::program::Decoder<'program, 'input>>,
-    errors: Option<&'errors mut crate::errors::Errors>,
-    blocks: Vec<u32>,
-    indices: UInt32Builder,
-}
-
-fn append_decoded_record<'input>(
-    builders: &mut SinglesBuilders<'_, 'input, '_>,
-    block: u32,
-    bytes: &'input [u8],
-    charge: &mut Charge,
-) -> Result<()> {
-    let Some(current) = builders.decoder.take() else { return Ok(()) };
-    let resolver = builders.errors.as_deref_mut().map(|errors| (block, errors.as_resolver()));
-    let (next, remaining) =
-        current.append_with(bytes, resolver, charge).map_err(error::external("events"))?;
-    if !remaining.is_empty() {
-        return Err(DataFusionError::Internal(String::from("validated event record left input")));
-    }
-    builders.decoder = Some(next);
-    Ok(())
-}
-
-fn append_single_block<'input>(
-    run: &'input RecordScan,
-    block: u32,
-    bytes: &'input [u8],
-    builders: &mut SinglesBuilders<'_, 'input, '_>,
-    window: &mut Charge,
-) -> Result<()> {
-    open_records(run, block, Some(bytes), None, window, |records, charge| {
-        records.walk(|record: Record<'input>| {
-            append_decoded_record(builders, block, record.bytes, charge)?;
-            charge.grow(2 * size_of::<u32>()).map_err(memory)?;
-            builders.blocks.push(block);
-            builders.indices.append_value(record.index);
-            Ok(())
+    fn append(&mut self, records: Records<'input>) -> Result<()> {
+        let block = records.block;
+        records.walk(|record| {
+            keep(&mut self.rows, (block, record), &mut self.charge).map_err(at_block(block))
         })
-    })
-}
-
-fn assemble_repeated_batch(
-    block: u32,
-    decoded: &DecodedBlock,
-    scan: &EventsScan,
-    admit: &mut Charge,
-) -> Result<RecordBatch> {
-    let mut window = admit.split(0);
-    let blocks = vec![block; decoded.count];
-    window.grow(decoded.count.saturating_mul(size_of::<u32>())).map_err(memory)?;
-    let batch = assemble_projected_batch(
-        decoded.count,
-        &blocks,
-        &decoded.indices,
-        &decoded.record_columns,
-        scan,
-        &mut window,
-    )?;
-    schema::output::owned(batch, window).map_err(error::external("events"))
-}
-
-fn assemble_projected_batch(
-    row_count: usize,
-    blocks: &[u32],
-    indices: &ArrayRef,
-    record_columns: &[ArrayRef],
-    scan: &EventsScan,
-    window: &mut Charge,
-) -> Result<RecordBatch> {
-    let mut columns: Vec<ArrayRef> = Vec::with_capacity(scan.projection.len());
-    for &slot in &scan.projection {
-        let column: ArrayRef = match slot {
-            BLOCK_COLUMN => Arc::new(UInt32Array::from(Vec::from(blocks))),
-            TIMESTAMP_COLUMN => {
-                history::timestamp_column(Some(&scan.input.reader.view), blocks, window)?
-            }
-            INDEX_COLUMN => Arc::clone(indices),
-            field_index => {
-                let offset = field_index - LEADING_COLUMNS_LEN;
-                Arc::clone(
-                    record_columns
-                        .get(offset)
-                        .expect("decoded record holds every projected event field"),
-                )
-            }
-        };
-        columns.push(column);
     }
-    Ok(RecordBatch::try_new_with_options(
-        Arc::clone(&scan.projected_schema),
-        columns,
-        &RecordBatchOptions::new().with_row_count(Some(row_count)),
-    )?)
 }
 
-fn cast_record_columns(
-    record_array: &arrow::array::StructArray,
-    schema: &SchemaRef,
-    column_offset: usize,
-    charge: &mut Charge,
-) -> Result<Vec<ArrayRef>> {
-    let mut columns = Vec::with_capacity(schema.fields().len() - column_offset);
-    for column in record_array.columns() {
-        let target = schema.field(column_offset + columns.len());
-        if target.data_type() == &DataType::BinaryView
-            && let Some(event) = column.as_struct_opt()
-        {
-            let (encoded, labels) =
-                event.columns().split_last().expect("an event has encoded bytes");
-            columns.push(Arc::clone(encoded));
-            columns.extend(labels.iter().cloned());
-            continue;
+impl Decoding {
+    fn block(
+        &mut self,
+        scan: &EventsScan,
+        records: Records<'_>,
+        window: &mut Charge,
+    ) -> Result<Option<RecordBatch>> {
+        let mut rows = Candidates::new(window);
+        rows.append(records)?;
+        self.batch(scan, rows, window)
+    }
+
+    fn batch(
+        &mut self,
+        scan: &EventsScan,
+        mut candidates: Candidates<'_>,
+        admit: &mut Charge,
+    ) -> Result<Option<RecordBatch>> {
+        if candidates.rows.is_empty() {
+            return Ok(None);
         }
-        let column = if column.data_type() == target.data_type() {
-            Arc::clone(column)
-        } else {
-            let bytes = schema::view_bytes(column.as_ref()).map_err(error::external("events"))?;
-            charge.grow(bytes).map_err(memory)?;
-            arrow::compute::cast(column, target.data_type())?
-        };
-        columns.push(column);
+        if let Some((predicate, programs)) = &self.predicate {
+            let mut scratch = admit.split(0);
+            let batch = programs.decode(
+                &scan.input.reader.view,
+                &predicate.columns,
+                &candidates.rows,
+                &mut self.values,
+                &mut scratch,
+            )?;
+            let mask = predicate.expression.evaluate(&batch)?.into_array(batch.num_rows())?;
+            scratch.grow(mask.get_buffer_memory_size()).map_err(memory)?;
+            let mut keep = mask.as_boolean().iter();
+            candidates.rows.retain(|_| keep.next() == Some(Some(true)));
+            if candidates.rows.is_empty() {
+                return Ok(None);
+            }
+        }
+        let mut window = admit.split(0);
+        if let Some(limit) = scan.limit {
+            candidates.rows.truncate(limit);
+        }
+        let batch = self.output.decode(
+            &scan.input.reader.view,
+            &scan.output,
+            &candidates.rows,
+            &mut self.values,
+            &mut window,
+        )?;
+        schema::output::owned(batch, window).map_err(error::external("events")).map(Some)
     }
-    Ok(columns)
+}
+
+impl Programs {
+    fn records(
+        &self,
+        rows: &[(u32, Record<'_>)],
+        errors: &mut crate::errors::Errors,
+        window: &mut Charge,
+    ) -> Result<Option<ArrayRef>> {
+        let Some(program) = &self.record else { return Ok(None) };
+        let mut decoder = program.decoder(rows.len(), window).map_err(error::external("events"))?;
+        for &(block, row) in rows {
+            let resolver = Some((block, errors.as_resolver()));
+            let (next, remaining) = decoder
+                .append_with(row.bytes, resolver, window)
+                .map_err(error::external("events"))?;
+            if !remaining.is_empty() {
+                return Err(DataFusionError::Internal(String::from(
+                    "validated event record left input",
+                )));
+            }
+            decoder = next;
+        }
+        let column = decoder.finish(window).map_err(error::external("events"))?;
+        Ok(Some(Arc::clone(column.value())))
+    }
+
+    fn decode(
+        &self,
+        view: &ReadView,
+        projection: &Projection,
+        rows: &[(u32, Record<'_>)],
+        context: &mut Values,
+        window: &mut Charge,
+    ) -> Result<RecordBatch> {
+        let record = self.records(rows, &mut context.errors, window)?;
+        let record = record.as_ref().map(arrow::array::AsArray::as_struct);
+        let mut columns = Vec::with_capacity(projection.sources.len());
+        for source in &projection.sources {
+            let column: ArrayRef = match *source {
+                Source::Block => {
+                    window.grow(rows.len() * size_of::<u32>()).map_err(memory)?;
+                    Arc::new(UInt32Array::from_iter_values(rows.iter().map(|row| row.0)))
+                }
+                Source::Timestamp => {
+                    let mut scratch = window.split(0);
+                    let mut blocks = Vec::new();
+                    scratch.reserve(&mut blocks, rows.len()).map_err(memory)?;
+                    blocks.extend(rows.iter().map(|row| row.0));
+                    history::timestamp_column(Some(view), &blocks, window)?
+                }
+                Source::Index => {
+                    window.grow(rows.len() * size_of::<u32>()).map_err(memory)?;
+                    Arc::new(UInt32Array::from_iter_values(rows.iter().map(|row| row.1.index)))
+                }
+                Source::Value => {
+                    self.value.as_ref().expect("a typed event selects its payload").values(
+                        rows.iter().map(|(block, row)| (*block, row.event)),
+                        None,
+                        &mut context.errors,
+                        window,
+                    )?
+                }
+                Source::Text(slot) => {
+                    let event = record.expect("text events include their labels").column(slot);
+                    context.text.events(rows, event.as_struct(), &mut context.errors, window)?
+                }
+                Source::Record(slot) => {
+                    Arc::clone(record.expect("the scan selected record fields").column(slot))
+                }
+                Source::Event { slot, child } => Arc::clone(
+                    record
+                        .expect("the scan selected event fields")
+                        .column(slot)
+                        .as_struct()
+                        .column(child),
+                ),
+            };
+            columns.push(column);
+        }
+        Ok(RecordBatch::try_new_with_options(
+            Arc::clone(&projection.schema),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(rows.len())),
+        )?)
+    }
 }
 
 struct IndexedItem {
@@ -1744,102 +1822,41 @@ struct IndexedCursor {
 }
 
 impl Compiled {
+    fn single(
+        &mut self,
+        scan: &EventsScan,
+        block: u32,
+        bytes: &[u8],
+        admit: &mut Charge,
+    ) -> Result<Option<RecordBatch>> {
+        open_records(&self.records, block, Some(bytes), None, admit, |records, window| {
+            self.decoding.block(scan, records, window)
+        })
+    }
+
     fn batch_from_row(
         &mut self,
         item: &IndexedItem,
-        schema: &SchemaRef,
+        scan: &EventsScan,
         admit: &mut Charge,
     ) -> Result<Option<RecordBatch>> {
-        let block = item.block;
-        let mut scratch = admit.split(0);
-        let (indices, decoded) = records_from_row(
+        records_from_row(
             &self.records,
-            block,
+            item.block,
             item.row.as_ref(),
             Some(&item.witnesses),
-            &mut scratch,
-            |records, charge| {
-                decode_records(
-                    &self.program,
-                    block,
-                    records,
-                    FieldsMode::Decode,
-                    self.errors.as_mut(),
-                    charge,
-                )
-            },
-        )?;
-        let Some(decoded) = decoded else { return Ok(None) };
-        if indices.is_empty() {
-            return Ok(None);
-        }
-        assemble_indexed_batch(block, schema, indices, decoded.as_struct(), &mut scratch).map(Some)
+            admit,
+            |records, window| self.decoding.block(scan, records, window),
+        )
     }
-}
-
-fn decode_records(
-    program: &Program,
-    block: u32,
-    records: Records<'_>,
-    fields_mode: FieldsMode,
-    mut errors: Option<&mut crate::errors::Errors>,
-    charge: &mut Charge,
-) -> Result<(UInt32Array, Option<ArrayRef>)> {
-    let expected = records.expected();
-    let mut decoder = if fields_mode == FieldsMode::Decode {
-        Some(program.decoder(expected, charge).map_err(error::external("events"))?)
-    } else {
-        None
-    };
-    let mut indices = UInt32Builder::with_capacity(expected);
-    records.walk(|record: Record<'_>| {
-        if let Some(current) = decoder.take() {
-            let resolver = errors.as_deref_mut().map(|errors| (block, errors.as_resolver()));
-            let (next, remaining) = current
-                .append_with(record.bytes, resolver, charge)
-                .map_err(error::external("events"))?;
-            if !remaining.is_empty() {
-                return Err(DataFusionError::Internal(String::from(
-                    "validated event record left input",
-                )));
-            }
-            decoder = Some(next);
-        }
-        charge.grow(size_of::<u32>()).map_err(memory)?;
-        indices.append_value(record.index);
-        Ok(())
-    })?;
-    let indices = indices.finish();
-    let decoded = match decoder {
-        Some(open) if !indices.is_empty() => {
-            Some(Arc::clone(open.finish(charge).map_err(error::external("events"))?.value()))
-        }
-        Some(_) | None => None,
-    };
-    Ok((indices, decoded))
-}
-
-fn assemble_indexed_batch(
-    block: u32,
-    schema: &SchemaRef,
-    indices: UInt32Array,
-    record_array: &arrow::array::StructArray,
-    scratch: &mut Charge,
-) -> Result<RecordBatch> {
-    let len = indices.len();
-    scratch.grow(len * size_of::<u32>()).map_err(memory)?;
-    let mut columns: Vec<ArrayRef> = Vec::with_capacity(2 + record_array.num_columns());
-    columns.push(Arc::new(UInt32Array::from(vec![block; len])));
-    columns.push(Arc::new(indices));
-    columns.extend(cast_record_columns(record_array, schema, 2, scratch)?);
-    Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
 }
 
 fn refill_indexed_queue(
     state: &mut IndexedCursor,
-    input: &Input,
+    scan: &EventsScan,
     control: Option<&StatementControl>,
 ) -> Result<()> {
+    let input = &scan.input;
     let mut pending: Vec<PendingGroup> = Vec::new();
     let mut target_run: Option<usize> = None;
     if let Some(group) = state.peeked.take() {
@@ -1873,7 +1890,7 @@ fn refill_indexed_queue(
     let run = input.reader.runs().get(run_at).expect("run index names a prepared event run");
     if state.active.as_ref().is_none_or(|(index, _)| *index != run_at) {
         state.active = None;
-        state.active = Some((run_at, input.compile(run, &mut state.admit)?));
+        state.active = Some((run_at, scan.compile(run, &mut state.admit)?));
     }
     let first_block = pending.first().expect("a target run has a group").block;
     let pairs: Vec<_> =
@@ -1898,18 +1915,17 @@ fn refill_indexed_queue(
 
 fn next_indexed_batch(
     state: &mut IndexedCursor,
-    input: &Input,
-    schema: &SchemaRef,
+    scan: &EventsScan,
     control: Option<&StatementControl>,
 ) -> Result<Option<RecordBatch>> {
     // Bound: each pass consumes one queued group or refills from the finite cursor until a batch emits.
     loop {
         if state.queue.is_empty() {
-            refill_indexed_queue(state, input, control)?;
+            refill_indexed_queue(state, scan, control)?;
         }
         let Some(item) = state.queue.pop_front() else { return Ok(None) };
         let (_, run) = state.active.as_mut().expect("queued groups belong to the active run");
-        if let Some(batch) = run.batch_from_row(&item, schema, &mut state.admit)? {
+        if let Some(batch) = run.batch_from_row(&item, scan, &mut state.admit)? {
             return Ok(Some(batch));
         }
     }

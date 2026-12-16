@@ -35,7 +35,7 @@ fn wire<T: TypeInfo + 'static>(offset: bool) -> Wire<Tree> {
 }
 
 fn declare<T: TypeInfo + 'static>(_identity: u8, offset: bool) -> Declaration {
-    Declaration::bound("value", (&wire::<T>(offset)).into(), &mut Charge::default()).unwrap()
+    Declaration::bound("value", &(&wire::<T>(offset)).into(), &mut Charge::default()).unwrap()
 }
 
 #[test]
@@ -234,7 +234,7 @@ fn declaration_admits_bound_compilation_and_releases_on_drop() {
         .unwrap(),
     );
     let mut caller = pool.charge(7).unwrap();
-    let declaration = Declaration::bound("member", (&source).into(), &mut caller).unwrap();
+    let declaration = Declaration::bound("member", &(&source).into(), &mut caller).unwrap();
     let peak = largest.load(Ordering::Relaxed);
     let retained = MAX_BYTES - 7 - pool.remaining();
     assert!(retained > 0);
@@ -245,7 +245,7 @@ fn declaration_admits_bound_compilation_and_releases_on_drop() {
     let tight = Arc::new(Budget::new(peak - 1).unwrap());
     let mut tight_caller = tight.charge(7).unwrap();
     let Err(AlignmentError::Decode(crate::decode::DecodeError::InsufficientMemory { requested })) =
-        Declaration::bound("member", (&source).into(), &mut tight_caller)
+        Declaration::bound("member", &(&source).into(), &mut tight_caller)
     else {
         panic!("expected insufficient memory");
     };
@@ -317,7 +317,8 @@ fn enum_wire(prefix: &str, count: u8) -> Wire<Tree> {
 }
 
 fn enum_declaration(prefix: &str, count: u8, _identity: u8) -> Declaration {
-    Declaration::bound("value", (&enum_wire(prefix, count)).into(), &mut Charge::default()).unwrap()
+    Declaration::bound("value", &(&enum_wire(prefix, count)).into(), &mut Charge::default())
+        .unwrap()
 }
 
 fn valued_enum_declaration(prefix: &str, count: u8) -> Declaration {
@@ -329,7 +330,7 @@ fn valued_enum_declaration(prefix: &str, count: u8) -> Declaration {
         })
         .collect();
     let wire = Wire { root: Tree::Enum(arms), definitions: Vec::new() };
-    Declaration::bound("value", (&wire).into(), &mut Charge::default()).unwrap()
+    Declaration::bound("value", &(&wire).into(), &mut Charge::default()).unwrap()
 }
 
 #[test]
@@ -428,8 +429,8 @@ fn range_enum_admits_more_names_than_a_wire_tag_and_preserves_key_equality() {
     let wires = [enum_wire("A", 129), enum_wire("B", 129)];
     let mut charge = Charge::default();
     let declarations = [
-        Declaration::bound("value", (&wires[0]).into(), &mut charge).unwrap(),
-        Declaration::bound("value", (&wires[1]).into(), &mut charge).unwrap(),
+        Declaration::bound("value", &(&wires[0]).into(), &mut charge).unwrap(),
+        Declaration::bound("value", &(&wires[1]).into(), &mut charge).unwrap(),
     ];
     let aligned = Domain::try_new(&declarations).unwrap();
     let DataType::Struct(fields) = aligned.field().data_type() else { panic!("enum shape") };
@@ -482,8 +483,8 @@ fn range_fields_have_no_registry_numbers_or_paths() {
     let second = Runtime::read(&second_meta.1).unwrap().tree(id).unwrap();
     let mut charge = Charge::default();
     let declarations = [
-        Declaration::bound("value", (&first).into(), &mut charge).unwrap(),
-        Declaration::bound("value", (&second).into(), &mut charge).unwrap(),
+        Declaration::bound("value", &(&first).into(), &mut charge).unwrap(),
+        Declaration::bound("value", &(&second).into(), &mut charge).unwrap(),
     ];
     let domains = [
         Domain::try_new(&[declare::<First>(1, false)]).unwrap(),
@@ -543,8 +544,8 @@ fn missing_option_member_encodes_from_bound_domain_literal() {
         definitions: Vec::new(),
     };
     let mut charge = Charge::default();
-    let d1 = Declaration::bound("value", (&s1).into(), &mut charge).unwrap();
-    let d2 = Declaration::bound("value", (&s2).into(), &mut charge).unwrap();
+    let d1 = Declaration::bound("value", &(&s1).into(), &mut charge).unwrap();
+    let d2 = Declaration::bound("value", &(&s2).into(), &mut charge).unwrap();
     let domain = Domain::new_charged(&[d1, d2], &mut charge).unwrap();
     let DataType::Struct(fields) = domain.field().data_type() else { panic!("record") };
     let DataType::Struct(option_fields) = fields[0].data_type() else {
@@ -595,8 +596,8 @@ fn describe_pair_does_not_print_null_for_an_overflowed_bound_node() {
     }
     let wire = Wire { root: Tree::Primitive(TypeDefPrimitive::U32), definitions: Vec::new() };
     let mut charge = Charge::default();
-    let plain = Declaration::bound("value", (&wire).into(), &mut charge).unwrap();
-    let mut overflowed = Declaration::bound("value", (&wire).into(), &mut charge).unwrap();
+    let plain = Declaration::bound("value", &(&wire).into(), &mut charge).unwrap();
+    let mut overflowed = Declaration::bound("value", &(&wire).into(), &mut charge).unwrap();
     overflowed.root = deep;
     let error = Declaration::describe_pair(&overflowed, &plain, &[], &mut charge).unwrap_err();
     assert!(matches!(error, AlignmentError::Nesting), "{error:?}");
@@ -609,7 +610,7 @@ fn describe_pair_does_not_print_null_for_an_overflowed_bound_node() {
         },
         definitions: Vec::new(),
     };
-    let listed = Declaration::bound("value", (&list_wire).into(), &mut charge).unwrap();
+    let listed = Declaration::bound("value", &(&list_wire).into(), &mut charge).unwrap();
     let mem_error = Declaration::describe_pair(&listed, &plain, &[], &mut tight).unwrap_err();
     assert!(matches!(mem_error, AlignmentError::Memory(_)), "{mem_error:?}");
 }
@@ -650,8 +651,8 @@ fn single_named_field_enum_arm_unites_with_multi_field_arm() {
         definitions: Vec::new(),
     };
     let mut charge = Charge::default();
-    let first = Declaration::bound("value", (&before).into(), &mut charge).unwrap();
-    let second = Declaration::bound("value", (&after).into(), &mut charge).unwrap();
+    let first = Declaration::bound("value", &(&before).into(), &mut charge).unwrap();
+    let second = Declaration::bound("value", &(&after).into(), &mut charge).unwrap();
     let domain = Domain::new_charged(&[first, second], &mut charge).unwrap();
     let DataType::Struct(fields) = domain.field().data_type() else { panic!("enum struct") };
     let DataType::Struct(arm_fields) = fields.find("A").unwrap().1.data_type() else {

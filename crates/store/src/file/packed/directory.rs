@@ -13,7 +13,7 @@ use shukuzo_kernel::limits::Depth;
 
 use crate::StoreError;
 use crate::file::raw::paged::Descriptor;
-use crate::file::raw::{PayloadKind, Reads, Workspace, checksum, local_error, read};
+use crate::file::raw::{PayloadKind, Reads, Workspace, checksum, read};
 use crate::file::{Chain, Domain, Kind, Range, Storage};
 
 #[cfg(test)]
@@ -58,7 +58,7 @@ impl DirectoryRoot {
         let root = Self::decode(&mut bytes.as_slice())?;
         let mut length = [0; size_of::<u32>()];
         file.read_exact(&mut length).map_err(StoreError::Read)?;
-        let length = crate::file::raw::size(u64::from(u32::from_le_bytes(length)))?;
+        let length = crate::file::raw::host_len(u64::from(u32::from_le_bytes(length)))?;
         if length > limit {
             return Err(StoreError::InvalidExtent);
         }
@@ -431,12 +431,12 @@ impl Region {
 
     /// The workspace one reader of this region holds.
     pub(crate) fn read_bytes(&self) -> Result<usize, StoreError> {
-        crate::file::raw::size(self.descriptor()?.workspace()?)
+        crate::file::raw::host_len(self.descriptor()?.workspace()?)
     }
 
     /// What one reader of this region holds between reads, without the decoding lent to it.
     pub(crate) fn held_bytes(&self) -> Result<usize, StoreError> {
-        crate::file::raw::size(self.descriptor()?.held_workspace()?)
+        crate::file::raw::host_len(self.descriptor()?.held_workspace()?)
     }
 
     fn decode(mut input: &[u8], domain: Domain) -> Result<Self, StoreError> {
@@ -468,7 +468,7 @@ impl Region {
 /// The memory decoding a descriptor of `encoded` bytes may hold, [`FIND_BYTES`]'s bound per byte.
 pub(crate) fn descriptor_memory(encoded: usize) -> Result<usize, StoreError> {
     // reason: an Index path may have one String owner per encoded segment byte.
-    crate::file::raw::size(crate::file::raw::mul(wide(encoded), wide(size_of::<String>() + 1))?)
+    crate::file::raw::host_len(crate::file::raw::mul(wide(encoded), wide(size_of::<String>() + 1))?)
 }
 
 /// A length or index as 64 bits.
@@ -648,11 +648,11 @@ impl Directory {
                 ..Reads::default()
             },
         };
-        Workspace::bounded(budget).hold(crate::file::raw::size(crate::file::raw::add(
+        Workspace::bounded(budget).hold(crate::file::raw::host_len(crate::file::raw::add(
             wide(PACKED_FOOTER),
             directory.footer.binding.0,
         )?)?)?;
-        let binding = read(file, 0, crate::file::raw::size(directory.footer.binding.0)?)?;
+        let binding = read(file, 0, crate::file::raw::host_len(directory.footer.binding.0)?)?;
         directory.reads.span_requests += 1;
         directory.reads.requested_bytes += directory.footer.binding.0;
         if checksum(&binding) != directory.footer.binding.1 {
@@ -907,7 +907,7 @@ pub(crate) fn find_region(
     checked: &parking_lot::Mutex<crate::pin::Checked>,
 ) -> Result<(Option<Arc<crate::pin::CheckedRegion>>, Reads), StoreError> {
     let (region, reads) = directory_region(file, location, budget)
-        .map_err(|error| local_error(identity, Some(checked), error))?;
+        .map_err(|error| crate::file::raw::local_error(identity, Some(checked), error))?;
     let region = region.map(|region| {
         checked
             .lock()

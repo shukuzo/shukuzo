@@ -58,8 +58,7 @@
 //! // A session plans on Tokio; its reader blocks, so it is consumed on a blocking thread.
 //! let reader = runtime.block_on(async {
 //!     let session = Session::new(&Head::new(store), head, 64 << 20)?;
-//!     let parameters = datafusion::common::ParamValues::List(Vec::new());
-//!     session.execute("SELECT max(block) FROM blocks WHERE block>=100", parameters).await
+//!     session.execute("SELECT max(block) FROM blocks WHERE block>=100", Vec::new()).await
 //! })?;
 //! let batches = runtime
 //!     .block_on(tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>()))??;
@@ -72,7 +71,7 @@
 #![deny(missing_docs, missing_debug_implementations)]
 #![expect(
     clippy::pub_use,
-    reason = "the crates that run statements name the parser and the parameter values through this crate and depend on no DataFusion crate"
+    reason = "the query client uses the session's parser without depending on DataFusion"
 )]
 mod block;
 mod call;
@@ -82,9 +81,8 @@ mod errors;
 /// A statement's failure in the words its author reads.
 pub use error::{Refusal, wording};
 mod events;
-/// `DataFusion`'s error, for clients that report what a statement's planning or run refused, and the
-/// values that clients bind to the parameters of a statement.
-pub use datafusion::common::{DataFusionError, ParamValues};
+/// `DataFusion`'s error, for clients that report what a statement's planning or run refused.
+pub use datafusion::common::DataFusionError;
 /// `DataFusion`'s SQL parser, for clients that split statements before planning them.
 pub use datafusion::sql::sqlparser;
 /// Writing a query result as a Parquet, JSON or CSV file.

@@ -167,7 +167,7 @@ impl Recovery {
     ) -> Result<Arc<Store>, StoreError> {
         Store::open(
             path,
-            Arc::clone(&self.chain),
+            crate::chain::Request::from(Arc::clone(&self.chain)),
             Some(crate::pruning::Pruning { states: blocks, blocks }),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
@@ -896,7 +896,7 @@ mod tests {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = crate::testing::open(
             directory.path(),
-            Arc::clone(&recovery.chain),
+            crate::chain::Request::from(Arc::clone(&recovery.chain)),
             Some(crate::pruning::Pruning {
                 states: NonZeroU32::new(2),
                 blocks: NonZeroU32::new(2),

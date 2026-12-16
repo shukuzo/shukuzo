@@ -719,7 +719,6 @@ pub enum StoreError {
 impl StoreError {
     /// The class a caller acts on.
     #[expect(clippy::too_many_lines, reason = "one arm per variant of StoreError")]
-    // claim(recursion-budget): the `kind()` calls below are those of the wrapped errors, other types' methods, and the loop in `innermost` ends at a failure that wraps none.
     pub fn kind(&self) -> ErrorKind {
         match self.innermost() {
             Self::AccessDatabase(source) => {
@@ -916,12 +915,12 @@ impl StoreError {
                     ErrorKind::Source
                 }
             }
-            Self::InvalidExtrinsic(source) => kind(source.kind()),
-            Self::InvalidMerkle(source) => kind(source.kind()),
-            Self::InvalidScale(source) => kind(source.kind()),
-            Self::InvalidSchema(source) => kind(source.kind()),
-            Self::InvalidStorageKey(source) => kind(source.kind()),
-            Self::InvalidValue(source) => kind(source.kind()),
+            Self::InvalidExtrinsic(source) => core_kind(source.kind()),
+            Self::InvalidMerkle(source) => core_kind(source.kind()),
+            Self::InvalidScale(source) => core_kind(source.kind()),
+            Self::InvalidSchema(source) => core_kind(source.kind()),
+            Self::InvalidStorageKey(source) => core_kind(source.kind()),
+            Self::InvalidValue(source) => core_kind(source.kind()),
             Self::ExecutionEntry { path: _, cause: _ }
             | Self::IndexSources { blocks: _, cause: _ }
             | Self::InvalidIndexInput { block: _, input: _, cause: _ }
@@ -1285,7 +1284,7 @@ impl StoreError {
             Self::UnknownMetadata => output.write_str("metadata is not recorded with portable types"),
             Self::UnreadDeclaration(reason) => write!(output, "{reason}"),
             Self::UnknownType { id } => write!(output, "metadata type {id} does not exist"),
-            Self::Unpreparable(code) => crate::store::lacking(output, code),
+            Self::Unpreparable(code) => crate::store::unsupported::lacking(output, code),
             Self::Unsupported(unsupported) => fmt::Display::fmt(unsupported, output),
             Self::UnsupportedChange => output.write_str("the SDK's trie cannot write the change"),
             Self::UnsupportedEntry => output.write_str("entry requires another commitment route"),
@@ -1730,7 +1729,7 @@ const fn layout(source: &redb::Error) -> bool {
 }
 
 /// The store's class of a core failure.
-const fn kind(kind: shukuzo_core::error::ErrorKind) -> ErrorKind {
+const fn core_kind(kind: shukuzo_core::error::ErrorKind) -> ErrorKind {
     match kind {
         shukuzo_core::error::ErrorKind::Source => ErrorKind::Source,
         shukuzo_core::error::ErrorKind::Exhausted => ErrorKind::Exhausted,

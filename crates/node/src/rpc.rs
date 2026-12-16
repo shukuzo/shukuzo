@@ -55,6 +55,7 @@ use sp_state_machine::{Backend as _, IterArgs, OverlayedChanges, StateMachine};
 use sp_storage::ChildInfo;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::service::consensus::ConsensusMode;
 use crate::service::{Client, TransactionPool};
 
 /// How many JSON-RPC calls run at once: the server serves on as many threads and its pool admits
@@ -314,7 +315,7 @@ pub(crate) fn spawn_tasks<TRpc: Send + Sync + 'static>(
     params: SpawnTasksParams<'_, Block, Client, TransactionPool, TRpc, Store>,
     listeners: Serving,
     status: &tokio::sync::watch::Receiver<Option<Arc<crate::informant::Status>>>,
-    consensus: &tokio::sync::watch::Receiver<Arc<crate::service::ConsensusMode>>,
+    consensus: &tokio::sync::watch::Receiver<Arc<ConsensusMode>>,
     sync_transitions: Arc<crate::warp::syncing::Syncing>,
 ) -> Result<RpcHandlers, sc_service::Error> {
     let SpawnTasksParams {
@@ -527,7 +528,7 @@ fn application<Cause: core::error::Error + Send + Sync + 'static>(
 fn discovery<Entries: Iterator<Item = &'static str>>(
     module: &mut RpcModule<()>,
     entries: Entries,
-    consensus: tokio::sync::watch::Receiver<Arc<crate::service::ConsensusMode>>,
+    consensus: tokio::sync::watch::Receiver<Arc<ConsensusMode>>,
 ) -> Result<(), RegisterMethodError> {
     let mut names: Vec<_> = module.method_names().chain(entries).collect();
     names.push("rpc_methods");
@@ -535,7 +536,7 @@ fn discovery<Entries: Iterator<Item = &'static str>>(
     names.dedup();
     let _ = module.register_method("rpc_methods", move |_, _, _| {
         let selected = Arc::clone(&*consensus.borrow());
-        let babe = matches!(selected.as_ref(), crate::service::ConsensusMode::Babe(_));
+        let babe = matches!(selected.as_ref(), ConsensusMode::Babe(_));
         let methods: Vec<_> =
             names.iter().copied().filter(|name| *name != "babe_epochAuthorship" || babe).collect();
         serde_json::json!({"methods": methods})

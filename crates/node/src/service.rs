@@ -7,7 +7,7 @@
 
 #![expect(
     clippy::pub_use,
-    reason = "`pool`, `prepared`, `rpc`, `consensus`, `engines` and `runtime_apis` have their external interface at the service path, which main, the benches and the integration tests use"
+    reason = "`pool`, `prepared`, `rpc` and `engines` have their external interface at the service path, which main, the benches and the integration tests use"
 )]
 
 use core::num::NonZeroU32;
@@ -16,7 +16,6 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub use consensus::{Consensus, ConsensusMode, GRANDPA_VOTER, Shutdown};
 pub use engines::Engines;
 use futures::future::{BoxFuture, Shared};
 use futures::{FutureExt as _, StreamExt as _};
@@ -65,14 +64,15 @@ pub use crate::pool::TransactionPool;
 pub use crate::pool::validation::Valid;
 pub use crate::prepared::{HeadExecuting, Import};
 pub use crate::rpc::{Listeners, reserve};
+use crate::service::consensus::{Consensus, Shutdown};
 use crate::service::proof::WarpProvider;
 
-pub(crate) mod consensus;
+pub mod consensus;
 pub(crate) mod engines;
 mod proof;
 
 pub type ClientOf<B, E> =
-    sc_service::client::Client<B, LocalCallExecutor<Block, B, E>, Block, RuntimeApi>;
+    sc_service::client::Client<B, LocalCallExecutor<Block, B, E>, Block, runtime_apis::RuntimeApi>;
 
 pub type Client = ClientOf<Store, Executor>;
 
@@ -1364,8 +1364,6 @@ pub struct StartFailure {
 pub(crate) type GrandpaBlockImport =
     sc_consensus_grandpa::GrandpaBlockImport<Store, Block, Client, LongestChain<Store, Block>>;
 
-pub use runtime_apis::{RUNTIME_API_VERSIONS, Runtime, RuntimeApi};
-
 #[expect(
     clippy::disallowed_types,
     clippy::disallowed_methods,
@@ -1375,7 +1373,7 @@ pub use runtime_apis::{RUNTIME_API_VERSIONS, Runtime, RuntimeApi};
     clippy::result_large_err,
     reason = "`sp_api::impl_runtime_apis!` fixes the signature of the closures it expands to"
 )]
-mod runtime_apis;
+pub mod runtime_apis;
 
 #[cfg(test)]
 mod tests;

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use datafusion::common::{DataFusionError, ParamValues, ScalarValue};
+use datafusion::common::{DataFusionError, ScalarValue};
 use datafusion::execution::SessionState;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::logical_expr::{self, LogicalPlan};
@@ -199,7 +199,7 @@ impl Session {
     pub(crate) async fn prepare(
         &self,
         sql: &str,
-        parameters: ParamValues,
+        parameters: Vec<datafusion::common::metadata::ScalarAndMetadata>,
         declarations: bool,
     ) -> Result<(LogicalPlan, Arc<tables::Statement>), DataFusionError> {
         let relations = if declarations { Relations::Declared } else { Relations::Named };
@@ -311,7 +311,7 @@ fn token_bound_statements_fit_the_work_budget() {
             for sql in statements {
                 let mut planning_session = session.clone_for_planning();
                 let (plan, _statement) = planning_session
-                    .prepare_inner(&sql, ParamValues::List(Vec::new()), Relations::Named)
+                    .prepare_inner(&sql, Vec::new(), Relations::Named)
                     .await
                     .unwrap();
                 let physical =
@@ -330,8 +330,7 @@ async fn admitted_subqueries_answer_like_copied_rows() {
     let head = store.authority_set().head().unwrap().clone();
     let owner = Head::new(Arc::clone(&store));
     let session = Session::new(&owner, head.clone(), 64 << 20).unwrap();
-    let stream =
-        session.stream("SELECT block FROM blocks", ParamValues::List(Vec::new())).await.unwrap();
+    let stream = session.stream("SELECT block FROM blocks", Vec::new()).await.unwrap();
     let schema = stream.schema();
     let batches: Vec<_> = stream.try_collect().await.unwrap();
     let table = datafusion::catalog::MemTable::try_new(schema, vec![batches]).unwrap();
@@ -356,7 +355,7 @@ async fn admitted_subqueries_answer_like_copied_rows() {
     {
         let stream = Session::new(&owner, head.clone(), 64 << 20)
             .unwrap()
-            .stream(sql, ParamValues::List(Vec::new()))
+            .stream(sql, Vec::new())
             .await
             .unwrap();
         let schema = stream.schema();
@@ -378,7 +377,7 @@ async fn admitted_subqueries_answer_like_copied_rows() {
     let expected = reference.sql(sql).await.unwrap().collect().await.unwrap_err();
     let actual = Session::new(&owner, head, 64 << 20)
         .unwrap()
-        .stream(sql, ParamValues::List(Vec::new()))
+        .stream(sql, Vec::new())
         .await
         .unwrap()
         .try_collect::<Vec<_>>()
@@ -394,10 +393,7 @@ async fn now_is_one_instant_per_statement() {
     let head = Head::new(store);
     let read = async || {
         let session = head.session(None, 64 << 20).unwrap().unwrap();
-        let mut stream = session
-            .stream("SELECT now() AS a, now() AS b", ParamValues::List(Vec::new()))
-            .await
-            .unwrap();
+        let mut stream = session.stream("SELECT now() AS a, now() AS b", Vec::new()).await.unwrap();
         let batch = stream.try_next().await.unwrap().unwrap();
         assert_eq!(batch.column(0), batch.column(1));
         arrow::array::as_primitive_array::<arrow::datatypes::TimestampNanosecondType>(
@@ -430,10 +426,8 @@ async fn temporal_unpinned_execution_starts_at_the_current_head() {
     crate::history::tests::runtimes::append(&store, &mut authority, &headers[1], &state, &state);
     let sessions = [(unpinned, 1), (fixed, 0)];
     for (session, expected) in sessions {
-        let stream = session
-            .stream("SELECT max(block) AS head FROM blocks", ParamValues::List(Vec::new()))
-            .await
-            .unwrap();
+        let stream =
+            session.stream("SELECT max(block) AS head FROM blocks", Vec::new()).await.unwrap();
         let status: serde_json::Value =
             serde_json::from_str(&stream.schema().metadata()["shukuzo.status"]).unwrap();
         assert_eq!(status["head"]["number"], expected);
@@ -452,9 +446,7 @@ async fn a_value_past_its_type_is_the_statements_refusal() {
     let head = store.authority_set().head().unwrap().clone();
     let session = Session::new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
     let error = async {
-        let rows = session
-            .stream("SELECT CAST(1000 AS DECIMAL(3,0))", ParamValues::List(Vec::new()))
-            .await?;
+        let rows = session.stream("SELECT CAST(1000 AS DECIMAL(3,0))", Vec::new()).await?;
         rows.try_collect::<Vec<_>>().await
     }
     .await
@@ -588,7 +580,7 @@ fn token_bound_statements_run_on_the_serving_stacks() {
             assert!(tokens(&sql) <= bound);
             let session = Session::new(&head, at.clone(), 64 << 20).unwrap();
             let answer = tokio::spawn(async move {
-                let rows = session.stream(&sql, ParamValues::List(Vec::new())).await?;
+                let rows = session.stream(&sql, Vec::new()).await?;
                 rows.try_collect::<Vec<_>>().await
             })
             .await

@@ -548,13 +548,13 @@ fn synthetic_events_storage(payload: Tree) -> (Entry, Resolved) {
         },
         docs: Vec::new(),
     };
-    let resolved = Resolved {
-        definition: Arc::new(crate::code::declared::Definition::Storage {
+    let resolved = crate::code::declared::reader::tests::resolved(
+        Arc::new(crate::code::declared::Definition::Storage {
             prefix,
             entry: Wire { root: storage, definitions: Vec::new() },
         }),
-        outer: [None, Some(Ok(outer))],
-    };
+        [None, Some(Ok(outer))],
+    );
     (source, resolved)
 }
 
@@ -563,12 +563,13 @@ fn synthetic_run(
     storage: &Resolved,
     candidates: Vec<Wire<Tree>>,
 ) -> crate::import::index::IndexRun {
-    let index = Resolved {
-        definition: Arc::new(crate::code::declared::Definition::Index(
-            crate::code::declared::Domain { sources: Vec::new(), candidates },
-        )),
-        outer: [None, None],
-    };
+    let index = crate::code::declared::reader::tests::resolved(
+        Arc::new(crate::code::declared::Definition::Index(crate::code::declared::Domain {
+            sources: Vec::new(),
+            candidates,
+        })),
+        [None, None],
+    );
     let domain = Ok(crate::import::index::domain::TypeDomain::new(
         &index,
         &mut shukuzo_core::memory::Charge::default(),

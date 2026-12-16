@@ -7,7 +7,7 @@ use arrow::array::{Array, ArrayRef, AsArray as _, UInt8Array};
 use arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use frame_metadata::RuntimeMetadata;
 use parity_scale_codec::{Compact, Decode as _, Encode as _};
-use shukuzo_core::decode::program::Binding;
+use shukuzo_core::decode::program::declared::Binding;
 use shukuzo_core::extrinsic::table::{self, DeclaredBody, Signer};
 use shukuzo_core::extrinsic::{Envelope, ExtrinsicError};
 use shukuzo_core::memory::Charge;
@@ -18,7 +18,7 @@ use sp_runtime::generic::Preamble;
 
 /// Compiled declared extrinsic decoder, signer extractor, and encoder declarations for one runtime.
 pub struct Body {
-    pub wire: Wire<Envelope>,
+    pub wire: Wire<Envelope<Tree>>,
     pub outer: [Option<Arc<Wire<Tree>>>; 2],
     pub address_info: Address,
     pub body: DeclaredBody,
@@ -62,12 +62,12 @@ impl Body {
         let mut charge = Charge::default();
         let bind = |tree| Binding { tree, definitions: &wire.definitions, outer: outer_refs };
         let address_decl =
-            Declaration::bound("address", bind(&wire.root.components[0]), &mut charge)
+            Declaration::bound("address", &bind(&wire.root.components[0]), &mut charge)
                 .expect("valid address");
         let signature_decl =
-            Declaration::bound("signature", bind(&wire.root.components[1]), &mut charge)
+            Declaration::bound("signature", &bind(&wire.root.components[1]), &mut charge)
                 .expect("valid signature");
-        let call_decl = Declaration::bound("call", bind(&wire.root.components[2]), &mut charge)
+        let call_decl = Declaration::bound("call", &bind(&wire.root.components[2]), &mut charge)
             .expect("valid call");
         let address_field = Domain::new_charged(core::slice::from_ref(&address_decl), &mut charge)
             .unwrap()
@@ -98,7 +98,7 @@ impl Body {
                 );
                 let decl = Declaration::bound(
                     &version.to_string(),
-                    Binding { tree: &record, definitions: &wire.definitions, outer: outer_refs },
+                    &Binding { tree: &record, definitions: &wire.definitions, outer: outer_refs },
                     &mut charge,
                 )
                 .expect("valid extension version");

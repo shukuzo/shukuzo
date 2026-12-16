@@ -9,7 +9,7 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, Int64Type, TimestampMillisecondType, UInt32Type};
 use datafusion::catalog::{MemTable, TableProvider as _};
-use datafusion::common::{DataFusionError, ParamValues};
+use datafusion::common::DataFusionError;
 use datafusion::physical_plan::ExecutionPlanProperties as _;
 use datafusion::prelude::SessionContext;
 use frame_metadata::v15;
@@ -32,8 +32,8 @@ use sp_runtime::{Justifications, MultiAddress, OpaqueExtrinsic};
 use sp_storage::{StateVersion, Storage, well_known_keys};
 
 use crate::block;
-use crate::history::tests::bodies::{self, Call, Ledger};
-use crate::history::tests::{self, point_read, runtimes};
+use crate::history::tests::bodies::wire::{Call, Ledger};
+use crate::history::tests::{self, bodies, point_read, runtimes};
 use crate::session::{Head, Session};
 
 mod stream;
@@ -456,7 +456,7 @@ async fn preserve_closed_bodies() {
         let (plan, _) = session
             .prepare(
                 "SELECT extrinsic FROM extrinsics WHERE block BETWEEN 4093 AND 4095",
-                ParamValues::List(Vec::new()),
+                Vec::new(),
                 false,
             )
             .await
@@ -1031,7 +1031,7 @@ async fn a_timestamp_bound_reads_only_what_it_selects() {
         "SELECT timestamp FROM blocks ORDER BY block DESC LIMIT 1",
         "SELECT timestamp FROM blocks LIMIT 0",
     ] {
-        let error = session.prepare(sql, ParamValues::List(Vec::new()), false).await.err().unwrap();
+        let error = session.prepare(sql, Vec::new(), false).await.err().unwrap();
         let text = crate::wording(&error).to_string();
         assert!(
             text.contains("runtime from block 4093")
@@ -1069,11 +1069,10 @@ async fn one_statement_keeps_body_absence_between_two_scans_and_an_import() {
         tests::peer(&document, &headers, &states, &bodies, 3, |_| Pruning::default());
     let session = tests::session(&receiver, 64 << 20).await;
     let body_sql = "SELECT block, extrinsic FROM extrinsics WHERE block=4095";
-    let error =
-        session.prepare(body_sql, ParamValues::List(Vec::new()), false).await.err().unwrap();
+    let error = session.prepare(body_sql, Vec::new(), false).await.err().unwrap();
     assert!(shukuzo_core::error::report(&error).contains("block 4095"), "{error}");
     let sql = "SELECT block, hash FROM blocks WHERE block=4095 UNION ALL SELECT block, hash FROM blocks WHERE block=4095";
-    let (logical, _) = session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
+    let (logical, _) = session.prepare(sql, Vec::new(), false).await.unwrap();
     let physical = session.state().create_physical_plan(&logical).await.unwrap();
     assert_eq!(physical.output_partitioning().partition_count(), 2);
     let first = physical
@@ -1114,7 +1113,7 @@ async fn one_statement_keeps_body_absence_between_two_scans_and_an_import() {
     assert_eq!(second, first);
     let unchanged = captured.rows(&BTreeSet::from([Entry::Extrinsics]), 4095..=4095, None).unwrap();
     assert_eq!(unchanged, available);
-    let (fresh, _) = session.prepare(body_sql, ParamValues::List(Vec::new()), false).await.unwrap();
+    let (fresh, _) = session.prepare(body_sql, Vec::new(), false).await.unwrap();
     let batches = datafusion::dataframe::DataFrame::new(session.state().clone(), fresh)
         .collect()
         .await
@@ -1157,8 +1156,7 @@ async fn one_statement_keeps_block_revision_between_two_scans_and_closing() {
     }
     let session = tests::session(&store, 64 << 20).await;
     let sql = "SELECT block, hash FROM blocks WHERE block=254 UNION ALL SELECT block, hash FROM blocks WHERE block=254";
-    let (logical, statement) =
-        session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
+    let (logical, statement) = session.prepare(sql, Vec::new(), false).await.unwrap();
     let physical = session.state().create_physical_plan(&logical).await.unwrap();
     assert_eq!(physical.output_partitioning().partition_count(), 2);
     let first = physical
@@ -1214,7 +1212,7 @@ async fn one_statement_keeps_block_revision_between_two_scans_and_closing() {
     assert_eq!(second, first);
     assert_eq!(captured.rows(&entries, 254..=254, None).unwrap(), available);
     assert_eq!(proof_at(&statement, 254), None);
-    let (_, fresh) = session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
+    let (_, fresh) = session.prepare(sql, Vec::new(), false).await.unwrap();
     assert_eq!(proof_at(&fresh, 254), Some(proof));
 }
 
@@ -1299,8 +1297,7 @@ async fn one_statement_keeps_gap_revision_through_file_replacement() {
     }
     let session = tests::session(&store, 64 << 20).await;
     let sql = "SELECT block, hash FROM blocks WHERE block=4094 UNION ALL SELECT block, hash FROM blocks WHERE block=4094";
-    let (logical, statement) =
-        session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
+    let (logical, statement) = session.prepare(sql, Vec::new(), false).await.unwrap();
     let physical = session.state().create_physical_plan(&logical).await.unwrap();
     assert_eq!(physical.output_partitioning().partition_count(), 2);
     let first = physical
@@ -1379,7 +1376,7 @@ async fn one_statement_keeps_gap_revision_through_file_replacement() {
     assert_eq!(second, first);
     assert_eq!(captured.rows(&entries, 4094..=4094, None).unwrap(), available);
     assert_eq!(proof_at(&statement, 4094), None);
-    let (_, fresh) = session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
+    let (_, fresh) = session.prepare(sql, Vec::new(), false).await.unwrap();
     assert_eq!(proof_at(&fresh, 4094), Some(proof));
 }
 
@@ -1706,8 +1703,7 @@ async fn temporal_version_keeps_the_slot_prefix_after_reopen() {
         ),
     ] {
         let query = format!("SELECT value FROM Timestamp.Now TIMESTAMP AS OF {time}");
-        let error =
-            session.prepare(&query, ParamValues::List(Vec::new()), false).await.err().unwrap();
+        let error = session.prepare(&query, Vec::new(), false).await.err().unwrap();
         assert!(shukuzo_core::error::report(&error).contains(expected), "{query}: {error}");
     }
     drop(session);
@@ -1779,16 +1775,7 @@ async fn timestamp_parameters(session: &Session) {
         datafusion::common::ScalarValue::Utf8(Some(String::from("1970-01-01T00:00:00.020Z"))),
         datafusion::common::ScalarValue::TimestampMillisecond(Some(20), Some(Arc::from("UTC"))),
     ] {
-        let (logical, _) = session
-            .prepare(
-                at_parameter,
-                ParamValues::List(vec![datafusion::common::metadata::ScalarAndMetadata::from(
-                    value,
-                )]),
-                false,
-            )
-            .await
-            .unwrap();
+        let (logical, _) = session.prepare(at_parameter, vec![value.into()], false).await.unwrap();
         let batches = datafusion::dataframe::DataFrame::new(session.state().clone(), logical)
             .collect()
             .await
@@ -1805,7 +1792,7 @@ async fn temporal_block_coverage_follows_the_authored_number() {
     let (_directory, store, _, _) = tests::store(1, None);
     let mut session = tests::session(&store, 64 << 20).await;
     let sql = "SELECT count(*) FROM blocks LIMIT 0";
-    let error = session.prepare(sql, ParamValues::List(Vec::new()), false).await.err().unwrap();
+    let error = session.prepare(sql, Vec::new(), false).await.err().unwrap();
     let wording = crate::error::wording(&error);
     assert_eq!(
         wording.to_string(),
@@ -1887,14 +1874,13 @@ async fn the_first_timed_block_bounds_a_window_before_capture() {
         ),
     ] {
         let sql = format!("SELECT * FROM {source} {condition}{clause}");
-        let error =
-            session.prepare(&sql, ParamValues::List(Vec::new()), false).await.err().unwrap();
+        let error = session.prepare(&sql, Vec::new(), false).await.err().unwrap();
         assert_eq!(crate::wording(&error).to_string(), format!("{written}: {reason}"));
     }
     let bad_date = session
         .prepare(
             "SELECT block FROM blocks WHERE timestamp >= TIMESTAMP '2024-02-30 00:00:00'",
-            ParamValues::List(Vec::new()),
+            Vec::new(),
             false,
         )
         .await
@@ -1920,7 +1906,7 @@ async fn temporal_timestamp_coverage_is_checked_before_limit_zero() {
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[1]);
     let sql = "SELECT timestamp FROM blocks WHERE block = 1 LIMIT 0";
     let error = session
-        .stream(sql, ParamValues::List(Vec::new()))
+        .stream(sql, Vec::new())
         .await
         .err()
         .expect("the timestamp declaration is invalid before output admission");

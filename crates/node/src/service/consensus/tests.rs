@@ -15,7 +15,7 @@ use shukuzo_test_utils::wait;
 use sp_consensus_babe::digests::{PreDigest, SecondaryPlainPreDigest};
 use sp_core::Pair as _;
 
-use crate::service::consensus::Shutdown;
+use crate::service::consensus::{ConsensusMode, Shutdown};
 use crate::service::tests;
 
 mod babe_rpc;
@@ -366,7 +366,7 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
 
     let publication = engines.state();
     let initial = Arc::clone(&*publication.borrow());
-    assert!(matches!(initial.as_ref(), crate::service::ConsensusMode::Aura));
+    assert!(matches!(initial.as_ref(), ConsensusMode::Aura));
     for _ in 0..100 {
         let reader = engines.state();
         assert!(Arc::ptr_eq(&initial, &*reader.borrow()));
@@ -410,7 +410,7 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
         ImportResult::Imported(_)
     ));
     let selected = Arc::clone(&*publication.borrow());
-    assert!(matches!(selected.as_ref(), crate::service::ConsensusMode::Babe(_)));
+    assert!(matches!(selected.as_ref(), ConsensusMode::Babe(_)));
 
     let before_import = babe_rpc::unchanged(&rpc, engines).await;
     assert_eq!(before_import["error"]["code"], serde_json::json!(9002));
@@ -468,7 +468,7 @@ async fn forged_babe_headers_over_one_parent_build_one_engine() {
     assert_eq!(babe_rpc::unchanged(&rpc, &partial.parts.consensus).await, before_import);
     let publication = partial.parts.consensus.state();
     let selected = Arc::clone(&*publication.borrow());
-    assert!(matches!(selected.as_ref(), crate::service::ConsensusMode::Babe(_)));
+    assert!(matches!(selected.as_ref(), ConsensusMode::Babe(_)));
     let before = shukuzo_store::sync::testing::counts(&store).root_updates;
     for _ in 0..100 {
         assert!(Arc::ptr_eq(&selected, &*partial.parts.consensus.state().borrow()));

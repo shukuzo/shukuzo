@@ -1,3 +1,5 @@
+//! Arrow schemas derived from runtime metadata.
+
 use std::sync::Arc;
 
 use arrow::array::AsArray as _;

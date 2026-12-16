@@ -453,7 +453,7 @@ fn interval_proof_path_holds_every_header_of_its_range_after_one_jump() {
 
 const CHECKPOINT: u32 = 41;
 // The hard fork's block, below the first file; a block's offset is its distance from it.
-const FORK: u32 = crate::store::SEGMENT_BLOCKS - 1;
+const FORK: u32 = crate::limits::SEGMENT_BLOCKS - 1;
 // reason: forks, set ends, two delayed crossings of a justification period of 8 and a delay
 // of 3, then a period.
 const BOUND: usize = 2 + 5 + 2 * (8 + 3) + 8;

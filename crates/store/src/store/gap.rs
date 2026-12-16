@@ -1277,8 +1277,13 @@ mod tests {
         {
             let _import = imported.import_lock().write();
             let blocks = [&block, &top];
-            crate::store::tests::finalize(&imported, &blocks, chain.justify(&top), Vec::new())
-                .unwrap();
+            crate::store::backend::tests::finalize(
+                &imported,
+                &blocks,
+                chain.justify(&top),
+                Vec::new(),
+            )
+            .unwrap();
         }
         imported.close_all().unwrap();
 

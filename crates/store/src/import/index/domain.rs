@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use arrow::array::Array;
-use shukuzo_core::decode::program::Binding;
+use shukuzo_core::decode::program::declared::Binding;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::alignment::{AlignmentError, Declaration, Domain};
 use shukuzo_core::schema::declaration::{Fields, Tree, Wire};
@@ -14,8 +14,8 @@ use crate::import::index::{IndexRun, extract};
 
 /// The declarations at one path, in their recorded order.
 pub(crate) struct TypeDomain {
-    pub(crate) declarations: Vec<Declaration>,
-    pub(crate) domain: Domain,
+    declarations: Vec<Declaration>,
+    domain: Domain,
     #[expect(
         dead_code,
         reason = "keeps the compiled declarations and domain charged while this type domain lives"
@@ -31,7 +31,7 @@ impl TypeDomain {
         charge.reserve(&mut declarations, candidates.len())?;
         for candidate in candidates {
             let bound = index.bind(&candidate.root, &candidate.definitions)?;
-            let declaration = Declaration::bound("member", bound, &mut charge)
+            let declaration = Declaration::bound("member", &bound, &mut charge)
                 .map_err(extract::alignment_error)?;
             declarations.push(declaration);
         }
@@ -44,7 +44,7 @@ impl TypeDomain {
         let mut declarations = Vec::new();
         charge.reserve(&mut declarations, 1)?;
         let tree = Tree::Account;
-        let declaration = Declaration::bound("member", Binding::from(&tree), &mut charge)
+        let declaration = Declaration::bound("member", &Binding::from(&tree), &mut charge)
             .map_err(extract::alignment_error)?;
         declarations.push(declaration);
         Self::compile(declarations, charge).map_err(extract::alignment_error)
@@ -57,6 +57,14 @@ impl TypeDomain {
         charge.grow(crate::code::history::arc_bytes::<Self>())?;
         let domain = Domain::new_charged(&declarations, &mut charge)?;
         Ok(Arc::new(Self { declarations, domain, charge }))
+    }
+
+    pub(crate) fn declarations(&self) -> &[Declaration] {
+        &self.declarations
+    }
+
+    pub(crate) fn domain(&self) -> &Domain {
+        &self.domain
     }
 
     pub(crate) fn field(&self) -> &arrow::datatypes::FieldRef {
@@ -233,7 +241,7 @@ pub(crate) fn cuts(older: Option<&IndexRun>, newer: Option<&IndexRun>) -> bool {
 #[cfg(test)]
 mod tests {
     use scale_info::TypeDefPrimitive;
-    use shukuzo_core::decode::program::Binding;
+    use shukuzo_core::decode::program::declared::Binding;
     use shukuzo_core::memory::Charge;
     use shukuzo_core::schema::alignment::AlignmentError;
     use shukuzo_core::schema::declaration::{Tree, Wire};

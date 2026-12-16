@@ -906,8 +906,13 @@ fn pruned(
         held.push(header);
         if number % 32 == 31 {
             let route: Vec<_> = held.iter().collect();
-            crate::store::tests::finalize(&store, &route, chain.justify(&parent), Vec::new())
-                .unwrap();
+            crate::store::backend::tests::finalize(
+                &store,
+                &route,
+                chain.justify(&parent),
+                Vec::new(),
+            )
+            .unwrap();
             held.clear();
             store.close_all().unwrap();
         }
@@ -1024,7 +1029,8 @@ fn a_reader_leaves_the_store_byte_identical() {
     let chain = Arc::clone(store.chain());
     drop(store);
     let before = crate::store::tests::tree(directory.path());
-    let store = crate::store::tests::reader(directory.path(), chain).unwrap();
+    let store =
+        crate::store::tests::reader(directory.path(), crate::chain::Request::from(chain)).unwrap();
     let _ = store.read_view().clock().unwrap();
     let history = chunk_history(&store, &index);
     let budget = Arc::new(Budget::new(64 << 20).unwrap());

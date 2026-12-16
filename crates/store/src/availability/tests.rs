@@ -334,12 +334,12 @@ fn seed_from(
         )
     }));
     delta.sort_unstable_by(|first, second| first.0.bytes().cmp(second.0.bytes()));
-    let changes = crate::changes::Changes::new(
+    let changes = crate::changes::Changes::try_new(
         block,
         sp_storage::StateVersion::V1,
         main.into_iter().collect(),
         Vec::new(),
-        delta,
+        &delta,
     )
     .unwrap();
     let _ = seeded.insert(block, changes);
@@ -606,9 +606,14 @@ fn availability_is_computed_from_child_roots() {
         let change = &seeded[&(base + block)];
         let (main, mut children, merkle) = change.parts();
         children.push((child.storage_key().to_vec(), vec![(b"a".to_vec(), Some(value.clone()))]));
-        let change =
-            crate::changes::Changes::new(change.number(), change.version(), main, children, merkle)
-                .unwrap();
+        let change = crate::changes::Changes::try_new(
+            change.number(),
+            change.version(),
+            main,
+            children,
+            &merkle,
+        )
+        .unwrap();
         let _ = seeded.insert(base + block, change);
         if block == 1 {
             let _ = file(

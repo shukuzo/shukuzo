@@ -582,6 +582,7 @@ pub(crate) mod tests {
     // claim(imports): the test module is its own module, so this declaration cannot join the file's own
     use crate::Unfinalized;
     use crate::file::packed::{Binding, Directory, Kind, Packed, RegionKey};
+    use crate::store::backend::tests;
     // claim(imports): the test module is its own module, so this declaration cannot join the file's own
     use crate::unfinalized::Materialized;
 
@@ -973,8 +974,7 @@ pub(crate) mod tests {
         let (header, changes) = chain.child(&store, &chain.headers[0], (b"later", vec![9]), &[]);
         crate::store::tests::import(&store, &header, changes, Vec::new(), NewBlockState::Best)
             .unwrap();
-        crate::store::tests::finalize(&store, &[&header], chain.justify(&header), Vec::new())
-            .unwrap();
+        tests::finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
         crate::store::tests::drain(&store);
         assert!(store.core().published.load().published.drained() > chain.headers[0].number);
         // reason: the earlier State keeps reading its own publication's rows; a State captured
@@ -1067,13 +1067,7 @@ pub(crate) mod tests {
             vec![(key(1), None), (key(2), Some(vec![2; 64])), (key(1 << 20), Some(vec![2; 64]))],
         );
         let second = block(&first, vec![(b"other".to_vec(), Some(vec![3]))]);
-        crate::store::tests::finalize(
-            &store,
-            &[&first, &second],
-            chain.justify(&second),
-            Vec::new(),
-        )
-        .unwrap();
+        tests::finalize(&store, &[&first, &second], chain.justify(&second), Vec::new()).unwrap();
         crate::store::tests::drain(&store);
         assert_eq!(store.core().published.load().published.drained(), second.number);
         // Eight rewrites and eight insertions.
@@ -2590,7 +2584,7 @@ pub(crate) mod tests {
         let (next, changes) = chain.child(&store, &genesis, (&b"next"[..], vec![1]), &[]);
         crate::store::tests::import(&store, &next, changes, Vec::new(), NewBlockState::Best)
             .unwrap();
-        crate::store::tests::finalize(&store, &[&next], chain.justify(&next), Vec::new()).unwrap();
+        tests::finalize(&store, &[&next], chain.justify(&next), Vec::new()).unwrap();
         crate::store::tests::drain(&store);
         let historical = || store.state_at(genesis.hash(), TrieCacheContext::Untrusted).unwrap();
         let state = historical();
@@ -2722,8 +2716,7 @@ pub(crate) mod tests {
             .set_block_data(header.clone(), Some(Vec::new()), None, None, NewBlockState::Best)
             .unwrap();
         store.commit_operation(operation).unwrap();
-        crate::store::tests::finalize(&store, &[&header], chain.justify(&header), Vec::new())
-            .unwrap();
+        tests::finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
         crate::store::tests::drain(&store);
         assert_eq!(store.core().published.load().published.drained(), header.number);
         assert!(store.state().unwrap().flat().child_root(&child).unwrap().is_none());
@@ -2798,8 +2791,7 @@ pub(crate) mod tests {
             assert_eq!(*next.root(), header.state_root);
             crate::store::tests::import(&store, &header, changes, Vec::new(), NewBlockState::Best)
                 .unwrap();
-            crate::store::tests::finalize(&store, &[&header], chain.justify(&header), Vec::new())
-                .unwrap();
+            tests::finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
             let mut current = store.state().unwrap();
             current.trie.backend_storage_mut().cache = Arc::clone(&cache);
             assert!(current.flat().unfinalized.is_none());
@@ -2896,8 +2888,7 @@ pub(crate) mod tests {
         let (last, changes) = chain.child(&store, &header, (b"stem", vec![9; 4]), &[]);
         crate::store::tests::import(&store, &last, changes, Vec::new(), NewBlockState::Best)
             .unwrap();
-        crate::store::tests::finalize(&store, &[&header, &last], chain.justify(&last), Vec::new())
-            .unwrap();
+        tests::finalize(&store, &[&header, &last], chain.justify(&last), Vec::new()).unwrap();
         crate::store::tests::drain(&store);
         store.close_all().unwrap();
         assert!(store.core().published.load().published.drained() > header.number);
@@ -3168,8 +3159,7 @@ pub(crate) mod tests {
         let (header, changes) = chain.child(&store, &chain.headers[0], (b"later", vec![9]), &[]);
         crate::store::tests::import(&store, &header, changes, Vec::new(), NewBlockState::Best)
             .unwrap();
-        crate::store::tests::finalize(&store, &[&header], chain.justify(&header), Vec::new())
-            .unwrap();
+        tests::finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
         crate::store::tests::drain(&store);
         assert!(store.core().published.load().published.drained() > chain.headers[0].number);
         drop(store);
@@ -3449,7 +3439,7 @@ pub(crate) mod tests {
             let mut trie =
                 crate::state::flat::Trie::open(write, &crate::state::flat::CHILDREN).unwrap();
             for (key, fact) in children {
-                let key = <crate::state::flat::ChildKey as redb::Value>::from_bytes(key);
+                let key = <(&'static [u8], &'static [u8]) as redb::Value>::from_bytes(key);
                 let ranges = crate::state::flat::Ranges::of(fact.runs.iter().cloned());
                 crate::state::flat::tests::set(
                     &mut trie,
@@ -3598,16 +3588,9 @@ pub(crate) mod tests {
             "full_storage_root",
         );
         drop(operation);
-        let error = outcome(|| {
-            crate::store::backend::tests::import(
-                &store,
-                &child,
-                changes,
-                Vec::new(),
-                NewBlockState::Best,
-            )
-        })
-        .unwrap_err();
+        let error =
+            outcome(|| tests::import(&store, &child, changes, Vec::new(), NewBlockState::Best))
+                .unwrap_err();
         assert!(
             error.contains("full_storage_root")
                 && error.contains(&StoreError::MissingRecord.to_string()),
@@ -3759,12 +3742,12 @@ pub(crate) mod tests {
             .collect::<Vec<_>>();
         let directory = shukuzo_test_utils::directory::scratch();
         let mut output = tempfile::tempfile().unwrap();
-        let writer = Packed::new(
-            &mut output,
+        let writer = Packed::try_new(
             directory.path(),
             &binding,
             crate::file::Domain { first, last: first },
             64 << 20,
+            &mut output,
         )
         .unwrap();
         let (written, _, _) = writer

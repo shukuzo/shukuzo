@@ -269,8 +269,8 @@ fn rewrite(
                 state,
                 crate::close::Region { kind: &kind, rows: None },
                 file::Range::Changes(blocks.clone()),
-                output,
                 None,
+                output,
             )
         },
         |_, counts| Ok(counts),
@@ -384,7 +384,7 @@ pub(crate) fn write_rows<
         |output| {
             let pending = directory.join("pending");
             let packed =
-                file::packed::Packed::new(output, &pending, &binding, declaration.domain(), 0)?;
+                file::packed::Packed::try_new(&pending, &binding, declaration.domain(), 0, output)?;
             let (packed, facts) = packed.append(
                 file::packed::RegionKey::of(&kind, &range),
                 file::domain(&kind, &range),
@@ -570,7 +570,7 @@ fn with_proof(
     else {
         return Ok(row);
     };
-    let (encoded, facts) = file::block_payload(row.payload())?;
+    let (encoded, facts) = file::raw::block_payload(row.payload())?;
     let mut facts: crate::block::Proofs = match facts {
         Some(facts) => shukuzo_core::scale::decode_all(facts)?,
         None => Vec::new(),

@@ -615,7 +615,7 @@ pub(crate) mod tests {
 
     pub(crate) fn changes(number: u32) -> Arc<Changes> {
         Arc::new(
-            Changes::new(
+            Changes::try_new(
                 number,
                 StateVersion::V1,
                 vec![(b"a".to_vec(), Some(vec![7; 64])), (b"z".to_vec(), None)],
@@ -623,7 +623,7 @@ pub(crate) mod tests {
                     b"child".to_vec(),
                     vec![(b"a".to_vec(), Some(vec![])), (b"b".to_vec(), None)],
                 )],
-                vec![
+                &[
                     (Key::Short(b"a".as_slice().into()), Some(StorageBytes::inline(vec![1]))),
                     (Key::Prefix([b'z'; 32]), None),
                 ],
@@ -666,7 +666,8 @@ pub(crate) mod tests {
         let (mut main, mut children, merkle) = second.parts();
         main[0].1 = None;
         children[0].1[0].1 = Some(vec![4]);
-        let second = Arc::new(Changes::new(10, second.version(), main, children, merkle).unwrap());
+        let second =
+            Arc::new(Changes::try_new(10, second.version(), main, children, &merkle).unwrap());
         let generation = Generation::new(Arc::new(Event::new()));
         generation.append(&[first, second]).unwrap();
         assert_eq!(
@@ -855,7 +856,9 @@ pub(crate) mod tests {
             for key in [1_u8, 0] {
                 main.insert(0, ([vec![42; 32], vec![key]].concat(), Some(vec![key])));
             }
-            Arc::new(Changes::new(input.number(), input.version(), main, children, merkle).unwrap())
+            Arc::new(
+                Changes::try_new(input.number(), input.version(), main, children, &merkle).unwrap(),
+            )
         });
         map.append(&inputs).unwrap();
         let prefix = [42_u8; 32];

@@ -33,7 +33,10 @@ pub(crate) fn undrained(
 ) -> HeldBlocks {
     let mut held = over(number);
     let Some((head, hash)) = head.map(|head| (head.number(), head.hash())) else { return held };
-    assert!(head.saturating_sub(number) <= SEGMENT_BLOCKS, "{number} to {head} is no generation");
+    assert!(
+        head.saturating_sub(number) <= limits::SEGMENT_BLOCKS,
+        "{number} to {head} is no generation"
+    );
     let mut parent = H256::zero();
     for above in number + 1..=head {
         let hash = if above == head { hash } else { H256::from_low_u64_be(u64::from(above)) };
@@ -70,7 +73,7 @@ fn changes(number: u32, writes: &Writes) -> Arc<Changes> {
             (Some(name), _) => children.push((name.clone(), vec![row])),
         }
     }
-    Arc::new(Changes::new(number, StateVersion::V1, main, children, Vec::new()).unwrap())
+    Arc::new(Changes::try_new(number, StateVersion::V1, main, children, &[]).unwrap())
 }
 
 /// Every block ever made, with its parent and what it wrote, and every block that has drained.
@@ -221,12 +224,12 @@ fn check_walks(
 }
 
 /// The blocks of `path`. Its runs follow one another, and every one but the first starts at a
-/// multiple of [`SEGMENT_BLOCKS`].
+/// multiple of [`limits::SEGMENT_BLOCKS`].
 fn blocks_of(path: &Path) -> Vec<block::Key> {
     let mut blocks: Vec<block::Key> = Vec::new();
     for (at, run) in path.runs.iter().enumerate() {
         let first = run.first().unwrap().at.number;
-        assert!(at == 0 || first % SEGMENT_BLOCKS == 0);
+        assert!(at == 0 || first % limits::SEGMENT_BLOCKS == 0);
         for payload in &**run {
             let below = blocks.last().unwrap_or(&*path.base).number;
             assert_eq!(payload.at.number, below + 1);

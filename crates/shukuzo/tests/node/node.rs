@@ -171,8 +171,12 @@ impl Running {
     pub(crate) fn start(
         config: Configuration,
         service: service::Service,
-    ) -> (Self, Arc<dyn sc_network::service::traits::NetworkService>, RpcHandlers, service::Shutdown)
-    {
+    ) -> (
+        Self,
+        Arc<dyn sc_network::service::traits::NetworkService>,
+        RpcHandlers,
+        service::consensus::Shutdown,
+    ) {
         let chain: Chain = service.parts.client.clone();
         let store = Arc::clone(&service.parts.backend);
         let service::Started { task_manager: tasks, network, rpc, shutdown } = service::start(

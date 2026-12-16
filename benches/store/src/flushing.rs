@@ -29,7 +29,7 @@ pub(crate) fn run() {
             assert_eq!(pending.next().unwrap().store.close().unwrap(), None);
         });
         let files = persisted::produced(stores[1].directory.path(), &before[1]);
-        let interval = shukuzo_store::SEGMENT_BLOCKS;
+        let interval = shukuzo_store::limits::SEGMENT_BLOCKS;
         let step = usize::try_from(interval).unwrap();
         assert_eq!(files.len(), 2 * (blocks / step));
         let bytes: usize = files.iter().map(|(_, bytes)| bytes.len()).sum();

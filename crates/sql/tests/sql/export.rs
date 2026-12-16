@@ -15,7 +15,8 @@ use arrow::datatypes::{
 use arrow::record_batch::{RecordBatch, RecordBatchWriter as _};
 use parity_scale_codec::Encode as _;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use shukuzo_core::decode::program::{Binding, Program};
+use shukuzo_core::decode::program::Program;
+use shukuzo_core::decode::program::declared::Binding;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::alignment::{Declaration, Domain};
 use shukuzo_sql::export::{Format, Text, Writer};
@@ -34,7 +35,7 @@ fn encoded(ty: scale_info::MetaType, values: Vec<Vec<u8>>) -> RecordBatch {
     let wire = runtime.tree(value_id).unwrap();
     let binding = Binding { tree: &wire.root, definitions: &wire.definitions, outer: [None, None] };
     let mut charge = Charge::default();
-    let decl = Declaration::bound("value", binding, &mut charge).unwrap();
+    let decl = Declaration::bound("value", &binding, &mut charge).unwrap();
     let domain = Domain::new_charged(&[decl], &mut charge).unwrap();
     let program = Program::declared(&binding, &domain.selection(), &mut charge).unwrap();
     let rows = values.len();

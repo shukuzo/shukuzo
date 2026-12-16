@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 
 use arrow::array::AsArray as _;
 use arrow::datatypes::UInt32Type;
-use datafusion::common::ParamValues;
 use frame_metadata::v16;
 use parity_scale_codec::{Compact, Encode};
 use scale_info::{MetaType, TypeInfo};
@@ -97,7 +96,7 @@ async fn extension_alignment_follows_the_version_and_projected_member() {
     let rows = tests::rows(&mut session, &read(4095)).await;
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[11, 70_000]);
     let error = session
-        .prepare(&read(4096), ParamValues::List(Vec::new()), false)
+        .prepare(&read(4096), Vec::new(), false)
         .await
         .expect_err("the selected extension member changes incompatibly");
     let message = shukuzo_core::error::report(&error);

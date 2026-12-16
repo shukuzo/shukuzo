@@ -8,20 +8,19 @@ use arrow::array::{
     UInt32Array,
 };
 use arrow::buffer::OffsetBuffer;
-use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef, UInt32Type};
-use datafusion::common::{Column, DataFusionError, Result, TableReference};
+use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
+use datafusion::common::{DataFusionError, Result, TableReference};
 use datafusion::functions::core::expr_fn;
-use datafusion::logical_expr::{
-    self, ColumnarValue, Expr, LogicalPlan, LogicalPlanBuilder, Volatility,
-};
-use shukuzo_core::decode::program::{Program, ScannedMember, Selection};
+use datafusion::logical_expr::{self, LogicalPlan, LogicalPlanBuilder};
+use shukuzo_core::decode::program::declared::Selection;
+use shukuzo_core::decode::program::{Program, ScannedMember};
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::OuterEnum;
 use shukuzo_core::schema::alignment::{FieldMode, FieldOwner, Shape};
 use shukuzo_core::schema::declaration::Tree;
 use shukuzo_core::ss58::Format;
+use shukuzo_store::ReadView;
 use shukuzo_store::code::declared::{Definition, Held, Kind, Resolved};
-use shukuzo_store::{ReadView, schema};
 
 use crate::errors::{Errors, ResolutionPoint};
 use crate::tables::Statement;
@@ -84,7 +83,7 @@ impl Payload {
         format: Option<Format>,
         charge: &mut Charge,
     ) -> Result<Self> {
-        let kind = if matches!(resolved.definition.as_ref(), Definition::Call(_)) {
+        let kind = if matches!(resolved.definition().as_ref(), Definition::Call(_)) {
             Kind::Call
         } else {
             Kind::Event
@@ -159,7 +158,8 @@ impl Payload {
         owner: Arc<FieldOwner>,
         charge: &mut Charge,
     ) -> Result<Self> {
-        let (Definition::Call(arm) | Definition::Event(arm)) = resolved.definition.as_ref() else {
+        let (Definition::Call(arm) | Definition::Event(arm)) = resolved.definition().as_ref()
+        else {
             return Err(DataFusionError::Internal(String::from("expected a call or event")));
         };
         let tree = Tree::Record(arm.root.fields.clone());
@@ -271,7 +271,7 @@ impl Arm {
 }
 
 fn payload_type(resolved: &Resolved, charge: &mut Charge) -> Result<Shape> {
-    let (Definition::Call(arm) | Definition::Event(arm)) = resolved.definition.as_ref() else {
+    let (Definition::Call(arm) | Definition::Event(arm)) = resolved.definition().as_ref() else {
         unreachable!("only calls and events have a payload")
     };
     let tree = Tree::Record(arm.root.fields.clone());
@@ -291,11 +291,6 @@ pub(crate) struct Runs {
     aligned: Selection,
     owner: Arc<FieldOwner>,
     charge: Charge,
-}
-
-struct Active {
-    blocks: RangeInclusive<u32>,
-    payload: Payload,
 }
 
 impl Runs {
@@ -373,6 +368,10 @@ impl Runs {
         })
     }
 
+    pub(crate) const fn aligned(&self) -> &Selection {
+        &self.aligned
+    }
+
     pub(crate) fn indices(&self, block: u32) -> Result<Option<[u8; 2]>> {
         let mut scratch = self
             .charge
@@ -384,61 +383,33 @@ impl Runs {
         let Held::Typed { declared: Some((resolved, _)), retained: _ } = held else {
             return Ok(None);
         };
-        let Definition::Event(arm) = resolved.definition.as_ref() else {
+        let Definition::Event(arm) = resolved.definition().as_ref() else {
             unreachable!("an event arm")
         };
         Ok(Some(arm.root.indices))
     }
 
-    fn payload(&self, block: u32, charge: &mut Charge) -> Result<Option<Payload>> {
+    pub(crate) fn payload(
+        &self,
+        block: u32,
+        selection: &Selection,
+        charge: &mut Charge,
+    ) -> Result<Option<Payload>> {
         let mut scratch = charge.split(0);
         let held = self.arm.read(&self.view, self.kind, block, &mut scratch)?;
         match held {
             Held::Typed { declared: Some((resolved, _)), retained: _ } => {
-                Payload::compile(&resolved, &self.aligned, Arc::clone(&self.owner), &mut scratch)
+                Payload::compile(&resolved, selection, Arc::clone(&self.owner), &mut scratch)
                     .map(Some)
             }
             Held::Typed { declared: None, retained: _ } => Ok(None),
             Held::Unread(_) | Held::Untyped(_) => unreachable!("planning checked the arm"),
         }
     }
-
-    fn events(
-        &self,
-        active: &mut Option<Active>,
-        numbers: &UInt32Array,
-        encoded: &BinaryViewArray,
-        errors: &mut Errors,
-        window: &mut Charge,
-    ) -> Result<ArrayRef> {
-        let mut parts = Vec::new();
-        let mut start = 0;
-        // Bound: consume one nonempty run of the input batch per pass.
-        while start < numbers.len() {
-            let block = numbers.value(start);
-            if !active.as_ref().is_some_and(|run| run.blocks.contains(&block)) {
-                *active = None;
-                let blocks = storage::runtime(&self.view, block, &mut window.split(0))?.blocks;
-                let payload = self.payload(block, window)?.expect("an event selected by name");
-                *active = Some(Active { blocks, payload });
-            }
-            let run = active.as_ref().expect("the run was opened");
-            let mut end = start + 1;
-            // Bound: stop at the next program change or the batch end.
-            while end < numbers.len() && run.blocks.contains(&numbers.value(end)) {
-                end += 1;
-            }
-            let rows = (start..end).map(|row| (numbers.value(row), encoded.value(row)));
-            window.reserve(&mut parts, 1).map_err(error::external("events"))?;
-            parts.push(run.payload.values(rows, None, errors, window)?);
-            start = end;
-        }
-        concatenate(self.aligned.field(), &parts, window)
-    }
 }
 
 /// Programs for the payloads printed under the current runtime.
-struct Text {
+pub(crate) struct Text {
     view: ReadView,
     kind: Kind,
     format: Option<Format>,
@@ -447,7 +418,7 @@ struct Text {
 }
 
 impl Text {
-    fn new(view: &ReadView, kind: Kind) -> Self {
+    pub(crate) fn new(view: &ReadView, kind: Kind) -> Self {
         Self {
             view: view.clone(),
             kind,
@@ -457,31 +428,28 @@ impl Text {
         }
     }
 
-    fn errors(&self, charge: &mut Charge) -> Errors {
+    pub(crate) fn errors(&self, charge: &mut Charge) -> Errors {
         Errors::new(self.view.clone(), self.format, ResolutionPoint::Execution, charge.split(0))
     }
 
-    fn events(
+    pub(crate) fn events(
         &mut self,
-        numbers: &UInt32Array,
-        labels: &[ArrayRef],
-        encoded: &BinaryViewArray,
+        rows: &[(u32, crate::events::Record<'_>)],
+        labels: &StructArray,
         errors: &mut Errors,
         window: &mut Charge,
     ) -> Result<ArrayRef> {
-        let [pallets, names] = labels else { unreachable!("both event labels") };
-        let pallets = pallets.as_string_view();
-        let names = names.as_string_view();
-        let mut output = StringViewBuilder::with_capacity(numbers.len());
-        for row in 0..numbers.len() {
-            let block = numbers.value(row);
+        let pallets = labels
+            .column_by_name("pallet")
+            .expect("text events include the pallet")
+            .as_string_view();
+        let names =
+            labels.column_by_name("name").expect("text events include the name").as_string_view();
+        let mut output = StringViewBuilder::with_capacity(rows.len());
+        for (row, &(block, record)) in rows.iter().enumerate() {
             let payload = self.program(block, pallets.value(row), names.value(row), window)?;
-            let value = payload.values(
-                [(block, encoded.value(row))],
-                None,
-                errors,
-                &mut window.split(0),
-            )?;
+            let value =
+                payload.values([(block, record.event)], None, errors, &mut window.split(0))?;
             let printed = export::value_text(value.as_ref(), 0)?;
             window.grow(size_of::<u128>() + printed.len()).map_err(error::external("events"))?;
             output.append_value(printed);
@@ -535,57 +503,6 @@ fn concatenate(field: &FieldRef, parts: &[ArrayRef], charge: &mut Charge) -> Res
             Ok(arrow::compute::concat(&arrays)?)
         }
     }
-}
-
-pub(crate) fn event_values(
-    statement: &Statement,
-    typed: Option<Runs>,
-    event: &FieldRef,
-) -> Result<Expr> {
-    let mut charge = statement.declaration_charge()?;
-    let mut inputs = vec![DataType::UInt32, DataType::BinaryView];
-    let mut columns =
-        vec![logical_expr::col("block"), Expr::Column(Column::new_unqualified(event.name()))];
-    let output_type = match &typed {
-        Some(runs) => runs.aligned.field().data_type().clone(),
-        None => {
-            inputs.extend([DataType::Utf8View, DataType::Utf8View]);
-            columns.extend([logical_expr::col("pallet"), logical_expr::col("name")]);
-            DataType::Utf8View
-        }
-    };
-    let printer = Text::new(&statement.view, Kind::Event);
-    let resolver = printer.errors(&mut charge);
-    let state = parking_lot::Mutex::new((printer, None, resolver));
-    let decode = logical_expr::create_udf(
-        "event_value",
-        inputs,
-        output_type,
-        Volatility::Immutable,
-        Arc::new(move |args| {
-            let arrays = ColumnarValue::values_to_arrays(args)?;
-            let [numbers, values, labels @ ..] = arrays.as_slice() else {
-                unreachable!("a block and an event")
-            };
-            let numbers = numbers.as_primitive::<UInt32Type>();
-            let encoded = values.as_binary_view();
-            let mut window = charge
-                .budget()
-                .expect("the statement provides a budget")
-                .charge(0)
-                .map_err(error::external("events"))?;
-            let mut state = state.lock();
-            let (text, active, errors) = &mut *state;
-            let result = match &typed {
-                Some(runs) => runs.events(active, numbers, encoded, errors, &mut window)?,
-                None => text.events(numbers, labels, encoded, errors, &mut window)?,
-            };
-            Ok(ColumnarValue::Array(
-                schema::output::array(&result, window).map_err(error::external("events"))?,
-            ))
-        }),
-    );
-    Ok(decode.call(columns).alias("value"))
 }
 
 /// The envelope supplies the signer; only the call tree multiplies rows.
@@ -704,7 +621,7 @@ impl Source {
     ) -> Result<Self> {
         let walk = Walk::try_new(&body.resolved, charge)?;
         let payload = match &read.typed {
-            Some(runs) => runs.payload(block, charge)?,
+            Some(runs) => runs.payload(block, &runs.aligned, charge)?,
             None => None,
         };
         let mut text = Text::new(&read.view, Kind::Call);
@@ -860,17 +777,17 @@ impl Expanded {
             };
             let pallet = wire
                 .pallets()
-                .and_then(|arms| arms.choices().find(|arm| arm.index == *pallet_index))
+                .and_then(|arms| arms.choices().find(|arm| arm.index() == *pallet_index))
                 .expect("a scanned call has a pallet");
             let name = wire
-                .wrapped(pallet)
-                .and_then(|arms| arms.choices().find(|arm| arm.index == *arm_index))
+                .wrapped(&pallet)
+                .and_then(|arms| arms.choices().find(|arm| arm.index() == *arm_index))
                 .expect("a scanned call has a name");
             self.positions.push(u32::try_from(position).expect("one position per encoded call"));
-            self.pallets.append_value(pallet.name);
-            self.names.append_value(name.name);
+            self.pallets.append_value(pallet.name());
+            self.names.append_value(name.name());
             if self.values {
-                let payload = text.program(block, pallet.name, name.name, charge)?;
+                let payload = text.program(block, pallet.name(), name.name(), charge)?;
                 let column = payload.values(
                     [(block, bytes)],
                     Some(&(encoded, members)),

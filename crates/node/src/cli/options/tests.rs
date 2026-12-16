@@ -139,6 +139,7 @@ fn every_fact_option_is_read_in_each_spelling() {
     assert!(
         matches!(&run.keystore.password, Password::Given(secret) if secret.expose_secret() == "secret")
     );
+    assert_eq!(format!("{:?}", run.keystore.password), "Password(<redacted>)");
     assert_eq!(run.sync, Some(SyncMode::Warp));
     assert_eq!(run.private_ip, Some(false));
 

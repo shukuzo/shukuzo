@@ -40,9 +40,9 @@ pub(crate) fn mul(left: u64, right: u64) -> Result<u64, StoreError> {
     let Some(product) = left.checked_mul(right) else { return Err(StoreError::InvalidExtent) };
     Ok(product)
 }
-pub(crate) fn size(value: u64) -> Result<usize, StoreError> {
-    let Ok(size) = usize::try_from(value) else { return Err(StoreError::InvalidExtent) };
-    Ok(size)
+pub(crate) fn host_len(value: u64) -> Result<usize, StoreError> {
+    let Ok(len) = usize::try_from(value) else { return Err(StoreError::InvalidExtent) };
+    Ok(len)
 }
 pub(crate) fn field<'bytes>(
     input: &mut &'bytes [u8],
@@ -168,7 +168,7 @@ pub(crate) fn room<T, F: FnOnce(usize) -> Result<(), StoreError>>(
 
 /// Z(x), `ZSTD_compressBound`.
 pub(crate) fn bound(value: u64) -> Result<u64, StoreError> {
-    let Ok(bound) = u64::try_from(zstd::zstd_safe::compress_bound(size(value)?)) else {
+    let Ok(bound) = u64::try_from(zstd::zstd_safe::compress_bound(host_len(value)?)) else {
         return Err(StoreError::InvalidExtent);
     };
     Ok(bound)
@@ -244,13 +244,13 @@ fn refused() -> StoreError {
 pub(crate) fn block_payload(payload: &[u8]) -> Result<(&[u8], Option<&[u8]>), StoreError> {
     let mut input = payload;
     let header_bytes = u32le(&mut input)?;
-    let header = field(&mut input, size(u64::from(header_bytes))?)?;
+    let header = field(&mut input, host_len(u64::from(header_bytes))?)?;
     let [tag] = field(&mut input, 1)? else { return Err(StoreError::UnexpectedEnd) };
     let proofs = match tag {
         0 => None,
         1 => {
             let proofs_bytes = u32le(&mut input)?;
-            Some(field(&mut input, size(u64::from(proofs_bytes))?)?)
+            Some(field(&mut input, host_len(u64::from(proofs_bytes))?)?)
         }
         _ => return Err(StoreError::InvalidTag),
     };

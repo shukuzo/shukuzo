@@ -1,3 +1,5 @@
+//! Chronological change readers over the current catalogue.
+
 use core::fmt;
 use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
@@ -1514,12 +1516,12 @@ mod tests {
                 crate::generation::Generation::new(Arc::new(event_listener::Event::new()));
             generation
                 .append(&[Arc::new(
-                    crate::changes::Changes::new(
+                    crate::changes::Changes::try_new(
                         number,
                         sp_storage::StateVersion::V1,
                         if number == 2 { vec![(b"a".to_vec(), Some(vec![9]))] } else { Vec::new() },
                         Vec::new(),
-                        Vec::new(),
+                        &[],
                     )
                     .unwrap(),
                 )])
@@ -1813,7 +1815,7 @@ mod tests {
     /// refused copy refuses the delivery, whose position stays.
     #[test]
     fn a_delivery_joins_open_bodies_across_blocks() {
-        let first = 4 * crate::store::SEGMENT_BLOCKS;
+        let first = 4 * crate::limits::SEGMENT_BLOCKS;
         let mut history = crate::store::drain::tests::History::new(first, Vec::new());
         let blocks = first..=first + 7;
         for _ in blocks.clone() {

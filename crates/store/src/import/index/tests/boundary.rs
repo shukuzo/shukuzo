@@ -29,7 +29,7 @@ fn declaration_with_registry<T: TypeInfo + 'static>(extra: bool) -> (Program, De
     let runtime = Runtime::read(&metadata.1).unwrap();
     let wire = runtime.tree(id).unwrap();
     let mut charge = tests::admission();
-    let declaration = Declaration::bound("key", (&wire).into(), &mut charge).unwrap();
+    let declaration = Declaration::bound("key", &(&wire).into(), &mut charge).unwrap();
     let domain = Domain::new_charged(core::slice::from_ref(&declaration), &mut charge).unwrap();
     let program = Program::declared(&(&wire).into(), &domain.selection(), &mut charge).unwrap();
     (program, declaration)

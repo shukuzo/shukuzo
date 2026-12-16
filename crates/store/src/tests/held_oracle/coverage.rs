@@ -211,7 +211,7 @@ impl ChainFixture {
         loop {
             let status = crate::metrics::Status::capture(self.store());
             let undrained = status.info.finalized_number.saturating_sub(status.drained);
-            if undrained <= crate::SEGMENT_BLOCKS {
+            if undrained <= crate::limits::SEGMENT_BLOCKS {
                 break;
             }
             crate::store::tests::drain(self.store());

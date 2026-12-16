@@ -341,7 +341,7 @@ fn a_branch_below_the_committed_head_is_missing_state() {
         let (_config, store, mut service) = start(directory.path());
         let import = service.parts.consensus.clone();
         let mut headers = vec![store.chain().genesis().clone()];
-        for number in 1..=shukuzo_store::UNFINALIZED_BLOCKS as u32 + 1 {
+        for number in 1..=shukuzo_store::limits::UNFINALIZED_BLOCKS as u32 + 1 {
             let next = block(headers.last().unwrap(), number, 2);
             let imported = wait(
                 &mut service,
@@ -353,7 +353,7 @@ fn a_branch_below_the_committed_head_is_missing_state() {
             assert!(matches!(imported, ImportResult::Imported(_)));
             headers.push(next.header);
         }
-        let committed = shukuzo_store::SEGMENT_BLOCKS - 1;
+        let committed = shukuzo_store::limits::SEGMENT_BLOCKS - 1;
         assert_eq!(store.head(), Some((committed, headers[committed as usize].hash())));
         let parent = &headers[committed as usize - 1];
         assert_eq!(

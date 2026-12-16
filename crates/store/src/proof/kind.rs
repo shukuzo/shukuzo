@@ -1,3 +1,5 @@
+//! The kinds of storage a proof can carry.
+
 #![expect(
     clippy::as_conversions,
     clippy::cast_possible_truncation,

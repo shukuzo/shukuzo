@@ -745,16 +745,18 @@ fn client_finality_trusts_sdk_grandpa() {
     );
 }
 
-/// A finality stall holds the best chain at most `UNFINALIZED_BLOCKS` above the committed head:
-/// past that depth, import commits the held best chain through its first segment end without
-/// finality, and refuses another block held without state, which it cannot commit. GRANDPA then finalizes below the committed head and
-/// past it, and import continues.
+/// A finality stall holds the best chain at most `shukuzo_store::limits::UNFINALIZED_BLOCKS` above
+/// the committed head. Past that depth, import commits the held best chain through its first
+/// segment end without finality, and refuses another block held without state, which it cannot
+/// commit. GRANDPA then finalizes below the committed head and past it, and import continues.
 #[test]
 fn finality_stall_is_bounded() {
     let history = History::new();
     let directory = shukuzo_test_utils::directory::scratch();
     let store = history.open_with_blocks_per_file(directory.path(), 2048);
-    assert!(store.chain().blocks_per_file() as usize > shukuzo_store::UNFINALIZED_BLOCKS + 32);
+    assert!(
+        store.chain().blocks_per_file() as usize > shukuzo_store::limits::UNFINALIZED_BLOCKS + 32
+    );
     let _ = bootstrap(&*store, &history.headers[0], &history.states[0]);
     let mut states = vec![history.states[0].clone()];
     let mut headers = vec![history.headers[0].clone()];
@@ -778,17 +780,20 @@ fn finality_stall_is_bounded() {
         )
     };
     let at = |header: &Header| Some((header.number, header.hash()));
-    for _ in 0..shukuzo_store::UNFINALIZED_BLOCKS {
+    for _ in 0..shukuzo_store::limits::UNFINALIZED_BLOCKS {
         executed(&mut headers, &mut states).unwrap();
     }
     assert_eq!(store.head(), at(&headers[0]));
 
     executed(&mut headers, &mut states).unwrap();
     let end = 2;
-    assert_eq!(headers[end].number, shukuzo_store::SEGMENT_BLOCKS - 1);
+    assert_eq!(headers[end].number, shukuzo_store::limits::SEGMENT_BLOCKS - 1);
     assert_eq!((store.head(), store.finalized_head()), (at(&headers[end]), at(&headers[0])));
     assert_eq!(store.info().finalized_hash, headers[0].hash());
-    assert_eq!(store.info().best_hash, headers[shukuzo_store::UNFINALIZED_BLOCKS + 1].hash());
+    assert_eq!(
+        store.info().best_hash,
+        headers[shukuzo_store::limits::UNFINALIZED_BLOCKS + 1].hash()
+    );
     for _ in 1..end {
         executed(&mut headers, &mut states).unwrap();
     }

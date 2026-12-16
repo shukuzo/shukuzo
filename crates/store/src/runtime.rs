@@ -1,3 +1,5 @@
+//! Runtime code, its metadata and calls into it through the SDK executor.
+
 use core::hash::BuildHasherDefault;
 use std::borrow::Cow;
 use std::collections::HashMap;

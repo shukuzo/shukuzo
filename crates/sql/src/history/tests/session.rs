@@ -2,7 +2,6 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arrow::array::{Array as _, AsArray as _};
-use datafusion::common::ParamValues;
 use datafusion::execution::SessionState;
 use datafusion::prelude::SessionContext;
 use futures::StreamExt as _;
@@ -18,7 +17,7 @@ async fn unbound_table_functions_in_bound_constants_are_refused() {
         "SELECT * FROM keys((SELECT block FROM blocks VERSION AS OF 4094 LIMIT 1))",
         "SELECT * FROM keys(current_date())",
     ] {
-        let result = session.prepare(sql, ParamValues::List(Vec::new()), false).await;
+        let result = session.prepare(sql, Vec::new(), false).await;
         let error = result.map(|(plan, _)| plan).unwrap_err();
         assert!(
             error.to_string().contains("subquer") || error.to_string().contains("bound constants"),
@@ -34,10 +33,7 @@ async fn information_schema_uses_query_pool() {
         let session = tests::session(&store, 1).await;
         let pool = Arc::clone(&session.state().runtime_env().memory_pool);
         let mut stream = session
-            .stream(
-                &format!("SELECT * FROM information_schema.{table}"),
-                ParamValues::List(Vec::new()),
-            )
+            .stream(&format!("SELECT * FROM information_schema.{table}"), Vec::new())
             .await
             .unwrap();
         let error = stream.next().await.unwrap().unwrap_err();
@@ -55,7 +51,7 @@ async fn information_schema_uses_query_config() {
     let (_directory, store, _, _) = tests::store(1, None);
     let mut session = tests::session(&store, 64 << 20).await;
     session.state_mut().config_mut().options_mut().catalog.default_schema = "per_query".into();
-    let mut stream = session.stream("SELECT DISTINCT routine_schema FROM information_schema.routines WHERE routine_name='ss58'", ParamValues::List(Vec::new())).await.unwrap();
+    let mut stream = session.stream("SELECT DISTINCT routine_schema FROM information_schema.routines WHERE routine_name='ss58'", Vec::new()).await.unwrap();
     let batch = stream.next().await.unwrap().unwrap();
     assert_eq!(batch.num_rows(), 1);
     assert_eq!(batch.column(0).as_string::<i32>().value(0), "per_query");
@@ -90,11 +86,8 @@ async fn sessions_register_only_bounded_scalar_functions() {
         "SELECT array_replace_all(make_array(1), 1, 2)",
         "SELECT array_to_string(make_array(1, 2), '-')",
     ] {
-        let error = session
-            .prepare(sql, ParamValues::List(Vec::new()), false)
-            .await
-            .map(|(plan, _)| plan)
-            .unwrap_err();
+        let error =
+            session.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap_err();
         assert!(error.to_string().contains("Invalid function"), "{sql}: {error}");
     }
     for sql in [
@@ -106,18 +99,12 @@ async fn sessions_register_only_bounded_scalar_functions() {
         "PREPARE widths(INT[2]) AS SELECT $1",
         "CREATE TABLE widths (v INT[2]) AS VALUES (NULL)",
     ] {
-        let error = session
-            .prepare(sql, ParamValues::List(Vec::new()), false)
-            .await
-            .map(|(plan, _)| plan)
-            .unwrap_err();
+        let error =
+            session.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap_err();
         assert!(error.to_string().contains("is not served"), "{sql}: {error}");
     }
     let mut stream = session
-        .stream(
-            "SELECT count(*) AS count FROM generate_series(1, 3)",
-            ParamValues::List(Vec::new()),
-        )
+        .stream("SELECT count(*) AS count FROM generate_series(1, 3)", Vec::new())
         .await
         .unwrap();
     let batch = stream.next().await.unwrap().unwrap();
@@ -141,7 +128,7 @@ async fn repeated_statement_preparation_preserves_function_registries() {
         session
             .prepare(
                 "SELECT routine_name FROM information_schema.routines LIMIT 0",
-                ParamValues::List(Vec::new()),
+                Vec::new(),
                 false,
             )
             .await
@@ -158,8 +145,7 @@ async fn repeated_statement_preparation_preserves_function_registries() {
     for statement in 0..64 {
         let sql = queries[statement % queries.len()];
         {
-            let (plan, _captures) =
-                session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
+            let (plan, _captures) = session.prepare(sql, Vec::new(), false).await.unwrap();
             let physical = session.state().create_physical_plan(&plan).await.unwrap();
             let mut stream =
                 datafusion::physical_plan::execute_stream(physical, session.state().task_ctx())
@@ -220,7 +206,7 @@ async fn the_catalogue_describes_the_functions_it_binds() {
     let (plan, _) = session
         .prepare(
             "SELECT block FROM blocks UNION ALL SELECT block FROM chain.public.blocks",
-            ParamValues::List(Vec::new()),
+            Vec::new(),
             false,
         )
         .await
@@ -251,7 +237,7 @@ async fn the_catalogue_describes_the_functions_it_binds() {
          AND (SELECT count(*)>0 FROM information_schema.parameters WHERE specific_name='ss58') \
          AND (SELECT count(*)>0 FROM information_schema.parameters WHERE specific_name='sum') \
          AND (SELECT count(*)=2 FROM information_schema.routines WHERE function_type='TABLE' AND routine_name IN ('events','keys'))",
-        ParamValues::List(Vec::new()),
+        Vec::new(),
     ).await.unwrap();
     let batch = stream.next().await.unwrap().unwrap();
     assert!(batch.column(0).as_boolean().value(0));

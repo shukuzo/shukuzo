@@ -317,7 +317,8 @@ fn body_output_admission_refusals_preserve_their_cause() {
     let expected = body.iter().map(Encode::encode).collect::<Vec<_>>();
     let (header, changes) = chain.child(&store, &chain.headers[0], (b"key", vec![1; 4]), &body);
     crate::store::tests::import(&store, &header, changes, body, NewBlockState::Best).unwrap();
-    crate::store::tests::finalize(&store, &[&header], chain.justify(&header), Vec::new()).unwrap();
+    crate::store::backend::tests::finalize(&store, &[&header], chain.justify(&header), Vec::new())
+        .unwrap();
     crate::store::tests::freeze(&store);
     crate::store::drain::tests::drain_frozen(&store);
     let head = store.finalized(None).unwrap().unwrap();

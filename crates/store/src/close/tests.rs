@@ -27,7 +27,7 @@ use crate::code::history::{CodeHash, Family as _, HeapPages};
 use crate::file::packed::{Packed, RegionKey, RegionRole};
 use crate::file::{self, File, Kind};
 use crate::generation::KeyRef;
-use crate::store::tests::Signed;
+use crate::store::backend::tests::{self, Signed};
 use crate::{Store, StoreError, close};
 
 const BLOCKS_PER_FILE: u32 = 32;
@@ -148,8 +148,8 @@ pub(crate) fn written(
         &state,
         close::Region { kind, rows: None },
         range,
-        output.as_file_mut(),
         None,
+        output.as_file_mut(),
     )?
     .map(|_| fs::read(output.path()).map_err(StoreError::Read))
     .transpose()
@@ -306,7 +306,7 @@ fn segments(store: &Store, changes: Vec<Change>, end: Option<u32>) -> Result<(),
                 merkle.sort_by(|left, right| left.0.bytes().cmp(right.0.bytes()));
                 let version =
                     if hashed.contains(&number) { StateVersion::V1 } else { StateVersion::V0 };
-                crate::changes::Changes::new(number, version, main, children, merkle).unwrap()
+                crate::changes::Changes::try_new(number, version, main, children, &merkle).unwrap()
             })
             .collect::<Vec<_>>();
         let blocks = blocks.into_iter().map(Arc::new).collect::<Vec<_>>();
@@ -1137,7 +1137,7 @@ fn reopen_refuses_drained_above_the_finalized_head() {
         drop(store);
         let reopened = Store::open_existing(
             directory.path(),
-            chain,
+            crate::chain::Request::from(chain),
             crate::Resources {
                 hasher: crate::SeedableRandomState::fixed(),
                 effects: crate::sync::testing::observed,
@@ -1673,7 +1673,7 @@ fn late_justification_waits_for_closing_without_changing_captured_facts() {
         shukuzo_test_support::history::child(&chain.headers[0], chain.headers[0].state_root);
     crate::store::tests::import(&store, &point, Vec::new(), Vec::new(), NewBlockState::Best)
         .unwrap();
-    crate::store::tests::finalize(&store, &[&point], chain.justify(&point), Vec::new()).unwrap();
+    tests::finalize(&store, &[&point], chain.justify(&point), Vec::new()).unwrap();
     assert_eq!(store.close().unwrap(), Some(point.number..=point.number));
     let mut encoded =
         Preamble::<MultiAddress<sp_core::crypto::AccountId32, u32>, [u8; 64], ()>::Signed(
@@ -1690,13 +1690,7 @@ fn late_justification_waits_for_closing_without_changing_captured_facts() {
     let (successor, changes) = chain.child(&store, &header, (b"late", vec![2]), &[]);
     crate::store::tests::import(&store, &successor, changes, Vec::new(), NewBlockState::Best)
         .unwrap();
-    crate::store::tests::finalize(
-        &store,
-        &[&header, &successor],
-        chain.justify(&successor),
-        Vec::new(),
-    )
-    .unwrap();
+    tests::finalize(&store, &[&header, &successor], chain.justify(&successor), Vec::new()).unwrap();
     let key = crate::block::Key { number: header.number, hash: header.hash().0 };
     let head = store.finalized(None).unwrap().unwrap();
     let before = store.blocks(&head, header.number..=header.number, None).unwrap();
@@ -2026,7 +2020,7 @@ fn head_closing_packs_entries_by_kind() {
     drop(store);
     let store = Store::open_existing(
         directory.path(),
-        chain,
+        crate::chain::Request::from(chain),
         crate::Resources {
             hasher: crate::SeedableRandomState::fixed(),
             effects: crate::sync::testing::observed,
@@ -2153,8 +2147,7 @@ fn close_behind_finality_every<
         held.push(header.clone());
         if block.is_multiple_of(period) {
             let route: Vec<_> = held.iter().collect();
-            crate::store::tests::finalize(store, &route, chain.justify(&header), Vec::new())
-                .unwrap();
+            tests::finalize(store, &route, chain.justify(&header), Vec::new()).unwrap();
             headers.append(&mut held);
             if store.boundary().unwrap() == Some(first..=first) {
                 close(store);
@@ -2492,12 +2485,12 @@ fn packed_index_keeps_disconnected_declaration_domains() {
     let mut output = tempfile::tempfile().unwrap();
     let binding =
         (sp_core::H256::zero(), 5_u8, 1_u8, file::Range::Changes(32..=63), 32_u32).encode();
-    let mut writer = Packed::new(
-        &mut output,
+    let mut writer = Packed::try_new(
         pending.path(),
         &binding,
         file::Domain { first: 32, last: 63 },
         64 << 20,
+        &mut output,
     )
     .unwrap();
     let mut facts = Vec::new();
@@ -3106,7 +3099,7 @@ fn historical_values_survive_two_file_ranges() {
                 .unwrap();
         }
         let file_end = store.chain().is_file_range_end(number);
-        if number.is_multiple_of(crate::store::SEGMENT_BLOCKS) || file_end {
+        if number.is_multiple_of(crate::limits::SEGMENT_BLOCKS) || file_end {
             store.close_all().unwrap();
         }
         if sampled.contains(&number) {
@@ -3199,7 +3192,7 @@ fn appended_proofs_close_the_same_whenever_the_preceding_range_closes() {
             let headers = headers[1..].iter().collect::<Vec<_>>();
             let (preceding, range) = headers.split_at((chain.blocks_per_file - first) as usize);
             let (justified, rest) = range.split_at(2);
-            crate::store::tests::finalize(
+            tests::finalize(
                 &store,
                 preceding,
                 chain.justify(preceding[preceding.len() - 1]),
@@ -3209,13 +3202,7 @@ fn appended_proofs_close_the_same_whenever_the_preceding_range_closes() {
             if early {
                 store.close_all().unwrap();
             }
-            crate::store::tests::finalize(
-                &store,
-                justified,
-                chain.justify(justified[1]),
-                Vec::new(),
-            )
-            .unwrap();
+            tests::finalize(&store, justified, chain.justify(justified[1]), Vec::new()).unwrap();
             if appended {
                 store
                     .append_justification(
@@ -3225,13 +3212,7 @@ fn appended_proofs_close_the_same_whenever_the_preceding_range_closes() {
                     .unwrap();
             }
             store.close_all().unwrap();
-            crate::store::tests::finalize(
-                &store,
-                rest,
-                chain.justify(rest[rest.len() - 1]),
-                Vec::new(),
-            )
-            .unwrap();
+            tests::finalize(&store, rest, chain.justify(rest[rest.len() - 1]), Vec::new()).unwrap();
             store.close_all().unwrap();
             crate::availability::tests::assert_intervals(&store);
             let read = store.core().db.begin_read().unwrap();
@@ -3276,7 +3257,7 @@ fn closing_merge_workspace_is_independent_of_segment_count() {
 /// The allocated peak of the closing merge of one 128-segment file range whose main entry is
 /// held as `sources` kept segments, and the bytes it writes.
 fn closing_merge(sources: u32) -> (usize, u64) {
-    let interval = crate::store::SEGMENT_BLOCKS;
+    let interval = crate::limits::SEGMENT_BLOCKS;
     let per_file = 128 * interval;
     let prefix = [0x6C_u8; 32];
     let key = |name: &[u8]| [prefix.as_slice(), name].concat();

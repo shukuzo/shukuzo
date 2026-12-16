@@ -78,7 +78,7 @@ pub(crate) fn record<F: Family>(
     block: u32,
     identity: Option<F::Identity>,
 ) -> Result<(), StoreError> {
-    match recorded::<F>(table, block)? {
+    match recorded::<F, _>(table, block)? {
         Some(recorded) if recorded == identity => Ok(()),
         Some(_) => Err(StoreError::RecordMismatch),
         None => {
@@ -93,8 +93,8 @@ pub(crate) fn record<F: Family>(
     clippy::option_option,
     reason = "the outer option says whether a write is recorded, the inner whether it deleted the key"
 )]
-pub(crate) fn recorded<F: Family>(
-    table: &impl ReadableTable<u32, Option<F::Stored>>,
+pub(crate) fn recorded<F: Family, T: ReadableTable<u32, Option<F::Stored>>>(
+    table: &T,
     block: u32,
 ) -> Result<Option<Option<F::Identity>>, StoreError> {
     Ok(table.get(block)?.map(|identity| identity.value().map(F::Identity::from)))
@@ -105,8 +105,8 @@ pub(crate) fn recorded<F: Family>(
     clippy::option_option,
     reason = "the outer option says whether a write is recorded, the inner whether it deleted the key"
 )]
-pub(crate) fn before<F: Family>(
-    table: &impl ReadableTable<u32, Option<F::Stored>>,
+pub(crate) fn before<F: Family, T: ReadableTable<u32, Option<F::Stored>>>(
+    table: &T,
     block: u32,
 ) -> Result<Option<Option<F::Identity>>, StoreError> {
     Ok(table
@@ -120,7 +120,7 @@ pub(crate) fn before<F: Family>(
 /// under. Every kept snapshot records its value, absence included, so each kept state follows
 /// a recorded identity.
 pub(crate) fn heap_pages(read: &ReadTransaction, block: u32) -> Result<Option<u64>, StoreError> {
-    let Some(pages) = before::<HeapPages>(&read.open_table(HeapPages::TABLE)?, block)? else {
+    let Some(pages) = before::<HeapPages, _>(&read.open_table(HeapPages::TABLE)?, block)? else {
         return Err(StoreError::MissingRecord);
     };
     Ok(pages)
@@ -135,7 +135,7 @@ pub(crate) fn at(
     published: &crate::store::Committed,
     block: u32,
 ) -> Result<Option<Option<H256>>, StoreError> {
-    before::<CodeHash>(published.identities()?, block)
+    before::<CodeHash, _>(published.identities()?, block)
 }
 
 /// The identities over `states`, from the one the first state has, each slot admitted to
@@ -164,14 +164,14 @@ pub(crate) fn identities<
 /// Names each `F::KEY` snapshot among `written` at its block by the identity history holds
 /// there, in the transaction that records the file. The identity repeats the one in force, so
 /// no runtime changes at the block and the declaration history holds no row for it.
-pub(crate) fn written<'kind, F: Family>(
+pub(crate) fn written<'kind, F: Family, I: Iterator<Item = (&'kind Kind, u32)>>(
     transaction: &redb::WriteTransaction,
-    written: impl Iterator<Item = (&'kind Kind, u32)>,
+    written: I,
 ) -> Result<(), StoreError> {
     let snapshot = Kind::Storage(Storage::Snapshot(Entry::Main(Entry::of(F::KEY).into_owned())));
     let mut table = transaction.open_table(F::TABLE)?;
     for (_, from) in written.filter(|(kind, _)| **kind == snapshot) {
-        let Some(identity) = before::<F>(&table, from)? else {
+        let Some(identity) = before::<F, _>(&table, from)? else {
             return Err(StoreError::MissingRecord);
         };
         record::<F>(&mut table, from, identity)?;
@@ -182,10 +182,14 @@ pub(crate) fn written<'kind, F: Family>(
 /// Deletes the identities the `removed` sources of `F::KEY` held, keeping each block a kept
 /// source names, either a kept snapshot's block or a block inside a kept changes file.
 /// Returns whether it deleted any.
-pub(crate) fn prune<'removed, F: Family>(
+pub(crate) fn prune<
+    'removed,
+    F: Family,
+    I: Iterator<Item = (&'removed Kind, &'removed file::Range)>,
+>(
     table: &mut Table<'_, F>,
     kept: &crate::store::Catalogue,
-    removed: impl Iterator<Item = (&'removed Kind, &'removed file::Range)>,
+    removed: I,
 ) -> Result<bool, StoreError> {
     let entry = Entry::Main(Entry::of(F::KEY).into_owned());
     let changes = Kind::Storage(Storage::Changes(entry.clone()));

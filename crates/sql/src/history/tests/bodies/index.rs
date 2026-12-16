@@ -1,17 +1,13 @@
-use crate::history::tests;
-use crate::history::tests::bodies::{self, Call, EventRecord, Ledger};
-use crate::history::tests::{closed, runtimes};
-use crate::session::{Head, Session};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
 use arrow::array::AsArray as _;
 use arrow::datatypes::UInt32Type;
-use datafusion::common::ParamValues;
 use frame_metadata::v15;
 use futures::{StreamExt as _, TryStreamExt as _};
 use parity_scale_codec::{Compact, Encode};
 use scale_info::form::PortableForm;
-use scale_info::{Path, TypeInfo, meta_type};
-use shukuzo_test_support::runtime::metadata_code;
-
+use scale_info::{Path, TypeInfo};
 use shukuzo_core::memory::Budget;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::file::{self, Kind};
@@ -21,9 +17,11 @@ use shukuzo_test_utils::directory::Scratch;
 use sp_core::crypto::{AccountId32, Ss58Codec as _};
 use sp_runtime::generic::Preamble;
 use sp_runtime::{MultiAddress, OpaqueExtrinsic};
-use sp_storage::well_known_keys::CODE;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use sp_storage::well_known_keys;
+
+use crate::history::tests::bodies::{self, Call, EventRecord, Ledger};
+use crate::history::tests::{self, runtimes};
+use crate::session::{Head, Session};
 
 #[derive(Encode, TypeInfo)]
 struct Other([u8; 32]);
@@ -39,10 +37,18 @@ fn path(ty: scale_info::Type) -> Path<PortableForm> {
 fn store() -> (Scratch, Arc<Store>, Vec<u8>) {
     let runtime = |upgraded, name: &str| {
         let entries = [
-            ("First", if upgraded { meta_type::<Other>() } else { meta_type::<AccountId32>() }, 1),
-            ("Second", meta_type::<AccountId32>(), 1),
-            ("Third", meta_type::<AccountId32>(), 1),
-            ("Pair", meta_type::<(AccountId32, AccountId32)>(), 2),
+            (
+                "First",
+                if upgraded {
+                    scale_info::meta_type::<Other>()
+                } else {
+                    scale_info::meta_type::<AccountId32>()
+                },
+                1,
+            ),
+            ("Second", scale_info::meta_type::<AccountId32>(), 1),
+            ("Third", scale_info::meta_type::<AccountId32>(), 1),
+            ("Pair", scale_info::meta_type::<(AccountId32, AccountId32)>(), 2),
         ]
         .into_iter()
         .map(|(name, key, count)| v15::StorageEntryMetadata {
@@ -51,31 +57,32 @@ fn store() -> (Scratch, Arc<Store>, Vec<u8>) {
             ty: v15::StorageEntryType::Map {
                 hashers: vec![v15::StorageHasher::Identity; count],
                 key,
-                value: meta_type::<u32>(),
+                value: scale_info::meta_type::<u32>(),
             },
             default: Vec::new(),
             docs: Vec::new(),
         })
         .collect();
-        let mut metadata = bodies::metadata(meta_type::<MultiAddress<AccountId32, u32>>(), entries);
+        let mut metadata =
+            bodies::metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>(), entries);
         metadata.pallets[0].name = String::from(name);
-        metadata_code(1, 1, metadata.into())
+        shukuzo_test_support::runtime::metadata_code(1, 1, metadata.into())
     };
     let before = BTreeMap::from([
-        (CODE.to_vec(), runtime(false, "Ledger")),
+        (well_known_keys::CODE.to_vec(), runtime(false, "Ledger")),
         (prefix("Events"), Vec::<EventRecord>::new().encode()),
         ([prefix("First"), vec![3; 32]].concat(), 1_u32.encode()),
         ([prefix("Second"), vec![5; 32]].concat(), 1_u32.encode()),
         ([prefix("Pair"), vec![3; 64]].concat(), 1_u32.encode()),
     ]);
     let mut middle = before.clone();
-    let _ = middle.insert(CODE.to_vec(), runtime(false, "Renamed"));
+    let _ = middle.insert(well_known_keys::CODE.to_vec(), runtime(false, "Renamed"));
     let _ = middle.insert([prefix("First"), vec![3; 32]].concat(), 2_u32.encode());
     let _ = middle.insert([prefix("First"), vec![5; 32]].concat(), 2_u32.encode());
     let _ = middle.remove(&[prefix("Second"), vec![5; 32]].concat());
     let _ = middle.insert([prefix("Pair"), vec![7; 32], vec![8; 32]].concat(), 1_u32.encode());
     let mut after = middle.clone();
-    let _ = after.insert(CODE.to_vec(), runtime(true, "Renamed"));
+    let _ = after.insert(well_known_keys::CODE.to_vec(), runtime(true, "Renamed"));
     let _ = after.insert([prefix("First"), Other([5; 32]).encode()].concat(), 2_u32.encode());
     let _ = after.remove(&[prefix("First"), vec![3; 32]].concat());
     let _ = after.insert([prefix("Second"), vec![3; 32]].concat(), 3_u32.encode());
@@ -89,7 +96,7 @@ fn store() -> (Scratch, Arc<Store>, Vec<u8>) {
         bytes.extend(Call::Ledger(Ledger::Empty).encode());
         OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&bytes)).unwrap()
     };
-    let (directory, store, _, document) = closed(
+    let (directory, store, _, document) = tests::closed(
         vec![before, middle, after],
         [Vec::new(), vec![body(3)], vec![body(5)]],
         Some(42),
@@ -112,16 +119,12 @@ async fn arguments_use_indexed_key_domains() {
     );
     assert_eq!(tests::rows(&mut session, &text).await, found);
     let foreign = account.to_ss58check_with_version(105_u16.into());
-    let error = session
-        .prepare(&text.replace(&address, &foreign), ParamValues::List(Vec::new()), false)
-        .await
-        .err()
-        .unwrap();
+    let error =
+        session.prepare(&text.replace(&address, &foreign), Vec::new(), false).await.err().unwrap();
     assert!(shukuzo_core::error::report(&error).contains(&foreign), "{error}");
     for invalid in ["NULL", "7", "X'03'"] {
         let sql = format!("SELECT key FROM keys({invalid}) WHERE block BETWEEN 4094 AND 4095");
-        let error =
-            session.prepare(&sql, ParamValues::List(Vec::new()), false).await.err().unwrap();
+        let error = session.prepare(&sql, Vec::new(), false).await.err().unwrap();
         let report = shukuzo_core::error::report(&error);
         assert!(report.contains("invalid lookup value at block 4094"), "{report}");
     }
@@ -174,7 +177,7 @@ async fn needs_its_sources() {
     assert_eq!(keys.num_rows(), 2);
     let error = session.prepare(
         "SELECT extrinsic FROM extrinsics WHERE block = 4094 AND address.\"Id\" = '5C7C2Z5sWbytvHpuLTvzKunJpfgokjk1expression'",
-        ParamValues::List(Vec::new()), false,
+        Vec::new(), false,
     ).await.map(|(plan, _)| plan).unwrap_err();
     assert_eq!(
         crate::error::wording(&error).to_string(),
@@ -195,11 +198,8 @@ async fn keys_before_the_first_typed_parent_name_their_start() {
             "SELECT count(*) FROM keys(X'0303030303030303030303030303030303030303030303030303030303030303') WHERE block BETWEEN {from} AND 4095"
         )
     };
-    let error = session
-        .prepare(&query(first), ParamValues::List(Vec::new()), false)
-        .await
-        .map(|(plan, _)| plan)
-        .unwrap_err();
+    let error =
+        session.prepare(&query(first), Vec::new(), false).await.map(|(plan, _)| plan).unwrap_err();
     let report = shukuzo_core::error::report(&error);
     assert!(
         report.contains(&format!(
@@ -292,7 +292,7 @@ fn records_runtime<R: TypeInfo + 'static, E: TypeInfo + 'static, T: TypeInfo + '
     let mut entries = vec![v15::StorageEntryMetadata {
         name: event_entry,
         modifier,
-        ty: v15::StorageEntryType::Plain(meta_type::<Vec<R>>()),
+        ty: v15::StorageEntryType::Plain(scale_info::meta_type::<Vec<R>>()),
         default: default.unwrap_or_default(),
         docs: Vec::new(),
     }];
@@ -302,14 +302,14 @@ fn records_runtime<R: TypeInfo + 'static, E: TypeInfo + 'static, T: TypeInfo + '
             modifier: v15::StorageEntryModifier::Optional,
             ty: v15::StorageEntryType::Map {
                 hashers: vec![v15::StorageHasher::Identity],
-                key: meta_type::<AccountId32>(),
-                value: meta_type::<u32>(),
+                key: scale_info::meta_type::<AccountId32>(),
+                value: scale_info::meta_type::<u32>(),
             },
             default: Vec::new(),
             docs: Vec::new(),
         });
     }
-    metadata_code(
+    shukuzo_test_support::runtime::metadata_code(
         version,
         1,
         v15::RuntimeMetadataV15::new(
@@ -317,7 +317,7 @@ fn records_runtime<R: TypeInfo + 'static, E: TypeInfo + 'static, T: TypeInfo + '
                 name: "Balances",
                 storage: Some(v15::PalletStorageMetadata { prefix: "System", entries }),
                 calls: None,
-                event: Some(v15::PalletEventMetadata { ty: meta_type::<T>() }),
+                event: Some(v15::PalletEventMetadata { ty: scale_info::meta_type::<T>() }),
                 constants: Vec::new(),
                 error: None,
                 index,
@@ -325,18 +325,18 @@ fn records_runtime<R: TypeInfo + 'static, E: TypeInfo + 'static, T: TypeInfo + '
             }],
             v15::ExtrinsicMetadata {
                 version: 4,
-                address_ty: meta_type::<MultiAddress<AccountId32, u32>>(),
-                call_ty: meta_type::<Call>(),
-                signature_ty: meta_type::<[u8; 64]>(),
-                extra_ty: meta_type::<()>(),
+                address_ty: scale_info::meta_type::<MultiAddress<AccountId32, u32>>(),
+                call_ty: scale_info::meta_type::<Call>(),
+                signature_ty: scale_info::meta_type::<[u8; 64]>(),
+                extra_ty: scale_info::meta_type::<()>(),
                 signed_extensions: Vec::new(),
             },
-            meta_type::<()>(),
+            scale_info::meta_type::<()>(),
             Vec::new(),
             v15::OuterEnums {
-                call_enum_ty: meta_type::<Call>(),
-                event_enum_ty: meta_type::<E>(),
-                error_enum_ty: meta_type::<()>(),
+                call_enum_ty: scale_info::meta_type::<Call>(),
+                event_enum_ty: scale_info::meta_type::<E>(),
+                error_enum_ty: scale_info::meta_type::<()>(),
             },
             v15::CustomMetadata { map: BTreeMap::new() },
         )
@@ -401,7 +401,7 @@ async fn layout<R: TypeInfo + Encode + 'static>(
     let code =
         records_runtime::<R, accounts::Outer, accounts::Transfer>(1, "Events", Some(vec![0]), 0);
     let key = frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();
-    let before = BTreeMap::from([(CODE.to_vec(), code)]);
+    let before = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
     let mut after = before.clone();
     let _ = after.insert(key, records.as_slice().encode());
     let (_directory, store, _, _) = tests::imported(
@@ -513,7 +513,7 @@ async fn indexed_events_read_the_certified_pinned_source() {
         .iter()
         .map(|records| {
             let mut state = BTreeMap::from([
-                (CODE.to_vec(), code.clone()),
+                (well_known_keys::CODE.to_vec(), code.clone()),
                 (events.clone(), records.encode()),
                 ([keys("First"), vec![5; 32]].concat(), 1_u32.encode()),
                 ([keys("Second"), vec![7; 32]].concat(), 1_u32.encode()),
@@ -574,8 +574,7 @@ async fn indexed_events_read_the_certified_pinned_source() {
             }),
             Err(_)
         );
-        let (plan, _capture) =
-            session.prepare(lookup, ParamValues::List(Vec::new()), false).await.unwrap();
+        let (plan, _capture) = session.prepare(lookup, Vec::new(), false).await.unwrap();
         let error = datafusion::dataframe::DataFrame::new(session.state().clone(), plan)
             .collect()
             .await
@@ -612,11 +611,14 @@ async fn an_answer_passes_once_over_a_block_and_reads_the_events_the_walk_reads(
     let mut states: Vec<_> = values
         .iter()
         .map(|records| {
-            BTreeMap::from([(CODE.to_vec(), code.clone()), (events.clone(), records.encode())])
+            BTreeMap::from([
+                (well_known_keys::CODE.to_vec(), code.clone()),
+                (events.clone(), records.encode()),
+            ])
         })
         .collect();
-    states.push(BTreeMap::from([(CODE.to_vec(), code.clone())]));
-    let (_directory, store, _, _) = closed(states, Default::default(), Some(42), &[]);
+    states.push(BTreeMap::from([(well_known_keys::CODE.to_vec(), code.clone())]));
+    let (_directory, store, _, _) = tests::closed(states, Default::default(), Some(42), &[]);
     let mut session = tests::session(&store, 256 << 20).await;
 
     let busiest = crate::probe::tests::Watch::new(values[1].encode());
@@ -711,12 +713,12 @@ async fn a_posted_event_needs_a_stored_value() {
         // reason: 4093 never writes the value, 4094 writes it and 4095 deletes it.
         let states = [None, Some(&stored), None]
             .map(|value| {
-                core::iter::once((CODE.to_vec(), code.clone()))
+                core::iter::once((well_known_keys::CODE.to_vec(), code.clone()))
                     .chain(value.map(|value| (events.clone(), value.clone())))
                     .collect()
             })
             .to_vec();
-        let (_directory, store, _, _) = closed(states, Default::default(), None, &[]);
+        let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
         let session = tests::session(&store, 64 << 20).await;
         let statement = events_statement(&session);
         let reader = crate::events::Reader::open(&statement, 4093..=4095, "events").unwrap();
@@ -754,9 +756,12 @@ async fn a_last_posted_event_checks_the_end_of_its_value() {
     }]
     .encode();
     let code = events_code();
-    let valid = BTreeMap::from([(CODE.to_vec(), code.clone()), (events.clone(), value.clone())]);
+    let valid = BTreeMap::from([
+        (well_known_keys::CODE.to_vec(), code.clone()),
+        (events.clone(), value.clone()),
+    ]);
     value.push(255);
-    let junk = BTreeMap::from([(CODE.to_vec(), code), (events, value)]);
+    let junk = BTreeMap::from([(well_known_keys::CODE.to_vec(), code), (events, value)]);
     // reason: the ranges after 4093 stay open, so closing never extracts the stray byte.
     let (_directory, store, _, _) =
         tests::imported(vec![valid, junk.clone(), junk], Default::default(), None, &[], false);
@@ -869,7 +874,7 @@ async fn due_snapshot_merges_previous_and_changes() {
                 topics: Vec::new(),
             };
             let mut state = BTreeMap::from([
-                (CODE.to_vec(), code.clone()),
+                (well_known_keys::CODE.to_vec(), code.clone()),
                 (events.clone(), vec![record].encode()),
             ]);
             if block == 4095 {
@@ -929,7 +934,7 @@ async fn unclosed_index_queries_answer_from_the_open_blocks_without_publishing()
         [frame_decode::storage::encode_storage_key_prefix("System", "First").as_slice(), &[3; 32]]
             .concat();
     let initial = BTreeMap::from([
-        (CODE.to_vec(), events_code()),
+        (well_known_keys::CODE.to_vec(), events_code()),
         (
             frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec(),
             Vec::<AccountRecord>::new().encode(),
@@ -959,7 +964,7 @@ async fn unclosed_index_queries_answer_from_the_open_blocks_without_publishing()
     let sql = "SELECT block, pallet, name, key, present FROM keys(X'0303030303030303030303030303030303030303030303030303030303030303') WHERE block BETWEEN 2 AND 5
         ORDER BY block, name, key";
     let session = tests::session(&store, 64 << 20).await;
-    let (plan, capture) = session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
+    let (plan, capture) = session.prepare(sql, Vec::new(), false).await.unwrap();
     let schema = Arc::new(plan.schema().as_arrow().clone());
     let batches = datafusion::dataframe::DataFrame::new(session.state().clone(), plan)
         .collect()
@@ -982,8 +987,7 @@ async fn unclosed_index_queries_answer_from_the_open_blocks_without_publishing()
     assert!(unpublished(&store), "an Index query must publish nothing");
     let check = async |store: &Arc<Store>| {
         let repeated = tests::session(store, 64 << 20).await;
-        let (plan, _capture) =
-            repeated.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
+        let (plan, _capture) = repeated.prepare(sql, Vec::new(), false).await.unwrap();
         let later = datafusion::dataframe::DataFrame::new(repeated.state().clone(), plan)
             .collect()
             .await
@@ -1062,7 +1066,7 @@ async fn public_lookups_agree_with_events_and_report_whole_keys() {
         topics,
     };
     let initial = BTreeMap::from([
-        (CODE.to_vec(), events_code()),
+        (well_known_keys::CODE.to_vec(), events_code()),
         (event_source.clone(), Vec::<AccountRecord>::new().encode()),
         (first.clone(), 1_u32.encode()),
     ]);
@@ -1074,7 +1078,7 @@ async fn public_lookups_agree_with_events_and_report_whole_keys() {
         vec![event(3, 3, Vec::new()), event(4, 4, vec![[3; 32]]), event(4, 3, Vec::new())].encode(),
     );
     let _ = block.insert(
-        CODE.to_vec(),
+        well_known_keys::CODE.to_vec(),
         events_runtime(2, "Recorded", Some(Vec::<AccountRecord>::new().encode())),
     );
     let mut after = block.clone();
@@ -1110,7 +1114,7 @@ async fn public_lookups_agree_with_events_and_report_whole_keys() {
     assert_eq!(indexed, ordinary);
     assert_eq!(indexed.column(2).as_primitive::<UInt32Type>().values(), &[0, 2, 0]);
     let sql = format!("SELECT * FROM events('{foreign}') WHERE block BETWEEN 0 AND 3");
-    let error = session.prepare(&sql, ParamValues::List(Vec::new()), false).await.err().unwrap();
+    let error = session.prepare(&sql, Vec::new(), false).await.err().unwrap();
     assert!(shukuzo_core::error::report(&error).contains(&foreign), "{error}");
     let empty =
         tests::rows(&mut session, &format!("SELECT * FROM events('{account}') WHERE block = 3"))
@@ -1145,7 +1149,7 @@ async fn public_lookups_agree_with_events_and_report_whole_keys() {
 async fn public_event_lookup_refuses_a_late_bad_record_for_an_absent_value() {
     let source = frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();
     let initial = BTreeMap::from([
-        (CODE.to_vec(), events_code()),
+        (well_known_keys::CODE.to_vec(), events_code()),
         (source.clone(), Vec::<AccountRecord>::new().encode()),
     ]);
     let mut after = initial.clone();
@@ -1170,7 +1174,7 @@ async fn public_event_lookup_refuses_a_late_bad_record_for_an_absent_value() {
     let session = tests::session(&store, 64 << 20).await;
     let error = session.prepare(
         "SELECT * FROM events(X'0303030303030303030303030303030303030303030303030303030303030303') WHERE block BETWEEN 1 AND 1 LIMIT 0",
-        ParamValues::List(Vec::new()), false,
+        Vec::new(), false,
     ).await.map(|(plan, _)| plan).unwrap_err();
     let report = shukuzo_core::error::report(&error);
     assert!(report.contains("event 1") && report.contains("block 1"), "{report}");
@@ -1210,17 +1214,18 @@ async fn signer_equality_reads_an_index_then_falls_back_to_a_strict_run() {
                 modifier: v15::StorageEntryModifier::Optional,
                 ty: v15::StorageEntryType::Map {
                     hashers: vec![v15::StorageHasher::Identity],
-                    key: meta_type::<AccountId32>(),
-                    value: meta_type::<u32>(),
+                    key: scale_info::meta_type::<AccountId32>(),
+                    value: scale_info::meta_type::<u32>(),
                 },
                 default: Vec::new(),
                 docs: Vec::new(),
             });
         }
-        metadata_code(
+        shukuzo_test_support::runtime::metadata_code(
             1 + u32::from(!indexed),
             1,
-            bodies::metadata(meta_type::<MultiAddress<AccountId32, u32>>(), maps).into(),
+            bodies::metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>(), maps)
+                .into(),
         )
     };
     let body = |address| {
@@ -1231,8 +1236,8 @@ async fn signer_equality_reads_an_index_then_falls_back_to_a_strict_run() {
     let account = MultiAddress::<AccountId32, u32>::Id(AccountId32::new([3; 32]));
     let raw = MultiAddress::Raw(vec![3_u8; 33]);
     let invalid = MultiAddress::Index(7);
-    let before = BTreeMap::from([(CODE.to_vec(), code(true))]);
-    let after = BTreeMap::from([(CODE.to_vec(), code(false))]);
+    let before = BTreeMap::from([(well_known_keys::CODE.to_vec(), code(true))]);
+    let after = BTreeMap::from([(well_known_keys::CODE.to_vec(), code(false))]);
     for malformed in [false, true] {
         let (_directory, store, _, _) = tests::imported(
             vec![before.clone(), after.clone(), after.clone()],
@@ -1266,53 +1271,65 @@ async fn signer_equality_reads_an_index_then_falls_back_to_a_strict_run() {
     }
 }
 
+#[derive(Encode, TypeInfo)]
+struct Narrow {
+    first: [u8; 32],
+    second: [u8; 32],
+}
+#[derive(Encode, TypeInfo)]
+struct Wide {
+    first: [u8; 32],
+    second: [u8; 16],
+    third: [u8; 16],
+}
+
+fn body<Signature: Encode>(account: u8, signature: Signature) -> OpaqueExtrinsic {
+    let account = MultiAddress::<AccountId32, u32>::Id(AccountId32::new([account; 32]));
+    let mut bytes = Preamble::Signed(account, signature, ()).encode();
+    bytes.extend(Call::Ledger(Ledger::Empty).encode());
+    OpaqueExtrinsic::from_bytes(&bytes.encode()).unwrap()
+}
+
 /// A signer's extrinsics read through the index across runtimes whose signatures have other
 /// members, in a statement that reads no signature.
 #[tokio::test]
 async fn a_signer_reads_across_runtimes_whose_signatures_differ() {
-    #[derive(Encode, TypeInfo)]
-    struct Narrow {
-        first: [u8; 32],
-        second: [u8; 32],
-    }
-    #[derive(Encode, TypeInfo)]
-    struct Wide {
-        first: [u8; 32],
-        second: [u8; 16],
-        third: [u8; 16],
-    }
-    fn body<Signature: Encode>(signature: Signature) -> OpaqueExtrinsic {
-        let account = MultiAddress::<AccountId32, u32>::Id(AccountId32::new([3; 32]));
-        let mut bytes = Preamble::Signed(account, signature, ()).encode();
-        bytes.extend(Call::Ledger(Ledger::Empty).encode());
-        OpaqueExtrinsic::from_bytes(&bytes.encode()).unwrap()
-    }
     let code = |spec, signature| {
         let map = |name| v15::StorageEntryMetadata {
             name,
             modifier: v15::StorageEntryModifier::Optional,
             ty: v15::StorageEntryType::Map {
                 hashers: vec![v15::StorageHasher::Identity],
-                key: meta_type::<AccountId32>(),
-                value: meta_type::<u32>(),
+                key: scale_info::meta_type::<AccountId32>(),
+                value: scale_info::meta_type::<u32>(),
             },
             default: Vec::new(),
             docs: Vec::new(),
         };
-        let address = meta_type::<MultiAddress<AccountId32, u32>>();
+        let address = scale_info::meta_type::<MultiAddress<AccountId32, u32>>();
         let maps = vec![map("First"), map("Second")];
-        metadata_code(spec, 1, bodies::signing::<Ledger, Call>(address, signature, maps).into())
+        shukuzo_test_support::runtime::metadata_code(
+            spec,
+            1,
+            bodies::signing::<Ledger, Call>(address, signature, maps).into(),
+        )
     };
     // reason: block n is typed by the code of state n-1, so the narrow signature types block
     // 4094 and the wide one block 4095.
-    let narrow = BTreeMap::from([(CODE.to_vec(), code(1, meta_type::<Narrow>()))]);
-    let wide = BTreeMap::from([(CODE.to_vec(), code(2, meta_type::<Wide>()))]);
+    let narrow = BTreeMap::from([(
+        well_known_keys::CODE.to_vec(),
+        code(1, scale_info::meta_type::<Narrow>()),
+    )]);
+    let wide = BTreeMap::from([(
+        well_known_keys::CODE.to_vec(),
+        code(2, scale_info::meta_type::<Wide>()),
+    )]);
     let (_directory, store, _, _) = tests::imported(
         vec![narrow, wide.clone(), wide],
         [
             Vec::new(),
-            vec![body(Narrow { first: [9; 32], second: [9; 32] })],
-            vec![body(Wide { first: [9; 32], second: [9; 16], third: [9; 16] })],
+            vec![body(3, Narrow { first: [9; 32], second: [9; 32] })],
+            vec![body(3, Wide { first: [9; 32], second: [9; 16], third: [9; 16] })],
         ],
         Some(42),
         &[],
@@ -1342,23 +1359,6 @@ async fn a_signer_reads_across_runtimes_whose_signatures_differ() {
 /// history scan that decodes only the components the statement reads.
 #[tokio::test]
 async fn a_signer_reads_its_runtimes_in_one_scan_of_the_read_components() {
-    #[derive(Encode, TypeInfo)]
-    struct Narrow {
-        first: [u8; 32],
-        second: [u8; 32],
-    }
-    #[derive(Encode, TypeInfo)]
-    struct Wide {
-        first: [u8; 32],
-        second: [u8; 16],
-        third: [u8; 16],
-    }
-    fn body(account: u8) -> OpaqueExtrinsic {
-        let account = MultiAddress::<AccountId32, u32>::Id(AccountId32::new([account; 32]));
-        let mut bytes = Preamble::Signed(account, [9_u8; 64], ()).encode();
-        bytes.extend(Call::Ledger(Ledger::Empty).encode());
-        OpaqueExtrinsic::from_bytes(&bytes.encode()).unwrap()
-    }
     let code = |spec, signature, names: &[&'static str]| {
         let maps = names
             .iter()
@@ -1367,28 +1367,37 @@ async fn a_signer_reads_its_runtimes_in_one_scan_of_the_read_components() {
                 modifier: v15::StorageEntryModifier::Optional,
                 ty: v15::StorageEntryType::Map {
                     hashers: vec![v15::StorageHasher::Identity],
-                    key: meta_type::<AccountId32>(),
-                    value: meta_type::<u32>(),
+                    key: scale_info::meta_type::<AccountId32>(),
+                    value: scale_info::meta_type::<u32>(),
                 },
                 default: Vec::new(),
                 docs: Vec::new(),
             })
             .collect();
-        let address = meta_type::<MultiAddress<AccountId32, u32>>();
-        metadata_code(spec, 1, bodies::signing::<Ledger, Call>(address, signature, maps).into())
+        let address = scale_info::meta_type::<MultiAddress<AccountId32, u32>>();
+        shukuzo_test_support::runtime::metadata_code(
+            spec,
+            1,
+            bodies::signing::<Ledger, Call>(address, signature, maps).into(),
+        )
     };
     // reason: block n is typed by the code of state n-1, so blocks 4094, 4095 and 4096 each
     // decode under a runtime of their own, and the second declares no index of accounts.
     let codes = [
-        code(1, meta_type::<Narrow>(), &["First", "Second"]),
-        code(2, meta_type::<[u8; 64]>(), &["First"]),
-        code(3, meta_type::<Wide>(), &["First", "Second"]),
+        code(1, scale_info::meta_type::<Narrow>(), &["First", "Second"]),
+        code(2, scale_info::meta_type::<[u8; 64]>(), &["First"]),
+        code(3, scale_info::meta_type::<Wide>(), &["First", "Second"]),
     ];
     let states: Vec<_> = [0, 1, 2, 2]
-        .map(|runtime| BTreeMap::from([(CODE.to_vec(), codes[runtime].clone())]))
+        .map(|runtime| BTreeMap::from([(well_known_keys::CODE.to_vec(), codes[runtime].clone())]))
         .into();
     let setup = tests::Setup { format: Some(42), snapshots: &[], close: false };
-    let bodies = [Vec::new(), vec![body(5), body(3)], vec![body(3), body(5)], vec![body(3)]];
+    let bodies = [
+        Vec::new(),
+        vec![body(5, [9_u8; 64]), body(3, [9_u8; 64])],
+        vec![body(3, [9_u8; 64]), body(5, [9_u8; 64])],
+        vec![body(3, [9_u8; 64])],
+    ];
     let (_directory, store, _, _) = tests::bootstrapped(codes[0].clone(), states, bodies, &setup);
     let mut session = tests::session(&store, 64 << 20).await;
     let addr = sp_core::crypto::Ss58Codec::to_ss58check_with_version(
@@ -1417,8 +1426,7 @@ async fn a_signer_reads_its_runtimes_in_one_scan_of_the_read_components() {
     let scans: Vec<_> = nodes.iter().filter(|(name, _)| name == "History").collect();
     assert_eq!(scans, [&(String::from("History"), 1)], "{nodes:?}");
     assert!(!nodes.iter().any(|(name, _)| name.contains("Union")), "{nodes:?}");
-    let (plan, _statement) =
-        session.prepare(&calls, ParamValues::List(Vec::new()), false).await.unwrap();
+    let (plan, _statement) = session.prepare(&calls, Vec::new(), false).await.unwrap();
     let physical = session.state().create_physical_plan(&plan).await.unwrap();
     let mut components = Vec::new();
     let _ = datafusion::common::tree_node::TreeNode::apply(&physical, |plan| {
@@ -1431,7 +1439,8 @@ async fn a_signer_reads_its_runtimes_in_one_scan_of_the_read_components() {
                     panic!("an extrinsic scan compiles body projections");
                 };
                 assert_eq!(blocks.end(), &block);
-                let body = projection.body.as_ref().expect("an extrinsic decodes to a struct");
+                let body = crate::history::decode::tests::body(projection)
+                    .expect("an extrinsic decodes to a struct");
                 let arrow::datatypes::DataType::Struct(members) = body.field().data_type() else {
                     panic!("an extrinsic decodes to a struct")
                 };
@@ -1464,24 +1473,32 @@ struct Recoverable {
 #[tokio::test]
 async fn signer_lookup_over_declarations_whose_unread_signature_differs() {
     let code = |wide: bool| {
-        let signature = if wide { meta_type::<Recoverable>() } else { meta_type::<Signature>() };
-        let maps = [("First", meta_type::<AccountId32>()), ("Second", meta_type::<AccountId32>())]
-            .into_iter()
-            .map(|(name, key)| (name, key, meta_type::<u32>()))
-            .chain(core::iter::once(("Signatures", meta_type::<AccountId32>(), signature)))
-            .map(|(name, key, value)| v15::StorageEntryMetadata {
-                name,
-                modifier: v15::StorageEntryModifier::Optional,
-                ty: v15::StorageEntryType::Map {
-                    hashers: vec![v15::StorageHasher::Identity],
-                    key,
-                    value,
-                },
-                default: Vec::new(),
-                docs: Vec::new(),
-            })
-            .collect();
-        let mut declared = bodies::metadata(meta_type::<MultiAddress<AccountId32, u32>>(), maps);
+        let signature = if wide {
+            scale_info::meta_type::<Recoverable>()
+        } else {
+            scale_info::meta_type::<Signature>()
+        };
+        let maps = [
+            ("First", scale_info::meta_type::<AccountId32>()),
+            ("Second", scale_info::meta_type::<AccountId32>()),
+        ]
+        .into_iter()
+        .map(|(name, key)| (name, key, scale_info::meta_type::<u32>()))
+        .chain(core::iter::once(("Signatures", scale_info::meta_type::<AccountId32>(), signature)))
+        .map(|(name, key, value)| v15::StorageEntryMetadata {
+            name,
+            modifier: v15::StorageEntryModifier::Optional,
+            ty: v15::StorageEntryType::Map {
+                hashers: vec![v15::StorageHasher::Identity],
+                key,
+                value,
+            },
+            default: Vec::new(),
+            docs: Vec::new(),
+        })
+        .collect();
+        let mut declared =
+            bodies::metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>(), maps);
         let name = if wide { "Recoverable" } else { "Signature" };
         let id = declared
             .types
@@ -1491,7 +1508,7 @@ async fn signer_lookup_over_declarations_whose_unread_signature_differs() {
             .unwrap()
             .id;
         declared.extrinsic.signature_ty = id.into();
-        metadata_code(1 + u32::from(wide), 1, declared.into())
+        shukuzo_test_support::runtime::metadata_code(1 + u32::from(wide), 1, declared.into())
     };
     let body = |signature: Vec<u8>| {
         let mut bytes = vec![0x84, 0];
@@ -1500,9 +1517,9 @@ async fn signer_lookup_over_declarations_whose_unread_signature_differs() {
         bytes.extend(Call::Ledger(Ledger::Empty).encode());
         OpaqueExtrinsic::from_bytes(&bytes.encode()).unwrap()
     };
-    let narrow = BTreeMap::from([(CODE.to_vec(), code(false))]);
-    let wide = BTreeMap::from([(CODE.to_vec(), code(true))]);
-    let (_directory, store, _, _) = closed(
+    let narrow = BTreeMap::from([(well_known_keys::CODE.to_vec(), code(false))]);
+    let wide = BTreeMap::from([(well_known_keys::CODE.to_vec(), code(true))]);
+    let (_directory, store, _, _) = tests::closed(
         vec![narrow, wide.clone(), wide],
         [
             Vec::new(),
@@ -1543,7 +1560,7 @@ async fn signer_lookup_over_declarations_whose_unread_signature_differs() {
         );
         let plan = tests::session(&store, 64 << 20)
             .await
-            .stream(&sql, ParamValues::List(Vec::new()))
+            .stream(&sql, Vec::new())
             .await
             .unwrap()
             .try_collect::<Vec<_>>()
@@ -1560,7 +1577,7 @@ async fn signer_lookup_over_declarations_whose_unread_signature_differs() {
 async fn events_refuse_a_missing_or_ambiguous_declared_source() {
     for duplicate in [false, true] {
         let mut declared =
-            bodies::metadata(meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new());
+            bodies::metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new());
         let storage = declared.pallets[0].storage.as_mut().unwrap();
         let selected = storage.entries.pop().unwrap();
         if duplicate {
@@ -1568,8 +1585,8 @@ async fn events_refuse_a_missing_or_ambiguous_declared_source() {
             copy.name = String::from("Different");
             storage.entries.extend([selected, copy]);
         }
-        let code = metadata_code(1, 1, declared.into());
-        let initial = BTreeMap::from([(CODE.to_vec(), code)]);
+        let code = shukuzo_test_support::runtime::metadata_code(1, 1, declared.into());
+        let initial = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
         let (_directory, store, _, _) = tests::imported(
             vec![initial.clone(), initial.clone(), initial],
             Default::default(),
@@ -1585,11 +1602,8 @@ async fn events_refuse_a_missing_or_ambiguous_declared_source() {
                 "SELECT * FROM events(X'00') WHERE block BETWEEN 4094 AND 4094 LIMIT 0",
             ),
         ] {
-            let error = session
-                .prepare(sql, ParamValues::List(Vec::new()), false)
-                .await
-                .map(|(plan, _)| plan)
-                .unwrap_err();
+            let error =
+                session.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap_err();
             let detail = if duplicate {
                 "2 storage entries holding its event records, Ledger.Events and Ledger.Different. Read them as the tables Ledger.Events and Ledger.Different."
             } else {
@@ -1605,7 +1619,7 @@ async fn events_refuse_a_missing_or_ambiguous_declared_source() {
         let _ = session
             .prepare(
                 "SELECT block, extrinsic FROM extrinsics WHERE block = 4094",
-                ParamValues::List(Vec::new()),
+                Vec::new(),
                 false,
             )
             .await
@@ -1630,7 +1644,7 @@ async fn lookup_streams_pause_and_release_all_memory_when_dropped_early() {
     let mut stream = session
         .stream(
             "SELECT block, key FROM keys(X'0303030303030303030303030303030303030303030303030303030303030303') WHERE block BETWEEN 4094 AND 4095",
-            ParamValues::List(Vec::new()),
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -1657,8 +1671,8 @@ async fn events_skip_absent_storage_defaults_and_surface_upstream_decode_failure
     }]
     .encode();
     let code = events_runtime(1, "Events", Some(default_event));
-    let absent = BTreeMap::from([(CODE.to_vec(), code.clone())]);
-    let (_directory, store, _, _) = closed(
+    let absent = BTreeMap::from([(well_known_keys::CODE.to_vec(), code.clone())]);
+    let (_directory, store, _, _) = tests::closed(
         vec![absent.clone(), absent.clone(), absent],
         [Vec::new(), Vec::new(), Vec::new()],
         None,
@@ -1670,11 +1684,12 @@ async fn events_skip_absent_storage_defaults_and_surface_upstream_decode_failure
     assert_eq!(empty.num_rows(), 0, "absent System.Events must never fabricate metadata defaults");
 
     let valid = BTreeMap::from([
-        (CODE.to_vec(), code.clone()),
+        (well_known_keys::CODE.to_vec(), code.clone()),
         (event_key.clone(), Vec::<AccountRecord>::new().encode()),
     ]);
-    let corrupt = BTreeMap::from([(CODE.to_vec(), code), (event_key, vec![0xFF, 0xFF])]);
-    let (_corrupt_dir, corrupt_store, _, _) = closed(
+    let corrupt =
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), code), (event_key, vec![0xFF, 0xFF])]);
+    let (_corrupt_dir, corrupt_store, _, _) = tests::closed(
         vec![valid.clone(), corrupt, valid],
         [Vec::new(), Vec::new(), Vec::new()],
         None,
@@ -1684,10 +1699,7 @@ async fn events_skip_absent_storage_defaults_and_surface_upstream_decode_failure
     let session = head.session(None, 64 << 20).unwrap().unwrap();
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
     let stream = session
-        .stream(
-            "SELECT block, event FROM events WHERE block >= 4093",
-            ParamValues::List(Vec::new()),
-        )
+        .stream("SELECT block, event FROM events WHERE block >= 4093", Vec::new())
         .await
         .unwrap();
     let error = futures::TryStreamExt::try_collect::<Vec<_>>(stream).await.unwrap_err();
@@ -1723,7 +1735,7 @@ fn equal_events_fixture() -> (Scratch, Arc<Store>, Vec<u8>, AccountId32) {
     let after = vec![transfer(3)].encode();
     let tail = vec![transfer(4)].encode();
     let block_state = |value: Option<&Vec<u8>>| {
-        let mut map = BTreeMap::from([(CODE.to_vec(), code.clone())]);
+        let mut map = BTreeMap::from([(well_known_keys::CODE.to_vec(), code.clone())]);
         if let Some(bytes) = value {
             let _ = map.insert(event_key.clone(), bytes.clone());
         }
@@ -1868,6 +1880,14 @@ async fn events_as_of_repeats_equal_runs_once_and_matches_indexed() {
     )
     .await;
     assert_eq!(walked, keyed, "ordinary events and indexed events must match row for row");
+    for source in [String::from("events"), format!("events(X'{alice_hex}')")] {
+        let sql = format!(
+            "SELECT block, event FROM {source} WHERE block IN (4093, 4095, 4096, 4099) \
+             AND name = 'Endowed' ORDER BY block, event LIMIT 1"
+        );
+        let first = tests::rows(&mut session, &sql).await;
+        assert_eq!(event_block_indices(&first), [(4095, 1)], "{sql}");
+    }
 }
 
 #[tokio::test]
@@ -1888,13 +1908,8 @@ async fn statement_control_counts_events_blocks_read_across_equal_runs() {
     ] {
         let session = head.session(None, 64 << 20).unwrap().unwrap();
         let control = Arc::clone(session.control());
-        let batches = session
-            .stream(sql, ParamValues::List(Vec::new()))
-            .await
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
+        let batches =
+            session.stream(sql, Vec::new()).await.unwrap().try_collect::<Vec<_>>().await.unwrap();
         let rows: usize = batches.iter().map(arrow::array::RecordBatch::num_rows).sum();
         assert_eq!(rows, expected_rows, "{sql}");
         assert_eq!(control.blocks_read(), expected_blocks, "{sql}");

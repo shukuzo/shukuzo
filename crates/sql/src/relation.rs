@@ -424,7 +424,7 @@ impl Fixed {
     }
 }
 
-/// Replaces `$1` / `$name` placeholders inside `expression` from `parameters`.
+/// Replaces `$1` placeholders inside `expression` from `parameters`.
 pub(crate) fn resolve_placeholders(expression: Expr, parameters: &ParamValues) -> Result<Expr> {
     Ok(expression
         .transform_up(|expr| {

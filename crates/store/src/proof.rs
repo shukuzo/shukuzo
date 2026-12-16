@@ -1,3 +1,5 @@
+//! Finality and storage proofs the store produces.
+
 use std::io::BufRead;
 
 use either::Either;
@@ -16,9 +18,7 @@ pub(crate) const VERSION: u32 = 1;
 /// a producer writes only proofs that verify within it, so any verifier accepts them.
 pub const VERIFY_BYTES: usize = 256 << 20;
 
-/// The kinds of storage a proof can carry.
 pub mod kind;
-/// Building proofs from the local store.
 pub mod produce;
 mod verify;
 

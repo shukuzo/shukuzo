@@ -568,8 +568,8 @@ mod tests {
         let (store, mut headers) =
             tests::committed::past_the_bound(&chain, chain.open(directory.path(), None), &[]);
         // One segment more commits the second segment and keeps the blocks above GRANDPA's head
-        // below `BACKLOG_BLOCKS`, where an import waits for a drain these tests run themselves.
-        for _ in 0..crate::store::SEGMENT_BLOCKS {
+        // below `crate::limits::BACKLOG_BLOCKS`, where an import waits for these tests to drain.
+        for _ in 0..crate::limits::SEGMENT_BLOCKS {
             let parent = headers.last().unwrap();
             let (header, changes) = chain.child(
                 &store,

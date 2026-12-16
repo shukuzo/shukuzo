@@ -19,7 +19,7 @@ use crate::Store;
 use crate::close::{Revisions, gap};
 use crate::file::{self, Kind};
 use crate::finality::WarpSyncFragment;
-use crate::store::tests::{Signed, import};
+use crate::store::backend::tests::{self, Signed};
 
 fn proof_source()
 -> (shukuzo_test_utils::directory::Scratch, Arc<Store>, [Header; 2], crate::import::Blocks, Vec<u8>)
@@ -45,10 +45,9 @@ fn finalized_rows()
         shukuzo_test_support::history::child(&chain.headers[0], chain.headers[0].state_root);
     let last = shukuzo_test_support::history::child(&first, first.state_root);
     for header in [&first, &last] {
-        import(&store, header, Vec::new(), Vec::new(), NewBlockState::Best).unwrap();
+        tests::import(&store, header, Vec::new(), Vec::new(), NewBlockState::Best).unwrap();
     }
-    crate::store::tests::finalize(&store, &[&first, &last], chain.justify(&last), Vec::new())
-        .unwrap();
+    tests::finalize(&store, &[&first, &last], chain.justify(&last), Vec::new()).unwrap();
     let proof = chain.justify(&first);
     let _ = GrandpaJustification::<Block>::decode_and_verify_finalizes(
         &proof,
@@ -87,7 +86,7 @@ fn file_proofs(store: &Arc<Store>, number: u32) -> Vec<u8> {
     let pin = store.pin(&Kind::Chain(file::Chain::Block), *range.start()).unwrap();
     let mut input = pin.sized().unwrap();
     let (_, payload) = input.point_at(&number.to_be_bytes(), number, |_| Ok(())).unwrap().unwrap();
-    let (_, proofs) = file::block_payload(&payload).unwrap();
+    let (_, proofs) = file::raw::block_payload(&payload).unwrap();
     proofs.unwrap().to_vec()
 }
 
@@ -155,10 +154,9 @@ fn reimported_proofs_beside_finality_record_their_commit_count() {
         let after = shukuzo_test_support::history::child(&next, next.state_root);
         let beyond = shukuzo_test_support::history::child(&after, after.state_root);
         for header in [&next, &after, &beyond] {
-            import(&store, header, Vec::new(), Vec::new(), NewBlockState::Best).unwrap();
+            tests::import(&store, header, Vec::new(), Vec::new(), NewBlockState::Best).unwrap();
         }
-        crate::store::tests::finalize(&store, &[&next, &after], chain.justify(&after), Vec::new())
-            .unwrap();
+        tests::finalize(&store, &[&next, &after], chain.justify(&after), Vec::new()).unwrap();
         if closed {
             assert!(crate::testing::close_gap_blocks(&store, from..=last.number).unwrap());
         }
@@ -333,7 +331,7 @@ fn bodies_refresh_later_proofs_before_removing_rows() {
         .point_at(&headers[0].number.to_be_bytes(), headers[0].number, |_| Ok(()))
         .unwrap()
         .unwrap();
-    assert!(file::block_payload(&payload).unwrap().1.is_none());
+    assert!(file::raw::block_payload(&payload).unwrap().1.is_none());
     drop(input);
     drop(pin);
 
@@ -411,7 +409,7 @@ fn body_refresh_preserves_a_broader_header_file() {
                     .point_at(&header.number.to_be_bytes(), header.number, |_| Ok(()))
                     .unwrap()
                     .unwrap();
-                let (encoded, proofs) = file::block_payload(&payload).unwrap();
+                let (encoded, proofs) = file::raw::block_payload(&payload).unwrap();
                 (
                     shukuzo_core::scale::decode_all::<Header>(encoded).unwrap(),
                     crate::block::tests::justification(proofs, store.appended()).unwrap(),
@@ -532,10 +530,9 @@ fn pruning_preserves_closed_proofs_without_header_rows() {
         shukuzo_test_support::history::child(&chain.headers[0], chain.headers[0].state_root);
     let last = shukuzo_test_support::history::child(&first, first.state_root);
     for header in [&first, &last] {
-        import(&store, header, Vec::new(), Vec::new(), NewBlockState::Best).unwrap();
+        tests::import(&store, header, Vec::new(), Vec::new(), NewBlockState::Best).unwrap();
     }
-    crate::store::tests::finalize(&store, &[&first, &last], chain.justify(&last), Vec::new())
-        .unwrap();
+    tests::finalize(&store, &[&first, &last], chain.justify(&last), Vec::new()).unwrap();
     assert!(
         crate::testing::close_gap_blocks(&store, chain.headers[0].number..=last.number).unwrap()
     );
@@ -915,7 +912,7 @@ fn late_justification_is_a_new_file_revision() {
         .unwrap()
         .unwrap();
     let appended = store.appended();
-    let (encoded, facts) = file::block_payload(&payload).unwrap();
+    let (encoded, facts) = file::raw::block_payload(&payload).unwrap();
     assert_eq!(shukuzo_core::scale::decode_all::<Header>(encoded).unwrap(), headers[0]);
     assert_eq!(
         crate::block::tests::justification(facts, appended).unwrap().as_deref(),
@@ -980,15 +977,15 @@ fn index_closes_after_backfill_without_pre_warp_metadata() {
         headers.push(shukuzo_test_support::history::child(parent, parent.state_root));
     }
     for header in headers.iter().skip(1) {
-        import(&store, header, Vec::new(), Vec::new(), NewBlockState::Best).unwrap();
+        tests::import(&store, header, Vec::new(), Vec::new(), NewBlockState::Best).unwrap();
     }
     let first = &headers[1];
-    crate::store::tests::finalize(&store, &[first], chain.justify(first), Vec::new()).unwrap();
+    tests::finalize(&store, &[first], chain.justify(first), Vec::new()).unwrap();
     assert_eq!(store.close().unwrap(), Some(first.number..=first.number));
 
     let last = headers.last().unwrap();
     let finalized: Vec<_> = headers.iter().skip(2).collect();
-    crate::store::tests::finalize(&store, &finalized, chain.justify(last), Vec::new()).unwrap();
+    tests::finalize(&store, &finalized, chain.justify(last), Vec::new()).unwrap();
     let read = store.core().db.begin_read().unwrap();
     let metadata = read.open_table(crate::store::METADATA).unwrap();
     assert_eq!(crate::import::index::first_point(&metadata).unwrap(), first.number);
@@ -1030,10 +1027,9 @@ fn recording_history_preserves_the_warp_snapshots() {
     let directory = shukuzo_test_utils::directory::scratch();
     let source = chain.open(&directory.path().join("source"), None);
     for header in [&warp, &last] {
-        import(&source, header, Vec::new(), Vec::new(), NewBlockState::Best).unwrap();
+        tests::import(&source, header, Vec::new(), Vec::new(), NewBlockState::Best).unwrap();
     }
-    crate::store::tests::finalize(&source, &[&warp, &last], chain.justify(&last), Vec::new())
-        .unwrap();
+    tests::finalize(&source, &[&warp, &last], chain.justify(&last), Vec::new()).unwrap();
     source.close_all().unwrap();
     let target = crate::testing::open(
         &directory.path().join("target"),
@@ -1052,8 +1048,8 @@ fn recording_history_preserves_the_warp_snapshots() {
         .set_block_data(warp.clone(), Some(Vec::new()), None, None, NewBlockState::Final)
         .unwrap();
     target.commit_operation(operation).unwrap();
-    import(&target, &last, Vec::new(), Vec::new(), NewBlockState::Best).unwrap();
-    crate::store::tests::finalize(&target, &[&last], chain.justify(&last), Vec::new()).unwrap();
+    tests::import(&target, &last, Vec::new(), Vec::new(), NewBlockState::Best).unwrap();
+    tests::finalize(&target, &[&last], chain.justify(&last), Vec::new()).unwrap();
     let _ = crate::testing::record_ancestry(&target, vec![(root.clone(), Vec::new())]).unwrap();
     target.close_all().unwrap();
     let merkle = Kind::Chain(file::Chain::Merkle);
@@ -1155,7 +1151,7 @@ fn live_and_reopened_stores_serve_the_proof_appended_to_the_finalized_head() {
         let store = chain.open(directory.path(), None);
         let head =
             shukuzo_test_support::history::child(&chain.headers[0], chain.headers[0].state_root);
-        import(&store, &head, Vec::new(), Vec::new(), NewBlockState::Best).unwrap();
+        tests::import(&store, &head, Vec::new(), Vec::new(), NewBlockState::Best).unwrap();
         let mut operation = store.begin_operation().unwrap();
         operation.mark_finalized(head.hash(), None).unwrap();
         store.commit_operation(operation).unwrap();

@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::DataType;
-use datafusion::common::ParamValues;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
@@ -128,10 +127,7 @@ const RELATIONS: [&str; 3] = ["Ledger.Map", "Ledger.Map VERSION AS OF 1", "chang
 /// Keep each statement with the head that declares its columns.
 async fn corpus<'a>(head: &'a Head, recorded: &'a Head) -> Vec<(&'a Head, String)> {
     let session = head.session(None, 64 << 20).unwrap().unwrap();
-    let (plan, _) = session
-        .prepare("SELECT * FROM Ledger.Map", ParamValues::List(Vec::new()), false)
-        .await
-        .unwrap();
+    let (plan, _) = session.prepare("SELECT * FROM Ledger.Map", Vec::new(), false).await.unwrap();
     let mut columns = plan
         .schema()
         .fields()
@@ -216,10 +212,7 @@ struct Outcome {
 /// which cancels it.
 async fn answer(head: &Head, sql: &str) -> Result<usize, String> {
     let session = head.session(None, 64 << 20).map_err(|error| format!("{error}"))?.unwrap();
-    let rows = session
-        .stream(sql, ParamValues::List(Vec::new()))
-        .await
-        .map_err(|error| format!("{error}"))?;
+    let rows = session.stream(sql, Vec::new()).await.map_err(|error| format!("{error}"))?;
     let Ok(batches) = tokio::time::timeout(MAX_ANSWER_TIME, rows.try_collect::<Vec<_>>()).await
     else {
         return Err(String::from(CANCELLED));
@@ -236,12 +229,12 @@ async fn answered(head: &Head, corpus: &[(&Head, String)]) -> Outcome {
         ("SELECT panics_typing(7)", "the statement panicked: typed"),
     ] {
         let session = head.session(None, 64 << 20).unwrap().unwrap();
-        let error = session.stream(sql, ParamValues::List(Vec::new())).await.err().unwrap();
+        let error = session.stream(sql, Vec::new()).await.err().unwrap();
         assert!(format!("{error}").contains(message), "{sql}: {error}");
     }
     for sql in ["SELECT panics(7)", "SELECT panics(CAST(block AS BIGINT)) FROM blocks"] {
         let session = head.session(None, 64 << 20).unwrap().unwrap();
-        let mut rows = session.stream(sql, ParamValues::List(Vec::new())).await.unwrap();
+        let mut rows = session.stream(sql, Vec::new()).await.unwrap();
         let error = rows.next().await.unwrap().unwrap_err();
         assert!(format!("{error}").contains("the statement panicked: invoked"), "{sql}: {error}");
         assert!(rows.next().await.is_none(), "{sql}");

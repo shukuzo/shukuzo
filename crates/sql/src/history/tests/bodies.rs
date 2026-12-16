@@ -17,8 +17,7 @@ use shukuzo_core::merkle::Entry;
 use shukuzo_core::schema::alignment::{Declaration, Domain};
 use shukuzo_core::schema::declaration::{Compiler, Runtime, Tree};
 use shukuzo_store::code::declared::{self, Held};
-use shukuzo_test_support::raw_signer;
-use shukuzo_test_support::runtime::metadata_code;
+use shukuzo_test_support::{raw_signer, runtime};
 use sp_core::crypto::AccountId32;
 use sp_runtime::generic::Preamble;
 use sp_runtime::{MultiAddress, OpaqueExtrinsic};
@@ -39,10 +38,9 @@ mod variant;
 mod vectors;
 
 #[expect(trivial_numeric_casts, reason = "the derived encoder casts a discriminant")]
-mod wire;
+pub(crate) mod wire;
 
-pub(crate) use wire::{Call, Ledger};
-use wire::{Event, LedgerEvent, Phase};
+use wire::{Call, Event, Ledger, LedgerEvent, Phase};
 
 #[derive(Encode, TypeInfo)]
 struct EventRecord {
@@ -128,7 +126,7 @@ pub(crate) fn signing<L: TypeInfo + 'static, C: TypeInfo + 'static>(
 
 #[tokio::test]
 async fn call_scan_preserves_positions_before_selecting_the_payload() {
-    let code = metadata_code(
+    let code = runtime::metadata_code(
         1,
         1,
         calling::<wire::InnerV1, wire::OuterV1>(
@@ -151,7 +149,8 @@ async fn call_scan_preserves_positions_before_selecting_the_payload() {
     );
     let declared =
         view.declarations(declared::Kind::Call, "Ledger", "Store", 0, &mut charge).unwrap();
-    let [(_, Held::Typed { declared: Some((resolved, _)), .. })] = declared.as_slice() else {
+    let [(_, Held::Typed { declared: Some((resolved, _)), retained: _ })] = declared.as_slice()
+    else {
         panic!("Ledger.Store has one declaration");
     };
     let walk = calls::Walk::try_new(resolved, &mut charge).unwrap();
@@ -188,7 +187,7 @@ async fn call_scan_preserves_positions_before_selecting_the_payload() {
 
 #[tokio::test]
 async fn calls_and_events_keep_their_declared_payload_fields() {
-    let code = metadata_code(
+    let code = runtime::metadata_code(
         1,
         1,
         metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new()).into(),
@@ -220,7 +219,8 @@ async fn calls_and_events_keep_their_declared_payload_fields() {
         ),
     ] {
         let declared = view.declarations(kind, "Ledger", name, 0, &mut charge).unwrap();
-        let [(_, Held::Typed { declared: Some((resolved, _)), .. })] = declared.as_slice() else {
+        let [(_, Held::Typed { declared: Some((resolved, _)), retained: _ })] = declared.as_slice()
+        else {
             panic!("Ledger.{name} has one declaration");
         };
         let payload = calls::Payload::try_new(resolved, format, &mut charge).unwrap();
@@ -247,7 +247,7 @@ async fn positions_need_no_envelope_and_the_store_keeps_each_body() {
     let raw = tests::runtimes::legacy_code(1);
     let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), raw)]);
     let head = metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new());
-    let code = metadata_code(
+    let code = runtime::metadata_code(
         2,
         2,
         frame_metadata::RuntimeMetadataPrefixed(
@@ -279,7 +279,7 @@ async fn positions_need_no_envelope_and_the_store_keeps_each_body() {
     let failure = session
         .prepare(
             "SELECT extensions FROM extrinsics WHERE block BETWEEN 4093 AND 4095",
-            datafusion::common::ParamValues::List(Vec::new()),
+            Vec::new(),
             false,
         )
         .await
@@ -338,7 +338,7 @@ async fn events_and_extrinsics_preserve_values() {
     let key = frame_decode::storage::encode_storage_key_prefix("Storage", "Events").to_vec();
     let metadata = metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new());
     let metadata = frame_metadata::RuntimeMetadata::V15(metadata);
-    let blob = metadata_code(
+    let blob = runtime::metadata_code(
         1,
         1,
         frame_metadata::RuntimeMetadataPrefixed(frame_metadata::META_RESERVED, metadata),
@@ -426,14 +426,7 @@ async fn events_and_extrinsics_preserve_values() {
     )
     .await;
     assert_eq!(through_projection.num_rows(), 4);
-    let refused = match opened
-        .prepare(
-            "SELECT count(*) FROM extrinsics",
-            datafusion::common::ParamValues::List(Vec::new()),
-            false,
-        )
-        .await
-    {
+    let refused = match opened.prepare("SELECT count(*) FROM extrinsics", Vec::new(), false).await {
         Ok(_) => panic!("the partial history has no body at block 1"),
         Err(error) => crate::error::wording(&error).to_string(),
     };
@@ -451,11 +444,7 @@ async fn events_and_extrinsics_preserve_values() {
         ),
         ("SELECT 1 FROM changes.Ledger.Events WHERE block BETWEEN 4094 AND 4095", false),
     ] {
-        let plan = opened
-            .prepare(sql, datafusion::common::ParamValues::List(Vec::new()), false)
-            .await
-            .map(|(plan, _)| plan)
-            .unwrap();
+        let plan = opened.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap();
         let collect = |batch_size| {
             let state =
                 datafusion::execution::session_state::SessionStateBuilder::new_from_existing(
@@ -501,13 +490,7 @@ async fn events_and_extrinsics_preserve_values() {
     }
     let mut plans = Vec::new();
     for (sql, _) in &queries {
-        plans.push(
-            opened
-                .prepare(sql, datafusion::common::ParamValues::List(Vec::new()), false)
-                .await
-                .map(|(plan, _)| plan)
-                .unwrap(),
-        );
+        plans.push(opened.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap());
     }
     assert_eq!(tests::close(&store), Some(4094..=4095));
     let closed_session = tests::session(&store, 64 << 20).await;
@@ -518,11 +501,8 @@ async fn events_and_extrinsics_preserve_values() {
             .await
             .unwrap();
         let before = compute::concat_batches(&schema, &before).unwrap();
-        let plan = closed_session
-            .prepare(&sql, datafusion::common::ParamValues::List(Vec::new()), false)
-            .await
-            .map(|(plan, _)| plan)
-            .unwrap();
+        let plan =
+            closed_session.prepare(&sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap();
         let after = datafusion::dataframe::DataFrame::new(closed_session.state().clone(), plan)
             .collect()
             .await
@@ -675,10 +655,7 @@ async fn events_and_extrinsics_preserve_values() {
         let sql = format!(
             "SELECT block, extrinsic, address.\"Id\" AS signer FROM extrinsics WHERE block BETWEEN 4093 AND 4095 ORDER BY block {direction} LIMIT 200"
         );
-        let (plan, _statement) = session
-            .prepare(&sql, datafusion::common::ParamValues::List(Vec::new()), false)
-            .await
-            .unwrap();
+        let (plan, _statement) = session.prepare(&sql, Vec::new(), false).await.unwrap();
         let frame = datafusion::dataframe::DataFrame::new(session.state().clone(), plan);
         let physical = frame.clone().create_physical_plan().await.unwrap();
         let display =
@@ -761,10 +738,7 @@ async fn events_and_extrinsics_preserve_values() {
         let sql = format!(
             "SELECT block, value FROM changes.Ledger.Events WHERE block BETWEEN 4094 AND 4095 ORDER BY block {direction} LIMIT 2"
         );
-        let (plan, _statement) = session
-            .prepare(&sql, datafusion::common::ParamValues::List(Vec::new()), false)
-            .await
-            .unwrap();
+        let (plan, _statement) = session.prepare(&sql, Vec::new(), false).await.unwrap();
         let physical = datafusion::dataframe::DataFrame::new(session.state().clone(), plan)
             .create_physical_plan()
             .await
@@ -848,7 +822,7 @@ async fn events_and_extrinsics_preserve_values() {
     ] {
         differential(&mut session, &sql, false).await;
         let (plan, _statement) = session
-            .prepare(&sql, datafusion::common::ParamValues::List(Vec::new()), false)
+            .prepare(&sql, Vec::new(), false)
             .await
             .unwrap();
         let physical = session.state().create_physical_plan(&plan).await.unwrap();
@@ -867,7 +841,7 @@ async fn events_and_extrinsics_preserve_values() {
     }
     assert!(narrowings.iter().all(|(_, matches, _)| *matches), "{narrowings:#?}");
     let plan = session
-        .prepare("SELECT block, extrinsic, address.\"Id\" AS signer, encode(from_ss58(address.\"Id\"), 'hex') AS signer_hex, address.\"Id\" AS address, value._0 AS amount FROM calls.Ledger.Store WHERE block BETWEEN 4094 AND 4095 AND address.\"Id\" IS NOT NULL ORDER BY amount DESC, block, extrinsic, call LIMIT 10", datafusion::common::ParamValues::List(Vec::new()), false)
+        .prepare("SELECT block, extrinsic, address.\"Id\" AS signer, encode(from_ss58(address.\"Id\"), 'hex') AS signer_hex, address.\"Id\" AS address, value._0 AS amount FROM calls.Ledger.Store WHERE block BETWEEN 4094 AND 4095 AND address.\"Id\" IS NOT NULL ORDER BY amount DESC, block, extrinsic, call LIMIT 10", Vec::new(), false)
         .await.map(|(plan, _)| plan)
         .unwrap();
     let selected = datafusion::dataframe::DataFrame::new(session.state().clone(), plan)
@@ -938,14 +912,14 @@ async fn events_and_extrinsics_preserve_values() {
 
 /// The runtime declaring `declaration`, and its upgrade that narrows every `u64` to `u32`.
 fn narrowed(declaration: v15::RuntimeMetadataV15) -> [Vec<u8>; 2] {
-    let old = metadata_code(1, 1, declaration.clone().into());
+    let old = runtime::metadata_code(1, 1, declaration.clone().into());
     let mut updated = declaration;
     for ty in &mut updated.types.types {
         if ty.ty.type_def == scale_info::TypeDef::Primitive(scale_info::TypeDefPrimitive::U64) {
             ty.ty.type_def = scale_info::TypeDef::Primitive(scale_info::TypeDefPrimitive::U32);
         }
     }
-    [old, metadata_code(1, 1, updated.into())]
+    [old, runtime::metadata_code(1, 1, updated.into())]
 }
 
 /// A session at the closed genesis of a chain whose genesis state is `state`.
@@ -1101,8 +1075,8 @@ async fn historical_events_follow_the_selected_prefix() {
     let old = metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new());
     let mut new = old.clone();
     new.pallets[0].storage.as_mut().unwrap().prefix = "Moved".into();
-    let old = metadata_code(1, 1, old.into());
-    let new = metadata_code(1, 1, new.into());
+    let old = runtime::metadata_code(1, 1, old.into());
+    let new = runtime::metadata_code(1, 1, new.into());
     let records = |value| {
         vec![EventRecord {
             phase: Phase::ApplyExtrinsic(0),
@@ -1143,7 +1117,7 @@ async fn extrinsics_block_filter_decodes_only_the_located_units() {
         encoded.extend(Call::Ledger(Ledger::Store(value)).encode());
         OpaqueExtrinsic::from_bytes(&encoded.encode()).unwrap()
     };
-    let runtime = metadata_code(
+    let runtime = runtime::metadata_code(
         1,
         1,
         metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new()).into(),
@@ -1299,12 +1273,12 @@ impl TestBody {
         let outer_refs = [outer[0].as_ref(), outer[1].as_ref()];
         let mut charge = shukuzo_core::memory::Charge::default();
         let align = |name: &str, tree: &Tree, charge: &mut shukuzo_core::memory::Charge| {
-            let binding = shukuzo_core::decode::program::Binding {
+            let binding = shukuzo_core::decode::program::declared::Binding {
                 tree,
                 definitions: &wire.definitions,
                 outer: outer_refs,
             };
-            let decl = Declaration::bound(name, binding, charge).unwrap();
+            let decl = Declaration::bound(name, &binding, charge).unwrap();
             Domain::new_charged(&[decl], charge).unwrap().field().as_ref().clone()
         };
         let address = align("address", &wire.root.components[0], &mut charge).with_nullable(true);
@@ -1329,7 +1303,7 @@ impl TestBody {
             &mut charge,
         )
         .unwrap();
-        let address_binding = shukuzo_core::decode::program::Binding {
+        let address_binding = shukuzo_core::decode::program::declared::Binding {
             tree: &wire.root.components[0],
             definitions: &wire.definitions,
             outer: outer_refs,
@@ -1551,7 +1525,7 @@ async fn signed_account_reads_each_address_form() {
 #[tokio::test]
 async fn selected_signed_account_is_null_for_an_index_address() {
     let metadata = metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new());
-    let blob = metadata_code(
+    let blob = runtime::metadata_code(
         1,
         1,
         frame_metadata::RuntimeMetadataPrefixed(
@@ -1660,14 +1634,8 @@ async fn assert_body_ordering(runtime: &[u8], key: &[u8]) {
         let base = format!(
             "SELECT block, {position}, {value} AS value FROM {relation} WHERE block BETWEEN 4096 AND 4098"
         );
-        let (plan, _statement) = session
-            .prepare(
-                &format!("{base} ORDER BY block"),
-                datafusion::common::ParamValues::List(Vec::new()),
-                false,
-            )
-            .await
-            .unwrap();
+        let (plan, _statement) =
+            session.prepare(&format!("{base} ORDER BY block"), Vec::new(), false).await.unwrap();
         let schema = Arc::new(plan.schema().as_arrow().clone());
         let batches = datafusion::dataframe::DataFrame::new(session.state().clone(), plan)
             .collect()
@@ -1705,10 +1673,7 @@ async fn assert_body_ordering(runtime: &[u8], key: &[u8]) {
             for (limit, offset) in [(0, 0_usize), (1, 0), (1, 1), (2, 0), (2, 1), (3, 0), (1, 2)] {
                 let sql =
                     format!("{base} ORDER BY block {direction} LIMIT {limit} OFFSET {offset}");
-                let (plan, _statement) = session
-                    .prepare(&sql, datafusion::common::ParamValues::List(Vec::new()), false)
-                    .await
-                    .unwrap();
+                let (plan, _statement) = session.prepare(&sql, Vec::new(), false).await.unwrap();
                 let physical = session.state().create_physical_plan(&plan).await.unwrap();
                 let display = datafusion::physical_plan::displayable(physical.as_ref())
                     .indent(true)

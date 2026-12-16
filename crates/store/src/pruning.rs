@@ -1,3 +1,5 @@
+//! The pruning a store keeps: which storage entries and how many finalized blocks.
+
 use core::num::NonZeroU32;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

@@ -115,10 +115,10 @@ impl FileRows {
 
     /// Visits the next delivery that keeps a row, its versions checked and admitted, until
     /// `receive` answers or the input ends.
-    pub(crate) fn visit<T>(
+    pub(crate) fn visit<T, Receive: for<'row> FnMut(&[Version<'row>]) -> Result<Option<T>>>(
         &mut self,
         bound: NonZeroUsize,
-        mut receive: impl for<'row> FnMut(&[Version<'row>]) -> Result<Option<T>>,
+        mut receive: Receive,
     ) -> Result<Option<T>> {
         // Bound: each pass consumes one cursor delivery until the cursor ends or receive answers.
         loop {
@@ -177,13 +177,13 @@ impl FileRows {
 impl Delivery {
     /// Hands one delivery's versions, checked, counted and admitted, to `receive` unless none
     /// is left. `read` is the rows the cursor's passes read for it.
-    fn deliver<'row, T>(
+    fn deliver<'row, T, Receive: FnMut(&[Version<'row>]) -> Result<Option<T>>>(
         &self,
         rows: &mut dyn Iterator<Item = core::result::Result<Version<'row>, StoreError>>,
         read: usize,
         memory: &MemoryReservation,
         last_block: &mut Option<u32>,
-        receive: &mut impl FnMut(&[Version<'row>]) -> Result<Option<T>>,
+        receive: &mut Receive,
     ) -> Result<Option<T>> {
         let (mut versions, _slots) = held(rows, memory)?;
         undeclared(&versions, self.removed.as_deref())?;
@@ -375,7 +375,8 @@ fn require_writes(rows: &[Row], first: u32) -> Result<()> {
 
 struct PointRows<I> {
     index: usize,
-    _charge: Charge,
+    #[expect(dead_code, reason = "holds the point rows against the query budget")]
+    charge: Charge,
     rows: I,
     blocks: Option<RangeInclusive<u32>>,
     first_write: Option<u32>,
@@ -532,10 +533,13 @@ fn file_rows(
         prefix.extend_from_slice(&typed.prefix);
         cursor.restrict_prefix(prefix).map_err(error::external("history"))?;
     }
-    // reason: Scan::execute installs the scan and its counters together.
-    let decoded = scan.zip(counters.as_ref()).map(|(scan, counters)| {
-        MetricBuilder::new(&scan.metrics).counter("blocks_decoded", counters.partition)
-    });
+    // reason: the call to `Scan::execute` installs the scan and its counters together.
+    let decoded = match (scan, counters.as_ref()) {
+        (Some(scan), Some(counters)) => {
+            Some(MetricBuilder::new(&scan.metrics).counter("blocks_decoded", counters.partition))
+        }
+        (None, _) | (Some(_), None) => None,
+    };
     let storage_input = matches!(entry, Entry::Main(_) | Entry::Child(_))
         && typed.is_some_and(|typed| {
             matches!(typed.declared, history::Declared::Storage(_)) && typed.removed.is_none()
@@ -661,7 +665,7 @@ fn point_rows(
     };
     Ok(Box::new(PointRows {
         index,
-        _charge: charge,
+        charge,
         rows,
         blocks: filter_blocks,
         first_write,

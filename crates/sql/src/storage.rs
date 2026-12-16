@@ -124,7 +124,7 @@ impl KeyPart {
         }
         let name = format!("key_{root}");
         let tree = declared.storage().keys.get(root).expect("each reversible hasher has a key");
-        let native = schema::alignment::Declaration::bound(&name, declared.binding(tree)?, charge)
+        let native = schema::alignment::Declaration::bound(&name, &declared.binding(tree)?, charge)
             .map_err(error::external("storage key declaration"))?;
         let domain = schema::alignment::Domain::new_charged(core::slice::from_ref(&native), charge)
             .map_err(error::external("storage key declaration"))?;

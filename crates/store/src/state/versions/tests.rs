@@ -188,7 +188,7 @@ fn key_changes_open_disjoint_segments_only_when_reached() {
     let key = key(0);
     let value = vec![7; 30 << 10];
     let sources = 8_u32;
-    let interval = crate::store::SEGMENT_BLOCKS;
+    let interval = crate::limits::SEGMENT_BLOCKS;
     let first = sources * interval;
     let store = crate::state::kept::tests::segments(
         directory.path(),
@@ -277,7 +277,7 @@ fn late_versions_take_only_their_span() {
     let directory = tempfile::tempdir().unwrap();
     let key = sp_storage::well_known_keys::CODE.to_vec();
     let sources = 8_u32;
-    let interval = crate::store::SEGMENT_BLOCKS;
+    let interval = crate::limits::SEGMENT_BLOCKS;
     let first = sources * interval;
     let last = first + sources * interval - 1;
     let store =

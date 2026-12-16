@@ -10,7 +10,8 @@ use redb::{
 use sp_core::H256;
 
 use crate::error::VersionedArtifact;
-use crate::store::{FileBackend, Roots};
+use crate::store::FileBackend;
+use crate::store::admission::Roots;
 use crate::{Store, StoreError};
 
 /// The most live duplicate identities the store's request ledger keeps. Every row belongs to

@@ -2,9 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::{Array as _, AsArray as _};
-use datafusion::common::ParamValues;
 use parity_scale_codec::Encode as _;
-use shukuzo_test_support::runtime::metadata_code;
 use sp_core::crypto::AccountId32;
 use sp_runtime::generic::Preamble;
 use sp_runtime::{MultiAddress, OpaqueExtrinsic};
@@ -27,7 +25,10 @@ async fn a_batch_spanning_two_metadata_decodes_each_run_under_its_own() {
     });
     assert_ne!(expected_identities[0], expected_identities[1]);
     let state = |spec, metadata: frame_metadata::v15::RuntimeMetadataV15| {
-        BTreeMap::from([(well_known_keys::CODE.to_vec(), metadata_code(spec, 1, metadata.into()))])
+        BTreeMap::from([(
+            well_known_keys::CODE.to_vec(),
+            shukuzo_test_support::runtime::metadata_code(spec, 1, metadata.into()),
+        )])
     };
     let extrinsic = |call: Vec<u8>| {
         let mut bytes = Preamble::<MultiAddress<AccountId32, u32>, [u8; 64], ()>::Bare(4).encode();
@@ -80,7 +81,10 @@ mod upgraded;
 fn upgraded_ledger() -> (impl Sized, Arc<shukuzo_store::Store>) {
     let address = || scale_info::meta_type::<MultiAddress<AccountId32, u32>>();
     let state = |spec, metadata: frame_metadata::v15::RuntimeMetadataV15| {
-        BTreeMap::from([(well_known_keys::CODE.to_vec(), metadata_code(spec, 1, metadata.into()))])
+        BTreeMap::from([(
+            well_known_keys::CODE.to_vec(),
+            shukuzo_test_support::runtime::metadata_code(spec, 1, metadata.into()),
+        )])
     };
     let preamble = Preamble::<MultiAddress<AccountId32, u32>, [u8; 64], ()>::Bare(4).encode();
     let extrinsic = |call: Vec<u8>| {
@@ -112,7 +116,7 @@ async fn refuses_a_change_of_positional_arity() {
          SELECT earlier.value, later.value FROM both earlier CROSS JOIN both later \
          WHERE earlier.block = 4094 AND later.block = 4095",
     ] {
-        let error = session.prepare(sql, ParamValues::List(Vec::new()), false).await.err().unwrap();
+        let error = session.prepare(sql, Vec::new(), false).await.err().unwrap();
         let report = shukuzo_core::error::report(&error);
         for expected in ["Ledger.Store", "4095", "spec 1", "spec 2"] {
             assert!(report.contains(expected), "{report}");
@@ -158,7 +162,7 @@ async fn call_positions_identify_the_written_call_at_every_depth() {
             docs: Vec::new(),
         }]
     };
-    let v1_code = metadata_code(
+    let v1_code = shukuzo_test_support::runtime::metadata_code(
         1,
         1,
         bodies::calling::<wire::InnerV1, wire::OuterV1>(
@@ -167,7 +171,7 @@ async fn call_positions_identify_the_written_call_at_every_depth() {
         )
         .into(),
     );
-    let v2_code = metadata_code(
+    let v2_code = shukuzo_test_support::runtime::metadata_code(
         2,
         1,
         bodies::calling::<wire::InnerV2, wire::OuterV2>(
@@ -197,7 +201,7 @@ async fn call_positions_identify_the_written_call_at_every_depth() {
     let tree = group(vec![group(vec![child(), child()]), child()]);
     let mut signed = Preamble::<MultiAddress<AccountId32, u32>, _, _>::Signed(
         MultiAddress::Id(AccountId32::new([3; 32])),
-        [9u8; 64],
+        [9_u8; 64],
         (),
     )
     .encode();

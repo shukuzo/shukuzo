@@ -174,9 +174,9 @@ type FlatRows = Either<
     (Vec<u8>, ChildRange<crate::state::flat::Row<'static>>, Option<Box<ChildRange<&'static [u8]>>>),
 >;
 
-type FlatRange<V> = redb::Range<'static, crate::state::flat::MainKey, V>;
+type FlatRange<V> = redb::Range<'static, &'static [u8], V>;
 
-type ChildRange<V> = redb::Range<'static, crate::state::flat::ChildKey, V>;
+type ChildRange<V> = redb::Range<'static, (&'static [u8], &'static [u8]), V>;
 
 /// A flat row's key and value guards, for either trie namespace.
 type FlatHead = Either<
@@ -209,7 +209,7 @@ fn flat_value(row: &FlatHead) -> crate::state::flat::Row<'_> {
 fn flat_bytes<'row>(
     view: &'row crate::store::view::View,
     row: &'row FlatHead,
-) -> Result<crate::state::flat::Value<'row>, StoreError> {
+) -> Result<crate::state::flat::Payload<'row>, StoreError> {
     match row {
         Either::Left((key, head)) => {
             crate::state::flat::value(view.values()?, key.value(), &head.value())
@@ -234,7 +234,7 @@ impl FlatPosition {
     }
 
     /// The value and hash bit of the selected row.
-    pub(crate) fn value(&self) -> Result<crate::state::flat::Value<'_>, StoreError> {
+    pub(crate) fn value(&self) -> Result<crate::state::flat::Payload<'_>, StoreError> {
         flat_bytes(&self.view, &self.row)
     }
 
@@ -1202,7 +1202,7 @@ impl Keys<'_> {
         let (prefix, to) = (frame.prefix, frame.to);
         let window = self.window;
         // Bound: pass runs until a wanted version, the upper bound, EOF or an error.
-        self.head = loop {
+        let head = loop {
             let Some(at) = self.next else { break None };
             // reason: a run with no version this source serves is passed without loading it,
             // unless its key ends the walk; the walk reaches only keys at or after the prefix, so
@@ -1241,6 +1241,7 @@ impl Keys<'_> {
                 break Some(walked);
             }
         };
+        self.head = head;
         Ok(())
     }
 
@@ -1571,7 +1572,7 @@ impl Indexed {
         let (prefix, to) = (frame.prefix, frame.to);
         let boundary = frame.boundary;
         // Bound: exclude each key until a version wins, the range ends or an error occurs.
-        self.head = loop {
+        let head = loop {
             let Some((key, places)) = self
                 .keys
                 .range::<[u8], _>((self.from.as_ref().map(Vec::as_slice), Bound::Unbounded))
@@ -1623,6 +1624,7 @@ impl Indexed {
                 break Some(chosen);
             }
         };
+        self.head = head;
         Ok(())
     }
 
@@ -1828,8 +1830,6 @@ impl<R: StorageRow + handout::Handout<R>> Iterator for Rows<R> {
     }
 }
 
-/// What a batch holds per key it returns, out of the module's scope so a row's own methods stay
-/// unambiguous.
 pub(crate) mod handout;
 
 /// A cursor's next batch and the reads it made, `None` once it ended.
@@ -4107,12 +4107,12 @@ pub(crate) mod tests {
     }
 
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
     use std::collections::BTreeSet;
 
     use frame_decode::storage;
 
     use super::*;
+    use crate::limits;
 
     /// The first batch of `Rows` for `request`, at its block over the store's current publication.
     pub(crate) fn read(store: &crate::Store, request: Request) -> Batch<file::Row> {
@@ -4168,12 +4168,12 @@ pub(crate) mod tests {
         write.commit().unwrap();
         let generation = crate::generation::Generation::new(Arc::new(event_listener::Event::new()));
         let changes = [Arc::new(
-            crate::changes::Changes::new(
+            crate::changes::Changes::try_new(
                 1,
                 sp_storage::StateVersion::V1,
                 vec![(keys[1].clone(), Some(vec![9])), (keys[3].clone(), Some(large))],
                 Vec::new(),
-                Vec::new(),
+                &[],
             )
             .unwrap(),
         )];
@@ -4331,7 +4331,7 @@ pub(crate) mod tests {
             vec![index; if index.is_multiple_of(2) { crate::state::flat::BOUND + 8 } else { 1 }]
         };
         let held = || {
-            crate::changes::Changes::new(
+            crate::changes::Changes::try_new(
                 1,
                 sp_storage::StateVersion::V1,
                 vec![
@@ -4340,7 +4340,7 @@ pub(crate) mod tests {
                     (keys[5].clone(), Some(vec![5; crate::state::flat::BOUND + 8])),
                 ],
                 Vec::new(),
-                Vec::new(),
+                &[],
             )
             .unwrap()
         };
@@ -4427,12 +4427,12 @@ pub(crate) mod tests {
                         assert!(removed.unwrap().is_some());
                     }
                 },
-                crate::changes::Changes::new(
+                crate::changes::Changes::try_new(
                     1,
                     sp_storage::StateVersion::V1,
                     Vec::new(),
                     Vec::new(),
-                    Vec::new(),
+                    &[],
                 )
                 .unwrap(),
                 Entry::Child(b"child".to_vec().into()),
@@ -6228,7 +6228,7 @@ pub(crate) mod tests {
                 _ => vec![(key(7), Some(Vec::from(number.to_le_bytes())))],
             };
             let _ = history.commit(writes, Vec::new());
-            if (number + 1).is_multiple_of(crate::store::SEGMENT_BLOCKS) {
+            if (number + 1).is_multiple_of(limits::SEGMENT_BLOCKS) {
                 crate::store::tests::drain(&history.store);
             }
             if number == 96 {
@@ -6240,7 +6240,7 @@ pub(crate) mod tests {
         assert!(history.store.core().published.load_full().published.indexes.is_empty());
         assert_flat_scan_matches_exact(&history, &prefix);
         // Range 2: drain one full segment past `applied` (127), then verify before and after reopen.
-        for number in 2 * blocks_per_file..2 * blocks_per_file + crate::store::SEGMENT_BLOCKS + 6 {
+        for number in 2 * blocks_per_file..2 * blocks_per_file + limits::SEGMENT_BLOCKS + 6 {
             let writes = match number {
                 135 => {
                     vec![(key(5), Some(Vec::from(b"r2-k5"))), (key(6), Some(Vec::from(b"r2-k6")))]
@@ -6248,7 +6248,7 @@ pub(crate) mod tests {
                 _ => vec![(key(7), Some(Vec::from(number.to_le_bytes())))],
             };
             let _ = history.commit(writes, Vec::new());
-            if (number + 1).is_multiple_of(crate::store::SEGMENT_BLOCKS) {
+            if (number + 1).is_multiple_of(limits::SEGMENT_BLOCKS) {
                 crate::store::tests::drain(&history.store);
             }
         }

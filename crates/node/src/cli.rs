@@ -249,7 +249,6 @@ pub struct RateLimit {
 }
 
 /// The keystore password (`--password` or `--password-filename`).
-#[derive(Debug, Clone)]
 pub enum Password {
     /// No password.
     None,
@@ -259,8 +258,14 @@ pub enum Password {
     File(PathBuf),
 }
 
+impl fmt::Debug for Password {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Password(<redacted>)")
+    }
+}
+
 /// The node's keystore location and password.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Keystore {
     pub path: Option<PathBuf>,
     pub password: Password,
@@ -276,7 +281,7 @@ pub struct Ports {
 }
 
 /// The service command: what the node cannot know about where and how it follows the chain.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Run {
     pub chain: Chain,
     pub base: Directory,

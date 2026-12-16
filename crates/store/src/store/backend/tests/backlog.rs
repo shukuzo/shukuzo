@@ -1,11 +1,11 @@
 //! A held import waits while the finalized blocks the drain has not applied and the held blocks
-//! reach `BACKLOG_BLOCKS` with a generation frozen, and resumes when the drain lowers them.
+//! reach `limits::BACKLOG_BLOCKS` with a generation frozen, and resumes when the drain lowers them.
 
 use sc_client_api::backend::NewBlockState;
 use shukuzo_core::block::Header;
 
 use crate::store::backend::tests::{self, Signed};
-use crate::{Store, StoreError, store, unfinalized};
+use crate::{Store, StoreError, limits, store};
 
 /// The finalized blocks the drain has not applied plus the held blocks.
 fn backlog(store: &Store) -> usize {
@@ -25,13 +25,13 @@ fn next(chain: &Signed, store: &Store, headers: &mut Vec<Header>) -> Result<(), 
         chain.child(store, parent, (b"backlog", Vec::from(parent.number.to_le_bytes())), &[]);
     tests::import(store, &header, changes, Vec::new(), NewBlockState::Best)?;
     headers.push(header);
-    assert!(backlog(store) <= store::BACKLOG_BLOCKS);
+    assert!(backlog(store) <= limits::BACKLOG_BLOCKS);
     Ok(())
 }
 
 /// With nothing frozen, an import past the held limit commits the rest of the segment above the
 /// committed head, which GRANDPA's head does not follow; with a generation frozen and the backlog
-/// at `BACKLOG_BLOCKS`, the import waits, and the drain resumes it.
+/// at `limits::BACKLOG_BLOCKS`, the import waits, and the drain resumes it.
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -43,17 +43,17 @@ fn held_import_waits_for_the_drain() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = chain.open(directory.path(), None);
     let blocks_per_file = usize::try_from(store.chain().blocks_per_file()).unwrap();
-    assert!(blocks_per_file > store::BACKLOG_BLOCKS + 64);
+    assert!(blocks_per_file > limits::BACKLOG_BLOCKS + 64);
     let mut headers = vec![chain.headers[0].clone()];
-    for _ in 0..unfinalized::UNFINALIZED_BLOCKS {
+    for _ in 0..limits::UNFINALIZED_BLOCKS {
         next(&chain, &store, &mut headers).unwrap();
     }
     next(&chain, &store, &mut headers).unwrap();
-    let segment = store::SEGMENT_BLOCKS;
+    let segment = limits::SEGMENT_BLOCKS;
     let first = usize::try_from(segment - 1 - headers[0].number % segment).unwrap();
     assert_eq!(store.head(), Some((headers[first].number, headers[first].hash())));
     assert_eq!(store.finalized_head(), Some((headers[0].number, headers[0].hash())));
-    assert_eq!(store.tree.read().len(), unfinalized::UNFINALIZED_BLOCKS + 1 - first);
+    assert_eq!(store.tree.read().len(), limits::UNFINALIZED_BLOCKS + 1 - first);
     assert_eq!(store.core.import_waits.get(), 0);
 
     // The first batch finalizes the committed segment, which drains; the second spans two whole
@@ -70,11 +70,11 @@ fn held_import_waits_for_the_drain() {
     let batch = route(&headers, first + 1..=last);
     tests::finalize(&store, &batch, chain.justify(&headers[last]), Vec::new()).unwrap();
     assert_eq!(store.overlay.read().undrained(), (69, true));
-    // Bound: each pass imports one block with drain withheld until `backlog(&store)` reaches `BACKLOG_BLOCKS`.
-    while backlog(&store) < store::BACKLOG_BLOCKS {
+    // Bound: each pass adds one block to the backlog until it reaches `limits::BACKLOG_BLOCKS`.
+    while backlog(&store) < limits::BACKLOG_BLOCKS {
         next(&chain, &store, &mut headers).unwrap();
     }
-    assert!(store.tree.read().len() < unfinalized::UNFINALIZED_BLOCKS);
+    assert!(store.tree.read().len() < limits::UNFINALIZED_BLOCKS);
     assert_eq!(store.core.import_waits.get(), 0);
     let mut resumed = headers.clone();
     headers = std::thread::scope(|scope| {
@@ -85,7 +85,7 @@ fn held_import_waits_for_the_drain() {
             std::thread::yield_now();
         }
         assert!(!waiting.is_finished());
-        assert_eq!(backlog(&store), store::BACKLOG_BLOCKS);
+        assert_eq!(backlog(&store), limits::BACKLOG_BLOCKS);
         store::tests::drain(&store);
         waiting.join().unwrap().unwrap()
     });
@@ -94,5 +94,5 @@ fn held_import_waits_for_the_drain() {
         sp_blockchain::HeaderBackend::info(&*store).best_hash,
         headers.last().unwrap().hash()
     );
-    assert!(backlog(&store) < store::BACKLOG_BLOCKS);
+    assert!(backlog(&store) < limits::BACKLOG_BLOCKS);
 }

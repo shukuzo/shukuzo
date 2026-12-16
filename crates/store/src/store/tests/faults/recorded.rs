@@ -19,13 +19,13 @@ use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::Backend as _;
 use sp_storage::StateVersion;
 
-use crate::Store;
 use crate::file::{self, Kind};
 use crate::store::backend::tests::{self, Signed};
 use crate::store::tests::faults::{self, Disk, Image, PowerLoss, Reference, SplitMix64};
 use crate::store::tests::finalization::snapshot;
 use crate::store::tests::recovery::Recovery;
 use crate::sync::testing::Observer;
+use crate::{Store, limits};
 
 type Sites = BTreeSet<(&'static str, u32, u32)>;
 const SITE_SEED: u64 = 1 << 32;
@@ -379,7 +379,7 @@ fn import_and_close_recover_at_every_sync() {
     eprintln!("{calls} sync cuts across import and close: {paths:?}");
 }
 
-fn open_gap(chain: impl Into<crate::chain::Request>, path: &Path) -> Arc<Store> {
+fn open_gap(chain: crate::chain::Request, path: &Path) -> Arc<Store> {
     crate::testing::open(
         path,
         chain,
@@ -419,11 +419,11 @@ fn recover_gap(
     headers: &[Header],
     seed: u64,
 ) -> Option<usize> {
-    let store = open_gap(Arc::clone(input), path);
+    let store = open_gap(crate::chain::Request::from(Arc::clone(input)), path);
     faults::intact(&store, seed);
     let restarted = gap_prefix(&store, headers, seed);
     crate::availability::tests::assert_intervals(&store);
-    faults::gap(chain, &store, headers, crate::store::SEGMENT_BLOCKS.try_into().unwrap()).unwrap();
+    faults::gap(chain, &store, headers, limits::SEGMENT_BLOCKS.try_into().unwrap()).unwrap();
     // reason: the test store's history stops at its checkpoint, so backfill completes there, its
     // lowest block, with every supplied block kept and no SDK gap reported.
     assert_eq!(store.info().block_gap, None, "seed {seed}");
@@ -452,7 +452,8 @@ fn gap_images_survive_power_loss() {
 
     let directory = shukuzo_test_utils::directory::scratch();
     let power = PowerLoss::new(directory.path());
-    let store = open_gap(Arc::clone(&input), &directory.path().join("store"));
+    let store =
+        open_gap(crate::chain::Request::from(Arc::clone(&input)), &directory.path().join("store"));
     faults::gap(&chain, &store, &headers, 1).unwrap();
     assert_eq!(store.info().block_gap, None);
     let calls = power.calls();
@@ -526,7 +527,10 @@ fn gap_images_survive_power_loss() {
     power.record(capture);
     let mut store = None;
     let driven = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-        store = Some(open_gap(Arc::clone(&input), &source.path().join("store")));
+        store = Some(open_gap(
+            crate::chain::Request::from(Arc::clone(&input)),
+            &source.path().join("store"),
+        ));
         faults::gap(&chain, store.as_ref().unwrap(), &headers, 1).unwrap();
         assert_eq!(power.calls(), calls, "recording changed the gap sync schedule");
     }));
@@ -823,7 +827,7 @@ fn history(
     for (_, record) in &opened[8..] {
         let blocks = record.range.blocks();
         assert_eq!(*blocks.start(), next);
-        assert_eq!(blocks.end() % crate::store::SEGMENT_BLOCKS, crate::store::SEGMENT_BLOCKS - 1);
+        assert_eq!(blocks.end() % limits::SEGMENT_BLOCKS, limits::SEGMENT_BLOCKS - 1);
         next = blocks.end() + 1;
     }
     let receiver_path = root.join("receiver");

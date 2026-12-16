@@ -20,8 +20,7 @@ use sp_core::H256;
 
 use crate::changes::{Changes, StorageRows};
 use crate::nodes::head::Head;
-use crate::store::SEGMENT_BLOCKS;
-use crate::{block, generation};
+use crate::{block, generation, limits};
 
 /// The most items of a node. Over the writes of Finney blocks 3,317,760 to 3,318,783, nodes of 8
 /// and of 16 items take 1.59 and 1.17 times the instructions of 32 to drain, up to 6 % more to
@@ -583,8 +582,8 @@ struct Payload {
 type Run = Arc<[Arc<Payload>]>;
 
 /// A drained block and the blocks above it on one branch, in runs. The first run starts above the
-/// base and each other run at a multiple of [`SEGMENT_BLOCKS`], where a generation starts. A child
-/// shares every run but its parent's last.
+/// base and each other run at a multiple of [`limits::SEGMENT_BLOCKS`], where a generation starts.
+/// A child shares every run but its parent's last.
 #[derive(Clone)]
 struct Path {
     base: Arc<block::Key>,
@@ -594,9 +593,9 @@ struct Path {
 impl Path {
     /// The block at `number`, or none where the path holds no block of that height.
     fn get(&self, number: u32) -> Option<&Arc<Payload>> {
-        let (first, segment) = (self.base.number + 1, number / SEGMENT_BLOCKS);
-        let passed = segment.checked_sub(first / SEGMENT_BLOCKS)?;
-        let start = first.max(segment * SEGMENT_BLOCKS);
+        let (first, segment) = (self.base.number + 1, number / limits::SEGMENT_BLOCKS);
+        let passed = segment.checked_sub(first / limits::SEGMENT_BLOCKS)?;
+        let start = first.max(segment * limits::SEGMENT_BLOCKS);
         let run = self.runs.get(crate::state::widen(passed))?;
         run.get(crate::state::widen(number.checked_sub(start)?))
     }
@@ -613,7 +612,7 @@ impl Path {
     fn with(&self, block: Arc<Payload>) -> Self {
         let above = self.last().number + 1;
         assert_eq!(block.at.number, above, "a child lies one block above its parent");
-        let starts_run = block.at.number.is_multiple_of(SEGMENT_BLOCKS);
+        let starts_run = block.at.number.is_multiple_of(limits::SEGMENT_BLOCKS);
         let mut runs = Vec::with_capacity(self.runs.len() + 1);
         runs.extend_from_slice(&self.runs);
         match runs.last_mut() {
@@ -626,9 +625,9 @@ impl Path {
     /// This path over `base`, a block of it below its last, whose drain `sweep` is.
     fn over(&self, base: &Arc<block::Key>, sweep: &mut Sweep) -> Self {
         let (first, above) = (self.base.number + 1, base.number + 1);
-        let segment = above / SEGMENT_BLOCKS;
-        let start = first.max(segment * SEGMENT_BLOCKS);
-        let left = self.runs.get(crate::state::widen(segment - first / SEGMENT_BLOCKS)..);
+        let segment = above / limits::SEGMENT_BLOCKS;
+        let start = first.max(segment * limits::SEGMENT_BLOCKS);
+        let left = self.runs.get(crate::state::widen(segment - first / limits::SEGMENT_BLOCKS)..);
         let Some([cut, rest @ ..]) = left else {
             unreachable!("a path keeps the run of the block above a base below its last");
         };

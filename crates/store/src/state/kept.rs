@@ -307,7 +307,7 @@ impl<R: StorageRow> HistoryRows<R> {
     }
 
     /// The value of the head row at the current position.
-    pub(crate) fn flat_value(&self) -> Result<crate::state::flat::Value<'_>, StoreError> {
+    pub(crate) fn flat_value(&self) -> Result<crate::state::flat::Payload<'_>, StoreError> {
         self.flat_position().value()
     }
 
@@ -562,7 +562,9 @@ impl<R: StorageRow> HistoryRows<R> {
         R: StorageRow<Value = StorageBytes<Vec<u8>>>,
     {
         Ok(match row {
-            PositionedRow::Ready { key, value } => (key, crate::nodes::head::stored(&value)),
+            PositionedRow::Ready { key, value } => {
+                (key, crate::nodes::head::stored(&value.as_slice()))
+            }
             PositionedRow::File { key, value } => {
                 let stored = match &value {
                     Some(walked) => walked.value(),
@@ -1148,7 +1150,7 @@ impl Selections {
 }
 
 /// A child trie table read by encoded key.
-type ChildTable<V> = redb::ReadOnlyTable<Stored<crate::state::flat::ChildKey>, V>;
+type ChildTable<V> = redb::ReadOnlyTable<Stored<(&'static [u8], &'static [u8])>, V>;
 
 /// A child entry's flat tables, `values` and `graves` opened by the first read that needs them,
 /// and the encoded key of its last read: its prefixed child storage key and the key.
@@ -1164,9 +1166,10 @@ struct ChildFlat {
 /// `table` of the child tries, read by encoded key.
 fn child_table<V: redb::Value + 'static>(
     published: &Committed,
-    table: redb::TableDefinition<'_, crate::state::flat::ChildKey, V>,
+    table: redb::TableDefinition<'_, (&'static [u8], &'static [u8]), V>,
 ) -> Result<ChildTable<V>, StoreError> {
-    let table = redb::TableDefinition::<Stored<crate::state::flat::ChildKey>, V>::new(table.name());
+    let table =
+        redb::TableDefinition::<Stored<(&'static [u8], &'static [u8])>, V>::new(table.name());
     Ok(published.published.view.read.open_table(table)?)
 }
 
@@ -1685,6 +1688,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::changes::Changes;
     use crate::generation::{Generation, KeyRef};
+    use crate::limits;
 
     impl Publication {
         /// A per-call reader's, starting at the current publication.
@@ -2026,12 +2030,12 @@ pub(crate) mod tests {
         generation
             .append(&[
                 Arc::new(
-                    Changes::new(
+                    Changes::try_new(
                         1,
                         sp_storage::StateVersion::V1,
                         Vec::new(),
                         Vec::new(),
-                        vec![
+                        &[
                             (
                                 Entry::of(&prefix).into_owned(),
                                 Some(StorageBytes::inline(leaf(64, 2))),
@@ -2042,12 +2046,12 @@ pub(crate) mod tests {
                     .unwrap(),
                 ),
                 Arc::new(
-                    Changes::new(
+                    Changes::try_new(
                         2,
                         sp_storage::StateVersion::V1,
                         Vec::new(),
                         Vec::new(),
-                        vec![
+                        &[
                             (
                                 Entry::of(&prefix).into_owned(),
                                 Some(StorageBytes::inline(leaf(64, 3))),
@@ -2108,12 +2112,12 @@ pub(crate) mod tests {
         write.commit().unwrap();
         let generation = Generation::new(Arc::new(event_listener::Event::new()));
         let changes = [Arc::new(
-            Changes::new(
+            Changes::try_new(
                 1,
                 sp_storage::StateVersion::V1,
                 vec![(b"changed".to_vec(), Some(vec![3])), (b"gone".to_vec(), None)],
                 Vec::new(),
-                Vec::new(),
+                &[],
             )
             .unwrap(),
         )];
@@ -2570,7 +2574,7 @@ pub(crate) mod tests {
         headers: &[shukuzo_core::block::Header],
     ) {
         let last = headers.last().unwrap();
-        crate::store::tests::finalize(
+        crate::store::backend::tests::finalize(
             store,
             &headers.iter().collect::<Vec<_>>(),
             chain.justify(last),
@@ -3377,7 +3381,7 @@ pub(crate) mod tests {
         assert_eq!(registry(&store), before);
     }
 
-    /// A store whose file range of `sources` x `SEGMENT_BLOCKS` blocks is held as that many
+    /// A store whose file range of `sources` x `limits::SEGMENT_BLOCKS` blocks is held as that many
     /// unmerged segments, each written by `rows` over its own blocks.
     pub(crate) fn segments<F: FnMut(u32, u32) -> Vec<crate::close::tests::Change>>(
         directory: &std::path::Path,
@@ -3385,7 +3389,7 @@ pub(crate) mod tests {
         bootstrap: Vec<(Vec<u8>, Option<Vec<u8>>)>,
         mut rows: F,
     ) -> Arc<crate::Store> {
-        let interval = crate::store::SEGMENT_BLOCKS;
+        let interval = limits::SEGMENT_BLOCKS;
         let blocks = sources * interval;
         let mut chain = crate::store::tests::Signed::bootstrapped(vec![(None, bootstrap)]);
         chain.blocks_per_file = blocks;
@@ -3423,7 +3427,7 @@ pub(crate) mod tests {
     #[test]
     fn dense_hot_key_points_read_one_segment_whatever_precedes_it() {
         let sources = 16;
-        let interval = crate::store::SEGMENT_BLOCKS;
+        let interval = limits::SEGMENT_BLOCKS;
         let blocks = sources * interval;
         let key = [[0x2A; 32].as_slice(), b"hot"].concat();
         let directory = shukuzo_test_utils::directory::scratch();
@@ -3472,7 +3476,7 @@ pub(crate) mod tests {
 
     #[test]
     fn positioned_points_reuse_the_captured_segment_reader() {
-        let interval = crate::store::SEGMENT_BLOCKS;
+        let interval = limits::SEGMENT_BLOCKS;
         let key = [[0x2A; 32].as_slice(), b"hot"].concat();
         let directory = shukuzo_test_utils::directory::scratch();
         let store =
@@ -3605,7 +3609,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_state_opens_no_reader_for_a_key_excluded_by_kept_fences() {
-        let segment = crate::store::SEGMENT_BLOCKS;
+        let segment = limits::SEGMENT_BLOCKS;
         let keys: Vec<_> = (0..16_u8).map(|key| [[0x5E; 32].as_slice(), &[key]].concat()).collect();
         let mut history = crate::store::drain::tests::History::new(segment, Vec::new());
         for number in segment..2 * segment {
@@ -3620,7 +3624,7 @@ pub(crate) mod tests {
         history.store.close_all().unwrap();
 
         let store = &history.store;
-        let block = crate::store::SEGMENT_BLOCKS + 8;
+        let block = limits::SEGMENT_BLOCKS + 8;
         let warm = state(store, block);
         assert_eq!(warm.storage(&keys[0]).unwrap(), Some(vec![0; 8]));
         drop(warm);
@@ -3743,7 +3747,7 @@ pub(crate) mod tests {
     /// heap its iteration allocated at its peak beyond what the page cache charged itself, and
     /// its rows.
     fn merged(sources: u32) -> (usize, usize, usize) {
-        let interval = crate::store::SEGMENT_BLOCKS;
+        let interval = limits::SEGMENT_BLOCKS;
         let prefix = [0x5E_u8; 32];
         let key = |index: u32| [prefix.as_slice(), &index.to_be_bytes()].concat();
         let directory = shukuzo_test_utils::directory::scratch();
@@ -3835,7 +3839,7 @@ pub(crate) mod tests {
     /// and row: four incompressible 1 MiB versions of one key in one segment merge within it.
     #[test]
     fn indexed_merge_rows_fit_their_charge() {
-        let interval = crate::store::SEGMENT_BLOCKS;
+        let interval = limits::SEGMENT_BLOCKS;
         let prefix = [0x6B_u8; 32];
         let key = [prefix.as_slice(), b"large"].concat();
         let mut state = 0x9E37_79B9_7F4A_7C15_u64;

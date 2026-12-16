@@ -404,9 +404,9 @@ fn recovery_required_future_request_ledger_preserves_reserved_sends_and_database
         let expected = "request ledger version 2 is not version 1, the one this binary opens; \
          keep the store as it is and open it with a Shukuzo at least as new as the one that wrote it";
         let roots = if recovery_required {
-            crate::store::Roots::Verified
+            crate::store::admission::Roots::Verified
         } else {
-            crate::store::Roots::Opening
+            crate::store::admission::Roots::Opening
         };
         let error = crate::execution::admit_directory(&store.core().directory, roots).unwrap_err();
         let StoreError::ExecutionEntry { path: refused, cause } = error else {

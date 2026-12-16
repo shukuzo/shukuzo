@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use arrow::array::AsArray as _;
 use arrow::datatypes::UInt32Type;
-use datafusion::common::ParamValues;
 use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
 use datafusion::physical_plan::ExecutionPlan;
 use futures::StreamExt as _;
@@ -43,7 +42,7 @@ async fn arm_catalogs_follow_the_session_block(built: &slice::Built) {
             assert_eq!(rows, [serde_json::json!({"latest": block}).to_string()], "{sql}");
         }
         let sql = format!("SELECT block FROM {relation} WHERE block = 8870605");
-        let error = earlier.prepare(&sql, ParamValues::List(Vec::new()), false).await.unwrap_err();
+        let error = earlier.prepare(&sql, Vec::new(), false).await.unwrap_err();
         assert!(
             crate::error::wording(&error)
                 .to_string()
@@ -52,7 +51,7 @@ async fn arm_catalogs_follow_the_session_block(built: &slice::Built) {
         );
         assert!(!answer(&later, &sql).await.0.is_empty(), "{sql}");
         let sql = format!("SELECT block FROM {relation} VERSION AS OF 9999999");
-        let error = later.prepare(&sql, ParamValues::List(Vec::new()), false).await.unwrap_err();
+        let error = later.prepare(&sql, Vec::new(), false).await.unwrap_err();
         assert_eq!(
             crate::error::wording(&error).to_string(),
             format!("{relation} VERSION AS OF 9999999: this session reads up to block 8870605.")
@@ -98,7 +97,7 @@ async fn metagraph_discovery_distinguishes_bootstrap_from_typed_history(built: &
             .unwrap();
         let session = Session::new(&Head::new(Arc::clone(&built.store)), head, 64 << 20).unwrap();
         let error = session
-            .prepare(latest, ParamValues::List(Vec::new()), false)
+            .prepare(latest, Vec::new(), false)
             .await
             .expect_err("the slice has no headers between genesis and its first block");
         assert_eq!(
@@ -108,8 +107,7 @@ async fn metagraph_discovery_distinguishes_bootstrap_from_typed_history(built: &
             )
         );
         let (tables, _) = answer(&session, discovery).await;
-        let prepared =
-            session.prepare(sql, ParamValues::List(Vec::new()), false).await.map(|(plan, _)| plan);
+        let prepared = session.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan);
         if number == first {
             assert!(tables.is_empty(), "{tables:?}");
             let error = prepared.unwrap_err();
@@ -147,11 +145,7 @@ async fn metagraph_discovery_distinguishes_bootstrap_from_typed_history(built: &
 
 /// The answer in output order and the physical plan that measured its reads.
 async fn observed(session: &Session, sql: &str) -> (Vec<String>, Arc<dyn ExecutionPlan>) {
-    let plan = session
-        .prepare(sql, ParamValues::List(Vec::new()), false)
-        .await
-        .map(|(plan, _)| plan)
-        .unwrap();
+    let plan = session.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap();
     let plan = session.state().create_physical_plan(&plan).await.unwrap();
     let batches = datafusion::physical_plan::collect(Arc::clone(&plan), session.state().task_ctx())
         .await
@@ -276,7 +270,7 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
             let storage = declaration.storage();
             let key_decl = shukuzo_core::schema::alignment::Declaration::bound(
                 "key_0",
-                declaration.binding(&storage.keys[0]).unwrap(),
+                &declaration.binding(&storage.keys[0]).unwrap(),
                 &mut charge,
             )
             .unwrap();
@@ -366,11 +360,7 @@ async fn statements_answer_alike_whatever_the_filters(built: &slice::Built) {
 
 /// Every node's name and output partition count in `sql`'s physical plan.
 pub(crate) async fn partitions(session: &Session, sql: &str) -> Vec<(String, usize)> {
-    let plan = session
-        .prepare(sql, ParamValues::List(Vec::new()), false)
-        .await
-        .map(|(plan, _)| plan)
-        .unwrap();
+    let plan = session.prepare(sql, Vec::new(), false).await.map(|(plan, _)| plan).unwrap();
     let plan = session.state().create_physical_plan(&plan).await.unwrap();
     nodes(&plan)
 }
@@ -441,11 +431,7 @@ async fn scans_keep_sql_rows_and_global_limits(built: &slice::Built) {
     let invalid = format!(
         "SELECT extrinsic FROM extrinsics WHERE block BETWEEN {first} AND {missing} LIMIT 1"
     );
-    let error = session
-        .prepare(&invalid, ParamValues::List(Vec::new()), false)
-        .await
-        .map(|_| ())
-        .unwrap_err();
+    let error = session.prepare(&invalid, Vec::new(), false).await.map(|_| ()).unwrap_err();
     assert_eq!(
         crate::error::wording(&error).to_string(),
         format!(
@@ -500,7 +486,7 @@ async fn dropping_body_stream_refunds_its_reservation(built: &slice::Built) {
     let sql = format!(
         "SELECT block, extrinsic, address FROM extrinsics WHERE block BETWEEN {first} AND {last}"
     );
-    let mut stream = session.stream(&sql, ParamValues::List(Vec::new())).await.unwrap();
+    let mut stream = session.stream(&sql, Vec::new()).await.unwrap();
     let batch = stream.next().await.unwrap().unwrap();
     let starts = observed.starts.load(Ordering::SeqCst);
     assert!(starts > 0);
@@ -551,7 +537,7 @@ async fn assert_extrinsic_source_order(session: &Session) {
         "SELECT block FROM extrinsics WHERE block BETWEEN {} AND {} ORDER BY block DESC",
         blocks[0].header.number, blocks[1].header.number
     );
-    let (logical, _) = session.prepare(&sql, ParamValues::List(Vec::new()), false).await.unwrap();
+    let (logical, _) = session.prepare(&sql, Vec::new(), false).await.unwrap();
     let physical = session.state().create_physical_plan(&logical).await.unwrap();
     let mut scans = 0;
     let _ = physical
@@ -586,7 +572,7 @@ async fn extrinsic_bounds_follow_written_columns_and_occurrences(built: &slice::
         "SELECT count(*) AS n FROM extrinsics e JOIN (SELECT 1 AS n) k ON e.block = 8870600 WHERE e.extrinsic = 0",
         "SELECT count(*) AS n FROM public.extrinsics WHERE public.extrinsics.block = 8870600 AND extrinsic = 0",
     ] {
-        if let Err(error) = session.prepare(sql, ParamValues::List(Vec::new()), false).await {
+        if let Err(error) = session.prepare(sql, Vec::new(), false).await {
             failures.push(format!("{sql}: {error}"));
             continue;
         }
@@ -611,7 +597,7 @@ async fn correlated_fields_reach_the_engine(built: &slice::Built) {
         "SELECT count((SELECT e.address)) FROM extrinsics e WHERE e.block = 8870600",
         "SELECT count((SELECT e.value)) FROM calls.Timestamp.set e WHERE e.block = 8870600",
     ] {
-        let (plan, _) = session.prepare(sql, ParamValues::List(Vec::new()), false).await.unwrap();
+        let (plan, _) = session.prepare(sql, Vec::new(), false).await.unwrap();
         let error = session.state().create_physical_plan(&plan).await.unwrap_err();
         assert!(
             error.to_string().contains("does not support logical expression ScalarSubquery"),
@@ -661,7 +647,7 @@ async fn history_refusals_name_the_missing_block_or_declaration(built: &slice::B
     ];
     let mut failures = Vec::new();
     for (sql, expected) in cases {
-        match session.prepare(sql, ParamValues::List(Vec::new()), false).await {
+        match session.prepare(sql, Vec::new(), false).await {
             Ok(_) => failures.push(format!("{sql}: unexpectedly planned")),
             Err(error) => {
                 let message = crate::error::wording(&error).to_string();
