@@ -9125,15 +9125,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_spanned"
-version = "1.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
-dependencies = [
- "serde_core",
-]
-
-[[package]]
 name = "serde_with"
 version = "3.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9254,6 +9245,7 @@ dependencies = [
  "prost 0.14.4",
  "rayon",
  "redb",
+ "rustix 1.1.6",
  "rustyline",
  "sc-block-builder",
  "sc-chain-spec",
@@ -9404,6 +9396,7 @@ dependencies = [
  "schnellru",
  "serde_json",
  "shukuzo-test-utils",
+ "shukuzo-wasm-form",
  "shukuzo-wasm-memory",
  "sp-core",
  "sp-crypto-ec-utils",
@@ -9901,6 +9894,14 @@ dependencies = [
  "tokio",
  "wasmtime-runtime",
  "zstd 0.13.4",
+]
+
+[[package]]
+name = "shukuzo-wasm-form"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "wasmtime 50.0.3",
 ]
 
 [[package]]
@@ -11334,24 +11335,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc1beb996b9d83529a9e75c17a1686767d148d70663143c7854d8b4a09ced362"
 dependencies = [
  "serde",
- "serde_spanned 0.6.9",
+ "serde_spanned",
  "toml_datetime 0.6.11",
  "toml_edit 0.22.27",
-]
-
-[[package]]
-name = "toml"
-version = "1.2.1+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5755c51863cdac711f1956baf8eb9588e060755f7d3c4c979e70ea1e1f32cd7"
-dependencies = [
- "indexmap 2.14.2",
- "serde_core",
- "serde_spanned 1.1.3",
- "toml_datetime 1.1.3+spec-1.1.0",
- "toml_parser",
- "toml_writer",
- "winnow 1.0.3",
 ]
 
 [[package]]
@@ -11373,15 +11359,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "toml_datetime"
-version = "1.1.3+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
-dependencies = [
- "serde_core",
-]
-
-[[package]]
 name = "toml_edit"
 version = "0.22.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11389,7 +11366,7 @@ checksum = "41fe8c660ae4257887cf66394862d21dbca4a6ddd26f04a3560410406a2f819a"
 dependencies = [
  "indexmap 2.14.2",
  "serde",
- "serde_spanned 0.6.9",
+ "serde_spanned",
  "toml_datetime 0.6.11",
  "toml_write",
  "winnow 0.7.13",
@@ -11421,12 +11398,6 @@ name = "toml_write"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
-
-[[package]]
-name = "toml_writer"
-version = "1.2.0+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tonic"
@@ -12206,7 +12177,6 @@ dependencies = [
  "target-lexicon 0.13.6",
  "wasmparser 0.261.0",
  "wasmtime-environ 50.0.3",
- "wasmtime-internal-cache",
  "wasmtime-internal-core",
  "wasmtime-internal-cranelift",
  "wasmtime-internal-fiber",
@@ -12330,26 +12300,6 @@ dependencies = [
  "wasmprinter",
  "wasmtime-internal-component-util",
  "wasmtime-internal-core",
-]
-
-[[package]]
-name = "wasmtime-internal-cache"
-version = "50.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b9326591ca405eb6e3cfd10cc667420cee850418e650f675d5071b3eedd892c2"
-dependencies = [
- "base64 0.22.1",
- "directories-next",
- "log",
- "postcard",
- "rustix 1.1.6",
- "serde",
- "serde_derive",
- "sha2 0.10.9",
- "toml 1.2.1+spec-1.1.0",
- "wasmtime-environ 50.0.3",
- "windows-sys 0.61.2",
- "zstd 0.13.4",
 ]
 
 [[package]]

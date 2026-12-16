@@ -22,7 +22,7 @@ struct Hashes {
 pub(crate) fn run() {
     let mut imports = String::new();
     let mut exports = String::new();
-    let engine = compiled::engine(None);
+    let engine = compiled::engine();
     let mut linker = wasmtime::Linker::new(&engine);
     for (name, bytes) in [
         ("keccak_256", 32),

@@ -62,8 +62,8 @@ fn bootstrap(store: &Store, head: &shukuzo_store::finality::Finalized) {
     shukuzo_store::testing::bootstrap(store, rows, head);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn session_pins_one_head() {
+#[test]
+fn session_pins_one_head() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, [first, second]) = store(directory.path());
     let mut authorities = store.authority_set();
@@ -78,29 +78,23 @@ async fn session_pins_one_head() {
     .unwrap();
     shukuzo_store::testing::commit_empty(&store, &second).unwrap();
     assert_eq!(store.head(), Some((101, second.header().hash())));
-    let reader = session
-        .execute("SELECT max(block) FROM blocks WHERE block>=100", Vec::new())
-        .await
-        .unwrap();
-    let batches = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
-        .await
-        .unwrap()
-        .unwrap();
+    let reader =
+        session.execute("SELECT max(block) FROM blocks WHERE block>=100", Vec::new()).unwrap();
+    let batches = reader.collect::<Result<Vec<_>, _>>().unwrap();
     assert_eq!(
         ScalarValue::try_from_array(batches[0].column(0), 0).unwrap(),
         ScalarValue::UInt32(Some(100))
     );
 }
 
-#[tokio::test]
-async fn session_planning_is_read_only() {
+#[test]
+fn session_planning_is_read_only() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, [first, _]) = store(directory.path());
     let finalized = store.authority_set().advance(&[first], None).unwrap().unwrap();
     bootstrap(&store, &finalized);
-    let session = async || {
-        Session::try_new(&Head::new(Arc::clone(&store)), finalized.clone(), 64 << 20).unwrap()
-    };
+    let session =
+        || Session::try_new(&Head::new(Arc::clone(&store)), finalized.clone(), 64 << 20).unwrap();
     let copy = "DML not supported: COPY";
     let external = "DDL not supported: CreateExternalTable";
     let column = "column 'nope' not found";
@@ -147,21 +141,19 @@ async fn session_planning_is_read_only() {
             "Statement not supported: SetVariable",
         ),
     ] {
-        let error =
-            session().await.execute(sql, Vec::new()).await.err().expect("statement is refused");
+        let error = session().execute(sql, Vec::new()).err().expect("statement is refused");
         let status = tonic::Status::from(shukuzo_sql::wording(&error));
         assert_eq!(status.code(), tonic::Code::InvalidArgument, "{sql}");
         assert_eq!(status.message(), message, "{sql}");
     }
-    let reset =
-        session().await.execute("RESET datafusion.execution.target_partitions", Vec::new()).await;
+    let reset = session().execute("RESET datafusion.execution.target_partitions", Vec::new());
     assert!(matches!(reset, Err(DataFusionError::Plan(_))));
-    assert!(session().await.execute("SELECT FROM", Vec::new()).await.is_err());
-    let _ = session().await.execute("SELECT 1 AS value", Vec::new()).await.unwrap();
+    assert!(session().execute("SELECT FROM", Vec::new()).is_err());
+    let _ = session().execute("SELECT 1 AS value", Vec::new()).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failure_reads_in_the_words_of_its_statement() {
+#[test]
+fn a_failure_reads_in_the_words_of_its_statement() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, [first, _]) = store(directory.path());
     let finalized = store.authority_set().advance(&[first], None).unwrap().unwrap();
@@ -188,18 +180,13 @@ async fn a_failure_reads_in_the_words_of_its_statement() {
     let mut answers = Vec::new();
     for sql in statements {
         let session = Session::try_new(&head, finalized.clone(), 64 << 20).unwrap();
-        let read = match session.execute(sql, Vec::new()).await {
-            Ok(reader) => {
-                tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
-                    .await
-                    .unwrap()
-                    .map_err(|error| {
-                        let ArrowError::ExternalError(worded) = error else {
-                            panic!("a reader's failure carries its wording: {error}")
-                        };
-                        format!("{worded}")
-                    })
-            }
+        let read = match session.execute(sql, Vec::new()) {
+            Ok(reader) => reader.collect::<Result<Vec<_>, _>>().map_err(|error| {
+                let ArrowError::ExternalError(worded) = error else {
+                    panic!("a reader's failure carries its wording: {error}")
+                };
+                format!("{worded}")
+            }),
             Err(error) => Err(shukuzo_sql::wording(&error).to_string()),
         };
         answers.push(match read {
@@ -212,8 +199,8 @@ async fn a_failure_reads_in_the_words_of_its_statement() {
     assert_eq!(answers, expected);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn session_returns_status_with_native_fields() {
+#[test]
+fn session_returns_status_with_native_fields() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, [first, _]) = store(directory.path());
     let head = store.authority_set().advance(&[first], None).unwrap().unwrap();
@@ -229,7 +216,7 @@ async fn session_returns_status_with_native_fields() {
                 "u64".into(),
             )]))),
         );
-        session.execute(&sql, vec![parameter]).await.unwrap()
+        session.execute(&sql, vec![parameter]).unwrap()
     };
     let schema = reader.schema();
     assert_eq!(schema.field(0).metadata().get("scale_type").unwrap(), "u64");
@@ -237,10 +224,7 @@ async fn session_returns_status_with_native_fields() {
         serde_json::from_str(schema.metadata().get("shukuzo.status").unwrap()).unwrap();
     assert_eq!(status["head"]["hash"], hash);
     assert_eq!(status["inputs"], serde_json::json!([]));
-    let batches = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
-        .await
-        .unwrap()
-        .unwrap();
+    let batches = reader.collect::<Result<Vec<_>, _>>().unwrap();
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].schema(), schema);
     assert_eq!(
@@ -249,8 +233,8 @@ async fn session_returns_status_with_native_fields() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn decimal_division_streams() {
+#[test]
+fn decimal_division_streams() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, [first, _]) = store(directory.path());
     let head = store.authority_set().advance(&[first], None).unwrap().unwrap();
@@ -258,19 +242,15 @@ async fn decimal_division_streams() {
     // A quotient keeps max(16, s1 + 4, s2) fraction digits, as Postgres's numeric division does
     // for a quotient of weight zero, so a balance in rao divided by 1e9 keeps all nine decimals.
     let tao = "218.4546098130000000";
-    let read = async |statement: &str, parameters| {
+    let read = |statement: &str, parameters| {
         let sql = statement.replace("FREE", "(CAST(block AS BIGINT UNSIGNED) * 2184546098 + 13)");
         let session =
             Session::try_new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).unwrap();
-        let reader = session
-            .execute(&sql, parameters)
-            .await
-            .map_err(|error| format!("{sql}: {error}"))
-            .unwrap();
+        let reader =
+            session.execute(&sql, parameters).map_err(|error| format!("{sql}: {error}")).unwrap();
         let schema = reader.schema();
-        let batches = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
-            .await
-            .unwrap()
+        let batches = reader
+            .collect::<Result<Vec<_>, _>>()
             .map_err(|error| format!("{sql}: {error}"))
             .unwrap();
         assert_eq!(batches[0].schema(), schema, "{sql}");
@@ -339,8 +319,8 @@ async fn decimal_division_streams() {
             "-100",
         ),
     ] {
-        let values = read(statement, parameters).await;
-        assert_eq!(values, read(written, Vec::new()).await, "{statement}");
+        let values = read(statement, parameters);
+        assert_eq!(values, read(written, Vec::new()), "{statement}");
         assert_eq!(values[0].to_string(), expected, "{statement}");
     }
     for (statement, expected) in [
@@ -377,33 +357,33 @@ async fn decimal_division_streams() {
             tao,
         ),
     ] {
-        assert_eq!(read(statement, Vec::new()).await[0].to_string(), expected, "{statement}");
+        assert_eq!(read(statement, Vec::new())[0].to_string(), expected, "{statement}");
     }
 }
 
 #[test]
 fn reader_completes_outside_an_entered_runtime() {
-    let runtime =
-        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, [first, _]) = store(directory.path());
     let head = store.authority_set().advance(&[first], None).unwrap().unwrap();
     bootstrap(&store, &head);
-    let readers = runtime.block_on(async {
+    let readers = {
         let mut readers = Vec::new();
         for (sql, count) in [
             ("SELECT block FROM blocks WHERE block=100", 1),
-            ("SELECT block FROM blocks WHERE block=100 UNION ALL SELECT block FROM blocks WHERE block=100", 2),
+            (
+                "SELECT block FROM blocks WHERE block=100 UNION ALL SELECT block FROM blocks WHERE block=100",
+                2,
+            ),
         ] {
             let reader = Session::try_new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20)
                 .unwrap()
                 .execute(sql, Vec::new())
-                .await
                 .unwrap();
             readers.push((reader, count));
         }
         readers
-    });
+    };
     let (sent, received) = std::sync::mpsc::sync_channel(1);
     #[expect(
         clippy::disallowed_methods,
@@ -430,39 +410,30 @@ fn reader_completes_outside_an_entered_runtime() {
         sent.send(()).unwrap();
     });
     let completed = received.recv_timeout(core::time::Duration::from_secs(3));
-    // reason: a stalled reader must not make the timeout wait for runtime shutdown.
-    runtime.shutdown_background();
     completed.expect("the blocking reader did not complete on a plain thread");
     worker.join().unwrap();
 }
 
-/// A reader consumed where a Tokio runtime is entered, as a test body or `Handle::block_on`
-/// consumes it, is never polled forever: Tokio's cooperative budget, spent by the plan's channel
-/// and task reads and reset only when a task yields to the runtime, would otherwise make every
-/// later read return at once with a wake, so the blocking reader would spin without end. The
-/// query crosses more batches than the budget's 128 units through `CoalescePartitionsExec`.
+/// Both UNION inputs cross the cooperative budget on a blocking thread.
 #[test]
 fn reader_completes_inside_an_entered_runtime() {
     let runtime =
         tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-    let handle = runtime.handle().clone();
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, [first, _]) = store(directory.path());
     let head = store.authority_set().advance(&[first], None).unwrap().unwrap();
     bootstrap(&store, &head);
     let rows = runtime.block_on(async move {
-        let reader = Session::try_new(&Head::new(Arc::clone(&store)), head, 64 << 20)
-            .unwrap()
-            .execute(
-                "SELECT value FROM range(0, 4000000) UNION ALL SELECT value FROM range(0, 4000000)",
-                Vec::new(),
-            )
-            .await
-            .unwrap();
         let consumed = tokio::task::spawn_blocking(move || {
-            handle.block_on(
-                async move { reader.map(|batch| batch.unwrap().num_rows()).sum::<usize>() },
-            )
+            let _ = tokio::runtime::Handle::current();
+            let reader = Session::try_new(&Head::new(Arc::clone(&store)), head, 64 << 20)
+                .unwrap()
+                .execute(
+                    "SELECT value FROM range(0, 4000000) UNION ALL SELECT value FROM range(0, 4000000)",
+                    Vec::new(),
+                )
+                .unwrap();
+            reader.map(|batch| batch.unwrap().num_rows()).sum::<usize>()
         });
         tokio::time::timeout(core::time::Duration::from_secs(60), consumed).await
     });

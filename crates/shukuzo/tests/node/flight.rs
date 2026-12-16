@@ -26,7 +26,7 @@ use arrow_flight::{
     FlightDescriptor, FlightInfo, Ticket,
 };
 use frame_metadata::v14;
-use futures::{FutureExt as _, TryStreamExt as _};
+use futures::{FutureExt as _, StreamExt as _, TryStreamExt as _};
 use parity_scale_codec::Encode;
 use prost::Message;
 use scale_info::TypeInfo;
@@ -276,8 +276,10 @@ fn ticket(info: &FlightInfo) -> Ticket {
     info.endpoint[0].ticket.clone().unwrap()
 }
 
-/// The result's batches; the `FlightInfo` states its status once, as application metadata, and the
-/// stream states the same status once, in its schema message.
+fn status(batch: &RecordBatch) -> serde_json::Value {
+    serde_json::from_str(&batch.schema().metadata()["shukuzo.status"]).unwrap()
+}
+
 async fn rows(
     client: &mut FlightSqlServiceClient<Channel>,
     info: FlightInfo,
@@ -287,12 +289,14 @@ async fn rows(
         .wait("the Flight result stream ends", async {
             let expected = info.clone().try_decode_schema().unwrap();
             assert!(!expected.metadata().contains_key("shukuzo.status"));
-            let status = core::str::from_utf8(&info.app_metadata).unwrap().to_owned();
-            let batches: Vec<_> =
-                client.do_get(ticket(&info)).await.unwrap().try_collect().await.unwrap();
+            assert!(info.app_metadata.is_empty());
+            let mut stream = client.do_get(ticket(&info)).await.unwrap();
+            let batches: Vec<_> = stream.by_ref().try_collect().await.unwrap();
+            let schema = stream.schema().unwrap();
+            let status = &schema.metadata()["shukuzo.status"];
             for batch in &batches {
                 assert_eq!(batch.schema().fields(), expected.fields());
-                assert_eq!(batch.schema().metadata()["shukuzo.status"], status);
+                assert_eq!(&batch.schema().metadata()["shukuzo.status"], status);
             }
             batches
         })
@@ -324,40 +328,35 @@ async fn flight_sql() {
     let (uri, task) = start(Arc::clone(&store), 64 << 20, Duration::from_secs(60)).await;
     let mut client = client(&uri, &task).await;
     let sql = "SELECT key_0, value FROM \"Ledger\".\"Packets\" ORDER BY key_0";
-    let (table_schema, expected_schema, expected) =
-        wait::completed("the local query returns its rows", async {
-            let head = Head::new(Arc::clone(&store));
-            let local = Session::try_new(&head, heads[0].clone(), 64 << 20).unwrap();
-            let refusal = local
-                .execute("SELECT * FROM \"Ledger\".\"Packets\"", Vec::new())
-                .await
-                .err()
-                .unwrap();
+    let at = heads[0].clone();
+    let head = Head::new(Arc::clone(&store));
+    let (table_schema, expected_schema, expected) = wait::completed(
+        "the local query returns its rows",
+        tokio::task::spawn_blocking(move || {
+            let local = Session::try_new(&head, at.clone(), 64 << 20).unwrap();
+            let refusal =
+                local.execute("SELECT * FROM \"Ledger\".\"Packets\"", Vec::new()).err().unwrap();
             let message = shukuzo_core::error::report(&refusal);
             assert!(
                 message.contains("WHERE block >= 100") && message.contains("without timestamp"),
                 "{message}"
             );
-            let full = Session::try_new(&head, heads[0].clone(), 64 << 20)
+            let full = Session::try_new(&head, at.clone(), 64 << 20)
                 .unwrap()
                 .execute("SELECT * FROM \"Ledger\".\"Packets\" WHERE block >= 100", Vec::new())
-                .await
                 .unwrap();
             let table_schema = full.schema();
-            let projected = Session::try_new(&head, heads[0].clone(), 64 << 20)
+            let projected = Session::try_new(&head, at.clone(), 64 << 20)
                 .unwrap()
                 .execute(sql, Vec::new())
-                .await
                 .unwrap();
             let schema = projected.schema();
-            let rows = tokio::task::spawn_blocking(move || {
-                projected.collect::<Result<Vec<_>, _>>().unwrap()
-            })
-            .await
-            .unwrap();
+            let rows = projected.collect::<Result<Vec<_>, _>>().unwrap();
             (table_schema, schema, rows)
-        })
-        .await;
+        }),
+    )
+    .await
+    .unwrap();
     let info =
         task.wait("the Flight query executes", client.execute(sql.into(), None)).await.unwrap();
     let mut other = crate::flight::client(&uri, &task).await;
@@ -391,11 +390,12 @@ async fn flight_sql() {
     task.wait("the prepared statement closes", other_prepared.close()).await.unwrap();
     drop(other);
     assert_eq!(info.clone().try_decode_schema().unwrap().fields(), expected_schema.fields());
-    let stated: serde_json::Value = serde_json::from_slice(&info.app_metadata).unwrap();
+    let received = rows(&mut client, info.clone(), &task).await;
+    let stated = status(&received[0]);
     let local: serde_json::Value =
         serde_json::from_str(&expected_schema.metadata()["shukuzo.status"]).unwrap();
     assert_eq!(stated, local);
-    assert_eq!(rows(&mut client, info.clone(), &task).await, expected);
+    assert_eq!(received, expected);
     assert_eq!(rows(&mut client, info, &task).await, expected);
 
     let request = CommandStatementQuery { query: sql.into(), transaction_id: None };
@@ -933,18 +933,17 @@ async fn flight_selects_authenticated_heads() {
                 )
                 .await
                 .unwrap();
-            let status: serde_json::Value = serde_json::from_slice(&info.app_metadata).unwrap();
-            assert_eq!(status["head"]["number"], head.header().number);
             let batches = rows(&mut client, info, &task).await;
+            assert_eq!(status(&batches[0])["head"]["number"], head.header().number);
             assert_eq!(
                 batches[0].column(0).as_primitive::<UInt32Type>().value(0),
                 head.header().number
             );
             let info =
                 task.wait("the Flight catalogs return", client.get_catalogs()).await.unwrap();
-            let status: serde_json::Value = serde_json::from_slice(&info.app_metadata).unwrap();
-            assert_eq!(status["head"]["number"], head.header().number);
-            catalogs(&rows(&mut client, info, &task).await);
+            let batches = rows(&mut client, info, &task).await;
+            assert_eq!(status(&batches[0])["head"]["number"], head.header().number);
+            catalogs(&batches);
         }
     }
     for at in [

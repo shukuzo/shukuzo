@@ -1444,11 +1444,12 @@ async fn aligned_query_exports_keep_their_field_and_buffer_owners() {
 
     let session = tests::session(&store, 64 << 20).await;
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
-    let reader = session.execute(sql, Vec::new()).await.unwrap();
-    let caller_schema = reader.schema();
-    let batch = tokio::task::spawn_blocking(move || reader.into_iter().next().unwrap().unwrap())
-        .await
-        .unwrap();
+    let (caller_schema, batch) = tokio::task::spawn_blocking(move || {
+        let mut reader = session.execute(sql, Vec::new()).unwrap();
+        (reader.schema(), reader.next().unwrap().unwrap())
+    })
+    .await
+    .unwrap();
     assert!(Arc::ptr_eq(&batch.schema(), &caller_schema));
     let detached = caller_schema.field(0).data_type();
     let actual = batch.column(0).data_type();

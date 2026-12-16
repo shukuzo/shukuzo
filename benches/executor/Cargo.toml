@@ -34,7 +34,7 @@ sp-version = { workspace = true, features = ["std"] }
 sp-wasm-interface = { workspace = true, features = ["std", "wasmtime"] }
 tempfile.workspace = true
 tracing.workspace = true
-wasmtime = { workspace = true, features = ["cache", "cranelift", "pooling-allocator", "profiling", "runtime"] }
+wasmtime = { workspace = true, features = ["cranelift", "pooling-allocator", "profiling", "runtime"] }
 wat.workspace = true
 zstd.workspace = true
 

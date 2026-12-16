@@ -661,13 +661,13 @@ impl BlockTrie {
         identity: &H256,
     ) -> Result<(), StoreError> {
         let flat = self.flat();
-        code::prepare_written(&flat.runtimes, flat, changes, identity)
+        code::prepare_written(&flat.chain, &flat.runtimes, flat, changes, identity)
     }
 
     /// Prepares the code this state holds, if it holds any.
     pub(crate) fn prepare_code(&self) -> Result<(), StoreError> {
         let flat = self.flat();
-        code::prepare_held(&flat.runtimes, flat)
+        code::prepare_held(&flat.chain, &flat.runtimes, flat)
     }
 
     /// Whether this parent state supplies a producing runtime proved to lack the Ethereum API.

@@ -3,7 +3,6 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use sc_executor::{HeapAllocStrategy, RuntimeVersionOf as _, WasmExecutor};
 use sc_executor_common::runtime_blob::RuntimeBlob;
@@ -12,7 +11,7 @@ use sp_core::traits::{CallContext, CodeExecutor, RuntimeCode, WrappedRuntimeCode
 use sp_runtime::traits::{BlakeTwo256, Hash as _};
 use sp_state_machine::{Backend as _, BasicExternalities};
 
-use crate::{HostFunctions, compiled, recordings};
+use crate::{HostFunctions, recordings};
 
 /// The SDK's executor as the node's SDK side builds it, with the node's static heap.
 pub(crate) fn sdk() -> WasmExecutor<HostFunctions> {
@@ -75,7 +74,7 @@ pub(crate) fn run() {
                     .expect("version")
             },
         );
-        preparation(*spec, &code.0, cache);
+        preparation(*spec, &code.0);
     }
 
     let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, Some(cache))
@@ -98,7 +97,7 @@ pub(crate) fn run() {
     }
 }
 
-fn preparation(spec: u32, code: &[u8], cache: &Path) {
+fn preparation(spec: u32, code: &[u8]) {
     shukuzo_test_utils::bench::bench(&format!("hash the spec {spec} runtime code"), 3, || {
         BlakeTwo256::hash(code)
     });
@@ -117,14 +116,6 @@ fn preparation(spec: u32, code: &[u8], cache: &Path) {
             let version = sc_executor::read_embedded_version(&blob).expect("embedded version");
             (version, serialize(blob))
         },
-    );
-    let wasm = serialize(RuntimeBlob::uncompress_if_needed(code).expect("runtime blob"));
-    let engine = compiled::engine(Some(cache));
-    drop(wasmtime::Module::from_binary(&engine, &wasm).expect("cached module"));
-    shukuzo_test_utils::bench::bench(
-        &format!("load the spec {spec} compiled module without preparation"),
-        3,
-        || wasmtime::Module::from_binary(&engine, &wasm).expect("cached module"),
     );
 }
 

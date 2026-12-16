@@ -49,15 +49,9 @@ pub(crate) fn session(owner: &Head, head: Finalized) -> Result<Session, DataFusi
     Session::try_new(owner, head, memory::QUERY_BYTES)
 }
 
-pub(crate) fn execute(
-    session: Session,
-    sql: &str,
-) -> impl Future<Output = Result<Reader, DataFusionError>> + '_ {
-    session.execute(sql, Vec::new())
-}
-
 pub(crate) fn plan(runtime: &Runtime, owner: &Head, head: &Finalized, sql: &str) -> Reader {
-    runtime.block_on(async { execute(session(owner, head.clone()).unwrap(), sql).await.unwrap() })
+    let _entered = runtime.enter();
+    session(owner, head.clone()).unwrap().execute(sql, Vec::new()).unwrap()
 }
 
 pub(crate) fn drain(reader: Reader) -> Vec<RecordBatch> {

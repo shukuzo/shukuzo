@@ -3106,18 +3106,12 @@ fn executed_runtime_facts_match_sdk_and_reopen() {
                         64 << 20,
                     )
                     .unwrap();
-                    let reader = session
-                        .execute(
+                    let batches = tokio::task::spawn_blocking(move || {
+                        session.execute(
                             "SELECT code_hash FROM runtimes WHERE 3 BETWEEN first_block AND last_block",
                             Vec::new(),
-                        )
-                        .await
-                        .unwrap();
-                    let batches =
-                        tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
-                            .await
-                            .unwrap()
-                            .unwrap();
+                        ).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+                    }).await.unwrap();
                     let sql_hashes = batches
                         .iter()
                         .flat_map(|batch| {

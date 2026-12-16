@@ -961,15 +961,16 @@ async fn query(
         // reason: an edge renders an error with its cause chain.
         let source =
             Head::new(Arc::clone(store)).with_executor(Arc::new(client.executor().clone()));
-        let reader = Session::try_new(&source, head, 64 << 20)
-            .map_err(|error| shukuzo_core::error::report(&error))?
-            .execute(sql, Vec::new())
-            .await
-            .map_err(|error| shukuzo_core::error::report(&error))?;
-        let batches = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
-            .await
-            .unwrap()
-            .map_err(|error| shukuzo_core::error::report(&error))?;
+        let sql = sql.to_owned();
+        let batches = tokio::task::spawn_blocking(move || {
+            Session::try_new(&source, head, 64 << 20)
+                .and_then(|session| session.execute(&sql, Vec::new()))
+                .map_err(|error| shukuzo_core::error::report(&error))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| shukuzo_core::error::report(&error))
+        })
+        .await
+        .unwrap()?;
         let [batch] = batches.try_into().unwrap();
         Ok(batch)
     })
@@ -1289,11 +1290,11 @@ async fn calls_pin_their_block() {
     assert_eq!(text(&retained, 0), "447");
     let head = store.finalized(None).unwrap().unwrap();
     let source = Head::new(Arc::clone(&store)).with_executor(Arc::new(client.executor().clone()));
-    let reader = Session::try_new(&source, head, 64 << 20)
-        .unwrap()
-        .execute(&call(2), Vec::new())
-        .await
-        .unwrap();
+    let reader = tokio::task::spawn_blocking(move || {
+        Session::try_new(&source, head, 64 << 20).unwrap().execute(&call(2), Vec::new()).unwrap()
+    })
+    .await
+    .unwrap();
     for header in &headers[4..] {
         import(header);
     }
@@ -1329,17 +1330,14 @@ const WAIT: Duration = Duration::from_secs(60);
 /// Each compiled module file by its path, with the inode, the modification time and the length.
 type Files = BTreeMap<String, (u64, i64, i64, u64)>;
 
-/// The compiled modules under `modules`, each by its path below it, with the inode, the
-/// modification time and the length that identify one write of it: wasmtime-cache 8.0.1 writes
-/// a module only after it compiled one the cache lacked or could not load, to a new file it
-/// renames over the path (`lib.rs:153-182,203-226`), and only reads it at a lookup.
+/// A new inode or a changed modification time identifies a fresh compilation.
 fn written(modules: &Path) -> Files {
     let mut files = BTreeMap::new();
     let Ok(compilers) = fs::read_dir(modules) else { return files };
     for compiler in compilers {
         for entry in fs::read_dir(compiler.unwrap().path()).unwrap() {
             let file = entry.unwrap().path();
-            if file.is_file() && file.extension().is_none() {
+            if file.extension().is_some_and(|ext| ext == "cwasm") {
                 let metadata = file.metadata().unwrap();
                 let _ = files.insert(
                     file.strip_prefix(modules).unwrap().display().to_string(),
@@ -1353,12 +1351,11 @@ fn written(modules: &Path) -> Files {
 
 /// The modules `cache` holds, as one line of the child's log.
 fn state(cache: &Path) -> String {
-    serde_json::json!(written(&cache.join("wasmtime/modules"))).to_string()
+    serde_json::json!(written(cache)).to_string()
 }
 
-/// Fresh service processes keep the genesis runtime and every declared substitute in the SDK cache,
-/// and a later process loads each of them from it without compiling. A cache path that cannot be a
-/// directory refuses the executor.
+/// A fresh service process links genesis and the declared substitutes without recompiling.
+/// A path that cannot be a directory refuses the executor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[expect(
     clippy::disallowed_methods,
@@ -1460,18 +1457,19 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
             assert_eq!(version.spec_version, code.version().spec_version);
         }
         let head = store.finalized(None).unwrap().unwrap();
-        let reader = Session::try_new(&Head::new(Arc::clone(&store)), head, 64 << 20)
-            .unwrap()
-            .execute(
-                "SELECT spec_version, spec_name FROM runtimes ORDER BY spec_version",
-                Vec::new(),
-            )
-            .await
-            .unwrap();
-        let batches = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
-            .await
-            .unwrap()
-            .unwrap();
+        let session = Session::try_new(&Head::new(Arc::clone(&store)), head, 64 << 20).unwrap();
+        let batches = tokio::task::spawn_blocking(move || {
+            session
+                .execute(
+                    "SELECT spec_version, spec_name FROM runtimes ORDER BY spec_version",
+                    Vec::new(),
+                )
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        })
+        .await
+        .unwrap();
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
         let genesis = batches.iter().find(|batch| batch.num_rows() == 1).unwrap();
         assert_eq!(arrow::util::display::array_value_to_string(genesis.column(0), 0).unwrap(), "1");
@@ -1487,24 +1485,7 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
     eprintln!("cache test directory {}", directory.path().display());
     let base = directory.path().join("base");
     let (config, _) = node::configuration(&document, &base, &[], 32);
-    let cache = config.data_path.join("executor/wasmtime/modules");
-    let entries = || {
-        assert!(cache.is_dir(), "the SDK module cache directory is kept");
-        let mut files = BTreeMap::new();
-        for compiler in fs::read_dir(&cache).unwrap() {
-            let compiler = compiler.unwrap().path();
-            for entry in fs::read_dir(compiler).unwrap() {
-                let file = entry.unwrap().path();
-                if file.is_file() && file.extension().is_none() {
-                    let _ = files.insert(
-                        file.strip_prefix(&cache).unwrap().to_path_buf(),
-                        file.metadata().unwrap().len(),
-                    );
-                }
-            }
-        }
-        files
-    };
+    let cache = config.data_path.join("executor");
     let logged = |log: &str, phase: &str| -> Files {
         let marker = format!("runtime cache state before {phase}: ");
         let line = log.lines().find_map(|line| line.split_once(&marker)).unwrap().1;
@@ -1518,7 +1499,6 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
             .map(|(name, _)| name.clone())
             .collect()
     };
-    let mut first: Option<BTreeMap<std::path::PathBuf, u64>> = None;
     let mut kept = Files::new();
     for pass in ["first", "second", "blocked"] {
         let output_path = directory.path().join(format!("{pass}.log"));
@@ -1583,7 +1563,7 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
             let log = fs::read_to_string(&output_path).unwrap();
             assert!(!status.success(), "{log}");
             assert!(
-                log.contains("cannot set up the wasmtime cache: cannot create the dirs to cache"),
+                log.contains("cannot access compiled runtime"),
                 "the cache setup failure refuses the executor: {log}"
             );
             continue;
@@ -1610,13 +1590,13 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
             phases.iter().map(|(_, before, after)| compiled(before, after).len()).sum();
         let now = written(&cache);
         assert_eq!(now, states[2], "{pass}: the child's last state is the cache it leaves");
-        let actual = entries();
-        assert!(actual.values().all(|bytes| *bytes > 0));
-        assert!(actual.len() >= 3, "genesis and both substitutes have cached modules");
-        if let Some(first) = &first {
+        assert!(cache.is_dir(), "the executor directory is kept");
+        assert!(now.values().all(|(_, _, _, bytes)| *bytes > 0));
+        assert_eq!(now.len(), 3, "one compiled module for genesis and each substitute");
+        if pass == "second" {
             assert!(
-                first.keys().all(|name| actual.contains_key(name)),
-                "a later process keeps every SDK module"
+                kept.keys().all(|name| now.contains_key(name)),
+                "a later process keeps every compiled module"
             );
             assert_eq!(
                 compiled(&kept, &now),
@@ -1632,17 +1612,16 @@ async fn compiled_runtimes_are_kept_for_later_processes() {
                 );
                 eprintln!(
                     "runtime cache {pass} {phase}: actual modules {}, compiles 0",
-                    first.len()
+                    kept.len()
                 );
             }
         } else {
             assert_eq!(
                 compiled(&kept, &now).len(),
-                actual.len(),
+                now.len(),
                 "the first process writes each module"
             );
-            assert_eq!(compiles, actual.len(), "the first process compiles each runtime once");
-            first = Some(actual);
+            assert_eq!(compiles, now.len(), "the first process compiles each runtime once");
         }
         kept = now;
     }
@@ -2030,8 +2009,8 @@ fn authenticated_bodies_precede_the_starting_state() {
     });
 }
 
-#[tokio::test]
-async fn view_function_dispatch_checks_its_id_inputs_and_each_result_variant() {
+#[test]
+fn view_function_dispatch_checks_its_id_inputs_and_each_result_variant() {
     let id: [u8; 32] = core::array::from_fn(|index| u8::try_from(index).unwrap());
     let metadata: frame_metadata::RuntimeMetadataPrefixed = v16::RuntimeMetadataV16::new(
         vec![v16::PalletMetadata {
@@ -2135,27 +2114,20 @@ async fn view_function_dispatch_checks_its_id_inputs_and_each_result_variant() {
         )
         .unwrap(),
     );
+    let source = Head::new(Arc::clone(&store)).with_executor(executor);
     let read = |argument| {
-        let store = Arc::clone(&store);
-        let executor = Arc::clone(&executor);
-        async move {
-            let head = store.finalized(None).unwrap().unwrap();
-            let source = Head::new(Arc::clone(&store)).with_executor(executor);
-            let reader = Session::try_new(&source, head, 4 << 20)
-                .map_err(|error| shukuzo_core::error::report(&error))?
-                .execute(&format!("SELECT Example.read({argument}, block => 0)"), Vec::new())
-                .await
-                .map_err(|error| shukuzo_core::error::report(&error))?;
-            let batches =
-                tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
-                    .await
-                    .unwrap()
-                    .map_err(|error| shukuzo_core::error::report(&error))?;
-            let [batch]: [RecordBatch; 1] = batches.try_into().unwrap();
-            Ok::<_, String>(batch)
-        }
+        let head = store.finalized(None).unwrap().unwrap();
+        let reader = Session::try_new(&source, head, 4 << 20)
+            .map_err(|error| shukuzo_core::error::report(&error))?
+            .execute(&format!("SELECT Example.read({argument}, block => 0)"), Vec::new())
+            .map_err(|error| shukuzo_core::error::report(&error))?;
+        let batches = reader
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| shukuzo_core::error::report(&error))?;
+        let [batch]: [RecordBatch; 1] = batches.try_into().unwrap();
+        Ok::<_, String>(batch)
     };
-    let rows = read(7).await.unwrap();
+    let rows = read(7).unwrap();
     assert_eq!(rows.num_rows(), 1);
     assert_eq!(rows.schema().field(0).data_type(), &arrow::datatypes::DataType::UInt32);
     assert_eq!(text(&rows, 0), "42");
@@ -2171,7 +2143,7 @@ async fn view_function_dispatch_checks_its_id_inputs_and_each_result_variant() {
         ),
         (10, "Codec".to_owned()),
     ] {
-        let refused = read(argument).await.unwrap_err();
+        let refused = read(argument).unwrap_err();
         assert!(
             refused.ends_with(&format!("view function Example.read: {error}")),
             "{argument}: {refused}"
@@ -2185,8 +2157,8 @@ struct Input {
     bytes: [u8; 4],
 }
 
-#[tokio::test]
-async fn runtime_call_results_require_complete_scale_and_decode_memory() {
+#[test]
+fn runtime_call_results_require_complete_scale_and_decode_memory() {
     let metadata: frame_metadata::RuntimeMetadataPrefixed = v15::RuntimeMetadataV15::new(
         Vec::new(),
         v15::ExtrinsicMetadata {
@@ -2297,44 +2269,33 @@ async fn runtime_call_results_require_complete_scale_and_decode_memory() {
         )
         .unwrap(),
     );
+    let source = Head::new(Arc::clone(&store)).with_executor(executor);
     let read = |method, argument: &'static str, bytes| {
-        let store = Arc::clone(&store);
-        let executor = Arc::clone(&executor);
-        async move {
-            let head = store.finalized(None).unwrap().unwrap();
-            let source = Head::new(Arc::clone(&store)).with_executor(executor);
-            let reader = Session::try_new(&source, head, bytes)
-                .map_err(|error| shukuzo_core::error::report(&error))?
-                .execute(&format!("SELECT Example.{method}({argument}, block => 0)"), Vec::new())
-                .await
-                .map_err(|error| shukuzo_core::error::report(&error))?;
-            tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
-                .await
-                .unwrap()
-                .map_err(|error| shukuzo_core::error::report(&error))
-        }
+        let head = store.finalized(None).unwrap().unwrap();
+        let reader = Session::try_new(&source, head, bytes)
+            .map_err(|error| shukuzo_core::error::report(&error))?
+            .execute(&format!("SELECT Example.{method}({argument}, block => 0)"), Vec::new())
+            .map_err(|error| shukuzo_core::error::report(&error))?;
+        reader.collect::<Result<Vec<_>, _>>().map_err(|error| shukuzo_core::error::report(&error))
     };
-    let [record]: [RecordBatch; 1] = read("record", "named_struct('bytes', X'01020304')", 4 << 20)
-        .await
-        .unwrap()
-        .try_into()
-        .unwrap();
+    let [record]: [RecordBatch; 1] =
+        read("record", "named_struct('bytes', X'01020304')", 4 << 20).unwrap().try_into().unwrap();
     assert_eq!(text(&record, 0), "73");
-    let [row]: [RecordBatch; 1] = read("read", "7", 4 << 20).await.unwrap().try_into().unwrap();
+    let [row]: [RecordBatch; 1] = read("read", "7", 4 << 20).unwrap().try_into().unwrap();
     assert_eq!(row.num_rows(), 1);
     assert_eq!(row.schema().field(0).data_type(), &arrow::datatypes::DataType::UInt32);
     assert_eq!(text(&row, 0), "42");
-    let undeclared = read("missing", "7", 4 << 20).await.unwrap_err();
+    let undeclared = read("missing", "7", 4 << 20).unwrap_err();
     assert!(
         undeclared.contains("no runtime of the chain declares Example.missing"),
         "{undeclared}"
     );
-    let truncated = read("read", "8", 4 << 20).await.unwrap_err();
+    let truncated = read("read", "8", 4 << 20).unwrap_err();
     assert!(truncated.contains("runtime call result"), "{truncated}");
     assert!(truncated.contains("block 0"), "{truncated}");
-    let trailing = read("read", "9", 4 << 20).await.unwrap_err();
+    let trailing = read("read", "9", 4 << 20).unwrap_err();
     assert!(trailing.ends_with("runtime call result leaves 1 undecoded bytes"), "{trailing}");
-    let [wide]: [RecordBatch; 1] = read("wide", "7", 4 << 20).await.unwrap().try_into().unwrap();
+    let [wide]: [RecordBatch; 1] = read("wide", "7", 4 << 20).unwrap().try_into().unwrap();
     assert_eq!(wide.num_rows(), 1);
     assert_eq!(
         wide.column(0)
@@ -2344,11 +2305,11 @@ async fn runtime_call_results_require_complete_scale_and_decode_memory() {
             .value_length(),
         65_536,
     );
-    let exhausted = read("wide", "7", 64 << 10).await.unwrap_err();
+    let exhausted = read("wide", "7", 64 << 10).unwrap_err();
     assert!(exhausted.contains("runtime call decode"), "{exhausted}");
     assert!(exhausted.contains("262144 bytes") && exhausted.contains("65536 bytes"), "{exhausted}");
     assert!(exhausted.contains("block 0"), "{exhausted}");
-    let [row]: [RecordBatch; 1] = read("read", "7", 4 << 20).await.unwrap().try_into().unwrap();
+    let [row]: [RecordBatch; 1] = read("read", "7", 4 << 20).unwrap().try_into().unwrap();
     assert_eq!(text(&row, 0), "42");
 }
 
@@ -2460,20 +2421,17 @@ struct After {
     shared: u32,
 }
 
-async fn call_error(session: Session, sql: &str) -> String {
-    let reader = match session.execute(sql, Vec::new()).await {
+fn call_error(session: Session, sql: &str) -> String {
+    let reader = match session.execute(sql, Vec::new()) {
         Ok(reader) => reader,
         Err(error) => return shukuzo_core::error::report(&error),
     };
-    let error = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
-        .await
-        .unwrap()
-        .unwrap_err();
+    let error = reader.collect::<Result<Vec<_>, _>>().unwrap_err();
     shukuzo_core::error::report(&error)
 }
 
-#[tokio::test]
-async fn call_series_uses_post_state_and_maps_arguments_by_name() {
+#[test]
+fn call_series_uses_post_state_and_maps_arguments_by_name() {
     let parameter = |name, ty| v15::RuntimeApiMethodParamMetadata { name, ty };
     let first = series_code(
         1,
@@ -2518,7 +2476,7 @@ async fn call_series_uses_post_state_and_maps_arguments_by_name() {
     let reader = Session::try_new(&head, at_one.clone(), 64 << 20).unwrap().execute(
         "SELECT block, timestamp, Example.read(true, block + 8, block => block) AS value FROM blocks ORDER BY block",
         Vec::new(),
-    ).await.unwrap();
+    ).unwrap();
     let schema = reader.schema();
     let status: serde_json::Value =
         serde_json::from_str(&schema.metadata()["shukuzo.status"]).unwrap();
@@ -2526,10 +2484,7 @@ async fn call_series_uses_post_state_and_maps_arguments_by_name() {
     assert_eq!(status["head"]["hash"], format!("{:x}", headers[1].hash()));
     assert_eq!(status["inputs"][0]["from_block"], 0);
     assert_eq!(status["inputs"][0]["to_block"], 2);
-    let batches = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
-        .await
-        .unwrap()
-        .unwrap();
+    let batches = reader.collect::<Result<Vec<_>, _>>().unwrap();
     let rows = arrow::compute::concat_batches(&schema, &batches).unwrap();
     assert_eq!(rows.num_rows(), 2);
     let times =
@@ -2555,14 +2510,8 @@ async fn call_series_uses_post_state_and_maps_arguments_by_name() {
                     Example.read(true, 9)['shared'] AS current",
             Vec::new(),
         )
-        .await
         .unwrap();
-    let [row] = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
-        .await
-        .unwrap()
-        .unwrap()
-        .try_into()
-        .unwrap();
+    let [row] = reader.collect::<Result<Vec<_>, _>>().unwrap().try_into().unwrap();
     assert_eq!(text(&row, 0), "10");
     assert_eq!(text(&row, 1), "70000");
 
@@ -2571,8 +2520,7 @@ async fn call_series_uses_post_state_and_maps_arguments_by_name() {
     let error = call_error(
         Session::try_new(&head, latest, 64 << 20).unwrap(),
         "SELECT Example.read(true, 9, block => block) FROM blocks WHERE block = 0",
-    )
-    .await;
+    );
     assert!(
         error.contains("block 2") && error.contains("different") && error.contains("spec 3"),
         "{error}"
@@ -2580,8 +2528,8 @@ async fn call_series_uses_post_state_and_maps_arguments_by_name() {
     assert_eq!(shukuzo_store::sync::testing::counts(&store).states(&headers[0].hash()), before);
 }
 
-#[tokio::test]
-async fn call_series_names_a_changed_result_declaration() {
+#[test]
+fn call_series_names_a_changed_result_declaration() {
     let first =
         series_code(1, Vec::new(), scale_info::meta_type::<u32>(), (Vec::new(), 7_u32.encode()));
     let second =
@@ -2602,8 +2550,7 @@ async fn call_series_names_a_changed_result_declaration() {
     let error = call_error(
         Session::try_new(&head, at, 64 << 20).unwrap(),
         "SELECT Example.read(block => block) FROM blocks WHERE block = 0",
-    )
-    .await;
+    );
     assert!(
         error.contains(
             "cannot read runtime API Example.read.value over blocks 0 to 1: at block 1 the \
@@ -2614,8 +2561,8 @@ async fn call_series_names_a_changed_result_declaration() {
     );
 }
 
-#[tokio::test]
-async fn a_call_series_refuses_before_the_first_held_state_without_execution() {
+#[test]
+fn a_call_series_refuses_before_the_first_held_state_without_execution() {
     let code =
         series_code(1, Vec::new(), scale_info::meta_type::<u32>(), (Vec::new(), 7_u32.encode()));
     let top = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
@@ -2672,7 +2619,6 @@ async fn a_call_series_refuses_before_the_first_held_state_without_execution() {
     let unavailable = Session::try_new(&head, at.clone(), 64 << 20)
         .unwrap()
         .execute(point, Vec::new())
-        .await
         .err()
         .unwrap();
     let unavailable = shukuzo_core::error::report(&unavailable);
@@ -2688,8 +2634,7 @@ async fn a_call_series_refuses_before_the_first_held_state_without_execution() {
     let error = call_error(
         Session::try_new(&head, at.clone(), 64 << 20).unwrap(),
         "SELECT block FROM blocks WHERE block = 1 AND Example.read(block => block) = 0",
-    )
-    .await;
+    );
     assert!(error.contains("no history is kept at block 1"), "{error}");
     assert_eq!(shukuzo_store::sync::testing::counts(&store).states(&target.hash()), before);
 
@@ -2697,14 +2642,8 @@ async fn a_call_series_refuses_before_the_first_held_state_without_execution() {
     let reader = Session::try_new(&head, at.clone(), 64 << 20)
         .unwrap()
         .execute("SELECT Example.read(block => 2)", Vec::new())
-        .await
         .unwrap();
-    let [row] = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
-        .await
-        .unwrap()
-        .unwrap()
-        .try_into()
-        .unwrap();
+    let [row] = reader.collect::<Result<Vec<_>, _>>().unwrap().try_into().unwrap();
     assert_eq!(text(&row, 0), "7");
 
     let reader = Session::try_new(&head, at.clone(), 64 << 20)
@@ -2714,18 +2653,12 @@ async fn a_call_series_refuses_before_the_first_held_state_without_execution() {
              WHERE block = 2",
             Vec::new(),
         )
-        .await
         .unwrap();
     let status: serde_json::Value =
         serde_json::from_str(&reader.schema().metadata()["shukuzo.status"]).unwrap();
     assert_eq!(status["inputs"][0]["from_block"], 2);
     assert_eq!(status["inputs"][0]["to_block"], 3);
-    let [row] = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
-        .await
-        .unwrap()
-        .unwrap()
-        .try_into()
-        .unwrap();
+    let [row] = reader.collect::<Result<Vec<_>, _>>().unwrap().try_into().unwrap();
     assert_eq!(text(&row, 0), "2");
     assert_eq!(text(&row, 1), "7");
 
@@ -2739,13 +2672,9 @@ async fn a_call_series_refuses_before_the_first_held_state_without_execution() {
             "SELECT block, Example.read(block => block) FROM blocks WHERE block > 2",
             Vec::new(),
         )
-        .await
         .unwrap();
     assert_eq!(reader.schema().field(1).data_type(), &arrow::datatypes::DataType::UInt32);
-    let batches = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
-        .await
-        .unwrap()
-        .unwrap();
+    let batches = reader.collect::<Result<Vec<_>, _>>().unwrap();
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
     assert_eq!(
         (
@@ -2769,14 +2698,8 @@ async fn a_call_series_refuses_before_the_first_held_state_without_execution() {
              WHERE a.block = 2 AND b.block = 3",
             Vec::new(),
         )
-        .await
         .unwrap();
-    let [row] = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
-        .await
-        .unwrap()
-        .unwrap()
-        .try_into()
-        .unwrap();
+    let [row] = reader.collect::<Result<Vec<_>, _>>().unwrap().try_into().unwrap();
     assert_eq!(text(&row, 0), "2");
     assert_eq!(text(&row, 1), "3");
     assert_eq!(text(&row, 2), "7");
@@ -2838,8 +2761,8 @@ enum ErrorV2 {
     Frozen,
 }
 
-#[tokio::test]
-async fn runtime_call_resolves_module_error_against_post_state() {
+#[test]
+fn runtime_call_resolves_module_error_against_post_state() {
     let make_code = |spec: u32, error_ty: scale_info::MetaType| -> Vec<u8> {
         let returned =
             sp_runtime::ModuleError { index: 7, error: [9, 0, 0, 0], message: None }.encode();
@@ -2961,13 +2884,9 @@ async fn runtime_call_resolves_module_error_against_post_state() {
             "SELECT value.pallet, value.name FROM (SELECT Example.read(block => 4094) AS value)",
             Vec::new(),
         )
-        .await
         .unwrap();
     let schema = reader.schema();
-    let batches = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
-        .await
-        .unwrap()
-        .unwrap();
+    let batches = reader.collect::<Result<Vec<_>, _>>().unwrap();
     let rows = arrow::compute::concat_batches(&schema, &batches).unwrap();
     assert_eq!(rows.num_rows(), 1);
     let pallet =

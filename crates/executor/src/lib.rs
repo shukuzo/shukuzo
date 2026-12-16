@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 mod allocator;
+mod form;
 #[expect(
     dead_code,
     reason = "runtimes call the interface through `HostFunctions`; its native functions have no caller"
@@ -20,7 +21,7 @@ use core::hash::BuildHasherDefault;
 use core::num::NonZeroU32;
 use core::panic::AssertUnwindSafe;
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::DefaultHasher;
 use std::path::Path;
 use std::sync::Arc;
@@ -34,6 +35,7 @@ use sc_executor_common::runtime_blob::RuntimeBlob;
 use sc_executor_common::util;
 use sc_executor_common::wasm_runtime::HeapAllocStrategy;
 use schnellru::{ByLength, LruMap};
+use shukuzo_wasm_form::Directory;
 use shukuzo_wasm_memory::{Bound, FixedStore, InstantiateError};
 use sp_core::traits::{
     CallContext, CodeExecutor, Externalities, ExternalitiesExt as _, FetchRuntimeCode as _,
@@ -44,9 +46,8 @@ use sp_wasm_interface::{
     Function, FunctionContext, HostFunctions as _, Pointer, Value, ValueType, WordSize,
 };
 use wasmtime::{
-    Cache, CacheConfig, Caller, Engine, ExternType, FuncType, InstanceAllocationStrategy,
-    InstancePre, Linker, Module, OptLevel, PoolingAllocationConfig, ProfilingStrategy, Store, Val,
-    ValType, WasmFeatures,
+    Caller, Engine, ExternType, FuncType, InstanceAllocationStrategy, InstancePre, Linker, Module,
+    OptLevel, PoolingAllocationConfig, ProfilingStrategy, Store, Val, ValType, WasmFeatures,
 };
 
 type AdmitOutput = Box<dyn FnOnce(usize) -> bool + Send>;
@@ -129,24 +130,19 @@ pub type HostFunctions = (
 pub struct Executor {
     shared: Arc<Shared>,
     output_admission: bool,
-    /// An importer's hold on the runtime it ran last, which it runs again without the cache.
-    importer: Option<Arc<Held>>,
 }
 
-/// The runtime one importer ran last. The importer finds it here first, so a reader's preparation
-/// that evicts it from the cache never makes the importer prepare it again.
-#[derive(Default)]
-struct Held(Mutex<Option<Hold>>);
-
-/// A held runtime with the code hash and heap pages it was prepared for.
-struct Hold {
-    id: Id<Vec<u8>>,
-    runtime: Arc<Runtime>,
+/// The files retained by one importing store at open.
+pub struct Walk<'engine> {
+    executor: &'engine Executor,
+    directory: &'engine Directory,
+    kept: BTreeSet<String>,
 }
 
 struct Shared {
     /// One engine for every runtime: under a static heap no engine value depends on the runtime.
-    engine: Engine,
+    linker: Linker<Bound<Guest>>,
+    directory: Option<Directory>,
     /// The legacy version read's engine: the same values, with one pooling slot.
     uncached: wasmtime::Config,
     runtimes: Mutex<Runtimes>,
@@ -485,7 +481,7 @@ struct HostCall<'caller> {
 
 impl Executor {
     /// An executor whose runtimes have `heap_pages` beyond their own, `instances` running at once and
-    /// `runtimes` kept compiled, compiled code cached under `cache_path`.
+    /// `runtimes` kept linked, compiled code kept under `cache_path`.
     pub fn try_new(
         heap_pages: u32,
         instances: NonZeroU32,
@@ -516,9 +512,6 @@ impl Executor {
         // RuntimeBlob admits chain input before the executor lowers known integer products.
         let _ = config.wasm_wide_arithmetic(true);
         let _ = config.memory_guaranteed_dense_image_size(u64::MAX);
-        if let Some(path) = cache_path {
-            cache(path, &mut config)?;
-        }
         let copy_on_write = reuse_restores_memory(&config)?;
         if !copy_on_write {
             tracing::warn!(
@@ -529,9 +522,11 @@ impl Executor {
         let mut uncached = config.clone();
         let _ = uncached.allocation_strategy(pooling(1));
         let _ = config.allocation_strategy(pooling(instances.get()));
+        let engine = engine(&config)?;
         Ok(Self {
             shared: Arc::new(Shared {
-                engine: engine(&config)?,
+                linker: linker(&engine)?,
+                directory: cache_path.map(|path| form::directory(path, &engine)),
                 uncached,
                 runtimes: Mutex::new(Runtimes {
                     ready: LruMap::with_hasher(
@@ -549,17 +544,16 @@ impl Executor {
                 heap_pages,
             }),
             output_admission: false,
-            importer: None,
         })
     }
 
-    /// This executor for one importer: it runs the runtime it ran last again without the cache, so
-    /// preparations of other runtimes, a reader's above all, never make it prepare that runtime
-    /// again. Clones of the returned executor are the same importer.
-    pub fn importing(&self) -> Self {
-        let mut executor = self.clone();
-        executor.importer = Some(Arc::new(Held::default()));
-        executor
+    /// Starts the importing store's walk of its compiled runtimes.
+    pub fn walk(&self) -> Option<Walk<'_>> {
+        self.shared.directory.as_ref().map(|directory| Walk {
+            executor: self,
+            directory,
+            kept: BTreeSet::new(),
+        })
     }
 
     /// `CodeExecutor::call`, failing with the refusal of code this binary cannot prepare as its
@@ -591,7 +585,7 @@ impl Executor {
         ext: &mut dyn Externalities,
         runtime_code: &RuntimeCode<'_>,
     ) -> Result<RuntimeVersion, Failure> {
-        let heap_pages = self.onchain_heap_pages(runtime_code);
+        let heap_pages = self.pages(runtime_code.heap_pages);
         let runtime = self
             .runtime(ext, runtime_code, heap_pages)
             .map_err(|failure| Failure::of(failure, "Core_version"))?;
@@ -662,10 +656,22 @@ impl Executor {
             .map_err(|failure| Box::new(sdk(failure, export_name)))
     }
 
+    /// The execution heap for a stored SDK heap setting.
+    fn pages(&self, pages: Option<u64>) -> u32 {
+        match pages {
+            // reason: the SDK reads `:heappages` into `Static { extra_pages: h as _ }`.
+            Some(pages) => {
+                let [first, second, third, fourth, ..] = pages.to_le_bytes();
+                u32::from_le_bytes([first, second, third, fourth])
+            }
+            None => self.shared.heap_pages,
+        }
+    }
+
     fn context_heap_pages(&self, runtime_code: &RuntimeCode<'_>, context: CallContext) -> u32 {
         match context {
             CallContext::Offchain => self.shared.heap_pages,
-            CallContext::Onchain => self.onchain_heap_pages(runtime_code),
+            CallContext::Onchain => self.pages(runtime_code.heap_pages),
         }
     }
 
@@ -697,7 +703,12 @@ impl Executor {
         call_data: &[u8],
     ) -> Result<Vec<u8>, CallError> {
         let engine = engine(&self.shared.uncached).map_err(CallError::CreateModule)?;
-        let instance_pre = instance_pre(&engine, runtime_blob, self.shared.heap_pages, missing)
+        let binary =
+            sized(runtime_blob, self.shared.heap_pages).map_err(CallError::CreateModule)?;
+        let module = Module::new(&engine, binary)
+            .map_err(|error| CallError::CreateModule(format_module_error(&error)))?;
+        let linker = linker(&engine).map_err(CallError::CreateModule)?;
+        let instance_pre = instance_pre(&linker, &module, missing)
             .map_err(|refused| CallError::CreateModule(refused.wasm()))?;
         match sc_executor::with_externalities_safe(
             ext,
@@ -708,31 +719,9 @@ impl Executor {
         }
     }
 
-    /// `code`'s runtime with `heap_pages`: an importer's held runtime where it is that one, else the
-    /// cache's, which an importer then holds.
-    fn runtime(
-        &self,
-        ext: &mut dyn Externalities,
-        code: &RuntimeCode<'_>,
-        heap_pages: u32,
-    ) -> Result<Arc<Runtime>, CallError> {
-        let Some(importer) = &self.importer else { return self.cached(ext, code, heap_pages) };
-        let wanted = Id { code_hash: code.hash.as_slice(), heap_pages };
-        if let Some(hold) = importer.0.lock().as_ref()
-            && wanted == hold.id
-        {
-            return Ok(Arc::clone(&hold.runtime));
-        }
-        let runtime = self.cached(ext, code, heap_pages)?;
-        let id = Id { code_hash: code.hash.clone(), heap_pages };
-        let previous = importer.0.lock().replace(Hold { id, runtime: Arc::clone(&runtime) });
-        drop(previous);
-        Ok(runtime)
-    }
-
     /// `code`'s runtime with `heap_pages`, prepared once by its first caller while the cache stays
     /// free (`wasm_runtime.rs:236-285`).
-    fn cached(
+    fn runtime(
         &self,
         ext: &mut dyn Externalities,
         code: &RuntimeCode<'_>,
@@ -800,19 +789,6 @@ impl Executor {
         result
     }
 
-    /// The on-chain heap: `:heappages` when the code carries it, else the executor's
-    /// (`executor.rs:511-518`).
-    fn onchain_heap_pages(&self, code: &RuntimeCode<'_>) -> u32 {
-        match code.heap_pages {
-            // reason: the SDK reads `:heappages` into `Static { extra_pages: h as _ }`.
-            Some(pages) => {
-                let [first, second, third, fourth, ..] = pages.to_le_bytes();
-                u32::from_le_bytes([first, second, third, fourth])
-            }
-            None => self.shared.heap_pages,
-        }
-    }
-
     /// `method` of `runtime_code`'s runtime with `heap_pages`, run in an externalities scope.
     fn execute(
         &self,
@@ -847,13 +823,44 @@ impl Runtime {
         code: &RuntimeCode<'_>,
         heap_pages: u32,
     ) -> Result<Self, Refused> {
-        let code = code.fetch_runtime_code().ok_or(WasmError::CodeNotFound)?;
+        let engine = shared.linker.engine();
+        let mut fetched = None;
+        let form = if let Some(directory) = &shared.directory {
+            let hash = match <[u8; form::HASH_BYTES]>::try_from(code.hash.as_slice()) {
+                Ok(hash) => hash,
+                Err(_) => {
+                    // The SDK names substitutes by a process-local 64-bit hash.
+                    let bytes = code.fetch_runtime_code().ok_or(WasmError::CodeNotFound)?;
+                    let hash = sp_crypto_hashing::blake2_256(&bytes);
+                    fetched = Some(bytes);
+                    hash
+                }
+            };
+            Some(form::Form::new(directory, &hash, heap_pages))
+        } else {
+            None
+        };
+        if let Some(form) = &form
+            && let Some(version) = form.version()?
+        {
+            let module = form.link(engine)?;
+            let instance_pre = instance_pre(&shared.linker, &module, MissingImports::Reject)?;
+            return Ok(Self { instance_pre, version });
+        }
+        let code = match fetched {
+            Some(bytes) => bytes,
+            None => code.fetch_runtime_code().ok_or(WasmError::CodeNotFound)?,
+        };
         let blob = RuntimeBlob::uncompress_if_needed(&code)?;
         let version = sc_executor::read_embedded_version(&blob)?;
-        let mut runtime = Self {
-            instance_pre: instance_pre(&shared.engine, blob, heap_pages, MissingImports::Reject)?,
-            version,
+        let binary = sized(blob, heap_pages)?;
+        count(Site::Created(&binary), 1);
+        let module = match &form {
+            Some(form) => form.compile(engine, &binary)?,
+            None => Module::new(engine, binary).map_err(|error| format_module_error(&error))?,
         };
+        let instance_pre = instance_pre(&shared.linker, &module, MissingImports::Reject)?;
+        let mut runtime = Self { instance_pre, version };
         if runtime.version.is_none() {
             let Ok(answer) = sc_executor::with_externalities_safe(
                 ext,
@@ -871,6 +878,9 @@ impl Runtime {
                 };
                 runtime.version = Some(answered);
             }
+        }
+        if let Some(form) = form {
+            form.complete(runtime.version.as_ref())?;
         }
         Ok(runtime)
     }
@@ -1108,28 +1118,15 @@ fn sized(mut blob: RuntimeBlob, heap_pages: u32) -> Result<Vec<u8>, WasmError> {
     blob.setup_memory_according_to_heap_alloc_strategy(HeapAllocStrategy::Static {
         extra_pages: heap_pages,
     })?;
-    Ok(blob.serialize())
+    let mut binary = blob.serialize();
+    wide_multiply::lower(&mut binary);
+    Ok(binary)
 }
 
-/// `blob` compiled for a static heap of `heap_pages` and linked to [`HostFunctions`]
-/// (`runtime.rs:567-658`); with `Stub`, an import the host lacks traps only when called.
-fn instance_pre(
-    engine: &Engine,
-    blob: RuntimeBlob,
-    heap_pages: u32,
-    missing_imports: MissingImports,
-) -> Result<InstancePre<Bound<Guest>>, Refused> {
-    let mut binary = sized(blob, heap_pages)?;
-    count(Site::Created(&binary), 1);
-    wide_multiply::lower(&mut binary);
-    let module = Module::new(engine, binary).map_err(|error| format_module_error(&error))?;
+fn linker(engine: &Engine) -> Result<Linker<Bound<Guest>>, WasmError> {
     let mut linker = Linker::new(engine);
-    let mut pending = function_imports(&module)?;
     for function in HostFunctions::host_functions() {
         let name = function.name();
-        if pending.remove(name).is_none() {
-            continue;
-        }
         let own = SPECIALIZED
             .iter()
             .find(|(specialized, _)| *specialized == name)
@@ -1140,23 +1137,44 @@ fn instance_pre(
         };
         registered.map_err(|error| register_error(name, &error))?;
     }
-    let missing = pending;
-    if missing_imports == MissingImports::Stub {
-        for (name, function) in missing {
-            let error = format!("call to a missing function env:{name}");
-            let _ = linker
-                .func_new("env", name, function, move |_, _, _| {
-                    Err(wasmtime::Error::msg(error.clone()))
-                })
-                // reason: only imports no host function registered remain, each name once.
-                .expect("a missing import is not yet defined");
-        }
-    } else if !missing.is_empty() {
+    Ok(linker)
+}
+
+fn preinstantiate_error(error: &wasmtime::Error) -> Refused {
+    Refused::Wasm(WasmError::Other(format!("cannot preinstantiate module: {error:#}")))
+}
+
+/// Report the SDK's ordered refusals only when Wasmtime cannot resolve the imports.
+fn instance_pre(
+    linker: &Linker<Bound<Guest>>,
+    module: &Module,
+    missing_imports: MissingImports,
+) -> Result<InstancePre<Bound<Guest>>, Refused> {
+    let failure = match linker.instantiate_pre(module) {
+        Ok(instance) => return Ok(instance),
+        Err(error) => error,
+    };
+    let mut missing = function_imports(module)?;
+    for function in HostFunctions::host_functions() {
+        let _ = missing.remove(function.name());
+    }
+    if missing.is_empty() {
+        return Err(preinstantiate_error(&failure));
+    }
+    if missing_imports == MissingImports::Reject {
         return Err(Refused::Imports(missing.keys().map(|name| format!("env:{name}")).collect()));
     }
-    Ok(linker
-        .instantiate_pre(&module)
-        .map_err(|error| WasmError::Other(format!("cannot preinstantiate module: {error:#}")))?)
+    let mut linker = linker.clone();
+    for (name, function) in missing {
+        let error = format!("call to a missing function env:{name}");
+        let _ = linker
+            .func_new("env", name, function, move |_, _, _| {
+                Err(wasmtime::Error::msg(error.clone()))
+            })
+            // reason: only imports no host function registered remain, each name once.
+            .expect("a missing import is not yet defined");
+    }
+    linker.instantiate_pre(module).map_err(|error| preinstantiate_error(&error))
 }
 
 const MARKER: &str = "failed to parse WebAssembly module: ";
@@ -1849,33 +1867,6 @@ impl ReadRuntimeVersion for Executor {
     }
 }
 
-/// The on-disk cache of compiled modules under `path/wasmtime`.
-fn cache(path: &Path, config: &mut wasmtime::Config) -> Result<(), WasmError> {
-    let root = path.join("wasmtime");
-    std::fs::create_dir_all(&root)
-        .map_err(|error| refused(&format!("cannot create the dirs to cache: {error}")))?;
-    let root = root
-        .canonicalize()
-        .map_err(|error| refused(&format!("failed to canonicalize the path: {error}")))?;
-    let mut cache_config = CacheConfig::new();
-    // The node keeps every runtime's module, and Wasmtime multiplies each limit by a
-    // percentage before dividing by 100.
-    let soft_limit = u64::MAX / 100;
-    let _ = cache_config
-        .with_directory(root)
-        .with_cleanup_interval(core::time::Duration::MAX)
-        .with_file_count_soft_limit(soft_limit)
-        .with_files_total_size_soft_limit(soft_limit);
-    let cache = Cache::new(cache_config)
-        .map_err(|error| refused(&format!("failed to initialize the cache: {error:#}")))?;
-    let _ = config.cache(Some(cache));
-    Ok(())
-}
-
-fn refused(reason: &str) -> WasmError {
-    WasmError::Other(format!("cannot set up the wasmtime cache: {reason}"))
-}
-
 fn pooling(count: u32) -> InstanceAllocationStrategy {
     let mut pooling = PoolingAllocationConfig::default();
     let _ = pooling
@@ -1945,8 +1936,7 @@ fn instantiate(module: &Module, store: &mut Store<()>) -> Result<wasmtime::Memor
 /// A point of the executor that its tests observe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Site<'at> {
-    /// A module created from the binary: with a cache configured, each creation is one lookup in
-    /// it.
+    /// A module prepared for compilation.
     Created(&'at [u8]),
     /// A specialized host function entered.
     HostCall,

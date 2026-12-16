@@ -19,7 +19,7 @@ const CALLS: u32 = 1024;
 pub(crate) fn run() {
     let executor = Executor::try_new(crate::HEAP_PAGES, crate::LIVE, crate::KEPT, None).unwrap();
     let sdk = runtime::sdk();
-    let engine = compiled::engine(None);
+    let engine = compiled::engine();
     let mut ext = BasicExternalities::new_empty();
     for pages in [0, 1, 16] {
         let initialized = "Z".repeat(pages * PAGE);

@@ -36,10 +36,7 @@ async fn discovery(server: &Server, command: Any) -> RecordBatch {
         .await
         .unwrap()
         .into_inner();
-    assert!(
-        serde_json::from_slice::<serde_json::Value>(&info.app_metadata).unwrap()["head"]
-            .is_object()
-    );
+    assert!(info.app_metadata.is_empty());
     let ticket = info.endpoint.pop().unwrap().ticket.unwrap();
     assert_eq!(*schema, info.try_decode_schema().unwrap());
     let data = server.do_get(tests::connected(ticket, &connection)).await.unwrap().into_inner();
@@ -48,7 +45,10 @@ async fn discovery(server: &Server, command: Any) -> RecordBatch {
     while let Some(message) = messages.try_next().await.unwrap() {
         assert_eq!(message.app_metadata().len(), 0);
         match message.payload {
-            DecodedPayload::Schema(sent) => assert_eq!(sent.fields(), schema.fields()),
+            DecodedPayload::Schema(sent) => {
+                assert_eq!(sent.fields(), schema.fields());
+                assert!(tests::status(&sent)["head"].is_object());
+            }
             DecodedPayload::RecordBatch(batch) => batches.push(batch),
             DecodedPayload::None => panic!("discovery has no statement cost"),
         }
@@ -203,7 +203,8 @@ async fn primary_keys_use_constraint_order_and_exact_names() {
 async fn discovery_lists_the_installed_catalogs_and_declared_point_keys() {
     let built = history::tests::slice::build(32);
     let server = Server::new(Arc::new(Head::new(built.store)), 64 << 20, 1 << 30, None);
-    let (session, _charge) = server.session(&server.declared(None).unwrap(), None).unwrap();
+    let (session, _charge) =
+        server.planning.session(&server.planning.declared(None).unwrap(), None).unwrap();
     let state = session.state();
     let mut names = state.catalog_list().catalog_names();
     names.sort_unstable();
@@ -294,10 +295,7 @@ async fn statement(server: &Server, sql: &str) -> FlightDataDecoder {
     let connection = Arc::new(Connection::new(16 << 20));
     let mut info =
         server.get_flight_info(tests::describe(&connection, sql)).await.unwrap().into_inner();
-    assert!(
-        serde_json::from_slice::<serde_json::Value>(&info.app_metadata).unwrap()["head"]
-            .is_object()
-    );
+    assert!(info.app_metadata.is_empty());
     let ticket = info.endpoint.pop().unwrap().ticket.unwrap();
     let data = server.do_get(tests::connected(ticket, &connection)).await.unwrap().into_inner();
     let data = data.inspect_ok(|message| {
@@ -312,6 +310,7 @@ async fn statement(server: &Server, sql: &str) -> FlightDataDecoder {
     assert!(first.inner.app_metadata.is_empty());
     let DecodedPayload::Schema(schema) = first.payload else { panic!("schema comes first") };
     assert_eq!(schema.fields(), info.try_decode_schema().unwrap().fields());
+    assert!(tests::status(&schema)["head"].is_object());
     messages
 }
 
@@ -357,9 +356,11 @@ async fn only_a_completed_statement_reports_its_own_cost() {
     assert!(first.inner.app_metadata.is_empty());
     drop(partial);
     // On a hit the idle state's pool wins over the fresh pool handed to served.
-    let fresh: Arc<dyn MemoryPool> = Arc::new(crate::session::pool::Pool::new(server.bytes));
+    let fresh: Arc<dyn MemoryPool> =
+        Arc::new(crate::session::pool::Pool::new(server.planning.bytes));
     let offered = Arc::as_ptr(&fresh);
-    let next = server.head.served(&server.declared(None).unwrap(), fresh).unwrap();
+    let next =
+        server.planning.head.served(&server.planning.declared(None).unwrap(), fresh).unwrap();
     assert!(!core::ptr::eq(Arc::as_ptr(next.control().pool()), offered));
     drop(next);
     let mut failed = statement(&server, "SELECT 1 / n FROM generate_series(0, 2) AS t(n)").await;
@@ -432,7 +433,8 @@ async fn flight_has_no_cost_after_a_buffered_sort_refusal() {
     let sql = "SELECT n FROM generate_series(1, 16384) AS t(n) ORDER BY n DESC";
     let mut failed = statement(&server, sql).await;
     let error = failed.try_next().await.unwrap_err().to_string();
-    let ipc = arrow_flight::SchemaAsIpc::new(failed.schema().unwrap(), &server.ipc_options);
+    let ipc =
+        arrow_flight::SchemaAsIpc::new(failed.schema().unwrap(), &server.planning.ipc_options);
     let held =
         column + arrow_flight::FlightData::from(ipc).encoded_len() + tonic::codec::HEADER_SIZE;
     let expected = format!(

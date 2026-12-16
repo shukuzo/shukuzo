@@ -79,7 +79,7 @@ pub(crate) fn configuration(
 
 /// The store of the node `config` configures over `document`, opened as the service opens it with
 /// the pruning `command` requests, and the chain's genesis storage. Its
-/// executor compiles through the build directory's cache, as a node caches under its base path.
+/// executor uses the node's own runtime directory.
 pub(crate) fn store(
     config: &Configuration,
     command: &Command,
@@ -88,7 +88,7 @@ pub(crate) fn store(
     let (chain, genesis) = service::chain(
         config,
         document,
-        Some(&shukuzo_test_support::runtime::executor_cache()),
+        Some(&config.data_path.join("executor")),
         Some(command.blocks_per_file),
         None,
     )?;

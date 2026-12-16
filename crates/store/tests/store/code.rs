@@ -513,7 +513,7 @@ fn attempt(
 
 /// Opens the store at `path` over the chain `document` declares.
 fn open(path: &Path, document: &[u8], pruning: Option<Pruning>) -> Arc<Store> {
-    open_over(path, document, pruning, &executor(), 64 << 20)
+    open_over(path, document, pruning, &executor(), 64 << 20).unwrap()
 }
 
 /// Opens the store at `path` over the chain `document` declares, running its runtimes on
@@ -524,7 +524,7 @@ fn open_over(
     pruning: Option<Pruning>,
     executor: &shukuzo_executor::Executor,
     cache_bytes: u64,
-) -> Arc<Store> {
+) -> Result<Arc<Store>, StoreError> {
     Store::open(
         path,
         Request::try_new(
@@ -532,8 +532,7 @@ fn open_over(
             executor,
             Some(core::num::NonZeroU32::new(BLOCKS_PER_FILE).unwrap()),
             None,
-        )
-        .unwrap()
+        )?
         .0,
         pruning,
         shukuzo_store::Resources {
@@ -544,7 +543,6 @@ fn open_over(
         None,
         &crate::RANDOMNESS,
     )
-    .unwrap()
 }
 
 /// The bootstrap block from which `length` states and one more end at the last block of its
@@ -2005,7 +2003,7 @@ fn kept_code_matches_imported_head() {
     shukuzo_test_utils::directory::copy(directory.path(), &copied);
     // reason: the open reads the drained header from the replaced file; without a cache the reads
     // below find the replacement instead of the pages the open kept.
-    let store = open_over(directory.path(), &document, None, &executor(), 0);
+    let store = open_over(directory.path(), &document, None, &executor(), 0).unwrap();
     let mut changed = headers[1].clone();
     changed.extrinsics_root = H256::repeat_byte(9);
     let rows = [all_headers[0].clone(), headers[0].clone(), changed]
@@ -3179,18 +3177,13 @@ mod written;
 mod events;
 mod executing;
 
-/// The compiled modules an executor whose compiled runtimes persist in `cache` keeps there:
-/// wasmtime-cache 8.0.1 writes one file for each module it compiled and the cache lacked
-/// (`lib.rs:153-182,203-226`), so after [`cleared`] the executor writes one for each module it
-/// creates.
+/// Every module installed by the executor, one file per compilation.
 fn modules(cache: &Path) -> Vec<std::path::PathBuf> {
-    let Ok(compilers) = std::fs::read_dir(cache.join("wasmtime/modules")) else {
-        return Vec::new();
-    };
-    compilers
-        .flat_map(|compiler| std::fs::read_dir(compiler.unwrap().path()).unwrap())
+    std::fs::read_dir(cache)
+        .unwrap()
+        .flat_map(|engine| std::fs::read_dir(engine.unwrap().path()).unwrap())
         .map(|entry| entry.unwrap().path())
-        .filter(|file| file.is_file() && file.extension().is_none())
+        .filter(|file| file.extension().is_some_and(|ext| ext == "cwasm"))
         .collect()
 }
 
@@ -3202,6 +3195,7 @@ fn compiled(cache: &Path) -> usize {
 /// Removes the compiled modules `cache` keeps, so the next creation of any module compiles it.
 fn cleared(cache: &Path) {
     for file in modules(cache) {
+        std::fs::remove_file(file.with_extension("version")).unwrap();
         std::fs::remove_file(file).unwrap();
     }
 }
@@ -3239,7 +3233,7 @@ fn the_open_prepares_the_runtime_the_first_block_runs() {
     let cache = shukuzo_test_utils::directory::scratch();
     let fresh = compiling(cache.path());
     cleared(cache.path());
-    let store = open_over(directory.path(), &document, None, &fresh, 64 << 20);
+    let store = open_over(directory.path(), &document, None, &fresh, 64 << 20).unwrap();
     assert_ne!(compiled(cache.path()), 0, "the open prepares the head's runtime");
     cleared(cache.path());
     let state = store.state().unwrap();
@@ -3278,7 +3272,7 @@ fn kept_code_hashes_do_not_execute_runtime() {
     // `old` on it compiles a module.
     let cache = shukuzo_test_utils::directory::scratch();
     let fresh = compiling(cache.path());
-    let store = open_over(directory.path(), &document, None, &fresh, 64 << 20);
+    let store = open_over(directory.path(), &document, None, &fresh, 64 << 20).unwrap();
     cleared(cache.path());
     let made = || compiled(cache.path());
     let before = made();
@@ -3300,4 +3294,115 @@ fn kept_code_hashes_do_not_execute_runtime() {
     assert_eq!(made(), before, "preparing the runs reads the facts the store keeps");
     let _ = Code::try_new(&old, &fresh).unwrap();
     assert_eq!(made(), before + 1);
+}
+
+#[test]
+fn the_open_keeps_only_held_forms() {
+    let genesis = metadata_runtime(1, scale_info::meta_type::<u32>(), v14::StorageHasher::Identity);
+    let later = runtime(2804, "heap_change");
+    let pages = sc_executor::DEFAULT_HEAP_ALLOC_PAGES;
+    let states = [
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), genesis.clone())]),
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), later.clone())]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), later.clone()),
+            (well_known_keys::HEAP_PAGES.to_vec(), u64::from(2 * pages).encode()),
+        ]),
+    ];
+    let (directory, store, headers, mut authority, document) = history(&states, 0, json!({}));
+    advance_through(&store, &mut authority, &headers, &states);
+    drop(store);
+    let cache = shukuzo_test_utils::directory::scratch();
+    let reopen = || {
+        drop(
+            open_over(directory.path(), &document, None, &compiling(cache.path()), 64 << 20)
+                .unwrap(),
+        )
+    };
+    reopen();
+    let paths = |at: &Path| {
+        std::fs::read_dir(at).unwrap().map(|entry| entry.unwrap().path()).collect::<BTreeSet<_>>()
+    };
+    let mut engines = paths(cache.path());
+    let engine = engines.pop_first().unwrap();
+    std::fs::create_dir_all(cache.path().join("wasmtime/modules")).unwrap();
+    std::fs::create_dir(cache.path().join("previous")).unwrap();
+    std::fs::write(engine.join("unheld.cwasm"), []).unwrap();
+    std::fs::write(engine.join("unheld.version"), []).unwrap();
+    reopen();
+    assert_eq!(paths(cache.path()), [engine.clone()].into());
+    let mut expected = BTreeSet::new();
+    for (bytes, heap) in [(&genesis, pages), (&later, pages), (&later, 2 * pages)] {
+        let name = engine.join(format!("{:x}-{heap}", BlakeTwo256::hash(bytes)));
+        for ext in ["cwasm", "version"] {
+            assert!(expected.insert(name.with_extension(ext)));
+        }
+    }
+    assert_eq!(paths(&engine), expected);
+}
+
+/// A runtime that fits under the heap set in storage but not the default.
+fn large_runtime() -> Vec<u8> {
+    let large = wat::parse_str(r#"(module (memory (export "memory") 64000))"#).unwrap();
+    shukuzo_test_support::runtime::embedded(large, &version("large", 2, 1, &[("Core", 4)]))
+}
+
+#[test]
+fn opening_uses_the_heap_genesis_sets() {
+    let states = [BTreeMap::from([
+        (well_known_keys::CODE.to_vec(), large_runtime()),
+        (well_known_keys::HEAP_PAGES.to_vec(), 100_u64.encode()),
+    ])];
+    let (directory, store, _, _, document) = history(&states, 0, json!({}));
+    drop(store);
+    let cache = shukuzo_test_utils::directory::scratch();
+    drop(open_over(directory.path(), &document, None, &compiling(cache.path()), 64 << 20).unwrap());
+    assert_eq!(compiled(cache.path()), 1);
+}
+
+#[test]
+fn admission_uses_the_heap_the_block_sets() {
+    let genesis = metadata_runtime(1, scale_info::meta_type::<u32>(), v14::StorageHasher::Identity);
+    let code = large_runtime();
+    let states = [
+        BTreeMap::from([(well_known_keys::CODE.to_vec(), genesis)]),
+        BTreeMap::from([
+            (well_known_keys::CODE.to_vec(), code.clone()),
+            (well_known_keys::HEAP_PAGES.to_vec(), 100_u64.encode()),
+        ]),
+    ];
+    let (_directory, store, headers, _, _) = history(&states, 0, json!({}));
+    let parent = store.state().unwrap();
+    let changes = shukuzo_test_support::history::changes(&states[0], &states[1]);
+    let block = Materialized::received(&parent, headers[1].clone(), changes, Vec::new()).unwrap();
+    assert_eq!(block.code(&parent).unwrap(), Some(code));
+}
+
+#[test]
+fn opening_names_the_first_block_that_needs_a_missing_host() {
+    let genesis = metadata_runtime(1, scale_info::meta_type::<u32>(), v14::StorageHasher::Identity);
+    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), genesis)]);
+    let states = [state.clone(), state];
+    let missing =
+        wat::parse_str(r#"(module (import "env" "missing" (func)) (memory (export "memory") 2))"#)
+            .unwrap();
+    let code = shukuzo_test_support::runtime::embedded(
+        missing,
+        &version("substitute", 1, 1, &[("Core", 4)]),
+    );
+    let substitutes = json!({"1": format!("0x{}", hex::encode(code))});
+    let (directory, store, headers, mut authority, document) = history(&states, 0, substitutes);
+    drop(store);
+    let cache = shukuzo_test_utils::directory::scratch();
+    let reopen =
+        || open_over(directory.path(), &document, None, &compiling(cache.path()), 64 << 20);
+    let store = reopen().unwrap();
+    advance_through(&store, &mut authority, &headers, &states);
+    drop(store);
+    let error = reopen().err().unwrap();
+    assert_eq!(
+        error.to_string(),
+        "block #2 runs code that needs host function env:missing, which this Shukuzo lacks; a newer Shukuzo runs it"
+    );
+    assert_matches!(error, StoreError::Unsupported(_));
 }

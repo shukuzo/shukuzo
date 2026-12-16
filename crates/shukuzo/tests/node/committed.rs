@@ -440,12 +440,12 @@ async fn query_at(store: &Arc<Store>, at: Option<u32>, sql: String) -> Vec<Recor
     shukuzo_test_utils::wait::completed(&format!("the query {sql:?} returns its rows"), async {
         let block = at.map(sp_runtime::generic::BlockId::Number);
         let head = store.finalized(block.as_ref()).unwrap().unwrap();
-        let reader = Session::try_new(&Head::new(Arc::clone(store)), head, 64 << 20)
-            .unwrap()
-            .execute(&sql, Vec::new())
-            .await
-            .unwrap();
-        tokio::task::spawn_blocking(move || reader.map(Result::unwrap).collect()).await.unwrap()
+        let session = Session::try_new(&Head::new(Arc::clone(store)), head, 64 << 20).unwrap();
+        tokio::task::spawn_blocking(move || {
+            session.execute(&sql, Vec::new()).unwrap().map(Result::unwrap).collect()
+        })
+        .await
+        .unwrap()
     })
     .await
 }
@@ -611,19 +611,14 @@ async fn sql(built: &Built) {
 
     let owner = Head::new(Arc::clone(store));
     let finalized = store.finalized(None).unwrap().unwrap();
-    let mut reader = Session::try_new(&owner, finalized, 64 << 20)
-        .unwrap()
-        .execute(
-            &format!("SELECT block FROM keys(X'{account}') WHERE block BETWEEN {from} AND {head}"),
-            Vec::new(),
-        )
-        .await
-        .unwrap();
-    let refused = tokio::task::spawn_blocking(move || reader.next())
-        .await
-        .unwrap()
-        .expect("key changes cannot be inferred from a bootstrap snapshot")
-        .unwrap_err();
+    let session = Session::try_new(&owner, finalized, 64 << 20).unwrap();
+    let sql = format!("SELECT block FROM keys(X'{account}') WHERE block BETWEEN {from} AND {head}");
+    let refused =
+        tokio::task::spawn_blocking(move || session.execute(&sql, Vec::new()).unwrap().next())
+            .await
+            .unwrap()
+            .expect("key changes cannot be inferred from a bootstrap snapshot")
+            .unwrap_err();
     let start = shukuzo_store::import::keys_after(from);
     assert!(
         shukuzo_core::error::report(&refused).contains(&format!(

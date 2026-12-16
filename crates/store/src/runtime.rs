@@ -1003,17 +1003,15 @@ impl Cache {
         Ok(names)
     }
 
-    /// Prepares the runtime `blob`, named `identity`, under `heap_pages`, as every call of it
-    /// prepares it, from the blob alone: no fact the store keeps of it is read. A state enters the
-    /// store only once its code is prepared, so the store holds no state whose code this binary
-    /// cannot prepare, and the runtime is ready for the calls at that state.
+    /// Returns the version the executor prepared for this blob and heap without consulting
+    /// the store's runtime records. A state enters the store only once its code is prepared.
     pub(crate) fn prepare(
         &self,
         identity: &H256,
         blob: &[u8],
         heap_pages: Option<u64>,
-    ) -> Result<(), StoreError> {
-        let _ = version_of(
+    ) -> Result<RuntimeVersion, StoreError> {
+        version_of(
             &self.executor,
             &mut BasicExternalities::new_empty(),
             &RuntimeCode {
@@ -1021,8 +1019,7 @@ impl Cache {
                 hash: Vec::from(identity.0),
                 heap_pages,
             },
-        )?;
-        Ok(())
+        )
     }
 
     fn insert(&self, code: Code) -> Arc<Code> {

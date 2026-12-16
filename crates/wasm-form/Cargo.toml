@@ -1,0 +1,18 @@
+[package]
+name = "shukuzo-wasm-form"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+bench = false
+
+[dependencies]
+tempfile.workspace = true
+wasmtime = { workspace = true, features = ["cranelift", "runtime"] }
+
+[lints]
+workspace = true

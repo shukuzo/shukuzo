@@ -52,13 +52,13 @@ use shukuzo_kernel::limits::Depth;
 use sp_runtime::generic::BlockId;
 use substrate_prometheus_endpoint::prometheus::HistogramTimer;
 use substrate_prometheus_endpoint::{Histogram, PrometheusError, Registry};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tonic::metadata::{KeyRef, MetadataValue};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::error::Refusal;
 use crate::session::pool::{Account, Charge, Cost, Pool};
-use crate::session::{self, Declaration, Flight, Head, Session};
+use crate::session::{self, Declaration, Driver, Flight, Head, Session};
 use crate::{status, table};
 
 #[cfg(test)]
@@ -66,7 +66,7 @@ mod tests;
 
 /// Prepared statements one Flight connection holds at once.
 pub const MAX_HANDLES: usize = 64;
-/// The stack of each SQL serving thread, on which statements are planned.
+/// The stack of each thread that plans and runs SQL.
 pub const PLANNING_STACK_BYTES: usize = 8 << 20;
 /// The refusal when a stream or prepared statement does not fit the shared input budget.
 pub const INPUT_FULL: &str = "Flight input memory is full";
@@ -150,12 +150,8 @@ impl Metrics {
 /// The Flight SQL service: answers SQL and prepared statements over one store.
 /// Every request carries the extension its transport inserts: the `Arc<Connection>` of its socket.
 pub struct Server {
-    /// The head every query's session starts from.
-    head: Arc<Head>,
+    planning: Arc<Planning>,
     metrics: Option<Metrics>,
-    ipc_options: IpcWriteOptions,
-    bytes: usize,
-    queries: Arc<Account>,
     #[expect(
         clippy::disallowed_types,
         reason = "every connection's handlers draw handle numbers from the one count"
@@ -163,9 +159,16 @@ pub struct Server {
     sequence: AtomicU64,
 }
 
+struct Planning {
+    head: Arc<Head>,
+    ipc_options: IpcWriteOptions,
+    bytes: usize,
+    queries: Arc<Account>,
+}
+
 impl core::fmt::Debug for Server {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Server").field("bytes", &self.bytes).finish_non_exhaustive()
+        f.debug_struct("Server").field("bytes", &self.planning.bytes).finish_non_exhaustive()
     }
 }
 
@@ -267,11 +270,13 @@ impl Server {
         metrics: Option<Metrics>,
     ) -> Self {
         Self {
-            head,
+            planning: Arc::new(Planning {
+                head,
+                ipc_options: IpcWriteOptions::default(),
+                bytes,
+                queries: Arc::new(Account::new(query_memory)),
+            }),
             metrics,
-            ipc_options: IpcWriteOptions::default(),
-            bytes,
-            queries: Arc::new(Account::new(query_memory)),
             #[expect(
                 clippy::disallowed_types,
                 reason = "the count that the `sequence` field declares"
@@ -286,14 +291,6 @@ impl Server {
         self.metrics.as_ref().map(|metrics| operation(metrics).start_timer())
     }
 
-    fn schema_bytes(&self, schema: &arrow::datatypes::Schema) -> Result<Bytes, Status> {
-        representable(schema.fields(), "", session::STATEMENT)?;
-        let ipc = SchemaAsIpc::new(schema, &self.ipc_options);
-        let result =
-            SchemaResult::try_from(ipc).map_err(|error| Status::internal(format!("{error}")))?;
-        Ok(result.schema)
-    }
-
     async fn create_statement(
         &self,
         connection: &Connection,
@@ -306,18 +303,24 @@ impl Server {
             return Err(Status::invalid_argument("expected CreatePreparedStatement request"));
         };
         read_only(statement.transaction_id.as_ref())?;
-        let declared = self.declared(at.as_ref())?;
-        let (session, _charge) = self.session(&declared, at.as_ref())?;
-        let schemas =
-            session.schemas(&statement.query, None).await.map_err(|error| sql_error(&error))?;
-        let (dataset_schema, parameter_schema) = match schemas {
-            Some((result, fields)) => (
-                self.schema_bytes(result.fields())?,
-                self.schema_bytes(&parameter_fields(fields)?)?,
-            ),
-            None => (Bytes::new(), Bytes::new()),
-        };
-        let id = connection.prepare(&self.sequence, statement.query)?;
+        let planning = Arc::clone(&self.planning);
+        let (sql, dataset_schema, parameter_schema) = job(move || {
+            let declared = planning.declared(at.as_ref())?;
+            let (session, _charge) = planning.session(&declared, at.as_ref())?;
+            let schemas = session::runtime()
+                .block_on(session.schemas(&statement.query, None))
+                .map_err(|error| sql_error(&error))?;
+            let (dataset, parameters) = match schemas {
+                Some((result, fields)) => (
+                    planning.schema_bytes(result.fields())?,
+                    planning.schema_bytes(&parameter_fields(fields)?)?,
+                ),
+                None => (Bytes::new(), Bytes::new()),
+            };
+            Ok((statement.query, dataset, parameters))
+        })
+        .await?;
+        let id = connection.prepare(&self.sequence, sql)?;
         Ok(ActionCreatePreparedStatementResult {
             prepared_statement_handle: Bytes::from(id),
             dataset_schema,
@@ -325,6 +328,16 @@ impl Server {
         }
         .as_any()
         .encode_to_vec())
+    }
+}
+
+impl Planning {
+    fn schema_bytes(&self, schema: &arrow::datatypes::Schema) -> Result<Bytes, Status> {
+        representable(schema.fields(), "", session::STATEMENT)?;
+        let ipc = SchemaAsIpc::new(schema, &self.ipc_options);
+        let result =
+            SchemaResult::try_from(ipc).map_err(|error| Status::internal(format!("{error}")))?;
+        Ok(result.schema)
     }
 
     /// The tables and declarations at the finalized block `at`, the latest when `None`.
@@ -351,6 +364,23 @@ impl Server {
         Ok((session.with_flight_options(at), charge))
     }
 
+    async fn describe(&self, query: Query, declared: &Arc<Declaration>) -> Result<Bytes, Status> {
+        match query {
+            Either::Left((sql, parameters, _memory)) => {
+                let at = BlockId::Hash(declared.tables.head.hash());
+                let (session, _charge) = self.session(declared, Some(&at))?;
+                let result = session
+                    .schema(&sql, values(parameters)?)
+                    .await
+                    .map_err(|error| sql_error(&error))?;
+                self.schema_bytes(result.fields())
+            }
+            Either::Right(command) => {
+                self.schema_bytes(&Self::discovery(command, declared).await?.schema())
+            }
+        }
+    }
+
     async fn execute(
         &self,
         query: Query,
@@ -367,14 +397,21 @@ impl Server {
                     .map_err(|error| sql_error(&error))?;
                 Ok((batches, Some((flight, charge))))
             }
-            Either::Right(command) => Ok((Self::discovery(command, declared).await?, None)),
+            Either::Right(command) => {
+                let batch = Self::discovery(command, declared).await?;
+                let schema = status::attach(&batch.schema(), &status::value(&declared.tables, &[]));
+                let batch = batch
+                    .with_schema(Arc::clone(&schema))
+                    .map_err(|error| Status::internal(format!("{error}")))?;
+                Ok((
+                    Box::pin(RecordBatchStreamAdapter::new(schema, stream::iter([Ok(batch)]))),
+                    None,
+                ))
+            }
         }
     }
 
-    async fn discovery(
-        command: Command,
-        declared: &Declaration,
-    ) -> Result<SendableRecordBatchStream, Status> {
+    async fn discovery(command: Command, declared: &Declaration) -> Result<RecordBatch, Status> {
         let batch = {
             #[expect(
                 clippy::wildcard_enum_match_arm,
@@ -419,13 +456,7 @@ impl Server {
                 other => return Err(Status::from(Refusal::unanswered(other.type_url()))),
             }
         };
-        let batch = batch.map_err(|error| Status::internal(format!("{error}")))?;
-        let status = status::value(&declared.tables, &[]);
-        let schema = status::attach(&batch.schema(), &status);
-        let batch = batch
-            .with_schema(Arc::clone(&schema))
-            .map_err(|error| Status::internal(format!("{error}")))?;
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream::iter([Ok(batch)]))))
+        batch.map_err(|error| Status::internal(format!("{error}")))
     }
 }
 
@@ -777,6 +808,27 @@ fn fetch(request: &Ticket) -> Result<(Option<BlockId<Block>>, Query), Status> {
     Ok((at, statement(command, bytes)?))
 }
 
+async fn job<T: Send + 'static, F: FnOnce() -> Result<T, Status> + Send + 'static>(
+    work: F,
+) -> Result<T, Status> {
+    tokio::task::spawn_blocking(work).await.map_err(|error| Status::internal(format!("{error}")))?
+}
+
+/// The receiver stays with HTTP/2 even while the job owns the statement.
+fn deliver<S: Stream<Item = Result<FlightData, Status>> + Unpin + Send + 'static>(
+    driver: Driver<S>,
+) -> impl Stream<Item = Result<FlightData, Status>> {
+    let (sender, receiver) = oneshot::channel::<()>();
+    stream::try_unfold(((driver, sender), receiver), async |((mut reader, mut send), receive)| {
+        let next = job(move || {
+            let message = reader.next(send.closed()).transpose()?;
+            Ok(message.map(|data| (data, (reader, send))))
+        })
+        .await?;
+        Ok(next.map(|(data, state)| (data, (state, receive))))
+    })
+}
+
 #[tonic::async_trait]
 impl FlightService for Server {
     type HandshakeStream = Pin<Box<dyn Stream<Item = Result<HandshakeResponse, Status>> + Send>>;
@@ -796,20 +848,19 @@ impl FlightService for Server {
         let at = at(request.metadata())?;
         descriptor(request.get_ref())?;
         let query = query(&request)?;
-        let declared = self.declared(at.as_ref())?;
-        let ticket = ticket(&declared, &query, &request.get_ref().cmd)?;
-        let (batches, _statement) = Box::pin(self.execute(query, &declared)).await?;
-        let mut schema = batches.schema().as_ref().clone();
-        // reason: the session and discovery attach result status before a stream enters Flight; the
-        // FlightInfo states it once, as its application metadata.
-        let status = schema
-            .metadata
-            .remove(status::STATUS)
-            .expect("every query result carries its status in the schema metadata");
-        let mut info = FlightInfo::new().with_app_metadata(status);
-        info.schema = self.schema_bytes(&schema)?;
+        let planning = Arc::clone(&self.planning);
+        let descriptor = request.into_inner();
+        let (schema, ticket, descriptor) = job(move || {
+            let declared = planning.declared(at.as_ref())?;
+            let ticket = ticket(&declared, &query, &descriptor.cmd)?;
+            let schema = session::runtime().block_on(planning.describe(query, &declared))?;
+            Ok((schema, ticket, descriptor))
+        })
+        .await?;
+        let mut info = FlightInfo::new();
+        info.schema = schema;
         Ok(Response::new(
-            info.with_descriptor(request.into_inner())
+            info.with_descriptor(descriptor)
                 .with_endpoint(FlightEndpoint::new().with_ticket(ticket))
                 .with_ordered(true),
         ))
@@ -824,25 +875,13 @@ impl FlightService for Server {
         let at = at(request.metadata())?;
         descriptor(request.get_ref())?;
         let query = query(&request)?;
-        let declared = self.declared(at.as_ref())?;
-        let (schema, _owners) = match query {
-            Either::Left((sql, parameters, _memory)) => {
-                let (session, charge) = self.session(&declared, at.as_ref())?;
-                let result = session
-                    .schema(&sql, values(parameters)?)
-                    .await
-                    .map_err(|error| sql_error(&error))?;
-                (Arc::clone(result.fields()), Some((result, charge)))
-            }
-            Either::Right(command) => {
-                // reason: a described statement has no result yet, so its schema states no status.
-                let mut schema =
-                    Self::discovery(command, &declared).await?.schema().as_ref().clone();
-                let _ = schema.metadata.remove(status::STATUS);
-                (Arc::new(schema), None)
-            }
-        };
-        Ok(Response::new(SchemaResult { schema: self.schema_bytes(&schema)? }))
+        let planning = Arc::clone(&self.planning);
+        let schema = job(move || {
+            let declared = planning.declared(at.as_ref())?;
+            session::runtime().block_on(planning.describe(query, &declared))
+        })
+        .await?;
+        Ok(Response::new(SchemaResult { schema }))
     }
 
     async fn do_get(
@@ -853,11 +892,18 @@ impl FlightService for Server {
         let (at, query) = fetch(request.get_ref())?;
         let statement =
             if query.is_left() { self.timer(|metrics| &metrics.statement) } else { None };
-        let declared = self.declared(at.as_ref())?;
-        let (batches, answer) = Box::pin(self.execute(query, &declared)).await?;
-        representable(batches.schema().fields(), "", session::STATEMENT)?;
-        let messages = encode(batches, self.ipc_options.clone());
-        Ok(Response::new(Box::pin(table::holding(completed(messages, answer), (call, statement)))))
+        let planning = Arc::clone(&self.planning);
+        let reader = job(move || {
+            Driver::plan(async move {
+                let declared = planning.declared(at.as_ref())?;
+                let (batches, answer) = Box::pin(planning.execute(query, &declared)).await?;
+                representable(batches.schema().fields(), "", session::STATEMENT)?;
+                let messages = encode(batches, planning.ipc_options.clone());
+                Ok(table::holding(completed(messages, answer), (call, statement)))
+            })
+        })
+        .await?;
+        Ok(Response::new(Box::pin(deliver(reader))))
     }
 
     async fn do_put(

@@ -5397,7 +5397,8 @@ impl Store {
             let identity = proven.code_hash(header.number)?;
             if let Some(identity) = &identity {
                 let prepared = imported(&flat.main, sp_storage::well_known_keys::CODE, |blob| {
-                    self.runtimes.prepare(identity, blob, heap_pages).map(drop)
+                    let at = (header.number, identity);
+                    code::prepare_blob(self.chain(), &self.runtimes, at, blob, heap_pages)
                 })?;
                 // reason: the proven root binds the identity to the `:code` row imported with it.
                 let Some(()) = prepared else { unreachable!("a proven code identity has its row") };

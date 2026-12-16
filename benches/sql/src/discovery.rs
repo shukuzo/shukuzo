@@ -132,7 +132,7 @@ pub(crate) fn run() {
     let served = |descriptor| {
         runtime.block_on(async {
             let info = server.get_flight_info(descriptor).await.unwrap().into_inner();
-            assert!(!info.app_metadata.is_empty());
+            assert!(info.app_metadata.is_empty());
             assert_eq!(info.endpoint.len(), 1);
             let ticket = info.endpoint.into_iter().next().unwrap().ticket.unwrap();
             server

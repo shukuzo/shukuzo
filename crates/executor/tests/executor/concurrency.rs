@@ -71,8 +71,7 @@ impl DbExternalities for Hook {
 }
 
 fn bounded() -> shukuzo_executor::Executor {
-    shukuzo_executor::Executor::try_new(crate::HEAP_PAGES, TWO, ONE, Some(&crate::cache()))
-        .expect("executor")
+    shukuzo_executor::Executor::try_new(crate::HEAP_PAGES, TWO, ONE, None).expect("executor")
 }
 
 static INSIDE: AtomicU32 = AtomicU32::new(0);

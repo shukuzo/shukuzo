@@ -32,7 +32,7 @@ const WORK: u32 = 4096;
 
 pub(crate) fn run() {
     let wasm = host::runtime(MODULE);
-    let engine = compiled::engine(None);
+    let engine = compiled::engine();
     let module = wasmtime::Module::new(&engine, &wasm).unwrap();
     let mut linker = wasmtime::Linker::new(&engine);
     let _ = linker

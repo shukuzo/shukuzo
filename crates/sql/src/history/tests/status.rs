@@ -52,11 +52,9 @@ async fn execute(
     head: &Finalized,
     sql: &str,
 ) -> Box<dyn RecordBatchReader + Send> {
-    Session::try_new(&Head::new(Arc::clone(store)), head.clone(), 64 << 20)
-        .unwrap()
-        .execute(sql, Vec::new())
-        .await
-        .unwrap()
+    let session = Session::try_new(&Head::new(Arc::clone(store)), head.clone(), 64 << 20).unwrap();
+    let sql = sql.to_owned();
+    tokio::task::spawn_blocking(move || session.execute(&sql, Vec::new()).unwrap()).await.unwrap()
 }
 
 /// Drains a blocking result reader off the runtime's worker threads.
@@ -218,12 +216,10 @@ async fn result_status_pinned() {
         assert!(batches.iter().all(|batch| batch.num_rows() == 0));
     }
     let session = Session::try_new(&Head::new(Arc::clone(&store)), head.clone(), 64 << 20).unwrap();
-    let reader = session
-        .execute("SELECT i, 1 / (10000 - i) FROM generate_series(1, 20000) AS g(i)", Vec::new())
-        .await
-        .unwrap();
     tokio::task::spawn_blocking(move || {
-        let mut reader = reader;
+        let mut reader = session
+            .execute("SELECT i, 1 / (10000 - i) FROM generate_series(1, 20000) AS g(i)", Vec::new())
+            .unwrap();
         let first = reader.next().unwrap().unwrap();
         assert!(first.num_rows() > 0);
         assert!(first.schema().metadata().contains_key("shukuzo.status"));

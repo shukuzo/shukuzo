@@ -3,6 +3,7 @@ resolver = "3"
 exclude = ["vendor/redb"]
 members = [
     "crates/allocator",
+    "crates/wasm-form",
     "crates/wasm-memory",
     "crates/kernel",
     "crates/core",
@@ -22,6 +23,7 @@ members = [
     "crates/test-utils",
 ]
 default-members = [
+    "crates/wasm-form",
     "crates/wasm-memory",
     "crates/kernel",
     "crates/core",
@@ -50,6 +52,7 @@ crc = { version = "=3.2.1", default-features = false }
 crc32c = { version = "=0.6.9" }
 rustix = { version = "=1.1.6", default-features = false }
 shukuzo-allocator = { path = "crates/allocator" }
+shukuzo-wasm-form = { path = "crates/wasm-form" }
 shukuzo-wasm-memory = { path = "crates/wasm-memory" }
 shukuzo-executor = { path = "crates/executor" }
 shukuzo-kernel = { path = "crates/kernel", default-features = false, features = [] }

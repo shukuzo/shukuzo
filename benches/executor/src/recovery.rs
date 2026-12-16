@@ -29,7 +29,7 @@ struct Recoveries {
 pub(crate) fn run() {
     let mut imports = String::new();
     let mut exports = String::new();
-    let engine = compiled::engine(None);
+    let engine = compiled::engine();
     let mut linker = wasmtime::Linker::new(&engine);
     for (method, name) in [
         ("uncompressed", "secp256k1_ecdsa_recover_version_2"),

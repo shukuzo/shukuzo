@@ -87,12 +87,8 @@ enum CommandError {
     Listen(Box<dyn error::Error + Send + Sync>),
     /// The event stream was not installed or not narrowed.
     Logging(LoggingError),
-    /// The Flight SQL result schema does not decode.
-    MalformedSchema(ArrowError),
     /// A statement of the shell does not tokenize.
     MalformedStatement(TokenizerError),
-    /// The Flight SQL result status is not UTF-8.
-    MalformedStatus(core::str::Utf8Error),
     /// A Flight endpoint carries no ticket.
     MissingTicket,
     /// The service's store or its peer key was not opened.
@@ -143,7 +139,6 @@ impl fmt::Display for CommandError {
             Self::Listen(source) => fmt::Display::fmt(source, f),
             Self::Logging(source) => fmt::Display::fmt(source, f),
             Self::MalformedStatement(source) => fmt::Display::fmt(source, f),
-            Self::MalformedStatus(source) => fmt::Display::fmt(source, f),
             Self::MissingTicket => f.write_str("Flight endpoint has no ticket"),
             Self::Open(source) => fmt::Display::fmt(source, f),
             Self::Output(source) => fmt::Display::fmt(source, f),
@@ -157,7 +152,7 @@ impl fmt::Display for CommandError {
             Self::UnsupportedRedirect => f.write_str("Flight endpoint redirects are not supported"),
             // reason: an error carried through a batch reader is the failure itself.
             Self::Write(ArrowError::ExternalError(carried)) => fmt::Display::fmt(carried, f),
-            Self::MalformedSchema(source) | Self::Write(source) => fmt::Display::fmt(source, f),
+            Self::Write(source) => fmt::Display::fmt(source, f),
         }
     }
 }
@@ -181,7 +176,6 @@ impl error::Error for CommandError {
             Self::Listen(source) => error::Error::source(&**source),
             Self::Logging(source) => error::Error::source(source),
             Self::MalformedStatement(source) => error::Error::source(source),
-            Self::MalformedStatus(source) => error::Error::source(source),
             Self::Open(source) => error::Error::source(source),
             Self::Output(source) => error::Error::source(source),
             Self::Proof(source) => error::Error::source(source),
@@ -191,7 +185,7 @@ impl error::Error for CommandError {
             Self::Status(source) => error::Error::source(source),
             Self::Store(source) => error::Error::source(&**source),
             Self::Write(ArrowError::ExternalError(carried)) => carried.source(),
-            Self::MalformedSchema(source) | Self::Write(source) => error::Error::source(source),
+            Self::Write(source) => error::Error::source(source),
         }
     }
 }
@@ -247,12 +241,6 @@ impl From<LoggingError> for CommandError {
 impl From<TokenizerError> for CommandError {
     fn from(source: TokenizerError) -> Self {
         Self::MalformedStatement(source)
-    }
-}
-
-impl From<core::str::Utf8Error> for CommandError {
-    fn from(source: core::str::Utf8Error) -> Self {
-        Self::MalformedStatus(source)
     }
 }
 
@@ -757,6 +745,22 @@ impl Drop for Sql {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn sql_thread_start() -> impl Fn() {
+    // Blocking threads inherit the worker's nice value, so set one target for both.
+    let nice =
+        rustix::process::getpriority_process(None).expect("a thread can read its own priority");
+    move || {
+        rustix::process::setpriority_process(None, nice + 10)
+            .expect("a thread can lower its own priority");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sql_thread_start() -> impl Fn() {
+    || {}
+}
+
 /// Starts listening on Flight SQL's reserved `sockets` and serves them on the SQL runtime, which a
 /// task on `task_manager` owns, so the node's stop ends every statement.
 fn spawn_flight(
@@ -772,12 +776,14 @@ fn spawn_flight(
     }
     // reason: dropping a runtime in the start's async context panics in Tokio, so nothing
     // fallible follows its build and only `Sql` drops it.
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    let builder = builder
         .worker_threads(width.get())
         .thread_name("shukuzo-sql")
         .thread_stack_size(shukuzo_sql::flight::PLANNING_STACK_BYTES)
-        .enable_all()
-        .build()?;
+        .max_blocking_threads(QUERY_MEMORY / shukuzo_sql::flight::PLANNING_STACK_BYTES)
+        .on_thread_start(sql_thread_start());
+    let runtime = builder.enable_all().build()?;
     // reason: a Flight SQL failure ends the store, so its task is an ordinary one. The
     // SDK's essential-task wrapper would log its end without the cause first.
     let serving =
@@ -926,7 +932,13 @@ async fn open_existing(
 ) -> Result<Arc<Store>, CommandError> {
     let path = service::store_directory(&config.data_path);
     let admission = Store::admit_directory(&path, service::CACHE_BYTES)?;
-    let (chain, _) = service::chain(config, document, None, None, admission.chain())?;
+    let (chain, _) = service::chain(
+        config,
+        document,
+        admission.chain().map(|_| config.data_path.join("executor")).as_deref(),
+        None,
+        admission.chain(),
+    )?;
     Ok(blocking::run(move || {
         let resources = service::resources(shukuzo_store::sync::issue, hasher);
         admission.open_existing(chain, resources)
@@ -963,16 +975,8 @@ async fn read(
             },
         );
     }
-    let mut info = client.execute(String::from(sql), None).await?;
-    let endpoints = core::mem::take(&mut info.endpoint);
-    let mut schema = info.clone().try_decode_schema().map_err(CommandError::MalformedSchema)?;
-    // reason: a FlightInfo states result status once, as its application metadata.
-    let _ = schema.metadata.insert(
-        String::from(shukuzo_sql::status::STATUS),
-        String::from(core::str::from_utf8(&info.app_metadata)?),
-    );
-    let schema = Arc::new(schema);
-    let [endpoint] = endpoints.as_slice() else {
+    let info = client.execute(String::from(sql), None).await?;
+    let [endpoint] = info.endpoint.as_slice() else {
         return Err(CommandError::Flight(FlightError::protocol(
             "expected one endpoint for the statement",
         )));
@@ -981,13 +985,14 @@ async fn read(
         return Err(CommandError::UnsupportedRedirect);
     }
     let Some(ticket) = &endpoint.ticket else { return Err(CommandError::MissingTicket) };
-    let messages = client.do_get(ticket.clone()).await?;
+    let mut messages = client.do_get(ticket.clone()).await?;
+    let first = messages.try_next().await?;
+    let Some(schema) = messages.schema().cloned() else {
+        return Err(CommandError::Flight(FlightError::protocol("expected the statement's schema")));
+    };
     let batches = futures::stream::try_unfold((messages, completed), async |(mut input, send)| {
         if let Some(batch) = input.try_next().await? {
             return Ok(Some((batch, (input, send))));
-        }
-        if input.schema().is_none() {
-            return Err(FlightError::protocol("expected the statement's schema"));
         }
         let cost = shukuzo_sql::flight::cost_line(input.trailers().as_ref())?;
         drop(send.send(cost));
@@ -995,7 +1000,7 @@ async fn read(
     })
     .map_err(|error| ArrowError::ExternalError(Box::new(CommandError::Flight(error))));
     let batches = futures::executor::block_on_stream(Box::pin(batches));
-    Ok(Box::new(RecordBatchIterator::new(batches, schema)))
+    Ok(Box::new(RecordBatchIterator::new(first.into_iter().map(Ok).chain(batches), schema)))
 }
 
 async fn query_run(
@@ -1019,10 +1024,9 @@ async fn query_run(
     )]
     let owned = io::stdout();
     let (schema, rows) = output::query(query, batches, Box::new(owned)).await?;
-    let status = schema
-        .metadata()
-        .get(shukuzo_sql::status::STATUS)
-        .expect("read attaches the result status");
+    let Some(status) = schema.metadata().get(shukuzo_sql::status::STATUS) else {
+        return Err(CommandError::Flight(FlightError::protocol("expected the statement's status")));
+    };
     event::Ending::Query { status: status.as_str() }.emit();
     if query.format == Format::Table && query.output.is_none() {
         #[expect(
@@ -1416,9 +1420,16 @@ mod tests {
         .unwrap()
         .unwrap();
         let key_bytes = fs::read(&key).unwrap();
-        let cache = data.join("executor/wasmtime");
+        let cache = data.join("executor");
+        let compiled = || {
+            fs::read_dir(&cache).unwrap().any(|dir| {
+                fs::read_dir(dir.unwrap().path()).unwrap().any(|entry| {
+                    entry.unwrap().path().extension().is_some_and(|ext| ext == "version")
+                })
+            })
+        };
         let created = cache.is_dir();
-        let first_cached = cache.join("modules").exists();
+        let first_cached = compiled();
         stop_service(manager, store, shutdown).await;
         assert_eq!(key_bytes.len(), 32);
         assert!(created);
@@ -1443,7 +1454,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        let cached = cache.join("modules").is_dir();
+        let cached = compiled();
         stop_service(manager, store, shutdown).await;
         assert_eq!(fs::read(&key).unwrap(), key_bytes);
         assert!(cached);
@@ -1592,15 +1603,16 @@ mod tests {
         handle.abort();
         let join = handle.await.unwrap_err();
         let bad_uri = "http://[invalid".parse::<tonic::codegen::http::Uri>().unwrap_err();
-        let bad_utf8 = core::str::from_utf8(Vec::from([0xFF_u8]).as_slice()).unwrap_err();
         let errors = [
             crate::CommandError::Io(std::io::Error::other("broken pipe")),
             crate::CommandError::Join(join),
             crate::CommandError::InvalidUri(bad_uri),
-            crate::CommandError::MalformedSchema(arrow::error::ArrowError::ComputeError(
-                String::from("bad schema"),
+            crate::CommandError::Write(arrow::error::ArrowError::ComputeError(String::from(
+                "bad schema",
+            ))),
+            crate::CommandError::Flight(arrow_flight::error::FlightError::protocol(
+                "expected the statement's status",
             )),
-            crate::CommandError::MalformedStatus(bad_utf8),
             crate::CommandError::Output(cli::output::OutputError::Create {
                 directory: std::path::PathBuf::from("/x"),
                 source: std::io::Error::other("denied"),

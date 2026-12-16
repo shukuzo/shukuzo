@@ -1,7 +1,6 @@
-//! Cached executor construction and its cache-configuration component over fresh directory paths.
+//! Cached executor construction over fresh directory paths.
 
 use std::borrow::Cow;
-use std::path::Path;
 
 use sc_executor::{HeapAllocStrategy, WasmExecutor};
 use shukuzo_executor::Executor;
@@ -24,9 +23,7 @@ pub(crate) fn run() {
     let code = runtime::runtime(&fetcher);
     for existing in [false, true] {
         for depth in [0, 4, 16] {
-            for route in
-                ["the executor", "the SDK builder", "the Wasmtime cache configuration component"]
-            {
+            for route in ["the executor", "the SDK builder"] {
                 let temporary = tempfile::Builder::new()
                     .prefix("cacheinit-")
                     .tempdir_in(shukuzo_test_utils::directory::build())
@@ -79,44 +76,19 @@ pub(crate) fn run() {
                         check(&create(), &code);
                         shukuzo_test_utils::bench::bench(&name, CALLS, create);
                     }
-                    "the Wasmtime cache configuration component" => {
-                        let mut create = || configure(remaining.next().unwrap());
-                        let config = create();
-                        let _engine = wasmtime::Engine::new(&config).unwrap();
-                        shukuzo_test_utils::bench::bench(&name, CALLS, create);
-                    }
-                    _ => unreachable!("three construction operations"),
+                    _ => unreachable!("two construction operations"),
                 }
                 assert_eq!(remaining.len(), 0);
                 for path in paths.iter().skip(1) {
-                    if route == "the SDK builder" {
-                        if existing {
-                            assert_eq!(
-                                std::fs::read_dir(path.join("wasmtime")).unwrap().count(),
-                                0
-                            );
-                        } else {
-                            assert!(!path.exists());
-                        }
+                    if existing {
+                        assert_eq!(std::fs::read_dir(path.join("wasmtime")).unwrap().count(), 0);
                     } else {
-                        assert!(path.join("wasmtime").is_dir());
+                        assert!(!path.exists());
                     }
                 }
             }
         }
     }
-}
-
-fn configure(path: &Path) -> wasmtime::Config {
-    let root = path.join("wasmtime");
-    std::fs::create_dir_all(&root).unwrap();
-    let root = root.canonicalize().unwrap();
-    let mut cache_config = wasmtime::CacheConfig::new();
-    let _ = cache_config.with_directory(root);
-    let cache = wasmtime::Cache::new(cache_config).unwrap();
-    let mut config = wasmtime::Config::new();
-    let _ = config.cache(Some(cache));
-    config
 }
 
 fn check(executor: &impl CodeExecutor, code: &RuntimeCode<'_>) {

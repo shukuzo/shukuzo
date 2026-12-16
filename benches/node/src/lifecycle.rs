@@ -308,7 +308,7 @@ fn open(mut prepared: Prepared, document: &[u8]) -> Opened {
     let (chain, storage) = service::chain(
         &prepared.config,
         document,
-        Some(&shukuzo_test_support::runtime::executor_cache()),
+        Some(&prepared.config.data_path.join("executor")),
         core::num::NonZeroU32::new(64),
         None,
     )

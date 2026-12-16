@@ -26,7 +26,7 @@ pub(crate) fn run() {
     );
     let prepare = |sql: &str| {
         let session = session();
-        runtime.block_on(session.execute(sql, Vec::new())).unwrap()
+        session.execute(sql, Vec::new()).unwrap()
     };
     let answer = |sql: &str| prepare(sql).collect::<Result<Vec<RecordBatch>, _>>().unwrap();
 

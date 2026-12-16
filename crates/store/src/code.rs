@@ -588,20 +588,46 @@ pub(crate) fn execution_code(
     Ok(Selection::new(chain, runtimes, &at, context, code))
 }
 
-/// [`runtime::Cache::prepare`] for the code `identity` that a block's `changes` write over `parent`,
-/// under the heap pages of the block's state.
+/// Prepares the stored code and its selected replacement at the state's heap.
+fn prepare_at<F: FnMut(Option<&Code>) -> Result<sp_version::RuntimeVersion, StoreError>>(
+    chain: &Chain,
+    number: u32,
+    mut prepare: F,
+) -> Result<(), StoreError> {
+    let version = prepare(None)?;
+    if let Some((_, substitute)) = replaced(chain, number, version.spec_version) {
+        let _ = prepare(Some(substitute))?;
+    }
+    Ok(())
+}
+
+/// Prepares the code admitted with a block or a warp target.
+pub(crate) fn prepare_blob(
+    chain: &Chain,
+    runtimes: &runtime::Cache,
+    at: (u32, &H256),
+    blob: &[u8],
+    pages: Option<u64>,
+) -> Result<(), StoreError> {
+    let (number, identity) = at;
+    prepare_at(chain, number, |replacement| match replacement {
+        Some(code) => runtimes.prepare(&H256(code.hash()), code.blob(), pages),
+        None => runtimes.prepare(identity, blob, pages),
+    })
+}
+
+/// Prepares the code a block writes under its new heap setting.
 pub(crate) fn prepare_written(
+    chain: &Chain,
     runtimes: &runtime::Cache,
     parent: &FlatStorage,
     changes: &crate::changes::Changes,
     identity: &H256,
 ) -> Result<(), StoreError> {
-    // reason: `identity` is that of the block's own `:code` write, which sets a value.
-    let at = crate::generation::written(changes, None, well_known_keys::CODE)
-        .expect("the block writes its code");
-    let (_, Some(blob)) = changes.storage_row(at) else { unreachable!("the written code is set") };
-    let heap_pages = match history::heap_pages_changed(changes) {
-        Some(heap_pages) => heap_pages,
+    // reason: a changed code identity names the block's own write of `:code`.
+    let bytes = history::written_code(changes).expect("the block writes its code");
+    let pages = match history::heap_pages_changed(changes) {
+        Some(pages) => pages,
         None => heap_pages(
             parent
                 .get(None, well_known_keys::HEAP_PAGES)?
@@ -609,22 +635,22 @@ pub(crate) fn prepare_written(
                 .map(|value| value.bytes.as_slice()),
         ),
     };
-    runtimes.prepare(identity, blob, heap_pages)
+    prepare_blob(chain, runtimes, (changes.number(), identity), bytes, pages)
 }
 
-/// [`runtime::Cache::prepare`] for the code `state` holds, if it holds any, under its heap pages.
+/// Prepares the code held by the head, if any.
 pub(crate) fn prepare_held(
+    chain: &Chain,
     runtimes: &runtime::Cache,
     state: &FlatStorage,
 ) -> Result<(), StoreError> {
     let Some(identity) = state.code_hash()? else { return Ok(()) };
-    // reason: a state's code identity is that of the `:code` value it holds.
-    let blob = state.get(None, well_known_keys::CODE)?;
-    let Some(blob) = blob else { unreachable!("an identified code is held") };
-    let heap_pages = heap_pages(
+    let number = state.position()?.number;
+    let bytes = blob(state, number)?;
+    let pages = heap_pages(
         state.get(None, well_known_keys::HEAP_PAGES)?.as_ref().map(|value| value.bytes.as_slice()),
     );
-    runtimes.prepare(&identity, &blob.bytes, heap_pages)
+    prepare_blob(chain, runtimes, (number, &identity), &bytes, pages)
 }
 
 /// A state's `:heappages` value as the SDK's `BackendRuntimeCode` reads it

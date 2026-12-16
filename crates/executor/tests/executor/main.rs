@@ -45,12 +45,12 @@ fn sdk() -> WasmExecutor<HostFunctions> {
         .build()
 }
 
-/// Shukuzo's executor as the node builds it, over the same cache.
+/// Shukuzo's executor as the node builds it, over the same root.
 fn ours() -> Executor {
     Executor::try_new(HEAP_PAGES, LIVE, KEPT, Some(&cache())).expect("executor")
 }
 
-/// Both executors cache compiled modules in `executor/wasmtime` beside this test binary.
+/// Each engine keeps its own files below this test directory.
 fn cache() -> PathBuf {
     shukuzo_test_utils::directory::build().join("executor")
 }

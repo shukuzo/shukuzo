@@ -212,10 +212,8 @@ async fn wide_body_buffers_keep_their_statement_after_cancellation() {
     let right_pool = Arc::clone(&right.state().runtime_env().memory_pool);
     let sql = "SELECT block, extrinsic, address, extensions
                FROM extrinsics WHERE block BETWEEN 4094 AND 4097 ORDER BY block";
-    let (left, right) =
-        futures::try_join!(left.execute(sql, Vec::new()), right.execute(sql, Vec::new())).unwrap();
     let one = tokio::task::spawn_blocking(move || {
-        let mut reader = left;
+        let mut reader = left.execute(sql, Vec::new()).unwrap();
         let fields = reader.schema();
         let first = reader.next().unwrap().unwrap();
         assert!(Arc::ptr_eq(&fields, &first.schema()));
@@ -231,7 +229,7 @@ async fn wide_body_buffers_keep_their_statement_after_cancellation() {
     });
     let all = tokio::task::spawn_blocking(move || {
         let mut expected = 4094;
-        for batch in right {
+        for batch in right.execute(sql, Vec::new()).unwrap() {
             let batch = batch.unwrap();
             let blocks = batch.column(0).as_primitive::<UInt32Type>();
             for &block in blocks.values() {

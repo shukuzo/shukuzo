@@ -2392,8 +2392,8 @@ pub(crate) fn table(
     Ok((blocks, table))
 }
 
-#[tokio::test]
-async fn integer_arithmetic_reports_overflow_before_returning_values() {
+#[test]
+fn integer_arithmetic_reports_overflow_before_returning_values() {
     let (_directory, store, _, _document) = store(1, None);
     for sql in [
         "SELECT CAST(18446744073709551615 AS BIGINT UNSIGNED) + CAST(1 AS BIGINT UNSIGNED)",
@@ -2401,8 +2401,8 @@ async fn integer_arithmetic_reports_overflow_before_returning_values() {
         "SELECT v.x + CAST(1 AS BIGINT UNSIGNED) FROM (VALUES (CAST(18446744073709551615 AS BIGINT UNSIGNED))) v(x)",
         "SELECT key FROM keys(CAST(18446744073709551615 AS BIGINT UNSIGNED) + CAST(1 AS BIGINT UNSIGNED)) WHERE block = 4094",
     ] {
-        let session = session(&store, 64 << 20).await;
-        let error = match session.execute(sql, Vec::new()).await {
+        let session = futures::executor::block_on(session(&store, 64 << 20));
+        let error = match session.execute(sql, Vec::new()) {
             Err(error) => format!("{error}"),
             Ok(mut reader) => format!("{}", reader.find_map(Result::err).unwrap()),
         };
@@ -2413,8 +2413,8 @@ async fn integer_arithmetic_reports_overflow_before_returning_values() {
                  x - y, y - x, sum(x - y) OVER () \
                  FROM (VALUES (CAST(0 AS BIGINT UNSIGNED), \
                  CAST(18446744073709551615 AS BIGINT UNSIGNED))) AS t(x, y)";
-    let session = session(&store, 64 << 20).await;
-    let mut reader = session.execute(query, Vec::new()).await.unwrap();
+    let session = futures::executor::block_on(session(&store, 64 << 20));
+    let mut reader = session.execute(query, Vec::new()).unwrap();
     let batch = reader.next().unwrap().unwrap();
     let max = i128::from(u64::MAX);
     assert_eq!(batch.num_rows(), 1);
@@ -2503,8 +2503,8 @@ async fn using_columns_keep_their_common_type() {
     }
 }
 
-#[tokio::test]
-async fn unsigned_differences_use_the_bound_parameter_type() {
+#[test]
+fn unsigned_differences_use_the_bound_parameter_type() {
     let (_directory, store) = genesis_store(1);
     let mut results = Vec::new();
     for (sql, value) in [
@@ -2513,8 +2513,8 @@ async fn unsigned_differences_use_the_bound_parameter_type() {
         ("SELECT CAST(0 AS BIGINT UNSIGNED) - $1", ScalarValue::UInt64(Some(0))),
         ("SELECT CAST(0 AS BIGINT) - $1", ScalarValue::Int64(Some(-1))),
     ] {
-        let session = session(&store, 64 << 20).await;
-        let result = session.execute(sql, vec![value.into()]).await;
+        let session = futures::executor::block_on(session(&store, 64 << 20));
+        let result = session.execute(sql, vec![value.into()]);
         results.push(
             result
                 .and_then(|mut rows| {
@@ -2534,8 +2534,8 @@ async fn unsigned_differences_use_the_bound_parameter_type() {
     );
 }
 
-#[tokio::test]
-async fn integer_sums_use_exact_decimals() {
+#[test]
+fn integer_sums_use_exact_decimals() {
     let (_directory, store, _, _document) = store(1, None);
     for (selection, suffix, expected) in [
         ("sum(x)", "", 36_893_488_147_419_103_230_i128),
@@ -2550,8 +2550,8 @@ async fn integer_sums_use_exact_decimals() {
         let sql = format!(
             "SELECT {selection} FROM (VALUES (1, CAST(18446744073709551615 AS BIGINT UNSIGNED)), (1, CAST(18446744073709551615 AS BIGINT UNSIGNED))) AS v(g, x){suffix}"
         );
-        let session = session(&store, 64 << 20).await;
-        let mut reader = session.execute(&sql, Vec::new()).await.unwrap();
+        let session = futures::executor::block_on(session(&store, 64 << 20));
+        let mut reader = session.execute(&sql, Vec::new()).unwrap();
         let batch = reader.next().unwrap().unwrap();
         assert_eq!(batch.num_rows(), 1, "{sql}");
         assert_eq!(
@@ -2563,16 +2563,16 @@ async fn integer_sums_use_exact_decimals() {
     }
 }
 
-#[tokio::test]
-async fn sql_rejects_ambiguous_struct_member_names() {
+#[test]
+fn sql_rejects_ambiguous_struct_member_names() {
     let (_directory, store, _, _document) = store(1, None);
     for sql in [
         "SELECT named_struct('name', 1, 'name', 2)",
         "SELECT {'name': 1, 'name': 2}",
         "SELECT get_field(named_struct('name', 1, 'name', 2), 'name')",
     ] {
-        let session = session(&store, 64 << 20).await;
-        let error = match session.execute(sql, Vec::new()).await {
+        let session = futures::executor::block_on(session(&store, 64 << 20));
+        let error = match session.execute(sql, Vec::new()) {
             Err(error) => format!("{error}"),
             Ok(mut reader) => format!("{}", reader.find_map(Result::err).unwrap()),
         };
@@ -2580,12 +2580,12 @@ async fn sql_rejects_ambiguous_struct_member_names() {
     }
 }
 
-#[tokio::test]
-async fn integer_sums_preserve_decimal_inputs_and_refuse_sliding_distinct() {
+#[test]
+fn integer_sums_preserve_decimal_inputs_and_refuse_sliding_distinct() {
     let (_directory, store, _, _document) = store(1, None);
-    let statement = session(&store, 64 << 20).await;
+    let statement = futures::executor::block_on(session(&store, 64 << 20));
     let sql = "SELECT sum(x) FROM (VALUES (CAST(340282366920938463463374607431768211455 AS DECIMAL(39,0))), (CAST(340282366920938463463374607431768211455 AS DECIMAL(39,0)))) v(x)";
-    let mut reader = statement.execute(sql, Vec::new()).await.unwrap();
+    let mut reader = statement.execute(sql, Vec::new()).unwrap();
     let batch = reader.next().unwrap().unwrap();
     assert_eq!(batch.num_rows(), 1);
     let expected = "680564733841876926926749214863536422910".parse::<i256>().unwrap();
@@ -2596,9 +2596,9 @@ async fn integer_sums_preserve_decimal_inputs_and_refuse_sliding_distinct() {
     assert!(reader.next().is_none());
     drop(reader);
 
-    let statement = session(&store, 64 << 20).await;
+    let statement = futures::executor::block_on(session(&store, 64 << 20));
     let sql = "SELECT sum(DISTINCT x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (1), (2), (3)) v(x)";
-    let error = match statement.execute(sql, Vec::new()).await {
+    let error = match statement.execute(sql, Vec::new()) {
         Err(error) => format!("{error}"),
         Ok(mut reader) => format!("{}", reader.find_map(Result::err).unwrap()),
     };

@@ -210,8 +210,7 @@ pub(crate) fn contained_stream<Rows: Stream<Item = Result<RecordBatch>> + Send +
     })
 }
 
-/// `work` with each poll `contained`, as a statement's planning runs on the serving thread. A
-/// panic drops `work` and answers its error.
+/// Each planning poll is `contained`. A panic drops `work` and answers its error.
 pub(crate) async fn contained_future<T, F: Future<Output = Result<T>>>(work: F) -> Result<T> {
     let mut work = core::pin::pin!(work);
     futures::future::poll_fn(|context| match contained(|| work.as_mut().poll(context)) {

@@ -27,9 +27,6 @@
 //! };
 //! let forks = [spec::fork(0, (header.hash(), header.number))];
 //! let (chain, _) = Request::try_new(&spec::small(&forks), &executor, files, None)?;
-//! // The store and its SQL readers run inside a Tokio runtime.
-//! let runtime = tokio::runtime::Runtime::new()?;
-//! let _runtime = runtime.enter();
 //! let directory = shukuzo_test_utils::directory::scratch();
 //! const RANDOMNESS: shukuzo_store::Randomness = shukuzo_store::Randomness { identity: [0x76; 32] };
 //! let budgets = shukuzo_store::Budgets { cache_bytes: 8 << 20 };
@@ -55,13 +52,9 @@
 //!     store.bootstrap(rows, head.header(), None)?;
 //! }
 //!
-//! // A session plans on Tokio; its reader blocks, so it is consumed on a blocking thread.
-//! let reader = runtime.block_on(async {
-//!     let session = Session::try_new(&Head::new(store), head, 64 << 20)?;
-//!     session.execute("SELECT max(block) FROM blocks WHERE block>=100", Vec::new()).await
-//! })?;
-//! let batches = runtime
-//!     .block_on(tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>()))??;
+//! let session = Session::try_new(&Head::new(store), head, 64 << 20)?;
+//! let reader = session.execute("SELECT max(block) FROM blocks WHERE block>=100", Vec::new())?;
+//! let batches = reader.collect::<Result<Vec<_>, _>>()?;
 //! assert_eq!(batches[0].num_rows(), 1);
 //! # Ok(())
 //! # }

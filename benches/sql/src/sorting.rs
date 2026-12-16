@@ -1,5 +1,5 @@
-//! Complete integer-range sorts across the native sort threshold. Construction of the store,
-//! declaration owner and Tokio runtime is outside counts. Each operation constructs a session,
+//! Complete integer-range sorts across the native sort threshold. Construction of the store
+//! and declaration owner is outside counts. Each operation constructs a session,
 //! plans and consumes its complete descending answer.
 //! Every size is checked against its independently generated descending integers before timing.
 
@@ -14,13 +14,9 @@ const ITERATIONS: u32 = 16;
 pub(crate) fn run() {
     let (_directory, store) = small::store();
     let owner = Head::new(store);
-    let runtime = query::runtime();
     let answer = |sql: &str| {
-        let reader = runtime.block_on(async {
-            let session = owner.session(None, crate::memory::QUERY_BYTES).unwrap().unwrap();
-            query::execute(session, sql).await.unwrap()
-        });
-        query::drain(reader)
+        let session = owner.session(None, crate::memory::QUERY_BYTES).unwrap().unwrap();
+        query::drain(session.execute(sql, Vec::new()).unwrap())
     };
     for rows in [1_i64, 8, 32, 8192, 65_536, 131_072, 200_000, 1_000_000] {
         let sql = format!("SELECT i FROM generate_series(1,{rows}) AS g(i) ORDER BY i DESC");

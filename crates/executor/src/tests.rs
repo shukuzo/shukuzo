@@ -195,49 +195,6 @@ fn made(wasm: &[u8]) -> usize {
     })
 }
 
-/// An importer runs the runtime it ran last again without the cache: however many runtimes readers
-/// prepare past the cache's one place, it prepares that runtime once, and across an upgrade it
-/// prepares the new runtime once and lets the old one go.
-#[test]
-fn readers_never_make_an_importer_prepare_its_runtime_again() {
-    let reader = executor();
-    let importer = reader.importing();
-    let [old, new, first, second, third] = [1, 2, 3, 4, 5].map(tagged);
-    let run = |executor: &Executor, wasm: &[u8]| {
-        let fetcher = WrappedRuntimeCode(Cow::Borrowed(wasm));
-        drop(
-            executor
-                .call(
-                    &mut BasicExternalities::new_empty(),
-                    &code(&fetcher),
-                    "empty",
-                    &[],
-                    CallContext::Onchain,
-                )
-                .0
-                .expect("empty call"),
-        );
-    };
-    run(&importer, &old);
-    for wasm in [&first, &second, &third] {
-        run(&reader, wasm);
-    }
-    run(&importer, &old);
-    assert_eq!(made(&old), 1, "the importer ran its held runtime after the readers evicted it");
-    assert_eq!([made(&first), made(&second), made(&third)], [1, 1, 1]);
-    run(&reader, &old);
-    assert_eq!(made(&old), 2, "a reader finds only the cache");
-
-    run(&importer, &new);
-    for wasm in [&first, &second, &third] {
-        run(&reader, wasm);
-    }
-    run(&importer, &new);
-    assert_eq!(made(&new), 1, "the upgrade prepared the new runtime once");
-    run(&importer, &old);
-    assert_eq!(made(&old), 3, "the importer let the old runtime go");
-}
-
 #[test]
 fn storage_reads_allocate_only_the_returned_value() {
     storage_allocations("read", |ext| drop(ext.storage(b"key")));
@@ -1020,4 +977,69 @@ fn executing_tuple_is_subtensors() {
     let subtensor = signatures(Subtensor::host_functions());
     assert!(subtensor.iter().any(|(name, _)| name.starts_with("ext_benchmarking_")));
     assert_eq!(signatures(crate::HostFunctions::host_functions()), subtensor);
+}
+
+fn opened(path: &std::path::Path) -> Executor {
+    Executor::try_new(2, NonZeroU32::MIN, NonZeroU32::MIN, Some(path)).unwrap()
+}
+
+fn run(executor: &Executor, wasm: &[u8]) {
+    let fetcher = WrappedRuntimeCode(Cow::Borrowed(wasm));
+    let mut ext = BasicExternalities::new_empty();
+    assert_eq!(
+        executor.call(&mut ext, &code(&fetcher), "empty", &[], CallContext::Onchain).0.unwrap(),
+        Vec::<u8>::new()
+    );
+}
+
+#[test]
+fn reopened_forms_skip_compilation() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let old = tagged(11);
+    let new = tagged(12);
+    for _ in 0..2 {
+        let reader = opened(directory.path());
+        run(&reader, &old);
+        run(&reader, &new);
+        run(&reader, &old);
+        assert_eq!([made(&old), made(&new)], [1, 1]);
+    }
+    let fetcher = WrappedRuntimeCode(Cow::Borrowed(&old));
+    let substitute = RuntimeCode { hash: vec![1; 8], ..code(&fetcher) };
+    let mut ext = BasicExternalities::new_empty();
+    let reader = opened(directory.path());
+    let _ = reader.call(&mut ext, &substitute, "empty", &[], CallContext::Onchain).0.unwrap();
+    assert_eq!(made(&old), 1);
+}
+
+#[test]
+fn an_incomplete_form_is_rebuilt() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let wasm = tagged(13);
+    let reload = || run(&opened(directory.path()), &wasm);
+    reload();
+    let engine = std::fs::read_dir(directory.path()).unwrap().next().unwrap().unwrap().path();
+    let marker = std::fs::read_dir(engine)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "version"))
+        .unwrap();
+    std::fs::remove_file(&marker).unwrap();
+    reload();
+    assert!(marker.exists());
+    assert_eq!(made(&wasm), 2);
+    reload();
+    assert_eq!(made(&wasm), 2);
+}
+
+#[test]
+fn the_recorded_binary_matches_the_form() {
+    let code = shukuzo_test_utils::vectors::protected("shapes/finney/runtime.code");
+    let blob = sc_executor_common::runtime_blob::RuntimeBlob::uncompress_if_needed(&code).unwrap();
+    let mut binary = crate::sized(blob, 60_000).unwrap();
+    binary.push(crate::form::FORM);
+    assert_eq!(
+        hex::encode(sp_crypto_hashing::blake2_256(&binary)),
+        "574afbf7fa344912aca9ddd592fd120cee720a39cc9b4ceb3b1e4cb2366dc5f9"
+    );
 }

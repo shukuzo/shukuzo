@@ -329,7 +329,7 @@ impl Node {
         let (chain, genesis) = service::chain(
             &config,
             &document,
-            Some(runtime::executor_cache().as_path()),
+            Some(&config.data_path.join("executor")),
             core::num::NonZeroU32::new(32),
             None,
         )

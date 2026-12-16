@@ -11,10 +11,12 @@ doctest = false
 bench = false
 
 [dependencies]
+hex = { workspace = true, features = ["std"] }
 wasm-encoder.workspace = true
 wasmparser.workspace = true
 rustc-demangle.workspace = true
-wasmtime = { workspace = true, features = ["cache", "cranelift", "pooling-allocator", "profiling", "runtime"] }
+wasmtime = { workspace = true, features = ["cranelift", "pooling-allocator", "profiling", "runtime"] }
+shukuzo-wasm-form.workspace = true
 shukuzo-wasm-memory.workspace = true
 sc-allocator.workspace = true
 sc-executor.workspace = true
@@ -42,7 +44,6 @@ sp-state-machine = { workspace = true, features = ["std"] }
 sp-panic-handler.workspace = true
 sp-trie.workspace = true
 serde_json = { workspace = true, features = ["std"] }
-hex = { workspace = true, features = ["std"] }
 zstd.workspace = true
 wat.workspace = true
 

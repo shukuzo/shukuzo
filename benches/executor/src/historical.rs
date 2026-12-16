@@ -116,7 +116,7 @@ pub(crate) fn run() {
         assert!(owners.is_empty());
         assert_eq!(source.fetches(), before + (CALLS + 2) as usize);
 
-        let mut engines: Vec<_> = (0..CALLS + 2).map(|_| compiled::engine(None)).collect();
+        let mut engines: Vec<_> = (0..CALLS + 2).map(|_| compiled::engine()).collect();
         let mut compile = || {
             let engine = engines.pop().unwrap();
             let module = wasmtime::Module::new(&engine, &wasm).unwrap();

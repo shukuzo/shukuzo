@@ -251,7 +251,7 @@ fn check_writes(executor: &impl CodeExecutor, code: &RuntimeCode<'_>) {
 }
 
 fn pooled(wasm: &[u8]) {
-    let engine = compiled::engine(None);
+    let engine = compiled::engine();
     let mut blob = RuntimeBlob::new(wasm).expect("runtime blob");
     blob.convert_memory_import_into_export().expect("memory");
     blob.setup_memory_according_to_heap_alloc_strategy(HeapAllocStrategy::Static {

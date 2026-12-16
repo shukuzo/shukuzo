@@ -107,7 +107,7 @@ impl Import {
         inner: GrandpaBlockImport,
     ) -> Result<(Self, HeadExecuting), sc_service::Error> {
         let backend = prepare::Backend::new(Arc::clone(store));
-        let wasm = store.chain().executor().importing();
+        let wasm = store.chain().executor().clone();
         let executor = LocalCallExecutor::new(
             Arc::clone(&backend),
             wasm.clone(),

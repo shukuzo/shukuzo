@@ -89,7 +89,6 @@ fn main() -> std::process::ExitCode {
             ("concurrent", concurrent::run),
             ("corecalls", corecalls::run),
         ],
-        // A cache hit queues updates on Wasmtime's independent statistics worker.
         &[("diskload", diskload::run)],
     );
     shukuzo_test_utils::bench::counts::main(&arguments, program, output, errors, &catalogue)

@@ -1977,17 +1977,18 @@ async fn module_error_resolves_unit_payload_and_index_move_at_each_block() {
 }
 
 async fn module_error_query_error(session: Session) -> String {
-    match session
-        .execute(
+    tokio::task::spawn_blocking(move || {
+        match session.execute(
             "SELECT value['dispatch_error']['Module']
                FROM events.System.ExtrinsicFailed WHERE block = 4094",
             Vec::new(),
-        )
-        .await
-    {
-        Ok(mut rows) => rows.next().unwrap().unwrap_err().to_string(),
-        Err(error) => shukuzo_core::error::report(&error),
-    }
+        ) {
+            Ok(mut rows) => rows.next().unwrap().unwrap_err().to_string(),
+            Err(error) => shukuzo_core::error::report(&error),
+        }
+    })
+    .await
+    .unwrap()
 }
 
 #[tokio::test]

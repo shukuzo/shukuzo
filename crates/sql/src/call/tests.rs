@@ -273,11 +273,11 @@ async fn a_statement_resolves_only_the_names_it_uses() {
     let head = crate::session::Head::new(store);
     let session = head.session(None, 64 << 20).unwrap().unwrap();
     assert!(!session.state().scalar_functions().contains_key("Ledger.Map"));
-    let reader = session.execute("SELECT 1", Vec::new()).await.unwrap();
-    let rows = tokio::task::spawn_blocking(move || reader.collect::<Result<Vec<_>, _>>())
-        .await
-        .unwrap()
-        .unwrap();
+    let rows = tokio::task::spawn_blocking(move || {
+        session.execute("SELECT 1", Vec::new()).unwrap().collect::<Result<Vec<_>, _>>().unwrap()
+    })
+    .await
+    .unwrap();
     assert_eq!(rows[0].num_rows(), 1);
     let session = head.session(None, 64 << 20).unwrap().unwrap();
     assert!(!session.state().scalar_functions().contains_key("Ledger.Map"));

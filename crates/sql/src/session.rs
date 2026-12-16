@@ -44,7 +44,7 @@ use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::parser::ParserError;
 use datafusion::sql::sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 use futures::future::Either;
-use futures::{StreamExt as _, TryFutureExt as _};
+use futures::{Stream, StreamExt as _, TryFutureExt as _};
 use shukuzo_core::block::Block;
 use shukuzo_kernel::limits::Depth;
 use shukuzo_store::code::declared::{Held, Kind};
@@ -80,6 +80,47 @@ pub(crate) mod tests;
 const JOIN_INLIST_MAX_VALUES: usize = 8192;
 /// Maximum byte budget for build-side IN-list dynamic filters pushed into probe scans.
 const JOIN_INLIST_MAX_BYTES: usize = 512 * 1024;
+
+/// Tasks spawned by a statement run only while its reader asks for a message.
+#[clippy::has_significant_drop]
+pub(crate) struct Driver<S> {
+    stream: S,
+    runtime: Option<tokio::runtime::Runtime>,
+}
+
+pub(crate) fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        // Check for a dropped answer between turns of spawned inputs.
+        .event_interval(1)
+        .build()
+        .expect("a driverless runtime starts no threads or IO")
+}
+
+impl<S: Stream + Unpin> Driver<S> {
+    pub(crate) fn plan<E, F: Future<Output = Result<S, E>>>(work: F) -> Result<Self, E> {
+        let runtime = runtime();
+        let stream = runtime.block_on(work)?;
+        Ok(Self { stream, runtime: Some(runtime) })
+    }
+
+    pub(crate) fn next<Closed: Future<Output = ()>>(&mut self, closed: Closed) -> Option<S::Item> {
+        let runtime = self.runtime.as_ref().expect("only drop takes the runtime");
+        let closed = core::pin::pin!(closed);
+        match runtime.block_on(futures::future::select(closed, self.stream.next())) {
+            Either::Left(_) => None,
+            Either::Right((item, _)) => item,
+        }
+    }
+}
+
+impl<S> Drop for Driver<S> {
+    fn drop(&mut self) {
+        // A parked answer can be dropped from the transport's async task.
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
 
 /// One authenticated declaration head and the `DataFusion` runtime whose pool bounds its query.
 ///
@@ -642,35 +683,28 @@ impl Session {
     /// Parameters bind by position, starting at `$1`.
     ///
     /// The reader's schema states `shukuzo.status` once as JSON metadata, and its batches share
-    /// it. Consume this blocking reader on a blocking thread while its Tokio runtime runs. Results
+    /// it. Execute and consume the reader on a blocking thread. Results
     /// are complete only at successful end, and a failure is carried in its
     /// [`wording`](crate::error::wording). The reader and its batches share a caller-owned
     /// copy of the result schema, including nested fields. Array buffers stay shared and retain
     /// their allocation owners after the reader is dropped.
-    pub async fn execute(
+    pub fn execute(
         self,
         sql: &str,
         parameters: Vec<ScalarAndMetadata>,
     ) -> Result<Box<dyn RecordBatchReader + Send>, DataFusionError> {
         let pool = Arc::clone(&self.state.runtime_env().memory_pool);
-        let mut stream = self.stream(sql, parameters).await?;
+        let mut reader = Driver::plan(self.stream(sql, parameters))?;
         let admission = MemoryConsumer::new("caller-owned result schema").register(&pool);
-        let schema = exported::detach(&stream.schema(), &admission)?;
+        let schema = exported::detach(&reader.stream.schema(), &admission)?;
         drop(admission);
         let fields = Arc::clone(&schema);
-        let runtime = tokio::runtime::Handle::current();
-        // reason: the cooperative budget in Tokio resets only when a task yields to the runtime, which
-        // a blocking read inside an entered runtime never does; spent, it would make every later
-        // poll return at once with a wake, and the read would spin without end.
-        let batches = core::iter::from_fn(move || {
-            let _entered_guard = runtime.enter();
-            futures::executor::block_on(tokio::task::unconstrained(stream.next()))
-        })
-        .map(move |batch| {
-            batch.and_then(|batch| exported::batch(batch, &fields)).map_err(|error| {
-                ArrowError::ExternalError(Box::from(crate::error::wording(&error)))
-            })
-        });
+        let batches =
+            core::iter::from_fn(move || reader.next(core::future::pending())).map(move |batch| {
+                batch.and_then(|batch| exported::batch(batch, &fields)).map_err(|error| {
+                    ArrowError::ExternalError(Box::from(crate::error::wording(&error)))
+                })
+            });
         Ok(Box::new(RecordBatchIterator::new(batches, schema)))
     }
 
@@ -1003,7 +1037,7 @@ fn attach(
 /// The tokens a statement holds, whitespace and comments aside. The parser's recursion limit
 /// bounds what it nests, but a chain of binary operators builds a left-associated tree as deep as
 /// the chain is long without one recursive call, and planning, optimizing and dropping that tree
-/// recurse once per level; this bound keeps every such tree within a serving thread's stack.
+/// recurse once per level; this bound keeps every such tree within a planning thread's stack.
 pub(crate) const MAX_STATEMENT_TOKENS: u16 = 1024;
 
 /// Bytes a statement may hold. The tokenizer stores every token before any count, so input is

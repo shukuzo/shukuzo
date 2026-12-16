@@ -1,8 +1,5 @@
-use std::path::Path;
-
 use wasmtime::{
-    Cache, CacheConfig, Config, Engine, InstanceAllocationStrategy, OptLevel,
-    PoolingAllocationConfig, WasmFeatures,
+    Config, Engine, InstanceAllocationStrategy, OptLevel, PoolingAllocationConfig, WasmFeatures,
 };
 
 const WASM_FEATURES: WasmFeatures = WasmFeatures::FLOATS
@@ -12,7 +9,7 @@ const WASM_FEATURES: WasmFeatures = WasmFeatures::FLOATS
 
 /// The executor's static-memory engine, so instantiation and module loading have the same
 /// compiler, memory initialization and pooling limits as the complete runtime call.
-pub(crate) fn engine(cache: Option<&Path>) -> Engine {
+pub(crate) fn engine() -> Engine {
     let mut config = Config::new();
     let _ = config.cranelift_opt_level(OptLevel::SpeedAndSize);
     let _ = config.cranelift_nan_canonicalization(false);
@@ -34,14 +31,5 @@ pub(crate) fn engine(cache: Option<&Path>) -> Engine {
         .total_memories(crate::LIVE.get())
         .total_component_instances(0);
     let _ = config.allocation_strategy(InstanceAllocationStrategy::Pooling(pooling));
-    if let Some(cache) = cache {
-        let root = cache.join("wasmtime");
-        std::fs::create_dir_all(&root).expect("cache directory");
-        let root = root.canonicalize().expect("cache path");
-        let mut cache_config = CacheConfig::new();
-        let _ = cache_config.with_directory(root);
-        let cache = Cache::new(cache_config).expect("cache config");
-        let _ = config.cache(Some(cache));
-    }
     Engine::new(&config).expect("engine")
 }

@@ -87,10 +87,25 @@ impl Store {
     /// Prepares the code of the finalized head's state, refused as [`StoreError::Unsupported`]
     /// where this binary cannot: an importer's open yields no store whose head runs code it lacks.
     pub(crate) fn prepare_head(&self) -> Result<(), StoreError> {
-        let Some(number) = self.core.published.load().published.committed.map(|head| head.number())
-        else {
-            return Ok(());
-        };
+        let chain = self.chain();
+        let head = self.head();
+        if let Some(mut walk) = chain.executor().walk() {
+            for code in core::iter::once(chain.code())
+                .chain(chain.substitutes().values().map(|(_, code)| code))
+            {
+                walk.retain(&code.hash());
+            }
+            if let Some((number, _)) = head {
+                crate::code::history::prepare(self, &mut walk, number)?;
+            }
+            for block in self.tree.read().blocks() {
+                if let Some(hash) = block.state.as_ref().and_then(|(held, _)| held.code) {
+                    walk.retain(&hash.0);
+                }
+            }
+            walk.finish()?;
+        }
+        let Some((number, _)) = head else { return Ok(()) };
         self.state()?.prepare_code().map_err(|error| refusal(number, error))
     }
 }

@@ -15,8 +15,7 @@ use scale_info::PortableRegistry;
 use sp_runtime::generic::UncheckedExtrinsic;
 use sp_version::RuntimeVersion;
 
-/// The `executor` directory beside the running test binary. Wasmtime caches compiled modules
-/// in its `wasmtime` subdirectory.
+/// Shared compiled modules for tests that give this directory to no importing store.
 pub fn executor_cache() -> PathBuf {
     shukuzo_test_utils::directory::build().join("executor")
 }
@@ -26,7 +25,7 @@ static EXECUTOR: LazyLock<shukuzo_executor::Executor> = LazyLock::new(|| {
         sc_executor_common::wasm_runtime::DEFAULT_HEAP_ALLOC_PAGES,
         NonZeroU32::new(64).expect("64 is not zero"),
         NonZeroU32::new(4).expect("4 is not zero"),
-        Some(&executor_cache()),
+        None,
     )
     .expect("the test executor's engine")
 });
