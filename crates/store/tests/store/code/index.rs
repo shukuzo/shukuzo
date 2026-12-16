@@ -11,6 +11,7 @@ use parity_scale_codec::{Compact, Decode as _, Encode};
 use redb::{Database, ReadableTable as _};
 use scale_info::{Path, TypeInfo};
 use serde_json::json;
+use shukuzo_core::extrinsic::table::Payload;
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_store::availability::Provenance;
 use shukuzo_store::file::{File, Kind, Range, Storage};
@@ -58,6 +59,9 @@ fn indexed(occurrence: Occurrence) -> Entry {
         Occurrence::Keys => "keys",
         Occurrence::Events => "events",
         Occurrence::Signers => "signers",
+        Occurrence::Hashes | Occurrence::Calls | Occurrence::EventNames => {
+            unreachable!("only typed occurrences have an account path")
+        }
     };
     path.segments.insert(0, String::from(role));
     Entry::Index(path)
@@ -1495,7 +1499,9 @@ fn finalized_raw_address_closes_without_a_signer_posting() {
         .iter()
         .enumerate()
         .filter_map(|(position, encoded)| {
-            let account = table.signed_account(encoded, &mut budget.charge(0).unwrap()).unwrap()?;
+            let account = table
+                .account(&mut Payload::encoded(encoded).unwrap(), &mut budget.charge(0).unwrap())
+                .unwrap()?;
             Some((account.to_vec(), Entry::Extrinsics, Compact(position as u32).encode(), 31, true))
         })
         .collect();

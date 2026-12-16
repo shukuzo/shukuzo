@@ -1,5 +1,6 @@
 //! The items of one member in one aligned group of blocks.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use parity_scale_codec::{Compact, Decode as _, Encode as _};
@@ -58,53 +59,71 @@ fn key(member: &[u8], source: u32, suffix: &[u8], output: &mut Vec<u8>) -> Resul
     Ok(())
 }
 
-/// Events and signatures arrive in record order. Membership changes arrive in key order.
+pub(crate) struct Event<'value> {
+    pub member: Cow<'value, [u8]>,
+    pub tags: [u8; 2],
+    pub position: u32,
+}
+
+#[derive(Default)]
+pub(crate) struct Ordinals<K>(BTreeMap<K, (u32, Vec<u8>)>);
+
+impl<K: AsRef<[u8]> + Ord> Ordinals<K> {
+    pub(crate) fn push(
+        &mut self,
+        family: Occurrence,
+        member: K,
+        block: u32,
+        position: u32,
+        tags: &[u8],
+    ) {
+        let (last, items) = self.0.entry(member).or_insert((0, Vec::new()));
+        if family == Occurrence::Calls && !items.is_empty() && position == *last {
+            return;
+        }
+        items.push(batch::offset(block));
+        items.extend_from_slice(tags);
+        Compact(position - *last).encode_to(items);
+        *last = position;
+    }
+
+    pub(crate) fn finish(self) -> Members {
+        self.0.into_iter().map(|(member, (_, items))| (member.as_ref().encode(), items)).collect()
+    }
+}
+
+impl<'value> Ordinals<Cow<'value, [u8]>> {
+    pub(crate) fn event(&mut self, block: u32, event: Event<'value>) {
+        self.push(Occurrence::Events, event.member, block, event.position, &event.tags);
+    }
+}
+
+/// Key membership changes arrive in storage order.
 pub(crate) fn pack(
-    family: Occurrence,
     mut rows: Vec<file::Row>,
     before: &[&Entry],
     after: &[&Entry],
 ) -> Result<Members, StoreError> {
-    if family == Occurrence::Keys {
-        rows.sort_unstable_by(|left, right| left.key().cmp(right.key()));
-    }
+    rows.sort_unstable_by(|left, right| left.key().cmp(right.key()));
     let mut members = Members::new();
-    let mut previous = BTreeMap::new();
     for row in &rows {
         let mut input = row.key();
         let member = bytes(&mut input)?;
         let prefix =
             row.key().get(..row.key().len() - input.len()).ok_or(StoreError::MalformedRecord)?;
         let entry = Entry::decode(&mut input)?;
-        let mut suffix = bytes(&mut input)?;
+        let suffix = bytes(&mut input)?;
         let items = members.entry(Vec::from(prefix)).or_insert(Vec::new());
         items.push(batch::offset(row.block));
-        match family {
-            Occurrence::Keys => {
-                let presence = if file::storage(row.payload())?.is_some() {
-                    Presence::Present
-                } else {
-                    Presence::Absent
-                };
-                let state =
-                    blocks::source_block(row.block, presence).ok_or(StoreError::InvalidSource)?;
-                let sources = if state == row.block { after } else { before };
-                let tag = tag(sources, &entry, presence)?;
-                key(member, tag, suffix, items)?;
-            }
-            Occurrence::Events | Occurrence::Signers => {
-                if family == Occurrence::Events {
-                    let (name, rest) =
-                        suffix.split_at_checked(2).ok_or(StoreError::MalformedRecord)?;
-                    items.extend_from_slice(name);
-                    suffix = rest;
-                }
-                let position = Compact::<u32>::decode(&mut suffix)?.0;
-                let last = previous.entry(prefix).or_insert(0);
-                Compact(position - *last).encode_to(items);
-                *last = position;
-            }
-        }
+        let presence = if file::storage(row.payload())?.is_some() {
+            Presence::Present
+        } else {
+            Presence::Absent
+        };
+        let state = blocks::source_block(row.block, presence).ok_or(StoreError::InvalidSource)?;
+        let sources = if state == row.block { after } else { before };
+        let tag = tag(sources, &entry, presence)?;
+        key(member, tag, suffix, items)?;
     }
     Ok(members)
 }
@@ -136,27 +155,29 @@ enum Item<'input> {
 
 fn item<'input>(
     family: Occurrence,
-    key: &'input [u8],
+    mut key: &'input [u8],
     input: &mut &'input [u8],
 ) -> Result<Item<'input>, StoreError> {
-    match family {
+    let name = match family {
         Occurrence::Keys => {
             let tag = Compact::<u32>::decode(input)?.0;
             let slot =
                 usize::try_from(blocks::key_slot(tag)).ok().ok_or(StoreError::SizeOverflow)?;
-            Ok(Item::Key {
+            return Ok(Item::Key {
                 presence: blocks::key_presence(tag),
                 slot,
                 suffix: decode_key(key, input)?,
-            })
+            });
         }
-        Occurrence::Events | Occurrence::Signers => {
-            let count = if family == Occurrence::Events { 2 } else { 0 };
-            let (name, tail) = input.split_at_checked(count).ok_or(StoreError::MalformedRecord)?;
+        Occurrence::Events => {
+            let (name, tail) = input.split_at_checked(2).ok_or(StoreError::MalformedRecord)?;
             *input = tail;
-            Ok(Item::Position { name, delta: Compact::<u32>::decode(input)?.0 })
+            name
         }
-    }
+        Occurrence::EventNames => bytes(&mut key)?,
+        Occurrence::Signers | Occurrence::Hashes | Occurrence::Calls => &[],
+    };
+    Ok(Item::Position { name, delta: Compact::<u32>::decode(input)?.0 })
 }
 
 impl Cursor {
@@ -283,13 +304,16 @@ fn decode_key<'row>(
 
 fn source<'names>(
     history: &crate::import::History,
-    logical: &Entry,
+    logical: &'names Entry,
     family: Occurrence,
     state: u32,
     slot: usize,
     names: &'names mut Option<Sources>,
     charge: &shukuzo_core::memory::Charge,
 ) -> Result<&'names Entry, StoreError> {
+    if matches!(family, Occurrence::Calls | Occurrence::Hashes | Occurrence::EventNames) {
+        return Ok(logical);
+    }
     if family == Occurrence::Signers {
         return Ok(&Entry::Extrinsics);
     }

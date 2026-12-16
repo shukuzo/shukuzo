@@ -361,7 +361,24 @@ impl ReadView {
         inputs: &[import::Requested],
         query: Option<&Arc<Budget>>,
     ) -> Result<import::History, StoreError> {
-        import::history::capture(self, head, inputs, query)
+        import::history::capture(self, head, inputs, None, query)
+    }
+
+    /// Pins a lookup's source and occurrence rows in the same publication.
+    pub fn lookup_history(
+        &self,
+        head: &Finalized,
+        entry: &Entry,
+        occurrence: import::Occurrence,
+        blocks: RangeInclusive<u32>,
+        query: &Arc<Budget>,
+    ) -> Result<import::History, StoreError> {
+        let region = match entry {
+            Entry::Index(_) => None,
+            Entry::Extrinsics | Entry::Main(_) | Entry::Child(_) => Some(occurrence.entry(entry)?),
+        };
+        let input = import::Requested { entries: BTreeSet::from([entry.clone()]), blocks };
+        import::history::capture(self, head, &[input], region.as_ref(), Some(query))
     }
 
     /// The connected intervals of writes in this publication.

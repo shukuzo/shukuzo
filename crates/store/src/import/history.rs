@@ -219,6 +219,7 @@ pub(crate) fn capture(
     view: &crate::ReadView,
     head: &Finalized,
     inputs: &[Requested],
+    region: Option<&Entry>,
     budget: Option<&Arc<shukuzo_core::memory::Budget>>,
 ) -> Result<History, StoreError> {
     let Some(Requested { entries: _, blocks: first }) = inputs.first() else {
@@ -226,7 +227,7 @@ pub(crate) fn capture(
     };
     let mut charge = crate::import::charge(budget, 0)?;
     let capture = Capture { view, head, budget };
-    let pinned = pin(&capture, inputs, first, &mut charge)?;
+    let pinned = pin(&capture, inputs, first, region, &mut charge)?;
     finish(&capture, pinned, charge)
 }
 
@@ -258,6 +259,7 @@ fn pin(
     capture: &Capture<'_>,
     inputs: &[Requested],
     first: &RangeInclusive<u32>,
+    region: Option<&Entry>,
     charge: &mut shukuzo_core::memory::Charge,
 ) -> Result<Pinned, StoreError> {
     let Capture { view, head, budget } = *capture;
@@ -268,12 +270,15 @@ fn pin(
     let indices = index_inputs(view, selection.blocks.clone(), &mut selection.entries, charge)?;
     let mut scoped = Vec::new();
     let mut scoped_charge = crate::import::charge(budget, 0)?;
-    if !indices.indexed.is_empty() {
+    if region.is_some() || !indices.indexed.is_empty() {
         for entry in &selection.entries {
             keep_input(&mut scoped, entry, &mut scoped_charge)?;
         }
+        if let Some(entry) = region {
+            keep_input(&mut scoped, entry, &mut scoped_charge)?;
+        }
         for logical in indices.indexed.keys() {
-            for occurrence in Occurrence::ALL {
+            for occurrence in Occurrence::TYPED {
                 keep_input(&mut scoped, &occurrence.entry(logical)?, &mut scoped_charge)?;
             }
         }
@@ -715,11 +720,14 @@ impl History {
         budget: &Arc<shukuzo_core::memory::Budget>,
     ) -> Result<(), StoreError> {
         let mut charge = crate::import::charge(Some(budget), 0)?;
-        if occurrence == Occurrence::Signers {
+        if matches!(entry, Entry::Extrinsics) || occurrence == Occurrence::Signers {
             if !availability::holds_body(store, &self.sources.published, block)
                 || self.sources.holding(block).body_start(self.chain.blocks_per_file())?.is_none()
             {
                 return Err(StoreError::MissingHistory { block });
+            }
+            if matches!(entry, Entry::Extrinsics) {
+                return Ok(());
             }
             let (_, run) = self.indices.at(block)?;
             if !self
@@ -733,11 +741,16 @@ impl History {
             }
             return Ok(());
         }
-        let sources = self.lookup_items(entry, block, charge.split(0))?;
-        let inputs = if occurrence == Occurrence::Events {
-            sources.event.as_slice()
+        let sources;
+        let inputs = if matches!(entry, Entry::Main(_)) {
+            core::slice::from_ref(entry)
         } else {
-            sources.keys.as_slice()
+            sources = self.lookup_items(entry, block, charge.split(0))?;
+            if occurrence == Occurrence::Events {
+                sources.event.as_slice()
+            } else {
+                sources.keys.as_slice()
+            }
         };
         if self.states.as_ref().is_none_or(|states| !states.contains(&block)) {
             return Err(StoreError::MissingHistory { block });
@@ -787,7 +800,7 @@ impl History {
             && prior.blocks.end().checked_add(1) == Some(block)
         {
             let (older, _) = self.declaration(entry, prior, &mut scratch)?;
-            Some(index::domain::TypeDomain::try_new(&older, charge)?)
+            index::domain::TypeDomain::available(&older, charge)?
         } else {
             None
         };
@@ -809,8 +822,7 @@ impl History {
     }
 
     /// Refuses a lookup of `blocks` the capture cannot type: one whose code it does not keep,
-    /// whose index it does not declare, or, for Keys, whose parent state it lacks. Returns the
-    /// index's declarations.
+    /// whose index it does not declare, or, for Keys, whose parent state it lacks.
     pub(crate) fn lookup_typed(
         &self,
         store: &Store,
@@ -818,7 +830,10 @@ impl History {
         occurrence: Occurrence,
         blocks: &RangeInclusive<u32>,
         budget: Option<&Arc<shukuzo_core::memory::Budget>>,
-    ) -> Result<&[Run], StoreError> {
+    ) -> Result<(), StoreError> {
+        if occurrence == Occurrence::Hashes {
+            return Ok(());
+        }
         let start = *blocks.start();
         if occurrence == Occurrence::Keys
             && start != 0
@@ -833,6 +848,9 @@ impl History {
             blocks,
             &mut charge,
         )?;
+        if !matches!(entry, Entry::Index(_)) {
+            return Ok(());
+        }
         let flags =
             self.indices.indexed.get(entry).ok_or(StoreError::UnknownIndex { block: start })?;
         if occurrence == Occurrence::Keys && start > 0 {
@@ -844,16 +862,13 @@ impl History {
         // reason: index_inputs records one flag per captured run for each index.
         for (run, &indexed) in self.indices.runs.iter().zip(flags) {
             let Some(span) = within(run.blocks.clone(), blocks) else { continue };
-            let declared = match occurrence {
-                Occurrence::Keys => true,
-                Occurrence::Events => run.events,
-                Occurrence::Signers => run.signers,
-            };
-            if !indexed || !declared {
+            let events = occurrence != Occurrence::Events || run.events;
+            let signers = occurrence != Occurrence::Signers || run.signers;
+            if !indexed || !events || !signers {
                 return Err(StoreError::UnknownIndex { block: *span.start() });
             }
         }
-        Ok(&self.indices.runs)
+        Ok(())
     }
 
     /// Availability rows of `blocks` for `requested` in this publication.

@@ -12,7 +12,7 @@ use frame_metadata::v15;
 use parity_scale_codec::{Compact, Decode as _, Encode};
 use scale_info::TypeInfo;
 use shukuzo_core::extrinsic::Envelope;
-use shukuzo_core::extrinsic::table::{DeclaredBody, Signer};
+use shukuzo_core::extrinsic::table::{DeclaredBody, Payload, Signer};
 use shukuzo_core::merkle::Entry;
 use shukuzo_core::schema::alignment::{Declaration, Domain};
 use shukuzo_core::schema::declaration::{Compiler, Runtime, Tree};
@@ -212,16 +212,28 @@ async fn calls_limit_stops_inside_a_body() {
         &[],
     );
     let mut session = tests::session(&store, 64 << 20).await;
-    for table in ["calls", "calls.Ledger.Store"] {
-        let sql = format!("SELECT call FROM {table} WHERE block = 4094");
-        let rows = tests::rows(&mut session, &format!("{sql} LIMIT 1")).await;
-        assert_eq!(rows.num_rows(), 1);
-        let rows = tests::rows(&mut session, &format!("{sql} LIMIT 2")).await;
-        assert_eq!(rows.num_rows(), 2);
-        let (plan, _) = session.prepare(&sql, Vec::new(), false).await.unwrap();
-        let frame = datafusion::dataframe::DataFrame::new(session.state().clone(), plan);
-        let failure = shukuzo_core::error::report(&frame.collect().await.unwrap_err());
-        assert!(failure.contains("input ends inside a value"), "{failure}");
+    let sql = "SELECT call FROM calls WHERE block = 4094";
+    let rows = tests::rows(&mut session, &format!("{sql} LIMIT 1")).await;
+    assert_eq!(rows.num_rows(), 1);
+    let rows = tests::rows(&mut session, &format!("{sql} LIMIT 2")).await;
+    assert_eq!(rows.num_rows(), 2);
+    let (plan, _) = session.prepare(sql, Vec::new(), false).await.unwrap();
+    let frame = datafusion::dataframe::DataFrame::new(session.state().clone(), plan);
+    let failure = shukuzo_core::error::report(&frame.collect().await.unwrap_err());
+    assert!(failure.contains("input ends inside a value"), "{failure}");
+    for (table, filter) in
+        [("calls.Ledger.Store", ""), ("calls", " AND pallet = 'NoSuch' AND name = 'NoSuch'")]
+    {
+        for limit in ["", " LIMIT 1", " LIMIT 2"] {
+            let sql = format!("SELECT call FROM {table} WHERE block = 4094{filter}{limit}");
+            let error = tests::first_error(&session, &sql).await;
+            let wording = crate::error::wording(&error);
+            assert_eq!(
+                wording.to_string(),
+                "The calls index has no rows for block 4094, which this store keeps. Lookups over ranges without that block answer."
+            );
+            assert_eq!(tonic::Status::from(wording).code(), tonic::Code::NotFound);
+        }
     }
 }
 
@@ -1420,7 +1432,7 @@ impl TestBody {
         encoded: &'a [u8],
         charge: &mut shukuzo_core::memory::Charge,
     ) -> Result<Option<&'a [u8]>, shukuzo_core::extrinsic::ExtrinsicError> {
-        self.signer.signed_account(encoded, charge)
+        self.signer.account(&mut Payload::encoded(encoded)?, charge)
     }
 
     fn rows(
@@ -1432,7 +1444,7 @@ impl TestBody {
         let base = decoded.as_struct();
         let mut accounts = FixedSizeBinaryBuilder::with_capacity(encoded.len(), 32);
         for item in encoded {
-            match item.and_then(|bytes| self.signer.signed_account(bytes, charge).unwrap()) {
+            match item.and_then(|bytes| self.signed_account(bytes, charge).unwrap()) {
                 Some(bytes) => accounts.append_value(bytes).unwrap(),
                 None => accounts.append_null(),
             }

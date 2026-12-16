@@ -110,6 +110,7 @@ async fn projection_metadata_lives_through_stream_and_refunds_each_delivery() {
         projection_memory: reservation,
         value_literal: None,
         hash: None,
+        name: None,
         metrics: ExecutionPlanMetricsSet::new(),
         fetch: None,
         exclude_empty: false,

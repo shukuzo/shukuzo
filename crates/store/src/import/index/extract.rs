@@ -4,10 +4,10 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field};
-use parity_scale_codec::{Compact, Decode as _, Encode as _};
+use parity_scale_codec::{Compact, Decode as _};
 use shukuzo_core::decode::program::declared::{Binding, Selection};
 use shukuzo_core::decode::program::{Program, ScannedMember};
-use shukuzo_core::extrinsic::table::Signer;
+use shukuzo_core::extrinsic::table::{Payload, Signer};
 use shukuzo_core::memory::{Charge, MemoryError};
 use shukuzo_core::merkle::Entry;
 use shukuzo_core::schema::OuterEnum;
@@ -17,6 +17,8 @@ use shukuzo_core::schema::declaration::{Tree, Wire};
 use crate::code::declared::{self, Resolved};
 use crate::import::index::boundary::Member;
 use crate::import::index::domain::{self, TypeDomain};
+use crate::import::index::identity::Occurrence;
+use crate::import::index::items::{Event, Ordinals};
 use crate::{ErrorKind, IndexInput, StoreError};
 
 /// Visits the selected parts of a whole key after verifying every selected and unselected part.
@@ -70,7 +72,7 @@ fn key_error(
 
 pub(crate) fn signer<'encoded>(
     signer: Option<&Signer>,
-    encoded: &'encoded [u8],
+    payload: &mut Payload<'encoded>,
     block: u32,
     position: u32,
     admit: &mut Charge,
@@ -78,7 +80,7 @@ pub(crate) fn signer<'encoded>(
     let Some(signer) = signer else {
         return Err(at_input(block, IndexInput::Signer(position), StoreError::UnsupportedMetadata));
     };
-    signer.signed_account(encoded, admit).map_err(|error| {
+    signer.account(payload, admit).map_err(|error| {
         at_input(block, IndexInput::Signer(position), StoreError::from(error).reservation())
     })
 }
@@ -153,13 +155,14 @@ impl Events {
     /// rows through `emit`, or the failure of a member only its index reads. A failure of the walk
     /// itself is returned, the same input failing for every taker.
     pub(crate) fn values<
-        F: FnMut(usize, Result<crate::file::Row, StoreError>) -> Result<bool, StoreError>,
+        'value,
+        F: FnMut(usize, Result<Event<'value>, StoreError>) -> Result<bool, StoreError>,
     >(
         &self,
-        entry: &Entry,
         block: u32,
-        value: &[u8],
+        value: &'value [u8],
         takers: &[usize],
+        names: &mut Ordinals<[u8; 2]>,
         admit: &mut Charge,
         mut emit: F,
     ) -> Result<bool, StoreError> {
@@ -173,8 +176,9 @@ impl Events {
             self.program.scan_members(&mut input, count, &mut walk, |position, record, found| {
                 next = position + 1;
                 match self.record(
-                    &Record { entry, block, position, bytes: record },
+                    &Record { block, position, bytes: record },
                     found,
+                    names,
                     takers,
                     admit,
                     &mut emit,
@@ -197,15 +201,19 @@ impl Events {
         Ok(true)
     }
 
-    fn record<F: FnMut(usize, Result<crate::file::Row, StoreError>) -> Result<bool, StoreError>>(
+    fn record<
+        'value,
+        F: FnMut(usize, Result<Event<'value>, StoreError>) -> Result<bool, StoreError>,
+    >(
         &self,
-        source: &Record<'_>,
+        source: &Record<'value>,
         found: &[ScannedMember],
+        names: &mut Ordinals<[u8; 2]>,
         takers: &[usize],
         admit: &mut Charge,
         emit: &mut F,
     ) -> Result<bool, StoreError> {
-        let Record { entry, block, position, bytes: record } = *source;
+        let Record { block, position, bytes: record } = *source;
         let mut reports = found.iter();
         let event = reports.find(|member| member.ty() == 0);
         let Some(event) = event else { return Err(unsupported_event(block, position)) };
@@ -213,9 +221,13 @@ impl Events {
         let Some(members) = members else { return Err(unsupported_event(block, position)) };
         let encoded = record.get(event.range().clone());
         let Some(encoded) = encoded else { return Err(unsupported_event(block, position)) };
-        let suffix = crate::import::index::event_suffix(encoded, &self.keyed, position);
-        let Some((suffix, used)) = suffix else { return Err(unsupported_event(block, position)) };
-        let suffix = suffix.get(..used).expect("a compact position fits its suffix");
+        let Some(&tags) = encoded.first_chunk::<2>() else {
+            return Err(unsupported_event(block, position));
+        };
+        if self.keyed.get(usize::from(tags[0])) != Some(&true) {
+            return Err(unsupported_event(block, position));
+        }
+        names.push(Occurrence::EventNames, tags, block, position, &[]);
         let payload = event.range().start + 2;
         for Target { at, domain, slots } in &self.targets {
             if !takers.contains(at) {
@@ -232,19 +244,9 @@ impl Events {
                 }
                 Err(error) => return Err(error),
             };
-            for value in values {
-                let term = (value.as_ref(), entry, suffix);
-                admit.grow(
-                    term.encoded_size()
-                        + crate::file::raw::PRESENCE_BYTES
-                        + 3 * size_of::<crate::file::Row>(),
-                )?;
-                let row = crate::import::index::indexed(
-                    &term,
-                    block,
-                    crate::file::raw::Presence::Present,
-                );
-                if !emit(*at, Ok(row))? {
+            for member in values {
+                admit.grow(member.len() + size_of::<Event<'_>>())?;
+                if !emit(*at, Ok(Event { member, tags, position }))? {
                     return Ok(false);
                 }
             }
@@ -263,7 +265,7 @@ fn occurrences<'record>(
     payload: usize,
     scratch: &mut Charge,
 ) -> Result<BTreeSet<Cow<'record, [u8]>>, StoreError> {
-    let Record { entry: _, block, position, bytes: record } = *source;
+    let Record { block, position, bytes: record } = *source;
     let mut values = BTreeSet::<Cow<'record, [u8]>>::new();
     for member in found {
         let range = member.range();
@@ -302,7 +304,6 @@ fn occurrences<'record>(
 }
 
 struct Record<'event> {
-    entry: &'event Entry,
     block: u32,
     position: u32,
     bytes: &'event [u8],

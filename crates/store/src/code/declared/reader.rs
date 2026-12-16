@@ -924,6 +924,25 @@ impl<'read> Point<'read> {
         Ok(Some(event))
     }
 
+    pub(crate) fn address(
+        &self,
+        resolved: &Resolved,
+        charge: &mut Charge,
+    ) -> Result<Option<Arc<Signer>>, StoreError> {
+        let Ok(address) = &self.outcomes.address else { return Ok(None) };
+        let has_one = matches!(address, Address::One { path: _, id: _ });
+        let envelope = resolved.envelope();
+        let selected = if has_one {
+            Some(resolved.bind(&envelope.root.components[0], &envelope.definitions)?)
+        } else {
+            None
+        };
+        let signer = Signer::try_new(&envelope.root, selected.as_ref(), charge)
+            .map_err(crate::import::index::extract::alignment_error)?;
+        charge.grow(history::arc_bytes::<Signer>())?;
+        Ok(Some(Arc::new(signer)))
+    }
+
     /// Reads one index domain if declared at this point.
     pub(crate) fn index(
         &mut self,
@@ -971,23 +990,15 @@ impl<'read> Point<'read> {
         &mut self,
         charge: &mut Charge,
     ) -> Result<Option<Arc<Signer>>, StoreError> {
-        let Ok(address) = &self.outcomes.address else { return Ok(None) };
-        let has_one = matches!(address, Address::One { path: _, id: _ });
-        let resolved = match self.input.take(Kind::Extension, "", "", &mut self.outers, charge) {
-            Ok(Some(resolved)) => resolved,
-            Ok(None) | Err(StoreError::UnreadDeclaration(_)) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let envelope = resolved.envelope();
-        let selected = if has_one {
-            Some(resolved.bind(&envelope.root.components[0], &envelope.definitions)?)
-        } else {
-            None
-        };
-        let signer = Signer::try_new(&envelope.root, selected.as_ref(), charge)
-            .map_err(crate::import::index::extract::alignment_error)?;
-        charge.grow(history::arc_bytes::<Signer>())?;
-        Ok(Some(Arc::new(signer)))
+        let Some(resolved) = self.body(charge)? else { return Ok(None) };
+        self.address(&resolved, charge)
+    }
+
+    pub(crate) fn body(&mut self, charge: &mut Charge) -> Result<Option<Resolved>, StoreError> {
+        match self.input.take(Kind::Extension, "", "", &mut self.outers, charge) {
+            Err(StoreError::UnreadDeclaration(_)) => Ok(None),
+            result => result,
+        }
     }
 }
 

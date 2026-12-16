@@ -293,7 +293,7 @@ fn heap_pages_of_an_unclosed_warp_survive_reopen() {
         let mut operation = store.begin_operation().unwrap();
         let _ = operation.reset_storage(warped, StateVersion::V1).unwrap();
         operation
-            .set_block_data(headers[4].clone(), Some(Vec::new()), None, None, NewBlockState::Final)
+            .set_block_data(headers[4].clone(), None, None, None, NewBlockState::Final)
             .unwrap();
         assert!(store.commit_operation(operation).is_err(), "the obstructed close failed");
         std::fs::remove_file(&pending).unwrap();

@@ -1,18 +1,17 @@
 //! The execution declarations and last event value advance with the committed head.
 
 use core::ops::RangeInclusive;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use parity_scale_codec::{Compact, Encode as _};
-use shukuzo_core::extrinsic::table::Signer;
+use shukuzo_core::extrinsic::table::{Calls, Payload, Signer};
 use shukuzo_core::memory::Charge;
-use shukuzo_core::merkle::Entry;
+use shukuzo_core::merkle::{Entry, Key};
 use sp_state_machine::Backend as _;
 
 use crate::code::declared::reader::{self, Point};
 use crate::code::declared::{self, Runtime};
-use crate::file::raw::Presence;
 use crate::import::index::domain::TypeDomain;
 use crate::import::index::identity::Occurrence;
 use crate::import::index::membership::{KeyDeclaration, KeyPresence, Transition};
@@ -31,19 +30,103 @@ pub(crate) struct Head {
 #[derive(Default)]
 struct Schema {
     indices: BTreeMap<Entry, IndexRun>,
-    signer: Option<Envelope>,
+    envelope: Envelope,
     events: Option<EventSource>,
 }
 
+#[derive(Default)]
 struct Envelope {
-    signer: Arc<Signer>,
-    domain: Arc<TypeDomain>,
+    signer: Option<(Arc<Signer>, Arc<TypeDomain>)>,
+    calls: Option<Calls>,
 }
 
 impl Envelope {
-    fn read(point: &mut Point<'_>, charge: &mut Charge) -> Result<Option<Self>, StoreError> {
-        let Some(Some(signer)) = supported(point.signer(charge))? else { return Ok(None) };
-        Ok(Some(Self { signer, domain: TypeDomain::account(charge)? }))
+    fn read(point: &mut Point<'_>, charge: &mut Charge) -> Result<Self, StoreError> {
+        let Some(Some(resolved)) = supported(point.body(charge))? else {
+            return Ok(Self::default());
+        };
+        let selected = supported(point.address(&resolved, charge))?;
+        let signer = match selected {
+            Some(Some(signer)) => Some((signer, TypeDomain::account(charge)?)),
+            Some(None) | None => None,
+        };
+        let address = signer.as_ref().map(|(signer, _)| signer.as_ref());
+        let outer = resolved
+            .outers()
+            .each_ref()
+            .map(|wire| wire.as_ref().and_then(|item| item.as_ref().ok()));
+        let calls = supported(
+            Calls::try_new(resolved.envelope(), outer, address, charge)
+                .map_err(extract::alignment_error),
+        )?;
+        Ok(Self { signer, calls })
+    }
+
+    fn body(&self, body: &Body<'_>, number: u32, output: &mut Block) -> Result<(), StoreError> {
+        let mut hashes = items::Ordinals::default();
+        let mut signers = self.signer.as_ref().map(|_| items::Ordinals::default());
+        let mut calls = self.calls.as_ref().map(|_| items::Ordinals::default());
+        let mut charge = Charge::default();
+        let extrinsics = match body {
+            Body::Encoded(raw) => either::Either::Left(
+                block::extrinsics(raw, block::damaged)?
+                    .map(|item| item.map(|(encoded, bytes)| (encoded, Some(bytes)))),
+            ),
+            Body::Items(items) => {
+                either::Either::Right(items.iter().map(|item| Ok((item.as_slice(), None))))
+            }
+        };
+        for (at, item) in extrinsics.enumerate() {
+            let (encoded, bytes) = item?;
+            let position = u32::try_from(at).ok().ok_or(StoreError::CountOverflow)?;
+            let digest = sp_core::hashing::blake2_256(encoded);
+            let prefix = Occurrence::hash_prefix(&digest);
+            hashes.push(Occurrence::Hashes, *prefix, number, position, &[]);
+            if signers.is_none() && calls.is_none() {
+                continue;
+            }
+            let read = match bytes {
+                Some(payload) => Payload::read(payload),
+                None => Payload::encoded(encoded),
+            };
+            let Some(mut payload) = supported(read.map_err(StoreError::from))? else {
+                signers = None;
+                calls = None;
+                continue;
+            };
+            if let (Some((table, domain)), Some(rows)) = (&self.signer, &mut signers) {
+                let row = signer(Some(table), domain, &mut payload, number, position, &mut charge);
+                match supported(row)? {
+                    Some(Some(member)) => {
+                        rows.push(Occurrence::Signers, member, number, position, &[])
+                    }
+                    Some(None) => {}
+                    None if table.unique() => {
+                        signers = None;
+                        calls = None;
+                    }
+                    None => signers = None,
+                }
+            }
+            if let (Some(scan), Some(rows)) = (&self.calls, &mut calls) {
+                let walked = scan.visit(payload, &mut charge, |tags| {
+                    rows.push(Occurrence::Calls, tags, number, position, &[]);
+                });
+                if supported(walked.map_err(|error| StoreError::from(error).reservation()))?
+                    .is_none()
+                {
+                    calls = None;
+                }
+            }
+        }
+        insert(Occurrence::Hashes, &Entry::Extrinsics, hashes.finish(), output)?;
+        if let Some(rows) = signers {
+            insert(Occurrence::Signers, &signer_entry(), rows.finish(), output)?;
+        }
+        if let Some(rows) = calls {
+            insert(Occurrence::Calls, &Entry::Extrinsics, rows.finish(), output)?;
+        }
+        Ok(())
     }
 }
 
@@ -82,68 +165,43 @@ impl Schema {
 
     fn try_new(point: &mut Point<'_>) -> Result<Self, StoreError> {
         let mut charge = Charge::default();
-        let signer = Envelope::read(point, &mut charge)?;
-        let mut indices = supported(crate::import::index::schemas(point, None, &mut charge))?
+        let envelope = Envelope::read(point, &mut charge)?;
+        let indices = supported(crate::import::index::schemas(point, None, &mut charge))?
             .unwrap_or(BTreeMap::new());
-        indices.retain(|_, run| run.domain.is_ok());
         let mut events = None;
-        if let Some((_, first)) = indices.first_key_value()
-            && let Some((entry, Source::Events { storage })) = first
-                .sources
+        let event = if let Some((_, run)) = indices.first_key_value() {
+            run.sources
                 .iter()
-                .find(|(_, source)| matches!(source, Source::Events { storage: _ }))
-        {
+                .filter_map(|(entry, source)| match source {
+                    Source::Events { storage } => Some((entry.clone(), storage.clone())),
+                    Source::Keys { storage: _, positions: _, keys: _ } => None,
+                })
+                .next()
+        } else {
+            let selected = supported(point.event_storage(&mut charge))?;
+            match selected {
+                Some(Some((name, storage))) => {
+                    Some((Entry::Main(Key::Prefix(name.prefix)), storage))
+                }
+                Some(None) | None => None,
+            }
+        };
+        if let Some((entry, storage)) = event {
             let mut domains = Vec::with_capacity(indices.len());
             for (at, run) in indices.values().enumerate() {
-                domains.push((at, run.index.domain(), run.domain()?));
+                domains.push((at, run.index.domain(), &run.domain));
             }
-            let compiled = supported(extract::Events::try_new(storage, &domains, &mut charge))?;
+            let compiled = supported(extract::Events::try_new(&storage, &domains, &mut charge))?;
             if let Some(scan) = compiled {
                 events = Some(EventSource {
-                    entry: entry.clone(),
+                    entry,
                     scan,
                     takers: (0..indices.len()).collect(),
                     default: storage.storage().root.default_value().map(Arc::from),
                 });
             }
         }
-        Ok(Self { indices, signer, events })
-    }
-
-    fn signers(&self, body: &Body<'_>, number: u32, output: &mut Block) -> Result<(), StoreError> {
-        let Some(Envelope { signer, domain }) = &self.signer else { return Ok(()) };
-        let extrinsics = match body {
-            Body::Encoded(bytes) => either::Either::Left(
-                block::extrinsics(bytes, block::damaged)?
-                    .map(|item| item.map(|(encoded, _)| encoded)),
-            ),
-            Body::Items(items) => {
-                either::Either::Right(items.iter().map(|item| Ok(item.as_slice())))
-            }
-        };
-        let mut rows = Vec::new();
-        let mut charge = Charge::default();
-        for (at, item) in extrinsics.enumerate() {
-            let encoded = item?;
-            let position = u32::try_from(at).ok().ok_or(StoreError::CountOverflow)?;
-            let Some(row) = supported(signer_row(
-                Some(signer),
-                domain,
-                encoded,
-                number,
-                position,
-                &mut charge,
-            ))?
-            else {
-                return Ok(());
-            };
-            rows.extend(row);
-        }
-        let physical = Occurrence::Signers.entry(&signer_entry())?;
-        let _ = output
-            .0
-            .insert(physical, Rows::Ready(items::pack(Occurrence::Signers, rows, &[], &[])?));
-        Ok(())
+        Ok(Self { indices, envelope, events })
     }
 
     fn event_rows(
@@ -155,61 +213,63 @@ impl Schema {
         let Some(EventSource { entry, scan: scanner, takers, default }) = &self.events else {
             return Ok(());
         };
-        let mut rows = vec![Some(Vec::new()); self.indices.len()];
-        let ((Some(value), _) | (None, Some(value))) = (value, default.as_deref()) else {
-            return Ok(());
-        };
-        {
+        let mut rows: Vec<_> = takers.iter().map(|_| Some(items::Ordinals::default())).collect();
+        let mut names = items::Ordinals::default();
+        if let (Some(value), _) | (None, Some(value)) = (value, default.as_deref()) {
             let mut charge = Charge::default();
-            let walked = scanner.values(entry, number, value, takers, &mut charge, |at, row| {
-                let target = rows.get_mut(at).expect("each event target has one output");
-                if let Some(current) = target {
-                    match supported(row)? {
-                        Some(row) => current.push(row),
-                        None => *target = None,
+            let walked =
+                scanner.values(number, value, takers, &mut names, &mut charge, |at, row| {
+                    let target = rows.get_mut(at).expect("each event target has one output");
+                    if let Some(current) = target {
+                        match supported(row)? {
+                            Some(event) => current.event(number, event),
+                            None => *target = None,
+                        }
                     }
-                }
-                Ok(true)
-            });
+                    Ok(true)
+                });
             if supported(walked)?.is_none() {
                 return Ok(());
             }
         }
+        insert(Occurrence::EventNames, entry, names.finish(), output)?;
         // reason: each selected index has one output in declaration order.
         for (logical, selected) in self.indices.keys().zip(rows) {
             if let Some(selected) = selected {
-                let physical = Occurrence::Events.entry(logical)?;
-                let _ = output.0.insert(
-                    physical,
-                    Rows::Ready(items::pack(Occurrence::Events, selected, &[], &[])?),
-                );
+                insert(Occurrence::Events, logical, selected.finish(), output)?;
             }
         }
         Ok(())
     }
 }
 
-pub(crate) fn signer_entry() -> Entry {
+fn insert(
+    family: Occurrence,
+    source: &Entry,
+    members: items::Members,
+    output: &mut Block,
+) -> Result<(), StoreError> {
+    let physical = family.entry(source)?;
+    let _ = output.0.insert(physical, Rows::Ready(members));
+    Ok(())
+}
+
+fn signer_entry() -> Entry {
     Entry::Index(shukuzo_core::schema::declaration::account_path())
 }
 
-pub(crate) fn signer_row(
-    signer: Option<&Signer>,
+fn signer<'body>(
+    table: Option<&Signer>,
     domain: &TypeDomain,
-    encoded: &[u8],
+    payload: &mut Payload<'body>,
     number: u32,
     position: u32,
     charge: &mut Charge,
-) -> Result<Option<file::Row>, StoreError> {
-    let Some(account) = extract::signer(signer, encoded, number, position, charge)? else {
+) -> Result<Option<Cow<'body, [u8]>>, StoreError> {
+    let Some(account) = extract::signer(table, payload, number, position, charge)? else {
         return Ok(None);
     };
-    let member = domain.encoded(0, account, charge).map_err(extract::alignment_error)?;
-    Ok(Some(crate::import::index::indexed(
-        &(member.as_ref(), Entry::Extrinsics, Compact(position).encode()),
-        number,
-        Presence::Present,
-    )))
+    Ok(Some(domain.encoded(0, account, charge).map_err(extract::alignment_error)?))
 }
 
 fn keys(
@@ -234,7 +294,7 @@ fn keys(
         let Some(Source::Keys { storage, keys, positions }) = run.sources.get(&entry) else {
             continue;
         };
-        let declaration = Some(KeyDeclaration { storage, keys, positions, domain: run.domain()? });
+        let declaration = Some(KeyDeclaration { storage, keys, positions, domain: &run.domain });
         Transition {
             entry: &entry,
             key,
@@ -248,7 +308,7 @@ fn keys(
     }
     let slots = items::sources(run);
     let before = prior.map(items::sources);
-    items::pack(Occurrence::Keys, rows, before.as_deref().unwrap_or(&slots), &slots)
+    items::pack(rows, before.as_deref().unwrap_or(&slots), &slots)
 }
 
 pub(crate) enum Body<'body> {
@@ -271,7 +331,7 @@ pub(crate) fn bodies<'body, I: Iterator<Item = (u32, Body<'body>)>>(
         if let Runtime::Read(hash) = runtime {
             let parent = crate::code::state(*interval.start()).0;
             let mut point = Point::recorded(&table, &prepared, parent, &hash, Charge::default())?;
-            schema.signer = Envelope::read(&mut point, &mut Charge::default())?;
+            schema.envelope = Envelope::read(&mut point, &mut Charge::default())?;
         }
         // Bound: consume the incoming bodies through the last block of this runtime.
         while let Some((number, body)) = bodies.next_if(|(at, _)| interval.contains(at)) {
@@ -289,22 +349,30 @@ fn derive<F: FnOnce(&mut Block) -> Result<(), StoreError>>(
     state: F,
 ) -> Result<Block, StoreError> {
     let mut output = Block::default();
-    schema.signers(body, number, &mut output)?;
+    schema.envelope.body(body, number, &mut output)?;
     state(&mut output)?;
     Ok(output)
 }
 
-pub(crate) fn genesis<F: FnOnce(&[u8]) -> Result<Option<Vec<u8>>, StoreError>>(
+pub(crate) fn imported<F: FnOnce(&[u8]) -> Result<Option<Vec<u8>>, StoreError>>(
     write: &redb::WriteTransaction,
+    number: u32,
+    body: Option<&[u8]>,
     value: F,
-) -> Result<Block, StoreError> {
-    let (_, schema) = Schema::at(write, 0)?;
-    derive(&schema, 0, &Body::Items(&[]), |output| {
+) -> Result<Option<Block>, StoreError> {
+    // Only genesis supplies the code that executed the imported block.
+    let (schema, body) = match (number, body) {
+        (0, _) => (Schema::at(write, 0)?.1, Body::Items(&[])),
+        (_, Some(bytes)) => (Schema::default(), Body::Encoded(bytes)),
+        (_, None) => return Ok(None),
+    };
+    derive(&schema, number, &body, |output| {
         if let Some(Entry::Main(key)) = schema.events.as_ref().map(|source| &source.entry) {
-            schema.event_rows(0, value(key.bytes())?.as_deref(), output)?;
+            schema.event_rows(number, value(key.bytes())?.as_deref(), output)?;
         }
         Ok(())
     })
+    .map(Some)
 }
 
 pub(crate) fn finalized<F: FnOnce() -> Result<BlockTrie, StoreError>>(
@@ -383,7 +451,7 @@ fn changed<F: FnOnce() -> Result<BlockTrie, StoreError>>(
         return Ok(false);
     }
     let Some(prior) = prior else { return Ok(true) };
-    if !prior.domain()?.same_encoding(run.domain()?) {
+    if !prior.domain.same_encoding(&run.domain) {
         return Ok(true);
     }
     for (entry, source) in &prior.sources {
@@ -418,4 +486,44 @@ fn changed<F: FnOnce() -> Result<BlockTrie, StoreError>>(
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::Arc;
+
+    use shukuzo_core::extrinsic::table::{Payload, Signer};
+    use shukuzo_core::merkle::Entry;
+
+    use crate::import::index::domain::TypeDomain;
+    use crate::import::index::identity::Occurrence;
+    use crate::import::index::{derive, extract, items, tests};
+    use crate::{IndexInput, StoreError};
+
+    pub(crate) fn body_row(
+        index: &Entry,
+        table: Option<&Arc<Signer>>,
+        encoded: &[u8],
+        block: u32,
+        position: u32,
+    ) -> Result<Option<tests::Posting>, StoreError> {
+        if *index != derive::signer_entry() {
+            return Ok(None);
+        }
+        let domain = TypeDomain::account(&mut tests::admission())?;
+        let mut rows = items::Ordinals::default();
+        if let Some(member) = derive::signer(
+            table.map(Arc::as_ref),
+            &domain,
+            &mut Payload::encoded(encoded).map_err(|error| {
+                extract::at_input(block, IndexInput::Signer(position), StoreError::from(error))
+            })?,
+            block,
+            position,
+            &mut tests::admission(),
+        )? {
+            rows.push(Occurrence::Signers, member, block, position, &[]);
+        }
+        Ok(rows.finish().pop_first())
+    }
 }

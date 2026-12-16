@@ -15,6 +15,121 @@ use crate::history::tests;
 use crate::history::tests::bodies::{self, wire};
 
 #[tokio::test]
+async fn nested_call_keeps_its_position() {
+    let code = shukuzo_test_support::runtime::metadata_code(
+        1,
+        1,
+        bodies::calling::<wire::InnerV1, wire::OuterV1>(
+            scale_info::meta_type::<MultiAddress<AccountId32, u32>>(),
+            Vec::new(),
+        )
+        .into(),
+    );
+    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
+    let batch = |values: &[u64]| {
+        let calls = values
+            .iter()
+            .map(|&value| wire::OuterV1::Ledger(wire::InnerV1::Store(value)))
+            .collect();
+        let mut bytes = Preamble::<(), (), ()>::Bare(4).encode();
+        wire::OuterV1::Ledger(wire::InnerV1::Batch(calls)).encode_to(&mut bytes);
+        OpaqueExtrinsic::from_bytes(&bytes.encode()).unwrap()
+    };
+    let (_directory, store, _, _) = tests::closed(
+        vec![state.clone(), state.clone(), state],
+        [Vec::new(), vec![batch(&[]), batch(&[7, 13])], vec![batch(&[])]],
+        None,
+        &[],
+    );
+    for (table, filter) in
+        [("calls", "AND pallet = 'Ledger' AND name = 'Store'"), ("calls.Ledger.Store", "")]
+    {
+        let mut session = tests::session(&store, 64 << 20).await;
+        let sql = format!(
+            "SELECT block, extrinsic, call FROM {table} WHERE block BETWEEN 4094 AND 4095 {filter} ORDER BY block DESC, extrinsic, call"
+        );
+        let rows = tests::rows(&mut session, &sql).await;
+        let values = |at| rows.column(at).as_primitive::<arrow::datatypes::UInt32Type>().values();
+        assert_eq!(values(0), &[4094, 4094]);
+        assert_eq!(values(1), &[1, 1]);
+        assert_eq!(values(2), &[1, 2]);
+        assert_eq!(session.control().blocks_read(), 1, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn moved_pallet_matches_walk() {
+    let first =
+        bodies::metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new());
+    let mut second = first.clone();
+    second.pallets[0].index = 11;
+    second.pallets[1].index = 7;
+    for id in [second.outer_enums.event_enum_ty.id, second.outer_enums.call_enum_ty.id] {
+        let scale_info::TypeDef::Variant(outer) = &mut second.types.types[id as usize].ty.type_def
+        else {
+            unreachable!()
+        };
+        for arm in &mut outer.variants {
+            arm.index = if arm.name == "Ledger" { 11 } else { 7 };
+        }
+    }
+    let state = |version, metadata: frame_metadata::v15::RuntimeMetadataV15, event| {
+        let record =
+            bodies::EventRecord { phase: wire::Phase::Initialization, event, topics: Vec::new() };
+        BTreeMap::from([
+            (
+                well_known_keys::CODE.to_vec(),
+                shukuzo_test_support::runtime::metadata_code(version, 1, metadata.into()),
+            ),
+            (
+                frame_decode::storage::encode_storage_key_prefix("Storage", "Events").to_vec(),
+                vec![record].encode(),
+            ),
+        ])
+    };
+    let tag_seven = |value| wire::Event::Ledger(wire::LedgerEvent::Stored(value));
+    let tag_eleven = wire::Event::Other(wire::LedgerEvent::Stored(2));
+    let (_directory, store, _, _) = tests::bootstrapped(
+        shukuzo_test_support::runtime::metadata_code(1, 1, first.into()),
+        vec![
+            state(2, second.clone(), tag_seven(1)),
+            state(2, second.clone(), tag_eleven),
+            state(2, second, tag_seven(3)),
+        ],
+        [Vec::new(), Vec::new(), Vec::new()],
+        &tests::Setup { format: None, snapshots: &[], close: true },
+    );
+    let mut session = tests::session(&store, 64 << 20).await;
+    let walk = tests::rows(&mut session, "SELECT block, pallet, name FROM events WHERE block BETWEEN 4093 AND 4095 ORDER BY block, event").await;
+    let mut expected: Vec<_> = (0..walk.num_rows())
+        .filter(|&at| {
+            walk.column(1).as_string_view().value(at) == "Ledger"
+                && walk.column(2).as_string_view().value(at) == "Stored"
+        })
+        .map(|at| walk.column(0).as_primitive::<arrow::datatypes::UInt32Type>().value(at))
+        .collect();
+    assert_eq!(expected, [4093, 4094]);
+    for order in ["ASC", "DESC"] {
+        for (table, filter) in
+            [("events", "AND pallet = 'Ledger' AND name = 'Stored'"), ("events.Ledger.Stored", "")]
+        {
+            let mut session = tests::session(&store, 64 << 20).await;
+            let sql = format!(
+                "SELECT block FROM {table} WHERE block BETWEEN 4093 AND 4095 {filter} ORDER BY block {order}"
+            );
+            let rows = tests::rows(&mut session, &sql).await;
+            assert_eq!(
+                rows.column(0).as_primitive::<arrow::datatypes::UInt32Type>().values().as_ref(),
+                expected,
+                "{sql}"
+            );
+            assert_eq!(session.control().blocks_read(), 2, "{sql}");
+        }
+        expected.reverse();
+    }
+}
+
+#[tokio::test]
 async fn a_batch_spanning_two_metadata_decodes_each_run_under_its_own() {
     let first =
         bodies::metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new());
@@ -399,7 +514,7 @@ async fn aliased_payload_reads_multiple_fields_with_one_scan() {
         .find(|&row| types.value(row) == "physical_plan")
         .map(|row| plans.value(row))
         .expect("EXPLAIN includes physical_plan");
-    assert_eq!(physical.matches("History inputs").count(), 1, "{physical}");
+    assert_eq!(physical.matches("History indexed inputs").count(), 1, "{physical}");
     let rows = tests::rows(&mut session, sql).await;
     assert_eq!(rows.num_rows(), 1);
     assert_eq!(rows.column(0).as_primitive::<arrow::datatypes::UInt64Type>().value(0), 2);

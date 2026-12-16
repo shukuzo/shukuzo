@@ -447,8 +447,7 @@ fn native_prepared(
     let mut input = Vec::new();
     for number in 2..=last {
         let at = by_block.remove(&number).unwrap_or_default();
-        let packed =
-            crate::import::index::items::pack(Occurrence::Keys, at, &slots, &slots).unwrap();
+        let packed = crate::import::index::items::pack(at, &slots, &slots).unwrap();
         let mut block = crate::import::index::Block::default();
         let _ = block.0.insert(physical.clone(), crate::import::index::Rows::Ready(packed));
         input.push((number, block));

@@ -1583,7 +1583,18 @@ fn plan_extrinsics_scan(
         calls.as_deref(),
     )?;
     let relation = history::Relation::AlignedBodies { aligned: Arc::new(aligned), source, calls };
-    let signer = address;
+    let signer = if is_call {
+        address.filter(|_| {
+            Catalog::arm(name).is_none() && calls::Name::parse(filters.filters.iter()).is_none()
+        })
+    } else {
+        address.filter(|_| {
+            !filters
+                .filters
+                .iter()
+                .any(|filter| relation::hash_equality(filter, "hash", session::STATEMENT).is_some())
+        })
+    };
     if statement.declarations_only {
         return Ok(PlannedScan::Empty { schema: Arc::clone(&catalog_scan.schema) });
     }

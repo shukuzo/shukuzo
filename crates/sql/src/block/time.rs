@@ -168,7 +168,7 @@ fn format_nanos(nanos: i128) -> String {
 
 fn format_filter(expr: &Expr) -> String {
     if let Expr::BinaryExpr(binary) = expr
-        && let Some((op, other)) = crate::relation::time_comparison(binary)
+        && let Some((op, other)) = crate::relation::comparison(binary, "timestamp")
         && let Some(nanos) = literal(other)
     {
         return format!("timestamp {op} '{}'", format_nanos(nanos));

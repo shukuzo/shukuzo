@@ -57,12 +57,10 @@ impl<T: Ord> Span<T> {
 }
 
 /// The comparison in column-first order, including the precision rewrite for time.
-pub(crate) fn time_comparison(expr: &BinaryExpr) -> Option<(Operator, &Expr)> {
-    comparison(expr, "timestamp")
-}
-
-/// The comparison in column-first order, including the precision rewrite for time.
-fn comparison<'filter>(expr: &'filter BinaryExpr, name: &str) -> Option<(Operator, &'filter Expr)> {
+pub(crate) fn comparison<'filter>(
+    expr: &'filter BinaryExpr,
+    name: &str,
+) -> Option<(Operator, &'filter Expr)> {
     if column(&expr.left, name) {
         Some((expr.op, &expr.right))
     } else if column(&expr.right, name) {

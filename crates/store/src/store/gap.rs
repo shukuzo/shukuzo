@@ -1798,6 +1798,11 @@ mod tests {
         let recorded = pending.record();
         drop(observing);
         let _ = recorded.unwrap();
+        let hashes = crate::file::Kind::Storage(crate::file::Storage::Changes(
+            crate::import::Occurrence::Hashes
+                .entry(&shukuzo_core::merkle::Entry::Extrinsics)
+                .unwrap(),
+        ));
         let files: Vec<_> = store
             .core
             .published
@@ -1807,13 +1812,14 @@ mod tests {
             .iter()
             .filter(|((kind, _), record)| {
                 record.record().range.blocks().contains(&parent.number)
-                    && matches!(
-                        kind,
-                        crate::file::Kind::Chain(crate::file::Chain::Block)
-                            | crate::file::Kind::Storage(crate::file::Storage::Changes(
-                                shukuzo_core::merkle::Entry::Extrinsics
-                            ))
-                    )
+                    && (kind == &hashes
+                        || matches!(
+                            kind,
+                            crate::file::Kind::Chain(crate::file::Chain::Block)
+                                | crate::file::Kind::Storage(crate::file::Storage::Changes(
+                                    shukuzo_core::merkle::Entry::Extrinsics
+                                ))
+                        ))
             })
             .map(|(_, record)| record.record().file)
             .collect();
@@ -1823,7 +1829,7 @@ mod tests {
             .map(|file| std::fs::metadata(store.core.directory.join(file.name())).unwrap().len())
             .sum();
         let (syncs, _, growths) = *syncs.lock();
-        assert_eq!((syncs, files.len(), reported), ([1, 2 + growths, 2], 2, written));
+        assert_eq!((syncs, files.len(), reported), ([1, 2 + growths, 3], 3, written));
         let read = store.core.db.begin_read().unwrap();
         let rows = read.open_table(crate::block::BLOCKS).unwrap();
         let committed = crate::store::resume(&read).unwrap().committed.map(|head| head.number());

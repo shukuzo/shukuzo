@@ -255,7 +255,7 @@ impl IndexedRows {
     /// How many of the next extrinsics, at most `bound`, are passed over unread; none once all
     /// are.
     pub(crate) fn count(&mut self, bound: NonZeroUsize) -> Result<Option<usize>> {
-        let Some(postings) = self.cursor.next_slice(bound, signer)? else { return Ok(None) };
+        let Some(postings) = self.cursor.next_slice(bound, position)? else { return Ok(None) };
         let count = postings.len();
         if let Some(counters) = &self.counters {
             counters.rows.add(count);
@@ -270,7 +270,7 @@ impl IndexedRows {
         bound: NonZeroUsize,
         charge: &mut Charge,
     ) -> Result<Option<RecordBatch>> {
-        let Some(postings) = self.cursor.next_slice(bound, signer)? else { return Ok(None) };
+        let Some(postings) = self.cursor.next_slice(bound, position)? else { return Ok(None) };
         if let Some(counters) = &self.counters {
             counters.rows.add(postings.len());
         }
@@ -345,12 +345,13 @@ fn read_indexed_group(
     Ok(())
 }
 
-/// The block and position of the extrinsic a signer's posting `row` names under `prefix`.
-fn signer(row: &Row, prefix: &[u8]) -> Result<(u32, u32)> {
+/// The block and position of the extrinsic the posting `row` names under `prefix`.
+fn position(row: &Row, prefix: &[u8]) -> Result<(u32, u32)> {
     let (entry, mut suffix) = lookup::source(row, prefix)?;
-    let ordinal = Compact::<u32>::decode(&mut suffix).map_err(error::external("signer posting"))?.0;
+    let ordinal =
+        Compact::<u32>::decode(&mut suffix).map_err(error::external("extrinsic posting"))?.0;
     if entry != Entry::Extrinsics || !suffix.is_empty() {
-        return Err(error::external("signer posting")(StoreError::UnexpectedKey));
+        return Err(error::external("extrinsic posting")(StoreError::UnexpectedKey));
     }
     Ok((row.block, ordinal))
 }
@@ -572,11 +573,13 @@ pub(crate) fn indexed_rows(
     index: usize,
     postings: &mut lookup::Prepared,
     blocks: &RangeInclusive<u32>,
+    member: Option<&[u8]>,
     reading: Reading<'_>,
 ) -> Result<Source> {
     let Reading { context, scan: _, counters, batch_size: _ } = reading;
     let control = context.session_config().get_extension::<StatementControl>();
-    let cursor = postings.enter(blocks.clone(), Some(Entry::Extrinsics), control.clone())?;
+    let cursor =
+        postings.enter(blocks.clone(), Some(Entry::Extrinsics), member, control.clone())?;
     Ok(Source::Indexed(Box::new(IndexedRows {
         index,
         bodies: cursor.history().blocks(),

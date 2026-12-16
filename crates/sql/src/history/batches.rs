@@ -9,8 +9,9 @@ use datafusion::execution::TaskContext;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::file::{Row, Storage, Version};
-use shukuzo_store::import::Direction;
+use shukuzo_store::import::{Direction, Occurrence};
 
+use crate::calls::Selected;
 use crate::history::decode::{self, Emptiness};
 use crate::history::native::{self, Counters};
 use crate::history::{self, HistoryTable, Read, Scan};
@@ -193,36 +194,6 @@ impl Projection {
         Ok(())
     }
 
-    /// A scan still passes the blocks in which a call is absent.
-    fn pass(&self, input: &Read, blocks: RangeInclusive<u32>, fetch: Option<usize>) -> Result<()> {
-        if let Read::Indexed { postings, blocks: _ } = input {
-            return postings
-                .prepare(blocks, self.reverse, fetch, self.context.memory_pool(), None)?
-                .skip();
-        }
-        let Read::Bodies { view, head, blocks: _, pool } = input else {
-            unreachable!("a call reads bodies")
-        };
-        let query = history::query(pool)?;
-        let mut remaining = Some(blocks);
-        // Bound: each iteration requires one more covered part of this runtime.
-        while let Some(range) = remaining {
-            let (history, span) = history::capture(
-                view,
-                head,
-                &Entry::Extrinsics,
-                &range,
-                fetch.map(|_| self.reverse),
-                Some(&query),
-            )?;
-            remaining = history::after(&range, &span, self.reverse);
-            history
-                .require(&BTreeSet::from([Entry::Extrinsics]), span, None)
-                .map_err(crate::error::external("extrinsics"))?;
-        }
-        Ok(())
-    }
-
     /// Enter the declaration before checking the coverage the scan is certain to need.
     fn enter(&mut self, source: &HistoryTable, index: usize, bound: NonZeroUsize) -> Result<bool> {
         let input = source.inputs.get(index).expect("the scan selects its inputs");
@@ -243,37 +214,38 @@ impl Projection {
         };
         let range = self.remaining.as_ref().unwrap_or(blocks);
         let fetch = self.scan.as_ref().and_then(|scan| scan.fetch);
-        if let Some(runs) = input.calls()
-            && let Some(passed) = runs.skip(range, self.reverse, &mut self.output)?
-        {
-            let remaining = history::after(range, &passed, self.reverse);
-            if fetch.is_some() {
-                self.pass(&input.read, passed, fetch)?;
-            } else if source.inputs.len() == 1 && self.remaining.is_none() {
-                self.pass(&input.read, blocks.clone(), None)?;
-            } else if source.inputs.len() > 1 && self.prepared.is_empty() {
-                self.prepare_inputs(source, index, None)?;
-            }
-            self.remaining = remaining;
-            return Ok(false);
-        }
+        let passed = match input.calls() {
+            Some(runs) => runs.skip(range, self.reverse, &mut self.output)?,
+            None => None,
+        };
         let entered = self.prepared.last_mut();
         let opening = entered.is_none();
-        if let Some(typed) = input.typed.as_deref() {
-            let block = match entered {
-                Some(Prepared::Indexed(prepared)) => {
-                    let Some(block) = prepared.block()? else { return Ok(false) };
-                    block
-                }
-                None | Some(Prepared::Bodies(_)) => match self.reverse {
-                    Direction::Forward => *range.start(),
-                    Direction::Reverse => *range.end(),
-                },
-            };
+        let block = match entered {
+            Some(Prepared::Indexed(prepared)) => {
+                let Some(block) = prepared.block()? else { return Ok(false) };
+                block
+            }
+            None | Some(Prepared::Bodies(_)) => match self.reverse {
+                Direction::Forward => *range.start(),
+                Direction::Reverse => *range.end(),
+            },
+        };
+        let remaining = passed.as_ref().and_then(|span| history::after(range, span, self.reverse));
+        if passed.is_none()
+            && let Some(typed) = input.typed.as_deref()
+        {
             self.active = Some(self.decoding(bound, Emptiness::Kept, None).recipe(typed, block)?);
         }
         if opening {
             self.prepare_inputs(source, index, fetch)?;
+        }
+        if let Some(passed) = passed {
+            let Some(Prepared::Indexed(prepared)) = self.prepared.last_mut() else {
+                unreachable!("typed calls seek their name")
+            };
+            prepared.skip(passed, Entry::Extrinsics)?;
+            self.remaining = remaining;
+            return Ok(false);
         }
         Ok(true)
     }
@@ -313,11 +285,25 @@ impl Projection {
                 batch_size: bound,
             };
             if let Some(Prepared::Indexed(prepared)) = self.prepared.last_mut() {
-                let Some(decode::Recipe::Body { blocks, projection: _ }) = self.active.as_deref()
-                else {
-                    unreachable!("signer postings have an envelope")
+                let (blocks, selected) = match self.active.as_deref() {
+                    Some(decode::Recipe::Body { blocks, projection }) => {
+                        (blocks, projection.call_selection())
+                    }
+                    _ => (input.blocks().expect("a hash reads a body range"), None),
                 };
-                return native::indexed_rows(index, prepared, blocks, reading).map(Some);
+                let member = match selected {
+                    Some(Selected::Absent) => {
+                        prepared.skip(blocks.clone(), Entry::Extrinsics)?;
+                        continue;
+                    }
+                    Some(Selected::Arm(tags)) => Some(tags.as_slice()),
+                    Some(Selected::All) | None => self
+                        .scan
+                        .as_ref()
+                        .and_then(|scan| scan.hash.as_ref())
+                        .map(|digest| Occurrence::hash_prefix(&digest.0).as_slice()),
+                };
+                return native::indexed_rows(index, prepared, blocks, member, reading).map(Some);
             }
             let bound_input = self.prepared.pop();
             let selected = match &bound_input {
@@ -434,7 +420,7 @@ impl Projection {
             point_block: None,
             view: source.view.as_ref(),
         };
-        decode::bodies(batch, raw, typed, &mut decoding).map(Some)
+        decode::bodies(&batch, typed, &mut decoding).map(Some)
     }
 
     /// Opens the decoder of the next rows that were read whole; false where no such rows are

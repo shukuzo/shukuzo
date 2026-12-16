@@ -7,6 +7,7 @@ use frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed, v15};
 use parity_scale_codec::{Compact, Encode};
 use scale_info::form::PortableForm;
 use scale_info::{Path, TypeInfo};
+use shukuzo_core::extrinsic::table::Payload;
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_core::merkle::{Entry, StorageBytes};
 use shukuzo_test_support::raw_signer;
@@ -18,8 +19,8 @@ use sp_storage::StateVersion;
 
 use crate::file::raw::{Presence, presence};
 use crate::file::{Row, Storage};
-use crate::import::index;
 use crate::import::index::identity::Occurrence;
+use crate::import::index::{self, derive};
 use crate::{ErrorKind, IndexInput, StoreError};
 
 pub(crate) type Keys = BTreeMap<Entry, BTreeSet<Vec<u8>>>;
@@ -61,7 +62,7 @@ pub(crate) fn storage(
     if matches!(kind, Storage::Snapshot(_)) {
         let mut members = BTreeSet::new();
         let run = schemas[0].sources.ok_or(StoreError::UnsupportedMetadata)?;
-        let domain = run.domain()?;
+        let domain = &run.domain;
         for (entry, source) in &run.sources {
             let index::Source::Keys { storage, positions, keys: programs } = source else {
                 continue;
@@ -456,26 +457,7 @@ fn body(preamble: Preamble<MultiAddress<AccountId32, u32>, [u8; 64], ()>) -> Vec
     bytes.encode()
 }
 
-fn body_row(
-    index: &Entry,
-    signer: Option<&Arc<shukuzo_core::extrinsic::table::Signer>>,
-    encoded: &[u8],
-    block: u32,
-    position: u32,
-) -> Result<Option<Row>, StoreError> {
-    if *index != index::derive::signer_entry() {
-        return Ok(None);
-    }
-    let domain = index::domain::TypeDomain::account(&mut admission())?;
-    index::derive::signer_row(
-        signer.map(Arc::as_ref),
-        &domain,
-        encoded,
-        block,
-        position,
-        &mut admission(),
-    )
-}
+pub(crate) type Posting = (Vec<u8>, Vec<u8>);
 
 #[test]
 fn index_membership_is_derived_from_signers() {
@@ -483,17 +465,10 @@ fn index_membership_is_derived_from_signers() {
     let table = signer_of(&metadata).unwrap();
     let index = Entry::Index(path(AccountId32::type_info()));
     let signed = body(Preamble::Signed(MultiAddress::Id(AccountId32::new([31; 32])), [37; 64], ()));
-    let row = body_row(&index, Some(&table), &signed, 19, 3).unwrap().unwrap();
-    assert_eq!(
-        row,
-        presence(
-            (vec![31_u8; 32], Entry::Extrinsics, Compact(3_u32).encode()).encode(),
-            19,
-            Presence::Present
-        )
-    );
+    let row = derive::tests::body_row(&index, Some(&table), &signed, 19, 3).unwrap().unwrap();
+    assert_eq!(row, (vec![31_u8; 32].encode(), vec![19, 12]));
     let unsigned = body(Preamble::Bare(4));
-    assert!(body_row(&index, Some(&table), &unsigned, 19, 0).unwrap().is_none());
+    assert!(derive::tests::body_row(&index, Some(&table), &unsigned, 19, 0).unwrap().is_none());
     for address in [
         MultiAddress::Raw(vec![31; 32]),
         MultiAddress::Raw([[31; 32], [41; 32]].concat()),
@@ -503,18 +478,24 @@ fn index_membership_is_derived_from_signers() {
         MultiAddress::Index(5),
     ] {
         let signed = body(Preamble::Signed(address, [37; 64], ()));
-        assert_eq!(body_row(&index, Some(&table), &signed, 19, 4).unwrap(), None);
+        assert_eq!(derive::tests::body_row(&index, Some(&table), &signed, 19, 4).unwrap(), None);
     }
     for raw in [&unsigned, &signed] {
         assert!(matches!(
-            body_row(&index, None, raw, 19, 4),
+            derive::tests::body_row(&index, None, raw, 19, 4),
             Err(StoreError::InvalidIndexInput { block: 19, input: _, cause: _ })
         ));
     }
     assert!(
-        body_row(&Entry::Index(path(Alias::type_info())), Some(&table), &signed, 19, 3)
-            .unwrap()
-            .is_none()
+        derive::tests::body_row(
+            &Entry::Index(path(Alias::type_info())),
+            Some(&table),
+            &signed,
+            19,
+            3
+        )
+        .unwrap()
+        .is_none()
     );
 }
 
@@ -525,10 +506,10 @@ fn undecodable_signer_refuses_only_its_account_index() {
     let other = Entry::Index(path(Alias::type_info()));
     let signed = vec![0x84_u8, 0, 31].encode();
     assert!(matches!(
-        body_row(&index, Some(&table), &signed, 19, 3),
+        derive::tests::body_row(&index, Some(&table), &signed, 19, 3),
         Err(StoreError::InvalidIndexInput { block: 19, input: IndexInput::Signer(3), cause: _ })
     ));
-    assert!(body_row(&other, Some(&table), &signed, 19, 3).unwrap().is_none());
+    assert!(derive::tests::body_row(&other, Some(&table), &signed, 19, 3).unwrap().is_none());
 }
 
 #[test]
@@ -542,8 +523,8 @@ fn signer_preserves_its_decoder_reservation_error() {
     let signer = AccountId32::new([17; 32]);
     let expected = signer.encode();
     let encoded = body(Preamble::Signed(MultiAddress::Id(signer), [37; 64], ()));
-    let row = body_row(&index, Some(&table), &encoded, 19, 3).unwrap().unwrap();
-    assert_eq!(row.key(), (expected, Entry::Extrinsics, Compact(3_u32).encode()).encode());
+    let row = derive::tests::body_row(&index, Some(&table), &encoded, 19, 3).unwrap().unwrap();
+    assert_eq!(row, (expected.encode(), vec![19, 12]));
 
     let budget = Arc::new(
         Budget::with_reservation(32 << 20, |bytes| {
@@ -554,9 +535,14 @@ fn signer_preserves_its_decoder_reservation_error() {
         })
         .unwrap(),
     );
-    let error =
-        index::extract::signer(Some(&*table), &encoded, 19, 3, &mut budget.charge(0).unwrap())
-            .unwrap_err();
+    let error = index::extract::signer(
+        Some(&*table),
+        &mut Payload::encoded(&encoded).unwrap(),
+        19,
+        3,
+        &mut budget.charge(0).unwrap(),
+    )
+    .unwrap_err();
     let StoreError::MemoryAdmission(cause) = error else {
         panic!("original signer decoder error: {error}")
     };
@@ -585,7 +571,7 @@ fn signer_the_declaration_does_not_decode_refuses_its_region() {
         [vec![0x84, 5], [31; 32].to_vec(), [37; 64].to_vec()].concat(),
     ] {
         assert!(matches!(
-            body_row(&index, Some(&table), &payload.encode(), 19, 3),
+            derive::tests::body_row(&index, Some(&table), &payload.encode(), 19, 3),
             Err(StoreError::InvalidIndexInput {
                 block: 19,
                 input: IndexInput::Signer(3),
@@ -604,18 +590,27 @@ fn finalized_raw_address_has_no_signer_posting() {
     let index = Entry::Index(path(AccountId32::type_info()));
     let mut rows = Vec::new();
     for (position, encoded) in extrinsics.iter().enumerate() {
-        let row =
-            body_row(&index, Some(&table), encoded, raw_signer::NUMBER, position as u32).unwrap();
+        let row = derive::tests::body_row(
+            &index,
+            Some(&table),
+            encoded,
+            raw_signer::NUMBER,
+            position as u32,
+        )
+        .unwrap();
         let mut payload = &encoded[..];
         let _ = <Compact<u32> as parity_scale_codec::Decode>::decode(&mut payload).unwrap();
         assert_eq!(row.is_some(), payload[..2] == [0x84, 0], "extrinsic {position}");
         if position == raw_signer::RAW {
             assert_eq!(payload[..2], [0x84, 2]);
-            assert_eq!(table.signed_account(encoded, &mut admission()).unwrap(), None);
+            assert_eq!(
+                table.account(&mut Payload::encoded(encoded).unwrap(), &mut admission()).unwrap(),
+                None
+            );
             assert_eq!(
                 index::extract::signer(
                     Some(&table),
-                    encoded,
+                    &mut Payload::encoded(encoded).unwrap(),
                     raw_signer::NUMBER,
                     position as u32,
                     &mut admission()
@@ -632,11 +627,14 @@ fn finalized_raw_address_has_no_signer_posting() {
     );
     for (position, row) in rows {
         let encoded = &extrinsics[position];
-        let account = table.signed_account(encoded, &mut admission()).unwrap().unwrap();
+        let account = table
+            .account(&mut Payload::encoded(encoded).unwrap(), &mut admission())
+            .unwrap()
+            .unwrap();
         assert_eq!(
             index::extract::signer(
                 Some(&*table),
-                encoded,
+                &mut Payload::encoded(encoded).unwrap(),
                 raw_signer::NUMBER,
                 position as u32,
                 &mut admission()
@@ -647,8 +645,8 @@ fn finalized_raw_address_has_no_signer_posting() {
         let mut payload = &encoded[..];
         let _ = <Compact<u32> as parity_scale_codec::Decode>::decode(&mut payload).unwrap();
         assert_eq!(&payload[2..34], account);
-        let key = (account, Entry::Extrinsics, Compact(position as u32).encode()).encode();
-        assert_eq!(row, presence(key, raw_signer::NUMBER, Presence::Present));
+        let item = (index::batch::offset(raw_signer::NUMBER), Compact(position as u32)).encode();
+        assert_eq!(row, (account.encode(), item));
     }
 }
 
@@ -742,7 +740,7 @@ fn flat_snapshot_keeps_only_its_native_workspace_charged() {
     let directory = snapshot.directory().path().to_path_buf();
     let run = schemas[0].1.as_ref().unwrap();
     let sources = index::items::sources(run);
-    let expected = index::items::pack(Occurrence::Keys, expected, &sources, &sources).unwrap();
+    let expected = index::items::pack(expected, &sources, &sources).unwrap();
     let mut actual = BTreeMap::new();
     index::items::snapshot(&snapshot, run, 10, &mut |row| {
         assert_eq!(row.block, 10);
@@ -846,7 +844,9 @@ fn v14_bodies_resolve_their_signers() {
             );
             for (position, encoded) in extrinsics.iter().enumerate() {
                 let position = u32::try_from(position).unwrap();
-                let row = body_row(&index, table.as_ref(), encoded, number, position).unwrap();
+                let row =
+                    derive::tests::body_row(&index, table.as_ref(), encoded, number, position)
+                        .unwrap();
                 let decoded = frame_decode::extrinsics::decode_extrinsic(
                     &mut &encoded[..],
                     declared,
@@ -855,7 +855,7 @@ fn v14_bodies_resolve_their_signers() {
                 .unwrap();
                 let signer = index::extract::signer(
                     table.as_deref(),
-                    encoded,
+                    &mut Payload::encoded(encoded).unwrap(),
                     number,
                     position,
                     &mut admission(),
@@ -875,10 +875,9 @@ fn v14_bodies_resolve_their_signers() {
                 );
                 assert_eq!(
                     row,
-                    Some(presence(
-                        (account, Entry::Extrinsics, Compact(position).encode()).encode(),
-                        number,
-                        Presence::Present
+                    Some((
+                        account.encode(),
+                        (index::batch::offset(number), Compact(position)).encode()
                     )),
                     "spec {spec} block {number} extrinsic {position}"
                 );

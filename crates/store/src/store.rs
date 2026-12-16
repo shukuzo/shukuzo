@@ -4702,6 +4702,7 @@ impl Store {
             rows,
             finalized,
             floor,
+            body.map(|(_, bytes)| *bytes),
         )?;
         blockchain::aux(write, aux)?;
         update.write(write, &mut blocks, &mut bodies, &mut changes)?;
@@ -5338,16 +5339,17 @@ impl Store {
         write: &WriteTransaction,
         main: &crate::state::flat::Trie<'_, &'static [u8]>,
         number: u32,
+        body: Option<&[u8]>,
         next: &mut Published,
     ) -> Result<(), StoreError> {
         code::declared::admit(write, self, number, || {
             imported(main, sp_storage::well_known_keys::CODE, |blob| Ok(Vec::from(blob)))
         })?;
-        if number == 0 {
-            let block = import::index::genesis(write, |key| {
-                imported(main, key, |value| Ok(Vec::from(value)))
-            })?;
-            close::occurrences::genesis(self, write, next, &block)?;
+        let rows = import::index::imported(write, number, body, |key| {
+            imported(main, key, |value| Ok(Vec::from(value)))
+        })?;
+        if let Some(block) = rows {
+            close::occurrences::imported(self, write, next, number, &block)?;
         }
         Ok(())
     }
@@ -5359,6 +5361,7 @@ impl Store {
         rows: Rows,
         finalized: &Finalized,
         floor: Option<u32>,
+        body: Option<&[u8]>,
     ) -> Result<(Proven, crate::nodes::head::Head), StoreError> {
         let StateTables { next, blocks, bodies, resume, metadata } = tables;
         if !resume.is_empty()? {
@@ -5408,7 +5411,7 @@ impl Store {
                 header.number,
                 identity,
             )?;
-            self.admit_imported(write, &flat.main, header.number, next)?;
+            self.admit_imported(write, &flat.main, header.number, body, next)?;
             code::history::record::<HeapPages>(
                 &mut write.open_table(HeapPages::TABLE)?,
                 header.number,

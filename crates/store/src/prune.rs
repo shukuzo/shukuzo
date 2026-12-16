@@ -175,7 +175,7 @@ fn require_index(
     selected: &RangeInclusive<u32>,
     required: &mut Ranges,
 ) -> Result<(), StoreError> {
-    for occurrence in Occurrence::ALL {
+    for occurrence in Occurrence::TYPED {
         let physical = occurrence.entry(index)?;
         let Some(ranges) = indices.get(&physical) else { continue };
         require_sources(ranges, sources, selected, required, occurrence);

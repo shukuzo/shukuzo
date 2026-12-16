@@ -191,7 +191,7 @@ impl Domains {
         charge.reserve(&mut current, runs.len())?;
         charge.reserve(&mut boundaries, runs.len())?;
         for run in runs {
-            let local = run.sources.map(|run| run.domain().map(Arc::clone)).transpose()?;
+            let local = run.sources.map(|run| Arc::clone(&run.domain));
             let boundary = match (current.last().and_then(Option::as_ref), local.as_ref()) {
                 (Some(older), Some(newer)) if !older.same_encoding(newer) => Some(
                     Boundary::try_new(older, newer, &mut charge)

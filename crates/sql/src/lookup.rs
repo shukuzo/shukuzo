@@ -6,12 +6,12 @@ use std::sync::Arc;
 use arrow::array::{Array as _, ArrayRef};
 use arrow::datatypes::Field;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
-use parity_scale_codec::{Compact, Decode as _};
+use parity_scale_codec::{Compact, Decode as _, Encode as _};
 use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::code::declared::{Held, Kind, Resolved};
 use shukuzo_store::finality::Finalized;
-use shukuzo_store::import::{self, Direction, History, Index, Occurrence, Requested};
+use shukuzo_store::import::{self, Direction, History, Index, Occurrence};
 use shukuzo_store::{ReadView, StoreError, file};
 
 use crate::session::control::StatementControl;
@@ -30,9 +30,8 @@ pub(crate) struct Prepared {
 pub(crate) struct Request {
     view: ReadView,
     head: Finalized,
-    entry: Entry,
     occurrence: Occurrence,
-    value: ScalarValue,
+    typed: Option<(Entry, ScalarValue)>,
 }
 
 impl Request {
@@ -45,10 +44,13 @@ impl Request {
         Self {
             view: statement.view.clone(),
             head: statement.tables.head.clone(),
-            entry: entry.clone(),
             occurrence,
-            value: value.clone(),
+            typed: Some((entry.clone(), value.clone())),
         }
+    }
+
+    pub(crate) fn direct(view: &ReadView, head: &Finalized, occurrence: Occurrence) -> Arc<Self> {
+        Arc::new(Self { view: view.clone(), head: head.clone(), occurrence, typed: None })
     }
 
     pub(crate) fn prepare(
@@ -68,14 +70,28 @@ impl Request {
             whole: None,
             refusal: None,
         };
-        if fetch.is_none() {
-            let source =
-                if self.occurrence == Occurrence::Signers { Some(Entry::Extrinsics) } else { None };
+        if fetch.is_none() && !matches!(self.occurrence, Occurrence::EventNames | Occurrence::Calls)
+        {
+            let source = match self.occurrence {
+                Occurrence::Signers | Occurrence::Hashes => Some(Entry::Extrinsics),
+                Occurrence::Events
+                | Occurrence::Keys
+                | Occurrence::EventNames
+                | Occurrence::Calls => None,
+            };
             let index = prepared.capture(blocks, None, source, events)?;
             prepared.require()?;
             prepared.whole = Some(index);
         }
         Ok(prepared)
+    }
+
+    fn source_name(&self) -> &'static str {
+        match self.occurrence {
+            Occurrence::Signers | Occurrence::Hashes | Occurrence::Calls => "extrinsics",
+            Occurrence::Events | Occurrence::EventNames => "events",
+            Occurrence::Keys => "keys",
+        }
     }
 }
 
@@ -98,38 +114,36 @@ impl Prepared {
     ) -> Result<Option<PostingCursor>> {
         let Some(block) = self.block()? else { return Ok(None) };
         let (run, _) = self.request.view.selection(block).map_err(error::external("lookup"))?;
-        self.enter(run, None, control).map(Some)
+        self.enter(run, None, None, control).map(Some)
     }
 
     pub(crate) fn enter(
         &mut self,
         run: RangeInclusive<u32>,
         source: Option<Entry>,
+        member: Option<&[u8]>,
         control: Option<Arc<StatementControl>>,
     ) -> Result<PostingCursor> {
-        let remaining = self.remaining.take().expect("the lookup has another block");
-        let span = crate::preparation::overlap(run, &remaining).expect("the run meets this scan");
-        let (index, blocks) = match &self.whole {
-            Some(index) => (Arc::clone(index), span),
-            None => {
-                let index = self.capture(span, Some(self.direction), source, None)?;
-                let blocks = index.blocks();
-                (index, blocks)
-            }
-        };
-        self.remaining = history::after(&remaining, &blocks, self.direction);
+        let (index, blocks) = self.advance(run, source)?;
         let mut scan = self.query.charge(size_of::<PostingCursor>()).map_err(memory)?;
         let first = *blocks.start();
         let request = &self.request;
-        let prefix = encode(
-            &index.history(),
-            &request.entry,
-            request.occurrence,
-            &request.value,
-            request.view.store().chain().ss58_format(),
-            first,
-            &mut scan,
-        )?;
+        let prefix = match &request.typed {
+            Some((entry, value)) => encode(
+                &index.history(),
+                entry,
+                request.occurrence,
+                value,
+                request.view.store().chain().ss58_format(),
+                first,
+                &mut scan,
+            )?,
+            None => {
+                let member = member.expect("a direct lookup enters with its member");
+                scan.grow(member.encoded_size()).map_err(memory)?;
+                member.encode()
+            }
+        };
         let cursor = index
             .cursor_in(blocks, &prefix, self.direction, usize::MAX, &scan)
             .map_err(error::external("lookup"))?;
@@ -146,13 +160,28 @@ impl Prepared {
         })
     }
 
-    pub(crate) fn skip(mut self) -> Result<()> {
-        if self.whole.is_some() {
-            return Ok(());
-        }
-        let blocks = self.remaining.take().expect("the scan has not entered this input");
-        let _ = self.capture(blocks, Some(self.direction), Some(Entry::Extrinsics), None)?;
+    pub(crate) fn skip(&mut self, run: RangeInclusive<u32>, source: Entry) -> Result<()> {
+        let _ = self.advance(run, Some(source))?;
         self.require()
+    }
+
+    fn advance(
+        &mut self,
+        run: RangeInclusive<u32>,
+        source: Option<Entry>,
+    ) -> Result<(Arc<Index>, RangeInclusive<u32>)> {
+        let remaining = self.remaining.take().expect("the lookup has another block");
+        let span = crate::preparation::overlap(run, &remaining).expect("the run meets this scan");
+        let (index, blocks) = match &self.whole {
+            Some(index) => (Arc::clone(index), span),
+            None => {
+                let index = self.capture(span, Some(self.direction), source, None)?;
+                let blocks = index.blocks();
+                (index, blocks)
+            }
+        };
+        self.remaining = history::after(&remaining, &blocks, self.direction);
+        Ok((index, blocks))
     }
 
     fn require(&mut self) -> Result<()> {
@@ -162,12 +191,7 @@ impl Prepared {
             return Err(unindexed(&self.request, &self.query, block)?);
         }
         if let StoreError::MissingHistory { block: _ } = error {
-            let name = if self.request.occurrence == Occurrence::Signers {
-                "extrinsics"
-            } else {
-                "events"
-            };
-            return Err(error::external(name)(error));
+            return Err(error::external(self.request.source_name())(error));
         }
         Err(failure(error))
     }
@@ -179,8 +203,7 @@ impl Prepared {
         blocks: RangeInclusive<u32>,
         fetch: Option<Direction>,
     ) -> Result<(RangeInclusive<u32>, Option<StoreError>)> {
-        let name =
-            if self.request.occurrence == Occurrence::Signers { "extrinsics" } else { "events" };
+        let name = self.request.source_name();
         let span = history::extent(history, &source, blocks.clone(), fetch)
             .map_err(error::external(name))?;
         history
@@ -205,14 +228,16 @@ impl Prepared {
     ) -> Result<Arc<Index>> {
         let direction = fetch.unwrap_or(Direction::Forward);
         let request = &self.request;
-        let entry = &request.entry;
+        let entry = match &request.typed {
+            Some((entry, _)) => entry.clone(),
+            None => source.clone().expect("direct occurrence has a source"),
+        };
         let occurrence = request.occurrence;
         let query = &self.query;
-        let input = Requested { entries: BTreeSet::from([entry.clone()]), blocks: blocks.clone() };
         let history = Arc::new(
             request
                 .view
-                .history(&request.head, &[input], Some(query))
+                .lookup_history(&request.head, &entry, occurrence, blocks.clone(), query)
                 .map_err(error::external("lookup"))?,
         );
         if let Some(source) = source {
@@ -228,7 +253,7 @@ impl Prepared {
             self.refusal = Some(StoreError::MissingParentState { block: parent });
             blocks = import::keys_after(parent)..=*blocks.end();
         }
-        for (span, indexed) in history.lookup_runs(entry, blocks.clone()) {
+        for (span, indexed) in history.lookup_runs(&entry, blocks.clone()) {
             if indexed {
                 continue;
             }
@@ -249,14 +274,11 @@ impl Prepared {
         if let Some(reader) = events {
             reader.require_sources(&history, &blocks, &mut self.charge()?)?;
         }
-        let (index, refusal) = match request.view.store().prepare_lookup(
-            history,
-            entry.clone(),
-            occurrence,
-            blocks,
-            direction,
-            query,
-        ) {
+        let (index, refusal) = match request
+            .view
+            .store()
+            .prepare_lookup(history, entry, occurrence, blocks, direction, query)
+        {
             Ok(prepared) => prepared,
             Err(StoreError::MissingParentState { block }) if occurrence == Occurrence::Keys => {
                 return Err(unindexed(request, query, block)?);
@@ -477,7 +499,7 @@ fn literal(value: &ScalarValue, field: &Field, charge: &mut Charge) -> Result<Ar
 
 fn unindexed(request: &Request, query: &Arc<Budget>, block: u32) -> Result<DataFusionError> {
     let head = request.head.header().number;
-    let entry = &request.entry;
+    let (entry, _) = request.typed.as_ref().expect("only a typed index can be undeclared");
     let occurrence = request.occurrence;
     let Entry::Index(path) = entry else {
         return Err(error::external("lookup")(StoreError::InvalidSource));

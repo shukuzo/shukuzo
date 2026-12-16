@@ -629,6 +629,9 @@ fn small_close_writes_kept_segments() {
             .entry(&crate::close::tests::kept_account_index())
             .unwrap(),
     );
+    let hashes = changes(crate::import::Occurrence::Hashes.entry(&Entry::Extrinsics).unwrap());
+    let calls = changes(crate::import::Occurrence::Calls.entry(&Entry::Extrinsics).unwrap());
+    let indices = [signers, hashes, calls];
     assert_eq!(
         records.keys().cloned().collect::<BTreeSet<_>>(),
         entries
@@ -637,17 +640,18 @@ fn small_close_writes_kept_segments() {
             // reason: the child's root is a write to its main-storage key.
             .chain([
                 changes(Entry::Main(shukuzo_core::merkle::Key::ChildRoots)),
-                signers.clone(),
                 Kind::Chain(Chain::Merkle)
             ])
+            .chain(indices.iter().cloned())
             .collect::<BTreeSet<_>>(),
-        "one region per written entry, the signers index and one Merkle segment"
+        "one region per written entry, the three body indices and one Merkle segment"
     );
+    assert!(indices.iter().all(|kind| records[kind].file == records[&indices[0]].file));
     for (kind, record) in &records {
         let blocks = blocks_per_file..=blocks_per_file + 2;
         assert_eq!(
             record.range,
-            if *kind == signers { Range::Changes(blocks) } else { Range::Segment(blocks) }
+            if indices.contains(kind) { Range::Changes(blocks) } else { Range::Segment(blocks) }
         );
     }
     let segment = records[&changes(entries[0].0.clone())].file;

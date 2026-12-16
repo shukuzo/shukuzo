@@ -59,16 +59,17 @@ pub(crate) fn bodies<'body, I: Iterator<Item = (u32, index::Body<'body>)>>(
     )
 }
 
-pub(crate) fn genesis(
+pub(crate) fn imported(
     store: &Store,
     write: &redb::WriteTransaction,
     next: &mut crate::store::Published,
+    number: u32,
     block: &index::Block,
 ) -> Result<(), StoreError> {
     let mut written = Vec::new();
     let directory = &store.core().directory;
     for floor in [Floor::State, Floor::Bodies] {
-        replace(store, directory, core::iter::once((0, block)), floor, &mut written)?;
+        replace(store, directory, core::iter::once((number, block)), floor, &mut written)?;
     }
     if !written.is_empty() {
         close::synced(directory, &store.core().writes);
@@ -326,6 +327,7 @@ mod tests {
     use core::ops::RangeInclusive;
 
     use parity_scale_codec::Encode as _;
+    use shukuzo_core::merkle::Entry;
 
     use crate::close::occurrences::{emit, join};
     use crate::file::Range;
@@ -340,18 +342,28 @@ mod tests {
             &[shukuzo_test_support::spec::small_genesis()],
             96,
         );
-        let entry = Occurrence::Signers.entry(&crate::close::tests::kept_account_index()).unwrap();
-        let kind = crate::file::Kind::Storage(crate::file::Storage::Changes(entry.clone()));
+        let entries = [
+            (
+                Occurrence::Signers.entry(&crate::close::tests::kept_account_index()).unwrap(),
+                vec![1_u8; 32].encode(),
+            ),
+            (
+                Occurrence::Hashes.entry(&Entry::Extrinsics).unwrap(),
+                Occurrence::hash_prefix(&[2; 32]).as_slice().encode(),
+            ),
+            (Occurrence::Calls.entry(&Entry::Extrinsics).unwrap(), vec![3_u8, 4].encode()),
+        ];
         let root = &store.core().directory;
         let body = shukuzo_test_support::history::empty_body();
         for blocks in ranges {
             let mut written = Vec::new();
             let mut incoming = Vec::new();
             for number in blocks.clone() {
-                let rows = Rows::Ready(
-                    [(vec![1_u8; 32].encode(), vec![u8::try_from(number % 32).unwrap(), 0])].into(),
-                );
-                incoming.push((number, Block([(entry.clone(), rows)].into())));
+                let rows = entries.each_ref().map(|(entry, member)| {
+                    let items = vec![u8::try_from(number % 32).unwrap(), 0];
+                    (entry.clone(), Rows::Ready([(member.clone(), items)].into()))
+                });
+                incoming.push((number, Block(rows.into())));
                 written.push(
                     crate::close::gap::prepare_body(
                         &store,
@@ -376,11 +388,17 @@ mod tests {
             );
         }
         let facts = store.core().facts();
-        facts
-            .catalogue
-            .range(&kind, ..)
-            .map(|(_, kept)| (kept.record().range.clone(), kept.record().file))
-            .collect()
+        let [signers, hashes, calls] = entries.map(|(entry, _)| {
+            let kind = crate::file::Kind::Storage(crate::file::Storage::Changes(entry));
+            facts
+                .catalogue
+                .range(&kind, ..)
+                .map(|(_, kept)| (kept.record().range.clone(), kept.record().file))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(hashes, signers);
+        assert_eq!(calls, signers);
+        signers
     }
 
     #[test]

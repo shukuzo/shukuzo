@@ -21,9 +21,10 @@ use sp_storage::StateVersion;
 
 use crate::file::packed::{self, Binding, RegionKey};
 use crate::file::{Kind, Range, Row, Storage};
-use crate::import::Occurrence;
+use crate::import::index::items::Ordinals;
 use crate::import::index::tests::{self, RuntimeEvent};
-use crate::import::index::{Source, extract, prepare};
+use crate::import::index::{Source, derive, extract, prepare};
+use crate::import::{Direction, Occurrence};
 use crate::{IndexInput, StoreError};
 
 mod recording;
@@ -32,7 +33,7 @@ fn event_rows(
     metadata: &crate::runtime::Metadata,
     index: &Entry,
     bytes: &[u8],
-) -> Result<Vec<Row>, StoreError> {
+) -> Result<crate::import::index::items::Members, StoreError> {
     let source = metadata.resolution().as_ref().unwrap().event().ok_or_else(|| {
         extract::at_input(10, IndexInput::Event(None), StoreError::UnsupportedMetadata)
     })?;
@@ -44,15 +45,15 @@ fn event_rows(
             StoreError::UnsupportedMetadata,
         ));
     };
-    let domain = run.domain()?;
+    let domain = &run.domain;
     let mut admit = tests::admission();
     let events = extract::Events::try_new(storage, &[(0, run.index.domain(), domain)], &mut admit)?;
-    let mut rows = Vec::new();
-    assert!(events.values(&source, 10, bytes, &[0], &mut admit, |_, row| {
-        rows.push(row?);
+    let mut rows = Ordinals::default();
+    assert!(events.values(10, bytes, &[0], &mut Ordinals::default(), &mut admit, |_, row| {
+        rows.event(10, row?);
         Ok(true)
     })?);
-    Ok(rows)
+    Ok(rows.finish())
 }
 
 #[derive(TypeInfo)]
@@ -132,15 +133,13 @@ fn index_terms_preserve_the_encoded_source_and_ordinal() {
     let table = tests::signer_of(&tests::metadata(false)).unwrap();
     let signed =
         tests::body(Preamble::Signed(MultiAddress::Id(AccountId32::new(account)), [37; 64], ()));
-    let signer = tests::body_row(&index, Some(&table), &signed, 19, 64).unwrap().unwrap();
-    assert_eq!(signer.key(), [&[0x80][..], &account, &[4, 8, 1, 1]].concat());
-    assert_eq!(signer.block, 19);
+    let signer = derive::tests::body_row(&index, Some(&table), &signed, 19, 64).unwrap().unwrap();
+    assert_eq!(signer, ([&[0x80][..], &account].concat(), vec![19, 1, 1]));
 
     let runtime = tests::evented::<RuntimeEvent>(false, true, false);
     let bytes = [vec![4, 1, 0, 0], account.to_vec(), vec![0]].concat();
-    let event = event_rows(&runtime, &index, &bytes).unwrap().remove(0);
-    let prefix = frame_decode::storage::encode_storage_key_prefix("Keys", "Events");
-    assert_eq!(event.key(), [&[0x80][..], &account, &[0], &prefix, &[12, 0, 0, 0]].concat());
+    let event = event_rows(&runtime, &index, &bytes).unwrap();
+    assert_eq!(event, BTreeMap::from([([&[0x80][..], &account].concat(), vec![10, 0, 0, 0])]));
     let storage_prefix = frame_decode::storage::encode_storage_key_prefix("Keys", "First");
     let keys = BTreeMap::from([
         (tests::entry("First"), BTreeSet::from([account.to_vec()])),
@@ -266,7 +265,7 @@ fn prepared_rows(
         entry.clone(),
         occurrence,
         blocks,
-        crate::import::Direction::Forward,
+        Direction::Forward,
         &budget,
     );
     if pinned.is_err() {
@@ -611,7 +610,7 @@ type IndexFile = ((Kind, u32), (u32, u32), crate::file::LogicalWrites);
 fn index_files(store: &crate::Store, logical: &Entry) -> Vec<IndexFile> {
     let published = store.core().published.load_full();
     let mut files = Vec::new();
-    for occurrence in Occurrence::ALL {
+    for occurrence in Occurrence::TYPED {
         let physical = occurrence.entry(logical).unwrap();
         let kinds = [Storage::Snapshot(physical.clone()), Storage::Changes(physical)];
         for kind in kinds.map(Kind::Storage) {
@@ -684,7 +683,7 @@ fn lookup(
         index.clone(),
         occurrence,
         31..=35,
-        crate::import::Direction::Forward,
+        Direction::Forward,
         budget,
     )?;
     refusal.map(Err).unwrap_or(Ok(index))
@@ -778,10 +777,7 @@ fn a_gap_refuses_its_block_and_keeps_the_next_interval() {
                 )
                 .unwrap(),
         );
-        for (direction, blocks) in [
-            (crate::import::Direction::Forward, 19..=19),
-            (crate::import::Direction::Reverse, 21..=21),
-        ] {
+        for (direction, blocks) in [(Direction::Forward, 19..=19), (Direction::Reverse, 21..=21)] {
             let (covered, refusal) = store
                 .prepare_lookup(
                     Arc::clone(&history),
@@ -808,7 +804,7 @@ fn a_gap_refuses_its_block_and_keeps_the_next_interval() {
                 index.clone(),
                 Occurrence::Events,
                 21..=31,
-                crate::import::Direction::Forward,
+                Direction::Forward,
                 &budget,
             )
             .unwrap();
@@ -859,7 +855,7 @@ fn open_lookup_uses_committed_rows() {
             index.clone(),
             Occurrence::Events,
             0..=35,
-            crate::import::Direction::Forward,
+            Direction::Forward,
             &budget,
         )
         .unwrap_err();
@@ -1021,7 +1017,7 @@ fn events_at(
         index,
         Occurrence::Events,
         blocks,
-        crate::import::Direction::Forward,
+        Direction::Forward,
         &budget,
     )?;
     refusal.map(Err).unwrap_or(Ok(index))
@@ -1186,8 +1182,7 @@ fn a_lookup_budget_refusal_publishes_nothing_and_returns_the_budget() {
     let pinned = lookup(&store, &history, &index, Occurrence::Events, &budget).unwrap();
     let mut charge = budget.charge(0).unwrap();
     assert_eq!(prepare::tests::collect(&pinned, &[], 5, &mut charge).unwrap().len(), 5);
-    let mut cursor =
-        pinned.cursor_in(33..=34, &[], crate::import::Direction::Forward, 2, &charge).unwrap();
+    let mut cursor = pinned.cursor_in(33..=34, &[], Direction::Forward, 2, &charge).unwrap();
     let blocks = core::iter::from_fn(|| cursor.advance(&pinned, &charge))
         .map(|row| row.unwrap().0.block)
         .collect::<Vec<_>>();
@@ -1261,7 +1256,7 @@ fn keys_at(store: &Arc<crate::Store>, index: &Entry, block: u32) -> usize {
             index.clone(),
             Occurrence::Keys,
             block..=block,
-            crate::import::Direction::Forward,
+            Direction::Forward,
             &budget,
         )
         .unwrap();

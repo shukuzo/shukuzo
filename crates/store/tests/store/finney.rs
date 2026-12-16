@@ -8,6 +8,7 @@ use frame_metadata::v14::StorageEntryType;
 use parity_scale_codec::{Compact, Decode as _, DecodeAll as _};
 use serde_json::{Value, json};
 use shukuzo_core::block::Header;
+use shukuzo_core::extrinsic::table::Payload;
 use shukuzo_store::chain::Request;
 use shukuzo_test_support::raw_signer;
 use sp_consensus_grandpa::LegacyAuthorityList;
@@ -382,7 +383,7 @@ fn finney_events_name_the_raw_signers_account() {
     let mut charge = shukuzo_core::memory::Charge::default();
     let signer = raw_signer_decoder(&runtime, &mut charge);
     let encoded = &extrinsics[raw_signer::RAW];
-    assert_eq!(signer.signed_account(encoded, &mut charge).unwrap(), None);
+    assert_eq!(signer.account(&mut Payload::encoded(encoded).unwrap(), &mut charge).unwrap(), None);
     let mut input = &encoded[..];
     let _ = Compact::<u32>::decode(&mut input).unwrap();
     assert_eq!(input[..2], [0x84, 2]);

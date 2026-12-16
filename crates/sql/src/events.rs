@@ -38,11 +38,12 @@ use shukuzo_store::finality::Finalized;
 use shukuzo_store::import::{Direction, History, Occurrence};
 use shukuzo_store::{ErrorKind, ReadView, StoreError, schema};
 
+use crate::calls::{self, Selected};
 use crate::lookup::{self, Request};
 use crate::relation::{self, Exact};
 use crate::session::control::StatementControl;
 use crate::tables::Statement;
-use crate::{block, calls, error, history, session, status, storage, table};
+use crate::{block, error, history, session, status, storage, table};
 
 /// Maximum pallet tag values tracked in an event runtime's direct-event table.
 const PALLET_TAGS_LEN: usize = 256;
@@ -90,13 +91,6 @@ pub(crate) struct RecordScan {
     selected: Selected,
     storage: Resolved,
     allocation: Charge,
-}
-
-#[derive(Clone, Copy)]
-enum Selected {
-    All,
-    Arm([u8; 2]),
-    Absent,
 }
 
 fn require(
@@ -329,10 +323,8 @@ fn visit_record<'input, F: FnMut(Record<'input>) -> Result<()>>(
     each: &mut F,
 ) -> Result<bool> {
     let event = event_bytes(&run.keyed, bytes, found).map_err(at_record(block, index))?;
-    match run.selected {
-        Selected::All => {}
-        Selected::Arm(tags) if event.starts_with(&tags) => {}
-        Selected::Arm(_) | Selected::Absent => return Ok(true),
+    if !run.selected.matches(event) {
+        return Ok(true);
     }
     let record = Record { index, bytes, event };
     let Some(remaining) = witnesses else {
@@ -847,15 +839,22 @@ impl EventsTable {
         Ok(Some(Arc::new(selected)))
     }
 
-    fn predicate(&self, state: &dyn Session, filters: &[Expr]) -> Result<Option<Arc<Predicate>>> {
+    fn predicate(
+        &self,
+        state: &dyn Session,
+        filters: &[Expr],
+        name: Option<&calls::Name>,
+    ) -> Result<Option<Arc<Predicate>>> {
         let residual = filters.iter().filter(|filter| {
-            !matches!(
-                relation::block_span(filter, "block", session::STATEMENT),
-                Some((_, Exact::Yes))
-            ) && !matches!(
-                relation::span(filter, "timestamp", block::time::literal, session::STATEMENT),
-                Some((_, Exact::Yes))
-            )
+            !name.is_some_and(|arm| arm.answers(filter))
+                && !matches!(
+                    relation::block_span(filter, "block", session::STATEMENT),
+                    Some((_, Exact::Yes))
+                )
+                && !matches!(
+                    relation::span(filter, "timestamp", block::time::literal, session::STATEMENT),
+                    Some((_, Exact::Yes))
+                )
         });
         let Some(written) = logical_expr::utils::conjunction(residual.cloned()) else {
             return Ok(None);
@@ -933,11 +932,22 @@ impl TableProvider for EventsTable {
             return Ok(Arc::new(EmptyExec::new(projected_schema)));
         }
         let properties = Arc::new(crate::order::properties(&projected_schema, &["block", "event"]));
+        let name = match self.mode {
+            ScanMode::Ordinary => calls::Name::parse(filters.iter()),
+            ScanMode::Indexed(_) => None,
+        };
+        let mode = if self.input.typed.is_some() || name.is_some() {
+            let reader = &self.input.reader;
+            ScanMode::Indexed(Request::direct(&reader.view, &reader.head, Occurrence::EventNames))
+        } else {
+            self.mode.clone()
+        };
         Ok(Arc::new(EventsScan {
             input: Arc::clone(&self.input),
-            mode: self.mode.clone(),
+            mode,
             output: Arc::new(Projection { schema: projected_schema, value: self.output.clone() }),
-            predicate: self.predicate(state, filters)?,
+            predicate: self.predicate(state, filters, name.as_ref())?,
+            name,
             blocks: selected,
             direction: Direction::Forward,
             limit,
@@ -982,6 +992,7 @@ pub(crate) struct EventsScan {
     mode: ScanMode,
     output: Arc<Projection>,
     predicate: Option<Arc<Predicate>>,
+    name: Option<calls::Name>,
     blocks: RangeInclusive<u32>,
     direction: Direction,
     limit: Option<usize>,
@@ -1134,9 +1145,7 @@ impl EventsScan {
                     &pool,
                     Some(&scan.input.reader),
                 )?;
-                let cursor = prepared
-                    .enter(active.run.blocks.clone(), Some(active.run.source()), control.clone())?
-                    .grouped();
+                let cursor = active.cursor(&mut prepared, control.clone())?;
                 let mut state = IndexedCursor {
                     prepared,
                     cursor,
@@ -1153,7 +1162,12 @@ impl EventsScan {
     }
 
     fn indexed_run(&self, block: u32, admit: &mut Charge) -> Result<Compiled> {
-        let run = self.input.enter(block, error::declared::Rule::Account, &mut admit.split(0))?;
+        let rule = if self.name.is_some() || self.input.typed.is_some() {
+            error::declared::Rule::Events
+        } else {
+            error::declared::Rule::Account
+        };
+        let run = self.input.enter(block, rule, &mut admit.split(0))?;
         self.compile(run, admit)
     }
 
@@ -1189,6 +1203,13 @@ impl EventsScan {
 
     fn compile(&self, run: Run, charge: &mut Charge) -> Result<Compiled> {
         let mut records = run.scan(&self.input.reader, charge)?;
+        if let Some(name) = &self.name {
+            let wire = records
+                .storage
+                .outer(shukuzo_core::schema::OuterEnum::Event)
+                .map_err(error::external("events"))?;
+            records.selected = name.select(wire);
+        }
         let output = self.output.compile(&self.input, &run, &mut records)?;
         let predicate = if let Some(predicate) = &self.predicate {
             let programs = predicate.columns.compile(&self.input, &run, &mut records)?;
@@ -1355,7 +1376,7 @@ impl EventsStream {
                 if self.remaining.is_none() {
                     return Ok(None);
                 }
-                self.active_run = self.open_run()?;
+                self.active_run = Some(self.open_run()?);
                 continue;
             }
             let next = self.next_value_span()?;
@@ -1558,82 +1579,50 @@ impl EventsStream {
         Ok(None)
     }
 
-    fn enter(&mut self, range: &RangeInclusive<u32>) -> Result<(Entry, RangeInclusive<u32>)> {
-        let (entry, interval) = match &self.compiled {
-            Some(current) => (current.run.source(), current.run.blocks.clone()),
-            None => {
-                let block = match self.scan.direction {
-                    Direction::Forward => *range.start(),
-                    Direction::Reverse => *range.end(),
-                };
-                let run = self.scan.input.enter(
-                    block,
-                    error::declared::Rule::Events,
-                    &mut self.admit.split(0),
-                )?;
-                let input = (run.source(), run.blocks.clone());
-                if !matches!(run.selected, Selected::Absent) {
-                    self.compiled = Some(self.scan.compile(run, &mut self.admit)?);
-                }
-                input
-            }
+    fn enter(&mut self, range: &RangeInclusive<u32>) -> Result<Compiled> {
+        let block = match self.scan.direction {
+            Direction::Forward => *range.start(),
+            Direction::Reverse => *range.end(),
         };
-        let blocks = crate::preparation::overlap(interval, range).expect("the run meets the scan");
-        Ok((entry, blocks))
+        let mut scratch = self.admit.split(0);
+        let run = self.scan.input.enter(block, error::declared::Rule::Events, &mut scratch)?;
+        self.scan.compile(run, &mut self.admit)
     }
 
-    fn cover(
-        &mut self,
-        entry: &Entry,
-        blocks: &RangeInclusive<u32>,
-    ) -> Result<Option<(Arc<History>, RangeInclusive<u32>)>> {
+    fn open_run(&mut self) -> Result<ActiveRun> {
+        let range = self.remaining.take().expect("the scan has another block");
+        if self.compiled.is_none() {
+            self.compiled = Some(self.enter(&range)?);
+        }
         let reader = &self.scan.input.reader;
         if self.scan.limit.is_none() && self.captured.is_none() {
             let history = reader.capture(&self.scan.blocks, &mut self.admit)?;
             self.captured = Some(Arc::new(history));
         }
-        let mut part = blocks.clone();
-        // Bound: an absent arm passes one covered part of this runtime per iteration.
-        loop {
-            let (captured, span) = match &self.captured {
-                Some(history) => (Arc::clone(history), part.clone()),
-                None => {
-                    let (history, span) = history::capture(
-                        &reader.view,
-                        &reader.head,
-                        entry,
-                        &part,
-                        Some(self.scan.direction),
-                        self.admit.budget(),
-                    )?;
-                    reader
-                        .view
-                        .require_state_range(&reader.head, &span)
-                        .map_err(error::external("events"))?;
-                    require(&history, entry.clone(), span.clone(), &mut self.admit)?;
-                    (Arc::new(history), span)
-                }
-            };
-            if self.compiled.is_some() {
-                return Ok(Some((captured, span)));
+        let current = self.compiled.as_ref().expect("the run is bound");
+        let entry = current.run.source();
+        let blocks = crate::preparation::overlap(current.run.blocks.clone(), &range)
+            .expect("the run meets this scan");
+        let (captured, span) = match &self.captured {
+            Some(history) => (Arc::clone(history), blocks),
+            None => {
+                let (history, span) = history::capture(
+                    &reader.view,
+                    &reader.head,
+                    &entry,
+                    &blocks,
+                    Some(self.scan.direction),
+                    self.admit.budget(),
+                )?;
+                reader
+                    .view
+                    .require_state_range(&reader.head, &span)
+                    .map_err(error::external("events"))?;
+                require(&history, entry.clone(), span.clone(), &mut self.admit)?;
+                (Arc::new(history), span)
             }
-            let Some(next) = history::after(&part, &span, self.scan.direction) else {
-                return Ok(None);
-            };
-            part = next;
-        }
-    }
-
-    fn open_run(&mut self) -> Result<Option<ActiveRun>> {
-        let range = self.remaining.take().expect("the scan has another block");
-        let (entry, blocks) = self.enter(&range)?;
-        let Some((captured, span)) = self.cover(&entry, &blocks)? else {
-            self.remaining = history::after(&range, &blocks, self.scan.direction);
-            return Ok(None);
         };
         self.remaining = history::after(&range, &span, self.scan.direction);
-        let reader = &self.scan.input.reader;
-        let current = self.compiled.as_ref().expect("the run is bound");
         let first = *span.start();
         let last = *span.end();
         let after_first = if first < last { (first + 1)..=last } else { RangeInclusive::new(1, 0) };
@@ -1657,7 +1646,7 @@ impl EventsStream {
             }
             Direction::Reverse => (None, Some(last)),
         };
-        Ok(Some(ActiveRun {
+        Ok(ActiveRun {
             span,
             writes,
             write_buffer: VecDeque::new(),
@@ -1665,7 +1654,7 @@ impl EventsStream {
             forward_active,
             reverse_end,
             finished: false,
-        }))
+        })
     }
 
     fn seed_at(&mut self, block: u32) -> Result<(Option<Vec<u8>>, Charge)> {
@@ -1907,7 +1896,7 @@ struct PendingGroup {
 
 struct IndexedCursor {
     prepared: lookup::Prepared,
-    cursor: lookup::GroupedCursor<Witness>,
+    cursor: Option<lookup::GroupedCursor<Witness>>,
     queue: VecDeque<IndexedItem>,
     admit: Charge,
     active: Compiled,
@@ -1915,6 +1904,24 @@ struct IndexedCursor {
 }
 
 impl Compiled {
+    fn cursor(
+        &self,
+        prepared: &mut lookup::Prepared,
+        control: Option<Arc<StatementControl>>,
+    ) -> Result<Option<lookup::GroupedCursor<Witness>>> {
+        let blocks = self.run.blocks.clone();
+        let member = match &self.records.selected {
+            Selected::Absent => {
+                prepared.skip(blocks, self.run.source())?;
+                return Ok(None);
+            }
+            Selected::Arm(tags) => Some(tags.as_slice()),
+            Selected::All => None,
+        };
+        let cursor = prepared.enter(blocks, Some(self.run.source()), member, control)?;
+        Ok(Some(cursor.grouped()))
+    }
+
     fn single(
         &mut self,
         scan: &EventsScan,
@@ -1949,6 +1956,7 @@ fn refill_indexed_queue(
     scan: &EventsScan,
     control: Option<&StatementControl>,
 ) -> Result<()> {
+    let Some(cursor) = &mut state.cursor else { return Ok(()) };
     let input = &scan.input;
     let mut pending: Vec<PendingGroup> = Vec::new();
     let groups = scan.limit.unwrap_or(INDEXED_PAIR_BATCH_LEN).min(INDEXED_PAIR_BATCH_LEN);
@@ -1956,7 +1964,7 @@ fn refill_indexed_queue(
     while pending.len() < groups {
         let source = state.active.run.source();
         let Some(lookup::Group { block, rows }) =
-            state.cursor.next_group(|row, prefix| witness(&source, row, prefix))?
+            cursor.next_group(|row, prefix| witness(&source, row, prefix))?
         else {
             break;
         };
@@ -1999,11 +2007,7 @@ fn next_indexed_batch(
         let Some(item) = state.queue.pop_front() else {
             let Some(block) = state.prepared.block()? else { return Ok(None) };
             state.active = scan.indexed_run(block, &mut state.admit)?;
-            let run = &state.active.run;
-            state.cursor = state
-                .prepared
-                .enter(run.blocks.clone(), Some(run.source()), control.cloned())?
-                .grouped();
+            state.cursor = state.active.cursor(&mut state.prepared, control.cloned())?;
             continue;
         };
         if let Some(batch) = state.active.batch_from_row(&item, scan, &mut state.admit)? {

@@ -9,6 +9,7 @@ use serde_json::json;
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::file::Kind;
+use shukuzo_store::import::{Direction, Occurrence};
 use shukuzo_store::runtime::Code;
 use shukuzo_store::{ErrorKind, Store};
 use sp_core::crypto::AccountId32;
@@ -93,7 +94,7 @@ fn typed_body_reads_follow_execution_metadata() {
         (StateVersion::V0, Vec::new()),
         (StateVersion::V0, vec![bare(Call::Example(ExampleCall::Value(7_u32)))]),
         (StateVersion::V1, vec![bare(Call::Example(ExampleCall::Value(11_u16)))]),
-        (StateVersion::V1, Vec::new()),
+        (StateVersion::V1, vec![bare(Call::Example(ExampleCall::Value(13_u16)))]),
     ];
     // reason: bootstrapped at 4093, the store closes the file range's last two blocks.
     let (_source_directory, source, headers, mut authority, document) =
@@ -188,6 +189,30 @@ fn typed_body_reads_follow_execution_metadata() {
         StateVersion::V1,
         &bodies.iter().map(|(_, body)| body.clone()).collect::<Vec<_>>(),
     );
+    let at = headers[3].number;
+    let budget = crate::budget();
+    let history = target
+        .read_view()
+        .lookup_history(&finalized[3], &Entry::Extrinsics, Occurrence::Hashes, at..=at, &budget)
+        .unwrap();
+    let (index, _) = target
+        .prepare_lookup(
+            history.into(),
+            Entry::Extrinsics,
+            Occurrence::Hashes,
+            at..=at,
+            Direction::Forward,
+            &budget,
+        )
+        .unwrap();
+    let hash = sp_core::hashing::blake2_256(&bodies[3].1[0].encode());
+    let prefix = Occurrence::hash_prefix(&hash).as_slice();
+    let admit = crate::admission();
+    let mut rows =
+        index.cursor_in(at..=at, &prefix.encode(), Direction::Forward, 1, &admit).unwrap();
+    let (row, _held) = rows.advance(&index, &admit).unwrap().unwrap();
+    let expected = (prefix, Entry::Extrinsics, Compact(0_u32).encode()).encode();
+    assert_eq!((row.block, row.key()), (at, expected.as_slice()));
     for bytes in snapshots.iter().chain(&code) {
         let _ = written::storage(&source, &target, bytes, &proven).unwrap();
     }

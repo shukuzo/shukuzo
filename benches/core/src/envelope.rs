@@ -169,14 +169,15 @@ pub(crate) fn run() {
             for count in [1, 16, 256] {
                 let inputs: Vec<_> = samples.iter().copied().cycle().take(count).collect();
                 for &input in inputs.iter().flatten() {
-                    assert_eq!(
-                        extrinsics.signer.signed_account(input, &mut Charge::default()).unwrap(),
-                        codec_account(input)
-                    );
-                    assert_eq!(
-                        extrinsics.signer.signed_account(input, &mut Charge::default()).unwrap(),
-                        frame_account(input, native)
-                    );
+                    let read = extrinsics
+                        .signer
+                        .account(
+                            &mut table::Payload::encoded(input).unwrap(),
+                            &mut Charge::default(),
+                        )
+                        .unwrap();
+                    assert_eq!(read, codec_account(input));
+                    assert_eq!(read, frame_account(input, native));
                 }
                 let iterations = (ROWS / count) as u32;
                 let name = format!("{count} {kind} body rows with {bytes} call bytes");
@@ -189,7 +190,10 @@ pub(crate) fn run() {
                             if let Some(account) = hint::black_box(
                                 extrinsics
                                     .signer
-                                    .signed_account(input, &mut Charge::default())
+                                    .account(
+                                        &mut table::Payload::encoded(input).unwrap(),
+                                        &mut Charge::default(),
+                                    )
                                     .unwrap(),
                             ) {
                                 found += account.len();

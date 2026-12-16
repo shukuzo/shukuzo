@@ -1220,6 +1220,158 @@ fn posting_suffix_borrows_and_checks_its_complete_term() {
 }
 
 #[tokio::test]
+async fn absent_names_require_their_sources() {
+    let new =
+        bodies::metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new());
+    let mut old = new.clone();
+    let pallet = &old.pallets[0];
+    for id in [pallet.calls.as_ref().unwrap().ty.id, pallet.event.as_ref().unwrap().ty.id] {
+        let scale_info::TypeDef::Variant(arms) = &mut old.types.types[id as usize].ty.type_def
+        else {
+            unreachable!()
+        };
+        arms.variants[0].name = "Previous".into();
+    }
+    let state = |spec, metadata: v15::RuntimeMetadataV15| {
+        BTreeMap::from([(
+            well_known_keys::CODE.to_vec(),
+            shukuzo_test_support::runtime::metadata_code(spec, 1, metadata.into()),
+        )])
+    };
+    let later = state(2, new);
+    let states = [state(1, old), later.clone(), later.clone(), later];
+    let recent = core::num::NonZeroU32::new(2);
+    for (states_kept, blocks, general, typed, context) in [
+        (None, recent, "calls", "calls.Ledger.Store", "extrinsics"),
+        (recent, None, "events", "events.Ledger.Stored", "events"),
+    ] {
+        let (_directory, store, headers, mut authority, _) = runtimes::setup_keeping(
+            &states,
+            serde_json::json!({}),
+            serde_json::json!({}),
+            4093,
+            shukuzo_store::pruning::Pruning { states: states_kept, blocks },
+        );
+        runtimes::append_remaining(&store, &mut authority, &headers, &states);
+        let _ = store.prune().unwrap();
+        let session = tests::session(&store, 64 << 20).await;
+        for sql in [
+            format!(
+                "SELECT block FROM {general} WHERE block = 4094 AND pallet = 'NoSuch' AND name = 'NoSuch'"
+            ),
+            format!("SELECT block FROM {typed} WHERE block BETWEEN 4094 AND 4096"),
+        ] {
+            for limit in ["", " LIMIT 1"] {
+                let error = tests::first_error(&session, &format!("{sql}{limit}")).await;
+                assert_eq!(
+                    crate::error::wording(&error).to_string(),
+                    format!(
+                        "{context}: no history is kept at block 4094; `shukuzo status` names the history this store keeps"
+                    ),
+                    "{sql}{limit}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn hash_reads_only_named_bodies() {
+    let code = shukuzo_test_support::runtime::metadata_code(
+        1,
+        1,
+        bodies::metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new())
+            .into(),
+    );
+    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
+    let hit = body(3, [9_u8; 64]);
+    let hash = hex::encode(sp_core::hashing::blake2_256(&hit.encode()));
+    let (_directory, store, _, _) = tests::bootstrapped(
+        state[well_known_keys::CODE].clone(),
+        vec![state; 4],
+        [Vec::new(), vec![hit.clone(), hit.clone()], vec![body(4, [9_u8; 64])], vec![hit]],
+        &tests::Setup { format: None, snapshots: &[], close: true },
+    );
+    for (order, hash, expected) in [
+        ("ASC", hash.clone(), vec![(4094, 0), (4094, 1), (4096, 0)]),
+        ("DESC", hash, vec![(4096, 0), (4094, 0), (4094, 1)]),
+        ("ASC", hex::encode([0_u8; 32]), Vec::new()),
+    ] {
+        let mut session = tests::session(&store, 64 << 20).await;
+        let sql = format!(
+            "SELECT block, extrinsic FROM extrinsics WHERE block BETWEEN 4094 AND 4096 AND hash = X'{hash}' ORDER BY block {order}, extrinsic"
+        );
+        let rows = tests::rows(&mut session, &sql).await;
+        assert_eq!(event_block_indices(&rows), expected, "{sql}");
+        assert_eq!(
+            session.control().blocks_read(),
+            if expected.is_empty() { 0 } else { 2 },
+            "{sql}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rare_event_seeks_in_both_directions() {
+    let (_directory, store, _, _) = equal_events_fixture(6);
+    for (table, filter) in [
+        ("events", "AND pallet = 'Balances' AND name = 'Endowed'"),
+        ("events.Balances.Endowed", ""),
+    ] {
+        for (order, block) in [("DESC", 4096), ("ASC", 4094)] {
+            let mut session = tests::session(&store, 64 << 20).await;
+            let sql = format!(
+                "SELECT block, event FROM {table} WHERE block BETWEEN 4093 AND 4099 {filter} ORDER BY block {order}, event LIMIT 1"
+            );
+            let rows = tests::rows(&mut session, &sql).await;
+            assert_eq!(event_block_indices(&rows), [(block, 1)], "{sql}");
+            assert_eq!(session.control().blocks_read(), 1, "{sql}");
+        }
+    }
+}
+
+const FIRST_EXTRINSIC: &[u8] = b"\x2c\x04\x07\x02\x32\xc7\x07\x58\xea\x25\x1b\x62";
+const SECOND_EXTRINSIC: &[u8] = b"\x2c\x04\x07\x02\xd8\xde\x6b\xfc\x13\x03\x7e\x97";
+
+#[tokio::test]
+async fn hash_prefix_collision_keeps_both_positions() {
+    let hashes = [FIRST_EXTRINSIC, SECOND_EXTRINSIC].map(sp_core::hashing::blake2_256);
+    assert_ne!(hashes[0], hashes[1]);
+    assert_eq!(Occurrence::hash_prefix(&hashes[0]), Occurrence::hash_prefix(&hashes[1]));
+    let code = shukuzo_test_support::runtime::metadata_code(
+        1,
+        1,
+        bodies::metadata(scale_info::meta_type::<MultiAddress<AccountId32, u32>>(), Vec::new())
+            .into(),
+    );
+    let state = BTreeMap::from([(well_known_keys::CODE.to_vec(), code)]);
+    let pair = [FIRST_EXTRINSIC, SECOND_EXTRINSIC]
+        .map(|bytes| OpaqueExtrinsic::from_bytes(bytes).unwrap());
+    let (_directory, store, _, _) = tests::closed(
+        vec![state.clone(), state.clone(), state],
+        [Vec::new(), Vec::from(pair), vec![body(3, [9_u8; 64])]],
+        None,
+        &[],
+    );
+    for (ordinal, hash) in hashes.into_iter().enumerate() {
+        let mut session = tests::session(&store, 64 << 20).await;
+        let filter = format!("block BETWEEN 4094 AND 4095 AND hash = X'{}'", hex::encode(hash));
+        let rows = tests::rows(
+            &mut session,
+            &format!("SELECT block, extrinsic, hash FROM extrinsics WHERE {filter} LIMIT 1"),
+        )
+        .await;
+        assert_eq!(event_block_indices(&rows), [(4094, u32::try_from(ordinal).unwrap())]);
+        assert_eq!(rows.column(2).as_fixed_size_binary().value(0), hash);
+        let count =
+            tests::rows(&mut session, &format!("SELECT count(*) FROM extrinsics WHERE {filter}"))
+                .await;
+        assert_eq!(count.column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0), 1);
+        assert_eq!(session.control().blocks_read(), 1);
+    }
+}
+
+#[tokio::test]
 async fn signer_equality_reads_an_index_then_falls_back_to_a_strict_run() {
     let code = |indexed| {
         let mut maps = Vec::new();
@@ -1584,7 +1736,7 @@ async fn signer_lookup_over_declarations_whose_unread_signature_differs() {
             .unwrap();
         assert!(plan[0].column(0).as_string::<i32>().iter().eq([Some("reads"), Some("holds")]));
         let details = plan[0].column(1).as_string::<i32>();
-        assert_eq!(details.value(0), format!("extrinsics {range}, signer key given"));
+        assert_eq!(details.value(0), format!("extrinsics {range}, index key given"));
         assert_eq!(details.value(1), "nothing");
     }
 }
@@ -1721,6 +1873,16 @@ async fn events_skip_absent_storage_defaults_and_surface_upstream_decode_failure
     );
     let head = Head::new(Arc::clone(&corrupt_store));
     let session = head.session(None, 64 << 20).unwrap().unwrap();
+    for limit in ["", " LIMIT 1"] {
+        let sql = format!(
+            "SELECT block, event FROM events WHERE block = 4094 AND pallet = 'NoSuch' AND name = 'NoSuch'{limit}"
+        );
+        let error = tests::first_error(&session, &sql).await;
+        assert_eq!(
+            crate::error::wording(&error).to_string(),
+            "The event_names index has no rows for block 4094, which this store keeps. Lookups over ranges without that block answer."
+        );
+    }
     let pool = Arc::clone(&session.state().runtime_env().memory_pool);
     let stream = session
         .stream("SELECT block, event FROM events WHERE block >= 4093", Vec::new())

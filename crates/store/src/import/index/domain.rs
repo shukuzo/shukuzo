@@ -24,6 +24,18 @@ pub(crate) struct TypeDomain {
 }
 
 impl TypeDomain {
+    /// Incompatible declarations at one path have no postings in this run.
+    pub(crate) fn available(
+        index: &Resolved,
+        charge: &mut Charge,
+    ) -> Result<Option<Arc<Self>>, StoreError> {
+        match Self::try_new(index, charge) {
+            Ok(domain) => Ok(Some(domain)),
+            Err(StoreError::InvalidIndexDomain(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) fn try_new(index: &Resolved, admit: &mut Charge) -> Result<Arc<Self>, StoreError> {
         let mut charge = admit.split(0);
         let candidates = &index.domain().candidates;

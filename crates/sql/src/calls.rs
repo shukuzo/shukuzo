@@ -1,5 +1,5 @@
 //! Call and event payloads are records of the fields of one declared arm.
-use core::ops::{ControlFlow, RangeInclusive};
+use core::ops::RangeInclusive;
 use std::sync::Arc;
 
 use arrow::array::{
@@ -8,8 +8,10 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use datafusion::common::{DataFusionError, Result, TableReference};
+use datafusion::logical_expr::{Expr, Operator};
 use shukuzo_core::decode::program::declared::{Binding, Selection};
 use shukuzo_core::decode::program::{Program, ScannedMember};
+use shukuzo_core::extrinsic::table::CallWalk;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::schema::OuterEnum;
 use shukuzo_core::schema::alignment::{FieldMode, FieldOwner, Shape};
@@ -20,51 +22,6 @@ use shukuzo_store::code::declared::{Definition, Held, Kind, Resolved, Unread};
 use crate::errors::{Errors, ResolutionPoint};
 use crate::tables::Statement;
 use crate::{error, storage};
-
-/// The outer call type reports itself at the root and wherever the runtime nests it.
-struct Walk(Program);
-
-impl Walk {
-    fn try_new(resolved: &Resolved, charge: &mut Charge) -> Result<Self> {
-        let source = resolved.bind(&Tree::OuterCall, &[]).map_err(error::external("calls"))?;
-        let field = Arc::new(Field::new("call", DataType::Null, true));
-        Program::reporting(
-            &source,
-            &Selection::new(field),
-            |site| Ok(if matches!(site.tree, Tree::OuterCall) { Some(0) } else { None }),
-            charge,
-        )
-        .map(Self)
-        .map_err(error::external("calls"))
-    }
-
-    /// Each position is the report's index before any filtering by pallet or name.
-    fn rows<T, F: FnMut(&[ScannedMember]) -> Result<T>>(
-        &self,
-        block: u32,
-        bytes: &[u8],
-        charge: &mut Charge,
-        mut read: F,
-    ) -> Result<T> {
-        let mut input = bytes;
-        let result = self
-            .0
-            .scan_members(&mut input, 1, charge, |_, value, members| {
-                if value.len() != bytes.len() {
-                    return ControlFlow::Break(Err(DataFusionError::Execution(format!(
-                        "call at block {block} leaves {} undecoded bytes",
-                        bytes.len() - value.len()
-                    ))));
-                }
-                ControlFlow::Break(read(members))
-            })
-            .map_err(|failure| {
-                error::external("calls")(failure).context(format!("block {block}"))
-            })?;
-        let ControlFlow::Break(rows) = result else { unreachable!("one call was scanned") };
-        rows
-    }
-}
 
 /// One run of an arm. Its indices can change at the next declaration of the same name.
 pub(crate) struct Payload {
@@ -130,6 +87,68 @@ impl Payload {
             Program::declared(&binding, selection, charge).map_err(error::external("payload"))?;
         Ok(Self { indices: arm.root.indices, program: (program, owner) })
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Selected {
+    All,
+    Arm([u8; 2]),
+    Absent,
+}
+
+impl Selected {
+    pub(crate) fn matches(self, value: &[u8]) -> bool {
+        match self {
+            Self::All => true,
+            Self::Arm(tags) => value.starts_with(&tags),
+            Self::Absent => false,
+        }
+    }
+}
+
+/// Two text equalities on a general calls or events scan.
+#[derive(Debug, Clone)]
+pub(crate) struct Name {
+    pallet: Arc<str>,
+    variant: Arc<str>,
+}
+
+impl Name {
+    pub(crate) fn parse<'filter, I: Iterator<Item = &'filter Expr> + Clone>(
+        filters: I,
+    ) -> Option<Self> {
+        let pallet = filters.clone().filter_map(|filter| equality(filter, "pallet")).next()?;
+        let variant = filters.filter_map(|filter| equality(filter, "name")).next()?;
+        Some(Self { pallet: Arc::from(pallet), variant: Arc::from(variant) })
+    }
+
+    pub(crate) fn answers(&self, filter: &Expr) -> bool {
+        equality(filter, "pallet") == Some(&self.pallet)
+            || equality(filter, "name") == Some(&self.variant)
+    }
+
+    pub(crate) fn select(&self, wire: &Wire<Tree>) -> Selected {
+        match self.indices(wire) {
+            Some(tags) => Selected::Arm(tags),
+            None => Selected::Absent,
+        }
+    }
+
+    fn indices(&self, wire: &Wire<Tree>) -> Option<[u8; 2]> {
+        let pallet = wire.pallets()?.choices().find(|arm| arm.name() == self.pallet.as_ref())?;
+        let variant =
+            wire.wrapped(&pallet)?.choices().find(|arm| arm.name() == self.variant.as_ref())?;
+        Some([pallet.index(), variant.index()])
+    }
+}
+
+fn equality<'filter>(filter: &'filter Expr, column: &str) -> Option<&'filter str> {
+    let Expr::BinaryExpr(binary) = filter else { return None };
+    let (Operator::Eq, Expr::Literal(value, _)) = crate::relation::comparison(binary, column)?
+    else {
+        return None;
+    };
+    value.try_as_str()?
 }
 
 /// The selected arm of a relation, in the runtime of its FROM item.
@@ -563,26 +582,27 @@ impl Read {
 
 pub(crate) struct Source {
     body: Arc<storage::BodyDeclaration>,
-    walk: Walk,
-    indices: Option<[u8; 2]>,
+    walk: CallWalk,
+    selected: Selected,
     payload: Option<(Payload, Errors)>,
 }
 
 impl Source {
     pub(crate) fn open(
         read: &Read,
+        name: Option<&Name>,
         body: Arc<storage::BodyDeclaration>,
         block: u32,
         paths: Option<&[Vec<usize>]>,
         fields: &Fields,
         charge: &mut Charge,
     ) -> Result<Self> {
-        let mut indices = None;
+        let mut selected = Selected::All;
         let mut payload = None;
         if let Some(runs) = &read.typed {
             if fields.find("value").is_some() {
                 let projected;
-                let selected = if let Some(paths) = paths {
+                let selection = if let Some(paths) = paths {
                     let paths: Vec<_> = paths.iter().map(Vec::as_slice).collect();
                     projected = runs.aligned.project(&paths).map_err(error::external("calls"))?;
                     &projected
@@ -590,9 +610,9 @@ impl Source {
                     &runs.aligned
                 };
                 let value = runs
-                    .payload(block, selected, charge)?
+                    .payload(block, selection, charge)?
                     .expect("each input selects a declared call");
-                indices = Some(value.indices);
+                selected = Selected::Arm(value.indices);
                 let errors = Errors::new(
                     runs.view.clone(),
                     crate::ss58::format(runs.view.store().chain().ss58_format()),
@@ -601,11 +621,16 @@ impl Source {
                 );
                 payload = Some((value, errors));
             } else {
-                indices = Some(runs.indices(block).expect("each input selects a declared call"));
+                selected =
+                    Selected::Arm(runs.indices(block).expect("each input selects a declared call"));
             }
+        } else if let Some(name) = name {
+            let wire = body.resolved.outer(OuterEnum::Call).map_err(error::external("calls"))?;
+            selected = name.select(wire);
         }
-        let walk = Walk::try_new(&body.resolved, charge)?;
-        Ok(Self { body, walk, indices, payload })
+        let source = body.resolved.bind(&Tree::OuterCall, &[]).map_err(error::external("calls"))?;
+        let walk = CallWalk::try_new(&source, charge).map_err(error::external("calls"))?;
+        Ok(Self { body, walk, selected, payload })
     }
 
     pub(crate) fn wire(fields: &Fields) -> Fields {
@@ -616,6 +641,10 @@ impl Source {
             wire.push(Arc::clone(address));
         }
         Fields::from(wire)
+    }
+
+    pub(crate) const fn selection(&self) -> &Selected {
+        &self.selected
     }
 
     pub(crate) fn expand(
@@ -654,31 +683,28 @@ impl Source {
             }
             let Some(bytes) = bytes else { continue };
             let start = result.count;
-            self.walk.rows(block, bytes, &mut charge.split(0), |members| {
-                let taken = (limit - start).min(members.len());
-                if let Some(positions) = &mut result.positions {
-                    charge.reserve(positions, taken).map_err(error::external("calls"))?;
-                }
-                if let Some(indices) = self.indices {
-                    result.typed(
-                        indices,
-                        &mut self.payload,
-                        block,
-                        &(bytes, members),
-                        taken,
-                        charge,
-                    )
-                } else {
-                    let view = ByteView::from(*calls.views().get(row).expect("one view per call"));
-                    result.general(
-                        wire,
-                        view,
-                        bytes,
-                        members.get(..taken).expect("the limit fits the reports"),
-                        charge,
-                    )
-                }
-            })?;
+            self.walk
+                .rows(bytes, &mut charge.split(0), |trailing, members| {
+                    if trailing != 0 {
+                        return Err(DataFusionError::Execution(format!(
+                            "call at block {block} leaves {trailing} undecoded bytes"
+                        )));
+                    }
+                    let taken = (limit - start).min(members.len());
+                    if let Some(positions) = &mut result.positions {
+                        charge.reserve(positions, taken).map_err(error::external("calls"))?;
+                    }
+                    if let Some((payload, errors)) = &mut self.payload {
+                        result.typed(payload, errors, block, &(bytes, members), taken, charge)
+                    } else {
+                        let view =
+                            ByteView::from(*calls.views().get(row).expect("one view per call"));
+                        result.general(wire, view, self.selected, &(bytes, members), taken, charge)
+                    }
+                })
+                .map_err(|failure| {
+                    error::external("calls")(failure).context(format!("block {block}"))
+                })??;
             if let Some(parents) = &mut result.parents {
                 charge.reserve(parents, result.count - start).map_err(error::external("calls"))?;
                 parents.resize(result.count, u32::try_from(row).expect("a batch fits in u32"));
@@ -744,8 +770,8 @@ impl Expanded {
 
     fn typed(
         &mut self,
-        indices: [u8; 2],
-        payload: &mut Option<(Payload, Errors)>,
+        payload: &Payload,
+        errors: &mut Errors,
         block: u32,
         calls: &(&[u8], &[ScannedMember]),
         taken: usize,
@@ -755,12 +781,10 @@ impl Expanded {
         let selected = members
             .iter()
             .enumerate()
-            .filter_map(|(position, member)| self.matching(indices, block, bytes, position, member))
+            .filter_map(|(position, member)| {
+                self.matching(payload.indices, block, bytes, position, member)
+            })
             .take(taken);
-        let Some((payload, errors)) = payload else {
-            let _ = selected.count();
-            return Ok(());
-        };
         let mut selected = selected.peekable();
         if selected.peek().is_none() {
             return Ok(());
@@ -786,10 +810,7 @@ impl Expanded {
         if !value.starts_with(&indices) {
             return None;
         }
-        self.count += 1;
-        if let Some(positions) = &mut self.positions {
-            positions.push(u32::try_from(position).expect("a call has at least two bytes"));
-        }
+        self.position(position);
         Some((block, value))
     }
 
@@ -797,27 +818,46 @@ impl Expanded {
         &mut self,
         wire: Option<&Wire<Tree>>,
         view: ByteView,
-        bytes: &[u8],
-        members: &[ScannedMember],
+        selected: Selected,
+        calls: &(&[u8], &[ScannedMember]),
+        mut remaining: usize,
         charge: &mut Charge,
     ) -> Result<()> {
-        let taken = members.len();
-        self.count += taken;
-        if let Some(positions) = &mut self.positions {
-            positions.extend(0..u32::try_from(taken).expect("each call has two discriminants"));
-        }
-        if self.encoded.is_none() && wire.is_none() {
+        if matches!(selected, Selected::All) && self.encoded.is_none() && wire.is_none() {
+            self.count += remaining;
+            if let Some(positions) = &mut self.positions {
+                positions
+                    .extend(0..u32::try_from(remaining).expect("each call has two discriminants"));
+            }
             return Ok(());
         }
-        if self.encoded.is_some() {
-            charge.grow(taken * size_of::<u128>()).map_err(error::external("calls"))?;
+        if self.encoded.is_some() && matches!(selected, Selected::All) {
+            charge.grow(remaining * size_of::<u128>()).map_err(error::external("calls"))?;
         }
-        for member in members {
+        let (bytes, members) = calls;
+        for (position, member) in members.iter().enumerate() {
             let range = member.range();
             let value = bytes.get(range.clone()).expect("a report lies inside its call");
-            self.append(wire, view, range.start, value, charge)?;
+            if selected.matches(value) {
+                if self.encoded.is_some() && !matches!(selected, Selected::All) {
+                    charge.grow(size_of::<u128>()).map_err(error::external("calls"))?;
+                }
+                self.position(position);
+                self.append(wire, view, range.start, value, charge)?;
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
         }
         Ok(())
+    }
+
+    fn position(&mut self, position: usize) {
+        self.count += 1;
+        if let Some(positions) = &mut self.positions {
+            positions.push(u32::try_from(position).expect("a call has at least two bytes"));
+        }
     }
 
     fn append(

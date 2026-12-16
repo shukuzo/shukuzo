@@ -177,7 +177,7 @@ impl Body {
         encoded: &'a [u8],
         admit: &mut Charge,
     ) -> Result<Option<&'a [u8]>, ExtrinsicError> {
-        self.signer.signed_account(encoded, admit)
+        self.signer.account(&mut table::Payload::encoded(encoded)?, admit)
     }
 
     /// Re-encodes one decoded row back to canonical length-prefixed SCALE bytes.

@@ -12,9 +12,8 @@ use crate::changes::Changes;
 use crate::code::declared::{self, reader};
 use crate::file::Storage;
 use crate::file::raw::{KeyRow, Presence};
-use crate::import::index::identity::{self, Occurrence};
 use crate::import::index::membership::Domains;
-use crate::import::index::{self, Folded, KeyFold, Selection, items};
+use crate::import::index::{self, Folded, KeyFold, Selection, identity, items};
 use crate::state::kept::{Entries, HistoryRows, Publication};
 use crate::{Store, StoreError, code};
 
@@ -107,10 +106,7 @@ fn project(
         .and_then(|run| run.sources)
         .ok_or(StoreError::UnknownIndex { block: number })?;
     let current = items::sources(after);
-    Ok((
-        items::pack(Occurrence::Keys, output, &before, &current)?,
-        items::pack(Occurrence::Keys, snapshot, &current, &current)?,
-    ))
+    Ok((items::pack(output, &before, &current)?, items::pack(snapshot, &current, &current)?))
 }
 
 fn declarations(

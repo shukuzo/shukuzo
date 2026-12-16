@@ -6,7 +6,7 @@ pub(crate) mod items;
 pub(crate) use batch::{Batch, Block, Rows, anchor, bounds};
 pub(crate) const OCCURRENCES: redb::TableDefinition<'_, u32, &'static [u8]> =
     redb::TableDefinition::new("occurrences");
-pub(crate) use derive::{Body, Head, bodies, finalized, genesis};
+pub(crate) use derive::{Body, Head, bodies, finalized, imported};
 pub(crate) mod boundary;
 pub(crate) mod domain;
 mod encoding;
@@ -20,23 +20,16 @@ use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::sync::Arc;
 
-use parity_scale_codec::{Compact, Encode};
+use parity_scale_codec::Encode;
 use shukuzo_core::decode::program::Program;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::{Entry, Key};
-use shukuzo_core::schema::alignment::AlignmentError;
 
 use crate::code::declared::Resolved;
 use crate::code::declared::reader::Point;
 use crate::file::raw::Presence;
 pub(crate) use crate::import::index::snapshot::{RunBuilder, Runs, Scratch};
 use crate::{ErrorKind, StoreError, availability, file, import};
-
-/// Bytes of a SCALE `Compact<u32>` at its widest.
-const COMPACT_LEN: usize = 5;
-
-/// Bytes of a keyed event's key suffix: its pallet index, its variant index and its position.
-const EVENT_SUFFIX_BYTES: usize = 2 + COMPACT_LEN;
 
 /// Pallet indices a byte names.
 const PALLET_COUNT: usize = 256;
@@ -45,14 +38,8 @@ const PALLET_COUNT: usize = 256;
 #[derive(Clone)]
 pub(crate) struct IndexRun {
     pub index: Resolved,
-    pub domain: Result<Arc<domain::TypeDomain>, Arc<AlignmentError>>,
+    pub domain: Arc<domain::TypeDomain>,
     pub sources: BTreeMap<Entry, Source>,
-}
-
-impl IndexRun {
-    pub(crate) fn domain(&self) -> Result<&Arc<domain::TypeDomain>, StoreError> {
-        self.domain.as_ref().map_err(|error| StoreError::InvalidIndexDomain(Arc::clone(error)))
-    }
 }
 
 /// One source entry posting into an index run.
@@ -113,8 +100,7 @@ pub(crate) fn snapshot_from_state<B: sp_state_machine::Backend<sp_runtime::trait
         .expect("a selection holds at least one declaration")
         .sources
         .ok_or(StoreError::UnsupportedMetadata)?;
-    let domain = declared.domain()?;
-    snapshot_keys(builder, declared, domain, budget, active, |prefix, append| {
+    snapshot_keys(builder, declared, budget, active, |prefix, append| {
         snapshot_state_keys(state, prefix, append)
     })
 }
@@ -140,7 +126,6 @@ fn snapshot_keys<
 >(
     mut snapshot: RunBuilder,
     declared: &IndexRun,
-    domain: &domain::TypeDomain,
     budget: Option<&Arc<shukuzo_core::memory::Budget>>,
     active: Option<&dyn Fn() -> bool>,
     mut scan: F,
@@ -169,7 +154,8 @@ fn snapshot_keys<
                 projected.len() * 2,
             )?)?;
             for member in projected {
-                let bytes = domain
+                let bytes = declared
+                    .domain
                     .encoded(member.declaration, member.bytes, &mut scratch)
                     .map_err(extract::alignment_error)?;
                 let _ = members.insert(bytes);
@@ -207,11 +193,7 @@ pub(crate) fn schemas(
     for entry in wanted {
         let Entry::Index(path) = &entry else { continue };
         let Some(index) = point.index(path, charge)? else { continue };
-        let domain = match domain::TypeDomain::try_new(&index, charge) {
-            Ok(domain) => Ok(domain),
-            Err(StoreError::InvalidIndexDomain(error)) => Err(error),
-            Err(error) => return Err(error),
-        };
+        let Some(domain) = domain::TypeDomain::available(&index, charge)? else { continue };
         let mut sources = BTreeMap::new();
         for (name, raw_positions) in &index.domain().sources {
             let storage = point.storage(name, charge)?;
@@ -546,23 +528,6 @@ pub(crate) const fn refuses(kind: ErrorKind) -> bool {
         | ErrorKind::Ended
         | ErrorKind::Exhausted => false,
     }
-}
-/// The key suffix of a keyed event, its pallet index, variant index and event position, with
-/// the bytes it uses; `None` for an event no index keys.
-fn event_suffix(
-    event: &[u8],
-    keyed: &[bool; PALLET_COUNT],
-    position: u32,
-) -> Option<([u8; EVENT_SUFFIX_BYTES], usize)> {
-    let &[pallet, variant] = event.first_chunk()?;
-    if keyed.get(usize::from(pallet)) != Some(&true) {
-        return None;
-    }
-    let mut suffix = [0_u8; EVENT_SUFFIX_BYTES];
-    let mut cursor = suffix.as_mut_slice();
-    (pallet, variant, Compact(position)).encode_to(&mut cursor);
-    let used = EVENT_SUFFIX_BYTES - cursor.len();
-    Some((suffix, used))
 }
 
 /// Whether two declarations derive one membership from the same keys. The event entry contributes

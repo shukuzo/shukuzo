@@ -346,6 +346,7 @@ fn compile_body(
     let (fields, calls) = if let Some(read) = read {
         let source = calls::Source::open(
             read,
+            decoding.scan.and_then(|scan| scan.name.as_ref()),
             Arc::clone(declared),
             block,
             decoding.paths,
@@ -657,6 +658,10 @@ struct BodyRow<'input> {
 }
 
 impl DeclaredBodyProjection {
+    pub(crate) fn call_selection(&self) -> Option<&calls::Selected> {
+        self.calls.as_deref().map(calls::Source::selection)
+    }
+
     // One extrinsic can satisfy the entire call limit.
     fn input_limit(&self, decoding: &Decoding<'_>) -> usize {
         if self.calls.is_some() && decoding.scan.is_some_and(|scan| scan.fetch.is_some()) {
@@ -675,7 +680,6 @@ impl DeclaredBodyProjection {
     ) -> Result<()> {
         let mut parts = Vec::new();
         let mut held = decoding.decoded.split(0);
-        let hash = decoding.scan.and_then(|scan| scan.hash.as_ref());
         let step = self.input_limit(decoding);
         let skip_empty = self.calls.is_some() || decoding.empty == Emptiness::Excluded;
         for version in versions {
@@ -684,9 +688,6 @@ impl DeclaredBodyProjection {
             for next in extrinsics {
                 let next = next.map_err(error::external("history"))?;
                 if next.ordinal.is_none() && skip_empty {
-                    continue;
-                }
-                if hash.is_some_and(|hash| sp_core::hashing::blake2_256(next.encoded) != hash.0) {
                     continue;
                 }
                 if parts.len() == parts.capacity() {
@@ -953,7 +954,6 @@ fn decode(
     let mut remaining = decoding.scan.and_then(|scan| scan.fetch).unwrap_or(usize::MAX);
     if matches!(entry, Entry::Extrinsics) {
         if decoding.fields.fields().is_empty()
-            && decoding.scan.is_none_or(|scan| scan.hash.is_none())
             && !typed.is_some_and(|typed| {
                 matches!(typed.declared, Declared::Bodies { source: _, calls: Some(_) })
             })
@@ -1002,28 +1002,27 @@ fn decode(
     Ok(())
 }
 
-/// Decodes the runs of bodies a signer's postings named.
+/// Decodes the runs of bodies the postings named.
 pub(crate) fn bodies(
-    batch: RecordBatch,
-    raw: Charge,
+    batch: &RecordBatch,
     typed: Option<&Typed>,
     decoding: &mut Decoding<'_>,
 ) -> Result<Batches> {
     let mut batches = Vec::new();
+    let mut remaining = decoding.scan.and_then(|scan| scan.fetch).unwrap_or(usize::MAX);
     if let Some(typed) = typed {
         let numbers = batch
             .column_by_name("block")
             .expect("a body batch holds its blocks")
             .as_primitive::<UInt32Type>();
         let mut offset = 0;
-        let mut remaining = decoding.scan.and_then(|scan| scan.fetch).unwrap_or(usize::MAX);
         // Bound: each pass consumes one nonempty run from the batch.
         while let Some(&first) = numbers.values().get(offset)
             && remaining > 0
         {
             let mut recipe = decoding.recipe(typed, first)?;
             let Recipe::Body { blocks, projection } = recipe.as_mut() else {
-                unreachable!("a signer indexes bodies")
+                unreachable!("body postings index bodies")
             };
             let length = numbers
                 .values()
@@ -1041,7 +1040,12 @@ pub(crate) fn bodies(
             offset += length;
         }
     } else {
-        raw_batch(batch, raw, decoding, &mut batches)?;
+        DeclaredBodyProjection::default().decode_batch(
+            batch,
+            decoding,
+            &mut remaining,
+            &mut batches,
+        )?;
     }
     Ok(Box::new(batches.into_iter().map(Ok)))
 }

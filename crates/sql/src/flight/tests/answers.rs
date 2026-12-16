@@ -272,7 +272,7 @@ async fn discovery_lists_the_installed_catalogs_and_declared_point_keys() {
            AND (block = {low} OR block = {high})
            AND address."Id" = '5Ew3RCEpTDnigdxpJ5uqiKMSFUNKY9ic8Dk1QMCio1YVHfNT'"#
     );
-    let indexed = format!("extrinsics blocks {low} to {high} (91 blocks), signer key given");
+    let indexed = format!("extrinsics blocks {low} to {high} (91 blocks), index key given");
     explain(&server, &sql, &[("reads", &indexed), ("holds", "nothing")]).await;
 
     // The join builds on the left and pushes its keys into the scan on the right.

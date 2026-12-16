@@ -464,7 +464,7 @@ pub(crate) fn prepare(
     direction: Direction,
     budget: &Arc<Budget>,
 ) -> Result<(Index, Option<StoreError>), StoreError> {
-    if !matches!(entry, Entry::Index(_)) || !Arc::ptr_eq(history.core(), store.core()) {
+    if !Arc::ptr_eq(history.core(), store.core()) || occurrence.path(&entry).is_err() {
         return Err(StoreError::InvalidSource);
     }
     history.lookup_bounds(&entry, &blocks)?;
@@ -492,7 +492,7 @@ pub(crate) fn prepare(
         open,
         tail: Vec::new(),
     };
-    let _ = history.lookup_typed(store, &entry, occurrence, &blocks, Some(budget))?;
+    history.lookup_typed(store, &entry, occurrence, &blocks, Some(budget))?;
     let stop = cover(latest, &mut coverage, &blocks, direction, &mut charge)?;
     let refusal = if let Some((block, mut error)) = stop {
         if matches!(error, StoreError::MissingIndexRows { index: _, block: _ })

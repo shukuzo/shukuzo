@@ -38,7 +38,7 @@ use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_core::merkle::Entry;
 use shukuzo_kernel::limits::Depth;
 use shukuzo_store::finality::Finalized;
-use shukuzo_store::import::{Direction, History};
+use shukuzo_store::import::{Direction, History, Occurrence};
 use shukuzo_store::{ReadView, StoreError, file};
 
 use crate::error::{self, SqlError};
@@ -717,7 +717,8 @@ impl TableProvider for HistoryTable {
         &self,
         filters: &[&Expr],
     ) -> Result<Vec<TableProviderFilterPushDown>> {
-        Ok(filters.iter().map(|filter| self.pushdown(filter)).collect())
+        let name = self.call_name(filters.iter().copied());
+        Ok(filters.iter().map(|filter| self.pushdown(filter, name.as_ref())).collect())
     }
 
     async fn scan(
@@ -757,6 +758,28 @@ impl HistoryTable {
             reason = "inputs that start at the same block keep the order their sources were selected in"
         )]
         inputs.sort_by_key(|input| input.blocks().map(|blocks| *blocks.start()));
+        let mut hash = None;
+        if self.extrinsics() {
+            for filter in filters {
+                let Some((expected, _)) =
+                    relation::hash_equality(filter, "hash", session::STATEMENT)
+                else {
+                    continue;
+                };
+                if hash.is_some_and(|previous| previous != expected) {
+                    return Ok(Arc::new(EmptyExec::new(schema)));
+                }
+                hash = Some(expected);
+            }
+        }
+        let name = self.call_name(filters.iter());
+        for input in &mut inputs {
+            if hash.is_some() {
+                input.seek(Occurrence::Hashes);
+            } else if name.is_some() || input.calls().is_some() {
+                input.seek(Occurrence::Calls);
+            }
+        }
         let typed = inputs.iter().any(|input| input.typed.is_some());
         let view = if include_timestamp || typed { self.view.clone() } else { None };
         let source = Arc::new(Self {
@@ -768,25 +791,12 @@ impl HistoryTable {
             view,
         });
         let properties = source.properties();
-        let mut hash = None;
-        if self.extrinsics() {
-            for filter in filters {
-                let Some((expected, _)) =
-                    relation::hash_equality(filter, "hash", session::STATEMENT)
-                else {
-                    continue;
-                };
-                if hash.is_some_and(|previous| previous != expected) {
-                    return Ok(Arc::new(EmptyExec::new(Arc::clone(&source.schema))));
-                }
-                hash = Some(expected);
-            }
-        }
         let plan: Arc<dyn ExecutionPlan> = Arc::new(Scan {
             source,
             projection_memory,
             value_literal: value_literal(filters)?,
             hash,
+            name,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
             fetch: limit,
@@ -949,9 +959,23 @@ impl HistoryTable {
         }
     }
 
+    fn call_name<'filter, I: Iterator<Item = &'filter Expr> + Clone>(
+        &self,
+        filters: I,
+    ) -> Option<crate::calls::Name> {
+        if !self.extrinsics() {
+            return None;
+        }
+        crate::calls::Name::parse(filters)
+    }
+
     /// Whether the source answers `filter` exactly: a block or timestamp bound over inputs read
     /// over block ranges, or the presence of an element index where absent rows are dropped.
-    fn pushdown(&self, filter: &Expr) -> TableProviderFilterPushDown {
+    fn pushdown(
+        &self,
+        filter: &Expr,
+        name: Option<&crate::calls::Name>,
+    ) -> TableProviderFilterPushDown {
         let ranged = self.inputs.iter().all(|input| input.blocks().is_some());
         let by_block = ranged && block::exact_number_filter(filter, "block");
         let by_time = ranged
@@ -965,7 +989,8 @@ impl HistoryTable {
                     relation::hash_equality(filter, "hash", session::STATEMENT),
                     Some((_, Exact::Yes))
                 ));
-        let constrained = by_body || self.sought_key(filter);
+        let constrained =
+            by_body || name.is_some_and(|arm| arm.answers(filter)) || self.sought_key(filter);
         if by_block || by_time || constrained {
             TableProviderFilterPushDown::Exact
         } else {
@@ -1125,6 +1150,7 @@ pub(crate) struct Scan {
     projection_memory: Arc<MemoryReservation>,
     value_literal: Option<ArrayRef>,
     hash: Option<sp_core::H256>,
+    name: Option<crate::calls::Name>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
     fetch: Option<usize>,
@@ -1163,7 +1189,7 @@ impl Scan {
             }
         }
         if self.source.inputs.iter().any(Input::indexed) {
-            detail.push_str(", signer key given");
+            detail.push_str(", index key given");
         } else if matches!(point, Some((_, true)))
             && storage.is_some_and(|declared| declared.hasher_count() > 0)
         {
@@ -1382,6 +1408,7 @@ impl ExecutionPlan for Scan {
             projection_memory: Arc::clone(&self.projection_memory),
             value_literal: self.value_literal.clone(),
             hash: self.hash,
+            name: self.name.clone(),
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
             fetch: self.fetch,
@@ -1675,6 +1702,15 @@ fn is_value_column(expr: &Expr) -> bool {
 }
 
 impl Input {
+    fn seek(&mut self, occurrence: Occurrence) {
+        if let Read::Bodies { view, head, blocks, pool: _ } = &self.read {
+            self.read = Read::Indexed {
+                postings: crate::lookup::Request::direct(view, head, occurrence),
+                blocks: blocks.clone(),
+            };
+        }
+    }
+
     fn calls(&self) -> Option<&crate::calls::Runs> {
         let Declared::Bodies { source: _, calls: Some(read) } = &self.typed.as_ref()?.declared
         else {

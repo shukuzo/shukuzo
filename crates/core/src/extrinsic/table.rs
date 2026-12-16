@@ -12,8 +12,8 @@ use parity_scale_codec::Decode as _;
 use sp_runtime::generic::Preamble;
 
 use crate::decode::program::declared::{Binding, Selection};
-use crate::decode::program::{Decoder, Program};
-use crate::decode::{Column, admission};
+use crate::decode::program::{Decoder, Program, ScannedMember};
+use crate::decode::{Column, DecodeError, admission};
 use crate::extrinsic::{Envelope, ExtrinsicError};
 use crate::memory::Charge;
 use crate::schema::declaration::{Runtime, Tree};
@@ -45,14 +45,13 @@ impl Signer {
         self.address.is_some()
     }
 
-    /// Reads only the preamble and, when signed, the address.
-    pub fn signed_account<'input>(
+    /// Reads the signed address, leaving the rest of the envelope for the call reader.
+    pub fn account<'input>(
         &self,
-        encoded: &'input [u8],
+        payload: &mut Payload<'input>,
         admit: &mut Charge,
     ) -> Result<Option<&'input [u8]>, ExtrinsicError> {
-        let mut input = crate::extrinsic::payload(encoded)?;
-        match Preamble::<(), (), ()>::decode(&mut input)? {
+        match payload.preamble {
             Preamble::Bare(_) => Ok(None),
             Preamble::General(version, ()) => {
                 if !self.general || !self.versions.contains(&version) {
@@ -67,17 +66,18 @@ impl Signer {
                 let Some(program) = self.address.as_ref() else {
                     return Err(ExtrinsicError::UnsupportedSignedAddress);
                 };
-                let result = program.scan_members(&mut input, 1, admit, |_, value, found| {
-                    ControlFlow::Break(match found {
-                        [] => Ok(None),
-                        [member] => Ok(Some(
-                            value
-                                .get(member.range().clone())
-                                .expect("a member is part of the scanned address"),
-                        )),
-                        [_, _, ..] => Err(ExtrinsicError::UnsupportedSignedAddress),
-                    })
-                })?;
+                let result =
+                    program.scan_members(&mut payload.input, 1, admit, |_, value, found| {
+                        ControlFlow::Break(match found {
+                            [] => Ok(None),
+                            [member] => Ok(Some(
+                                value
+                                    .get(member.range().clone())
+                                    .expect("a member is part of the scanned address"),
+                            )),
+                            [_, _, ..] => Err(ExtrinsicError::UnsupportedSignedAddress),
+                        })
+                    })?;
                 let ControlFlow::Break(account) = result else {
                     unreachable!("one address was scanned")
                 };
@@ -92,6 +92,153 @@ impl Signer {
             + self.versions.capacity()
             + self.address.as_ref().map(Program::retained_bytes).unwrap_or(0)
     }
+}
+
+/// The decoded preamble and the remaining bytes after the body's length prefix.
+#[derive(Debug)]
+pub struct Payload<'input> {
+    preamble: Preamble<(), (), ()>,
+    input: &'input [u8],
+}
+
+impl<'input> Payload<'input> {
+    /// Reads the preamble of a length-prefixed extrinsic.
+    pub fn encoded(encoded: &'input [u8]) -> Result<Self, ExtrinsicError> {
+        Self::read(crate::extrinsic::payload(encoded)?)
+    }
+
+    /// Starts at the first byte following the compact length.
+    pub fn read(mut input: &'input [u8]) -> Result<Self, ExtrinsicError> {
+        let preamble = Preamble::decode(&mut input)?;
+        Ok(Self { preamble, input })
+    }
+}
+
+/// The outer call type reports itself at the root and wherever the runtime nests it.
+#[derive(Debug)]
+pub struct CallWalk(Program);
+
+impl CallWalk {
+    /// Compiles the runtime's outer call declaration.
+    pub fn try_new(
+        source: &Binding<'_>,
+        charge: &mut Charge,
+    ) -> Result<Self, crate::schema::alignment::AlignmentError> {
+        let field = Arc::new(Field::new("call", DataType::Null, true));
+        Program::reporting(
+            source,
+            &Selection::new(field),
+            |site| Ok(if matches!(site.tree, Tree::OuterCall) { Some(0) } else { None }),
+            charge,
+        )
+        .map(Self)
+    }
+
+    /// Reports the trailing byte count and each call in its original position.
+    pub fn rows<T, F: FnMut(usize, &[ScannedMember]) -> T>(
+        &self,
+        bytes: &[u8],
+        charge: &mut Charge,
+        mut read: F,
+    ) -> Result<T, DecodeError> {
+        let mut input = bytes;
+        let result = self.0.scan_members(&mut input, 1, charge, |_, value, members| {
+            ControlFlow::Break(read(bytes.len() - value.len(), members))
+        })?;
+        let ControlFlow::Break(rows) = result else { unreachable!("one call was scanned") };
+        Ok(rows)
+    }
+}
+
+/// The envelope components between the signer and the outer call.
+#[derive(Debug)]
+pub struct Calls {
+    address: Option<Program>,
+    signature: Program,
+    extensions: Vec<(u8, Program)>,
+    general: bool,
+    walk: CallWalk,
+}
+
+impl Calls {
+    /// Compiles the components the signer does not consume.
+    pub fn try_new(
+        envelope: &crate::schema::declaration::Wire<Envelope<Tree>>,
+        outer: [Option<&Arc<crate::schema::declaration::Wire<Tree>>>; 2],
+        signer: Option<&Signer>,
+        charge: &mut Charge,
+    ) -> Result<Self, crate::schema::alignment::AlignmentError> {
+        let definitions = envelope.definitions.as_slice();
+        let [address, signature, call] = &envelope.root.components;
+        let address = if signer.is_some_and(Signer::unique) {
+            None
+        } else {
+            Some(Program::skip_declared(&Binding { tree: address, definitions, outer }, charge)?)
+        };
+        let signature =
+            Program::skip_declared(&Binding { tree: signature, definitions, outer }, charge)?;
+        let mut extensions = Vec::with_capacity(envelope.root.versions.len());
+        for (version, declared) in &envelope.root.versions {
+            let tree = extension_record(declared);
+            let program =
+                Program::skip_declared(&Binding { tree: &tree, definitions, outer }, charge)?;
+            extensions.push((*version, program));
+        }
+        let walk = CallWalk::try_new(&Binding { tree: call, definitions, outer }, charge)?;
+        Ok(Self { address, signature, extensions, general: envelope.root.general, walk })
+    }
+
+    /// Visits the two index bytes of every call in the remaining envelope.
+    pub fn visit<F: FnMut([u8; 2])>(
+        &self,
+        payload: Payload<'_>,
+        charge: &mut Charge,
+        mut emit: F,
+    ) -> Result<(), ExtrinsicError> {
+        let Payload { preamble, mut input } = payload;
+        let version = match preamble {
+            Preamble::Bare(_) => None,
+            Preamble::General(version, ()) => {
+                if !self.general {
+                    return Err(ExtrinsicError::UnknownVersion { version });
+                }
+                Some(version)
+            }
+            Preamble::Signed(..) => {
+                if let Some(address) = &self.address {
+                    address.pass(&mut input, charge)?;
+                }
+                self.signature.pass(&mut input, charge)?;
+                Some(0)
+            }
+        };
+        if let Some(version) = version {
+            let (_, program) = self
+                .extensions
+                .iter()
+                .find(|(tag, _)| *tag == version)
+                .ok_or(ExtrinsicError::UnknownVersion { version })?;
+            program.pass(&mut input, charge)?;
+        }
+        self.walk.rows(input, charge, |trailing, members| {
+            if trailing != 0 {
+                return Err(ExtrinsicError::InvalidComponent(DecodeError::UnexpectedTrailingBytes));
+            }
+            for member in members {
+                let bytes =
+                    input.get(member.range().clone()).expect("a report is part of its call");
+                let Some(tags) = bytes.first_chunk() else {
+                    return Err(ExtrinsicError::MissingCall);
+                };
+                emit(*tags);
+            }
+            Ok(())
+        })?
+    }
+}
+
+fn extension_record(declared: &[(String, Tree)]) -> Tree {
+    Tree::Record(declared.iter().map(|(name, ty)| (Some(name.clone()), ty.clone())).collect())
 }
 
 /// A compiled decoder of extrinsic bodies from a captured `Envelope` declaration directly into
@@ -178,9 +325,7 @@ impl DeclaredBody {
             } else {
                 None
             };
-            let record = Tree::Record(
-                declared.iter().map(|(name, ty)| (Some(name.clone()), ty.clone())).collect(),
-            );
+            let record = extension_record(declared);
             let source = Binding { tree: &record, definitions, outer };
             let root = if let Some(target) = target {
                 need_extensions = true;
