@@ -12,7 +12,6 @@ use shukuzo_core::block::Header;
 use shukuzo_core::merkle::Entry;
 use sp_core::traits::CallContext;
 
-use crate::code::declared::Resolution;
 use crate::file::{self, Kind, Record};
 use crate::finality::{self, Finalized};
 pub use crate::pin::testing::Reader;
@@ -35,12 +34,15 @@ pub fn compare_events(
         return Err(StoreError::UnsupportedVersion { found, opens: 10 });
     }
     let mut compared = 0;
+    let responses = read.open_table(runtime::RESPONSES)?;
     for row in read.open_table(runtime::PREPARED)?.iter()? {
         let (hash, row) = row?;
-        let (version, selected) = runtime::head::<(Resolution, Vec<u8>), _>(&mut row.value())?;
-        let result = match selected {
-            Some(Ok((recorded, bytes))) => {
-                let fresh = runtime::Metadata::try_new(&bytes)?;
+        let facts: runtime::RuntimeRow<code::declared::Resolution> =
+            shukuzo_core::scale::decode_all(row.value())?;
+        let result = match facts.selected {
+            Some(Ok((recorded, version))) => {
+                let fresh =
+                    runtime::recorded_metadata(&responses, &hash.value(), version, None, None)?;
                 let held = recorded.as_ref().map(|outcome| &outcome.events);
                 let new = fresh.resolution().as_ref().map(|outcome| &outcome.events);
                 compared += 1;
@@ -52,7 +54,8 @@ pub fn compare_events(
             Some(Err(reason)) => format!("unread metadata: {reason}"),
             None => String::from("no selected metadata"),
         };
-        difference(format!("{} spec {} {result}", hex::encode(hash.value()), version.spec_version));
+        let spec = facts.version.spec_version;
+        difference(format!("{} spec {spec} {result}", hex::encode(hash.value())));
     }
     Ok(compared)
 }

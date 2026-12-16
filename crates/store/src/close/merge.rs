@@ -47,6 +47,258 @@ struct Input<'pin> {
     page: std::vec::IntoIter<file::Row>,
 }
 
+/// One member-ordered merge of files and the incoming blocks between them.
+pub(crate) struct Occurrences<'source> {
+    pub pins: &'source [Pin<'source>],
+    pub batches: &'source [(file::Domain, &'source [file::Row])],
+}
+
+impl Occurrences<'_> {
+    pub(crate) fn entries(
+        &self,
+        domain: file::Domain,
+        merging: &mut raw::paged::Merging<'_, '_>,
+    ) -> Result<(), StoreError> {
+        let mut decoding = raw::paged::Decoding::default();
+        let mut files = Vec::with_capacity(self.pins.len());
+        for pin in self.pins {
+            let reader = raw::paged::Members::open(pin, &[], &mut decoding)?;
+            files.push((reader, Edges::of(&pin.range(), domain)));
+        }
+        let mut ready = Vec::with_capacity(files.len() + self.batches.len());
+        for (held, rows) in self.batches {
+            Stream { cursor: Cursor::Batch(rows), edges: Edges::of(&held.blocks(), domain) }
+                .queue(&mut ready);
+        }
+        for (reader, edges) in &mut files {
+            Stream { cursor: Cursor::File(reader), edges: *edges }.queue(&mut ready);
+        }
+        let mut fragment = Fragment::default();
+        // Bound: consume a member across all its inputs until every input ends.
+        while let Some(member) = ready.last().and_then(Stream::key) {
+            merging.key(member)?;
+            // Bound: take each part of this member in block order.
+            while let Some(mut stream) =
+                ready.pop_if(|stream| stream.key() == Some(merging.member()))
+            {
+                stream.consume(&mut decoding, merging, &mut fragment)?;
+                stream.queue(&mut ready);
+            }
+            fragment.finish(merging)?;
+        }
+        Ok(())
+    }
+}
+
+enum Cursor<'queue, 'pin> {
+    File(&'queue mut raw::paged::Members<'pin>),
+    Batch(&'queue [file::Row]),
+}
+
+struct Stream<'queue, 'pin> {
+    cursor: Cursor<'queue, 'pin>,
+    edges: Edges,
+}
+
+impl Stream<'_, '_> {
+    fn key(&self) -> Option<&[u8]> {
+        match &self.cursor {
+            Cursor::File(reader) => reader.key(),
+            Cursor::Batch(rows) => rows.first().map(file::Row::key),
+        }
+    }
+
+    /// The next member sorts last. Ties follow the input intervals in block order.
+    fn queue(self, ready: &mut Vec<Self>) {
+        if let Some(key) = self.key() {
+            let at = ready.partition_point(|input| {
+                (input.key(), input.edges.first) > (Some(key), self.edges.first)
+            });
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "partition_point returns at most the length"
+            )]
+            ready.insert(at, self);
+        }
+    }
+
+    fn consume(
+        &mut self,
+        decoding: &mut raw::paged::Decoding,
+        merging: &mut raw::paged::Merging<'_, '_>,
+        fragment: &mut Fragment,
+    ) -> Result<(), StoreError> {
+        match &mut self.cursor {
+            Cursor::File(reader) => reader
+                .consume(decoding, |run| self.edges.write(Member::Run(run), merging, fragment)),
+            Cursor::Batch(rows) => {
+                let count = rows.iter().take_while(|row| row.key() == merging.member()).count();
+                let (member, rest) =
+                    rows.split_at_checked(count).expect("the member belongs to this batch");
+                *rows = rest;
+                self.edges.write(Member::Rows(member), merging, fragment)
+            }
+        }
+    }
+}
+
+enum Member<'member, 'pages, 'file> {
+    Run(&'member mut raw::paged::Run<'pages, 'file>),
+    Rows(&'member [file::Row]),
+}
+
+impl Member<'_, '_, '_> {
+    fn block(&self, at: usize) -> u32 {
+        match self {
+            Self::Run(run) => run.inline_version(at).0,
+            Self::Rows(rows) => rows.get(at).expect("the version lies inside this member").block,
+        }
+    }
+
+    fn append(
+        &mut self,
+        versions: core::ops::Range<usize>,
+        merging: &mut raw::paged::Merging<'_, '_>,
+    ) -> Result<(), StoreError> {
+        match self {
+            Self::Run(run) => inline(run, versions, merging),
+            Self::Rows(rows) => {
+                for row in rows.get(versions).expect("the versions lie inside this member") {
+                    merging.row(row)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// The only version that can meet the following input at the same anchor.
+#[derive(Default)]
+struct Fragment {
+    anchor: u32,
+    bytes: Vec<u8>,
+}
+
+impl Fragment {
+    fn finish(&mut self, merging: &mut raw::paged::Merging<'_, '_>) -> Result<(), StoreError> {
+        if !self.bytes.is_empty() {
+            merging.version(self.anchor, u64::from(raw::length(self.bytes.len())?))?;
+            merging.part(&self.bytes)?;
+            self.bytes.clear();
+        }
+        Ok(())
+    }
+
+    fn piece(
+        &mut self,
+        merging: &mut raw::paged::Merging<'_, '_>,
+        anchor: u32,
+        member: &mut Member<'_, '_, '_>,
+        version: usize,
+    ) -> Result<(), StoreError> {
+        if self.anchor != anchor {
+            self.finish(merging)?;
+            self.anchor = anchor;
+        }
+        let mut skip = !self.bytes.is_empty();
+        match member {
+            Member::Run(run) => run.inline_parts(version, |bytes| {
+                if skip {
+                    skip = false;
+                    let Some((_, items)) = bytes.split_first() else {
+                        return Err(StoreError::InvalidTag);
+                    };
+                    raw::extend(&mut self.bytes, items)
+                } else {
+                    raw::extend(&mut self.bytes, bytes)
+                }
+            }),
+            Member::Rows(rows) => {
+                let row = rows.get(version).expect("the version lies inside this member");
+                let Some((tag, items)) = raw::paged::stored(
+                    raw::PayloadKind::Index,
+                    row.key(),
+                    row.block,
+                    row.payload(),
+                )?
+                else {
+                    return Err(StoreError::InvalidTag);
+                };
+                if !skip {
+                    raw::extend(&mut self.bytes, &[tag])?;
+                }
+                raw::extend(&mut self.bytes, items)
+            }
+        }
+    }
+}
+
+/// An input can share an anchor only at an unaligned end.
+#[derive(Clone, Copy)]
+struct Edges {
+    first: u32,
+    leading: Option<(u32, u32)>,
+    trailing: Option<u32>,
+}
+
+impl Edges {
+    fn of(blocks: &RangeInclusive<u32>, domain: file::Domain) -> Self {
+        let (first, last) = (*blocks.start(), *blocks.end());
+        let from = crate::import::index::anchor(domain.first, first);
+        let leading = if from == first { None } else { Some((first, from)) };
+        let trailing = if last < domain.last && !(last + 1).is_multiple_of(raw::paged::SEGMENT) {
+            Some(crate::import::index::anchor(domain.first, last))
+        } else {
+            None
+        };
+        Self { first, leading, trailing }
+    }
+
+    fn write(
+        &self,
+        mut member: Member<'_, '_, '_>,
+        merging: &mut raw::paged::Merging<'_, '_>,
+        fragment: &mut Fragment,
+    ) -> Result<(), StoreError> {
+        let count = match &member {
+            Member::Run(run) => run.inline(),
+            Member::Rows(rows) => rows.len(),
+        };
+        let mut versions = 0..count;
+        if let Some((first, anchor)) = self.leading
+            && member.block(0) == first
+        {
+            fragment.piece(merging, anchor, &mut member, 0)?;
+            versions.start += 1;
+        }
+        let tail = self
+            .trailing
+            .filter(|anchor| !versions.is_empty() && member.block(versions.end - 1) == *anchor);
+        versions.end -= usize::from(tail.is_some());
+        if !versions.is_empty() {
+            fragment.finish(merging)?;
+            member.append(versions, merging)?;
+        }
+        if let Some(anchor) = tail {
+            fragment.piece(merging, anchor, &mut member, count - 1)?;
+        }
+        Ok(())
+    }
+}
+
+fn inline(
+    run: &mut raw::paged::Run<'_, '_>,
+    versions: core::ops::Range<usize>,
+    merging: &mut raw::paged::Merging<'_, '_>,
+) -> Result<(), StoreError> {
+    for version in versions {
+        let (block, len) = run.inline_version(version);
+        merging.version(block, len)?;
+        run.inline_parts(version, |bytes| merging.part(bytes))?;
+    }
+    Ok(())
+}
+
 /// A file range's segments and their pins by first block, which the indexed places name.
 pub(crate) struct Segments<'pin> {
     pub index: crate::state::index::Index,
@@ -132,18 +384,8 @@ impl<'segments> Merged<'segments> {
     ) -> Result<(), StoreError> {
         let (pages, decoding) = readers.reader(place.segment, || pin.raw(self.allowance))?;
         let mut run = pages.run_at(decoding, place.at)?;
-        for version in 0..run.inline() {
-            let (block, len) = run.inline_version(version);
-            merging.version(block, len)?;
-            let mut part = 0;
-            // Bound: take one share per part until the version ends or a read or write fails.
-            while let Some(share) = run.inline_part(version, part)? {
-                // reason: a share's range lies within its page.
-                merging.part(share.page.get(share.range).expect("a share lies within its page"))?;
-                part += 1;
-            }
-        }
-        Ok(())
+        let count = run.inline();
+        inline(&mut run, 0..count, merging)
     }
 
     fn place(

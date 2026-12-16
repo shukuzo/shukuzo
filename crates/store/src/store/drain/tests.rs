@@ -692,6 +692,63 @@ fn small_close_writes_kept_segments() {
     history.verify(&[first, second], &[(child, b"k".to_vec())]);
 }
 
+#[test]
+fn drain_merges_only_final_spans() {
+    let entry = crate::close::tests::kept_account_index();
+    let [events, keys, signers] = [
+        crate::import::Occurrence::Events,
+        crate::import::Occurrence::Keys,
+        crate::import::Occurrence::Signers,
+    ]
+    .map(|family| Kind::Storage(Storage::Changes(family.entry(&entry).unwrap())));
+    let run = |apart: bool| {
+        let code = crate::close::tests::kept_event_runtime("Events");
+        let mut history = History::new(
+            64,
+            vec![(None, vec![(sp_storage::well_known_keys::CODE.to_vec(), Some(code))])],
+        );
+        for _ in 64..96 {
+            let _ = history.commit(Vec::new(), Vec::new());
+        }
+        let held = apart.then(|| {
+            crate::store::tests::drain(&history.store);
+            let published = history.store.core.published.load();
+            let kept = published.published.catalogue.get(&(keys.clone(), 65)).unwrap();
+            kept.held(&history.store.chain().genesis_hash(), &keys).owned()
+        });
+        for _ in 96..128 {
+            let _ = history.commit(Vec::new(), Vec::new());
+        }
+        let store = &history.store;
+        drain_frozen(store);
+        let published = store.core.published.load();
+        let file = |kind: &Kind, first| {
+            let mut rows = published.published.catalogue.range(kind, 64..);
+            let (_, kept) = rows.next().unwrap();
+            assert_eq!(kept.record().range, Range::Changes(first..=127));
+            assert!(rows.next().is_none());
+            kept.record().file
+        };
+        // Keys begin after the imported state's first history point.
+        let state = file(&keys, 65);
+        let bodies = file(&signers, 64);
+        assert_eq!(file(&events, 64), state);
+        assert_ne!(state, bodies);
+        drop(published);
+        if let Some(pin) = held {
+            let path = store.core.directory.join(pin.file().name());
+            let _ = store.prune().unwrap();
+            assert!(path.exists());
+            assert_eq!(pin.region().unwrap().0.region().domain().blocks(), 65..=95);
+            drop(pin);
+            let _ = store.prune().unwrap();
+            assert!(!path.exists());
+        }
+        (state, bodies)
+    };
+    assert_eq!(run(true), run(false));
+}
+
 /// A drain writes its generations' kept segments only: no flat row or other page of the state
 /// database, which keeps the state after the last applied range. The range's close writes each
 /// key's newest version, its block and the range to the key's flat row once, in one commit.

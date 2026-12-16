@@ -242,6 +242,10 @@ fn binary_commands() {
     let value = value[0]["value"].as_str().unwrap();
     assert_eq!(value.len(), 5 << 20);
     assert!(value.bytes().all(|byte| byte == b'x'));
+    let pair = shell(&["--connect", &flight, "--log=h2::client=debug"], "SELECT 1; SELECT 2;");
+    assert_eq!(values(core::str::from_utf8(&pair.stdout).unwrap()), ["1", "2"]);
+    let log = core::str::from_utf8(&pair.stderr).unwrap();
+    assert_eq!(log.matches("client connection bound").count(), 1, "{log}");
     let output = shell(&["--connect", &flight], &input);
     let text = String::from_utf8(output.stdout).unwrap();
     // reason: history begins after the bootstrap block 29, which keeps no code that executed
@@ -267,20 +271,17 @@ fn binary_commands() {
 /// A query with no node on its address names the address it tried and what to do.
 #[test]
 fn a_query_without_a_node_names_the_address() {
-    let output = collected(
-        &mut command(&["query", "--connect", "http://127.0.0.1:1", "SELECT 1"]),
-        None,
-        wait::START,
-    );
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty(), "{}", String::from_utf8_lossy(&output.stdout));
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(
-        stderr.contains(
-            "no node answers at 127.0.0.1:1. Start the node, or name another with --connect."
-        ),
-        "{stderr}"
-    );
+    let args = ["query", "--connect", "http://127.0.0.1:1"];
+    let refusal = "no node answers at 127.0.0.1:1. Start the node, or name another with --connect.";
+    for output in [
+        collected(command(&args).arg("SELECT 1"), None, wait::START),
+        collected(&mut command(&args), Some(b"SELECT 1; SELECT 2;\n"), wait::START),
+    ] {
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(output.stdout.is_empty(), "{}", String::from_utf8_lossy(&output.stdout));
+        assert_eq!(stderr.matches(refusal).count(), 1, "{stderr}");
+    }
 }
 
 /// A node that ends while its answer streams leaves the query with a failure that says so.

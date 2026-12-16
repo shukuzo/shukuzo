@@ -51,12 +51,9 @@ pub(crate) fn committed(
 /// The first block whose body pruning keeps: the publication's body floor, no higher than the
 /// lowest leased block. A body is kept apart from its block's state, so this is above or below
 /// the window's first block.
-fn first_body(store: &Store, published: &crate::store::Published) -> u32 {
+pub(crate) fn first_body(store: &Store, published: &crate::store::Published) -> u32 {
     let bodies = published.first_body(store.pruning(), store.pin_floor());
-    match store.core().leased() {
-        Some(leased) => bodies.min(leased),
-        None => bodies,
-    }
+    leased_floor(store, bodies)
 }
 
 /// `window` from the lowest block the SDK client pins, where that is lower.
@@ -525,16 +522,20 @@ fn merkle_ranges(
     merkle
 }
 
+pub(crate) fn leased_floor(store: &Store, start: u32) -> u32 {
+    match store.core().leased() {
+        Some(leased) => start.min(leased),
+        None => start,
+    }
+}
+
 fn selected(store: &Store) -> Result<Option<u32>, StoreError> {
     let published = store.core().published.load_full();
     let Some(window) = window(store, &published.published) else {
         return Err(StoreError::MissingHead);
     };
     let (start, head) = window.into_inner();
-    let start = match store.core().leased() {
-        Some(leased) => start.min(leased),
-        None => start,
-    };
+    let start = leased_floor(store, start);
     if store.pruning() == &Pruning::default() {
         let revision = published.published.revision;
         drop(published);

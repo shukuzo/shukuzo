@@ -15,10 +15,6 @@ use tokio::net::{TcpListener, TcpStream};
 /// exhaustion, as axum's server waits.
 const ACCEPT_RETRY: Duration = Duration::from_secs(1);
 
-/// The backlog mio's `TcpListener::bind` gives a listener, the standard library's
-/// (`mio` `net/tcp/listener.rs:85-93`).
-const BACKLOG: i32 = 128;
-
 /// A TCP socket reserved at its address, not yet listening.
 #[derive(Debug)]
 pub struct Socket(OwnedFd);
@@ -83,11 +79,13 @@ pub fn bind(
 /// Starts listening on a reserved socket, returning a non-blocking standard listener ready to
 /// register with a Tokio runtime (`TcpListener::from_std`).
 ///
+/// The kernel bounds the accept queue (`net.core.somaxconn` on Linux).
+///
 /// # Errors
 ///
 /// Returns the OS error if listening fails.
 pub fn listen(socket: Socket) -> io::Result<std::net::TcpListener> {
-    if let Err(error) = rustix::net::listen(&socket.0, BACKLOG) {
+    if let Err(error) = rustix::net::listen(&socket.0, i32::MAX) {
         let error = io::Error::from_raw_os_error(error.raw_os_error());
         return match socket.local_addr() {
             Ok(address) => {

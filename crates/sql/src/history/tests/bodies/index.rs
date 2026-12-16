@@ -459,11 +459,12 @@ async fn layout<R: TypeInfo + Encode + 'static>(
             true
         })
         .unwrap();
-    let mut charge = shukuzo_core::memory::Charge::default();
-    let posted: Vec<_> = prepared
-        .rows(&[], usize::MAX, &mut charge, &|| true)
-        .unwrap()
-        .map(Result::unwrap)
+    let charge = shukuzo_core::memory::Charge::default();
+    let mut cursor = prepared
+        .cursor_in(4094..=4094, &[], shukuzo_store::import::Direction::Forward, usize::MAX, &charge)
+        .unwrap();
+    let posted: Vec<_> = core::iter::from_fn(|| cursor.advance(&prepared, &charge))
+        .map(|row| row.unwrap().0)
         .collect();
     let source = Entry::Main(
         Entry::of(&frame_decode::storage::encode_storage_key_prefix("System", "Events"))

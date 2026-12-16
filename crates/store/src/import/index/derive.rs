@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use parity_scale_codec::{Compact, Encode as _};
-use redb::ReadableTable as _;
 use shukuzo_core::extrinsic::table::Signer;
 use shukuzo_core::memory::Charge;
 use shukuzo_core::merkle::Entry;
@@ -70,11 +69,15 @@ impl Schema {
         let Some((from, Runtime::Read(hash))) = selected else {
             return Ok((state, Self::default()));
         };
-        let prepared = write.open_table(crate::runtime::PREPARED)?;
-        let recorded = prepared.get(hash)?.ok_or(StoreError::MissingRecord)?;
-        let facts = crate::runtime::Prepared::decode(recorded.value())?;
-        let metadata = facts.metadata()?.ok_or(StoreError::MissingRecord)?;
-        Ok((from, Self::try_new(&mut Point::fresh(metadata)?)?))
+        let Some(Ok((resolution, version))) =
+            crate::runtime::current(write, &hash)?.and_then(|row| row.selected)
+        else {
+            return Err(StoreError::MissingRecord);
+        };
+        let responses = write.open_table(crate::runtime::RESPONSES)?;
+        let metadata =
+            crate::runtime::recorded_metadata(&responses, &hash, version, Some(resolution), None)?;
+        Ok((from, Self::try_new(&mut Point::fresh(&metadata)?)?))
     }
 
     fn try_new(point: &mut Point<'_>) -> Result<Self, StoreError> {

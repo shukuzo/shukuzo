@@ -2727,8 +2727,7 @@ fn keys_rows(
         .prepare_lookup(history, index.clone(), occurrence, blocks, &budget, &|| true)
         .unwrap();
     let mut charge = budget.charge(0).unwrap();
-    let found = prepared.rows(&[], usize::MAX, &mut charge, &|| true).unwrap();
-    found.map(Result::unwrap).collect()
+    crate::import::index::prepare::tests::collect(&prepared, &[], usize::MAX, &mut charge).unwrap()
 }
 
 /// The catalogue keys of the Keys files of `index` in `store` that `outside` selects by blocks.
@@ -2833,7 +2832,7 @@ fn an_index_interval_proof_names_only_the_changes_over_its_span() {
         }
     }
     drop(published);
-    assert_eq!(over.len(), 2, "{over:?}");
+    assert_eq!(over.len(), 1, "{over:?}");
     let proof =
         crate::proof::produce::interval(&store, span, &BTreeSet::from([index]), None).unwrap();
     let crate::proof::kind::Kind::Interval { files, blocks: _, entries: _, merkle: _ } =
@@ -2930,7 +2929,10 @@ fn one_state_window_keeps_no_index_file_below_it() {
         .unwrap();
     assert_eq!(reopened.revision(), before, "a lookup publishes nothing");
     let mut charge = budget.charge(0).unwrap();
-    assert!(prepared.rows(&[], 0, &mut charge, &|| true).unwrap().next().is_none());
+    assert_eq!(
+        crate::import::index::prepare::tests::collect(&prepared, &[], 0, &mut charge).unwrap(),
+        []
+    );
 }
 
 /// Eight one-block segments, each holding a row of two entries, closed into one

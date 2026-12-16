@@ -207,13 +207,12 @@ pub(crate) fn lookup_outcomes(
         });
         let mut admission = Charge::default();
         let outcome = match prepared {
-            Ok(prepared) => match prepared
-                .rows(&[], usize::MAX, &mut admission, &active)
-                .and_then(Iterator::collect::<Result<Vec<_>, _>>)
-            {
-                Ok(rows) => format!("{} rows", rows.len()),
-                Err(error) => refusal(error),
-            },
+            Ok(prepared) => {
+                match index::prepare::tests::collect(&prepared, &[], usize::MAX, &mut admission) {
+                    Ok(rows) => format!("{} rows", rows.len()),
+                    Err(error) => refusal(error),
+                }
+            }
             Err(error) => refusal(error),
         };
         outcomes.push(format!("{occurrence:?} {blocks:?}: {outcome}"));
@@ -1087,11 +1086,7 @@ fn a_trailing_unit_outside_the_event_arm_is_not_posted() {
         )
         .unwrap();
     let mut charge = Charge::default();
-    let rows: Vec<_> = prepared
-        .rows(&[], usize::MAX, &mut charge, &|| true)
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
+    let rows = index::prepare::tests::collect(&prepared, &[], usize::MAX, &mut charge).unwrap();
     let expected = (Vec::<u8>::new(), entry("Events"), [0_u8, 0, 0].as_slice()).encode();
     assert_eq!(rows.len(), 1, "only the occurrence inside the event arm is posted: {rows:?}");
     assert_eq!(rows[0].key(), expected.as_slice());

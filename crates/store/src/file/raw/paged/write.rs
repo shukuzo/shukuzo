@@ -101,8 +101,19 @@ impl Rows {
     }
 }
 
+/// An occurrence part exceeds this many pages only for a single larger version.
+const INDEX_PAGES: u32 = 256;
+
 /// Where the paginator's pages go.
 trait Emit {
+    fn cut(
+        &mut self,
+        counts: &Counts,
+        maxima: Maxima,
+        last: &[u8],
+        next: &[u8],
+        version: u32,
+    ) -> Result<(), StoreError>;
     fn page(&mut self, page: Emitted<'_>) -> Result<(), StoreError>;
     /// One array page of segment `segment` whose first array has slot `first`.
     fn array_page(&mut self, page: &[u8], segment: u32, first: u32) -> Result<(), StoreError>;
@@ -245,6 +256,8 @@ struct Paginator<'emit> {
     header: Vec<u8>,
     counts: Counts,
     maxima: Maxima,
+    /// Widest stored value in the open entry, whose part is known only when it fits.
+    widest: u32,
     /// Logical writes per block offset, in a pass that counts them.
     logical: Option<Vec<u32>>,
     /// Whether the region forms arrays: it lies in one segment.
@@ -300,6 +313,7 @@ impl<'emit> Paginator<'emit> {
             header: Vec::new(),
             counts: Counts::default(),
             maxima: Maxima::default(),
+            widest: 0,
             logical,
             arrays,
             held: Held::default(),
@@ -330,7 +344,6 @@ impl<'emit> Paginator<'emit> {
         self.key.clear();
         crate::file::raw::extend(&mut self.key, key)?;
         self.open = true;
-        self.maxima.key = self.maxima.key.max(crate::file::raw::length(key.len())?);
         self.counts.runs += 1;
         if self.counts.runs > u64::from(u32::MAX) {
             return Err(StoreError::InvalidExtent);
@@ -338,8 +351,8 @@ impl<'emit> Paginator<'emit> {
         Ok(())
     }
 
-    /// `block`'s offset in the region, which follows the current entry's last version.
-    fn offset(&self, block: u32) -> Result<u32, StoreError> {
+    /// Admit a version before any of its bytes reach the output.
+    fn admit(&mut self, block: u32, length: u32) -> Result<u32, StoreError> {
         if block < self.domain.first || block > self.domain.last {
             return Err(StoreError::InvalidExtent);
         }
@@ -351,6 +364,34 @@ impl<'emit> Paginator<'emit> {
         if last.is_some_and(|last| *last >= offset) {
             return Err(StoreError::InvalidOrder);
         }
+        if self.kind == PayloadKind::Index && self.counts.rows != 0 {
+            let end = self.ends.last().copied().unwrap_or(0);
+            let values = crate::file::raw::host_len(end + u64::from(length))?;
+            let header = self.header_len(self.blocks.len() + 1) + 4;
+            let first = match &self.long {
+                Some(long) => long.first,
+                None => self.pages + u32::from(!self.offsets.is_empty()),
+            };
+            let pages = values.div_ceil(crate::file::raw::paged::PAGE)
+                + header.div_ceil(crate::file::raw::paged::PAGE);
+            let limit = crate::file::raw::paged::widen(INDEX_PAGES);
+            if values + header > crate::file::raw::paged::PAGE
+                && crate::file::raw::paged::widen(first) + pages > limit
+            {
+                // A buffered prefix moves with its member if they fit together.
+                if self.long.is_some() || pages > limit && !self.blocks.is_empty() {
+                    self.finish()?;
+                    // reason: the preceding version finished an entry for this same member.
+                    let key = self.previous.take().expect("a member continues across the cut");
+                    self.start(&key)?;
+                    self.previous = Some(key);
+                }
+                self.flush()?;
+                self.cut(self.blocks.first().copied().unwrap_or(offset))?;
+            }
+        }
+        self.count(offset);
+        self.widest = self.widest.max(length);
         Ok(offset)
     }
 
@@ -373,15 +414,19 @@ impl<'emit> Paginator<'emit> {
         } else if self.key.as_slice() > row.key() {
             return Err(StoreError::InvalidOrder);
         }
-        let offset = self.offset(row.block)?;
-        self.count(offset);
-        if let Some((_, bytes)) = value {
-            self.maxima.value = self.maxima.value.max(crate::file::raw::length(bytes.len() + 1)?);
-        }
+        self.append(row.block, value.as_ref())
+    }
+
+    fn append(&mut self, block: u32, value: Option<&(u8, &[u8])>) -> Result<(), StoreError> {
+        let length = match value {
+            Some((_, bytes)) => crate::file::raw::length(bytes.len() + 1)?,
+            None => 0,
+        };
+        let offset = self.admit(block, length)?;
         if self.arrays && !self.held.inline {
             let held = &self.held;
             let joins = match value {
-                Some((tag, bytes)) => {
+                Some(&(tag, bytes)) => {
                     if held.offsets.is_empty() {
                         array_len(
                             crate::file::raw::paged::widen(crate::file::raw::paged::SEGMENT),
@@ -395,7 +440,7 @@ impl<'emit> Paginator<'emit> {
                 }
                 None => false,
             };
-            if let (true, Some((tag, bytes))) = (joins, value) {
+            if let (true, Some(&(tag, bytes))) = (joins, value) {
                 if self.held.offsets.is_empty() {
                     self.held.tag = tag;
                     self.held.len = bytes.len();
@@ -410,7 +455,7 @@ impl<'emit> Paginator<'emit> {
         }
         match value {
             None => self.version(offset, 0),
-            Some((tag, bytes)) => self.inline(offset, tag, bytes),
+            Some(&(tag, bytes)) => self.inline(offset, tag, bytes),
         }
     }
 
@@ -611,7 +656,10 @@ impl<'emit> Paginator<'emit> {
 
     /// The current entry's encoded bytes as a short entry.
     fn encoded(&self) -> usize {
-        let count = self.blocks.len();
+        self.header_len(self.blocks.len()) + self.values.len()
+    }
+
+    fn header_len(&self, count: usize) -> usize {
         let key = self.key.len();
         crate::file::raw::compact_len(crate::file::raw::paged::wide(key))
             + key
@@ -620,7 +668,6 @@ impl<'emit> Paginator<'emit> {
             + crate::file::raw::compact_len(crate::file::raw::paged::wide(count))
             + usize::from(count != 0)
             + count * (self.block_width + 4)
-            + self.values.len()
     }
 
     /// Emits the next `bytes` of the long run's values as one value page.
@@ -795,6 +842,25 @@ impl<'emit> Paginator<'emit> {
         Ok(())
     }
 
+    /// Finish an Index part before the open entry. Its versions stay in the paginator.
+    fn cut(&mut self, offset: u32) -> Result<(), StoreError> {
+        let mut counts = mem::take(&mut self.counts);
+        self.counts.rows = crate::file::raw::paged::wide(self.blocks.len());
+        self.counts.runs = 1;
+        counts.rows -= self.counts.rows;
+        counts.runs -= 1;
+        counts.pages = u64::from(mem::take(&mut self.pages));
+        // reason: every completed part has a last key.
+        let last = self.previous.take().expect("a part ends after a complete entry");
+        self.emit.cut(
+            &counts,
+            mem::take(&mut self.maxima),
+            &last,
+            &self.key,
+            self.domain.first + offset,
+        )
+    }
+
     /// Ends the current entry.
     fn finish(&mut self) -> Result<(), StoreError> {
         if !self.open {
@@ -827,6 +893,9 @@ impl<'emit> Paginator<'emit> {
                 {
                     self.flush()?;
                 }
+                if self.kind == PayloadKind::Index && self.pages >= INDEX_PAGES {
+                    self.cut(span.0)?;
+                }
                 if self.offsets.is_empty() {
                     crate::file::raw::extend(
                         &mut self.first,
@@ -853,6 +922,8 @@ impl<'emit> Paginator<'emit> {
             }
         }
         self.header = header;
+        self.maxima.key = self.maxima.key.max(crate::file::raw::length(self.key.len())?);
+        self.maxima.value = self.maxima.value.max(mem::take(&mut self.widest));
         // The finished key becomes the previous one, whose buffer holds the next key.
         let finished = mem::take(&mut self.key);
         let previous = self.previous.get_or_insert_with(Vec::new);
@@ -886,7 +957,7 @@ impl<'emit> Paginator<'emit> {
                 .collect(),
             None => BTreeMap::new(),
         };
-        Ok(Paginated { pages: self.pages, counts: self.counts, maxima: self.maxima, last, logical })
+        Ok(Paginated { counts: self.counts, maxima: self.maxima, last, logical })
     }
 }
 
@@ -897,9 +968,18 @@ pub(crate) struct Merging<'merge, 'emit> {
 }
 
 impl Merging<'_, '_> {
+    pub(crate) fn member(&self) -> &[u8] {
+        &self.paginator.key
+    }
+
     /// Starts the entry of `key`, which follows the previous key.
     pub(crate) fn key(&mut self, key: &[u8]) -> Result<(), StoreError> {
         self.paginator.start(key)
+    }
+
+    pub(crate) fn row(&mut self, row: &Row) -> Result<(), StoreError> {
+        let value = stored(self.paginator.kind, row.key(), row.block, row.payload())?;
+        self.paginator.append(row.block, value.as_ref())
     }
 
     /// Names an array of the current entry, after its arrays in earlier segments: in segment
@@ -950,10 +1030,8 @@ impl Merging<'_, '_> {
     /// Appends an inline version of the current entry at `block`; its stored value, `len` bytes
     /// with its tag first and none for a deletion, follows in [`Merging::part`]s.
     pub(crate) fn version(&mut self, block: u32, len: u64) -> Result<(), StoreError> {
-        let offset = self.paginator.offset(block)?;
-        self.paginator.count(offset);
         let Ok(value) = u32::try_from(len) else { return Err(StoreError::InvalidExtent) };
-        self.paginator.maxima.value = self.paginator.maxima.value.max(value);
+        let offset = self.paginator.admit(block, value)?;
         self.paginator.version(offset, len)
     }
 
@@ -1025,7 +1103,6 @@ impl Copying<'_, '_> {
 
 /// One pagination pass's pages, counts, maxima, last key and logical writes per block.
 struct Paginated {
-    pages: u32,
     counts: Counts,
     maxima: Maxima,
     last: Vec<u8>,
@@ -1055,6 +1132,9 @@ fn paginate(
     match source {
         Source::Rows(rows) => rows(&mut |row| paginator.row(&row))?,
         Source::Merged(merged) => merged.entries(&mut Merging { paginator: &mut paginator })?,
+        Source::Index(inputs) => {
+            inputs.entries(pass.domain, &mut Merging { paginator: &mut paginator })?
+        }
     }
     paginator.end()
 }
@@ -1068,6 +1148,8 @@ pub(crate) enum Source<'source> {
     Rows(&'source mut dyn FnMut(&mut Sink<'_>) -> Result<(), StoreError>),
     /// A file range's kept segments, merged.
     Merged(crate::close::merge::Merged<'source>),
+    /// Occurrences across files and incoming blocks in chronological order.
+    Index(crate::close::merge::Occurrences<'source>),
 }
 
 /// Writes the region's sections, counting their bytes and CRC32Cs.
@@ -1108,9 +1190,76 @@ struct Compressor<'compress, 'output> {
     rows: Rows,
     scratch: &'compress std::path::Path,
     staged: Staged,
+    layout: &'compress Writing,
+    dictionary: (u64, u32),
+    cut: &'compress mut dyn Cut,
+}
+
+impl Compressor<'_, '_> {
+    fn complete(
+        &mut self,
+        counts: &Counts,
+        mut maxima: Maxima,
+        last: &[u8],
+        source: Option<&Source<'_>>,
+    ) -> Result<Descriptor, StoreError> {
+        let mut totals = *counts;
+        let domain = self.layout.domain;
+        let destination = &mut *self.output;
+        let pages_section = destination.section();
+        destination.write(&page_index(&self.rows, last)?)?;
+        self.rows.rows.clear();
+        self.rows.fences.clear();
+        let index_section = destination.section();
+        let buffer = replay(&mut self.staged.file, self.staged.at, destination)?;
+        let mut array_index = mem::take(&mut self.staged.index);
+        if let Some(Source::Merged(merged)) = source {
+            let mut copying = Copying {
+                output: destination,
+                domain,
+                index: &mut array_index,
+                pages: 0,
+                value: 0,
+                buffer,
+            };
+            merged.arrays(&mut copying)?;
+            totals.array_pages = copying.pages;
+            maxima.value = maxima.value.max(copying.value);
+        }
+        let arrays_section = destination.section();
+        destination.write(&array_index)?;
+        let array_index_section = destination.section();
+        let mut sections = [(0, 0); SECTIONS];
+        sections[crate::file::raw::paged::PAGES] = pages_section;
+        sections[crate::file::raw::paged::INDEX] = index_section;
+        sections[crate::file::raw::paged::ARRAYS] = arrays_section;
+        sections[crate::file::raw::paged::ARRAY_INDEX] = array_index_section;
+        let descriptor = Descriptor {
+            kind: self.layout.kind,
+            domain,
+            counts: totals,
+            maxima,
+            dictionary: if counts.rows == 0 { (0, 0) } else { self.dictionary },
+            sections,
+        };
+        descriptor.validate(sections.iter().map(|section| section.0).sum())?;
+        Ok(descriptor)
+    }
 }
 
 impl Emit for Compressor<'_, '_> {
+    fn cut(
+        &mut self,
+        counts: &Counts,
+        maxima: Maxima,
+        last: &[u8],
+        next: &[u8],
+        version: u32,
+    ) -> Result<(), StoreError> {
+        let descriptor = self.complete(counts, maxima, last, None)?;
+        self.cut.cut(descriptor, next, version)
+    }
+
     fn page(&mut self, page: Emitted<'_>) -> Result<(), StoreError> {
         let stored = if page.raw { page.bytes } else { self.encoder.compress(page.bytes)? };
         let frame = Frame {
@@ -1169,6 +1318,10 @@ struct Sampler<'sample> {
 }
 
 impl Emit for Sampler<'_> {
+    fn cut(&mut self, _: &Counts, _: Maxima, _: &[u8], _: &[u8], _: u32) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     fn page(&mut self, page: Emitted<'_>) -> Result<(), StoreError> {
         let sample = &mut *self.sample;
         if sample.pages.is_multiple_of(sample.every) {
@@ -1336,9 +1489,9 @@ fn check(layout: &Writing, dictionary: (u64, u32)) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// The `PageIndex` of the emitted `rows` of `count` pages, with their fences and the region's
+/// The `PageIndex` of the emitted `rows` with their fences and the region's
 /// `last` key after it; empty for no page.
-fn page_index(rows: &Rows, last: &[u8], count: u32) -> Result<Vec<u8>, StoreError> {
+fn page_index(rows: &Rows, last: &[u8]) -> Result<Vec<u8>, StoreError> {
     let mut index = Vec::new();
     crate::file::raw::reserve(
         &mut index,
@@ -1349,7 +1502,7 @@ fn page_index(rows: &Rows, last: &[u8], count: u32) -> Result<Vec<u8>, StoreErro
     }
     index.extend_from_slice(&rows.fences);
     index.extend_from_slice(last);
-    if count == 0 {
+    if rows.rows.is_empty() {
         index.clear();
     }
     Ok(index)
@@ -1403,6 +1556,11 @@ fn replay(
     Ok(buffer)
 }
 
+/// Records a completed part and starts the next at its first key.
+pub(crate) trait Cut {
+    fn cut(&mut self, descriptor: Descriptor, next: &[u8], version: u32) -> Result<(), StoreError>;
+}
+
 /// Writes one paged region from `source`, read once: Pages, `PageIndex`, Array pages and
 /// `ArrayIndex`. A region forming arrays stages their pages in a scratch file under `scratch`; a
 /// file range's kept segments copy theirs. Everything the writing holds ends with it. Returns
@@ -1413,6 +1571,7 @@ pub(crate) fn write(
     compression: &mut Compression,
     layout: &Writing,
     mut source: Source<'_>,
+    cut: &mut dyn Cut,
 ) -> Result<(Descriptor, BTreeMap<u32, u32>), StoreError> {
     check(layout, compression.dictionary)?;
     let domain = layout.domain;
@@ -1423,49 +1582,17 @@ pub(crate) fn write(
         rows: Rows::default(),
         scratch,
         staged: Staged { file: None, at: 0, index: Vec::new() },
+        layout,
+        dictionary: compression.dictionary,
+        cut,
     };
     let paginated = paginate(
         Pass { kind: layout.kind, domain, arrays: layout.arrays, counting: true },
         &mut source,
         &mut compressor,
     )?;
-    let Compressor { encoder: _, output: destination, rows, scratch: _, mut staged } = compressor;
-    let Paginated { pages: count, mut counts, mut maxima, last, logical } = paginated;
-    let pages_section = destination.section();
-    destination.write(&page_index(&rows, &last, count)?)?;
-    let index_section = destination.section();
-    let buffer = replay(&mut staged.file, staged.at, destination)?;
-    let mut array_index = staged.index;
-    if let Source::Merged(merged) = &mut source {
-        let mut copying = Copying {
-            output: destination,
-            domain,
-            index: &mut array_index,
-            pages: 0,
-            value: 0,
-            buffer,
-        };
-        merged.arrays(&mut copying)?;
-        counts.array_pages = copying.pages;
-        maxima.value = maxima.value.max(copying.value);
-    }
-    let arrays_section = destination.section();
-    destination.write(&array_index)?;
-    let array_index_section = destination.section();
-    let mut sections = [(0, 0); SECTIONS];
-    sections[crate::file::raw::paged::PAGES] = pages_section;
-    sections[crate::file::raw::paged::INDEX] = index_section;
-    sections[crate::file::raw::paged::ARRAYS] = arrays_section;
-    sections[crate::file::raw::paged::ARRAY_INDEX] = array_index_section;
-    let descriptor = Descriptor {
-        kind: layout.kind,
-        domain,
-        counts,
-        maxima,
-        dictionary: if counts.rows == 0 { (0, 0) } else { compression.dictionary },
-        sections,
-    };
-    descriptor.validate(sections.iter().map(|section| section.0).sum())?;
+    let Paginated { counts, maxima, last, logical } = paginated;
+    let descriptor = compressor.complete(&counts, maxima, &last, Some(&source))?;
     Ok((descriptor, logical))
 }
 

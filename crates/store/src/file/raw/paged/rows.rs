@@ -625,33 +625,19 @@ impl<'file> KeyRows<'file> {
 
     /// Bytes the next page needs, or `None` when the cursor is exhausted.
     pub fn required(&mut self) -> Result<Option<usize>, StoreError> {
-        self.required_with(None)
-    }
-
-    pub(crate) fn version(&mut self) -> Result<Option<u32>, StoreError> {
-        Ok(self.next_key()?.map(|next| next.block))
-    }
-
-    pub(crate) fn required_with(
-        &mut self,
-        cancelled: Option<&dyn Fn() -> bool>,
-    ) -> Result<Option<usize>, StoreError> {
-        if cancelled.is_some_and(|cancelled| cancelled()) {
-            return Ok(None);
-        }
-        let ControlFlow::Continue(Some(next)) =
-            self.next_key_with(&|| cancelled.is_some_and(|cancelled| cancelled()))?
-        else {
-            return Ok(None);
-        };
-        // reason: next_key_with found a row in the current run.
-        let key = self.keyed.run.as_ref().expect("next_key_with found a current run");
+        let Some(next) = self.next_key()? else { return Ok(None) };
+        // reason: next_key found a row in the current run.
+        let key = self.keyed.run.as_ref().expect("next_key found a current run");
         let key = u64::try_from(key.key().len()).expect("a key length fits 64 bits");
         row_bytes(
             self.key_scan_bytes()?,
             key + raw::paged::native_len(self.pages.descriptor().kind, next.len),
         )
         .map(Some)
+    }
+
+    pub(crate) fn version(&mut self) -> Result<Option<u32>, StoreError> {
+        Ok(self.next_key()?.map(|next| next.block))
     }
 
     /// Reads the next page of rows within `allowance` bytes, or `None` when exhausted.
@@ -768,40 +754,19 @@ impl<'file> KeyRows<'file> {
     }
 
     fn next_key(&mut self) -> Result<Option<Next>, StoreError> {
-        // reason: this caller supplies a cancellation predicate that is always false.
-        let ControlFlow::Continue(next) = self.next_key_with(&|| false)? else {
-            unreachable!("an uncancelled key read continues")
-        };
-        Ok(next)
-    }
-
-    fn next_key_with(
-        &mut self,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<ControlFlow<(), Option<Next>>, StoreError> {
-        if cancelled() {
-            return Ok(ControlFlow::Break(()));
-        }
         if let Some(next) = self.keyed.next {
-            return Ok(ControlFlow::Continue(Some(next)));
+            return Ok(Some(next));
         }
         // Bound: skip one run without a selected version until a row or the end of the scan.
-        loop {
-            match self.next_run_with::<true>(cancelled)? {
-                ControlFlow::Break(()) => return Ok(ControlFlow::Break(())),
-                ControlFlow::Continue(false) => return Ok(ControlFlow::Continue(None)),
-                ControlFlow::Continue(true) => {}
-            }
-            // reason: the value walk resolves arrays when it loads this run.
+        while self.next_run_with::<true>(&|| false)? == ControlFlow::Continue(true) {
             let run = self.keyed.run.as_ref().expect("the run walk positioned a run");
-            match self.select(run) {
-                Some(next) => {
-                    self.keyed.next = Some(next);
-                    return Ok(ControlFlow::Continue(Some(next)));
-                }
-                None => self.skip_run(),
+            if let Some(next) = self.select(run) {
+                self.keyed.next = Some(next);
+                return Ok(Some(next));
             }
+            self.skip_run();
         }
+        Ok(None)
     }
 
     fn next_run_with<const RESOLVE_ARRAYS: bool>(

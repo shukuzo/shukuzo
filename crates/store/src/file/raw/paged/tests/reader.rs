@@ -47,11 +47,11 @@ impl<'file> Pages<'file> {
         cache: Arc<Cache>,
         checked: Arc<parking_lot::Mutex<crate::pin::Checked>>,
     ) -> Result<Option<Self>, crate::StoreError> {
-        let Location { footer, domain, key } = location;
+        let Location { footer, domain, key, bound } = location;
         let (region, reads) = crate::file::packed::find_region(
             &file,
             &claim.file,
-            Location { footer: footer.clone(), domain, key },
+            Location { footer: footer.clone(), domain, key, bound },
             budget,
             &checked,
         )?;
@@ -62,7 +62,12 @@ impl<'file> Pages<'file> {
             _ => crate::file::packed::find_region(
                 &file,
                 &claim.file,
-                Location { footer, domain, key: &RegionKey::dictionary(domain) },
+                Location {
+                    footer,
+                    domain,
+                    key: &RegionKey::dictionary(domain),
+                    bound: core::ops::Bound::Included(&[]),
+                },
                 budget,
                 &checked,
             )?

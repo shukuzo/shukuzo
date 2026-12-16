@@ -926,24 +926,10 @@ fn insert_index(
     Ok(())
 }
 
-/// Decodes only the `runtimes/3` prefix (version and resolution), never the raw metadata.
 struct Selected {
     spec: u32,
     resolution: Option<Resolution>,
     metadata: bool,
-}
-
-impl parity_scale_codec::Decode for Selected {
-    fn decode<I: parity_scale_codec::Input>(
-        input: &mut I,
-    ) -> Result<Self, parity_scale_codec::Error> {
-        let (version, selection) = crate::runtime::head::<Resolution, _>(input)?;
-        Ok(Self {
-            spec: version.spec_version,
-            resolution: selection.map(Result::flatten),
-            metadata: version.api_version(&crate::runtime::METADATA_API).is_some(),
-        })
-    }
 }
 
 fn selected(
@@ -952,11 +938,16 @@ fn selected(
     charge: &mut Charge,
 ) -> Result<Selected, StoreError> {
     let row = prepared.get(code)?.ok_or(StoreError::MissingRecord)?;
-    shukuzo_core::scale::decode_prefix_with(
-        &mut row.value(),
+    let row: crate::runtime::RuntimeRow<Resolution> = shukuzo_core::scale::decode_all_with(
+        row.value(),
         |bytes| Ok(charge.grow(bytes)?),
         StoreError::from,
-    )
+    )?;
+    Ok(Selected {
+        spec: row.version.spec_version,
+        resolution: row.selected.map(|choice| choice.and_then(|(resolution, _)| resolution)),
+        metadata: row.version.api_version(&crate::runtime::METADATA_API).is_some(),
+    })
 }
 
 /// Every complete execution interval meeting the request, including a leading gap.

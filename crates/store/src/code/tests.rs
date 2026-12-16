@@ -336,7 +336,7 @@ fn statement_reads_no_cached_code() {
 }
 
 /// A source declares and identifies what `prepare` selects under a substitute, read from
-/// `runtimes/3` by the stored code's hash, and block typing declares the same, so typing or
+/// `runtimes` by the stored code's hash, and block typing declares the same, so typing or
 /// naming a recorded runtime loads no code.
 #[test]
 fn declared_sources_load_no_recorded_code() {

@@ -160,6 +160,7 @@ pub(crate) fn region_file(
             role: RegionRole::Changes,
             from: domain.first,
         },
+        first: Vec::new(),
         base: u64::try_from(bound.len()).expect("a length fits in u64"),
         length,
         format: Format::Paged { descriptor },

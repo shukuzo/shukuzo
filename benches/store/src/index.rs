@@ -38,9 +38,8 @@ fn lookup(store: &Arc<Store>, account: &[u8], blocks: RangeInclusive<u32>) -> us
         )
         .unwrap();
     let admit = budget.charge(0).unwrap();
-    let mut cursor = index
-        .cursor_in(Occurrence::Keys, blocks, account, Direction::Forward, usize::MAX, &admit)
-        .unwrap();
+    let mut cursor =
+        index.cursor_in(blocks, account, Direction::Forward, usize::MAX, &admit).unwrap();
     let mut found = 0;
     while let Some(row) = cursor.advance(&index, &admit) {
         let _ = row.unwrap();

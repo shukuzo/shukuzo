@@ -925,8 +925,11 @@ fn index_sources_survive_pruning() {
         let _ = store.prune().unwrap();
         drop(store);
         let store = reopen();
-        let _ =
-            store.pin(&Kind::Storage(Storage::Changes(indexed(Occurrence::Signers))), 29).unwrap();
+        let signers = Kind::Storage(Storage::Changes(indexed(Occurrence::Signers)));
+        let archive = window.is_none();
+        let [first, second, third] = if archive { [29, 32, 64] } else { [30, 62, 94] };
+        assert_eq!(holds(&store, &signers, 29), archive);
+        assert!(holds(&store, &signers, first));
         for source in [
             Entry::Main(Entry::of(well_known_keys::CODE).into_owned()),
             entry("First"),
@@ -982,21 +985,17 @@ fn index_sources_survive_pruning() {
                 2 * blocks_per_file - 1,
             )
             .unwrap();
-        let pinned =
-            store.pin(&Kind::Storage(Storage::Changes(indexed(Occurrence::Signers))), 29).unwrap();
+        let pinned = store.pin(&signers, first).unwrap();
         let _ = store.prune().unwrap();
         let _ = store.pin(&Kind::Storage(Storage::Snapshot(entry("Later"))), 29).unwrap();
         drop(pinned);
         let _ = store.prune().unwrap();
         drop(store);
         let store = reopen();
-        // Neither the key snapshot nor signer coverage at 29 is held after the window moves above
-        // it.
-        let signers = Kind::Storage(Storage::Changes(indexed(Occurrence::Signers)));
-        assert_eq!(store.pin(&signers, 29).is_ok(), window.is_none());
+        assert_eq!(holds(&store, &signers, first), archive);
         let _ = store.pin(&Kind::Storage(Storage::Snapshot(entry("Later"))), 29).unwrap();
-        let _ =
-            store.pin(&Kind::Storage(Storage::Changes(indexed(Occurrence::Signers))), 32).unwrap();
+        assert_eq!(holds(&store, &signers, 32), archive);
+        assert!(holds(&store, &signers, second));
         let keys = Kind::Storage(Storage::Snapshot(indexed(Occurrence::Keys)));
         assert_eq!(holds(&store, &keys, 29), window.is_none());
         assert!(
@@ -1026,16 +1025,17 @@ fn index_sources_survive_pruning() {
         let _ = store.prune().unwrap();
         drop(store);
         let store = reopen();
-        for from in [32, 64] {
-            let retained = window.is_none() || from == 64;
-            assert_eq!(store.pin(&signers, from).is_ok(), retained);
+        for (from, start) in [(32, second), (64, third)] {
+            let retained = archive || from == 64;
+            assert_eq!(holds(&store, &signers, from), archive);
+            assert_eq!(holds(&store, &signers, start), retained);
             if retained {
                 let _ =
                     store.pin(&Kind::Storage(Storage::Changes(Entry::Extrinsics)), from).unwrap();
             }
         }
         assert_eq!(holds(&store, &keys, 29), window.is_none());
-        assert_eq!(store.pin(&signers, 29).is_ok(), window.is_none());
+        assert_eq!(holds(&store, &signers, 29), archive);
         let _ = store.pin(&Kind::Storage(Storage::Snapshot(entry("Later"))), 29).unwrap();
         assert!(
             store
@@ -1631,16 +1631,38 @@ fn lookup_rows(
         .unwrap();
     let budget = crate::budget();
     let prepared = store
-        .prepare_lookup(Arc::new(history), index(), Occurrence::Keys, blocks, &budget, &|| true)
+        .prepare_lookup(
+            Arc::new(history),
+            index(),
+            Occurrence::Keys,
+            blocks.clone(),
+            &budget,
+            &|| true,
+        )
         .unwrap();
-    let mut charge = budget.charge(0).unwrap();
-    let mut rows = prepared
-        .rows(prefix, usize::MAX, &mut charge, &|| true)
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+    let (mut rows, _) =
+        lookup_candidates(&prepared, blocks, prefix, usize::MAX, &mut budget.charge(0).unwrap());
     rows.sort_unstable_by(|left, right| (left.key(), left.block).cmp(&(right.key(), right.block)));
     rows
+}
+
+fn lookup_candidates(
+    prepared: &shukuzo_store::import::Index,
+    blocks: RangeInclusive<u32>,
+    prefix: &[u8],
+    limit: usize,
+    charge: &mut shukuzo_core::memory::Charge,
+) -> (Vec<shukuzo_store::file::Row>, u64) {
+    let mut cursor = prepared
+        .cursor_in(blocks, prefix, shukuzo_store::import::Direction::Forward, limit, charge)
+        .unwrap();
+    let mut rows = Vec::new();
+    while let Some(item) = cursor.advance(prepared, charge) {
+        let (row, held) = item.unwrap();
+        charge.absorb(held);
+        rows.push(row);
+    }
+    (rows, cursor.read_bytes())
 }
 
 /// Prepares the account index over `blocks` at `head` as a query does.
@@ -1949,15 +1971,10 @@ fn query_index_preparation_is_complete_bounded_and_reuses_exact_sources() {
                 &|| true,
             )
             .expect("open blocks prepare within a lookup's own budget");
-        assert_eq!(complete.entry(), &index());
-        assert_eq!(complete.blocks(), blocks);
-        assert_eq!(complete.files().count(), 0, "open blocks have no files");
         let mut charge = lookup.charge(0).unwrap();
-        let mut rows = complete
-            .rows(&[], usize::MAX, &mut charge, &|| true)
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        let (mut rows, bytes) =
+            lookup_candidates(&complete, blocks.clone(), &[], usize::MAX, &mut charge);
+        assert_eq!(bytes, 0, "open blocks read no files");
         rows.sort_unstable_by(|left, right| {
             (left.key(), left.block).cmp(&(right.key(), right.block))
         });
@@ -2089,27 +2106,7 @@ fn overlapping_event_index_preparations_survive_reopen() {
         let complete = prepare(store, capture(store), 12..=15);
         let prefix = account.as_slice().encode();
         let mut charge = budget.charge(0).unwrap();
-        let rows = complete
-            .rows(&prefix, 32, &mut charge, &|| true)
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        let mut scanned = Vec::new();
-        let mut cursor = complete
-            .cursor_in(
-                Occurrence::Events,
-                12..=15,
-                &prefix,
-                shukuzo_store::import::Direction::Forward,
-                32,
-                &charge,
-            )
-            .unwrap();
-        while let Some(item) = cursor.advance(&complete, &charge) {
-            scanned.push(item.unwrap().0);
-        }
-        assert_eq!(scanned, rows, "directed read and prefix candidates of open blocks");
-        rows
+        lookup_candidates(&complete, 12..=15, &prefix, 32, &mut charge).0
     };
     let (_clean_dir, clean, _) = import();
     let expected = read(&clean);

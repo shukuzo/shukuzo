@@ -11,8 +11,8 @@ use crate::{Store, StoreError};
 )]
 impl Store {
     /// Records every frozen generation that ends at or before `through` in one transaction. Each
-    /// generation's segments reach stable storage before the next is prepared, so the workspace
-    /// stays one segment; the transaction then records them all with one sweep of the held maps.
+    /// generation's segments reach stable storage before the next is prepared. The batch's
+    /// occurrence rows go straight into their final spans before the same record.
     /// Their blocks are released after installation, before another drain can start. Flat rows
     /// wait for the range's close. The closing owner admits nothing.
     pub(crate) fn drain(
@@ -33,6 +33,7 @@ impl Store {
         let published = self.core.published.load_full();
         let mut drained = published.published.drained_merkle.clone();
         let mut written = Vec::new();
+        let mut sources = Vec::with_capacity(frozen.len());
         for live in &frozen {
             // reason: only the closing owner clears a frozen generation, after recording it.
             let source = live
@@ -41,17 +42,13 @@ impl Store {
                 .expect("a frozen generation keeps its payloads until its drain");
             let segment = crate::close::segment::write(self, source.changes(), &drained)?;
             written.extend(segment);
-            crate::close::occurrences::write(
-                self,
-                &published,
-                &source,
-                &crate::file::Range::Changes(live.blocks.clone()),
-                &mut written,
-            )?;
             for changes in source.changes() {
                 drained = crate::state::successor(&drained, changes.merkle_delta())?;
             }
+            sources.push(source);
         }
+        crate::close::occurrences::write(self, &published, &sources, &mut written)?;
+        drop(sources);
         crate::close::synced(&self.core.directory, &self.core.writes);
         let removed = self.removals(&written)?;
         // reason: minting the segments' identities needs the files lock; readers hold their

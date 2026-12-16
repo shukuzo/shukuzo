@@ -726,13 +726,6 @@ impl PageIndex {
     }
 }
 
-/// A share of one decoded page.
-#[derive(Debug)]
-pub(crate) struct Share {
-    pub page: Arc<[u8]>,
-    pub range: core::ops::Range<usize>,
-}
-
 /// Bytes a run or value borrows from a decoded page, or owns when it spans pages.
 #[derive(Debug, Clone)]
 enum Held {
@@ -785,8 +778,8 @@ impl WalkedBytes {
 /// drops its length; a body keeps its state version's tag (1 V0, 2 V1) and its encoded
 /// extrinsics; a header with its tagged justifications is one plain value. Checks the row
 /// against its kind as the payload kinds define it: a Merkle key is a canonical entry, an Index
-/// value is present-empty, a header or body row's key is its block and a body is one encoded
-/// extrinsic sequence.
+/// value is present, plain and not empty, a header or body row's key is its block and a body is
+/// one encoded extrinsic sequence.
 pub(crate) fn stored<'payload>(
     kind: PayloadKind,
     key: &[u8],
@@ -3062,7 +3055,7 @@ impl<'file> Pages<'file> {
         first: u32,
         span: core::ops::Range<usize>,
         part: usize,
-    ) -> Result<Option<Share>, StoreError> {
+    ) -> Result<Option<Held>, StoreError> {
         let core::ops::Range { start, end } = span;
         let from = ((start / PAGE + part) * PAGE).max(start);
         let to = ((start / PAGE + part + 1) * PAGE).min(end);
@@ -3074,7 +3067,7 @@ impl<'file> Pages<'file> {
         if page.len() < skip + (to - from) {
             return Err(StoreError::MalformedPage);
         }
-        Ok(Some(Share { page, range: skip..skip + (to - from) }))
+        Ok(Some(Held::Page { page, range: skip..skip + (to - from) }))
     }
 
     /// The stored value `span` of a long run whose value pages start at `first`: a share of its
@@ -3672,43 +3665,50 @@ impl Run<'_, '_> {
         self.pages.versions_of(self.decoding, &mut self.loaded)
     }
 
-    /// Part `part` of inline version `version`'s stored value, its tag first: the share of one
-    /// page, so a value spanning value pages is read one page at a time; `None` past its last.
-    pub(crate) fn inline_part(
+    /// Lends a stored value, tag first, directly from its decoded pages.
+    pub(crate) fn inline_parts<F: FnMut(&[u8]) -> Result<(), StoreError>>(
         &mut self,
         version: usize,
-        part: usize,
-    ) -> Result<Option<Share>, StoreError> {
-        let result = (|| {
-            let bytes = self.loaded.held.bytes();
-            let header = &self.loaded.header;
-            let (start, end) = (
-                raw::host_len(header.start(bytes, version))?,
-                raw::host_len(header.end(bytes, version))?,
-            );
-            let found = match self.loaded.values {
-                Values::Inline(_) if part > 0 => None,
-                Values::Inline(values) => match &self.loaded.held {
-                    Held::Page { page, range } => {
-                        let at = range.start + values;
-                        Some(Share { page: Arc::clone(page), range: at + start..at + end })
-                    }
-                    Held::Owned(_) => unreachable!("an inline run's bytes are one page's"),
-                },
+        mut write: F,
+    ) -> Result<(), StoreError> {
+        let span = self.loaded.inline_span(version).map_err(|error| self.pages.error(error))?;
+        if span.is_empty() {
+            return Ok(());
+        }
+        let mut part = 0;
+        // Bound: consume one page at a time until the end of the value.
+        loop {
+            let share;
+            let bytes = match self.loaded.values {
+                Values::Inline(at) => {
+                    // reason: the parsed header bounds every inline value inside its entry.
+                    self.loaded
+                        .held
+                        .bytes()
+                        .get(at + span.start..at + span.end)
+                        .expect("an inline value lies in the decoded entry")
+                }
                 Values::Paged(first) => {
-                    self.pages.paged_part(self.decoding, first, start..end, part)?
+                    let Some(held) = self
+                        .pages
+                        .paged_part(self.decoding, first, span.clone(), part)
+                        .map_err(|error| self.pages.error(error))?
+                    else {
+                        return Ok(());
+                    };
+                    share = held;
+                    share.bytes()
                 }
             };
-            let found = found.filter(|share| !share.range.is_empty());
-            if let Some(share) = &found
-                && part == 0
-                && !matches!(share.page.get(share.range.start), Some(1 | 2))
-            {
-                return Err(StoreError::InvalidTag);
+            if part == 0 && !matches!(bytes.first(), Some(1 | 2)) {
+                return Err(self.pages.error(StoreError::InvalidTag));
             }
-            Ok(found)
-        })();
-        result.map_err(|error| self.pages.error(error))
+            write(bytes)?;
+            if matches!(self.loaded.values, Values::Inline(_)) {
+                return Ok(());
+            }
+            part += 1;
+        }
     }
 }
 
@@ -3721,6 +3721,51 @@ fn value_pages(first: u32, start: usize, end: usize) -> core::ops::Range<usize> 
 /// The bytes `start..end` of an array in its decoded array `page`.
 fn array_in(page: &[u8], start: u16, end: u16) -> &[u8] {
     page.get(usize::from(start)..usize::from(end)).expect("a resolved array lies inside its page")
+}
+
+/// A complete occurrence entry per step, sharing a decoder across merge inputs.
+pub(crate) struct Members<'pin> {
+    pin: &'pin crate::pin::Pin<'pin>,
+    part: Arc<crate::pin::CheckedRegion>,
+    pages: Pages<'pin>,
+    current: Option<Loaded>,
+}
+
+impl<'pin> Members<'pin> {
+    pub(crate) fn open(
+        pin: &'pin crate::pin::Pin<'pin>,
+        first: &[u8],
+        decoding: &mut Decoding,
+    ) -> Result<Self, StoreError> {
+        let (part, opening) = pin.part(&Bound::Included(first))?;
+        let mut pages = pin.opened(&part, opening, pin.region_bytes(&part)?)?;
+        let current = pages
+            .walk_from(decoding, &Bound::Unbounded)?
+            .map(|at| pages.placed(decoding, at))
+            .transpose()?;
+        Ok(Self { pin, part, pages, current })
+    }
+
+    pub(crate) fn key(&self) -> Option<&[u8]> {
+        self.current.as_ref().map(Loaded::key)
+    }
+
+    pub(crate) fn consume<F: FnOnce(&mut Run<'_, '_>) -> Result<(), StoreError>>(
+        &mut self,
+        decoding: &mut Decoding,
+        write: F,
+    ) -> Result<(), StoreError> {
+        // reason: the merge queues only a positioned input.
+        let loaded = self.current.take().expect("a queued member has an entry");
+        let next = loaded.next;
+        write(&mut Run { pages: &mut self.pages, decoding, loaded })?;
+        if let Some(at) = next {
+            self.current = Some(self.pages.placed(decoding, at)?);
+        } else if let Some(first) = self.part.next_part() {
+            *self = Self::open(self.pin, first, decoding)?;
+        }
+        Ok(())
+    }
 }
 
 /// Runs in key order from a bound, page by page, decoding with the one [`Decoding`] it owns.

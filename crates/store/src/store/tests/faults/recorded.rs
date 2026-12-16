@@ -953,7 +953,6 @@ fn prepared_index(
             &|| true,
         )
         .unwrap();
-    assert_eq!(prepared.blocks(), *blocks);
     let keys = Kind::Storage(file::Storage::Changes(
         crate::import::Occurrence::Keys.entry(index).unwrap(),
     ));
@@ -968,9 +967,14 @@ fn prepared_index(
             (!covered.is_empty()).then_some(covered)
         })
         .collect::<Vec<_>>();
-    assert_eq!(prepared.files().map(|(_, range)| range).collect::<Vec<_>>(), expected);
+    assert_eq!(
+        crate::import::index::prepare::tests::files(&prepared, blocks.clone())
+            .map(|(_, range)| range)
+            .collect::<Vec<_>>(),
+        expected
+    );
     let mut charge = budget.charge(0).unwrap();
-    prepared.rows(&[], usize::MAX, &mut charge, &|| true).unwrap().map(Result::unwrap).collect()
+    crate::import::index::prepare::tests::collect(&prepared, &[], usize::MAX, &mut charge).unwrap()
 }
 
 #[test]
@@ -1280,8 +1284,8 @@ fn drain_publications_are_atomic() {
         paths
     });
     assert_eq!(paths.len(), 2, "drain synchronization census: {sites:?}");
-    // Each generation synchronizes Changes, Merkle and both index files before the directory.
-    assert_eq!(paths.get("crates/store/src/close.rs"), Some(&(4 * u64::from(GENERATIONS) + 1)));
+    // Changes and Merkle per generation, two Index files for the batch and one directory.
+    assert_eq!(paths.get("crates/store/src/close.rs"), Some(&(2 * u64::from(GENERATIONS) + 3)));
     let database_calls =
         paths.get("crates/store/src/store.rs").copied().expect("drain database synchronization");
     assert!(database_calls >= 2, "two-phase database synchronization per record: {sites:?}");

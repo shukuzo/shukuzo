@@ -199,28 +199,32 @@ fn executed_substitute_owns_persisted_facts() {
         read.open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("slot-durations")).unwrap();
     assert!(durations.get(sp_crypto_hashing::blake2_256(&original)).unwrap().is_none());
     assert_eq!(durations.get(selected.code().hash()).unwrap().unwrap().value(), [1]);
-    #[expect(clippy::type_complexity, reason = "the persisted runtime fact inventory")]
-    let ((_, selected, responses), aura): (
-        (
-            sp_version::RuntimeVersion,
-            Option<
-                Result<
-                    (shukuzo_store::code::declared::Resolution, Vec<u8>),
-                    shukuzo_store::code::declared::Unread,
-                >,
+    let hash = selected.code().hash();
+    let (_, selection, aura) = shukuzo_core::scale::decode_all::<(
+        sp_version::RuntimeVersion,
+        Option<
+            Result<
+                (shukuzo_store::code::declared::Resolution, Option<u32>),
+                shukuzo_store::code::declared::Unread,
             >,
-            Vec<((String, Vec<u8>), Vec<u8>)>,
-        ),
+        >,
         Option<Vec<u8>>,
-    ) = shukuzo_core::scale::decode_all(row.value()).unwrap();
-    let (resolution, typed) = selected.unwrap().unwrap();
-    assert_eq!(resolution.unwrap().identity, sp_core::blake2_256(&typed));
+    )>(row.value())
+    .unwrap();
+    let (resolution, version) = selection.unwrap().unwrap();
+    assert_eq!(version, None);
     assert!(aura.is_none());
-    assert_eq!(responses.len(), 1);
-    let ((method, input), original_response) = &responses[0];
-    assert_eq!(method, "Metadata_metadata");
-    assert_eq!(input, b"");
-    assert_eq!(*original_response, sp_core::OpaqueMetadata::new(typed).encode());
+    let responses = read
+        .open_table(redb::TableDefinition::<([u8; 32], u8, u32), &[u8]>::new("runtime-responses"))
+        .unwrap();
+    assert!(responses.get((sp_crypto_hashing::blake2_256(&original), 1, 0)).unwrap().is_none());
+    let mut calls = responses.range((hash, 0, 0)..=(hash, u8::MAX, u32::MAX)).unwrap();
+    let (key, original_response) = calls.next().unwrap().unwrap();
+    assert!(calls.next().is_none());
+    assert_eq!(key.value(), (hash, 1, 0));
+    let typed = shukuzo_core::scale::decode_all::<Vec<u8>>(original_response.value()).unwrap();
+    assert_eq!(resolution.unwrap().identity, sp_core::blake2_256(&typed));
+    assert_eq!(original_response.value(), sp_core::OpaqueMetadata::new(typed).encode());
     assert_eq!(
         (levels::logged_calls(original_target), levels::logged_calls(executed_target)),
         (0, 1)

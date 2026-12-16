@@ -1,6 +1,7 @@
 //! The packed container of SHUKUZO 3.11: a file's binding, its regions, their directory and
 //! the footer that declares them.
 
+use core::ops::Bound;
 use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::sync::Arc;
@@ -303,6 +304,10 @@ impl RegionKey {
         Self { entry: None, role: RegionRole::Dictionary, from: domain.first }
     }
 
+    pub(crate) fn is_index(&self) -> bool {
+        self.role.physical() == Some(crate::file::packed::Kind::Index)
+    }
+
     pub(crate) fn validate(&self, domain: Domain) -> Result<(), StoreError> {
         let starts = match self.role {
             RegionRole::Snapshot | RegionRole::IndexSnapshot => {
@@ -337,12 +342,27 @@ impl RegionKey {
         }
         Ok(())
     }
+
+    /// The part of an Index fence after the region key, borrowed from the directory page.
+    fn first<'page>(
+        &self,
+        input: &mut &'page [u8],
+        tail: usize,
+    ) -> Result<&'page [u8], StoreError> {
+        if !self.is_index() {
+            return Ok(&[]);
+        }
+        let length = input.len().checked_sub(tail).ok_or(StoreError::MalformedPage)?;
+        crate::file::raw::field(input, length)
+    }
 }
 
 /// A checked region descriptor. Navigation offsets inside it are relative to its base.
 #[derive(Debug, Clone)]
 pub(crate) struct Region {
     pub key: RegionKey,
+    /// The first row key after an Index cut, empty for a region's first or only part.
+    pub first: Vec<u8>,
     pub base: u64,
     pub length: u64,
     pub format: Format,
@@ -366,10 +386,20 @@ pub(crate) enum Format {
 }
 
 impl Region {
+    /// A framed member is prefix-free, so appending its big-endian version orders the pair.
+    pub(crate) fn position(member: &[u8], version: u32) -> Result<Vec<u8>, StoreError> {
+        let mut first = Vec::new();
+        crate::file::raw::reserve(&mut first, member.len() + size_of::<u32>())?;
+        first.extend_from_slice(member);
+        first.extend(version.to_be_bytes());
+        Ok(first)
+    }
+
     pub(crate) fn read(input: &mut &[u8]) -> Result<Self, StoreError> {
         // reason: the descriptor allocation bound is checked before SCALE can allocate an entry.
         let limit = descriptor_memory(input.len())?;
         let key = RegionKey::decode_with_mem_limit(input, limit)?;
+        let first = Vec::from(key.first(input, REGION_DESCRIPTOR_BYTES)?);
         if key.role == RegionRole::Dictionary {
             let base = crate::file::raw::u64le(input)?;
             let length = crate::file::raw::u64le(input)?;
@@ -377,6 +407,7 @@ impl Region {
             let crc = u32::decode(input)?;
             return Ok(Self {
                 key,
+                first,
                 base,
                 length,
                 format: Format::Dictionary { domain, sections: [(length, crc)] },
@@ -385,11 +416,18 @@ impl Region {
         let base = crate::file::raw::u64le(input)?;
         let length = crate::file::raw::u64le(input)?;
         let descriptor = Descriptor::read(input, key.role.payload())?;
-        Ok(Self { key, base, length, format: Format::Paged { descriptor } })
+        Ok(Self { key, first, base, length, format: Format::Paged { descriptor } })
+    }
+
+    pub(crate) fn fence_len(&self) -> usize {
+        self.key.encoded_size() + if self.key.is_index() { self.first.len() } else { 0 }
     }
 
     pub(crate) fn encode_to(&self, bytes: &mut Vec<u8>) {
         self.key.encode_to(bytes);
+        if self.key.is_index() {
+            bytes.extend_from_slice(&self.first);
+        }
         match &self.format {
             Format::Paged { descriptor } => {
                 self.base.encode_to(bytes);
@@ -481,52 +519,74 @@ fn widen(value: u32) -> usize {
     usize::try_from(value).expect("a u32 fits in usize on every target")
 }
 
-/// The region of `key` among the `count` records of a leaf page, if the page holds it.
-fn leaf_region(
-    input: &mut &[u8],
-    count: u32,
-    key: &RegionKey,
-    charge: &mut Workspace,
-) -> Result<Option<Region>, StoreError> {
-    for _ in 0..count {
-        let len = widen(crate::file::raw::u32le(input)?);
-        let mut encoded = crate::file::raw::field(input, len)?;
-        let memory = descriptor_memory(len)?;
-        charge.hold(memory)?;
-        let region = Region::read(&mut encoded)?;
-        match region.key.cmp(key) {
-            core::cmp::Ordering::Equal => return Ok(Some(region)),
-            core::cmp::Ordering::Greater => return Ok(None),
-            core::cmp::Ordering::Less => charge.release(memory),
-        }
+/// Whether a part starts after the sought key or at an excluded upper bound.
+pub(crate) fn beyond(first: &[u8], bound: &Bound<&[u8]>) -> bool {
+    match *bound {
+        Bound::Included(key) => first > key,
+        Bound::Excluded(key) => first >= key,
+        Bound::Unbounded => false,
     }
-    Ok(None)
 }
 
-/// The last child among the `count` records of a branch page whose fence is at or before `key`.
-fn branch_child(
-    input: &mut &[u8],
-    count: u32,
-    key: &RegionKey,
-    charge: &mut Workspace,
-) -> Result<Option<DirectoryRoot>, StoreError> {
-    let mut chosen = None;
-    for _ in 0..count {
-        let child = DirectoryRoot::decode(input)?;
-        let len = widen(crate::file::raw::u32le(input)?);
-        let mut encoded = crate::file::raw::field(input, len)?;
-        let memory = descriptor_memory(len)?;
-        charge.hold(memory)?;
-        let fence = RegionKey::decode_with_mem_limit(&mut encoded, memory)?;
-        let before = fence <= *key;
-        drop(fence);
-        charge.release(memory);
-        if !before {
-            break;
+/// The child or record at the greatest fence within the bound.
+enum Target<'page> {
+    Child(DirectoryRoot),
+    Record(&'page [u8]),
+}
+
+struct Search<'key> {
+    key: &'key RegionKey,
+    bound: &'key Bound<&'key [u8]>,
+    /// A nearer right neighbour on the path supersedes the one from an ancestor.
+    next: Option<Vec<u8>>,
+}
+
+impl Search<'_> {
+    fn select<'page>(
+        &mut self,
+        page: &'page [u8],
+        height: u8,
+        charge: &mut Workspace,
+    ) -> Result<Option<Target<'page>>, StoreError> {
+        let mut input = page;
+        let _ = crate::file::raw::field(&mut input, 1)?;
+        let count = crate::file::raw::u32le(&mut input)?;
+        let mut chosen = None;
+        for _ in 0..count {
+            let child = if height == 1 { None } else { Some(DirectoryRoot::decode(&mut input)?) };
+            let len = widen(crate::file::raw::u32le(&mut input)?);
+            let encoded = crate::file::raw::field(&mut input, len)?;
+            let memory = descriptor_memory(len)?;
+            charge.hold(memory)?;
+            let mut bytes = encoded;
+            let fence = RegionKey::decode_with_mem_limit(&mut bytes, memory)?;
+            let order = fence.cmp(self.key);
+            let tail = if height == 1 { REGION_DESCRIPTOR_BYTES } else { 0 };
+            let first = fence.first(&mut bytes, tail)?;
+            drop(fence);
+            charge.release(memory);
+            if order.is_gt() {
+                break;
+            }
+            if order.is_eq() && beyond(first, self.bound) {
+                if let Some(previous) = self.next.take() {
+                    charge.release(previous.len());
+                }
+                charge.hold(first.len())?;
+                self.next = Some(Vec::from(first));
+                break;
+            }
+            if let Some(root) = child {
+                chosen = Some(Target::Child(root));
+            } else if order.is_eq() {
+                chosen = Some(Target::Record(encoded));
+                if !self.key.is_index() {
+                    break;
+                }
+            }
         }
-        chosen = Some(child);
+        Ok(chosen)
     }
-    Ok(chosen)
 }
 
 /// Opens a packed physical file without holding its directory in memory. The caller supplies
@@ -561,60 +621,7 @@ impl Directory {
         crate::file::packed::Binding::read(&bytes, chain, blocks_per_file)
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.footer.count == 0
-    }
-
-    /// Finds the descriptor for one complete directory key, reading one page per level.
-    pub(crate) fn get(
-        &mut self,
-        file: &File,
-        key: &RegionKey,
-    ) -> Result<Option<Region>, StoreError> {
-        if self.is_empty() {
-            return Ok(None);
-        }
-        let mut charge = Workspace::bounded(self.budget);
-        charge.hold(PACKED_FOOTER)?;
-        let mut root = self.footer.root;
-        for height in (1..=self.footer.height).rev() {
-            let page = self.page(file, root, &mut charge)?;
-            let mut input = page.as_slice();
-            let _ = crate::file::raw::field(&mut input, 1)?;
-            let count = crate::file::raw::u32le(&mut input)?;
-            if height == 1 {
-                return leaf_region(&mut input, count, key, &mut charge);
-            }
-            let Some(child) = branch_child(&mut input, count, key, &mut charge)? else {
-                return Ok(None);
-            };
-            root = child;
-            charge.release(page.len());
-        }
-        Ok(None)
-    }
-
-    /// Visits descriptors from the opened directory, checking page CRCs on read.
-    pub(crate) fn visit<F: FnMut(Region) -> Result<(), StoreError>>(
-        &mut self,
-        file: &File,
-        mut visit: F,
-    ) -> Result<(), StoreError> {
-        if self.is_empty() {
-            return Ok(());
-        }
-        let mut charge = Workspace::bounded(self.budget);
-        charge.hold(PACKED_FOOTER)?;
-        self.visit_page(
-            file,
-            self.footer.root,
-            Depth(u16::from(self.footer.height)),
-            &mut charge,
-            &mut visit,
-        )
-    }
-
-    fn read_declaration(
+    pub(crate) fn read_declaration(
         file: &File,
         identity: &crate::File,
         footer_crc: u32,
@@ -659,6 +666,60 @@ impl Directory {
             return Err(StoreError::MalformedPage);
         }
         Ok((directory, binding))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.footer.count == 0
+    }
+
+    /// Finds a part and its upper fence by reading one page per level.
+    pub(crate) fn get(
+        &mut self,
+        file: &File,
+        key: &RegionKey,
+        bound: &Bound<&[u8]>,
+    ) -> Result<Option<crate::pin::CheckedRegion>, StoreError> {
+        if self.is_empty() {
+            return Ok(None);
+        }
+        let mut charge = Workspace::bounded(self.budget);
+        charge.hold(PACKED_FOOTER)?;
+        let mut root = self.footer.root;
+        let mut search = Search { key, bound, next: None };
+        for height in (1..=self.footer.height).rev() {
+            let page = self.page(file, root, &mut charge)?;
+            match search.select(&page, height, &mut charge)? {
+                Some(Target::Child(child)) => root = child,
+                Some(Target::Record(encoded)) => {
+                    charge.hold(descriptor_memory(encoded.len())?)?;
+                    let region = Region::decode(encoded, self.footer.domain)?;
+                    return Ok(Some(crate::pin::CheckedRegion::new(region, search.next)));
+                }
+                None => return Ok(None),
+            }
+            charge.release(page.len());
+        }
+        Ok(None)
+    }
+
+    /// Visits descriptors from the opened directory, checking page CRCs on read.
+    pub(crate) fn visit<F: FnMut(Region) -> Result<(), StoreError>>(
+        &mut self,
+        file: &File,
+        mut visit: F,
+    ) -> Result<(), StoreError> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        let mut charge = Workspace::bounded(self.budget);
+        charge.hold(PACKED_FOOTER)?;
+        self.visit_page(
+            file,
+            self.footer.root,
+            Depth(u16::from(self.footer.height)),
+            &mut charge,
+            &mut visit,
+        )
     }
 
     fn page(
@@ -726,7 +787,7 @@ impl Directory {
         let mut bytes: u64 = 0;
         let mut largest: u32 = 0;
         let mut levels = [None; DIRECTORY_HEIGHT];
-        let mut previous: Option<RegionKey> = None;
+        let mut previous: Option<(RegionKey, Vec<u8>)> = None;
         let mut key_bytes: usize = 0;
         if self.footer.count != 0 {
             let domain = self.footer.domain;
@@ -743,12 +804,13 @@ impl Directory {
                     let decoded = descriptor_memory(encoded.len())?;
                     page_charge.hold(decoded)?;
                     let region = Region::decode(encoded, domain)?;
-                    let first = crate::file::raw::field(&mut &*encoded, region.key.encoded_size())?;
+                    let first = crate::file::raw::field(&mut &*encoded, region.fence_len())?;
                     if expected.is_some_and(|fence| fence != first) {
                         return Err(StoreError::MalformedPage);
                     }
-                    if let Some(key) = &previous
-                        && (key >= &region.key || !region.key.role.follows(key.role))
+                    if let Some((key, prior)) = &previous
+                        && ((key, prior) >= (&region.key, &region.first)
+                            || !region.key.role.follows(key.role))
                     {
                         return Err(StoreError::InvalidOrder);
                     }
@@ -761,7 +823,7 @@ impl Directory {
                     }
                     page_charge.release(key_bytes);
                     key_bytes = decoded;
-                    previous = Some(region.key);
+                    previous = Some((region.key, region.first));
                     largest = largest.max(crate::file::raw::length(encoded.len())?);
                     count = crate::file::raw::add(count, 1)?;
                     Ok(())
@@ -895,6 +957,7 @@ pub(crate) struct Location<'location> {
     pub domain: Domain,
     /// The key of the region sought.
     pub key: &'location RegionKey,
+    pub bound: Bound<&'location [u8]>,
 }
 
 /// Finds the region `location` names in the directory of the kept file `identity`, reading only
@@ -908,11 +971,8 @@ pub(crate) fn find_region(
 ) -> Result<(Option<Arc<crate::pin::CheckedRegion>>, Reads), StoreError> {
     let (region, reads) = directory_region(file, location, budget)
         .map_err(|error| crate::file::raw::local_error(identity, Some(checked), error))?;
-    let region = region.map(|region| {
-        checked
-            .lock()
-            .record_region(&identity.hash(), Arc::new(crate::pin::CheckedRegion::new(region)))
-    });
+    let region =
+        region.map(|region| checked.lock().record_region(&identity.hash(), Arc::new(region)));
     Ok((region, reads))
 }
 
@@ -921,13 +981,13 @@ fn directory_region(
     file: &crate::file::Input<'_>,
     location: Location<'_>,
     budget: usize,
-) -> Result<(Option<Region>, Reads), StoreError> {
+) -> Result<(Option<crate::pin::CheckedRegion>, Reads), StoreError> {
     let input = file.file()?;
-    let Location { footer, domain, key } = location;
+    let Location { footer, domain, key, bound } = location;
     if footer.domain != domain {
         return Err(StoreError::MalformedPage);
     }
     let mut directory = Directory { footer, budget, reads: Reads::default() };
-    let region = directory.get(input, key)?;
+    let region = directory.get(input, key, &bound)?;
     Ok((region, directory.reads))
 }

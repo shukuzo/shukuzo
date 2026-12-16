@@ -46,7 +46,7 @@ pub(crate) fn slot<'map, T>(
 }
 
 /// The schemas typing `blocks`: genesis by its own code, and each block by the code that executed
-/// it, whose metadata is derived where `runtimes/3` lacks it on the instance that executed the
+/// it. Missing metadata is derived on the instance that executed the
 /// run's last block in `blocks`, under the `:heappages` that `heap_pages` reads at its parent.
 pub(crate) fn prepared<F: Fn(u32) -> Result<Option<u64>, StoreError>>(
     state: &[crate::code::Run],

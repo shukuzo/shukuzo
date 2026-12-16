@@ -155,6 +155,14 @@ pub(crate) fn segment(rows: &[Row], domain: Domain) -> (std::fs::File, Descripto
     )
 }
 
+struct Single;
+
+impl paged::write::Cut for Single {
+    fn cut(&mut self, _: Descriptor, _: &[u8], _: u32) -> Result<(), StoreError> {
+        unreachable!("the fixture holds a single part")
+    }
+}
+
 /// Writes one region at offset 0 and `dictionary` after it.
 fn region(
     dictionary: &[u8],
@@ -172,6 +180,7 @@ fn region(
         &mut compression,
         &Writing { kind, domain, arrays },
         source,
+        &mut Single,
     )
     .unwrap();
     std::io::Write::write_all(&mut file, dictionary).unwrap();
@@ -2460,6 +2469,7 @@ fn paged_writer_refuses_invalid_rows_and_layouts() {
             &mut compression,
             layout,
             Source::Rows(&mut |sink| rows.iter().cloned().try_for_each(&mut *sink)),
+            &mut Single,
         );
         (result, output)
     };

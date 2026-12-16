@@ -1851,21 +1851,7 @@ fn runtime_facts_follow_the_kept_code_identities() {
         // reason: removal reads the facts of the codes it keeps, so each row is the one a code
         // that was never asked for its metadata has.
         let version = runtime::version("pruned", 1, 1, &[("Core", 4)]);
-        let calls = Vec::<((String, Vec<u8>), Vec<u8>)>::new();
-        let row = (
-            (
-                version,
-                None::<
-                    Result<
-                        (crate::code::declared::Resolution, Vec<u8>),
-                        crate::code::declared::Unread,
-                    >,
-                >,
-                calls,
-            ),
-            None::<Vec<u8>>,
-        )
-            .encode();
+        let row = (version, None::<()>, None::<Vec<u8>>).encode();
         let duration = crate::code::declared::Duration::None.encode();
         let mut durations = write.open_table(crate::runtime::DURATIONS).unwrap();
         let mut facts = write.open_table(crate::runtime::PREPARED).unwrap();

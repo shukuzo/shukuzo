@@ -18,7 +18,6 @@ use crate::{error, history, relation};
 
 pub(crate) struct Prepared {
     index: Index,
-    occurrence: Occurrence,
     seeks: Vec<Seek>,
     charge: Charge,
 }
@@ -84,7 +83,7 @@ impl Prepared {
             }
             Err(error) => return Err(error::external("lookup")(error)),
         };
-        Ok(Self { index, occurrence, seeks, charge })
+        Ok(Self { index, seeks, charge })
     }
 
     /// An owned cursor advancing one matched posting row per call across seeks and files.
@@ -146,7 +145,7 @@ pub(crate) struct PostingCursor {
 }
 
 struct PostingSeek {
-    cursor: import::Candidates<(), (), ()>,
+    cursor: import::Candidates,
     counted: u64,
     seek: usize,
     names: Option<(RangeInclusive<u32>, Resolved, Charge)>,
@@ -227,7 +226,6 @@ impl PostingCursor {
                 }
             }
             let cursor = self.prepared.index.cursor_in(
-                self.prepared.occurrence,
                 blocks,
                 &selected.prefix,
                 self.direction,

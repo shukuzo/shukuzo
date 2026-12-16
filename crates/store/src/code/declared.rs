@@ -529,8 +529,8 @@ impl History {
 
 /// The runtimes of the code that `identity` names from state `block`, each with the state it is
 /// selected from, below `until`: the recorded code, replaced where the chain's substitute names
-/// its spec (see `code::replaced`). The metadata a selected code lacks in `runtimes/3` is derived from
-/// its blob and recorded in `write`.
+/// its spec (see `code::replaced`). Missing metadata is derived from the selected code's blob
+/// and recorded in `write`.
 fn boundaries<B: AsRef<[u8]>, F: FnOnce() -> Result<Option<B>, StoreError>>(
     write: &WriteTransaction,
     store: &Store,
@@ -566,7 +566,7 @@ fn boundaries<B: AsRef<[u8]>, F: FnOnce() -> Result<Option<B>, StoreError>>(
 /// Brings the declaration history to the code that `write` records at `block`: the runtimes
 /// selected from that state are decided against the one before them, and the first runtime
 /// after them against theirs, so one rule serves a code recorded at the head and one recorded
-/// below another. The metadata `runtimes/3` lacks for the code is derived from `blob`.
+/// below another. Missing metadata is derived from `blob`.
 pub(crate) fn admit<B: AsRef<[u8]>, F: FnOnce() -> Result<Option<B>, StoreError>>(
     write: &WriteTransaction,
     store: &Store,
@@ -593,7 +593,7 @@ pub(crate) fn admit<B: AsRef<[u8]>, F: FnOnce() -> Result<Option<B>, StoreError>
 
 /// Derives the whole declaration history from the codes `write` records, as [`admit`] decides
 /// each: for a store that held none, and for one that forgot a code, where no row may name it.
-/// A code whose facts `runtimes/3` lacks is read from the state that holds it.
+/// A code whose facts `runtimes` lacks is read from the state that holds it.
 pub(crate) fn fold(write: &WriteTransaction, store: &Store) -> Result<(), StoreError> {
     let mut codes = Vec::new();
     for row in write.open_table(history::IDENTITIES)?.iter()? {

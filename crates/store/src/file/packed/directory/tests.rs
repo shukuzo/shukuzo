@@ -10,7 +10,7 @@ impl Region {
         length: u64,
         format: Format,
     ) -> Result<Self, StoreError> {
-        let region = Self { key, base: 0, length, format };
+        let region = Self { key, first: Vec::new(), base: 0, length, format };
         let mut bytes = Vec::new();
         region.encode_to(&mut bytes);
         Self::decode(&bytes, region.domain())

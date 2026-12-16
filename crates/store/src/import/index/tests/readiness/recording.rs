@@ -232,7 +232,6 @@ fn drain_records_each_available_membership_interval() {
             [
                 BELOW_STARTING + 1 + u32::from(occurrence == Occurrence::Keys),
                 2 * BELOW_FILE,
-                3 * BELOW_FILE,
                 4 * BELOW_FILE
             ],
             "{kind:?}"

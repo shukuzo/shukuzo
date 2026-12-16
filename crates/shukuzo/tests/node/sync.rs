@@ -790,18 +790,18 @@ fn queued_upgrade_executes_new_code_and_keeps_both_facts() {
                     .open_table(redb::TableDefinition::<[u8; 32], &[u8]>::new("slot-durations"))
                     .unwrap();
                 let outcomes = [(0_u8, 6000_u64).encode(), (2_u8, 12000_u64, 6000_u64).encode()];
+                let responses = read
+                    .open_table(redb::TableDefinition::<([u8; 32], u8, u32), &[u8]>::new("runtime-responses"))
+                    .unwrap();
                 for ((hash, spec_version), outcome) in hashes.into_iter().zip([1, 2]).zip(outcomes) {
                     let row = rows.get(hash).unwrap().unwrap();
                     assert_eq!(durations.get(hash).unwrap().unwrap().value(), outcome);
-                    let ((version, selected), calls, duration) = <(
-                        (
-                            sp_version::RuntimeVersion,
-                            Option<Result<
-                                (shukuzo_store::code::declared::Resolution, Vec<u8>),
-                                shukuzo_store::code::declared::Unread,
-                            >>,
-                        ),
-                        Vec<((String, Vec<u8>), Vec<u8>)>,
+                    let (version, selected, duration) = <(
+                        sp_version::RuntimeVersion,
+                        Option<Result<
+                            (shukuzo_store::code::declared::Resolution, Option<u32>),
+                            shukuzo_store::code::declared::Unread,
+                        >>,
                         Option<Vec<u8>>,
                     )>::decode_all(&mut row.value())
                     .unwrap();
@@ -813,14 +813,13 @@ fn queued_upgrade_executes_new_code_and_keeps_both_facts() {
                         u64::from(spec_version) * 6000,
                         "the full-sync Aura verifier persists each executed code's slot duration"
                     );
-                    let (_, original) = calls
-                        .iter()
-                        .find(|((method, input), _)| method == "Metadata_metadata" && input.is_empty())
-                        .unwrap();
-                    let (resolution, selected) = selected.unwrap().unwrap();
+                    let original = responses.get((hash, 1, 0)).unwrap().unwrap();
+                    let (resolution, version) = selected.unwrap().unwrap();
+                    assert_eq!(version, None);
+                    let selected = Vec::<u8>::decode_all(&mut original.value()).unwrap();
                     let metadata = shukuzo_store::runtime::Metadata::try_new(&selected).unwrap();
                     assert_eq!(&resolution, metadata.resolution());
-                    assert_eq!(*original, sp_core::OpaqueMetadata::new(selected).encode());
+                    assert_eq!(original.value(), sp_core::OpaqueMetadata::new(selected).encode());
                 }
             })
     })

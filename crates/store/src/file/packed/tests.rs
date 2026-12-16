@@ -1,6 +1,7 @@
 mod regions;
 
 use core::mem;
+use core::ops::Bound;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::Path;
@@ -316,8 +317,9 @@ fn packed_index_directory_bounds_decoded_path_owners() {
         pushed(pending.path(), Domain { first: 1, last: 2 }, [(key.clone(), Vec::new())]);
     let mut directory =
         Directory::open(&output, claim.file, claim.footer_crc, BINDING, BUDGET).unwrap();
-    let found = directory.get(&output, &key).unwrap().unwrap();
-    assert_eq!(found.key(), &key);
+    let found = directory.get(&output, &key, &Bound::Included(&[])).unwrap().unwrap();
+    assert_eq!(found.region().key(), &key);
+    assert_eq!(found.region().fence_len(), key.encoded_size());
     let mut visited = Vec::new();
     directory
         .visit(&output, |region| {
@@ -652,6 +654,104 @@ fn packed_large_file_preserves_rows_with_bounded_workspace() {
 }
 
 #[test]
+fn index_binding_stays_in_one_top_span() {
+    let chain = sp_core::H256::repeat_byte(7);
+    let read = |kind, blocks| {
+        let binding = Binding { chain, kind, range: Range::Changes(blocks) };
+        Binding::read(&binding.bytes(4096), &chain, 4096)
+    };
+    let top = crate::file::packed::TOP;
+    let blocks = 32..=top - 1;
+    assert_eq!(read(Kind::Index, blocks.clone()).unwrap().range.blocks(), blocks);
+    for (kind, range) in [(Kind::Index, top - 1..=top), (Kind::Changes, blocks)] {
+        assert!(matches!(read(kind, range), Err(StoreError::BindingMismatch)));
+    }
+}
+
+#[test]
+fn index_parts_seek_across_directory_leaves() {
+    let pending = shukuzo_test_utils::directory::scratch();
+    let store =
+        crate::store::tests::open(pending.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let chain = store.chain().genesis_hash();
+    let range = Range::Changes(1..=2);
+    let binding = Binding { chain, kind: Kind::Index, range: range.clone() };
+    let bytes = binding.bytes(store.chain().blocks_per_file());
+    let domain = binding.domain();
+    let entry = Entry::Index(scale_info::Path { segments: vec!["keys".to_owned()] });
+    let kind = crate::file::Kind::Storage(crate::file::Storage::Changes(entry));
+    let key = RegionKey::of(&kind, &range);
+    let mut output = tempfile::NamedTempFile::new_in(pending.path()).unwrap();
+    let packed =
+        Packed::try_new(pending.path(), &bytes, domain, BUDGET, output.as_file_mut()).unwrap();
+    // A page holds 31 of these rows. Two directory keys alone exceed one leaf.
+    let boundary = 31 * 256_u32;
+    let member = |ordinal: u32| [vec![1; 2044], ordinal.to_be_bytes().to_vec()].concat();
+    let (packed, facts) = packed
+        .append(
+            key,
+            domain,
+            Arrays::Absent,
+            Source::Rows(&mut |sink| {
+                for ordinal in 0..boundary {
+                    sink(raw::storage(
+                        &member(ordinal),
+                        1,
+                        Some(StorageBytes::inline(&[1, 0])),
+                        BUDGET,
+                    )?)?;
+                }
+                // One full part, then a short prefix and a long value of the next member.
+                let page = raw::paged::PAGE;
+                for (ordinal, block, bytes) in
+                    [(boundary, 1, 255 * page), (boundary + 1, 1, 10), (boundary + 1, 2, page)]
+                {
+                    sink(raw::storage(
+                        &member(ordinal),
+                        block,
+                        Some(StorageBytes::inline(&vec![1; bytes - 1])),
+                        BUDGET,
+                    )?)?;
+                }
+                Ok(())
+            }),
+        )
+        .unwrap();
+    assert_eq!(facts.blocks[&1], boundary + 2);
+    assert_eq!(facts.blocks[&2], 1);
+    let (claim, _, _) = packed.finish().unwrap();
+    let directory =
+        Directory::open(output.as_file(), claim.file, claim.footer_crc, &bytes, BUDGET).unwrap();
+    assert_eq!((directory.len(), directory.footer.height), (3, 2));
+    let _ = output.persist(store.core().directory.join(claim.file.name())).unwrap();
+    let record = crate::file::Record {
+        file: claim.file,
+        range,
+        crc: claim.footer_crc,
+        writes: crate::file::LogicalWrites::default(),
+    };
+    let pin = crate::pin::open_row(store.core(), &chain, &kind, 1, &record).unwrap();
+    let middle = Region::position(&member(boundary), 1).unwrap();
+    let last = Region::position(&member(boundary + 1), 1).unwrap();
+    // Keep the outer parts first. The gap between them must still descend.
+    for (bound, first, next, pages, reads, ordinal) in [
+        (Bound::Included(&[][..]), &[][..], Some(&middle), 256, 4, 0),
+        (Bound::Included(last.as_slice()), &last, None, 3, 2, boundary + 1),
+        (Bound::Excluded(last.as_slice()), &middle, Some(&last), 256, 2, boundary),
+        (Bound::Included(middle.as_slice()), &middle, Some(&last), 256, 0, boundary),
+        (Bound::Excluded(middle.as_slice()), &[], Some(&middle), 256, 0, boundary - 1),
+    ] {
+        let (found, opening) = pin.part(&bound).unwrap();
+        assert_eq!(found.region().first, first);
+        assert_eq!(found.next_part(), next.map(Vec::as_slice));
+        assert_eq!(found.region().descriptor().unwrap().counts.pages, pages);
+        assert_eq!(opening.span_requests, reads);
+        let mut reader = pin.opened(&found, opening, BUDGET).unwrap();
+        assert!(reader.point_at(&member(ordinal), 1, |_| Ok(())).unwrap().is_some());
+    }
+}
+
+#[test]
 fn packed_directory_lookup_reads_at_most_its_height() {
     let pending = shukuzo_test_utils::directory::scratch();
     let (mut output, claim, _) = pushed(
@@ -665,9 +765,9 @@ fn packed_directory_lookup_reads_at_most_its_height() {
     for ordinal in [0, 1, 2, 8191, 16382, 16383, 16384] {
         directory.reads = Reads::default();
         let expected = child(ordinal);
-        let found = directory.get(&output, &expected).unwrap();
+        let found = directory.get(&output, &expected, &Bound::Included(&[])).unwrap();
         assert_eq!(
-            found.as_ref().map(Region::key),
+            found.as_ref().map(|found| found.region().key()),
             (ordinal < 16384 && ordinal % 2 == 0).then_some(&expected)
         );
         assert!(
@@ -683,11 +783,59 @@ fn packed_directory_lookup_reads_at_most_its_height() {
         ))
         .unwrap();
     output.write_all(&[u8::MAX]).unwrap();
-    assert!(matches!(directory.get(&output, &child(0)).unwrap_err(), StoreError::ChecksumMismatch));
+    assert!(matches!(
+        directory.get(&output, &child(0), &Bound::Included(&[])),
+        Err(StoreError::ChecksumMismatch)
+    ));
     assert!(matches!(
         directory.visit(&output, |_| Ok(())).unwrap_err(),
         StoreError::ChecksumMismatch
     ));
+}
+
+#[test]
+fn pinned_lookup_checks_only_its_directory_path() {
+    let pending = shukuzo_test_utils::directory::scratch();
+    let store =
+        crate::store::tests::open(pending.path(), &[shukuzo_test_support::spec::small_genesis()]);
+    let chain = store.chain().genesis_hash();
+    let range = Range::Changes(1..=2);
+    let binding = Binding { chain, kind: Kind::Changes, range: range.clone() };
+    let mut output = tempfile::NamedTempFile::new_in(pending.path()).unwrap();
+    let mut writer = Packed::try_new(
+        pending.path(),
+        &binding.bytes(store.chain().blocks_per_file()),
+        binding.domain(),
+        BUDGET,
+        output.as_file_mut(),
+    )
+    .unwrap();
+    let rows = [raw::storage(b"k", 2, Some(StorageBytes::inline(b"value")), BUDGET).unwrap()];
+    for ordinal in 0..64 {
+        writer = writer.push(child(ordinal), binding.domain(), &rows).unwrap();
+    }
+    let (claim, directory, _) = writer.finish().unwrap();
+    assert!(directory.footer.height > 1);
+    let first_leaf = directory.footer.binding.0 + directory.footer.payload;
+    let _ = output.seek(SeekFrom::Start(first_leaf)).unwrap();
+    output.write_all(&[u8::MAX]).unwrap();
+    let _ = output.persist(store.core().directory.join(claim.file.name())).unwrap();
+    let record = crate::file::Record {
+        file: claim.file,
+        range,
+        crc: claim.footer_crc,
+        writes: crate::file::LogicalWrites::default(),
+    };
+    let pin = |ordinal| {
+        let entry = child(ordinal).entry.unwrap();
+        let kind = crate::file::Kind::Storage(crate::file::Storage::Changes(entry));
+        crate::pin::open_row(store.core(), &chain, &kind, 1, &record).unwrap()
+    };
+    let mut reader = pin(63).into_raw(BUDGET).unwrap();
+    assert_eq!(reader.point_at(b"k", 2, |_| Ok(())).unwrap().unwrap().1, rows[0].payload());
+    let error = pin(0).into_raw(BUDGET).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::Damaged);
+    assert!(store.core().checked.lock().is_damaged(&claim.file.hash()));
 }
 
 #[test]
@@ -895,11 +1043,11 @@ fn writer_counts_logical_writes_as_a_kept_file_does() {
         assert_eq!(counted(&mut reader), expected, "{:?}", key.role);
         let mut directory =
             Directory::open(&output, claim.file, claim.footer_crc, BINDING, BUDGET).unwrap();
-        let found = directory.get(&output, &key).unwrap().unwrap();
+        let found = directory.get(&output, &key, &Bound::Included(&[])).unwrap().unwrap();
         let mut reopened = Pages::open(
             Input::Shared(std::sync::Arc::new(output.try_clone().unwrap())),
-            found.base(),
-            found.descriptor().unwrap().clone(),
+            found.region().base(),
+            found.region().descriptor().unwrap().clone(),
             None,
             BUDGET,
             None,

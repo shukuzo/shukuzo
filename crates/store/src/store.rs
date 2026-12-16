@@ -1951,6 +1951,7 @@ fn require_tables(read: &ReadTransaction) -> Result<(), StoreError> {
     let held = &mut inventory;
     chain_tables!(held, open_required);
     open_required(held, crate::runtime::PREPARED)?;
+    open_required(held, crate::runtime::RESPONSES)?;
     open_required(held, crate::runtime::DURATIONS)?;
     open_required(held, code::declared::DECLARATIONS)?;
     undeclared(read, &inventory.names)
@@ -1976,6 +1977,7 @@ fn initialize(
     let created = &write;
     chain_tables!(created, create);
     create(created, crate::runtime::PREPARED)?;
+    create(created, crate::runtime::RESPONSES)?;
     create(created, crate::runtime::DURATIONS)?;
     create(created, code::declared::DECLARATIONS)?;
     let _ = write.open_table(STORE_ID)?.insert((), *identity)?;
@@ -4194,8 +4196,7 @@ impl Store {
         budget: &Arc<shukuzo_core::memory::Budget>,
         active: &dyn Fn() -> bool,
     ) -> Result<import::Index, StoreError> {
-        let occurrences = &[occurrence];
-        import::index::prepare::prepare(self, history, entry, occurrences, blocks, budget, active)
+        import::index::prepare::prepare(self, history, entry, occurrence, blocks, budget, active)
     }
 
     /// Removes unpinned files outside pruning, committing each reference before unlinking, and

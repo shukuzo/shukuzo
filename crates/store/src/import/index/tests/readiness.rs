@@ -21,9 +21,9 @@ use sp_storage::StateVersion;
 
 use crate::file::packed::{self, Binding, RegionKey};
 use crate::file::{Kind, Range, Row, Storage};
-use crate::import::Occurrence;
 use crate::import::index::tests::{self, RuntimeEvent};
-use crate::import::index::{Source, extract};
+use crate::import::index::{Source, extract, prepare};
+use crate::import::{Direction, Occurrence};
 use crate::{IndexInput, StoreError};
 
 mod recording;
@@ -261,8 +261,14 @@ fn prepared_rows(
         Some(&budget),
     )?);
     let expected = occurrence.entry(entry)?;
-    let pinned =
-        store.prepare_lookup(history, entry.clone(), occurrence, blocks, &budget, &|| true);
+    let pinned = store.prepare_lookup(
+        Arc::clone(&history),
+        entry.clone(),
+        occurrence,
+        blocks,
+        &budget,
+        &|| true,
+    );
     if pinned.is_err() {
         let physical = Kind::Storage(Storage::Changes(expected));
         let published = store.core().published.load_full();
@@ -270,18 +276,26 @@ fn prepared_rows(
         return pinned.map(|_| unreachable!());
     }
     let pinned = pinned.unwrap();
-    assert!(pinned.files().all(|(kind, _)| kind == &Storage::Changes(expected.clone())));
+    assert!(
+        prepare::tests::files(&pinned, 3..=3)
+            .all(|(kind, _)| kind == &Storage::Changes(expected.clone()))
+    );
     let mut charge = Charge::default();
     if member.len() == size_of::<AccountId32>() {
         let value =
             arrow::array::FixedSizeBinaryArray::try_from_iter(core::iter::once(member)).unwrap();
         assert_eq!(
-            pinned.prefixes(occurrence, 3, &value, 0, &mut charge)?,
+            history.lookup_encoding(entry, occurrence, 3, &mut charge)?.prefixes(
+                &value,
+                0,
+                None,
+                &mut charge
+            )?,
             [None, Some(member.encode())]
         );
     }
     let prefix = if member.is_empty() { Vec::new() } else { member.encode() };
-    pinned.rows(&prefix, 4, &mut charge, &|| true)?.collect()
+    prepare::tests::collect(&pinned, &prefix, 4, &mut charge)
 }
 
 #[test]
@@ -669,7 +683,7 @@ fn lookup(
 }
 
 fn all_rows(index: &crate::import::Index) -> usize {
-    index.rows(&[], 5, &mut tests::admission(), &|| true).unwrap().map(Result::unwrap).count()
+    prepare::tests::collect(index, &[], 5, &mut tests::admission()).unwrap().len()
 }
 
 #[test]
@@ -688,7 +702,7 @@ fn a_later_source_error_refuses_the_open_blocks_and_keeps_the_closed_range() {
     assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
     assert_eq!(store.revision(), before);
     let signers = lookup(&store, &history, &index, Occurrence::Signers, &budget, &|| true).unwrap();
-    assert!(signers.rows(&[], 0, &mut tests::admission(), &|| true).unwrap().next().is_none());
+    assert_eq!(prepare::tests::collect(&signers, &[], 0, &mut tests::admission()).unwrap(), []);
 }
 
 #[test]
@@ -775,11 +789,7 @@ fn a_gap_refuses_its_block_and_keeps_the_next_interval() {
             .prepare_lookup(history, index.clone(), Occurrence::Events, 21..=31, &budget, &|| true)
             .unwrap();
         assert_eq!(
-            after
-                .rows(&[], 11, &mut tests::admission(), &|| true)
-                .unwrap()
-                .map(Result::unwrap)
-                .count(),
+            prepare::tests::collect(&after, &[], 11, &mut tests::admission()).unwrap().len(),
             11
         );
     };
@@ -1143,25 +1153,14 @@ fn a_lookup_budget_refusal_publishes_nothing_and_returns_the_budget() {
     decline.store(false, Ordering::Relaxed);
     assert_eq!(budget.remaining(), admitted);
     let pinned = lookup(&store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap();
-    let active = || true;
     let mut charge = budget.charge(0).unwrap();
-    assert_eq!(
-        pinned
-            .rows(&[], 5, &mut charge, &active)
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
-            .len(),
-        5
-    );
-    assert_eq!(
-        pinned
-            .rows_in(Occurrence::Events, 33..=34, &[], 2, &mut charge, &active)
-            .unwrap()
-            .map(|row| row.unwrap().block)
-            .collect::<Vec<_>>(),
-        [33, 34]
-    );
+    assert_eq!(prepare::tests::collect(&pinned, &[], 5, &mut charge).unwrap().len(), 5);
+    let mut cursor = pinned.cursor_in(33..=34, &[], Direction::Forward, 2, &charge).unwrap();
+    let blocks = core::iter::from_fn(|| cursor.advance(&pinned, &charge))
+        .map(|row| row.unwrap().0.block)
+        .collect::<Vec<_>>();
+    assert_eq!(blocks, [33, 34]);
+    drop(cursor);
     assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
     assert_eq!(store.revision(), before);
     drop((charge, pinned));

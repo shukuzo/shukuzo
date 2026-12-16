@@ -420,10 +420,11 @@ fn run<F: FnOnce() -> [u8; ENTROPY_BYTES]>(
             service(run, &Startup::new(started, rpc_clock, &draw_entropy()))?
         }
         Command::Query(query) => output(async |_| {
+            let channel = connect(query).await?;
             let prompt = if terminal { Prompt::Shown } else { Prompt::Hidden };
             match &query.sql {
-                Some(sql) => Box::pin(query_run(query, sql, None, stdout, stderr)).await,
-                None => Box::pin(shell_run(query, prompt, stdout, stderr)).await,
+                Some(sql) => Box::pin(query_run(query, channel, sql, None, stdout, stderr)).await,
+                None => Box::pin(shell_run(query, channel, prompt, stdout, stderr)).await,
             }
         })?,
         Command::Prove(prove) => output(async |handle| {
@@ -999,12 +1000,12 @@ async fn read(
 
 async fn query_run(
     query: &Query,
+    channel: Channel,
     sql: &str,
     at: Option<&BlockId<Block>>,
     stdout: &mut Stdout,
     stderr: &mut Stderr,
 ) -> Result<(), CommandError> {
-    let channel = connect(query).await?;
     #[expect(
         clippy::disallowed_methods,
         reason = "the binary owns the clock: a table's footer states the query's time"
@@ -1043,6 +1044,7 @@ async fn shell_statement(
     line: &str,
     at: &mut Option<BlockId<Block>>,
     query: &Query,
+    channel: &Channel,
     stdout: &mut Stdout,
     stderr: &mut Stderr,
 ) -> bool {
@@ -1087,7 +1089,9 @@ async fn shell_statement(
     } else {
         String::from(line)
     };
-    if let Err(error) = Box::pin(query_run(query, &sql, at.as_ref(), stdout, stderr)).await {
+    if let Err(error) =
+        Box::pin(query_run(query, channel.clone(), &sql, at.as_ref(), stdout, stderr)).await
+    {
         // reason: standard error is the last channel; a failed write has nowhere to be reported.
         writeln!(stderr, "{}", shukuzo_core::error::report(&error)).unwrap_or(());
     }
@@ -1106,6 +1110,7 @@ enum Prompt {
 /// The prompt of a query without SQL: each statement runs as a query of its own, as a table.
 async fn shell_run(
     arguments: &Query,
+    channel: Channel,
     prompt: Prompt,
     stdout: &mut Stdout,
     stderr: &mut Stderr,
@@ -1159,6 +1164,7 @@ async fn shell_run(
                 text.trim_ascii(),
                 &mut at,
                 &query,
+                &channel,
                 &mut *stdout,
                 &mut *stderr,
             ))

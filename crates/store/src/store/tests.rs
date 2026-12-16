@@ -4666,6 +4666,7 @@ fn admission_requires_every_current_table_family() {
         ("store.redb", code::history::IDENTITIES.name()),
         ("store.redb", <HeapPages as code::history::Family>::TABLE.name()),
         ("store.redb", crate::runtime::PREPARED.name()),
+        ("store.redb", crate::runtime::RESPONSES.name()),
         ("store.redb", crate::runtime::DURATIONS.name()),
         ("store.redb", code::declared::DECLARATIONS.name()),
     ] {

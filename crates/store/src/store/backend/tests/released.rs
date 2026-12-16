@@ -907,8 +907,10 @@ fn check_typed_lookup(
         .unwrap();
     let mut membership = Vec::new();
     let mut charge = budget.charge(0).unwrap();
-    for row in prepared.rows(&[], usize::MAX, &mut charge, &|| true).unwrap() {
-        let row = row.unwrap();
+    for row in
+        crate::import::index::prepare::tests::collect(&prepared, &[], usize::MAX, &mut charge)
+            .unwrap()
+    {
         assert_eq!(row.key(), posting);
         let present = crate::file::storage(row.payload()).unwrap().is_some();
         membership.push((row.block, present));

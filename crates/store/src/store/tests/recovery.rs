@@ -1184,8 +1184,17 @@ mod tests {
                 }
                 "runtime-preparation" | "runtime-call" => {
                     let facts = read.open_table(crate::runtime::PREPARED).unwrap();
+                    let hash = runtime_facts_hash();
+                    let responses = read.open_table(crate::runtime::RESPONSES).unwrap();
                     assert!(
-                        facts.get(runtime_facts_hash()).unwrap().is_none(),
+                        responses
+                            .range((hash, 0, 0)..=(hash, u8::MAX, u32::MAX))
+                            .unwrap()
+                            .next()
+                            .is_none()
+                    );
+                    assert!(
+                        facts.get(hash).unwrap().is_none(),
                         "derived runtime facts commit without a flush"
                     );
                 }
@@ -1232,30 +1241,21 @@ mod tests {
         let row = facts.get(hash).unwrap().unwrap();
         let durations = read.open_table(crate::runtime::DURATIONS).unwrap();
         assert!(durations.get(hash).unwrap().is_none());
-        #[expect(clippy::type_complexity, reason = "the persisted exact runtime call facts")]
-        let ((version, selected, calls), _aura): (
-            (
-                sp_version::RuntimeVersion,
-                Option<
-                    Result<
-                        (crate::code::declared::Resolution, Vec<u8>),
-                        crate::code::declared::Unread,
-                    >,
-                >,
-                Vec<((String, Vec<u8>), Vec<u8>)>,
-            ),
-            Option<Vec<u8>>,
-        ) = shukuzo_core::scale::decode_all(row.value()).unwrap();
-        assert_eq!(version.spec_version, 99);
-        assert!(calls.iter().any(|((method, input), bytes)| method == "Metadata_metadata"
-            && input.is_empty()
-            && !bytes.is_empty()));
+        let row: crate::runtime::RuntimeRow<crate::code::declared::Resolution> =
+            shukuzo_core::scale::decode_all(row.value()).unwrap();
+        assert_eq!(row.version.spec_version, 99);
+        let responses = read.open_table(crate::runtime::RESPONSES).unwrap();
+        let response = responses.get((hash, 1, 0)).unwrap().unwrap();
+        assert_ne!(response.value(), b"");
         if point == "runtime-preparation" {
-            let (resolution, bytes) = selected.unwrap().unwrap();
-            let identity = sp_core::blake2_256(&bytes);
+            let (resolution, version) = row.selected.unwrap().unwrap();
+            assert_eq!(version, None);
+            let metadata =
+                crate::runtime::recorded_metadata(&responses, &hash, version, None, None).unwrap();
+            let identity = metadata.identity();
             assert_eq!(resolution.unwrap().identity, identity);
         } else {
-            assert_eq!(selected, None);
+            assert_eq!(row.selected, None);
         }
     }
 

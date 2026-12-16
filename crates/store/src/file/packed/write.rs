@@ -61,7 +61,28 @@ impl<'pending> DirectoryWriter<'pending> {
         }
     }
 
-    fn push(&mut self, key: &RegionKey, record: &[u8]) -> Result<(), StoreError> {
+    /// Records a completed part in file order, including its first fence in the parent.
+    fn describe(
+        &mut self,
+        footer: &mut Footer,
+        record: &mut Vec<u8>,
+        region: &Region,
+    ) -> Result<(), StoreError> {
+        let fence = region.fence_len();
+        let Some(encoded) = fence.checked_add(directory::REGION_DESCRIPTOR_BYTES) else {
+            return Err(StoreError::InvalidExtent);
+        };
+        crate::file::raw::reserve(record, encoded)?;
+        record.clear();
+        region.encode_to(record);
+        self.push(fence, record)?;
+        footer.payload = crate::file::raw::add(footer.payload, region.length)?;
+        footer.count = crate::file::raw::add(footer.count, 1)?;
+        footer.largest = footer.largest.max(length(record.len())?);
+        Ok(())
+    }
+
+    fn push(&mut self, fence: usize, record: &[u8]) -> Result<(), StoreError> {
         let Some(added) = record.len().checked_add(4) else {
             return Err(StoreError::InvalidExtent);
         };
@@ -78,9 +99,11 @@ impl<'pending> DirectoryWriter<'pending> {
         };
         crate::file::raw::reserve(&mut self.page, required)?;
         if self.records == 0 {
-            crate::file::raw::reserve(&mut self.first, key.encoded_size())?;
             self.first.clear();
-            key.encode_to(&mut self.first);
+            crate::file::raw::extend(
+                &mut self.first,
+                crate::file::raw::field(&mut &*record, fence)?,
+            )?;
             self.page.extend([0; DIRECTORY_PAGE_HEADER]);
         }
         self.page.extend(length(record.len())?.to_le_bytes());
@@ -336,11 +359,13 @@ impl<'writer> Packed<'writer> {
             let binding = compression.dictionary();
             let region = Region {
                 key,
+                first: Vec::new(),
                 base,
                 length: binding.0,
                 format: Format::Dictionary { domain, sections: [binding] },
             };
-            self.describe(&region)?;
+            self.directory.describe(&mut self.footer, &mut self.record, &region)?;
+            self.previous = Some(region.key);
             self.compression = compression;
             self.keys = Some(base);
         }
@@ -361,7 +386,13 @@ impl<'writer> Packed<'writer> {
         if key.role == RegionRole::Dictionary {
             return Err(StoreError::MalformedPage);
         }
-        let base = crate::file::raw::add(self.footer.binding.0, self.footer.payload)?;
+        let mut parts = Parts {
+            key: &key,
+            first: Vec::new(),
+            directory: &mut self.directory,
+            footer: &mut self.footer,
+            record: &mut self.record,
+        };
         let (descriptor, blocks) = crate::file::raw::paged::write(
             &mut self.file,
             self.pending,
@@ -372,13 +403,10 @@ impl<'writer> Packed<'writer> {
                 arrays: matches!(arrays, Arrays::Formed),
             },
             source,
+            &mut parts,
         )?;
-        let mut length = 0;
-        for (section, _) in &descriptor.sections {
-            length = crate::file::raw::add(length, *section)?;
-        }
-        let region = Region { key, base, length, format: Format::Paged { descriptor } };
-        self.describe(&region)?;
+        let region = parts.append(descriptor)?;
+        self.previous = Some(key);
         Ok((self, Facts { region, blocks }))
     }
 
@@ -418,22 +446,48 @@ impl<'writer> Packed<'writer> {
         }
         Ok(())
     }
+}
 
-    /// Records `region`, whose bytes this file now ends with, in the directory and the footer.
-    fn describe(&mut self, region: &Region) -> Result<(), StoreError> {
-        let Some(encoded) =
-            region.key.encoded_size().checked_add(directory::REGION_DESCRIPTOR_BYTES)
-        else {
-            return Err(StoreError::InvalidExtent);
+/// The directory entries of one source interval. Only a cut advances the lower fence.
+struct Parts<'writing, 'pending> {
+    key: &'writing RegionKey,
+    first: Vec<u8>,
+    directory: &'writing mut DirectoryWriter<'pending>,
+    footer: &'writing mut Footer,
+    record: &'writing mut Vec<u8>,
+}
+
+impl Parts<'_, '_> {
+    fn append(
+        &mut self,
+        descriptor: crate::file::raw::paged::Descriptor,
+    ) -> Result<Region, StoreError> {
+        let base = crate::file::raw::add(self.footer.binding.0, self.footer.payload)?;
+        let mut length = 0;
+        for (section, _) in &descriptor.sections {
+            length = crate::file::raw::add(length, *section)?;
+        }
+        let region = Region {
+            key: self.key.clone(),
+            first: core::mem::take(&mut self.first),
+            base,
+            length,
+            format: Format::Paged { descriptor },
         };
-        crate::file::raw::reserve(&mut self.record, encoded)?;
-        self.record.clear();
-        region.encode_to(&mut self.record);
-        self.directory.push(&region.key, &self.record)?;
-        self.previous = Some(region.key.clone());
-        self.footer.payload = crate::file::raw::add(self.footer.payload, region.length)?;
-        self.footer.count = crate::file::raw::add(self.footer.count, 1)?;
-        self.footer.largest = self.footer.largest.max(length(self.record.len())?);
+        self.directory.describe(self.footer, self.record, &region)?;
+        Ok(region)
+    }
+}
+
+impl crate::file::raw::paged::write::Cut for Parts<'_, '_> {
+    fn cut(
+        &mut self,
+        descriptor: crate::file::raw::paged::Descriptor,
+        next: &[u8],
+        version: u32,
+    ) -> Result<(), StoreError> {
+        let _ = self.append(descriptor)?;
+        self.first = Region::position(next, version)?;
         Ok(())
     }
 }

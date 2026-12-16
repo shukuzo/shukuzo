@@ -816,6 +816,7 @@ fn a_fresh_store_records_its_format_and_table_inventory() {
             "pruning",
             "replay_files",
             "resume",
+            "runtime-responses",
             "runtimes",
             "slot-durations",
             "store_identity",

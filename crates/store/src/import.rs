@@ -43,7 +43,7 @@ pub use crate::import::history::{
 };
 pub use crate::import::index::LookupEncoding;
 pub use crate::import::index::identity::Occurrence;
-pub use crate::import::index::prepare::{Candidates, Files, Index};
+pub use crate::import::index::prepare::{Candidates, Index};
 
 /// A storage row.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]

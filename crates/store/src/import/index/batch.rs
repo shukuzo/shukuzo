@@ -40,18 +40,15 @@ pub(crate) const fn anchor(first: u32, block: u32) -> u32 {
     if first > aligned { first } else { aligned }
 }
 
-/// Exact member bounds and the versions meeting the requested blocks in this region.
+/// The member and the versions meeting the requested blocks in this region.
 pub(crate) fn bounds(
     member: &[u8],
     blocks: &RangeInclusive<u32>,
     region: Domain,
-) -> (Vec<u8>, Vec<u8>, RangeInclusive<u32>) {
-    let mut high = Vec::with_capacity(member.len() + 1);
-    high.extend_from_slice(member);
-    high.push(0);
+) -> (Vec<u8>, RangeInclusive<u32>) {
     let low_version = anchor(region.first, *blocks.start());
     let high_version = anchor(region.first, region.last.min(*blocks.end()));
-    (Vec::from(member), high, low_version..=high_version)
+    (Vec::from(member), low_version..=high_version)
 }
 
 pub(crate) struct Batch(BTreeMap<RegionKey, (Domain, Vec<file::Row>)>);

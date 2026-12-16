@@ -85,6 +85,9 @@ pub(crate) struct Binding {
     pub range: Range,
 }
 
+/// Width in blocks of the largest aligned span an Index file may cover.
+pub(crate) const TOP: u32 = 524_288;
+
 impl Binding {
     pub(crate) fn read(
         mut bytes: &[u8],
@@ -107,8 +110,8 @@ impl Binding {
                 Range::Changes(blocks),
                 Kind::Changes | Kind::Merkle | Kind::Bodies | Kind::Block | Kind::Index,
             ) => {
-                blocks.start() <= blocks.end()
-                    && blocks.start() / declared == blocks.end() / declared
+                let width = if kind == Kind::Index { TOP } else { declared };
+                blocks.start() <= blocks.end() && blocks.start() / width == blocks.end() / width
             }
             // reason: a segment's file declares the changes range of its blocks.
             (Range::Snapshot(_), Kind::Changes | Kind::Block)

@@ -1,4 +1,4 @@
-use core::ops::RangeInclusive;
+use core::ops::{Bound, RangeInclusive};
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -13,7 +13,7 @@ use shukuzo_core::memory::Budget;
 use sp_core::H256;
 use substrate_prometheus_endpoint::{Gauge, U64};
 
-use crate::file::packed::Format;
+use crate::file::packed::{Directory, Format};
 use crate::file::{File, Kind};
 use crate::store::{Core, Lock, Pins};
 use crate::{Store, StoreError};
@@ -25,8 +25,8 @@ pub(crate) struct CheckedFile {
     /// Whether this process found the file's bytes or checksums damaged.
     damaged: bool,
     directory: Option<(crate::file::packed::Footer, Arc<[u8]>)>,
-    /// The regions this process found in the file's directory, by region key.
-    regions: BTreeMap<crate::file::packed::RegionKey, Arc<CheckedRegion>>,
+    /// The parts this process found, by region key and first fence.
+    regions: BTreeMap<(crate::file::packed::RegionKey, Vec<u8>), Arc<CheckedRegion>>,
 }
 
 impl CheckedFile {
@@ -48,6 +48,8 @@ impl CheckedFile {
 /// read and no reader.
 pub(crate) struct CheckedRegion {
     region: crate::file::packed::Region,
+    /// The next fence of the same region, absent at its end.
+    next: Option<Vec<u8>>,
     #[expect(
         clippy::disallowed_types,
         reason = "the first reader of the index copies the bounds; concurrent readers share them"
@@ -81,9 +83,10 @@ impl CheckedRegion {
         clippy::disallowed_types,
         reason = "the cells and the flag are the ones the fields declare"
     )]
-    pub(crate) fn new(region: crate::file::packed::Region) -> Self {
+    pub(crate) fn new(region: crate::file::packed::Region, next: Option<Vec<u8>>) -> Self {
         Self {
             region,
+            next,
             bounds: std::sync::OnceLock::new(),
             workspace: std::sync::OnceLock::new(),
             dictionary: std::sync::OnceLock::new(),
@@ -93,6 +96,10 @@ impl CheckedRegion {
 
     pub(crate) const fn region(&self) -> &crate::file::packed::Region {
         &self.region
+    }
+
+    pub(crate) fn next_part(&self) -> Option<&[u8]> {
+        self.next.as_deref()
     }
 
     #[expect(clippy::disallowed_types, reason = "the cell that the `bounds` field declares")]
@@ -171,7 +178,8 @@ impl Checked {
         region: Arc<CheckedRegion>,
     ) -> Arc<CheckedRegion> {
         let Some(row) = self.rows.get_mut(hash).filter(|row| !row.damaged) else { return region };
-        let kept = row.regions.entry(region.region.key().clone()).or_insert(region);
+        let position = (region.region.key().clone(), region.region.first.clone());
+        let kept = row.regions.entry(position).or_insert(region);
         // reason: publishes the region recorded in the row to a reader that loads the flag.
         kept.kept.store(true, Ordering::Release);
         Arc::clone(kept)
@@ -191,13 +199,26 @@ impl Checked {
         })
     }
 
-    /// The kept descriptor of `key`'s region in the file `hash` names; a damaged file keeps none.
+    /// Only the directory's upper fence proves that no uncached part intervenes.
     fn region(
         &self,
         hash: &H256,
-        key: &crate::file::packed::RegionKey,
+        position: &(crate::file::packed::RegionKey, Vec<u8>),
+        bound: &Bound<&[u8]>,
     ) -> Option<Arc<CheckedRegion>> {
-        self.rows.get(hash)?.regions.get(key).cloned()
+        let regions = &self.rows.get(hash)?.regions;
+        if !position.0.is_index() {
+            return regions.get(position).cloned();
+        }
+        let upper = bound.map(|_| position);
+        #[expect(clippy::disallowed_methods, reason = "an unbounded start is below any end")]
+        let ((key, _), region) = regions
+            .range::<(crate::file::packed::RegionKey, Vec<u8>), _>((Bound::Unbounded, upper))
+            .next_back()?;
+        let inside = region
+            .next_part()
+            .is_none_or(|next| crate::file::packed::directory::beyond(next, bound));
+        if key == &position.0 && inside { Some(Arc::clone(region)) } else { None }
     }
 }
 
@@ -455,7 +476,27 @@ impl<'publication> Pin<'publication> {
     pub(crate) fn region(
         &self,
     ) -> Result<(Arc<CheckedRegion>, crate::file::raw::Reads), StoreError> {
-        checked_region(self.identity.as_ref(), &self.binding)
+        self.part(&Bound::Included(&[]))
+    }
+
+    pub(crate) fn part(
+        &self,
+        bound: &Bound<&[u8]>,
+    ) -> Result<(Arc<CheckedRegion>, crate::file::raw::Reads), StoreError> {
+        let identity = self.identity.as_ref();
+        let binding = &*self.binding;
+        let Binding { kind, range, footer_crc: _, chain: _ } = binding;
+        let budget = finding_bytes(kind, range)?;
+        let key = crate::file::packed::RegionKey::of(kind, range);
+        let (region, opening) = keyed(identity, binding, budget, key, bound)?;
+        if region.region.domain() != crate::file::domain(kind, range) {
+            return Err(crate::file::raw::local_error(
+                &identity.file,
+                Some(&identity.checked),
+                StoreError::BindingMismatch,
+            ));
+        }
+        Ok((region, opening))
     }
 
     /// A native reader of `region`, this pin's region its [`Pin::region`] found with the reads
@@ -594,26 +635,6 @@ pub(crate) fn finding_bytes(kind: &Kind, range: &crate::file::Range) -> Result<u
     Ok(bytes)
 }
 
-/// The region of `identity`'s file bound to `kind` over `range`, from the checked directory
-/// facts or the file's directory, and the reads finding it took.
-fn checked_region(
-    identity: &Arc<Identity>,
-    binding: &Binding,
-) -> Result<(Arc<CheckedRegion>, crate::file::raw::Reads), StoreError> {
-    let Binding { kind, range, footer_crc: _, chain: _ } = binding;
-    let budget = finding_bytes(kind, range)?;
-    let key = crate::file::packed::RegionKey::of(kind, range);
-    let (region, opening) = keyed(identity, binding, budget, &key)?;
-    if region.region.domain() != crate::file::domain(kind, range) {
-        return Err(crate::file::raw::local_error(
-            &identity.file,
-            Some(&identity.checked),
-            StoreError::BindingMismatch,
-        ));
-    }
-    Ok((region, opening))
-}
-
 /// Where the Keys dictionary `region` binds starts in `identity`'s file of `kind` over `range`,
 /// found as the file's dictionary region and checked against the binding, and the reads finding
 /// it took; `None` when the region binds none. The region keeps it once found.
@@ -639,7 +660,7 @@ fn dictionary(
     }
     .domain();
     let key = crate::file::packed::RegionKey::dictionary(domain);
-    let (found, reads) = keyed(identity, binding, budget, &key)?;
+    let (found, reads) = keyed(identity, binding, budget, key, &Bound::Included(&[]))?;
     match found.region.format() {
         Format::Dictionary { domain: _, sections: [declared] } if *declared == dictionary => {
             Ok((*checked.dictionary.get_or_init(|| Some(found.region.base())), reads))
@@ -660,17 +681,22 @@ fn keyed(
     identity: &Arc<Identity>,
     binding: &Binding,
     budget: usize,
-    key: &crate::file::packed::RegionKey,
+    key: crate::file::packed::RegionKey,
+    bound: &Bound<&[u8]>,
 ) -> Result<(Arc<CheckedRegion>, crate::file::raw::Reads), StoreError> {
     let Binding { kind, range: _, footer_crc, chain } = binding;
     let (file, checked, blocks_per_file) =
         (identity.file, Arc::clone(&identity.checked), identity.blocks_per_file);
-    let cached = checked.lock().region(&file.hash(), key);
+    let first = match *bound {
+        Bound::Included(first) | Bound::Excluded(first) => Vec::from(first),
+        Bound::Unbounded => Vec::new(),
+    };
+    let position = (key, first);
+    let cached = checked.lock().region(&file.hash(), &position, bound);
     if let Some(region) = cached {
         return Ok((region, crate::file::raw::Reads::default()));
     }
     let input = crate::file::Input::Identity(Cow::Borrowed(identity));
-    // A damaged file's directory facts are not kept, so each open validates its directory again.
     let directory = checked
         .lock()
         .rows()
@@ -683,9 +709,7 @@ fn keyed(
         None => {
             let (read_directory, bytes) = input
                 .file()
-                .and_then(|input| {
-                    crate::file::packed::Directory::declared(input, &file, *footer_crc, budget)
-                })
+                .and_then(|input| Directory::read_declaration(input, &file, *footer_crc, budget))
                 .map_err(|error| crate::file::raw::local_error(&file, Some(&checked), error))?;
             opening = read_directory.reads;
             let declaration: Arc<[u8]> = Arc::from(bytes);
@@ -709,7 +733,12 @@ fn keyed(
     let (region, reads) = crate::file::packed::find_region(
         &input,
         &file,
-        crate::file::packed::Location { footer, domain: declared.domain(), key },
+        crate::file::packed::Location {
+            footer,
+            domain: declared.domain(),
+            key: &position.0,
+            bound: *bound,
+        },
         budget,
         &checked,
     )?;
@@ -1151,7 +1180,7 @@ pub(crate) mod tests {
         let kept = Arc::clone(
             store.core().checked.lock().rows().get(&hash).unwrap().regions.values().next().unwrap(),
         );
-        let second = Arc::new(CheckedRegion::new(kept.region.clone()));
+        let second = Arc::new(CheckedRegion::new(kept.region.clone(), None));
         let shared = store.core().checked.lock().record_region(&hash, Arc::clone(&second));
         assert!(Arc::ptr_eq(&shared, &kept));
         assert!(kept.kept() && !second.kept());
