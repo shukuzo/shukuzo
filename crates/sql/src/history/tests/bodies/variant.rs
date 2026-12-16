@@ -92,11 +92,19 @@ fn upgraded_ledger() -> (impl Sized, Arc<shukuzo_store::Store>) {
     };
     let older = bodies::Call::Ledger(bodies::Ledger::Store(1)).encode();
     let newer = upgraded::Call::Ledger(upgraded::Ledger::Store(2, true)).encode();
+    let mut updated = bodies::calling::<upgraded::Ledger, upgraded::Call>(address(), Vec::new());
+    let id = updated.pallets[0].event.as_ref().unwrap().ty.id;
+    let scale_info::TypeDef::Variant(events) = &mut updated.types.types[id as usize].ty.type_def
+    else {
+        unreachable!()
+    };
+    let stored = &mut events.variants[0].fields;
+    stored.push(stored[0].clone());
     let (directory, store, _, _) = tests::imported(
         vec![
             state(1, bodies::metadata(address(), Vec::new())),
-            state(2, bodies::calling::<upgraded::Ledger, upgraded::Call>(address(), Vec::new())),
-            state(2, bodies::calling::<upgraded::Ledger, upgraded::Call>(address(), Vec::new())),
+            state(2, updated.clone()),
+            state(2, updated),
         ],
         [Vec::new(), vec![extrinsic(older)], vec![extrinsic(newer)]],
         None,
@@ -110,15 +118,26 @@ fn upgraded_ledger() -> (impl Sized, Arc<shukuzo_store::Store>) {
 async fn refuses_a_change_of_positional_arity() {
     let (_directory, store) = upgraded_ledger();
     let session = tests::session(&store, 64 << 20).await;
-    for sql in [
-        "SELECT value FROM calls.Ledger.Store WHERE block BETWEEN 4094 AND 4095",
-        "WITH both AS (SELECT block, value FROM calls.Ledger.Store WHERE block BETWEEN 4094 AND 4095) \
+    for (sql, relation) in [
+        (
+            "SELECT value FROM calls.Ledger.Store WHERE block BETWEEN 4094 AND 4095",
+            "calls.Ledger.Store",
+        ),
+        (
+            "WITH both AS (SELECT block, value FROM calls.Ledger.Store WHERE block BETWEEN 4094 AND 4095) \
          SELECT earlier.value, later.value FROM both earlier CROSS JOIN both later \
          WHERE earlier.block = 4094 AND later.block = 4095",
+            "calls.Ledger.Store",
+        ),
+        (
+            "SELECT value FROM events.Ledger.Stored WHERE block BETWEEN 4094 AND 4095",
+            "events.Ledger.Stored",
+        ),
     ] {
         let error = session.prepare(sql, Vec::new(), false).await.err().unwrap();
         let report = shukuzo_core::error::report(&error);
-        for expected in ["Ledger.Store", "4095", "spec 1", "spec 2"] {
+        let advice = format!("Write {relation} VERSION AS OF 4094 to read it.");
+        for expected in [advice.as_str(), "4095", "spec 1", "spec 2"] {
             assert!(report.contains(expected), "{report}");
         }
     }

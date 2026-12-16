@@ -357,7 +357,7 @@ fn received_state_requires_every_row_in_its_form() {
         let completed = received(store, response, root);
         matches!(
             store.bootstrap_received(&completed, &shukuzo_test_support::history::empty_body()),
-            Err(crate::StoreError::StateRootMismatch { .. }
+            Err(crate::StoreError::StateRootMismatch { block: _, found: _ }
                 | crate::StoreError::ChildRootMismatch
                 | crate::StoreError::NonCanonicalValue)
         )

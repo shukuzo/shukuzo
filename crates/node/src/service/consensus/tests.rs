@@ -176,6 +176,24 @@ async fn a_justification_releases_a_held_crossing_that_ends_the_run() {
     close(store, service).await;
 }
 
+#[tokio::test]
+async fn the_importer_keeps_the_pin_worker_until_it_drops() {
+    let directory = shukuzo_test_utils::directory::scratch();
+    let document = generated::document(&[(generated::genesis().hash(), 0)]);
+    let (_, mut config) = crate::tests::configured(
+        &document,
+        &["--base-path", directory.path().to_str().unwrap(), "--no-prometheus"],
+    );
+    config.network.sync_mode = sc_network::config::SyncMode::Full;
+    let (_store, service) = opened(&config, &document);
+    let importer = service.parts.consensus;
+    let worker = importer.pinning.lock().first().unwrap().downgrade().unwrap();
+    shukuzo_test_support::service::shutdown(service.task_manager).await;
+    assert!(worker.upgrade().unwrap().now_or_never().is_none());
+    drop(importer);
+    assert!(worker.upgrade().is_none());
+}
+
 struct Dropped(Arc<AtomicBool>);
 
 impl Drop for Dropped {
@@ -196,10 +214,19 @@ async fn voter_stop_drops_the_future_before_acknowledging() {
         began.send(()).unwrap();
         core::future::pending::<()>().await;
     };
-    let stop =
-        crate::service::consensus::spawn_voter(&manager.spawn_essential_handle(), voter.boxed());
+    let (syncing, mut stopping) = tokio::sync::watch::channel(());
+    let stop = crate::service::consensus::spawn_voter(
+        &manager.spawn_essential_handle(),
+        voter.boxed(),
+        syncing,
+    );
     wait::completed("the voter starts", started).await.unwrap();
-    let registry = wait::completed("the voter acknowledges its stop", stop(manager)).await.unwrap();
+    let mut stopped = stop(manager);
+    wait::completed("sync stops after the voter", stopping.changed()).await.unwrap();
+    assert!(dropped.load(Ordering::SeqCst));
+    assert!(stopped.as_mut().now_or_never().is_none());
+    drop(stopping);
+    let registry = wait::completed("the voter acknowledges its stop", stopped).await.unwrap();
     assert!(dropped.load(Ordering::SeqCst));
     let _ = crate::cli::stop::wait(
         async { Ok(registry) },
@@ -224,8 +251,11 @@ async fn voter_completion_acknowledges_a_concurrent_stop() {
             wait::completed("the voter receives its stop request", finishing).await.unwrap();
         assert!(wait.send(stop(manager)).is_ok());
     };
-    let stop =
-        crate::service::consensus::spawn_voter(&manager.spawn_essential_handle(), voter.boxed());
+    let stop = crate::service::consensus::spawn_voter(
+        &manager.spawn_essential_handle(),
+        voter.boxed(),
+        tokio::sync::watch::Sender::new(()),
+    );
     assert!(finish.send((stop, manager)).is_ok());
     let acknowledgement =
         wait::completed("the voter produces its stop acknowledgement", waiting).await.unwrap();
@@ -282,8 +312,11 @@ async fn voter_owns_the_manager_when_the_stop_wait_is_dropped() {
         wait::receive("the voter is released from its poll", &ending).unwrap();
         core::future::pending::<()>().await;
     };
-    let stop =
-        crate::service::consensus::spawn_voter(&manager.spawn_essential_handle(), voter.boxed());
+    let stop = crate::service::consensus::spawn_voter(
+        &manager.spawn_essential_handle(),
+        voter.boxed(),
+        tokio::sync::watch::Sender::new(()),
+    );
     wait::completed("the voter starts", started).await.unwrap();
     drop(stop(manager));
     let dropped_before_release = dropped.load(Ordering::SeqCst);
@@ -308,7 +341,11 @@ async fn dropping_voter_stop_does_not_stop_the_voter() {
         began.send(()).unwrap();
         core::future::pending::<()>().await;
     };
-    drop(crate::service::consensus::spawn_voter(&manager.spawn_essential_handle(), voter.boxed()));
+    drop(crate::service::consensus::spawn_voter(
+        &manager.spawn_essential_handle(),
+        voter.boxed(),
+        tokio::sync::watch::Sender::new(()),
+    ));
     wait::completed("the voter starts", started).await.unwrap();
     assert!(!dropped.load(Ordering::SeqCst), "the voter is still running");
     shukuzo_test_support::service::shutdown(manager).await;

@@ -97,7 +97,9 @@ enum Upper {
 }
 
 fn oversized() -> DataFusionError {
-    DataFusionError::ResourcesExhausted(String::from("series result exceeds Arrow list limits"))
+    DataFusionError::from(arrow::error::ArrowError::MemoryError(String::from(
+        "series result exceeds Arrow list limits",
+    )))
 }
 
 fn grow(charge: &mut Charge, bytes: usize) -> Result<()> {

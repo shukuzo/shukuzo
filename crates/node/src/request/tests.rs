@@ -219,7 +219,7 @@ async fn recorded_kill_ranges_never_send_a_body_identity_three_times() {
     // The reopened best and outgoing ranges of five interrupted follow sessions, including
     // the 27 requests for the spent range after the last restart.
     let sessions = [
-        (8_867_448u32, 23u32),
+        (8_867_448_u32, 23_u32),
         (8_867_903, 20),
         (8_868_353, 21),
         (8_868_864, 21),

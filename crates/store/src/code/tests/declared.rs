@@ -249,7 +249,7 @@ fn recorded_codes_write_their_declarations() {
         let rows = view
             .declarations(declared::Kind::Storage, "Generated", name, 16, &mut Charge::default())
             .unwrap();
-        let (_, declared::Held::Typed { retained, .. }) = rows.last().unwrap() else {
+        let (_, declared::Held::Typed { retained, declared: _ }) = rows.last().unwrap() else {
             panic!("retained prefix")
         };
         assert_eq!(
@@ -361,7 +361,8 @@ fn calls_events_and_the_envelope_are_names_of_their_own_kind() {
         [(declared::Kind::Call, "Generated", "Nested"), (declared::Kind::Extension, "", "")]
     {
         let bound = view.declarations(kind, pallet, member, 8, &mut charge).unwrap();
-        let declared::Held::Typed { declared: Some((definition, _)), .. } = &bound[0].1 else {
+        let declared::Held::Typed { declared: Some((definition, _)), retained: _ } = &bound[0].1
+        else {
             panic!("declared name")
         };
         match definition.definition().as_ref() {
@@ -401,7 +402,8 @@ fn calls_events_and_the_envelope_are_names_of_their_own_kind() {
             );
             assert!(resolved.outers()[1].is_none());
         }
-        let declared::Held::Typed { declared: Some((resolved, code)), .. } = &bound[1].1 else {
+        let declared::Held::Typed { declared: Some((resolved, code)), retained: _ } = &bound[1].1
+        else {
             unreachable!()
         };
         let spec = store.prepared(code).unwrap().unwrap().0.spec_version;
@@ -739,7 +741,7 @@ fn storage_resolves_the_same_event_reference_in_each_runtime() {
     let rows = read(10, &mut charge).unwrap();
     assert!(charge.bytes() > 0);
     assert_eq!(budget.remaining() + charge.bytes(), 1 << 20);
-    let declared::Held::Typed { declared: Some((definition, _)), .. } = &rows[0].1 else {
+    let declared::Held::Typed { declared: Some((definition, _)), retained: _ } = &rows[0].1 else {
         panic!("declared storage")
     };
     let declared::Definition::Storage { prefix: key, entry } = definition.definition().as_ref()
@@ -883,11 +885,13 @@ fn admission_and_the_reader_have_the_same_nesting_boundary() {
             assert_eq!(schema.tree(id).unwrap_err(), error);
             assert!(reason.to_string().contains(&error.to_string()), "{name}: {reason}");
         } else {
-            let [(0, declared::Held::Typed { declared: Some((bound, _)), .. })] = rows.as_slice()
+            let [(0, declared::Held::Typed { declared: Some((bound, _)), retained: _ })] =
+                rows.as_slice()
             else {
                 panic!("{name}")
             };
-            let declared::Definition::Storage { entry, .. } = bound.definition().as_ref() else {
+            let declared::Definition::Storage { entry, prefix: _ } = bound.definition().as_ref()
+            else {
                 panic!("{name}")
             };
             assert_eq!(entry.root.value, schema.tree(id).unwrap().root);
@@ -978,7 +982,7 @@ fn an_invalid_call_family_is_not_an_absent_arm() {
             .unwrap();
         assert_eq!(rows[0].0, 0);
         let declared::Held::Unread(reason) = &rows[0].1 else { panic!("{rows:?}") };
-        assert!(matches!(rows[1], (8, declared::Held::Typed { declared: Some(_), .. })));
+        assert!(matches!(rows[1], (8, declared::Held::Typed { declared: Some(_), retained: _ })));
         let error = reason.to_string();
         assert!(error.contains("Generated") && error.contains(&id.to_string()), "{error}");
     }
@@ -1105,11 +1109,11 @@ fn an_index_keeps_every_declaration_at_its_path_and_only_reversible_sources() {
     assert!(matches!(
         rows.as_slice(),
         [
-            (0, declared::Held::Typed { declared: None, .. }),
-            (8, declared::Held::Typed { declared: Some(_), .. })
+            (0, declared::Held::Typed { declared: None, retained: _ }),
+            (8, declared::Held::Typed { declared: Some(_), retained: _ })
         ]
     ));
-    let declared::Held::Typed { declared: Some((bound, _)), .. } = &rows[1].1 else {
+    let declared::Held::Typed { declared: Some((bound, _)), retained: _ } = &rows[1].1 else {
         panic!("index")
     };
     let declared::Definition::Index(domain) = bound.definition().as_ref() else {
@@ -1205,7 +1209,8 @@ fn selected_methods_constants_and_errors_keep_their_complete_declarations() {
     let view = store.read_view();
     let read = |kind, pallet, name| {
         let mut rows = view.declarations(kind, pallet, name, 0, &mut Charge::default()).unwrap();
-        let Some((0, declared::Held::Typed { declared: Some((resolved, _)), .. })) = rows.pop()
+        let Some((0, declared::Held::Typed { declared: Some((resolved, _)), retained: _ })) =
+            rows.pop()
         else {
             panic!("expected a declaration")
         };
@@ -1280,7 +1285,8 @@ fn admission_keeps_ambiguous_names_as_unread() {
             .declarations(kind, "Generated", name, 0, &mut Charge::default())
             .unwrap();
         assert_eq!(rows.len(), 1);
-        let (0, declared::Held::Typed { declared: Some((bound, _)), .. }) = rows.pop().unwrap()
+        let (0, declared::Held::Typed { declared: Some((bound, _)), retained: _ }) =
+            rows.pop().unwrap()
         else {
             panic!("the name has its own declaration")
         };
@@ -1292,7 +1298,7 @@ fn admission_keeps_ambiguous_names_as_unread() {
     assert_eq!(wire.root.fields, [(None, Tree::Primitive(TypeDefPrimitive::U32))]);
     let storage = read(declared::Kind::Storage, "Records");
     assert!(
-        matches!(storage.definition().as_ref(), declared::Definition::Storage { prefix: key, .. }
+        matches!(storage.definition().as_ref(), declared::Definition::Storage { prefix: key, entry: _ }
         if *key == prefix("Physical", "Records"))
     );
     let failed = store
@@ -1306,9 +1312,9 @@ fn admission_keeps_ambiguous_names_as_unread() {
             Err(StoreError::UnreadDeclaration(cause)) if cause.as_ref() == reason.as_ref()));
         assert!(matches!(
             bound.outer(OuterEnum::Call),
-            Err(StoreError::InvalidValue(
-                shukuzo_core::decode::DecodeError::MissingDeclaration { .. }
-            ))
+            Err(StoreError::InvalidValue(shukuzo_core::decode::DecodeError::MissingDeclaration {
+                path: _
+            }))
         ));
     }
 }
@@ -1323,6 +1329,52 @@ fn missing_metadata_keeps_the_missing_source_state() {
     let (_directory, store, _) = tests::coded(Input::kept(8), |_| 0, &[], |_| None, 12, None, 1024);
     assert!(matches!(selected_metadata(&store, 8), Err(StoreError::MissingCode { block: 7 })));
     selected_metadata(&store, 9).unwrap();
+}
+
+#[test]
+fn an_unchanged_storage_declaration_resumes_after_missing_and_unread_metadata() {
+    let good = runtime(1, "Physical", &[("Kept", scale_info::meta_type::<u32>())]);
+    let mut native = registry::<Multi>();
+    native.types.types[0].id = 99;
+    let unread = shukuzo_test_support::runtime::metadata_code(2, 1, native.into());
+    let hash = BlakeTwo256::hash(&unread).0;
+    let input = Input { first: 0, codes: [good, unread], substitutes: serde_json::json!({}) };
+    let code = |state| usize::from((6..8).contains(&state));
+    let (_directory, store, [good, _]) = tests::coded(input, code, &[], |_| None, 9, None, 1024);
+    let write = store.core().db.begin_write().unwrap();
+    crate::code::history::record::<crate::code::history::CodeHash>(
+        &mut write.open_table(crate::code::history::IDENTITIES).unwrap(),
+        4,
+        None,
+    )
+    .unwrap();
+    declared::admit(&write, &store, 4, || Ok(None::<&[u8]>)).unwrap();
+    store.commit_flushed(write, store.core().facts()).unwrap();
+
+    let view = store.read_view();
+    let read = |first| {
+        view.declaration_runs(
+            declared::Kind::Storage,
+            "Generated",
+            "Kept",
+            &(first..=9),
+            &mut Charge::default(),
+        )
+        .unwrap()
+    };
+    let full = read(1);
+    assert!(matches!(&full[0], (0, declared::Held::Typed { declared: Some(_), retained: _ })));
+    assert_eq!(
+        full[1..],
+        [
+            (4, declared::Held::Untyped(None)),
+            (6, declared::Held::Untyped(Some(hash))),
+            (8, full[0].1.clone())
+        ]
+    );
+    assert_eq!(read(6), full[1..]);
+    let kept = rows(&store).into_iter().filter(|((_, _, member, _), _)| member == "Kept");
+    assert!(kept.eq([row("Kept", 0, Some(("Physical", &good)), &[])]));
 }
 
 #[test]
@@ -1380,7 +1432,7 @@ fn errors_at_above_head_is_untyped_and_caps_interval_at_head() {
     assert_eq!(head, 8);
     let at_head = view.errors_at(head, &mut Charge::default()).unwrap();
     assert_eq!(*at_head.states.end(), head);
-    assert!(matches!(at_head.state, declared::ErrorDeclarations::Typed { .. }));
+    assert!(matches!(at_head.state, declared::ErrorDeclarations::Typed { entries: _, unread: _ }));
     let above = view.errors_at(head + 1, &mut Charge::default()).unwrap();
     assert!(matches!(above.state, declared::ErrorDeclarations::Untyped));
 }

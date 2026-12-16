@@ -4860,10 +4860,9 @@ pub(crate) fn opened_stating(
     }
 }
 
-/// An open states recovery before it loads a store an earlier run kept, and nothing for a store
-/// it creates.
+/// An open announces loading an existing store and says nothing for one it creates.
 #[test]
-fn reopen_states_its_recovery() {
+fn reopen_announces_loading() {
     let chain = Signed::new();
     let directory = shukuzo_test_utils::directory::scratch();
     let path = directory.path().join("store");
@@ -4873,7 +4872,7 @@ fn reopen_states_its_recovery() {
     assert_eq!(stated, Vec::<Settling>::new());
     drop(created);
     let (_reopened, stated) = opened_stating(&path, chain.chain(), &requested);
-    assert_eq!(stated, [Settling::Recovering]);
+    assert_eq!(stated, [Settling::Loading]);
 }
 
 /// Every derived row the store holds and every derived file it records, by table.

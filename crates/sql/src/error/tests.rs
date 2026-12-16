@@ -230,7 +230,7 @@ fn declaration_refusals_name_the_runtime_interval_and_the_next_read() {
         ),
     ] {
         let run = Run { blocks: 4..=9, spec: 7, resolution };
-        let refused = error::wording(&error::converted(rule.refusal(&run, written, next)));
+        let refused = error::wording(&error::converted(rule.refusal(&run, &written, next)));
         assert_eq!(refused.to_string(), expected);
         assert_eq!(tonic::Status::from(refused).code(), tonic::Code::InvalidArgument);
     }

@@ -23,12 +23,12 @@ const CANCELLED: &str = "cancelled at the bound";
 const QUERYING: &str = include_str!("../../../../../../docs/QUERYING.md");
 /// Statements a person wrote against Finney, each of which ended the process through `1e9`.
 const QUESTIONS: [&str; 14] = [
-    r#"SELECT value.data.free / 1e9 AS free_tao,
+    "SELECT value.data.free / 1e9 AS free_tao,
        value.data.reserved / 1e9 AS reserved_tao,
        value.nonce AS nonce
 FROM System.Account
-WHERE key_0 = X'8ed1bb538da3040845945432aabc503a5c1bdbbcbf45486e4a4251b1687a8060'"#,
-    r#"SELECT block, value.data.free / 1e9 AS free_tao
+WHERE key_0 = X'8ed1bb538da3040845945432aabc503a5c1bdbbcbf45486e4a4251b1687a8060'",
+    "SELECT block, value.data.free / 1e9 AS free_tao
 FROM changes.System.Account
 WHERE key_0 = X'8ed1bb538da3040845945432aabc503a5c1bdbbcbf45486e4a4251b1687a8060'
   AND block < (
@@ -37,8 +37,8 @@ WHERE key_0 = X'8ed1bb538da3040845945432aabc503a5c1bdbbcbf45486e4a4251b1687a8060
       WHERE block >= 1 AND to_timestamp_millis(CAST(value AS BIGINT)) >= TIMESTAMP '2024-03-01 00:00:00'
   )
 ORDER BY block DESC
-LIMIT 1"#,
-    r#"WITH changes AS (
+LIMIT 1",
+    "WITH changes AS (
     SELECT block, value.data.free AS free, lag(value.data.free) OVER (ORDER BY block) AS previous
     FROM changes.System.Account
     WHERE key_0 = X'8ed1bb538da3040845945432aabc503a5c1bdbbcbf45486e4a4251b1687a8060'
@@ -50,28 +50,28 @@ SELECT c.block,
 FROM changes c
 LEFT JOIN changes.Timestamp.Now t ON t.block >= 1 AND t.block = c.block
 WHERE c.previous IS NULL OR c.free IS DISTINCT FROM c.previous
-ORDER BY c.block"#,
-    r#"SELECT date_trunc('month', to_timestamp_millis(CAST(t.value AS BIGINT))) AS month,
+ORDER BY c.block",
+    "SELECT date_trunc('month', to_timestamp_millis(CAST(t.value AS BIGINT))) AS month,
        last_value(c.value.data.free ORDER BY c.block) / 1e9 AS free_tao
 FROM changes.System.Account c
 JOIN changes.Timestamp.Now t ON t.block >= 1 AND t.block = c.block
 WHERE c.key_0 = X'8ed1bb538da3040845945432aabc503a5c1bdbbcbf45486e4a4251b1687a8060'
 GROUP BY 1
-ORDER BY 1"#,
-    r#"SELECT count(*) AS accounts,
+ORDER BY 1",
+    "SELECT count(*) AS accounts,
        sum(value.data.free) / 1e9 AS free_tao,
        sum(value.data.reserved) / 1e9 AS reserved_tao
-FROM System.Account"#,
-    r#"SELECT encode(key_0, 'hex') AS account, value.data.free / 1e9 AS free_tao
+FROM System.Account",
+    "SELECT encode(key_0, 'hex') AS account, value.data.free / 1e9 AS free_tao
 FROM System.Account
 ORDER BY value.data.free DESC
-LIMIT 20"#,
-    r#"SELECT date_trunc('month', to_timestamp_millis(CAST(t.value AS BIGINT))) AS month,
+LIMIT 20",
+    "SELECT date_trunc('month', to_timestamp_millis(CAST(t.value AS BIGINT))) AS month,
        last_value(i.value ORDER BY i.block) / 1e9 AS total_issuance_tao
 FROM changes.SubtensorModule.TotalIssuance i
 JOIN changes.Timestamp.Now t ON t.block >= 1 AND t.block = i.block
 GROUP BY 1
-ORDER BY 1"#,
+ORDER BY 1",
     r#"SELECT block,
        encode(tr."from", 'hex') AS sender,
        encode(tr."to", 'hex') AS recipient,
@@ -83,18 +83,18 @@ FROM (
 )
 ORDER BY tr.amount DESC
 LIMIT 20"#,
-    r#"SELECT block, burn / 1e9 AS burn_tao
+    "SELECT block, burn / 1e9 AS burn_tao
 FROM (
     SELECT block, value AS burn, lag(value) OVER (ORDER BY block) AS previous
     FROM changes.SubtensorModule.Burn
     WHERE key_0 = 13
 )
 WHERE previous IS NULL OR burn IS DISTINCT FROM previous
-ORDER BY block"#,
-    r#"SELECT key_0 AS netuid, block AS written_at, value / 1e9 AS subnet_tao
+ORDER BY block",
+    "SELECT key_0 AS netuid, block AS written_at, value / 1e9 AS subnet_tao
 FROM SubtensorModule.SubnetTAO VERSION AS OF 8000000
-ORDER BY subnet_tao DESC"#,
-    r#"WITH t AS (
+ORDER BY subnet_tao DESC",
+    "WITH t AS (
     SELECT block, to_timestamp_millis(CAST(value AS BIGINT)) AS at
     FROM changes.Timestamp.Now WHERE block >= 1
 )
@@ -105,20 +105,20 @@ FROM changes.SubtensorModule.SubnetTAO s
 JOIN t ON t.block = s.block
 WHERE t.at >= TIMESTAMP '2025-02-13 00:00:00'
 GROUP BY 1, 2
-ORDER BY 1, 2"#,
-    r#"SELECT encode(s.hotkey, 'hex') AS hotkey, s.netuid, s.stake / 1e9 AS stake_alpha
+ORDER BY 1, 2",
+    "SELECT encode(s.hotkey, 'hex') AS hotkey, s.netuid, s.stake / 1e9 AS stake_alpha
 FROM (
     SELECT unnest(StakeInfoRuntimeApi.get_stake_info_for_coldkey(X'8ed1bb538da3040845945432aabc503a5c1bdbbcbf45486e4a4251b1687a8060')) AS s
-)"#,
-    r#"SELECT block, SubnetRegistrationRuntimeApi.get_network_registration_cost(block => block) / 1e9 AS cost_tao
-FROM blocks ORDER BY block DESC LIMIT 1"#,
-    r#"SELECT coalesce(b.key_0, a.key_0) AS netuid,
+)",
+    "SELECT block, SubnetRegistrationRuntimeApi.get_network_registration_cost(block => block) / 1e9 AS cost_tao
+FROM blocks ORDER BY block DESC LIMIT 1",
+    "SELECT coalesce(b.key_0, a.key_0) AS netuid,
        a.value / 1e9 AS tao_before,
        b.value / 1e9 AS tao_after,
        (CAST(coalesce(b.value, 0) AS DOUBLE) - CAST(coalesce(a.value, 0) AS DOUBLE)) / 1e9 AS change_tao
 FROM SubtensorModule.SubnetTAO VERSION AS OF 8000000 AS a
 FULL OUTER JOIN SubtensorModule.SubnetTAO VERSION AS OF 8870000 AS b ON b.key_0 = a.key_0
-ORDER BY change_tao DESC"#,
+ORDER BY change_tao DESC",
 ];
 
 const RELATIONS: [&str; 3] = ["Ledger.Map", "Ledger.Map VERSION AS OF 1", "changes.Ledger.Map"];

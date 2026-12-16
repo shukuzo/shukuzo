@@ -80,7 +80,7 @@ pub(crate) fn run() {
                                 ) => Some(integer),
                                 (
                                     "scan reporting all types",
-                                    Tree::Named { .. } | Tree::Record(_),
+                                    Tree::Named { path: _, inner: _ } | Tree::Record(_),
                                 ) => Some(root),
                                 (
                                     "scan reporting all types",

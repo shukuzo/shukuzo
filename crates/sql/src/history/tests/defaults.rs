@@ -416,7 +416,8 @@ async fn earlier_entry_calls_refuse_the_same_change_as_the_table() {
         refused(&session, "SELECT value FROM changes.Visible.Value WHERE block BETWEEN 0 AND 2")
             .await;
     assert!(report.contains("at block 2"), "{report}");
-    assert_eq!(report, table);
+    let change = report.strip_prefix("cannot read Visible.Value.").unwrap();
+    assert_eq!(table, format!("cannot read changes.Visible.Value.{change}"));
 }
 
 #[tokio::test]

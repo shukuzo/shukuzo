@@ -287,14 +287,7 @@ impl Declared {
         reason: Option<&Unread>,
         charge: &mut Charge,
     ) -> Result<DataFusionError> {
-        error::declared::failed(
-            &self.view,
-            block,
-            &format!("{name}"),
-            "a storage entry",
-            reason,
-            charge,
-        )
+        error::declared::failed(&self.view, block, name, "a storage entry", reason, charge)
     }
 
     /// The declaration that last had `prefix` before the row at `index` retained it.

@@ -461,7 +461,7 @@ mod tests {
     }
 
     /// An open after a close that applied its range and stopped before recording it states the
-    /// close it finishes, after recovery and before the store serves.
+    /// close it finishes, after loading and before the store serves.
     #[test]
     fn an_open_states_the_close_it_finishes() {
         let (path, chain, _kept) = stopped_close();
@@ -474,7 +474,7 @@ mod tests {
         assert!(
             matches!(
                 stated.as_slice(),
-                [crate::Settling::Recovering, crate::Settling::Closing(blocks)]
+                [crate::Settling::Loading, crate::Settling::Closing(blocks)]
                     if *blocks.end() == 2 * N - 1
             ),
             "{stated:?}"

@@ -151,10 +151,10 @@ fn tree_opaques(tree: &declaration::Tree, path: &str, found: &mut Vec<(String, b
         }
         declaration::Tree::Recursive(_) => found.push((path.to_owned(), false)),
         declaration::Tree::Option(inner)
-        | declaration::Tree::List { element: inner, .. }
+        | declaration::Tree::List { element: inner, length: _ }
         | declaration::Tree::Compact(inner)
-        | declaration::Tree::Wrapper { inner, .. }
-        | declaration::Tree::Named { inner, .. } => tree_opaques(inner, path, found),
+        | declaration::Tree::Wrapper { inner, path: _ }
+        | declaration::Tree::Named { inner, path: _ } => tree_opaques(inner, path, found),
         declaration::Tree::Record(members) => {
             for (name, member) in members {
                 let child = match name {

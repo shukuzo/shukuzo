@@ -110,7 +110,7 @@ impl Reader {
     pub(crate) fn open(
         statement: &Statement,
         blocks: RangeInclusive<u32>,
-        written: &str,
+        written: &dyn fmt::Display,
     ) -> Result<Self> {
         let history = statement.captured();
         let mut allocation =
@@ -456,10 +456,11 @@ fn view(statement: &Statement, table: EventsTable, entries: BTreeSet<Entry>) -> 
 /// lookup and one D1 write walk. A span reuses its decoded value when no predicate remains.
 pub(crate) fn ordinary(
     statement: &Statement,
+    written: &dyn fmt::Display,
     blocks: RangeInclusive<u32>,
     arm: Option<&calls::Arm>,
 ) -> Result<ViewTable> {
-    let mut reader = Reader::open(statement, blocks.clone(), "events")?;
+    let mut reader = Reader::open(statement, blocks.clone(), written)?;
     let typed = match arm {
         Some(arm) => {
             let runs = calls::Runs::try_new(
@@ -510,9 +511,9 @@ pub(crate) fn indexed(
         let mut charge =
             history::charge(&statement.captured(), 0).map_err(error::external("events"))?;
         let _ =
-            error::declared::Rule::Account.read(&statement.view, &blocks, written, &mut charge)?;
+            error::declared::Rule::Account.read(&statement.view, &blocks, &written, &mut charge)?;
     }
-    let reader = Reader::open(statement, blocks.clone(), written)?;
+    let reader = Reader::open(statement, blocks.clone(), &written)?;
     let prepared = Prepared::try_new(statement, entry, Occurrence::Events, value, blocks.clone())?;
     let input = Input::try_new(statement, reader, None)?;
     let schema = schema_of(&input.selection, input.direct, None)?;

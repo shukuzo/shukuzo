@@ -100,7 +100,7 @@ async fn generated_extrinsic_selections_build_only_requested_fields() {
                         assert!(scan.source.selection.is_none());
                     } else {
                         let recipe = tests::recipe(scan, &mut None, 4094);
-                        let crate::history::decode::Recipe::Body { projection, .. } = recipe.as_ref()
+                        let crate::history::decode::Recipe::Body { projection, blocks: _ } = recipe.as_ref()
                         else {
                             panic!("an extrinsic scan compiles body projections");
                         };

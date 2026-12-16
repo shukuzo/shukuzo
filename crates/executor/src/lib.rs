@@ -1858,7 +1858,14 @@ fn cache(path: &Path, config: &mut wasmtime::Config) -> Result<(), WasmError> {
         .canonicalize()
         .map_err(|error| refused(&format!("failed to canonicalize the path: {error}")))?;
     let mut cache_config = CacheConfig::new();
-    let _ = cache_config.with_directory(root);
+    // The node keeps every runtime's module, and Wasmtime multiplies each limit by a
+    // percentage before dividing by 100.
+    let soft_limit = u64::MAX / 100;
+    let _ = cache_config
+        .with_directory(root)
+        .with_cleanup_interval(core::time::Duration::MAX)
+        .with_file_count_soft_limit(soft_limit)
+        .with_files_total_size_soft_limit(soft_limit);
     let cache = Cache::new(cache_config)
         .map_err(|error| refused(&format!("failed to initialize the cache: {error:#}")))?;
     let _ = config.cache(Some(cache));

@@ -300,6 +300,19 @@ async fn decimal_division_streams() {
             "[7.5000000000000000]",
         ),
         (
+            "SELECT [[$1 / 1e9]]",
+            parameter(),
+            "SELECT [[CAST(7500000000 AS BIGINT UNSIGNED) / 1e9]]",
+            "[[7.5000000000000000]]",
+        ),
+        (
+            "SELECT ARRAY[$1 / 1e9]",
+            parameter(),
+            "SELECT ARRAY[CAST(7500000000 AS BIGINT UNSIGNED) / 1e9]",
+            "[7.5000000000000000]",
+        ),
+        ("SELECT []", Vec::new(), "SELECT make_array()", "[]"),
+        (
             "SELECT abs($1) / 1e9 AS value",
             parameter(),
             "SELECT abs(CAST(7500000000 AS BIGINT UNSIGNED)) / 1e9 AS value",

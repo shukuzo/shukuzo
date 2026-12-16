@@ -296,7 +296,7 @@ fn a_store_refused_while_loading_leaves_its_registry_to_a_retry() {
             (phase.get_value(), metric.get_histogram().get_sample_count())
         })
         .collect();
-    assert_eq!(samples, BTreeMap::from([("recovery", 1), ("prune", 1)]));
+    assert_eq!(samples, BTreeMap::from([("load", 1), ("prune", 1)]));
 }
 
 /// Creating a store names its directory by synchronizing the directory's parent once, and

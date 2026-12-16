@@ -230,14 +230,7 @@ impl Arm {
         held: &Held,
         charge: &mut Charge,
     ) -> Result<DataFusionError> {
-        error::declared::failed(
-            view,
-            block,
-            &format!("{}", self.name),
-            "a variant",
-            held.reason(),
-            charge,
-        )
+        error::declared::failed(view, block, &self.name, "a variant", held.reason(), charge)
     }
 
     fn read(&self, view: &ReadView, kind: Kind, block: u32, charge: &mut Charge) -> Result<Held> {

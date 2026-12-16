@@ -247,7 +247,7 @@ fn absent(
         Held::Unread(_) | Held::Untyped(Some(_)) => error::declared::failed_post_state(
             view,
             block,
-            &format!("{request}"),
+            request,
             request.function.kind(),
             held.reason(),
             charge,

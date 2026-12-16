@@ -424,11 +424,18 @@ async fn point_schema_and_rows_refuse_the_same_unread_declaration() {
         .prepare("SELECT value FROM changes.Ledger.Invalid WHERE block = 4095", Vec::new(), false)
         .await
         .expect_err("filtered unread range");
+    refusal(
+        &session,
+        "SELECT name FROM public.metadata",
+        &["public.metadata Ledger.Invalid over blocks 4095 to 4095"],
+    )
+    .await;
     let fields = session.schema(sql, Vec::new()).await.err().expect("unread point schema");
     let expected = "Ledger.Invalid over blocks 4095 to 4095: the runtime of these blocks (spec 8) declares a storage entry this node does not read (runtime metadata does not describe its storage: Cannot find type ID 4294967295 for Ledger.Invalid).";
-    for error in [rows, fields, filtered] {
+    for error in [rows, fields] {
         assert_eq!(crate::error::wording(&error).to_string(), expected);
     }
+    assert_eq!(crate::error::wording(&filtered).to_string(), format!("changes.{expected}"));
 }
 
 #[tokio::test]
@@ -503,6 +510,12 @@ async fn an_unreadable_envelope_allows_session_opening_and_positions_and_names_i
         false,
     );
     let session2 = tests::session(&store2, 64 << 20).await;
+    refusal(
+        &session2,
+        "SELECT value FROM calls.Ledger.Empty WHERE block = 4094",
+        &["calls.Ledger.Empty over blocks 4093 to 4094: the runtime of these blocks (spec 7) declares an envelope this node does not read (portable schema is invalid: portable type 4294967295 is absent)."],
+    )
+    .await;
     let error = session2
         .prepare(
             "SELECT address FROM extrinsics WHERE block BETWEEN 4094 AND 4095",
@@ -543,7 +556,7 @@ async fn table_changes_reports_the_unread_declaration_of_the_filtered_block() {
         .prepare("SELECT value FROM changes.Ledger.Invalid WHERE block = 4095", Vec::new(), false)
         .await
         .expect_err("filtered unread range");
-    let expected = "Ledger.Invalid over blocks 4095 to 4095: the runtime of these blocks (spec 8) declares a storage entry this node does not read (runtime metadata does not describe its storage: Cannot find type ID 4294967295 for Ledger.Invalid).";
+    let expected = "changes.Ledger.Invalid over blocks 4095 to 4095: the runtime of these blocks (spec 8) declares a storage entry this node does not read (runtime metadata does not describe its storage: Cannot find type ID 4294967295 for Ledger.Invalid).";
     assert_eq!(crate::error::wording(&error).to_string(), expected);
 }
 
@@ -804,7 +817,7 @@ async fn application_events_preserve_the_declared_error_and_amounts() {
         ),
         (
             r#"EXPLAIN SELECT event FROM events.System.ExtrinsicFailed
-               WHERE block = 4094 AND value.dispatch_error."Module".error = X'0901'"#,
+               WHERE block = 4094 AND value.dispatch_error."Module".error = X'09010203'"#,
             r#"value.dispatch_error."Module".error"#,
             false,
         ),
@@ -1022,6 +1035,12 @@ async fn an_empty_event_scan_keeps_the_versioned_schema_under_an_unread_head() {
     let (_directory, store, _, _) =
         tests::imported(vec![first, last.clone(), last], Default::default(), None, &[], false);
     let mut session = tests::session(&store, 64 << 20).await;
+    refusal(
+        &session,
+        "SELECT * FROM public.metadata",
+        &["public.metadata over blocks 4095 to 4095"],
+    )
+    .await;
     let rows = tests::rows(
         &mut session,
         "SELECT value FROM events.System.ExtrinsicSuccess VERSION AS OF 4094

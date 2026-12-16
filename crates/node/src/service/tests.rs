@@ -127,7 +127,7 @@ async fn startup_tasks_release_registered_and_stopped_owners() {
     let owner = Arc::new(());
     let mut manager =
         sc_service::TaskManager::new(tokio::runtime::Handle::current(), None).unwrap();
-    let startup = crate::service::Startup::new(&mut manager);
+    let startup = crate::service::Startup::new(&mut manager, Arc::default());
     let task = || {
         let held = Arc::clone(&owner);
         let (started, began) = tokio::sync::oneshot::channel();

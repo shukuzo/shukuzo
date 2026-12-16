@@ -50,7 +50,7 @@ pub fn column(declared: &Declared, input: &mut &[u8]) -> Result<Decoded, DecodeE
 
 /// Strips column-location wrappers to inspect the underlying decode error.
 pub fn cause(mut error: &DecodeError) -> &DecodeError {
-    while let DecodeError::Column { source, .. } = error {
+    while let DecodeError::Column { source, field: _, position: _ } = error {
         error = source;
     }
     error

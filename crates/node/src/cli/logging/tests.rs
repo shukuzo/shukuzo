@@ -197,7 +197,7 @@ fn every_event_states_its_fields() {
         event::Opening::FullSync { best: 7 }.emit();
         event::Opening::Decided { options: "--name, --sync" }.emit();
         event::Opening::Archive.emit();
-        event::Settling::Recovering.emit();
+        event::Settling::Loading.emit();
         event::Settling::Finishing { from: 1023, to: 2047 }.emit();
         event::Network::Connected { peers: 8, ms: Some(2900) }.emit();
         event::Network::Connected { peers: 1, ms: None }.emit();
@@ -227,7 +227,7 @@ fn every_event_states_its_fields() {
             " INFO shukuzo::sync: Sync mode=\"full\" best=7",
             " INFO shukuzo::node: Options no_effect=\"--name, --sync\"",
             " INFO shukuzo::store: Pruning archive=\"archive-canonical\"",
-            " INFO shukuzo::store: Recovering",
+            " INFO shukuzo::store: Loading",
             " INFO shukuzo::store: Finishing from=1023 to=2047",
             " INFO shukuzo::network: Connected peers=8 ms=2900",
             " INFO shukuzo::network: Connected peers=1",

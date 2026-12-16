@@ -178,7 +178,7 @@ async fn a_descent_records_every_hash_and_a_restart_tops_it_up() {
         assert_eq!(error.to_string(), format!("no hash file records block #{}", TOP + 1));
         let foreign = directory.join("foreign");
         fs::write(&foreign, []).unwrap();
-        let Err(error @ WarpError::Foreign { .. }) = Hashes::open(&directory) else {
+        let Err(error @ WarpError::Foreign { path: _ }) = Hashes::open(&directory) else {
             panic!("an entry that is no history file refuses the directory")
         };
         assert_eq!(error.to_string(), format!("{} is not a history file", foreign.display()));
@@ -224,6 +224,9 @@ fn hash_files_refuse_missing_or_wrong_trailer() {
         let scratch = shukuzo_test_utils::directory::scratch();
         let path = scratch.path().join("hashes-0");
         fs::write(&path, &bad).unwrap();
-        assert!(matches!(Hashes::open(scratch.path()), Err(WarpError::Foreign { .. })), "{bad:?}");
+        assert!(
+            matches!(Hashes::open(scratch.path()), Err(WarpError::Foreign { path: _ })),
+            "{bad:?}"
+        );
     }
 }

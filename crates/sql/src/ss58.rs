@@ -178,7 +178,7 @@ pub(crate) fn fixed_hex(text: &str, width: usize) -> Result<Vec<u8>> {
     })
 }
 
-/// Rewrites text literals and parameters compared against `FixedSizeBinary(n)` using exact `0x` hex.
+/// Checks binary literals and converts hex text and parameters compared with `FixedSizeBinary(n)`.
 #[derive(Debug)]
 pub(crate) struct Comparisons;
 
@@ -380,14 +380,11 @@ impl Comparisons {
 
 fn list_rewrite(mut input: InList, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let mut changed = false;
-    if matches!(input.expr.as_ref(), Expr::Placeholder(_))
-        || arithmetic::operand_type(&input.expr, schema)?.is_string()
-    {
+    if convertible(&input.expr, schema)? {
         for value in &input.list {
             if let Some(width) = conversion(&input.expr, value, schema)? {
-                input.expr = Box::new(convert(*input.expr, width)?);
+                *input.expr = convert(*input.expr, width)?;
                 changed = true;
-                break;
             }
         }
     } else {
@@ -406,12 +403,27 @@ fn list_rewrite(mut input: InList, schema: &DFSchema) -> Result<Transformed<Expr
     ))
 }
 
-fn conversion(text: &Expr, other: &Expr, schema: &DFSchema) -> Result<Option<i32>> {
-    let parameter = matches!(text, Expr::Placeholder(_));
-    if !parameter && !arithmetic::operand_type(text, schema)?.is_string() {
-        return Ok(None);
+fn binary_literal(expr: &Expr) -> Option<&[u8]> {
+    if let Expr::Literal(
+        ScalarValue::Binary(Some(bytes))
+        | ScalarValue::LargeBinary(Some(bytes))
+        | ScalarValue::BinaryView(Some(bytes)),
+        _,
+    ) = expr
+    {
+        return Some(bytes);
     }
-    if matches!(other, Expr::Placeholder(_)) {
+    None
+}
+
+fn convertible(expr: &Expr, schema: &DFSchema) -> Result<bool> {
+    Ok(binary_literal(expr).is_some()
+        || matches!(expr, Expr::Placeholder(_))
+        || arithmetic::operand_type(expr, schema)?.is_string())
+}
+
+fn conversion(expr: &Expr, other: &Expr, schema: &DFSchema) -> Result<Option<i32>> {
+    if !convertible(expr, schema)? || matches!(other, Expr::Placeholder(_)) {
         return Ok(None);
     }
     if let DataType::FixedSizeBinary(width) = arithmetic::operand_type(other, schema)?
@@ -424,6 +436,10 @@ fn conversion(text: &Expr, other: &Expr, schema: &DFSchema) -> Result<Option<i32
 
 fn convert(expr: Expr, width: i32) -> Result<Expr> {
     let byte_len = usize::try_from(width).expect("fixed binary width is non-negative");
+    if let Some(bytes) = binary_literal(&expr) {
+        fixed_width(bytes, byte_len)?;
+        return Ok(expr);
+    }
     if let Expr::Literal(value, _) = &expr {
         if let Some(Some(text)) = value.try_as_str() {
             let bytes = fixed_hex(text, byte_len)?;
@@ -440,6 +456,16 @@ fn convert(expr: Expr, width: i32) -> Result<Expr> {
         Arc::new(move |arguments| fixed_hex_operand(arguments, width)),
     )));
     Ok(Expr::ScalarFunction(ScalarFunction::new_udf(function, vec![expr])))
+}
+
+fn fixed_width(bytes: &[u8], byte_len: usize) -> Result<()> {
+    if bytes.len() != byte_len {
+        return Err(DataFusionError::Plan(format!(
+            "expected {byte_len} bytes for fixed binary comparison, got {}",
+            bytes.len()
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn fixed_hex_operand(arguments: &[ColumnarValue], width: i32) -> Result<ColumnarValue> {
@@ -476,12 +502,9 @@ pub(crate) fn fixed_hex_operand(arguments: &[ColumnarValue], width: i32) -> Resu
     let mut output = FixedSizeBinaryBuilder::with_capacity(input.len(), width);
     for bytes in input.iter() {
         match bytes {
-            Some(bytes) if bytes.len() == byte_len => output.append_value(bytes)?,
             Some(bytes) => {
-                return Err(DataFusionError::Plan(format!(
-                    "expected {byte_len} bytes for fixed binary comparison, got {}",
-                    bytes.len()
-                )));
+                fixed_width(bytes, byte_len)?;
+                output.append_value(bytes)?;
             }
             None => output.append_null(),
         }

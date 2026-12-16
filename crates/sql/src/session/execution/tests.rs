@@ -113,6 +113,28 @@ fn a_refusal_says_what_holds_the_statement_and_which_reader_asked() {
     assert!(refusal.to_string().contains("38797312 of them in WITH RECURSIVE"), "{refusal}");
 }
 
+#[tokio::test]
+async fn a_series_limit_keeps_its_reason_after_a_recovered_pool_denial() {
+    let (_directory, store, _, _) = tests::store(0, None);
+    let head = Head::new(store);
+    let limit = 64 << 20;
+    for denied in [false, true] {
+        let session = head.session(None, limit).unwrap().unwrap();
+        if denied {
+            let aggregate = MemoryConsumer::new("PartialHashAggregateStream")
+                .register(session.control().pool());
+            assert!(aggregate.try_grow(limit + 1).is_err());
+        }
+        let error = match session.stream("SELECT range(0, 2147483648)", Vec::new()).await {
+            Ok(mut rows) => rows.try_next().await.unwrap_err(),
+            Err(error) => error,
+        };
+        let status = tonic::Status::from(crate::error::wording(&error));
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(status.message(), "series result exceeds Arrow list limits");
+    }
+}
+
 #[test]
 fn reserved_settle_records_over_limit_growth_and_refuses_next_admission() {
     let pool: Arc<dyn MemoryPool> = Arc::new(Pool::new(1024));

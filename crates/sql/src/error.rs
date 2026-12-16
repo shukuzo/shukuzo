@@ -20,12 +20,7 @@ pub(crate) mod declared;
 #[derive(Debug)]
 pub(crate) enum SqlError {
     /// A scan of `blocks` reaches below the lowest block this node keeps.
-    BlockNotKept {
-        /// The lowest kept block.
-        from: u32,
-        /// The session's block.
-        head: u32,
-    },
+    BlockNotKept(Box<str>),
     /// A batch of the answer does not build.
     BuildBatch(ArrowError),
     /// A selected column is unavailable over part of the scan.
@@ -98,7 +93,7 @@ impl SqlError {
                     ErrorKind::Source
                 }
             }
-            Self::BlockNotKept { from: _, head: _ } => ErrorKind::Unavailable,
+            Self::BlockNotKept(_) => ErrorKind::Unavailable,
             Self::ExpandedTooLarge
             | Self::SizeOverflow
             | Self::StatementTooLong { bytes: _ }
@@ -126,10 +121,6 @@ impl SqlError {
 impl fmt::Display for SqlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::BlockNotKept { from, head } => write!(
-                f,
-                "blocks: this node keeps blocks {from} to {head}. Bound block at or after {from}."
-            ),
             Self::BuildBatch(_) => f.write_str("a batch of the answer does not build"),
             Self::ExpandedTooLarge => write!(
                 f,
@@ -141,7 +132,7 @@ impl fmt::Display for SqlError {
                 f,
                 "TIMESTAMP AS OF {written}: not a time. Write a date ('2024-03-01') or a time with its offset ('2024-03-01T12:00:00Z')."
             ),
-            Self::ColumnBound(message) => f.write_str(message),
+            Self::BlockNotKept(message) | Self::ColumnBound(message) => f.write_str(message),
             Self::MalformedVersion { written, head } => {
                 write!(f, "VERSION AS OF {written}: a block is a number from 0 to {head}.")
             }
@@ -194,7 +185,7 @@ impl error::Error for SqlError {
             Self::InvalidSchema(source) => Some(source),
             Self::PinBlock(source) => Some(source.as_ref()),
             Self::Read(source) => Some(source),
-            Self::BlockNotKept { from: _, head: _ }
+            Self::BlockNotKept(_)
             | Self::ExpandedTooLarge
             | Self::MalformedTime { written: _ }
             | Self::MalformedVersion { written: _, head: _ }

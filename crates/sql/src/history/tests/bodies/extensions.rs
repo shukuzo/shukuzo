@@ -88,19 +88,22 @@ async fn extension_alignment_follows_the_version_and_projected_member() {
         &tests::Setup { format: None, snapshots: &[], close: false },
     );
     let mut session = tests::session(&store, 64 << 20).await;
-    let read = |last| {
+    let read = |name: &str, last| {
         format!(
-            "SELECT extensions['0']['Probe']['amount'] FROM extrinsics WHERE block BETWEEN 4094 AND {last} ORDER BY block"
+            "SELECT extensions['0']['Probe']['amount'] FROM {name} WHERE block BETWEEN 4094 AND {last} ORDER BY block"
         )
     };
-    let rows = tests::rows(&mut session, &read(4095)).await;
+    let rows = tests::rows(&mut session, &read("extrinsics", 4095)).await;
     assert_eq!(rows.column(0).as_primitive::<UInt32Type>().values(), &[11, 70_000]);
-    let error = session
-        .prepare(&read(4096), Vec::new(), false)
-        .await
-        .expect_err("the selected extension member changes incompatibly");
-    let message = shukuzo_core::error::report(&error);
-    for expected in ["extensions.0.Probe.amount", "block 4096", "spec 2", "spec 3"] {
-        assert!(message.contains(expected), "{message}");
+    for name in ["extrinsics", "public.extrinsics"] {
+        let error = session
+            .prepare(&read(name, 4096), Vec::new(), false)
+            .await
+            .expect_err("the selected extension member changes incompatibly");
+        let message = shukuzo_core::error::report(&error);
+        let path = format!("cannot read {name}.extensions.0.Probe.amount");
+        for expected in [path.as_str(), "block 4096", "spec 2", "spec 3"] {
+            assert!(message.contains(expected), "{message}");
+        }
     }
 }

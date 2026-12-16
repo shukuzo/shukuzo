@@ -276,6 +276,16 @@ async fn positions_need_no_envelope_and_the_store_keeps_each_body() {
     )
     .await;
     assert_eq!(count.column(0).as_primitive::<Int64Type>().value(0), 2);
+    for name in ["calls.Ledger.Store", "events.Ledger.Stored"] {
+        let sql = format!("SELECT value FROM {name} WHERE block = 4094");
+        let error = session.prepare(&sql, Vec::new(), false).await.expect_err("unread metadata");
+        assert_eq!(
+            crate::error::wording(&error).to_string(),
+            format!(
+                "{name} over blocks 4093 to 4094: the runtime of these blocks (spec 1) declares metadata this node does not read (metadata version 13). Read blocks from 4095 on."
+            )
+        );
+    }
     let failure = session
         .prepare(
             "SELECT extensions FROM extrinsics WHERE block BETWEEN 4093 AND 4095",

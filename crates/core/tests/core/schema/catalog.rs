@@ -41,7 +41,9 @@ fn schema_roots_preserve_the_portable_graph_declarations() {
                     } else {
                         &wire.root
                     };
-                    let Tree::Named { path: actual, .. } = body else { panic!("named record") };
+                    let Tree::Named { path: actual, inner: _ } = body else {
+                        panic!("named record")
+                    };
                     assert_eq!(actual, &path.clone());
                     if shape == "recursive records" {
                         assert_eq!(field.data_type(), &DataType::BinaryView);

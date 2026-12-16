@@ -40,7 +40,6 @@ pub(crate) enum KeyScope {
 
 pub(crate) fn lookup(
     statement: &Statement,
-    name: &TableReference,
     declared: &Declaration,
     parts: &[(usize, ScalarValue)],
     scope: KeyScope,
@@ -54,7 +53,8 @@ pub(crate) fn lookup(
             && !value.data_type().is_string()
         {
             return Err(DataFusionError::Plan(format!(
-                "{name}.key_{root} requires the {hasher:?} digest"
+                "{}.key_{root} requires the {hasher:?} digest",
+                declared.name
             )));
         }
     }
@@ -288,14 +288,13 @@ pub(crate) fn chain_shape(
 
 pub(crate) fn table(
     statement: &Statement,
-    name: &TableReference,
     block: u32,
     chain: &[Arc<Declaration>],
     own: &Arc<Declaration>,
     lookup: Lookup,
 ) -> Result<ViewTable> {
     let entry = own.entry.clone();
-    let aligned = point_shape(Some(statement), name, chain, block)?;
+    let aligned = point_shape(Some(statement), &own.name, chain, block)?;
     let plan = if matches!(lookup, Lookup::Missing) {
         let _ = statement
             .view

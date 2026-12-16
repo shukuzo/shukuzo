@@ -385,9 +385,13 @@ impl SyncingStrategy<Block> for Strategy {
         }
     }
 
-    // plainstyle-allow(accessor-prefix): the SDK's `ChainSync` trait fixes this method name
+    /// Leave the range download to fetch blocks during major sync. GRANDPA repeats
+    /// its request while the target stays unknown.
+    // plainstyle-allow(accessor-prefix): the SDK's `SyncingStrategy` trait fixes this method name
     fn set_sync_fork_request(&mut self, peers: Vec<PeerId>, hash: &H256, number: u32) {
-        self.sdk.set_sync_fork_request(peers, hash, number);
+        if !self.major.get() {
+            self.sdk.set_sync_fork_request(peers, hash, number);
+        }
     }
 
     fn request_justification(&mut self, hash: &H256, number: u32) {

@@ -1793,6 +1793,25 @@ fn best(header: &shukuzo_core::block::Header) -> BlockAnnounce<shukuzo_core::blo
 }
 
 #[test]
+fn fork_requests_reach_chain_sync_only_when_idle() {
+    let client = Warped::new();
+    let (_directory, store, _) = crate::execution::state::tests::starting();
+    let mut strategy = bounded_full_strategy(&client, &BlockResponses::new(&client), &store, 1);
+    let target = &client.target;
+    strategy.add_peer(PeerId::random(), target.hash(), target.number);
+    strategy.update_chain_info(&target.hash(), target.number);
+    let fork = header(target.number, sp_core::H256::repeat_byte(3));
+    assert!(strategy.is_major_syncing());
+    strategy.set_sync_fork_request(Vec::new(), &fork.hash(), fork.number);
+    assert_eq!(strategy.num_sync_requests(), 0);
+
+    client.imported.store(true, Ordering::Relaxed);
+    assert!(!strategy.is_major_syncing());
+    strategy.set_sync_fork_request(Vec::new(), &fork.hash(), fork.number);
+    assert_eq!(strategy.num_sync_requests(), 1);
+}
+
+#[test]
 fn announcements_keep_the_highest_claim_and_its_peer_after_it_leaves() {
     let client = Warped::new();
     client.imported.store(true, Ordering::Relaxed);

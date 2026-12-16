@@ -1271,6 +1271,14 @@ async fn fixed_binary_accepts_exact_0x_hex_and_refuses_malformed_text() {
     ]);
     let (_directory, store, _, _) = tests::closed(vec![state; 3], Default::default(), None, &[]);
     let mut session = tests::session(&store, 64 << 20).await;
+    for name in ["Measure.Digest", "chain.Measure.Digest"] {
+        let sql = format!("SELECT value FROM {name} WHERE key_0 = 7");
+        let error = session.prepare(&sql, Vec::new(), false).await.err().unwrap();
+        assert_eq!(
+            crate::error::wording(&error).to_string(),
+            format!("{name}.key_0 requires the Blake2_128 digest")
+        );
+    }
     let digest_hex = format!("0x{}", hex::encode(digest));
     let rows = tests::rows(
         &mut session,
@@ -1304,6 +1312,11 @@ async fn fixed_binary_accepts_exact_0x_hex_and_refuses_malformed_text() {
         ScalarValue::Boolean(Some(true))
     );
 
+    let sql = "EXPLAIN SELECT value FROM chain.Measure.Digest VERSION AS OF 4095";
+    let plan = session.execute(sql, Vec::new()).await.unwrap().next().unwrap().unwrap();
+    let details = plan.column(1).as_string::<i32>();
+    assert!(details.iter().flatten().any(|line| line.starts_with("Measure.Digest block 4095 ")));
+
     let param_session = tests::session(&store, 64 << 20).await;
     let mut param = param_session
         .execute(
@@ -1321,6 +1334,9 @@ async fn fixed_binary_accepts_exact_0x_hex_and_refuses_malformed_text() {
     for bad in [
         "SELECT value FROM Measure.Digest WHERE value = '01020304'",
         "SELECT value FROM Measure.Digest WHERE value = '0x0102'",
+        "SELECT value FROM Measure.Digest WHERE value = X'0102'",
+        "SELECT value FROM Measure.Digest WHERE X'0102' = value",
+        "SELECT value FROM Measure.Digest WHERE X'01020304' IN (value, key_0)",
         "SELECT value FROM Measure.Digest WHERE value = '0xzzzzzzzz'",
         "SELECT value FROM Measure.Digest WHERE key_0 = 'not-hex'",
     ] {

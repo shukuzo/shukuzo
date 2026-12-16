@@ -62,7 +62,6 @@ pub(crate) use projection::ValuePaths;
 
 pub(crate) fn changes(
     statement: &Statement,
-    name: &datafusion::common::TableReference,
     runs: Vec<crate::storage::Run>,
     blocks: RangeInclusive<u32>,
     keys: &[(usize, ScalarValue)],
@@ -74,13 +73,8 @@ pub(crate) fn changes(
     for crate::storage::Run { span, declared, removed } in runs {
         let entry = &declared.entry;
         let _ = entries.insert(entry.clone());
-        let lookup = crate::storage::lookup(
-            statement,
-            name,
-            &declared,
-            keys,
-            crate::storage::KeyScope::Prefix,
-        )?;
+        let lookup =
+            crate::storage::lookup(statement, &declared, keys, crate::storage::KeyScope::Prefix)?;
         let prefix = match lookup {
             crate::storage::Lookup::Key(prefix) => prefix,
             crate::storage::Lookup::Scan => Vec::new(),
@@ -1093,7 +1087,10 @@ impl Scan {
             Declared::Bodies { source: _, calls: _ } => None,
         });
         let mut detail = match storage {
-            Some(declared) => format!("{} ", declared.name),
+            Some(declared) => {
+                let pallet = declared.name.schema().expect("a storage entry names a pallet");
+                format!("{pallet}.{} ", declared.name.table())
+            }
             None if self.source.extrinsics() => String::from("extrinsics "),
             None => String::from("history "),
         };

@@ -362,7 +362,9 @@ impl BodySource {
     pub(crate) fn open(&self, block: u32, charge: &mut Charge) -> Result<Arc<BodyDeclaration>> {
         match self {
             Self::One(body) => Ok(Arc::clone(body)),
-            Self::Runs(view) => BodyDeclaration::read(view, block, None, charge.split(0))?.shared(),
+            Self::Runs(view) => {
+                BodyDeclaration::read(view, block, &"extrinsics", None, charge.split(0))?.shared()
+            }
         }
     }
 }
@@ -378,6 +380,7 @@ impl BodyDeclaration {
     pub(crate) fn read(
         view: &ReadView,
         first: u32,
+        name: &dyn core::fmt::Display,
         columns: Option<&str>,
         mut charge: Charge,
     ) -> Result<Self> {
@@ -402,7 +405,7 @@ impl BodyDeclaration {
                 return Err(error::declared::failed(
                     view,
                     first,
-                    "extrinsics",
+                    name,
                     "an envelope",
                     held.reason(),
                     &mut charge,
@@ -448,7 +451,6 @@ pub(crate) fn body_fields(view: &ReadView, head: u32, charge: &mut Charge) -> Re
     let spec = view.store().runtime_version(&code).map_err(error::external("tables"))?.spec_version;
     let declaration = BodyDeclaration { blocks: head..=head, spec, resolved, charge: scratch };
     let aligned = align_bodies(
-        view,
         None,
         &(head..=head),
         [Ok(Arc::new(declaration))],
@@ -461,6 +463,7 @@ pub(crate) fn body_fields(view: &ReadView, head: u32, charge: &mut Charge) -> Re
 
 pub(crate) fn bodies(
     statement: &Statement,
+    name: &TableReference,
     blocks: &RangeInclusive<u32>,
     projection: &Projection,
     columns: Option<&str>,
@@ -472,7 +475,7 @@ pub(crate) fn bodies(
     let mut source = BodySource::Runs(statement.view.clone());
     let declarations = core::iter::from_fn(|| {
         let block = first.take().filter(|block| block <= blocks.end())?;
-        let result = BodyDeclaration::read(&statement.view, block, columns, charge.split(0))
+        let result = BodyDeclaration::read(&statement.view, block, name, columns, charge.split(0))
             .and_then(BodyDeclaration::shared);
         if let Ok(run) = &result {
             if block == *blocks.start() && run.blocks.contains(blocks.end()) {
@@ -487,8 +490,7 @@ pub(crate) fn bodies(
             .register(&statement.pool);
     let mut fields = crate::table::charge(Arc::new(memory))?;
     let aligned = align_bodies(
-        &statement.view,
-        Some(statement),
+        Some((statement, name)),
         blocks,
         declarations,
         projection,
@@ -499,8 +501,7 @@ pub(crate) fn bodies(
 }
 
 fn align_bodies<I: IntoIterator<Item = Result<Arc<BodyDeclaration>>>>(
-    view: &ReadView,
-    statement: Option<&Statement>,
+    scan: Option<(&Statement, &TableReference)>,
     blocks: &RangeInclusive<u32>,
     declarations: I,
     projection: &Projection,
@@ -531,7 +532,15 @@ fn align_bodies<I: IntoIterator<Item = Result<Arc<BodyDeclaration>>>>(
                 Some(shape) if selected => match shape.merge(next) {
                     Ok(merged) => merged,
                     Err(error) if error.is_incompatible() => {
-                        return Err(field.refusal(view, blocks, &run, &paths, charge)?);
+                        let (statement, name) = scan.expect("only scans align multiple runtimes");
+                        return Err(field.refusal(
+                            &statement.view,
+                            name,
+                            blocks,
+                            &run,
+                            &paths,
+                            charge,
+                        )?);
                     }
                     Err(error) => return Err(error::external("extrinsics alignment")(error)),
                 },
@@ -540,6 +549,7 @@ fn align_bodies<I: IntoIterator<Item = Result<Arc<BodyDeclaration>>>>(
             let _ = shapes.insert(field, merged);
         }
     }
+    let statement = scan.map(|(statement, _)| statement);
     let uses_errors = shapes.values().any(Shape::uses_errors);
     let address = match shapes.remove(&BodyField::Address) {
         Some(shape) => body_field(shape, statement)?,
@@ -649,14 +659,15 @@ impl BodyField {
     fn refusal(
         self,
         view: &ReadView,
+        relation: &TableReference,
         blocks: &RangeInclusive<u32>,
         later: &BodyDeclaration,
         paths: &[Vec<String>],
         charge: &mut Charge,
     ) -> Result<DataFusionError> {
         let name = match self {
-            Self::Address => String::from("extrinsics.address"),
-            Self::Extension(version) => format!("extrinsics.extensions.{version}"),
+            Self::Address => format!("{relation}.address"),
+            Self::Extension(version) => format!("{relation}.extensions.{version}"),
         };
         let mut first = *later.blocks.start();
         // Bound: move to the previous runtime on every pass.
@@ -664,7 +675,7 @@ impl BodyField {
             if first <= *blocks.start() {
                 break;
             }
-            let earlier = BodyDeclaration::read(view, first - 1, None, charge.split(0))?;
+            let earlier = BodyDeclaration::read(view, first - 1, relation, None, charge.split(0))?;
             first = *earlier.blocks.start();
             let Some(source) = self.shape(&earlier, paths, charge)? else { continue };
             let destination = self

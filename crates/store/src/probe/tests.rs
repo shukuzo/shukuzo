@@ -81,7 +81,7 @@ fn here() -> Table {
 }
 
 /// Builds the calling thread's hook table and its arc-swap debt node, which the thread's first
-/// load of any ArcSwap allocates unless an exited thread left one.
+/// load of any `ArcSwap` allocates unless an exited thread left one.
 pub(crate) fn prepare() {
     drop(here());
     drop(ArcSwapOption::<()>::const_empty().load());

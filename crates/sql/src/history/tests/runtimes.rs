@@ -638,7 +638,11 @@ async fn functions_read_prepared_code_by_hash() {
 
 fn metadata_context(store: &Arc<Store>, head: u32) -> SessionContext {
     let context = SessionContext::new();
-    let provider = crate::metadata::Metadata { view: store.read_view(), head };
+    let provider = crate::metadata::Metadata {
+        name: datafusion::common::TableReference::bare("metadata"),
+        view: store.read_view(),
+        head,
+    };
     let _ = context.register_table("metadata", Arc::new(provider)).unwrap();
     context
 }

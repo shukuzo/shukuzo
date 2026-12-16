@@ -431,7 +431,7 @@ fn plan_version(
     let provider = match (fixed_name, arm) {
         (Some(fixed), _) => statement.fixed_version_provider(fixed, block)?,
         (None, Some(family)) => statement.arm_provider(family, reference.clone(), block)?,
-        (None, None) => statement.point_provider(reference.clone(), block)?,
+        (None, None) => statement.point_provider(&reference, block)?,
     };
     let plan = LogicalPlanBuilder::scan(reference, datasource::provider_as_source(provider), None)?
         .build()?;

@@ -29,7 +29,7 @@ impl fmt::Debug for LookupEncoding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LookupEncoding")
             .field("field", self.field())
-            .field("side_framed", &self.is_boundary())
+            .field("side_framed", &matches!(&self.encoding, Encoding::Boundary(_)))
             .finish_non_exhaustive()
     }
 }
@@ -82,10 +82,5 @@ impl LookupEncoding {
                 boundary.seeks(value, row, format, charge).map_err(extract::alignment_error)
             }
         }
-    }
-
-    /// Whether the two prefix slots are side-framed at this block.
-    pub const fn is_boundary(&self) -> bool {
-        matches!(&self.encoding, Encoding::Boundary(_))
     }
 }

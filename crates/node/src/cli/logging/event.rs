@@ -94,7 +94,7 @@ impl Opening<'_> {
 /// The long steps of the store's open, each stated as it begins.
 #[derive(Debug)]
 pub enum Settling {
-    Recovering,
+    Loading,
     Finishing { from: u32, to: u32 },
 }
 
@@ -102,7 +102,7 @@ impl Settling {
     /// Announces a step of the store's open as it begins.
     pub fn announce(settling: shukuzo_store::Settling) {
         match settling {
-            shukuzo_store::Settling::Recovering => Self::Recovering,
+            shukuzo_store::Settling::Loading => Self::Loading,
             shukuzo_store::Settling::Closing(range) => {
                 Self::Finishing { from: *range.start(), to: *range.end() }
             }
@@ -113,8 +113,8 @@ impl Settling {
     /// Sends the event through tracing.
     pub fn emit(&self) {
         match self {
-            Self::Recovering => {
-                tracing::info!(target: "shukuzo::store", "Recovering")
+            Self::Loading => {
+                tracing::info!(target: "shukuzo::store", "Loading")
             }
             Self::Finishing { from, to } => {
                 tracing::info!(target: "shukuzo::store", from = *from, to = *to, "Finishing")

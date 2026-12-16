@@ -5,8 +5,8 @@ use core::ops::RangeInclusive;
 use arrow::datatypes::Field;
 use datafusion::common::{DataFusionError, Result, TableReference};
 use shukuzo_core::memory::Charge;
-use shukuzo_store::code::declared::{Held, Kind, Outcomes, Run, Unread};
-use shukuzo_store::{ReadView, StoreError, code};
+use shukuzo_store::code::declared::{Held, Outcomes, Run, Unread};
+use shukuzo_store::{ReadView, StoreError};
 
 use crate::error::{self, SqlError};
 
@@ -27,7 +27,7 @@ impl Rule {
         self,
         view: &ReadView,
         blocks: &RangeInclusive<u32>,
-        written: &str,
+        written: &dyn core::fmt::Display,
         charge: &mut Charge,
     ) -> Result<Vec<Run>> {
         let runs = view.runtime_runs(blocks, charge).map_err(error::external("declarations"))?;
@@ -57,7 +57,12 @@ impl Rule {
         Ok(runs)
     }
 
-    pub(crate) fn refusal(self, run: &Run, written: &str, next: Option<u32>) -> SqlError {
+    pub(crate) fn refusal(
+        self,
+        run: &Run,
+        written: &dyn core::fmt::Display,
+        next: Option<u32>,
+    ) -> SqlError {
         let outcome = match &run.resolution {
             Ok(outcomes) => self.reason(outcomes, next),
             Err(reason) => unread(reason, next),
@@ -127,9 +132,9 @@ impl Rule {
     }
 }
 
-fn undeclared(run: &Run, written: &str, outcome: String) -> SqlError {
+fn undeclared(run: &Run, written: &dyn core::fmt::Display, outcome: String) -> SqlError {
     SqlError::Undeclared {
-        written: Box::from(written),
+        written: format!("{written}").into_boxed_str(),
         first: *run.blocks.start(),
         last: *run.blocks.end(),
         spec: run.spec,
@@ -238,7 +243,7 @@ pub(crate) fn envelope(
     let start = run.blocks.end().saturating_add(1);
     view.visit_runtimes(&(start..=u32::MAX), charge, |later, mut owner| {
         let first = *later.blocks.start();
-        let rows = view.declarations(Kind::Extension, "", "", code::state(first).0, &mut owner)?;
+        let rows = view.extensions(&(first..=first), &mut owner)?;
         if matches!(rows.last(), Some((_, Held::Typed { declared: Some(_), retained: _ }))) {
             next = Some(first);
             return Ok(false);
@@ -264,7 +269,7 @@ pub(crate) fn envelope(
 pub(crate) fn failed(
     view: &ReadView,
     block: u32,
-    written: &str,
+    written: &dyn core::fmt::Display,
     what: &str,
     reason: Option<&Unread>,
     charge: &mut Charge,
@@ -281,7 +286,7 @@ pub(crate) fn failed(
 pub(crate) fn failed_post_state(
     view: &ReadView,
     block: u32,
-    written: &str,
+    written: &dyn core::fmt::Display,
     what: &str,
     reason: Option<&Unread>,
     charge: &mut Charge,
@@ -294,7 +299,12 @@ pub(crate) fn failed_post_state(
     Ok(failed_run(&run, written, what, reason))
 }
 
-fn failed_run(run: &Run, written: &str, what: &str, reason: Option<&Unread>) -> DataFusionError {
+fn failed_run(
+    run: &Run,
+    written: &dyn core::fmt::Display,
+    what: &str,
+    reason: Option<&Unread>,
+) -> DataFusionError {
     let (what, reason) = match reason {
         Some(reason) => (what, reason),
         None => {

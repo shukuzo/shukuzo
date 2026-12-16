@@ -647,7 +647,7 @@ async fn an_answer_passes_once_over_a_block_and_reads_the_events_the_walk_reads(
     assert_eq!(arrow::compute::filter_record_batch(&walked, &mask).unwrap(), keyed);
 
     let statement = events_statement(&session);
-    let reader = crate::events::Reader::open(&statement, 4093..=4095, "events").unwrap();
+    let reader = crate::events::Reader::open(&statement, 4093..=4095, &"events").unwrap();
     let budget = Arc::new(Budget::try_new(256 << 20).unwrap());
     let mut charge = budget.charge(0).unwrap();
     for (block, records) in (4093..).zip(&values) {
@@ -721,7 +721,7 @@ async fn a_posted_event_needs_a_stored_value() {
         let (_directory, store, _, _) = tests::closed(states, Default::default(), None, &[]);
         let session = tests::session(&store, 64 << 20).await;
         let statement = events_statement(&session);
-        let reader = crate::events::Reader::open(&statement, 4093..=4095, "events").unwrap();
+        let reader = crate::events::Reader::open(&statement, 4093..=4095, &"events").unwrap();
         let mut charge = Arc::new(Budget::try_new(64 << 20).unwrap()).charge(0).unwrap();
         let mut walk = Vec::new();
         records_with(&reader, 4094, None, &mut charge, |records, _| records.walk(read(&mut walk)))
@@ -767,7 +767,7 @@ async fn a_last_posted_event_checks_the_end_of_its_value() {
         tests::imported(vec![valid, junk.clone(), junk], Default::default(), None, &[], false);
     let session = tests::session(&store, 64 << 20).await;
     let statement = events_statement(&session);
-    let reader = crate::events::Reader::open(&statement, 4093..=4094, "events").unwrap();
+    let reader = crate::events::Reader::open(&statement, 4093..=4094, &"events").unwrap();
     let mut charge = Arc::new(Budget::try_new(64 << 20).unwrap()).charge(0).unwrap();
     let mut walk = Vec::new();
     records_with(&reader, 4093, None, &mut charge, |records, _| records.walk(read(&mut walk)))
@@ -1600,6 +1600,7 @@ async fn events_refuse_a_missing_or_ambiguous_declared_source() {
         let session = tests::session(&store, 64 << 20).await;
         for (written, sql) in [
             ("events", "SELECT * FROM events WHERE block = 4094 LIMIT 0"),
+            ("public.events", "SELECT * FROM public.events WHERE block = 4094 LIMIT 0"),
             (
                 "events(X'00')",
                 "SELECT * FROM events(X'00') WHERE block BETWEEN 4094 AND 4094 LIMIT 0",

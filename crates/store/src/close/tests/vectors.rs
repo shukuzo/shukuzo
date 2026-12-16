@@ -105,7 +105,8 @@ fn typed_rows_follow_arrow_shape() {
         let resolved = point
             .storage(&StorageName { pallet, name: member, prefix: *prefix }, &mut charge)
             .unwrap();
-        let Definition::Storage { entry: storage_wire, .. } = resolved.definition().as_ref() else {
+        let Definition::Storage { entry: storage_wire, prefix: _ } = resolved.definition().as_ref()
+        else {
             panic!("storage declaration")
         };
         let binding = resolved.bind(&storage_wire.root.value, &storage_wire.definitions).unwrap();

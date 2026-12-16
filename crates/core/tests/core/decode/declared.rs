@@ -489,7 +489,7 @@ fn checked_skip_and_budget_refusals_do_not_publish_a_batch() {
     let mut charge = decode::limited(1);
     assert!(matches!(
         Program::declared(&(&tree).into(), &Selection::new(Arc::clone(&field)), &mut charge),
-        Err(AlignmentError::Decode(DecodeError::InsufficientMemory { .. }))
+        Err(AlignmentError::Decode(DecodeError::InsufficientMemory { requested: _ }))
     ));
     assert_eq!(charge.budget().unwrap().remaining(), 1);
     let program = program(&tree, &field);
@@ -503,9 +503,12 @@ fn checked_skip_and_budget_refusals_do_not_publish_a_batch() {
             if Arc::ptr_eq(&column, &field) && matches!(*source, DecodeError::MalformedText(_))));
     }
     assert!(
-        matches!(decode::rows(&program, &[&[4]]), Err(DecodeError::Column { position: 0, source, .. }) if matches!(*source, DecodeError::UnexpectedEnd))
+        matches!(decode::rows(&program, &[&[4]]), Err(DecodeError::Column { position: 0, source, field: _ }) if matches!(*source, DecodeError::UnexpectedEnd))
     );
-    assert!(matches!(program.decoder(1, &mut charge), Err(DecodeError::InsufficientMemory { .. })));
+    assert!(matches!(
+        program.decoder(1, &mut charge),
+        Err(DecodeError::InsufficientMemory { requested: _ })
+    ));
 }
 
 #[test]
@@ -588,7 +591,7 @@ fn nested_lists_keep_empty_items_and_require_their_length() {
     assert_eq!(inner.value_offsets(), [0, 2, 2]);
     assert_eq!(inner.values().as_primitive::<UInt16Type>().values(), &[1, 2]);
     assert!(matches!(decode::rows(&program, &[&bytes[..6]]),
-        Err(DecodeError::Column { position: 0, source, .. }) if matches!(*source, DecodeError::Decode(_))));
+        Err(DecodeError::Column { position: 0, source, field: _ }) if matches!(*source, DecodeError::Decode(_))));
 }
 
 #[test]
@@ -861,8 +864,8 @@ fn reports_distinguish_empty_descendants_from_an_empty_sibling() {
         |site| {
             Ok(match site.tree {
                 Tree::OuterEvent if core::ptr::eq(site.tree, direct) => Some(0),
-                Tree::Wrapper { path, .. } if path.segments == ["Key"] => Some(1),
-                Tree::Named { path, .. } if path.segments == ["Empty"] => Some(2),
+                Tree::Wrapper { path, inner: _ } if path.segments == ["Key"] => Some(1),
+                Tree::Named { path, inner: _ } if path.segments == ["Empty"] => Some(2),
                 _ => None,
             })
         },

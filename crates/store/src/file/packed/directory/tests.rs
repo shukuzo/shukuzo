@@ -3,17 +3,6 @@
 use super::*;
 
 impl Region {
-    pub(crate) fn extent(&self) -> core::ops::Range<u64> {
-        self.base..self.base + self.length
-    }
-
-    pub(crate) fn rows(&self) -> u64 {
-        match &self.format {
-            Format::Paged { descriptor } => descriptor.counts.rows,
-            Format::Dictionary { domain: _, sections: _ } => 0,
-        }
-    }
-
     /// A region `key` of `length` bytes at base 0 in `format`, encoded and decoded as a
     /// directory's.
     pub(crate) fn decoded_test(
@@ -25,6 +14,17 @@ impl Region {
         let mut bytes = Vec::new();
         region.encode_to(&mut bytes);
         Self::decode(&bytes, region.domain())
+    }
+
+    pub(crate) fn extent(&self) -> core::ops::Range<u64> {
+        self.base..self.base + self.length
+    }
+
+    pub(crate) fn rows(&self) -> u64 {
+        match &self.format {
+            Format::Paged { descriptor } => descriptor.counts.rows,
+            Format::Dictionary { domain: _, sections: _ } => 0,
+        }
     }
 }
 

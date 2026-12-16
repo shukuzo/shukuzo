@@ -225,7 +225,7 @@ fn packed(blocks: u32, matching_snapshots: bool, disturb: bool) -> Files {
     };
     let mut chain = crate::store::tests::Signed::bootstrapped(vec![(
         None,
-        vec![(well_known_keys::CODE.to_vec(), Some(code.clone())), (key(1), Some(1u32.encode()))],
+        vec![(well_known_keys::CODE.to_vec(), Some(code.clone())), (key(1), Some(1_u32.encode()))],
     )]);
     chain.blocks_per_file = blocks;
     chain.headers[0].number = chain.blocks_per_file - 2;
@@ -233,7 +233,7 @@ fn packed(blocks: u32, matching_snapshots: bool, disturb: bool) -> Files {
         [shukuzo_test_utils::directory::scratch(), shukuzo_test_utils::directory::scratch()];
     let [head, replayed] =
         directories.each_ref().map(|directory| chain.open(directory.path(), None));
-    let (first, changes) = chain.child(&head, &chain.headers[0], (&key(1), 2u32.encode()), &[]);
+    let (first, changes) = chain.child(&head, &chain.headers[0], (&key(1), 2_u32.encode()), &[]);
     for store in [&head, &replayed] {
         crate::store::tests::import(
             store,
@@ -275,7 +275,7 @@ fn packed(blocks: u32, matching_snapshots: bool, disturb: bool) -> Files {
         let mut changes = if number == from {
             vec![
                 (key(1), None),
-                (key(2), Some(3u32.encode())),
+                (key(2), Some(3_u32.encode())),
                 (b"another".to_vec(), Some(vec![9; 40_000])),
             ]
         } else if matching_snapshots {
@@ -296,7 +296,7 @@ fn packed(blocks: u32, matching_snapshots: bool, disturb: bool) -> Files {
             let call = [&[4, 0][..], &number.to_le_bytes()].concat();
             vec![OpaqueExtrinsic::from_bytes(&call.encode()).unwrap()]
         } else {
-            vec![OpaqueExtrinsic::from_bytes(&vec![7u8; 64].encode()).unwrap()]
+            vec![OpaqueExtrinsic::from_bytes(&vec![7_u8; 64].encode()).unwrap()]
         };
         let mut header = shukuzo_test_support::history::child(&last, root);
         header.extrinsics_root = BlakeTwo256::ordered_trie_root(
@@ -443,7 +443,7 @@ fn packed(blocks: u32, matching_snapshots: bool, disturb: bool) -> Files {
                 continue;
             }
             assert!(expected.contains_key(key), "head output region {key:?}");
-            let expected = expected.get(key).unwrap();
+            let expected = &expected[key];
             let actual = rows(&replayed, key, actual);
             let expected = rows(&head, key, expected);
             for (at, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
@@ -451,7 +451,7 @@ fn packed(blocks: u32, matching_snapshots: bool, disturb: bool) -> Files {
             }
             assert_eq!(actual.len(), expected.len(), "row count of {key:?}");
         }
-        for key in actual.keys().chain(expected.keys()).collect::<BTreeSet<_>>() {
+        for key in actual.keys().chain(expected.keys()) {
             match (actual.get(key), expected.get(key)) {
                 (Some(actual), Some(expected)) => {
                     assert_eq!(actual.range, expected.range, "range for {key:?}");
@@ -579,7 +579,7 @@ fn packed(blocks: u32, matching_snapshots: bool, disturb: bool) -> Files {
     for store in [&head, &replayed] {
         let state = store.state_at(last.hash(), TrieCacheContext::Trusted).unwrap();
         assert_eq!(state.storage(&key(1)).unwrap(), None);
-        assert_eq!(state.storage(&key(2)).unwrap(), Some(3u32.encode()));
+        assert_eq!(state.storage(&key(2)).unwrap(), Some(3_u32.encode()));
         assert_eq!(state.storage(b"another").unwrap(), Some(vec![9; 40_000]));
     }
     actual
@@ -625,7 +625,7 @@ fn closing_keeps_empty_sources_and_membership_across_a_restart_and_upgrade() {
         .concat();
         let mut chain = crate::store::tests::Signed::bootstrapped(vec![(
             None,
-            vec![(well_known_keys::CODE.to_vec(), Some(code)), (key.clone(), Some(7u32.encode()))],
+            vec![(well_known_keys::CODE.to_vec(), Some(code)), (key.clone(), Some(7_u32.encode()))],
         )]);
         let directory = shukuzo_test_utils::directory::scratch();
 
@@ -633,7 +633,7 @@ fn closing_keeps_empty_sources_and_membership_across_a_restart_and_upgrade() {
         chain.blocks_per_file = 32;
         let mut store = chain.open(directory.path(), None);
         let mut parent = chain.headers[0].clone();
-        for value in [9u32, 11] {
+        for value in [9_u32, 11] {
             let mut changes = vec![(key.clone(), Some(value.encode()))];
             if upgrade && value == 9 {
                 changes.push((well_known_keys::CODE.to_vec(), Some(upgraded.clone())));

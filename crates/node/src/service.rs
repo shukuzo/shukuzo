@@ -145,7 +145,7 @@ pub struct Parts {
     pub start: crate::history::Start,
 }
 
-type StartupTask = Arc<Shared<BoxFuture<'static, ()>>>;
+type StartupTasks = Mutex<Vec<Arc<Shared<BoxFuture<'static, ()>>>>>;
 
 #[derive(Clone)]
 struct Startup {
@@ -155,12 +155,11 @@ struct Startup {
         clippy::disallowed_types,
         reason = "the queued startup futures belong to the task manager, and a spawn handle must not keep them alive"
     )]
-    tasks: std::sync::Weak<Mutex<Vec<StartupTask>>>,
+    tasks: std::sync::Weak<StartupTasks>,
 }
 
 impl Startup {
-    fn new(manager: &mut TaskManager) -> Self {
-        let tasks = Arc::new(Mutex::new(Vec::new()));
+    fn new(manager: &mut TaskManager, tasks: Arc<StartupTasks>) -> Self {
         let startup = Self {
             spawn: manager.spawn_handle(),
             essential: manager.spawn_essential_handle(),
@@ -726,7 +725,9 @@ pub fn new_partial(
         .map_err(|error| sc_service::Error::Application(Box::new(error)))?;
     let mut task_manager =
         TaskManager::new(config.tokio_handle.clone(), config.prometheus_registry())?;
-    let startup = Startup::new(&mut task_manager);
+    // Keep the pin receiver with the importers, separate from the queue that owns them.
+    let pinning = Arc::default();
+    let client_tasks = Startup::new(&mut task_manager, Arc::clone(&pinning));
     let start = crate::history::start(config.network.sync_mode, &store, &config.data_path)
         .map_err(|error| sc_service::Error::Application(Box::new(error)))?;
     let client = client(
@@ -734,9 +735,10 @@ pub fn new_partial(
         &store,
         Arc::clone(&store),
         Genesis { store: Arc::clone(&store), storage: genesis, commit: start.genesis() },
-        Box::new(startup.clone()),
+        Box::new(client_tasks),
     )?;
     let select_chain = LongestChain::new(Arc::clone(&store));
+    let startup = Startup::new(&mut task_manager, Arc::default());
     let transaction_pool = build_pool(config, &client, &store, &startup)?;
     // The store writes GRANDPA's authority set when it is created, so GRANDPA loads it and
     // never asks the client for genesis authorities.
@@ -755,8 +757,8 @@ pub fn new_partial(
         grandpa.clone(),
     )?;
     let engines = engines::live(&client, &store, select_chain, prepared, &transaction_pool);
-    let consensus =
-        Consensus::try_new(Arc::clone(&store), engines, grandpa).map_err(engines::client_error)?;
+    let consensus = Consensus::try_new(Arc::clone(&store), engines, grandpa, pinning)
+        .map_err(engines::client_error)?;
     let import_queue = BasicQueue::new(
         consensus.clone(),
         Box::new(consensus.clone()),
@@ -1009,12 +1011,18 @@ fn new_full(
     // engine poll is under way; the engine's own handle keeps its channel open until its future
     // drops.
     let commands = sync_service.clone();
+    let (syncing, mut stopping) = tokio::sync::watch::channel(());
     spawn.spawn_blocking(
         "syncing",
         None,
         async move {
-            engine.run().await;
+            tokio::select! {
+                biased;
+                Ok(()) = stopping.changed() => (),
+                () = engine.run() => (),
+            }
             drop(commands);
+            drop(stopping);
         }
         .boxed(),
     );
@@ -1262,7 +1270,7 @@ fn new_full(
         telemetry: None,
         offchain_tx_pool_factory: OffchainTransactionPoolFactory::new(transaction_pool),
     })?;
-    let shutdown = consensus::spawn_voter(essential, voter.boxed());
+    let shutdown = consensus::spawn_voter(essential, voter.boxed(), syncing);
     // reason: a commit ending a file range waits for closing; the listener is registered
     // before closing probes, so neither an import nor a completed drain can lose its wake.
     spawn_closing(task_manager, store);
@@ -1325,8 +1333,9 @@ fn closing(store: std::sync::Weak<Store>) -> impl Future<Output = ()> {
 ///
 /// Subtensor's `build_full` selects it unless `--network-backend libp2p` names the other
 /// (`node/src/service.rs:701-731`). The shutdown function takes the manager on a stop; its
-/// returned future waits for the voter to drop before the network tasks are cancelled. A failed
-/// start returns the manager with its error, so the failure is reported before its tasks end.
+/// returned future waits for the voter and then the sync engine to drop before cancelling the
+/// network. A failed start returns the manager with its error, so the failure is reported before
+/// its tasks end.
 /// JSON-RPC and Prometheus serve on `listeners`, reserved before the store opened (`reserve`) and
 /// listening once each server starts.
 #[expect(

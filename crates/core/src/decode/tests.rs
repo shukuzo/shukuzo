@@ -6,7 +6,7 @@ mod batch;
 mod differential;
 
 fn cause(mut error: &DecodeError) -> &DecodeError {
-    while let DecodeError::Column { source, .. } = error {
+    while let DecodeError::Column { source, field: _, position: _ } = error {
         error = source;
     }
     error

@@ -3075,7 +3075,7 @@ pub(crate) struct Creating<'caller> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Settling {
     /// Loading the store as the last run left it.
-    Recovering,
+    Loading,
     /// Finishing the closing of these blocks, which the last run began.
     Closing(RangeInclusive<u32>),
 }
@@ -3107,7 +3107,7 @@ pub enum Opening<'open> {
 pub struct Work<'open>(Piece<'open>);
 
 enum Piece<'open> {
-    Recovering(Box<Accepted<'open>>),
+    Loading(Box<Accepted<'open>>),
     Closing { store: Arc<Store>, range: RangeInclusive<u32>, registry: Option<&'open Registry> },
 }
 
@@ -3121,7 +3121,7 @@ impl<'open> Work<'open> {
     /// What this piece does.
     pub fn step(&self) -> Settling {
         match &self.0 {
-            Piece::Recovering(_) => Settling::Recovering,
+            Piece::Loading(_) => Settling::Loading,
             Piece::Closing { store: _, range, registry: _ } => Settling::Closing(range.clone()),
         }
     }
@@ -3129,7 +3129,7 @@ impl<'open> Work<'open> {
     /// Does this piece, then finds the next.
     pub fn run(self) -> Result<Opening<'open>, StoreError> {
         match self.0 {
-            Piece::Recovering(accepted) => accepted.load(),
+            Piece::Loading(accepted) => accepted.load(),
             Piece::Closing { store, range: _, registry } => {
                 let _ = store.close()?;
                 store.ready(registry)
@@ -3144,7 +3144,7 @@ impl<'open> Accepted<'open> {
     /// work without stating it.
     pub fn open(self) -> Result<Arc<Store>, StoreError> {
         let mut opening = self.opening()?;
-        // Bound: Recovery and at most one unfinished close precede readiness or failure.
+        // Bound: Loading and at most one unfinished close precede readiness or failure.
         loop {
             opening = match opening {
                 Opening::Ready(store) => return Ok(store),
@@ -3153,8 +3153,8 @@ impl<'open> Accepted<'open> {
         }
     }
 
-    /// [`Self::open`] up to its first piece of long work: an existing store's recovery, or none
-    /// for a store this open creates.
+    /// [`Self::open`] up to its first piece of long work: loading an existing store, or none for
+    /// a store this open creates.
     pub fn opening(self) -> Result<Opening<'open>, StoreError> {
         let mut created = self;
         if created.randomness.is_some() {
@@ -3165,7 +3165,7 @@ impl<'open> Accepted<'open> {
         if created.admission.fresh() {
             return created.load();
         }
-        Ok(Opening::Work(Work(Piece::Recovering(Box::new(created)))))
+        Ok(Opening::Work(Work(Piece::Loading(Box::new(created)))))
     }
 
     fn load(self) -> Result<Opening<'open>, StoreError> {
@@ -4298,7 +4298,7 @@ impl Store {
             Some(_) => Some(Metrics::build()?),
             None => None,
         };
-        let recovery = histograms.as_ref().map(|metrics| metrics.recovery.start_timer());
+        let load = histograms.as_ref().map(|metrics| metrics.load.start_timer());
         // reason: one snapshot validates, recovers and loads the store.
         let read = parts.db.begin_read()?;
         let OpenedCore { core, nodes, progress } = Self::open_core(&read, &chain, parts)?;
@@ -4306,7 +4306,7 @@ impl Store {
         let published = store.catalogued(&read, files)?;
         descriptor_limit(store.core.pins.lock().len())?;
         store.recover(published, read, dense)?;
-        drop(recovery);
+        drop(load);
         Ok(store)
     }
 

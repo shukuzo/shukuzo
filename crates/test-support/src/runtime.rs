@@ -32,6 +32,7 @@ static EXECUTOR: LazyLock<shukuzo_executor::Executor> = LazyLock::new(|| {
 });
 
 /// The process's executor at `DEFAULT_HEAP_ALLOC_PAGES`. Its clones share the runtime cache.
+///
 /// It runs the SDK's 64 calls at once and keeps the SDK builder's 4 runtimes (`sc-executor`
 /// `executor.rs:109-110`, `sc-executor-wasmtime` `MAX_INSTANCE_COUNT`).
 pub fn executor() -> shukuzo_executor::Executor {

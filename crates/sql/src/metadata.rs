@@ -10,7 +10,7 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result, TableReference};
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{Expr, TableType};
 use datafusion::physical_plan::streaming::PartitionStream;
@@ -59,6 +59,7 @@ pub(crate) fn fields() -> SchemaRef {
 
 #[derive(Debug)]
 pub(crate) struct Metadata {
+    pub name: TableReference,
     pub view: ReadView,
     pub head: u32,
 }
@@ -84,7 +85,8 @@ impl TableProvider for Metadata {
             Some(indices) => Arc::new(fields().project(indices)?),
             None => fields(),
         };
-        let scan = Scan { view: self.view.clone(), head: self.head, schema };
+        let scan =
+            Scan { name: self.name.clone(), view: self.view.clone(), head: self.head, schema };
         Ok(Arc::new(Reader::new(
             Source::Fixed(Fixed::Metadata),
             0..=self.head,
@@ -96,6 +98,7 @@ impl TableProvider for Metadata {
 
 #[derive(Debug, Clone)]
 struct Scan {
+    name: TableReference,
     view: ReadView,
     head: u32,
     schema: SchemaRef,
@@ -124,7 +127,7 @@ impl PartitionStream for Scan {
                 return Err(error::declared::failed(
                     &scan.view,
                     block,
-                    "metadata",
+                    &scan.name,
                     "metadata",
                     None,
                     &mut workspace,
@@ -139,7 +142,7 @@ impl PartitionStream for Scan {
                 return Err(error::declared::failed_post_state(
                     &scan.view,
                     scan.head,
-                    "metadata",
+                    &scan.name,
                     "metadata",
                     None,
                     &mut workspace,
@@ -209,11 +212,7 @@ impl Scan {
                 Held::Typed { declared: Some((resolved, _)), retained: _ } => resolved,
                 Held::Typed { declared: None, retained: _ } | Held::Untyped(None) => continue,
                 Held::Unread(_) | Held::Untyped(Some(_)) => {
-                    let written = if name.is_empty() {
-                        format!("metadata {pallet}")
-                    } else {
-                        format!("metadata {pallet}.{name}")
-                    };
+                    let dot = if name.is_empty() { "" } else { "." };
                     let failed = if storage::Rows::post_state(kind) {
                         error::declared::failed_post_state
                     } else {
@@ -222,7 +221,7 @@ impl Scan {
                     return Err(failed(
                         &self.view,
                         *blocks.start(),
-                        &written,
+                        &format_args!("{} {pallet}{dot}{name}", self.name),
                         label,
                         held.reason(),
                         charge,

@@ -510,7 +510,7 @@ fn extrinsic_errors_are_exact() {
                 ExtrinsicError::InvalidComponent(ref error)
                     if matches!(
                         crate::support::decode::cause(error),
-                        DecodeError::UnknownVariant { .. }
+                        DecodeError::UnknownVariant { index: _ }
                     )
             ),
             "{call:?}: {refused:?}"

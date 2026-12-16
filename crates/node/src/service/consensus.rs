@@ -20,7 +20,7 @@ use crate::service::engines::{EngineError, Engines};
 /// Transfers task ownership to the voter, which drops itself before stopping the network.
 ///
 /// Calling this sends the request immediately. Acknowledgement waits for the current voter poll
-/// and its future's drop; dropping the returned wait does not cancel the request.
+/// and the sync engine to drop. Dropping the returned wait does not cancel the request.
 pub type Shutdown = Box<
     dyn FnOnce(TaskManager) -> BoxFuture<'static, std::io::Result<sc_service::TaskRegistry>> + Send,
 >;
@@ -50,6 +50,8 @@ pub struct Consensus {
     published: tokio::sync::watch::Sender<Arc<ConsensusMode>>,
     /// The state the warp target's import carries.
     received: Option<shukuzo_store::prepare::Target>,
+    /// The pin receiver must outlive even an import still running on the blocking pool.
+    pinning: Arc<crate::service::StartupTasks>,
 }
 
 impl Consensus {
@@ -58,9 +60,10 @@ impl Consensus {
         store: Arc<Store>,
         engines: Engines,
         grandpa: GrandpaBlockImport,
+        pinning: Arc<crate::service::StartupTasks>,
     ) -> Result<Self, EngineError> {
         let (published, _) = tokio::sync::watch::channel(engines.restore(&store)?);
-        Ok(Self { store, engines, grandpa, published, received: None })
+        Ok(Self { store, engines, grandpa, published, received: None, pinning })
     }
 
     /// Reads the selection without constructing consensus or admitting SDK work.
@@ -81,6 +84,7 @@ impl Consensus {
             grandpa: self.grandpa.clone(),
             published: self.published.clone(),
             received: Some(target),
+            pinning: Arc::clone(&self.pinning),
         }
     }
 }
@@ -207,12 +211,12 @@ impl JustificationImport<Block> for Consensus {
 /// The SDK task name shared by spawning and the shutdown wait.
 pub const GRANDPA_VOTER: &str = "grandpa-voter";
 
-// reason: SDK task cancellation is simultaneous; a voter poll already under way can observe
-// its gossip network ending before it next polls the manager's exit. A normal stop waits for
-// the voter future to drop before cancelling the network tasks.
+// SDK cancellation is simultaneous. Neither the voter nor the sync engine may still be
+// polling its notification service when the network drops the senders.
 pub(crate) fn spawn_voter(
     essential: &dyn SpawnEssentialNamed,
     mut voter: BoxFuture<'static, ()>,
+    syncing: tokio::sync::watch::Sender<()>,
 ) -> Shutdown {
     let (stop, mut stopping) = tokio::sync::oneshot::channel::<TaskManager>();
     let (ended, stopped) = tokio::sync::oneshot::channel();
@@ -232,11 +236,13 @@ pub(crate) fn spawn_voter(
                 () = &mut voter => None,
             };
             drop(voter);
+            syncing.send_replace(());
+            syncing.closed().await;
             let manager = match manager {
                 Some(manager) => Some(manager),
                 None => {
-                    // A request sent during the final voter poll is queued here. Closing after
-                    // the voter drops makes a later sender consume its manager in the same order.
+                    // Closing after both drops also orders a stop sent during the final poll
+                    // or after this task ends.
                     stopping.close();
                     stopping.try_recv().ok()
                 }
@@ -253,7 +259,7 @@ pub(crate) fn spawn_voter(
     Box::new(move |manager| match stop.send(manager) {
         // plainstyle-allow(io-error-constructor): `Shutdown` is a public type fixing `io::Result`; closing this would change its public signature or turn a lost acknowledgement into success
         Ok(()) => async move { stopped.await.map_err(std::io::Error::other) }.boxed(),
-        // reason: the receiver drops after the voter, so a failed send also establishes order.
+        // reason: the receiver drops after both tasks, so a failed send also establishes order.
         Err(manager) => futures::future::ready(Ok(manager.into_task_registry())).boxed(),
     })
 }

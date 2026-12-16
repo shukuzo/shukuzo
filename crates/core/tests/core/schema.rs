@@ -155,7 +155,7 @@ fn container_contract_pinned() {
     let root = runtime.tree(id).unwrap();
     let Tree::Record(items) = &root.root else { panic!("tuple") };
     let Tree::Record(members) = items[8].1.body() else { panic!("record") };
-    let Tree::Wrapper { path, .. } = &members[0].1 else { panic!("amount") };
+    let Tree::Wrapper { path, inner: _ } = &members[0].1 else { panic!("amount") };
     assert_eq!(path.to_string(), "core::schema::Amount");
     assert_eq!(record[1].name(), "optional");
     assert_eq!(record[1].data_type(), &DataType::Boolean);

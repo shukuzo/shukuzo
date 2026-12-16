@@ -1791,14 +1791,16 @@ async fn timestamp_parameters(session: &Session) {
 async fn temporal_block_coverage_follows_the_authored_number() {
     let (_directory, store, _, _) = tests::store(1, None);
     let mut session = tests::session(&store, 64 << 20).await;
-    let sql = "SELECT count(*) FROM blocks LIMIT 0";
-    let error = session.prepare(sql, Vec::new(), false).await.err().unwrap();
-    let wording = crate::error::wording(&error);
-    assert_eq!(
-        wording.to_string(),
-        "blocks: this node keeps blocks 4092 to 4095. Bound block at or after 4092."
-    );
-    assert_eq!(tonic::Status::from(wording).code(), tonic::Code::NotFound);
+    for name in ["blocks", "public.blocks"] {
+        let sql = format!("SELECT count(*) FROM {name} LIMIT 0");
+        let error = session.prepare(&sql, Vec::new(), false).await.err().unwrap();
+        let wording = crate::error::wording(&error);
+        assert_eq!(
+            wording.to_string(),
+            format!("{name}: this node keeps blocks 4092 to 4095. Bound block at or after 4092.")
+        );
+        assert_eq!(tonic::Status::from(wording).code(), tonic::Code::NotFound);
+    }
     let rows = tests::rows(
         &mut session,
         "WITH held AS (SELECT block AS height FROM blocks) SELECT height FROM held WHERE height BETWEEN 4093 AND 4094 ORDER BY height",

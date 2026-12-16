@@ -200,7 +200,7 @@ pub(crate) fn leaf_file(
 
 /// A packed footer of `fields` in their SCALE order, written field by field rather than by the
 /// writer: magic, the fields, zeros, then its CRC32C.
-pub(crate) fn footer(fields: impl Encode) -> Vec<u8> {
+pub(crate) fn footer<Fields: Encode>(fields: Fields) -> Vec<u8> {
     let mut footer = b"SZPKD001".to_vec();
     fields.encode_to(&mut footer);
     footer.resize(FOOTER_BYTES - 4, 0);

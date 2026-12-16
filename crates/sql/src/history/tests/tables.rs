@@ -627,7 +627,7 @@ async fn a_member_projection_ignores_a_changed_sibling() {
             scale_info::meta_type::<Before>(),
             scale_info::meta_type::<After>(),
             "amount",
-            "Visible.Value.value.other",
+            "changes.Visible.Value.value.other",
         ),
         (scale_info::meta_type::<(u16, u16)>(), scale_info::meta_type::<(u32, bool)>(), "_0", "_1"),
     ] {
@@ -703,7 +703,7 @@ async fn a_scalar_does_not_declare_a_record_member() {
         session.prepare(sql, Vec::new(), false).await.expect_err("the scalar has no amount");
     let report = shukuzo_core::error::report(&error);
     assert!(
-        report.contains("Visible.Value.value.amount")
+        report.contains("changes.Visible.Value.value.amount")
             && report.contains(
                 "at block 4095 the declaration changes from absent (spec 1) to UInt32 (spec 1)"
             ),
@@ -748,7 +748,7 @@ async fn refusal_names_the_actual_earlier_declaration_through_a_bare_value() {
     let report = shukuzo_core::error::report(&error);
     assert_eq!(
         report,
-        "Error during planning: cannot read Visible.Value.value over blocks 4094 to 4096: \
+        "Error during planning: cannot read changes.Visible.Value.value over blocks 4094 to 4096: \
          at block 4096 the declaration changes from First (spec 1) to Third (spec 3). \
          This change is absent from blocks up to 4095 and from blocks 4096 on."
     );
@@ -1275,7 +1275,7 @@ async fn an_incompatible_value_reads_on_either_side_of_its_change() {
             .expect_err("a range across the change is refused");
         let report = shukuzo_core::error::report(&error);
         assert!(
-            report.contains(&format!("Visible.Value.value over blocks {first} to {last}")),
+            report.contains(&format!("changes.Visible.Value.value over blocks {first} to {last}")),
             "{report}"
         );
         assert!(report.contains(&format!("at block {last}")), "{report}");
@@ -1372,7 +1372,8 @@ async fn only_deletes_belong_to_the_last_declaration_of_a_removed_prefix() {
             let error = stream.try_collect::<Vec<_>>().await.unwrap_err();
             let report = shukuzo_core::error::report(&error);
             assert!(
-                report.contains("4095") && report.contains("undeclared prefix of Visible.Value"),
+                report.contains("4095")
+                    && report.contains("undeclared prefix of changes.Visible.Value"),
                 "{report}"
             );
         }
@@ -1882,6 +1883,16 @@ async fn schema_bindings_use_parameters() {
             .await
             .unwrap();
         assert_eq!(bound, literal, "{wrapper}");
+    }
+    for (literal, function) in [("[]", "make_array()"), ("ARRAY[1, 2]", "make_array(1, 2)")] {
+        let explain = async |expr: &str| {
+            session
+                .prepare(&format!("EXPLAIN SELECT {expr} AS x"), Vec::new(), false)
+                .await
+                .unwrap()
+                .0
+        };
+        assert_eq!(explain(literal).await, explain(function).await, "{literal}");
     }
     for id in ["?", "$", "$expected"] {
         let error = session
@@ -2395,7 +2406,7 @@ async fn a_missing_runtime_leaves_an_old_prefix_owner_uncertain() {
         .await
         .expect_err("the owner before the move cannot be determined");
     let message = shukuzo_core::error::report(&error);
-    for expected in ["Visible.Value", "4095", "last owner"] {
+    for expected in ["changes.Visible.Value", "4095", "last owner"] {
         assert!(message.contains(expected), "{message}");
     }
 }

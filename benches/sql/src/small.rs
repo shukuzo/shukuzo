@@ -128,7 +128,8 @@ impl DeclaredStorage {
                 &mut charge,
             )
             .unwrap();
-        let Some((_, Held::Typed { declared: Some((resolved, _)), .. })) = rows.last() else {
+        let Some((_, Held::Typed { declared: Some((resolved, _)), retained: _ })) = rows.last()
+        else {
             panic!("expected typed storage declaration for {pallet}.{name} at {block}");
         };
         let storage = resolved.storage();

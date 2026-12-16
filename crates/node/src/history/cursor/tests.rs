@@ -261,7 +261,7 @@ async fn a_handed_file_is_read_after_its_provider_is_refused() {
     let provider = id(&peer);
     files.follow(0, 0, &connected(&[provider])).unwrap();
     complete(&mut files, 0).await;
-    let path = files.complete(0).unwrap().0.to_owned();
+    let path = files.complete(0).unwrap().0.clone();
 
     let held = store.import_lock().read();
     let file = committing.handed(files.complete(0)).unwrap();
@@ -467,7 +467,7 @@ async fn sealed_header(missing_method: bool) {
     let fetched = Fetched { header, body: Vec::new(), justification: None };
     let (committing, result) = job(work, None, vec![fetched]).await.unwrap();
     if missing_method {
-        let Err(error @ crate::warp::WarpError::Execution { number: 1, .. }) = result else {
+        let Err(error @ crate::warp::WarpError::Execution { number: 1, source: _ }) = result else {
             panic!("a missing runtime method must fail the climb");
         };
         assert!(shukuzo_core::error::report(&error).contains("Core_execute_block"), "{error:?}");

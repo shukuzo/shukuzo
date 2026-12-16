@@ -3948,7 +3948,7 @@ const MEASURED: [(&str, Option<(&str, &str)>); 23] = [
     ("shukuzo_start_seconds", Some(("phase", "chain"))),
     ("shukuzo_start_seconds", Some(("phase", "client"))),
     ("shukuzo_start_seconds", Some(("phase", "network"))),
-    ("shukuzo_start_seconds", Some(("phase", "recovery"))),
+    ("shukuzo_start_seconds", Some(("phase", "load"))),
     ("shukuzo_start_seconds", Some(("phase", "prune"))),
     ("substrate_block_verification_time", None),
     ("substrate_block_verification_and_import_time", None),

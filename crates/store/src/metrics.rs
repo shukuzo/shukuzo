@@ -205,7 +205,7 @@ pub(crate) struct Metrics {
     pub gap: Histogram,
     pub head: Histogram,
     pub historical: Histogram,
-    pub recovery: Histogram,
+    pub load: Histogram,
     pub prune: Histogram,
     pub reads: HistogramVec,
 }
@@ -247,7 +247,7 @@ impl Metrics {
             )?,
             head: reads.with_label_values(&["head"]),
             historical: reads.with_label_values(&["historical"]),
-            recovery: phase("recovery")?,
+            load: phase("load")?,
             prune: phase("prune")?,
             reads,
         })
@@ -264,12 +264,12 @@ impl Metrics {
             gap,
             head: _,
             historical: _,
-            recovery,
+            load,
             prune,
             reads,
         } = self;
         let _ = substrate_prometheus_endpoint::register(reads.clone(), registry)?;
-        for histogram in [execution, commit, finality, closing, backfill, gap, recovery, prune] {
+        for histogram in [execution, commit, finality, closing, backfill, gap, load, prune] {
             let _ = substrate_prometheus_endpoint::register(histogram.clone(), registry)?;
         }
         Ok(())
@@ -898,7 +898,7 @@ mod tests {
                 (label.get_value(), (histogram.get_bucket().len(), histogram.get_sample_count()))
             })
             .collect();
-        assert_eq!(phases, BTreeMap::from([("prune", (0, 1)), ("recovery", (0, 1))]));
+        assert_eq!(phases, BTreeMap::from([("load", (0, 1)), ("prune", (0, 1))]));
 
         let waits = families
             .iter()
