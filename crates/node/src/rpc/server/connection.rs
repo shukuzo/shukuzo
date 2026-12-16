@@ -318,11 +318,13 @@ impl Connection {
         &self,
         id: ConnectionId,
         subscriptions: Option<call::Subscriptions>,
+        paused: Option<watch::Receiver<bool>>,
     ) -> Calls {
         let connection = concurrency::Connection::new(
             Arc::clone(&self.shared.pool),
             self.endpoint.message_buffer,
-        );
+        )
+        .with_pause(paused);
         let mut extensions = Extensions::new();
         let _ = extensions.insert(self.endpoint.deny_unsafe);
         let _ = extensions.insert(id);
@@ -372,7 +374,7 @@ impl Connection {
     pub(crate) async fn serve(mut self) {
         // reason: the id only tells connections apart; no other memory is published through it.
         let id = ConnectionId(self.shared.connections.fetch_add(1, Ordering::Relaxed));
-        let calls = self.calls(id, None);
+        let calls = self.calls(id, None, None);
         // Bound: read or serve one request at a time until close, stop or upgrade.
         loop {
             if self.read.bytes().is_empty() {

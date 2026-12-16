@@ -1413,17 +1413,18 @@ async fn flight_cancellation_refuses_foreign_or_malformed_tickets_atomically() {
         for (connection, info, expected) in [(&owner, owned, "7"), (&other, foreign, "9")] {
             let response =
                 server.do_get(connected(ticket(&info), connection)).await.unwrap().into_inner();
-            let batches =
-                FlightRecordBatchStream::new_from_flight_data(response.map_err(FlightError::from))
-                    .try_collect::<Vec<_>>()
-                    .await
-                    .unwrap();
-            assert_eq!(batches.len(), 1);
-            assert_eq!(batches[0].num_rows(), 1);
+            let mut batches =
+                FlightRecordBatchStream::new_from_flight_data(response.map_err(FlightError::from));
+            let batch = batches.try_next().await.unwrap().unwrap();
+            assert_eq!(batch.num_rows(), 1);
             assert_eq!(
-                arrow::util::display::array_value_to_string(batches[0].column(0), 0).unwrap(),
-                expected,
+                arrow::util::display::array_value_to_string(batch.column(0), 0).unwrap(),
+                expected
             );
+            let status = Status::from(batches.try_next().await.unwrap_err());
+            assert_eq!(status.code(), Code::Ok);
+            assert!(status.metadata().contains_key("shukuzo-cost"));
+            assert!(batches.try_next().await.unwrap().is_none());
         }
         let info = server
             .get_flight_info(connected(describe("SELECT 11".into()), &owner))

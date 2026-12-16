@@ -44,7 +44,14 @@ pub(crate) enum Output<'response> {
     Subscription(&'response Subscription),
 }
 
-impl Output<'_> {
+impl<'response> Output<'response> {
+    const fn connection(self) -> Option<&'response concurrency::Connection> {
+        match self {
+            Self::Json(response) | Self::Scale(response) => Some(response.connection()),
+            Self::Subscription(_) => None,
+        }
+    }
+
     fn admit(self, serialized: usize) -> Result<(), Failure> {
         match self {
             Self::Json(response) if !response.fits(serialized) => {
@@ -442,7 +449,12 @@ impl Memo {
             };
             let queued = self.produce(producer, response, &mut prepare).await;
             let retry_refused = match wait(receiver, queued, response).await {
-                Ok(Some(answer)) => return Ok(answer),
+                Ok(Some(answer)) => {
+                    if let Some(connection) = response.and_then(Output::connection) {
+                        connection.ready().await;
+                    }
+                    return Ok(answer);
+                }
                 Ok(None) => false,
                 // reason: another connection's producer can refuse before starting.
                 Err(Failure::Busy) if matches!(response, Some(Output::Subscription(_))) => true,
@@ -450,6 +462,9 @@ impl Memo {
             };
             if retry_refused {
                 tokio::task::consume_budget().await;
+            }
+            if let Some(connection) = response.and_then(Output::connection) {
+                connection.ready().await;
             }
             entry = self.enter(&key);
         }
@@ -488,7 +503,9 @@ impl Memo {
     ) -> Option<Queued> {
         let mut running = producer?;
         let permits = match response {
-            Some(Output::Json(response) | Output::Scale(response)) => response.acquire().await,
+            Some(Output::Json(response) | Output::Scale(response)) => {
+                response.connection().acquire_unpaused().await?
+            }
             Some(Output::Subscription(subscription)) => self.admit_subscription(subscription).await,
             None => match tokio::time::timeout(
                 concurrency::TARGET,

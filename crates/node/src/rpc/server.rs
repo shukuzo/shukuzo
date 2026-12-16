@@ -35,6 +35,8 @@ mod websocket;
 
 const MEGABYTE: u32 = 1024 * 1024;
 const ID_LENGTH: usize = size_of::<u128>();
+/// The byte length of a subscription identifier formatted by `EthereumIds`.
+pub(crate) const SUBSCRIPTION_ID_BYTES: usize = 2 + 2 * ID_LENGTH;
 /// One node's JSON-RPC input allowance for transport and request-local Ethereum overrides.
 const INPUT_BYTES: usize = 512 << 20;
 /// One node's JSON-RPC answer allowance, independent of request input and socket counts.

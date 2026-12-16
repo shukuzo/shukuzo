@@ -1,6 +1,6 @@
 mod prometheus;
 mod splitting;
-mod wire;
+pub(crate) mod wire;
 
 use core::task::Poll;
 

@@ -103,7 +103,8 @@ pub(crate) async fn serve(mut connection: Connection, id: ConnectionId, limiter:
     let opened = connection.shared.metrics.as_ref().map(|metrics| metrics.opened());
     let limiter = limiter.as_ref();
     let endpoint = Arc::clone(&connection.endpoint);
-    let calls = calls(&connection, id);
+    let (output_full, paused) = tokio::sync::watch::channel(false);
+    let calls = calls(&connection, id, paused);
     // reason: a WebSocket's calls hold its subscriptions.
     let subscriptions =
         calls.subscriptions.as_ref().expect("a WebSocket connection's calls hold subscriptions");
@@ -127,6 +128,7 @@ pub(crate) async fn serve(mut connection: Connection, id: ConnectionId, limiter:
             Err(end) => break end,
         };
         let full = pending >= crate::rpc::server::connection::WRITE_BYTES;
+        let _ = output_full.send_if_modified(|was| core::mem::replace(was, full) != full);
         let holding = session.holding(endpoint.max_body);
         // reason: a pong held behind full output is queued once the socket takes more, even
         // where the write above took all of it.
@@ -144,7 +146,7 @@ pub(crate) async fn serve(mut connection: Connection, id: ConnectionId, limiter:
             _ = pacing.ping.tick(), if !pacing.paused.get() && !holding => {
                 if let Err(end) = pacing.ping(&mut connection.output) { break end; }
             }
-            Some((answer, length)) = next_answer(&mut running), if running.as_ref().is_some_and(|running| !running.is_empty()) && !full => {
+            Some((answer, length)) = next_answer(&mut running), if running.as_ref().is_some_and(|running| !running.is_empty()) => {
                 session.waiting -= length;
                 queue(&mut connection.output, answer);
             }
@@ -171,7 +173,11 @@ pub(crate) async fn serve(mut connection: Connection, id: ConnectionId, limiter:
 }
 
 /// The calls of a WebSocket connection, holding its subscriptions.
-fn calls(connection: &Connection, id: ConnectionId) -> Calls {
+fn calls(
+    connection: &Connection,
+    id: ConnectionId,
+    paused: tokio::sync::watch::Receiver<bool>,
+) -> Calls {
     let endpoint = &connection.endpoint;
     let calls = connection.calls(
         id,
@@ -180,6 +186,7 @@ fn calls(connection: &Connection, id: ConnectionId) -> Calls {
             Arc::clone(&connection.shared.ids),
             endpoint.message_buffer,
         )),
+        Some(paused),
     );
     crate::rpc::server::observe_subscription(&calls);
     calls
@@ -646,16 +653,11 @@ pub(crate) fn frames<'calls>(
             session.fragmented = None;
             session.discard = length;
             let max = u32::try_from(max_message).expect("the request bound is a u32");
-            refuse(
-                writer,
-                running,
-                session,
-                MethodResponse::error(
-                    Id::Null,
-                    jsonrpsee::types::error::reject_too_big_request(max),
-                ),
-                0,
+            let error = MethodResponse::error(
+                Id::Null,
+                jsonrpsee::types::error::reject_too_big_request(max),
             );
+            refuse(writer, calls, running, session, error, 0);
             continue;
         }
         let start = session.message + header.size;
@@ -721,7 +723,7 @@ fn dispatch<'calls>(
     session.message = 0;
     let message = read.bytes().get(..length).expect("a complete message lies in the read buffer");
     let Some((shape, body)) = call::shape(message) else {
-        refuse(writer, running, session, parse_error(), length);
+        refuse(writer, calls, running, session, parse_error(), length);
         remove(read.bytes_mut(), 0..length);
         return;
     };
@@ -794,15 +796,24 @@ fn wait<'calls>(
 }
 
 /// Queues a refusal's answer, or holds it as a waiting call while output is full.
-fn refuse(
+fn refuse<'calls>(
     writer: &mut crate::rpc::server::connection::Output,
-    running: &mut Waiting<'_>,
+    calls: &'calls Calls,
+    running: &mut Waiting<'calls>,
     session: &mut Session,
     answer: MethodResponse,
     bytes: usize,
 ) {
     if writer.full() {
-        hold(running, session, move || core::future::ready(Some(Reply::Call(answer))), bytes);
+        hold(
+            running,
+            session,
+            async move || {
+                calls.connection.ready().await;
+                Some(Reply::Call(answer))
+            },
+            bytes,
+        );
         return;
     }
     queue(writer, Some(Reply::Call(answer)));
@@ -850,7 +861,7 @@ fn answered_inline(writer: &mut crate::rpc::server::connection::Output, inline: 
 /// Queues a call's answer as a text frame and then honours its completion sender
 /// (`ws.rs:166-184`); a subscription's answer is already in its sink.
 fn queue(writer: &mut crate::rpc::server::connection::Output, answer: Option<Reply>) {
-    let mut answer = match answer {
+    let answer = match answer {
         Some(Reply::Call(answer)) => answer,
         Some(Reply::Native(answer)) => {
             let success = answer.is_success();
@@ -868,17 +879,9 @@ fn queue(writer: &mut crate::rpc::server::connection::Output, answer: Option<Rep
     if answer.is_subscription() {
         return;
     }
-    let reservation = answer.extensions_mut().remove::<crate::rpc::answer::Serialization>();
     let success = answer.is_success();
     let (text, notify) = answer.into_parts();
-    match reservation {
-        Some(reservation) => frame(
-            writer,
-            TEXT,
-            Chunk::from(crate::rpc::answer::encoded(text.into_bytes(), Some(reservation))),
-        ),
-        None => frame(writer, TEXT, Chunk::from(text.into_bytes())),
-    }
+    frame(writer, TEXT, Chunk::from(text.into_bytes()));
     if let Some(notify) = notify {
         notify.notify(success);
     }
@@ -1347,5 +1350,600 @@ mod tests {
         assert!(budget.remaining() < budget.bytes());
         drop(output);
         assert_eq!(budget.remaining(), budget.bytes());
+    }
+
+    const FULL_MAXIMUM: usize = 2 << 20;
+    const FILL_BYTES: usize = 1 << 20;
+    const RELEASE_WAIT: core::time::Duration = core::time::Duration::from_secs(2);
+
+    async fn stalled_connection(
+        module: RpcModule<()>,
+        mut entries: crate::rpc::server::Entries,
+        answers: Arc<shukuzo_core::memory::Budget>,
+        memoized: &[&'static str],
+    ) -> (
+        TcpStream,
+        connection::tests::Owner,
+        connection::Connection,
+        Arc<tokio::sync::Notify>,
+        usize,
+    ) {
+        let filled = Arc::new(tokio::sync::Notify::new());
+        let notify = Arc::clone(&filled);
+        entries.push((
+            "fill",
+            crate::rpc::server::Entry::Point(Arc::new(move |_, output, _| {
+                output.push(b'"');
+                output.resize(output.len() + FILL_BYTES, b'x');
+                output.push(b'"');
+                notify.notify_one();
+                Ok(())
+            })),
+        ));
+        let (client, stream, peer, _) = connection::tests::fixed_buffers().await;
+        let (mut connection, owner) =
+            connection::tests::connection(stream, peer, crate::sockets::FIRST_REQUEST);
+        connection.socket.requested();
+        let endpoint = Arc::get_mut(&mut connection.endpoint).unwrap();
+        endpoint.max_response = FULL_MAXIMUM;
+        endpoint.message_buffer = 4;
+        endpoint.max_subscriptions = 4;
+        let shared = Arc::get_mut(&mut connection.shared).unwrap();
+        shared.pool = Arc::new(tokio::sync::Semaphore::new(1));
+        shared.answers = answers;
+        shared.entries = Arc::new(entries);
+        shared.memoized =
+            Arc::new(crate::rpc::answer::Memoized(memoized.iter().copied().collect()));
+        connection.methods = Arc::new(jsonrpsee::core::server::Methods::from(module));
+        connection
+            .read
+            .admit(
+                &connection.shared.input,
+                crate::rpc::server::input::websocket_completion(connection.endpoint.max_body),
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        connection.stream.writable().await.unwrap();
+        let mut junk = 0;
+        for _ in 0..3 {
+            for chunk in [&[0_u8; 4096][..], &[0_u8][..]] {
+                while let Ok(written) = connection.stream.try_write(chunk) {
+                    junk += written;
+                }
+            }
+            tokio::time::sleep(core::time::Duration::from_millis(10)).await;
+        }
+        assert!(junk > 0, "socket buffer was filled");
+        (client, owner, connection, filled, junk)
+    }
+
+    fn text_frame(payload: &[u8]) -> Vec<u8> {
+        crate::rpc::server::tests::wire::frame(
+            crate::rpc::server::tests::wire::Fin::Final,
+            1,
+            payload,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_native_call_returns_its_permit_and_allowance_behind_full_output() {
+        let allowance = crate::rpc::answer::Request::allowance(
+            FULL_MAXIMUM,
+            0,
+            crate::rpc::answer::Rendering::Native,
+        );
+        let answers = Arc::new(
+            shukuzo_core::memory::Budget::try_new(allowance + 17 * crate::rpc::answer::SMALL_BYTES)
+                .unwrap(),
+        );
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (release, gate) = futures::channel::oneshot::channel::<()>();
+        let gate = futures::FutureExt::shared(gate);
+        let signal = Arc::clone(&entered);
+        let producer: Arc<crate::rpc::answer::Producer> = Arc::new(move |_, _, writer| {
+            writer.bytes(&[0; crate::rpc::answer::SMALL_BYTES])?;
+            signal.notify_one();
+            futures::executor::block_on(gate.clone()).unwrap();
+            Ok(())
+        });
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (mut client, owner, connection, filled, _) = stalled_connection(
+                    RpcModule::new(()),
+                    vec![("work", crate::rpc::server::Entry::Native(producer))],
+                    Arc::clone(&answers),
+                    &[],
+                )
+                .await;
+                let pool = Arc::clone(&connection.shared.pool);
+                let mut served = local.spawn_local(crate::rpc::server::websocket::serve(
+                    connection,
+                    ConnectionId(0),
+                    None,
+                ));
+                client
+                    .write_all(&text_frame(br#"{"jsonrpc":"2.0","id":1,"method":"work"}"#))
+                    .await
+                    .unwrap();
+                wait::completed("the native worker holds its allowance", entered.notified()).await;
+                assert_eq!(pool.available_permits(), 0);
+                let _ = answers.charge(allowance).unwrap_err();
+                client
+                    .write_all(&text_frame(br#"{"jsonrpc":"2.0","id":99,"method":"fill"}"#))
+                    .await
+                    .unwrap();
+                wait::completed("output fills past WRITE_BYTES", filled.notified()).await;
+                release.send(()).unwrap();
+                wait::eventually(
+                    "native call returns permit and allowance",
+                    RELEASE_WAIT,
+                    || {
+                        format!(
+                            "permits={}, remaining={}",
+                            pool.available_permits(),
+                            answers.remaining()
+                        )
+                    },
+                    async {
+                        let _ = (&mut served).await;
+                        "serve exited".to_owned()
+                    },
+                    async || pool.available_permits() == 1 && answers.charge(allowance).is_ok(),
+                )
+                .await;
+                assert!(answers.remaining() < answers.limit());
+                owner.stop();
+                drop(client);
+                served.await.unwrap();
+                assert_eq!(answers.remaining(), answers.limit());
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn subscribes_parked_at_accept_behind_full_output_do_not_block_a_second_connection() {
+        let allowance = crate::rpc::answer::Request::allowance(
+            FULL_MAXIMUM,
+            0,
+            crate::rpc::answer::Rendering::Native,
+        );
+        let answers = Arc::new(
+            shukuzo_core::memory::Budget::try_new(allowance + 32 * crate::rpc::answer::SMALL_BYTES)
+                .unwrap(),
+        );
+        let primer_accepted = Arc::new(tokio::sync::Notify::new());
+        let fill_channel = Arc::new(tokio::sync::Notify::new());
+        let channel_full = Arc::new(tokio::sync::Notify::new());
+        let parked = Arc::new(tokio::sync::Barrier::new(3));
+        let proceed_accept = Arc::new(tokio::sync::Notify::new());
+        let mut module = RpcModule::new(());
+        let (accepted, fill, full) =
+            (Arc::clone(&primer_accepted), Arc::clone(&fill_channel), Arc::clone(&channel_full));
+        let _ = module
+            .register_subscription("primer", "item", "unprimer", move |_, pending, _, _| {
+                let (accepted, fill, full) =
+                    (Arc::clone(&accepted), Arc::clone(&fill), Arc::clone(&full));
+                async move {
+                    let Ok(sink) = pending.accept().await else { return };
+                    accepted.notify_one();
+                    fill.notified().await;
+                    let message = jsonrpsee::SubscriptionMessage::from_json(&"fill").unwrap();
+                    let _ = sink.send(message).await;
+                    full.notify_one();
+                    sink.closed().await;
+                }
+            })
+            .unwrap();
+        let (entered, gate) = (Arc::clone(&parked), Arc::clone(&proceed_accept));
+        let _ = module
+            .register_subscription("sub", "item", "unsub", move |_, pending, _, _| {
+                let (entered, gate) = (Arc::clone(&entered), Arc::clone(&gate));
+                async move {
+                    let _ = entered.wait().await;
+                    gate.notified().await;
+                    drop(pending.accept().await);
+                }
+            })
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (mut client, owner, mut connection, filled, _) =
+                    stalled_connection(module, Vec::new(), Arc::clone(&answers), &[]).await;
+                Arc::get_mut(&mut connection.endpoint).unwrap().message_buffer = 1;
+                let pool = Arc::new(tokio::sync::Semaphore::new(2));
+                Arc::get_mut(&mut connection.shared).unwrap().pool = Arc::clone(&pool);
+                let served = local.spawn_local(crate::rpc::server::websocket::serve(
+                    connection,
+                    ConnectionId(0),
+                    None,
+                ));
+                client
+                    .write_all(&text_frame(br#"{"jsonrpc":"2.0","id":1,"method":"primer"}"#))
+                    .await
+                    .unwrap();
+                wait::completed("primer subscription accepted", primer_accepted.notified()).await;
+                let mut frame_bytes = text_frame(br#"{"jsonrpc":"2.0","id":2,"method":"sub"}"#);
+                frame_bytes
+                    .extend_from_slice(&text_frame(br#"{"jsonrpc":"2.0","id":3,"method":"sub"}"#));
+                frame_bytes
+                    .extend_from_slice(&text_frame(br#"{"jsonrpc":"2.0","id":99,"method":"fill"}"#));
+                client.write_all(&frame_bytes).await.unwrap();
+                let _ =
+                    wait::completed("both subscribes entered before accept", parked.wait()).await;
+                wait::completed("output fills past WRITE_BYTES", filled.notified()).await;
+                fill_channel.notify_one();
+                wait::completed("subscription channel is full", channel_full.notified()).await;
+                proceed_accept.notify_waiters();
+
+                let mut second_module = RpcModule::new(());
+                let _ = second_module
+                    .register_async_method("pool_call", async |_, _, _| "ok")
+                    .unwrap();
+                let mut other =
+                    crate::rpc::server::call::tests::calls(second_module, Vec::new(), FULL_MAXIMUM);
+                other.connection = crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 2);
+                other.answers = Arc::clone(&answers);
+                let reply = wait::completed(
+                    "second connection pool call is served while first connection subscribes park at accept",
+                    other.answer(
+                        Shape::Single,
+                        br#"{"jsonrpc":"2.0","id":7,"method":"pool_call"}"#,
+                        None,
+                        None,
+                    ),
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    reply.into_bytes().as_ref(),
+                    br#"{"jsonrpc":"2.0","id":7,"result":"ok"}"#
+                );
+                assert_eq!(pool.available_permits(), 2);
+                drop(answers.charge(allowance).unwrap());
+
+                owner.stop();
+                drop(client);
+                served.await.unwrap();
+                assert_eq!(answers.remaining(), answers.limit());
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_batch_returns_its_permit_and_allowance_behind_full_output() {
+        let allowance = crate::rpc::answer::Request::allowance(
+            FULL_MAXIMUM,
+            0,
+            crate::rpc::answer::Rendering::Sdk,
+        );
+        let answers = Arc::new(
+            shukuzo_core::memory::Budget::try_new(allowance + 32 * crate::rpc::answer::SMALL_BYTES)
+                .unwrap(),
+        );
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (release, gate) = futures::channel::oneshot::channel::<()>();
+        let gate = futures::FutureExt::shared(gate);
+        let signal = Arc::clone(&entered);
+        let work: Arc<crate::rpc::answer::Producer> = Arc::new(move |_, _, writer| {
+            writer.bytes(&[0; crate::rpc::answer::SMALL_BYTES])?;
+            signal.notify_one();
+            futures::executor::block_on(gate.clone()).unwrap();
+            Ok(())
+        });
+        let after_started = Arc::new(tokio::sync::Semaphore::new(0));
+        let counted = Arc::clone(&after_started);
+        let mut module = RpcModule::new(());
+        let _ = module
+            .register_async_method("after", move |_, _, extensions| {
+                let counted = Arc::clone(&counted);
+                async move {
+                    let connection =
+                        extensions.get::<crate::rpc::concurrency::Connection>().unwrap().clone();
+                    let _permits = connection.acquire().await;
+                    counted.add_permits(1);
+                    "done"
+                }
+            })
+            .unwrap();
+        let _ = module.register_async_method("later", async |_, _, _| "ok").unwrap();
+        let chunk = Arc::new(|_: Params<'_>, output: &mut Vec<u8>, _: usize| {
+            output.push(b'"');
+            output.resize(output.len() + 2 * crate::rpc::answer::SMALL_BYTES, b'a');
+            output.push(b'"');
+            Ok(())
+        });
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (mut client, owner, connection, filled, junk) = stalled_connection(
+                    module,
+                    vec![
+                        ("chunk", crate::rpc::server::Entry::Point(chunk)),
+                        ("work", crate::rpc::server::Entry::Native(work)),
+                    ],
+                    Arc::clone(&answers),
+                    &["after"],
+                )
+                .await;
+                let pool = Arc::clone(&connection.shared.pool);
+                let input = Arc::clone(&connection.shared.input);
+                let mut served = local.spawn_local(crate::rpc::server::websocket::serve(
+                    connection,
+                    ConnectionId(0),
+                    None,
+                ));
+                client
+                    .write_all(&text_frame(br#"[{"jsonrpc":"2.0","id":1,"method":"chunk"},{"jsonrpc":"2.0","id":2,"method":"work"},{"jsonrpc":"2.0","id":3,"method":"after"}]"#))
+                    .await
+                    .unwrap();
+                wait::completed("the batch element holds its allowance and permit", entered.notified())
+                    .await;
+                assert_eq!(pool.available_permits(), 0);
+                let _ = answers.charge(allowance).unwrap_err();
+                client
+                    .write_all(&text_frame(br#"{"jsonrpc":"2.0","id":99,"method":"fill"}"#))
+                    .await
+                    .unwrap();
+                wait::completed("output fills past WRITE_BYTES", filled.notified()).await;
+                release.send(()).unwrap();
+                wait::eventually(
+                    "batch trims allowance and releases permit between elements",
+                    RELEASE_WAIT,
+                    || format!("permits={}, remaining={}", pool.available_permits(), answers.remaining()),
+                    async {
+                        let _ = (&mut served).await;
+                        "serve exited".to_owned()
+                    },
+                    async || pool.available_permits() == 1 && answers.charge(allowance).is_ok(),
+                )
+                .await;
+                let input_before = input.remaining();
+                client
+                    .write_all(&text_frame(br#"{"jsonrpc":"2.0","id":4,"method":"later"}"#))
+                    .await
+                    .unwrap();
+                wait::eventually(
+                    "later call is parked while batch stays paused behind full output",
+                    RELEASE_WAIT,
+                    || format!("input_remaining={}, before={input_before}", input.remaining()),
+                    async {
+                        let _ = (&mut served).await;
+                        "serve exited".to_owned()
+                    },
+                    async || input.remaining() < input_before,
+                )
+                .await;
+                assert_eq!(pool.available_permits(), 1);
+                assert_eq!(after_started.available_permits(), 0);
+                assert!(answers.remaining() < answers.limit());
+                drop(answers.charge(allowance).unwrap());
+
+                let mut drained = vec![0; junk];
+                let _ = client.read_exact(&mut drained).await.unwrap();
+                let mut bytes = Vec::new();
+                let mut at = 0;
+                let mut frames = Vec::new();
+                wait::completed("drained batch and later replies arrive", async {
+                    let mut chunk = [0_u8; 4096];
+                    while frames.len() < 3 {
+                        let read = client.read(&mut chunk).await.unwrap();
+                        assert!(read > 0, "server closed before answering");
+                        bytes.extend_from_slice(&chunk[..read]);
+                        at = crate::rpc::server::tests::wire::frames_from(&bytes, at, &mut frames);
+                    }
+                })
+                .await;
+                assert_eq!(after_started.available_permits(), 1);
+                owner.stop();
+                drop(client);
+                served.await.unwrap();
+                assert_eq!(answers.remaining(), answers.limit());
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_waiting_call_releases_its_pool_permit_behind_full_output() {
+        let started = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut module = RpcModule::new(());
+        let counted = Arc::clone(&started);
+        let _ = module
+            .register_async_method("waiting", move |_, _, _| {
+                let counted = Arc::clone(&counted);
+                async move {
+                    counted.add_permits(1);
+                    "ok"
+                }
+            })
+            .unwrap();
+        let answers = crate::rpc::server::answers().unwrap();
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (mut client, owner, connection, filled, _) =
+                    stalled_connection(module, Vec::new(), Arc::clone(&answers), &[]).await;
+                let pool = Arc::clone(&connection.shared.pool);
+                let mut served = local.spawn_local(crate::rpc::server::websocket::serve(
+                    connection,
+                    ConnectionId(0),
+                    None,
+                ));
+                let held = Arc::clone(&pool).acquire_owned().await.unwrap();
+                client
+                    .write_all(&text_frame(br#"{"jsonrpc":"2.0","id":1,"method":"waiting"}"#))
+                    .await
+                    .unwrap();
+                wait::eventually(
+                    "waiting call enters admission and parks on the pool",
+                    RELEASE_WAIT,
+                    || format!("remaining={}", answers.remaining()),
+                    async {
+                        let _ = (&mut served).await;
+                        "serve exited".to_owned()
+                    },
+                    async || answers.remaining() < answers.limit(),
+                )
+                .await;
+                client
+                    .write_all(&text_frame(br#"{"jsonrpc":"2.0","id":99,"method":"fill"}"#))
+                    .await
+                    .unwrap();
+                wait::completed("output fills past WRITE_BYTES", filled.notified()).await;
+                drop(held);
+                wait::eventually(
+                    "pool permit is free behind full output",
+                    RELEASE_WAIT,
+                    || format!("permits={}", pool.available_permits()),
+                    async {
+                        let _ = (&mut served).await;
+                        "serve exited".to_owned()
+                    },
+                    async || pool.available_permits() == 1,
+                )
+                .await;
+                assert_eq!(started.available_permits(), 0);
+                owner.stop();
+                drop(client);
+                served.await.unwrap();
+                assert_eq!(answers.remaining(), answers.limit());
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_connection_with_full_output_starts_no_further_call() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let queued = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut module = RpcModule::new(());
+        let (signal, gate, counted) =
+            (Arc::clone(&entered), Arc::clone(&release), Arc::clone(&queued));
+        let _ = module
+            .register_async_method("running", move |_, _, _| {
+                let (signal, gate) = (Arc::clone(&signal), Arc::clone(&gate));
+                async move {
+                    signal.notify_one();
+                    gate.notified().await;
+                    "first"
+                }
+            })
+            .unwrap();
+        let _ = module
+            .register_async_method("queued", move |_, _, _| {
+                let counted = Arc::clone(&counted);
+                async move {
+                    counted.add_permits(1);
+                    "queued"
+                }
+            })
+            .unwrap();
+        let answers = crate::rpc::server::answers().unwrap();
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (mut client, owner, connection, filled, junk) =
+                    stalled_connection(module, Vec::new(), Arc::clone(&answers), &[]).await;
+                let pool = Arc::clone(&connection.shared.pool);
+                let input = Arc::clone(&connection.shared.input);
+                let mut served = local.spawn_local(crate::rpc::server::websocket::serve(
+                    connection,
+                    ConnectionId(0),
+                    None,
+                ));
+                client
+                    .write_all(&text_frame(br#"{"jsonrpc":"2.0","id":1,"method":"running"}"#))
+                    .await
+                    .unwrap();
+                client
+                    .write_all(&text_frame(br#"{"jsonrpc":"2.0","id":2,"method":"queued"}"#))
+                    .await
+                    .unwrap();
+                wait::completed("running call holds the pool permit", entered.notified()).await;
+                wait::eventually(
+                    "queued call enters admission behind running",
+                    RELEASE_WAIT,
+                    || format!("used={}", answers.limit() - answers.remaining()),
+                    async {
+                        let _ = (&mut served).await;
+                        "serve exited".to_owned()
+                    },
+                    async || {
+                        answers.limit() - answers.remaining() >= 2 * crate::rpc::answer::SMALL_BYTES
+                    },
+                )
+                .await;
+                client
+                    .write_all(&text_frame(br#"{"jsonrpc":"2.0","id":99,"method":"fill"}"#))
+                    .await
+                    .unwrap();
+                wait::completed("output fills past WRITE_BYTES", filled.notified()).await;
+                release.notify_one();
+                wait::eventually(
+                    "running call releases the pool permit",
+                    RELEASE_WAIT,
+                    || format!("permits={}", pool.available_permits()),
+                    async {
+                        let _ = (&mut served).await;
+                        "serve exited".to_owned()
+                    },
+                    async || pool.available_permits() == 1,
+                )
+                .await;
+                let input_before = input.remaining();
+                client
+                    .write_all(&text_frame(br#"{"jsonrpc":"2.0","id":4,"method":"queued"}"#))
+                    .await
+                    .unwrap();
+                wait::eventually(
+                    "later call is read and parked behind full output",
+                    RELEASE_WAIT,
+                    || format!("input_remaining={}, before={input_before}", input.remaining()),
+                    async {
+                        let _ = (&mut served).await;
+                        "serve exited".to_owned()
+                    },
+                    async || input.remaining() < input_before,
+                )
+                .await;
+                assert_eq!(pool.available_permits(), 1);
+                assert_eq!(queued.available_permits(), 0);
+
+                let mut drained = vec![0; junk];
+                let _ = client.read_exact(&mut drained).await.unwrap();
+                let mut bytes = Vec::new();
+                let mut at = 0;
+                let mut frames = Vec::new();
+                wait::completed("drained replies arrive", async {
+                    let mut chunk = [0_u8; 4096];
+                    while frames.len() < 4 {
+                        let read = client.read(&mut chunk).await.unwrap();
+                        assert!(read > 0, "server closed before answering");
+                        bytes.extend_from_slice(&chunk[..read]);
+                        at = crate::rpc::server::tests::wire::frames_from(&bytes, at, &mut frames);
+                    }
+                })
+                .await;
+                let ids: Vec<u64> = frames
+                    .iter()
+                    .map(|frame| {
+                        serde_json::from_slice::<serde_json::Value>(&frame.payload).unwrap()["id"]
+                            .as_u64()
+                            .unwrap()
+                    })
+                    .collect();
+                assert_eq!(&ids[..2], &[99, 1]);
+                let mut tail = ids[2..].to_vec();
+                tail.sort_unstable();
+                assert_eq!(tail, [2, 4]);
+                assert_eq!(queued.available_permits(), 2);
+                owner.stop();
+                drop(client);
+                served.await.unwrap();
+                assert_eq!(answers.remaining(), answers.limit());
+            })
+            .await;
     }
 }

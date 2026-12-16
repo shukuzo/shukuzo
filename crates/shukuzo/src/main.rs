@@ -18,7 +18,6 @@ use std::time::Instant;
 
 use arrow::array::{RecordBatchIterator, RecordBatchReader};
 use arrow::error::ArrowError;
-use arrow_flight::decode::DecodedPayload;
 use arrow_flight::error::FlightError;
 use arrow_flight::flight_service_client::FlightServiceClient;
 use arrow_flight::sql::client::FlightSqlServiceClient;
@@ -974,31 +973,17 @@ async fn read(
         return Err(CommandError::UnsupportedRedirect);
     }
     let Some(ticket) = &endpoint.ticket else { return Err(CommandError::MissingTicket) };
-    let mut messages = client.do_get(ticket.clone()).await?.into_inner();
-    if !matches!(
-        messages.try_next().await?.map(|data| data.payload),
-        Some(DecodedPayload::Schema(_))
-    ) {
-        return Err(CommandError::Flight(FlightError::protocol("expected the statement's schema")));
-    }
+    let messages = client.do_get(ticket.clone()).await?;
     let batches = futures::stream::try_unfold((messages, completed), async |(mut input, send)| {
-        let Some(data) = input.try_next().await? else {
-            return Err(FlightError::protocol("statement ended without its cost"));
-        };
-        match data.payload {
-            DecodedPayload::RecordBatch(batch) => Ok(Some((batch, (input, send)))),
-            DecodedPayload::Schema(_) => {
-                Err(FlightError::protocol("a statement has only one schema"))
-            }
-            DecodedPayload::None => {
-                let cost = shukuzo_sql::flight::cost_line(&data.inner.app_metadata)?;
-                if input.try_next().await?.is_some() {
-                    return Err(FlightError::protocol("messages followed the statement's cost"));
-                }
-                drop(send.send(cost));
-                Ok(None)
-            }
+        if let Some(batch) = input.try_next().await? {
+            return Ok(Some((batch, (input, send))));
         }
+        if input.schema().is_none() {
+            return Err(FlightError::protocol("expected the statement's schema"));
+        }
+        let cost = shukuzo_sql::flight::cost_line(input.trailers().as_ref())?;
+        drop(send.send(cost));
+        Ok(None)
     })
     .map_err(|error| ArrowError::ExternalError(Box::new(CommandError::Flight(error))));
     let batches = futures::executor::block_on_stream(Box::pin(batches));

@@ -374,7 +374,7 @@ async fn input_that_arrives_as_its_connection_is_chosen_gets_no_answer() {
         }
     };
     pending.input = connection.read.owner().cloned();
-    let calls = connection.calls(ConnectionId(0), None);
+    let calls = connection.calls(ConnectionId(0), None, None);
     assert!(matches!(connection.request(pending, &calls).await, Next::Request));
     drop(calls);
     assert_eq!(connection.read.bytes(), b"");

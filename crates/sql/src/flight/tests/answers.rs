@@ -3,6 +3,7 @@ use std::sync::Arc;
 use arrow::array::{Array as _, AsArray as _, RecordBatch, StringArray};
 use arrow::compute;
 use arrow::datatypes::{DataType, Field, Int32Type, Schema};
+use arrow::ipc::MessageHeader;
 use arrow_flight::FlightDescriptor;
 use arrow_flight::decode::{DecodedPayload, FlightDataDecoder};
 use arrow_flight::flight_service_server::FlightService as _;
@@ -300,6 +301,13 @@ async fn statement(server: &Server, sql: &str) -> FlightDataDecoder {
     );
     let ticket = info.endpoint.pop().unwrap().ticket.unwrap();
     let data = server.do_get(tests::connected(ticket, &connection)).await.unwrap().into_inner();
+    let data = data.inspect_ok(|message| {
+        let header = arrow::ipc::root_as_message(&message.data_header).unwrap();
+        assert!(matches!(
+            header.header_type(),
+            MessageHeader::Schema | MessageHeader::DictionaryBatch | MessageHeader::RecordBatch
+        ));
+    });
     let mut messages = FlightDataDecoder::new(data.map_err(Into::into));
     let first = messages.try_next().await.unwrap().unwrap();
     assert!(first.inner.app_metadata.is_empty());
@@ -310,25 +318,27 @@ async fn statement(server: &Server, sql: &str) -> FlightDataDecoder {
 
 async fn answer(mut messages: FlightDataDecoder) -> (Vec<RecordBatch>, (u64, u64, usize)) {
     let mut batches = Vec::new();
-    while let Some(data) = messages.try_next().await.unwrap() {
-        match data.payload {
-            DecodedPayload::Schema(_) => panic!("a statement has one schema"),
-            DecodedPayload::RecordBatch(batch) => {
+    let status = loop {
+        match messages.try_next().await {
+            Ok(Some(data)) => {
+                let DecodedPayload::RecordBatch(batch) = data.payload else {
+                    panic!("only record batches follow the schema")
+                };
                 assert!(data.inner.app_metadata.is_empty());
                 batches.push(batch);
             }
-            DecodedPayload::None => {
-                assert!(data.inner.data_body.is_empty());
-                assert!(messages.try_next().await.unwrap().is_none());
-                return (batches, serde_json::from_slice(&data.inner.app_metadata).unwrap());
-            }
+            Ok(None) => panic!("a completed statement has a cost"),
+            Err(error) => break tonic::Status::from(error),
         }
-    }
-    panic!("a completed statement has a cost")
+    };
+    assert_eq!(status.code(), tonic::Code::Ok, "{status}");
+    assert!(messages.try_next().await.unwrap().is_none());
+    let cost = status.metadata().get(flight::COST).unwrap();
+    (batches, serde_json::from_slice(cost.as_encoded_bytes()).unwrap())
 }
 
 #[tokio::test]
-async fn only_the_last_sql_message_measures_its_own_statement() {
+async fn only_a_completed_statement_reports_its_own_cost() {
     let (_directory, store, _, _) = history::tests::store(0, None);
     let server = Server::new(Arc::new(Head::new(store)), 64 << 20, None);
     let sql = "SELECT * FROM generate_series(1, 16384)";
@@ -339,6 +349,7 @@ async fn only_the_last_sql_message_measures_its_own_statement() {
     let size = size_of::<arrow::array::Int64Array>() + 8192 * size_of::<i64>();
     assert_eq!(totals, (0, 0, size));
     let (reused, cost) = answer(statement(&server, "SELECT 1 WHERE false").await).await;
+    assert_eq!(reused, []);
     assert_eq!(cost, (0, 0, 0));
     assert_eq!(answer(empty).await, (reused, cost));
     let mut partial = statement(&server, sql).await;
@@ -353,7 +364,9 @@ async fn only_the_last_sql_message_measures_its_own_statement() {
     assert!(!core::ptr::eq(Arc::as_ptr(next.control().pool()), offered));
     drop(next);
     let mut failed = statement(&server, "SELECT 1 / n FROM generate_series(0, 2) AS t(n)").await;
-    let _ = failed.try_next().await.unwrap_err();
+    let error = tonic::Status::from(failed.try_next().await.unwrap_err());
+    assert_ne!(error.code(), tonic::Code::Ok);
+    assert!(!error.metadata().contains_key(flight::COST));
     assert!(failed.try_next().await.unwrap().is_none());
 }
 
@@ -433,7 +446,7 @@ async fn flight_has_no_cost_after_a_buffered_sort_refusal() {
 }
 
 #[tokio::test]
-async fn analyze_reports_the_same_measurements_as_the_last_message() {
+async fn analyze_reports_the_same_measurements_as_the_trailer() {
     let built = history::tests::slice::build(32);
     let server = Server::new(Arc::new(Head::new(built.store)), 64 << 20, None);
     analyze(&server, "SELECT 1", 0).await;

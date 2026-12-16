@@ -4,16 +4,12 @@ use std::sync::Arc;
 use jsonrpsee::Extensions;
 use jsonrpsee::core::server::MethodCallback;
 use parking_lot::Mutex;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch};
 use tokio::time::Instant;
 
 use crate::rpc::RpcError;
 
 pub(crate) const TARGET: Duration = Duration::from_secs(1);
-/// A permit of `semaphore`, waited for; no path closes an RPC semaphore.
-pub(crate) async fn permit(semaphore: &Semaphore) -> SemaphorePermit<'_> {
-    semaphore.acquire().await.expect("no path closes an RPC semaphore")
-}
 
 /// An owned permit of `semaphore`, waited for; no path closes an RPC semaphore.
 pub(crate) async fn owned_permit(semaphore: &Arc<Semaphore>) -> OwnedSemaphorePermit {
@@ -47,27 +43,57 @@ pub(crate) enum Immediate<'pool> {
 pub(crate) struct Connection {
     calls: Arc<Semaphore>,
     pool: Arc<Semaphore>,
+    paused: Option<watch::Receiver<bool>>,
 }
 
 impl Connection {
     pub(crate) fn new(pool: Arc<Semaphore>, calls: usize) -> Self {
-        Self { calls: Arc::new(Semaphore::new(calls)), pool }
+        Self { calls: Arc::new(Semaphore::new(calls)), pool, paused: None }
     }
 
-    /// A slot of the connection, then pool weight, each waited for in turn.
+    pub(crate) async fn ready(&self) {
+        let Some(paused) = self.live_pause() else { return };
+        if !*paused.borrow() {
+            return;
+        }
+        let mut paused = paused.clone();
+        match paused.wait_for(|full| !*full).await {
+            Ok(_) | Err(_) => {}
+        }
+    }
+
+    /// A slot of the connection, then pool weight, each waited for in turn; steps out of the
+    /// queue while the connection's output is full.
     pub(crate) async fn acquire(&self) -> Permits {
+        // Bound: retry after each full-output pause until a slot and pool permit are acquired.
+        loop {
+            if let Some(permits) = self.acquire_unpaused().await {
+                return permits;
+            }
+            self.ready().await;
+        }
+    }
+
+    /// Like `acquire`, returning `None` on full output so a memo producer can abandon its election.
+    pub(crate) async fn acquire_unpaused(&self) -> Option<Permits> {
+        if self.live_pause().is_some_and(|paused| *paused.borrow()) {
+            return None;
+        }
         let call = owned_permit(&self.calls).await;
-        let work = owned_permit(&self.pool).await;
-        Arc::new((Some(call), work))
+        let work = self.take_pool().await?;
+        Some(Arc::new((Some(call), work)))
     }
 
     /// The pool weight a batch's point read holds while it answers in place. It is taken at
     /// once where the pool has room: a waiting acquisition spends the task's cooperative budget,
     /// once per element of the batch.
-    pub(crate) async fn weight(&self) -> SemaphorePermit<'_> {
-        match self.pool.try_acquire() {
-            Ok(work) => work,
-            Err(_) => permit(&self.pool).await,
+    pub(crate) async fn weight(&self) -> OwnedSemaphorePermit {
+        // Bound: retry after each full-output pause until pool weight is acquired.
+        loop {
+            if let Some(work) = self.take_pool().await {
+                return work;
+            }
+            self.ready().await;
         }
     }
 
@@ -85,6 +111,7 @@ impl Connection {
         if matches!(admission, Admission::Memo)
             || matches!(callback, MethodCallback::Unsubscription(_))
         {
+            self.ready().await;
             return None;
         }
         Some(self.acquire().await)
@@ -110,19 +137,52 @@ impl Connection {
             Err(_) => Immediate::Deferred,
         }
     }
+
+    pub(crate) fn with_pause(mut self, paused: Option<watch::Receiver<bool>>) -> Self {
+        self.paused = paused;
+        self
+    }
+
+    pub(crate) fn subscription(self) -> Subscription {
+        let pool = Arc::clone(&self.pool);
+        Subscription::new(Some(self), pool)
+    }
+
+    /// The live output-full watch; a dropped sender means the connection is gone and never full.
+    fn live_pause(&self) -> Option<&watch::Receiver<bool>> {
+        self.paused.as_ref().filter(|paused| paused.has_changed().is_ok())
+    }
+
+    /// Acquires pool weight unless output is (or becomes) full, dropping out of the FIFO queue
+    /// immediately on full output; a gone sender is treated as never full.
+    async fn take_pool(&self) -> Option<OwnedSemaphorePermit> {
+        if self.live_pause().is_some_and(|paused| *paused.borrow()) {
+            return None;
+        }
+        if let Ok(work) = Arc::clone(&self.pool).try_acquire_owned() {
+            return Some(work);
+        }
+        let work = owned_permit(&self.pool);
+        let Some(paused) = self.live_pause() else { return Some(work.await) };
+        let mut paused = paused.clone();
+        tokio::select! {
+            biased;
+            Ok(_) = paused.wait_for(|full| *full) => None,
+            permit = work => Some(permit),
+        }
+    }
 }
 
 /// The admission of an accepted subscription, including one without a transport connection.
 pub(crate) struct Subscription {
-    calls: Option<Arc<Semaphore>>,
+    connection: Option<Connection>,
     pool: Arc<Semaphore>,
     waiting: Mutex<Duration>,
 }
 
 impl Subscription {
     pub(crate) fn new(connection: Option<Connection>, pool: Arc<Semaphore>) -> Self {
-        let calls = connection.map(|connection| connection.calls);
-        Self { calls, pool, waiting: Mutex::new(Duration::ZERO) }
+        Self { connection, pool, waiting: Mutex::new(Duration::ZERO) }
     }
 
     pub(crate) fn start_update(&self) {
@@ -138,15 +198,14 @@ impl Subscription {
         *waiting = waiting.saturating_add(wait);
     }
 
-    pub(crate) async fn admit(&self) -> (Option<SemaphorePermit<'_>>, SemaphorePermit<'_>) {
+    pub(crate) async fn admit(&self) -> Permits {
         let since = Instant::now();
-        let call = match &self.calls {
-            Some(calls) => Some(permit(calls).await),
-            None => None,
+        let permits = match &self.connection {
+            Some(connection) => connection.acquire().await,
+            None => Arc::new((None, owned_permit(&self.pool).await)),
         };
-        let work = permit(&self.pool).await;
         self.exclude_wait(since.elapsed());
-        (call, work)
+        permits
     }
 }
 
@@ -533,5 +592,21 @@ mod tests {
         assert_eq!(pool.available_permits(), 0);
         drop((held, one, two));
         assert_eq!(pool.available_permits(), CAPACITY);
+    }
+
+    #[tokio::test]
+    async fn a_closed_pause_watch_does_not_block_or_spin_acquire() {
+        let pool = Arc::new(Semaphore::new(1));
+        let (sender, receiver) = tokio::sync::watch::channel(true);
+        drop(sender);
+        let connection = Connection::new(Arc::clone(&pool), 1).with_pause(Some(receiver));
+        let held = Arc::clone(&pool).acquire_owned().await.unwrap();
+        let mut waiting = Box::pin(connection.acquire());
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        drop(held);
+        let permits =
+            shukuzo_test_utils::wait::completed("closed pause watch acquires", waiting).await;
+        drop(permits);
+        assert_eq!(pool.available_permits(), 1);
     }
 }

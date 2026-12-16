@@ -13,10 +13,7 @@ use arrow::array::{
 use arrow::compute::kernels::comparison;
 use arrow::datatypes::{ByteViewType, DataType, Field, Fields};
 use arrow::ipc::writer::IpcWriteOptions;
-use arrow::ipc::{
-    DateUnit, IntervalUnit, Message, MessageArgs, MessageHeader, MetadataVersion, Precision,
-    TimeUnit, Type,
-};
+use arrow::ipc::{DateUnit, IntervalUnit, Precision, TimeUnit, Type};
 use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::encode::{DictionaryHandling, FlightDataEncoderBuilder};
 use arrow_flight::error::FlightError;
@@ -45,7 +42,7 @@ use datafusion::execution::memory_pool::{
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use either::Either;
-use flatbuffers::{FlatBufferBuilder, VerifierOptions};
+use flatbuffers::VerifierOptions;
 use futures::{Stream, StreamExt as _, TryStreamExt as _, stream};
 use parking_lot::Mutex;
 use prost::Message as _;
@@ -55,7 +52,7 @@ use shukuzo_kernel::limits::Depth;
 use sp_runtime::generic::BlockId;
 use substrate_prometheus_endpoint::prometheus::HistogramTimer;
 use substrate_prometheus_endpoint::{Histogram, PrometheusError, Registry};
-use tonic::metadata::KeyRef;
+use tonic::metadata::{KeyRef, MetadataValue};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::error::Refusal;
@@ -1392,6 +1389,8 @@ fn encode(
         .map_err(Status::from)
 }
 
+const COST: &str = "shukuzo-cost";
+
 /// Only successful SQL exhaustion has a measurement. Discovery ends with its rows.
 fn completed<S: Stream<Item = Result<FlightData, Status>> + Unpin>(
     mut messages: S,
@@ -1399,7 +1398,7 @@ fn completed<S: Stream<Item = Result<FlightData, Status>> + Unpin>(
 ) -> impl Stream<Item = Result<FlightData, Status>> {
     stream::poll_fn(move |cx| match messages.poll_next_unpin(cx) {
         Poll::Ready(None) => Poll::Ready(
-            slot.take().and_then(|flight| flight.cost.get().map(|cost| Ok(terminal(cost)))),
+            slot.take().and_then(|flight| flight.cost.get().map(|cost| Err(trailers(cost)))),
         ),
         Poll::Ready(Some(Err(error))) => {
             slot = None;
@@ -1410,31 +1409,26 @@ fn completed<S: Stream<Item = Result<FlightData, Status>> + Unpin>(
     })
 }
 
-/// An IPC message without a body lets ordinary Arrow readers skip the cost.
-fn terminal(cost: &Cost) -> FlightData {
-    let mut builder = FlatBufferBuilder::new();
-    let message = Message::create(
-        &mut builder,
-        &MessageArgs {
-            version: MetadataVersion::V5,
-            header_type: MessageHeader::NONE,
-            header: None,
-            bodyLength: 0,
-            custom_metadata: None,
-        },
-    );
-    builder.finish(message, None);
+/// Tonic sends a stream's final `Err(status)` as trailers, including for OK.
+fn trailers(cost: &Cost) -> Status {
     let Cost { blocks, bytes, peak } = cost;
-    let metadata = serde_json::to_vec(&(blocks, bytes, peak))
+    let json = serde_json::to_vec(&(blocks, bytes, peak))
         .expect("three unsigned integers are JSON values");
-    FlightData::new()
-        .with_data_header(Bytes::copy_from_slice(builder.finished_data()))
-        .with_app_metadata(metadata)
+    let mut status = Status::ok("");
+    let _ = status.metadata_mut().insert(
+        COST,
+        MetadataValue::try_from(Bytes::from(json))
+            .expect("a JSON array of unsigned integers is printable ASCII"),
+    );
+    status
 }
 
-/// Reads the terminal SQL message's JSON array of blocks read, bytes fetched and peak bytes held.
-pub fn cost_line(metadata: &[u8]) -> Result<String, FlightError> {
-    let (blocks, bytes, peak) = serde_json::from_slice(metadata)
+/// Reads the SQL trailer's JSON array of blocks read, bytes fetched and peak bytes held.
+pub fn cost_line(trailers: Option<&tonic::metadata::MetadataMap>) -> Result<String, FlightError> {
+    let Some(metadata) = trailers.and_then(|values| values.get(COST)) else {
+        return Err(FlightError::protocol("missing shukuzo-cost trailer"));
+    };
+    let (blocks, bytes, peak) = serde_json::from_slice(metadata.as_encoded_bytes())
         .map_err(|error| FlightError::protocol(format!("invalid statement cost: {error}")))?;
     let cost = Cost { blocks, bytes, peak };
     Ok(format!("{cost}"))

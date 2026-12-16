@@ -71,10 +71,7 @@ pub(crate) enum Reply {
 impl Reply {
     pub(crate) fn into_bytes(self) -> bytes::Bytes {
         match self {
-            Self::Call(mut answer) => {
-                let reservation = answer.extensions_mut().remove::<Serialization>();
-                crate::rpc::answer::encoded(answer.into_result().into_bytes(), reservation)
-            }
+            Self::Call(answer) => bytes::Bytes::from(answer.into_result().into_bytes()),
             Self::Native(answer) => answer.into_bytes(),
             Self::Refused(_) => unreachable!("a refusal is encoded before output"),
             Self::Batch(answers) | Self::Subscription { bytes: answers, success: _ } => answers,
@@ -223,7 +220,7 @@ impl Subscriptions {
     fn completed(
         &self,
         reservation: &Serialization,
-        mut answer: MethodResponse,
+        answer: MethodResponse,
         maximum: usize,
     ) -> Reply {
         if !answer.is_subscription() {
@@ -241,11 +238,9 @@ impl Subscriptions {
         let queued = reservation
             .queued(answer.as_result().len(), size_of::<(Option<bytes::Bytes>, Serialization)>());
         let success = answer.is_success();
-        let _ = answer.extensions_mut().remove::<Serialization>();
-        let bytes = crate::rpc::answer::encoded(
-            answer.into_result().into_bytes(),
-            Some(reservation.clone()),
-        );
+        let mut raw = answer.into_result().into_bytes();
+        raw.shrink_to_fit();
+        let bytes = crate::rpc::answer::encoded(raw, Some(reservation.clone()));
         let mut owner = self.channel.borrow_mut();
         let pending = owner
             .as_mut()
@@ -313,6 +308,7 @@ impl Calls {
         };
         let method = envelope.as_ref().and_then(|envelope| self.method(&envelope.method));
         let native = matches!(method, Some(Method::Native { name: _, producer: _ }));
+        self.connection.ready().await;
         let request = match Request::admitted(
             self.max_response,
             body.len(),
@@ -409,15 +405,11 @@ impl Calls {
             return Inline::Deferred;
         };
         let Some((name, callback)) = found else { return self.unknown(&request, id, limiter) };
-        let extensions = match self
-            .extensions(&request, None, &id, Called::Sdk(callback), None)
-            .now_or_never()
-        {
-            Some(Ok(extensions)) => extensions,
-            Some(Err(error)) => {
+        let extensions = match self.extensions(&request, None, &id, Called::Sdk(callback), None) {
+            Ok(extensions) => extensions,
+            Err(error) => {
                 return Self::error(&request, id, ErrorObjectOwned::from(error), limiter);
             }
-            None => return Inline::Deferred,
         };
         if !matches!(request.refusal(&id).now_or_never(), Some(Ok(())))
             || !limiter.is_none_or(Limiter::admits)
@@ -545,10 +537,11 @@ impl Calls {
                     return refused_batch(request, ErrorObjectOwned::from(error)).await;
                 }
             };
-            answers = match self.joined(request, answers.take(), answer).await {
+            answers = match Self::joined(request, answers.take(), answer).await {
                 Ok(writer) => Some(writer),
                 Err(error) => return refused_batch(request, ErrorObjectOwned::from(error)).await,
             };
+            request.trim();
         }
         let mut joined = answers?;
         joined.replace_last(b']');
@@ -582,7 +575,6 @@ impl Calls {
 
     /// Appends `answer` to the batch's writer, opening it with `[` when `writer` is `None`.
     async fn joined(
-        &self,
         request: &Request,
         writer: Option<Writer<[Extensions; 0]>>,
         answer: bytes::Bytes,
@@ -590,26 +582,13 @@ impl Calls {
         let mut writer = match writer {
             Some(writer) => writer,
             None => {
-                let mut opened = match request.writer().await {
-                    Ok(opened) => opened,
-                    Err(error) => {
-                        drop(answer);
-                        return Err(error);
-                    }
-                };
-                if opened.append_wait(b"[").await.is_err() {
-                    drop(opened);
-                    drop(answer);
-                    return Err(RpcError::ExceededBatch { maximum: self.max_response });
-                }
+                let mut opened = request.writer().await?;
+                opened.append_wait(b"[").await?;
                 opened
             }
         };
-        if writer.append_wait(&answer).await.is_err() || writer.append_wait(b",").await.is_err() {
-            drop(writer);
-            drop(answer);
-            return Err(RpcError::ExceededBatch { maximum: self.max_response });
-        }
+        writer.append_wait(&answer).await?;
+        writer.append_wait(b",").await?;
         Ok(writer)
     }
 
@@ -735,9 +714,8 @@ impl Calls {
         self.metrics.as_deref().map(|metrics| metrics.started(self.transport, method))
     }
 
-    /// The extensions of one call holding `permits`; a subscription's receive an SDK
-    /// serialization reservation.
-    async fn extensions(
+    /// The extensions of one call holding `permits`.
+    fn extensions(
         &self,
         request: &Request,
         permits: Option<concurrency::Permits>,
@@ -751,19 +729,11 @@ impl Calls {
             return Err(RpcError::NoSubscriptions);
         }
         let response = request.response(&crate::rpc::answer::borrowed_id(id))?;
-        let reservation = if matches!(called, Called::Subscription) {
-            Some(response.sdk(&crate::rpc::answer::borrowed_id(id), permits.as_ref()).await?)
-        } else {
-            None
-        };
         let mut extensions = if matches!(called, Called::Sdk(MethodCallback::Sync(_))) {
             self.extensions.take()
         } else {
             self.extensions.borrow().clone()
         };
-        if let Some(reservation) = reservation {
-            let _ = extensions.insert(reservation);
-        }
         let _ = extensions.insert(response);
         if let Some(input) = input {
             let _ = extensions.insert(Arc::clone(input));
@@ -905,22 +875,20 @@ impl Calls {
         };
         let permits = self.connection.admit(callback, admission).await;
         let answer = if let MethodCallback::Async(asynchronous) = callback {
-            let extensions = match self
-                .extensions(request, permits, &id.value, Called::Sdk(callback), input)
-                .await
-            {
-                Ok(extensions) => extensions,
-                Err(error) => {
-                    return Reply::from(
-                        request
-                            .error(
-                                crate::rpc::answer::borrowed_id(&id.value),
-                                ErrorObjectOwned::from(error),
-                            )
-                            .await,
-                    );
-                }
-            };
+            let extensions =
+                match self.extensions(request, permits, &id.value, Called::Sdk(callback), input) {
+                    Ok(extensions) => extensions,
+                    Err(error) => {
+                        return Reply::from(
+                            request
+                                .error(
+                                    crate::rpc::answer::borrowed_id(&id.value),
+                                    ErrorObjectOwned::from(error),
+                                )
+                                .await,
+                        );
+                    }
+                };
             let future = {
                 let _node_guard = self.node.enter();
                 // The public async SDK callback requires Params<'static>; its constructor
@@ -936,7 +904,7 @@ impl Calls {
             };
             Entered { node: &self.node, future }.await
         } else {
-            match self.extensions(request, None, &id.value, Called::Sdk(callback), None).await {
+            match self.extensions(request, None, &id.value, Called::Sdk(callback), None) {
                 Ok(extensions) => {
                     let _permits_guard = permits;
                     self.ready(&id.value, params, callback, extensions)
@@ -995,6 +963,7 @@ impl Calls {
             };
             answer
         } else {
+            self.connection.ready().await;
             let _node_guard = self.node.enter();
             let mut output = Vec::new();
             let error = written(maximum, &id.value, params.as_str(), point, &mut output);
@@ -1013,20 +982,19 @@ impl Calls {
         input: Option<&Arc<Charge>>,
     ) -> Reply {
         let permits = Some(self.connection.acquire().await);
-        let extensions =
-            match self.extensions(request, permits, &id.value, Called::Native, input).await {
-                Ok(extensions) => extensions,
-                Err(error) => {
-                    return Reply::from(
-                        request
-                            .error(
-                                crate::rpc::answer::borrowed_id(&id.value),
-                                ErrorObjectOwned::from(error),
-                            )
-                            .await,
-                    );
-                }
-            };
+        let extensions = match self.extensions(request, permits, &id.value, Called::Native, input) {
+            Ok(extensions) => extensions,
+            Err(error) => {
+                return Reply::from(
+                    request
+                        .error(
+                            crate::rpc::answer::borrowed_id(&id.value),
+                            ErrorObjectOwned::from(error),
+                        )
+                        .await,
+                );
+            }
+        };
         let response = extensions
             .get::<Response>()
             .expect("the admitted call's extensions hold its response")
@@ -1073,26 +1041,23 @@ impl Calls {
                     .await,
             );
         };
-        let permits = Some(self.connection.acquire().await);
-        let extensions =
-            match self.extensions(request, permits, &id.value, Called::Subscription, input).await {
-                Ok(extensions) => extensions,
-                Err(error) => {
-                    return Reply::from(
-                        request
-                            .error(
-                                crate::rpc::answer::borrowed_id(&id.value),
-                                ErrorObjectOwned::from(error),
-                            )
-                            .await,
-                    );
-                }
-            };
+        let permits = self.connection.acquire().await;
+        let prepared = self.prepare_subscription(request, &id.value, &permits, input).await;
+        let (reservation, extensions) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                drop(permits);
+                return Reply::from(
+                    request
+                        .error(
+                            crate::rpc::answer::borrowed_id(&id.value),
+                            ErrorObjectOwned::from(error),
+                        )
+                        .await,
+                );
+            }
+        };
         let InputId { value, decoded } = id;
-        let reservation = extensions
-            .get::<Serialization>()
-            .expect("an SDK subscription response reservation")
-            .clone();
         let sink = subscriptions.sink(reservation.clone());
         let future = {
             let _node_guard = self.node.enter();
@@ -1103,6 +1068,8 @@ impl Calls {
             };
             subscribe(value, params, sink, state, extensions)
         };
+        drop(permits);
+        request.trim();
         // The SDK's synchronous constructor has consumed the decoded original ID;
         // its two copies now live in the sink and response future's retained receipt.
         drop(decoded);
@@ -1113,10 +1080,30 @@ impl Calls {
         .await;
         subscriptions.completed(&reservation, answer, self.max_response)
     }
+
+    async fn prepare_subscription(
+        &self,
+        request: &Request,
+        id: &Id<'_>,
+        permits: &concurrency::Permits,
+        input: Option<&Arc<Charge>>,
+    ) -> Result<(Serialization, Extensions), RpcError> {
+        let borrowed = crate::rpc::answer::borrowed_id(id);
+        let response = request.response(&borrowed)?;
+        let entry = size_of::<(Option<bytes::Bytes>, Serialization)>();
+        let reservation = response.subscription_reply(&borrowed, entry, Some(permits)).await?;
+        let mut extensions = self.extensions.borrow().clone();
+        let _ = extensions.insert(response);
+        if let Some(input) = input {
+            let _ = extensions.insert(Arc::clone(input));
+        }
+        Ok((reservation, extensions))
+    }
 }
 
 /// The answer that refuses a whole batch with `error`.
 async fn refused_batch(request: &Request, error: ErrorObjectOwned) -> Option<Reply> {
+    request.trim();
     Some(Reply::from(request.error(Id::Null, error).await))
 }
 
@@ -1141,7 +1128,6 @@ impl Method<'_> {
 #[derive(Clone, Copy)]
 enum Called<'table> {
     Sdk(&'table MethodCallback),
-    Subscription,
     Native,
 }
 
@@ -1631,12 +1617,12 @@ pub(crate) mod tests {
             assert!(value.get("result").is_none());
             if let Some(error) = value.get("error") {
                 assert_eq!(value["id"], serde_json::Value::Null);
-                assert!([-32009, -32011].contains(&error["code"].as_i64().unwrap()));
+                assert_eq!(error["code"].as_i64(), Some(-32009));
             } else {
                 let answers = value.as_array().unwrap();
                 assert_eq!(answers.len(), 3);
                 assert_eq!(answers[1]["id"], 2);
-                assert!([-32009, -32011].contains(&answers[1]["error"]["code"].as_i64().unwrap()));
+                assert_eq!(answers[1]["error"]["code"].as_i64(), Some(-32009));
             }
             let charged = root.limit() - root.remaining() - held.bytes();
             assert!(charged >= answer.len());
@@ -1656,7 +1642,11 @@ pub(crate) mod tests {
             {"jsonrpc":"2.0", "id":2, "method":"native", "params":["small"]},
         ]))
         .unwrap();
-        let single_body = br#"{"jsonrpc":"2.0","id":3,"method":"subscribe"}"#;
+        let single_id = "x".repeat(crate::rpc::answer::SMALL_BYTES / 2);
+        let single_body = serde_json::to_vec(
+            &serde_json::json!({"jsonrpc":"2.0", "id": &single_id, "method":"subscribe"}),
+        )
+        .unwrap();
         let grant = Request::allowance(SMALL_MAXIMUM, batch_body.len(), Rendering::Sdk);
         let root = Arc::new(Budget::try_new(2 * crate::rpc::answer::SMALL_BYTES + grant).unwrap());
         let pool = Arc::new(tokio::sync::Semaphore::new(1));
@@ -1695,7 +1685,7 @@ pub(crate) mod tests {
         let mut batched = Box::pin(batch.answer(Shape::Batch, &batch_body, None, None));
         assert!(futures::poll!(batched.as_mut()).is_pending());
         assert_eq!(pool.available_permits(), 0);
-        let mut called = Box::pin(single.answer(Shape::Single, single_body, None, None));
+        let mut called = Box::pin(single.answer(Shape::Single, &single_body, None, None));
         assert!(futures::poll!(called.as_mut()).is_pending());
         assert_eq!(single.connection.calls().available_permits(), 0);
         open.send(()).unwrap();
@@ -1704,7 +1694,7 @@ pub(crate) mod tests {
             core::future::poll_fn(|context| {
                 assert!(batched.as_mut().poll(context).is_pending());
                 assert!(called.as_mut().poll(context).is_pending());
-                if root.waiting() == 1 {
+                if root.waiting() == 1 && root.remaining() > 0 {
                     Poll::Ready(())
                 } else {
                     context.waker().wake_by_ref();
@@ -1713,7 +1703,7 @@ pub(crate) mod tests {
             }),
         )
         .await;
-        assert_eq!(root.remaining(), 0);
+        assert!(root.remaining() > 0 && root.remaining() < grant);
 
         let started = tokio::time::Instant::now();
         let mut single_answer = None;
@@ -1726,7 +1716,10 @@ pub(crate) mod tests {
             [&single_answer, &batch_answer].map(|answer| answer.as_ref().map(|(_, at)| *at));
         assert_eq!(answered, [Some(concurrency::TARGET); 2]);
         let single_reply = single_answer.unwrap().0.unwrap().into_bytes();
-        let busy = MethodResponse::error(Id::Number(3), ErrorObjectOwned::from(RpcError::Busy));
+        let busy = MethodResponse::error(
+            Id::Str(single_id.as_str().into()),
+            ErrorObjectOwned::from(RpcError::Busy),
+        );
         assert_eq!(single_reply.as_ref(), busy.as_result().as_bytes());
         let batch_reply = batch_answer.unwrap().0.unwrap().into_bytes();
         let first = MethodResponse::response(
@@ -1746,6 +1739,108 @@ pub(crate) mod tests {
         drop((single_reply, batch_reply));
         assert_eq!(root.remaining(), root.limit());
         assert_eq!(pool.available_permits(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_holding_joined_bytes_refuses_busy_while_small_credit_waits() {
+        let small = crate::rpc::answer::SMALL_BYTES;
+        let payload = format!("\"{}\"", "a".repeat(2 * small));
+        let point = Entry::Point(Arc::new(move |_, output: &mut Vec<u8>, _| {
+            output.extend_from_slice(payload.as_bytes());
+            Ok(())
+        }));
+        let root = Arc::new(Budget::try_new(14 * small).unwrap());
+        let held = root.charge(5 * small).unwrap();
+        let mut calls = calls(jsonrpsee::RpcModule::new(()), vec![("point", point)], LARGE_MAXIMUM);
+        calls.answers = Arc::clone(&root);
+        let small_request = Request::admitted(
+            LARGE_MAXIMUM,
+            10 * small,
+            calls.connection.clone(),
+            &root,
+            &calls.answer_slots,
+            Rendering::Native,
+        )
+        .await
+        .unwrap();
+        let long_id = "x".repeat(10 * small);
+        let body = br#"[{"jsonrpc":"2.0","id":1,"method":"point"},{"jsonrpc":"2.0","id":2,"method":"point"}]"#;
+        let mut batched = Box::pin(calls.answer(Shape::Batch, body, None, None));
+        let mut waiting = Box::pin(small_request.error(
+            Id::Str(long_id.as_str().into()),
+            ErrorObjectOwned::from(ErrorCode::InvalidRequest),
+        ));
+        shukuzo_test_utils::wait::completed(
+            "both the growing batch and the small-credit waiter are queued on the answers root",
+            core::future::poll_fn(|context| {
+                assert!(batched.as_mut().poll(context).is_pending());
+                assert!(waiting.as_mut().poll(context).is_pending());
+                if root.waiting() == 2 {
+                    Poll::Ready(())
+                } else {
+                    context.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            }),
+        )
+        .await;
+
+        let started = tokio::time::Instant::now();
+        let reply = tokio::time::timeout(2 * concurrency::TARGET, batched.as_mut())
+            .await
+            .expect("the growing batch refuses at the deadline")
+            .unwrap();
+        assert_eq!(started.elapsed(), concurrency::TARGET);
+        let bytes = reply.into_bytes();
+        assert_eq!(
+            bytes.as_ref(),
+            br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32009,"message":"Server is busy, try again later"}}"#
+        );
+        drop(bytes);
+        drop(batched);
+        assert_eq!(root.remaining(), root.limit() - held.bytes() - small);
+
+        tokio::time::advance(2 * concurrency::TARGET).await;
+        assert!(waiting.as_mut().now_or_never().is_none());
+
+        drop(held);
+        let answer = waiting.await.unwrap();
+        drop((answer, small_request));
+        assert_eq!(root.remaining(), root.limit());
+    }
+
+    #[tokio::test]
+    async fn a_batch_answers_native_after_a_returned_sdk_element_past_small_credit() {
+        let large = "a".repeat(crate::rpc::answer::SMALL_BYTES);
+        let returned = large.clone();
+        let entries = native(Arc::new(move |_, _, writer| writer.value(&returned)));
+        let mut module = jsonrpsee::RpcModule::new(());
+        let _ = module.register_method("system_name", |_, _, _| "node").unwrap();
+        let calls = calls(module, entries, LARGE_MAXIMUM);
+        let body = br#"[{"jsonrpc":"2.0","id":1,"method":"native"},{"jsonrpc":"2.0","id":2,"method":"system_name"},{"jsonrpc":"2.0","id":3,"method":"native"}]"#;
+        let reply = calls.answer(Shape::Batch, body, None, None).await.unwrap().into_bytes();
+        let first = MethodResponse::response(
+            Id::Number(1),
+            ResponsePayload::success(&large),
+            LARGE_MAXIMUM,
+        );
+        let second = MethodResponse::response(
+            Id::Number(2),
+            ResponsePayload::success("node"),
+            LARGE_MAXIMUM,
+        );
+        let third = MethodResponse::response(
+            Id::Number(3),
+            ResponsePayload::success(&large),
+            LARGE_MAXIMUM,
+        );
+        assert_eq!(
+            reply.as_ref(),
+            format!("[{},{},{}]", first.as_result(), second.as_result(), third.as_result())
+                .as_bytes()
+        );
+        drop(reply);
+        assert_eq!(calls.answers.remaining(), calls.answers.limit());
     }
 
     #[tokio::test]
@@ -1770,8 +1865,16 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-            let reservation =
-                request.response(&Id::Number(7)).unwrap().sdk(&Id::Number(7), None).await.unwrap();
+            let reservation = request
+                .response(&Id::Number(7))
+                .unwrap()
+                .subscription_reply(
+                    &Id::Number(7),
+                    size_of::<(Option<bytes::Bytes>, Serialization)>(),
+                    None,
+                )
+                .await
+                .unwrap();
             sinks.push(subscriptions.sink(reservation.clone()));
             reservations.push(reservation);
             requests.push(request);

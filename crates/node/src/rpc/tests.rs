@@ -1108,24 +1108,12 @@ async fn storage_diff_closed_receiver_cancels_its_slot_wait() {
     let hash = store.chain().genesis_hash();
     let pool = Arc::new(tokio::sync::Semaphore::new(1));
     let connection = crate::rpc::concurrency::Connection::new(Arc::clone(&pool), 1);
-    let permits = connection.acquire().await;
-    let (tx, mut rx) = mpsc::channel(1);
-    tx.try_send(ArchiveStorageDiffEvent::StorageDiffDone).unwrap();
-    let serving = connection.clone();
-    let mut worker = tokio::task::spawn_blocking(move || {
-        crate::rpc::storage_diff(&client, &hash, &hash, Vec::new(), &tx, Some((serving, permits)));
-    });
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while connection.calls().available_permits() != 1 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
     let call = connection.acquire().await;
-    let _ = rx.recv().await.unwrap();
-    let event = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
-    assert!(matches!(event, ArchiveStorageDiffEvent::StorageDiffDone));
+    let (tx, rx) = mpsc::channel(1);
+    let serving = connection.clone().subscription();
+    let mut worker = tokio::task::spawn_blocking(move || {
+        crate::rpc::storage_diff(&client, &hash, &hash, Vec::new(), &tx, Some(serving));
+    });
     drop(rx);
     let finished = tokio::time::timeout(Duration::from_secs(3), &mut worker).await;
     drop(call);

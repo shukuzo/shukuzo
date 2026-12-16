@@ -585,7 +585,7 @@ async fn pipelined_health_proxy_preserves_disconnect_cancellation() {
 /// A loopback connection whose server send buffer and client receive buffer are set, which turns
 /// off the kernel's autotuning: macOS grows a buffer it sizes itself once the writer meets
 /// `WouldBlock`. Returns the client, the server's stream and peer, and the bytes both buffers hold.
-async fn fixed_buffers() -> (TcpStream, TcpStream, SocketAddr, usize) {
+pub(crate) async fn fixed_buffers() -> (TcpStream, TcpStream, SocketAddr, usize) {
     let listener = TcpSocket::new_v4().unwrap();
     listener.set_send_buffer_size(1024).unwrap();
     let send = listener.send_buffer_size().unwrap() as usize;

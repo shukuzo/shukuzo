@@ -176,7 +176,7 @@ pub(crate) fn parse(bytes: &[u8], connection: Connection) -> Answer {
 }
 
 /// Pushes the frames complete in `bytes` from `at` onto `frames`, and returns where they end.
-fn frames_from(bytes: &[u8], mut at: usize, frames: &mut Vec<Frame>) -> usize {
+pub(crate) fn frames_from(bytes: &[u8], mut at: usize, frames: &mut Vec<Frame>) -> usize {
     loop {
         let rest = part(bytes, at..);
         let Some(&[first, second]) = rest.first_chunk() else { break };

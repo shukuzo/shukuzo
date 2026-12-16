@@ -968,10 +968,11 @@ impl RuntimeCalls {
             .await
             .map_err(|error| memo::Failure::Join(Arc::new(error)))?
             .map_err(|error| memo::Failure::Execution(Arc::from(error)))?;
-        if let Some(response) = response
-            && !response.fits(fact.get().len())
-        {
-            return Err(memo::Failure::Exceeded { maximum: response.maximum() });
+        if let Some(response) = response {
+            if !response.fits(fact.get().len()) {
+                return Err(memo::Failure::Exceeded { maximum: response.maximum() });
+            }
+            response.connection().ready().await;
         }
         Ok(Answered::Fact(fact))
     }
@@ -1538,34 +1539,40 @@ impl StorageDiff {
     ) {
         let StorageDiffParams { hash, items, previous_hash } = named;
         let client = Arc::clone(&self.client);
-        let permits = ext.get::<concurrency::Permits>().cloned();
-        let connection = ext.get::<concurrency::Connection>().cloned();
+        let admission = ext
+            .get::<concurrency::Connection>()
+            .cloned()
+            .map(concurrency::Connection::subscription);
         let diff = async move {
             let Ok(sink) = subscription_sink.accept().await.map(Subscription::from) else { return };
             let previous_hash = match previous_hash {
                 Some(previous_hash) => previous_hash,
-                None => match client.header(hash) {
-                    Ok(Some(header)) => header.parent_hash,
-                    Ok(None) | Err(_) => {
-                        drop(permits);
-                        let message = format!("Block header is not present: {hash}");
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "a closed subscription receives no event, as the SDK's sends none"
-                        )]
-                        let _: Result<(), DisconnectError> =
-                            sink.send(&ArchiveStorageDiffEvent::err(message)).await;
-                        return;
+                None => {
+                    let header = {
+                        let _guard = match &admission {
+                            Some(admission) => Some(admission.admit().await),
+                            None => None,
+                        };
+                        client.header(hash)
+                    };
+                    match header {
+                        Ok(Some(header)) => header.parent_hash,
+                        Ok(None) | Err(_) => {
+                            let message = format!("Block header is not present: {hash}");
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "a closed subscription receives no event, as the SDK's sends none"
+                            )]
+                            let _: Result<(), DisconnectError> =
+                                sink.send(&ArchiveStorageDiffEvent::err(message)).await;
+                            return;
+                        }
                     }
-                },
+                }
             };
             let (tx, rx) = mpsc::channel(STORAGE_QUERY_BUF);
             let worker = crate::blocking::run(move || {
-                let serving = match (connection, permits) {
-                    (Some(connection), Some(permits)) => Some((connection, permits)),
-                    (None, _) | (_, None) => None,
-                };
-                storage_diff(&client, &hash, &previous_hash, items, &tx, serving);
+                storage_diff(&client, &hash, &previous_hash, items, &tx, admission);
             });
             let forward = storage_diff_forward(sink, rx);
             let (joined, ()) = futures::future::join(worker, forward).await;
@@ -1611,13 +1618,12 @@ fn storage_diff(
     previous_hash: &H256,
     items: Vec<ArchiveStorageDiffItem>,
     tx: &mpsc::Sender<ArchiveStorageDiffEvent>,
-    serving: Option<(concurrency::Connection, concurrency::Permits)>,
+    admission: Option<concurrency::Subscription>,
 ) {
-    let (connection, permits) = match serving {
-        Some((connection, permits)) => (Some(connection), Some(permits)),
-        None => (None, None),
-    };
-    let mut events = Events { tx, connection, permits };
+    let mut events = Events { tx, admission, permits: None };
+    if !events.admit() {
+        return;
+    }
     let tries = match queries(items) {
         Ok(tries) => tries,
         Err(error) => {
@@ -1677,15 +1683,28 @@ fn storage_diff(
     }
 }
 
-/// Where a diff's events go. The call's permits are held while the worker computes, and not while
+/// Where a diff's events go. Subscription permits are held while the worker computes, and not while
 /// it waits for room in the channel.
 struct Events<'diff> {
     tx: &'diff mpsc::Sender<ArchiveStorageDiffEvent>,
-    connection: Option<concurrency::Connection>,
+    admission: Option<concurrency::Subscription>,
     permits: Option<concurrency::Permits>,
 }
 
 impl Events<'_> {
+    fn admit(&mut self) -> bool {
+        let Some(admission) = &self.admission else { return !self.tx.is_closed() };
+        let resumed = tokio::runtime::Handle::current().block_on(async {
+            tokio::select! {
+                work = admission.admit() => Some(work),
+                () = self.tx.closed() => None,
+            }
+        });
+        let Some(work) = resumed else { return false };
+        self.permits = Some(work);
+        true
+    }
+
     /// Sends `event` and waits for the connection to resume; `false` once the call is stopped or
     /// the connection is gone.
     fn send(&mut self, event: ArchiveStorageDiffEvent) -> bool {
@@ -1693,17 +1712,7 @@ impl Events<'_> {
         if self.tx.blocking_send(event).is_err() || self.tx.is_closed() {
             return false;
         }
-        if let Some(connection) = &self.connection {
-            let resumed = tokio::runtime::Handle::current().block_on(async {
-                tokio::select! {
-                    work = connection.acquire() => Some(work),
-                    () = self.tx.closed() => None,
-                }
-            });
-            let Some(work) = resumed else { return false };
-            self.permits = Some(work);
-        }
-        true
+        self.admit()
     }
 }
 

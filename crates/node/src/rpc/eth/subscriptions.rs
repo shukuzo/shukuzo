@@ -14,8 +14,8 @@ use sp_blockchain::HeaderBackend as _;
 use sp_core::H256;
 use tokio::sync::broadcast;
 
-use crate::rpc::answer::{Response, Serialization};
-use crate::rpc::concurrency::{self, Connection, Permits, Subscription};
+use crate::rpc::answer::Response;
+use crate::rpc::concurrency::{self, Connection, Subscription};
 use crate::rpc::eth::filters::route::{self, Head};
 use crate::rpc::eth::logs::{self, Filter};
 use crate::rpc::eth::receipt::LogInclusion;
@@ -130,8 +130,6 @@ pub(crate) fn module(
             let Ok(sink) = pending.accept().await else { return SubscriptionCloseResponse::None };
             drop(params);
             drop(ext.remove::<Arc<Charge>>());
-            drop(ext.remove::<Serialization>());
-            drop(ext.remove::<Permits>());
             if let Some(response) = ext.remove::<Response>() {
                 let _ = ext.insert(response.limit());
             }

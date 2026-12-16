@@ -141,7 +141,7 @@ async fn point_refusals_borrow_escaped_request_ids() {
         Err(crate::rpc::RpcError::Refuse(Box::new(ErrorObject::from(ErrorCode::InvalidParams))))
     }));
     Arc::get_mut(&mut connection.shared).unwrap().entries = Arc::new(vec![("point", point)]);
-    let calls = connection.calls(ConnectionId(0), None);
+    let calls = connection.calls(ConnectionId(0), None, None);
     let mut id = "x".repeat(TEST_ID_BYTES - 1);
     id.push('a');
     let expected = MethodResponse::response(
@@ -220,6 +220,7 @@ async fn subscription_id_credit(escaping: Escaping) {
             Arc::clone(&connection.shared.ids),
             1,
         )),
+        None,
     );
     let mut body = Vec::from(br#"{"jsonrpc":"2.0","id":""#);
     body.resize(body.len() + TEST_ID_BYTES - 1, b'x');
