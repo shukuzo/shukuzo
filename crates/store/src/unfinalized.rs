@@ -159,6 +159,7 @@ pub struct Materialized {
     /// The canonical transition under the block's state version, its merkle delta and its
     /// SDK transaction records, shared by every owner without copying.
     pub(crate) changes: Arc<Changes>,
+    pub(crate) inserted: Arc<[usize]>,
     /// The code identity of the block's state: its own `:code` write, else its parent's.
     pub(crate) code: Option<H256>,
 }
@@ -213,7 +214,15 @@ impl Materialized {
             head,
         );
         let before_ethereum = !crate::ethereum::has_digest(&header) && parent.before_ethereum();
-        Ok(Self { before_ethereum, header, hash: *hash, overlay, changes, code })
+        Ok(Self {
+            before_ethereum,
+            header,
+            hash: *hash,
+            overlay,
+            changes,
+            inserted: Arc::from(update.inserted),
+            code,
+        })
     }
 
     /// `block` materialized over its parent's `state`, refused unless its root is its header's.
@@ -2385,6 +2394,7 @@ mod tests {
             digest: Default::default(),
         };
         let shared = Arc::new(Materialized {
+            inserted: Arc::from([]),
             before_ethereum: false,
             header: header(1, 0),
             hash: header(1, 0).hash(),

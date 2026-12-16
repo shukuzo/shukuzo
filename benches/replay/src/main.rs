@@ -400,8 +400,8 @@ impl Replay {
             let _ = timed(&mut self.stages.close, || self.target.close())?;
             let target = self.target.capture()?;
             let closed = target.records().filter_map(|entry| match &entry.record.range {
-                Range::Changes(blocks) => Some(blocks.clone()),
-                Range::Snapshot(_) | Range::Segment(_) => None,
+                Range::Changes(blocks) if !entry.kind.is_derived() => Some(blocks.clone()),
+                Range::Changes(_) | Range::Snapshot(_) | Range::Segment(_) => None,
             });
             closed.max_by_key(|blocks| *blocks.end()).unwrap_or(0..=0)
         } else {

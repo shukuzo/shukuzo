@@ -369,6 +369,11 @@ pub enum StoreError {
     InvalidValue(DecodeError),
     /// A key exceeds the length its encoding holds.
     KeyTooLong,
+    /// A change of membership awaits its parent keys at drain.
+    KeysPending {
+        /// The first affected block.
+        block: u32,
+    },
     /// A block body does not decode.
     MalformedBody,
     /// The kept file `file` holds bytes other than the store wrote.
@@ -446,6 +451,13 @@ pub enum StoreError {
     /// The store keeps no history at `block`.
     MissingHistory {
         /// The block number.
+        block: u32,
+    },
+    /// The store keeps the source at `block` but lacks its index rows.
+    MissingIndexRows {
+        /// The occurrence family.
+        index: crate::import::Occurrence,
+        /// The first block lacking rows.
         block: u32,
     },
     /// `block` has no justification, which the proof or the checkpoint requires.
@@ -886,6 +898,8 @@ impl StoreError {
             | Self::MissingSlot { block: _ }
             | Self::MissingDuration { block: _, hash: _, conflict: _ }
             | Self::MissingHistory { block: _ }
+            | Self::KeysPending { block: _ }
+            | Self::MissingIndexRows { index: _, block: _ }
             | Self::MissingMetadata { block: _ }
             | Self::MissingParentState { block: _ }
             | Self::UnclosedHistory { last: _ }
@@ -1160,6 +1174,11 @@ impl StoreError {
                 output,
                 "no history is kept at block {block}; `shukuzo status` names the history this store keeps"
             ),
+            Self::MissingIndexRows { index, block } => write!(
+                output,
+                "The {} index has no rows for block {block}, which this store keeps. Lookups over ranges without that block answer.",
+                index.name()
+            ),
             Self::MissingJustification { block } => {
                 write!(output, "block {block} has no justification")
             }
@@ -1277,6 +1296,7 @@ impl StoreError {
             Self::UnknownEntry { block } => {
                 write!(output, "storage entry is not declared at block {block}")
             }
+            Self::KeysPending { block } => write!(output, "Key membership changed at block {block} and the keys index from that block is still being written. Lookups below that block answer now."),
             Self::UnknownIndex { block } => write!(output, "index is not a candidate at block {block}"),
             Self::UnknownJustification { block } => {
                 write!(output, "no justification of block {block} is kept")
@@ -1476,6 +1496,7 @@ impl error::Error for StoreError {
             | Self::MissingSlot { block: _ }
             | Self::MissingDuration { block: _, hash: _, conflict: _ }
             | Self::MissingHistory { block: _ }
+            | Self::MissingIndexRows { index: _, block: _ }
             | Self::MissingJustification { block: _ }
             | Self::MissingMetadata { block: _ }
             | Self::MissingMetadataApi { block: _ }
@@ -1519,6 +1540,7 @@ impl error::Error for StoreError {
             | Self::UnknownBlock { hash: _ }
             | Self::UnknownCode { hash: _ }
             | Self::UnknownEntry { block: _ }
+            | Self::KeysPending { block: _ }
             | Self::UnknownIndex { block: _ }
             | Self::UnknownJustification { block: _ }
             | Self::UnknownMetadata

@@ -5,99 +5,76 @@ use std::sync::Arc;
 use frame_metadata::v14::StorageEntryModifier;
 use parity_scale_codec::{Compact, Encode as _};
 use scale_info::{TypeDefPrimitive, TypeInfo as _};
-use shukuzo_core::memory::{Budget, MemoryError};
+use shukuzo_core::memory::{Budget, Charge, MemoryError};
 use shukuzo_core::merkle::Entry;
 use shukuzo_core::schema::declaration::{Arm, Tree, Wire};
 use sp_core::crypto::AccountId32;
 
 use crate::code::declared::Resolved;
 use crate::file::Row;
-use crate::import::index::fold::{Batch, Fold};
-use crate::import::index::identity::Occurrence;
-use crate::import::index::tests::{Alias, RuntimeEvent, UnkeyedRuntimeEvent};
-use crate::import::index::{Folded, Source, Wanted, extract};
+use crate::import::index::tests::{self, Alias, RuntimeEvent, UnkeyedRuntimeEvent};
+use crate::import::index::{IndexRun, Source, extract};
 use crate::{ErrorKind, IndexInput, StoreError};
 
-/// The per-plan fold state outlives each source entry, so its capacity stays charged to the
-/// fold across source boundaries and is charged once.
-#[test]
-fn folded_capacity_stays_charged_across_sources() {
-    let sources =
-        [crate::import::index::tests::entry("First"), crate::import::index::tests::entry("Second")];
-    let index = Entry::Index(crate::import::index::tests::path(AccountId32::type_info()));
-    let mut selected =
-        crate::import::index::tests::schema(&crate::import::index::tests::metadata(false), &index)
-            .unwrap()
-            .unwrap();
-    selected.sources.retain(|entry, _| sources.contains(entry));
-    let schemas = [(0..=6, Some(selected))];
-    let wanted = [Wanted::new(&index, &schemas[..], 1..=6, Occurrence::Keys)];
-    let budget = Arc::new(Budget::try_new(16 << 20).unwrap());
-    let mut fold = Fold::try_new(&wanted, &[], 0, budget.charge(0).unwrap(), 1).unwrap();
-    let before = budget.remaining();
-    for source in &sources {
-        assert!(fold.begin(source).unwrap().unwrap().member());
-        assert!(fold.end(&mut |_, _| Ok(true)).unwrap());
-        assert!(fold.folded.capacity() > 0);
-        assert_eq!(
-            before - budget.remaining(),
-            fold.folded.capacity() * size_of::<Folded>(),
-            "after {source:?}"
-        );
-    }
+fn scanner(source: &Entry, runs: &[IndexRun]) -> extract::Events {
+    let Some(Source::Events { storage }) = runs.first().unwrap().sources.get(source) else {
+        panic!("an events source")
+    };
+    let domains = runs
+        .iter()
+        .enumerate()
+        .map(|(at, run)| (at, run.index.domain(), run.domain().unwrap()))
+        .collect::<Vec<_>>();
+    extract::Events::try_new(storage, &domains, &mut tests::admission()).unwrap()
 }
 
-/// A fold of `wanted` that emits each row as it is pushed.
-fn row_by_row<'wanted>(wanted: &'wanted [Wanted<'wanted>]) -> Fold<'wanted> {
-    Fold::try_new(wanted, &[], 0, crate::import::index::tests::admission(), 1).unwrap()
-}
-
-/// An emitter collecting rows and refusals.
-fn collecting<'sink>(
-    rows: &'sink mut Vec<Row>,
-    refusals: &'sink mut Vec<StoreError>,
-) -> impl FnMut(usize, Batch) -> Result<bool, StoreError> + 'sink {
-    move |_, batch| {
-        match batch {
-            Batch::Rows { rows: emitted, charge: _ } => rows.extend(emitted),
-            Batch::Refused(error) => refusals.push(error),
-        }
+fn collect(
+    scanner: &extract::Events,
+    source: &Entry,
+    block: u32,
+    value: &[u8],
+    charge: &mut Charge,
+    rows: &mut Vec<Row>,
+) -> Result<bool, StoreError> {
+    scanner.values(source, block, value, &[0], charge, |_, row| {
+        rows.push(row?);
         Ok(true)
-    }
+    })
 }
-
 /// The events of block 10 under the `RuntimeEvent` metadata, as one events region derives them.
 struct Evented {
-    index: Entry,
     source: Entry,
-    declarations: [(core::ops::RangeInclusive<u32>, Option<crate::import::index::IndexRun>); 1],
+    run: IndexRun,
 }
 
 impl Evented {
     fn new() -> Self {
-        let index = Entry::Index(crate::import::index::tests::path(AccountId32::type_info()));
-        let metadata = crate::import::index::tests::evented::<RuntimeEvent>(false, true, false);
+        let index = Entry::Index(tests::path(AccountId32::type_info()));
+        let metadata = tests::evented::<RuntimeEvent>(false, true, false);
         let source = metadata.resolution().as_ref().unwrap().event().unwrap();
-        let declarations =
-            [(10..=10, crate::import::index::tests::schema(&metadata, &index).unwrap())];
-        Self { index, source, declarations }
+        let run = tests::schema(&metadata, &index).unwrap().unwrap();
+        Self { source, run }
     }
-
-    fn wanted(&self) -> [Wanted<'_>; 1] {
-        [Wanted::new(&self.index, &self.declarations, 10..=10, Occurrence::Events)]
+    fn compile(&self, charge: &mut Charge) -> Result<extract::Events, StoreError> {
+        let Some(Source::Events { storage }) = self.run.sources.get(&self.source) else {
+            panic!("an events source")
+        };
+        extract::Events::try_new(
+            storage,
+            &[(0, self.run.index.domain(), self.run.domain()?)],
+            charge,
+        )
     }
 }
 
 #[test]
 fn event_variant_wrapping_no_single_variant_type_refuses_its_region() {
-    let index = Entry::Index(crate::import::index::tests::path(AccountId32::type_info()));
-    let metadata = crate::import::index::tests::evented::<UnkeyedRuntimeEvent>(false, true, false);
+    let index = Entry::Index(tests::path(AccountId32::type_info()));
+    let metadata = tests::evented::<UnkeyedRuntimeEvent>(false, true, false);
     let source = metadata.resolution().as_ref().unwrap().event().unwrap();
-    let declaration = crate::import::index::tests::schema(&metadata, &index).unwrap();
+    let declaration = tests::schema(&metadata, &index).unwrap();
     assert!(declaration.as_ref().unwrap().sources.contains_key(&source));
-    let declarations = [(10..=12, declaration)];
-    let wanted = [Wanted::new(&index, &declarations, 10..=12, Occurrence::Events)];
-    let mut fold = row_by_row(&wanted);
+    let scan = scanner(&source, &[declaration.unwrap()]);
     let alice = [3_u8; 32];
     let bob = [5_u8; 32];
     // `ApplyExtrinsic(1)` then `Keys(Moved(alice))`; `Finalization` then `Loose(bob)` at variant
@@ -110,10 +87,13 @@ fn event_variant_wrapping_no_single_variant_type_refuses_its_region() {
         (11, [Compact(1_u32).encode(), keyed.clone()].concat()),
         (12, [Compact(3_u32).encode(), loose, bare, keyed].concat()),
     ] {
-        let mut emit = collecting(&mut rows, &mut refusals);
-        assert!(fold.strict_events(&source, block, Some(value.as_slice()), &mut emit).unwrap());
+        if let Err(error) =
+            collect(&scan, &source, block, &value, &mut tests::admission(), &mut rows)
+        {
+            refusals.push(error);
+        }
     }
-    assert_eq!(rows, [crate::import::index::tests::row(&alice, "Events", &[0, 0, 0], 11, true)]);
+    assert_eq!(rows, [tests::row(&alice, "Events", &[0, 0, 0], 11, true)]);
     assert!(matches!(
         refusals.as_slice(),
         [StoreError::InvalidIndexInput { block: 12, input: IndexInput::Event(Some(0)), cause }]
@@ -124,16 +104,15 @@ fn event_variant_wrapping_no_single_variant_type_refuses_its_region() {
 #[test]
 fn event_value_its_metadata_does_not_decode_refuses_its_region() {
     let region = Evented::new();
-    let wanted = region.wanted();
-    let mut fold = row_by_row(&wanted);
+    let scan = region.compile(&mut tests::admission()).unwrap();
     let alice = [3_u8; 32];
     // `Keys(Moved(alice))` in `Finalization`, then a record whose event index no variant has.
     let value = [Compact(2_u32).encode(), vec![1, 0, 0], alice.to_vec(), vec![0, 1, 9, 0]].concat();
-    let (mut rows, mut refusals) = (Vec::new(), Vec::new());
-    let mut emit = collecting(&mut rows, &mut refusals);
-    assert!(fold.strict_events(&region.source, 10, Some(value.as_slice()), &mut emit).unwrap());
-    drop(emit);
-    assert_eq!(rows, [crate::import::index::tests::row(&alice, "Events", &[0, 0, 0], 10, true)]);
+    let mut rows = Vec::new();
+    let refusals =
+        [collect(&scan, &region.source, 10, &value, &mut tests::admission(), &mut rows)
+            .unwrap_err()];
+    assert_eq!(rows, [tests::row(&alice, "Events", &[0, 0, 0], 10, true)]);
     assert!(matches!(
         refusals.as_slice(),
         [StoreError::InvalidIndexInput { block: 10, input: IndexInput::Event(Some(1)), cause: _ }]
@@ -143,13 +122,8 @@ fn event_value_its_metadata_does_not_decode_refuses_its_region() {
 #[test]
 fn event_scanner_compilation_refuses_refunds_and_retains_only_its_program() {
     let region = Evented::new();
-    let wanted = region.wanted();
     let source = &region.source;
-    let run = region
-        .declarations
-        .iter()
-        .find_map(|(_, run)| run.as_ref())
-        .expect("the event source is declared");
+    let run = &region.run;
     let Some(Source::Events { storage }) = run.sources.get(source) else {
         panic!("the event source is declared");
     };
@@ -162,7 +136,7 @@ fn event_scanner_compilation_refuses_refunds_and_retains_only_its_program() {
     drop((scanner, charge));
 
     let value = [Compact(1_u32).encode(), vec![1, 0, 0], vec![7; 32], vec![0]].concat();
-    let expected = [crate::import::index::tests::row(&[7; 32], "Events", &[0, 0, 0], 10, true)];
+    let expected = [tests::row(&[7; 32], "Events", &[0, 0, 0], 10, true)];
     let peak = Arc::new(parking_lot::Mutex::new(0));
     let observed = Arc::clone(&peak);
     let budget = Arc::new(
@@ -174,14 +148,15 @@ fn event_scanner_compilation_refuses_refunds_and_retains_only_its_program() {
         .unwrap(),
     );
     let before = budget.remaining();
-    let mut fold = row_by_row(&wanted);
-    fold.compilation = crate::import::charge(Some(&budget), 0).unwrap();
-    let (compiled, heap) = crate::tests::allocated(|| {
-        fold.strict_events(source, 10, Some([0].as_slice()), &mut |_, _| {
-            panic!("an empty value has no rows")
-        })
-    });
-    assert!(compiled.unwrap());
+    let mut charge = budget.charge(0).unwrap();
+    let (compiled, heap) = crate::tests::allocated(|| region.compile(&mut charge));
+    let scan = compiled.unwrap();
+    assert!(
+        scan.values(source, 10, &[0], &[0], &mut tests::admission(), |_, _| panic!(
+            "an empty value has no rows"
+        ))
+        .unwrap()
+    );
     let retained = before - budget.remaining();
     assert_eq!(retained, program);
     let peak = *peak.lock();
@@ -189,39 +164,28 @@ fn event_scanner_compilation_refuses_refunds_and_retains_only_its_program() {
     assert!(peak > retained, "compilation workspace precedes the finished program");
     assert!(peak >= heap, "compiler allocated {heap} bytes with only {peak} reserved");
     for _ in 0..2 {
-        let (mut rows, mut refusals) = (Vec::new(), Vec::new());
-        let mut emit = collecting(&mut rows, &mut refusals);
-        assert!(fold.strict_events(source, 10, Some(value.as_slice()), &mut emit).unwrap());
-        drop(emit);
+        let mut rows = Vec::new();
+        assert!(collect(&scan, source, 10, &value, &mut tests::admission(), &mut rows).unwrap());
         assert_eq!(rows, expected);
-        assert!(refusals.is_empty());
     }
-    assert!(fold.event_scanner.is_some());
     assert_eq!(budget.remaining(), before - retained);
-    drop(fold);
+    drop((scan, charge));
     assert_eq!(budget.remaining(), before);
 
     for limit in [1, peak - 1] {
         let refused = Arc::new(Budget::try_new(limit).unwrap());
-        let mut fold = row_by_row(&wanted);
-        fold.compilation = crate::import::charge(Some(&refused), 0).unwrap();
-        let (mut rows, mut refusals) = (Vec::new(), Vec::new());
-        let mut emit = collecting(&mut rows, &mut refusals);
-        let error = fold.strict_events(source, 10, Some(value.as_slice()), &mut emit).unwrap_err();
-        drop(emit);
+        let mut charge = refused.charge(0).unwrap();
+        let Err(error) = region.compile(&mut charge) else { panic!("compilation succeeded") };
         assert_eq!(error.kind(), ErrorKind::Exhausted);
-        assert_eq!(rows, []);
-        assert!(fold.event_scanner.is_none());
+        drop(charge);
         assert_eq!(refused.remaining(), limit);
-        fold.compilation = crate::import::charge(Some(&budget), 0).unwrap();
-        assert_eq!(refused.remaining(), limit);
-        let mut emit = collecting(&mut rows, &mut refusals);
-        assert!(fold.strict_events(source, 10, Some(value.as_slice()), &mut emit).unwrap());
-        drop(emit);
+        let mut charge = budget.charge(0).unwrap();
+        let scan = region.compile(&mut charge).unwrap();
+        let mut rows = Vec::new();
+        assert!(collect(&scan, source, 10, &value, &mut tests::admission(), &mut rows).unwrap());
         assert_eq!(rows, expected);
-        assert!(refusals.is_empty());
         assert_eq!(budget.remaining(), before - retained);
-        drop(fold);
+        drop((scan, charge));
         assert_eq!(budget.remaining(), before);
     }
 }
@@ -229,27 +193,19 @@ fn event_scanner_compilation_refuses_refunds_and_retains_only_its_program() {
 #[test]
 fn event_scanner_checks_its_budget_before_allocating() {
     let region = Evented::new();
-    let wanted = region.wanted();
-    let mut fold = row_by_row(&wanted);
     let budget = Arc::new(Budget::try_new(1).unwrap());
-    fold.compilation = crate::import::charge(Some(&budget), 0).unwrap();
-
-    let (result, peak) = crate::tests::allocated(|| {
-        fold.strict_events(&region.source, 10, Some([0].as_slice()), &mut |_, _| {
-            panic!("a refused compilation emits no rows")
-        })
-    });
+    let mut charge = budget.charge(0).unwrap();
+    let (result, peak) = crate::tests::allocated(|| region.compile(&mut charge));
     assert!(matches!(result, Err(StoreError::InsufficientMemory)));
     assert_eq!(peak, 0);
     assert_eq!(crate::tests::calls(), 0);
-    assert!(fold.event_scanner.is_none());
     assert_eq!(budget.remaining(), 1);
 }
 
 #[test]
 fn event_occurrences_preserve_output_refusals_and_stop() {
     let region = Evented::new();
-    let wanted = region.wanted();
+    let scan = region.compile(&mut tests::admission()).unwrap();
     let source = &region.source;
     let mut value = Compact(3_u32).encode();
     for member in [3_u8, 5, 7] {
@@ -258,17 +214,13 @@ fn event_occurrences_preserve_output_refusals_and_stop() {
         value.push(0);
     }
     let expected = [
-        crate::import::index::tests::row(&[3; 32], "Events", &[0, 0, 0], 10, true),
-        crate::import::index::tests::row(&[5; 32], "Events", &[0, 0, 4], 10, true),
-        crate::import::index::tests::row(&[7; 32], "Events", &[0, 0, 8], 10, true),
+        tests::row(&[3; 32], "Events", &[0, 0, 0], 10, true),
+        tests::row(&[5; 32], "Events", &[0, 0, 4], 10, true),
+        tests::row(&[7; 32], "Events", &[0, 0, 8], 10, true),
     ];
-    let (mut rows, mut refusals) = (Vec::new(), Vec::new());
-    let mut emit = collecting(&mut rows, &mut refusals);
-    let mut fold = row_by_row(&wanted);
-    assert!(fold.strict_events(source, 10, Some(value.as_slice()), &mut emit).unwrap());
-    drop(emit);
+    let mut rows = Vec::new();
+    assert!(collect(&scan, source, 10, &value, &mut tests::admission(), &mut rows).unwrap());
     assert_eq!(rows, expected);
-    assert!(refusals.is_empty());
 
     let observed = Arc::new(AtomicUsize::new(0));
     let used = Arc::clone(&observed);
@@ -285,10 +237,8 @@ fn event_occurrences_preserve_output_refusals_and_stop() {
         })
         .unwrap(),
     );
-    let mut fold = row_by_row(&wanted);
-    fold.current = failing.charge(0).unwrap();
-    let error = fold
-        .strict_events(source, 10, Some(value.as_slice()), &mut |_, _| {
+    let error = scan
+        .values(source, 10, &value, &[0], &mut failing.charge(0).unwrap(), |_, _| {
             panic!("a refused scan emits no rows")
         })
         .unwrap_err();
@@ -296,7 +246,6 @@ fn event_occurrences_preserve_output_refusals_and_stop() {
         panic!("original scanner error: {error}")
     };
     assert_eq!(cause.downcast_ref::<io::Error>().unwrap().to_string(), "event walk refused");
-    drop(fold);
     assert_eq!(failing.remaining(), failing.limit());
 
     // reason: three rows are expected.
@@ -304,7 +253,7 @@ fn event_occurrences_preserve_output_refusals_and_stop() {
     for refused in 0..=1 {
         let reservations = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&reservations);
-        let charge = Arc::new(
+        let mut charge = Arc::new(
             Budget::with_reservation(32 << 20, {
                 let previous = AtomicUsize::new(0);
                 move |bytes| {
@@ -324,12 +273,8 @@ fn event_occurrences_preserve_output_refusals_and_stop() {
         )
         .charge(0)
         .unwrap();
-        let mut fold = row_by_row(&wanted);
-        fold.current = charge;
-        let (mut rows, mut refusals) = (Vec::new(), Vec::new());
-        let mut emit = collecting(&mut rows, &mut refusals);
-        let error = fold.strict_events(source, 10, Some(value.as_slice()), &mut emit).unwrap_err();
-        drop(emit);
+        let mut rows = Vec::new();
+        let error = collect(&scan, source, 10, &value, &mut charge, &mut rows).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Exhausted, "{error}");
         let StoreError::MemoryAdmission(cause) = error else {
             panic!("row reservation cause: {error}")
@@ -338,16 +283,11 @@ fn event_occurrences_preserve_output_refusals_and_stop() {
         assert_eq!(reservations.load(Ordering::Relaxed), refused + 1);
         // reason: `refused` is below the three expected rows.
         assert_eq!(rows, expected.get(..refused).expect("at most three rows"));
-        assert!(refusals.is_empty());
     }
     for fail in [false, true] {
         let mut rows = Vec::new();
-        let mut fold = row_by_row(&wanted);
-        let result = fold.strict_events(source, 10, Some(value.as_slice()), &mut |_, batch| {
-            let Batch::Rows { rows: emitted, charge: _ } = batch else {
-                panic!("the value decodes")
-            };
-            rows.extend(emitted);
+        let result = scan.values(source, 10, &value, &[0], &mut tests::admission(), |_, row| {
+            rows.push(row?);
             if rows.len() == 2 {
                 if fail {
                     Err(StoreError::Write(io::Error::other("occurrence receiver refused")))
@@ -386,35 +326,22 @@ enum PairedRuntimeEvent {
 /// The events of block 10 under the `PairedRuntimeEvent` metadata, as the events regions of an
 /// `AccountId32` index and an `Alias` index derive them.
 struct Paired {
-    indices: [Entry; 2],
     source: Entry,
-    declarations:
-        [[(core::ops::RangeInclusive<u32>, Option<crate::import::index::IndexRun>); 1]; 2],
+    runs: [IndexRun; 2],
 }
 
 impl Paired {
     fn new() -> Self {
         let indices = [
-            Entry::Index(crate::import::index::tests::path(AccountId32::type_info())),
-            Entry::Index(crate::import::index::tests::path(Alias::type_info())),
+            Entry::Index(tests::path(AccountId32::type_info())),
+            Entry::Index(tests::path(Alias::type_info())),
         ];
         // reason: the upgraded `First` map is keyed by `Alias`, a second source of its index.
-        let metadata =
-            crate::import::index::tests::evented::<PairedRuntimeEvent>(true, true, false);
+        let metadata = tests::evented::<PairedRuntimeEvent>(true, true, false);
         let source = metadata.resolution().as_ref().unwrap().event().unwrap();
-        let declarations = indices.each_ref().map(|index| {
-            [(10..=10, crate::import::index::tests::schema(&metadata, index).unwrap())]
-        });
-        Self { indices, source, declarations }
-    }
-
-    fn wanted(&self) -> Vec<Wanted<'_>> {
-        // reason: each index has its declarations.
-        self.indices
-            .iter()
-            .zip(&self.declarations)
-            .map(|(index, declared)| Wanted::new(index, declared, 10..=10, Occurrence::Events))
-            .collect()
+        let runs =
+            indices.each_ref().map(|index| tests::schema(&metadata, index).unwrap().unwrap());
+        Self { source, runs }
     }
 
     /// `Moved(alice)`, `Met(alias)` and `Moved(bob)` in `Finalization`, each with no topics.
@@ -434,30 +361,20 @@ impl Paired {
         .concat()
     }
 
-    /// The rows and refusals of each of `wanted` from one fold of `value` after `prepare`, and
-    /// the event programs it compiled.
-    fn walk<F: FnOnce(&mut Fold<'_>)>(
+    fn walk(
         &self,
-        wanted: &[Wanted<'_>],
+        runs: &[IndexRun],
         value: &[u8],
-        prepare: F,
-    ) -> (Vec<Vec<Row>>, Vec<(usize, StoreError)>, usize) {
-        let mut fold = row_by_row(wanted);
-        prepare(&mut fold);
-        let mut rows = vec![Vec::new(); wanted.len()];
-        let mut refusals = Vec::new();
-        let walked = fold.strict_events(&self.source, 10, Some(value), &mut |at, batch| {
-            match batch {
-                // reason: the fold emits only for its wanted regions.
-                Batch::Rows { rows: emitted, charge: _ } => {
-                    rows.get_mut(at).expect("a wanted region").extend(emitted);
-                }
-                Batch::Refused(error) => refusals.push((at, error)),
-            }
-            Ok(true)
-        });
-        assert!(walked.unwrap());
-        (rows, refusals, usize::from(fold.event_scanner.is_some()))
+        takers: &[usize],
+    ) -> (Vec<Vec<Row>>, Result<bool, StoreError>) {
+        let scan = scanner(&self.source, runs);
+        let mut rows = vec![Vec::new(); runs.len()];
+        let result =
+            scan.values(&self.source, 10, value, takers, &mut tests::admission(), |at, row| {
+                rows.get_mut(at).unwrap().push(row?);
+                Ok(true)
+            });
+        (rows, result)
     }
 }
 
@@ -466,15 +383,13 @@ impl Paired {
 #[test]
 fn one_event_walk_gives_each_index_its_own_rows() {
     let paired = Paired::new();
-    let wanted = paired.wanted();
     let value = Paired::value();
-    let (rows, refusals, programs) = paired.walk(&wanted, &value, |_| {});
-    assert!(refusals.is_empty());
-    assert_eq!(programs, 1);
+    let (rows, result) = paired.walk(&paired.runs, &value, &[0, 1]);
+    assert!(result.unwrap());
     assert_eq!(rows.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1]);
     for (at, own) in rows.iter().enumerate() {
-        let (alone, refused, _) = paired.walk(wanted.get(at..=at).unwrap(), &value, |_| {});
-        assert!(refused.is_empty());
+        let (alone, result) = paired.walk(paired.runs.get(at..=at).unwrap(), &value, &[0]);
+        assert!(result.unwrap());
         assert_eq!(alone, core::slice::from_ref(own));
     }
 }
@@ -484,40 +399,24 @@ fn one_event_walk_gives_each_index_its_own_rows() {
 #[test]
 fn event_walk_failure_refuses_each_reader_and_a_refused_index_no_other() {
     let paired = Paired::new();
-    let wanted = paired.wanted();
     // `Moved(alice)`, then a record whose event index no variant has.
     let broken = [Compact(2_u32).encode(), vec![1, 0, 0], vec![3; 32], vec![0, 1, 9, 0]].concat();
-    let (rows, refusals, _) = paired.walk(&wanted, &broken, |_| {});
+    let (rows, result) = paired.walk(&paired.runs, &broken, &[0, 1]);
     assert_eq!(rows.iter().map(Vec::len).collect::<Vec<_>>(), [1, 0]);
     assert!(matches!(
-        refusals.as_slice(),
-        [
-            (
-                0,
-                StoreError::InvalidIndexInput {
-                    block: 10,
-                    input: IndexInput::Event(Some(1)),
-                    cause: _
-                }
-            ),
-            (
-                1,
-                StoreError::InvalidIndexInput {
-                    block: 10,
-                    input: IndexInput::Event(Some(1)),
-                    cause: _
-                }
-            ),
-        ]
+        result,
+        Err(StoreError::InvalidIndexInput {
+            block: 10,
+            input: IndexInput::Event(Some(1)),
+            cause: _
+        })
     ));
 
     let value = Paired::value();
-    let (rows, refusals, _) = paired.walk(&wanted, &value, |fold| {
-        // reason: the pair has two outputs.
-        fold.outputs.get_mut(0).expect("the first output").refused = true;
-    });
-    let (alone, _, _) = paired.walk(wanted.get(1..).unwrap(), &value, |_| {});
-    assert!(refusals.is_empty());
+    let (rows, result) = paired.walk(&paired.runs, &value, &[1]);
+    assert!(result.unwrap());
+    let (alone, result) = paired.walk(paired.runs.get(1..).unwrap(), &value, &[0]);
+    assert!(result.unwrap());
     assert_eq!(rows, [Vec::new(), alone.concat()]);
 }
 
@@ -558,11 +457,7 @@ fn synthetic_events_storage(payload: Tree) -> (Entry, Resolved) {
     (source, resolved)
 }
 
-fn synthetic_run(
-    source: &Entry,
-    storage: &Resolved,
-    candidates: Vec<Wire<Tree>>,
-) -> crate::import::index::IndexRun {
+fn synthetic_run(source: &Entry, storage: &Resolved, candidates: Vec<Wire<Tree>>) -> IndexRun {
     let index = crate::code::declared::reader::tests::resolved(
         Arc::new(crate::code::declared::Definition::Index(crate::code::declared::Domain {
             sources: Vec::new(),
@@ -570,12 +465,10 @@ fn synthetic_run(
         })),
         [None, None],
     );
-    let domain = Ok(crate::import::index::domain::TypeDomain::try_new(
-        &index,
-        &mut shukuzo_core::memory::Charge::default(),
-    )
-    .unwrap());
-    crate::import::index::IndexRun {
+    let domain =
+        Ok(crate::import::index::domain::TypeDomain::try_new(&index, &mut Charge::default())
+            .unwrap());
+    IndexRun {
         index,
         domain,
         sources: std::collections::BTreeMap::from([(
@@ -608,17 +501,14 @@ fn event_scanner_follows_an_upgraded_domain_under_equal_event_storage() {
             Wire { root: u16_tree, definitions: Vec::new() },
         ],
     );
-    let index = Entry::Index(foo);
-    let declarations = [(10..=10, Some(run_one)), (11..=11, Some(run_two))];
-    let wanted = [Wanted::new(&index, &declarations, 10..=11, Occurrence::Events)];
-    let mut fold = row_by_row(&wanted);
     let value = [Compact(1_u32).encode(), vec![0, 0, 7]].concat();
-    let (mut rows, mut refusals) = (Vec::new(), Vec::new());
-    for block in 10..=11 {
-        let mut emit = collecting(&mut rows, &mut refusals);
-        assert!(fold.strict_events(&source, block, Some(value.as_slice()), &mut emit).unwrap());
+    let mut rows = Vec::new();
+    for (block, run) in [(10, run_one), (11, run_two)] {
+        let scan = scanner(&source, &[run]);
+        assert!(
+            collect(&scan, &source, block, &value, &mut tests::admission(), &mut rows).unwrap()
+        );
     }
-    assert!(refusals.is_empty(), "{refusals:?}");
     let expected = |term: &[u8], block: u32| {
         crate::import::index::indexed(
             &(term, &source, [0_u8, 0, 0].as_slice()),
@@ -636,27 +526,16 @@ fn overlapping_non_equal_event_domains_both_post() {
     let (source, storage) = synthetic_events_storage(Tree::Primitive(TypeDefPrimitive::U8));
     let run_a = synthetic_run(&source, &storage, vec![u8_wire.clone(), u16_wire]);
     let run_b = synthetic_run(&source, &storage, vec![u8_wire]);
-    let index_a = Entry::Index(shukuzo_core::identifier::type_path("demo::Wide").unwrap());
-    let index_b = Entry::Index(shukuzo_core::identifier::type_path("demo::Narrow").unwrap());
-    let decl_a = [(10..=10, Some(run_a))];
-    let decl_b = [(10..=10, Some(run_b))];
-    let wanted = [
-        Wanted::new(&index_a, &decl_a, 10..=10, Occurrence::Events),
-        Wanted::new(&index_b, &decl_b, 10..=10, Occurrence::Events),
-    ];
-    let mut fold = row_by_row(&wanted);
+    let scan = scanner(&source, &[run_a, run_b]);
     let value = [Compact(1_u32).encode(), vec![0, 0, 7]].concat();
     let mut rows = [Vec::new(), Vec::new()];
-    let mut refusals = Vec::new();
-    let walked = fold.strict_events(&source, 10, Some(value.as_slice()), &mut |at, batch| {
-        match batch {
-            Batch::Rows { rows: emitted, charge: _ } => rows[at].extend(emitted),
-            Batch::Refused(error) => refusals.push((at, error)),
-        }
-        Ok(true)
-    });
-    assert!(walked.unwrap());
-    assert!(refusals.is_empty(), "{refusals:?}");
+    assert!(
+        scan.values(&source, 10, &value, &[0, 1], &mut tests::admission(), |at, row| {
+            rows.get_mut(at).unwrap().push(row?);
+            Ok(true)
+        })
+        .unwrap()
+    );
     let expected = |term: &[u8]| {
         crate::import::index::indexed(
             &(term, &source, [0_u8, 0, 0].as_slice()),

@@ -70,7 +70,7 @@ fn no_version(
     blocks: RangeInclusive<u32>,
 ) -> Result<bool, StoreError> {
     let mut rows = file::raw::paged::rows::KeyRows::new(pin.sized()?, blocks, None);
-    rows.seek_versions(key);
+    rows.seek_versions(key, crate::generation::Direction::Forward);
     Ok(rows.version()?.is_none())
 }
 
@@ -160,7 +160,7 @@ fn entry_fact(
     let mut changes = if domain.first <= last {
         let pages = pin.opened(&region, opening, workspace)?;
         let mut rows = file::raw::paged::rows::KeyRows::new(pages, domain.first..=last, None);
-        rows.seek_versions(Vec::from(key));
+        rows.seek_versions(Vec::from(key), crate::generation::Direction::Forward);
         let versions = read_versions(&mut rows, cancelled)?;
         let Some(versions) = versions else { return Ok(None) };
         versions

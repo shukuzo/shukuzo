@@ -188,49 +188,11 @@ fn live_count(view: &crate::store::view::View, entry: &Entry) -> Result<u64, Sto
     Ok(count)
 }
 
-/// The chain a snapshot selection reads for.
-#[derive(Clone, Copy)]
-pub(crate) struct Selecting {
-    /// The genesis hash of the chain.
-    pub chain: sp_core::H256,
-    /// The blocks of one file of the chain.
-    pub blocks_per_file: u32,
-}
-
-/// The block of an entry's latest kept snapshot at or below `boundary`, and whether its next
-/// snapshot is due there: the floor `start` names for it has no snapshot yet, or it has none at
-/// all.
-fn latest(
-    settings: &Selecting,
-    published: &crate::store::Published,
-    entry: &Entry,
-    start: Option<u32>,
-    boundary: u32,
-) -> (Option<u32>, bool) {
-    let blocks_per_file = settings.blocks_per_file;
-    let latest =
-        crate::state::kept::holding::source(published, &published.catalogue, entry, boundary)
-            .snapshot()
-            .map(|crate::import::history::point::Catalogued { key, held: _ }| key.1);
-    let floor = match entry {
-        Entry::Index(_) => start
-            .and_then(|start| start.checked_sub(1))
-            .map(|start| start / blocks_per_file * blocks_per_file + (blocks_per_file - 1)),
-        Entry::Main(_) | Entry::Child(_) => start,
-        Entry::Extrinsics => None,
-    };
-    let due = match floor {
-        Some(floor) => floor <= boundary && latest.is_none_or(|last| last < floor),
-        None => latest.is_none(),
-    };
-    (latest, due)
-}
-
 /// The logical writes of `entry` after `since` through `boundary`, in the catalogue's files and
 /// in this closing's `current` ones, and whether so many files hold them that a snapshot is due
 /// whatever their number.
 fn changed(
-    settings: &Selecting,
+    chain: &sp_core::H256,
     files: &crate::store::Catalogue,
     current: &BTreeMap<(Kind, u32), Current>,
     entry: &Entry,
@@ -238,62 +200,42 @@ fn changed(
     boundary: u32,
 ) -> Result<(u128, bool), StoreError> {
     let changes = Kind::Storage(Storage::Changes(entry.clone()));
-    let (kept, kept_files) = rows_after(&settings.chain, files, &changes, entry, since, boundary)?;
+    let (kept, kept_files) = rows_after(chain, files, &changes, entry, since, boundary)?;
     let (written, written_files) = written_rows(current, changes, since, boundary);
     Ok((kept + written, kept_files + written_files >= crate::close::SNAPSHOT_FILES))
 }
 
-/// The storage entries of `entries` whose snapshot closing writes at `closing`'s end, against
-/// each entry's latest snapshot in `published`'s catalogue within the closing's interval. The
-/// first history point selects every entry, whatever snapshot of an earlier point a peer
-/// supplied, and `starts` names the points where a new kept interval needs a snapshot. Otherwise
-/// the trigger compares the writes since the latest snapshot, read from native file metadata and
-/// from `current`, this closing's changes files with the per-block counts their writers
-/// returned, with the entry's live count at the boundary.
+/// The first history point snapshots every entry. Later closings count changes since
+/// each entry's latest snapshot, including the files this closing just wrote in `current`.
 pub(crate) fn select_storage<'entries, I: IntoIterator<Item = &'entries Entry>>(
-    settings: &Selecting,
+    chain: &sp_core::H256,
     published: &crate::store::Published,
     view: &crate::store::view::View,
     entries: I,
-    starts: &BTreeMap<Entry, u32>,
     current: &BTreeMap<(Kind, u32), Current>,
     closing: &file::Range,
 ) -> Result<Vec<Entry>, StoreError> {
-    let first = matches!(closing, file::Range::Snapshot(_));
+    if matches!(closing, file::Range::Snapshot(_)) {
+        return Ok(entries.into_iter().cloned().collect());
+    }
     let boundary = *closing.blocks().end();
     let mut selected = Vec::new();
     for entry in entries {
-        let (latest, due) =
-            latest(settings, published, entry, starts.get(entry).copied(), boundary);
-        if first || due {
+        let source =
+            crate::state::kept::holding::source(published, &published.catalogue, entry, boundary);
+        let Some(snapshot) = source.snapshot() else {
             selected.push(entry.clone());
             continue;
-        }
-        let Some(since) = latest else { continue };
+        };
+        let since = snapshot.key.1;
         let (written, many_files) =
-            changed(settings, &published.catalogue, current, entry, since, boundary)?;
+            changed(chain, &published.catalogue, current, entry, since, boundary)?;
         let live = live_count(view, entry)?;
         if many_files || written > u128::from(crate::close::SNAPSHOT_MULTIPLE) * u128::from(live) {
             selected.push(entry.clone());
         }
     }
     Ok(selected)
-}
-
-/// Whether closing writes the snapshot of the index `entry` at `closing`'s end: at the first
-/// history point, and where `start`, the first block of the index's declaration after an
-/// undeclared gap, names a floor without a snapshot. Every reader of an index reads its changes
-/// over its own blocks, so no other snapshot shortens a read, and pruning keeps none below its
-/// start.
-pub(crate) fn index_due(
-    settings: &Selecting,
-    published: &crate::store::Published,
-    entry: &Entry,
-    start: Option<u32>,
-    closing: &file::Range,
-) -> bool {
-    matches!(closing, file::Range::Snapshot(_))
-        || start.is_some() && latest(settings, published, entry, start, *closing.blocks().end()).1
 }
 
 #[cfg(test)]
@@ -304,7 +246,7 @@ mod tests {
     use shukuzo_core::merkle::{Entry, StorageBytes};
     use sp_storage::ChildInfo;
 
-    use crate::close::snapshot::{Counts, Current, Selecting};
+    use crate::close::snapshot::{Counts, Current};
     use crate::file::{Kind, LogicalWrites, Range, Storage};
 
     /// A native file of `entry` over `range` written into the store's directory, with its record.
@@ -319,18 +261,13 @@ mod tests {
             Range::Changes(_) | Range::Segment(_) => Storage::Changes(entry.clone()),
         };
         let kind = Kind::Storage(storage);
-        let (key, value) = if matches!(entry, Entry::Index(_)) {
-            (
-                (b"account".to_vec(), Entry::Main(Entry::of(&[7; 32]).into_owned()), vec![0_u8])
-                    .encode(),
-                &[][..],
-            )
-        } else {
-            (b"key".to_vec(), b"value".as_slice())
-        };
+        let index = matches!(entry, Entry::Index(_));
+        let key = if index { b"account".to_vec().encode() } else { b"key".to_vec() };
         let native = rows
             .iter()
             .map(|block| {
+                let item = [u8::try_from(*block & 31).unwrap(), 4, 0, 0];
+                let value = if index { item.as_slice() } else { b"value".as_slice() };
                 crate::file::raw::storage(
                     &key,
                     *block,
@@ -400,74 +337,35 @@ mod tests {
         BTreeMap::from([((kind, from), Current { range: record.range, blocks })])
     }
 
-    /// An index closed over more than `SNAPSHOT_FILES` files, with writes above
-    /// `SNAPSHOT_MULTIPLE` times its members, gets no snapshot after the history point, while a
-    /// storage entry over the same files does. A start after an undeclared gap names a floor that
-    /// gets one, once.
     #[test]
-    fn index_snapshots_only_at_first_and_due() {
+    fn many_files_trigger_a_storage_snapshot() {
         let directory = shukuzo_test_utils::directory::scratch();
         let store = crate::store::tests::open(
             directory.path(),
             &[shukuzo_test_support::spec::small_genesis()],
         );
         let storage = Entry::Main(Entry::of(b"a").into_owned());
-        let index =
-            Entry::Index(scale_info::Path { segments: vec!["generated".into(), "Account".into()] });
         install(&store, &storage, Range::Snapshot(0), &[0]);
-        install(&store, &index, Range::Snapshot(0), &[0]);
         let end = crate::close::SNAPSHOT_FILES as u32 + 1;
         for number in 1..end {
             install(&store, &storage, Range::Changes(number..=number), &[number]);
-            install(&store, &index, Range::Changes(number..=number), &[number]);
         }
         boundary(&store, &storage, end, 100_000);
-        let settings = Selecting {
-            chain: store.chain().genesis_hash(),
-            blocks_per_file: store.chain().blocks_per_file(),
-        };
         let loaded = store.core().published.load_full();
         let published = &loaded.published;
         let closing = Range::Changes(end..=end);
         assert_eq!(
             crate::close::snapshot::select_storage(
-                &settings,
+                &store.chain().genesis_hash(),
                 published,
                 &published.view,
                 [&storage],
-                &BTreeMap::new(),
                 &BTreeMap::new(),
                 &closing,
             )
             .unwrap(),
             [storage]
         );
-        assert!(!crate::close::snapshot::index_due(&settings, published, &index, None, &closing));
-        assert!(crate::close::snapshot::index_due(
-            &settings,
-            published,
-            &index,
-            None,
-            &Range::Snapshot(end)
-        ));
-        let blocks_per_file = settings.blocks_per_file;
-        let gap = Range::Changes(blocks_per_file..=2 * blocks_per_file - 1);
-        assert!(crate::close::snapshot::index_due(
-            &settings,
-            published,
-            &index,
-            Some(blocks_per_file),
-            &gap
-        ));
-        install(&store, &index, Range::Snapshot(blocks_per_file - 1), &[]);
-        let reloaded = store.core().published.load_full();
-        assert!(!crate::close::snapshot::index_due(
-            &settings,
-            &reloaded.published,
-            &index,
-            Some(blocks_per_file),
-            &gap
-        ));
     }
 
     #[test]
@@ -503,14 +401,10 @@ mod tests {
             [(&[8192, 8193, 12286][..], false), (&[8192, 8193, 12286, 12287][..], true)]
         {
             let selected = crate::close::snapshot::select_storage(
-                &Selecting {
-                    chain: store.chain().genesis_hash(),
-                    blocks_per_file: store.chain().blocks_per_file(),
-                },
+                &store.chain().genesis_hash(),
                 &store.core().published.load().published,
                 &view,
                 &BTreeSet::from([entry.clone()]),
-                &BTreeMap::new(),
                 &current(&store, &entry, 8192, rows),
                 &Range::Changes(8192..=12287),
             )
@@ -520,14 +414,10 @@ mod tests {
         let absent = Entry::Main(Entry::of(b"absent").into_owned());
         assert_eq!(
             crate::close::snapshot::select_storage(
-                &Selecting {
-                    chain: store.chain().genesis_hash(),
-                    blocks_per_file: store.chain().blocks_per_file(),
-                },
+                &store.chain().genesis_hash(),
                 &store.core().published.load().published,
                 &store.core().published.load().published.view,
                 &BTreeSet::from([absent.clone()]),
-                &BTreeMap::from([(absent.clone(), u32::MAX)]),
                 &BTreeMap::new(),
                 &Range::Changes(u32::MAX..=u32::MAX),
             )
@@ -550,14 +440,10 @@ mod tests {
         boundary(&store, &entry, 8191, 1);
         for (last, expected) in [(4100, false), (4101, true)] {
             let selected = crate::close::snapshot::select_storage(
-                &Selecting {
-                    chain: store.chain().genesis_hash(),
-                    blocks_per_file: store.chain().blocks_per_file(),
-                },
+                &store.chain().genesis_hash(),
                 &store.core().published.load().published,
                 &store.core().published.load().published.view,
                 &BTreeSet::from([entry.clone()]),
-                &BTreeMap::new(),
                 &current(&store, &entry, 4096, &(4096..=last).collect::<Vec<_>>()),
                 &Range::Changes(4097..=8191),
             )
@@ -638,14 +524,10 @@ mod tests {
         boundary(&store, &Entry::Child(b"ab".as_slice().into()), 8191, 10);
         assert_eq!(
             crate::close::snapshot::select_storage(
-                &Selecting {
-                    chain: store.chain().genesis_hash(),
-                    blocks_per_file: store.chain().blocks_per_file(),
-                },
+                &store.chain().genesis_hash(),
                 &store.core().published.load().published,
                 &store.core().published.load().published.view,
                 &BTreeSet::from([entry.clone()]),
-                &BTreeMap::new(),
                 &current(&store, &entry, 4096, &[4096, 4097, 4098, 4099, 4100]),
                 &Range::Changes(4096..=8191),
             )
@@ -681,18 +563,13 @@ mod tests {
             boundary(&store, &entry, 8191, 1);
             let published = store.core().published.load_full();
             let entries = BTreeSet::from([entry]);
-            let starts = BTreeMap::new();
             let current = BTreeMap::new();
             let (selected, copies) = crate::tests::allocations_of(bytes, || {
                 crate::close::snapshot::select_storage(
-                    &Selecting {
-                        chain: store.chain().genesis_hash(),
-                        blocks_per_file: store.chain().blocks_per_file(),
-                    },
+                    &store.chain().genesis_hash(),
                     &published.published,
                     &published.published.view,
                     &entries,
-                    &starts,
                     &current,
                     &Range::Changes(4096..=8191),
                 )

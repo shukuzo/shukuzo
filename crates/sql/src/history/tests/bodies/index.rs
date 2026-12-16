@@ -455,15 +455,9 @@ async fn layout<R: TypeInfo + Encode + 'static>(
     };
     let history = store.history(&head, &[request], Some(&budget)).unwrap();
     let prepared = store
-        .prepare_lookup(
-            Arc::new(history),
-            entry,
-            Occurrence::Events,
-            4094..=4094,
-            &[&[]],
-            &budget,
-            &|| true,
-        )
+        .prepare_lookup(Arc::new(history), entry, Occurrence::Events, 4094..=4094, &budget, &|| {
+            true
+        })
         .unwrap();
     let mut charge = shukuzo_core::memory::Charge::default();
     let posted: Vec<_> = prepared
@@ -1024,15 +1018,7 @@ async fn unclosed_index_queries_answer_from_the_open_blocks_without_publishing()
         for blocks in prepared {
             let history = Arc::new(capture(blocks.clone()));
             let _ = store
-                .prepare_lookup(
-                    history,
-                    entry.clone(),
-                    Occurrence::Keys,
-                    blocks,
-                    &[&[]],
-                    &budget,
-                    &|| true,
-                )
+                .prepare_lookup(history, entry.clone(), Occurrence::Keys, blocks, &budget, &|| true)
                 .unwrap();
         }
         let _ = capture(2..=5)
@@ -1185,6 +1171,12 @@ async fn public_event_lookup_refuses_a_late_bad_record_for_an_absent_value() {
         "SELECT * FROM events(X'0303030303030303030303030303030303030303030303030303030303030303') WHERE block BETWEEN 1 AND 1 LIMIT 0",
         Vec::new(), false,
     ).await.map(|(plan, _)| plan).unwrap_err();
+    assert_eq!(
+        crate::error::wording(&error).to_string(),
+        "The events index has no rows for block 1, which this store keeps. Lookups over ranges without that block answer."
+    );
+    let stream = session.stream("SELECT * FROM events WHERE block = 1", Vec::new()).await.unwrap();
+    let error = stream.try_collect::<Vec<_>>().await.unwrap_err();
     let report = shukuzo_core::error::report(&error);
     assert!(report.contains("event 1") && report.contains("block 1"), "{report}");
 }
@@ -1721,10 +1713,10 @@ async fn events_skip_absent_storage_defaults_and_surface_upstream_decode_failure
     assert_eq!(pool.reserved(), 0, "upstream failure must release all pool memory");
 }
 
-fn equal_events_fixture() -> (Scratch, Arc<Store>, Vec<u8>, AccountId32) {
+fn equal_events_fixture(byte: u8) -> (Scratch, Arc<Store>, Vec<u8>, AccountId32) {
     let event_key = frame_decode::storage::encode_storage_key_prefix("System", "Events").to_vec();
     let code = events_code();
-    let alice = AccountId32::new([7; 32]);
+    let alice = AccountId32::new([byte; 32]);
     let bob = AccountId32::new([9; 32]);
     let transfer = |amount| AccountRecord {
         phase: Phase::ApplyExtrinsic(0),
@@ -1811,7 +1803,7 @@ async fn assert_events_watch(
 
 #[tokio::test]
 async fn events_as_of_repeats_equal_runs_once_and_matches_indexed() {
-    let (_directory, store, repeated, alice) = equal_events_fixture();
+    let (_directory, store, repeated, alice) = equal_events_fixture(7);
     let mut session = tests::session(&store, 64 << 20).await;
     let full_expected = [
         (4093, 0),
@@ -1905,23 +1897,43 @@ async fn events_as_of_repeats_equal_runs_once_and_matches_indexed() {
 
 #[tokio::test]
 async fn indexed_events_keep_position_order() {
-    let (_directory, store, _repeated, alice) = equal_events_fixture();
+    let (_directory, store, _repeated, alice) = equal_events_fixture(8);
     let session = tests::session(&store, 64 << 20).await;
     let account = hex::encode(<[u8; 32]>::from(alice));
-    let sql = format!(
-        "SELECT block, event FROM events(X'{account}') WHERE block BETWEEN 4093 AND 4099 ORDER BY block DESC, event LIMIT 4"
-    );
-    let (plan, stream) = tests::executed(&session, &sql).await;
-    let display = datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();
-    assert!(!display.contains("SortExec"), "{display}");
-    let batches: Vec<_> = stream.try_collect().await.unwrap();
-    let rows = arrow::compute::concat_batches(&plan.schema(), &batches).unwrap();
-    assert_eq!(event_block_indices(&rows), [(4099, 0), (4097, 0), (4096, 0), (4096, 1)]);
+    let mut expected = vec![
+        (4093, 0),
+        (4094, 0),
+        (4094, 1),
+        (4095, 0),
+        (4095, 1),
+        (4096, 0),
+        (4096, 1),
+        (4097, 0),
+        (4099, 0),
+    ];
+    for (order, limit) in [("ASC", ""), ("DESC", ""), ("DESC", "LIMIT 4")] {
+        let sql = format!(
+            "SELECT block, event FROM events(X'{account}') WHERE block BETWEEN 4093 AND 4099 ORDER BY block {order}, event {limit}"
+        );
+        let (plan, stream) = tests::executed(&session, &sql).await;
+        let display =
+            datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string();
+        assert!(!display.contains("SortExec"), "{display}");
+        let batches: Vec<_> = stream.try_collect().await.unwrap();
+        let rows = arrow::compute::concat_batches(&plan.schema(), &batches).unwrap();
+        if order == "DESC" {
+            expected.sort_by_key(|&(block, _)| core::cmp::Reverse(block));
+        }
+        if !limit.is_empty() {
+            expected.truncate(4);
+        }
+        assert_eq!(event_block_indices(&rows), expected);
+    }
 }
 
 #[tokio::test]
 async fn statement_control_counts_events_blocks_read_across_equal_runs() {
-    let (_directory, store, _repeated, alice) = equal_events_fixture();
+    let (_directory, store, _repeated, alice) = equal_events_fixture(6);
     let head = Head::new(Arc::clone(&store));
     let alice_hex = hex::encode(<[u8; 32]>::from(alice));
 

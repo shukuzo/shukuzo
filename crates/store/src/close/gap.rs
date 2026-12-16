@@ -264,14 +264,7 @@ fn rewrite(
         &store.core().directory,
         &store.core().writes,
         |output| {
-            crate::close::write(
-                store,
-                state,
-                crate::close::Region { kind: &kind, rows: None },
-                file::Range::Changes(blocks.clone()),
-                None,
-                output,
-            )
+            crate::close::write(store, state, &kind, file::Range::Changes(blocks.clone()), output)
         },
         |_, counts| Ok(counts),
     )?;

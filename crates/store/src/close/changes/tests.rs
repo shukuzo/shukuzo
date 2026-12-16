@@ -34,7 +34,6 @@ fn declared_schema_maps_refuse_and_release_query_admission() {
     let selected = BTreeSet::from([index.clone()]);
     let capture = || -> Result<_, crate::StoreError> {
         let mut charge = crate::import::charge(Some(&budget), 0)?;
-        let mut bodies = Vec::new();
         let mut indices = crate::close::changes::Indices::new();
         let _ = crate::close::changes::slot(&mut indices, &index, &mut charge)?;
         for range in [1..=2, 3..=4] {
@@ -43,19 +42,14 @@ fn declared_schema_maps_refuse_and_release_query_admission() {
                 range,
                 None,
                 Some(&selected),
-                &mut bodies,
                 &mut indices,
                 &mut charge,
                 Some(&budget),
             )?;
         }
-        Ok((bodies, indices, charge))
+        Ok((indices, charge))
     };
-    let (bodies, indices, charge) = capture().unwrap();
-    assert_eq!(bodies.len(), 2);
-    assert_eq!(bodies[0].blocks, 1..=2);
-    assert_eq!(bodies[1].blocks, 3..=4);
-    assert!(bodies.iter().all(|run| run.signer.is_none()));
+    let (indices, charge) = capture().unwrap();
     assert_eq!(indices[&index].len(), 2);
     assert!(indices[&index].iter().all(|(_, sources)| sources.is_none()));
     let retained = charge.bytes();
@@ -63,7 +57,7 @@ fn declared_schema_maps_refuse_and_release_query_admission() {
     assert!(retained > 0);
     assert_eq!(current.load(Ordering::Relaxed), retained);
     assert_eq!(budget.remaining(), budget.limit() - retained);
-    drop((bodies, indices, charge));
+    drop((indices, charge));
     assert_eq!(current.load(Ordering::Relaxed), 0);
     assert_eq!(budget.remaining(), budget.limit());
     for maximum in [1, retained / 2, maximum - 1] {

@@ -57,18 +57,10 @@ fn index_preparation_refuses_foreign_history_and_non_index_entries_without_write
     {
         let calls = AtomicUsize::new(0);
         let error = store
-            .prepare_lookup(
-                capture,
-                entry,
-                Occurrence::Keys,
-                blocks.clone(),
-                &[&[]],
-                &budget,
-                &|| {
-                    let _ = calls.fetch_add(1, Ordering::Relaxed);
-                    true
-                },
-            )
+            .prepare_lookup(capture, entry, Occurrence::Keys, blocks.clone(), &budget, &|| {
+                let _ = calls.fetch_add(1, Ordering::Relaxed);
+                true
+            })
             .unwrap_err();
         assert!(matches!(error, crate::StoreError::InvalidSource), "{error}");
         assert_eq!(calls.load(Ordering::Relaxed), 0);
@@ -78,7 +70,7 @@ fn index_preparation_refuses_foreign_history_and_non_index_entries_without_write
         assert_eq!(budget.remaining(), budget.limit());
     }
     let error = store
-        .prepare_lookup(history, index, Occurrence::Keys, blocks, &[&[]], &budget, &|| false)
+        .prepare_lookup(history, index, Occurrence::Keys, blocks, &budget, &|| false)
         .unwrap_err();
     assert!(matches!(error, crate::StoreError::QueryClosed), "{error}");
     assert_eq!((finalization::snapshot(&store), finalization::snapshot(&foreign)), before);
@@ -100,13 +92,14 @@ struct Captured {
     budget: Arc<Budget>,
 }
 
-fn captured(first: u32, count: u32) -> Captured {
+fn captured(first: u32, count: u32, per_file: u32) -> Captured {
     let code = crate::import::tests::kept::runtime(false);
     let mut chain = crate::store::tests::Signed::bootstrapped(vec![(
         None,
         vec![(sp_storage::well_known_keys::CODE.to_vec(), Some(code))],
     )]);
     chain.headers[0].number = 1;
+    chain.blocks_per_file = per_file;
     let directory = shukuzo_test_utils::directory::scratch();
     let store = chain.open(directory.path(), None);
     let mut parent = chain.headers[0].clone();
@@ -136,7 +129,7 @@ fn captured(first: u32, count: u32) -> Captured {
         crate::store::tests::import(&store, &header, writes, Vec::new(), NewBlockState::Final)
             .unwrap();
         parent = header;
-        if number % chain.blocks_per_file == chain.blocks_per_file - 1 {
+        if number % crate::limits::SEGMENT_BLOCKS == crate::limits::SEGMENT_BLOCKS - 1 {
             store.close_all().unwrap();
         }
     }
@@ -169,17 +162,16 @@ fn prepared(
     crate::import::index::prepare::Index,
     Arc<Budget>,
 ) {
-    let Captured { directory, store, history, entry, blocks, budget } = captured(first, count);
-    let index = store
-        .prepare_lookup(history, entry, Occurrence::Keys, blocks, &[&[]], &budget, &|| true)
-        .unwrap();
+    let Captured { directory, store, history, entry, blocks, budget } = captured(first, count, 32);
+    let index =
+        store.prepare_lookup(history, entry, Occurrence::Keys, blocks, &budget, &|| true).unwrap();
     (directory, store, index, budget)
 }
 
 #[test]
 fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
     let Captured { directory: _directory, store, history, entry, blocks: _, budget } =
-        captured(33, 256);
+        captured(33, 256, 32);
     let descriptors = store.core().open_files.get();
     let closed = store
         .prepare_lookup(
@@ -187,7 +179,6 @@ fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
             entry.clone(),
             Occurrence::Keys,
             33..=287,
-            &[&[]],
             &budget,
             &|| true,
         )
@@ -196,7 +187,12 @@ fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
         .files()
         .map(|(kind, range)| {
             let kind = crate::file::Kind::Storage(kind.clone());
-            closed.source(&kind, *range.start()).unwrap().0.record().file.hash()
+            crate::import::index::prepare::covered(&closed.catalogue, &kind, *range.start())
+                .unwrap()
+                .1
+                .record()
+                .file
+                .hash()
         })
         .collect::<BTreeSet<_>>();
     assert_eq!(closed_hashes.len(), 8);
@@ -213,7 +209,6 @@ fn prepared_prefix_rows_materialize_one_hit_and_no_miss_with_bounded_files() {
                 entry.clone(),
                 Occurrence::Keys,
                 33..=33 + count - 1,
-                &[&[]],
                 &budget,
                 &|| true,
             )
@@ -304,7 +299,6 @@ fn prepared_prefix_rows_release_partial_reservations_on_external_refusal() {
             captured.entry().clone(),
             Occurrence::Keys,
             captured.blocks(),
-            &[&[]],
             &prepared,
             &|| true,
         )
@@ -349,7 +343,10 @@ fn prepared_prefix_rows_keep_their_selected_files_after_catalogue_removal() {
     let mut published = store.core().facts();
     for (kind, range) in index.files() {
         let kind = crate::file::Kind::Storage(kind.clone());
-        let source = index.source(&kind, *range.start()).unwrap().0;
+        let source =
+            crate::import::index::prepare::covered(&index.catalogue, &kind, *range.start())
+                .unwrap()
+                .1;
         let key = (kind, *source.record().range.blocks().start());
         let _ = write.open_table(crate::store::FILES).unwrap().remove(&key).unwrap();
         published.remove(&key);
@@ -383,17 +380,42 @@ fn native_prepared(
     blocks: core::ops::RangeInclusive<u32>,
 ) -> (shukuzo_test_utils::directory::Scratch, Arc<crate::Store>, crate::import::Index, Arc<Budget>)
 {
-    let (directory, store, mut index, budget) = prepared(3, 4);
+    let Captured { directory, store, history, entry, blocks: span, budget } =
+        captured(3, blocks.end().saturating_sub(2).max(4), 4096);
+    let mut index =
+        store.prepare_lookup(history, entry, Occurrence::Keys, span, &budget, &|| true).unwrap();
     let physical = Occurrence::Keys.entry(index.entry()).unwrap();
-    let kind = crate::file::Storage::Changes(physical);
-    let file_kind = crate::file::Kind::Storage(kind.clone());
+    let file_kind = crate::file::Kind::Storage(crate::file::Storage::Changes(physical.clone()));
     let mut output = tempfile::NamedTempFile::new_in(&store.core().directory).unwrap();
+    let sources = index.history().lookup_items(index.entry(), 3, Charge::default()).unwrap().keys;
+    let slots = sources.iter().collect::<Vec<_>>();
+    let last = rows.iter().map(|row| row.block).max().unwrap().max(5);
+    let mut by_block = std::collections::BTreeMap::new();
+    for row in rows {
+        by_block.entry(row.block).or_insert_with(Vec::new).push(row.clone());
+    }
+    let mut input = Vec::new();
+    for number in 2..=last {
+        let at = by_block.remove(&number).unwrap_or_default();
+        let packed =
+            crate::import::index::items::pack(Occurrence::Keys, at, &slots, &slots).unwrap();
+        let mut block = crate::import::index::Block::default();
+        let _ = block.0.insert(physical.clone(), crate::import::index::Rows::Ready(packed));
+        input.push((number, block));
+    }
+    let batch = crate::import::index::Batch::try_new(
+        input.iter().map(|(number, block)| (*number, block)),
+        Occurrence::Keys.floor(),
+        |_, _| unreachable!(),
+    )
+    .unwrap();
+    let (_, domain, rows) = batch.regions().next().unwrap();
     let file = crate::file::write_test(
         output.as_file_mut(),
         store.pending().unwrap().path(),
         store.chain(),
         &file_kind,
-        &crate::file::Range::Changes(2..=5),
+        &crate::file::Range::Changes(domain.blocks()),
         rows,
         32 << 20,
     )
@@ -410,6 +432,53 @@ fn native_prepared(
     index.kinds[0].tail = Vec::new();
     index.blocks = blocks;
     (directory, store, index, budget)
+}
+
+#[test]
+fn member_range_seeks_at_most_three_pages() {
+    let prefix = storage::encode_storage_key_prefix("Kept", "Written");
+    let entry = Entry::Main(Entry::of(&prefix).into_owned());
+    let member = account(7);
+    let mut rows = Vec::new();
+    for block in 2..=4001 {
+        for position in 0..25_u32 {
+            let suffix = (member.as_slice(), position).encode();
+            let key = (&member, &entry, suffix).encode();
+            rows.push(crate::file::raw::presence(key, block, crate::file::raw::Presence::Present));
+        }
+    }
+    let range = 35..=134;
+    let (_directory, _store, index, budget) = native_prepared(&rows, range.clone());
+    let admit = budget.charge(0).unwrap();
+    for direction in [crate::import::Direction::Forward, crate::import::Direction::Reverse] {
+        for limit in [10, 2500] {
+            let mut cursor = index
+                .cursor_in(
+                    Occurrence::Keys,
+                    range.clone(),
+                    &member.encode(),
+                    direction,
+                    limit,
+                    &admit,
+                )
+                .unwrap();
+            for position in 0..limit {
+                let (row, _held) = cursor.advance(&index, &admit).unwrap().unwrap();
+                let offset = u32::try_from(position / 25).unwrap();
+                let expected = match direction {
+                    crate::import::Direction::Forward => 35 + offset,
+                    crate::import::Direction::Reverse => 134 - offset,
+                };
+                assert_eq!(row.block, expected);
+            }
+            let Some(crate::import::index::prepare::Reading::File(file)) = &cursor.state.current
+            else {
+                panic!("the member is filed")
+            };
+            let reads = file.reads();
+            assert!(reads.unit_decodes + reads.cache_hits <= 3, "{direction:?} {limit}: {reads:?}");
+        }
+    }
 }
 
 #[test]
@@ -499,7 +568,9 @@ fn prepared_prefix_rows_admit_the_output_key_before_copying() {
     let (_directory, store, index, budget) = native_prepared(&[source], 2..=2);
     let (kind, _) = index.files().next().unwrap();
     let kind = crate::file::Kind::Storage(kind.clone());
-    let (source, _) = index.source(&kind, *index.blocks().start()).unwrap();
+    let (_, source) =
+        crate::import::index::prepare::covered(&index.catalogue, &kind, *index.blocks().start())
+            .unwrap();
     let pin = source.held(&store.chain().genesis_hash(), &kind);
     let (region, opening) = pin.region().unwrap();
     let workspace = pin.region_bytes(&region).unwrap();
@@ -524,7 +595,10 @@ fn prepared_prefix_rows_admit_the_output_key_before_copying() {
     assert_eq!(budget.remaining(), allowance);
     drop(held);
     let remaining = budget.remaining();
-    let exact = allowance + 1;
+    let names = index.history().lookup_items(index.entry(), 2, budget.charge(0).unwrap()).unwrap();
+    let returned = key_bytes + crate::file::raw::PRESENCE_BYTES + size_of::<crate::file::Row>();
+    let exact = allowance + 1 + (remaining - budget.remaining()) + returned;
+    drop(names);
     let held = budget.charge(remaining - exact).unwrap();
     let mut admit = budget.charge(0).unwrap();
     let mut rows = index.rows(&[], 1, &mut admit, &active).unwrap();
@@ -535,8 +609,8 @@ fn prepared_prefix_rows_admit_the_output_key_before_copying() {
     assert_eq!(row.key().len(), key_bytes);
     assert_eq!(budget.remaining(), 0);
     drop((row, rows));
-    assert_eq!(admit.bytes(), required - cursor_bytes + slots);
-    assert_eq!(budget.remaining(), workspace);
+    assert_eq!(admit.bytes(), returned);
+    assert_eq!(budget.remaining(), exact - returned);
     drop((admit, held));
     assert_eq!(budget.remaining(), remaining);
 }
@@ -563,7 +637,7 @@ fn lookups_before_the_start_refuse_as_unavailable() {
         crate::import::index::tests::lookup_outcomes(&store, &head, &index, &lookups),
         [
             "Keys 4093..=4095: 6 rows",
-            "Events 4093..=4095: Source InvalidIndexInput { block: 4093, input: Event(None), cause: UnsupportedMetadata }",
+            "Events 4093..=4095: Request UnknownIndex { block: 4093 }",
             "Signers 4093..=4095: 2 rows",
             "Keys 4092..=4095: Unavailable MissingParentState { block: 4092 }",
             "Keys 4091..=4095: Unavailable MissingParentState { block: 4091 }",
@@ -577,29 +651,37 @@ fn lookups_before_the_start_refuse_as_unavailable() {
 #[test]
 fn owned_cursor_steps_across_closed_and_open_pieces_and_releases_on_drop() {
     let Captured { directory: _directory, store, history, entry, blocks: _, budget } =
-        captured(33, 256);
+        captured(33, 256, 32);
     let index = store
-        .prepare_lookup(history, entry, Occurrence::Keys, 33..=288, &[&[]], &budget, &|| true)
+        .prepare_lookup(history, entry, Occurrence::Keys, 33..=288, &budget, &|| true)
         .unwrap();
     let before = budget.remaining();
     let admit = budget.charge(0).unwrap();
-    let mut cursor = index.cursor_in(Occurrence::Keys, 33..=288, &[], usize::MAX, &admit).unwrap();
+    let mut cursor = index
+        .cursor_in(
+            Occurrence::Keys,
+            33..=288,
+            &[],
+            crate::import::Direction::Forward,
+            usize::MAX,
+            &admit,
+        )
+        .unwrap();
     let mut blocks = Vec::new();
-    let mut piece_end = index.piece_end(Occurrence::Keys, 33, 288).unwrap();
-    assert_eq!(piece_end, 63);
-    assert_eq!(index.piece_start(Occurrence::Keys, 33, 288).unwrap(), 288);
-    assert_eq!(index.piece_start(Occurrence::Keys, 33, 287).unwrap(), 256);
+    let mut files = index.files();
+    assert_eq!(files.next().unwrap().1, 33..=63);
+    assert_eq!(files.last().unwrap().1, 256..=287);
+    assert_eq!(index.kinds[0].tail.first().unwrap().number(), 288);
     while let Some(row) = cursor.advance(&index, &admit) {
         let (row, _charge) = row.unwrap();
         blocks.push(row.block);
         if blocks.len() == 2 {
             // Pausing mid-scan keeps the cursor alive with its charge, then dropping releases all.
-            piece_end = row.block;
             break;
         }
     }
     assert_eq!(blocks.len(), 2);
-    assert!(piece_end >= 33);
+    assert!(blocks.iter().all(|&block| block >= 33));
     assert!(budget.remaining() < before);
     drop(cursor);
     assert_eq!(admit.bytes(), 0);

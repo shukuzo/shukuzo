@@ -800,8 +800,8 @@ pub(crate) fn stored<'payload>(
             }
             let value = crate::file::storage(payload)?;
             if kind == PayloadKind::Index
-                && value.is_some_and(|shukuzo_core::merkle::StorageBytes { hashed, bytes }| {
-                    hashed || !bytes.is_empty()
+                && value.is_none_or(|shukuzo_core::merkle::StorageBytes { hashed, bytes }| {
+                    hashed || bytes.is_empty()
                 })
             {
                 return Err(StoreError::InvalidTag);
@@ -3022,30 +3022,6 @@ impl<'file> Pages<'file> {
         (domain.first + loaded.offset(at, domain), loaded.len(at) == 0)
     }
 
-    /// Version `version`'s native payload length of `loaded`'s resolved versions.
-    fn version_payload(&self, loaded: &Loaded, version: usize) -> Result<usize, StoreError> {
-        raw::host_len(native_len(self.descriptor.kind, loaded.len(loaded.at(version))))
-    }
-
-    /// Version `version`'s row of `loaded`'s resolved versions within `allowance`, its native
-    /// payload written once into the row's own buffer.
-    fn version_row<R: raw::StorageRow>(
-        &mut self,
-        decoding: &mut Decoding,
-        loaded: &Loaded,
-        version: usize,
-        allowance: usize,
-    ) -> Result<R, StoreError> {
-        let (block, _) = self.version_block(loaded, version);
-        let payload = self.version_payload(loaded, version)?;
-        let at = loaded.at(version);
-        let row = R::filled(loaded.key(), block, payload, allowance, |output| {
-            self.native_into(decoding, loaded, at, output)
-        })?;
-        self.reads.logical_decodes += 1;
-        Ok(row)
-    }
-
     /// The selected version borrowed from its current page, if its layout permits that.
     fn shared_value(
         &mut self,
@@ -3663,12 +3639,6 @@ impl Run<'_, '_> {
         (arrays, inline)
     }
 
-    /// Version `version`'s native payload length, once [`Run::versions`] resolved the entry's
-    /// arrays.
-    pub(crate) fn payload(&self, version: usize) -> Result<usize, StoreError> {
-        self.pages.version_payload(&self.loaded, version)
-    }
-
     /// Version `version`'s absolute block and whether it is a deletion, once
     /// [`Run::versions`] resolved the entry's arrays.
     pub(crate) fn block(&self, version: usize) -> (u32, bool) {
@@ -3700,16 +3670,6 @@ impl Run<'_, '_> {
     /// this first resolves them, decoding their pages.
     pub(crate) fn versions(&mut self) -> Result<usize, StoreError> {
         self.pages.versions_of(self.decoding, &mut self.loaded)
-    }
-
-    /// Version `version`'s row within `allowance`, its native payload written once into the
-    /// row's own buffer, once [`Run::versions`] resolved the entry's arrays.
-    pub(crate) fn row<R: raw::StorageRow>(
-        &mut self,
-        version: usize,
-        allowance: usize,
-    ) -> Result<R, StoreError> {
-        self.pages.version_row(self.decoding, &self.loaded, version, allowance)
     }
 
     /// Part `part` of inline version `version`'s stored value, its tag first: the share of one

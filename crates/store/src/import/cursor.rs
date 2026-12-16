@@ -110,7 +110,6 @@ pub struct Rows {
     /// The one publication every call reads through, when the reader holds its own; otherwise
     /// each call reads the current one.
     through: Option<Arc<crate::store::Committed>>,
-    prepared: Option<Arc<crate::import::Index>>,
     fixed: bool,
     hold: crate::store::Hold,
 }
@@ -236,7 +235,6 @@ impl Rows {
             after: None,
             done: false,
             through: None,
-            prepared: None,
             fixed: false,
             hold,
         })
@@ -272,11 +270,6 @@ impl Rows {
     pub(crate) fn capture_through(&mut self, published: Arc<crate::store::Committed>) {
         self.read_through(published);
         self.fixed = true;
-    }
-
-    /// Reads only the checked files of this prepared Index.
-    pub(crate) fn prepared(&mut self, index: Arc<crate::import::Index>) {
-        self.prepared = Some(index);
     }
 
     /// Selects block direction before the first read. Rows within one block have no public order.
@@ -514,20 +507,10 @@ impl Rows {
         let rollback_bytes = call.original_after.as_ref().map_or(0, |(_, key)| key.len());
         call.cursor_bytes = cursor_bytes;
         call.rollback_bytes = rollback_bytes;
-        if (self.fixed || self.prepared.is_some())
+        if self.fixed
             && let Some(FileProgress::Open(file)) = self.file.take()
         {
             return self.read_open(call, file);
-        }
-        if let Some(prepared) = &self.prepared {
-            let prepared = Arc::clone(prepared);
-            let Some((file, covered)) = prepared.source(&self.kind.0, self.first) else {
-                return Err(StoreError::MissingHistory { block: self.first });
-            };
-            let blocks = (*covered.start()).max(*self.blocks.start())
-                ..=(*covered.end()).min(*self.blocks.end());
-            let kind = self.kind.0.clone();
-            return self.read_file(call, &kind, file, blocks, 0);
         }
         let core = Arc::clone(&self.core);
         let _files_guard = if self.fixed { None } else { Some(core.files.read()) };
@@ -728,12 +711,11 @@ impl Rows {
         let prefix_bytes = self.prefix.as_ref().map(Vec::len).unwrap_or(0);
         let workspace = region_bytes.checked_add(prefix_bytes).ok_or(StoreError::SizeOverflow)?;
         let charge = file_workspace(call, workspace)?;
-        let fixed = self.fixed || self.prepared.is_some();
-        let owner = if fixed { size_of::<FileCursor<'_>>() } else { 0 };
+        let owner = if self.fixed { size_of::<FileCursor<'_>>() } else { 0 };
         call.reserve(self.retained() + owner + call.rollback_bytes + call.cursor_bytes)?;
         let scanned = FilePosition { file, first: self.first, blocks };
         let cursor = FileOpen { scanned, workspace, charge };
-        if fixed {
+        if self.fixed {
             let pages = pin.owned().into_region(&region, opening, region_bytes)?;
             let cursor = self.open_cursor(pages, cursor)?;
             return self.read_open(call, Box::new(cursor));

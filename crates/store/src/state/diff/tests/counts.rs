@@ -201,7 +201,7 @@ fn exhausted_file_difference_releases_its_decoder() {
 fn sole_payload(
     generation: &crate::generation::Generation,
 ) -> std::sync::Weak<crate::changes::Changes> {
-    let payloads = generation.payloads().unwrap();
+    let payloads = generation.source().unwrap().payloads();
     assert_eq!(payloads.len(), 1);
     std::sync::Arc::downgrade(&payloads[0])
 }

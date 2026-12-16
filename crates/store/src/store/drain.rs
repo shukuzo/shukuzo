@@ -35,13 +35,20 @@ impl Store {
         let mut written = Vec::new();
         for live in &frozen {
             // reason: only the closing owner clears a frozen generation, after recording it.
-            let payloads = live
+            let source = live
                 .generation
-                .payloads()
+                .source()
                 .expect("a frozen generation keeps its payloads until its drain");
-            let segment = crate::close::segment::write(self, &payloads, &drained)?;
+            let segment = crate::close::segment::write(self, source.changes(), &drained)?;
             written.extend(segment);
-            for changes in &payloads {
+            crate::close::occurrences::write(
+                self,
+                &published,
+                &source,
+                &crate::file::Range::Changes(live.blocks.clone()),
+                &mut written,
+            )?;
+            for changes in source.changes() {
                 drained = crate::state::successor(&drained, changes.merkle_delta())?;
             }
         }
@@ -103,6 +110,7 @@ fn record_drained(
         return Err(StoreError::OrdinalOverflow);
     };
     let _ = write.open_table(crate::store::DRAINED)?.insert((), (last, following))?;
+    write.open_table(crate::import::index::OCCURRENCES)?.retain_in(..=last, |_, _| false)?;
     write.open_table(crate::changes::CHANGES)?.retain_in(
         ..=crate::block::Key {
             number: last,

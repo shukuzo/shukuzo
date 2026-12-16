@@ -161,7 +161,7 @@ pub(crate) struct Finalizing {
         clippy::rc_buffer,
         reason = "the body is the allocation the block row already shares, handed over without a copy"
     )]
-    pub body: Option<(Arc<Vec<u8>>, StateVersion)>,
+    pub body: (Arc<Vec<u8>>, Option<StateVersion>),
     pub blob: Option<StateVersion>,
     pub finalized: Finalized,
 }
@@ -205,6 +205,7 @@ pub(crate) struct AuthorityRecords<'recorded> {
 
 /// A finality transaction written and not yet committed.
 struct Written<'writing> {
+    occurrences: Vec<import::index::Block>,
     /// The transaction.
     write: WriteTransaction,
     /// The writing guard, held through installation.
@@ -330,13 +331,7 @@ impl<'published> FileCatalogue<'published> {
     /// Looks up the row by its kind and first block, within this reader's publication.
     pub(crate) fn row(&self, key: &(Kind, u32)) -> Result<&'published pin::Kept, StoreError> {
         if let Some(row) = self.rows.get(key) {
-            let body = matches!(
-                key.0,
-                Kind::Storage(
-                    file::Storage::Changes(Entry::Extrinsics)
-                        | file::Storage::Snapshot(Entry::Extrinsics)
-                )
-            );
+            let body = prune::holds_bodies(&key.0);
             let reaches = body || *row.record().range.blocks().end() >= self.floor;
             if reaches && self.permits(key, row) {
                 return Ok(row);
@@ -501,6 +496,7 @@ impl Heads {
 
 #[derive(Clone)]
 pub(crate) struct Published {
+    pub occurrences: import::index::Head,
     pub generations: Arc<Generations>,
     pub authorities: Arc<AuthoritySet>,
     /// The committed head, [`RESUME`]'s [`COMMITTED`] row; GRANDPA's finalized head is
@@ -549,11 +545,7 @@ impl Published {
 
     /// The imported state has no transition into it. Genesis records its initial writes.
     pub(crate) fn first_write(&self) -> u32 {
-        let first = match self.complete {
-            Some(base) if base != 0 => base.saturating_add(1),
-            Some(_) | None => 0,
-        };
-        self.first_kept.max(first)
+        self.first_kept.max(first_history(self.complete.unwrap_or(0)))
     }
 
     /// The retained writes, excluding a non-genesis starting state.
@@ -648,6 +640,7 @@ impl Published {
         // store's facts, so it selects proofs at the durable count.
         let appended = metadata(&read.open_table(METADATA)?, APPENDED)?;
         Ok(Self {
+            occurrences: import::index::Head::default(),
             generations: Arc::default(),
             authorities: Arc::new(chain.authority_set().with_hasher(hasher)),
             committed: None,
@@ -1435,18 +1428,6 @@ impl Core {
         }
     }
 
-    /// The failure a test armed at `site` with [`Store::inject`], after its hook ran; production
-    /// arms none.
-    pub(crate) fn failure(&self, site: Site) -> Option<StoreError> {
-        cfg_select! {
-            test => self.faults.failure(site),
-            _ => {
-                let _ = (&self.faults, site);
-                None
-            }
-        }
-    }
-
     /// Reports `event` of this store through the effects it was opened with.
     pub(crate) fn report(&self, event: &crate::sync::Event) {
         crate::sync::report(self.writes.effects, &self.directory, event);
@@ -1762,9 +1743,6 @@ pub(crate) enum Site {
     Written,
     /// A file range's close, after its record installs.
     Recorded,
-    /// A derive of an index file closing did not write, before it reads the closed history, which
-    /// an armed fault fails as a failed read.
-    Derive,
 }
 
 /// The store directory's exclusive lock, released when it drops. A child process spawned while
@@ -1818,6 +1796,7 @@ macro_rules! chain_tables {
         $required($transaction, crate::block::BLOCKS)?;
         $required($transaction, crate::block::BODIES)?;
         $required($transaction, crate::changes::CHANGES)?;
+        $required($transaction, crate::import::index::OCCURRENCES)?;
         $required($transaction, crate::changes::ORDER)?;
         $required($transaction, crate::unfinalized::DISPLACED)?;
         $required($transaction, crate::unfinalized::BEST)?;
@@ -2557,13 +2536,17 @@ pub(crate) fn write_metadata(
     Ok(())
 }
 
+fn first_history(base: u32) -> u32 {
+    if base == 0 { 0 } else { base.saturating_add(1) }
+}
+
 /// Records the history, complete-state, ancestry and justification points of a state import.
 pub(crate) fn begin(
     metadata: &mut Table<'_, u8, u32>,
     number: u32,
     floor: Option<u32>,
 ) -> Result<(), StoreError> {
-    let first = if number == 0 { 0 } else { number + 1 };
+    let first = first_history(number);
     let _ = metadata.insert(FIRST, first)?;
     let _ = metadata.insert(COMPLETE, number)?;
     let _ = metadata.insert(HISTORY_HEAD, number)?;
@@ -2849,10 +2832,10 @@ fn crossing_blocks(
 /// The finalizing step of the held `block` at `finalized`, which the store keeps with its state
 /// and body.
 fn finalizing(block: &Imported, finalized: Finalized) -> Result<Finalizing, StoreError> {
-    let (Some((held, _)), Some(_)) = (&block.state, &block.body) else {
+    let (Some((held, _)), Some(body)) = (&block.state, &block.body) else {
         return Err(StoreError::InvalidBlock { hash: block.hash });
     };
-    Ok(Finalizing { held: Arc::clone(held), body: None, blob: None, finalized })
+    Ok(Finalizing { held: Arc::clone(held), body: (Arc::clone(body), None), blob: None, finalized })
 }
 
 /// `key`'s value in the imported main trie `trie`, as `read` takes it, or `None` for an absent
@@ -2941,6 +2924,7 @@ fn unread_row<Error>(unread: &mut Option<Error>, error: Error) -> StoreError {
 
 /// The transaction's four native write tables, which a state import fills together.
 struct StateTables<'tables, 'write> {
+    next: &'tables mut Published,
     blocks: &'tables mut Table<'write, crate::block::Key, crate::block::Row<'static>>,
     bodies: &'tables mut Table<'write, crate::block::Key, &'static [u8]>,
     resume: &'tables mut Table<'write, u8, (u32, [u8; blockchain::HASH_BYTES])>,
@@ -3572,13 +3556,9 @@ impl Store {
         }
         let number = finalized.header().number;
         let mut next = self.core.facts();
-        let received = FinalHead::at(number, &hash);
-        let floor = Some(if number == 0 { 1 } else { number }).filter(|floor| {
-            prune::first(&received, self.pruning().states, next.first_kept) <= *floor
-        });
         let write = self.core.db.begin_write()?;
         let ((proven, head), authorities, recorder) =
-            self.write_imported(&write, &mut update, rows, import, floor, body.as_ref())?;
+            self.write_imported(&write, &mut update, rows, import, &mut next, body.as_ref())?;
         // reason: write_state verifies exactly one header and keeps its merkle values.
         next.merkle = proven.values().clone();
         let at = crate::block::Key { number, hash: hash.0 };
@@ -4204,33 +4184,18 @@ impl Store {
         Changes::open(held)
     }
 
-    /// Prepares and pins complete coverage of one kind of typed occurrence. Rows of blocks no
-    /// closing has filed yet are kept only under `prefixes`, the only ones the lookup reads.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one lookup's capture, entry, occurrence, blocks and prefixes, with its budget and cancellation"
-    )]
+    /// Pins complete coverage of one kind of typed occurrence.
     pub fn prepare_lookup(
         self: &Arc<Self>,
         history: Arc<import::History>,
         entry: Entry,
         occurrence: import::Occurrence,
         blocks: RangeInclusive<u32>,
-        prefixes: &[&[u8]],
         budget: &Arc<shukuzo_core::memory::Budget>,
         active: &dyn Fn() -> bool,
     ) -> Result<import::Index, StoreError> {
         let occurrences = &[occurrence];
-        import::index::prepare::prepare(
-            self,
-            history,
-            entry,
-            occurrences,
-            blocks,
-            prefixes,
-            budget,
-            active,
-        )
+        import::index::prepare::prepare(self, history, entry, occurrences, blocks, budget, active)
     }
 
     /// Removes unpinned files outside pruning, committing each reference before unlinking, and
@@ -4482,21 +4447,22 @@ impl Store {
             self.chain().blocks_per_file(),
             published.view.applied,
         )?;
-        let Reopened {
-            published: mut recovered,
-            drained: (drained, ordinal),
-            read: snapshot,
-            block_rows,
-            body_rows,
-            change_rows,
-        } = self.reopen(published, read)?;
-        recovered.indexes = indexes;
+        let mut reopened = self.reopen(published, read)?;
+        reopened.published.indexes = indexes;
         let Undrained {
             overlay: derived_overlay,
             drained: drained_merkle,
             merkle: derived_merkle,
             held,
-        } = self.derived(&recovered, dense, drained, ordinal, &block_rows, &change_rows)?;
+        } = self.derived(&reopened, dense)?;
+        let Reopened {
+            published: mut recovered,
+            drained: _,
+            read: snapshot,
+            block_rows,
+            body_rows,
+            change_rows,
+        } = reopened;
         recovered.held = held;
         if let Some((number, hash)) = recovered.committed.map(|head| (head.number(), head.hash())) {
             let Some(finality::Row { header, proof: _, encoded: _ }) = finality::header(
@@ -4702,7 +4668,7 @@ impl Store {
         update: &mut crate::unfinalized::TreeUpdate,
         rows: Rows,
         imported: StateImport<'_, Enacted>,
-        floor: Option<u32>,
+        next: &mut Published,
         body: Option<&(StateVersion, &[u8])>,
     ) -> Result<((Proven, crate::nodes::head::Head), AuthoritySet, Recorder), StoreError> {
         let StateImport { finalized, authorities, recorder, kept, enacted, aux, body: _ } =
@@ -4712,9 +4678,15 @@ impl Store {
         let mut changes = write.open_table(crate::changes::CHANGES)?;
         let mut resume = write.open_table(RESUME)?;
         let mut metadata = write.open_table(METADATA)?;
+        let number = finalized.header().number;
+        let received = FinalHead::at(number, &finalized.hash());
+        let floor = Some(if number == 0 { 1 } else { number }).filter(|floor| {
+            prune::first(&received, self.pruning().states, next.first_kept) <= *floor
+        });
         let written = self.write_state(
             write,
             StateTables {
+                next,
                 blocks: &mut blocks,
                 bodies: &mut bodies,
                 resume: &mut resume,
@@ -4793,7 +4765,7 @@ impl Store {
             disposition: FinalityDisposition::Head,
             last: Finalizing {
                 held: block,
-                body: Some((Arc::new(body), layout)),
+                body: (Arc::new(body), Some(layout)),
                 blob: Some(layout),
                 finalized,
             },
@@ -4945,13 +4917,49 @@ impl Store {
             aux.iter(),
             next.first_kept,
         )?;
+        let occurrences = self.derive_blocks(blocks, &write, &mut next)?;
         self.publish_written(
-            Written { write, writing, update, next },
+            Written { occurrences, write, writing, update, next },
             blocks,
             records.map(|records| (records.authorities, records.step.recorder())),
             recording,
             durability,
         )
+    }
+
+    fn derive_blocks(
+        &self,
+        blocks: &Finalization,
+        write: &WriteTransaction,
+        next: &mut Published,
+    ) -> Result<Vec<import::index::Block>, StoreError> {
+        let first = first_history(next.complete.unwrap_or(0));
+        let mut occurrences = Vec::with_capacity(blocks.prefix.len() + 1);
+        let mut rows = write.open_table(import::index::OCCURRENCES)?;
+        for (at, block) in blocks.blocks().enumerate() {
+            let number = block.held.header.number;
+
+            let batch = import::index::finalized(
+                write,
+                &mut next.occurrences,
+                &block.held,
+                &block.body.0,
+                first,
+                self.chain(),
+                || {
+                    let state = self.state()?;
+                    if at == 0 {
+                        return Ok(state);
+                    }
+                    let prefix: Vec<_> =
+                        blocks.prefix.iter().take(at).map(|item| item.held.as_ref()).collect();
+                    state.held_above(&prefix, &next.held)
+                },
+            )?;
+            let _ = rows.insert(number, batch.encode().as_slice())?;
+            occurrences.push(batch);
+        }
+        Ok(occurrences)
     }
 
     fn write_finalized<'aux, Aux: Iterator<Item = &'aux (Vec<u8>, Option<Vec<u8>>)>>(
@@ -4986,7 +4994,7 @@ impl Store {
                     heap_pages,
                 )?;
             }
-            let body = body.as_ref().map(|(body, version)| (*version, body.as_slice()));
+            let body = body.1.map(|version| (version, body.0.as_slice()));
             // reason: chain readers share the body, not its mutable row revision.
             crate::block::insert(
                 &mut rows,
@@ -5041,7 +5049,7 @@ impl Store {
         recording: Option<backend::FinalizedReimport<'_>>,
         durability: Durability,
     ) -> Result<(), StoreError> {
-        let Written { write, writing, update, mut next } = written;
+        let Written { write, writing, update, mut next, occurrences } = written;
         let finalized: Vec<_> = blocks.blocks().map(|block| &block.finalized).collect();
         let held: Vec<_> = blocks.blocks().map(|block| block.held.overlay.clone()).collect();
         let mut merkle = self.core.published.load().published.merkle.clone();
@@ -5080,6 +5088,10 @@ impl Store {
             // reason: preparation owns the candidate until the writer installs it below.
             committed.sources.get_mut(index).expect("a source follows each generation").2 =
                 candidate.source().expect("a prepared generation owns its sources");
+        }
+        // reason: the commit derived one set of rows for each held block in order.
+        for (block, rows) in held.iter().zip(occurrences) {
+            block.finalize(rows);
         }
         self.overlay.write().install(overlay, replacement);
         self.install_tree(update, committed, Some(blocks));
@@ -5314,6 +5326,25 @@ impl Store {
         true
     }
 
+    fn admit_imported(
+        &self,
+        write: &WriteTransaction,
+        main: &crate::state::flat::Trie<'_, &'static [u8]>,
+        number: u32,
+        next: &mut Published,
+    ) -> Result<(), StoreError> {
+        code::declared::admit(write, self, number, || {
+            imported(main, sp_storage::well_known_keys::CODE, |blob| Ok(Vec::from(blob)))
+        })?;
+        if number == 0 {
+            let block = import::index::genesis(write, |key| {
+                imported(main, key, |value| Ok(Vec::from(value)))
+            })?;
+            close::occurrences::genesis(self, write, next, &block)?;
+        }
+        Ok(())
+    }
+
     fn write_state<Rows: Iterator<Item = Result<Row, StoreError>>>(
         &self,
         write: &WriteTransaction,
@@ -5322,7 +5353,7 @@ impl Store {
         finalized: &Finalized,
         floor: Option<u32>,
     ) -> Result<(Proven, crate::nodes::head::Head), StoreError> {
-        let StateTables { blocks, bodies, resume, metadata } = tables;
+        let StateTables { next, blocks, bodies, resume, metadata } = tables;
         if !resume.is_empty()? {
             return Err(StoreError::UnexpectedState);
         }
@@ -5369,9 +5400,7 @@ impl Store {
                 header.number,
                 identity,
             )?;
-            code::declared::admit(write, self, header.number, || {
-                imported(&flat.main, sp_storage::well_known_keys::CODE, |blob| Ok(Vec::from(blob)))
-            })?;
+            self.admit_imported(write, &flat.main, header.number, next)?;
             code::history::record::<HeapPages>(
                 &mut write.open_table(HeapPages::TABLE)?,
                 header.number,
@@ -5401,13 +5430,11 @@ impl Store {
     /// root checked before it holds its own. Recorded Merkle rows are unused.
     fn derived(
         &self,
-        published: &Published,
+        reopened: &Reopened,
         dense: Option<crate::nodes::head::Head>,
-        drained: u32,
-        ordinal: u32,
-        blocks: &ReadOnlyTable<crate::block::Key, crate::block::Row<'static>>,
-        changes: &ReadOnlyTable<crate::block::Key, Option<&'static [u8]>>,
     ) -> Result<Undrained, StoreError> {
+        let (drained, ordinal) = reopened.drained;
+        let (published, blocks) = (&reopened.published, &reopened.block_rows);
         let mut overlay = GenerationQueue::new(
             Arc::clone(self.progress.committed()),
             self.chain().blocks_per_file(),
@@ -5425,16 +5452,12 @@ impl Store {
         };
         // reason: the open builds the dense tries wherever a committed block exists.
         let Some(dense) = dense else { return Err(StoreError::MissingRecord) };
-        let rows = changes
+        let hash = [u8::MAX; blockchain::HASH_BYTES];
+        let rows = reopened
+            .change_rows
             .range((
-                Bound::Excluded(crate::block::Key {
-                    number: drained,
-                    hash: [u8::MAX; blockchain::HASH_BYTES],
-                }),
-                Bound::Included(crate::block::Key {
-                    number: committed,
-                    hash: [u8::MAX; blockchain::HASH_BYTES],
-                }),
+                Bound::Excluded(crate::block::Key { number: drained, hash }),
+                Bound::Included(crate::block::Key { number: committed, hash }),
             ))?
             .map(|row| self.changed_row(blocks, published, committed, row));
         let mut rows = rows.filter_map(Result::transpose);
@@ -5461,11 +5484,14 @@ impl Store {
             return Ok(Undrained { overlay, drained: drained_merkle, merkle, held });
         };
         let mut state = self.drained_state(published, &merkle, &base, &held)?;
+        let occurrences = reopened.read.open_table(import::index::OCCURRENCES)?;
         for row in iter::once(Ok(first)).chain(rows) {
             let (header, row_changes) = row?;
             let number = header.number;
             let block = Materialized::reloaded(&state, header, &row_changes)
                 .map_err(|error| unsupported::refusal(number, error))?;
+            let recorded = occurrences.get(number)?.ok_or(StoreError::MissingRecord)?;
+            block.overlay.finalize(shukuzo_core::scale::decode_all(recorded.value())?);
             held = block.committed(&held);
             state = state.held_above(&[&block], &held)?;
             let next = merkle.apply(block.changes.merkle_delta(), |key, _| key.len() * 2)?;

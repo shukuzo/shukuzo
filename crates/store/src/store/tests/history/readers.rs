@@ -465,16 +465,16 @@ fn every_reader_at_the_warp_target_answers_its_state_or_refuses() {
                     expected,
                     "{name}, point at {at}"
                 );
-                let raw = crate::state::kept::get(
+                let raw = crate::state::kept::value(
                     &crate::state::kept::Publication::current(store.core()),
                     &store.chain().genesis_hash(),
-                    Some(at),
-                    None,
-                    None,
-                    &case.key,
+                    at,
+                    &crate::state::kept::Target { child: None, key: &case.key },
+                    &mut shukuzo_core::memory::Charge::default(),
+                    &mut |found| Ok(found.map(|value| value.bytes.into_owned())),
                 )
                 .unwrap();
-                assert_eq!(raw.map(|found| found.value.bytes), expected, "{name}, state at {at}");
+                assert_eq!(raw, expected, "{name}, state at {at}");
                 let captured = store
                     .history(
                         &finalized,

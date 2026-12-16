@@ -802,6 +802,7 @@ fn pruned_typed_history_holds_only_its_lookup_sources() {
             Some(&budget),
         )
         .unwrap();
+    let history = Arc::new(history);
     let posting = (&alice[..], &source, &alice[..]).encode();
     check_typed_lookup(&history, &store, &index, &declared, &posting, &blocks, &budget);
     check_pruned_tail_lookups(&store, &head, &index);
@@ -836,7 +837,7 @@ fn check_pruned_tail_lookups(store: &Arc<Store>, head: &crate::finality::Finaliz
         crate::import::index::tests::lookup_outcomes(store, head, index, &lookups),
         [
             "Keys 31..=34: 2 rows",
-            "Events 31..=34: Unavailable MissingHistory { block: 31 }",
+            "Events 31..=34: Request UnknownIndex { block: 31 }",
             "Signers 31..=34: 0 rows",
             "Keys 32..=34: 1 rows",
             "Keys 30..=34: Unavailable MissingParentState { block: 30 }",
@@ -874,8 +875,8 @@ fn check_pruned_lookup_parent(store: &Store, first: &Header, parent: &Header, ke
 
 /// Reads the execution metadata and membership of the same scoped lookup.
 fn check_typed_lookup(
-    history: &crate::import::History,
-    store: &Store,
+    history: &Arc<crate::import::History>,
+    store: &Arc<Store>,
     index: &Entry,
     declared: &crate::runtime::Metadata,
     posting: &[u8],
@@ -894,24 +895,24 @@ fn check_typed_lookup(
         history.lookup_metadata(store, outside..=outside),
         Err(crate::StoreError::MissingHistory { block }) if block == last + 1
     ));
-    let mut membership = Vec::new();
-    history
-        .stream_index(
-            history.wanted(index, blocks.clone(), Occurrence::Keys).unwrap(),
-            history.committed(),
-            16,
-            Some(budget),
-            None,
-            &mut |rows, _postings_charge| {
-                for row in rows {
-                    assert_eq!(row.key(), posting);
-                    let present = crate::file::storage(row.payload())?.is_some();
-                    membership.push((row.block, present));
-                }
-                Ok(true)
-            },
+    let prepared = store
+        .prepare_lookup(
+            Arc::clone(history),
+            index.clone(),
+            Occurrence::Keys,
+            blocks.clone(),
+            budget,
+            &|| true,
         )
         .unwrap();
+    let mut membership = Vec::new();
+    let mut charge = budget.charge(0).unwrap();
+    for row in prepared.rows(&[], usize::MAX, &mut charge, &|| true).unwrap() {
+        let row = row.unwrap();
+        assert_eq!(row.key(), posting);
+        let present = crate::file::storage(row.payload()).unwrap().is_some();
+        membership.push((row.block, present));
+    }
     assert_eq!(membership, [(first, false), (last, true)]);
 }
 

@@ -1168,16 +1168,18 @@ fn served(store: &Arc<Store>) -> Vec<String> {
         .collect::<Vec<_>>();
         for (key, value) in &rows {
             assert_eq!(
-                crate::state::kept::get(
+                crate::state::kept::value(
                     &crate::state::kept::Publication::current(store.core()),
                     &genesis,
-                    Some(number),
-                    None,
-                    None,
-                    key,
+                    number,
+                    &crate::state::kept::Target { child: None, key },
+                    &mut shukuzo_core::memory::Charge::default(),
+                    &mut |found| Ok(found.map(|value| StorageBytes {
+                        hashed: value.hashed,
+                        bytes: value.bytes.into_owned()
+                    })),
                 )
                 .unwrap()
-                .map(|found| found.value)
                 .as_ref(),
                 Some(value)
             );

@@ -208,3 +208,27 @@ pub(crate) fn footer<Fields: Encode>(fields: Fields) -> Vec<u8> {
     footer.extend(crc.to_le_bytes());
     footer
 }
+
+/// Reads the logical occurrences from one native row of a captured Index region.
+pub fn occurrences(
+    history: &crate::import::History,
+    logical: &Entry,
+    family: crate::import::Occurrence,
+    blocks: RangeInclusive<u32>,
+    row: crate::file::Row,
+) -> Result<Vec<crate::file::Row>, StoreError> {
+    let mut rows = Vec::new();
+    let mut names = None;
+    let mut charge = shukuzo_core::memory::Charge::default();
+    let mut cursor = crate::import::index::items::Cursor::try_new(
+        row,
+        blocks,
+        family,
+        crate::generation::Direction::Forward,
+        &mut charge,
+    )?;
+    while let Some(item) = cursor.next(history, logical, &mut names, &mut charge)? {
+        rows.push(item);
+    }
+    Ok(rows)
+}

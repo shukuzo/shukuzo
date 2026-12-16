@@ -925,8 +925,7 @@ fn history(
     [snapshot(&source), snapshot(&receiver)]
 }
 
-/// The rows a query's preparation of the Index `index` over the open `blocks` holds in memory,
-/// after checking it spans exactly `blocks` and serves no file.
+/// The prepared Keys rows and their exact coverage by drained files.
 fn prepared_index(
     store: &Arc<Store>,
     index: &Entry,
@@ -950,13 +949,26 @@ fn prepared_index(
             index.clone(),
             crate::import::Occurrence::Keys,
             blocks.clone(),
-            &[&[]],
             &budget,
             &|| true,
         )
         .unwrap();
     assert_eq!(prepared.blocks(), *blocks);
-    assert_eq!(prepared.files().count(), 0);
+    let keys = Kind::Storage(file::Storage::Changes(
+        crate::import::Occurrence::Keys.entry(index).unwrap(),
+    ));
+    let expected = faults::rows(store)
+        .into_iter()
+        .filter_map(|((kind, from), record)| {
+            if kind != keys {
+                return None;
+            }
+            let last = file::domain(&kind, &record.range).last;
+            let covered = from.max(*blocks.start())..=last.min(*blocks.end());
+            (!covered.is_empty()).then_some(covered)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(prepared.files().map(|(_, range)| range).collect::<Vec<_>>(), expected);
     let mut charge = budget.charge(0).unwrap();
     prepared.rows(&[], usize::MAX, &mut charge, &|| true).unwrap().map(Result::unwrap).collect()
 }
@@ -1268,9 +1280,8 @@ fn drain_publications_are_atomic() {
         paths
     });
     assert_eq!(paths.len(), 2, "drain synchronization census: {sites:?}");
-    // reason: each segment synchronizes both its files, and the drain their directory once,
-    // before recording.
-    assert_eq!(paths.get("crates/store/src/close.rs"), Some(&(2 * u64::from(GENERATIONS) + 1)));
+    // Each generation synchronizes Changes, Merkle and both index files before the directory.
+    assert_eq!(paths.get("crates/store/src/close.rs"), Some(&(4 * u64::from(GENERATIONS) + 1)));
     let database_calls =
         paths.get("crates/store/src/store.rs").copied().expect("drain database synchronization");
     assert!(database_calls >= 2, "two-phase database synchronization per record: {sites:?}");

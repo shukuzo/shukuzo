@@ -14,7 +14,6 @@ bench = false
 
 [dependencies]
 parity-scale-codec.workspace = true
-parking_lot.workspace = true
 redb.workspace = true
 sc-client-api.workspace = true
 sc-client-db = { workspace = true, features = ["test-helpers"] }

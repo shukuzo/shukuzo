@@ -2,21 +2,12 @@ use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use shukuzo_core::extrinsic::table::Signer;
 use shukuzo_core::memory::{Budget, Charge};
 use shukuzo_core::merkle::Entry;
 
-use crate::code::declared::Runtime;
+use crate::StoreError;
 use crate::code::declared::reader::Point;
-use crate::code::history;
 use crate::import::index;
-use crate::{Store, StoreError};
-
-/// The signer declaration for one interval of block bodies.
-pub(crate) struct BodyRun {
-    pub blocks: RangeInclusive<u32>,
-    pub signer: Option<Arc<Signer>>,
-}
 
 pub(crate) type Indices = BTreeMap<Entry, Ranges>;
 
@@ -54,67 +45,6 @@ pub(crate) fn slot<'map, T>(
     Ok(map.get_mut(entry).expect("the schema entry was inserted"))
 }
 
-pub(crate) fn schemas(
-    store: &Store,
-    current: &Arc<crate::store::Committed>,
-    selected: Option<&BTreeSet<Entry>>,
-    blocks: RangeInclusive<u32>,
-    budget: Option<&Arc<Budget>>,
-) -> Result<(Vec<BodyRun>, Indices, Charge), StoreError> {
-    let mut working = crate::import::charge(budget, 0)?;
-    let mut charge = crate::import::charge(budget, 0)?;
-    let mut bodies = Vec::new();
-    let mut indices = Indices::new();
-    for entry in selected.into_iter().flatten().filter(|entry| matches!(entry, Entry::Index(_))) {
-        let _ = slot(&mut indices, entry, &mut charge)?;
-    }
-    if blocks.is_empty() {
-        return Ok((bodies, indices, charge));
-    }
-    let held = history::kept(store.chain(), current, &crate::code::parents(&blocks), &mut working)?;
-    let table = current.read.open_table(crate::code::declared::DECLARATIONS)?;
-    let prepared = current.read.open_table(crate::runtime::PREPARED)?;
-    crate::code::declared::reader::visit(
-        &current.read,
-        &blocks,
-        *blocks.end(),
-        |interval, runtime| {
-            let start = (*interval.start()).max(*blocks.start());
-            let end = (*interval.end()).min(*blocks.end());
-            if start > end {
-                return Ok(true);
-            }
-            for (sub, is_kept) in split_kept(start..=end, &held, &mut working)? {
-                let point = match (is_kept, &runtime) {
-                    (true, Runtime::Read(code)) => {
-                        let state = crate::code::state(*sub.start()).0;
-                        Some(Point::recorded(
-                            &table,
-                            &prepared,
-                            state,
-                            code,
-                            crate::import::charge(budget, 0)?,
-                        )?)
-                    }
-                    _ => None,
-                };
-                record_run(
-                    &blocks,
-                    sub,
-                    point,
-                    selected,
-                    &mut bodies,
-                    &mut indices,
-                    &mut charge,
-                    budget,
-                )?;
-            }
-            Ok(true)
-        },
-    )?;
-    Ok((bodies, indices, charge))
-}
-
 /// The schemas typing `blocks`: genesis by its own code, and each block by the code that executed
 /// it, whose metadata is derived where `runtimes/3` lacks it on the instance that executed the
 /// run's last block in `blocks`, under the `:heappages` that `heap_pages` reads at its parent.
@@ -123,34 +53,24 @@ pub(crate) fn prepared<F: Fn(u32) -> Result<Option<u64>, StoreError>>(
     execution: &[crate::code::Run],
     heap_pages: F,
     blocks: RangeInclusive<u32>,
-) -> Result<(Vec<BodyRun>, Indices), StoreError> {
+) -> Result<Indices, StoreError> {
     let mut charge = Charge::default();
-    let mut bodies = Vec::new();
     let mut indices = Indices::new();
     if blocks.contains(&0) {
         let selected =
             state.iter().find(|run| run.states.contains(&0)).and_then(|run| run.selection.as_ref());
         let point = fresh_point(selected, None, &heap_pages)?;
-        record_run(&blocks, 0..=0, point, None, &mut bodies, &mut indices, &mut charge, None)?;
+        record_run(&blocks, 0..=0, point, None, &mut indices, &mut charge, None)?;
     }
     for crate::code::Run { states: range, selection: selected } in execution {
         let start = range.start().saturating_add(1).max(*blocks.start());
         let end = range.end().saturating_add(1).min(*blocks.end());
         if start <= end {
             let point = fresh_point(selected.as_ref(), crate::code::execution(end), &heap_pages)?;
-            record_run(
-                &blocks,
-                start..=end,
-                point,
-                None,
-                &mut bodies,
-                &mut indices,
-                &mut charge,
-                None,
-            )?;
+            record_run(&blocks, start..=end, point, None, &mut indices, &mut charge, None)?;
         }
     }
-    Ok((bodies, indices))
+    Ok(indices)
 }
 
 fn fresh_point<F: Fn(u32) -> Result<Option<u64>, StoreError>>(
@@ -227,32 +147,15 @@ fn new_ranges(
     Ok(ranges)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one runtime interval updates both body signer runs and index runs under the caller's charge"
-)]
 fn record_run(
     blocks: &RangeInclusive<u32>,
     range: RangeInclusive<u32>,
     mut point: Option<Point<'_>>,
     selected: Option<&BTreeSet<Entry>>,
-    bodies: &mut Vec<BodyRun>,
     indices: &mut Indices,
     charge: &mut Charge,
     budget: Option<&Arc<Budget>>,
 ) -> Result<(), StoreError> {
-    let genesis = range.contains(&0);
-    if genesis {
-        push(bodies, BodyRun { blocks: 0..=0, signer: None }, charge)?;
-    }
-    if !genesis || *range.end() >= 1 {
-        let signer = match point.as_mut() {
-            Some(point) => point.signer(charge)?,
-            None => None,
-        };
-        let signed = if genesis { 1..=*range.end() } else { range.clone() };
-        push(bodies, BodyRun { blocks: signed, signer }, charge)?;
-    }
     let indexed = selected.is_none() || !indices.is_empty();
     if indexed {
         let mut current_charge = crate::import::charge(budget, 0)?;

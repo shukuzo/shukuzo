@@ -10,7 +10,7 @@ use shukuzo_kernel::limits::Depth;
 
 use crate::StoreError;
 use crate::code::declared::{self, Resolved, definition};
-use crate::import::index::{IndexRun, extract};
+use crate::import::index::extract;
 
 /// The declarations at one path, in their recorded order.
 pub(crate) struct TypeDomain {
@@ -229,13 +229,6 @@ fn same_tree<'left, 'right>(
         }
         _ => Ok(left == right),
     }
-}
-
-/// Whether the boundary changes the key encoding on both sides of a declaration.
-pub(crate) fn cuts(older: Option<&IndexRun>, newer: Option<&IndexRun>) -> bool {
-    let (Some(older), Some(newer)) = (older, newer) else { return false };
-    let (Ok(older), Ok(newer)) = (&older.domain, &newer.domain) else { return false };
-    !older.same_encoding(newer)
 }
 
 #[cfg(test)]

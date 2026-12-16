@@ -489,16 +489,6 @@ impl<'publication> Pin<'publication> {
         Pin { identity: Cow::Owned(identity), binding: Cow::Owned(self.binding.into_owned()) }
     }
 
-    /// A key cursor taking this pin's hold, for a cursor outliving the pin.
-    pub(crate) fn into_scan_keys(
-        self,
-        budget: usize,
-        blocks: RangeInclusive<u32>,
-        prefix: Option<Vec<u8>>,
-    ) -> Result<crate::file::raw::paged::rows::KeyRows<'publication>, StoreError> {
-        Ok(crate::file::raw::paged::rows::KeyRows::new(self.into_raw(budget)?, blocks, prefix))
-    }
-
     /// A native reader taking this pin's hold, within its region's own workspace, the region
     /// found once.
     pub(crate) fn into_sized(self) -> Result<crate::file::raw::Pages<'publication>, StoreError> {

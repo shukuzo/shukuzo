@@ -113,14 +113,6 @@ impl Publication {
 
 /// Each key's latest version, a deletion as `None`, in key order.
 type Versions = Vec<(Vec<u8>, Option<StorageBytes<Vec<u8>>>)>;
-/// A value with the charge its allocation follows for as long as it lives.
-#[derive(Debug)]
-pub(crate) struct Charged {
-    /// The value.
-    pub value: StorageBytes<Vec<u8>>,
-    /// The charge the value's allocation follows.
-    pub charge: Charge,
-}
 /// The main entry at the lower bound, shared by entry selection and inventory positioning.
 pub(crate) fn entry_from_bounds<'bounds>(
     bounds: &(Bound<&'bounds [u8]>, Bound<&'bounds [u8]>),
@@ -883,36 +875,6 @@ pub(crate) fn child_held(
         &mut Charge::default(),
         &mut |value| Ok(value.is_some()),
     )
-}
-
-/// The value at `key` after `block`, which the caller holds leased, answered from the flat tables
-/// or from history.
-pub(crate) fn get(
-    publication: &Publication,
-    chain: &H256,
-    block: Option<u32>,
-    budget: Option<&Arc<Budget>>,
-    child: Option<&ChildInfo>,
-    key: &[u8],
-) -> Result<Option<Charged>, StoreError> {
-    let Some(block) = block else { return Ok(None) };
-    let mut charge = crate::import::charge(budget, 0)?;
-    let value = value(
-        publication,
-        chain,
-        block,
-        &Target { child, key },
-        &mut Charge::default(),
-        &mut |found| {
-            let Some(StorageBytes { hashed, bytes }) = found else { return Ok(None) };
-            charge.grow(match &bytes {
-                Cow::Borrowed(bytes) => bytes.len(),
-                Cow::Owned(bytes) => bytes.capacity(),
-            })?;
-            Ok(Some(StorageBytes { hashed, bytes: bytes.into_owned() }))
-        },
-    )?;
-    Ok(value.map(|value| Charged { value, charge }))
 }
 
 /// The merkle values after `block`, reconstructed and checked against its header's `root`.
@@ -1723,16 +1685,20 @@ pub(crate) mod tests {
     }
 
     fn get(store: &crate::Store, number: u32, key: &[u8]) -> Option<StorageBytes<Vec<u8>>> {
-        crate::state::kept::get(
+        value(
             &Publication::current(store.core()),
             &store.chain().genesis_hash(),
-            Some(number),
-            None,
-            None,
-            key,
+            number,
+            &Target { child: None, key },
+            &mut Charge::default(),
+            &mut |found| {
+                Ok(found.map(|value| StorageBytes {
+                    hashed: value.hashed,
+                    bytes: value.bytes.into_owned(),
+                }))
+            },
         )
         .unwrap()
-        .map(|Charged { value, charge: _charge }| value)
     }
 
     fn rows(
@@ -1786,14 +1752,14 @@ pub(crate) mod tests {
         }])
         .unwrap();
         let genesis = store.chain().genesis_hash();
-        let get = |block: Option<u32>, child: Option<&ChildInfo>, key: &[u8]| {
-            crate::state::kept::get(
+        let get = |block, child: Option<&ChildInfo>, key: &[u8]| {
+            value(
                 &Publication::current(store.core()),
                 &genesis,
                 block,
-                None,
-                child,
-                key,
+                &Target { child, key },
+                &mut Charge::default(),
+                &mut |found| Ok(found.is_some()),
             )
         };
         let next = |block: Option<u32>, child: Option<&ChildInfo>| {
@@ -1822,10 +1788,10 @@ pub(crate) mod tests {
             )
             .unwrap()
         };
-        let error = get(Some(100), None, b"present").unwrap_err();
+        let error = get(100, None, b"present").unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::Unavailable);
         assert!(matches!(error, StoreError::MissingHistory { block: 100 }), "{error:?}");
-        let absent = get(Some(100), None, b"absent").unwrap_err();
+        let absent = get(100, None, b"absent").unwrap_err();
         assert_eq!(absent.kind(), crate::ErrorKind::Unavailable);
         assert!(matches!(absent, StoreError::MissingHistory { block: 100 }), "{absent:?}");
         assert_eq!(absent.to_string(), error.to_string());
@@ -1840,7 +1806,7 @@ pub(crate) mod tests {
         assert!(cursor.rows.is_none());
         drop(cursor);
         let child = ChildInfo::new_default(b"absent-child");
-        let absent_child = get(Some(100), Some(&child), b"key").unwrap_err();
+        let absent_child = get(100, Some(&child), b"key").unwrap_err();
         assert_eq!(absent_child.kind(), crate::ErrorKind::Unavailable);
         assert!(
             matches!(absent_child, StoreError::MissingHistory { block: 100 }),
@@ -1851,7 +1817,6 @@ pub(crate) mod tests {
             next(Some(100), Some(&child)).unwrap_err().kind(),
             crate::ErrorKind::Unavailable
         );
-        assert!(get(None, None, b"present").unwrap().is_none());
         assert!(next(None, None).unwrap().is_none());
     }
 
@@ -1888,13 +1853,13 @@ pub(crate) mod tests {
         }
         let child = ChildInfo::new_default(b"absent-child");
         assert!(100 < store.core().published.load().published.drained());
-        let error = crate::state::kept::get(
+        let error = value(
             &Publication::current(store.core()),
             &store.chain().genesis_hash(),
-            Some(100),
-            None,
-            Some(&child),
-            b"key",
+            100,
+            &Target { child: Some(&child), key: b"key" },
+            &mut Charge::default(),
+            &mut |found| Ok(found.is_some()),
         )
         .unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::Unavailable);
@@ -1931,13 +1896,13 @@ pub(crate) mod tests {
         write.commit().unwrap();
         let expected = StoreError::MissingHistory { block: 100 }.to_string();
         for key in [b"hashed".as_slice(), b"inline", b"other", b"absent"] {
-            let error = crate::state::kept::get(
+            let error = value(
                 &Publication::current(store.core()),
                 &store.chain().genesis_hash(),
-                Some(100),
-                None,
-                None,
-                key,
+                100,
+                &Target { child: None, key },
+                &mut Charge::default(),
+                &mut |found| Ok(found.is_some()),
             )
             .unwrap_err();
             assert_eq!(
@@ -2249,55 +2214,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn point_get_moves_its_payload() {
-        let code = crate::import::tests::kept::runtime_with_padding();
-        let (_directory, store, _) = crate::import::tests::kept::history([
-            code.clone(),
-            code.clone(),
-            code.clone(),
-            code.clone(),
-        ]);
-        {
-            let _closing = store.import_lock().upgradable_read();
-            assert!(store.close().unwrap().is_some());
-        }
-        let number = 4094;
-        let key = sp_storage::well_known_keys::CODE;
-        let value = code;
-        let get = || {
-            crate::state::kept::get(
-                &Publication::current(store.core()),
-                &store.chain().genesis_hash(),
-                Some(number),
-                None,
-                None,
-                key,
-            )
-            .unwrap()
-            .unwrap()
-        };
-        let (Charged { value: found, charge }, first_bytes) = crate::tests::allocated_bytes(get);
-        let (Charged { value: warmed, charge: warmed_charge }, warm_peak) =
-            crate::tests::allocated(get);
-        assert_eq!(found.bytes, *value);
-        assert_eq!(warmed.bytes, *value);
-        assert!(
-            first_bytes < 5 * value.len() + key.len(),
-            "first point read allocated {first_bytes} bytes for {} value bytes",
-            value.len()
-        );
-        assert!(
-            warm_peak < 2 * value.len() + key.len(),
-            "point reads allocated {first_bytes} bytes first and {warm_peak} warmed beside its {} byte payload and {} byte key",
-            value.len(),
-            key.len()
-        );
-        assert!(charge.bytes() >= found.bytes.capacity());
-        assert!(warmed_charge.bytes() >= warmed.bytes.capacity());
-        drop(((found, charge), (warmed, warmed_charge)));
-    }
-
-    #[test]
     fn absent_child_needs_no_older_child_changes() {
         let code = crate::import::tests::kept::runtime(false);
         let (_directory, store, _) =
@@ -2336,16 +2252,15 @@ pub(crate) mod tests {
         assert_eq!(state.child_storage_hash(&child, b"key").unwrap(), None);
         assert!(!state.exists_child_storage(&child, b"key").unwrap());
         assert!(
-            crate::state::kept::get(
+            !value(
                 &Publication::current(store.core()),
                 &store.chain().genesis_hash(),
-                Some(4094),
-                None,
-                Some(&child),
-                b"key"
+                4094,
+                &Target { child: Some(&child), key: b"key" },
+                &mut Charge::default(),
+                &mut |found| Ok(found.is_some()),
             )
             .unwrap()
-            .is_none()
         );
     }
 
@@ -3741,156 +3656,5 @@ pub(crate) mod tests {
     fn recent_point_reads_do_not_depend_on_segment_count() {
         assert_eq!(recent_point_reads(1), 1);
         assert_eq!(recent_point_reads(127), 1);
-    }
-
-    /// The charge of an entry's merge over `sources` segments of one indexed file range, the
-    /// heap its iteration allocated at its peak beyond what the page cache charged itself, and
-    /// its rows.
-    fn merged(sources: u32) -> (usize, usize, usize) {
-        let interval = limits::SEGMENT_BLOCKS;
-        let prefix = [0x5E_u8; 32];
-        let key = |index: u32| [prefix.as_slice(), &index.to_be_bytes()].concat();
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store =
-            segments(directory.path(), sources, vec![(key(0), Some(vec![0; 4]))], |_, first| {
-                (0..8)
-                    .flat_map(|index| {
-                        (first..first + interval).step_by(4).map(move |block| (index, block))
-                    })
-                    .map(|(index, block)| {
-                        crate::close::tests::change(
-                            KeyRef::Storage { child: None, key: &key(index) },
-                            block,
-                            Some(StorageBytes::inline(&[index as u8; 64])),
-                        )
-                        .unwrap()
-                    })
-                    // A long value, written in every segment.
-                    .chain(core::iter::once(
-                        crate::close::tests::change(
-                            KeyRef::Storage { child: None, key: &key(8) },
-                            first + 1,
-                            Some(StorageBytes::inline(&vec![first as u8; 1 << 20])),
-                        )
-                        .unwrap(),
-                    ))
-                    .collect()
-            });
-        let start = sources * interval;
-        let entry = Entry::Main(Entry::of(&prefix).into_owned());
-        let published = store.core().published.load_full();
-        assert!(published.published.indexes.contains_key(&start));
-        let budget = Arc::new(Budget::try_new(1 << 30).unwrap());
-        let (mut merge, charge) = crate::close::merge::Merge::entry(
-            &store.chain().genesis_hash(),
-            &entry,
-            None,
-            start..=2 * start - 1,
-            &crate::close::merge::Selection::new(&published, crate::pin::Pin::owned),
-            Some(&budget),
-        )
-        .unwrap();
-        // The page cache keeps the pages a read decodes within the bytes it charges itself. It
-        // only grows while a row is built and is emptied after each, so a row's peak is held to
-        // the merge's charge beside the cache's charge once the row is built, and the rest is the
-        // merge's share.
-        store.core().cache.clear();
-        let (mut peak, mut share) = (0, 0);
-        let (rows, _) = crate::tests::allocated(|| {
-            merge
-                .by_ref()
-                .map(Result::unwrap)
-                .inspect(|_| {
-                    let (row, cached) =
-                        (crate::tests::peak(), store.core().cache.payload() as usize);
-                    assert!(
-                        row <= charge.bytes() + cached,
-                        "{row} > {} charged by the merge and {cached} by the page cache",
-                        charge.bytes()
-                    );
-                    (peak, share) = (peak.max(row), share.max(row.saturating_sub(cached)));
-                    store.core().cache.clear();
-                    crate::tests::reset_peak();
-                })
-                .filter(|row| row.key().starts_with(&prefix))
-                .count()
-        });
-        assert!(peak > share, "the page cache kept the pages a row decoded");
-        (charge.bytes(), share, rows)
-    }
-
-    /// A merge reads an indexed range's segments as one input: its charge is the same at 1, 32
-    /// and 127 segments, each writing a key's 1 MiB value, and covers what its iteration
-    /// allocates.
-    #[test]
-    fn merge_workspace_is_independent_of_segment_count() {
-        let (charge, peak, rows) = merged(1);
-        assert_eq!(rows, 8 * 8 + 1);
-        assert!(peak <= charge, "{peak} > {charge}");
-        for sources in [32, 127] {
-            let (held, peak, rows) = merged(sources);
-            assert_eq!(rows, (8 * 8 + 1) * sources as usize);
-            assert_eq!(held, charge, "{sources} segments");
-            assert!(peak <= held, "{sources} segments: {peak} > {held}");
-        }
-    }
-
-    /// An indexed range's input returns rows within the charge it took for one segment's reader
-    /// and row: four incompressible 1 MiB versions of one key in one segment merge within it.
-    #[test]
-    fn indexed_merge_rows_fit_their_charge() {
-        let interval = limits::SEGMENT_BLOCKS;
-        let prefix = [0x6B_u8; 32];
-        let key = [prefix.as_slice(), b"large"].concat();
-        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
-        let mut incompressible = move || {
-            (0..1 << 20)
-                .map(|_| {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    state as u8
-                })
-                .collect::<Vec<u8>>()
-        };
-        let directory = shukuzo_test_utils::directory::scratch();
-        let store =
-            segments(directory.path(), 1, vec![(key.clone(), Some(vec![0; 4]))], |_, first| {
-                (0..4)
-                    .map(|version| {
-                        crate::close::tests::change(
-                            KeyRef::Storage { child: None, key: &key },
-                            first + 2 * version + 1,
-                            Some(StorageBytes::inline(&incompressible())),
-                        )
-                        .unwrap()
-                    })
-                    .collect()
-            });
-        let entry = Entry::Main(Entry::of(&prefix).into_owned());
-        let published = store.core().published.load_full();
-        assert!(published.published.indexes.contains_key(&interval));
-        let budget = Arc::new(Budget::try_new(1 << 30).unwrap());
-        let (mut merge, charge) = crate::close::merge::Merge::entry(
-            &store.chain().genesis_hash(),
-            &entry,
-            None,
-            interval..=2 * interval - 1,
-            &crate::close::merge::Selection::new(&published, crate::pin::Pin::owned),
-            Some(&budget),
-        )
-        .unwrap();
-        store.core().cache.clear();
-        let (rows, peak) = crate::tests::allocated(|| {
-            merge
-                .by_ref()
-                .map(Result::unwrap)
-                .inspect(|_| store.core().cache.clear())
-                .filter(|row| row.key() == key.as_slice())
-                .count()
-        });
-        assert_eq!(rows, 4);
-        let charge = charge.bytes();
-        assert!(peak <= charge, "{peak} > {charge}");
     }
 }

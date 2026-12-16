@@ -316,7 +316,7 @@ pub struct KeyRows<'file> {
     from_key: Bound<Vec<u8>>,
     to_key: Bound<Vec<u8>>,
     latest: bool,
-    exact: bool,
+    exact: Option<Direction>,
     keyed: Keyed,
 }
 
@@ -521,7 +521,7 @@ impl<'file> KeyRows<'file> {
             from_key: Bound::Unbounded,
             to_key: Bound::Unbounded,
             latest: false,
-            exact: false,
+            exact: None,
             keyed: Keyed::default(),
         }
     }
@@ -537,14 +537,14 @@ impl<'file> KeyRows<'file> {
     }
 
     pub(crate) fn seek_key(&mut self, from: Bound<Vec<u8>>) {
-        self.exact = false;
+        self.exact = None;
         self.from_key = from;
         self.to_key = Bound::Unbounded;
         self.reset_keyed();
     }
 
-    pub(crate) fn seek_versions(&mut self, key: Vec<u8>) {
-        self.exact = true;
+    pub(crate) fn seek_versions(&mut self, key: Vec<u8>, direction: Direction) {
+        self.exact = Some(direction);
         self.from_key = Bound::Included(key.clone());
         self.to_key = Bound::Included(key);
         self.reset_keyed();
@@ -674,7 +674,7 @@ impl<'file> KeyRows<'file> {
 
     /// The walk position of the first run at or after the cursor's key bound and prefix.
     fn start(&mut self) -> Result<Option<At>, StoreError> {
-        if self.exact {
+        if self.exact.is_some() {
             // reason: seek_versions sets the exact key and its inclusive lower bound together.
             let Bound::Included(key) = &self.from_key else {
                 unreachable!("an exact cursor has an inclusive key bound")
@@ -726,7 +726,7 @@ impl<'file> KeyRows<'file> {
     fn skip_run(&mut self) {
         self.keyed.next = None;
         if let Some(run) = self.keyed.run.take() {
-            self.keyed.at = if self.exact { None } else { run.next };
+            self.keyed.at = if self.exact.is_some() { None } else { run.next };
             self.keyed.index = 0;
             if self.keyed.at.is_none() {
                 self.keyed.done = true;
@@ -738,9 +738,13 @@ impl<'file> KeyRows<'file> {
         let domain = self.pages.descriptor().domain;
         let first = domain.first;
         let (start, end) = (*self.blocks.start(), *self.blocks.end());
-        if self.latest {
-            let span = end.checked_sub(first)?;
-            let index = run.from(u64::from(span) + 1, domain).checked_sub(1)?;
+        if self.latest || self.exact == Some(Direction::Reverse) {
+            let after = if self.keyed.index == 0 {
+                run.from(u64::from(end.checked_sub(first)?) + 1, domain)
+            } else {
+                self.keyed.index
+            };
+            let index = after.checked_sub(1)?;
             let (offset, len) = run.version(index, domain);
             let block = first + offset;
             return if self.blocks.contains(&block) {
@@ -878,15 +882,17 @@ impl<'file> KeyRows<'file> {
 
     fn consume(&mut self, next: &Next) {
         self.keyed.next = None;
-        if self.latest {
+        if self.latest || (self.exact == Some(Direction::Reverse) && next.index == 0) {
             self.skip_run();
+        } else if self.exact == Some(Direction::Reverse) {
+            self.keyed.index = next.index;
         } else {
             self.keyed.index = next.index + 1;
         }
     }
 
     fn read_key<R: StorageRow>(&mut self, allowance: usize) -> Result<Vec<R>, StoreError> {
-        let limit = if self.exact { 1 } else { raw::paged::ROWS };
+        let limit = if self.exact.is_some() { 1 } else { raw::paged::ROWS };
         let output = allowance.saturating_sub(self.key_scan_bytes()?);
         let mut rows = Vec::new();
         let mut used: usize = 0;
@@ -1551,7 +1557,7 @@ mod tests {
                 32..=63,
                 None,
             );
-            rows.seek_versions(key.to_vec());
+            rows.seek_versions(key.to_vec(), crate::generation::Direction::Forward);
             let mut actual = Vec::new();
             while let Some(required) = rows.required().unwrap() {
                 for row in rows.read(required).unwrap().unwrap() {

@@ -157,6 +157,11 @@ struct OverlayEntry {
         reason = "the block must not keep its payload alive, and an index into a `Vec` cannot tell whether the allocation is gone"
     )]
     slot: std::sync::Weak<Changes>,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the finalized commit supplies one result to every reader of this held block"
+    )]
+    occurrences: OnceLock<crate::import::index::Block>,
     changes: arc_swap::ArcSwapOption<Changes>,
     /// None for a block over a state the store keeps no tries of, which no branch holds.
     head: Option<crate::nodes::head::Head>,
@@ -221,13 +226,27 @@ impl BlockOverlay {
         changes: Arc<Changes>,
         head: Option<crate::nodes::head::Head>,
     ) -> Self {
+        #[expect(
+            clippy::disallowed_types,
+            reason = "the cell that the `occurrences` field declares"
+        )]
+        let occurrences = OnceLock::new();
         Self(Arc::new(OverlayEntry {
             number: changes.number(),
             slot: Arc::downgrade(&changes),
+            occurrences,
             changes: arc_swap::ArcSwapOption::from(Some(changes)),
             head,
             rows,
         }))
+    }
+
+    pub(crate) fn finalize(&self, rows: crate::import::index::Block) {
+        drop(self.0.occurrences.set(rows));
+    }
+
+    pub(crate) fn occurrences(&self) -> &crate::import::index::Block {
+        self.0.occurrences.get().expect("only committed blocks enter a generation")
     }
 
     /// The tries of the block's state.

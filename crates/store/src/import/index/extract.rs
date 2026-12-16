@@ -357,3 +357,6 @@ pub(crate) fn alignment_error(error: AlignmentError) -> StoreError {
         | AlignmentError::OutsideDomain) => StoreError::InvalidIndexDomain(Arc::new(cause)),
     }
 }
+
+#[cfg(test)]
+mod tests;

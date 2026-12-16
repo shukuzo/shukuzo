@@ -1178,6 +1178,7 @@ fn compare<
         lost: continued.lost.clone(),
         head: None,
         rewritten: continued.rewritten,
+        inserted: continued.inserted.clone(),
     };
     assert_eq!(continued.root, direct.root, "continued root");
     assert!(continued.main == direct.main, "continued rows");

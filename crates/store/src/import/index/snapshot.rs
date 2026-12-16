@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use shukuzo_core::memory::{Budget, Charge};
 
+use crate::StoreError;
 use crate::file::raw::{self, Presence};
-use crate::{Store, StoreError};
 
 const IO_BUFFER: usize = 8 << 10;
 /// Bytes that open a run term: the key length, the block and the presence flag.
@@ -361,7 +361,6 @@ pub(crate) struct RunBuilder {
     bytes: usize,
     limit: usize,
     runs: Vec<Run>,
-    refusal: Option<StoreError>,
     /// Where full batches spill and how many runs one merge reads; none for a builder that
     /// never spills.
     scratch: Option<Scratch>,
@@ -372,17 +371,6 @@ pub(crate) struct RunBuilder {
 }
 
 impl RunBuilder {
-    /// A builder that spills to the store's pending directory past `BATCH_BYTES`.
-    pub(crate) fn try_new(
-        store: &Store,
-        point: u32,
-        budget: Option<&Arc<Budget>>,
-        lease: Arc<crate::store::Lease>,
-    ) -> Result<Self, StoreError> {
-        let scratch = Scratch { directory: store.pending()?, fan_in: store.core().scratch_fan_in };
-        Self::new_in(scratch, point, budget, lease)
-    }
-
     pub(crate) fn new_in(
         scratch: Scratch,
         point: u32,
@@ -406,7 +394,6 @@ impl RunBuilder {
             bytes: 0,
             limit: usize::MAX,
             runs: Vec::new(),
-            refusal: None,
             scratch: None,
             charge: crate::import::charge(budget, 0)?,
             lease,
@@ -419,25 +406,8 @@ impl RunBuilder {
         self.point
     }
 
-    pub(crate) const fn refused(&self) -> bool {
-        self.refusal.is_some()
-    }
-
-    pub(crate) fn refuse(&mut self, error: StoreError) {
-        if self.refusal.is_none() {
-            self.refusal = Some(error);
-            let held = self.charge.bytes();
-            self.rows = Vec::new();
-            self.bytes = 0;
-            self.charge.shrink(held);
-        }
-    }
-
     /// Adds one row; of rows with one key and block, the last added wins.
     pub(crate) fn push(&mut self, row: raw::Row) -> Result<(), StoreError> {
-        if self.refused() {
-            return Ok(());
-        }
         let bytes = row.capacity();
         let held = bytes.checked_add(size_of::<raw::Row>()).ok_or(StoreError::SizeOverflow)?;
         if held > self.limit.saturating_sub(self.bytes) && !self.rows.is_empty() {
@@ -453,17 +423,7 @@ impl RunBuilder {
         Ok(())
     }
 
-    pub(crate) fn extend(&mut self, rows: Vec<raw::Row>) -> Result<(), StoreError> {
-        for row in rows {
-            self.push(row)?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn finish(mut self) -> Result<Runs, StoreError> {
-        if let Some(error) = self.refusal.take() {
-            return Err(error);
-        }
         sort(&mut self.rows, &mut self.charge)?;
         let runs = match &self.scratch {
             Some(Scratch { directory, fan_in }) => {
@@ -528,11 +488,6 @@ impl Runs {
     ) -> Result<Box<dyn Iterator<Item = Result<raw::Row, StoreError>> + 'runs>, StoreError> {
         Ok(terms_to_rows(self.source.terms(self.charge.budget())?, allowance))
     }
-
-    /// The sorted rows still in memory, every row when nothing spilled.
-    pub(crate) fn rows(&self) -> &[raw::Row] {
-        &self.source.rows
-    }
 }
 
 fn terms_to_rows<'rows>(
@@ -564,36 +519,6 @@ impl<'sorted> Leaf<'sorted> {
             Leaf::Rows(rows) => {
                 rows.next().map(|row| Term::try_new(Cow::Borrowed(row), source)).transpose()
             }
-        }
-    }
-}
-
-pub(crate) enum Rows<'rows> {
-    #[cfg(test)]
-    Slice(&'rows [crate::import::Row]),
-    Runs {
-        runs: &'rows Runs,
-    },
-}
-
-impl<'rows> Rows<'rows> {
-    pub(crate) fn native(
-        &self,
-        allowance: usize,
-    ) -> Result<Box<dyn Iterator<Item = Result<raw::Row, StoreError>> + 'rows>, StoreError> {
-        match self {
-            #[cfg(test)]
-            Self::Slice(rows) => {
-                Ok(Box::new((*rows).iter().map(move |crate::import::Row { key, block, value }| {
-                    raw::storage(
-                        key,
-                        *block,
-                        value.as_ref().map(shukuzo_core::merkle::StorageBytes::as_slice),
-                        allowance,
-                    )
-                })))
-            }
-            Self::Runs { runs } => (*runs).indexed_rows(allowance),
         }
     }
 }
@@ -651,7 +576,13 @@ pub(crate) mod tests {
             let _files = store.core().files.read();
             store.core().lease(0)
         };
-        let mut ordered = RunBuilder::try_new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
+        let mut ordered = RunBuilder::new_in(
+            Scratch { directory: store.pending().unwrap(), fan_in: store.core().scratch_fan_in },
+            11,
+            Some(&budget),
+            Arc::new(lease),
+        )
+        .unwrap();
         ordered.scratch.as_mut().unwrap().fan_in = 1;
         let term = |value: u8| (vec![value], Entry::Extrinsics, vec![0_u8]).encode();
         let row = |value, block, present: bool| {
@@ -690,7 +621,13 @@ pub(crate) mod tests {
             let _files = store.core().files.read();
             store.core().lease(0)
         };
-        let mut ordered = RunBuilder::try_new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
+        let mut ordered = RunBuilder::new_in(
+            Scratch { directory: store.pending().unwrap(), fan_in: store.core().scratch_fan_in },
+            11,
+            Some(&budget),
+            Arc::new(lease),
+        )
+        .unwrap();
         ordered.scratch.as_mut().unwrap().fan_in = 2;
         assert_eq!(ordered.charge.bytes(), 0);
         for batch in 0..batches {
@@ -732,8 +669,16 @@ pub(crate) mod tests {
                 let _files = store.core().files.read();
                 store.core().lease(0)
             };
-            let mut ordered =
-                RunBuilder::try_new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
+            let mut ordered = RunBuilder::new_in(
+                Scratch {
+                    directory: store.pending().unwrap(),
+                    fan_in: store.core().scratch_fan_in,
+                },
+                11,
+                Some(&budget),
+                Arc::new(lease),
+            )
+            .unwrap();
             ordered.scratch.as_mut().unwrap().fan_in = fan_in;
             for (batch, present) in [true, false, true, false].into_iter().enumerate() {
                 let expected = raw::storage(
@@ -762,7 +707,13 @@ pub(crate) mod tests {
             let _files = store.core().files.read();
             store.core().lease(0)
         };
-        let mut ordered = RunBuilder::try_new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
+        let mut ordered = RunBuilder::new_in(
+            Scratch { directory: store.pending().unwrap(), fan_in: store.core().scratch_fan_in },
+            11,
+            Some(&budget),
+            Arc::new(lease),
+        )
+        .unwrap();
         let row = |present: bool| {
             raw::storage(
                 b"term",
@@ -806,7 +757,13 @@ pub(crate) mod tests {
             let _files = store.core().files.read();
             store.core().lease(0)
         };
-        let mut ordered = RunBuilder::try_new(&store, 11, Some(&budget), Arc::new(lease)).unwrap();
+        let mut ordered = RunBuilder::new_in(
+            Scratch { directory: store.pending().unwrap(), fan_in: store.core().scratch_fan_in },
+            11,
+            Some(&budget),
+            Arc::new(lease),
+        )
+        .unwrap();
         ceiling.store(ordered.charge.bytes(), atomic::Ordering::Relaxed);
         assert!(ordered.push(key(&[1], 11)).is_err());
 
@@ -834,7 +791,13 @@ pub(crate) mod tests {
             let _files = store.core().files.read();
             store.core().lease(0)
         };
-        let mut ordered = RunBuilder::try_new(&store, 11, Some(&normal), Arc::new(lease)).unwrap();
+        let mut ordered = RunBuilder::new_in(
+            Scratch { directory: store.pending().unwrap(), fan_in: store.core().scratch_fan_in },
+            11,
+            Some(&normal),
+            Arc::new(lease),
+        )
+        .unwrap();
         ordered.batch(&[key(&[1], 11)]).unwrap();
         let buffer = Arc::new(
             Budget::with_reservation(32 << 20, |used| {

@@ -14,8 +14,21 @@ pub enum Occurrence {
     Signers,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Floor {
+    State,
+    Bodies,
+}
+
 impl Occurrence {
     pub(crate) const ALL: [Self; 3] = [Self::Events, Self::Keys, Self::Signers];
+
+    pub(crate) const fn floor(self) -> Floor {
+        match self {
+            Self::Events | Self::Keys => Floor::State,
+            Self::Signers => Floor::Bodies,
+        }
+    }
 
     /// The stored region holding these occurrences of the logical Index entry `logical`.
     pub(crate) fn entry(self, logical: &Entry) -> Result<Entry, StoreError> {
@@ -26,7 +39,7 @@ impl Occurrence {
         Ok(Entry::Index(Path { segments }))
     }
 
-    const fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Events => "events",
             Self::Keys => "keys",

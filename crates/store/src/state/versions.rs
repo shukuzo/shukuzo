@@ -567,7 +567,7 @@ impl VersionCursor {
                     self.blocks.clone(),
                     None,
                 );
-                rows.seek_versions(self.key.clone());
+                rows.seek_versions(self.key.clone(), crate::generation::Direction::Forward);
                 if let Some(number) = rows.version()? {
                     next = Some(match next {
                         Some(prior) => number.min(prior),

@@ -690,14 +690,7 @@ pub(crate) fn owned(
 /// The payload bytes of a present empty value, the longer of the two presence payloads.
 pub(crate) const PRESENCE_BYTES: usize = 5;
 
-/// Whether a key is a member: in an index's membership, or held by an index row.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Presence {
-    /// The key is not a member; its index row is a deletion.
-    Absent,
-    /// The key is a member; its index row holds an empty value.
-    Present,
-}
+pub(crate) use shukuzo_kernel::blocks::Presence;
 
 /// The storage row of `key` holding an empty value when [`Presence::Present`], or a deletion. The
 /// key's buffer becomes the row's, so a caller that reserves [`PRESENCE_BYTES`] more moves no byte.

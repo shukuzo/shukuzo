@@ -91,11 +91,6 @@ impl Generation {
         self.map.store(next.map.swap(None));
     }
 
-    /// Every block's changes, in block order, or none once the drain cleared the generation.
-    pub(crate) fn payloads(&self) -> Option<Vec<Arc<Changes>>> {
-        self.map.load_full().map(|root| root.sources().payloads())
-    }
-
     pub(crate) fn source(&self) -> Option<Arc<crate::state::Lineage>> {
         self.map.load_full().map(|root| Arc::clone(&root.source))
     }
@@ -680,7 +675,8 @@ pub(crate) mod tests {
             Lookup::Found(Some(StorageBytes::inline(vec![])))
         );
         assert_eq!(storage_at(&generation, Some(b"missing"), b"a", 10), Lookup::Absent);
-        let rows: u32 = generation.payloads().unwrap().iter().map(|changes| changes.items()).sum();
+        let rows: u32 =
+            generation.source().unwrap().changes().iter().map(|changes| changes.items()).sum();
         assert_eq!(rows, 12);
         let _ = generation.clear();
         // The receiver in storage_at would also fail if the cleared generation called it.
@@ -928,7 +924,7 @@ pub(crate) mod tests {
         let weak = Arc::downgrade(&changes);
         let generation = Generation::new(Arc::new(Event::new()));
         generation.append(&[Arc::clone(&changes)]).unwrap();
-        let payloads = generation.payloads().unwrap();
+        let payloads = generation.source().unwrap().payloads();
         assert!(payloads.len() == 1 && Arc::ptr_eq(&payloads[0], &changes));
         drop((payloads, changes));
         let old = generation.map.load_full().unwrap();
@@ -941,7 +937,13 @@ pub(crate) mod tests {
             Some(crate::nodes::head::Head::default()),
         )]);
         let rows = |generation: &Generation| {
-            generation.payloads().unwrap().iter().map(|changes| changes.items()).sum::<u32>()
+            generation
+                .source()
+                .unwrap()
+                .changes()
+                .iter()
+                .map(|changes| changes.items())
+                .sum::<u32>()
         };
         assert_eq!(rows(&generation), 6);
         assert_eq!(rows(&next), 12);

@@ -200,7 +200,7 @@ fn first(store: &Store) -> Option<u32> {
 }
 
 #[test]
-fn closing_and_fill_agree_on_index_membership() {
+fn drain_records_each_available_membership_interval() {
     let (_recorded, recorded) = recorded(BELOW_STARTING, None, 5 * BELOW_FILE + 1);
     let store = &recorded.store;
     let indices = || {
@@ -242,19 +242,6 @@ fn closing_and_fill_agree_on_index_membership() {
         kind,
         crate::file::Kind::Storage(crate::file::Storage::Snapshot(_))
     )));
-    let rows = expected
-        .keys()
-        .map(|(kind, from)| crate::close::tests::index_rows(store, kind, *from))
-        .collect::<Vec<_>>();
-    readiness::forget(store, &expected.keys().cloned().collect::<Vec<_>>());
-    readiness::fill(store).unwrap();
-    for ((kind, from), expected) in expected.keys().zip(rows) {
-        assert_eq!(
-            crate::close::tests::index_rows(store, kind, *from),
-            expected,
-            "{kind:?} from {from}"
-        );
-    }
     assert_eq!(indices(), expected);
 }
 

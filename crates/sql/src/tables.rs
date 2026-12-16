@@ -1902,7 +1902,7 @@ fn signer_postings(
         let postings = if indexed {
             Some(lookup::Prepared::try_new(
                 statement,
-                entry.clone(),
+                &entry,
                 Occurrence::Signers,
                 &literal,
                 span.clone(),

@@ -9830,7 +9830,6 @@ name = "shukuzo-store_bench"
 version = "0.1.0"
 dependencies = [
  "parity-scale-codec",
- "parking_lot 0.12.5",
  "redb",
  "sc-client-api",
  "sc-client-db",

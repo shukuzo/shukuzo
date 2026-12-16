@@ -134,6 +134,14 @@ impl FinalizedReimport<'_> {
                 *version,
                 body,
             )?);
+            let number = self.header.number;
+            crate::close::occurrences::bodies(
+                store,
+                staging.path(),
+                number..=number,
+                core::iter::once((number, crate::import::index::Body::Encoded(body))),
+                &mut written,
+            )?;
         }
         self.preparation = Some((staging, written, appended));
         Ok(())
@@ -590,21 +598,20 @@ fn fold_input(
     input: FinalizingInput,
 ) -> Result<Finalizing, StoreError> {
     let block = &input.block;
-    let bodies = (&input.body, &block.body);
-    let ((Some(_), _) | (None, Some(_)), Some((held, version))) = (bodies, &block.state) else {
+    let Some((held, version)) = &block.state else {
         return Err(StoreError::InvalidBlock { hash: block.hash });
+    };
+    let body = match (input.body, &block.body) {
+        (Some(body), _) => (body, Some(*version)),
+        (None, Some(body)) => (Arc::clone(body), None),
+        (None, None) => return Err(StoreError::InvalidBlock { hash: block.hash }),
     };
     let previous = authorities.set_id();
     let finalized = authorities.follow(&block.header, input.proof.as_deref(), set_id, voters)?;
     if authorities.set_id() != previous {
         changes.push((previous, block.header.number));
     }
-    Ok(Finalizing {
-        held: Arc::clone(held),
-        body: input.body.map(|body| (body, *version)),
-        blob: input.blob,
-        finalized,
-    })
+    Ok(Finalizing { held: Arc::clone(held), body, blob: input.blob, finalized })
 }
 
 #[expect(
@@ -1496,10 +1503,15 @@ impl Store {
         for block in chain.iter().rev().take(count) {
             // reason: `sc-client-db` stops canonicalizing at the first block without state
             // (`lib.rs:1453-1459`); the bound commits up to a block held without state or body.
-            let (Some((held, _)), Some(_)) = (&block.state, &block.body) else { break };
+            let (Some((held, _)), Some(body)) = (&block.state, &block.body) else { break };
             let finalized =
                 crate::finality::Finalized::retained(&block.header, &block.hash, None, None)?;
-            blocks.push(Finalizing { held: Arc::clone(held), body: None, blob: None, finalized });
+            blocks.push(Finalizing {
+                held: Arc::clone(held),
+                body: (Arc::clone(body), None),
+                blob: None,
+                finalized,
+            });
         }
         let Some(last) = blocks.pop() else { return Ok(None) };
         Ok(Some(crate::store::Finalization {

@@ -200,9 +200,8 @@ fn closing_a_range_syncs_its_files_and_publishes_before_releasing_storage() {
     assert_eq!(
         shape(&synced),
         [
-            // The drain writes the generation's two segment files under `pending/`, each synced
-            // before the record names it: without it, a power loss leaves a record naming lost
-            // bytes.
+            // The drain synchronizes Changes, Merkle and Signers before recording their names.
+            file("pending"),
             file("pending"),
             file("pending"),
             // The names the segment files take: without it, the record names files that are gone

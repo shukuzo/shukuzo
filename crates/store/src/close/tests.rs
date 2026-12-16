@@ -5,12 +5,11 @@ use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::sync::Arc;
 
 use frame_metadata::v14;
-use parity_scale_codec::{Decode as _, Encode};
+use parity_scale_codec::Encode;
 use redb::{
     ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _, TableDefinition,
 };
 use sc_client_api::backend::{Backend as _, BlockImportOperation as _, NewBlockState};
-use scale_info::TypeInfo as _;
 use shukuzo_core::block::Header;
 use shukuzo_core::merkle::testing::RawRow;
 use shukuzo_core::merkle::{Entry, MerkleValues, StorageBytes};
@@ -143,16 +142,9 @@ pub(crate) fn written(
     };
     let mut output = tempfile::NamedTempFile::new()
         .map_err(crate::error::access(std::path::Path::new("written")))?;
-    close::write(
-        store,
-        &state,
-        close::Region { kind, rows: None },
-        range,
-        None,
-        output.as_file_mut(),
-    )?
-    .map(|_| fs::read(output.path()).map_err(StoreError::Read))
-    .transpose()
+    close::write(store, &state, kind, range, output.as_file_mut())?
+        .map(|_| fs::read(output.path()).map_err(StoreError::Read))
+        .transpose()
 }
 
 /// Whether `store`'s catalogue records `(kind, from)` as a kept segment.
@@ -1809,14 +1801,14 @@ fn late_justification_waits_for_closing_without_changing_captured_facts() {
         })
         .expect("published signer index changes");
     let stored = store.changes(&kind, from).unwrap();
-    let signer =
-        (vec![3_u8; 32], Entry::Extrinsics, parity_scale_codec::Compact(0_u32).encode()).encode();
+    let signer = vec![3_u8; 32].encode();
     let row = stored
         .point(&signer, header.number, file::READ_BYTES)
         .unwrap()
         .expect("persisted signer index row");
-    assert_eq!((row.key(), row.block), (signer.as_slice(), header.number));
-    assert_eq!(file::storage(row.payload()).unwrap(), Some(StorageBytes::inline(&[][..])));
+    assert_eq!((row.key(), row.block), (signer.as_slice(), from.max(header.number & !31)));
+    let item = [u8::try_from(header.number & 31).unwrap(), 0];
+    assert_eq!(file::storage(row.payload()).unwrap(), Some(StorageBytes::inline(&item[..])));
 }
 
 #[test]
@@ -1955,16 +1947,15 @@ fn head_closing_packs_entries_by_kind() {
                 end - 1,
             ] {
                 let key = &keys[member as usize];
-                let found = crate::state::kept::get(
+                let found = crate::state::kept::value(
                     &crate::state::kept::Publication::current(store.core()),
                     &store.chain().genesis_hash(),
-                    Some(block),
-                    None,
-                    None,
-                    key,
+                    block,
+                    &crate::state::kept::Target { child: None, key },
+                    &mut shukuzo_core::memory::Charge::default(),
+                    &mut |found| Ok(found.map(|value| value.bytes.into_owned())),
                 )
-                .unwrap()
-                .map(|found| found.value.bytes);
+                .unwrap();
                 assert_eq!(found, expected(member, block), "key {member} at {block}");
             }
         }
@@ -2304,8 +2295,8 @@ fn kept_runtime(names: &[&'static str]) -> Vec<u8> {
     crate::import::tests::kept::runtime_for(false, &entries)
 }
 
-/// An index file row: member, source, key suffix, block and presence.
-type IndexRow = (Vec<u8>, Entry, Vec<u8>, u32, bool);
+/// One native member, version and posting list.
+type IndexRow = (Vec<u8>, u32, Vec<u8>);
 
 /// The rows of the index file `kind` at `from` that `store` pins.
 pub(crate) fn index_rows(store: &Arc<Store>, kind: &Kind, from: u32) -> BTreeSet<IndexRow> {
@@ -2316,14 +2307,7 @@ pub(crate) fn index_rows(store: &Arc<Store>, kind: &Kind, from: u32) -> BTreeSet
         (kind, from),
     )
     .unwrap();
-    rows.into_iter()
-        .map(|row| {
-            let (member, source, suffix) =
-                <(Vec<u8>, Entry, Vec<u8>)>::decode(&mut row.key()).unwrap();
-            let present = file::storage(row.payload()).unwrap().is_some();
-            (member, source, suffix, row.block, present)
-        })
-        .collect()
+    rows.into_iter().map(|row| (row.key().to_vec(), row.block, row.payload().to_vec())).collect()
 }
 
 /// The three intervals agree with the per-entry fold for `:code`, reconstruction and values after
@@ -2471,16 +2455,7 @@ pub(crate) fn kept_account_index() -> Entry {
 
 #[test]
 fn packed_index_keeps_disconnected_declaration_domains() {
-    let index =
-        Entry::Index(crate::import::index::tests::path(sp_core::crypto::AccountId32::type_info()));
-    let declared =
-        crate::import::index::tests::schema(&crate::import::index::tests::metadata(false), &index)
-            .unwrap()
-            .unwrap();
-    let declarations =
-        [(32..=39, Some(declared.clone())), (40..=47, None), (48..=63, Some(declared))];
-    let ranges = crate::import::index::ranges(&declarations);
-    assert_eq!(ranges, [32..=39, 48..=63]);
+    let ranges = [32..=39, 48..=63];
     let pending = shukuzo_test_utils::directory::scratch();
     let mut output = tempfile::tempfile().unwrap();
     let binding =
@@ -2685,6 +2660,55 @@ fn kept_index_store(directory: &std::path::Path, window: Option<u32>) -> (Arc<St
     (store, kept_account_index())
 }
 
+#[test]
+fn floors_retire_whole_index_files() {
+    let chain = Signed::bootstrapped(vec![(
+        None,
+        vec![(well_known_keys::CODE.to_vec(), Some(kept_event_runtime("Events")))],
+    )]);
+    let per_file = chain.blocks_per_file;
+    let index = kept_account_index();
+    let kind = |family: crate::import::Occurrence| {
+        Kind::Storage(file::Storage::Changes(family.entry(&index).unwrap()))
+    };
+    let keys = kind(crate::import::Occurrence::Keys);
+    let events = kind(crate::import::Occurrence::Events);
+    let signers = kind(crate::import::Occurrence::Signers);
+    let window = core::num::NonZeroU32::new(per_file);
+    for (states, blocks) in [(window, None), (None, window)] {
+        let directory = shukuzo_test_utils::directory::scratch();
+        let store = chain.open_pruned(directory.path(), crate::pruning::Pruning { states, blocks });
+        let _ = close_behind_finality_every(
+            &chain,
+            &store,
+            4,
+            per_file / 8,
+            |_| (Vec::new(), Vec::new()),
+            |_, _| {},
+        );
+        let facts = store.core().facts();
+        let file_at = |kind: &Kind, block| {
+            facts
+                .catalogue
+                .overlapping(kind, &(block..=block))
+                .next()
+                .map(|(_, held)| held.record().file)
+        };
+        let last = 4 * per_file - 1;
+        let state = file_at(&keys, last).unwrap();
+        assert_eq!(file_at(&events, last), Some(state));
+        assert_ne!(file_at(&signers, last).unwrap(), state);
+        let earlier = per_file;
+        assert_eq!(file_at(&keys, earlier).is_some(), states.is_none());
+        assert_eq!(file_at(&events, earlier), file_at(&keys, earlier));
+        assert_eq!(file_at(&signers, earlier).is_some(), blocks.is_none());
+        let published = store.core().published.load_full();
+        let public = published.public_catalogue();
+        assert_eq!(public.row(&(signers.clone(), earlier)).is_ok(), blocks.is_none());
+        assert_eq!(public.row(&(events.clone(), earlier)).is_ok(), states.is_none());
+    }
+}
+
 /// The rows a lookup of the Keys of `index` over `blocks` answers in `store`.
 fn keys_rows(
     store: &Arc<Store>,
@@ -2700,7 +2724,7 @@ fn keys_rows(
     let budget = Arc::new(shukuzo_core::memory::Budget::try_new(64 << 20).unwrap());
     let occurrence = crate::import::Occurrence::Keys;
     let prepared = store
-        .prepare_lookup(history, index.clone(), occurrence, blocks, &[&[]], &budget, &|| true)
+        .prepare_lookup(history, index.clone(), occurrence, blocks, &budget, &|| true)
         .unwrap();
     let mut charge = budget.charge(0).unwrap();
     let found = prepared.rows(&[], usize::MAX, &mut charge, &|| true).unwrap();
@@ -2902,7 +2926,7 @@ fn one_state_window_keeps_no_index_file_below_it() {
         .unwrap();
     let before = reopened.revision();
     let prepared = reopened
-        .prepare_lookup(Arc::new(history), index, occurrence, at..=at, &[&[]], &budget, &|| true)
+        .prepare_lookup(Arc::new(history), index, occurrence, at..=at, &budget, &|| true)
         .unwrap();
     assert_eq!(reopened.revision(), before, "a lookup publishes nothing");
     let mut charge = budget.charge(0).unwrap();
@@ -3340,7 +3364,7 @@ fn closing_merge(sources: u32) -> (usize, u64) {
             file::Range::Changes(per_file..=2 * per_file - 1),
         )
         .unwrap()
-        .write(None, None, &mut file)
+        .write(&mut file)
         .unwrap()
     });
     assert!(written.is_some());

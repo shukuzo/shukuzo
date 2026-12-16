@@ -84,14 +84,6 @@ impl Faults {
         }
     }
 
-    /// Runs the next fault armed for `site` outside the lock and returns an interrupted read
-    /// error when one was armed.
-    pub(crate) fn failure(&self, site: Site) -> Option<StoreError> {
-        let fault = self.take(site)?;
-        fault();
-        Some(StoreError::Read(std::io::Error::from(std::io::ErrorKind::Interrupted)))
-    }
-
     fn take(&self, site: Site) -> Option<Fault> {
         let mut armed = self.0.lock();
         let index = armed.iter().position(|(at, _)| *at == site)?;
@@ -754,8 +746,8 @@ fn generations_freeze_by_count_across_a_batch_and_a_file_boundary() {
     assert!(
         next.generations.iter().take(3).all(
             |LiveGeneration { ordinal: _, blocks: _, generation }| generation
-                .payloads()
-                .is_some_and(|payloads| !payloads.is_empty())
+                .source()
+                .is_some_and(|source| !source.changes().is_empty())
         ),
         "each frozen generation keeps its payloads"
     );
@@ -769,7 +761,7 @@ fn overlay_preparation_preserves_live_roots_ranges_and_ordinals_until_install() 
         overlay.prepare(&held(&[numbered_changes(start)])).unwrap();
     overlay.install(first_next, first_replacement);
     let original = Arc::clone(&overlay.generations[0].generation);
-    let original_payloads = original.payloads().map(|payloads| payloads.len());
+    let original_payloads = original.source().map(|source| source.changes().len());
     let entry = Entry::Main(Entry::of(b"key").into_owned());
     let read = |generation: &crate::generation::Generation, through| {
         generation
@@ -799,7 +791,7 @@ fn overlay_preparation_preserves_live_roots_ranges_and_ordinals_until_install() 
     assert_eq!(overlay.generations[0].blocks, start..=start);
     assert_eq!(overlay.active, Some(0));
     assert_eq!(overlay.next, 1);
-    assert_eq!(original.payloads().map(|payloads| payloads.len()), original_payloads);
+    assert_eq!(original.source().map(|source| source.changes().len()), original_payloads);
     assert_eq!(read(&original, start + 2), crate::generation::tests::Lookup::Found(start));
     assert_eq!(
         read(&replacement.as_ref().unwrap().candidate, start + 2),
@@ -808,7 +800,7 @@ fn overlay_preparation_preserves_live_roots_ranges_and_ordinals_until_install() 
     // Dropping an unpublished candidate leaves the live overlay unchanged.
     drop(replacement);
     drop(next);
-    assert_eq!(original.payloads().map(|payloads| payloads.len()), original_payloads);
+    assert_eq!(original.source().map(|source| source.changes().len()), original_payloads);
     assert_eq!(overlay.generations[0].blocks, start..=start);
     let (installed, installed_replacement) = overlay.prepare(&held(&batch)).unwrap();
     overlay.install(installed, installed_replacement);
@@ -3422,6 +3414,7 @@ fn storage_root_matches_delta_trie_root() {
                     lost: Vec::new(),
                     head: None,
                     rewritten: false,
+                    inserted: Vec::new(),
                 };
                 let merkle = computed
                     .merkle(version, &|hash, prefix| state.flat().node(None, hash, &prefix))
@@ -4945,6 +4938,19 @@ pub(crate) fn advance<'write, K: redb::Key + 'static, V: redb::Value + 'static>(
 ) -> Result<Table<'write, K, V>, StoreError> {
     catalogue_changed(&mut write.open_table(CATALOGUE_REVISION)?)?;
     Ok(write.open_table(table)?)
+}
+
+/// Removes the named files from the catalogue.
+pub(crate) fn forget(store: &Store, keys: &[(Kind, u32)]) {
+    let mut published = store.core().facts();
+    let write = store.core().db.begin_write().unwrap();
+    let mut table = advance(&write, FILES).unwrap();
+    for key in keys {
+        assert!(table.remove(key).unwrap().is_some());
+        published.remove(key);
+    }
+    drop(table);
+    store.commit_flushed(write, published).unwrap();
 }
 
 /// The small genesis whose authority is the signed fixtures' key, so a test can justify the blocks

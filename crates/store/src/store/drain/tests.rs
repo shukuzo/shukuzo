@@ -624,6 +624,11 @@ fn small_close_writes_kept_segments() {
         .filter(|crate::testing::RecordEntry { kind: _, from, record: _ }| *from == blocks_per_file)
         .map(|crate::testing::RecordEntry { kind, from: _, record }| (kind.clone(), record.clone()))
         .collect::<BTreeMap<_, _>>();
+    let signers = changes(
+        crate::import::Occurrence::Signers
+            .entry(&crate::close::tests::kept_account_index())
+            .unwrap(),
+    );
     assert_eq!(
         records.keys().cloned().collect::<BTreeSet<_>>(),
         entries
@@ -632,13 +637,18 @@ fn small_close_writes_kept_segments() {
             // reason: the child's root is a write to its main-storage key.
             .chain([
                 changes(Entry::Main(shukuzo_core::merkle::Key::ChildRoots)),
+                signers.clone(),
                 Kind::Chain(Chain::Merkle)
             ])
             .collect::<BTreeSet<_>>(),
-        "one region per written entry and one Merkle segment"
+        "one region per written entry, the signers index and one Merkle segment"
     );
-    for record in records.values() {
-        assert_eq!(record.range, Range::Segment(blocks_per_file..=blocks_per_file + 2));
+    for (kind, record) in &records {
+        let blocks = blocks_per_file..=blocks_per_file + 2;
+        assert_eq!(
+            record.range,
+            if *kind == signers { Range::Changes(blocks) } else { Range::Segment(blocks) }
+        );
     }
     let segment = records[&changes(entries[0].0.clone())].file;
     let bytes = std::fs::read(store.core.directory.join(segment.name())).unwrap();

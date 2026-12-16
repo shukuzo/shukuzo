@@ -305,14 +305,14 @@ fn settled(store: &Store, revision: u64, start: u32) -> Result<Option<u32>, Stor
     retired(store, &files_guard).map(|()| Some(start))
 }
 
-/// Whether files of `kind` hold block bodies, which pruning keeps by their own count.
-fn holds_bodies(kind: &Kind) -> bool {
-    matches!(
-        kind,
-        Kind::Storage(
-            file::Storage::Changes(Entry::Extrinsics) | file::Storage::Snapshot(Entry::Extrinsics)
-        )
-    )
+/// Whether files of `kind` follow the body window.
+pub(crate) fn holds_bodies(kind: &Kind) -> bool {
+    let Kind::Storage(file::Storage::Changes(entry) | file::Storage::Snapshot(entry)) = kind else {
+        return false;
+    };
+    matches!(entry, Entry::Extrinsics)
+        || crate::import::index::identity::decode(entry)
+            .is_ok_and(|(role, _)| role.floor() == crate::import::index::identity::Floor::Bodies)
 }
 
 /// The floor of the entries first kept at block `first`: that block, or the block after the
@@ -489,6 +489,16 @@ fn typed_requirements(
     for range in &merged {
         require_declared(published, indices, range, &mut required)?;
     }
+    // Body indexes need the declaration and the body, but no state commitment.
+    merged.clear();
+    for (entry, ranges) in indices {
+        if crate::import::index::identity::decode(entry)?.0.floor()
+            == crate::import::index::identity::Floor::State
+        {
+            merged.extend_from_slice(ranges);
+        }
+    }
+    coalesce(&mut merged);
     Ok((required, merged))
 }
 

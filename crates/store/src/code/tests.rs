@@ -75,6 +75,8 @@ fn captures_without_files_keep_core() {
         store.bootstrap(genesis::rows(storage, version).map(Ok), finalized.header(), None)
     }
     .unwrap();
+    let files = store.core().facts().catalogue.keys().cloned().collect::<Vec<_>>();
+    crate::store::tests::forget(&store, &files);
     let store_owner = Arc::downgrade(&store);
     let owner = Arc::downgrade(store.core());
     let code = store.code_history(&finalized, 0..=0, CallContext::Offchain, None).unwrap();

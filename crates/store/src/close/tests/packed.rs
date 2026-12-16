@@ -426,7 +426,11 @@ fn packed(blocks: u32, matching_snapshots: bool, disturb: bool) -> Files {
     };
     let actual = files(&replayed);
     let expected = files(&head);
-    let physical = actual.values().map(|record| record.file.hash()).collect::<BTreeSet<_>>();
+    let physical = actual
+        .iter()
+        .filter(|((kind, _), _)| !matches!(kind, Kind::Storage(Storage::Changes(Entry::Index(_)))))
+        .map(|(_, record)| record.file.hash())
+        .collect::<BTreeSet<_>>();
     assert_eq!(synced, physical.len() as u64, "each physical output is synchronized once");
     if matching_snapshots {
         let rows = |store: &crate::Store, key: &(Kind, u32), record: &file::Record| {
@@ -496,8 +500,9 @@ fn packed(blocks: u32, matching_snapshots: bool, disturb: bool) -> Files {
             "no Index snapshot is written within the range"
         );
         assert!(
-            kinds.values().all(|files| files.len() == 1),
-            "each physical output kind is written once: {kinds:?}"
+            kinds.iter().all(|(kind, files)| files.len()
+                == if *kind == file::packed::Kind::Index { 2 } else { 1 }),
+            "one Index file per floor and one of each other kind: {kinds:?}"
         );
         for record in actual.values() {
             assert_eq!(

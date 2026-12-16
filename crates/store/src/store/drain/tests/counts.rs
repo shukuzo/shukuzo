@@ -112,7 +112,7 @@ fn workspace_measurement(entries: u32) -> Workspace {
     assert_eq!(inventory_rows, usize::try_from(entries).unwrap() + 1);
     let crate::store::LiveGeneration { ordinal: _, blocks: _, generation } =
         held.store.overlay.read().frozen().next().unwrap();
-    let payloads = generation.payloads().unwrap();
+    let payloads = generation.source().unwrap().payloads();
     let expected = crate::store::drain::tests::merkle::successor(&parent, &payloads);
     let changes = payloads
         .iter()
@@ -205,7 +205,7 @@ fn measure(held: &Held, cache_bytes: u64) -> Vec<usize> {
         )
         .unwrap();
         assert_eq!(store.core.published.load().commit, commit + 1);
-        assert!(frozen.iter().all(|live| live.generation.payloads().is_none()));
+        assert!(frozen.iter().all(|live| live.generation.source().is_none()));
         assert!(payloads.iter().all(|payload| payload.upgrade().is_none()));
         let Poll::Ready(woken) = Pin::new(&mut changed).poll(&mut context) else {
             panic!("a recorded segment did not wake progress");
@@ -264,7 +264,7 @@ fn a_finality_jump_drains_in_one_record() {
     for live in &frozen {
         expected = crate::store::drain::tests::merkle::successor(
             &expected,
-            &live.generation.payloads().unwrap(),
+            live.generation.source().unwrap().changes(),
         );
     }
     let crate::store::LiveGeneration { ordinal, blocks, generation: _ } = frozen.last().unwrap();

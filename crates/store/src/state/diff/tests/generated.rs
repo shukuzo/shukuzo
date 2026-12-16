@@ -242,7 +242,7 @@ fn paused_unfinalized_difference_keeps_payloads_without_writer_capacity() {
             let payloads: Vec<_> = overlay
                 .generations
                 .iter()
-                .flat_map(|live| live.generation.payloads().unwrap())
+                .flat_map(|live| live.generation.source().unwrap().payloads())
                 .map(|payload| std::sync::Arc::downgrade(&payload))
                 .collect();
             let generations = overlay.generations.len();

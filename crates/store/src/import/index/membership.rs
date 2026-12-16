@@ -48,6 +48,7 @@ impl Transition<'_> {
     pub(crate) fn rows(
         &self,
         admit: &mut Charge,
+        snapshot: Option<&mut Vec<crate::file::Row>>,
         output: &mut Vec<crate::file::Row>,
     ) -> Result<(), StoreError> {
         let Entry::Main(prefix) = self.entry else { return Err(StoreError::UnsupportedEntry) };
@@ -62,6 +63,15 @@ impl Transition<'_> {
             WriteCheck::Present
         };
         let after = self.inputs(&self.after, self.key, verify, &mut scratch)?;
+        if let Some(snapshot) = snapshot {
+            for member in values(&self.after, &after, &mut scratch)? {
+                snapshot.push(crate::import::index::indexed(
+                    &(member.as_ref(), self.entry, suffix),
+                    self.block,
+                    Presence::Present,
+                ));
+            }
+        }
         let changes = match self.boundary {
             Some(boundary) => {
                 boundary.changes(&before, &after, &mut scratch).map_err(extract::alignment_error)?

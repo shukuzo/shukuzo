@@ -1027,6 +1027,15 @@ impl Store {
             // reason: chunk_by emits only nonempty slices.
             let body_first = body_group.first().expect("chunk_by yields nonempty body groups").0;
             let body_last = body_group.last().expect("chunk_by yields nonempty body groups").0;
+            crate::close::occurrences::bodies(
+                self,
+                &self.core.directory,
+                body_first..=body_last,
+                body_group
+                    .iter()
+                    .map(|&(number, _, body)| (number, crate::import::index::Body::Items(body))),
+                &mut written,
+            )?;
             // reason: a body row is its key, its tag, its count and its extrinsics.
             let row_maximum = body_group
                 .iter()

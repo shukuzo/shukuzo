@@ -262,7 +262,7 @@ fn prepared_rows(
     )?);
     let expected = occurrence.entry(entry)?;
     let pinned =
-        store.prepare_lookup(history, entry.clone(), occurrence, blocks, &[&[]], &budget, &|| true);
+        store.prepare_lookup(history, entry.clone(), occurrence, blocks, &budget, &|| true);
     if pinned.is_err() {
         let physical = Kind::Storage(Storage::Changes(expected));
         let published = store.core().published.load_full();
@@ -294,22 +294,35 @@ fn prepared_lookup_refuses_a_late_event_error_even_for_a_no_hit_value() {
     let hit = prepared_rows(&metadata, &index, Occurrence::Events, &key, &bytes, &alice);
     let miss = prepared_rows(&metadata, &index, Occurrence::Events, &key, &bytes, &[5; 32]);
     assert!(matches!(
-        prepared_rows(&metadata, &index, Occurrence::Events, &key, &[0, 9], &alice),
-        Err(StoreError::InvalidIndexInput { block: 3, input: IndexInput::Event(None), cause })
+        event_rows(&metadata, &index, &[0, 9]),
+        Err(StoreError::InvalidIndexInput { block: 10, input: IndexInput::Event(None), cause })
             if matches!(cause.as_ref(), StoreError::InvalidScale(
                 shukuzo_core::scale::ScaleError::UnexpectedBytes { count: 1 }
             ))
     ));
+
+    assert!(matches!(
+        prepared_rows(&metadata, &index, Occurrence::Events, &key, &[0, 9], &alice),
+        Err(StoreError::MissingIndexRows { index: Occurrence::Events, block: 3 })
+    ));
     let text = tests::evented::<TextRuntimeEvent>(false, true, false);
     let invalid = [vec![4, 1, 0, 0], alice.to_vec(), vec![4, 0xFF, 0]].concat();
     assert!(matches!(
-        prepared_rows(&text, &index, Occurrence::Events, &key, &invalid, &alice),
-        Err(StoreError::InvalidIndexInput { block: 3, input: IndexInput::Event(Some(0)), cause })
+        event_rows(&text, &index, &invalid),
+        Err(StoreError::InvalidIndexInput { block: 10, input: IndexInput::Event(Some(0)), cause })
             if matches!(cause.as_ref(), StoreError::InvalidValue(_))
+    ));
+
+    assert!(matches!(
+        prepared_rows(&text, &index, Occurrence::Events, &key, &invalid, &alice),
+        Err(StoreError::MissingIndexRows { index: Occurrence::Events, block: 3 })
     ));
     for refused in [hit, miss] {
         assert!(
-            matches!(refused, Err(StoreError::InvalidIndexInput { block: 3, input: _, cause: _ })),
+            matches!(
+                refused,
+                Err(StoreError::MissingIndexRows { index: Occurrence::Events, block: 3 })
+            ),
             "{refused:?}"
         );
     }
@@ -329,7 +342,10 @@ fn prepared_lookup_refuses_a_bad_concat_hash() {
         let result =
             prepared_rows(&metadata, &index, Occurrence::Keys, &key, &0_u32.encode(), &alice);
         assert!(
-            matches!(result, Err(StoreError::InvalidIndexInput { block: 3, input: _, cause: _ })),
+            matches!(
+                result,
+                Err(StoreError::MissingIndexRows { index: Occurrence::Keys, block: 3 })
+            ),
             "{result:?}"
         );
     }
@@ -362,12 +378,22 @@ fn prepared_lookup_refuses_a_bad_concat_hash() {
     hash[0] ^= 1;
     let bad_key =
         tests::storage_key(&tests::entry("Repeated"), &[alice.as_slice(), &hash, &bob].concat());
+    let source = tests::entry("Repeated");
+    let run = tests::schema(&metadata, &index).unwrap().unwrap();
+    let Some(Source::Keys { storage, keys, positions }) = run.sources.get(&source) else {
+        unreachable!()
+    };
     assert!(matches!(
-        lookup(&bad_key),
+        extract::storage_members(storage, keys, positions, &source, &bad_key, 3, &mut tests::admission()),
         Err(StoreError::InvalidIndexInput { block: 3, input: IndexInput::Key(found), cause })
             if found.as_ref() == bad_key && matches!(cause.as_ref(),
                 StoreError::InvalidStorageKey(shukuzo_core::storage::StorageError::HashMismatch { part: 1 })
             )
+    ));
+
+    assert!(matches!(
+        lookup(&bad_key),
+        Err(StoreError::MissingIndexRows { index: Occurrence::Keys, block: 3 })
     ));
 }
 
@@ -563,20 +589,6 @@ fn closed_keys(
     keys
 }
 
-/// Removes the files `keys` name from the catalogue, as damage or a version before 6 leaves a
-/// closed range.
-fn forget(store: &crate::Store, keys: &[(Kind, u32)]) {
-    let mut published = store.core().facts();
-    let write = store.core().db.begin_write().unwrap();
-    let mut table = crate::store::tests::advance(&write, crate::store::FILES).unwrap();
-    for key in keys {
-        assert!(table.remove(key).unwrap().is_some());
-        published.remove(key);
-    }
-    drop(table);
-    store.commit_flushed(write, published).unwrap();
-}
-
 /// An index file's catalogue key, blocks and logical writes.
 type IndexFile = ((Kind, u32), (u32, u32), crate::file::LogicalWrites);
 
@@ -617,12 +629,6 @@ fn listing(directory: &Path) -> BTreeSet<std::path::PathBuf> {
     found
 }
 
-/// Derives the missing indexes for the closed ranges.
-fn fill(store: &Arc<crate::Store>) -> Result<(), StoreError> {
-    let _closing_guard = store.closing().lock();
-    crate::import::index::fill::fill(store, &(0..=u32::MAX))
-}
-
 fn chunk_history(store: &Arc<crate::Store>, entry: &Entry) -> Arc<crate::import::History> {
     let head = store.finalized(None).unwrap().unwrap();
     Arc::new(
@@ -659,15 +665,7 @@ fn lookup(
     budget: &Arc<Budget>,
     active: &dyn Fn() -> bool,
 ) -> Result<crate::import::Index, StoreError> {
-    store.prepare_lookup(
-        Arc::clone(history),
-        index.clone(),
-        occurrence,
-        31..=35,
-        &[&[]],
-        budget,
-        active,
-    )
+    store.prepare_lookup(Arc::clone(history), index.clone(), occurrence, 31..=35, budget, active)
 }
 
 fn all_rows(index: &crate::import::Index) -> usize {
@@ -684,7 +682,7 @@ fn a_later_source_error_refuses_the_open_blocks_and_keeps_the_closed_range() {
     let error =
         lookup(&store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap_err();
     assert!(
-        matches!(error, StoreError::InvalidIndexInput { block: 35, input: _, cause: _ }),
+        matches!(error, StoreError::MissingIndexRows { index: Occurrence::Events, block: 35 }),
         "{error}"
     );
     assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
@@ -713,42 +711,76 @@ fn the_first_read_refuses_an_index_file_without_its_catalogued_region() {
     assert!(matches!(pin.region(), Err(StoreError::MalformedFile { file }) if file == record.file));
 }
 
-/// A closed range whose index file the catalogue lacks, though its derivation succeeds, is
-/// damage, and the lookup that finds it writes nothing.
+/// A lookup of a missing interval reports its first block and writes nothing.
 #[test]
-fn a_closed_range_without_its_index_file_is_damage() {
+fn missing_interval_refuses_lookup() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, index) = open_chunk_source(directory.path(), None, true);
-    forget(&store, &closed_keys(&store, &index, &[Occurrence::Events, Occurrence::Signers]));
+    crate::store::tests::forget(
+        &store,
+        &closed_keys(&store, &index, &[Occurrence::Events, Occurrence::Signers]),
+    );
     let history = chunk_history(&store, &index);
     let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     let (files, revision, held) =
         (listing(directory.path()), store.revision(), index_files(&store, &index));
     for occurrence in [Occurrence::Events, Occurrence::Signers] {
         let error = lookup(&store, &history, &index, occurrence, &budget, &|| true).unwrap_err();
-        assert!(matches!(error, StoreError::MissingRecord), "{occurrence:?}: {error}");
-        assert_eq!(error.kind(), crate::ErrorKind::Damaged);
+        assert!(
+            matches!(error, StoreError::MissingIndexRows { index, block: 31 } if index == occurrence),
+            "{occurrence:?}: {error}"
+        );
+        assert_eq!(error.kind(), crate::ErrorKind::Unavailable);
     }
     assert_eq!(listing(directory.path()), files);
     assert_eq!(store.revision(), revision);
     assert_eq!(index_files(&store, &index), held);
 }
 
-/// A range whose index file closing refused returns the derivation's refusal on lookup and after
-/// reopen without modifying the store.
 #[test]
-fn a_range_closing_refused_returns_its_refusal_on_lookup() {
+fn a_gap_refuses_its_block_and_keeps_the_next_interval() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, index) = open_chunk_source(directory.path(), Some(20), true);
-    assert_eq!(ready_chunks(&store, &index), []);
+    assert_eq!(ready_chunks(&store, &index), [(2, 19), (21, 31)]);
     let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     let refused = |store: &Arc<crate::Store>| {
-        let history = chunk_history(store, &index);
-        let error =
-            lookup(store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap_err();
+        let head = store.finalized(None).unwrap().unwrap();
+        let history = Arc::new(
+            store
+                .history(
+                    &head,
+                    &[crate::import::Requested {
+                        entries: BTreeSet::from([index.clone()]),
+                        blocks: 19..=35,
+                    }],
+                    None,
+                )
+                .unwrap(),
+        );
+        let error = store
+            .prepare_lookup(
+                Arc::clone(&history),
+                index.clone(),
+                Occurrence::Events,
+                19..=21,
+                &budget,
+                &|| true,
+            )
+            .unwrap_err();
         assert!(
-            matches!(error, StoreError::InvalidIndexInput { block: 20, input: _, cause: _ }),
+            matches!(error, StoreError::MissingIndexRows { index: Occurrence::Events, block: 20 }),
             "{error}"
+        );
+        let after = store
+            .prepare_lookup(history, index.clone(), Occurrence::Events, 21..=31, &budget, &|| true)
+            .unwrap();
+        assert_eq!(
+            after
+                .rows(&[], 11, &mut tests::admission(), &|| true)
+                .unwrap()
+                .map(Result::unwrap)
+                .count(),
+            11
         );
     };
     let (files, revision) = (listing(directory.path()), store.revision());
@@ -757,7 +789,7 @@ fn a_range_closing_refused_returns_its_refusal_on_lookup() {
     assert_eq!(store.revision(), revision);
     drop(store);
     let (store, index) = open_chunk_source(directory.path(), None, false);
-    assert_eq!(ready_chunks(&store, &index), []);
+    assert_eq!(ready_chunks(&store, &index), [(2, 19), (21, 31)]);
     refused(&store);
 }
 
@@ -769,49 +801,10 @@ fn catalogued(store: &crate::Store) -> Vec<((Kind, u32), crate::file::Record)> {
     rows.map(|row| row.map(|(key, record)| (key.value(), record.value())).unwrap()).collect()
 }
 
-/// The fill writes a closed range's Index file as its closing wrote it, byte for byte.
 #[test]
-fn a_filled_range_has_the_index_file_its_closing_wrote() {
+fn open_lookup_uses_committed_rows() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, index) = open_chunk_source(directory.path(), None, true);
-    let events = closed_keys(&store, &index, &[Occurrence::Events]);
-    let held = catalogued(&store);
-    let file = held.iter().find(|(key, _)| *key == events[0]).unwrap().1.file.hash();
-    let written: Vec<_> =
-        held.into_iter().filter(|(_, record)| record.file.hash() == file).collect();
-    assert!(written.len() > 1, "{written:?}");
-    forget(&store, &written.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>());
-    fill(&store).unwrap();
-    let filled = catalogued(&store).into_iter().filter(|(_, record)| record.file.hash() == file);
-    assert_eq!(filled.collect::<Vec<_>>(), written);
-}
-
-#[test]
-fn a_derive_error_fails_the_fill_and_the_next_fill_derives() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let (store, index) = open_chunk_source(directory.path(), None, true);
-    forget(&store, &closed_keys(&store, &index, &[Occurrence::Events]));
-    let before = store.revision();
-    store.inject(crate::store::Site::Derive, || {});
-    let error = fill(&store).unwrap_err();
-    assert!(matches!(error, StoreError::Read(_)), "{error}");
-    assert_eq!(error.kind(), crate::ErrorKind::Backend);
-    assert_eq!(ready_chunks(&store, &index), []);
-    assert_eq!(store.revision(), before);
-    fill(&store).unwrap();
-    assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
-    assert_eq!(store.revision(), before + 1);
-    let history = chunk_history(&store, &index);
-    let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
-    let pinned = lookup(&store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap();
-    assert_eq!(all_rows(&pinned), 5);
-}
-
-#[test]
-fn lookups_require_a_held_range_and_fill_after_import() {
-    let directory = shukuzo_test_utils::directory::scratch();
-    let (store, index) = open_chunk_source(directory.path(), None, true);
-    forget(&store, &closed_keys(&store, &index, &[Occurrence::Events]));
     let head = store.finalized(None).unwrap().unwrap();
     let before = store
         .history(
@@ -831,16 +824,23 @@ fn lookups_require_a_held_range_and_fill_after_import() {
             index.clone(),
             Occurrence::Events,
             0..=35,
-            &[&[]],
             &budget,
             &|| true,
         )
         .unwrap_err();
     assert_eq!(error.kind(), crate::ErrorKind::Unavailable, "{error}");
-    assert_eq!(ready_chunks(&store, &index), []);
+    assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
     assert_eq!(store.revision(), waiting);
     let history = chunk_history(&store, &index);
-    fill(&store).unwrap();
+    let publication = store.core().published.load_full();
+    let held = publication.read.open_table(crate::import::index::OCCURRENCES).unwrap();
+    assert!(held.get(31).unwrap().is_none());
+    let rows = held.get(35).unwrap().unwrap();
+    let batch: crate::import::index::Block = shukuzo_core::scale::decode_all(rows.value()).unwrap();
+    let events = Occurrence::Events.entry(&index).unwrap();
+    assert!(
+        matches!(&batch.0[&events],crate::import::index::Rows::Ready(rows) if rows.contains_key(&vec![35_u8; 32].encode()))
+    );
     assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
     let pinned = lookup(&store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap();
     assert_eq!(all_rows(&pinned), 5);
@@ -920,12 +920,8 @@ fn pruned(
     (chain, store, pruning)
 }
 
-/// A store keeping the last 40 states, whose four accounts each block writes again, reads its
-/// indices from the pruning floor, above its first history point, through the Keys snapshot
-/// pruning kept below the floor. Filling a pruned store derives the Keys snapshot at the pruning
-/// floor, from which an index proof of the block after it verifies against the chain's roots.
 #[test]
-fn fill_derives_the_keys_snapshot_at_the_pruning_floor() {
+fn a_pruned_store_answers_and_proves_its_first_kept_interval() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (chain, store, pruning) = pruned(directory.path(), paired(), &[]);
     let floor = store.core().facts().first_kept;
@@ -935,12 +931,10 @@ fn fill_derives_the_keys_snapshot_at_the_pruning_floor() {
         (Kind::Storage(Storage::Snapshot(Occurrence::Keys.entry(&index).unwrap())), floor);
     let held = index_files(&store, &index);
     assert!(held.iter().all(|(key, _, _)| *key != snapshot), "{held:?}");
-    forget(&store, &held.into_iter().map(|(key, _, _)| key).collect::<Vec<_>>());
     drop(store);
     let store = chain.reopen_pruned(directory.path(), pruning);
-    fill(&store).unwrap();
-    let held = index_files(&store, &index);
-    assert!(held.iter().any(|(key, _, _)| *key == snapshot), "{held:?}");
+    assert_eq!(index_files(&store, &index), held);
+    assert_eq!(keys_at(&store, &index, floor), 0);
     let budget = crate::store::tests::budget();
     let indices = BTreeSet::from([index]);
     let proof = crate::proof::produce::interval(&store, floor + 1..=floor + 1, &indices, None);
@@ -987,20 +981,12 @@ fn events_at(
     let blocks = requested.blocks.clone();
     let history = store.history(&head, &[requested], None)?;
     let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
-    store.prepare_lookup(
-        Arc::new(history),
-        index,
-        Occurrence::Events,
-        blocks,
-        &[&[]],
-        &budget,
-        &|| true,
-    )
+    store.prepare_lookup(Arc::new(history), index, Occurrence::Events, blocks, &budget, &|| true)
 }
 
-/// A lookup lacking an index file in any closed range finds damage and writes nothing.
+/// A lookup lacking an index file in any closed range refuses it and writes nothing.
 #[test]
-fn a_lookup_finds_every_missing_index_file_damaged_and_writes_nothing() {
+fn a_lookup_refuses_each_missing_index_file_and_writes_nothing() {
     let directory = shukuzo_test_utils::directory::scratch();
     let store = paired_store(directory.path(), 98);
     let index = Entry::Index(tests::path(AccountId32::type_info()));
@@ -1009,11 +995,14 @@ fn a_lookup_finds_every_missing_index_file_damaged_and_writes_nothing() {
     let catalogue = store.core().facts().catalogue;
     let keys: Vec<_> = catalogue.range(&events, ..).map(|(key, _)| key.clone()).collect();
     assert_eq!(keys.len(), 3, "{keys:?}");
-    forget(&store, &keys);
+    crate::store::tests::forget(&store, &keys);
     let (files, revision) = (listing(directory.path()), store.revision());
     for span in [10..=12, 40..=44, 70..=74] {
         let error = events_at(&store, span.clone()).unwrap_err();
-        assert!(matches!(error, StoreError::MissingRecord), "{span:?}: {error}");
+        assert!(
+            matches!(error, StoreError::MissingIndexRows { index: Occurrence::Events, block } if block == *span.start()),
+            "{span:?}: {error}"
+        );
     }
     assert_eq!((listing(directory.path()), store.revision()), (files, revision));
     assert_eq!(ready_chunks(&store, &index), []);
@@ -1040,66 +1029,59 @@ fn a_reader_leaves_the_store_byte_identical() {
     assert!(crate::store::tests::tree(directory.path()) == before, "the reader changed the store");
 }
 
-const TEST: &str =
-    "import::index::tests::readiness::process_stop_between_index_file_sync_and_catalogue_commit";
-const READY: &str = "INDEX_FILE_READY";
-fn content(directory: &Path) -> BTreeSet<std::ffi::OsString> {
-    std::fs::read_dir(directory)
-        .unwrap()
-        .map(|row| row.unwrap().file_name())
-        .filter(|name| {
-            name.to_str().is_some_and(|name| {
-                name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
-            })
-        })
-        .collect()
-}
-#[test]
-fn process_stop_between_index_file_sync_and_catalogue_commit() {
-    if let Some(root) = shukuzo_test_utils::process::handed_directory() {
-        let directory = root.join("store");
-        let (store, _) = open_chunk_source(&directory, None, false);
-        let ready = root.join("file-ready");
-        store.inject(crate::store::Site::Written, move || {
-            std::fs::write(ready, "ready").unwrap();
-            println!("{READY}");
-            loop {
-                std::thread::park();
-            }
-        });
-        let _ = fill(&store);
-        panic!("the fill should reach the stop point");
-    }
+const TEST: &str = "import::index::tests::readiness::reopen_before_drain_keeps_occurrences";
+const READY: &str = "INDEX_ROWS_READY";
 
+#[test]
+fn reopen_before_drain_keeps_occurrences() {
+    if let Some(root) = shukuzo_test_utils::process::handed_directory() {
+        let (store, index) = open_chunk_source(&root.join("store"), None, true);
+        let history = chunk_history(&store, &index);
+        let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
+        let pinned =
+            lookup(&store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap();
+        assert_eq!(all_rows(&pinned), 5);
+        let held = store
+            .core()
+            .published
+            .load_full()
+            .read
+            .open_table(crate::import::index::OCCURRENCES)
+            .unwrap();
+        let batch = held.get(35).unwrap().unwrap();
+        std::fs::write(root.join("batch"), batch.value()).unwrap();
+        println!("{READY}");
+        loop {
+            std::thread::park();
+        }
+    }
     let root = shukuzo_test_utils::directory::scratch();
-    let directory = root.path().join("store");
-    let (store, index) = open_chunk_source(&directory, None, true);
-    forget(&store, &closed_keys(&store, &index, &[Occurrence::Events]));
-    let initial = content(&directory);
-    let revision = store.revision();
-    drop(store);
     let mut child = shukuzo_test_utils::process::test_command_in(TEST, root.path())
         .unwrap()
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    // A child that exits first closes its stdout, and the wait fails on that as on its bound.
     shukuzo_test_utils::wait::stdout(
         &mut child,
-        "the derived index file reaches its publication cut",
+        "the open generation is durable",
         Duration::from_secs(20),
         |line| line.contains(READY),
     );
     child.kill().unwrap();
     assert!(!child.wait().unwrap().success());
-    assert!(root.path().join("file-ready").exists(), "the file did not reach its publication cut");
-    assert_eq!(content(&directory).difference(&initial).count(), 1);
-    let (store, index) = open_chunk_source(&directory, None, false);
-    assert_eq!(ready_chunks(&store, &index), []);
-    assert_eq!(store.revision(), revision);
-    fill(&store).unwrap();
+    let (store, index) = open_chunk_source(&root.path().join("store"), None, false);
+    let held = store
+        .core()
+        .published
+        .load_full()
+        .read
+        .open_table(crate::import::index::OCCURRENCES)
+        .unwrap();
+    assert_eq!(
+        held.get(35).unwrap().unwrap().value(),
+        std::fs::read(root.path().join("batch")).unwrap()
+    );
     assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
-    assert_eq!(store.revision(), revision + 1);
     let history = chunk_history(&store, &index);
     let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     let pinned = lookup(&store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap();
@@ -1110,7 +1092,6 @@ fn process_stop_between_index_file_sync_and_catalogue_commit() {
 fn a_lookup_budget_refusal_publishes_nothing_and_returns_the_budget() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (store, index) = open_chunk_source(directory.path(), None, true);
-    forget(&store, &closed_keys(&store, &index, &[Occurrence::Events]));
     let before = store.revision();
     let decline = Arc::new(AtomicBool::new(false));
     let declined = Arc::clone(&decline);
@@ -1155,12 +1136,11 @@ fn a_lookup_budget_refusal_publishes_nothing_and_returns_the_budget() {
     };
     assert_eq!(cause.to_string(), "lookup memory refused");
     assert!(attempts.load(Ordering::Relaxed) > 1);
-    assert_eq!(ready_chunks(&store, &index), []);
+    assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
     assert_eq!(store.revision(), before);
     assert_eq!(budget.remaining(), admitted);
 
     decline.store(false, Ordering::Relaxed);
-    fill(&store).unwrap();
     assert_eq!(budget.remaining(), admitted);
     let pinned = lookup(&store, &history, &index, Occurrence::Events, &budget, &|| true).unwrap();
     let active = || true;
@@ -1183,7 +1163,7 @@ fn a_lookup_budget_refusal_publishes_nothing_and_returns_the_budget() {
         [33, 34]
     );
     assert_eq!(ready_chunks(&store, &index), [(2, 31)]);
-    assert_eq!(store.revision(), before + 1);
+    assert_eq!(store.revision(), before);
     drop((charge, pinned));
     assert_eq!(budget.remaining(), admitted);
     drop(history);
@@ -1245,28 +1225,23 @@ fn keys_at(store: &Arc<crate::Store>, index: &Entry, block: u32) -> usize {
     let history = Arc::new(store.history(&head, &[requested], None).unwrap());
     let budget = Arc::new(Budget::try_new(64 << 20).unwrap());
     let pinned = store
-        .prepare_lookup(
-            history,
-            index.clone(),
-            Occurrence::Keys,
-            block..=block,
-            &[&[]],
-            &budget,
-            &|| true,
-        )
+        .prepare_lookup(history, index.clone(), Occurrence::Keys, block..=block, &budget, &|| true)
         .unwrap();
     all_rows(&pinned)
 }
 
-/// The first close of a from-genesis store writes genesis's index files, the Keys snapshot of
-/// the state it starts from included, with no lookup; a version 7 store without them derives
-/// them in the fill after its open.
+/// The first close writes the Keys snapshot of genesis.
 #[test]
 fn a_from_genesis_store_holds_its_genesis_index_files_after_its_first_close() {
     let directory = shukuzo_test_utils::directory::scratch();
     let (document, index) = genesis_chain();
     let store = genesis_open(directory.path(), &document);
-    assert_eq!(index_files(&store, &index), []);
+    let initial = index_files(&store, &index);
+    assert_eq!(initial.len(), 2);
+    for family in [Occurrence::Events, Occurrence::Signers] {
+        let key = (Kind::Storage(Storage::Changes(family.entry(&index).unwrap())), 0);
+        assert!(initial.iter().any(|(at, range, _)| *at == key && *range == (0, 0)));
+    }
     store.close_all().unwrap();
     let genesis = index_files(&store, &index);
     let keys = Occurrence::Keys.entry(&index).unwrap();
@@ -1274,10 +1249,8 @@ fn a_from_genesis_store_holds_its_genesis_index_files_after_its_first_close() {
     assert!(genesis.iter().any(|(key, blocks, _)| *key == snapshot && *blocks == (0, 0)));
     assert!(genesis.iter().all(|(_, blocks, _)| *blocks == (0, 0)), "{genesis:?}");
     assert_eq!(keys_at(&store, &index, 0), 1);
-    forget(&store, &genesis.iter().map(|(key, _, _)| key.clone()).collect::<Vec<_>>());
     drop(store);
     let store = genesis_open(directory.path(), &document);
-    fill(&store).unwrap();
     assert_eq!(index_files(&store, &index), genesis);
     assert_eq!(keys_at(&store, &index, 0), 1);
 }

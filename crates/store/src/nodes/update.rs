@@ -54,6 +54,8 @@ pub(crate) struct TrieUpdate {
     /// added, a row that changes nothing dropped, or a removal derived, of a key the trie took or
     /// of a lost child's rows.
     pub rewritten: bool,
+    /// Ordinals among present main writes whose keys were absent.
+    pub inserted: Vec<usize>,
 }
 
 /// Each removed absent key's row index with the key whose value its removal took: trie-db 0.30
@@ -248,7 +250,18 @@ impl TrieUpdate {
         version: StateVersion,
         read: &F,
     ) -> Result<Self, StoreError> {
-        self.canonicalized_with(version, read, |_, _, _, _| {})
+        let mut inserted = Vec::new();
+        let mut ordinal = 0;
+        let mut update = self.canonicalized_with(version, read, |child, _, was, value| {
+            if child.is_none() && value.is_some() {
+                if !was {
+                    inserted.push(ordinal);
+                }
+                ordinal += 1;
+            }
+        })?;
+        update.inserted = inserted;
+        Ok(update)
     }
 
     /// [`Self::canonicalized`], reporting each changed row to `changed`; each lost child's rows are
@@ -312,6 +325,7 @@ impl TrieUpdate {
             lost: Vec::new(),
             head,
             rewritten: false,
+            inserted: Vec::new(),
         }
     }
 
@@ -375,6 +389,7 @@ impl TrieUpdate {
             lost: _,
             head: _,
             rewritten: _,
+            inserted: _,
         } = self;
         // reason: a count-0 record is no node of the previous trie, and memory-db keeps its
         // payload where a later removal would record none (a hashed value rewritten alike, then
@@ -438,6 +453,7 @@ impl TrieUpdate {
             lost,
             head: None,
             rewritten,
+            inserted: Vec::new(),
         })
     }
 
@@ -451,17 +467,10 @@ impl TrieUpdate {
         children: ChildStorageCollection,
         version: StateVersion,
     ) -> Result<Self, StoreError> {
-        let Self {
-            root: _,
-            transaction: _,
-            main: previous_main,
-            children: previous_children,
-            old: (previous_old, previous_captured),
-            taken: _,
-            lost: _,
-            head,
-            rewritten: _,
-        } = self;
+        let previous_main = self.main;
+        let previous_children = self.children;
+        let (previous_old, previous_captured) = self.old;
+        let head = self.head;
         let Some(head) = head else { return Err(StoreError::MissingRecord) };
         let mut tries = (*head.children).clone();
         let mut captured = Vec::with_capacity(children.len());
@@ -522,6 +531,7 @@ impl TrieUpdate {
             lost,
             head: Some(Head { main: next, children: std::sync::Arc::new(tries) }),
             rewritten,
+            inserted: Vec::new(),
         })
     }
 }

@@ -1,16 +1,21 @@
+mod batch;
+mod change;
+pub(crate) use change::boundary_rows;
+mod derive;
+pub(crate) mod items;
+pub(crate) use batch::{Batch, Block, Rows, bounds};
+pub(crate) const OCCURRENCES: redb::TableDefinition<'_, u32, &'static [u8]> =
+    redb::TableDefinition::new("occurrences");
+pub(crate) use derive::{Body, Head, bodies, finalized, genesis};
 pub(crate) mod boundary;
-pub(crate) mod closing;
 pub(crate) mod domain;
 mod encoding;
 pub use encoding::LookupEncoding;
 pub(crate) mod extract;
-pub(crate) mod fill;
-pub(crate) mod fold;
 pub(crate) mod identity;
 pub(crate) mod membership;
 pub(crate) mod prepare;
 pub(crate) mod snapshot;
-pub(crate) mod stream;
 use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::sync::Arc;
@@ -24,8 +29,8 @@ use shukuzo_core::schema::alignment::AlignmentError;
 use crate::code::declared::Resolved;
 use crate::code::declared::reader::Point;
 use crate::file::raw::Presence;
-pub(crate) use crate::import::index::snapshot::{Rows, RunBuilder, Runs, Scratch};
-use crate::{StoreError, availability, file, import};
+pub(crate) use crate::import::index::snapshot::{RunBuilder, Runs, Scratch};
+use crate::{ErrorKind, StoreError, availability, file, import};
 
 /// Bytes of a SCALE `Compact<u32>` at its widest.
 const COMPACT_LEN: usize = 5;
@@ -75,11 +80,6 @@ pub(crate) fn derived_after(kind: &file::Storage, parent: u32, history: u32) -> 
         file::Storage::Changes(_) => parent.max(history),
     }
 }
-
-/// Derives an index's snapshot at a block from its declarations alone: a closing from the state it
-/// applied, a fill from the state pruning kept with the block.
-pub(crate) type Full<'full> = dyn Fn(&Entry, &[(RangeInclusive<u32>, Option<IndexRun>)], u32) -> Result<Runs, StoreError>
-    + 'full;
 
 fn snapshot_declarations<'schemas>(
     index: &Entry,
@@ -186,63 +186,6 @@ fn snapshot_keys<
     }
     import::require_active(active)?;
     snapshot.finish()
-}
-
-/// One index changes file a closing derives.
-pub(crate) struct Wanted<'index> {
-    /// The index the file belongs to.
-    index: &'index Entry,
-    /// The kind of occurrence this physical region certifies.
-    occurrence: identity::Occurrence,
-    /// The index's declarations over the closing's blocks.
-    declarations: &'index [(RangeInclusive<u32>, Option<IndexRun>)],
-    /// The blocks the file covers.
-    blocks: RangeInclusive<u32>,
-    /// The prefixes a lookup keeps of the rows; a closing keeps them all.
-    prefixes: Option<&'index [&'index [u8]]>,
-}
-
-impl<'index> Wanted<'index> {
-    pub(crate) const fn new(
-        index: &'index Entry,
-        declarations: &'index [(RangeInclusive<u32>, Option<IndexRun>)],
-        blocks: RangeInclusive<u32>,
-        occurrence: identity::Occurrence,
-    ) -> Self {
-        Self { index, occurrence, declarations, blocks, prefixes: None }
-    }
-
-    pub(crate) const fn occurrence(&self) -> identity::Occurrence {
-        self.occurrence
-    }
-
-    pub(crate) const fn prefixes(&self) -> Option<&'index [&'index [u8]]> {
-        self.prefixes
-    }
-
-    pub(crate) fn within(&self, blocks: RangeInclusive<u32>) -> Self {
-        Self {
-            index: self.index,
-            occurrence: self.occurrence,
-            declarations: self.declarations,
-            blocks,
-            prefixes: self.prefixes,
-        }
-    }
-
-    pub(crate) const fn index(&self) -> &'index Entry {
-        self.index
-    }
-
-    pub(crate) const fn blocks(&self) -> &RangeInclusive<u32> {
-        &self.blocks
-    }
-
-    /// The region of a lookup that keeps only the rows under `prefixes`.
-    pub(crate) const fn under(mut self, prefixes: &'index [&'index [u8]]) -> Self {
-        self.prefixes = Some(prefixes);
-        self
-    }
 }
 
 pub(crate) fn schemas(
@@ -437,6 +380,7 @@ struct KeyFold<'fold, 'sources> {
     key: &'fold [u8],
     /// Receives the encoded membership rows.
     output: &'fold mut Vec<file::Row>,
+    snapshot: Option<&'fold mut Vec<file::Row>>,
     /// Admits the bytes the rows and the workspace grow by.
     admit: &'fold mut Charge,
     /// The representative domains of the declaration runs and their boundary comparisons.
@@ -533,7 +477,8 @@ impl Folded {
         write: Option<bool>,
         fold: &mut KeyFold<'_, '_>,
     ) -> Result<(), StoreError> {
-        let KeyFold { schemas, entry: source, key, admit, points: _, output, domains } = fold;
+        let KeyFold { schemas, entry: source, key, admit, points: _, output, snapshot, domains } =
+            fold;
         let entry = *source;
         // reason: the caller derives membership only from main storage entries.
         let Entry::Main(prefix) = entry else {
@@ -550,7 +495,7 @@ impl Folded {
         self.select(schemas, block);
         let unchanged = before == self.present && previous == self.selected;
         // A key present before and after under one declaration keeps its members.
-        if unchanged && before {
+        if unchanged && before && snapshot.is_none() {
             return Ok(());
         }
         let before_declared = declared_at(schemas, previous, entry);
@@ -568,7 +513,7 @@ impl Folded {
             boundary,
             written: write.is_some(),
         };
-        transition.rows(admit, output)
+        transition.rows(admit, snapshot.as_deref_mut(), output)
     }
 }
 
@@ -591,71 +536,17 @@ pub(crate) fn indexed<Term: Encode>(term: &Term, block: u32, presence: Presence)
     file::raw::presence(key, block, presence)
 }
 
-pub(crate) fn ranges(
-    schemas: &[(RangeInclusive<u32>, Option<IndexRun>)],
-) -> Vec<RangeInclusive<u32>> {
-    let mut ranges: Vec<RangeInclusive<u32>> = Vec::new();
-    for (range, schema) in schemas {
-        if schema.is_none() {
-            continue;
-        }
-        if let Some(previous) = ranges.last_mut()
-            && previous.end().checked_add(1).as_ref() == Some(range.start())
-        {
-            *previous = *previous.start()..=*range.end();
-        } else {
-            ranges.push(range.clone());
-        }
+/// Whether an input failure withholds only its own index.
+pub(crate) const fn refuses(kind: ErrorKind) -> bool {
+    match kind {
+        ErrorKind::Source | ErrorKind::Request | ErrorKind::Unavailable => true,
+        ErrorKind::Backend
+        | ErrorKind::Damaged
+        | ErrorKind::Newer
+        | ErrorKind::Ended
+        | ErrorKind::Exhausted => false,
     }
-    ranges
 }
-
-/// The signed account of one stored extrinsic and where the extrinsic lies.
-#[derive(Clone, Copy)]
-pub(crate) struct Signed<'body> {
-    /// The encoded account.
-    pub account: &'body [u8],
-    /// The block that holds it.
-    pub block: u32,
-    /// Its position in the block's body.
-    pub position: u32,
-}
-
-/// The event entry of each declaration over `blocks`, with its storage and index run.
-type Events<'declarations> = Vec<Event<'declarations>>;
-
-/// One declaration's event entry and its storage over its blocks.
-struct Event<'declarations> {
-    blocks: RangeInclusive<u32>,
-    entry: &'declarations Entry,
-    storage: &'declarations Resolved,
-    run: &'declarations IndexRun,
-}
-
-fn events<'declarations>(
-    declarations: &'declarations [(RangeInclusive<u32>, Option<IndexRun>)],
-    blocks: &RangeInclusive<u32>,
-    admit: &mut Charge,
-) -> Result<Events<'declarations>, StoreError> {
-    let mut events = Vec::new();
-    let from = declarations.partition_point(|(range, _)| range.end() < blocks.start());
-    let to = declarations.partition_point(|(range, _)| range.start() <= blocks.end());
-    let selected =
-        declarations.get(from..to).ok_or(StoreError::MissingMetadata { block: *blocks.start() })?;
-    for (range, run) in selected {
-        let range = (*range.start()).max(*blocks.start())..=(*range.end()).min(*blocks.end());
-        let Some(run) = run.as_ref() else { continue };
-        let Some((entry, Source::Events { storage })) =
-            run.sources.iter().find(|(_, source)| matches!(source, Source::Events { storage: _ }))
-        else {
-            continue;
-        };
-        admit.grow(3 * size_of::<Event<'_>>())?;
-        events.push(Event { blocks: range, entry, storage, run });
-    }
-    Ok(events)
-}
-
 /// The key suffix of a keyed event, its pallet index, variant index and event position, with
 /// the bytes it uses; `None` for an event no index keys.
 fn event_suffix(

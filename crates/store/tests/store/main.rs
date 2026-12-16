@@ -637,7 +637,6 @@ fn interpretation_changes_refused_before_recovery() {
     let stored_genesis = genesis.hash();
     drop(store);
     let pending = directory.path().join("pending");
-    fs::create_dir(&pending).unwrap();
     fs::write(pending.join("sentinel"), b"pending bytes").unwrap();
     let orphan = directory.path().join("a".repeat(64));
     fs::write(&orphan, b"unreferenced bytes").unwrap();
@@ -813,6 +812,7 @@ fn a_fresh_store_records_its_format_and_table_inventory() {
             "key_lookup",
             "leaves",
             "metadata",
+            "occurrences",
             "pruning",
             "replay_files",
             "resume",

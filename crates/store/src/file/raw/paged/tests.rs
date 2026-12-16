@@ -161,7 +161,7 @@ fn region(
     kind: PayloadKind,
     domain: Domain,
     arrays: bool,
-    source: Source<'_, '_>,
+    source: Source<'_>,
 ) -> (std::fs::File, Descriptor) {
     let mut file = tempfile::tempfile().unwrap();
     let scratch = shukuzo_test_utils::directory::scratch();
@@ -2092,8 +2092,10 @@ fn kind_rows(kind: PayloadKind, domain: Domain) -> Vec<Row> {
                 };
                 for block in domain.blocks().step_by(1 + usize::from(index % 5)) {
                     let value = match (kind, block % 7) {
+                        (PayloadKind::Index, _) => {
+                            Some(StorageBytes::inline(vec![u8::try_from(block & 31).unwrap(), 0]))
+                        }
                         (_, 0) => None,
-                        (PayloadKind::Index, _) => Some(StorageBytes::inline(Vec::new())),
                         _ => Some(StorageBytes { hashed: block % 2 == 0, bytes: random.bytes(32) }),
                     };
                     let value = value.as_ref().map(StorageBytes::as_slice);
@@ -2483,7 +2485,7 @@ fn paged_writer_refuses_invalid_rows_and_layouts() {
         (
             PayloadKind::Index,
             (7, 9),
-            vec![raw::storage(b"a", 7, Some(StorageBytes::inline(&[1])), BUDGET).unwrap()],
+            vec![raw::storage(b"a", 7, Some(StorageBytes::inline(&[])), BUDGET).unwrap()],
             StoreError::InvalidTag,
         ),
         (PayloadKind::Merkle, (7, 9), vec![row(&[7; 33], 7)], StoreError::MalformedPage),
@@ -2532,10 +2534,7 @@ fn paged_writer_refuses_invalid_rows_and_layouts() {
         (PayloadKind::Merkle, vec![row(&[7; 32], 7), row(b"a", 7)]),
         (
             PayloadKind::Index,
-            vec![
-                raw::storage(b"a", 7, Some(StorageBytes::inline(&[])), BUDGET).unwrap(),
-                raw::storage(b"a", 9, None, BUDGET).unwrap(),
-            ],
+            vec![raw::storage(b"a", 7, Some(StorageBytes::inline(&[7, 0, 9, 0])), BUDGET).unwrap()],
         ),
         (PayloadKind::Extrinsic, vec![body]),
         (PayloadKind::Block, vec![block]),

@@ -268,7 +268,7 @@ impl Sampling<'_> {
         &mut self,
         kind: PayloadKind,
         domain: Domain,
-        source: crate::file::raw::paged::Source<'_, '_>,
+        source: crate::file::raw::paged::Source<'_>,
     ) -> Result<(), StoreError> {
         self.sample.region(kind, domain, source)
     }
@@ -355,7 +355,7 @@ impl<'writer> Packed<'writer> {
         key: RegionKey,
         domain: Domain,
         arrays: Arrays,
-        source: crate::file::raw::paged::Source<'_, '_>,
+        source: crate::file::raw::paged::Source<'_>,
     ) -> Result<(Self, Facts), StoreError> {
         self.follows(&key, domain)?;
         if key.role == RegionRole::Dictionary {

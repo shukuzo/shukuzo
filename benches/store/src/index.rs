@@ -1,20 +1,17 @@
 //! The account index lookup, as SQL's index relations read where an account appears: a history
-//! captured for the index of `AccountId32` keys at the store's head, its index sources prepared
-//! from the files closing wrote, then each index file's rows under the account read batch by
-//! batch. Over 1, 16 and 64 blocks of the newest closed range of the store
-//! `places` builds, for the account of the System.Account key the slice's blocks rewrite most
-//! often.
+//! captured at the store's head, then a directed walk of one member over 1, 16 or 64 blocks.
+//! The account is the one the newest closed range of `places` rewrites most often.
 
 use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use parking_lot::Mutex;
+use parity_scale_codec::Encode as _;
 use scale_info::Path;
 use shukuzo_core::memory::Budget;
 use shukuzo_core::merkle::Entry;
 use shukuzo_store::Store;
-use shukuzo_store::import::Occurrence;
+use shukuzo_store::import::{Direction, Occurrence};
 
 use crate::places;
 
@@ -30,35 +27,24 @@ fn lookup(store: &Arc<Store>, account: &[u8], blocks: RangeInclusive<u32>) -> us
         blocks: blocks.clone(),
     }];
     let history = store.history(&head, &inputs, Some(&budget)).unwrap();
-    let index = Arc::new(
-        store
-            .prepare_lookup(
-                Arc::new(history),
-                entry,
-                Occurrence::Keys,
-                blocks,
-                &[account],
-                &budget,
-                &|| true,
-            )
-            .unwrap(),
-    );
+    let index = store
+        .prepare_lookup(
+            Arc::new(history),
+            entry,
+            Occurrence::Keys,
+            blocks.clone(),
+            &budget,
+            &|| true,
+        )
+        .unwrap();
+    let admit = budget.charge(0).unwrap();
+    let mut cursor = index
+        .cursor_in(Occurrence::Keys, blocks, account, Direction::Forward, usize::MAX, &admit)
+        .unwrap();
     let mut found = 0;
-    for (kind, range) in index.files() {
-        let mut rows = index.scan(kind, range).unwrap();
-        rows.restrict_prefix(account.to_vec()).unwrap();
-        let output = Mutex::new(budget.charge(0).unwrap());
-        loop {
-            let mut workspace = budget.charge(0).unwrap();
-            let reserve =
-                |bytes| output.lock().resize(bytes).map_err(shukuzo_store::StoreError::from);
-            let Some(batch) = rows.read_with(&mut workspace, &reserve, None).unwrap() else {
-                break;
-            };
-            found += batch.len();
-            drop(batch);
-            output.lock().resize(rows.retained_output_bytes().unwrap()).unwrap();
-        }
+    while let Some(row) = cursor.advance(&index, &admit) {
+        let _ = row.unwrap();
+        found += 1;
     }
     found
 }
@@ -85,7 +71,7 @@ pub(crate) fn run() {
         .max_by_key(|(_, count)| *count)
         .unwrap()
         .0[48..]
-        .to_vec();
+        .encode();
     for length in [1, 16, 64] {
         let blocks = 8_870_656 - length..=8_870_655;
         let line = format!(

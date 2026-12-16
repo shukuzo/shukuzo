@@ -8,6 +8,7 @@ use redb::{ReadableDatabase as _, StorageBackend as _};
 use sc_client_api::backend::{AuxStore as _, NewBlockState};
 use substrate_prometheus_endpoint::Registry;
 
+use crate::file::{Kind, Storage};
 use crate::store::backend::tests::Signed;
 use crate::sync::testing::Observer;
 
@@ -113,10 +114,10 @@ fn open(
 /// as it synchronizes it: through creation and bootstrap, two imported and finalized blocks, a
 /// read, their drain into kept segments and their range's closing, the counts equal what
 /// `crate::sync` observed at each synchronization, by the file it synchronized. Import and
-/// finality write no history file, a read writes nothing, and the drain writes a Changes and a
-/// Merkle segment of the bytes its catalogue records, syncs the store's directory once and
-/// flushes the chain database, leaving the state database to the range's close. The drained watermark the registry reports is the
-/// store's at each step.
+/// finality write no history file, a read writes nothing, and the drain writes Changes, Merkle
+/// and Signers files of the bytes its catalogue records. It syncs the directory once and flushes
+/// the chain database, leaving the state database to the range's close. The drained watermark
+/// the registry reports is the store's at each step.
 #[test]
 fn are_counted_where_their_files_are_written() {
     let chain = Signed::new();
@@ -185,7 +186,13 @@ fn are_counted_where_their_files_are_written() {
             .published
             .catalogue
             .iter()
-            .filter(|((kind, from), _)| crate::close::tests::segment(store, kind, *from))
+            .filter(|((kind, from), _)| {
+                crate::close::tests::segment(store, kind, *from)
+                    || matches!(
+                        kind,
+                        Kind::Storage(Storage::Changes(shukuzo_core::merkle::Entry::Index(_)))
+                    )
+            })
             .map(|(_, record)| (record.record().file.hash(), record.record().file.bytes()))
             .collect::<BTreeMap<_, _>>()
     };
@@ -198,9 +205,9 @@ fn are_counted_where_their_files_are_written() {
         drained_counts[&key] - finalized[&key]
     };
     let written = segments(&store);
-    assert_eq!(written.len(), 2, "the drain records one Changes and one Merkle segment");
+    assert_eq!(written.len(), 3, "the drain records Changes, Merkle and Signers");
     assert_eq!(delta(("bytes", "history")), written.values().sum::<u64>());
-    assert_eq!(delta(("syncs", "history")), 2);
+    assert_eq!(delta(("syncs", "history")), 3);
     assert_eq!(delta(("syncs", "directory")), 1);
     assert!(delta(("syncs", "database")) > 0 && delta(("bytes", "database")) > 0);
     assert_eq!((delta(("syncs", "state")), delta(("bytes", "state"))), (0, 0));

@@ -73,7 +73,7 @@ fn after_in(file: &std::fs::File, descriptor: &Descriptor, key: &[u8], block: u3
             block + 1..=last,
             None,
         );
-        versions.seek_versions(key.to_vec());
+        versions.seek_versions(key.to_vec(), Direction::Forward);
         rows.extend(crate::file::raw::paged::tests::read_all(versions));
     }
     let mut later = key_ordered(file, descriptor, None);

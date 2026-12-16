@@ -153,11 +153,17 @@ fn body(address: Option<MultiAddress<AccountId32, u32>>) -> OpaqueExtrinsic {
     OpaqueExtrinsic::from_bytes(&Vec::<u8>::encode(&bytes)).unwrap()
 }
 
-fn rows(store: &Store, bytes: &[u8], from: u64, to: u64) -> Vec<Row> {
+fn rows(store: &Arc<Store>, bytes: &[u8], from: u64, to: u64) -> Vec<Row> {
     decoded_rows(store, bytes, from, to, None)
 }
 
-fn decoded_rows(store: &Store, bytes: &[u8], from: u64, to: u64, only: Option<&Kind>) -> Vec<Row> {
+fn decoded_rows(
+    store: &Arc<Store>,
+    bytes: &[u8],
+    from: u64,
+    to: u64,
+    only: Option<&Kind>,
+) -> Vec<Row> {
     let identity = File::import(&mut Cursor::new(bytes)).unwrap();
     let mut input = tempfile::tempfile().unwrap();
     input.write_all(bytes).unwrap();
@@ -198,7 +204,30 @@ fn decoded_rows(store: &Store, bytes: &[u8], from: u64, to: u64, only: Option<&K
             range => range.clone(),
         };
         assert_eq!(range, declared);
-        for row in native {
+        let occurrence = match &kind {
+            Kind::Storage(Storage::Changes(entry)) if entry == &signers => Occurrence::Signers,
+            Kind::Storage(Storage::Changes(entry)) if entry == &events => Occurrence::Events,
+            _ => Occurrence::Keys,
+        };
+        let blocks = match range {
+            Range::Snapshot(point) => point..=point,
+            Range::Changes(range) | Range::Segment(range) => range,
+        };
+        let head = store.finalized(None).unwrap().unwrap();
+        let history = store
+            .history(
+                &head,
+                &[shukuzo_store::import::Requested {
+                    entries: BTreeSet::from([index()]),
+                    blocks: blocks.clone(),
+                }],
+                None,
+            )
+            .unwrap();
+        for row in native.into_iter().flat_map(|row| {
+            shukuzo_store::testing::occurrences(&history, &index(), occurrence, blocks.clone(), row)
+                .unwrap()
+        }) {
             let block = u64::from(row.block);
             if from != to && (block < from || block >= to) {
                 continue;
@@ -275,6 +304,37 @@ fn closed(store: &Store, kind: &Kind, block: u32) -> bool {
 
 fn close_snapshots(store: &Store) {
     crate::code::settle(store).unwrap();
+}
+
+#[test]
+fn a_removed_key_uses_its_source_before_an_empty_prefix_was_added() {
+    let alice = [3_u8; 32];
+    let stored = key("Empty", &alice);
+    assert!(entry("First") < entry("Empty"));
+    let initial = BTreeMap::from([
+        (well_known_keys::CODE.to_vec(), runtime(1, true, false)),
+        (stored.clone(), 7_u32.encode()),
+    ]);
+    let mut upgrade = initial.clone();
+    let _ = upgrade.insert(well_known_keys::CODE.to_vec(), runtime(2, false, false));
+    let mut removed = upgrade.clone();
+    let _ = removed.remove(&stored);
+    let states = [initial, upgrade, removed];
+    for restart in [false, true] {
+        let (directory, mut store, headers, mut authority, document) =
+            history(&states, 11, json!({}));
+        crate::code::advance(&store, &mut authority, &headers[1], &states[0], &states[1]);
+        if restart {
+            drop(store);
+            store = crate::code::open(directory.path(), &document, None);
+        }
+        crate::code::advance(&store, &mut authority, &headers[2], &states[1], &states[2]);
+        let rows =
+            lookup_rows(&store, authority.head().unwrap(), 13..=13, &alice.as_slice().encode());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key(), (alice.as_slice(), entry("Empty"), alice.as_slice()).encode());
+        assert!(shukuzo_store::file::storage(rows[0].payload()).unwrap().is_none());
+    }
 }
 
 #[test]
@@ -436,9 +496,10 @@ fn index_closing_uses_its_sources() {
     assert_eq!(store.state().unwrap().merkle().unwrap().clone(), before);
     fs::remove_dir(&obstruction).unwrap();
     drop(store);
-    // reason: the failed close applied its range to the state database before writing its
-    // files, so the open finishes it.
+    // The drain failed before the closing applied the range. Its committed rows survive.
     let store = reopen();
+    assert!(!closed(&store, &Kind::Chain(shukuzo_store::file::Chain::Merkle), 30));
+    crate::code::settle(&store).unwrap();
     let pending = directory.path().join("pending");
     assert!(!pending.exists() || fs::read_dir(&pending).unwrap().next().is_none());
     assert!(closed(&store, &Kind::Chain(shukuzo_store::file::Chain::Merkle), 30));
@@ -470,11 +531,11 @@ fn index_closing_uses_its_sources() {
     ];
     expected.sort();
     assert_eq!(point, expected);
-    // reason: the upgrade at 31 keeps the index's declarations, so no schema starts within
-    // the file range.
-    assert_matches!(
-        store.pin(&Kind::Storage(Storage::Snapshot(indexed(Occurrence::Keys))), 31),
-        Err(ref error) if error.kind() == ErrorKind::Unavailable
+    // At 31 the upgraded runtime stops projecting First onto the account index.
+    let boundary = pinned(&store, &Kind::Storage(Storage::Snapshot(indexed(Occurrence::Keys))), 31);
+    assert_eq!(
+        rows(&store, &boundary, 32, 32),
+        [(bob.to_vec(), entry("Second"), bob.to_vec(), 31, true)]
     );
     assert_matches!(
         store.pin(&Kind::Storage(Storage::Changes(entry("Second"))),
@@ -611,7 +672,7 @@ fn derived_changes_survive_reopen() {
             vec![(Kind::Storage(Storage::Changes(Entry::Extrinsics)), 28)],
         ];
         // reason: a lookup over a closed range whose index file is absent checks the sources its
-        // declaration names and refuses missing sources, or reports damage when all sources exist.
+        // declaration names and refuses missing sources, or reports missing index rows when all sources exist.
         let prepared = |omitted: &[(Kind, u32)]| {
             let copies = shukuzo_test_utils::directory::scratch();
             let copied = copies.path().join("store");
@@ -685,7 +746,10 @@ fn derived_changes_survive_reopen() {
             }
             Ok(selected(&store))
         };
-        assert_matches!(prepared(&[]), Err(StoreError::MissingRecord));
+        assert_matches!(
+            prepared(&[]),
+            Err(StoreError::MissingIndexRows { index: Occurrence::Keys, block: 29 })
+        );
         for omitted in sources.iter().skip(usize::from(leading)) {
             assert_matches!(
                 prepared(omitted),
@@ -748,9 +812,10 @@ fn derived_changes_skip_bodies_without_a_signed_account() {
             let keys = Kind::Storage(Storage::Changes(indexed(Occurrence::Keys)));
             assert_eq!(closed.unwrap(), Some(31..=31), "by index {by_index}");
             if raw && by_index {
+                assert_eq!(store.changes(&signers, 30).unwrap().range(), 30..=30);
                 assert_matches!(
-                    store.pin(&signers, 30),
-                    Err(StoreError::MissingHistory { block: 30 })
+                    store.pin(&signers, 31),
+                    Err(StoreError::MissingHistory { block: 31 })
                 );
             } else {
                 assert_eq!(store.changes(&signers, 30).unwrap().range(), 30..=31);
@@ -838,8 +903,7 @@ fn index_sources_survive_pruning() {
             ),
             Err(ref error) if error.kind() == ErrorKind::Unavailable
         );
-        let bytes =
-            pinned(&store, &Kind::Storage(Storage::Changes(indexed(Occurrence::Signers))), 29);
+        let bytes = pinned(&store, &Kind::Storage(Storage::Changes(indexed(Occurrence::Keys))), 30);
         assert_eq!(
             rows(&store, &bytes, 29, 32),
             // reason: blocks 30 and 31 are the first executed by the added and removed code.
@@ -1137,8 +1201,7 @@ fn runtime_sources_close_pruning() {
         ];
         expected.sort();
         assert_eq!(actual, expected);
-        let bytes =
-            pinned(&store, &Kind::Storage(Storage::Changes(indexed(Occurrence::Signers))), 29);
+        let bytes = pinned(&store, &Kind::Storage(Storage::Changes(indexed(Occurrence::Keys))), 30);
         let mut actual = rows(&store, &bytes, 29, 32);
         actual.sort();
         // reason: block 31 is the first executed by the upgraded code that changes the sources,
@@ -1230,8 +1293,8 @@ fn index_closing_uses_its_sources_across_candidate_gaps() {
     let frame_metadata::RuntimeMetadata::V15(value) = &mut metadata.1 else { unreachable!() };
     value.pallets[0].storage.as_mut().unwrap().entries.retain(|entry| entry.name == "First");
     let absent = crate::code::metadata_code(2, 1, metadata);
-    // reason: blocks 29 and 31 execute `present`, the code of their parent states.
-    let states: Vec<_> = [&absent, &present, &absent, &present, &absent]
+    // Blocks 28 and 30 reopen the declaration. Block 31 keeps it through closing.
+    let states: Vec<_> = [&absent, &present, &absent, &present, &present, &absent]
         .into_iter()
         .map(|code| {
             BTreeMap::from([
@@ -1243,32 +1306,31 @@ fn index_closing_uses_its_sources_across_candidate_gaps() {
         .collect();
     let bodies = vec![(StateVersion::V1, Vec::new()); states.len()];
     let (_directory, store, headers, mut authority, _document) =
-        crate::code::history_with_bodies(&states, 27, json!({}), &bodies);
+        crate::code::history_with_bodies(&states, 26, json!({}), &bodies);
     close_snapshots(&store);
     crate::code::advance_bodies_through(&store, &mut authority, &headers, &states, &bodies);
     {
         let _closing = store.import_lock().upgradable_read();
-        store.close().map(|closed| assert_eq!(closed, Some(29..=31)))
+        store.close().map(|closed| assert_eq!(closed, Some(28..=31)))
     }
     .unwrap();
-    // reason: the index is not declared at 28, so no snapshot of it precedes 29 and its changes
-    // at 29 enter its whole membership; a proof of 29 reads those changes.
-    for number in 27..=29 {
+    // The first declaration enters the whole membership without a previous snapshot.
+    for number in 26..=27 {
         assert_matches!(
             store.pin(&Kind::Storage(Storage::Snapshot(indexed(Occurrence::Keys))), number),
             Err(StoreError::MissingHistory { block }) if block == number
         );
     }
-    let mut entered = change_rows(&store, Occurrence::Keys, 29, 30);
+    let mut entered = change_rows(&store, Occurrence::Keys, 28, 29);
     entered.sort();
     let mut membership = vec![
-        (alice.to_vec(), entry("First"), alice.to_vec(), 29, true),
-        (bob.to_vec(), entry("Second"), bob.to_vec(), 29, true),
+        (alice.to_vec(), entry("First"), alice.to_vec(), 28, true),
+        (bob.to_vec(), entry("Second"), bob.to_vec(), 28, true),
     ];
     membership.sort();
     assert_eq!(entered, membership);
     let capture = store.capture().unwrap();
-    for number in [29, 31] {
+    for number in [28, 30] {
         let proof =
             proof::produce::interval(&store, number..=number, &BTreeSet::from([index()]), None)
                 .unwrap();
@@ -1296,9 +1358,9 @@ fn index_closing_uses_its_sources_across_candidate_gaps() {
             assert!(named.contains(&source));
         }
     }
-    for number in [29, 31] {
+    for number in [28, 30] {
         let bytes =
-            pinned(&store, &Kind::Storage(Storage::Changes(indexed(Occurrence::Signers))), number);
+            pinned(&store, &Kind::Storage(Storage::Changes(indexed(Occurrence::Keys))), number);
         let mut actual = rows(&store, &bytes, u64::from(number), u64::from(number) + 1);
         actual.sort();
         let mut expected = vec![
@@ -1309,10 +1371,12 @@ fn index_closing_uses_its_sources_across_candidate_gaps() {
         assert_eq!(actual, expected);
     }
     assert_matches!(
-        store.pin(&Kind::Storage(Storage::Changes(indexed(Occurrence::Signers))), 30),
+        store.pin(&Kind::Storage(Storage::Changes(indexed(Occurrence::Signers))), 29),
         Err(ref error) if error.kind() == ErrorKind::Unavailable
     );
-    let _ = store.pin(&Kind::Storage(Storage::Snapshot(indexed(Occurrence::Keys))), 31).unwrap();
+    let snapshot = Kind::Storage(Storage::Snapshot(indexed(Occurrence::Keys)));
+    let _ = store.pin(&snapshot, 30).unwrap();
+    assert_matches!(store.pin(&snapshot, 31), Err(StoreError::MissingHistory { block: 31 }));
 }
 
 #[test]
@@ -1482,44 +1546,19 @@ fn unclosed_index_preparation_preserves_native_terms() {
         let (_directory, store, headers, mut authority, _document) =
             crate::code::history_with_bodies(&states, first, json!({}), &bodies);
         crate::code::advance_bodies_through(&store, &mut authority, &headers, &states, &bodies);
-        let blocks = first + 2..=first + 5;
+        let blocks = first + 2..=first + 4;
         let kind = Kind::Storage(Storage::Changes(indexed(Occurrence::Keys)));
         assert_matches!(
             store.pin(&kind, *blocks.start()),
             Err(ref error) if error.kind() == ErrorKind::Unavailable
         );
         let head = store.finalized(None).unwrap().unwrap();
-        let history = store
-            .history(
-                &head,
-                &[shukuzo_store::import::Requested {
-                    entries: BTreeSet::from([index()]),
-                    blocks: blocks.clone(),
-                }],
-                None,
-            )
-            .unwrap();
-        let oracle_budget = crate::budget();
-        let mut retained = oracle_budget.charge(0).unwrap();
-        let mut expected = Vec::new();
-        let original = history.index_rows(
-            &index(),
-            Occurrence::Keys,
-            blocks.clone(),
-            2,
-            Some(&oracle_budget),
-            &mut |rows, charge| {
-                retained.absorb(charge);
-                expected.extend(rows);
-                Ok(true)
-            },
+        assert_matches!(
+            prepare(&store, &head, first + 2..=first + 5),
+            Err(ref error @ StoreError::KeysPending { block: 15 }) if error.kind() == ErrorKind::Unavailable
         );
+        let expected = membership_changes(alice, bob, first + 2);
         let prepared = lookup_rows(&store, &head, blocks.clone(), &[]);
-        original.unwrap();
-        expected.sort_unstable_by(|left, right| {
-            (left.key(), left.block).cmp(&(right.key(), right.block))
-        });
-        assert_ne!(expected, []);
         counts.push(expected.len());
         assert_eq!(prepared, expected, "unclosed blocks answer the native key Index rows");
         let members = expected
@@ -1557,6 +1596,21 @@ fn unclosed_index_preparation_preserves_native_terms() {
     );
 }
 
+fn membership_changes(alice: [u8; 32], bob: [u8; 32], block: u32) -> Vec<shukuzo_store::file::Row> {
+    [(alice, &[0][..]), (bob, &[1, 0, 0, 0, 0][..])]
+        .into_iter()
+        .map(|(member, payload)| {
+            shukuzo_store::file::Row::try_new(
+                &(member.as_slice(), entry("First"), member.as_slice()).encode(),
+                block,
+                payload,
+                usize::MAX,
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
 /// Every key row under `prefix` of the account index over `blocks` at `head` a query's lookup
 /// prepared for `prefix` holds, in key and block order.
 fn lookup_rows(
@@ -1577,19 +1631,11 @@ fn lookup_rows(
         .unwrap();
     let budget = crate::budget();
     let prepared = store
-        .prepare_lookup(
-            Arc::new(history),
-            index(),
-            Occurrence::Keys,
-            blocks,
-            &[prefix],
-            &budget,
-            &|| true,
-        )
+        .prepare_lookup(Arc::new(history), index(), Occurrence::Keys, blocks, &budget, &|| true)
         .unwrap();
     let mut charge = budget.charge(0).unwrap();
     let mut rows = prepared
-        .rows(&[], usize::MAX, &mut charge, &|| true)
+        .rows(prefix, usize::MAX, &mut charge, &|| true)
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
@@ -1621,15 +1667,7 @@ fn prepare_kind(
         None,
     )?;
     store
-        .prepare_lookup(
-            Arc::new(history),
-            index(),
-            occurrence,
-            blocks,
-            &[&[]],
-            &crate::budget(),
-            &|| true,
-        )
+        .prepare_lookup(Arc::new(history), index(), occurrence, blocks, &crate::budget(), &|| true)
         .map(drop)
 }
 
@@ -1840,7 +1878,7 @@ fn query_index_preparation_is_complete_bounded_and_reuses_exact_sources() {
                 Pruning::default()
             });
         crate::code::advance_bodies_through(&store, &mut authority, &headers, &states, &bodies);
-        let blocks = first + 2..=first + 5;
+        let blocks = first + 2..=first + 4;
         let kind = Kind::Storage(Storage::Changes(indexed(Occurrence::Keys)));
         assert_matches!(
             store.pin(&kind, *blocks.start()),
@@ -1859,28 +1897,17 @@ fn query_index_preparation_is_complete_bounded_and_reuses_exact_sources() {
                 )
                 .unwrap(),
         );
-        let oracle_budget = crate::budget();
-        let mut retained = oracle_budget.charge(0).unwrap();
-        let mut expected = Vec::new();
-        let original = history.index_rows(
-            &index(),
-            Occurrence::Keys,
-            blocks.clone(),
-            2,
-            Some(&oracle_budget),
-            &mut |rows, charge| {
-                retained.absorb(charge);
-                expected.extend(rows);
-                Ok(true)
-            },
+        assert_matches!(
+            prepare(&store, &head, first + 2..=first + 5),
+            Err(StoreError::KeysPending { block: 15 })
         );
+        let expected = membership_changes(alice, bob, first + 2);
         let small = Arc::new(shukuzo_core::memory::Budget::try_new(1).unwrap());
         let error = match store.prepare_lookup(
             Arc::clone(&history),
             index(),
             Occurrence::Keys,
             blocks.clone(),
-            &[&[]],
             &small,
             &|| true,
         ) {
@@ -1898,7 +1925,6 @@ fn query_index_preparation_is_complete_bounded_and_reuses_exact_sources() {
             index(),
             Occurrence::Keys,
             blocks.clone(),
-            &[&[]],
             &budget,
             &|| false,
         ) {
@@ -1910,11 +1936,6 @@ fn query_index_preparation_is_complete_bounded_and_reuses_exact_sources() {
             store.pin(&kind, *blocks.start()),
             Err(ref error) if error.kind() == ErrorKind::Unavailable
         );
-        original.unwrap();
-        expected.sort_unstable_by(|left, right| {
-            (left.key(), left.block).cmp(&(right.key(), right.block))
-        });
-        assert_ne!(expected, []);
         let lookup = Arc::new(
             shukuzo_core::memory::Budget::try_new(shukuzo_store::import::BATCH_BYTES / 2).unwrap(),
         );
@@ -1924,7 +1945,6 @@ fn query_index_preparation_is_complete_bounded_and_reuses_exact_sources() {
                 index(),
                 Occurrence::Keys,
                 blocks.clone(),
-                &[&[]],
                 &lookup,
                 &|| true,
             )
@@ -2062,42 +2082,33 @@ fn overlapping_event_index_preparations_survive_reopen() {
     let budget = crate::budget();
     let prepare = |store: &Arc<Store>, captured, blocks| {
         store
-            .prepare_lookup(captured, index(), Occurrence::Events, blocks, &[&[]], &budget, &|| {
-                true
-            })
+            .prepare_lookup(captured, index(), Occurrence::Events, blocks, &budget, &|| true)
             .unwrap()
     };
     let read = |store: &Arc<Store>| {
-        let complete = Arc::new(prepare(store, capture(store), 12..=15));
+        let complete = prepare(store, capture(store), 12..=15);
         let prefix = account.as_slice().encode();
         let mut charge = budget.charge(0).unwrap();
-        let mut rows = complete
+        let rows = complete
             .rows(&prefix, 32, &mut charge, &|| true)
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
-        rows.sort_by_key(|row| row.block);
         let mut scanned = Vec::new();
-        for (kind, blocks) in complete.files() {
-            let range = (*blocks.start()).max(12)..=(*blocks.end()).min(15);
-            if !range.is_empty() {
-                let mut cursor = complete.scan(kind, range).unwrap();
-                cursor.restrict_prefix(prefix.clone()).unwrap();
-                while let Some(batch) = cursor
-                    .read_with(&mut shukuzo_core::memory::Charge::default(), &|_| Ok(()), None)
-                    .unwrap()
-                {
-                    scanned.extend(batch);
-                }
-            }
+        let mut cursor = complete
+            .cursor_in(
+                Occurrence::Events,
+                12..=15,
+                &prefix,
+                shukuzo_store::import::Direction::Forward,
+                32,
+                &charge,
+            )
+            .unwrap();
+        while let Some(item) = cursor.advance(&complete, &charge) {
+            scanned.push(item.unwrap().0);
         }
-        scanned.sort_by_key(|row| row.block);
-        let filed = rows
-            .iter()
-            .filter(|row| complete.files().any(|(_, blocks)| blocks.contains(&row.block)))
-            .cloned()
-            .collect::<Vec<_>>();
-        assert_eq!(scanned, filed, "range scans and prefix candidates of filed blocks");
+        assert_eq!(scanned, rows, "directed read and prefix candidates of open blocks");
         rows
     };
     let (_clean_dir, clean, _) = import();

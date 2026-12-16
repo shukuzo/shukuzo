@@ -1,6 +1,6 @@
 //! What the kernel promises for every input.
 
-use shukuzo_kernel::blocks::{advance, floor};
+use shukuzo_kernel::blocks::{Presence, advance, floor, key_presence, key_slot, key_tag, source_block};
 use shukuzo_kernel::limits::{Depth, changes_end};
 
 /// A changes record is admitted exactly while its end fits the format's 32-bit offsets.
@@ -69,5 +69,24 @@ pub fn a_cover_never_passes_the_last_block(next: u64, first: u32, last: u32) {
     }
     if let Some(after) = advance(next, first, last) {
         assert!(after <= end);
+    }
+}
+
+/// A removal refers to the parent's slot and an addition to the current slot.
+pub fn a_key_uses_its_source_on_the_side_where_it_exists(block: u32, slot: u32, present: bool) {
+    let presence = if present { Presence::Present } else { Presence::Absent };
+    let encoded = key_tag(slot, presence);
+    assert_eq!(encoded.is_some(), slot <= u32::MAX / 2);
+    if let Some(tag) = encoded {
+        assert_eq!(key_slot(tag), slot);
+        assert_eq!(key_presence(tag), presence);
+        let source = source_block(block, key_presence(tag));
+        if present {
+            assert_eq!(source, Some(block));
+        } else if block == 0 {
+            assert!(source.is_none());
+        } else {
+            assert_eq!(source, Some(block - 1));
+        }
     }
 }

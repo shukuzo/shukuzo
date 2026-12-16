@@ -285,14 +285,8 @@ pub(crate) fn produce(
             }
             _ => return Err(StoreError::MissingHistory { block: from }),
         };
-        let written = crate::close::write(
-            source,
-            &state,
-            crate::close::Region { kind, rows: None },
-            range.clone(),
-            None,
-            temporary.as_file_mut(),
-        )?;
+        let written =
+            crate::close::write(source, &state, kind, range.clone(), temporary.as_file_mut())?;
         if written.is_none() {
             return Err(StoreError::MissingHistory { block: from });
         }
@@ -438,7 +432,7 @@ pub(crate) fn sourced<F: crate::code::history::Family>(
     key: Vec<u8>,
     snapshot: Option<u32>,
 ) -> Result<Sourced<F::Identity>, StoreError> {
-    rows.seek_versions(key);
+    rows.seek_versions(key, crate::generation::Direction::Forward);
     let mut identities = Vec::new();
     while let Some(required) = rows.required()? {
         for row in rows.read(required)?.into_iter().flatten() {

@@ -961,11 +961,6 @@ impl Merging<'_, '_> {
     pub(crate) fn part(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
         self.paginator.part(bytes)
     }
-
-    /// Appends a version of the current entry as its row.
-    pub(crate) fn row(&mut self, row: &Row) -> Result<(), StoreError> {
-        self.paginator.row(row)
-    }
 }
 
 /// A file range region's array pages, copied after its `PageIndex` from its kept segments in
@@ -1053,7 +1048,7 @@ struct Pass {
 /// Paginates `pass` over `source` into `emit`.
 fn paginate(
     pass: Pass,
-    source: &mut Source<'_, '_>,
+    source: &mut Source<'_>,
     emit: &mut dyn Emit,
 ) -> Result<Paginated, StoreError> {
     let mut paginator = Paginator::try_new(pass, emit)?;
@@ -1068,11 +1063,11 @@ fn paginate(
 pub(crate) type Sink<'closure> = dyn FnMut(Row) -> Result<(), StoreError> + 'closure;
 
 /// A paged region's content, which its writer reads once per pass.
-pub(crate) enum Source<'source, 'callback> {
+pub(crate) enum Source<'source> {
     /// Its rows in key order.
     Rows(&'source mut dyn FnMut(&mut Sink<'_>) -> Result<(), StoreError>),
     /// A file range's kept segments, merged.
-    Merged(crate::close::merge::Merged<'source, 'source, 'callback>),
+    Merged(crate::close::merge::Merged<'source>),
 }
 
 /// Writes the region's sections, counting their bytes and CRC32Cs.
@@ -1227,7 +1222,7 @@ impl Sample {
         &mut self,
         kind: PayloadKind,
         domain: Domain,
-        mut source: Source<'_, '_>,
+        mut source: Source<'_>,
     ) -> Result<(), StoreError> {
         if domain.first > domain.last {
             return Err(StoreError::InvalidOrder);
@@ -1417,7 +1412,7 @@ pub(crate) fn write(
     scratch: &std::path::Path,
     compression: &mut Compression,
     layout: &Writing,
-    mut source: Source<'_, '_>,
+    mut source: Source<'_>,
 ) -> Result<(Descriptor, BTreeMap<u32, u32>), StoreError> {
     check(layout, compression.dictionary)?;
     let domain = layout.domain;

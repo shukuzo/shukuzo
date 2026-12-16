@@ -142,9 +142,8 @@ fn changes_file_round_trips() {
     let error = crate::close::write(
         &store,
         &state,
-        crate::close::Region { kind: &kind, rows: None },
+        &kind,
         file::Range::Changes(1..=per_file - 1),
-        None,
         &mut output,
     )
     .expect_err("read-only output must fail");
